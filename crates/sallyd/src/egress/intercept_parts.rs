@@ -165,8 +165,8 @@ pub(super) fn reply_response(reason: Reason) -> Response<Out> {
 
 /// Arguments of `egress.request`: `injected` lists the grants set on the request as
 /// `secret:NAME`, never a value (Task 9a-3). The method and target are the
-/// sandbox's text, declared masked with the session's own forms; the writer masks them with every
-/// live session's forms before it cuts and escapes them. The method is cut
+/// sandbox's text, declared raw with the session's own forms attached; the writer masks them once
+/// with those and every live session's forms before it cuts and escapes them. The method is cut
 /// to 256 bytes like the target, but the entry does not say it was (by design).
 pub(crate) fn request_entry(
     e: NewEntry,

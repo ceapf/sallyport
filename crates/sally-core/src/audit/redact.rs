@@ -60,9 +60,8 @@ fn text<'r>(held: &'r [Arc<SessionForms>], needle: &'r Needle) -> Option<&'r str
 /// The start of every occurrence of `needle` in `s`, overlapping ones included, so a form
 /// whose start repeats at its end is found at every place it occurs (RT-SEC-15). A
 /// prefix-function (Knuth-Morris-Pratt) search on bytes: the text's length plus the
-/// needle's, whatever the needle's period. The search starts at the first occurrence
-/// (`str::find`), so a text that holds none builds no table; the table is built for this call
-/// only and wiped after it. An empty needle has no occurrence.
+/// needle's, whatever the needle's period. The table is built for this call only and wiped
+/// after it. An empty needle has no occurrence.
 ///
 /// A byte match is a character match: a form is whole UTF-8 and never starts with a
 /// continuation byte, so a match in UTF-8 text starts and ends on a character boundary.
@@ -72,9 +71,6 @@ fn occurrences(s: &str, needle: &str) -> Vec<usize> {
     if pat.is_empty() {
         return found;
     }
-    let Some(first) = s.find(needle) else {
-        return found;
-    };
     // fail[i]: the length of the longest proper prefix of pat[..=i] that is also its suffix.
     let mut fail: Zeroizing<Vec<usize>> = Zeroizing::new(vec![0; pat.len()]);
     let mut k = 0usize;
@@ -90,8 +86,7 @@ fn occurrences(s: &str, needle: &str) -> Vec<usize> {
         }
     }
     let mut k = 0usize;
-    // No occurrence starts before `first`, so the search starts there with nothing matched.
-    for (i, b) in text.iter().enumerate().skip(first) {
+    for (i, b) in text.iter().enumerate() {
         while k > 0 && pat.get(k) != Some(b) {
             k = fail.get(k.saturating_sub(1)).copied().unwrap_or(0);
         }

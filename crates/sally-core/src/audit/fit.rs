@@ -1,7 +1,7 @@
-//! Fitting an entry's args under [`MAX_ARGS_BYTES`]. An entry never loses the args the daemon
-//! chose because a text the sandbox chose is long: when the resolved args are over the cap, the
-//! declared texts are cut lower, each by its own style at a smaller `max` on the same masked
-//! whole text, until the args fit. Args at or under the cap are stored exactly as resolved.
+//! Fitting an entry's args under [`MAX_ARGS_BYTES`] (RT-AUD-05). An entry never loses the args
+//! the daemon chose because a text the sandbox chose is long: when the resolved args are over the
+//! cap, the declared texts are cut lower, each by its own style at a smaller `max` on the same
+//! masked whole text, until the args fit. Args at or under the cap are stored exactly as resolved.
 //!
 //! The split: `F` is the size of the args with every declared text empty and the
 //! [`FITTED_KEY`] object present, after the whole-args pass; `B`, the cap less `F`, is shared

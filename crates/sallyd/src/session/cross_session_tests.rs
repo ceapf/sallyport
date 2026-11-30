@@ -298,14 +298,16 @@ fn rt_sec_15_no_form_of_a_live_sessions_secret_reaches_a_log_from_another_sessio
         );
     }
     let x_lines: Vec<&str> = audit_text.lines().filter(|l| l.contains("\"x\"")).collect();
-    assert!(x_lines.len() > 20, "{}", x_lines.len());
+    // Every entry session x's two passes write (the `entries` of each sent value, and the two
+    // `egress.allow`, per pass), counted: a builder that adds or drops an entry changes it.
+    assert_eq!(x_lines.len(), 98, "{audit_text}");
     for l in &x_lines {
         assert!(l.contains("[REDACTED"), "no placeholder in {l}");
     }
     // Control: without the writer's union pass, every entry keeps a run of Y's secret.
     let raw = all_text(&dir.join("control"));
     let raw_lines: Vec<&str> = raw.lines().filter(|l| l.contains("\"x\"")).collect();
-    assert!(raw_lines.len() > 20, "{}", raw_lines.len());
+    assert_eq!(raw_lines.len(), 98, "{raw}");
     for l in &raw_lines {
         let leaked = every.iter().any(|v| run_of(l, v).is_some());
         assert!(leaked, "control: no run of Y's secret in {l}");

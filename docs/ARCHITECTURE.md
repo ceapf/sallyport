@@ -1208,7 +1208,7 @@ awaiting; the handle's and the watchdog's drop do the same); (ii) an `egress.res
 from a body's drop on a detached blocking task, when the abort drops the body or the client
 abandons it within the grace (#72). Such an entry holds the sandbox's own request text (host,
 target), redacted with the session's own forms whenever it lands (the session's egress sink
-redacts each entry with them; RT-SEC-07), plus counts and secret names; watchdog entries
+attaches them to each entry and the writer masks with them; RT-SEC-07), plus counts and secret names; watchdog entries
 hold no sandbox text. A panic reported after the seal is an oplog line only.
 
 A session with no `session.closed` is one whose teardown did not complete, or whose
@@ -1459,8 +1459,8 @@ sallyport/
     are tried; `intercept` is true for a grant host (Task 9a-2).
   - `egress.request` (decision `allow`, intercepted tunnels only), before the head goes
     upstream: `{host, port, method, target, target_bytes, target_cut, injected}`; method and
-    target masked with the session's own forms first, then cut and escaped as below (§7
-    Redaction); `injected` lists `secret:NAME` for each grant set on the request (Task 9a-3;
+    target masked once, with the session's own forms and every live session's together, then
+    cut and escaped as below (§7 Redaction); `injected` lists `secret:NAME` for each grant set on the request (Task 9a-3;
     never a value). The grant headers are built before this entry and set only after it is
     written; a failed append drops them unsent.
   - `egress.response` (no decision; intercepted tunnels only), one per response whose head is
@@ -1476,8 +1476,8 @@ sallyport/
     after `egress.close` (#72). Residual: redacted bytes streamed mid-body precede the entry
     (Task 9a-3, superseding the earlier "no redaction count").
   - `egress.deny` (decision `deny`), before the reply: `{reason, target, target_bytes,
-    target_cut}` (the request-target masked with the session's own forms first, then cut at 256
-    bytes and escaped, never a header; §7 Redaction), or `{reason, head_bytes}` when no target
+    target_cut}` (the request-target masked once, with the session's own forms and every live
+    session's together, then cut at 256 bytes and escaped, never a header; §7 Redaction), or `{reason, head_bytes}` when no target
     was parsed, or `{reason: "audit-failed"}` alone, with no reply, for a connection closed
     because the session's egress is closed (RT-AUD-04); `filter: "host-addresses-unavailable"`
     when the host's own addresses could not be read, with `cause` from a closed set: a table

@@ -226,11 +226,10 @@ impl NewEntry {
     /// part of a form of another live session's secret.
     #[must_use]
     pub fn redacted(mut self, own: Arc<Redactor>) -> Self {
-        // A set attached twice (a builder and the session's sink both attach it) is searched
-        // once.
-        if !self.own.iter().any(|o| Arc::ptr_eq(o, &own)) {
-            self.own.push(own);
-        }
+        // Every attached set is carried, none deduplicated or replaced: a set attached twice
+        // (a builder and the session's sink both attach it) adds hits on the same ranges, which
+        // the one merge folds into one placeholder.
+        self.own.push(own);
         self
     }
 
@@ -809,16 +808,23 @@ mod tests {
         }
     }
 
-    /// The same set attached twice is carried once; another set is carried beside it.
+    /// Every attached set is carried, the same one attached twice included (nothing is
+    /// deduplicated or replaced), and the one merge still writes one placeholder per occurrence.
     #[test]
-    fn redacted_carries_one_set_once() {
+    fn redacted_carries_every_set_it_is_given() {
         let a = Arc::new(Redactor::new([("A", "value-a-123456")]));
         let b = Arc::new(Redactor::new([("A", "value-a-123456")]));
         let e = NewEntry::new(Actor::Sallyd, "egress.request")
+            .args(serde_json::json!({"t": "x value-a-123456 y value-a-123456"}))
             .redacted(Arc::clone(&a))
             .redacted(Arc::clone(&a));
-        assert_eq!(e.carried(), 1);
-        assert_eq!(e.redacted(b).carried(), 2);
+        assert_eq!(e.carried(), 2);
+        let e = e.redacted(b);
+        assert_eq!(e.carried(), 3);
+        assert_eq!(
+            e.resolved(&Redactor::default()),
+            serde_json::json!({"t": "x [REDACTED:A] y [REDACTED:A]"})
+        );
     }
 
     /// The patterns `redacted` attaches redact the args as the writer's own
