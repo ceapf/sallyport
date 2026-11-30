@@ -562,8 +562,8 @@ mod tests {
         }
     }
 
-    /// The daemon's sessions (what `serve` builds) admit exactly `MAX_LIVE_SESSIONS` sessions
-    /// and share half of the descriptor limit.
+    /// The daemon's sessions (what `serve`'s `daemon_choices` builds) admit exactly
+    /// `MAX_LIVE_SESSIONS` sessions and share half of the descriptor limit.
     #[test]
     fn rt_ag_18_the_daemons_sessions_hold_the_session_limit_and_half_the_descriptors() {
         let s = Sessions::for_daemon(1 << 20);
