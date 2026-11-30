@@ -182,8 +182,8 @@ jobs:
           df -h /
       - name: container test prerequisites
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends gnutls-bin golang-go
+          sudo apt-get update -q -o Acquire::Retries=5
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 gnutls-bin golang-go
           certtool --version | head -n1
           command -v go && go version
           openssl version
