@@ -1,4 +1,4 @@
-//! This installation's id (architect Q64): a UUID v4 kept in `sallyd`'s state directory as
+//! This installation's id: a UUID v4 kept in `sallyd`'s state directory as
 //! [`INSTALLATION_FILE`] (0600). Every container the launcher creates carries it as a label, and
 //! both orphan sweeps remove only containers that carry it, so another daemon's containers and a
 //! test run's are never touched, while a container the previous `sallyd` of this installation

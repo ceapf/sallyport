@@ -302,7 +302,7 @@ async fn legacy_state_belongs_to_one_connection() {
 }
 
 /// RT-AG-06: control-plane methods on the session socket are not found, and audited: every
-/// method `control.sock` serves (architect Q72), and the control families still to come.
+/// method `control.sock` serves, and the control families still to come.
 /// In-test control: a tool call first reaches the handler (`calls` 1, one `rpc.request`), and
 /// `calls` is still exactly 1 at the end.
 #[tokio::test]
@@ -584,7 +584,7 @@ async fn each_call_begins_once_and_runs_under_the_number_it_was_given() {
     let (agent, fake, _) = setup();
     let mut a = start(&agent);
     let mut b = start(&agent);
-    // The same JSON-RPC id on two connections is two calls with two numbers (ruling Q19).
+    // The same JSON-RPC id on two connections is two calls with two numbers.
     let _ = a.call(&call(1, "echo")).await;
     let _ = b.call(&call(1, "echo")).await;
     let _ = a.call(&call(1, "echo")).await;
@@ -821,7 +821,7 @@ async fn a_failed_append_means_no_dispatch_and_no_reply() {
     assert_eq!(c.recv().await, None);
 }
 
-/// RT-AUD-02 (rewritten, ruling Q4/Q8): a flood of denied requests is slowed, not dropped: the
+/// RT-AUD-02 (rewritten): a flood of denied requests is slowed, not dropped: the
 /// server reads at most BURST frames at once and RATE per second after, so the audit log of one
 /// session grows by at most that, and every refusal still has its entry before its reply.
 #[tokio::test(start_paused = true)]
@@ -875,7 +875,7 @@ async fn the_rate_is_shared_by_a_sessions_connections() {
     assert!(waited >= Duration::from_secs(1) / RATE, "{waited:?}");
 }
 
-/// RT-AG-08 (foreign-id clause, ruling Q4): each session's server serves only that session. A
+/// RT-AG-08 (foreign-id clause): each session's server serves only that session. A
 /// request on A's socket naming B's session id, in params, `_meta` or an extra member, reaches
 /// only A's handler, and every entry carries A's id. Nothing here routes by session id, so the
 /// controls this pins are the envelope's member check (message 3), `tools/call`'s parameter
@@ -970,7 +970,7 @@ async fn rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Architect ruling Q16: the request entry names the tool and the arguments' shape, never their
+/// The request entry names the tool and the arguments' shape, never their
 /// values, so a large body neither lands in the log nor hides the tool behind the writer's
 /// truncation.
 #[tokio::test]
@@ -995,7 +995,7 @@ async fn a_large_call_is_recorded_without_its_values() {
     assert!(!args.to_string().contains("vvvv"), "a value was logged");
 }
 
-/// Architect ruling Q16, the worst case: keys, id and tool name made of bytes that escape to
+/// The worst case: keys, id and tool name made of bytes that escape to
 /// `\xNN` each, and more keys than are named. The entry stays under the writer's cap with room
 /// for redaction to lengthen it, so the tool name is never truncated away.
 #[tokio::test]
@@ -1051,7 +1051,7 @@ async fn the_worst_case_call_entry_stays_under_the_writer_cap() {
     );
 }
 
-/// Architect Q291 (6): the worst case with a form of a live session's secret in every named key
+/// The worst case with a form of a live session's secret in every named key
 /// (straddling the 64-byte cut) and in the tool name: each is masked whole before its cut and
 /// escape, and the entry stays under the writer's cap.
 #[test]
@@ -1104,7 +1104,7 @@ fn the_worst_case_call_entry_with_a_form_in_every_key_is_masked_and_bounded() {
     );
 }
 
-/// Architect ruling Q17: session teardown drops in-flight calls. A dropped handle aborts a
+/// Session teardown drops in-flight calls. A dropped handle aborts a
 /// blocked call at once and frees its slot; an orderly shutdown waits STOP_GRACE first.
 #[tokio::test(start_paused = true)]
 async fn session_teardown_drops_in_flight_calls() {
@@ -1235,7 +1235,7 @@ fn error_messages_follow_their_codes() {
     }
 }
 
-/// Architect Q291: an argument key holding a form of a live session's secret (at byte 0,
+/// An argument key holding a form of a live session's secret (at byte 0,
 /// straddling the 64-byte cut, with a quote, a backslash and a non-printable byte) is masked
 /// whole before it is cut and escaped. Control: the keys escaped and cut in the builder.
 #[test]

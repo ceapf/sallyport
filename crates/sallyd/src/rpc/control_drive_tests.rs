@@ -1,5 +1,5 @@
-//! `sessions.drive` and the model of `sessions.create` over the control socket (architect
-//! Q117–Q122). Red-team rows: drive refused on a non-driven session; the driver cannot answer
+//! `sessions.drive` and the model of `sessions.create` over the control socket.
+//! Red-team rows: drive refused on a non-driven session; the driver cannot answer
 //! an approval; one driver; the caller cannot choose a call; the script is data.
 
 use std::sync::Mutex as Mx;
@@ -50,7 +50,7 @@ async fn rt_drv_05_a_session_not_declared_driven_has_no_drive_methods() {
     let f = fx("drive-none");
     let own = f.session("s-1");
     let mut w = f.connect();
-    // Control (#122, architect Q158, Q170), first: a session of the same fixture declared
+    // Control (#122), first: a session of the same fixture declared
     // driven is driven by the same call, and its own entries record the turn.
     let (theirs, calls) = driven(&f, "s-2", TWO);
     let r = w.call("sessions.drive", json!({"id": "s-2"})).await;
@@ -485,7 +485,7 @@ async fn rt_drv_04_a_connection_in_the_driver_seat_cannot_answer_an_approval() {
         tokio::task::yield_now().await;
     }
     assert!(!asked.is_finished(), "the action was not approved");
-    // Control (#122, architect Q168): the same decision from the real approver's connection
+    // Control (#122): the same decision from the real approver's connection
     // answers the same prompt, and the waiting action ends.
     let r = approver
         .call(
@@ -506,7 +506,7 @@ async fn rt_drv_07_drive_takes_a_session_id_and_nothing_else() {
     let f = fx("drive-params");
     let (own, calls) = driven(&f, "s-1", TWO);
     let mut w = f.connect();
-    // Control (#122, architect Q158), first: the same method with only the id runs the turn's
+    // Control (#122), first: the same method with only the id runs the turn's
     // call, recorded by the same `calls` and the session's own entries.
     let r = w.call("sessions.drive", json!({"id": "s-1"})).await;
     assert_eq!(r["result"]["turn"], json!(1), "control: {r}");
@@ -527,7 +527,7 @@ async fn rt_drv_07_drive_takes_a_session_id_and_nothing_else() {
     assert_eq!(own.events(), ["drive.turn"]);
 }
 
-/// Architect Q150: a bound session may be driven. A driven create binds like any other, the
+/// A bound session may be driven. A driven create binds like any other, the
 /// connection that made it drives it, and that connection's end stops it, `disconnect`.
 #[tokio::test]
 async fn a_bound_session_may_be_driven() {
@@ -559,7 +559,7 @@ fn model(driven: bool, kind: &str, script: &str) -> Value {
 async fn rt_drv_08_a_model_is_refused_unless_scripted_declared_driven_with_a_good_script() {
     let f = fx("drive-create");
     let mut w = f.connect();
-    // Control (#122, architect Q158), first: a good script declared driven starts, recorded by
+    // Control (#122), first: a good script declared driven starts, recorded by
     // the same fake launcher.
     let r = w
         .call("sessions.create", model(true, "scripted", TWO))

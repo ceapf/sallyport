@@ -1,4 +1,4 @@
-//! The control socket's line mode (architect Q101, Q102, Q144–Q152): `sessions.attach`,
+//! The control socket's line mode: `sessions.attach`,
 //! `sessions.input`, the `session.output` notifications and the deferred replies the serve loop
 //! sends, and the sessions bound to a connection.
 //!
@@ -262,7 +262,7 @@ impl<S: SessionSet> Control<S> {
         write(w, &reply).await
     }
 
-    /// The guard that stops session `id` when its connection ends (architect Q150).
+    /// The guard that stops session `id` when its connection ends.
     pub(crate) fn bind(&self, id: &str) -> Bound {
         let sessions = self.p.sessions.clone();
         let record = self.p.record.clone();

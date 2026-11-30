@@ -1,4 +1,4 @@
-//! The daemon's startup steps that run before anything else exists (architect Q42): process
+//! The daemon's startup steps that run before anything else exists: process
 //! hardening, the identity checks, and the single-instance lock on the runtime directory.
 //!
 //! The decisions are pure functions ([`check_ids`], [`check_state_dir`], [`nofile_target`]),

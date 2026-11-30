@@ -400,7 +400,7 @@ async fn exchange(lines: &[&[u8]]) -> (Vec<Value>, Vec<Row>) {
     (replies, f.rows())
 }
 
-/// Architect Q72, Q117, Q153: exactly these ten, in this order, and the CLI's names are the
+/// Exactly these ten, in this order, and the CLI's names are the
 /// same ones.
 #[test]
 fn the_control_table_is_exactly_the_ten_methods() {
@@ -462,7 +462,7 @@ fn every_method_parses_names_itself_and_only_reads_are_rated() {
         rated,
         ["sessions.list", "sessions.changes", "approvals.list"]
     );
-    // Architect Q94: on a connection that already watches, a watch is a re-list.
+    // On a connection that already watches, a watch is a re-list.
     assert_eq!(
         rated_watching,
         [
@@ -478,7 +478,7 @@ fn every_method_parses_names_itself_and_only_reads_are_rated() {
     );
 }
 
-/// Architect Q71, Q95: the create's request entry has the manifest's size and hash, never its
+/// The create's request entry has the manifest's size and hash, never its
 /// text; a stop or a listing adds the session id; no other call adds anything.
 #[test]
 fn only_a_create_records_the_manifest_size_and_hash() {
@@ -502,7 +502,7 @@ fn only_a_create_records_the_manifest_size_and_hash() {
     };
     let decide = Call::parse("approvals.decide", d).unwrap();
     assert!(decide.request_args().is_empty());
-    // Architect Q95: a stop and a listing name their (parsed, canonical) session.
+    // A stop and a listing name their (parsed, canonical) session.
     for m in ["sessions.stop", "sessions.changes", "sessions.drive"] {
         let Value::Object(p) = json!({"id": "s-1"}) else {
             unreachable!()
@@ -551,7 +551,7 @@ async fn rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded() {
     h.shutdown().await;
 }
 
-/// Architect Q76: the client in the entry is the peer from `SO_PEERCRED`, over a real socket.
+/// The client in the entry is the peer from `SO_PEERCRED`, over a real socket.
 #[tokio::test]
 async fn the_request_entry_names_the_real_peer() {
     let f = fx("real-peer");
@@ -644,7 +644,7 @@ async fn frames_up_to_one_mib_are_read() {
     assert_eq!(rows.len(), 2);
 }
 
-/// Strict params (architect Q71, Q76, Q81): an unknown field, a missing one, a malformed id, a
+/// Strict params: an unknown field, a missing one, a malformed id, a
 /// `model`/`task` before PR C, a `client` in decide: `invalid-params`, `rpc.deny`, no request
 /// entry, no effect.
 #[tokio::test]
@@ -732,7 +732,7 @@ async fn an_unwritten_request_entry_closes_with_no_effect() {
     assert!(f.fake.started.lock().unwrap().is_empty());
 }
 
-/// Architect Q71: a rejected manifest is exactly [rpc.request, manifest.refuse]; nothing starts;
+/// A rejected manifest is exactly [rpc.request, manifest.refuse]; nothing starts;
 /// the client is told every error.
 #[tokio::test]
 async fn an_invalid_manifest_is_refused_and_nothing_starts() {
@@ -821,7 +821,7 @@ fn corrupt(f: &Fx) -> PathBuf {
     path
 }
 
-/// Architect Q221: a grant passes validation only when the store names it, and the store is
+/// A grant passes validation only when the store names it, and the store is
 /// read afresh for each `sessions.create` (no cached copy): a name stored after a refusal lets
 /// the next create through.
 #[tokio::test]
@@ -842,7 +842,7 @@ async fn a_secret_grant_needs_the_name_in_the_store() {
     assert_eq!(r["result"]["id"], json!("s-new"), "stored since: {r}");
 }
 
-/// Architect Q221: a store that cannot be read refuses a manifest naming a secret as a store
+/// A store that cannot be read refuses a manifest naming a secret as a store
 /// fault (`session.refuse`, `secret-store`), whose detail names the file and never its text; a
 /// manifest naming no secret never opens the store and is still valid.
 #[tokio::test]
@@ -880,7 +880,7 @@ async fn a_secret_grant_needs_the_name_in_the_catalog() {
     assert_eq!(r["result"]["id"], json!("s-new"), "{r}");
 }
 
-/// Architect Q88 (ii): a launch refusal is told with the launcher's reason and the very detail
+/// A launch refusal is told with the launcher's reason and the very detail
 /// it audited; the launcher's entry is the only refusal entry.
 #[tokio::test]
 async fn a_launch_refusal_tells_the_launchers_reason_and_detail() {
@@ -907,7 +907,7 @@ async fn a_launch_refusal_tells_the_launchers_reason_and_detail() {
     }
 }
 
-/// Architect Q88 (iii): any other start failure gets its own `session.refuse`.
+/// Any other start failure gets its own `session.refuse`.
 #[tokio::test]
 async fn another_start_failure_is_refused_and_recorded() {
     for (e, code) in [
@@ -1006,7 +1006,7 @@ async fn sessions_stop_stops_a_known_session_and_refuses_an_unknown_one() {
     assert_eq!(reason(&r), "stop-failed");
     let detail = "container\\x1b[2J stuck";
     assert_eq!(r["error"]["data"]["detail"], json!(detail));
-    // Architect Q95: the failure has its own entry before the reply; the request names the id.
+    // The failure has its own entry before the reply; the request names the id.
     let rows = f.rows();
     let tail: Vec<_> = rows.iter().rev().take(2).rev().collect();
     assert_eq!(tail[0].event, "rpc.request");
@@ -1019,7 +1019,7 @@ async fn sessions_stop_stops_a_known_session_and_refuses_an_unknown_one() {
     );
 }
 
-/// Architect Q95: a stop failure whose entry cannot be written gets no reply.
+/// A stop failure whose entry cannot be written gets no reply.
 #[tokio::test]
 async fn an_unwritten_stop_failure_closes_with_no_reply() {
     let f = fx("stop-unwritten");
@@ -1040,7 +1040,7 @@ fn lost() -> StartError {
     ))
 }
 
-/// Architect Q98: a launch whose task ended without a result has no launcher entry, so the
+/// A launch whose task ended without a result has no launcher entry, so the
 /// control socket writes its own `session.refuse`, naming the session, before the reply.
 #[tokio::test]
 async fn a_lost_launch_is_refused_with_its_own_entry() {
@@ -1075,7 +1075,7 @@ async fn a_lost_launch_is_refused_with_its_own_entry() {
     assert_eq!(f.events(), ["rpc.request"]);
 }
 
-/// Architect Q98: any other launch error keeps the launcher's entry and gets no second one.
+/// Any other launch error keeps the launcher's entry and gets no second one.
 #[tokio::test]
 async fn an_internal_launch_error_has_only_the_launchers_entry() {
     let f = fx("internal");
@@ -1094,7 +1094,7 @@ async fn an_internal_launch_error_has_only_the_launchers_entry() {
     assert_eq!(f.events(), ["rpc.request"]);
 }
 
-/// Architect Q93 (i): a launch refusal whose own entry failed gets no reply; one whose
+/// A launch refusal whose own entry failed gets no reply; one whose
 /// `sandbox.refuse` was written but whose launch failed on the log is told `audit`.
 #[tokio::test]
 async fn a_launch_refusal_that_was_not_audited_closes_with_no_reply() {
@@ -1127,7 +1127,7 @@ fn mkdirs(p: &Path) {
         .unwrap();
 }
 
-/// Architect Q75, Q81: paths escaped at the source, live or stopped (the listing needs no
+/// Paths escaped at the source, live or stopped (the listing needs no
 /// session in the registry); an unknown session and a bad stage are refused and recorded.
 #[tokio::test]
 async fn sessions_changes_lists_escaped_paths_and_refuses_what_it_cannot_list() {
@@ -1258,7 +1258,7 @@ fn a_prompt_carries_its_full_text_only_when_cut_and_it_fits_the_wire() {
     assert_eq!((over.full, over.full_unavailable), (None, true));
 }
 
-/// Architect Q84: the largest prompt (every character one JSON doubles) fits the reply budget,
+/// The largest prompt (every character one JSON doubles) fits the reply budget,
 /// and a full reply or a notification of it fits the client's frame cap.
 #[test]
 fn the_largest_prompt_fits_the_budget_and_the_budget_fits_a_frame() {
@@ -1290,7 +1290,7 @@ async fn note(w: &mut Wire) -> Value {
     n
 }
 
-/// Architect Q73, Q74: watch attaches then lists; a prompt is notified, listed elsewhere, and
+/// Watch attaches then lists; a prompt is notified, listed elsewhere, and
 /// approved with the digest shown; its close is notified.
 #[tokio::test]
 async fn a_watcher_hears_a_prompt_and_approves_it() {
@@ -1351,7 +1351,7 @@ async fn a_watcher_hears_a_prompt_and_approves_it() {
     );
 }
 
-/// Architect Q85: an id no live desk holds is refused by the control socket itself; a refusal by
+/// An id no live desk holds is refused by the control socket itself; a refusal by
 /// the desk (a digest that is not the prompt's) is the desk's entry only.
 #[tokio::test]
 async fn decide_refuses_an_unknown_id_and_leaves_desk_refusals_to_the_desk() {
@@ -1397,7 +1397,7 @@ async fn decide_refuses_an_unknown_id_and_leaves_desk_refusals_to_the_desk() {
     );
 }
 
-/// Architect Q93 (ii): a decision the desk could not write is told `audit-failed` (the
+/// A decision the desk could not write is told `audit-failed` (the
 /// maintainer's Task 11 rule): nothing was approved, the asker is told so, the connection stays.
 #[tokio::test]
 async fn an_unwritten_decision_is_told_audit_failed_and_nothing_runs() {
@@ -1422,7 +1422,7 @@ async fn an_unwritten_decision_is_told_audit_failed_and_nothing_runs() {
     );
 }
 
-/// Architect Q94: a watch on a connection that already watches draws on the read rate; a
+/// A watch on a connection that already watches draws on the read rate; a
 /// first watch never waits for it.
 #[tokio::test(start_paused = true)]
 async fn a_repeated_watch_is_rated_and_a_first_one_is_not() {
@@ -1444,8 +1444,8 @@ async fn a_repeated_watch_is_rated_and_a_first_one_is_not() {
     assert_eq!(t1.elapsed(), Duration::from_millis(50));
 }
 
-/// Architect Q89 (c): a second watch on a connection lists again and keeps its one watcher; the
-/// watcher leaves with the connection (Q73.5).
+/// A second watch on a connection lists again and keeps its one watcher; the
+/// watcher leaves with the connection.
 #[tokio::test]
 async fn one_watcher_per_connection_gone_with_it() {
     let f = fx("rewatch");
@@ -1463,7 +1463,7 @@ async fn one_watcher_per_connection_gone_with_it() {
     assert!(!f.hub.attached());
 }
 
-/// Architect Q73.5, Q89 (d): a watcher the hub dropped as too slow has its connection closed.
+/// A watcher the hub dropped as too slow has its connection closed.
 #[tokio::test]
 async fn a_dropped_watcher_closes_its_connection() {
     let f = fx("slow");
@@ -1484,7 +1484,7 @@ async fn a_dropped_watcher_closes_its_connection() {
     w.task.await.unwrap();
 }
 
-/// Architect Q84: a prompt list is held to the reply budget, a prefix, with the total.
+/// A prompt list is held to the reply budget, a prefix, with the total.
 #[tokio::test]
 async fn a_prompt_list_over_the_budget_is_cut_and_says_so() {
     let f = fx("budget");
@@ -1515,7 +1515,7 @@ async fn a_prompt_list_over_the_budget_is_cut_and_says_so() {
     assert!(res["prompts"][0]["full"].is_string());
 }
 
-/// Architect Q97: after the oldest prompt is answered, a cut list still shows the oldest of
+/// After the oldest prompt is answered, a cut list still shows the oldest of
 /// the rest, never the newest in its place.
 #[tokio::test]
 async fn a_cut_list_keeps_the_oldest_after_a_take() {
@@ -1554,7 +1554,7 @@ async fn a_cut_list_keeps_the_oldest_after_a_take() {
     assert_eq!(listed, ids[1..4]);
 }
 
-/// Architect Q77: 40 reads at once, then one per 50 ms; the wait ends with `sallyd`.
+/// 40 reads at once, then one per 50 ms; the wait ends with `sallyd`.
 #[tokio::test(start_paused = true)]
 async fn reads_are_rated_daemon_wide() {
     assert_eq!((READ_RATE, READ_BURST), (20, 40));
@@ -1600,7 +1600,7 @@ async fn eventually(f: impl Fn() -> bool) {
     panic!("never happened");
 }
 
-/// Architect Q288 (8): a stop's or a listing's failure can name what a sandbox wrote, so its
+/// A stop's or a listing's failure can name what a sandbox wrote, so its
 /// `session.refuse` text is declared raw: a form of a live session's secret (with a quote, a
 /// backslash and a non-printable byte, and straddling the cut) is masked before the escape and
 /// the cut; with no form the text is `escape_capped`'s. Control: the text escaped and capped
@@ -1643,12 +1643,12 @@ fn a_refusals_failure_text_is_masked_before_its_escape_and_cut() {
 
 /// A file name's longest length in bytes on Linux.
 const NAME_MAX: usize = 255;
-/// The largest raw failure text declared in `REFUSAL_STYLE`, as its doc states it (architect
-/// Q305): one `stage/` name escaped four characters a byte, plus room for the fixed text, the
+/// The largest raw failure text declared in `REFUSAL_STYLE`, as its doc states it:
+/// one `stage/` name escaped four characters a byte, plus room for the fixed text, the
 /// errno text and the numbers.
 const REFUSAL_RAW_MAX: usize = 4 * NAME_MAX + 256;
 
-/// Architect Q305 (3): the numbers `REFUSAL_STYLE`'s doc quotes are the real ones. 1276 is the
+/// The numbers `REFUSAL_STYLE`'s doc quotes are the real ones. 1276 is the
 /// bound; a name of `NAME_MAX` bytes is the longest the host takes; an id is at most 64 bytes.
 #[test]
 fn the_refusal_bound_ties_to_name_max_and_the_id_grammar() {
@@ -1665,7 +1665,7 @@ fn the_refusal_bound_ties_to_name_max_and_the_id_grammar() {
     assert!(crate::sandbox::SessionId::parse(&"a".repeat(65)).is_err());
 }
 
-/// Architect Q305 (3): every stop-failed text, at its largest (a 64-byte id, the largest
+/// Every stop-failed text, at its largest (a 64-byte id, the largest
 /// count), is under the bound. Pinned by copy: the two texts `session/supervise.rs` builds
 /// inline, and `registry.rs`'s `unanswered` text (pinned by its own test too). A copy cannot
 /// see a changed or new text in either file: such a change restates this list (and the bound).
@@ -1682,7 +1682,7 @@ fn every_stop_failed_text_is_under_the_refusal_bound() {
     }
 }
 
-/// Architect Q305 (3): the longest listing error is a `stage/` name of `NAME_MAX` bytes, each
+/// The longest listing error is a `stage/` name of `NAME_MAX` bytes, each
 /// escaped as four characters; a real listing over one is under the bound.
 #[test]
 fn the_longest_listing_error_is_under_the_refusal_bound() {
@@ -1699,7 +1699,7 @@ fn the_longest_listing_error_is_under_the_refusal_bound() {
     assert!(why.len() < REFUSAL_RAW_MAX, "{} bytes", why.len());
 }
 
-/// Architect Q304 (3), Q305 (4): a failure text at the bound, a live session's form across the
+/// A failure text at the bound, a live session's form across the
 /// cut at `DETAIL_CHARS` and then to the end, is masked before its escape and cut: the
 /// placeholder shows, no 8 bytes of the value or its escaped spelling do, and the entry fits
 /// the args cap. Control: masking after the cut leaves the straddling form's head.

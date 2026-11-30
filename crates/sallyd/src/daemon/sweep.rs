@@ -1,10 +1,10 @@
-//! The periodic orphan sweep (architect Q61; security review M4).
+//! The periodic orphan sweep (from a security review).
 //!
 //! A `sallyd` killed with SIGKILL cannot stop the `podman create` it had started, so that
 //! container can appear after the next `sallyd`'s startup sweep: unsupervised, holding mounts
 //! the overlap rule does not know. Every [`ORPHAN_SWEEP`] the daemon removes this installation's
 //! session containers that no live session owns (`Launcher::remove_orphans`, matched on the
-//! installation label, never by name alone: architect Q64; each removal audited
+//! installation label, never by name alone; each removal audited
 //! `sandbox.orphan_removed` with `sweep: periodic` before each attempt). A container without the
 //! label is never removed. Each removal is one plain `rm` by full ID, then a check that the
 //! container is gone; it never thaws a paused orphan, which stays frozen if its removal fails.

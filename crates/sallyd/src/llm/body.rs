@@ -6,7 +6,7 @@
 //! `n` must be 1, message content is text only, the token limit is at most the session's
 //! context, and `model` is dropped (the session's model is used). A key repeated in any object
 //! is malformed. Tool and function names match `[A-Za-z0-9_-]{1,64}`; `tool_calls` belong to
-//! assistant messages and `tool_call_id` to tool messages (architect ruling Q11). What passes is
+//! assistant messages and `tool_call_id` to tool messages. What passes is
 //! forwarded as checked: nothing the harness sent reaches the backend unless this module named
 //! it.
 #![deny(clippy::indexing_slicing)]
@@ -128,7 +128,7 @@ pub struct Chat {
     /// Whether the reply streams.
     pub stream: bool,
     /// The token limit the backend must hold: the requested one, or the session's context when
-    /// none was requested (architect ruling Q2: the bound is always explicit).
+    /// none was requested (the bound is always explicit).
     pub max_tokens: u64,
     /// How many messages.
     pub messages: usize,

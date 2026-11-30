@@ -1,4 +1,4 @@
-//! The control socket's methods (architect Q71–Q89): their parameters, what each does, what it
+//! The control socket's methods: their parameters, what each does, what it
 //! audits and what it answers. The serve loop and the request entry are in `control.rs`.
 //!
 //! Every reply that lists (`sessions.changes`, `approvals.list`, `approvals.watch`) is held to
@@ -40,13 +40,13 @@ use crate::sandbox::{ChangesError, LaunchError, SessionId, session_changes};
 use crate::session::{SessionInfo, StartError, StopOutcome};
 use crate::tools::shell::Streamer;
 
-/// `sessions.list`, `sessions.changes` and `approvals.list` per second, daemon-wide (architect
-/// Q77). Tunable: high enough for a UI refreshing a few views, low enough that a loop of them
+/// `sessions.list`, `sessions.changes` and `approvals.list` per second, daemon-wide.
+/// Tunable: high enough for a UI refreshing a few views, low enough that a loop of them
 /// cannot keep `sallyd` busy.
 pub const READ_RATE: u32 = 20;
 /// Of those, how many may come at once.
 pub const READ_BURST: u32 = 40;
-/// Most bytes of serialized items in one listing reply (architect Q75, Q84). One prompt at its
+/// Most bytes of serialized items in one listing reply. One prompt at its
 /// largest fits (see the relation test), and the reply's envelope stays under the client's
 /// frame cap. TODO(#107): paging, and fair order across sessions for prompts.
 pub const REPLY_BYTES: usize = 768 * 1024;
@@ -61,24 +61,22 @@ pub const REFUSED: i64 = -32000;
 
 /// The sessions the control socket acts on: the daemon's [`Registry`](crate::session::Registry)
 /// (its implementation is pure delegation), or a test double. Sessions need containers, so
-/// this seam keeps the methods unit-testable (architect Q86).
+/// this seam keeps the methods unit-testable.
 pub trait SessionSet: Clone + Send + Sync + 'static {
     /// The runner of an attached command.
     type Exec: Streamer;
     /// The live sessions, by id.
     fn list(&self) -> Vec<SessionInfo>;
-    /// Session `id`'s line mode (architect Q101).
+    /// Session `id`'s line mode.
     fn line(&self, id: &str) -> Option<Arc<Line<Self::Exec>>>;
-    /// Stops session `id` because the connection it was bound to closed (architect Q102,
-    /// Q150): reason `disconnect`; `None`: no such session (already stopped).
+    /// Stops session `id` because the connection it was bound to closed: reason `disconnect`; `None`: no such session (already stopped).
     fn stop_disconnected(&self, id: &str) -> impl Future<Output = Option<StopOutcome>> + Send;
     /// Session `id`'s approvals desk.
     fn desk(&self, id: &str) -> Option<Desk>;
     /// Session `id`'s drive handle: only a session declared driven at start has one.
     fn driver(&self, id: &str) -> Option<Arc<Driver>>;
     /// Starts a session from the validator's whole verdict `validated` (the manifest with its
-    /// warnings, so none can be dropped by omission); with a `script`, declared driven (architect
-    /// Q119).
+    /// warnings, so none can be dropped by omission); with a `script`, declared driven.
     fn start(
         &self,
         validated: Arc<Validated>,
@@ -89,7 +87,7 @@ pub trait SessionSet: Clone + Send + Sync + 'static {
 }
 
 /// One admitted control request: the method with its strictly parsed params. Public for the
-/// `jsonrpc_message` fuzz target (architect Q96).
+/// `jsonrpc_message` fuzz target.
 #[derive(Debug)]
 pub enum Call {
     /// `sessions.create`.
@@ -101,7 +99,7 @@ pub enum Call {
     /// `sessions.changes`, its id already canonical.
     Changes(SessionId),
     /// `sessions.drive`, its id already canonical. It carries nothing else: the script held by
-    /// `sallyd` is the only source of a driven call (architect Q117).
+    /// `sallyd` is the only source of a driven call.
     Drive(SessionId),
     /// `sessions.attach` ([`AttachCall::admit`]).
     Attach(AttachCall),
@@ -163,8 +161,8 @@ impl Call {
         }
     }
 
-    /// Whether it draws on the daemon-wide read rate (architect Q77): the reads, and a watch on
-    /// a connection that already `watching`, which only lists again (Q94). A first watch never
+    /// Whether it draws on the daemon-wide read rate: the reads, and a watch on
+    /// a connection that already `watching`, which only lists again. A first watch never
     /// waits, so attaching an approver is never delayed. TODO(#142): refusals of the unrated
     /// methods are entries too, with no rate.
     pub(crate) fn rated(&self, watching: bool) -> bool {
@@ -180,7 +178,7 @@ impl Call {
         }
     }
 
-    /// The method as the connection-state gate sees it (architect Q144).
+    /// The method as the connection-state gate sees it.
     pub(crate) fn asked(&self) -> Asked {
         match self {
             Self::Attach(_) => Asked::Attach,
@@ -207,8 +205,8 @@ impl Call {
     }
 
     /// What `rpc.request` records besides the socket, method and client: for a create, the
-    /// manifest's size and hash, never its text (architect Q71); for a stop or a listing, the
-    /// session id, canonical once parsed (Q95).
+    /// manifest's size and hash, never its text; for a stop or a listing, the
+    /// session id, canonical once parsed.
     pub(crate) fn request_args(&self) -> Map<String, Value> {
         let mut m = Map::new();
         match self {
@@ -218,7 +216,7 @@ impl Call {
                     crate::approvals::action::hex(&sha2::Sha256::digest(p.manifest.as_bytes()));
                 m.insert("manifest_bytes".into(), Value::from(p.manifest.len()));
                 m.insert("manifest_sha256".into(), Value::from(sha));
-                // The script's size and hash, never its text (architect Q119).
+                // The script's size and hash, never its text.
                 if let Some(model) = &p.model {
                     let sha = crate::approvals::action::hex(&sha2::Sha256::digest(
                         model.script.as_bytes(),
@@ -237,7 +235,7 @@ impl Call {
             Self::Attach(a) => {
                 m.insert("id".into(), Value::from(a.id.as_str()));
             }
-            // Its size and whether it ends the input, never its bytes (architect Q147).
+            // Its size and whether it ends the input, never its bytes.
             Self::Input(i) => {
                 m.insert("id".into(), Value::from(i.id.as_str()));
                 m.insert("bytes".into(), Value::from(i.data.len()));
@@ -268,7 +266,7 @@ pub(crate) enum Done {
     /// An entry could not be written: no effect, no reply, the connection closes.
     Close,
     /// Answered later by the serve loop: an attach when its command ended, an input once it was
-    /// written (architect Q144).
+    /// written.
     Deferred,
 }
 
@@ -277,7 +275,7 @@ impl<S: SessionSet> Control<S> {
     /// reply the serve loop sends later.
     pub(crate) async fn run(&self, call: Call, conn: &mut Conn, id: &Id) -> Done {
         // Seats of sessions that stopped are let go: they drive nothing, and a connection that
-        // only holds those is no driver (Q121's refusals are for a live seat).
+        // only holds those is no driver (the driver's refusals are for a live seat).
         conn.seats.retain(|s| !s.ended());
         let state = ConnState::of(conn.watch.is_some(), conn.drives(), conn.attach.is_some());
         if let Err(why) = attach::gate(state, call.asked()) {
@@ -305,7 +303,7 @@ impl<S: SessionSet> Control<S> {
                     .await
             }
             Call::Watch => {
-                // Attached first, then listed: no prompt falls between (architect Q73.4). A
+                // Attached first, then listed: no prompt falls between. A
                 // second watch on the connection lists again and keeps its one watcher.
                 if conn.watch.is_none() {
                     conn.watch = Some(self.p.hub.watch());
@@ -335,8 +333,8 @@ impl<S: SessionSet> Control<S> {
         }
     }
 
-    /// `sessions.drive`: one scripted turn of a driven session, on the seat of this connection
-    /// (architect Q117, Q121). Every refusal is an entry of the control log, none of the
+    /// `sessions.drive`: one scripted turn of a driven session, on the seat of this connection.
+    /// Every refusal is an entry of the control log, none of the
     /// session's: a refused drive writes nothing to the session.
     async fn drive(&self, id: SessionId, conn: &mut Conn) -> Done {
         let client = conn.client;
@@ -398,7 +396,7 @@ impl<S: SessionSet> Control<S> {
     }
 
     /// `approvals.decide` on a connection that holds a drive seat: refused for any prompt, which
-    /// stays pending (architect Q121). The driver is never an approver.
+    /// stays pending. The driver is never an approver.
     async fn driver_decides(&self, id: &str, client: Client) -> Done {
         let args = json!({
             "id": escape_capped(id.as_bytes(), ID_CHARS), "reason": "driver-seat",
@@ -409,7 +407,7 @@ impl<S: SessionSet> Control<S> {
             .await
     }
 
-    /// The script of a create's `model`, parsed whole before anything launches (architect Q119):
+    /// The script of a create's `model`, parsed whole before anything launches:
     /// `Ok(None)` without a model. Only a scripted model declared driven starts, in this task,
     /// and its script ends at its first content or fail turn ([`Script::driven`]). The parse
     /// runs off the runtime: a script is up to [`sally_proto::MAX_SCRIPT_BYTES`].
@@ -463,7 +461,7 @@ impl<S: SessionSet> Control<S> {
         };
         let env = Arc::clone(&self.p.env);
         let store = Arc::clone(&self.p.secrets);
-        // A fresh catalog per validation, opened only if the manifest names a secret (Q221).
+        // A fresh catalog per validation, opened only if the manifest names a secret.
         let loaded = blocking(move || {
             let names = StoreNames::new(store.to_path_buf());
             let verdict = load(&p.manifest, &env, &names);
@@ -471,7 +469,7 @@ impl<S: SessionSet> Control<S> {
         })
         .await;
         let validated = match loaded {
-            // The store could not be read: a store fault, not a manifest fault (Q221).
+            // The store could not be read: a store fault, not a manifest fault.
             Some((_, Some(store))) => {
                 return self.refuse_create("secret-store", &store, client).await;
             }
@@ -490,13 +488,13 @@ impl<S: SessionSet> Control<S> {
         match self.p.sessions.start(Arc::new(validated), script).await {
             Ok(info) => {
                 // Bound before the reply is written: a connection gone by then stops it at
-                // once (architect Q150).
+                // once.
                 if bound {
                     conn.bound.push(self.bind(&info.id));
                 }
                 Done::Ok(value(&session(&info)))
             }
-            // Its `sandbox.refuse` could not be written: no reply without an entry (Q93).
+            // Its `sandbox.refuse` could not be written: no reply without an entry.
             Err(StartError::Launch(LaunchError::Unaudited { .. })) => Done::Close,
             // The launch task ended without a result: the launcher's entry comes later, if at
             // all, so this one.
@@ -546,7 +544,7 @@ impl<S: SessionSet> Control<S> {
             Some(StopOutcome::Stopped) => Done::Ok(value(&Stopped {
                 id: id.as_str().to_owned(),
             })),
-            // The session's own log is sealed by now: the control log has the entry (Q95).
+            // The session's own log is sealed by now: the control log has the entry.
             Some(StopOutcome::Failed(why)) => {
                 let args = json!({
                     "method": method::SESSIONS_STOP, "id": id.as_str(), "reason": "stop-failed",
@@ -628,7 +626,7 @@ impl<S: SessionSet> Control<S> {
             .collect()
     }
 
-    /// Decides on the desk whose session holds the prompt (architect Q85). No lock is held
+    /// Decides on the desk whose session holds the prompt. No lock is held
     /// across the decision; a prompt that closes in between is the desk's `unknown-id`.
     async fn decide(&self, p: DecideParams, client: Client) -> Done {
         let found = self
@@ -653,7 +651,7 @@ impl<S: SessionSet> Control<S> {
             Ok(()) => Done::Ok(json!({})),
             // The desk audited it, except `audit-failed` (its entry could not be written): the
             // one reply without an entry, by the maintainer's Task 11 rule. Nothing was
-            // approved and a `deny_all_session` latch stays (architect Q93 ii).
+            // approved and a `deny_all_session` latch stays.
             Err(e) => Done::Refused(refusal(&e.to_string(), None, Vec::new())),
         }
     }
@@ -678,7 +676,7 @@ fn refused_start_id(e: &StartError) -> Option<&str> {
     }
 }
 
-/// The refusal reason of a start failure other than a launch refusal (architect Q88 iii);
+/// The refusal reason of a start failure other than a launch refusal;
 /// listed in full so a new kind of failure is named here, not swept into one.
 fn start_reason(e: &StartError) -> &'static str {
     match e {

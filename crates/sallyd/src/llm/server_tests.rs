@@ -139,7 +139,7 @@ async fn a_chat_request_is_checked_recorded_then_answered() {
     assert_eq!(req["stream"], json!(false));
     assert_eq!(req["bytes"], json!(b.len()));
     assert_eq!(req["sha256"].as_str().unwrap().len(), 64);
-    // No limit asked for: the backend gets the context as its bound (ruling Q2).
+    // No limit asked for: the backend gets the context as its bound.
     assert_eq!(req["max_tokens"], json!(CONTEXT));
     let seen = fake.seen.lock().unwrap();
     assert_eq!(seen[0].max_tokens, CONTEXT);
@@ -252,7 +252,7 @@ async fn rt_inf_05_other_endpoints_and_parts_never_reach_the_backend() {
     assert_eq!(rows[base + 15].args["field"], json!("n"));
 }
 
-/// RT-INF-03 on llm.sock (ruling Q4): unknown fields, a huge token limit, a 10 MiB body, `n:
+/// RT-INF-03 on llm.sock: unknown fields, a huge token limit, a 10 MiB body, `n:
 /// 100`, `logit_bias`; and a path-like `model`, which is dropped (Task 7 decision 1) so the
 /// backend never sees it.
 ///
@@ -445,7 +445,7 @@ async fn exchange_closed(llm: &Arc<Llm<Arc<Fake>>>, raw: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Architect ruling Q14: a client that sends its whole request and then shuts its write side
+/// A client that sends its whole request and then shuts its write side
 /// (the shim passes that on) gets the full reply, with its entries in order, on both routes.
 #[tokio::test]
 async fn a_half_closed_client_is_answered() {
@@ -842,7 +842,7 @@ async fn a_stream_ends_when_its_peer_is_gone() {
 }
 
 // The stream cap at its edges, one case per test: each pumps a whole cap of bytes, so together
-// they ran too long for the per-test limit of mutation runs (#82, architect ruling Q2).
+// they ran too long for the per-test limit of mutation runs (#82).
 #[tokio::test]
 async fn a_stream_of_exactly_the_cap_is_whole() {
     let (resp, out) = pumped(&[MAX_RESPONSE]).await;
@@ -884,7 +884,7 @@ async fn a_stream_one_byte_over_the_cap_in_two_chunks_is_cut_after_the_first() {
     assert_eq!(out.len(), 1);
 }
 
-/// Architect Q276, Q304 (4): an `llm.deny`'s method, path and field are masked whole before
+/// An `llm.deny`'s method, path and field are masked whole before
 /// their cut at 64: a form at the start and straddling the cut, with a quote, a backslash and a
 /// non-printable byte. Control: the builder escaping them itself (the old one) leaves the
 /// escaped spelling, which the writer cannot match.
@@ -915,7 +915,7 @@ fn a_denied_requests_method_path_and_field_are_masked_before_their_cut() {
     }
 }
 
-/// Architect Q304 (3), Q306: the largest text declared in `SHORT_STYLE` is a refused key's path
+/// The largest text declared in `SHORT_STYLE` is a refused key's path
 /// from a body of [`body::MAX_BODY`] bytes. One unknown top-level key fills such a body, the
 /// real body check names it, and `llm.deny`'s builder declares it: forms throughout and one
 /// across the cut at 64 are masked before the cut. The key needs no JSON escape, so the field

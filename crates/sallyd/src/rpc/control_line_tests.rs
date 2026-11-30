@@ -1,4 +1,4 @@
-//! Line mode over the control socket (architect Q101, Q102, Q144–Q152): attach, input, output
+//! Line mode over the control socket: attach, input, output
 //! and the sessions bound to a connection.
 
 use crate::rpc::line::LineParts;
@@ -57,7 +57,7 @@ fn texts(notes: &[Value]) -> String {
         .collect()
 }
 
-/// Architect Q101: the command's output comes as notifications, then the reply with its code;
+/// The command's output comes as notifications, then the reply with its code;
 /// the control log has the request, the session's log the command and its result.
 #[tokio::test]
 async fn an_attach_streams_its_output_then_replies_with_the_code() {
@@ -80,7 +80,7 @@ async fn an_attach_streams_its_output_then_replies_with_the_code() {
     assert!(r.get("result").is_some(), "{r}");
 }
 
-/// Architect Q101: each input is acknowledged once written, in order; the end of the input
+/// Each input is acknowledged once written, in order; the end of the input
 /// ends the command.
 #[tokio::test]
 async fn inputs_are_acknowledged_once_written() {
@@ -118,7 +118,7 @@ async fn inputs_are_acknowledged_once_written() {
     assert!(inputs.iter().all(|a| a.get("data").is_none()));
 }
 
-/// Architect Q144: while attached only input is served; anything else is recorded and refused
+/// While attached only input is served; anything else is recorded and refused
 /// `attached`, and the attach goes on.
 #[tokio::test]
 async fn an_attached_connection_is_served_input_only() {
@@ -148,7 +148,7 @@ async fn an_attached_connection_is_served_input_only() {
     assert_eq!(reply["result"], json!({"exit_code": 0}));
 }
 
-/// Architect Q101, Q147: one attach per session (`attach-busy`); none on a watching
+/// One attach per session (`attach-busy`); none on a watching
 /// connection (`attach-watching`); input only on the attached connection, for its session.
 #[tokio::test]
 async fn attach_and_input_refusals() {
@@ -193,7 +193,7 @@ async fn attach_and_input_refusals() {
     exec.release.notify_one();
 }
 
-/// Architect Q101, Q152: one input at a time; one not written when the command ends is answered
+/// One input at a time; one not written when the command ends is answered
 /// `input-closed` before the attach's reply; nothing after the end of the input.
 #[tokio::test]
 async fn a_pending_input_is_answered_before_the_reply() {
@@ -227,7 +227,7 @@ async fn a_pending_input_is_answered_before_the_reply() {
     assert_eq!(reply["result"], json!({"exit_code": 0}));
 }
 
-/// Architect Q147: no input after the end of the input.
+/// No input after the end of the input.
 #[tokio::test]
 async fn nothing_is_taken_after_the_end_of_the_input() {
     let f = fx("line-eof");
@@ -247,7 +247,7 @@ async fn nothing_is_taken_after_the_end_of_the_input() {
     exec.release.notify_one();
 }
 
-/// Architect Q101, Q147: the session and the command are checked before anything runs.
+/// The session and the command are checked before anything runs.
 #[tokio::test]
 async fn an_attach_is_refused_before_anything_runs() {
     let f = fx("line-pre");
@@ -269,7 +269,7 @@ async fn an_attach_is_refused_before_anything_runs() {
     assert!(sink.rows().is_empty(), "nothing in the session's log");
 }
 
-/// Architect Q101: argv is 1 to 256 strings, the first not empty, none with a NUL; input data
+/// Argv is 1 to 256 strings, the first not empty, none with a NUL; input data
 /// is at most 64 KiB. Anything else is not admitted.
 #[tokio::test]
 async fn the_params_bounds() {
@@ -312,7 +312,7 @@ async fn the_params_bounds() {
     assert_eq!(reply["result"], json!({"exit_code": 0}));
 }
 
-/// Architect Q147: a `podman exec` that could not run is `exec-failed`, never a code.
+/// A `podman exec` that could not run is `exec-failed`, never a code.
 #[tokio::test]
 async fn an_exec_that_could_not_run_is_refused() {
     let f = fx("line-fail");
@@ -327,7 +327,7 @@ async fn an_exec_that_could_not_run_is_refused() {
     assert_eq!(f.sink.last("session.refuse")["reason"], "exec-failed");
 }
 
-/// Architect Q144: the connection's end kills the command (`disconnect`), its result written.
+/// The connection's end kills the command (`disconnect`), its result written.
 #[tokio::test]
 async fn the_connections_end_kills_the_command() {
     let f = fx("line-gone");
@@ -341,7 +341,7 @@ async fn the_connections_end_kills_the_command() {
     assert_eq!(sink.last("sandbox.exec_result")["killed"], "disconnect");
 }
 
-/// Architect Q152: a client that stops reading stalls the command's output, never `sallyd`; a
+/// A client that stops reading stalls the command's output, never `sallyd`; a
 /// write blocked for [`WRITE_TIMEOUT`](crate::rpc::agent::WRITE_TIMEOUT) drops the connection,
 /// which kills the command (`disconnect`). Before that, nothing is killed.
 #[tokio::test(start_paused = true)]
@@ -366,7 +366,7 @@ async fn a_reader_paused_past_the_write_timeout_gets_the_command_killed() {
     w.task.await.unwrap();
 }
 
-/// Architect Q144, Q152: output and an input still held when the command's end comes are
+/// Output and an input still held when the command's end comes are
 /// sent first, in that order: the output, then the input's answer (`input-closed`, it was
 /// never written), then the reply.
 #[tokio::test]
@@ -385,7 +385,7 @@ async fn what_outlives_the_command_comes_before_its_reply() {
     assert_eq!(reply["result"], json!({"exit_code": 0}));
 }
 
-/// Architect Q144: all output comes before the reply, in order.
+/// All output comes before the reply, in order.
 #[tokio::test]
 async fn all_output_comes_before_the_reply() {
     let f = fx("line-order");
@@ -405,7 +405,7 @@ async fn all_output_comes_before_the_reply() {
     assert_eq!(reply["result"], json!({"exit_code": 0}));
 }
 
-/// Architect Q102, Q150: a session created bound to its connection is stopped, `disconnect`,
+/// A session created bound to its connection is stopped, `disconnect`,
 /// when that connection ends, after its attach ended; one created without is not.
 #[tokio::test]
 async fn a_bound_session_stops_with_its_connection() {
@@ -446,7 +446,7 @@ async fn a_bound_session_stops_with_its_connection() {
     assert_eq!(f.fake.disconnected.lock().unwrap().len(), 1);
 }
 
-/// Architect Q150: a bound session whose stop fails is a `stop-failed` refusal in the control
+/// A bound session whose stop fails is a `stop-failed` refusal in the control
 /// log; `lifetime` is `connection` or absent.
 #[tokio::test]
 async fn a_bound_stop_that_fails_is_recorded() {

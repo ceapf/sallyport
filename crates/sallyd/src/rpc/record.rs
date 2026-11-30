@@ -1,4 +1,4 @@
-//! Audit entries of the broker sockets (SI-4; architect ruling Q9). Every entry is appended off
+//! Audit entries of the broker sockets (SI-4). Every entry is appended off
 //! the runtime before the reply it covers; a failed append means no effect and no reply. Strings
 //! the peer chose (a method, a path, a field name, an id) are escaped and cut before they are
 //! written.
@@ -27,7 +27,7 @@ pub struct Recorder {
     seal: Arc<Seal>,
     /// Where a write the seal refused is noted (session and event name only).
     log: Option<Oplog>,
-    /// Who the entries of the socket's peer are written as (architect ruling Q118).
+    /// Who the entries of the socket's peer are written as.
     driven: bool,
 }
 
@@ -41,7 +41,7 @@ pub struct Sealed {
     pub late: usize,
 }
 
-/// A session's audit handle state (architect, PR A part 4 ruling 1): `closing` refuses new
+/// A session's audit handle state: `closing` refuses new
 /// writes and `writing` counts those in flight; `order` is held across each write to the sink,
 /// and is `true` once the last entry has been written.
 struct Seal {
@@ -157,7 +157,7 @@ impl Recorder {
 
     /// This recorder for a driven session: every entry that would be the harness's is the
     /// driver's. Fixed here, where the registry picks the transport, so that no request field,
-    /// script line or flag can choose it (architect ruling Q118).
+    /// script line or flag can choose it.
     #[must_use]
     pub fn driven(self) -> Self {
         Self {
@@ -266,11 +266,11 @@ impl Recorder {
 
 /// How a short text a sandbox chose (a method, a tool name, an id) is logged: printable ASCII
 /// other than `\` and `"` as is, every other byte as `\xNN`; at most [`LOGGED_BYTES`] input
-/// bytes, then `…(+N)` with the number left out (architect Q288's counted hex format). A builder
+/// bytes, then `…(+N)` with the number left out (the counted hex format). A builder
 /// declares such a text on its entry ([`sally_core::audit::NewEntry::text`]), so the writer masks
-/// it whole before it is cut and escaped (Q276).
+/// it whole before it is cut and escaped.
 ///
-/// The texts declared in it, and their largest raw length (architect Q304, Q306):
+/// The texts declared in it, and their largest raw length:
 /// - `llm.deny`'s field, under [`crate::llm::body::MAX_BODY`] (4 MiB), the largest: the path
 ///   of a refused key. An unknown key sits inside its enclosing objects and arrays, whose
 ///   syntax in the body is longer than the path's prefix, and a decoded key is never longer

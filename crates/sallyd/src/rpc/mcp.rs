@@ -5,7 +5,7 @@
 //! Shapes follow the MCP specification revisions 2026-07-28 and 2025-11-25 as published at
 //! <https://modelcontextprotocol.io/specification/2026-07-28> and its schema
 //! (`schema/2026-07-28/schema.ts` in `modelcontextprotocol/modelcontextprotocol`), read
-//! 2026-11-11. Lifecycle rules (architect ruling Q6):
+//! 2026-11-11. Lifecycle rules:
 //! - A request whose `params._meta` carries the 2026 keys is served under 2026 rules; the version
 //!   must be [`MODERN`], else `-32022`. Carrying one key without the other is `-32602`, never a
 //!   fallback to the legacy rules.
@@ -56,7 +56,7 @@ pub const SESSION_METHODS: [&str; 7] = [
     "tools/call",
     "notifications/cancelled",
 ];
-/// The control socket's methods (architect Q72): the wire names `sally-proto` shares with the
+/// The control socket's methods: the wire names `sally-proto` shares with the
 /// CLI. Every other method is `-32601`.
 pub const CONTROL_METHODS: [&str; 10] = sally_proto::method::ALL;
 

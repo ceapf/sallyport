@@ -1,4 +1,4 @@
-//! The startup calls that change the `sallyd` process for good (architect Q42 steps 1–3 and 7).
+//! The startup calls that change the `sallyd` process for good (startup steps 1–3 and 7).
 //! A test process cannot make them and keep working (a non-dumpable process cannot read its own
 //! `/proc/self/…` files as other tests do), so the binary's tests in `tests/daemon.rs` cover
 //! them; the decisions are the pure functions of `startup.rs`.

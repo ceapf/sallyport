@@ -28,7 +28,7 @@ pub(crate) fn refusal(reason: &str, detail: Option<String>, errors: Vec<String>)
 
 /// How a refusal's failure text is written: [`escape_capped`]'s format at [`DETAIL_CHARS`].
 ///
-/// The texts declared in it, and their largest raw length (architect Q304, Q305), all under
+/// The texts declared in it, and their largest raw length, all under
 /// 1276 bytes (4 × `NAME_MAX` + 256):
 /// - a stop's failure: fixed text, a `usize` count and one [`SessionId`] (at most 64 bytes);
 /// - a listing's failure ([`ChangesError`]'s text): fixed text, the host libc's errno text,
@@ -45,8 +45,8 @@ pub const REFUSAL_STYLE: Style = Style::Text {
     quote: Quote::None,
 };
 
-/// `entry` with `args` and the failure text `raw` as the arg `key`, declared (architect Q288
-/// (8), Q305): no stop or listing failure holds a byte a sandbox chose today, but the text
+/// `entry` with `args` and the failure text `raw` as the arg `key`, declared:
+/// no stop or listing failure holds a byte a sandbox chose today, but the text
 /// stays declared so that a path a listing names later (TODO(#28)) is masked whole before it
 /// is escaped and cut in [`REFUSAL_STYLE`]. The reply carries its own escaped copy: it goes to
 /// the host client, not to a log.
@@ -123,7 +123,7 @@ pub(crate) fn session(s: &SessionInfo) -> Session {
     }
 }
 
-/// A staged change on the wire: its path escaped at the source (architect Q75).
+/// A staged change on the wire: its path escaped at the source.
 pub(crate) fn change(c: &Change) -> WireChange {
     use std::os::unix::ffi::OsStrExt as _;
     WireChange {
@@ -137,8 +137,8 @@ pub(crate) fn change(c: &Change) -> WireChange {
     }
 }
 
-/// A prompt on the wire (architect Q74): its fields, laid out by the client (RT-AG-04: request
-/// text apart from the client's own lines), and for a cut prompt its full text
+/// A prompt on the wire: its fields, laid out by the client (RT-AG-04: request text apart from
+/// the client's own lines), and for a cut prompt its full text
 /// when it fits the wire, else `full_unavailable` (the prompt can then only be denied;
 /// TODO(#108): a way to review and approve such an action).
 pub(crate) fn prompt(p: &Prompt) -> WirePrompt {

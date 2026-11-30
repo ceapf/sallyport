@@ -16,7 +16,7 @@ workspace = true
 # `content_b64` and encode of fs_read results (Task 11; no new crate).
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 httparse = "1.10.1"
-# llm.sock: the HTTP/1.1 server (Task 7 decision 7; architect Q10). Task 9a-2 (architect Q32):
+# llm.sock: the HTTP/1.1 server (Task 7 decision 7). Task 9a-2:
 # also the client, for HTTP/1.1 inside intercepted tunnels. http1 only; no http2.
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", default-features = false, features = ["http1", "client", "server"] }
@@ -27,11 +27,11 @@ rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 time = { version = "0.3.55", default-features = false }
-# `net`: SO_PEERCRED for the peer-UID check on every broker socket (architect Q1).
+# `net`: SO_PEERCRED for the peer-UID check on every broker socket.
 # `rand`: getrandom(2) for single-use approval ids (Task 10; no new crate).
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "net", "process", "rand", "std"] }
 sally-core = { path = "../sally-core", version = "0.1.0" }
-# The control socket's wire types, shared with the CLI (architect Q78; a workspace crate).
+# The control socket's wire types, shared with the CLI (a workspace crate).
 sally-proto = { path = "../sally-proto", version = "0.1.0" }
 # Already in the tree through serde_json; used directly for the duplicate-key-refusing parse.
 serde = "1.0.229"
@@ -51,7 +51,7 @@ zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 [dev-dependencies]
 insta = "1.49.0"
 proptest = "1.12.0"
-# RT-FS-15 through the CLI's own code against the real control socket (architect Q79).
+# RT-FS-15 through the CLI's own code against the real control socket.
 sally-cli = { path = "../sally-cli", version = "0.1.0" }
 sha2 = "0.11.1"
 tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }

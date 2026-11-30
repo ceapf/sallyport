@@ -1,4 +1,4 @@
-//! Removing what a previous `sallyd` left in the locked runtime directory (architect Q42 step 6;
+//! Removing what a previous `sallyd` left in the locked runtime directory (startup step 6;
 //! security review L1): the session socket directories (`sessions/`) and `control.sock`.
 //!
 //! Everything is reached relative to the locked directory's fd, never by path, so a rename of
