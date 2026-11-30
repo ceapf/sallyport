@@ -617,7 +617,7 @@ async fn assert_metadata_off(x: &Lx, id: &str, took: Duration) {
     );
 }
 
-/// Security review: a workspace launched from an image that declares a health check and a
+/// RT-SUP-05: a workspace launched from an image that declares a health check and a
 /// volume carries neither. Controls first ([`metadata_controls`]).
 #[test]
 fn rt_sup_05_the_workspace_image_health_check_and_volume_are_off() {
@@ -638,7 +638,7 @@ fn rt_sup_05_the_workspace_image_health_check_and_volume_are_off() {
     });
 }
 
-/// Security review: as the workspace row, for the harness.
+/// RT-SUP-05: as the workspace row, for the harness.
 #[test]
 fn rt_sup_05_the_harness_image_health_check_and_volume_are_off() {
     rt().block_on(async {
@@ -659,7 +659,7 @@ fn rt_sup_05_the_harness_image_health_check_and_volume_are_off() {
     });
 }
 
-/// Security review: as the workspace row, for CPU inference.
+/// RT-SUP-05: as the workspace row, for CPU inference.
 #[test]
 fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
     let (dir, _cleanup) = scratch("md-infer");
@@ -834,13 +834,17 @@ async fn refused_with_image_volume(dir: &Path, keep_volumes: bool) -> Vec<String
     let mut req = x.request(&v, "vol");
     req.default_image = Some(image_with("VOLUME /sp-image-volume\n"));
     let e = x.launcher.launch_workspace(req).await.unwrap_err();
-    assert!(matches!(&e, LaunchError::ConfigMismatch(_)), "{e:?}");
+    let LaunchError::ConfigMismatch(m) = &e else {
+        panic!("{e:?}")
+    };
+    // The image's volume is the extra mount the verifier refuses.
+    assert!(m.field.starts_with("mounts["), "{e:?}");
     let made = recorded_volumes(dir);
     assert!(!made.is_empty(), "the image's volume was made");
     made
 }
 
-/// Security review: removing a container also removes its anonymous volumes. A workspace
+/// RT-SUP-05: removing a container also removes its anonymous volumes. A workspace
 /// launch whose podman calls make the image's volume (the argv's `--image-volume=ignore`
 /// dropped) is refused, and the containers it removed leave no volume behind. Control, first:
 /// with `--volumes` also dropped from `rm`, the volumes stay.
