@@ -1,5 +1,5 @@
 //! Fuzz target: the intercepted tunnel's response redaction (Task 9a-3; maintainer decision 7
-//! as ruled R2, architect D10 and Q6-Q13).
+//! read literally).
 //!
 //! The input gives a secret (mapped onto the store's value rules: printable ASCII, no space at
 //! either end), a split pattern and a body; the body gets the secret's forms spliced in at

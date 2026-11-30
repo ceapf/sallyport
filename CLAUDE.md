@@ -141,7 +141,8 @@ manually for the tasks marked opus). Subagents are the files in `.claude/agents/
   that needs a design choice.
 - Give it the question, the options and the file paths. Batch questions that arise together into
   one call.
-- Record every ruling in the PR body under "Architect rulings": question, ruling, reason.
+- Record every ruling in the PR body under "Architect rulings": question, ruling, reason, in
+  plain words, with no ruling number.
 - Stop for the maintainer only for: merging a checkpoint PR; changing an invariant, a hard rule or
   this section; removing or weakening a test or control; cutting scope; repo settings, history or
   force-pushes; identity or privacy; a ruling a reviewer disputes; the same failure three times.
@@ -184,29 +185,29 @@ manually for the tasks marked opus). Subagents are the files in `.claude/agents/
   after the first has merged, or stack the branch on it. Never sit idle waiting on a run that
   nothing depends on.
 
-## Working in two lanes
+## Working in two worktrees
 
 Two sessions may work in two worktrees at once; container tests are run-scoped
 (`scripts/test-run.sh`), so both may run `make test`/`make redteam` side by side.
-- Each lane rebases on `main` before its push. A branch with commits only on this machine is
-  pushed as a backup when a session is saved (no PR). After a rebase, a lane may
-  `git push --force-with-lease` its own unmerged branch; never `main`, never the other lane's
-  branch.
+- Each worktree rebases its branch on `main` before its push. A branch with commits only on this
+  machine is pushed as a backup when a session is saved (no PR). After a rebase, a session may
+  `git push --force-with-lease` its own unmerged branch; never `main`, never the other
+  worktree's branch.
 - A local mutation run (through the `make mutants*` targets, never bare `cargo mutants`) holds
-  the per-user `disk-free` lock (shared); the disk-floor writer tests
-  take it exclusively, so they wait for a mutation run in either lane to end (at most 20 minutes).
+  the per-user `disk-free` lock (shared); the disk-floor writer tests take it exclusively, so
+  they wait for a mutation run in either worktree to end (at most 20 minutes).
   One that times out has not run, which is not a failure: `scripts/test-run.sh` re-runs it once
   at the end of the suite and exits 6 if it still cannot run. Local mutation runs cover only the
   files a branch touches; full runs belong to the nightly. They go one file at a time, one run
   per file, so the lock is released between files.
 - Merges still go one at a time.
-- A lane never touches the other lane's branch.
+- A session never touches the other worktree's branch.
 - Shared files (`CLAUDE.md`, `REDTEAM_SUITE.md`, `.cargo/mutants.toml`, `Cargo.lock`): expect a
   rebase conflict and resolve it by keeping both sides' entries.
 - Resolve rebase conflicts by hand; never `-X theirs` or `-X ours`. After every rebase, before
-  any test or push, prove nothing of main's was lost. Every file the lane did not mean to change
+  any test or push, prove nothing of main's was lost. Every file the branch did not mean to change
   (not in `git diff --name-only <old-base> <pre-rebase-head>`) must be identical to main's copy.
-  In files both sides changed, every line missing from main's copy must be one the lane removed.
+  In files both sides changed, every line missing from main's copy must be one the branch removed.
 
 ## Public repository rules
 

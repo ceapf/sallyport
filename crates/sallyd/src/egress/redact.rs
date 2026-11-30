@@ -1,17 +1,17 @@
-//! Response redaction inside intercepted tunnels (Task 9a-3; maintainer decisions 2, 3 and 7 as
-//! ruled R2, architect D2–D5 and Q6–Q13).
+//! Response redaction inside intercepted tunnels (Task 9a-3; maintainer decisions 2, 3 and 7,
+//! the last read literally).
 //!
 //! Every byte covered by an occurrence of any form of any of the session's secrets is replaced
 //! by the session's filler byte, and nothing else: the output has the input's length, so framing
 //! and `Content-Length` never change (decision 2). Occurrences are found in the *original* bytes
 //! and their union is replaced, so overlapping forms of two secrets are both removed whole.
 //!
-//! The filler is the first of [`FILLERS`] that occurs in no form of the session (architect Q7);
+//! The filler is the first of [`FILLERS`] that occurs in no form of the session;
 //! a session where every candidate occurs is refused ([`RedactionError::NoFiller`]). So no form
 //! survives redaction (decision 7, literal): an occurrence in the output that touches a replaced
 //! byte holds the filler, which no form holds; one that touches none is the input's own bytes,
 //! so it was found and replaced. The domain is one body, or one header line as [`headers`] scans
-//! it (architect Q6).
+//! it.
 //!
 //! [`Stream`] does the same over a body that arrives in pieces: it holds back the last
 //! `longest - 1` bytes (decision 3), the most an occurrence that is not yet complete can have
@@ -24,7 +24,7 @@
 //!
 //! A stream also counts, per secret, the emitted bytes that any occurrence of that secret's forms
 //! covers, and the emitted filler bytes in all ([`Tally`]); the response's `egress.response`
-//! entry carries them, names and counts only (architect Q13). Its memory for this is bounded by
+//! entry carries them, names and counts only. Its memory for this is bounded by
 //! the bytes it holds, never by the body's length.
 #![deny(clippy::indexing_slicing)]
 
@@ -41,7 +41,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::meter::BoxError;
 
-/// The filler candidates, in the order tried (architect Q7). Each is visible ASCII, so a
+/// The filler candidates, in the order tried. Each is visible ASCII, so a
 /// redacted header value stays a header value; and no encoding the forms use (base64,
 /// percent-encoding, JSON escaping, a `{basic}` blob's padded standard base64) produces one
 /// unless the raw value holds it.
@@ -61,20 +61,20 @@ pub enum RedactionError {
     /// A form is longer than [`MAX_FORM`].
     #[error(transparent)]
     TooLong(#[from] TooLong),
-    /// Every filler candidate occurs in some form (architect Q8): no filler could be told from
+    /// Every filler candidate occurs in some form: no filler could be told from
     /// a secret. Names no secret: it is a property of them all.
     #[error("no redaction filler: every candidate occurs in a secret form")]
     NoFiller,
 }
 
-/// The forms of a session's secrets, read in place (architect Q11), and the session's filler.
+/// The forms of a session's secrets, read in place, and the session's filler.
 /// Built once per session; shared by every tunnel's streams.
 pub struct Redaction {
     forms: Arc<SessionForms>,
     filler: u8,
     longest: usize,
     /// The same forms as `[REDACTED:NAME]` patterns, for the text the sandbox chose that goes
-    /// into the session's audit entries (architect Q253).
+    /// into the session's audit entries.
     audit: Redactor,
 }
 
@@ -122,7 +122,7 @@ impl Redaction {
     }
 
     /// The session's forms as an audit redactor, reading the same allocation: what
-    /// [`super::authority::own_masked`] masks sandbox-chosen text with (architect Q253).
+    /// [`super::authority::own_masked`] masks sandbox-chosen text with.
     #[must_use]
     pub const fn audit(&self) -> &Redactor {
         &self.audit
@@ -208,7 +208,7 @@ pub struct Scan {
 }
 
 /// What a stream redacted: per secret (in grant order), the emitted bytes any occurrence of its
-/// forms covers, and the emitted filler bytes in all (architect Q13). A byte two secrets cover
+/// forms covers, and the emitted filler bytes in all. A byte two secrets cover
 /// counts for both, so each secret's count is at most the total and the total at most their sum.
 #[derive(Debug, Clone, Default)]
 pub struct Tally {
@@ -430,8 +430,8 @@ pub enum Ending {
 /// The work [`OnRedacted::ended`] returns: `true` once it succeeded.
 pub type Report = Pin<Box<dyn Future<Output = bool> + Send>>;
 
-/// Told once when a [`Redacted`] body ends or is dropped, with what it redacted (architect
-/// Q13: the response's `egress.response` entry).
+/// Told once when a [`Redacted`] body ends or is dropped, with what it redacted (the
+/// response's `egress.response` entry).
 pub trait OnRedacted: Send + Sync + 'static {
     /// The body ended `how`, having redacted `tally`. For [`Ending::Complete`] and
     /// [`Ending::Cut`] the returned work finishes before the end reaches the client, and a
@@ -452,7 +452,7 @@ enum Tail {
     Error(BoxError),
 }
 
-/// A response body redacted as it streams (architect D2). It wraps the capped body, so the cap
+/// A response body redacted as it streams. It wraps the capped body, so the cap
 /// counts upstream bytes. Data frames pass through the [`Stream`]; any other frame is dropped. A
 /// complete end flushes what is held; an error (the body failed or was cut at its cap) discards
 /// it, wiped. Either way the end is reported ([`OnRedacted`]) before it reaches the client, and
@@ -657,14 +657,14 @@ where
 }
 
 /// A form of a session secret reaches into a header line's name or its `: ` separator, or the
-/// redacted value is no header value (architect D5).
+/// redacted value is no header value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("a response header echoes a secret where it cannot be redacted")]
 pub struct Echoed;
 
 /// The response headers with every value redacted, and what was redacted. Each header is
 /// scanned as the line hyper writes (`name: value`, the name lower-cased), so a form that
-/// straddles the name and the value is found (architect D5); a form is also looked for in the
+/// straddles the name and the value is found; a form is also looked for in the
 /// name and separator ignoring ASCII case, since hyper lower-cases what the upstream sent
 /// (security review L2).
 ///

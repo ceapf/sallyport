@@ -18,7 +18,7 @@ use sally_core::audit::{NewEntry, Piece};
 /// Records what an approver is told.
 #[derive(Default)]
 pub(crate) struct Fake {
-    /// No client watches (architect Q73): `attached` answers false.
+    /// No client watches: `attached` answers false.
     pub detached: std::sync::atomic::AtomicBool,
     pub requested: StdMutex<Vec<Prompt>>,
     pub floods: StdMutex<Vec<String>>,
@@ -216,7 +216,7 @@ async fn with_no_approver_every_prompt_is_denied_and_audited() {
     assert!(f.desk.list().is_empty());
 }
 
-/// An approver with no client attached is no approver (architect Q73): the prompt is denied
+/// An approver with no client attached is no approver: the prompt is denied
 /// `no-approver`, audited, at the same place in the check order; attached again, it asks.
 #[tokio::test]
 async fn an_approver_with_no_client_attached_denies_no_approver() {
@@ -236,7 +236,7 @@ fn seen(digest: &str, full_shown: bool) -> Seen<'_> {
     Seen { digest, full_shown }
 }
 
-/// An approval binds the digest the client was shown (architect Q74): a mismatch is refused and
+/// An approval binds the digest the client was shown: a mismatch is refused and
 /// audited, the prompt stays pending, and a later approve with the right digest runs it. A deny
 /// needs only the id.
 #[tokio::test]
@@ -278,7 +278,7 @@ async fn an_approve_with_another_digest_is_refused_and_leaves_the_prompt() {
     assert_eq!(joined(h).await, Err(Refusal::Denied("denied")));
 }
 
-/// A cut prompt is approved only after its full text was shown (architect Q74, RT-UI-03 for the
+/// A cut prompt is approved only after its full text was shown (RT-UI-03 for the
 /// CLI): without `full_shown` the approve is refused and the prompt stays; with it, the entry
 /// records `full_shown`. A deny never needs it.
 #[tokio::test]
@@ -320,7 +320,7 @@ async fn a_cut_prompt_is_approved_only_after_its_full_text_was_shown() {
 }
 
 /// A full text over the wire cap is never sent, so the prompt cannot be approved at all; it can
-/// only be denied (architect Q74 (b)).
+/// only be denied.
 #[tokio::test]
 async fn a_prompt_whose_full_text_is_over_the_wire_cap_is_deny_only() {
     let f = fx(5);
@@ -716,7 +716,7 @@ async fn no_decision_slips_in_while_a_deny_all_session_is_written() {
     assert_eq!(joined(hb).await, Err(Refusal::Denied("session-denied")));
 }
 
-/// Q59 (a) step 3: the session's stop takes every shown prompt out of the queue with
+/// The session's stop takes every shown prompt out of the queue with
 /// `approval.withdraw session-stop` (sallyd's), its asker is denied, a later approve of it is
 /// refused, and from then on no call queues: `approval.deny session-stopping`, never shown.
 #[tokio::test]
@@ -749,7 +749,7 @@ async fn the_session_stop_withdraws_every_prompt_and_queues_no_more() {
     assert_eq!(count(&f.sink, "approval.withdraw"), 2);
 }
 
-/// Security re-review S1 (ruling 1, PR A part 4): an approve whose `approval.decide` is being
+/// From a security review: an approve whose `approval.decide` is being
 /// written when the session's last entry comes lands before `session.stop`, never after it.
 #[tokio::test]
 async fn an_approve_being_written_at_the_seal_lands_before_session_stop() {
@@ -861,7 +861,7 @@ fn listed(f: &Fx) -> Vec<String> {
     f.desk.list().iter().map(|p| p.id.clone()).collect()
 }
 
-/// Q84, Q97: the list stays oldest first when the oldest prompt leaves, whichever way it
+/// The list stays oldest first when the oldest prompt leaves, whichever way it
 /// leaves (a list cut at its budget keeps a prefix, so order decides what is shown).
 #[tokio::test(start_paused = true)]
 async fn the_oldest_prompt_leaving_keeps_the_rest_in_order() {
@@ -902,8 +902,10 @@ async fn a_decision_takes_the_prompt_it_names() {
     assert_eq!(listed(&f), [a]);
 }
 
-/// Q97, the fifth removal site (security re-review LOW3): a prompt withdrawn before it is shown
-/// leaves at its announce, and the shown ones behind it keep their order.
+/// The fifth way a prompt leaves the list, besides the four of
+/// `the_oldest_prompt_leaving_keeps_the_rest_in_order` (from a security review): a prompt
+/// withdrawn before it is shown leaves at its announce, and the shown ones behind it keep their
+/// order.
 #[tokio::test(start_paused = true)]
 async fn a_prompt_leaving_unshown_keeps_the_rest_in_order() {
     let f = fx(5);
@@ -1149,7 +1151,7 @@ async fn the_pending_entry_stays_under_the_writer_bound_in_the_worst_case() {
     assert!(d < 4096, "{d}");
 }
 
-/// A live session's secret with a quote, a backslash and a non-printable byte (architect Q276).
+/// A live session's secret with a quote, a backslash and a non-printable byte.
 const FORM: &str = "q\"u\\o\x01te-secret-value-0123456789";
 
 fn form_redactor() -> sally_core::audit::Redactor {
@@ -1203,8 +1205,8 @@ fn shell_with_form_at(at: usize) -> Action {
     }
 }
 
-/// One action of every kind with `FORM` in each sandbox-chosen part (Q276's header-value case
-/// is the fetch tool's), and shell actions whose form straddles [`AUDIT_ACTION_CHARS`].
+/// One action of every kind with `FORM` in each sandbox-chosen part (the header-value case is
+/// the fetch tool's), and shell actions whose form straddles [`AUDIT_ACTION_CHARS`].
 fn actions_with_a_form() -> Vec<Action> {
     let fetch = Action::Fetch {
         method: format!("M{FORM}"),
@@ -1312,7 +1314,7 @@ fn audited(b: &Bound, r: &sally_core::audit::Redactor) -> Value {
         .resolved(r)
 }
 
-/// Architect Q276, Q288 (a, d): every raw part of an action is masked whole before the action
+/// Every raw part of an action is masked whole before the action
 /// text is escaped and cut, so the audited action is exactly the cut of the action text with
 /// each form replaced by its placeholder, tail digest included. Controls: the action text
 /// escaped before the mask (today's `fields`), or masked after the cut.
@@ -1339,7 +1341,7 @@ fn an_actions_forms_are_masked_before_its_text_is_escaped_and_cut() {
     }
 }
 
-/// Architect Q288 (b): with no form, the audited action is today's: the action text cut at
+/// With no form, the audited action is today's: the action text cut at
 /// [`AUDIT_ACTION_CHARS`], byte for byte, and the tool today's escaped name.
 #[test]
 fn an_action_with_no_form_is_audited_as_its_cut_action_text() {
@@ -1365,7 +1367,7 @@ fn an_action_with_no_form_is_audited_as_its_cut_action_text() {
     }
 }
 
-/// Architect Q288 (e): a raw piece is never cut before the mask; at the tool-call frame cap,
+/// A raw piece is never cut before the mask; at the tool-call frame cap,
 /// a form at its start and one at its end are both masked, and the text stays bounded.
 #[test]
 fn a_frame_sized_piece_is_masked_whole_and_cut_once() {
@@ -1392,7 +1394,7 @@ fn a_frame_sized_piece_is_masked_whole_and_cut_once() {
     }
 }
 
-/// Architect Q288 (f), Q291: the tool name a refused call carries is the harness's, so it is
+/// The tool name a refused call carries is the harness's, so it is
 /// masked before its cut and escape. Control: the name escaped in the builder.
 #[test]
 fn a_refused_calls_tool_name_is_masked_before_its_cut() {

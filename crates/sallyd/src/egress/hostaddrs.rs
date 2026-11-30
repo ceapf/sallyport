@@ -1,6 +1,6 @@
 //! The addresses this host owns and the networks it is directly connected to, parsed from
-//! `/proc/net/fib_trie`, `/proc/net/if_inet6` and `/proc/net/ipv6_route` (decision 5, architect
-//! Q8): no dependency, no packet sent. Pure over the file text; `net.rs` reads the files.
+//! `/proc/net/fib_trie`, `/proc/net/if_inet6` and `/proc/net/ipv6_route` (decision 5): no
+//! dependency, no packet sent. Pure over the file text; `net.rs` reads the files.
 //!
 //! Every `fib_trie` line has one of four shapes: a table header (`Main:`, `Local:`, `Id <n>:`),
 //! a node (`+-- <ipv4>/<len> <n> <n> <n>`), a leaf (`|-- <ipv4>`), or a route line under a leaf

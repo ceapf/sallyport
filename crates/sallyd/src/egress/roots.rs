@@ -1,4 +1,4 @@
-//! The upstream trust roots of the token proxy (Task 9a decision 4 and 6, architect Q31).
+//! The upstream trust roots of the token proxy (Task 9a decision 4 and 6).
 //!
 //! Loaded per session at launch from the first CA bundle file that exists in a fixed list; the
 //! list and the required owner are constructor arguments ([`BundleFiles`]), and production passes

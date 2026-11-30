@@ -152,7 +152,7 @@ const fn unbounded(s: Style) -> Style {
     }
 }
 
-/// Architect Q288 condition 5: every form of a value with a quote, a backslash and a
+/// Every form of a value with a quote, a backslash and a
 /// non-printable byte, at every offset up to past the cap, in every style: no run of the form
 /// or of its escaped spelling survives; the placeholder is there when the text was not cut; the
 /// hex and text styles are printable ASCII. Control (hand-checked): styling before masking.
@@ -174,7 +174,7 @@ fn every_style_masks_every_form_at_every_offset_before_it_cuts_or_escapes() {
                 if !matches!(style, Style::Plain { .. }) {
                     assert!(body.bytes().all(|b| (b' '..=b'~').contains(&b)), "{out:?}");
                 }
-                // Architect Q291: the same text as the first, middle and last element of a
+                // The same text as the first, middle and last element of a
                 // list, beside form-free neighbours that are written as on their own.
                 let n = "neighbour";
                 for at in 0..3 {
@@ -205,7 +205,7 @@ fn an_empty_list_is_an_empty_array() {
     assert_eq!(v, serde_json::json!({"a": 1, "l": []}));
 }
 
-/// Architect Q276: a 24-byte canary at byte 220 or straddling byte 256 of a 300+ byte text;
+/// A 24-byte canary at byte 220 or straddling byte 256 of a 300+ byte text;
 /// whether it was cut is judged on the masked text.
 #[test]
 fn a_hex_text_is_masked_before_its_cut_and_its_cut_is_judged_masked() {
@@ -250,7 +250,7 @@ fn action(r: &Redactor, raw: &str, max: usize) -> String {
         .to_owned()
 }
 
-/// Architect Q288 (action text a, d): each raw piece is masked whole, then escaped with `\"`,
+/// The action text: each raw piece is masked whole, then escaped with `\"`,
 /// then the text is assembled and cut once; the tail's hash is of the masked text.
 #[test]
 fn a_composite_text_masks_each_raw_piece_then_escapes_assembles_and_cuts() {
@@ -275,7 +275,7 @@ fn a_composite_text_masks_each_raw_piece_then_escapes_assembles_and_cuts() {
     }
 }
 
-/// Architect Q288 (a): [`assembled`] is the human's text: literals as they are, raw pieces
+/// [`assembled`] is the human's text: literals as they are, raw pieces
 /// escaped with `\"`, nothing masked and nothing cut; with no form and no cut it is the
 /// writer's text too.
 #[test]
@@ -365,7 +365,7 @@ fn texts_fill_args_and_the_whole_is_redacted() {
     assert_eq!(resolve(&over, &[plain], &r), serde_json::json!({"t": "v"}));
 }
 
-/// Architect Q290 (4), Q291 (7): a declared list or composite text wins over an arg of the same
+/// A declared list or composite text wins over an arg of the same
 /// name too (the writer refuses such an entry first), and over args that are not an object.
 #[test]
 fn a_declared_list_or_composite_wins_over_an_arg_of_its_name() {
@@ -437,7 +437,7 @@ fn a_key_used_twice_or_args_that_are_not_an_object_collide() {
     assert!(collides(&serde_json::json!([1]), &[pieces("p")]));
 }
 
-/// Architect Q276, Q290 condition 6: a session's own pass masks declared texts uncut and
+/// A session's own pass masks declared texts uncut and
 /// unescaped, so the writer still cuts and escapes after its own mask.
 #[test]
 fn redacted_masks_declared_texts_uncut_and_unescaped() {
@@ -476,7 +476,7 @@ fn redacted_masks_declared_texts_uncut_and_unescaped() {
     assert!(bare["action"].as_str().unwrap().contains("secret-value"));
 }
 
-/// Architect Q290 condition 5: `Debug` holds no declared text.
+/// `Debug` holds no declared text.
 #[test]
 fn debug_omits_declared_texts() {
     let e = NewEntry::new(crate::audit::Actor::Sallyd, "egress.request")

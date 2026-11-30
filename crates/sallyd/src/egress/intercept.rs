@@ -1,22 +1,22 @@
-//! The intercepted tunnel to a grant host (Task 9a-2; decisions 2–6, architect Q27–Q53).
+//! The intercepted tunnel to a grant host (Task 9a-2; decisions 2–6).
 //!
 //! After `egress.allow` and the dial: upstream TLS (real verification against the session's
-//! trust roots, SNI = host, before the `200`; failure is `upstream-tls-failed`, Q28), the `200`,
+//! trust roots, SNI = host, before the `200`; failure is `upstream-tls-failed`), the `200`,
 //! the client's TLS handshake with the host's session-CA leaf (ALPN `http/1.1` only), then HTTP/1.1
 //! exchanges through hyper: one upstream connection per tunnel, used for one request at a time,
 //! never replayed. Each request head is checked and rewritten by [`super::super::rewrite`],
 //! audited (`egress.request`) and forwarded; each response head is checked and its body streamed
 //! back under the response cap. Every refusal is audited before its reply and ends the tunnel,
 //! except a head hyper refuses itself (too large, unparsable): hyper answers first, and the entry
-//! follows when its connection future returns (architect Q45, a recorded deviation).
+//! follows when its connection future returns (a deliberate deviation; ARCHITECTURE §7).
 //!
 //! Task 9a-3: the grant headers are built from the session's [`Credentials`] before the request's
-//! `egress.request` entry and set only after that entry is written (architect D13, ruling Q4),
-//! and every response head and body goes through the credentials' redaction (decisions 2 and 3;
-//! architect D2, D4, D5). Secret values stay inside `Credentials` and the redaction; this module
+//! `egress.request` entry and set only after that entry is written,
+//! and every response head and body goes through the credentials' redaction (decisions 2 and 3).
+//! Secret values stay inside `Credentials` and the redaction; this module
 //! never reads one.
 //!
-//! One tunnel's state machine is kept together here (architect Q3): `State`, every `Proxy` method
+//! One tunnel's state machine is kept together here: `State`, every `Proxy` method
 //! and the idle watch. The body-end hooks, the hyper builders, the refusal reply and the entry
 //! builders are in `intercept_parts.rs` (#179); the TLS setup is in `intercept_tls.rs` (#73).
 
@@ -53,7 +53,7 @@ use parts::{
 };
 use report::ResponseReport;
 
-/// Largest upstream response head (architect Q45); more is `response-too-large`.
+/// Largest upstream response head; more is `response-too-large`.
 pub const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// Header lines a head may have, either way.
 const MAX_HEADERS: usize = 100;
@@ -61,13 +61,13 @@ const MAX_HEADERS: usize = 100;
 /// (`max_header_size`) is set this much below the bound. hyper 1.12 checks that limit on a
 /// partial head and on a complete one, so the cut is exact: a request head passes iff it is at
 /// most `MAX_HEAD - REQUEST_READ` (7168) bytes, a response head iff at most
-/// `MAX_RESPONSE_HEAD - RESPONSE_READ` (61440). The read cap is defense in depth (architect,
-/// Task 9a-2 part 2): should a hyper version check only partial heads, a head still never passes
+/// `MAX_RESPONSE_HEAD - RESPONSE_READ` (61440). The read cap is defense in depth (Task
+/// 9a-2 part 2): should a hyper version check only partial heads, a head still never passes
 /// [`MAX_HEAD`] or [`MAX_RESPONSE_HEAD`].
 const REQUEST_READ: usize = 1024;
 const RESPONSE_READ: usize = 4096;
 /// Largest request head an intercepted tunnel passes on (exact, see above): the `fetch` tool
-/// refuses at prepare a request whose head would not fit (architect ruling Q3).
+/// refuses at prepare a request whose head would not fit.
 pub const MAX_REQUEST_HEAD: usize = MAX_HEAD - REQUEST_READ;
 
 /// What an intercepted tunnel's `egress.close` adds: its requests and their status classes.
@@ -97,7 +97,7 @@ impl Summary {
 struct State {
     auth: Authority,
     used: SocketAddr,
-    /// The header names of the host's grants: every client copy is dropped (Q40).
+    /// The header names of the host's grants: every client copy is dropped.
     grants: Vec<String>,
     /// The session's credentials and their redaction.
     credentials: Arc<Credentials>,
@@ -105,15 +105,15 @@ struct State {
     plain: Counts,
     act: Arc<Activity>,
     busy: AtomicBool,
-    /// Plaintext bytes read when the last exchange finished (architect Q53).
+    /// Plaintext bytes read when the last exchange finished.
     mark: AtomicU64,
     request_over: AtomicBool,
-    /// The client's request body failed before its end (architect ruling R3).
+    /// The client's request body failed before its end.
     request_broken: AtomicBool,
     requests: AtomicU64,
     statuses: [AtomicU64; 5],
     end: Mutex<Option<End>>,
-    /// A body cap's `egress.limit` could not be written (architect ruling RQ2).
+    /// A body cap's `egress.limit` could not be written.
     held_failed: AtomicBool,
     closed: AtomicBool,
 }
@@ -172,7 +172,7 @@ impl State {
         }
     }
 
-    /// How the tunnel ends: `error` once a held entry failed (RQ2), else the first reason set.
+    /// How the tunnel ends: `error` once a held entry failed, else the first reason set.
     fn end(&self) -> Option<End> {
         if self.held_failed.load(Ordering::Relaxed) {
             return Some(End::Error);
@@ -247,7 +247,7 @@ impl Body for Out {
 
 impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     /// Upstream TLS, the `200`, the client's TLS and the exchanges, then `egress.close` (unless
-    /// an `upstream-closed` exchange already wrote it, Q43).
+    /// an `upstream-closed` exchange already wrote it).
     pub(super) async fn intercept<C>(
         &self,
         mut client: C,
@@ -302,7 +302,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     }
 
     /// A tunnel that ended before its `200`: `egress.close` first, then (for
-    /// `upstream-tls-failed` only) the 502 (Q28).
+    /// `upstream-tls-failed` only) the 502.
     async fn never_opened<C>(&self, mut client: C, auth: &Authority, used: SocketAddr, end: End)
     where
         C: AsyncRead + AsyncWrite + Unpin + Send,
@@ -320,8 +320,8 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         }
     }
 
-    /// The upstream TLS handshake within `limits.connect` (real verification, SNI = `host`,
-    /// architect Q28), raced against the session stop.
+    /// The upstream TLS handshake within `limits.connect` (real verification, SNI = `host`),
+    /// raced against the session stop.
     async fn upstream_tls<U>(
         &self,
         host: &str,
@@ -346,11 +346,11 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
 
     /// The client's TLS handshake, then hyper on both sides until the tunnel ends.
     ///
-    /// When the upstream connection ends (architect ruling R1), hyper's server finishes the
+    /// When the upstream connection ends, hyper's server finishes the
     /// response in flight, if any, then closes: the client learns from that close, not from a
     /// `Connection: close` header. A request already read gets the upstream-closed 502 in
     /// `forward`, unforwarded. A head hyper refuses after the upstream ended is still audited and
-    /// ends `limit` or `refused` through [`Self::served`] (R1 amended, architect ruling RQ1).
+    /// ends `limit` or `refused` through [`Self::served`].
     async fn exchanges<C, U>(
         &self,
         raw: Meter<C>,
@@ -373,7 +373,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             return End::Error;
         };
         // Driven here, not spawned: the upstream connection and its TLS stream are dropped with
-        // this future, so the tunnel's end closes them by ownership (architect, 9a-2 part 2).
+        // this future, so the tunnel's end closes them by ownership (9a-2 part 2).
         // Dropped as soon as it completes, too: only then does `ready()` fail for a request read
         // afterwards (an ended but kept connection future leaves it ready or pending; rust
         // re-review H1).
@@ -396,7 +396,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         }
     }
 
-    /// How the client side ended (Q53, and the item-5 mapping for heads hyper refused itself).
+    /// How the client side ended (idle, and hyper's own mapping for heads it refused).
     async fn served(&self, r: Result<(), hyper::Error>, st: &State) -> End {
         if let Some(end) = st.end() {
             return end;
@@ -462,10 +462,10 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     }
 
     /// Forwards a checked request. The sender lock is held from `ready()` to `send_request`: a
-    /// request is audited and counted only once the upstream connection is known to take it
-    /// (architect ruling R1). The grant headers are built before its `egress.request` entry
+    /// request is audited and counted only once the upstream connection is known to take it.
+    /// The grant headers are built before its `egress.request` entry
     /// (which names exactly them) and set only once that entry is written, right before the
-    /// request is built (architect D13, ruling Q4); a failed append drops them unsent.
+    /// request is built; a failed append drops them unsent.
     async fn forward(
         &self,
         st: &Arc<State>,
@@ -517,7 +517,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         }
     }
 
-    /// The request body's end handler, holding its `egress.limit` entry (architect ruling R2).
+    /// The request body's end handler, holding its `egress.limit` entry.
     fn request_end(&self, st: &Arc<State>, target: &str) -> Arc<RequestEnd> {
         let over = inside_entry(
             self.entry("egress.limit", Some("deny")),
@@ -544,7 +544,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         match sent {
             Ok(resp) => self.respond(st, resp, target).await,
             // Already audited and marked `limit` by RequestEnd, before hyper saw the cut; when
-            // that entry could not be written, no 413 (architect ruling RQ2).
+            // that entry could not be written, no 413.
             Err(e) if st.request_over.load(Ordering::Relaxed) => {
                 if st.held_failed.load(Ordering::Relaxed) {
                     return Err(e.into());
@@ -565,10 +565,10 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         }
     }
 
-    /// The response head: checked (Q30), its headers redacted (architect D5), its declared length
-    /// against the cap (Q35), then the body streamed back under the cap and redacted (decisions
+    /// The response head: checked, its headers redacted, its declared length
+    /// against the cap, then the body streamed back under the cap and redacted (decisions
     /// 2 and 3). The declared length is the one hyper decoded (none for HEAD, 204 or 304,
-    /// whatever their `Content-Length` says: architect ruling R5). The upstream's reason phrase
+    /// whatever their `Content-Length` says). The upstream's reason phrase
     /// is never forwarded: the client gets hyper's canonical one.
     async fn respond(
         &self,
@@ -617,7 +617,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             level: self.level,
         });
         // A body known empty now (HEAD, 204, 304) is never polled: its entry is written here,
-        // before the head goes out (architect Q13).
+        // before the head goes out.
         let empty = capped.is_end_stream();
         if empty
             && let Some(work) = report.ended(Ending::Complete, head_tally.clone())
@@ -667,7 +667,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         Ok(reply_response(reason))
     }
 
-    /// The upstream closed before a response head: `egress.close` first, then the 502 (Q43).
+    /// The upstream closed before a response head: `egress.close` first, then the 502.
     ///
     /// Cancellation: `closed` is set before the first await, so `intercept` never writes a second
     /// close entry; the append itself is spawned on this future's first poll and finishes even if
@@ -686,7 +686,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     }
 }
 
-/// Resolves once an exchange in flight moved nothing for `idle` (Q53: between exchanges the
+/// Resolves once an exchange in flight moved nothing for `idle` (between exchanges the
 /// head timer governs).
 async fn idle_out(act: &Activity, idle: Duration, st: &State) {
     while let Some(wake) = idle_wake(Instant::now(), act.last(), idle, st.busy()) {

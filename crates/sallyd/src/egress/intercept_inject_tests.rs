@@ -81,7 +81,7 @@ async fn an_echoed_credential_is_redacted_in_headers_and_across_body_writes() {
         out.contains(&format!("content-length: {}\r\n", body.len())),
         "{out}"
     );
-    // Architect Q13: the response's entry names the secret and the bytes, header and body.
+    // The response's entry names the secret and the bytes, header and body.
     let entry = r.sink.args("egress.response");
     let bytes = (rendered + secret.len()) as u64;
     assert_eq!(
@@ -92,7 +92,7 @@ async fn an_echoed_credential_is_redacted_in_headers_and_across_body_writes() {
     assert_eq!(entry["end"], json!("complete"));
 }
 
-/// CP4 note 4 (architect ruling Q10): a grant host reached on another allowed port (8443 here)
+/// From the Checkpoint 4 review: a grant host reached on another allowed port (8443 here)
 /// is intercepted like 443: the upstream gets the credential, the client's copy is dropped, and
 /// the echo comes back redacted. Fails if the grant check looked at the port.
 #[tokio::test]
@@ -151,7 +151,7 @@ async fn a_chunked_echo_split_inside_the_value_is_redacted() {
     assert_eq!(body, format!("x{}y", "*".repeat(secret.len())));
 }
 
-/// Architect D5: a form reaching into a header name is refused before anything is forwarded.
+/// A form reaching into a header name is refused before anything is forwarded.
 #[tokio::test]
 async fn a_credential_in_a_response_header_name_is_refused_unforwarded() {
     let r = echoing(Arc::new(|req: &str| {
@@ -180,7 +180,7 @@ async fn a_credential_in_a_response_header_name_is_refused_unforwarded() {
     assert!(!deny.to_string().contains(&value(0)));
 }
 
-/// Architect D5: the upstream's reason phrase never reaches the client.
+/// The upstream's reason phrase never reaches the client.
 #[tokio::test]
 async fn the_upstream_reason_phrase_is_replaced_by_the_canonical_one() {
     let r = echoing(Arc::new(|req: &str| {
@@ -194,7 +194,7 @@ async fn the_upstream_reason_phrase_is_replaced_by_the_canonical_one() {
     assert!(!out.contains(&value(0)), "{out}");
 }
 
-/// Architect D9/D13: no entry of an injected exchange holds the value or any form of it, and
+/// No entry of an injected exchange holds the value or any form of it, and
 /// `egress.request` names the grant.
 #[tokio::test]
 async fn no_audit_entry_of_an_injected_exchange_holds_a_form_of_the_value() {
@@ -214,8 +214,8 @@ async fn no_audit_entry_of_an_injected_exchange_holds_a_form_of_the_value() {
 }
 
 /// A request whose `egress.request` cannot be written is never sent, so the credential leaves on
-/// nothing. This proves the refusal, not architect D13's order (header set after the entry):
-/// that order is held by `forward`'s structure and the `Prepared` type (ruling Q4).
+/// nothing. This proves the refusal, not the order (header set after the entry): that
+/// order is held by `forward`'s structure and the `Prepared` type.
 #[tokio::test]
 async fn a_failed_request_entry_sends_nothing_with_the_credential() {
     let r = rig(Opts {
@@ -250,7 +250,7 @@ fn encoded(encoding: &'static str) -> Rig {
     })
 }
 
-/// Decision 1 as relaxed by R1 (architect Q10): an encoded response is refused, nothing
+/// Decision 1 as the maintainer relaxed it: an encoded response is refused, nothing
 /// forwarded; one `identity` passes, unchanged.
 #[tokio::test]
 async fn an_encoded_response_is_refused_unforwarded_and_identity_passes() {
@@ -264,7 +264,7 @@ async fn an_encoded_response_is_refused_unforwarded_and_identity_passes() {
     assert!(out.ends_with("\r\n\r\nbody"), "{out}");
 }
 
-/// Architect Q13 (b2): the response's entry is written before its end reaches the client; when
+/// The response's entry is written before its end reaches the client; when
 /// it cannot be, the end never does and the tunnel ends `error`.
 #[tokio::test]
 async fn a_response_whose_entry_fails_never_completes() {
@@ -282,7 +282,7 @@ async fn a_response_whose_entry_fails_never_completes() {
     assert_eq!(r.sink.args("egress.close")["end"], json!("error"));
 }
 
-/// Architect Q13 (b3): a client that reads the redacted bytes and goes away cannot suppress the
+/// A client that reads the redacted bytes and goes away cannot suppress the
 /// entry; it says the body was dropped and counts what was redacted so far.
 #[tokio::test]
 async fn a_client_that_drops_a_redacted_body_still_gets_it_recorded() {
@@ -325,7 +325,7 @@ async fn a_client_that_drops_a_redacted_body_still_gets_it_recorded() {
     );
 }
 
-/// Architect Q13 (b1): a body known empty at its head (here a 304) gets its entry before the
+/// A body known empty at its head (here a 304) gets its entry before the
 /// head goes out; if it cannot be written, no head goes out.
 #[tokio::test]
 async fn an_empty_response_is_recorded_before_its_head() {
@@ -368,7 +368,7 @@ async fn an_empty_response_is_recorded_before_its_head() {
     assert!(!out.contains("200"), "{out}");
 }
 
-/// Architect Q13: one `egress.response` per response the tunnel forwarded, as many as
+/// One `egress.response` per response the tunnel forwarded, as many as
 /// `egress.close` counts in `statuses`.
 #[tokio::test]
 async fn each_forwarded_response_has_its_entry() {

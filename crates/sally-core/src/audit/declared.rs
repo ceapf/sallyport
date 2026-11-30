@@ -1,4 +1,4 @@
-//! Texts an audit entry declares beside its args (architect Q276, Q288, Q290): text a sandbox
+//! Texts an audit entry declares beside its args: text a sandbox
 //! chose, which must be cut and escaped before it is logged. The writer resolves them under its
 //! lock: each raw text is masked whole with the current redactor, then cut and escaped in its
 //! [`Style`], then inserted into the args, and then the whole args are redacted as before. So no
@@ -42,7 +42,7 @@ pub(super) enum Shape {
     /// A composite text, cut by [`text::cut_escaped`] at `max` bytes once assembled.
     Pieces { pieces: Vec<Piece>, max: usize },
     /// A list of raw texts, written as a JSON array in order, each masked whole and then styled
-    /// on its own (architect Q291). Elements are never joined, so no cut spans two of them; a
+    /// on its own. Elements are never joined, so no cut spans two of them; a
     /// value split across two elements is a form in neither, as across two args.
     List { raws: Vec<Arc<str>>, style: Style },
 }
@@ -64,8 +64,8 @@ impl Declared {
         std::iter::once(self.key).chain(cut)
     }
 
-    /// The text with every raw part masked by `redactor`, uncut and unescaped (architect Q276:
-    /// a session's own pass before the writer's).
+    /// The text with every raw part masked by `redactor`, uncut and unescaped (a
+    /// session's own pass before the writer's).
     pub(super) fn masked(&self, redactor: &Redactor) -> Self {
         let mask = |raw: &Arc<str>| Arc::from(redactor.redact_str(raw).as_ref());
         let shape = match &self.shape {
@@ -131,7 +131,7 @@ impl Declared {
 }
 
 /// `pieces` as one text, unmasked and uncut: literals as they are, each raw piece escaped with
-/// `"` as `\"`. The approval prompt a human reads is this text (architect Q288 a); the audit
+/// `"` as `\"`. The approval prompt a human reads is this text; the audit
 /// entry declares the same pieces, which the writer masks before it assembles and cuts them.
 #[must_use]
 pub fn assembled(pieces: &[Piece]) -> String {

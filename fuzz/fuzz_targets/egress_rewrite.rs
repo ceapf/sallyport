@@ -1,5 +1,5 @@
 //! Fuzz target: arbitrary bytes, parsed as an HTTP/1.x head, through the intercepted tunnel's
-//! request and response rewriting (Task 9a-2, architect Q36/Q41/Q51/Q52) and its `Host` check.
+//! request and response rewriting (Task 9a-2) and its `Host` check.
 //!
 //! Invariants: never panics. An accepted request head carries exactly one `Host`, equal to the
 //! one rebuilt from the CONNECT authority; no dropped header survives (hop-by-hop, `Proxy-*`,
@@ -7,8 +7,7 @@
 //! framing headers (in fact neither: the proxy's client frames the body); never `TRACE` or
 //! `CONNECT`. An accepted response head has no hop-by-hop header, no `Proxy-*` and no framing
 //! header but at most one `Content-Length`, and its input was never framed two ways (`Content-
-//! Length` beside `Transfer-Encoding`, or a `Content-Length` other than one decimal value:
-//! architect ruling R4).
+//! Length` beside `Transfer-Encoding`, or a `Content-Length` other than one decimal value).
 #![no_main]
 #![forbid(unsafe_code)]
 

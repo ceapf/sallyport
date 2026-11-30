@@ -3,13 +3,13 @@
 //!
 //! Omission never disables a gate: a mount, server or method the policy does not know is denied
 //! or asked, never run. Every denial comes before any ask, so nobody is asked about an action
-//! that could not run (architect ruling Q27). Under `shell: approve` every command asks; commands
+//! that could not run. Under `shell: approve` every command asks; commands
 //! are not sorted into safe and dangerous (maintainer's Task 10 decision 5). Under `shell: allow`
 //! with `destructive_requires_approval`, the destructive tag is an input: `tools::shell`'s tagger
 //! (Task 11) supplies it, and without a tag the command asks. Protected paths are refused by
 //! `tools::fs` (Task 11, #19) before it builds the action. Reads and listings run on every known
-//! mount and are never asked (architect ruling Q28); writes and deletes run on `rw` and `staged`
-//! (maintainer's Task 11 decision 1, ruling Q31), ask on `brokered` where a glob matches, and are
+//! mount and are never asked; writes and deletes run on `rw` and `staged`
+//! (maintainer's Task 11 decision 1), ask on `brokered` where a glob matches, and are
 //! denied on `ro`.
 
 use sally_core::manifest::{
@@ -147,7 +147,7 @@ impl Policy {
     }
 
     /// A read or listing: any known mount, a canonical path (the mount root only for a
-    /// listing); never asked (architect ruling Q28).
+    /// listing); never asked.
     fn read(&self, t: &Target, root_ok: bool) -> Need {
         if !self.mounts.iter().any(|m| m.guest == t.mount) {
             return Need::Deny("unknown-mount");
@@ -170,7 +170,7 @@ impl Policy {
         match m.mode {
             MountMode::Ro => Need::Deny("read-only"),
             // Staged writes land in the session's overlay inside the workspace (maintainer's
-            // Task 11 decision 1, architect ruling Q31).
+            // Task 11 decision 1).
             MountMode::Rw | MountMode::Staged => Need::Run,
             MountMode::Brokered => {
                 if glob::any_matches(globs(&m.approve), &t.rel) {
@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(need(&p, &delete("/workspace/notes", "a.md")), Need::Run);
     }
 
-    // Maintainer's Task 11 decision 1 (architect ruling Q31): writes and deletes on a staged
+    // Maintainer's Task 11 decision 1: writes and deletes on a staged
     // mount run inside the workspace's overlay and run like rw; until Task 11 they were denied.
     #[test]
     fn rw_and_staged_run_and_ro_and_unknown_mounts_are_denied() {
@@ -574,7 +574,7 @@ mod tests {
         }
     }
 
-    // Architect ruling Q28: reads and listings run on every known mount and are never asked;
+    // Reads and listings run on every known mount and are never asked;
     // the grant comes first, then the mount, then the path.
     #[test]
     fn reads_and_listings_run_on_every_mode_and_are_never_asked() {

@@ -1,4 +1,4 @@
-//! `sally_core::audit::tail` (architect Q110): the newest entries, read-only, bounded.
+//! `sally_core::audit::tail`: the newest entries, read-only, bounded.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::os::unix::fs::PermissionsExt;

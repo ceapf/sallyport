@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/scripts/disk_lock_test.sh — scripts/disk-lock.sh runs a command under the shared
-# `disk-free` lock (architect ruling D1): it refuses a lock directory others could reach, passes
+# `disk-free` lock: it refuses a lock directory others could reach, passes
 # the command's exit status through, and waits while the disk-floor tests hold the lock
 # exclusively. Runs via `make test-scripts`.
 set -euo pipefail
@@ -33,7 +33,7 @@ rc=0; bash "$lock" 2>/dev/null || rc=$?
 [ "$rc" -eq 78 ] || fail "no command: rc $rc"
 
 # The Rust side takes the same lock, and every disk-floor test that sets a floor below the free
-# space takes it first, except the admission test (architect ruling D1: its stage_size is the
+# space takes it first, except the admission test (its stage_size is the
 # maximum, so freed space cannot admit it). A new floor test without the lock fails here.
 grep -qF 'lock_path("disk-free")' "$root/crates/sallyd/tests/common/locks.rs" ||
   fail "locks.rs does not take lock_path(\"disk-free\")"

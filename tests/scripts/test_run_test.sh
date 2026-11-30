@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/scripts/test_run_test.sh — scripts/test-run.sh gives each run a fresh id, and afterwards
 # removes only that run's containers and image tags; a container left after a passing command
-# is a leak and fails the run (architect Q26). Uses a stub podman. Runs via `make test-scripts`.
+# is a leak and fails the run. Uses a stub podman. Runs via `make test-scripts`.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -121,7 +121,7 @@ for f in psfail imgfail; do
   check "a failed listing ($f) keeps a failed command's status (got $rc)" test "$rc" -eq 7
 done
 
-# Ruling 3 / Q65: a test that timed out on the disk-free lock has not run. It lists itself in
+# A test that timed out on the disk-free lock has not run. It lists itself in
 # $SALLYPORT_TEST_NOT_RUN/list; the wrapper re-runs each listed test once (through the cargo
 # stub) and reports by the re-run. The stub cargo prints what the re-run "did", from $STUB/rerun:
 # pass (one test passed), fail (exit 101), none (zero tests), notrun (lists itself again).

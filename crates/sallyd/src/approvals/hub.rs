@@ -1,4 +1,4 @@
-//! The daemon-wide approver (architect Q73): every session's desk tells the hub, and the hub
+//! The daemon-wide approver: every session's desk tells the hub, and the hub
 //! tells every control connection that called `approvals.watch`. Such a connection is what
 //! "attached" means (ARCHITECTURE §4.1); with none, every prompt is denied `no-approver`.
 //!

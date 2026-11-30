@@ -46,7 +46,7 @@ pub struct Client {
 ///
 /// [`Desk`]: super::Desk
 pub trait Approver: Send + Sync + 'static {
-    /// Whether a client is attached to answer (architect Q73: one that called
+    /// Whether a client is attached to answer (one that called
     /// `approvals.watch`). Called under the queue's lock: a lock-free read. With none, every
     /// prompt is denied `no-approver`.
     fn attached(&self) -> bool;
@@ -107,7 +107,7 @@ pub enum DecideError {
     FullTextNotShown,
 }
 
-/// What the deciding client says it showed (architect Q74), checked for an approval only: a
+/// What the deciding client says it showed, checked for an approval only: a
 /// deny needs nothing but the id. `full_shown` is a trusted client's claim, a guard against
 /// client bugs rather than a boundary.
 #[derive(Debug, Clone, Copy)]

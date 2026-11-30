@@ -40,7 +40,7 @@ jobs:
       # Container tests (crates/sallyd/tests/*.rs) need rootless podman, their base image pulled
       # by digest, a C compiler for the red-team probe (tests/redteam/probe) and strace (RT-SUP-02);
       # the test images are built without a network. They never skip. RT-SEC-10 verifies with
-      # OpenSSL, Python ssl, GnuTLS certtool and Go crypto/x509 (offline; architect Q46).
+      # OpenSSL, Python ssl, GnuTLS certtool and Go crypto/x509 (offline).
       - name: container test prerequisites
         run: |
           sudo apt-get update -q

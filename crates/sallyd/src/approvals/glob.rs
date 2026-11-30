@@ -1,4 +1,4 @@
-//! `approve.writes` / `approve.deletes` patterns (MANIFEST_SPEC §1 Mount; architect ruling Q20).
+//! `approve.writes` / `approve.deletes` patterns (MANIFEST_SPEC §1 Mount).
 //!
 //! A pattern is matched segment by segment against the canonical path relative to the mount
 //! (no leading `/`, no `.`, `..` or empty segments). `**` as a whole segment matches zero or more

@@ -270,8 +270,8 @@ fn a_stock_verifier_accepts_each_leaf_for_its_own_host_only() {
     }
 }
 
-/// Rogue leaves signed by a CA built from the production parameters with a test key (architect
-/// Q33): the name constraints refuse each, while a leaf for the grant host passes.
+/// Rogue leaves signed by a CA built from the production parameters with a test key:
+/// the name constraints refuse each, while a leaf for the grant host passes.
 #[test]
 fn the_name_constraints_refuse_other_names_subdomains_and_addresses() {
     let grants = hosts(&["mock.test", "api.mock.test"]);

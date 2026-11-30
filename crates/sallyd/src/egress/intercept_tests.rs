@@ -77,7 +77,7 @@ async fn a_grant_host_is_intercepted_rewritten_forwarded_and_audited_in_order() 
         json!({"host": HOST, "port": 443, "method": "GET", "target": "/echo",
                "target_bytes": 5, "target_cut": false, "injected": ["secret:T0"]})
     );
-    // Architect Q13: one entry per forwarded response, `redacted: []` when nothing was covered.
+    // One entry per forwarded response, `redacted: []` when nothing was covered.
     assert_eq!(
         r.sink.args("egress.response"),
         json!({"host": HOST, "port": 443, "target": "/echo", "target_bytes": 5,
@@ -176,7 +176,7 @@ async fn upgrades_are_refused_403() {
     refused_inside(&raw, "403", "egress.deny", "upgrade-refused").await;
 }
 
-/// Architect ruling R6: `TRACE` is refused 405, `CONNECT` inside a tunnel is malformed; neither
+/// `TRACE` is refused 405, `CONNECT` inside a tunnel is malformed; neither
 /// reaches the upstream.
 #[tokio::test]
 async fn trace_and_connect_never_reach_the_upstream() {
@@ -188,10 +188,10 @@ async fn trace_and_connect_never_reach_the_upstream() {
     }
 }
 
-/// Architect ruling R4: a response framed two ways, or with two `Content-Length` lines, is 502
+/// A response framed two ways, or with two `Content-Length` lines, is 502
 /// `upstream-malformed` and none of its body reaches the client. Pins what hyper's client does
 /// with duplicate lengths: equal ones (two lines, or one `6, 6` list) reach `rewrite::response`
-/// and are refused there; differing ones fail hyper's own parse (the Q45 path).
+/// and are refused there; differing ones fail hyper's own parse (the path of a head hyper refuses).
 #[tokio::test]
 async fn an_ambiguously_framed_response_is_502_and_never_forwarded() {
     for path in ["/te-cl", "/cl-twice", "/cl-differ", "/cl-list"] {
@@ -238,7 +238,7 @@ async fn response_bodies_pass_at_the_cap_and_are_refused_one_over() {
     assert_eq!(limit["part"], json!("body"));
 }
 
-/// Architect ruling R5: the cap pre-check uses the length hyper decoded, so a HEAD answer or a
+/// The cap pre-check uses the length hyper decoded, so a HEAD answer or a
 /// 304, whose `Content-Length` describes a body that never comes, is not a false 502. A HEAD
 /// answer keeps its length; hyper's server never writes one on a 204 or 304
 /// (`can_have_content_length`), so the 304 reaches the client without it.
@@ -304,7 +304,7 @@ async fn a_streamed_response_one_over_the_cap_is_cut_after_its_audit_entry() {
         ]
     );
     assert_eq!(r.sink.args("egress.close")["end"], json!("limit"));
-    // Architect Q13: the cut response's entry, after its limit entry, says how it ended.
+    // The cut response's entry, after its limit entry, says how it ended.
     assert_eq!(r.sink.args("egress.response")["end"], json!("limit"));
 }
 
@@ -345,8 +345,7 @@ async fn a_chunked_request_crossing_the_cap_is_413() {
     assert_one_request_limit(&r);
 }
 
-/// Exactly one `egress.limit request-too-large`, without `part`, and the tunnel ends `limit`
-/// (architect ruling R2).
+/// Exactly one `egress.limit request-too-large`, without `part`, and the tunnel ends `limit`.
 fn assert_one_request_limit(r: &Rig) {
     let events = r.sink.events();
     let limits = events.iter().filter(|e| *e == "egress.limit").count();
@@ -376,7 +375,7 @@ fn assert_one_request_limit(r: &Rig) {
     );
 }
 
-/// Architect ruling R2: the upstream answers before the body ends (here a 401 after the head),
+/// The upstream answers before the body ends (here a 401 after the head),
 /// and the body then crosses the cap. The response head is already forwarded, so there is no
 /// 413; the crossing is still audited, once, and the tunnel ends `limit`.
 #[tokio::test]
@@ -410,7 +409,7 @@ async fn a_request_body_crossing_the_cap_after_an_early_response_is_audited_once
     assert_one_request_limit(&r);
 }
 
-/// Architect ruling R3, and hyper's incomplete-message mapping: a client that breaks off its own
+/// Hyper's incomplete-message mapping: a client that breaks off its own
 /// request body, or its head, ends the tunnel `closed`: no refusal entry, no reply, no 502.
 #[tokio::test]
 async fn a_client_that_breaks_off_its_request_ends_closed() {
@@ -456,7 +455,7 @@ async fn request_trailers_and_client_framing_never_reach_the_upstream() {
     assert!(up.contains("abc"), "{up}");
 }
 
-/// Architect Q51: framing hyper resolves itself before the proxy sees the head. The upstream
+/// Framing hyper resolves itself before the proxy sees the head. The upstream
 /// gets exactly one framing header, set by the proxy's own client, and the decoded body; or
 /// nothing at all when hyper answered 400 itself.
 #[tokio::test]
@@ -483,7 +482,7 @@ async fn ambiguous_client_framing_never_reaches_the_upstream() {
     }
 }
 
-/// Architect ruling (9a-2 part 2): re-framing after a full parse is safe only while the upstream
+/// 9a-2 part 2: re-framing after a full parse is safe only while the upstream
 /// sees one unambiguous framing, so differing duplicate lengths are refused, never resolved.
 #[tokio::test]
 async fn differing_duplicate_content_lengths_are_refused() {
@@ -537,9 +536,9 @@ async fn a_request_head_under_its_guaranteed_size_passes() {
     );
 }
 
-/// The request head cut (ARCHITECTURE §7, architect 9a-2 part 2): exact at `MAX_HEAD -
+/// The request head cut (ARCHITECTURE §7, 9a-2 part 2): exact at `MAX_HEAD -
 /// REQUEST_READ` (7168 bytes, request line and blank line included), whole or split, up to and
-/// past the 8 KiB buffer backstop. A refusal is hyper's own 431 (Q45): audited, nothing
+/// past the 8 KiB buffer backstop. A refusal is hyper's own 431: audited, nothing
 /// forwarded, the tunnel ended. The cut is `MAX_REQUEST_HEAD`, the bound the `fetch` tool checks
 /// at prepare, so this proves that bound is the tunnel's real one.
 #[tokio::test]
@@ -635,7 +634,7 @@ async fn upstream_heads_too_large_or_unparsable_are_502() {
     );
 }
 
-/// Architect Q43: the close entry first, then the 502; the request is never replayed.
+/// The close entry first, then the 502; the request is never replayed.
 #[tokio::test]
 async fn an_upstream_that_closes_before_answering_gets_close_first_then_502() {
     let r = rig(Opts::default());
@@ -671,7 +670,7 @@ fn slow_head_rig() -> Rig {
     })
 }
 
-/// Architect ruling R1 (a) and (c): the upstream ends its connection with a response. The
+/// The upstream ends its connection with a response. The
 /// response, even one still streaming when the upstream connection ends, reaches the client
 /// whole; then the tunnel closes (`closed`) at once, not when the client's head timer runs out.
 /// The client keeps its sending side open throughout.
@@ -697,7 +696,7 @@ async fn an_upstream_that_ends_with_its_response_closes_the_tunnel_after_it() {
     }
 }
 
-/// Architect ruling R1 (b): a request that arrives after the upstream closed is never forwarded
+/// A request that arrives after the upstream closed is never forwarded
 /// or counted. Pipelined behind a response that ends the upstream connection, the second request
 /// either finds the tunnel closing (no reply) or is read first and refused 502 `upstream-closed`
 /// after the close entry; which one depends on task timing, and both keep the rule.
@@ -722,7 +721,7 @@ async fn a_request_after_the_upstream_closed_is_never_forwarded_or_counted() {
     assert_eq!(close["end"], json!(end), "{out}");
 }
 
-/// Architect ruling R1 (b) as wired (rust re-review H1): the upstream answers keep-alive, then
+/// The same, as wired (from a review): the upstream answers keep-alive, then
 /// closes, with a second request pipelined behind the first. Either the tunnel closes after the
 /// first response (seen in every local run: hyper's server disables keep-alive) or the second
 /// request gets the upstream-closed 502 after the close entry; never a hang, never a request
@@ -749,7 +748,7 @@ async fn a_request_racing_the_upstreams_close_never_hangs_or_miscounts() {
     assert_eq!(events.last().map(String::as_str), Some("egress.close"));
 }
 
-/// Architect ruling R1 (b), the branch the pipelined test cannot reach on demand: an upstream
+/// The same, the branch the pipelined test cannot reach on demand: an upstream
 /// connection that is gone before a request is audited gets the close entry and the 502, and
 /// the request is neither audited nor counted.
 #[tokio::test]
@@ -784,7 +783,7 @@ async fn a_request_for_a_closed_upstream_connection_is_not_audited_or_counted() 
     );
 }
 
-/// Architect ruling RQ1 (R1 amended): the upstream hangs up while the tunnel's first head is
+/// The upstream hangs up while the tunnel's first head is
 /// still arriving. hyper's graceful shutdown drops a partial head only after a finished exchange
 /// (`KA::Idle`), or when nothing is in its read buffer yet; a first head it holds part of is read
 /// to its end, and a head hyper refuses is still audited. `first` is sent and buffered, the
@@ -897,7 +896,7 @@ async fn stopping_the_session_during_the_upstream_handshake_ends_session_stopped
     );
 }
 
-/// Architect Q28: upstream verification before the `200`; failure is audited, then 502.
+/// Upstream verification before the `200`; failure is audited, then 502.
 #[tokio::test]
 async fn an_upstream_that_fails_verification_gets_no_200() {
     let r = rig(Opts {
@@ -943,7 +942,7 @@ async fn a_client_that_does_not_speak_tls_ends_client_tls_failed() {
     assert!(r.seen().is_empty());
 }
 
-/// Architect Q53: silence after the handshake or after a response is an idle close, a started
+/// Silence after the handshake or after a response is an idle close, a started
 /// head that stalls is a limit.
 #[tokio::test]
 async fn head_timeouts_are_limits_only_once_a_head_started() {
@@ -998,7 +997,7 @@ async fn an_exchange_idle_past_the_limit_ends_idle_timeout() {
     let out = tokio::time::timeout(Duration::from_secs(5), r.talk(&get("/echo", "")))
         .await
         .expect("the idle limit ends a stalled exchange");
-    // Task 9a-3 (architect D2): the head is forwarded; the five body bytes are fewer than the
+    // Task 9a-3: the head is forwarded; the five body bytes are fewer than the
     // redaction holds back, so they wait for more and go, wiped, with the tunnel.
     assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
     assert!(out.ends_with("\r\n\r\n"), "{out}");
@@ -1030,7 +1029,7 @@ fn a_refusal_body_ends_once_its_text_is_taken() {
     assert!(!Out::Reply(Some(Bytes::from_static(b"x"))).is_end_stream());
 }
 
-/// Architect Q53: between exchanges only the head timer runs; the idle limit (shorter here)
+/// Between exchanges only the head timer runs; the idle limit (shorter here)
 /// does not end a keep-alive tunnel.
 #[tokio::test]
 async fn the_idle_limit_does_not_run_between_exchanges() {
@@ -1079,7 +1078,7 @@ async fn a_failed_request_entry_closes_without_a_reply_or_an_upstream_request() 
     assert_eq!(r.sink.args("egress.close")["end"], json!("error"));
 }
 
-/// Architect ruling RQ2: a body-cap `egress.limit` that could not be written ends the tunnel
+/// A body-cap `egress.limit` that could not be written ends the tunnel
 /// `error` with no reply. The request side would otherwise answer 413 and end `limit` with no
 /// entry behind either.
 #[tokio::test]
@@ -1100,7 +1099,7 @@ async fn a_failed_request_limit_entry_ends_error_without_a_413() {
     egress_is_closed(&r).await;
 }
 
-/// Architect ruling RQ2, response side: the cut still happens, and the tunnel ends `error`.
+/// The same, response side: the cut still happens, and the tunnel ends `error`.
 #[tokio::test]
 async fn a_failed_response_limit_entry_still_cuts_and_ends_error() {
     let r = rig(Opts {

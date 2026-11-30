@@ -6,8 +6,8 @@
 //! most 128; nothing nested deeper than 64 is accepted; a classified request's method is on the
 //! session allowlist; an unsupported version kept for the reply is at most 64 bytes.
 //!
-//! Every accepted request's params also go to the control socket's strict parser (architect
-//! Q96), once under each control method and once under the fuzzed method: an accepted call
+//! Every accepted request's params also go to the control socket's strict parser,
+//! once under each control method and once under the fuzzed method: an accepted call
 //! names the method it was parsed under; a method off the control table is not found; an
 //! accepted stop or listing keeps the id it was given (only a canonical id is accepted).
 #![no_main]

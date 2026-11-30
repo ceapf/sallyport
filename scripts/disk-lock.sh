@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/disk-lock.sh <command...> — runs a command (a local mutation run) under the per-user
-# `disk-free` lock, held shared (architect ruling D1). A mutation run copies the tree and builds
+# `disk-free` lock, held shared. A mutation run copies the tree and builds
 # into it, taking and freeing gigabytes; the disk-floor writer tests set their floor against the
 # free space they see, so they take this lock exclusively and wait for the run to end, in either
 # lane (`disk_free_lock` in crates/sallyd/tests/common/container.rs, bounded at 20 minutes).

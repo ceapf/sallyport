@@ -65,7 +65,7 @@ Servers declared in `tools.mcp[]` are started by the **broker** inside the **wor
 credentials and redaction), `MANIFEST_SPEC.md` (`secrets[]`, enforcement points),
 `THREAT_MODEL.md` and `REDTEAM_SUITE.md`. Superseded on the way: 403 `inject-requires-tls`
 is now 405 `plain-http-unsupported` for every host (Task 8, #59); a new upstream TLS
-connection per request is now one per tunnel (architect Q28).
+connection per request is now one per tunnel.
 
 ## 5–8. Folded
 

@@ -1,6 +1,6 @@
 //! Fuzz target: arbitrary bytes from "sallyd" → the CLI's frame reader under a small cap, then
 //! its one split of a frame into a reply or a notification, then the wire types it reads from
-//! them (architect Q96; Q79 treats the daemon's replies as hostile input to the CLI; CLAUDE.md:
+//! them (the daemon's replies are hostile input to the CLI; CLAUDE.md:
 //! every parser of untrusted bytes has one).
 //!
 //! Invariants: never panics; a frame longer than the cap is `TooLarge`, and a frame within it is

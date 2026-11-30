@@ -1,5 +1,5 @@
-//! Fuzz target: arbitrary bytes → the OCI config verifier (Task 14, #15, RT-SUP-04; architect
-//! Q110: parse and verify, not parse alone). The bytes stand for the `config.json` podman wrote,
+//! Fuzz target: arbitrary bytes → the OCI config verifier (Task 14, #15, RT-SUP-04; parse
+//! and verify, not parse alone). The bytes stand for the `config.json` podman wrote,
 //! read back from a directory the subordinate root owns.
 //!
 //! Invariants: never panics; input over the bound is refused; a mismatch is printable ASCII

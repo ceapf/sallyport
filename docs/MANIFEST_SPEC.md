@@ -252,8 +252,8 @@ Task 11 decision 1; ARCHITECTURE §4.3). Every such action is audited (SI-4).
 In every mode the file tools act with the sandbox's permissions, not the broker's: the workspace
 runs as the user's `uid:gid` without supplementary groups, so a file or folder reachable only
 through such a group is refused `permission`, even for a brokered write the user would approve;
-an object carrying a POSIX ACL is open to its owner only (architect ruling Q39; ARCHITECTURE §4.3).
-- **Glob syntax** (`approve.writes`/`approve.deletes`; architect ruling Q20, Task 10). A glob is
+an object carrying a POSIX ACL is open to its owner only (accepted by the maintainer; ARCHITECTURE §4.3).
+- **Glob syntax** (`approve.writes`/`approve.deletes`; Task 10). A glob is
   matched segment by segment against the target's canonical path relative to the mount: `**` as
   a whole segment matches zero or more segments (`notes/**` covers `notes` and everything under
   it); `*` matches any run of characters inside one segment, dotfiles included; `?` matches one
@@ -562,7 +562,7 @@ yet (TODO(#231)).
 | `model.context` (token limit) | `sallyd::llm` (`body::check`): a request's `max_tokens` / `max_completion_tokens` above it is refused (and 0 always is); absent, the backend is given `model.context` as the bound. The M3 fit estimator clamps further | each `llm.sock` request | 400 `token-limit` (0: `bad-value`) + audit `llm.deny` |
 | `filesystem.mounts[].host` | validator (realpath, denylist, is-dir, not-symlink, filesystem kind on WSL) **and again** at launch: the launch scan re-opens the root without following symlinks and compares `st_dev:st_ino`, pins are re-checked before `podman init`, and bind mounts are compared inside the container after `init` (ARCHITECTURE §3.5). Validation only: the mounts of one manifest may not overlap, by path or by directory identity (§1, Mount); the launch re-checks each root's identity, not the overlap | validate + launch | reject / `sandbox.refuse` / `sandbox.mount_mismatch` |
 | `filesystem.mounts[].guest` | validator (`/workspace/…`, no `..`, unique) | validate | reject |
-| `filesystem.mounts[].mode` | workspace `podman create` (`sallyd::sandbox::workspace_argv`): bind `ro`/`rw` with `nosuid,nodev,bind` (non-recursive); `brokered` → `ro` + broker `fs_*`; `staged` → `:O` overlay with upper/work in session scratch | launch + each `fs_*` call | EROFS in workspace; `fs_write`/`fs_delete` denied on `ro` (`read-only`); on `staged` they land in the overlay's upper directory; in every mode a call the sandbox's `uid:gid` could not make by mode bits is `permission` (Q39) |
+| `filesystem.mounts[].mode` | workspace `podman create` (`sallyd::sandbox::workspace_argv`): bind `ro`/`rw` with `nosuid,nodev,bind` (non-recursive); `brokered` → `ro` + broker `fs_*`; `staged` → `:O` overlay with upper/work in session scratch | launch + each `fs_*` call | EROFS in workspace; `fs_write`/`fs_delete` denied on `ro` (`read-only`); on `staged` they land in the overlay's upper directory; in every mode a call the sandbox's `uid:gid` could not make by mode bits is `permission` |
 | `filesystem.mounts[].approve` | validator (glob syntax, §1 Mount) + `sallyd::approvals` glob match on canonical relative path; omitted = `["**"]` | validate + each brokered write/delete | reject; pending → approve/deny |
 | git metadata (AMENDMENTS-02 B2(a)) | validator (no writable mount inside `.git`); `.git` directories in `rw` mounts as overlays over session scratch, `.git` files bound read-only (argv builder, Task 6a; launch scan, Task 6b); broker `fs_write`/`fs_delete` | validate + launch + each call | reject / EROFS / `protected-path` |
 | `filesystem.deny` | validator adds to denylist | validate | reject |
@@ -570,15 +570,15 @@ yet (TODO(#231)).
 | `network.allow[]` | `sallyd::egress::policy` on every CONNECT request (v1 has no absolute-form forwarding: 405 `plain-http-unsupported`) | each connection | HTTP 403, audit `egress.deny` |
 | `network.acknowledge_unrestricted_egress` | validator | validate | reject if `*` without ack |
 | `network.max_connections` | `sallyd::egress::server` admission of each admitted connection (one within the session's admission rate, 20/s with bursts of 40; a connection over the rate is closed unread and counted in `egress.shed`), decided and audited at accept before any byte is read; after the 429 is written the proxy discards, unparsed, what the client still sends (at most 256 KiB, at most 1 s), then closes | each connection | 429 `too-many-connections`, audit `egress.limit` |
-| `network.max_request_bytes`/`max_response_bytes` | `sallyd::egress::server::intercept` body caps (Task 9a-2: intercepted requests only; a spliced tunnel is opaque; body bytes after chunk decoding, per message); `sallyd::tools::fetch` also applies both to a fetch on either route: the request body at prepare, the returned body (also ≤ 1 MiB) at run (#75 ruling Q13) | each intercepted request and response; each fetch | 413 request / 502 response, audit `egress.limit`; a fetch: `denied: request-too-large`, or the body cut with `truncated: true` |
+| `network.max_request_bytes`/`max_response_bytes` | `sallyd::egress::server::intercept` body caps (Task 9a-2: intercepted requests only; a spliced tunnel is opaque; body bytes after chunk decoding, per message); `sallyd::tools::fetch` also applies both to a fetch on either route: the request body at prepare, the returned body (also ≤ 1 MiB) at run (#75) | each intercepted request and response; each fetch | 413 request / 502 response, audit `egress.limit`; a fetch: `denied: request-too-large`, or the body cut with `truncated: true` |
 | `secrets[].name` | validator checks the store's names (`sally_core::secrets::StoreNames`, read afresh for each validation by `sallyd` and the CLI alike, #99); `sallyd::egress::inject` reads the grants' values from the store at launch (Task 9a-3) | validate + launch + each matching request | reject if missing; a store that cannot be read is `session.refuse` `secret-store` over `control.sock` (exit 2 in the CLI), never a missing name; at launch `sandbox.refuse` `secret-missing` (`secret-store` when the store cannot be read) |
 | `secrets[].inject.host` | validator (exact host, must be allowed) + inject (a grant's credential is set on its own host only; every intercepted response is redacted with every secret of the session, and its `egress.response` entry names the secrets redacted and the bytes) | validate + launch + request | reject; at launch `sandbox.refuse` `secret-filler` when the session's forms hold every filler candidate |
 | `secrets[].inject.header/format/basic_user` | validator + inject (TLS-terminated grant hosts only; every client copy of the header is dropped, then the grant's value set once the request is audited; `{basic}` renders RFC 7617's padded base64 of `basic_user:secret`, Task 9b; the placeholder and `basic_user` pairing is checked again at launch) | validate + launch + request | reject; plain HTTP to any host → 405 `plain-http-unsupported`; a grant that cannot be injected → `sandbox.refuse` `secret-grant` |
 | `secrets[].expose_env` | validator (name rule) + workspace `--env NAME=sallyport-placeholder` | validate + launch | reject |
-| `tools.builtin` | `sallyd::tools` per session: `tools/list` shows the granted tools; the grant is checked before arguments or paths (Task 11, architect ruling Q28); `fetch` is listed only when the session has a way out through its proxy (`network.mode: proxy`, #75 ruling Q8); a session granting `fetch` loads the upstream trust roots at launch and is refused without them (#75 ruling Q2) | each `tools/call` on `agent.sock` | `isError: true`, `denied: tool_not_granted` (a granted `fetch` without a way out: `tool_unavailable`), audit `tool.deny` |
+| `tools.builtin` | `sallyd::tools` per session: `tools/list` shows the granted tools; the grant is checked before arguments or paths (Task 11); `fetch` is listed only when the session has a way out through its proxy (`network.mode: proxy`, #75); a session granting `fetch` loads the upstream trust roots at launch and is refused without them (#75) | each `tools/call` on `agent.sock` | `isError: true`, `denied: tool_not_granted` (a granted `fetch` without a way out: `tool_unavailable`), audit `tool.deny` |
 | `tools.shell` | `sallyd::tools::exec` → `podman exec` after policy; 300 s and 64 KiB per stream, the call killed past the limit | each shell call | deny / pending / run |
-| `tools.destructive_requires_approval` | pattern tagger `sallyd::tools::tag` (Task 11, architect ruling Q33), its verdict an input to `sallyd::approvals` | each shell call in `allow` mode | pending if tagged, or if no tagger ran |
-| `tools.fetch_writes` | `sallyd::tools::fetch` → `sallyd::approvals`; the ticket binds the method, the canonical URL, the harness's headers and the body, never an injected credential's value (#75 rulings Q3, Q4), and the names of the credentials the proxy will add, which the prompt shows before the URL; the run sends nothing if the host's grants no longer name exactly those; headers the proxy would drop are refused at prepare, so the prompt shows only what is sent | each non-GET/HEAD fetch, and each GET/HEAD with a body, a method-override header (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) or body framing (`Content-Length`, `Transfer-Encoding`) | pending if `approve` |
+| `tools.destructive_requires_approval` | pattern tagger `sallyd::tools::tag` (Task 11), its verdict an input to `sallyd::approvals` | each shell call in `allow` mode | pending if tagged, or if no tagger ran |
+| `tools.fetch_writes` | `sallyd::tools::fetch` → `sallyd::approvals`; the ticket binds the method, the canonical URL, the harness's headers and the body, never an injected credential's value (#75), and the names of the credentials the proxy will add, which the prompt shows before the URL; the run sends nothing if the host's grants no longer name exactly those; headers the proxy would drop are refused at prepare, so the prompt shows only what is sent | each non-GET/HEAD fetch, and each GET/HEAD with a body, a method-override header (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) or body framing (`Content-Length`, `Transfer-Encoding`) | pending if `approve` |
 | `tools.acknowledge_unapproved` | validator (`ack.rs`); launch audit `manifest.acknowledged_risk` | validate + launch | reject if needed and unset |
 | (no field) the manifest file's place and the launch consent | `sally` CLI (`consent.rs`; `sally_core::manifest::ManifestPlace`, `check_place`, `check_hosts_as_written`), §1.2 | `session start` / `sandbox run` | refuse (exit 1; 2 for a malformed flag, or a manifest, secrets store or host environment that cannot be inspected or read), nothing sent to `sallyd` |
 | (no field) what the validation accepted | `sallyd::session` (`accepted.rs`): `manifest.acknowledged_risk` per acknowledgement, one `manifest.warn` | launch, before `sandbox.launch` | a failed append refuses the start; nothing launched |
@@ -634,7 +634,7 @@ never on message text); the field path uses `a.b[0].c` form.
 | `bad-header` / `bad-format` | injection header/format invalid |
 | `mount-changed` | launch-time re-check: mount root replaced since validation; or replaced between its own check and the walk of its ancestors during validation |
 | `digest-mismatch` | launch refusal (`sandbox.refuse`): the pinned image is not in local storage, or the local image does not carry the pinned digest (`sallyd::sandbox::images`); images are never pulled |
-| `no-default-image` | launch refusal (`sandbox.refuse`): the manifest names no `runtime.image` and no bundled workspace image is installed (#88); nothing is reserved or created (architect Q58) |
+| `no-default-image` | launch refusal (`sandbox.refuse`): the manifest names no `runtime.image` and no bundled workspace image is installed (#88); nothing is reserved or created |
 | `unacknowledged-risk` | an `acknowledge_*` flag is needed (§1.1) |
 | `protected-path` | writable mount inside `.git`; also the broker's denial code for protected-path writes |
 | `socket-in-mount` | launch-time bounded scan found a Unix socket in a mount tree (sandbox driver, task 6) |
@@ -642,7 +642,7 @@ never on message text); the field path uses `a.b[0].c` form.
 | `inconsistent` / `risky` | warnings only |
 
 TODO(#58): export `Code` through `sally-proto` (`ts-rs`) so the UI gets the code set as a
-generated type. Deferred from Task 7 to M5 (Task 7 ruling Q12).
+generated type. Deferred from Task 7 to M5 (a Task 7 design decision).
 
 ## 5. Example manifests
 
@@ -656,7 +656,7 @@ See `manifests/examples/`:
 
 ## 6. Known limitations
 
-- **No borrowed groups; ACL objects are owner-only** (architect ruling Q39, accepted by the
+- **No borrowed groups; ACL objects are owner-only** (by design, accepted by the
   maintainer). The file tools act with the sandbox's permissions in every mount mode (§1,
   Mount). The workspace runs as the user's `uid:gid` without supplementary groups. So a file or
   folder reachable only through one of the user's other groups is refused `permission`, even for

@@ -4,7 +4,7 @@
 # Line coverage of every file whose path contains <path-fragment>, summed from the JSON summary
 # of `cargo llvm-cov --json --summary-only`; test files (`*_tests.rs`) never count. Fails under
 # <min-percent>, and fails when no file
-# matched (a moved module must not pass the gate by vanishing). Architect ruling Q16 (Task 8):
+# matched (a moved module must not pass the gate by vanishing). Task 8:
 # the egress module is gated as a whole, files are selected by directory, not by a deny-list.
 set -euo pipefail
 

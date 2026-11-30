@@ -1,4 +1,4 @@
-//! The per-session interception CA (ARCHITECTURE §7; Task 9a decision 3, architect Q38).
+//! The per-session interception CA (ARCHITECTURE §7; Task 9a decision 3).
 //!
 //! At launch of a session with secret grants, `sallyd` makes a CA that can only vouch for the
 //! session's grant hosts, mints one leaf per grant host, and drops the CA key. The CA key never
@@ -42,7 +42,7 @@ pub const BUNDLE_FILE: &str = "ca-bundle.pem";
 pub const CA_FILE: &str = "session-ca.pem";
 
 /// Whether a session gets a session CA and the two CA files: proxy mode with at least one secret
-/// grant. `sandbox::argv` sets the CA variables under the same condition (architect Q38 (g)).
+/// grant. `sandbox::argv` sets the CA variables under the same condition.
 #[must_use]
 pub fn wanted(m: &Manifest) -> bool {
     m.network.mode == NetworkMode::Proxy && !m.secrets.is_empty()
@@ -60,7 +60,7 @@ pub enum CaError {
     /// Certificate generation failed.
     #[error("session CA: {0}")]
     Generate(String),
-    /// The leaves and the credentials name different hosts (Task 9a-3, architect D10).
+    /// The leaves and the credentials name different hosts (Task 9a-3).
     #[error("session CA: the leaves and the credentials name different hosts")]
     Unmatched,
 }
@@ -133,7 +133,7 @@ pub fn subdomain_exclusions(hosts: &[String]) -> Vec<String> {
 
 /// The parameters of the session CA for `hosts` (already normalized: lowercase, no trailing dot).
 /// Public so tests build a CA from these exact parameters with their own key; no API exports the
-/// session's key or mints a leaf for another name (architect Q33).
+/// session's key or mints a leaf for another name.
 ///
 /// # Errors
 /// [`CaError::NoHosts`] for an empty list, [`CaError::Validity`], [`CaError::Generate`].
@@ -213,8 +213,7 @@ pub struct SessionTls {
 }
 
 impl SessionTls {
-    /// Makes the CA for `hosts`, mints one leaf per host, and drops the CA key (architect
-    /// Q38 (f)).
+    /// Makes the CA for `hosts`, mints one leaf per host, and drops the CA key.
     ///
     /// # Errors
     /// [`CaError`].
@@ -248,7 +247,7 @@ impl SessionTls {
 }
 
 /// Writes [`CA_FILE`] (the CA) and [`BUNDLE_FILE`] (`roots_pem`, then the CA) into `dir`, the
-/// workspace's socket directory, before the container starts (architect Q38 (g), (h)). Each is
+/// workspace's socket directory, before the container starts. Each is
 /// created new (an existing name, a symlink included, fails), mode exactly 0444 whatever the
 /// umask, through the `sally_core::fd` wrappers; `dir` itself may not be a symlink.
 ///

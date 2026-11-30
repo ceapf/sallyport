@@ -380,7 +380,7 @@ fn malformed_event_session_and_decision_are_rejected_and_not_written() {
         note("ok.event").session(&long),
         note("ok.event").decision("ALLOW"),
         note("ok.event").decision(""),
-        // A declared text never silently replaces an arg (architect Q290): its key already in
+        // A declared text never silently replaces an arg: its key already in
         // the args, declared twice, or args that are not an object.
         note("ok.event")
             .args(json!({"t": 1}))
@@ -1408,7 +1408,7 @@ fn partially_encoded_and_json_escaped_secrets_are_redacted() {
     assert!(!args.to_string().contains("word-with-quotes"));
 }
 
-/// Task 9a-3 (architect D3): the token proxy redacts exactly the audit redactor's forms.
+/// Task 9a-3: the token proxy redacts exactly the audit redactor's forms.
 #[test]
 fn secret_forms_are_the_forms_the_redactor_replaces_each_once() {
     let pw = "pa ss+word/with=special&chars";

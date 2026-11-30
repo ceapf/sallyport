@@ -1,7 +1,7 @@
 //! The session's egress policy and the reasons a request is refused. Pure: the decision reads
 //! only the normalized authority, never a header (SI-9).
 //!
-//! Order (maintainer's Task 8 decision 3, architect ruling Q1): host rule, then port, then the
+//! Order (maintainer's Task 8 decision 3): host rule, then port, then the
 //! secret-grant check; resolution and the address filter come after, so a denied name is never
 //! resolved.
 
@@ -28,7 +28,7 @@ pub enum Reason {
     /// Not a CONNECT request (v1 has no plain-HTTP forwarding).
     PlainHttpUnsupported,
     /// The host has a secret grant, but the proxy holds no session CA leaf for it, so it can be
-    /// neither intercepted nor (ever) spliced (architect Q39: fail closed).
+    /// neither intercepted nor (ever) spliced (fail closed).
     GrantHostUnavailable,
     /// The session's `network.max_connections` is reached.
     TooManyConnections,
@@ -38,12 +38,12 @@ pub enum Reason {
     HeadTimeout,
     /// Not a usable request.
     Malformed,
-    /// In an intercepted tunnel: the `Host` header names another authority (architect Q29).
+    /// In an intercepted tunnel: the `Host` header names another authority.
     HostMismatch,
     /// In an intercepted tunnel: the request asks for a protocol upgrade (decision 5).
     UpgradeRefused,
     /// In an intercepted tunnel: the method is `TRACE`, which would echo the request back
-    /// (architect ruling R6, 9a-2 review).
+    /// (from the 9a-2 review).
     MethodRefused,
     /// In an intercepted tunnel: the request body is over `network.max_request_bytes`.
     RequestTooLarge,
@@ -51,16 +51,16 @@ pub enum Reason {
     /// head over 64 KiB or 100 headers.
     ResponseTooLarge,
     /// In an intercepted tunnel: the response is compressed, framed other than plain chunked, or
-    /// an upgrade (architect Q30).
+    /// an upgrade.
     UpstreamEncoded,
-    /// The upstream TLS handshake or its certificate verification failed (architect Q28).
+    /// The upstream TLS handshake or its certificate verification failed.
     UpstreamTlsFailed,
-    /// The upstream closed before it sent a response head (architect Q43).
+    /// The upstream closed before it sent a response head.
     UpstreamClosed,
-    /// The upstream's response head is not HTTP/1.x (architect Q45).
+    /// The upstream's response head is not HTTP/1.x.
     UpstreamMalformed,
     /// A form of a session secret reaches into a response header's name, or its redacted value
-    /// is no header value (Task 9a-3, architect D5): nothing is forwarded.
+    /// is no header value (Task 9a-3): nothing is forwarded.
     UpstreamEchoedSecret,
 }
 
@@ -92,7 +92,7 @@ impl Reason {
     ];
 
     /// The reason whose [`Self::as_str`] form is `code`, if any (the `fetch` tool reads the
-    /// proxy's refusal back with it; architect ruling Q5).
+    /// proxy's refusal back with it).
     #[must_use]
     pub fn from_code(code: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|r| r.as_str() == code)
@@ -247,7 +247,7 @@ impl Policy {
     }
 
     /// The header names of every grant of `host`, lower-cased, each once, in manifest order:
-    /// every client copy of them is dropped inside the tunnel (architect Q40).
+    /// every client copy of them is dropped inside the tunnel.
     #[must_use]
     pub fn grant_headers(&self, host: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();

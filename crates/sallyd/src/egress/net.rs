@@ -1,6 +1,6 @@
 //! The real network side of the egress proxy: the system resolver, the TCP dialer, the host's own
 //! addresses from `/proc`, the session's `net.sock` listener and its accept loop, and the starter
-//! the launcher holds (architect Q7). The decisions live in `server.rs`; this file only performs
+//! the launcher holds. The decisions live in `server.rs`; this file only performs
 //! them, so its tests are the `rt_net_*` rows plus the unit tests below.
 
 use std::io::{self, Read};
@@ -40,7 +40,7 @@ pub const SHED_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a stopping listener waits for its connections to write `egress.close`.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// `getaddrinfo` calls in flight at once, across every session (architect Q19). One session may
+/// `getaddrinfo` calls in flight at once, across every session. One session may
 /// hold at most a quarter of them (`session::lookup::SESSION_LOOKUPS`, through
 /// `session_resolver` and `globally_bounded`), so it cannot take every slot for a resolver timeout.
 pub const MAX_LOOKUPS: usize = 64;
@@ -237,7 +237,7 @@ pub struct EgressHandle {
 impl EgressHandle {
     /// The session's [`Connector`] for the `fetch` tool, when the session grants `fetch` (its
     /// upstream trust roots are then loaded: the interception's with secret grants, its own
-    /// without; architect ruling Q2).
+    /// without).
     #[must_use]
     pub fn connector(&self) -> Option<Arc<dyn Connector>> {
         self.connector
@@ -266,7 +266,7 @@ impl Drop for EgressHandle {
 }
 
 /// Runs the accept loop of `listener` for `proxy`: one task per connection, at most
-/// [`Limits::in_flight`](super::server::Limits::in_flight) at once (architect Q20); past that
+/// [`Limits::in_flight`](super::server::Limits::in_flight) at once; past that
 /// nothing more is accepted until a connection ends. An accepted connection over the session's
 /// admission rate ([`Limits::admission_rate`], [`Limits::admission_burst`]) is closed at once,
 /// unread and without an entry of its own; one `egress.shed` per [`SHED_INTERVAL`] says how many
@@ -514,7 +514,7 @@ pub struct SessionEgress {
     /// [`EgressStarter::prepare`] made them.
     pub interception: Option<Interception>,
     /// Whether the manifest grants the `fetch` tool: the session then needs upstream trust roots
-    /// even without secret grants (architect ruling Q2).
+    /// even without secret grants.
     pub fetch: bool,
     /// The upstream trust roots of a session that grants `fetch` but has no session CA, once
     /// [`EgressStarter::prepare`] loaded them (a CA session keeps its own in `interception`).
@@ -561,7 +561,7 @@ pub enum EgressError {
     /// `net.sock` could not be bound.
     #[error("net.sock: {0}")]
     Listener(#[source] io::Error),
-    /// The secrets store could not be read (Task 9a-3, architect D7).
+    /// The secrets store could not be read (Task 9a-3).
     #[error("secrets store: {0}")]
     Store(#[source] sally_core::secrets::SecretsError),
     /// The grants' credentials could not be built: a secret missing from the store, or a grant
@@ -579,7 +579,7 @@ pub trait EgressStarter: Send + Sync {
     /// CA and its leaves, and writes `ca-bundle.pem` and `session-ca.pem` into `dir` (the
     /// workspace socket directory), before the container exists. Blocking: the launcher runs it
     /// off the runtime. A session without a CA that grants `fetch` only gets its upstream trust
-    /// roots loaded (architect ruling Q2; no CA, no file); other sessions pass through unchanged.
+    /// roots loaded (no CA, no file); other sessions pass through unchanged.
     ///
     /// # Errors
     /// [`EgressError::Credentials`], [`EgressError::Store`], [`EgressError::Roots`],
@@ -594,8 +594,7 @@ pub trait EgressStarter: Send + Sync {
 }
 
 /// The starter over a resolver, a dialer, a host-address source, the trust-root files and the
-/// secrets source, shared by every session. No `Default`: a secrets source is always named
-/// (architect D7).
+/// secrets source, shared by every session. No `Default`: a secrets source is always named.
 #[derive(Debug)]
 pub struct Egress<R, D, H> {
     /// Name lookups.

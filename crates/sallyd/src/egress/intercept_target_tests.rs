@@ -1,4 +1,4 @@
-//! The text the sandbox chose in intercepted tunnels' audit entries (architect Q253), on the rig
+//! The text the sandbox chose in intercepted tunnels' audit entries, on the rig
 //! in `intercept_rig.rs`: a form of the grant (`T0`, [`value`]`(0)`) in a request-target or as
 //! the method is masked in the whole text before the 256-byte cut and the escape, in every entry
 //! that carries it. The rig's sink has no redactor of its own, so what it records is what the
@@ -94,7 +94,7 @@ async fn a_form_across_the_cut_is_masked_in_a_limit_inside_the_tunnel() {
     assert_masked(&r, "egress.limit");
 }
 
-/// A path check (architect Q257): the entry of a body the client dropped, written from a
+/// A path check: the entry of a body the client dropped, written from a
 /// detached task, carries the same masked target. Its control is `with_target`'s call in
 /// `intercept_report.rs`, the one builder it shares with the complete case.
 #[tokio::test]
@@ -143,7 +143,7 @@ async fn a_form_across_the_cut_is_masked_in_a_dropped_responses_entry() {
 }
 
 /// An extension method is the sandbox's text too: one across the cut is masked before it is
-/// cut (architect Q256). Token characters only, as a method must be.
+/// cut. Token characters only, as a method must be.
 #[tokio::test]
 async fn a_form_across_the_cut_of_an_extension_method_is_masked() {
     let r = ok_rig();

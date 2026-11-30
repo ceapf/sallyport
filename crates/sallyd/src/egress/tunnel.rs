@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
 /// Bytes per direction a tunnel buffers at most: the shim's size. At the manifest's largest
-/// `max_connections` (1024) two of them per tunnel stay near 32 MiB (architect ruling Q12).
+/// `max_connections` (1024) two of them per tunnel stay near 32 MiB.
 pub const BUF_BYTES: usize = 16 * 1024;
 /// How long a tunnel may carry nothing in either direction before the proxy closes it.
 pub const IDLE_LIMIT: Duration = Duration::from_secs(300);

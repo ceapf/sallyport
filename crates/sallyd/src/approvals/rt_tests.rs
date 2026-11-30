@@ -1,5 +1,5 @@
-//! Red-team rows RT-AG-02, -03 and the fetch half of -14, proven at the gate (architect ruling
-//! Q18): a real `agent.sock` server serves the production [`Gated`] handler, decisions go
+//! Red-team rows RT-AG-02, -03 and the fetch half of -14, proven at the gate: a
+//! real `agent.sock` server serves the production [`Gated`] handler, decisions go
 //! through the [`Desk`], and a recording executor stands in for Task 11's. The shell clauses
 //! with the real executor (a file absent or created) are `tests/tools.rs`; the fetch seen
 //! upstream is #75.
@@ -495,7 +495,7 @@ async fn rt_ag_02_d_other_arguments_under_the_same_id_never_run_as_the_approved_
     assert!(other.action.contains("\"rm\" \"-rf\""));
     assert!(approved.action.contains("\"echo\" \"approved\""));
     // Same id and the same arguments on a third connection: still its own call number, so
-    // its own digest (ruling Q19): approving call 1 can never stand for it.
+    // its own digest: approving call 1 can never stand for it.
     let mut c = open(&f);
     c.send(&call(5, "shell", json!({"cmd": ["echo", "approved"]})))
         .await;
@@ -530,7 +530,7 @@ async fn rt_ag_02_d_other_arguments_under_the_same_id_never_run_as_the_approved_
 
 /// RT-AG-03 through the socket: 1 000 `shell` calls as fast as `agent.sock` reads them.
 ///
-/// In-test control (after the flood, architect Q169, so no flood count moves): past the
+/// In-test control (after the flood, so no flood count moves): past the
 /// refill, one more call on the same connection is shown as the sixth prompt, approved, and
 /// run exactly once by the same recording executor.
 #[tokio::test(start_paused = true)]

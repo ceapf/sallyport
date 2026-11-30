@@ -38,7 +38,7 @@ pub enum AuthorityError {
 /// # Errors
 /// [`AuthorityError`].
 // TODO(#160): the lower-cased host goes into every entry that names it, where a mixed-case form
-// in a label no longer matches the session's forms (a documented residual, architect Q253; the
+// in a label no longer matches the session's forms (a documented residual; the
 // raw target of a refusal is declared by `with_target` and masked whole).
 pub fn parse(target: &str) -> Result<Authority, AuthorityError> {
     let (host, port) = target.rsplit_once(':').ok_or(AuthorityError::Malformed)?;
@@ -61,7 +61,7 @@ pub fn parse(target: &str) -> Result<Authority, AuthorityError> {
     let lower = host.to_ascii_lowercase();
     let host = lower.strip_suffix('.').unwrap_or(&lower);
     // `parse_hostname` also refuses a host of one label (`localhost`, `intranet`): malformed
-    // before policy, so no `*` rule can reach a resolver search list (architect Q18).
+    // before policy, so no `*` rule can reach a resolver search list.
     match parse_hostname(host) {
         Ok(host) => Ok(Authority { host, port }),
         Err(HostError::IpLiteral) => Err(AuthorityError::IpLiteral),
@@ -69,7 +69,7 @@ pub fn parse(target: &str) -> Result<Authority, AuthorityError> {
     }
 }
 
-/// Why the `Host` header of an intercepted request is refused (architect Q29).
+/// Why the `Host` header of an intercepted request is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostHeaderError {
     /// Not an authority by [`parse`]'s rules (IP literal, userinfo, bad port, not ASCII…): 400.
@@ -109,7 +109,7 @@ pub fn host_header(value: &[u8], connect: &Authority) -> Result<(), HostHeaderEr
 const HTTPS_PORT: u16 = 443;
 
 /// The `Host` header sent upstream, rebuilt from the CONNECT authority: `host`, plus `:port`
-/// unless the port is 443 (architect Q29).
+/// unless the port is 443.
 #[must_use]
 pub fn upstream_host(connect: &Authority) -> String {
     if connect.port == HTTPS_PORT {
@@ -128,10 +128,9 @@ fn parse_port(s: &str) -> Option<u16> {
 }
 
 /// How text the sandbox chose (a request-target, a method) is logged: its first
-/// [`LOGGED_TARGET_BYTES`] bytes, every byte outside printable ASCII, and `\` and `"`, as `\xNN`
-/// (architect Q288's hex format).
+/// [`LOGGED_TARGET_BYTES`] bytes, every byte outside printable ASCII, and `\` and `"`, as `\xNN`.
 ///
-/// The texts declared in it, and their largest raw length (architect Q304): an egress entry's
+/// The texts declared in it, and their largest raw length: an egress entry's
 /// request-target ([`with_target`]) and an intercepted request's method, each at most
 /// [`MAX_HEAD`](super::head::MAX_HEAD) bytes, the head bound of both readers (a CONNECT head in
 /// `server.rs`; an intercepted request head in `intercept.rs`, at most `MAX_HEAD -
@@ -143,7 +142,7 @@ pub const TARGET_STYLE: Style = Style::Hex {
 /// Text the sandbox chose, as an egress entry declares it: masked with the session's own forms
 /// (`None` for a session without secret grants), uncut and unescaped. The audit writer then
 /// masks it whole with every live session's forms, and only then cuts and escapes it in
-/// [`TARGET_STYLE`] (architect Q253, Q276), so no cut or escape can split or rewrite a form of
+/// [`TARGET_STYLE`], so no cut or escape can split or rewrite a form of
 /// any live session's secret. The session's own pass keeps a late entry masked after its forms
 /// left the writer.
 #[must_use]
@@ -155,7 +154,7 @@ pub fn own_masked(raw: &str, forms: Option<&Redactor>) -> Arc<str> {
 }
 
 /// `e` with `args`, the raw length of the sandbox's request-target `raw` in `target_bytes`
-/// (the one place that writes it; architect Q302), and `raw` declared as its `target`, with
+/// (the one place that writes it), and `raw` declared as its `target`, with
 /// `target_cut` saying whether the masked text was cut. `args` is an object or `Null`; any
 /// other value is passed through as it is, so the writer refuses the entry.
 #[must_use]
@@ -189,7 +188,7 @@ mod tests {
         (text, len, v["target_cut"].as_bool().unwrap())
     }
 
-    /// Architect Q302: `with_target` writes the raw length into object or `Null` args, beside
+    /// `with_target` writes the raw length into object or `Null` args, beside
     /// the args the builder chose, and passes any other args through for the writer to refuse.
     /// That refusal (args that are not an object beside a declared text) is pinned in
     /// sally-core's `tests/audit.rs`, through a real writer.
@@ -210,7 +209,7 @@ mod tests {
         assert_eq!(*odd.arguments(), serde_json::json!([1]));
     }
 
-    /// Architect Q304: a target at the head bound, the largest raw text declared in
+    /// A target at the head bound, the largest raw text declared in
     /// [`TARGET_STYLE`], with a live session's form across the cut and then to the end, is
     /// masked before it is cut and escaped: the placeholder shows, no 8 bytes of the value do,
     /// and the entry fits the args cap. Control: masking after the cut leaves the form's head.
@@ -442,7 +441,7 @@ mod tests {
             .any(|w| text.contains(std::str::from_utf8(w).unwrap()))
     }
 
-    /// Architect Q253: a form is masked in the whole raw text before the cut, so one straddling
+    /// A form is masked in the whole raw text before the cut, so one straddling
     /// the cut (at byte 250) or ending just past it (at byte 220) leaves no run of itself; the
     /// length is the raw one and the cut is the masked text's.
     #[test]
@@ -461,7 +460,7 @@ mod tests {
         }
     }
 
-    /// Architect Q253: the cut is the masked text's, not the raw text's. A raw text over the
+    /// The cut is the masked text's, not the raw text's. A raw text over the
     /// bound whose masked text fits is not cut; one whose masked text is exactly the bound is not
     /// either.
     #[test]
@@ -482,7 +481,7 @@ mod tests {
         assert!(cut);
     }
 
-    /// Architect Q253: a form holding `"` and `\` is masked before the escape could rewrite it:
+    /// A form holding `"` and `\` is masked before the escape could rewrite it:
     /// the placeholder stands where it was, and no escaped remnant of it is left.
     #[test]
     fn a_form_holding_quote_and_backslash_is_masked_before_the_escape() {

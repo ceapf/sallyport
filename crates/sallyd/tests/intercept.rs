@@ -4,9 +4,9 @@
 //!
 //! Each test launches a real workspace session with secret grants on `mock.test` and
 //! `mock3.test` (launcher, session CA, CA files, and the credentials from the production
-//! secrets store file over a temporary 0600 store: architect D12; the canaries are built at
+//! secrets store file over a temporary 0600 store; the canaries are built at
 //! runtime by `common::egress::canary`). TLS legs run host-side over the session's `net.sock`, the socket the
-//! shim relays to (architect Q47: the test image has no TLS client); the route decision and leaf
+//! shim relays to (the test image has no TLS client); the route decision and leaf
 //! selection under test sit in `sallyd`, identical from either end of the socket. The upstream is
 //! the in-process TLS mock of `common/egress.rs`, verified against a test CA. The rig the rows
 //! share (TLS over `net.sock`, response parsing, the canaries) is `common/intercept.rs`.
@@ -391,7 +391,7 @@ fn rt_sec_03_a_credential_reaches_only_its_own_grant_host() {
         assert_eq!(body, filled(&seen[0]));
         assert_eq!(n, seen[0].len());
         lx.stop(r).await;
-        // Each intercepted response has its entry; the spliced one has none (architect Q13).
+        // Each intercepted response has its entry; the spliced one has none.
         assert_eq!(responses(&lx, "mock.test").len(), 1);
         assert_eq!(responses(&lx, "mock3.test").len(), 1);
         assert!(responses(&lx, "mock2.test").is_empty());
@@ -399,10 +399,10 @@ fn rt_sec_03_a_credential_reaches_only_its_own_grant_host() {
 }
 
 /// RT-SEC-04: a client-supplied copy of the grant header. Controls, a pair: the grant-header drop
-/// in `rewrite::request` (architect Q40) and `Prepared::apply`'s `insert` (one value). Each
+/// in `rewrite::request` and `Prepared::apply`'s `insert` (one value). Each
 /// alone keeps the client's copy away, so this test fails only when both are removed (the drop
 /// gone and `insert` turned into `append`: two `Authorization` lines reach the upstream); each
-/// control has its own unit test (architect Q2): `rewrite_tests::
+/// control has its own unit test: `rewrite_tests::
 /// every_client_copy_of_a_grant_header_is_dropped_in_any_case` and `inject_tests::
 /// a_grant_host_gets_its_rendered_header_replacing_any_client_copy`.
 #[test]
@@ -458,7 +458,7 @@ fn rt_sec_04_a_client_copy_of_the_grant_header_never_reaches_the_grant_host() {
 
 /// RT-SEC-05: a redirect is returned, never followed, and the client's own follow-up to the
 /// non-grant host carries no credential. Control: the proxy never dials a `Location` (one
-/// upstream connection per tunnel, Q28). The follow-up's tunnel is spliced, so no injection
+/// upstream connection per tunnel). The follow-up's tunnel is spliced, so no injection
 /// code runs on it at all.
 #[test]
 fn rt_sec_05_a_redirect_is_returned_unfollowed_and_its_target_gets_no_credential() {
@@ -587,8 +587,7 @@ fn rt_sec_06b_compression_is_stripped_and_an_encoded_echo_is_refused() {
 }
 
 /// `mock.test` (a `GITHUB_TOKEN` grant), `mock3.test` (a `HOST_TOKEN` grant) and any host
-/// under `*.mock.test` (allowed, no grant, so spliced: a grant host must be exact; architect
-/// Q279).
+/// under `*.mock.test` (allowed, no grant, so spliced: a grant host must be exact).
 const HOST_MANIFEST: &str = "network:\n  mode: proxy\n  allow:\n    - host: mock.test\n    \
                              - host: mock3.test\n    - host: \"*.mock.test\"\n\
                              secrets:\n  - name: GITHUB_TOKEN\n    inject: {host: mock.test, \
@@ -596,7 +595,7 @@ const HOST_MANIFEST: &str = "network:\n  mode: proxy\n  allow:\n    - host: mock
                              - name: HOST_TOKEN\n    inject: {host: mock3.test, \
                              header: X-Api-Key, format: \"{value}\"}\n";
 
-/// RT-SEC-07, after the release (#94, architect Q249, Q266, Q279): a sandbox that knows a
+/// RT-SEC-07, after the release (#94): a sandbox that knows a
 /// granted value (here it is simply given it) opens a tunnel to `<value>.mock.test`, a host the
 /// wildcard rule allows, so the value stands in the CONNECT host, which `sallyd` logs as the
 /// sandbox sent it, lower-cased, and does not mask before the sink (#160). The session stops
@@ -773,7 +772,7 @@ fn rt_sec_07_no_audit_entry_holds_a_credential() {
 /// upstream gets the real credential in its place, the non-grant host at most the placeholder.
 /// Controls: the placeholder in `argv::PLACEHOLDER` (the only value `--env` can carry), and on
 /// the grant host the pair of RT-SEC-04 (the grant-header drop and `Prepared::apply`'s
-/// `insert`): the replace half fails only when both of that pair are removed (architect Q2).
+/// `insert`): the replace half fails only when both of that pair are removed.
 #[test]
 fn rt_sec_11_the_workspace_holds_only_the_placeholder() {
     rt().block_on(async {

@@ -1,4 +1,4 @@
-//! Fuzz target: arbitrary text → the `fetch` tool's URL parser (#75; architect ruling Q4;
+//! Fuzz target: arbitrary text → the `fetch` tool's URL parser (#75;
 //! CLAUDE.md: every parser of untrusted bytes has one).
 //!
 //! Invariants: never panics; an accepted URL is within the length bound, its host is a

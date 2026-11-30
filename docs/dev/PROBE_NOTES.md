@@ -18,10 +18,10 @@ line per fact, with where it was found. Check a note again before relying on it 
   and `oom_kill` went 0→1 after an in-container OOM; the container kept running. `pread` at
   offset 0 of a held fd reads the current counts. (Task 12 PR C1, #27.) CI's rootless Podman
   (GitHub's Ubuntu runner) reads them the same way: PR #118's `rust` and `redteam` jobs launched
-  sessions, and a launch refuses `cgroup-events` if any step fails (Q105).
+  sessions, and a launch refuses `cgroup-events` if any step fails.
 - `stat -f -c %T /sys/fs/cgroup` printing `cgroup2fs` agrees with `podman info --format
   '{{.Host.CgroupsVersion}}'` printing `v2` on the dev host (WSL2, `cgroup_no_v1=all`).
-  `sally doctor` uses the statfs test, so it needs no podman. (Task 12 PR C2, Q106)
+  `sally doctor` uses the statfs test, so it needs no podman. (Task 12 PR C2)
 - With only `--memory`, swap is unlimited beyond it on cgroup v2 hosts with swap (the OCI config
   showed swap = 2 × memory). Sallyport sets `--memory-swap` equal to `--memory`. (Checkpoint 3)
 - On an OOM kill, the container's conmon writes an empty `oom` file into the working directory of
@@ -70,8 +70,8 @@ line per fact, with where it was found. Check a note again before relying on it 
   `<dir>:/run/secrets/x` became a copy in `<runroot>/overlay-containers/<id>/userdata/run/secrets/x`
   bound read-only. A bare-shell podman without CONTAINERS_CONF did not show it. With `HOME` a
   private empty directory (and `XDG_DATA_HOME` set) it is gone; podman wrote nothing into that
-  `HOME` across the sallyd suite (checked empty before every launch). (Task 14, Q118)
-- Why (Task 14, Q119; strace `-f -b execve -e trace=%file` on `podman init`): the spec, and
+  `HOME` across the sallyd suite (checked empty before every launch). (Task 14)
+- Why (Task 14; strace `-f -b execve -e trace=%file` on `podman init`): the spec, and
   with it the `mounts.conf` subscriptions, is built at `init`, a separate process from `create`;
   only `create` had `--default-mounts-file`. The bare-shell probe used `podman run`, one
   process with the flag, which is why it did not show the leak. Cases, create always with the
@@ -90,14 +90,14 @@ line per fact, with where it was found. Check a note again before relying on it 
 - strace `-f` on `podman init` never returns: it follows conmon after it daemonizes. `-b execve`
   detaches exec'd children. `sallyd` is not dumpable, so strace cannot read the envp of the
   `execve` calls it makes; podman is dumpable after exec, so `-e inject=execve:delay_exit=<µs>`
-  holds each new process long enough to read `/proc/<pid>/environ`. (Task 14, Q120)
+  holds each new process long enough to read `/proc/<pid>/environ`. (Task 14)
 - `/proc` reads of a process that exits (kernel 6.18 WSL2, probed with a child of the prober):
   opened while alive and read after the exit, `environ` and `cmdline` each read `Ok` with
   0 bytes. Opened once it is a zombie, `environ` fails `EACCES`, `cmdline` reads `Ok` with
   0 bytes, and the `exe` link fails `ENOENT`. So a reader that opens `environ` just before the
   exit records an empty environment the process never had (#187). rt_sup_04 keeps a reading
   only when two back-to-back reads agree, name the executable it was picked by, and the argv is
-  not empty (Q390, Q394). Read in kernel
+  not empty. Read in kernel
   source (Linux v6.18) and not observed here: `begin_new_exec` (fs/exec.c) sets the new image's
   exe file and makes its mm current before `create_elf_tables` (fs/binfmt_elf.c) fills in the
   argument and environment ranges. Until `mm->env_end` is set, `get_mm_cmdline` and
@@ -105,7 +105,7 @@ line per fact, with where it was found. Check a note again before relying on it 
   `env_start = env_end`, then the final `env_end`, so for a short stretch `cmdline` holds the
   arguments while `environ` is empty. A reading in the first stretch is dropped (empty argv);
   two agreeing readings inside the second keep an empty environment and fail the environment
-  equality (a false red, never a pass) (Q394).
+  equality (a false red, never a pass).
 - strace 6.8 with rt_sup_04's flags (`-f -qq -v -s 65536 -e trace=execve
   -e inject=execve:delay_exit=1000000 -e signal=none -o <file>`), tracing a non-dumpable parent
   that forks concurrent execs: an exec another process's event interrupts is split into
@@ -114,7 +114,7 @@ line per fact, with where it was found. Check a note again before relying on it 
   the readable arguments instead. Splits seen: 0 to 4 in 40 concurrent execs (15 runs; the
   blind lines of rt_sup_04's fixture come from these captures); an earlier probe whose captures
   were not kept saw 0 in 6 (3 runs) and 2 to 7 in 40. rt_sup_04 counts a split blind exec as
-  one exec (Q393).
+  one exec.
 - The OCI config, Podman 4.9.3 rootless crun: `capabilities: {}`; rlimits CORE, NOFILE, NPROC
   (NPROC podman's own hard limit; NOFILE the argv's `--ulimit nofile=512:512` since PR #335), and
   MSGQUEUE 0/0 from `--ulimit msgqueue=0:0`; hostname = 12-hex short id without `--hostname`;
@@ -137,22 +137,22 @@ line per fact, with where it was found. Check a note again before relying on it 
   `rm -rf dir && mkdir dir` gives an opaque dir (`user.overlay.opaque`), `mv` of a host dir is
   copy + whiteout (EXDEV, no redirect_dir). (6c-2, FS-15)
 - `podman rmi <repo:tag>` on an image that has another tag only untags ("Untagged: …"); the
-  image stays, and `<repo>@<digest>` still resolves through the remaining tag. (8-prC, Q25)
+  image stays, and `<repo>@<digest>` still resolves through the remaining tag. (8-prC)
 - Killing the `podman exec` client (SIGKILL or SIGTERM) leaves the exec'd command running in the
   container. An exec'd process's host parent is the exec session's `conmon`, outside the
   container's pid namespace; crun gives each exec its own session through a short-lived
   intermediate that calls `setsid` (the process's sid names a pid that is already gone).
   `podman exec C <args…>` parses nothing after the container: `--privileged` there is a command
-  name. A missing command or `--workdir` exits 127; a signal exits 128+N. (Task 11, Q32)
+  name. A missing command or `--workdir` exits 127; a signal exits 128+N. (Task 11)
 - `/proc/<container init pid>/root` is openable by the user after `podman start` (keep-id). A
   write through it into a `:O` staged mount lands in the upper directory (owned by the user in
   the container's view), the host lower stays byte-identical, and the container sees the change;
-  an unlink there leaves a whiteout. (Task 11, Q29)
+  an unlink there leaves a whiteout. (Task 11)
 - ACL presence from an `O_PATH` fd: `fgetxattr` on it fails `EBADF`. `getxattr` on
   `/proc/self/fd/<n>` works and names the held object (the magic link is not re-resolved from a
   guest path); a size-0 query answers `ENODATA` with no ACL (probed on ext4). `ENOTSUP`, a file
   system without ACL support, is documented, not probed. An unprivileged owner can set `system.posix_acl_access` with `setxattr` and a raw
-  version-2 blob (no `setfacl` needed in tests). (Task 11, Q39)
+  version-2 blob (no `setfacl` needed in tests). (Task 11)
 - An `O_PATH` open raises no inotify `IN_OPEN` (kernel 6.18); opening `/proc/self/fd/<n>` of
   that fd for read or write does, and reaches the same inode, with the kernel's access check
   run again. A test can watch `IN_OPEN` to prove a file was never opened. (Task 11, re-review)
@@ -161,7 +161,7 @@ line per fact, with where it was found. Check a note again before relying on it 
   at once with `O_NONBLOCK`; without it, it blocks until the holder releases or
   `/proc/sys/fs/lease-break-time` (45 s by default) passes. Either way the holder gets `SIGIO`,
   whose default action ends it. `fs.leases-enable` is 1 by default. Rust has no lease call
-  without `unsafe` or a new crate: the Q40 test uses a `python3 -I -c` holder. (Task 11, Q40)
+  without `unsafe` or a new crate: the lease test uses a `python3 -I -c` holder. (Task 11)
 - A FIFO in a read-only bind is still a channel to the host: with a host process reading a FIFO
   in a folder bound `:ro` (`--read-only --cap-drop=all --userns=keep-id
   --security-opt=no-new-privileges --network=none`, the base Alpine image), `echo … > /m/f`
@@ -175,13 +175,13 @@ line per fact, with where it was found. Check a note again before relying on it 
   json` gives each container's `Names` as an array and `Labels` as an object, or `null` when it
   has none; an empty listing is `[]`. The template `{{index .Labels "k"}}` prints an empty value
   for a missing label (`{{.Label "k"}}` is an error), but a label value can hold a newline, so
-  the sweep reads the JSON. (Task 12 PR A, ruling Q64)
+  the sweep reads the JSON. (Task 12 PR A)
 - A container's `ps` `.Labels` include its image's labels (an `nvidia/cuda` base image's
   `maintainer` and `org.opencontainers.image.*` appear beside the `--label` ones), so their size
   is the image author's. `{{json (index .Labels "k")}}` prints one JSON string per container:
   the value for a present label, `"x\ny"` on one line for a value holding a newline, and `""`
   both for a missing label and for a container with no labels at all. The orphan sweep lists
-  with that template. (#173, ruling Q307)
+  with that template. (#173)
 - `ps --format '{{json .ID}}'` prints the 12-digit short ID; with `--no-trunc` it prints all 64
   lowercase hex digits, which is what the sweep lists and passes to `rm` (a name can be re-used
   between the listing and the removal; an ID cannot). (Task 12 PR A, review PS-L5)
@@ -194,8 +194,8 @@ line per fact, with where it was found. Check a note again before relying on it 
   conmon is spawned, not at `start`: with N = 8, create at 0 s, init at 6 s and start at 12 s,
   the container was gone at 14–15 s. A container frozen with `podman pause` (how the disk
   watchdog freezes one) is killed at its deadline too, and the `--rm` cleanup then removes it
-  with no podman process left running. Q60 assumed the clock starts at `start`; it starts at
-  `init`. (#92, Q60, Q194)
+  with no podman process left running. An earlier design assumed the clock starts at `start`; it
+  starts at `init`. (#92)
 - Podman 4.9.3 rootless (cgroup v2), idle host: `podman rm --force --time 0 <id>` of a container
   frozen with `podman pause` removes it, exit 0, without unpausing (not checked on cgroup v1).
   A removal can fail on a frozen container on a loaded host (a process outlives podman's wait;
@@ -244,7 +244,7 @@ line per fact, with where it was found. Check a note again before relying on it 
   error; the newline still ends the line. A read of 4095 data bytes therefore cannot be told
   from a cut line, so the `secrets set` prompt takes at most 4094 (`TTY_MAX_VALUE_BYTES`;
   pinned by `the_prompt_takes_4094_bytes_and_refuses_more` at 4094, 4095, 5000 and 8192).
-  `tcsetattr(TCSAFLUSH)` on return discards the rest of a multi-line paste. (Task 12 PR C2, Q114)
+  `tcsetattr(TCSAFLUSH)` on return discards the rest of a multi-line paste. (Task 12 PR C2)
 
 - In a `--network=none` sandbox: TCP/UDP to public addresses → ENETUNREACH; raw sockets → EPERM;
   ICMP ping sockets → EACCES at creation (`ping_group_range`); inference role → ENOSYS (seccomp).
@@ -306,7 +306,7 @@ line per fact, with where it was found. Check a note again before relying on it 
 - Busybox 1.36.1 `wget` through a proxy (`http_proxy`/`https_proxy`) sends an absolute-form
   `GET https://host/path` for an `https://` URL too, never `CONNECT`, so the egress proxy
   answers 405; the image's `ssl_client` is only reached without a proxy. `nc` can send a raw
-  `CONNECT` and print the status line. (#99, architect Q218)
+  `CONNECT` and print the status line. (#99)
 - BusyBox 1.36.1 `pgrep -x NAME` compares the full `argv[0]`: a process started as
   `/usr/local/bin/sally-shim` is not found by `pgrep -x sally-shim` (and `pkill -x` kills
   nothing, silently). `pgrep -f` matches the calling `sh -c` too. Match `/proc/<pid>/comm`
@@ -329,7 +329,7 @@ line per fact, with where it was found. Check a note again before relying on it 
 - With `half_close` off (the default), hyper calls the service for a complete request whose
   peer has already shut its write side, then drops the service future at the read EOF (a
   service that waits never finishes) and the reply: the peer gets nothing. The shim passes a
-  client's half-close on, so `llm.sock` sets `half_close(true)` (architect ruling Q14): then the
+  client's half-close on, so `llm.sock` sets `half_close(true)`: then the
   service runs to its end and the peer gets the reply, but a read EOF no longer cancels the
   service, so a peer that is gone is noticed only at the first write (#60). (Task 7,
   `hyper_never_answers_a_half_closed_peer`, `half_close_decides_whether_a_half_closed_peer_is_served`)
@@ -425,7 +425,7 @@ line per fact, with where it was found. Check a note again before relying on it 
 
 ## hyper 1.12 HTTP/1 (intercepted tunnels)
 
-Raw bytes into `server::conn::http1` over a duplex (Task 9a-2; architect Q51–Q53). Committed as
+Raw bytes into `server::conn::http1` over a duplex (Task 9a-2). Committed as
 tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
 - `Transfer-Encoding: chunked` with `Content-Length`: the service sees only `transfer-encoding`;
   hyper drops `Content-Length` and reads the body chunked.
@@ -456,15 +456,15 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
 - The client accepts equal duplicate response `Content-Length`s, as two lines or one `6, 6`
   list, and keeps every line in the `HeaderMap`; differing ones fail its parse
   (`content_length_parse_all`, `headers.rs`). With `Transfer-Encoding: chunked` it reads chunked
-  and keeps the `Content-Length` header too. `rewrite::response` refuses all of these. (9a-2 R4)
+  and keeps the `Content-Length` header too. `rewrite::response` refuses all of these. (9a-2)
 - The server never writes `Content-Length` on a 204 or 304 (`can_have_content_length`); a HEAD
   answer keeps it. `Incoming::size_hint().exact()` on a client response is `Some(0)` for HEAD,
-  204 and 304, whatever the header says. (9a-2 R5)
+  204 and 304, whatever the header says. (9a-2)
 - Two requests pipelined behind a `Connection: close` response: in 15 of 15 runs the second was
   never read (the tunnel closed after the first response), so the "upstream gone before the
-  entry" branch needs a direct test (`upstream_ready`). (9a-2 R1)
+  entry" branch needs a direct test (`upstream_ready`). (9a-2)
 - `SendRequest::ready()` errs once the client connection future is dropped, without any I/O. A
-  handshake over a `duplex` whose connection future is dropped gives a closed sender. (9a-2 R1)
+  handshake over a `duplex` whose connection future is dropped gives a closed sender. (9a-2)
 - A connection future that completed cleanly but is kept does **not** fail `ready()`: after a
   `Connection: close` response it stays pending, after keep-alive plus EOF it is `Ok` and
   `send_request` never completes (no `want::Taker` cancel on a clean shutdown). Drop the
@@ -477,7 +477,7 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
   when nothing has reached hyper's read buffer yet (`dispatch.rs` `disable_keep_alive`, even if
   bytes wait in the transport). A test of a head refused after the upstream ended must let hyper
   buffer part of the first head before the upstream hangs up; `select!`'s random branch order
-  otherwise makes it pass or fail by chance (10 of 30). (9a-2 RQ1)
+  otherwise makes it pass or fail by chance (10 of 30). (9a-2)
 
 ## Replies through sally-shim (#71)
 
@@ -506,7 +506,7 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
   (#76 review, 5 of 249 under 3×nproc busy loops before the flag)
 - busybox `nc` does **not** exit on network EOF while its stdin is open; it runs until its input
   ends. A test that times the server's close from inside the sandbox uses `sally-shim --stdio`,
-  which exits when the server closes. (RT-NET-09 slowloris, Q235)
+  which exits when the server closes. (RT-NET-09 slowloris)
 - The shim bounds its writes toward the client with `SO_SNDTIMEO` = the linger (#155). That
   timeout is **per call**, not per stall. A TCP writer blocked on a full send queue is woken only
   when about a third of the queue is free (free space at least half of what is queued). A call
@@ -551,7 +551,7 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
   compiles libFuzzer with the host C++ compiler, no nightly or sanitizer needed for a check.
   About 8 s from an empty `--target-dir` of its own (`target/fuzz-check`), about 0.1 s warm
   with nothing changed, and it fails with
-  E0432 on `escape_target` re-added to `egress_head.rs`'s imports. (architect Q265)
+  E0432 on `escape_target` re-added to `egress_head.rs`'s imports.
 
 ## llama.cpp GGUF read path (for the strict parser)
 

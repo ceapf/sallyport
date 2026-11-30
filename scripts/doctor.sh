@@ -122,7 +122,7 @@ else
   printf 'T %-12s MISSING\n' node
 fi
 tool_line npm npm --version
-# Test prerequisite too: the tools lease test (architect Q40) holds a write lease with python3 -I.
+# Test prerequisite too: the tools lease test holds a write lease with python3 -I.
 if have python3; then
   pv="$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')"
   if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then st=OK; else st=OLD; fi
@@ -541,7 +541,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------------------------
-# V17 — system CA bundle for the token proxy (Task 9a, architect Q31). The same rule as
+# V17 — system CA bundle for the token proxy (Task 9a). The same rule as
 # crates/sallyd/src/egress/roots.rs: the first bundle that exists is used, and must be a regular
 # file (after symlinks), owned by root, not group- or other-writable, at most 4 MiB. A session
 # with secret grants is refused without it; other sessions do not need it (so a WARN).

@@ -1,6 +1,6 @@
 //! Deciding a prompt: [`Desk::decide`](super::Desk::decide) takes the shown prompt once,
 //! checks what the client saw on an approve, then writes each `approval.decide` entry before
-//! its asker learns the answer (SI-5; architect Q74).
+//! its asker learns the answer (SI-5).
 
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ impl Desk {
     /// task, so dropping this future loses no entry.
     ///
     /// An approve must name the digest the client showed and, for a cut prompt, say the full
-    /// text was shown (`seen`, architect Q74); refused, it leaves the prompt pending.
+    /// text was shown (`seen`); refused, it leaves the prompt pending.
     ///
     /// # Errors
     /// `UnknownId`, `DigestMismatch` or `FullTextNotShown` (each audited); `Unrecorded` if an
@@ -72,7 +72,7 @@ impl Desk {
 
 impl Inner {
     /// Takes the shown prompt `id` out of the queue, so it is decided once; an approve whose
-    /// `seen` does not fit the prompt leaves it there (architect Q74).
+    /// `seen` does not fit the prompt leaves it there.
     fn take_checked(&self, id: &str, d: Decision, seen: Seen<'_>) -> Result<Entry, DecideError> {
         let mut st = self.state();
         let i = st

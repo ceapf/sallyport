@@ -30,8 +30,7 @@ const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Where a pattern's text lives: owned by the redactor ([`Redactor::new`]), or read in place
-/// from one of the sessions' forms it holds ([`Redactor::from_forms`]; never copied, architect
-/// Q220).
+/// from one of the sessions' forms it holds ([`Redactor::from_forms`]; never copied).
 enum Needle {
     Owned(Secret<String>),
     Held {
@@ -122,7 +121,7 @@ impl Redactor {
     /// them (sally-core's [`secret_forms`] of each value, plus each grant's rendered header value
     /// and `{basic}` blob). Each match becomes `[REDACTED:NAME]`. The redactor holds the
     /// [`Arc`]s and reads the forms in place: no copy is made, and a value stays in memory while
-    /// any redactor or session holds its set (architect Q220).
+    /// any redactor or session holds its set.
     #[must_use]
     pub fn from_forms(sets: impl IntoIterator<Item = Arc<SessionForms>>) -> Self {
         Self::hold(sets.into_iter().collect())
@@ -372,7 +371,7 @@ fn forms(bytes: &[u8], raw: &str) -> Vec<String> {
 /// The `{basic}` credential of a grant: RFC 7617's padded standard base64 of
 /// `user ":" secret`, the value a `Basic {basic}` header carries. It lives here, beside
 /// [`secret_forms`], so the proxy renders it and redacts it with the one base64 encoder of the
-/// workspace (architect ruling A2). Every intermediate is sized up front and wiped on drop.
+/// workspace. Every intermediate is sized up front and wiped on drop.
 /// The caller checks `user` (not empty, no `:`; the manifest validator and the proxy's `render`
 /// both do): this function encodes whatever it is given.
 #[must_use]
@@ -494,7 +493,7 @@ mod tests {
         assert_eq!(got[1], ("B".to_owned(), vec!["b-value".to_owned()]));
     }
 
-    /// Architect Q220: on the same value, `from_forms` replaces everything `new` does (raw,
+    /// On the same value, `from_forms` replaces everything `new` does (raw,
     /// percent-encoded, JSON-escaped, and the base64 of a string holding it), the same way.
     #[test]
     fn from_forms_redacts_what_new_redacts() {
@@ -546,7 +545,7 @@ mod tests {
         );
     }
 
-    /// Architect Q220: the forms are read in place, never copied; a form two sessions share is
+    /// The forms are read in place, never copied; a form two sessions share is
     /// one pattern, under the first name; a secret with no form is not counted.
     #[test]
     fn from_forms_holds_the_sets_and_reads_them_in_place() {
@@ -589,8 +588,7 @@ mod tests {
         assert_eq!(exposed(&f), [("E".to_owned(), vec!["x".to_owned()])]);
     }
 
-    /// RFC 4648 §10: every padding case (none, one `=`, two `=`) against independent vectors
-    /// (architect ruling A2 condition 3).
+    /// RFC 4648 §10: every padding case (none, one `=`, two `=`) against independent vectors.
     #[test]
     fn padded_base64_matches_the_rfc_4648_vectors() {
         for (data, want) in [
