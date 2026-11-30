@@ -1262,6 +1262,131 @@ fn rt_man_05_each_setting_that_loosens_a_default_is_named() {
     assert!(unnamed.is_empty(), "not named: {unnamed:?}\nbase:\n{base}");
 }
 
+/// An accepted manifest whose approval gate asks for everything it can: shell and fetch writes
+/// on approval, destructive commands approved, the MCP server's calls approved, and every write
+/// and delete on the brokered mount approved. Each row of [`gate_rows`] loosens one of these.
+const GATE_BASE: &str = "\
+filesystem:
+  mounts:
+    - host: \"~/code/myproject\"
+      guest: /workspace/p
+      mode: brokered
+      approve:
+        writes: [\"**\"]
+        deletes: [\"**\"]
+network:
+  mode: proxy
+  allow:
+    - host: api.github.com
+tools:
+  builtin: [shell, fetch, fs_write, fs_delete]
+  shell: approve
+  destructive_requires_approval: true
+  fetch_writes: approve
+  mcp:
+    - {name: srv, command: [srv], approve: always}
+";
+
+/// `text` with `from` replaced once by `to`; `from` must occur exactly once.
+#[track_caller]
+fn edited(text: &str, from: &str, to: &str) -> String {
+    assert_eq!(text.matches(from).count(), 1, "{from:?} in:\n{text}");
+    text.replacen(from, to, 1)
+}
+
+/// For each setting that loosens the approval gate itself: `(field, base, variant, phrase)`, the
+/// field as the JSON schema names it. Both texts are accepted; the variant differs from its base
+/// in that one setting plus the acknowledgement it needs, and only the variant's summary holds the
+/// phrase.
+fn gate_rows() -> Vec<(&'static str, String, String, &'static str)> {
+    const SHELL_ALLOW: &str = "  shell: allow\n  acknowledge_unapproved: [shell]\n";
+    let shell_allowed = edited(GATE_BASE, "  shell: approve\n", SHELL_ALLOW);
+    let brokered = |from: &str, to: &str| edited(GATE_BASE, from, to);
+    vec![
+        (
+            "Tools.shell",
+            GATE_BASE.to_owned(),
+            shell_allowed.clone(),
+            "can run shell commands without approval (destructive ones need approval)",
+        ),
+        (
+            "Tools.destructive_requires_approval",
+            shell_allowed.clone(),
+            edited(
+                &shell_allowed,
+                "  destructive_requires_approval: true\n",
+                "  destructive_requires_approval: false\n",
+            ),
+            "can run any shell command without approval (acknowledged).",
+        ),
+        (
+            "Tools.fetch_writes",
+            GATE_BASE.to_owned(),
+            edited(
+                GATE_BASE,
+                "  fetch_writes: approve\n",
+                "  fetch_writes: allow\n  acknowledge_unapproved: [fetch]\n",
+            ),
+            "fetch can send data (POST, PUT, DELETE, ...) without your approval (acknowledged).",
+        ),
+        (
+            "McpServer.approve",
+            GATE_BASE.to_owned(),
+            edited(
+                GATE_BASE,
+                "approve: always}\n",
+                "approve: never}\n  acknowledge_unapproved: [\"mcp:srv\"]\n",
+            ),
+            "its tool calls run without approval (acknowledged).",
+        ),
+        (
+            "ApproveGlobs.writes",
+            GATE_BASE.to_owned(),
+            brokered("writes: [\"**\"]", "writes: []"),
+            "writes without asking you",
+        ),
+        (
+            "ApproveGlobs.writes",
+            GATE_BASE.to_owned(),
+            brokered("writes: [\"**\"]", "writes: [\"drafts/*.md\"]"),
+            "can write there; your approval is needed only for \"drafts/*.md\"",
+        ),
+        (
+            "ApproveGlobs.deletes",
+            GATE_BASE.to_owned(),
+            brokered("deletes: [\"**\"]", "deletes: []"),
+            "deletes without asking you",
+        ),
+    ]
+}
+
+/// SI-5: a setting that loosens the approval gate itself is named. Each variant is its base with
+/// that one setting loosened and the acknowledgement it needs; its summary holds the phrase.
+/// Control: the base, accepted, without the phrase.
+#[test]
+fn rt_man_05_each_setting_that_loosens_the_approval_gate_is_named() {
+    let f = Fixture::new();
+    let shown = |field: &str, text: &str| {
+        sally_core::manifest::summary(
+            &f.load(text)
+                .unwrap_or_else(|e| panic!("{field}: {e:#?}\n{text}"))
+                .manifest,
+        )
+    };
+    let mut unnamed = Vec::new();
+    for (field, base, variant, phrase) in gate_rows() {
+        let before = shown(field, &base);
+        assert!(
+            !before.contains(phrase),
+            "{field}: base names it:\n{before}"
+        );
+        if !shown(field, &variant).contains(phrase) {
+            unnamed.push(field);
+        }
+    }
+    assert!(unnamed.is_empty(), "not named: {unnamed:?}");
+}
+
 /// A manifest whose text is shown in each kind of summary line: a mount folder name, globs, an
 /// injection format, MCP arguments (the last one long enough to be cut), and a description, so
 /// the printable-ASCII and line-count checks cover it should it ever be shown. `hostile` puts
@@ -1462,6 +1587,9 @@ enum Shown {
     Always,
     /// Named, with its default, when it differs from the default (or when it is set).
     WhenNotDefault,
+    /// Always in a line of the summary, and it loosens the approval gate itself: each value that
+    /// lets a call run with no question is named ([`gate_rows`]).
+    Gate,
     /// Not a loosening: identity, reserved, model tuning, an acknowledgement, or text that grants
     /// nothing.
     NotALoosening,
@@ -1631,8 +1759,8 @@ fn mount_classes(m: &sally_core::manifest::Mount, out: &mut Classed) {
 #[deny(unused_variables)]
 fn approve_classes(a: &sally_core::manifest::ApproveGlobs, out: &mut Classed) {
     let sally_core::manifest::ApproveGlobs { writes, deletes } = a;
-    class(out, "ApproveGlobs.writes", writes, Shown::Always);
-    class(out, "ApproveGlobs.deletes", deletes, Shown::Always);
+    class(out, "ApproveGlobs.writes", writes, Shown::Gate);
+    class(out, "ApproveGlobs.deletes", deletes, Shown::Gate);
 }
 
 #[deny(unused_variables)]
@@ -1726,14 +1854,14 @@ fn tools_classes(t: &sally_core::manifest::Tools, out: &mut Classed) {
         mcp,
     } = t;
     class(out, "Tools.builtin", builtin, Shown::Always);
-    class(out, "Tools.shell", shell, Shown::Always);
+    class(out, "Tools.shell", shell, Shown::Gate);
     class(
         out,
         "Tools.destructive_requires_approval",
         destructive_requires_approval,
-        Shown::Always,
+        Shown::Gate,
     );
-    class(out, "Tools.fetch_writes", fetch_writes, Shown::Always);
+    class(out, "Tools.fetch_writes", fetch_writes, Shown::Gate);
     class(
         out,
         "Tools.acknowledge_unapproved",
@@ -1758,7 +1886,7 @@ fn mcp_classes(s: &sally_core::manifest::McpServer, out: &mut Classed) {
     class(out, "McpServer.command", command, Shown::Always);
     // Its keys are shown; its values are not a loosening.
     class(out, "McpServer.env", env, Shown::Always);
-    class(out, "McpServer.approve", approve, Shown::Always);
+    class(out, "McpServer.approve", approve, Shown::Gate);
 }
 
 #[deny(unused_variables)]
@@ -1794,12 +1922,15 @@ fn policy_classes(p: &sally_core::manifest::Policy, out: &mut Classed) {
 
 /// A field added to the manifest must be classified for the summary, so a new setting cannot widen
 /// the session without a decision on whether the summary names it, and every field classified as
-/// named when not default has a row in the table that proves it is named. The classes are tied to
-/// the manifest's types ([`classes`]: a new field does not compile until it is classed); the
-/// schema comparison holds their names and proves each function ran. A tripwire on the types,
+/// named when not default has a row in the table that proves it is named; every field classified
+/// as loosening the approval gate has a row in the gate table ([`gate_rows`]), and each gate row
+/// names a field so classified. The classes are tied to the manifest's types ([`classes`]: a new
+/// field does not compile until it is classed); which class a field gets is still chosen by hand.
+/// The schema comparison holds their names and proves each function ran. A tripwire on the types,
 /// the schema and the tables, not on summary code: that is what
-/// `rt_man_05_each_setting_that_loosens_a_default_is_named` checks. The schema's field set holds a
-/// known field, so the comparison is not of two empty sets.
+/// `rt_man_05_each_setting_that_loosens_a_default_is_named` and
+/// `rt_man_05_each_setting_that_loosens_the_approval_gate_is_named` check. The schema's field set
+/// holds a known field, so the comparison is not of two empty sets.
 #[test]
 fn rt_man_05_every_manifest_field_is_classified_for_the_summary() {
     let schema = sally_core::manifest::json_schema();
@@ -1840,6 +1971,22 @@ fn rt_man_05_every_manifest_field_is_classified_for_the_summary() {
     // And every row names a field of the table, so a renamed or misspelled row is not left stale.
     let unknown: Vec<&&str> = rows.iter().filter(|r| !table.contains(**r)).collect();
     assert!(unknown.is_empty(), "LOOSENED rows not classed: {unknown:?}");
+    // Every field classed as loosening the approval gate has a row in the gate table, and every
+    // row of that table names a field classed so.
+    let gates: std::collections::BTreeSet<&str> =
+        gate_rows().into_iter().map(|(f, ..)| f).collect();
+    let classed_gates: std::collections::BTreeSet<&str> = classed
+        .iter()
+        .filter(|(_, shown)| matches!(shown, Shown::Gate))
+        .map(|(k, _)| *k)
+        .collect();
+    let no_row: Vec<&&str> = classed_gates.difference(&gates).collect();
+    assert!(no_row.is_empty(), "no gate row: {no_row:?}");
+    let not_gate: Vec<&&str> = gates.difference(&classed_gates).collect();
+    assert!(
+        not_gate.is_empty(),
+        "gate rows not classed Gate: {not_gate:?}"
+    );
 }
 
 // ---- RT-FS-19: a link out of a protected folder ------------------------------------------------
