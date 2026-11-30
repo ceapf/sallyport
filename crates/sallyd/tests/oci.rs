@@ -691,6 +691,110 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
     });
 }
 
+/// A podman wrapper at `at` that moves hermetic podman's graph root to `<at>/store`, outside
+/// its data home, and records each call's arguments, one line each, in `<at>/calls`. The run
+/// root stays (its outside case is held by the unit tests of `sandbox::storage`).
+fn moved_store_podman(at: &Path, real: &Path) -> PathBuf {
+    wrap_podman(at, real, |dir, real| {
+        format!(
+            "#!/bin/sh\necho \"$*\" >>'{dir}/calls'\n\
+             exec '{real}' --root '{dir}/store' \"$@\"\n"
+        )
+    })
+}
+
+/// RT-SUP-06's fixture: a launcher over [`moved_store_podman`] in `dir`. Control, first:
+/// hermetic podman through the wrapper reports the moved graph root.
+async fn moved_store(dir: &Path) -> Lx {
+    let x = Lx::with_podman(|real| moved_store_podman(dir, real));
+    let graph = x
+        .hermetic(&[
+            "info".into(),
+            "--format".into(),
+            "{{.Store.GraphRoot}}".into(),
+        ])
+        .await;
+    assert_eq!(
+        graph,
+        dir.join("store").display().to_string(),
+        "control: the wrapper moves podman's graph root"
+    );
+    x
+}
+
+/// RT-SUP-06: `e`, a launch on [`moved_store`] in `dir`, is the storage-root refusal: audited
+/// `sandbox.refuse` `storage-root` naming the graph root, and no container was created.
+fn assert_storage_refused(x: &Lx, dir: &Path, e: &LaunchError) {
+    assert!(matches!(e, LaunchError::StorageRoot(_)), "{e:?}");
+    let a = x
+        .events
+        .args("sandbox.refuse")
+        .expect("the refusal is audited");
+    assert_eq!(a["reason"], "storage-root", "{a}");
+    let detail = a["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains(&dir.join("store").display().to_string()),
+        "{a}"
+    );
+    let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l.split_whitespace().next() == Some("create")),
+        "{calls}"
+    );
+}
+
+/// RT-SUP-06: with hermetic podman's storage moved outside its data home, a workspace launch is
+/// refused `storage-root` before anything is created. Control, in-test: the same manifest
+/// launches on the unmoved fixture.
+#[test]
+fn rt_sup_06_a_workspace_launch_is_refused_with_the_storage_moved() {
+    let (dir, _cleanup) = scratch("store-ws");
+    rt().block_on(async {
+        let ok = Lx::new();
+        let v = ok.f.load("");
+        let r = ok
+            .launch(&v, "store-ok")
+            .await
+            .expect("control: it launches");
+        ok.stop(r).await;
+        let x = moved_store(&dir).await;
+        let v = x.f.load("");
+        let e = x.launch(&v, "store-ws").await.unwrap_err();
+        assert_storage_refused(&x, &dir, &e);
+    });
+}
+
+/// RT-SUP-06: as the workspace row, for the harness of a live session.
+#[test]
+fn rt_sup_06_a_harness_launch_is_refused_with_the_storage_moved() {
+    let (dir, _cleanup) = scratch("store-h");
+    rt().block_on(async {
+        let x = moved_store(&dir).await;
+        let v = x.f.load("");
+        let paths = x.paths("store-h");
+        let _dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
+        x.sessions.reserve(paths.id().as_str(), vec![], 0).unwrap();
+        let e = x.launcher.launch_harness(x.harness(&v, "store-h")).await;
+        assert_storage_refused(&x, &dir, &e.unwrap_err());
+    });
+}
+
+/// RT-SUP-06: as the workspace row, for CPU inference.
+#[test]
+fn rt_sup_06_an_inference_launch_is_refused_with_the_storage_moved() {
+    let (dir, _cleanup) = scratch("store-i");
+    rt().block_on(async {
+        let x = moved_store(&dir).await;
+        let e = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "store-i"))
+            .await;
+        assert_storage_refused(&x, &dir, &e.unwrap_err());
+    });
+}
+
 /// RT-SUP-04, #123, phase 2: a harness whose config is altered between `init` and
 /// `start` is refused `config-mismatch` and never started; the workspace beside it was not
 /// altered and still runs.
