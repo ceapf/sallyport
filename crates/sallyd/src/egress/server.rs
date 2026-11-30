@@ -527,7 +527,8 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             Box::pin(self.intercept(client, c, tls, upstream, used)).await;
             return;
         }
-        let totals = self.splice(client, upstream, &c.auth, &c.rest).await;
+        let rest = std::mem::take(&mut c.rest);
+        let totals = self.splice(client, upstream, &c.auth, rest).await;
         // TODO(#49): log a close entry that could not be written.
         let _ = self.close_with(&c.auth, Some(used), totals, None).await;
     }

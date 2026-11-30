@@ -1461,8 +1461,8 @@ sallyport/
     `egress.allow` and an in-tunnel `egress.request` are no longer started, and one already
     being written when the latch set has no effect after it, so nothing more is looked up,
     dialled or forwarded (an open intercepted tunnel ends `error` at its next request; an open
-    spliced tunnel runs on to its end; a spliced tunnel whose hello has not passed forwards
-    nothing and ends `error`). Not reported beyond the log (#342).
+    spliced tunnel runs on to its end; a spliced tunnel whose hello passes after the latch set
+    forwards nothing and ends `error`). Not reported beyond the log (#342).
   - `egress.allow` (decision `allow`), before the first dial and the `200`: `{host, port,
     addresses, intercept}` — the addresses that passed the filter, at most 16, in the order they
     are tried; `intercept` is true for a grant host (Task 9a-2).
@@ -1509,7 +1509,9 @@ sallyport/
     reply bytes, no TLS alert and no drain: `egress.deny` `{reason, host, port, server_name}`
     for `server-name-mismatch` (the name as rustls read it, lower-cased, a plain arg; `null`
     when there is none or it is an IP address), `egress.deny` `{reason, host, port,
-    hello_bytes}` for `not-tls` (also a stream that ended or failed after one byte or more),
+    hello_bytes}` for `not-tls` (also a client hello rustls refuses to read, such as one
+    without a signature algorithms extension or with a malformed server name, and a stream that
+    ended or failed after one byte or more),
     `egress.limit` `{reason, host, port, hello_bytes}` for `hello-too-large` and
     `hello-timeout`; never the hello's bytes or rustls's error text. Then both sides are closed
     and `egress.close` is written (`connected: true`, no bytes counted). A client that ends

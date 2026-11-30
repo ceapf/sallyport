@@ -79,10 +79,16 @@ type Ends = Arc<Mutex<Vec<tokio::task::JoinHandle<Vec<u8>>>>>;
 struct FakeDialer {
     refuse: Vec<IpAddr>,
     hang: Vec<IpAddr>,
+    /// Connected, but the far end takes [`STALL_BYTES`] and then never reads (kept open here).
+    stall: Vec<IpAddr>,
+    stalled: Mutex<Vec<DuplexStream>>,
     dials: Arc<Mutex<Vec<SocketAddr>>>,
     seen: Seen,
     ends: Ends,
 }
+
+/// What a stalled upstream takes before it stops reading.
+const STALL_BYTES: usize = 16;
 
 impl Dialer for FakeDialer {
     type Stream = DuplexStream;
@@ -93,6 +99,11 @@ impl Dialer for FakeDialer {
         }
         if self.refuse.contains(&to.ip()) {
             return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        if self.stall.contains(&to.ip()) {
+            let (near, far) = duplex(STALL_BYTES);
+            self.stalled.lock().unwrap().push(far);
+            return Ok(near);
         }
         let (near, far) = duplex(64 * 1024);
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -227,6 +238,8 @@ struct Setup {
     host: FakeHost,
     sink: Sink,
     max: usize,
+    /// The head time limit (the first read of a spliced tunnel has the same).
+    head: Duration,
     grants: Vec<String>,
     interception: Option<Interception>,
 }
@@ -241,6 +254,7 @@ impl Default for Setup {
             host: FakeHost::owning(vec![]),
             sink: Sink::default(),
             max: 8,
+            head: HEAD_TIMEOUT,
             grants: vec![],
             interception: None,
         }
@@ -272,7 +286,10 @@ impl Setup {
             audit: Arc::clone(&sink) as Arc<dyn AuditSink>,
             session: "s-1".into(),
             level: AuditLevel::default(),
-            limits: Limits::new(self.max),
+            limits: Limits {
+                head: self.head,
+                ..Limits::new(self.max)
+            },
             interception: self.interception,
         }));
         Rig {
@@ -423,6 +440,9 @@ async fn rt_net_13_a_spliced_tunnel_forwards_only_a_hello_naming_its_host() {
 struct Scripted {
     reads: std::collections::VecDeque<io::Result<Vec<u8>>>,
     written: Arc<Mutex<Vec<u8>>>,
+    /// The end of the stream was read once; a later read fails loudly, so a loop that spins on
+    /// reads fails at once instead of hanging.
+    ended: bool,
 }
 
 impl AsyncRead for Scripted {
@@ -438,7 +458,11 @@ impl AsyncRead for Scripted {
                 Ok(())
             }
             Some(Err(e)) => Err(e),
-            None => Ok(()),
+            None if self.ended => Err(io::Error::other("read after the end of the stream")),
+            None => {
+                self.ended = true;
+                Ok(())
+            }
         })
     }
 }
@@ -475,6 +499,7 @@ async fn serve_scripted(rig: &Rig, after: Vec<io::Result<Vec<u8>>>) -> Vec<u8> {
     let client = Scripted {
         reads,
         written: Arc::clone(&written),
+        ended: false,
     };
     rig.proxy.serve(client).await;
     written.lock().unwrap().clone()
@@ -662,6 +687,127 @@ async fn a_refused_hello_whose_entry_fails_closes_with_error() {
         assert_eq!(rig.received().await, vec![Vec::<u8>::new()]);
         assert_eq!(rig.sink.args("egress.close")["end"], end, "{fail_on:?}");
     }
+}
+
+/// Part of a hello, then the end of the stream: a refusal (`not-tls`), not a quiet close, and
+/// at once: the head limit here is short, so a read loop that waited on would end
+/// `hello-timeout` instead.
+#[tokio::test]
+async fn half_a_hello_then_the_end_is_not_tls() {
+    let rig = Setup {
+        head: Duration::from_millis(500),
+        ..Setup::default()
+    }
+    .rig();
+    let hello = client_hello("a.mock.test");
+    let half = hello.get(..hello.len() / 2).unwrap();
+    let got = rig
+        .send_raw(&[connect("a.mock.test:443").as_slice(), half].concat())
+        .await;
+    assert_eq!(got, ESTABLISHED);
+    assert_eq!(rig.received().await, vec![Vec::<u8>::new()]);
+    assert_eq!(
+        rig.sink.args("egress.deny"),
+        json!({"reason": "not-tls", "host": "a.mock.test", "port": 443,
+               "hello_bytes": half.len()})
+    );
+    assert_eq!(rig.sink.args("egress.close")["end"], "refused");
+}
+
+/// Bytes sent after a hello that passes, in the same write, go on as sent: nothing after the
+/// hello is inspected, and every byte is counted.
+#[tokio::test]
+async fn bytes_after_a_passing_hello_are_forwarded_as_sent() {
+    let rig = Setup::default().rig();
+    let sent = [client_hello("a.mock.test"), b"tail".to_vec()].concat();
+    let got = rig
+        .send_raw(&[connect("a.mock.test:443"), sent.clone()].concat())
+        .await;
+    assert_eq!(got, established(&sent));
+    assert_eq!(rig.received().await, vec![sent.clone()]);
+    assert_eq!(rig.sink.args("egress.close")["bytes_up"], sent.len());
+}
+
+/// An upstream that stops reading while the hello is forwarded: the tunnel ends `error` after
+/// the reply time limit, and the close counts the bytes the upstream did take.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_upstream_is_counted_for_what_it_took() {
+    let rig = Setup {
+        dialer: FakeDialer {
+            stall: vec![public(1)],
+            ..FakeDialer::default()
+        },
+        ..Setup::default()
+    }
+    .rig();
+    let req = [connect("a.mock.test:443"), client_hello("a.mock.test")].concat();
+    assert_eq!(rig.send_raw(&req).await, ESTABLISHED);
+    let close = rig.sink.args("egress.close");
+    assert_eq!(close["end"], "error", "{close}");
+    assert_eq!(close["bytes_up"], STALL_BYTES, "{close}");
+    assert_eq!(close["bytes_down"], 0, "{close}");
+}
+
+/// SI-4: a refused hello's entry is written before the client sees the tunnel close. Control
+/// in-test: once the held append is released, the client does see the end.
+#[tokio::test]
+async fn the_refusal_is_written_before_the_client_sees_the_close() {
+    let rig = Setup {
+        sink: Sink {
+            hold_on: Some("egress.deny"),
+            ..Sink::default()
+        },
+        ..Setup::default()
+    }
+    .rig();
+    let (mut client, server) = duplex(MAX_HEAD * 4);
+    let proxy = Arc::clone(&rig.proxy);
+    let task = tokio::spawn(async move { proxy.serve(server).await });
+    client
+        .write_all(&[connect("a.mock.test:443"), b"ping".to_vec()].concat())
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    let mut ok = vec![0u8; ESTABLISHED.len()];
+    client.read_exact(&mut ok).await.unwrap();
+    let held = &rig.sink.held;
+    spin_until("the deny held", || held.load(Ordering::SeqCst) == 1).await;
+    let mut byte = [0u8; 1];
+    let early = tokio::time::timeout(Duration::from_millis(200), client.read(&mut byte)).await;
+    assert!(early.is_err(), "the client saw the close first: {early:?}");
+    rig.sink.release();
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).await.unwrap();
+    task.await.unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(rig.sink.args("egress.close")["end"], "refused");
+}
+
+/// A stop while the tunnel waits for the rest of its hello: `session-stopped`, no refusal
+/// entry, nothing forwarded.
+#[tokio::test]
+async fn a_stop_during_the_first_read_forwards_nothing() {
+    let rig = Setup::default().rig();
+    let hello = client_hello("a.mock.test");
+    let half = hello.get(..hello.len() / 2).unwrap();
+    let (mut client, server) = duplex(MAX_HEAD * 4);
+    let proxy = Arc::clone(&rig.proxy);
+    let task = tokio::spawn(async move { proxy.serve(server).await });
+    client
+        .write_all(&[connect("a.mock.test:443").as_slice(), half].concat())
+        .await
+        .unwrap();
+    let mut ok = vec![0u8; ESTABLISHED.len()];
+    client.read_exact(&mut ok).await.unwrap();
+    rig.proxy.stop();
+    task.await.unwrap();
+    assert_eq!(rig.received().await, vec![Vec::<u8>::new()]);
+    assert_eq!(
+        rig.sink.events(),
+        ["egress.resolve", "egress.allow", "egress.close"]
+    );
+    assert_eq!(rig.sink.args("egress.close")["end"], "session-stopped");
+    assert_eq!(rig.sink.args("egress.close")["bytes_up"], 0);
 }
 
 /// RT-SEC-15 for the hello's name: a server name holding a live session's value is masked in
@@ -1162,9 +1308,14 @@ async fn stopping_ends_checks_without_a_reply_and_tunnels_with_session_stopped()
     let (mut open, server) = duplex(4096);
     let proxy = Arc::clone(&rig.proxy);
     let tunnel = tokio::spawn(async move { proxy.serve(server).await });
-    open.write_all(&connect("a.mock.test:443")).await.unwrap();
-    let mut ok = vec![0u8; ESTABLISHED.len()];
+    // An open tunnel: its hello passed and came back, so the stop ends the copy.
+    let hello = client_hello("a.mock.test");
+    open.write_all(&[connect("a.mock.test:443"), hello.clone()].concat())
+        .await
+        .unwrap();
+    let mut ok = vec![0u8; ESTABLISHED.len() + hello.len()];
     open.read_exact(&mut ok).await.unwrap();
+    assert_eq!(ok, established(&hello));
     let (mut waiting, server) = duplex(4096);
     let proxy = Arc::clone(&rig.proxy);
     let check = tokio::spawn(async move { proxy.serve(server).await });
@@ -1179,6 +1330,7 @@ async fn stopping_ends_checks_without_a_reply_and_tunnels_with_session_stopped()
         rig.sink.args("egress.close")["end"],
         json!("session-stopped")
     );
+    assert_eq!(rig.sink.args("egress.close")["bytes_up"], hello.len());
     assert_eq!(
         rig.sink.events(),
         ["egress.resolve", "egress.allow", "egress.close"]

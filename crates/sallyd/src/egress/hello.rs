@@ -8,19 +8,22 @@
 //! there is no normalising of our own on either side, and the bytes go on as sent. Only the
 //! first client hello is read: what follows it is not inspected.
 //!
-//! This module decides; `server.rs` does the I/O and the time limit.
+//! This module decides; `server/splice.rs` does the I/O and the time limit.
+#![deny(clippy::indexing_slicing)]
 
 use rustls::server::Acceptor;
 
 /// The most bytes read after the `CONNECT` head (the bytes sent with it included) before the
-/// client hello must be complete: one TLS record's payload.
+/// client hello must be complete: 16 KiB on the wire, record headers included.
 pub const MAX_HELLO: usize = 16 * 1024;
 
 /// Why a spliced tunnel's first bytes were refused. Each ends the tunnel after its `200`, with
 /// no reply bytes; none is a [`Reason`](super::policy::Reason) (those are answered).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
-    /// Not a TLS client hello (or the stream ended before one was complete).
+    /// Not a TLS client hello, or one rustls refuses to read (for example without a signature
+    /// algorithms extension, or with a malformed server name); also a stream that ended or
+    /// failed after part of one.
     NotTls,
     /// A client hello whose server name is another host, an IP address (`None`) or missing
     /// (`None`).
@@ -53,6 +56,7 @@ impl Refused {
 
 /// What the bytes so far decide.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub enum Verdict {
     /// No complete client hello yet, and room for more.
     More,
@@ -119,7 +123,6 @@ fn named(server_name: Option<&str>, host: &str) -> Verdict {
 }
 
 /// The whole check over `bytes` fed in one piece: the fuzz target's and the tests' entry.
-#[must_use]
 pub fn check(bytes: &[u8], host: &str) -> Verdict {
     Check::start().feed(bytes, host)
 }

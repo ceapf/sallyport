@@ -352,8 +352,8 @@ Injection happens **only inside TLS the proxy terminates** (`ARCHITECTURE.md §7
 grant host the proxy presents a leaf from a per-session, name-constrained CA, injects, and
 re-originates TLS to the verified upstream. Allowed hosts without a grant are spliced untouched,
 once the tunnel's first bytes are a TLS client hello naming the `CONNECT` host; anything else
-ends the tunnel with an audited refusal (decision D15: only TLS passes the proxy in v1, on any
-port). Every plain-HTTP request, to a grant host or any other, is refused 405
+ends the tunnel with an audited refusal (decision D15: only TLS-opened tunnels pass the proxy in
+v1, on any port; what follows the hello is not inspected). Every plain-HTTP request, to a grant host or any other, is refused 405
 `plain-http-unsupported` before policy (Task 8); credentials never travel over upstream plaintext.
 
 The host must have its own **exact** rule in `network.allow` (a matching `*.github.com` or `*`

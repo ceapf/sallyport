@@ -108,7 +108,7 @@ driver, egress/token proxy, approvals) switch to `/model opus`.
 Container images are published as `ghcr.io/<owner>/sallyport-*`, where `<owner>` is the GitHub
 account that owns this repository, and are referenced by digest only (SI-11).
 
-## D15. Only TLS passes the proxy in v1, on any port
+## D15. Only TLS-opened tunnels pass the proxy in v1, on any port
 
 A `CONNECT` to an allowed host without a secret grant is spliced, and a spliced tunnel forwards
 nothing until its first bytes are a complete TLS client hello whose server name equals the
@@ -117,13 +117,15 @@ refusal. This holds on every port a rule allows, 80 included; a grant host is in
 speaks TLS to the proxy anyway.
 
 What it costs: no plain HTTP, SSH, STARTTLS or any protocol where the server speaks first, on any
-port; no client that sends no server name or an IP address as its name; no encrypted client hello
-whose outer name is not the `CONNECT` host.
+port; no client that sends no server name or an IP address as its name; no client hello rustls
+refuses to read (for example one without a signature algorithms extension); no encrypted client
+hello whose outer name is not the `CONNECT` host.
 
 What it controls: the first client hello only, as rustls reads it. What follows it in the tunnel
-is not inspected (a second hello after a retry request, the HTTP `Host` inside TLS), and an
-upstream that cooperates with the sandbox is outside it. The proxy does not verify a spliced
-tunnel's upstream: confidentiality there rests on the sandbox's own TLS client.
+is not inspected: a second hello after a retry request, the HTTP `Host` inside TLS, and another
+protocol's bytes sent after a hello naming the host, which reach an upstream that tolerates a
+malformed prefix. The proxy does not verify a spliced tunnel's upstream: confidentiality there
+rests on the sandbox's own TLS client.
 
 ---
 
