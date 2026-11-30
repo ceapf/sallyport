@@ -157,7 +157,7 @@ impl Launcher {
     }
 }
 
-/// `podman rm` of `container`, with its anonymous volumes, stopping it at once.
+/// `podman rm` of `container`, with its anonymous volumes (RT-SUP-05), stopping it at once.
 pub(super) fn rm_args(container: &str) -> [OsString; 6] {
     [
         "rm".into(),
@@ -209,8 +209,8 @@ mod tests {
 
     use super::*;
 
-    /// Security review: a removal takes the container's anonymous volumes with it, and stops it
-    /// at once.
+    /// RT-SUP-05: a removal takes the container's anonymous volumes with it, and stops it at
+    /// once.
     #[test]
     fn a_removal_takes_the_volumes_and_waits_for_nothing() {
         let got: Vec<String> = rm_args("sp-ws-x")

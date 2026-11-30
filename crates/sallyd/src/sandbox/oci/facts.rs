@@ -1,7 +1,7 @@
 //! What the verifier needs besides the intent, read through hermetic podman at launch time and
 //! checked here (the checks are decisions, so they are pure and in the
 //! mutation scope): the container's own directories, podman's `.Config.Timeout` (the conmon
-//! backstop, #92) and its `.Config.Healthcheck` (security review) from
+//! backstop, #92) and its `.Config.Healthcheck` (RT-SUP-05) from
 //! `podman inspect`, and the image's `Config`.
 
 use serde::Deserialize;
@@ -239,7 +239,7 @@ mod tests {
         ContainerPaths::parse(v.to_string().as_bytes(), &id())
     }
 
-    /// Security review: podman's record of the health check is read whole, whatever its shape
+    /// RT-SUP-05: podman's record of the health check is read whole, whatever its shape
     /// (the verifier judges it); no key at all refuses as `inspect`.
     #[test]
     fn the_health_check_record_is_read_whole_and_required() {
@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(with_health(None).unwrap_err().field, "inspect");
     }
 
-    /// Security review: only the form the argv's `--no-healthcheck` gives is the disabled
+    /// RT-SUP-05: only the form the argv's `--no-healthcheck` gives is the disabled
     /// health check; anything else, including that form with more in it, is not.
     #[test]
     fn only_the_recorded_disabled_form_is_a_disabled_health_check() {

@@ -70,7 +70,8 @@ const BARE_FLAGS: [&str; 5] = [
 /// repeat too, once per kind: `Seen::note` counts them before this list is read.
 const REPEATABLE: [&str; 2] = ["-v", "--env"];
 /// Options every role must carry exactly once (`--security-opt` and `--ulimit` are counted per
-/// kind in [`require`]).
+/// kind in [`require`]). `--image-volume` and `--no-healthcheck` keep image metadata from acting
+/// on the host (RT-SUP-05).
 const REQUIRED: [&str; 21] = [
     "--rm",
     "--workdir",
