@@ -431,8 +431,27 @@ fn volumes_of(id: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether volume `name` exists: `podman volume exists` exits 0 when it does and 1 when it does
+/// not; any other status is podman failing, which panics rather than reading as absent.
 fn volume_exists(name: &str) -> bool {
-    podman(&["volume", "exists", name]).status.success()
+    let out = podman(&["volume", "exists", name]);
+    match out.status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        _ => panic!(
+            "podman volume exists {name:?}: {} ({})",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// The volume probe of RT-SUP-05 counts a podman error (exit 125 for an empty name) as neither
+/// present nor absent: it fails, so an absence check never passes on a failed probe.
+#[test]
+#[should_panic(expected = "podman volume exists")]
+fn the_volume_probe_fails_on_a_podman_error() {
+    volume_exists("");
 }
 
 /// Whether a unit of the user's service manager has a name that starts with container `id`. A
