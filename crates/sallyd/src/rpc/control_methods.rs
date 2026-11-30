@@ -526,7 +526,9 @@ impl<S: SessionSet> Control<S> {
     /// A launch of session `sid` whose task ended without a result: the launcher's own
     /// `sandbox.refuse` is written later by the cleanup its launch guard hands it to, and may
     /// never be (no runtime, a refused append), so this `session.refuse`, written before the
-    /// reply, is the refusal's own.
+    /// reply, is the refusal's own. It and the reply say `launch-lost` with the error's fixed
+    /// text, never the panic message: that is shown only in the launcher's entry, masked
+    /// before any cut, while this detail is escaped and cut before the writer could mask it.
     async fn lost(&self, sid: SessionId, client: Client) -> Done {
         let id = sid.as_str().to_owned();
         let e = LaunchError::Lost(sid);

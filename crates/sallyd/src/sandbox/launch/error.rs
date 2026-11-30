@@ -121,8 +121,11 @@ pub enum LaunchError {
     #[error("internal: {0}")]
     Internal(String),
     /// The launch task of this session ended without a result (it panicked, or was cancelled at
-    /// shutdown). The one launch error with no `sandbox.refuse` of its own: whoever reports it
-    /// writes the entry.
+    /// shutdown): reason `launch-lost`, so it never reads as an ordinary failed start. Its text
+    /// is fixed: the caller and a control client never see the panic message. The launcher's
+    /// own `sandbox.refuse` for it is written by the cleanup the task's guard hands it to, with
+    /// the panic message as its detail, masked before any cut; its caller writes an entry of
+    /// its own too, as that one may never be written.
     /// TODO(#135): an inference launch's id is an instance's, not a session's; carry the
     /// subject.
     #[error("the launch task ended without a result")]
@@ -204,7 +207,7 @@ impl LaunchError {
             Self::Command { .. } => "podman",
             Self::Audit(_) | Self::Unaudited { .. } => "audit",
             Self::Internal(_) => "internal",
-            Self::Lost(_) => "start-failed",
+            Self::Lost(_) => "launch-lost",
             Self::Egress(EgressError::Listener(_)) => "egress-listener",
             Self::Egress(EgressError::Roots(_)) => "trust-roots",
             Self::Egress(EgressError::Ca(_) | EgressError::Files(_)) => "session-ca",
@@ -488,9 +491,9 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_launch_is_start_failed_with_a_fixed_detail() {
+    fn a_lost_launch_is_launch_lost_with_a_fixed_detail() {
         let e = LaunchError::Lost(sid());
-        assert_eq!(e.reason(), "start-failed");
+        assert_eq!(e.reason(), "launch-lost");
         assert_eq!(e.detail(), "the launch task ended without a result");
     }
 

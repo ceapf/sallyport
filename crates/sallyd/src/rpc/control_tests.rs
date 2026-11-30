@@ -1051,13 +1051,13 @@ async fn a_lost_launch_is_refused_with_its_own_entry() {
         .call("sessions.create", json!({"manifest": MANIFEST}))
         .await;
     let detail = "the launch task ended without a result";
-    assert_eq!(reason(&r), "start-failed");
+    assert_eq!(reason(&r), "launch-lost");
     assert_eq!(r["error"]["code"], json!(REFUSED));
     assert_eq!(r["error"]["data"]["detail"], json!(detail));
     assert_eq!(f.events(), ["rpc.request", "session.refuse"]);
     assert_eq!(
         f.sink.last("session.refuse"),
-        json!({"method": "sessions.create", "id": "s-7", "reason": "start-failed",
+        json!({"method": "sessions.create", "id": "s-7", "reason": "launch-lost",
                "detail": detail, "client": client()})
     );
     let r = w.call("sessions.list", json!({})).await;
