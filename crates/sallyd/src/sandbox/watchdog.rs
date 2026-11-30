@@ -1,5 +1,6 @@
-//! A session's watchdog: the disk tasks (#14; maintainer design after the 6c-1 reviews) when the
-//! sandbox can write to the host disk, and the cgroup observer for every session.
+//! A session's watchdog, for every session: the cgroup observer, the floor (#14; maintainer
+//! design after the 6c-1 reviews; the audit log's filesystem is watched for every session,
+//! RT-AG-09), and the stage task when the session has stage areas.
 //!
 //! - **Observer** (#27): every [`EVENTS_POLL`] it re-reads the container cgroup's
 //!   `pids.events` and `memory.events` (`cgroup.rs`) and audits `session.resource_limit` for each
@@ -13,7 +14,8 @@
 //!   it is contained, not audited.
 //!
 //! - **Floor** (the hard guarantee, `disk.rs`): every [`FLOOR_POLL`] it reads the free space of
-//!   every filesystem the sandbox can write to and kills the session when one is below the floor.
+//!   every filesystem the sandbox can write to, and of the audit log's, and kills the session
+//!   when one is below the floor.
 //!   It never waits for a walk, the walk permit or the exec gate, so another session's slow tree
 //!   cannot delay it.
 //! - **Stage** (`runtime.stage_size`, a soft limit): it has no periodic walk. The floor task tracks
@@ -121,9 +123,9 @@ pub(super) struct WatchPlan {
     pub stage: Option<(StageWatch, u64)>,
 }
 
-/// Prepares the watchdog of a launch, or refuses it: every filesystem the sandbox could write to
-/// must have the floor free, plus `runtime.stage_size` on the state filesystem. `None` when the
-/// sandbox cannot write to any host filesystem. Blocking.
+/// Prepares the watchdog of a launch, or refuses it: every filesystem the sandbox could write to,
+/// and the audit log's (`audit_dir`, for every session, RT-AG-09), must have the floor free,
+/// plus `runtime.stage_size` on the state filesystem. Blocking.
 ///
 /// # Errors
 /// [`LaunchError::DiskSpace`].
@@ -132,7 +134,8 @@ pub(super) fn watch_plan(
     paths: &SessionPaths,
     scan: &LaunchScan,
     floor: &DiskFloor,
-) -> Result<Option<WatchPlan>, LaunchError> {
+    audit_dir: &std::path::Path,
+) -> Result<WatchPlan, LaunchError> {
     let stage = StageWatch::of(v, paths, scan);
     // `rw` roots are written by the sandbox, `brokered` ones by the broker's file tools: both
     // grow the host folder's filesystem.
@@ -143,11 +146,8 @@ pub(super) fn watch_plan(
         .filter(|(_, m)| matches!(m.mode, MountMode::Rw | MountMode::Brokered))
         .map(|(i, m)| (i, m.host.as_path()))
         .collect();
-    let watched =
-        watch(paths.data_root(), stage.is_some(), &written).map_err(LaunchError::DiskSpace)?;
-    if watched.is_empty() {
-        return Ok(None);
-    }
+    let watched = watch(paths.data_root(), stage.is_some(), &written, audit_dir)
+        .map_err(LaunchError::DiskSpace)?;
     let mut state_used = 0;
     for w in &watched {
         let space = w
@@ -171,10 +171,10 @@ pub(super) fn watch_plan(
             state_used = space.used;
         }
     }
-    Ok(Some(WatchPlan {
+    Ok(WatchPlan {
         watched,
         stage: stage.map(|s| (s, state_used)),
-    }))
+    })
 }
 
 /// The container cgroup's event files and the counts last audited.
@@ -206,8 +206,9 @@ impl Observed {
 /// What a launch hands its watchdog.
 #[derive(Debug)]
 pub(super) struct Watch {
-    /// The disk tasks' plan, when the sandbox can write to the host disk.
-    pub plan: Option<WatchPlan>,
+    /// The disk tasks' plan: every session has one, since the audit log's filesystem is
+    /// always watched.
+    pub plan: WatchPlan,
     /// The cgroup observer's files.
     pub observed: Observed,
 }
@@ -329,20 +330,18 @@ impl std::fmt::Debug for Watchdog {
 }
 
 impl Watchdog {
-    /// Starts the watchdog of a started session: the observer always, the disk tasks when
-    /// there is a `plan`. A panic in any task is reported to `crash` as `watchdog`.
+    /// Starts the watchdog of a started session: the observer and the floor always, the
+    /// `stage_size` walk when the plan has stage areas. A panic in any task is reported to
+    /// `crash` as `watchdog`.
     pub(super) fn spawn(
         launcher: &Arc<Launcher>,
         target: Target,
-        plan: Option<WatchPlan>,
+        plan: WatchPlan,
         observed: Observed,
         crash: &CrashReporter,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
-        let (watched, stage) = match plan {
-            Some(p) => (Some(p.watched), p.stage),
-            None => (None, None),
-        };
+        let WatchPlan { watched, stage } = plan;
         let shared = Arc::new(Shared {
             launcher: Arc::clone(launcher),
             target,
@@ -358,10 +357,13 @@ impl Watchdog {
             }),
             observed,
         });
-        let mut tasks = vec![crash.spawn("watchdog", events_task(Arc::clone(&shared)))];
-        if let Some(w) = watched {
-            tasks.push(crash.spawn("watchdog", floor_task(Arc::clone(&shared), Arc::new(w))));
-        }
+        let mut tasks = vec![
+            crash.spawn("watchdog", events_task(Arc::clone(&shared))),
+            crash.spawn(
+                "watchdog",
+                floor_task(Arc::clone(&shared), Arc::new(watched)),
+            ),
+        ];
         if shared.stage.is_some() {
             tasks.push(crash.spawn("watchdog", stage_task(Arc::clone(&shared))));
         }
@@ -647,6 +649,8 @@ fn stage_args(watch: &StageWatch, measured: Option<u64>, reason: &str) -> Value 
 }
 
 /// Kills and removes the container until it is confirmed gone.
+// TODO(#132): this ends the workspace container only. No daemon path starts a harness today;
+// before one does, a floor kill must end every writer of the session's audit entries.
 async fn kill(launcher: &Launcher, t: &Target) {
     let mut reported = false;
     loop {
@@ -752,9 +756,11 @@ mod tests {
     }
 
     /// RT-AG-09 (security review): the broker writes straight into a `brokered` mount's host
-    /// folder, so that folder's filesystem is watched by the floor; a `ro` mount is not.
+    /// folder, so that folder's filesystem is watched by the floor; a `ro` mount is not, but
+    /// the audit log's filesystem is watched for every session, so a ro-only session watches
+    /// that one.
     #[test]
-    fn brokered_mount_roots_are_watched_and_ro_ones_are_not() {
+    fn brokered_roots_are_watched_and_a_ro_only_session_watches_the_audit_log() {
         use sally_core::manifest::{HostEnv, load};
         let dir = std::env::current_dir()
             .unwrap()
@@ -766,6 +772,8 @@ mod tests {
             std::fs::create_dir_all(home.join(d)).unwrap();
         }
         let home = std::fs::canonicalize(&home).unwrap();
+        let audit = dir.join("audit");
+        std::fs::create_dir_all(&audit).unwrap();
         let env = HostEnv {
             home: home.clone(),
             other_homes: Vec::new(),
@@ -799,37 +807,42 @@ mod tests {
             min_bytes: 0,
             percent: 0,
         };
+        let labels =
+            |p: &WatchPlan| -> Vec<String> { p.watched.iter().map(|w| w.label.clone()).collect() };
         let plan = |v: &ValidatedManifest| {
             let scan = super::super::scan::scan_mounts(v, &Default::default()).unwrap();
-            watch_plan(v, &paths, &scan, &none).unwrap()
+            watch_plan(v, &paths, &scan, &none, &audit).unwrap()
         };
         let brokered = manifest(
             "    - {host: \"~/a\", guest: /workspace/a, mode: ro}\n\
              \x20   - {host: \"~/b\", guest: /workspace/b, mode: brokered}\n",
         );
-        let got = plan(&brokered).expect("a brokered mount is watched");
-        let labels: Vec<&str> = got.watched.iter().map(|w| w.label.as_str()).collect();
-        assert_eq!(labels, ["filesystem.mounts[1]"]);
+        let got = plan(&brokered);
+        assert_eq!(labels(&got), ["filesystem.mounts[1]"]);
         assert!(got.stage.is_none());
         let ro = manifest("    - {host: \"~/a\", guest: /workspace/a, mode: ro}\n");
-        assert!(plan(&ro).is_none(), "a ro mount is not writable");
+        let got = plan(&ro);
+        assert_eq!(labels(&got), ["audit"], "a ro mount is not writable");
+        assert!(got.stage.is_none());
         // Deny: under a floor no filesystem has free, the brokered mount's refuses the launch,
-        // and a ro-only session still has nothing to watch.
+        // and a ro-only session's audit filesystem refuses it.
         let full = DiskFloor {
             min_bytes: u64::MAX,
             percent: 0,
         };
-        let refused = |v: &ValidatedManifest| {
+        let refused = |v: &ValidatedManifest, label: &str| {
             let scan = super::super::scan::scan_mounts(v, &Default::default()).unwrap();
-            watch_plan(v, &paths, &scan, &full)
-        };
-        match refused(&brokered) {
-            Err(LaunchError::DiskSpace(msg)) => {
-                assert!(msg.starts_with("filesystem.mounts[1]: "), "{msg}");
+            match watch_plan(v, &paths, &scan, &full, &audit) {
+                Err(LaunchError::DiskSpace(msg)) => {
+                    // Below the floor, not a missing directory or a failed reading.
+                    assert!(msg.starts_with(&format!("{label}: ")), "{msg}");
+                    assert!(msg.contains(" free, the launch needs "), "{msg}");
+                }
+                other => panic!("{:?}", other.map(|p| labels(&p))),
             }
-            other => panic!("{:?}", other.map(|p| p.is_some())),
-        }
-        assert!(refused(&ro).unwrap().is_none());
+        };
+        refused(&brokered, "filesystem.mounts[1]");
+        refused(&ro, "audit");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

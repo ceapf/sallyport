@@ -10,6 +10,7 @@
 //! the wrapper re-runs it once and exits 6 if it still cannot run. Outside the wrapper it fails.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::os::unix::fs::MetadataExt as _;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -301,6 +302,97 @@ fn a_launch_below_the_configured_floor_is_refused() {
         ));
         let e = x.launch(&v, "below-floor").await.unwrap_err();
         assert!(matches!(e, LaunchError::DiskSpace(_)), "{e}");
+        assert_eq!(x.events.list(), ["sandbox.refuse"]);
+        assert_eq!(
+            x.events.args("sandbox.refuse").unwrap()["reason"],
+            "disk-floor"
+        );
+    });
+}
+
+/// A session that writes no host folder: one `ro` mount, so no staged area, no `rw` or
+/// `brokered` root and no `.git` overlay. Its only watched filesystem is the audit log's.
+fn writes_no_host_folder() -> String {
+    mounts(&[mount("~/code/myproject", "/workspace/p", "ro")])
+}
+
+/// The audit log's filesystem is held to the floor for every session, whatever its mounts: a
+/// session that writes no host folder is killed when that filesystem crosses the floor.
+/// The host crosses it, with one file in the directory the launcher was told holds the audit
+/// log (this fixture's audit sink is in memory): the floor reads the filesystem's own
+/// accounting whoever writes, and no session can grow the log by hundreds of MiB within the
+/// rates its sockets admit in a test's time. Control, first, in-test: the session runs past
+/// several floor readings with nothing audited. The label `audit` is the proof that the audit
+/// log's entry, not a state or mount entry, killed it.
+#[test]
+fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesystem_crosses_the_floor()
+ {
+    let Some(_serial) = floor_serial(
+        "rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesystem_crosses_the_floor",
+    ) else {
+        return;
+    };
+    rt().block_on(async {
+        let margin = 512 * MIB;
+        let (floor, x) = floor_and_launcher(margin);
+        let v = x.f.load(&writes_no_host_folder());
+        let r = x.launch(&v, "audit-fill").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(exists(r.container()), "control: the session runs");
+        assert!(
+            x.events.args("session.resource_limit").is_none(),
+            "control: nothing crossed the floor yet"
+        );
+        let fill = x.audit_dir.join("fill");
+        let _fill_guard = RemoveFile(fill.clone());
+        let file = std::fs::File::create(&fill).unwrap();
+        rustix::fs::fallocate(
+            &file,
+            rustix::fs::FallocateFlags::empty(),
+            0,
+            margin + 64 * MIB,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&fill).unwrap().dev(),
+            std::fs::metadata(&x.audit_dir).unwrap().dev(),
+            "fill: on the audit directory's filesystem"
+        );
+        assert!(free_now() < floor, "fill: the floor is crossed");
+        assert!(gone_within(r.container(), Duration::from_secs(20)).await);
+        let a = x.events.args("session.resource_limit").expect("audited");
+        assert_eq!(a["reason"], "disk-floor", "{a}");
+        assert_eq!(a["filesystem"], "audit", "{a}");
+        assert!(
+            a["free"].as_u64().unwrap() < a["floor"].as_u64().unwrap(),
+            "{a}"
+        );
+        x.stop(r).await;
+    });
+}
+
+/// A session that writes no host folder is refused at launch when the audit log's filesystem
+/// is below the floor. Control: return value, by the launch of the same manifest in
+/// `rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesystem_crosses_the_floor`.
+/// 1 TiB away from admission, so no disk-free lock is needed.
+#[test]
+fn a_launch_that_writes_no_host_folder_is_refused_below_the_floor_on_the_audit_filesystem() {
+    let _serial = serial();
+    rt().block_on(async {
+        let x = Lx::with_floor(DiskFloor {
+            min_bytes: free_now().saturating_add(1 << 40),
+            percent: 0,
+        });
+        let v = x.f.load(&writes_no_host_folder());
+        let e = x.launch(&v, "audit-below").await.unwrap_err();
+        match &e {
+            LaunchError::DiskSpace(msg) => {
+                // Below the floor, not a missing directory or a failed reading.
+                assert!(msg.starts_with("audit: "), "{msg}");
+                assert!(msg.contains(" free, the launch needs "), "{msg}");
+            }
+            other => panic!("{other}"),
+        }
         assert_eq!(x.events.list(), ["sandbox.refuse"]);
         assert_eq!(
             x.events.args("sandbox.refuse").unwrap()["reason"],

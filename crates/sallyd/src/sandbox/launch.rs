@@ -158,8 +158,8 @@ pub struct Running {
     name: String,
     paths: SessionPaths,
     level: AuditLevel,
-    /// The watchdog (the cgroup observer, and the disk tasks if the sandbox can write to the
-    /// host disk), set once the launch returns; stopped on drop.
+    /// The watchdog (the cgroup observer, the floor, and the stage task when there are stage
+    /// areas), set once the launch returns; stopped on drop.
     watchdog: Option<Watchdog>,
     /// The egress listener (`network.mode: proxy`); aborted on drop.
     egress: Option<EgressHandle>,
@@ -342,6 +342,9 @@ pub struct LauncherParts {
     /// Sallyport's data root, `~/.local/share/sallyport`: an inference instance's profiles go
     /// under `infer/<id>` in it.
     pub data_dir: PathBuf,
+    /// The audit log's directory, `Paths::audit()`: its filesystem is watched by the free-space
+    /// floor for every workspace launch (RT-AG-09).
+    pub audit_dir: PathBuf,
     /// Live sessions.
     pub sessions: Arc<Sessions>,
     /// The audit log.
@@ -382,6 +385,7 @@ pub struct Launcher {
     ids: UserIds,
     xdg_runtime_dir: PathBuf,
     data_dir: PathBuf,
+    audit_dir: PathBuf,
     sessions: Arc<Sessions>,
     audit: Arc<dyn AuditSink>,
     limits: ScanLimits,
@@ -442,6 +446,7 @@ impl Launcher {
             ids: p.ids,
             xdg_runtime_dir: p.xdg_runtime_dir,
             data_dir: p.data_dir,
+            audit_dir: p.audit_dir,
             sessions: p.sessions,
             audit: p.audit,
             limits: p.limits,
@@ -824,16 +829,15 @@ impl Launcher {
     }
 
     /// Step 2, after the shared re-check of podman and the runtime: the launch scan, then the
-    /// free-space check of every filesystem the sandbox could write to (`disk.rs`).
-    async fn scan(
-        &self,
-        req: &WorkspaceRequest,
-    ) -> Result<(LaunchScan, Option<WatchPlan>), LaunchError> {
+    /// free-space check of every filesystem the sandbox could write to and of the audit log's
+    /// (`disk.rs`).
+    async fn scan(&self, req: &WorkspaceRequest) -> Result<(LaunchScan, WatchPlan), LaunchError> {
         let (limits, floor) = (self.limits, self.disk_floor);
         let (v, paths) = (Arc::clone(&req.manifest), req.paths.clone());
+        let audit_dir = self.audit_dir.clone();
         blocking(move || {
             let scan = scan_mounts(&v, &limits)?;
-            let plan = watch_plan(&v, &paths, &scan, &floor)?;
+            let plan = watch_plan(&v, &paths, &scan, &floor, &audit_dir)?;
             Ok((scan, plan))
         })
         .await
