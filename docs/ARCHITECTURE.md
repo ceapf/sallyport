@@ -92,7 +92,7 @@ flowchart LR
 | `sallyd::infer` | Pool of at most one loaded model (v1); start/stop inference container; forward OpenAI-compatible requests over `infer.sock`; validate request JSON (allowed fields, size caps); stream back | yes |
 | `sallyd::tools` | The built-in tools as the approvals `Executor` (§4.3, Task 11): `path` (guest path → mount + canonical rel), `args`, `fs` (openat2 beneath a checked root: the host pin for `brokered`/`ro`, the workspace's own view through the container init's `/proc/<pid>/root` for `rw`/`staged`), `tag` (destructive tagger), `shell` + `exec` (`podman exec` runner; finds, limits and kills the call's processes through pidfds), `procs`, and `fetch` (`fetch_url` the URL, `fetch` the checks and the reply, `fetch_client` one exchange through the session proxy's `Connector`, §7) | **yes** |
 | `sallyd::approvals` | Queue, canonicalization, rendering sanitization, single-use IDs, timeout, flood control, notifications to UI/CLI | **yes** |
-| `sallyd::egress::{server,policy,addr,net,…}` | Accept streams from `net.sock`; parse the request head (bounded, CONNECT only in v1); policy decision; host addresses → resolve → filter → pinned connect; CONNECT splice for every allowed host without a secret grant. A grant host's tunnel is intercepted: the proxy terminates TLS with a session-CA leaf, injects the grant's header and redacts every response (`intercept`, `rewrite`, `inject`, `redact`; Tasks 9a, 9b; §7) | **yes** |
+| `sallyd::egress::{server,policy,addr,net,…}` | Accept streams from `net.sock`; parse the request head (bounded, CONNECT only in v1); policy decision; host addresses → resolve → filter → pinned connect; CONNECT splice for every allowed host without a secret grant, opened only by a client hello naming the `CONNECT` host (`hello`, `splice`). A grant host's tunnel is intercepted: the proxy terminates TLS with a session-CA leaf, injects the grant's header and redacts every response (`intercept`, `rewrite`, `inject`, `redact`; Tasks 9a, 9b; §7) | **yes** |
 | `sally-shim` (separate crate, musl static, std only) | generic relay (AMENDMENTS-01 §3.3): `--listen LOOPBACK_IP:PORT=/abs/sock` (repeatable; `127.0.0.1:3128` → `net.sock`, `127.0.0.1:8080` → `llm.sock`) with one fresh UDS connection per TCP connection, opaque bidirectional copy with fixed 16 KiB buffers, half-close propagated, a read or write error ending only its own direction (after a failed write toward the server the client's bytes are discarded for at most the linger from that write, whether it then sends on, half-closes or goes silent, so a reply in flight is not cut before the linger, #76; a client read error also ends the server-to-client direction), at most `--max-connections` (default 32, shared by all listeners; each costs two threads against the sandbox's `pids` limit) live connections, and a 30 s linger for a client that never closes, or still sends, after the server finished; a write call toward the client that gets no byte accepted within the linger fails, so a client that stops reading is cut some lingers later, the count being the kernel's, and one that reads again then gets the reply cut short and an EOF (a reset if it had sent bytes the relay never read), left to the relayed protocol's framing (#155); `--stdio /abs/sock` for stdio clients. Parses nothing, holds no policy, listens on IPv4 loopback (127/8) only (`::1` too is refused); `make shim-check` keeps it static and dependency-free | low (dumb, inside the sandbox) |
 | `sally-proto` | Shared request/response types; `ts-rs` generates TypeScript for the UI | no |
 | `sally` CLI | `doctor`, `manifest validate`, `models …`, `secrets …`, `sandbox run`, `run`, `chat`, `approvals`, `audit tail\|verify`, `sessions …` | no |
@@ -1104,8 +1104,15 @@ sequenceDiagram
     E->>E: audit egress.response {host, port, target, status, end, redacted_bytes, redacted} before the body's end goes out
     E->>E: audit egress.close {host, port, address, bytes_up, bytes_down, end, intercept, requests, statuses}
 ```
-An allowed host without a grant is spliced: after `egress.allow {…, intercept: false}` and the
-`200`, the proxy copies bytes and never sees the plaintext. Plain-HTTP requests are refused 405
+An allowed host without a grant is spliced: after `egress.allow {…, intercept: false}`, the
+dial and the `200`, the proxy forwards nothing until the client's first bytes are a complete TLS
+client hello whose server name equals the `CONNECT` host (RT-NET-13; decision D15: only TLS
+passes the proxy in v1, on any port). The name is compared as rustls reads it, case-insensitive
+and with one trailing dot dropped, and the bytes go on as sent. Then it copies bytes and never
+sees the plaintext. Only the first client hello is read: a second hello after a retry request,
+and the HTTP `Host` inside TLS, are not seen. An encrypted client hello whose outer name is the
+`CONNECT` host passes, its inner name unseen. Anything else ends the tunnel with an audited
+refusal (§7, egress audit events). Plain-HTTP requests are refused 405
 `plain-http-unsupported` before policy (Task 8), grant host or not.
 
 ### 5.4 Session start and stop
@@ -1377,8 +1384,9 @@ sallyport/
   `egress.resolve` (no lookup without it, RT-AUD-04), one lookup (5 s) of the absolute name
   `host.` (no search list), the address filter over every address (any denied address refuses
   the name; an answer of more than 64 addresses is `resolve-failed`, before duplicates are
-  dropped), at most 3 pinned addresses tried (10 s each), `200`, and a tunnel with one 16 KiB
-  buffer per direction and a 300 s idle limit shared by both directions.
+  dropped), at most 3 pinned addresses tried (10 s each), `200`, for a spliced host the first
+  read (a client hello naming the `CONNECT` host, at most 16 KiB within 10 s; below), and a
+  tunnel with one 16 KiB buffer per direction and a 300 s idle limit shared by both directions.
 - **Address filter classes** (SI-9; `egress::addr`, `egress::hostaddrs`). This is the one full
   list; other documents point here. A resolved address is refused under the first of three
   rules that matches, the `rule` its `egress.deny` records:
@@ -1453,7 +1461,8 @@ sallyport/
     `egress.allow` and an in-tunnel `egress.request` are no longer started, and one already
     being written when the latch set has no effect after it, so nothing more is looked up,
     dialled or forwarded (an open intercepted tunnel ends `error` at its next request; an open
-    spliced tunnel runs on to its end). Not reported beyond the log (#342).
+    spliced tunnel runs on to its end; a spliced tunnel whose hello has not passed forwards
+    nothing and ends `error`). Not reported beyond the log (#342).
   - `egress.allow` (decision `allow`), before the first dial and the `200`: `{host, port,
     addresses, intercept}` — the addresses that passed the filter, at most 16, in the order they
     are tried; `intercept` is true for a grant host (Task 9a-2).
@@ -1490,6 +1499,23 @@ sallyport/
   - `egress.limit` (decision `deny`): as `egress.deny`, for `too-many-connections` (decided at
     accept: `{reason}` only), `head-too-large`, `head-timeout`, `request-too-large` and
     `response-too-large`.
+  - A spliced tunnel's first read (RT-NET-13; `egress::server::splice`, the check in
+    `egress::hello`). After the `200` the proxy reads the client's first bytes, starting with
+    those sent with the head, at most `MAX_HELLO` (16 KiB) in all and within the session's head
+    time limit (10 s) from the `200`; it stops at the first complete client hello. The upstream,
+    dialled before the `200`, is neither read nor written until the check passes. A pass (a
+    client hello whose server name, as rustls reads it, equals the `CONNECT` host) forwards
+    every byte read, as sent, then copies. Anything else is refused after the `200`, with no
+    reply bytes, no TLS alert and no drain: `egress.deny` `{reason, host, port, server_name}`
+    for `server-name-mismatch` (the name as rustls read it, lower-cased, a plain arg; `null`
+    when there is none or it is an IP address), `egress.deny` `{reason, host, port,
+    hello_bytes}` for `not-tls` (also a stream that ended or failed after one byte or more),
+    `egress.limit` `{reason, host, port, hello_bytes}` for `hello-too-large` and
+    `hello-timeout`; never the hello's bytes or rustls's error text. Then both sides are closed
+    and `egress.close` is written (`connected: true`, no bytes counted). A client that ends
+    before sending a byte gets no refusal entry (`closed`, or `error` on a failed read), and a
+    stop during the read ends it `session-stopped`. A tunnel held open without a hello now ends
+    at `hello-timeout` after 10 s instead of at the idle limit.
   - `egress.shed` (decision `deny`): `{reason: "rate", closed, window_ms}`, after the closes it
     counts: `closed` connections over the admission rate were closed unread in the `window_ms`
     milliseconds since the first of them. Written when that window is 1 s old, or at the stop;
@@ -1505,7 +1531,9 @@ sallyport/
     n, …}`, non-zero classes only) when `intercept` is true; `end` is `closed`, `idle-timeout`,
     `error`, `session-stopped` or `connect-failed` (with `connected: false`, written before the
     502); `closed` also when the client aborts a request head or body (no refusal entry, no
-    reply); `error` also when a refusal's entry could not be written (no reply; 9a-2). On
+    reply); `error` also when a refusal's entry could not be written (no reply; 9a-2). For a
+    spliced tunnel also `refused` (`not-tls`, `server-name-mismatch`) or `limit`
+    (`hello-too-large`, `hello-timeout`), after the first read's entry. On
     a session stop, an entry whose append was already running (`egress.request`, a body-cap
     `egress.limit`) may land after `egress.close`; no effect precedes its entry (9a-2,
     TODO(#72)). And for intercepted tunnels also `upstream-tls-failed` (written before the 502, no
@@ -1522,8 +1550,9 @@ sallyport/
     405 `plain-http-unsupported`; 413
     `request-too-large`; 405 `method-refused` (`TRACE` inside a tunnel); 421 `host-mismatch`;
     429 `too-many-connections`; 431 `head-too-large`;
-    `head-timeout` (no reply); 400 `malformed`. Replies never echo the target; in-tunnel replies
-    carry `Connection: close` and end the tunnel.
+    `head-timeout` (no reply); 400 `malformed`; and, in a spliced tunnel after its `200`, with
+    no reply: `not-tls`, `server-name-mismatch`, `hello-too-large`, `hello-timeout`. Replies
+    never echo the target; in-tunnel replies carry `Connection: close` and end the tunnel.
 - **Broker-originated connections** (#75, `egress::local`). The
   `fetch` tool reaches the network only as a client of its session's proxy: a `Connector`
   (from `EgressHandle::connector`) opens an in-memory stream that the session's accept loop

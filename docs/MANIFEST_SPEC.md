@@ -314,7 +314,7 @@ an object carrying a POSIX ACL is open to its owner only (accepted by the mainta
 ### HostRule
 ```yaml
 - host: api.github.com            # exact hostname, or "*.example.com" (subdomains only), or "*"
-  ports: [443]                    # default [443]; 80 enables plain http upstream
+  ports: [443]                    # default [443]; any port carries TLS only (D15)
 ```
 Hosts are written canonically (lowercase ASCII/punycode, no trailing dot) or rejected. An exact
 host (here and in `secrets[].inject.host`) has at least two labels: `localhost` or `intranet`
@@ -350,9 +350,11 @@ loopback/private/link-local/own/connected-network address; the classes in full: 
 ```
 Injection happens **only inside TLS the proxy terminates** (`ARCHITECTURE.md §7`): on `CONNECT` to a
 grant host the proxy presents a leaf from a per-session, name-constrained CA, injects, and
-re-originates TLS to the verified upstream. Allowed hosts without a grant are spliced untouched.
-Every plain-HTTP request, to a grant host or any other, is refused 405 `plain-http-unsupported`
-before policy (Task 8); credentials never travel over upstream plaintext.
+re-originates TLS to the verified upstream. Allowed hosts without a grant are spliced untouched,
+once the tunnel's first bytes are a TLS client hello naming the `CONNECT` host; anything else
+ends the tunnel with an audited refusal (decision D15: only TLS passes the proxy in v1, on any
+port). Every plain-HTTP request, to a grant host or any other, is refused 405
+`plain-http-unsupported` before policy (Task 8); credentials never travel over upstream plaintext.
 
 The host must have its own **exact** rule in `network.allow` (a matching `*.github.com` or `*`
 rule is not enough), and `network.mode` must be `proxy`. The same secret may be granted to
@@ -567,7 +569,7 @@ yet (TODO(#231)).
 | git metadata (AMENDMENTS-02 B2(a)) | validator (no writable mount inside `.git`); `.git` directories in `rw` mounts as overlays over session scratch, `.git` files bound read-only (argv builder, Task 6a; launch scan, Task 6b); broker `fs_write`/`fs_delete` | validate + launch + each call | reject / EROFS / `protected-path` |
 | `filesystem.deny` | validator adds to denylist | validate | reject |
 | `network.mode` | `none` → no shim, no `net.sock`; `proxy` → shim started, `net.sock` mounted, proxy env set | launch | — |
-| `network.allow[]` | `sallyd::egress::policy` on every CONNECT request (v1 has no absolute-form forwarding: 405 `plain-http-unsupported`) | each connection | HTTP 403, audit `egress.deny` |
+| `network.allow[]` | `sallyd::egress::policy` on every CONNECT request (v1 has no absolute-form forwarding: 405 `plain-http-unsupported`); for a spliced host, `sallyd::egress::server::splice` with `egress::hello` on the tunnel's first bytes (a TLS client hello naming the `CONNECT` host, D15) | each connection; each spliced tunnel's first bytes | HTTP 403, audit `egress.deny`; in a spliced tunnel, after its `200`: closed with no reply, audit `egress.deny` (`not-tls`, `server-name-mismatch`) or `egress.limit` (`hello-too-large`, `hello-timeout`) |
 | `network.acknowledge_unrestricted_egress` | validator | validate | reject if `*` without ack |
 | `network.max_connections` | `sallyd::egress::server` admission of each admitted connection (one within the session's admission rate, 20/s with bursts of 40; a connection over the rate is closed unread and counted in `egress.shed`), decided and audited at accept before any byte is read; after the 429 is written the proxy discards, unparsed, what the client still sends (at most 256 KiB, at most 1 s), then closes | each connection | 429 `too-many-connections`, audit `egress.limit` |
 | `network.max_request_bytes`/`max_response_bytes` | `sallyd::egress::server::intercept` body caps (Task 9a-2: intercepted requests only; a spliced tunnel is opaque; body bytes after chunk decoding, per message); `sallyd::tools::fetch` also applies both to a fetch on either route: the request body at prepare, the returned body (also ≤ 1 MiB) at run (#75) | each intercepted request and response; each fetch | 413 request / 502 response, audit `egress.limit`; a fetch: `denied: request-too-large`, or the body cut with `truncated: true` |
