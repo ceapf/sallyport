@@ -396,9 +396,10 @@ fn chain(cg: &std::path::Path) -> String {
 
 /// A fork bomb whose shells each hold memory runs for 3 s under the validator's smallest
 /// `runtime.memory` (64 MiB) and `runtime.pids` 64, so both limits bind: forks are refused
-/// (`pids.events` max) and the memory limit is reached (`memory.events` max), `pids.peak` stays
-/// within 64 and `memory.peak` within 64 MiB, all read from the host while the cgroup exists,
-/// else as last read before it went. The host still forks. The kernel may then kill inside the
+/// (`pids.events` max) and the memory limit is reached (`memory.events` max in the container's
+/// cgroup, or in its scope when the scope holds the same 64 MiB limit: the charge may be refused
+/// there first, #372), `pids.peak` stays within 64 and `memory.peak` within 64 MiB in each, all
+/// read from the host while the cgroup exists, else as last read before it went. The host still forks. The kernel may then kill inside the
 /// container, init included, so either the session is still listed and a stop stops it, or it
 /// ended on its own (`session.stop` `exited`); either way its container is gone. The
 /// `session.resource_limit` entries are not checked: those of the last second may go unwritten.
