@@ -406,6 +406,7 @@ async fn serve(
         ids,
         xdg_runtime_dir: dirs.runtime.clone(),
         data_dir: dirs.state(),
+        audit_dir: dirs.paths.audit(),
         sessions,
         audit: Arc::clone(&audit),
         limits,

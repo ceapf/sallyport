@@ -3,8 +3,10 @@
 //!
 //! A session's watched filesystems are the ones written on its behalf: the filesystem of
 //! Sallyport's state directory when the session has staged mounts or `.git` overlays, the
-//! filesystem of every `rw` mount root (written by the sandbox), and that of every `brokered`
-//! mount root (written by the broker's file tools). Each is held open (an `O_PATH` fd) for the
+//! filesystem of every `rw` mount root (written by the sandbox), that of every `brokered`
+//! mount root (written by the broker's file tools), and, for every session whatever its mounts,
+//! that of the audit log, which every session's entries grow (RT-AG-09; labelled `audit` unless
+//! one of the others is already on it). Each is held open (an `O_PATH` fd) for the
 //! session's lifetime and polled with `fstatfs`. When the space available to unprivileged users falls below
 //! the floor, `max(min_bytes, percent % of the filesystem)`, the session is killed. A launch is
 //! refused unless every watched filesystem has the floor free, plus `runtime.stage_size` on the
@@ -66,7 +68,8 @@ pub(crate) struct Space {
 /// A filesystem a session's sandbox can write to.
 #[derive(Debug)]
 pub(super) struct Watched {
-    /// `state` or `filesystem.mounts[n]` (the first mount found on it).
+    /// `state`, `filesystem.mounts[n]` (the first mount found on it), or `audit` when only the
+    /// audit log's directory is on it (RT-AG-09).
     pub label: String,
     /// Holds Sallyport's state directory (where staged and `.git` overlay data land).
     pub state: bool,
@@ -105,15 +108,17 @@ fn open_dir(path: &Path) -> Result<(OwnedFd, u64), String> {
 }
 
 /// Opens the watched filesystems of a session, one per device: `state` (the nearest existing
-/// ancestor of `state_dir`) when `writes_state`, and each written mount root (`rw` and
-/// `brokered`). Blocking.
+/// ancestor of `state_dir`) when `writes_state`, each written mount root (`rw` and
+/// `brokered`), and last, for every session, `audit` (`audit_dir` itself, RT-AG-09). A device
+/// already watched keeps its first entry's label. Blocking.
 ///
 /// # Errors
-/// A path that cannot be opened.
+/// A path that cannot be opened, the audit directory included.
 pub(super) fn watch(
     state_dir: &Path,
     writes_state: bool,
     written_roots: &[(usize, &Path)],
+    audit_dir: &Path,
 ) -> Result<Vec<Watched>, String> {
     let mut out: Vec<(u64, Watched)> = Vec::new();
     if writes_state {
@@ -132,18 +137,25 @@ pub(super) fn watch(
     }
     for (i, root) in written_roots {
         let (fd, dev) = open_dir(root)?;
-        if out.iter().all(|(d, _)| *d != dev) {
-            out.push((
-                dev,
-                Watched {
-                    label: format!("filesystem.mounts[{i}]"),
-                    state: false,
-                    fd,
-                },
-            ));
-        }
+        add_unless_watched(&mut out, dev, format!("filesystem.mounts[{i}]"), fd);
     }
+    let (fd, dev) = open_dir(audit_dir)?;
+    add_unless_watched(&mut out, dev, "audit".into(), fd);
     Ok(out.into_iter().map(|(_, w)| w).collect())
+}
+
+/// Adds a watch on device `dev` unless one is already there.
+fn add_unless_watched(out: &mut Vec<(u64, Watched)>, dev: u64, label: String, fd: OwnedFd) {
+    if out.iter().all(|(d, _)| *d != dev) {
+        out.push((
+            dev,
+            Watched {
+                label,
+                state: false,
+                fd,
+            },
+        ));
+    }
 }
 
 /// Whether a launch may proceed on a filesystem with `space`: the floor stays free, plus `extra`
@@ -207,15 +219,53 @@ mod tests {
             &dir.join("state/not/yet"),
             true,
             &[(0, &dir.join("a")), (2, &dir)],
+            &dir,
         )
         .unwrap();
         assert_eq!(w.len(), 1, "same device: watched once");
         assert_eq!(w[0].label, "state");
         let s = w[0].space().unwrap();
         assert!(s.total > 0 && s.free <= s.total);
-        let rw_only = watch(&dir, false, &[(3, &dir.join("a"))]).unwrap();
+        let rw_only = watch(&dir, false, &[(3, &dir.join("a"))], &dir).unwrap();
         assert_eq!(rw_only[0].label, "filesystem.mounts[3]");
         assert!(!rw_only[0].state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn labels(w: &[Watched]) -> Vec<(&str, bool)> {
+        w.iter().map(|w| (w.label.as_str(), w.state)).collect()
+    }
+
+    /// RT-AG-09: the audit log's filesystem is watched for every session, whatever its mounts.
+    /// It comes last, so a filesystem already watched for the state directory or a written mount
+    /// keeps that entry's label (and the state entry its `stage_size` role).
+    #[test]
+    fn the_audit_logs_filesystem_is_watched_for_every_session_last_and_once() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("../../target/disk-unit")
+            .join(format!("{}-audit", std::process::id()));
+        let (a, audit) = (dir.join("a"), dir.join("audit"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&audit).unwrap();
+        let alone = watch(&dir.join("state"), false, &[], &audit).unwrap();
+        assert_eq!(labels(&alone), [("audit", false)]);
+        let staged = watch(&dir.join("state/not/yet"), true, &[], &audit).unwrap();
+        assert_eq!(labels(&staged), [("state", true)]);
+        let written = watch(&dir, false, &[(1, &a)], &audit).unwrap();
+        assert_eq!(labels(&written), [("filesystem.mounts[1]", false)]);
+        let proc = Path::new("/proc");
+        let other = std::fs::metadata(proc).unwrap().dev();
+        assert_ne!(
+            other,
+            std::fs::metadata(&dir).unwrap().dev(),
+            "/proc must be another device than target/"
+        );
+        let apart = watch(&dir.join("state"), true, &[(1, &a)], proc).unwrap();
+        assert_eq!(labels(&apart), [("state", true), ("audit", false)]);
+        let gone = dir.join("gone");
+        let e = watch(&dir, false, &[], &gone).unwrap_err();
+        assert!(e.starts_with(&format!("{}: ", gone.display())), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

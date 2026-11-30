@@ -229,7 +229,7 @@ pub(super) enum Extra {
     /// The workspace's egress listener and disk watch plan, and its session's directories.
     Workspace {
         egress: Option<EgressHandle>,
-        plan: Option<WatchPlan>,
+        plan: WatchPlan,
         paths: SessionPaths,
     },
     /// A harness (no directories of its own) or an inference instance (its two directories).

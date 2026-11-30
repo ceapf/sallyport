@@ -489,6 +489,9 @@ pub struct Lx {
     pub runtime: CheckedRuntime,
     pub events: Arc<Events>,
     pub xdg: PathBuf,
+    /// The directory the launcher is told holds the audit log (`LauncherParts::audit_dir`).
+    #[allow(dead_code)] // Only the floor tests fill its filesystem.
+    pub audit_dir: PathBuf,
     /// The fake network side of every session's egress listener.
     pub egress: Arc<super::egress::FakeEgress>,
     /// The launcher's egress starter: [`Self::egress`], and a switch that makes the next start
@@ -674,8 +677,18 @@ impl Lx {
             ),
         };
         let runtime = CheckedRuntime::check(runtime.unwrap_or(&test_runtime())).unwrap();
-        let state = f.root.join("home/.local/share/sallyport/podman");
-        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        // Sallyport's own layout over the fixture's home: its state directory, and the audit
+        // directory whose filesystem the floor watches for every session (RT-AG-09). This
+        // fixture's audit sink is in memory; the directory is the audit log's only because the
+        // launcher is told so.
+        let layout = sally_core::paths::Paths::from_lookup(|k| {
+            (k == "HOME").then(|| f.root.join("home").into_os_string())
+        })
+        .unwrap();
+        let audit_dir = layout.audit();
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = layout.state().join("podman");
         // A test wrapper enters as a configured podman, through the product's own resolution:
         // no root-rule bypass.
         let bin = resolve_podman(podman_bin.as_deref()).unwrap();
@@ -713,7 +726,8 @@ impl Lx {
             storage,
             ids: ids(),
             xdg_runtime_dir: xdg.clone(),
-            data_dir: f.root.join("home/.local/share/sallyport"),
+            data_dir: layout.state(),
+            audit_dir: audit_dir.clone(),
             sessions: Arc::clone(&sessions),
             audit: events.clone(),
             limits: ScanLimits::default(),
@@ -737,6 +751,7 @@ impl Lx {
             runtime,
             events,
             xdg,
+            audit_dir,
             egress,
             starter,
             steps,
