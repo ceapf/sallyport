@@ -208,6 +208,20 @@ fn a_hello_of_exactly_max_hello_passes_and_one_byte_more_is_too_large() {
     );
 }
 
+/// The guard against a read that takes nothing (rustls always takes a byte of a non-empty
+/// slice, so `feed` cannot reach it): at the limit, none taken is `None`; one over, one byte.
+#[test]
+fn a_read_that_took_nothing_is_no_progress() {
+    assert_eq!(progress(5, 5), None);
+    assert_eq!(progress(5, 4), Some(1));
+    assert_eq!(progress(4096, 0), Some(4096));
+    assert_eq!(
+        progress(0, 1),
+        None,
+        "more left than before is no progress either"
+    );
+}
+
 #[test]
 fn the_four_refusals_have_their_wire_forms_and_classes() {
     let table = [

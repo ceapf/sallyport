@@ -94,9 +94,14 @@ impl Check {
         let mut rd = bytes.get(..room.min(bytes.len())).unwrap_or_default();
         // Each turn consumes at least one byte or ends, so the loop runs at most `room` times.
         while !rd.is_empty() {
-            let n = match acceptor.read_tls(&mut rd) {
-                Ok(n) if n > 0 => n,
-                _ => return Verdict::Refuse(Refused::NotTls),
+            let before = rd.len();
+            if acceptor.read_tls(&mut rd).is_err() {
+                return Verdict::Refuse(Refused::NotTls);
+            }
+            // rustls takes at least one byte of a non-empty slice; a read that took none would
+            // never end, so it is refused rather than looped on.
+            let Some(n) = progress(before, rd.len()) else {
+                return Verdict::Refuse(Refused::NotTls);
             };
             self.fed = self.fed.saturating_add(n);
             match acceptor.accept() {
@@ -111,6 +116,11 @@ impl Check {
         self.acceptor = Some(acceptor);
         Verdict::More
     }
+}
+
+/// The bytes a read took, from the bytes left before it and after it; `None` when it took none.
+fn progress(before: usize, after: usize) -> Option<usize> {
+    before.checked_sub(after).filter(|&n| n > 0)
 }
 
 /// Pass when the hello's server name is the host, as rustls reads it.
