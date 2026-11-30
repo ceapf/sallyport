@@ -5,8 +5,8 @@
 //! bomb runs with `runtime.memory` 256 MiB, memory to spare; the memory bomb and the `/tmp`
 //! filler run with 64 MiB (#141). One more fork-bomb leg binds both limits: 64 MiB and pids 64,
 //! each shell holding memory; the session may run on or end, and either way it is contained.
-//! The `/tmp` filler is contained only: a tmpfs has no
-//! kernel event. Two more legs: the container's `cpu.max` is `runtime.cpus`, and the sandbox
+//! The `/tmp` filler is contained only: a tmpfs has no kernel event. Two more legs: the
+//! container's `cpu.max` is `runtime.cpus`, and the sandbox
 //! cannot rewrite its own cgroup limits. The stage-size and floor parts of the row are in
 //! `disk.rs` and `launch.rs`. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -362,8 +362,14 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
             mounts(&[mount("~/code/myproject", "/workspace/p", "ro")])
         ));
         let info = reg.start(std::sync::Arc::new(v)).await.unwrap();
+        // podman off the runtime, where the session's watchdog runs.
+        let found = |name: String| async move {
+            tokio::task::spawn_blocking(move || exists(&name))
+                .await
+                .unwrap()
+        };
         assert!(
-            exists(&info.container),
+            found(info.container.clone()).await,
             "control: the gone check finds the container"
         );
         let cg = cgroup_of(&x, &info.container).await;
@@ -371,28 +377,36 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
         assert_eq!(limit("pids.max").trim(), PIDS.to_string());
         assert_eq!(limit("memory.max").trim(), (64u64 << 20).to_string());
         let before = sample(&cg).expect("pids.peak and memory.peak on the host (kernel 6.1+)");
-        assert_eq!(
-            event(&before.memory_events, "max "),
-            0,
-            "{}",
-            before.memory_events
-        );
+        for (file, text) in [
+            ("pids.events", &before.pids_events),
+            ("memory.events", &before.memory_events),
+        ] {
+            assert_eq!(
+                event(text, "max "),
+                0,
+                "control: {file} before the bomb: {text}"
+            );
+        }
+        // Without the exec gate: the only mount is `ro`, so no stage walk ever pauses this
+        // container (a `staged` mount here would need `exec`).
         let c = info.container.clone();
         let (code, out) =
             tokio::task::spawn_blocking(move || exec_in(&c, &["sh", "-c", HOLDING_BOMB]))
                 .await
                 .unwrap();
         assert_eq!((code, out.trim()), (0, "started"));
+        // Every 10 ms for 3 s: if the kernel's kills end the container, the last sample is at
+        // most 10 ms older than its cgroup. A failed read with the directory still there is
+        // read again on the next pass.
         let mut last = before;
         let mut gone = false;
-        for _ in 0..30 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            match sample(&cg) {
-                Some(s) => last = s,
-                None => {
-                    gone = true;
-                    break;
-                }
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if let Some(s) = sample(&cg) {
+                last = s;
+            } else if !cg.is_dir() {
+                gone = true;
+                break;
             }
         }
         let line = format!(
@@ -436,12 +450,16 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
                 );
             }
             None => assert_eq!(stops(), ["exited"], "{line}"),
-            Some(other) => panic!("the stop: {other:?}; {line}"),
+            Some(StopOutcome::Failed(why)) => panic!("the stop failed: {why}; {line}"),
         }
-        // Which way the session ended, for the loaded repeat's tally (print-only).
+        // Which way the session ended (print-only; read from the run logs, not by the loaded
+        // repeat's script).
         eprintln!("{BOTH_PREFIX} session.stop={:?}", stops());
         assert!(reg.list().is_empty());
-        assert!(!exists(&info.container), "the container is gone");
+        assert!(
+            !found(info.container.clone()).await,
+            "the container is gone"
+        );
     });
 }
 
