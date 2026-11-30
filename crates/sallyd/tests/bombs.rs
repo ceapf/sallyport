@@ -336,20 +336,27 @@ struct Sample {
     memory_events: String,
     pids_peak: u64,
     memory_peak: u64,
+    /// `memory.events` of the container's own scope, the directory podman names (#372).
+    scope_memory_events: String,
+    /// `memory.peak` of that scope.
+    scope_memory_peak: u64,
     /// [`chain`] in the same pass.
     chain: String,
 }
 
-/// One pass over `cg`, or `None` once a file cannot be read (the container ended: its cgroup
-/// is gone) or a peak is not a number.
+/// One pass over `cg` and its scope (its parent), or `None` once a file cannot be read (the
+/// container ended: its cgroup is gone) or a peak is not a number.
 fn sample(cg: &std::path::Path) -> Option<Sample> {
-    let text = |file: &str| std::fs::read_to_string(cg.join(file)).ok();
-    let number = |file: &str| text(file)?.trim().parse::<u64>().ok();
+    let scope = cg.parent()?;
+    let text = |dir: &std::path::Path, file: &str| std::fs::read_to_string(dir.join(file)).ok();
+    let number = |dir: &std::path::Path, file: &str| text(dir, file)?.trim().parse::<u64>().ok();
     Some(Sample {
-        pids_events: text("pids.events")?,
-        memory_events: text("memory.events")?,
-        pids_peak: number("pids.peak")?,
-        memory_peak: number("memory.peak")?,
+        pids_events: text(cg, "pids.events")?,
+        memory_events: text(cg, "memory.events")?,
+        pids_peak: number(cg, "pids.peak")?,
+        memory_peak: number(cg, "memory.peak")?,
+        scope_memory_events: text(scope, "memory.events")?,
+        scope_memory_peak: number(scope, "memory.peak")?,
         chain: chain(cg),
     })
 }
@@ -419,10 +426,21 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
         let limit = |file: &str| std::fs::read_to_string(cg.join(file)).unwrap();
         assert_eq!(limit("pids.max").trim(), PIDS.to_string());
         assert_eq!(limit("memory.max").trim(), (64u64 << 20).to_string());
+        // #372: the container's own scope (the directory podman names, the parent of `cg`)
+        // carries the same limit, and the charge may be refused there first. It counts only
+        // when it holds exactly this limit; never a level above it (a slice counts others').
+        let scope_max = std::fs::read_to_string(cg.parent().unwrap().join("memory.max")).unwrap();
+        let scope_max = scope_max.trim();
+        assert!(
+            scope_max == "max" || scope_max == (64u64 << 20).to_string(),
+            "the scope's memory.max: {scope_max}"
+        );
+        let scope_counts = scope_max != "max";
         let before = sample(&cg).expect("pids.peak and memory.peak on the host (kernel 6.1+)");
         for (file, text) in [
             ("pids.events", &before.pids_events),
             ("memory.events", &before.memory_events),
+            ("the scope's memory.events", &before.scope_memory_events),
         ] {
             assert_eq!(
                 event(text, "max "),
@@ -473,12 +491,26 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
             event(&last.pids_events, "max ") > 0,
             "forks were refused: {line}"
         );
+        let scope_max_events = if scope_counts {
+            event(&last.scope_memory_events, "max ")
+        } else {
+            0
+        };
         assert!(
-            event(&last.memory_events, "max ") > 0,
-            "memory reached its limit: {line}"
+            event(&last.memory_events, "max ") > 0 || scope_max_events > 0,
+            "memory reached its limit (the container's cgroup or its scope): {line}; scope \
+             memory.max={scope_max} max events={scope_max_events} peak={}",
+            last.scope_memory_peak
         );
         assert!(last.pids_peak <= u64::from(PIDS), "{line}");
         assert!(last.memory_peak <= MEMORY_MIB << 20, "{line}");
+        if scope_counts {
+            assert!(
+                last.scope_memory_peak <= MEMORY_MIB << 20,
+                "the scope's peak {}: {line}",
+                last.scope_memory_peak
+            );
+        }
         for _ in 0..20 {
             let st = std::process::Command::new("true").status().unwrap();
             assert!(st.success(), "the host still forks");
