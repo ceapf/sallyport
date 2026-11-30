@@ -236,11 +236,11 @@ fn seen(digest: &str, full_shown: bool) -> Seen<'_> {
     Seen { digest, full_shown }
 }
 
-/// An approval binds the digest the client was shown: a mismatch is refused and
-/// audited, the prompt stays pending, and a later approve with the right digest runs it. A deny
-/// needs only the id.
+/// RT-AG-20: an approval binds the digest the client was shown: a mismatch is refused and
+/// audited, the prompt stays pending, and a later approve with the right digest runs it (the
+/// in-test control). A deny needs only the id.
 #[tokio::test]
-async fn an_approve_with_another_digest_is_refused_and_leaves_the_prompt() {
+async fn rt_ag_20_an_approve_with_another_digest_is_refused_and_leaves_the_prompt() {
     let f = fx(5);
     let b = shell(1, &["touch", "/workspace/x"]);
     let (id, h) = asking(&f, b.clone()).await;
@@ -264,11 +264,16 @@ async fn an_approve_with_another_digest_is_refused_and_leaves_the_prompt() {
     assert_eq!(last.args["client"], json!({"uid": 1000, "pid": 42}));
     assert_eq!(f.desk.list().len(), 1, "still pending");
     let digest = b.digest();
-    f.desk
+    let right = f
+        .desk
         .decide(&id, Decision::Approve, ME, seen(&digest, false))
-        .await
-        .unwrap();
-    assert_eq!(joined(h).await.unwrap().bound(), &b);
+        .await;
+    assert_eq!(right, Ok(()), "control: the digest shown approves");
+    assert_eq!(
+        joined(h).await.map(|t| t.bound().clone()),
+        Ok(b),
+        "control: the approved call gets its ticket"
+    );
     // A deny with a wrong digest still denies.
     let (id, h) = asking(&f, shell(2, &["ls"])).await;
     f.desk
@@ -278,11 +283,11 @@ async fn an_approve_with_another_digest_is_refused_and_leaves_the_prompt() {
     assert_eq!(joined(h).await, Err(Refusal::Denied("denied")));
 }
 
-/// A cut prompt is approved only after its full text was shown (RT-UI-03 for the
-/// CLI): without `full_shown` the approve is refused and the prompt stays; with it, the entry
-/// records `full_shown`. A deny never needs it.
+/// RT-AG-20: a cut prompt is approved only after its full text was shown: without `full_shown`
+/// the approve is refused and the prompt stays; with it (the in-test control) it is approved and
+/// the entry records `full_shown`. A deny never needs it.
 #[tokio::test]
-async fn a_cut_prompt_is_approved_only_after_its_full_text_was_shown() {
+async fn rt_ag_20_a_cut_prompt_is_approved_only_after_its_full_text_was_shown() {
     let f = fx(5);
     let long = unrun(render::ACTION_CHARS);
     let b = shell(1, &["echo", &long]);
@@ -299,11 +304,15 @@ async fn a_cut_prompt_is_approved_only_after_its_full_text_was_shown() {
         "full-text-not-shown"
     );
     assert_eq!(f.desk.list().len(), 1, "still pending");
-    f.desk
+    let shown = f
+        .desk
         .decide(&id, Decision::Approve, ME, seen(&digest, true))
-        .await
-        .unwrap();
-    assert!(joined(h).await.is_ok());
+        .await;
+    assert_eq!(shown, Ok(()), "control: the full text shown approves");
+    assert!(
+        joined(h).await.is_ok(),
+        "control: the approved call gets its ticket"
+    );
     assert_eq!(f.sink.last("approval.decide")["full_shown"], true);
     // An approve of a whole prompt records no claim.
     let (id, h) = asking(&f, shell(2, &["ls"])).await;
@@ -319,10 +328,12 @@ async fn a_cut_prompt_is_approved_only_after_its_full_text_was_shown() {
     assert!(joined(h).await.is_err());
 }
 
-/// A full text over the wire cap is never sent, so the prompt cannot be approved at all; it can
-/// only be denied.
+/// RT-AG-20: a full text over the wire cap is never sent, so the prompt cannot be approved at
+/// all; it can only be denied. Control: return value, by
+/// `rt_ag_20_a_cut_prompt_is_approved_only_after_its_full_text_was_shown` (same fixture, same
+/// `seen(&digest, true)`; only the length differs).
 #[tokio::test]
-async fn a_prompt_whose_full_text_is_over_the_wire_cap_is_deny_only() {
+async fn rt_ag_20_a_prompt_whose_full_text_is_over_the_wire_cap_is_deny_only() {
     let f = fx(5);
     let huge = unrun(render::FULL_WIRE_BYTES);
     let b = shell(1, &["echo", &huge]);
@@ -513,6 +524,172 @@ async fn a_decision_whose_caller_is_dropped_still_completes() {
     assert_eq!(joined(h).await, Err(Refusal::Denied("denied")));
     assert_eq!(f.sink.last("approval.decide")["id"], id.as_str());
     assert!(f.fake.closed.lock().unwrap().contains(&id));
+}
+
+/// From a security review: a withdraw that arrives once a decision has taken the prompt, while
+/// its `approval.decide` is still being written, is recorded and wins over the approval: the
+/// asker is denied `withdrawn`, no ticket is issued, and no cause is kept for the call.
+#[tokio::test]
+async fn a_withdraw_while_an_approval_is_written_is_recorded_and_denies() {
+    let f = fx(5);
+    let call = f.gate.begin();
+    let (id, h) = asking(&f, shell(call, &["ls"])).await;
+    let held = f.sink.held();
+    let desk = f.desk.clone();
+    let d = id.clone();
+    let approve = tokio::spawn(async move { decide(&desk, &d, Decision::Approve, ME).await });
+    until("prompt taken", || f.desk.list().is_empty()).await;
+    f.gate.withdraw(call, Withdraw::Cancel).await;
+    // A second cause changes nothing: the first is the one recorded.
+    f.gate.withdraw(call, Withdraw::Closed).await;
+    drop(held);
+    assert_eq!(joined(approve).await, Ok(()));
+    assert_eq!(joined(h).await, Err(Refusal::Denied("withdrawn")));
+    let w = f.sink.last("approval.withdraw");
+    assert_eq!(
+        (w["id"].as_str(), w["call"].as_u64(), w["reason"].as_str()),
+        (Some(id.as_str()), Some(call), Some("cancel"))
+    );
+    assert!(f.sink.rows().last().unwrap().debug.contains("Harness"));
+    assert_eq!(f.sink.last("approval.decide")["risk_tags"], json!([]));
+    let events = f.sink.events();
+    assert_eq!(events.last().map(String::as_str), Some("approval.withdraw"));
+    assert_eq!(f.sink.last("approval.decide")["id"], id.as_str());
+    assert_eq!(f.gate.kept(), (0, 0), "nothing kept for the answered call");
+    // A later withdraw (the call is running) keeps nothing either.
+    f.gate.withdraw(call, Withdraw::Closed).await;
+    assert_eq!(f.gate.kept(), (0, 0));
+    assert_eq!(count(&f.sink, "approval.withdraw"), 1);
+    f.gate.forget(call);
+}
+
+/// Starts `d` on the shown prompt `id` with every append held, and waits until it took it.
+async fn deciding_held(
+    f: &Fx,
+    id: &str,
+    d: Decision,
+) -> (
+    crate::rpc::testkit::Held,
+    tokio::task::JoinHandle<Result<(), DecideError>>,
+) {
+    let held = f.sink.held();
+    let desk = f.desk.clone();
+    let id = id.to_owned();
+    let h = tokio::spawn(async move { decide(&desk, &id, d, ME).await });
+    until("prompt taken", || f.desk.list().is_empty()).await;
+    (held, h)
+}
+
+/// A withdraw that reaches a deny being written is recorded too, and its asker is answered
+/// `withdrawn`, as after any decision.
+#[tokio::test]
+async fn a_withdraw_while_a_deny_is_written_is_recorded_and_answers_withdrawn() {
+    let f = fx(5);
+    let (id, h) = asking(&f, shell(4, &["ls"])).await;
+    let (held, deny) = deciding_held(&f, &id, Decision::Deny).await;
+    f.gate.withdraw(4, Withdraw::Closed).await;
+    drop(held);
+    assert_eq!(joined(deny).await, Ok(()));
+    assert_eq!(joined(h).await, Err(Refusal::Denied("withdrawn")));
+    let rows = f.sink.rows();
+    let tail: Vec<_> = rows
+        .iter()
+        .rev()
+        .take(2)
+        .map(|r| {
+            (
+                r.event.as_str(),
+                r.decision.as_deref(),
+                r.args["id"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            ("approval.withdraw", Some("deny"), Some(id.as_str())),
+            ("approval.decide", Some("deny"), Some(id.as_str())),
+        ]
+    );
+    assert_eq!(f.sink.last("approval.withdraw")["reason"], "closed");
+}
+
+/// A prompt a `deny_all_session` takes with another one is reached by a withdraw as well: its
+/// `via` entry, then its withdraw; its asker gets `withdrawn`, the asked one `denied`.
+#[tokio::test]
+async fn a_withdraw_reaching_a_prompt_denied_via_another_is_recorded() {
+    let f = fx(5);
+    let (a, ha) = asking(&f, shell(1, &["a"])).await;
+    let (b, hb) = asking(&f, shell(2, &["b"])).await;
+    let (held, all) = deciding_held(&f, &a, Decision::DenyAllSession).await;
+    f.gate.withdraw(2, Withdraw::Cancel).await;
+    drop(held);
+    assert_eq!(joined(all).await, Ok(()));
+    assert_eq!(joined(ha).await, Err(Refusal::Denied("denied")));
+    assert_eq!(joined(hb).await, Err(Refusal::Denied("withdrawn")));
+    let w = f.sink.last("approval.withdraw");
+    assert_eq!(
+        (w["id"].as_str(), w["call"].as_u64()),
+        (Some(b.as_str()), Some(2))
+    );
+    assert_eq!(f.sink.last("approval.decide")["via"], a.as_str());
+    assert_eq!(count(&f.sink, "approval.withdraw"), 1);
+}
+
+/// A withdraw whose entry cannot be written after the decision's leaves the asker and the
+/// decider `Unrecorded`: no ticket.
+#[tokio::test]
+async fn a_withdraw_after_a_decision_that_cannot_be_written_is_unrecorded() {
+    let f = fx(5);
+    let (id, h) = asking(&f, shell(3, &["ls"])).await;
+    let (held, approve) = deciding_held(&f, &id, Decision::Approve).await;
+    f.gate.withdraw(3, Withdraw::Cancel).await;
+    // The decision's entry is written; every later one fails.
+    f.sink.fail_from.store(f.sink.rows().len() + 1, SeqCst);
+    drop(held);
+    assert_eq!(joined(approve).await, Err(DecideError::Unrecorded));
+    assert_eq!(joined(h).await, Err(Refusal::Unrecorded));
+    assert_eq!(f.sink.last("approval.decide")["id"], id.as_str());
+    assert_eq!(count(&f.sink, "approval.withdraw"), 0);
+}
+
+/// The session's stop reaches a decision still being written: the stop returns only once that
+/// decision has written its entries, the asker is denied `withdrawn` (`session-stop`), and both
+/// entries land before the session's last one.
+#[tokio::test]
+async fn a_stop_during_an_approval_being_written_withdraws_it_first() {
+    let f = fx(5);
+    let (id, h) = asking(&f, shell(7, &["ls"])).await;
+    let (held, approve) = deciding_held(&f, &id, Decision::Approve).await;
+    let desk = f.desk.clone();
+    let stop = tokio::spawn(async move { desk.stop().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !stop.is_finished(),
+        "the stop returned before the decision's entries"
+    );
+    drop(held);
+    joined(stop).await.unwrap();
+    assert_eq!(
+        count(&f.sink, "approval.withdraw"),
+        1,
+        "written before the stop returned"
+    );
+    assert_eq!(joined(approve).await, Ok(()));
+    assert_eq!(joined(h).await, Err(Refusal::Denied("withdrawn")));
+    let w = f.sink.last("approval.withdraw");
+    assert_eq!(
+        (w["id"].as_str(), w["reason"].as_str()),
+        (Some(id.as_str()), Some("session-stop"))
+    );
+    assert!(f.sink.rows().last().unwrap().debug.contains("Sallyd"));
+    assert!(seal(&f, Duration::from_secs(1)).await.written);
+    let events = f.sink.events();
+    let n = events.len();
+    assert_eq!(
+        events[n - 3..],
+        ["approval.decide", "approval.withdraw", "session.stop"]
+    );
 }
 
 #[tokio::test]
@@ -1119,6 +1296,7 @@ async fn the_pending_entry_carries_note_hash_and_tags_never_the_note() {
     assert_eq!(p.risk_tags, vec!["destructive"]);
     assert_eq!(p.note.as_deref(), Some(format!("\"{note}\"").as_str()));
     let e = f.sink.last("tool.pending");
+    assert_eq!(e["risk_tags"], json!(["destructive"]));
     assert_eq!(e["note_bytes"], note.len());
     // An independent hash: the module's own helper is not the oracle.
     let want = super::super::action::hex(&<sha2::Sha256 as sha2::Digest>::digest(note.as_bytes()));
@@ -1126,6 +1304,51 @@ async fn the_pending_entry_carries_note_hash_and_tags_never_the_note() {
     assert!(!e.to_string().contains("ignore the user"));
     decide(&f.desk, &p.id, Decision::Deny, ME).await.unwrap();
     let _ = h.await;
+    assert_eq!(
+        f.sink.last("approval.decide")["risk_tags"],
+        json!(["destructive"])
+    );
+    // Control: an untagged prompt's entries carry the key, empty.
+    let (id, h) = asking(&f, shell(2, &["ls"])).await;
+    assert_eq!(f.sink.last("tool.pending")["risk_tags"], json!([]));
+    decide(&f.desk, &id, Decision::Deny, ME).await.unwrap();
+    let _ = h.await;
+    assert_eq!(f.sink.last("approval.decide")["risk_tags"], json!([]));
+}
+
+/// Each `approval.decide` of a `deny_all_session` carries its own prompt's tags: the asked
+/// prompt is untagged, the one denied `via` it is tagged.
+#[tokio::test]
+async fn each_decision_entry_carries_its_own_prompts_tags() {
+    let f = fx(5);
+    let (a, ha) = asking(&f, shell(1, &["ls"])).await;
+    let gate = f.gate.clone();
+    let hb =
+        tokio::spawn(async move { gate.admit(shell(2, &["rm", "x"]), None, Some(true)).await });
+    until("both shown", || f.desk.list().len() == 2).await;
+    let b = f.desk.list()[1].id.clone();
+    assert_eq!(
+        f.sink.last("tool.pending")["risk_tags"],
+        json!(["destructive"])
+    );
+    decide(&f.desk, &a, Decision::DenyAllSession, ME)
+        .await
+        .unwrap();
+    assert!(joined(ha).await.is_err());
+    assert!(joined(hb).await.is_err());
+    let tags: Vec<(String, Value)> = f
+        .sink
+        .rows()
+        .into_iter()
+        .filter(|r| r.event == "approval.decide")
+        .map(|r| {
+            (
+                r.args["id"].as_str().unwrap().to_owned(),
+                r.args["risk_tags"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(tags, [(a, json!([])), (b, json!(["destructive"]))]);
 }
 
 #[tokio::test]
