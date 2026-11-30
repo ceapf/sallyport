@@ -100,6 +100,6 @@ exclude_re = [
   # (Its `-> Ok(..)` mutant no longer compiles: `PresentImage` has no default, #123.)
   'crates/sallyd/src/sandbox/images\.rs:\d+:\d+: delete ! in Launcher::image_present$',
   # Same value (rule i): `Value::default()` is `Value::Null`, which is what visit_unit returns
-  # (architect ruling Q13, Task 7). Proof: json.rs `null_parses_to_the_default_value`.
+  # (Task 7). Proof: json.rs `null_parses_to_the_default_value`.
   '''crates/sallyd/src/rpc/json\.rs:\d+:\d+: replace <impl Visitor<'de> for StrictVisitor>::visit_unit -> Result<Value, E> with Ok\(Default::default\(\)\)$''',
 ]

@@ -1,5 +1,5 @@
 // Command verify checks a server certificate chain the way a Go TLS client does, with
-// crypto/x509 (RT-SEC-10, Task 9a-2, architect Q46).
+// crypto/x509 (RT-SEC-10, Task 9a-2).
 //
 // Usage: verify <ca.pem> <chain.pem> <name>
 //

@@ -1,5 +1,5 @@
 //! Fuzz target: arbitrary bytes → the scripted model's script parser (CLAUDE.md: every parser of
-//! untrusted bytes has one; architect Q46, Q103, Q119).
+//! untrusted bytes has one).
 //!
 //! Invariants: never panics; a script over the byte cap is refused; an accepted script has at
 //! most `MAX_TURNS` turns, every tool-call turn at most `MAX_CALLS` calls, and each of its

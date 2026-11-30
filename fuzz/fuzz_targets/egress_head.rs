@@ -7,9 +7,8 @@
 //! and never an IP literal; the audit text of a target is bounded and printable ASCII, both for
 //! a session without secret grants (`None`: cut as the raw text is) and with a fixed secret,
 //! masked by the session's own pass or by the writer's pass over every live session's forms
-//! (the secret's value never appears, and a cut text holds the full 256 bytes; architect Q264,
-//! Q276). In every case `target_bytes` is the raw target's length, never the masked text's
-//! (Q302).
+//! (the secret's value never appears, and a cut text holds the full 256 bytes). In
+//! every case `target_bytes` is the raw target's length, never the masked text's.
 #![no_main]
 #![forbid(unsafe_code)]
 
@@ -20,7 +19,7 @@ use sally_core::audit::{Actor, NewEntry, Redactor};
 use sallyd::egress::authority::{self, LOGGED_TARGET_BYTES, with_target};
 use sallyd::egress::head::{self, MAX_HEAD, Parsed};
 
-/// The target as the audit writer logs it (architect Q276, Q290): declared with the session's
+/// The target as the audit writer logs it: declared with the session's
 /// own pass `forms`, resolved with the writer's `writer` redactor. The text, whether it was
 /// cut, and the raw length the entry reports.
 fn logged(raw: &str, forms: Option<&Redactor>, writer: &Redactor) -> (String, bool, u64) {

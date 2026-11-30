@@ -5,7 +5,7 @@
 # those caught by nextest's per-test limit, and those caught by the test memory cap (#82). Any
 # other cargo-mutants failure (usage, baseline, internal error) still fails, and so does an
 # unmutated baseline in which a test ran past nextest's slow period: that breaks the per-test
-# limit's margin (architect ruling R1, #82). A run in which no mutant was caught, missed or timed
+# limit's margin (#82). A run in which no mutant was caught, missed or timed
 # out fails too: it proves nothing (a `--file` that matches nothing, a file with no mutant, or
 # only unviable mutants, which never built).
 # Tested by tests/scripts/mutants_gate_test.sh.

@@ -71,8 +71,8 @@ nextest:
 	$(CARGO) test -q --workspace --doc
 
 # Line-coverage gates (CLAUDE.md): sally-core >= 90%; sallyd egress >= 85% over the whole module
-# directory, lib tests only (architect ruling Q16, Task 8). rpc and llm are gated at the same
-# floor (architect ruling Q15, Task 7), approvals (architect ruling Q26, Task 10) and tools
+# directory, lib tests only (Task 8). rpc and llm are gated at the same
+# floor (Task 7), approvals (Task 10) and tools
 # (Task 11; tools/exec.rs is container-only and counts as uncovered here).
 COV_MIN_CORE ?= 90
 COV_MIN_EGRESS ?= 85
@@ -87,16 +87,16 @@ coverage:
 
 # Mutation testing over the deny paths, zero survivors (AMENDMENTS-01 §15): a surviving mutant in
 # a deny path is an untested control. The egress modules run in mutants-wide-sallyd below
-# (architect ruling Q6, Task 8), and so do approvals (maintainer's Task 10 decision 8, architect
-# ruling Q26) and tools (Task 11 decision 8, ruling Q38; tools/exec.rs stays with the rt_ tests).
+# (Task 8), and so do approvals (maintainer's Task 10 decision 8) and tools (Task 11 decision 8;
+# tools/exec.rs stays with the rt_ tests).
 MUTANTS_FILES := crates/sally-core/src/manifest/validate/*.rs crates/sally-core/src/manifest/paths.rs \
                  crates/sally-core/src/manifest/links.rs crates/sally-core/src/manifest/location.rs \
                  crates/sally-core/src/manifest/host.rs crates/sally-core/src/config.rs \
                  crates/sally-core/src/manifest/mountinfo.rs
 # cargo-mutants copies the tree to $$TMPDIR; /tmp is denylisted for mounts, so the copy (and the
 # test fixtures under its target dir) must live elsewhere. Move the fixtures, not the wall.
-# Every mutation run holds the per-user `disk-free` lock shared (scripts/disk-lock.sh, architect
-# ruling D1): its copies and builds move the free space the disk-floor tests measure, so those
+# Every mutation run holds the per-user `disk-free` lock shared (scripts/disk-lock.sh): its
+# copies and builds move the free space the disk-floor tests measure, so those
 # tests wait for it, in either lane. Never add --test=disk to a mutants test list. Run local
 # mutation runs only through these targets, with a file override and an output directory (e.g.
 # `make mutants-wide-sallyd MUTANTS_WIDE_SALLYD=<file> MUTANTS_OUT=target/<dir>` or `make mutants
@@ -112,7 +112,7 @@ DISK_LOCK := bash scripts/disk-lock.sh
 # stacks; PROT_NONE reservations such as malloc arenas' do not count). A mutant that allocates
 # without end then fails its own test (caught) instead of exhausting the nightly runner (#82).
 # 2 GiB per test process x 4 nextest test threads (.config/nextest.toml) = 8 GiB, half the
-# runner's memory; change the two together (architect ruling R2). An address-space cap
+# runner's memory; change the two together. An address-space cap
 # (RLIMIT_AS) does not fit: a many-core machine's tokio runtimes and malloc arenas reserve far
 # more than they use.
 MUTANTS_DATA_CAP := 2147483648
@@ -142,7 +142,7 @@ mutants:
 # tested without starting a container, zero survivors too. Per mutant only container-free tests
 # run: the crate's unit tests plus the integration binaries that start no container (sally-core's
 # all start none). Launch, teardown and the watchdog tasks stay with the rt_ tests. egress/net.rs is
-# in (architect Q22): its unit tests are hermetic (fakes, a loopback dialer, `localhost` from
+# in: its unit tests are hermetic (fakes, a loopback dialer, `localhost` from
 # /etc/hosts), so no mutant's run sends a packet off the machine.
 # MUTANTS_SHARD=k/n runs one round-robin shard (here and in `mutants` above); MUTANTS_OUT=<dir>
 # moves mutants.out.
@@ -181,7 +181,7 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs t
                        $(addprefix crates/sallyd/src/tools/,args.rs path.rs tag.rs fs.rs shell.rs procs.rs \
                        mod.rs dac.rs ops.rs fetch.rs fetch_url.rs fetch_client.rs pipe.rs)
 MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs relay.rs)
-# The CLI (architect Q78 mutation scope): the clean-check, the frame client, the commands' output
+# The CLI's mutation scope: the clean-check, the frame client, the commands' output
 # the approve loop, and the local commands (secrets, manifest/audit, doctor's decisions); its clap
 # definitions and main.rs are out. Its tests start no container (a fake daemon on a Unix socket).
 MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs commands.rs approve.rs \

@@ -139,7 +139,7 @@ if grep -Fxq 'baseline' "$tmp/summary" 2>/dev/null; then
   fail=1
 fi
 
-# The per-test limit's margin (architect ruling R1): a SLOW line in the unmutated baseline, plain
+# The per-test limit's margin: a SLOW line in the unmutated baseline, plain
 # or in colour, fails the gate; so does a missing baseline log once any mutant was tested. A clean
 # baseline passes. A run that tested no mutant fails whatever its baseline (below).
 slow_plain='        SLOW [>  7.500s] (───) sallyd llm::server::tests::t'

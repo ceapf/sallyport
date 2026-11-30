@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/test-run.sh <command...> — runs a test command as one run, so two worktrees can test
-# at the same time (Task 8 PR C, architect Q24–Q26).
+# at the same time (Task 8 PR C).
 #
 # - Gives the run a fresh id: SALLYPORT_TEST_RUN, 8 characters of [a-z0-9], always generated
 #   here (an inherited value is overwritten, so two runs started from one shell never share it).
@@ -11,8 +11,8 @@
 #   `podman rm`), then only this run's image tags (anchored names, plain `podman rmi` under the
 #   test-image lock, which only untags while another tag remains). Never a filter, an ID, a
 #   forced removal or a prune; never another run's names or the base image.
-# - A disk-floor test that timed out waiting for the disk-free lock has not run (ruling 3,
-#   architect Q65): it lists itself in $SALLYPORT_TEST_NOT_RUN (a fresh private directory made
+# - A disk-floor test that timed out waiting for the disk-free lock has not run: it lists
+#   itself in $SALLYPORT_TEST_NOT_RUN (a fresh private directory made
 #   here) and returns, so its first-pass PASS line is not a verdict; this script's exit is.
 #   After a passing command each listed test is re-run once, alone, under the same run id; the
 #   names are printed (NOT RUN) whatever the outcome.
@@ -27,7 +27,7 @@ set -euo pipefail
 [ $# -ge 1 ] || { echo "usage: test-run.sh <command...>" >&2; exit 2; }
 podman="${SALLYPORT_PODMAN:-podman}"
 
-# The per-user lock directory the fixture uses too (architect Q23): it and XDG_RUNTIME_DIR are
+# The per-user lock directory the fixture uses too: it and XDG_RUNTIME_DIR are
 # real directories owned by this user with no group or other access, so nobody else can plant
 # a file or link at the lock path (the `9>>` below follows a link; only this user could make one).
 private_dir() {
@@ -48,7 +48,7 @@ for b in $(od -An -N8 -tu1 /dev/urandom); do id+="${alphabet:b%36:1}"; done
 export SALLYPORT_TEST_RUN="$id"
 echo "test-run: run $id"
 
-# Ruling 3 / Q65: a disk-floor test that timed out waiting for the disk-free lock has not run.
+# A disk-floor test that timed out waiting for the disk-free lock has not run.
 # It lists itself (`<package> <test binary> <test name>`) in this fresh private directory and
 # returns; an inherited value is overwritten. Removed when the run ends.
 notrun="$(mktemp -d "$locks/not-run.XXXXXXXX")"
