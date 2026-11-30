@@ -183,6 +183,7 @@ impl LaunchError {
     pub(crate) fn reason(&self) -> &'static str {
         match self {
             Self::Scan(ScanError::SocketInMount { .. }) => "socket-in-mount",
+            Self::Scan(ScanError::MountBeneath { .. }) => "mount-beneath",
             Self::Scan(ScanError::TooManyShields { .. } | ScanError::Limit { .. }) => "scan-limit",
             Self::Scan(_) | Self::Claims(_) => "mount-changed",
             Self::Overlap(ReserveError::FdBudget(_)) => "fd-budget",
@@ -488,6 +489,18 @@ mod tests {
         assert_eq!(pin.reason(), "mount-changed");
         assert_eq!(pin.event(), "sandbox.refuse");
         assert_eq!(pin.detail(), "pinned path: /p: moved");
+    }
+
+    /// RT-FS-16: a mount point beneath a mount is its own reason, not a changed mount.
+    #[test]
+    fn a_mount_point_beneath_a_mount_is_mount_beneath() {
+        let e = LaunchError::from(ScanError::MountBeneath {
+            mount: 0,
+            rel: "nested".into(),
+        });
+        assert_eq!(e.reason(), "mount-beneath");
+        assert_eq!(e.event(), "sandbox.refuse");
+        assert!(e.detail().contains("\"nested\" is where"), "{}", e.detail());
     }
 
     #[test]

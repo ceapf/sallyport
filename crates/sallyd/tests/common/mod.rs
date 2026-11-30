@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sally_core::manifest::{HostEnv, Validated, ValidatedManifest, load};
@@ -78,20 +78,7 @@ impl Fx {
         std::fs::write(&crun, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&crun, std::fs::Permissions::from_mode(0o755)).unwrap();
         let home = root.join("home");
-        let env = HostEnv {
-            home: home.clone(),
-            other_homes: Vec::new(),
-            xdg_config_home: None,
-            xdg_data_home: None,
-            xdg_state_home: None,
-            configured_binaries: Vec::new(),
-            refused_fs_kinds: Vec::new(),
-            xdg_runtime_dir: Some(root.join("run")),
-            podman_storage: vec![home.join(".local/share/containers/storage")],
-            env_dirs: Vec::new(),
-            nproc: 8,
-            mem_bytes: 16 << 30,
-        };
+        let env = host_env(&root);
         let common = CommonArgs {
             runtime: CheckedRuntime::check(&crun).unwrap(),
             ids: UserIds {
@@ -125,11 +112,7 @@ impl Fx {
     /// The validator's whole verdict for `body`: the manifest with its warnings, as a session
     /// starts from it.
     pub fn validated(&self, body: &str) -> Validated {
-        let secrets: BTreeSet<String> = egress::STORED.map(str::to_owned).into_iter().collect();
-        match load(&format!("{HEADER}{body}"), &self.env, &secrets) {
-            Ok(v) => v,
-            Err(e) => panic!("{e:#?}"),
-        }
+        validated_with(&self.env, body)
     }
 
     /// Creates `.git` directories and `.git` files under `~/<at>`.
@@ -156,6 +139,35 @@ impl Fx {
             .map(|a| a.replace(&root, "$ROOT"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+/// [`Fx`]'s host facts for the fixture at `root`: its home, runtime directory and podman
+/// storage. Also built by a process that reads another's fixture without owning it.
+pub fn host_env(root: &Path) -> HostEnv {
+    let home = root.join("home");
+    HostEnv {
+        home: home.clone(),
+        other_homes: Vec::new(),
+        xdg_config_home: None,
+        xdg_data_home: None,
+        xdg_state_home: None,
+        configured_binaries: Vec::new(),
+        refused_fs_kinds: Vec::new(),
+        xdg_runtime_dir: Some(root.join("run")),
+        podman_storage: vec![home.join(".local/share/containers/storage")],
+        env_dirs: Vec::new(),
+        nproc: 8,
+        mem_bytes: 16 << 30,
+    }
+}
+
+/// The validator's whole verdict for `body` under `env`, with the stored secrets' names.
+pub fn validated_with(env: &HostEnv, body: &str) -> Validated {
+    let secrets: BTreeSet<String> = egress::STORED.map(str::to_owned).into_iter().collect();
+    match load(&format!("{HEADER}{body}"), env, &secrets) {
+        Ok(v) => v,
+        Err(e) => panic!("{e:#?}"),
     }
 }
 
