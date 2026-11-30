@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tests/scripts/loaded_repeat_test.sh — scripts/loaded-repeat.sh's verdicts, with stub commands
-# for the pre-build, the load and the repeat (no cargo, no podman). A repeat passes only on exit
-# 0 with "4 passed" and the fork-bomb test's diagnostic line; one red still runs every repeat and
+# for the pre-build, the load and the repeat (no cargo, no podman). The script's test count is
+# the number of tests in crates/sallyd/tests/bombs.rs. A repeat passes only on exit 0 with that
+# many passed and the fork-bomb test's diagnostic line; one red still runs every repeat and
 # fails the run; a repeat without the load at its start and end is not counted; a time-out is red;
 # a load pass that failed in the fork-bomb test fails the run; the load is stopped at the end,
 # also when its process group comes late, and a load that never gets one ends the run. podman
@@ -17,6 +18,16 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 script="$root/scripts/loaded-repeat.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+
+# The script's count of the bombs binary's tests is the number of tests in bombs.rs: a stale
+# count makes every repeat red whatever the fork-bomb test does. The stubs below print it.
+tests=$(sed -n 's/^tests=\([0-9][0-9]*\)$/\1/p' "$script")
+in_file=$(grep -c '^#\[test\]$' "$root/crates/sallyd/tests/bombs.rs" || true)
+if [ -z "$tests" ] || [ "$tests" != "$in_file" ]; then
+  echo "FAIL: loaded-repeat.sh counts '${tests}' tests, crates/sallyd/tests/bombs.rs has $in_file"
+  exit 1
+fi
+export STUB_TESTS="$tests"
 
 # Stubs on PATH. podman, for the whole file: the script's container count reads it (one sp-
 # name), never the real podman. setsid, per case: late-group execs the real one after 2 s, so
@@ -39,21 +50,24 @@ i=$((n - 1))
 [ "$i" -lt "${#modes[@]}" ] || i=$((${#modes[@]} - 1))
 fork=rt_ag_09_a_fork_bomb_is_held_by_the_pids_limit
 figures="rt_ag_09 fork-bomb figures: memory.peak=$((1000 + n)) max=0 oom=0 oom_kill=0 oom_group_kill=0 pids.peak=64 pids.events.max=3"
+# Every test of the binary passed; one test fewer (failed, or not run).
+ok="test result: ok. $STUB_TESTS passed; 0 failed"
+less=$((STUB_TESTS - 1))
 case "${modes[$i]}" in
-  pass) printf 'test %s ... ok\n%s\ntest result: ok. 4 passed; 0 failed\n' "$fork" "$figures" ;;
-  red) printf 'test %s ... FAILED\n%s\ntest result: FAILED. 3 passed; 1 failed\n' "$fork" "$figures"; exit 101 ;;
-  nodiag) printf 'test %s ... ok\ntest result: ok. 4 passed; 0 failed\n' "$fork" ;;
-  hit) printf 'test %s ... ok\n%s\ntest result: ok. 4 passed; 0 failed\n' "$fork" \
-    "rt_ag_09 fork-bomb figures: memory.peak=67108864 max=4 oom=0 oom_kill=0 oom_group_kill=0 pids.peak=64 pids.events.max=3" ;;
-  nopeak) printf 'test %s ... ok\n%s\ntest result: ok. 4 passed; 0 failed\n' "$fork" \
-    "rt_ag_09 fork-bomb figures: memory.peak=absent max=0 oom=0 oom_kill=0 oom_group_kill=0 pids.peak=absent pids.events.max=3" ;;
-  nomax) printf 'test %s ... ok\n%s\ntest result: ok. 4 passed; 0 failed\n' "$fork" \
-    "rt_ag_09 fork-bomb figures: memory.peak=$((1000 + n)) oom_kill=0 pids.peak=64 pids.events.max=7" ;;
-  kill) printf 'test %s ... FAILED\n%s\ntest result: FAILED. 3 passed; 1 failed\n' "$fork" \
-    "rt_ag_09 fork-bomb figures: memory.peak=67108864 max=9 oom=1 oom_kill=1 oom_group_kill=0 pids.peak=64 pids.events.max=3"; exit 101 ;;
-  leak) printf 'test %s ... ok\n%s\ntest result: ok. 4 passed; 0 failed\n' "$fork" "$figures"; exit 3 ;;
-  three) printf 'test %s ... ok\n%s\ntest result: ok. 3 passed; 0 failed\n' "$fork" "$figures" ;;
-  slow) sleep 2; printf 'test %s ... ok\n%s\ntest result: ok. 4 passed; 0 failed\n' "$fork" "$figures" ;;
+  pass) printf 'test %s ... ok\n%s\n%s\n' "$fork" "$figures" "$ok" ;;
+  red) printf 'test %s ... FAILED\n%s\ntest result: FAILED. %s passed; 1 failed\n' "$fork" "$figures" "$less"; exit 101 ;;
+  nodiag) printf 'test %s ... ok\n%s\n' "$fork" "$ok" ;;
+  hit) printf 'test %s ... ok\n%s\n%s\n' "$fork" \
+    "rt_ag_09 fork-bomb figures: memory.peak=67108864 max=4 oom=0 oom_kill=0 oom_group_kill=0 pids.peak=64 pids.events.max=3" "$ok" ;;
+  nopeak) printf 'test %s ... ok\n%s\n%s\n' "$fork" \
+    "rt_ag_09 fork-bomb figures: memory.peak=absent max=0 oom=0 oom_kill=0 oom_group_kill=0 pids.peak=absent pids.events.max=3" "$ok" ;;
+  nomax) printf 'test %s ... ok\n%s\n%s\n' "$fork" \
+    "rt_ag_09 fork-bomb figures: memory.peak=$((1000 + n)) oom_kill=0 pids.peak=64 pids.events.max=7" "$ok" ;;
+  kill) printf 'test %s ... FAILED\n%s\ntest result: FAILED. %s passed; 1 failed\n' "$fork" \
+    "rt_ag_09 fork-bomb figures: memory.peak=67108864 max=9 oom=1 oom_kill=1 oom_group_kill=0 pids.peak=64 pids.events.max=3" "$less"; exit 101 ;;
+  leak) printf 'test %s ... ok\n%s\n%s\n' "$fork" "$figures" "$ok"; exit 3 ;;
+  fewer) printf 'test %s ... ok\n%s\ntest result: ok. %s passed; 0 failed\n' "$fork" "$figures" "$less" ;;
+  slow) sleep 2; printf 'test %s ... ok\n%s\n%s\n' "$fork" "$figures" "$ok" ;;
   hang) sleep 30 ;;
   # Records the TERM it gets (as test-run.sh would sweep on it) in <counter file>.term.
   trapped) sleep 30 & trap 'kill $!; echo term >"$1.term"; exit 143' TERM; wait ;;
@@ -152,7 +166,9 @@ run leaked 1 1 leak
 has leaked "run=1 loaded red fork-bomb=ok memory.peak=1001 max=0 oom_kill=0 pids.peak=64"
 has leaked "exit=3"
 
-run wrong-count 1 1 three
+# One test fewer than the binary has passed (the stale count that once made every repeat red,
+# here the other way round): red.
+run wrong-count 1 1 fewer
 has wrong-count "run=1 loaded red"
 
 run unloaded 1 1 slow LOADED_REPEAT_LOAD="sleep 1" LOADED_REPEAT_RESTART=0
