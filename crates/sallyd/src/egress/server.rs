@@ -688,9 +688,15 @@ fn pinned(found: &[SocketAddr], port: u16) -> Vec<SocketAddr> {
 }
 
 /// An `egress.deny` / `egress.limit` entry. A target is declared as [`authority::with_target`]
-/// does, masked with `forms`, the session's secret forms (`None` for a session without secret
-/// grants), and then by the writer with every live session's forms, before it is cut.
-fn refusal_entry(e: NewEntry, r: Refusal, seen: Seen<'_>, forms: Option<&Redactor>) -> NewEntry {
+/// does: the entry carries `forms`, the session's secret forms (`None` for a session without
+/// secret grants), and the writer masks the target with them and every live session's forms in
+/// one pass before it is cut.
+fn refusal_entry(
+    e: NewEntry,
+    r: Refusal,
+    seen: Seen<'_>,
+    forms: Option<&Arc<Redactor>>,
+) -> NewEntry {
     let mut v = json!({"reason": r.reason.as_str()});
     let mut target = None;
     if let Some(obj) = v.as_object_mut() {

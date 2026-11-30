@@ -72,10 +72,13 @@ pub struct NewEntry {
     decision: Option<String>,
     args: Value,
     texts: Vec<Declared>,
+    /// The patterns of the entry's session, attached by [`Self::redacted`]: the writer masks
+    /// with them and its own in one pass.
+    own: Vec<Arc<Redactor>>,
     detail: Detail,
 }
 
-/// `Debug` omits the declared texts as it omits the args: both are unredacted until written.
+/// `Debug` omits the declared texts and the carried patterns as it omits the args.
 impl std::fmt::Debug for NewEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NewEntry")
@@ -100,6 +103,7 @@ impl NewEntry {
             decision: None,
             args: Value::Null,
             texts: Vec::new(),
+            own: Vec::new(),
             detail: Detail::Decision,
         }
     }
@@ -118,15 +122,16 @@ impl NewEntry {
         &self.args
     }
 
-    /// The args as the writer writes them: each declared text masked whole by
-    /// `redactor`, then cut and escaped in its style and put under its key, then the whole
-    /// redacted by `redactor`. The writer calls it under its lock with the live sessions'
-    /// redactor; a test sink calls it with [`Redactor::default`] to record what a writer with no
-    /// secrets would write. A declared key wins over an arg of the same name, but the writer
-    /// refuses such an entry before this runs.
+    /// The args as the writer writes them: each declared text masked
+    /// whole by `redactor` and the patterns the entry carries ([`Self::redacted`]) in one pass,
+    /// then cut and escaped in its style and put under its key, then the whole redacted by the
+    /// same set. The writer calls it under its lock with the live sessions' redactor; a test sink
+    /// calls it with [`Redactor::default`] to record what a writer with no secrets would write
+    /// (the entry's own patterns still apply). A declared key wins over an arg of the same name,
+    /// but the writer refuses such an entry before this runs.
     #[must_use]
     pub fn resolved(&self, redactor: &Redactor) -> Value {
-        declared::resolve(&self.args, &self.texts, redactor)
+        declared::resolve(&self.args, &self.texts, &redactor.with_own(&self.own))
     }
 
     /// Declares `raw`, text the sandbox chose, as the arg `key`, written in `style` once masked.
@@ -214,15 +219,14 @@ impl NewEntry {
         self
     }
 
-    /// The entry with its args redacted by `redactor` now ([`Redactor::redact_value`]), on top
-    /// of the writer's own redaction when it is written: an entry that may be written after its
-    /// session's forms left the writer's redactor carries its session's own redaction.
-    /// Declared texts are masked too, but left uncut and unescaped: the writer still cuts
-    /// and escapes them after its own mask.
+    /// The entry carrying `own`, its session's patterns: an entry that may be written after its
+    /// session's forms left the writer's redactor is still masked with them.
+    /// Nothing is replaced now: the writer masks the args and every declared text once, with its
+    /// own patterns and every carried set together, in the original text, so no pass can eat
+    /// part of a form of another live session's secret.
     #[must_use]
-    pub fn redacted(mut self, redactor: &Redactor) -> Self {
-        self.args = redactor.redact_value(&self.args);
-        self.texts = self.texts.iter().map(|d| d.masked(redactor)).collect();
+    pub fn redacted(mut self, own: Arc<Redactor>) -> Self {
+        self.own.push(own);
         self
     }
 
@@ -795,8 +799,10 @@ mod tests {
         }
     }
 
-    /// `redacted` redacts the args as the writer's own redactor would (strings,
-    /// object keys, numbers), and changes nothing else of the entry.
+    /// The patterns `redacted` attaches redact the args as the writer's own
+    /// redactor would (strings, object keys, numbers) when the entry is resolved, even by a
+    /// writer with no secrets, and change nothing else of the entry: the given args stay as
+    /// given until then.
     #[test]
     fn redacted_redacts_the_args_as_redact_value_does() {
         let word = "plum7".repeat(5);
@@ -813,15 +819,27 @@ mod tests {
             .decision("allow")
             .args(args.clone());
         let before = format!("{e:?}");
-        let out = e.redacted(&r);
-        assert_eq!(out.arguments(), &r.redact_value(&args));
-        let text = out.arguments().to_string();
+        let expected = r.redact_value(&args);
+        let out = e.redacted(Arc::new(r));
+        let resolved = out.resolved(&Redactor::default());
+        assert_eq!(resolved, expected);
+        let text = resolved.to_string();
         assert!(!text.contains(&word) && !text.contains(&digits), "{text}");
         assert!(text.contains("[REDACTED:WORD]") && text.contains("[REDACTED:DIGITS]"));
-        assert_eq!(format!("{out:?}"), before, "only the args change");
+        assert_eq!(
+            out.arguments(),
+            &args,
+            "nothing is replaced before the writer's pass"
+        );
+        assert_eq!(format!("{out:?}"), before, "Debug shows no carried pattern");
         // Control: an empty redactor leaves the args as they were.
         let plain = NewEntry::new(Actor::Sallyd, "egress.request").args(args.clone());
-        assert_eq!(plain.redacted(&Redactor::default()).arguments(), &args);
+        assert_eq!(
+            plain
+                .redacted(Arc::new(Redactor::default()))
+                .resolved(&Redactor::default()),
+            args
+        );
     }
 
     #[test]

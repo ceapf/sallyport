@@ -39,25 +39,25 @@ use crate::sandbox::{AuditSink, SharedAudit};
 
 /// The egress audit sink of a proxy session with secret grants (interception): every egress
 /// entry of such a session passes here. A session without grants is not
-/// wrapped and has no forms. Each entry is redacted with that session's own forms before it
-/// goes on to the audit log, which redacts it again with the live sessions' union. It
-/// reads the session's [`Redaction`], the same patterns
-/// [`crate::egress::authority::own_masked`] masks with. An egress entry can land after
-/// the session's `session.closed` and the release of its forms (an append aborted mid-write, a
-/// dropped body's report; #156); its sandbox-chosen text is still redacted with the
-/// session's forms. A target and a method are declared masked by `own_masked` already (this
-/// pass masks declared texts too, uncut); this pass is the only one after the release for
-/// the `host` of `egress.resolve`, `egress.allow` and `egress.close` (a host a wildcard rule
-/// allowed, which no builder masks) and for any field a later builder adds without
-/// `own_masked`. The launcher wraps the session's sink right after its egress loaded the
-/// forms. Append-only: it swaps no redactor.
+/// wrapped and has no forms. Each entry carries that session's own patterns on to the audit
+/// log ([`NewEntry::redacted`]), which masks it once with them and the live sessions' union
+/// together, in the original text: no pass replaces text before another. It reads
+/// the session's [`Redaction`], the same patterns the egress builders attach
+/// ([`crate::egress::authority::with_target`]). An egress entry can land after the
+/// session's `session.closed` and the release of its forms (an append aborted mid-write, a
+/// dropped body's report; #156); its sandbox-chosen text is still masked with the
+/// session's forms. A target and a method carry them from their builder already; this wrapper
+/// is the only carrier after the release for the `host` of `egress.resolve`, `egress.allow` and
+/// `egress.close` (a host a wildcard rule allowed, a plain arg no builder attaches for) and for
+/// any field a later builder adds without them. The launcher wraps the session's sink
+/// right after its egress loaded the forms. Append-only: it swaps no redactor.
 pub(crate) struct SessionRedacted {
     inner: Arc<dyn AuditSink>,
     redaction: Arc<Redaction>,
 }
 
 impl SessionRedacted {
-    /// `inner` with every entry redacted by `redaction`'s audit patterns first.
+    /// `inner` with every entry carrying `redaction`'s audit patterns.
     #[must_use]
     pub(crate) const fn over(inner: Arc<dyn AuditSink>, redaction: Arc<Redaction>) -> Self {
         Self { inner, redaction }
@@ -67,7 +67,7 @@ impl SessionRedacted {
 impl AuditSink for SessionRedacted {
     fn append(&self, entry: NewEntry, level: AuditLevel) -> Result<(), AuditError> {
         self.inner
-            .append(entry.redacted(self.redaction.audit()), level)
+            .append(entry.redacted(Arc::clone(self.redaction.audit())), level)
     }
 }
 

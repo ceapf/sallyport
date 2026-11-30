@@ -1,8 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use super::*;
-use crate::audit::{NewEntry, secret_forms};
+use crate::audit::{NewEntry, Redactor, secret_forms};
 use crate::text::Quote;
+
+/// [`super::resolve`] with `r` alone, carrying no patterns of an entry's own.
+fn resolve(args: &Value, texts: &[Declared], r: &Redactor) -> Value {
+    super::resolve(args, texts, &r.with_own(&[]))
+}
 
 const MAX: usize = 64;
 
@@ -437,8 +442,8 @@ fn a_key_used_twice_or_args_that_are_not_an_object_collide() {
     assert!(collides(&serde_json::json!([1]), &[pieces("p")]));
 }
 
-/// A session's own pass masks declared texts uncut and
-/// unescaped, so the writer still cuts and escapes after its own mask.
+/// A session's own patterns mask declared texts before the cut and
+/// the escape, so the writer still cuts and escapes after the mask.
 #[test]
 fn redacted_masks_declared_texts_uncut_and_unescaped() {
     let r = Redactor::new([("Y", VALUE)]);
@@ -455,7 +460,7 @@ fn redacted_masks_declared_texts_uncut_and_unescaped() {
             vec![Arc::from("k"), Arc::from(raw.as_str())],
             Style::HexCounted { max: 64 },
         )
-        .redacted(&r);
+        .redacted(Arc::new(r));
     let v = e.resolved(&Redactor::default());
     assert_eq!(
         v["target"],
@@ -474,6 +479,38 @@ fn redacted_masks_declared_texts_uncut_and_unescaped() {
         .pieces("action", vec![Piece::Raw(Arc::from(VALUE))], 100)
         .resolved(&Redactor::default());
     assert!(bare["action"].as_str().unwrap().contains("secret-value"));
+}
+
+/// Masking is one pass over the original text with the union of forms (RT-SEC-15): a session's
+/// own pass never replaces text before the writer's. Session Y's value B holds session X's own
+/// value A with 12 bytes on each side; X's entry declares B, carries X's own patterns (A), and
+/// is resolved with the writer's union (A and B). No 8-byte run of B is left.
+#[test]
+fn an_entrys_own_patterns_and_the_writers_mask_in_one_pass() {
+    let a = "own-value-of-session-x";
+    let b = format!("0123456789ab{a}cdefghijklmn");
+    assert_eq!((a.len(), b.len()), (22, 46));
+    let own = Arc::new(Redactor::new([("A", a)]));
+    let union = Redactor::new([("A", a), ("B", b.as_str())]);
+    let raw = format!("/{b}");
+    let entry = || {
+        NewEntry::new(crate::audit::Actor::Sallyd, "egress.request")
+            .text("target", raw.as_str(), Style::Hex { max: 256 })
+            .args(serde_json::json!({ "host": b.clone() }))
+    };
+    for (name, v) in [
+        ("own then union", entry().redacted(own).resolved(&union)),
+        ("union alone (control)", entry().resolved(&union)),
+    ] {
+        for key in ["target", "host"] {
+            let shown = v[key].as_str().unwrap();
+            for run in b.as_bytes().windows(8) {
+                let run = std::str::from_utf8(run).unwrap();
+                assert!(!shown.contains(run), "{name}: {key} keeps {run:?}: {shown}");
+            }
+        }
+        assert_eq!(v["target"], "/[REDACTED:B]", "{name}");
+    }
 }
 
 /// `Debug` holds no declared text.

@@ -14,7 +14,7 @@ use hyper_util::rt::TokioTimer;
 use sally_core::audit::NewEntry;
 use serde_json::json;
 
-use crate::egress::authority::{Authority, TARGET_STYLE, own_masked, with_target};
+use crate::egress::authority::{Authority, TARGET_STYLE, with_target};
 use crate::egress::head::MAX_HEAD;
 use crate::egress::meter::{BodyEnd, BoxError, Capped, OnEnd};
 use crate::egress::policy::Reason;
@@ -181,8 +181,7 @@ pub(crate) fn request_entry(
         "port": a.port,
         "injected": injected,
     });
-    let method = own_masked(method.as_str(), Some(r.audit()));
-    with_target(e, args, target, Some(r.audit())).text("method", method, TARGET_STYLE)
+    with_target(e, args, target, Some(r.audit())).text("method", method.as_str(), TARGET_STYLE)
 }
 
 /// A refusal inside the tunnel: reason, host, port, and the target declared as

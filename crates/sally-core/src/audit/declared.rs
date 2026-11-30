@@ -1,9 +1,10 @@
 //! Texts an audit entry declares beside its args: text a sandbox
 //! chose, which must be cut and escaped before it is logged. The writer resolves them under its
-//! lock: each raw text is masked whole with the current redactor, then cut and escaped in its
-//! [`Style`], then inserted into the args, and then the whole args are redacted as before. So no
-//! cut can split a form of a live session's secret and no escape can rewrite one, whichever
-//! session's entry holds it.
+//! lock: each raw text is masked whole with the current redactor and the patterns the entry
+//! carries for its session, in one pass, then cut and escaped in its
+//! [`Style`], then inserted into the args, and then the whole args are redacted by the same set.
+//! So no cut can split a form of a live session's secret and no escape can rewrite one,
+//! whichever session's entry holds it.
 //!
 //! A composite text (the approval action text) is a list of [`Piece`]s: daemon-chosen literals
 //! pass through; each raw piece is masked whole and escaped with `"` as `\"`; the assembled text
@@ -14,7 +15,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use super::redact::Redactor;
+use super::redact::Masks;
 use crate::text::{self, Style};
 
 /// One piece of a composite text.
@@ -64,43 +65,8 @@ impl Declared {
         std::iter::once(self.key).chain(cut)
     }
 
-    /// The text with every raw part masked by `redactor`, uncut and unescaped (a
-    /// session's own pass before the writer's).
-    pub(super) fn masked(&self, redactor: &Redactor) -> Self {
-        let mask = |raw: &Arc<str>| Arc::from(redactor.redact_str(raw).as_ref());
-        let shape = match &self.shape {
-            Shape::Styled {
-                raw,
-                style,
-                cut_key,
-            } => Shape::Styled {
-                raw: mask(raw),
-                style: *style,
-                cut_key: *cut_key,
-            },
-            Shape::Pieces { pieces, max } => Shape::Pieces {
-                pieces: pieces
-                    .iter()
-                    .map(|p| match p {
-                        Piece::Literal(l) => Piece::Literal(l.clone()),
-                        Piece::Raw(r) => Piece::Raw(mask(r)),
-                    })
-                    .collect(),
-                max: *max,
-            },
-            Shape::List { raws, style } => Shape::List {
-                raws: raws.iter().map(mask).collect(),
-                style: *style,
-            },
-        };
-        Self {
-            key: self.key,
-            shape,
-        }
-    }
-
     /// Writes this text into `args`: masked whole, then cut and escaped.
-    fn fill(&self, redactor: &Redactor, args: &mut Map<String, Value>) {
+    fn fill(&self, redactor: &Masks<'_>, args: &mut Map<String, Value>) {
         match &self.shape {
             Shape::Styled {
                 raw,
@@ -154,7 +120,7 @@ fn assemble<'a>(pieces: &'a [Piece], mask: impl Fn(&'a str) -> Cow<'a, str>) -> 
 /// The final args of an entry: `args` with every declared text filled in, then redacted whole.
 /// A declared key replaces an arg of the same name (the writer refuses such an entry first, see
 /// [`collides`]); args that are not an object are replaced by an object of the texts.
-pub(super) fn resolve(args: &Value, texts: &[Declared], redactor: &Redactor) -> Value {
+pub(super) fn resolve(args: &Value, texts: &[Declared], redactor: &Masks<'_>) -> Value {
     if texts.is_empty() {
         return redactor.redact_value(args);
     }

@@ -19,7 +19,7 @@
 //!
 //! Each value is plain, or holds a quote, a backslash and a non-printable byte. The oplog's
 //! values straddle its 4096 cap. X runs once without grants and once with its own grant (its
-//! own pass intact).
+//! own patterns carried).
 //!
 //! Control: the same entries in a writer the redactors never reach (the union pass removed)
 //! keep a run of Y's secret in every case. Checked by hand once: the writer masking after it
@@ -67,7 +67,8 @@ fn placed(v: &str, lead: usize, cut: usize) -> [String; 2] {
     ]
 }
 
-/// Every entry X's builders write with `v` in each sandbox-chosen place; `own` is X's own pass.
+/// Every entry X's builders write with `v` in each sandbox-chosen place; `own` is X's own
+/// patterns.
 fn entries(v: &str, own: Option<&Redaction>) -> Vec<NewEntry> {
     let x = |event: &str| NewEntry::new(Actor::Harness, event).session("x");
     let mut out = Vec::new();

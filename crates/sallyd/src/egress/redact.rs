@@ -73,9 +73,9 @@ pub struct Redaction {
     forms: Arc<SessionForms>,
     filler: u8,
     longest: usize,
-    /// The same forms as `[REDACTED:NAME]` patterns, for the text the sandbox chose that goes
-    /// into the session's audit entries.
-    audit: Redactor,
+    /// The same forms as `[REDACTED:NAME]` patterns, carried by the session's audit entries for
+    /// the text the sandbox chose.
+    audit: Arc<Redactor>,
 }
 
 impl fmt::Debug for Redaction {
@@ -108,7 +108,7 @@ impl Redaction {
         }
         let filler = filler_for(&forms).ok_or(RedactionError::NoFiller)?;
         Ok(Self {
-            audit: Redactor::from_forms([Arc::clone(&forms)]),
+            audit: Arc::new(Redactor::from_forms([Arc::clone(&forms)])),
             forms,
             filler,
             longest,
@@ -121,10 +121,11 @@ impl Redaction {
         &self.forms
     }
 
-    /// The session's forms as an audit redactor, reading the same allocation: what
-    /// [`super::authority::own_masked`] masks sandbox-chosen text with.
+    /// The session's forms as an audit redactor, reading the same allocation: the patterns the
+    /// session's egress entries carry ([`sally_core::audit::NewEntry::redacted`]), which the
+    /// audit writer masks with in its one pass.
     #[must_use]
-    pub const fn audit(&self) -> &Redactor {
+    pub const fn audit(&self) -> &Arc<Redactor> {
         &self.audit
     }
 

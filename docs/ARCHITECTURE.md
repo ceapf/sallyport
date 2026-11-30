@@ -1866,10 +1866,15 @@ sallyport/
   with every live session's forms, then cuts and escapes it, inserts it into the args, and
   then redacts the whole args as before; the writer and every test sink obtain args from
   `resolved` and nothing else. So no cut or escape can split or rewrite a form of any live
-  session's secret, whichever session's entry holds it (RT-SEC-15). An egress builder also
-  declares its text masked with its own session's forms (`authority::own_masked`), the
-  pass that keeps a late entry masked after the release (below): the passes run in sequence,
-  the session's own first. `target_bytes` is the raw length and `target_cut` says whether the
+  session's secret, whichever session's entry holds it (RT-SEC-15). An entry may also carry
+  its own session's patterns (`NewEntry::redacted`): an egress builder attaches them
+  (`authority::with_target`), so a late entry stays masked after the release (below). They
+  replace nothing themselves: the writer masks each text once, with its own patterns and every
+  carried set together, every hit located in the original text and overlapping hits merged, so
+  no earlier pass can eat part of a form of another live session's secret (RT-SEC-15). The
+  search finds every occurrence of a form, those that overlap one of the same form included (a
+  value whose start repeats at its end), in time linear in the text plus the form
+  (`redact_str`). `target_bytes` is the raw length and `target_cut` says whether the
   masked text was cut; the method is masked, then cut to 256 bytes, and the entry does not say
   it was cut (by design). Text a builder puts in plain args uncut and unescaped (an `egress.allow`
   host, lower-cased only) needs no declaration: the writer's whole-args pass masks it.
@@ -1902,9 +1907,9 @@ sallyport/
   value no live session is granted is in neither redactor (by design): keeping every stored value
   resident would need a second store loader. Revisit this if any new path lets a store value
   reach a sandbox other than the user's own mount or an upstream echo. The egress
-  sink of a proxy session with secret grants (interception) also redacts each of its entries
-  with that session's own forms, read from its `Redaction` (the patterns `own_masked` masks
-  with), masking its declared texts uncut, before the writer sees it (`SessionRedacted`). So an egress entry that
+  sink of a proxy session with secret grants (interception) also attaches that session's own
+  patterns to each of its entries, read from its `Redaction` (the patterns the egress builders
+  attach), for the writer's one pass (`SessionRedacted`). So an egress entry that
   lands after the release (§5.4: an aborted or detached append, #156, #72) is redacted exactly
   as a live session's entry is: forms only. Residual: a launch or start task that
   panics after registering never releases its forms, so they stay redacted, and in memory,
