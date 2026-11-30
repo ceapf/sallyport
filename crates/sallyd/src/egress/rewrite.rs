@@ -111,8 +111,8 @@ pub fn request(
 /// # Errors
 /// [`Reason::UpstreamEncoded`] for `101`, a `Content-Encoding` other than absent or exactly one
 /// `identity` in any case (a body the redaction cannot read is never forwarded; Task 9a-3,
-/// decision 1 as relaxed by R1), or a `Transfer-Encoding` other than absent or one
-/// `chunked`; then
+/// decision 1 as the maintainer relaxed it), or a `Transfer-Encoding` other than absent or
+/// one `chunked`; then
 /// [`Reason::UpstreamMalformed`] for `Transfer-Encoding` beside `Content-Length`, or a
 /// `Content-Length` other than one decimal value (two lines, or a list such as `6, 6`, which
 /// hyper accepts when the values agree; from the 9a-2 review).

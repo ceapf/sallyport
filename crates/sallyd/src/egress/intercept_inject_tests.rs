@@ -250,7 +250,7 @@ fn encoded(encoding: &'static str) -> Rig {
     })
 }
 
-/// Decision 1 as relaxed by R1: an encoded response is refused, nothing
+/// Decision 1 as the maintainer relaxed it: an encoded response is refused, nothing
 /// forwarded; one `identity` passes, unchanged.
 #[tokio::test]
 async fn an_encoded_response_is_refused_unforwarded_and_identity_passes() {

@@ -1,4 +1,4 @@
-//! The response redactor (Task 9a-3, decisions 2, 3 and 7 as ruled R2).
+//! The response redactor (Task 9a-3, decisions 2, 3 and 7, the last read literally).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::sync::Mutex;
@@ -755,7 +755,7 @@ proptest! {
         prop_assert!(!occurs(&out, secret.as_bytes()));
     }
 
-    /// Decision 7, literal (R2): for any split of any response, no form survives, the length
+    /// Decision 7, read literally: for any split of any response, no form survives, the length
     /// never changes, and the result and the per-secret counts equal an independent redaction's
     /// (each count at most the total, the total at most their sum). A session
     /// whose forms hold every candidate is refused instead.

@@ -323,7 +323,7 @@ fn ambiguous_response_framing_is_upstream_malformed() {
     );
 }
 
-/// Allow (R1): no `Content-Encoding`, or exactly one `identity` in any case,
+/// Allow (decision 1 as relaxed): no `Content-Encoding`, or exactly one `identity` in any case,
 /// forwarded unchanged.
 #[test]
 fn an_identity_content_encoding_passes_unchanged() {
@@ -342,7 +342,7 @@ fn encoded_or_upgraded_responses_are_refused() {
         response(StatusCode::SWITCHING_PROTOCOLS, &HeaderMap::new()),
         Err(Reason::UpstreamEncoded)
     );
-    // Task 9a-3 (decision 1 as relaxed by R1): any Content-Encoding but one
+    // Task 9a-3 (decision 1 as the maintainer relaxed it): any Content-Encoding but one
     // `identity`.
     let bad: [&[(&str, &str)]; 11] = [
         &[("content-encoding", "gzip")],
