@@ -1,4 +1,4 @@
-//! RT-SEC-15 (#162, #161; architect Q271, Q275, Q276, Q288, Q289, Q291): session X sends a
+//! RT-SEC-15 (#162, #161): session X sends a
 //! live session Y's secret in text the sandbox chooses, and no form of it reaches either log.
 //!
 //! Y's forms are registered through [`Redactors::for_logs`] with a real [`AuditWriter`] and an
@@ -13,9 +13,9 @@
 //! - an extension method and string id (`rpc.deny`), and a `tools/call` argument key and tool
 //!   name (`rpc.request`), at their start and straddling 64.
 //!
-//! One entry is built by hand: a wildcard CONNECT host in plain `egress.allow` args (Q289). It
+//! One entry is built by hand: a wildcard CONNECT host in plain `egress.allow` args. It
 //! proves that the writer's whole-args pass masks an undeclared plain arg. `egress::server_tests`
-//! drives the proxy's own allow and close builders (Q301).
+//! drives the proxy's own allow and close builders.
 //!
 //! Each value is plain, or holds a quote, a backslash and a non-printable byte. The oplog's
 //! values straddle its 4096 cap. X runs once without grants and once with its own grant (its
@@ -40,7 +40,7 @@ use crate::rpc::message::Id;
 /// lower-case label (the only form that can stand in a host).
 const Y_PLAIN: &str = "sp-y-plain-vvvvvvvvvvvvvvvvvvvv";
 const Y_ODD: &str = "q\"u\\o\x01te-sp-y-odd-wwwwwwwwwwww";
-/// Y's DNS-safe value (architect Q279 (b), Q301): letters and digits only, assembled at run time.
+/// Y's DNS-safe value: letters and digits only, assembled at run time.
 fn y_host() -> String {
     format!("yhost{}", "h".repeat(20))
 }
@@ -154,10 +154,10 @@ fn entries(v: &str, own: Option<&Redaction>) -> Vec<NewEntry> {
     out
 }
 
-/// A wildcard CONNECT host's `egress.allow` (Q289), built by hand here: the parsed,
+/// A wildcard CONNECT host's `egress.allow`, built by hand here: the parsed,
 /// lower-cased host in plain args, undeclared. It proves the real writer's whole-args pass
-/// under the union masks a plain arg (Q301 (ii)); `egress::server_tests`'s RT-SEC-15 case
-/// drives the proxy's own `egress.allow` and `egress.close` builders (Q301 (i)).
+/// under the union masks a plain arg; `egress::server_tests`'s RT-SEC-15 case
+/// drives the proxy's own `egress.allow` and `egress.close` builders.
 fn allow_entry() -> NewEntry {
     let a = authority::parse(&format!("{}.mock.test:443", y_host())).unwrap();
     NewEntry::new(Actor::Sallyd, "egress.allow")

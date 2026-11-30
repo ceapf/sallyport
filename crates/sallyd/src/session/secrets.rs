@@ -1,5 +1,4 @@
-//! The live sessions' secrets, for the audit and operational logs' redactors (#85; architect
-//! Q219, Q220).
+//! The live sessions' secrets, for the audit and operational logs' redactors (#85).
 //!
 //! A session's secret values are loaded once, by the egress starter's `prepare`, which builds
 //! their forms ([`SessionForms`]: each value's `secret_forms`, each grant's rendered header value
@@ -15,14 +14,14 @@
 //! redacted until both are unregistered. Nothing here loads a value, and nothing is copied: the
 //! redactors read the forms in place, and the last holder's drop wipes them.
 //!
-//! Residuals (security review of #85; architect Q244, Q251): `session.closed` is a session's
+//! Residuals (security review of #85): `session.closed` is a session's
 //! last entry except entries of the egress and watchdog writers still outstanding at teardown:
 //! an append whose task was aborted while it waited for or ran its blocking write, and an
 //! `egress.response` started from a body's drop on a detached task (#72). Such an entry may
 //! land after `session.closed` and after the release (TODO(#156): a sealable per-session
 //! teardown handle). It holds the sandbox's own request text (host, target), redacted with the
-//! session's own forms by [`SessionRedacted`] whenever it lands (Q249), plus counts and secret
-//! names: the release changes nothing about what is redacted, which is forms only (Q253);
+//! session's own forms by [`SessionRedacted`] whenever it lands, plus counts and secret
+//! names: the release changes nothing about what is redacted, which is forms only;
 //! watchdog entries hold no sandbox text. A launch task that ends after registering and before
 //! its handle exists has its forms released by the failed-launch cleanup, after that cleanup's
 //! last entry (RT-AG-08b); one that ends with no runtime to clean up on, or a start task that
@@ -39,18 +38,18 @@ use crate::oplog::Oplog;
 use crate::sandbox::{AuditSink, SharedAudit};
 
 /// The egress audit sink of a proxy session with secret grants (interception): every egress
-/// entry of such a session passes here (architect Q277). A session without grants is not
+/// entry of such a session passes here. A session without grants is not
 /// wrapped and has no forms. Each entry is redacted with that session's own forms before it
-/// goes on to the audit log, which redacts it again with the live sessions' union (Q249). It
+/// goes on to the audit log, which redacts it again with the live sessions' union. It
 /// reads the session's [`Redaction`], the same patterns
-/// [`crate::egress::authority::own_masked`] masks with (Q278). An egress entry can land after
+/// [`crate::egress::authority::own_masked`] masks with. An egress entry can land after
 /// the session's `session.closed` and the release of its forms (an append aborted mid-write, a
-/// dropped body's report; Q251, #156); its sandbox-chosen text is still redacted with the
+/// dropped body's report; #156); its sandbox-chosen text is still redacted with the
 /// session's forms. A target and a method are declared masked by `own_masked` already (this
-/// pass masks declared texts too, uncut; Q276); this pass is the only one after the release for
+/// pass masks declared texts too, uncut); this pass is the only one after the release for
 /// the `host` of `egress.resolve`, `egress.allow` and `egress.close` (a host a wildcard rule
 /// allowed, which no builder masks) and for any field a later builder adds without
-/// `own_masked` (Q266). The launcher wraps the session's sink right after its egress loaded the
+/// `own_masked`. The launcher wraps the session's sink right after its egress loaded the
 /// forms. Append-only: it swaps no redactor.
 pub(crate) struct SessionRedacted {
     inner: Arc<dyn AuditSink>,
@@ -74,7 +73,7 @@ impl AuditSink for SessionRedacted {
 
 /// A log whose redactor [`Redactors`] replaces. Implemented by the audit writer behind
 /// [`SharedAudit`] and by the [`Oplog`]; `AuditSink` itself stays append-only, so no holder of
-/// the sink can swap the redactor (architect Q220).
+/// the sink can swap the redactor.
 pub trait RedactorTarget: Send + Sync {
     /// Replaces the redactor applied to every later entry or line.
     fn set_redactor(&self, redactor: Redactor);
@@ -124,7 +123,7 @@ impl Redactors {
     }
 
     /// The daemon's redactors: over `audit`, the writer the launcher and the registry append
-    /// to, and over `oplog` (architect Q220). `serve` builds them only through this.
+    /// to, and over `oplog`. `serve` builds them only through this.
     #[must_use]
     pub fn for_logs(audit: &Arc<SharedAudit>, oplog: &Oplog) -> Self {
         let audit = Arc::clone(audit) as Arc<dyn RedactorTarget>;

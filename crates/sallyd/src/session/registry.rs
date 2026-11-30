@@ -1,4 +1,4 @@
-//! The session registry (Task 12, architect Q57): it starts sessions in a fixed order, supervises
+//! The session registry (Task 12): it starts sessions in a fixed order, supervises
 //! each one in its own task ([`super::supervise`]), and ends it exactly once.
 //!
 //! Start: the session id minted and its paths made → audit what the validation accepted
@@ -78,16 +78,16 @@ pub struct RegistryParts {
     pub sockets: PathBuf,
     /// `~/.local/share/sallyport`.
     pub data: PathBuf,
-    /// The bundled workspace image; `None` until one is installed (architect Q58, TODO(#88)):
+    /// The bundled workspace image; `None` until one is installed (TODO(#88)):
     /// the launcher then refuses a manifest without `runtime.image`.
     pub default_image: Option<ImageRef>,
     /// The operational log.
     pub oplog: Oplog,
-    /// Where every session's prompts go: the daemon's one [`Hub`](crate::approvals::hub::Hub)
-    /// (architect Q73). With no client attached to it, prompts are denied `no-approver`.
+    /// Where every session's prompts go: the daemon's one [`Hub`](crate::approvals::hub::Hub).
+    /// With no client attached to it, prompts are denied `no-approver`.
     pub approver: Arc<dyn Approver>,
     /// The daemon's crash reporter: a panic in a supervisor is not a session's, so `sallyd`
-    /// stops every session and exits (architect Q47).
+    /// stops every session and exits.
     pub crash: CrashReporter,
     /// Prefix of every session id (`<scope>-<hex>`); empty in production. Test fixtures scope
     /// their sessions as they scope `Launcher::remove_orphans`.
@@ -155,7 +155,7 @@ pub enum StartError {
     #[error("{AGENT_SOCK}: {0}")]
     Socket(#[source] io::Error),
     /// An audit append's task failed: a daemon-chosen text, never tokio's, which quotes the
-    /// panic message escaped before any mask (architect Q297).
+    /// panic message escaped before any mask.
     #[error("audit task: {event}: {text}")]
     Join {
         /// The session the start minted; the refusal names it.
@@ -187,7 +187,7 @@ pub(super) struct Live {
     /// `None` for a workspace whose session never started.
     desk: Option<Desk>,
     crash: Option<CrashReporter>,
-    /// The drive handle of a driven session (architect Q117).
+    /// The drive handle of a driven session.
     driver: Option<Arc<Driver>>,
     /// Its line mode; `None` for a workspace whose session never started.
     line: Option<Arc<Line<PodmanExec>>>,
@@ -297,7 +297,7 @@ impl Registry {
         self.start_with(validated, None).await
     }
 
-    /// [`start`](Self::start), declared driven when there is a `script` (architect Q119).
+    /// [`start`](Self::start), declared driven when there is a `script`.
     ///
     /// # Errors
     /// [`StartError`], as for [`start`](Self::start).
@@ -314,7 +314,7 @@ impl Registry {
         rx.await.map_err(StartError::Task)?
     }
 
-    /// `script`: the session is declared driven (architect Q119): it serves no socket of the
+    /// `script`: the session is declared driven: it serves no socket of the
     /// harness's, its recorder writes the harness's entries as the driver's, and a
     /// [`Driver`] answers `sessions.drive`.
     async fn start_owned(
@@ -361,7 +361,7 @@ impl Registry {
             }
         };
         let ops = Ops::new();
-        // The session's one audit handle (ruling 1, Q63): its stop seals it with `session.stop`.
+        // The session's one audit handle: its stop seals it with `session.stop`.
         // TODO(#28): the `llm.sock` server (PR C) takes a clone of it.
         let record = Recorder::new(Arc::clone(&self.p.audit), sid.clone(), level)
             .logging(self.p.oplog.clone());
@@ -372,7 +372,7 @@ impl Registry {
         };
         let (agent, desk) = self.agent(&manifest, &running, &record, &ops, &crash);
         // Line mode: the shell tool's runner, its default directory, the session's one audit
-        // handle and operations (architect Q101, Q146).
+        // handle and operations.
         let line = Line::build(LineParts {
             exec: PodmanExec::new(self.p.podman.clone(), &running, ops.clone()),
             record: record.clone(),
@@ -403,7 +403,7 @@ impl Registry {
             return Err(e);
         }
         let sock = running.paths().harness_sockets().join(AGENT_SOCK);
-        // A driven session binds nothing: the harness has no socket to reach it by (Q119).
+        // A driven session binds nothing: the harness has no socket to reach it by.
         let driver = script.map(|s| driver_of(s, &agent, &record, &ops));
         let (handle, first, failed) = if driver.is_some() {
             (None, None, None)
@@ -495,7 +495,7 @@ impl Registry {
             ids: self.p.ids,
             shell: PodmanExec::new(self.p.podman.clone(), running, ops.clone()),
             // No connector (no proxy, or no trust roots): a granted fetch stays unlisted and
-            // `tool_unavailable` (architect ruling Q8). Caps as the session proxy's (#103).
+            // `tool_unavailable`. Caps as the session proxy's (#103).
             fetch: running.fetch_connector().map(|connector| FetchParts {
                 connector,
                 max_request: v.network.max_request_bytes.bytes(),
@@ -521,8 +521,7 @@ impl Registry {
         // No attempt of this stop has failed yet: its count starts here.
         let e = match self.stop_bounded(running, 0).await {
             Ok(done) => {
-                // It is gone: `session.closed`, then its forms leave the redactors (#94,
-                // architect Q219, Q245, Q252).
+                // It is gone: `session.closed`, then its forms leave the redactors (#94).
                 self.p.launcher.close(done, StopReason::StartFailed).await;
                 return;
             }
@@ -624,8 +623,8 @@ impl Registry {
         }
     }
 
-    /// Stops session `id`, `disconnect`: the connection it was bound to closed (architect
-    /// Q150). No client is told; a failed stop is an oplog line here, and the control socket
+    /// Stops session `id`, `disconnect`: the connection it was bound to closed.
+    /// No client is told; a failed stop is an oplog line here, and the control socket
     /// writes its `session.refuse`.
     pub async fn stop_disconnected(&self, id: &str) -> Option<StopOutcome> {
         let outcome = self.stop(id, StopReason::Disconnect).await;
@@ -637,7 +636,7 @@ impl Registry {
         outcome
     }
 
-    /// Session `id`'s line mode (architect Q101).
+    /// Session `id`'s line mode.
     #[must_use]
     pub fn line(&self, id: &str) -> Option<Arc<Line<PodmanExec>>> {
         self.live().get(id).and_then(|l| l.line.clone())
@@ -675,7 +674,7 @@ impl Registry {
     }
 }
 
-/// The control socket's sessions (architect Q86): pure delegation, proved by the container
+/// The control socket's sessions: pure delegation, proved by the container
 /// tests in `tests/control.rs`.
 impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
     type Exec = PodmanExec;
@@ -727,7 +726,7 @@ fn model_of(script: Option<&Script>) -> SessionModel {
 }
 
 /// The drive handle of a driven session: its tool calls go to the session's own agent server,
-/// the one gate the harness's calls meet (architect Q117).
+/// the one gate the harness's calls meet.
 fn driver_of(
     script: Script,
     agent: &Arc<Agent<Gated<Tools<PodmanExec>>>>,
@@ -758,7 +757,7 @@ fn unanswered(live: &mut HashMap<String, Live>, id: &str) -> StopOutcome {
 mod tests {
     use super::*;
 
-    /// Architect Q297: an audit append's task that panicked is a fixed text, never tokio's
+    /// An audit append's task that panicked is a fixed text, never tokio's
     /// (the panic message escaped, before any mask: `session.refuse` carries this text).
     #[tokio::test]
     async fn a_panicked_audit_task_is_a_fixed_text() {
