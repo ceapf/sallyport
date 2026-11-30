@@ -52,7 +52,7 @@ run_cmd="${LOADED_REPEAT_RUN:-bash scripts/test-run.sh cargo test -p sallyd --te
 fork=rt_ag_09_a_fork_bomb_is_held_by_the_pids_limit
 # The number of tests in crates/sallyd/tests/bombs.rs. A change to that number changes this one in
 # the same commit; tests/scripts/loaded_repeat_test.sh fails while the two differ.
-tests=6
+tests=7
 prefix='rt_ag_09 fork-bomb figures:'
 for v in "$limit" "$start_limit" "$kill_after"; do
   [[ "$v" =~ ^[0-9]+$ ]] || { echo "loaded-repeat: a limit is not a number: $v" >&2; exit 2; }
