@@ -6,11 +6,11 @@
 //! filesystem of every `rw` mount root (written by the sandbox), that of every `brokered`
 //! mount root (written by the broker's file tools), and, for every session whatever its mounts,
 //! that of the audit log, which every session's entries grow (RT-AG-09; labelled `audit` unless
-//! one of the others is already on it). Each is held open (an `O_PATH` fd) for the
-//! session's lifetime and polled with `fstatfs`. When the space available to unprivileged users falls below
-//! the floor, `max(min_bytes, percent % of the filesystem)`, the session is killed. A launch is
-//! refused unless every watched filesystem has the floor free, plus `runtime.stage_size` on the
-//! state filesystem.
+//! one of the others is already on it). Each is held open (an `O_PATH` fd) for the session's
+//! lifetime and polled with `fstatfs`. When the space available to unprivileged users falls
+//! below the floor, `max(min_bytes, percent % of the filesystem)`, the session is killed. A
+//! launch is refused unless every watched filesystem has the floor free, plus
+//! `runtime.stage_size` on the state filesystem.
 //!
 //! Unlike the `stage_size` walk, the floor cannot be raced: it reads the filesystem's own
 //! accounting, so renames, open unlinked files and `O_TMPFILE`s all count.
@@ -21,7 +21,6 @@
 //! floor is admitted and the ones after it are refused.
 
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rustix::fs::{Mode, OFlags};
@@ -101,9 +100,10 @@ pub(crate) fn space(fd: impl AsFd) -> rustix::io::Result<Space> {
 fn open_dir(path: &Path) -> Result<(OwnedFd, u64), String> {
     let fd = sally_core::fd::open(path, OFlags::PATH | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let dev = std::fs::metadata(path)
+    // The device of the object held open, not of a second lookup of the path.
+    let dev = rustix::fs::fstat(&fd)
         .map_err(|e| format!("{}: {e}", path.display()))?
-        .dev();
+        .st_dev;
     Ok((fd, dev))
 }
 
@@ -139,7 +139,7 @@ pub(super) fn watch(
         let (fd, dev) = open_dir(root)?;
         add_unless_watched(&mut out, dev, format!("filesystem.mounts[{i}]"), fd);
     }
-    let (fd, dev) = open_dir(audit_dir)?;
+    let (fd, dev) = open_dir(audit_dir).map_err(|e| format!("audit: {e}"))?;
     add_unless_watched(&mut out, dev, "audit".into(), fd);
     Ok(out.into_iter().map(|(_, w)| w).collect())
 }
@@ -175,6 +175,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     const GIB: u64 = 1 << 30;
 
@@ -265,7 +266,10 @@ mod tests {
         assert_eq!(labels(&apart), [("state", true), ("audit", false)]);
         let gone = dir.join("gone");
         let e = watch(&dir, false, &[], &gone).unwrap_err();
-        assert!(e.starts_with(&format!("{}: ", gone.display())), "{e}");
+        assert!(
+            e.starts_with(&format!("audit: {}: ", gone.display())),
+            "{e}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -649,6 +649,8 @@ fn stage_args(watch: &StageWatch, measured: Option<u64>, reason: &str) -> Value 
 }
 
 /// Kills and removes the container until it is confirmed gone.
+// TODO(#132): this ends the workspace container only. No daemon path starts a harness today;
+// before one does, a floor kill must end every writer of the session's audit entries.
 async fn kill(launcher: &Launcher, t: &Target) {
     let mut reported = false;
     loop {
@@ -832,7 +834,9 @@ mod tests {
             let scan = super::super::scan::scan_mounts(v, &Default::default()).unwrap();
             match watch_plan(v, &paths, &scan, &full, &audit) {
                 Err(LaunchError::DiskSpace(msg)) => {
+                    // Below the floor, not a missing directory or a failed reading.
                     assert!(msg.starts_with(&format!("{label}: ")), "{msg}");
+                    assert!(msg.contains(" free, the launch needs "), "{msg}");
                 }
                 other => panic!("{:?}", other.map(|p| labels(&p))),
             }

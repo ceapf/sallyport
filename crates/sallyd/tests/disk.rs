@@ -386,7 +386,11 @@ fn a_launch_that_writes_no_host_folder_is_refused_below_the_floor_on_the_audit_f
         let v = x.f.load(&writes_no_host_folder());
         let e = x.launch(&v, "audit-below").await.unwrap_err();
         match &e {
-            LaunchError::DiskSpace(msg) => assert!(msg.starts_with("audit: "), "{msg}"),
+            LaunchError::DiskSpace(msg) => {
+                // Below the floor, not a missing directory or a failed reading.
+                assert!(msg.starts_with("audit: "), "{msg}");
+                assert!(msg.contains(" free, the launch needs "), "{msg}");
+            }
             other => panic!("{other}"),
         }
         assert_eq!(x.events.list(), ["sandbox.refuse"]);
