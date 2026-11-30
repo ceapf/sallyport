@@ -312,7 +312,8 @@ struct Prepared {
 /// The parts of the launcher that `serve` chooses itself, rather than passes through from
 /// startup.
 struct DaemonChoices {
-    /// The live sessions: at most `MAX_LIVE_SESSIONS`, sharing half of the descriptor limit.
+    /// The live sessions: at most `MAX_LIVE_SESSIONS`, sharing half of the descriptor limit
+    /// (RT-AG-18, the daemon's half of the session limit).
     sessions: Arc<Sessions>,
     /// Scan bounds.
     limits: ScanLimits,
