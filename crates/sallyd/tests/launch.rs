@@ -510,13 +510,21 @@ struct NestedMount(PathBuf);
 impl Drop for NestedMount {
     fn drop(&mut self) {
         let out = podman(&["unshare", "umount", self.0.to_str().unwrap()]);
-        if !out.status.success() {
-            // Left in the rootless pause namespace: every later podman call sees it.
-            eprintln!(
-                "podman unshare umount {} failed: {}",
-                self.0.display(),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if out.status.success() {
+            return;
+        }
+        // Left in the rootless pause namespace: every later podman call sees it.
+        let msg = format!(
+            "podman unshare umount {} failed: {}",
+            self.0.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // A test that otherwise passed fails here. One already failing only prints: a second
+        // panic while unwinding aborts the process and hides the first failure.
+        if std::thread::panicking() {
+            eprintln!("{msg}");
+        } else {
+            panic!("{msg}");
         }
     }
 }
