@@ -175,3 +175,32 @@ fn a_socket_named_with_a_form_is_masked_in_the_refusal_detail() {
     assert!(detail.contains("[REDACTED:Y]"), "{detail}");
     assert!(!run_of(detail), "{detail}");
 }
+
+/// RT-FS-16, without a container: an entry on another mount than the walk's root (the root's
+/// mount id set apart, as an entry beneath a mount point would differ from it) refuses the walk,
+/// in each mode, naming that entry under the mount's own index. Control: the same walk with the
+/// root's own mount id accepts the same tree.
+#[test]
+fn an_entry_on_another_mount_refuses_the_walk_and_is_named() {
+    let (dir, _gone) = scratch("beneath");
+    let v = manifest(&dir);
+    let limits = ScanLimits::default();
+    let empty = || LaunchScan {
+        roots: Vec::new(),
+        git: Vec::new(),
+        pins: Vec::new(),
+    };
+    for (i, m) in v.mounts().iter().enumerate() {
+        std::fs::create_dir(m.host.join("nested")).unwrap();
+        let w = Walk::of_mount(i, m, &limits).unwrap();
+        w.run(&mut empty()).unwrap();
+        let mut w = Walk::of_mount(i, m, &limits).unwrap();
+        w.root_mnt ^= 1;
+        let e = w.run(&mut empty()).err().unwrap();
+        assert!(
+            matches!(&e, ScanError::MountBeneath { mount, rel }
+                if *mount == i && rel == Path::new("nested")),
+            "{e:?}"
+        );
+    }
+}

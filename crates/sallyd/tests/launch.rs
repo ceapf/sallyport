@@ -509,7 +509,15 @@ struct NestedMount(PathBuf);
 
 impl Drop for NestedMount {
     fn drop(&mut self) {
-        let _ = podman(&["unshare", "umount", self.0.to_str().unwrap()]);
+        let out = podman(&["unshare", "umount", self.0.to_str().unwrap()]);
+        if !out.status.success() {
+            // Left in the rootless pause namespace: every later podman call sees it.
+            eprintln!(
+                "podman unshare umount {} failed: {}",
+                self.0.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
 
@@ -605,9 +613,19 @@ fn rt_fs_16_a_nested_host_mount_is_not_visible() {
     });
 }
 
-/// Set in the copy of [`rt_fs_16_a_mount_point_beneath_a_mount_refuses_the_launch`] that runs
-/// inside podman's namespace: the fixture root whose manifest that copy scans.
+/// Set in the copy of [`rt_fs_16_a_mount_point_beneath_a_mount_refuses_the_launch_scan`] that
+/// runs inside podman's namespace: the fixture root whose manifest that copy scans.
 const SCAN_ROOT: &str = "SALLY_TEST_SCAN_ROOT";
+
+/// The test that copy runs (`--exact`): the name of the test below, which it must match.
+const SCAN_TEST: &str = "rt_fs_16_a_mount_point_beneath_a_mount_refuses_the_launch_scan";
+
+/// Whether this process runs in a user namespace (podman's rootless one): its `uid_map` is not
+/// the initial namespace's identity map.
+fn in_user_namespace() -> bool {
+    let map = std::fs::read_to_string("/proc/self/uid_map").unwrap();
+    map.split_whitespace().collect::<Vec<_>>() != ["0", "0", "4294967295"]
+}
 
 /// The start of each line that copy prints: a mode, then `ok` or the scan's refusal.
 const SCAN_LINE: &str = "scan-in-podman-ns: ";
@@ -623,7 +641,7 @@ fn scan_in_podman_ns(root: &std::path::Path) -> Vec<String> {
         &var,
         exe.to_str().unwrap(),
         "--exact",
-        "rt_fs_16_a_mount_point_beneath_a_mount_refuses_the_launch",
+        SCAN_TEST,
         "--nocapture",
         "--test-threads=1",
     ]);
@@ -649,11 +667,18 @@ const MOUNT_MODES: [&str; 4] = ["ro", "rw", "brokered", "staged"];
 /// point. A non-recursive bind would show the sandbox the folder the mount covers, which the
 /// scan cannot see. The scan runs inside podman's own namespace, where RT-FS-16's fixture makes
 /// the nested mount (no privileged step). Control first: the same scan there before the mount
-/// accepts every mode.
+/// accepts every mode. A launch cannot run inside that namespace, so the rest of the refusal is
+/// held elsewhere: the launch returns the scan's error (`rt_fs_13_…`, the same call), and its
+/// reason is `mount-beneath` (the unit test `a_mount_point_beneath_a_mount_is_mount_beneath`).
 #[test]
-fn rt_fs_16_a_mount_point_beneath_a_mount_refuses_the_launch() {
+fn rt_fs_16_a_mount_point_beneath_a_mount_refuses_the_launch_scan() {
     if let Some(root) = std::env::var_os(SCAN_ROOT) {
-        // The copy inside podman's namespace: the parent's fixture, read and never removed.
+        // The copy inside podman's namespace: the parent's fixture, read and never removed. Set
+        // anywhere else, the variable must not turn this test into one that checks nothing.
+        assert!(
+            in_user_namespace(),
+            "{SCAN_ROOT} is set outside podman's namespace"
+        );
         let env = host_env(std::path::Path::new(&root));
         for mode in MOUNT_MODES {
             let body = mounts(&[mount("~/code/myproject", "/workspace/p", mode)]);
@@ -671,7 +696,6 @@ fn rt_fs_16_a_mount_point_beneath_a_mount_refuses_the_launch() {
     let secret = f.root.join("secret");
     std::fs::create_dir_all(granted.join("nested")).unwrap();
     std::fs::create_dir_all(&secret).unwrap();
-    std::fs::write(secret.join("canary"), "NESTED-SECRET").unwrap();
     for (mode, line) in MOUNT_MODES.iter().zip(scan_in_podman_ns(&f.root)) {
         assert_eq!(line, format!("{mode} ok"), "control: {mode}");
     }
