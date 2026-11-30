@@ -27,6 +27,7 @@ mod podman;
 mod profiles;
 mod scan;
 mod stage;
+pub mod storage;
 mod types;
 mod watchdog;
 
