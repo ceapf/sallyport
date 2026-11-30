@@ -72,7 +72,9 @@ pub use error::{LaunchError, RoleStopError, StopError};
 pub(crate) use error::{stderr_text, stdout_text};
 pub use harness::HarnessRequest;
 pub use inference::InferenceRequest;
-pub use parts::{CLEANUP_TRIES, CleanupSchedule, PinError};
+pub use parts::{
+    CLEANUP_TRIES, CleanupSchedule, LaunchBody, LaunchSpawner, PinError, TokioSpawner,
+};
 use parts::{OnDrop, Owner, Subject, on_drop};
 pub(crate) use parts::{logs_a_failed_round, logs_failed_stop_attempt};
 pub use start::RoleRunning;
@@ -359,6 +361,9 @@ pub struct LauncherParts {
     /// The pauses of a failed launch's cleanup retries, and of the stops that retry until
     /// confirmed (their last pause repeating): `sallyd` passes [`CleanupSchedule::PRODUCTION`].
     pub cleanup: CleanupSchedule,
+    /// Runs every launch task: `sallyd` passes [`TokioSpawner`]; tests pass one that can end
+    /// a launch task at a chosen step, around the same body.
+    pub spawner: Arc<dyn LaunchSpawner>,
 }
 
 /// Launches and tears down sandboxes for one `sallyd`. Shared as `Arc<Launcher>`.
@@ -378,6 +383,7 @@ pub struct Launcher {
     pub(super) installation: Installation,
     crash: CrashReporter,
     cleanup: CleanupSchedule,
+    spawner: Arc<dyn LaunchSpawner>,
     /// By role and id (a workspace and a harness share their session's id), the containers
     /// this launcher is removing and has not confirmed gone: a failed launch's probe or
     /// container (in before the first cleanup try, out once both are confirmed gone, never at
@@ -436,6 +442,7 @@ impl Launcher {
             installation: p.installation,
             crash: p.crash,
             cleanup: p.cleanup,
+            spawner: p.spawner,
             unfinished: Mutex::new(BTreeSet::new()),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),
         })
@@ -595,6 +602,12 @@ impl Launcher {
             .map_err(LaunchError::Audit)
     }
 
+    /// Runs one launch task's `body` through the launcher's spawner: the only way a launch task
+    /// starts, for every role. Detached: the task reports through the channel in its body.
+    fn spawn_launch(&self, body: LaunchBody) {
+        drop(self.spawner.spawn(body));
+    }
+
     /// Launches the workspace container of a session and starts it once every check passed.
     /// The work runs in its own task: dropping the returned future does not interrupt it, and a
     /// launch that finishes after its caller went away is stopped again.
@@ -613,7 +626,7 @@ impl Launcher {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let this = Arc::clone(self);
         let crash = req.crash.clone();
-        tokio::spawn(async move {
+        self.spawn_launch(Box::pin(async move {
             let req = Request::Workspace(req);
             let result = match this.launch_role(&req).await {
                 Ok(Launched::Workspace(w)) => {
@@ -644,7 +657,7 @@ impl Launcher {
                 this.stop_unreceived(orphan).await;
                 this.release_secrets(&id).await;
             }
-        });
+        }));
         // A result sent but never received is stopped by its handle's drop (RT-AG-08b); its
         // forms stay registered until `sallyd` exits (fails safe). A task that ends before its
         // handle exists hands what it made to the failed-launch cleanup through its launch guard

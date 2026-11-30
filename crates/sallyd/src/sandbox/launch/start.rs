@@ -361,7 +361,7 @@ impl Launcher {
         let id = req.subject().id().clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let this = Arc::clone(self);
-        tokio::spawn(async move {
+        self.spawn_launch(Box::pin(async move {
             let result = match this.launch_role(&req).await {
                 Ok(Launched::Role(r)) => Ok(r),
                 Ok(Launched::Workspace(w)) => {
@@ -374,7 +374,7 @@ impl Launcher {
             if let Err(Ok(orphan)) = tx.send(result) {
                 this.stop_role_unreceived(orphan).await;
             }
-        });
+        }));
         // A result sent but never received is stopped by its handle's drop (RT-AG-08b). A task
         // that ends before its handle exists hands what it made to the failed-launch cleanup
         // through its launch guard ([`Unwind`]), which writes `sandbox.refuse`; its caller gets

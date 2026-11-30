@@ -707,6 +707,7 @@ impl Lx {
             installation: installation.clone(),
             crash,
             cleanup,
+            spawner: Arc::new(sallyd::sandbox::TokioSpawner),
         });
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

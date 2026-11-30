@@ -255,6 +255,29 @@ pub(super) trait HandOff: Send + Sync + 'static {
     fn left(&self, key: &Self::Key, made: &Self::Progress);
 }
 
+/// A launch task's whole body, as the launcher hands it to its [`LaunchSpawner`].
+pub type LaunchBody = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// What runs a launcher's launch tasks: the one place a launch task is spawned, for every role.
+/// The launcher is given it once, when it is built ([`super::LauncherParts::spawner`]); a
+/// release build has one value, [`TokioSpawner`]. Tests give their own, which runs the same
+/// body and may end it at a chosen step (RT-AG-08b): nothing in the body changes, so a test
+/// reaches the real launch with no switch inside it.
+pub trait LaunchSpawner: Send + Sync {
+    /// Starts `body` as a task of its own; its handle tells how it ended.
+    fn spawn(&self, body: LaunchBody) -> tokio::task::JoinHandle<()>;
+}
+
+/// The production [`LaunchSpawner`]: one `tokio::spawn`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokioSpawner;
+
+impl LaunchSpawner for TokioSpawner {
+    fn spawn(&self, body: LaunchBody) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(body)
+    }
+}
+
 /// RT-AG-08b, what remains of issue 113: a launch's guard, armed once its role's admission
 /// (and claim) returns and before anything is created. Dropped while the launch task holds it
 /// (a panic, or the task dropped before its handle exists), it hands what the launch made to
