@@ -369,7 +369,7 @@ fn all_modes() -> Vec<Spec> {
 async fn tools_list_shows_the_granted_tools_and_fetch_only_with_a_connector() {
     let mut o = opts(vec![]);
     o.builtin = vec![BuiltinTool::Shell, BuiltinTool::Fetch, BuiltinTool::FsRead];
-    // Granted but without a way out: unlisted (architect ruling Q8). Listed with one:
+    // Granted but without a way out: unlisted. Listed with one:
     // `egress::intercept_fetch_tests`.
     let f = fx("list", o);
     let names: Vec<&str> = f.gated.tools().iter().map(|t| t.name).collect();
@@ -392,7 +392,7 @@ async fn tools_list_shows_the_granted_tools_and_fetch_only_with_a_connector() {
 }
 
 /// RT-AG-01 (unit): an ungranted tool is denied before its arguments or paths are looked at,
-/// so it is no existence oracle (architect ruling Q28).
+/// so it is no existence oracle.
 ///
 /// In-test control (first): a second fixture from the same builder, differing only in every
 /// tool being granted, takes the same calls. None is denied `tool_not_granted`, and its runner
@@ -1018,7 +1018,7 @@ async fn a_failure_at_run_time_is_reported_and_audited() {
         assert_eq!(out.text, "failed: not-found");
         assert_eq!(f.sink.last("tool.read")["code"], "not-found");
     }
-    // A fetch ticket on tools without a way out (architect ruling Q8).
+    // A fetch ticket on tools without a way out.
     let fetch = Action::Fetch {
         method: "GET".into(),
         credentials: vec![],
@@ -1363,7 +1363,7 @@ impl<R: Runner> Executor for Arc<Tools<R>> {
     }
 }
 
-/// Q59: once the session's operations are closed, a call the policy lets run is denied
+/// Once the session's operations are closed, a call the policy lets run is denied
 /// `session-stopping` with its `tool.deny`; no `tool.run`, and the runner is never asked.
 #[tokio::test]
 async fn a_call_after_the_close_is_denied_and_nothing_runs() {
@@ -1385,7 +1385,7 @@ async fn a_call_after_the_close_is_denied_and_nothing_runs() {
     assert_eq!(f.ops.in_flight(), 0);
 }
 
-/// Architect Q289 (1), Q294 (5): the tool name of an MCP call denied at the stop stays in plain
+/// The tool name of an MCP call denied at the stop stays in plain
 /// args whole, uncut and unescaped, so the writer's whole-args pass masks a live session's
 /// form in it. Control: the same args without that pass keep a run of the value. What it pins
 /// in production is the stop's builder keeping the name whole and raw; the test applies the
@@ -1423,7 +1423,7 @@ async fn an_mcp_tool_name_denied_at_the_stop_is_masked_whole() {
     );
 }
 
-/// Q59 (b): a write parked at the exec gate when the stop comes never begins: `tool.result`
+/// A write parked at the exec gate when the stop comes never begins: `tool.result`
 /// `aborted` (`session-stop`), and the file is not touched, even once the gate is free.
 #[tokio::test]
 async fn a_write_parked_at_the_exec_gate_aborts_at_the_stop() {
@@ -1483,7 +1483,7 @@ impl crate::egress::local::Connector for Stall {
     }
 }
 
-/// Q59 for fetch (security re-review M1, #75 part 2): a fetch in flight when the stop comes
+/// The stop, for fetch (from a security re-review, #75 part 2): a fetch in flight when the stop comes
 /// ends at once, inside the drain: `tool.result` `killed: session-stop`, the reply
 /// `session-stopping`, and its connection is dropped (the proxy's side reads its end).
 #[tokio::test]
@@ -1659,7 +1659,7 @@ async fn a_fetch_whose_credentials_held_since_its_prompt_is_sent() {
     assert_eq!(out.text, "failed: session-stopping");
 }
 
-/// Q59 (b): the last check before the effect. A write that waited at the gate while the session's
+/// The last check before the effect. A write that waited at the gate while the session's
 /// operations closed (the stop signal not raised yet) does not begin once the gate is free.
 #[tokio::test]
 async fn a_write_that_gets_the_gate_after_the_close_aborts() {
@@ -1683,7 +1683,7 @@ async fn a_write_that_gets_the_gate_after_the_close_aborts() {
     assert!(!rw.join("x").exists(), "a write began after the close");
 }
 
-/// Q59: the run section is its own task, so a caller dropped while its write waits at the gate
+/// The run section is its own task, so a caller dropped while its write waits at the gate
 /// (a connection aborted after its grace) loses neither the effect nor its `tool.result`.
 #[tokio::test]
 async fn a_parked_write_whose_caller_is_gone_still_lands_and_is_recorded() {
@@ -1713,7 +1713,7 @@ async fn a_parked_write_whose_caller_is_gone_still_lands_and_is_recorded() {
     assert!(f.crashes.lock().unwrap().try_recv().is_err(), "no panic");
 }
 
-/// Q59 (c), (d): a command the stop killed is recorded as the runner reports it.
+/// A command the stop killed is recorded as the runner reports it.
 #[tokio::test]
 async fn a_shell_the_stop_killed_is_recorded_as_such() {
     let mut o = opts(vec![]);
@@ -1737,7 +1737,7 @@ async fn a_shell_the_stop_killed_is_recorded_as_such() {
     assert_eq!(f.ops.in_flight(), 0);
 }
 
-/// Q59: a panic inside a tool's run section is reported to the session's crash receiver (and so
+/// A panic inside a tool's run section is reported to the session's crash receiver (and so
 /// ends the session `crash`); the caller gets no reply and the operation is not left counted.
 #[tokio::test]
 async fn a_panicking_run_is_reported_and_ends_its_operation() {

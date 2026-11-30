@@ -1,4 +1,4 @@
-//! The tool operations of one session in flight, and its stop (architect Q59).
+//! The tool operations of one session in flight, and its stop.
 //!
 //! Once a session's stop returns, nothing from that session can have any further effect. So the
 //! stop first closes the session's [`Ops`] (no operation enters after it: the call is denied
@@ -16,7 +16,7 @@ use tokio::sync::watch;
 pub const STOP_DRAIN: Duration = Duration::from_secs(5);
 /// Why a shell was killed, or a write aborted, by its session's stop (`tool.result`).
 pub const SESSION_STOP: &str = "session-stop";
-/// Why an attached command was killed when its connection went away (architect Q101).
+/// Why an attached command was killed when its connection went away.
 pub const DISCONNECT: &str = "disconnect";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

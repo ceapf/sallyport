@@ -1,5 +1,5 @@
 //! The `shell` tool's runner: `podman exec` in the workspace container (maintainer's Task 11
-//! decision 3; #24, #62; architect ruling Q32). Container-only: its tests are the `rt_` tests.
+//! decision 3; #24, #62). Container-only: its tests are the `rt_` tests.
 //!
 //! 1. Take the session's exec gate (the disk watchdog holds it while the container is frozen),
 //!    snapshot the container's processes, start `podman exec` (null stdin, piped and drained
@@ -14,7 +14,7 @@
 //! 3. Wait for the client up to the time limit; past it, kill the call ([`procs::kill_set`],
 //!    repeated until a snapshot finds none) and report `killed: timeout`. After a normal exit
 //!    what the command left behind in its session is killed too: one reply per call.
-//!    The session's stop (architect Q59 (c)) is watched at the gate, during the search and
+//!    The session's stop is watched at the gate, during the search and
 //!    during the wait: it takes the same awaited kill as a timeout, `killed: session-stop`,
 //!    finished before the call's `tool.result`.
 //! 4. Dropped at any await (session teardown): the client is killed (`kill_on_drop`), the
@@ -22,7 +22,7 @@
 //!    killed off the runtime; the output readers are aborted. The container's removal ends the
 //!    rest.
 //!
-//! The same runner serves an attached command (`sessions.attach`; architect Q101, Q145): `-i`
+//! The same runner serves an attached command (`sessions.attach`): `-i`
 //! with a stdin pipe that takes each `sessions.input` in order, no time limit of its own, and
 //! output escaped per stream (`StreamEscaper`) into a bounded queue, a full queue pausing the
 //! reads. The connection's end is watched with the session's stop at the gate, during the
@@ -100,7 +100,7 @@ struct Inner {
 
 impl PodmanExec {
     /// The runner for `running`'s container, through hermetic `podman`, with [`TIME_LIMIT`]; the
-    /// stop of `ops` kills what it runs (architect Q59 (c)).
+    /// stop of `ops` kills what it runs.
     #[must_use]
     pub fn new(podman: Podman, running: &Running, ops: Ops) -> Self {
         Self::with(podman, running, TIME_LIMIT, ops)
@@ -318,7 +318,7 @@ struct Pipes {
 }
 
 impl PodmanExec {
-    /// The one runner of the shell tool and of an attached command (architect Q101, Q145).
+    /// The one runner of the shell tool and of an attached command.
     async fn run_io(&self, argv: &[String], cwd: &str, io: Io) -> (Status, Arc<Counts>) {
         let me = &self.inner;
         let counts = Arc::new(Counts::default());
@@ -394,8 +394,8 @@ impl PodmanExec {
         guard.session = call.map(|c| (Arc::clone(me), c));
         let status = tokio::select! {
             biased;
-            // The same awaited kill as a timeout, finished before `tool.result` (Q59 (c)); a
-            // stop goes before a disconnect, both before the limit (architect Q145).
+            // The same awaited kill as a timeout, finished before `tool.result`; a
+            // stop goes before a disconnect, both before the limit.
             why = ended(&me.ops, disconnect.clone()) => Status::Killed(why),
             r = within(limit, child.wait()) => match r {
                 Ok(Ok(s)) => Status::Exited(
@@ -487,7 +487,7 @@ impl Pipes {
     /// Ends the pipe tasks once the client exited. The shell tool's readers get [`DRAIN_LIMIT`]
     /// in all; an attached command's end at the end of their pipes, at [`DRAIN_LIMIT`] of a
     /// pipe's idleness, or at a stop or disconnect; time waiting for room in the output queue
-    /// does not count (architect Q145). The input writer ends with the run: an input it has
+    /// does not count. The input writer ends with the run: an input it has
     /// not written is dropped unanswered, which its connection tells as `input-closed`.
     async fn drain(self, ops: &Ops, disconnect: Option<watch::Receiver<bool>>) {
         let Self {

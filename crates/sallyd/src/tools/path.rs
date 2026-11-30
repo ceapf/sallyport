@@ -1,4 +1,4 @@
-//! Guest paths of the file tools (ARCHITECTURE §4.3; architect rulings Q35 and Q38). Pure: a
+//! Guest paths of the file tools (ARCHITECTURE §4.3). Pure: a
 //! harness path and the mounts' guest roots in, the mount and the canonical relative path out.
 //! This only names the target; the file system is reached through `fs.rs` (openat2 beneath the
 //! mount's pinned root, SI-8), never through a string check.

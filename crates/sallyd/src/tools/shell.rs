@@ -1,5 +1,5 @@
-//! The `shell` tool's pure parts (ARCHITECTURE §4.3; maintainer's Task 11 decision 3; architect
-//! ruling Q32): the `podman exec` argv, the limits, and the capped capture of an output stream.
+//! The `shell` tool's pure parts (ARCHITECTURE §4.3; maintainer's Task 11 decision 3):
+//! the `podman exec` argv, the limits, and the capped capture of an output stream.
 //! The runner that starts, watches and kills the process is `exec.rs`; tests stand in for it
 //! through [`Runner`].
 //!
@@ -8,8 +8,7 @@
 //! never read as one; podman parses nothing after the container id. No `-t`, no `--env`,
 //! `--user` or `--privileged`: the command gets the container's own environment, set at create,
 //! and its user. The shell tool's command has no `-i` (stdin is null); only a command attached
-//! by `sessions.attach` gets `-i`, before the container id ([`Stdin::Piped`]; architect Q49,
-//! Q145).
+//! by `sessions.attach` gets `-i`, before the container id ([`Stdin::Piped`]).
 
 use std::future::Future;
 use std::time::Duration;
@@ -30,7 +29,7 @@ pub const OUTPUT_CAP: usize = 64 * 1024;
 pub enum Stdin {
     /// Nothing: the shell tool's commands.
     Null,
-    /// A pipe `sallyd` writes `sessions.input` to: an attached command (`-i`; architect Q49).
+    /// A pipe `sallyd` writes `sessions.input` to: an attached command (`-i`).
     Piped,
 }
 
@@ -109,7 +108,7 @@ pub trait Runner: Send + Sync + 'static {
 }
 
 /// A piece of an attached command's output: at most [`MAX_OUTPUT_CHUNK`] bytes of one stream,
-/// escaped by that stream's `StreamEscaper` (architect Q100, Q101).
+/// escaped by that stream's `StreamEscaper`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     /// The stream.
@@ -129,7 +128,7 @@ pub struct Input {
     pub done: oneshot::Sender<bool>,
 }
 
-/// An attached command's ends (architect Q101, Q145).
+/// An attached command's ends.
 #[derive(Debug)]
 pub struct AttachIo {
     /// Its standard input.
@@ -154,7 +153,7 @@ pub struct Ran {
 }
 
 /// Runs an attached command, its output streamed. Production: `exec::PodmanExec`, the same
-/// runner as the shell tool's (architect Q101: no second copy); tests stand in for it.
+/// runner as the shell tool's (no second copy); tests stand in for it.
 pub trait Streamer: Send + Sync + 'static {
     /// Runs `argv` in the guest directory `cwd` with `io`, with no time limit of its own: the
     /// session's stop or the connection's end kills it.
@@ -162,7 +161,7 @@ pub trait Streamer: Send + Sync + 'static {
 }
 
 /// How many bytes to read from a pipe next, so that with the `held` bytes its escaper carries
-/// the chunk is at most [`MAX_OUTPUT_CHUNK`] bytes of source (architect Q101).
+/// the chunk is at most [`MAX_OUTPUT_CHUNK`] bytes of source.
 #[must_use]
 pub fn read_len(held: usize) -> usize {
     MAX_OUTPUT_CHUNK.saturating_sub(held)
@@ -192,7 +191,7 @@ mod tests {
         );
     }
 
-    /// Architect Q145: only an attached command gets `-i` (and no detach keys), and they come
+    /// Only an attached command gets `-i` (and no detach keys), and they come
     /// before the container id, so podman reads them as its own flags; the shell tool's command
     /// never has them.
     #[test]

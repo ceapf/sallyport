@@ -1,4 +1,4 @@
-//! The pipe work of an attached command (architect Q101, Q145, Q152), apart from the runner in
+//! The pipe work of an attached command, apart from the runner in
 //! `exec.rs` so it is tested without a container: each output pipe read, escaped per stream
 //! (RT-CLI-01) and queued with backpressure; the inputs written to stdin in order; why a run
 //! must end. `exec.rs` starts these on the `podman exec` client's pipes.

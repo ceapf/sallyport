@@ -1,5 +1,5 @@
 //! The `shell` tool's destructive tagger (MANIFEST_SPEC §3 `tools.destructive_requires_approval`;
-//! RT-AG-07; architect ruling Q33). Pure: an argv in, whether it is tagged `destructive` out. The
+//! RT-AG-07). Pure: an argv in, whether it is tagged `destructive` out. The
 //! verdict is an input to `approvals::policy`: under `shell: allow` with
 //! `destructive_requires_approval`, a tagged command asks.
 //!
