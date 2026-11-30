@@ -68,6 +68,7 @@ impl Launcher {
             init,
             arch: std::env::consts::ARCH,
             own_nproc: own_hard(Resource::Nproc),
+            storage: self.storage.roots.clone(),
         };
         verify(&config, intent, &facts).map_err(mismatch)
     }

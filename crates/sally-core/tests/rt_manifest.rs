@@ -667,6 +667,32 @@ fn the_place_check_refuses_a_manifest_inside_its_own_writable_mount() {
 /// Control: return value, in-test (first): the same body, through the same `load`, differing
 /// only in the host (an ordinary folder in the home, and one by absolute path outside it), is
 /// accepted.
+/// RT-SUP-06: a storage root the daemon appends to `podman_storage` (what hermetic podman
+/// reported at start) is denylisted as a subtree: a mount of it, of a folder inside it or of
+/// its parent is refused. Control, first: without the append the same folders are accepted.
+#[test]
+fn an_appended_storage_root_is_denylisted() {
+    let mut f = Fixture::new();
+    let root = f.root.join("moved/storage");
+    let inside = root.join("overlay");
+    std::fs::create_dir_all(&inside).unwrap();
+    let body = |host: &std::path::Path| {
+        format!(
+            "filesystem:\n  mounts:\n    - {{host: \"{}\", guest: /workspace/x, mode: ro}}\n",
+            host.display()
+        )
+    };
+    let hosts = [root.clone(), inside, f.root.join("moved")];
+    for host in &hosts {
+        assert!(f.load(&body(host)).is_ok(), "control: {}", host.display());
+    }
+    f.env.podman_storage.push(root.clone());
+    for host in &hosts {
+        let r = f.load(&body(host));
+        assert_rejects(&r, "filesystem.mounts[0].host", Code::Denylisted);
+    }
+}
+
 #[test]
 fn rt_fs_05_denylisted_mounts_rejected() {
     let f = Fixture::new();

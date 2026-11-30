@@ -12,6 +12,7 @@ use super::facts::{ContainerPaths, Facts, ImageConfig};
 use super::intent::{Intent, Wanted};
 use super::{Mismatch, seccomp, verify};
 use crate::sandbox::profile;
+use crate::sandbox::storage::StorageRoots;
 use crate::sandbox::types::{Role, UserIds};
 
 const G: &str = "/h/.local/share/containers/storage";
@@ -48,6 +49,10 @@ fn facts() -> Facts {
         init: "/usr/bin/catatonit".into(),
         arch: "x86_64",
         own_nproc: OWN_NPROC,
+        storage: StorageRoots {
+            graph: G.into(),
+            run: R.into(),
+        },
     }
 }
 
@@ -367,7 +372,29 @@ fn the_timeout_podman_recorded_is_exactly_the_argv_s() {
     }
 }
 
-/// Security review: a container whose inspect output shows a health check other than the
+/// RT-SUP-06: a container whose directories lie under another graph or run root than the ones
+/// read at start is refused on `storage`.
+#[test]
+fn a_container_under_other_storage_roots_is_refused() {
+    let i = intent();
+    let v = good(&i, &facts());
+    check(&v, &i, &facts()).unwrap();
+    for (graph, run) in [("/elsewhere/storage", R), (G, "/elsewhere/run")] {
+        let mut f = facts();
+        f.storage = StorageRoots {
+            graph: graph.into(),
+            run: run.into(),
+        };
+        let e = check(&v, &i, &f).unwrap_err();
+        assert_eq!(e.field, "storage", "{graph} {run}");
+        assert_eq!(
+            e.why,
+            "the container's storage roots are not the ones read at start"
+        );
+    }
+}
+
+/// RT-SUP-05: a container whose inspect output shows a health check other than the
 /// disabled form is refused on `healthcheck`, without the image-chosen value in the reason.
 #[test]
 fn a_health_check_podman_recorded_is_refused() {

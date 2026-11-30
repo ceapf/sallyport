@@ -40,6 +40,7 @@ pub use binaries::{
 };
 pub use changes::{Change, ChangeKind, ChangesError, session_changes};
 pub use check::{Allowed, Grant, Source, check_argv};
+pub use commands::read_storage;
 pub use dirs::{DirError, SessionDirs, check_runtime_dir, open_sessions, staged_indices};
 pub use disk::DiskFloor;
 pub use inside::Mismatch;

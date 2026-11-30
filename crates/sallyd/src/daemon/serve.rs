@@ -49,12 +49,13 @@ use crate::egress::net::EgressStarter;
 use crate::oplog::Oplog;
 use crate::rpc::control::{Control, ControlParts};
 use crate::rpc::record::Recorder;
+use crate::sandbox::storage::StorageCheck;
 use crate::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, DirError, DiskFloor, Installation, LaunchError,
     LaunchSpawner, Launcher, LauncherParts, PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost,
     ProbeError, ScanLimits, Sessions, SharedAudit, Sweep, TokioSpawner, UserIds, VERSION_TIMEOUT,
-    check_runtime_dir, open_sessions, outside_system_rule, probe_version, resolve_podman,
-    version_error,
+    check_runtime_dir, open_sessions, outside_system_rule, probe_version, read_storage,
+    resolve_podman, version_error,
 };
 use crate::session::lookup::SharedEgress;
 use crate::session::secrets::Redactors;
@@ -109,6 +110,9 @@ pub enum DaemonError {
          state directory)"
     )]
     Orphans(#[source] LaunchError),
+    /// Hermetic podman's storage roots could not be read at start (RT-SUP-06): never guessed.
+    #[error("reading podman's storage roots: {0}")]
+    Storage(#[source] LaunchError),
     /// A file or socket under the runtime directory.
     #[error("{what}: {source}")]
     Io {
@@ -341,6 +345,29 @@ fn daemon_choices(nofile: u64, secrets_file: PathBuf) -> DaemonChoices {
     }
 }
 
+/// RT-SUP-06: the host facts every validation the daemon performs, with the storage roots
+/// podman reported at start added to the mount denylist, and the storage check the launcher
+/// obeys. A root outside its directory gets an error line: `sallyd` runs, every launch is
+/// refused `storage-root`.
+fn with_storage(env: HostEnv, storage: StorageCheck, log: &Oplog) -> (HostEnv, StorageCheck) {
+    if let Err(outside) = &storage.verdict {
+        log.error(
+            LOG,
+            "every launch is refused",
+            &[("why", &outside.to_string())],
+        );
+    }
+    let mut podman_storage = env.podman_storage;
+    podman_storage.extend(storage.denied());
+    (
+        HostEnv {
+            podman_storage,
+            ..env
+        },
+        storage,
+    )
+}
+
 async fn serve(
     log: &Oplog,
     dirs: &Dirs,
@@ -363,7 +390,8 @@ async fn serve(
         uid: rustix::process::geteuid().as_raw(),
         gid: rustix::process::getegid().as_raw(),
     };
-    let (podman, runtime) = podman(log, dirs, config).await?;
+    let (podman, runtime, storage) = podman(log, dirs, config).await?;
+    let (env, storage) = with_storage(env, storage, log);
     // Before the launcher, which spawns a failed launch's retried cleanup and the stop of a
     // container nobody holds on it; their reports wait in the channel until the select below
     // reads them.
@@ -381,6 +409,7 @@ async fn serve(
     let launcher = Launcher::new(LauncherParts {
         podman: podman.clone(),
         runtime,
+        storage,
         ids,
         xdg_runtime_dir: dirs.runtime.clone(),
         data_dir: dirs.state(),
@@ -510,14 +539,15 @@ async fn serve(
 }
 
 /// Hermetic podman over the checked runtime (blocking checks, off the runtime), then the
-/// `--version` of podman and of the runtime, recorded in the oplog with where podman came from
-/// (the system search or the setting). A configured podman that the system search would refuse
-/// gets a warning line. Any failed probe stops startup.
+/// `--version` of podman and of the runtime, and podman's storage roots (RT-SUP-06), recorded
+/// in the oplog with where podman came from (the system search or the setting). A configured
+/// podman that the system search would refuse gets a warning line. Any failed probe stops
+/// startup.
 async fn podman(
     log: &Oplog,
     dirs: &Dirs,
     config: &Config,
-) -> Result<(Podman, CheckedRuntime), DaemonError> {
+) -> Result<(Podman, CheckedRuntime, StorageCheck), DaemonError> {
     let (podman, runtime, outside) = checked_podman(dirs, config).await?;
     let failed = |field, path: &Path| {
         let path = path.to_owned();
@@ -540,6 +570,9 @@ async fn podman(
                 .map_err(failed(RUNTIME_PATH_FIELD, runtime.path()))
         },
     )?;
+    // TODO(#369): an image store or additional image stores apart from the graph root, and
+    // the volume path, are not read here.
+    let storage = read_storage(&podman).await.map_err(DaemonError::Storage)?;
     let path = podman.bin().display().to_string();
     log.info(
         LOG,
@@ -550,6 +583,8 @@ async fn podman(
             ("source", podman.source().as_str()),
             ("runtime", &runtime.path().display().to_string()),
             ("runtime_version", &runtime_version),
+            ("graph_root", &storage.roots.graph),
+            ("run_root", &storage.roots.run),
         ],
     );
     if let Some(why) = outside {
@@ -559,7 +594,7 @@ async fn podman(
             &[("path", &path), ("why", why)],
         );
     }
-    Ok((podman, runtime))
+    Ok((podman, runtime, storage))
 }
 
 /// The blocking half of [`podman`]: the runtime and podman checked, hermetic podman set up, and
@@ -647,6 +682,52 @@ mod tests {
             sessions.reserve("b", vec![], 1),
             Err(ReserveError::FdBudget(FdRefusal { limit: 500, .. }))
         ));
+    }
+
+    /// RT-SUP-06: both storage roots read at start join the daemon's storage denylist entries,
+    /// after the defaults, and the check reaches the launcher unchanged, verdict included.
+    #[test]
+    fn the_storage_roots_join_the_daemons_denylist() {
+        use crate::sandbox::storage::{Outside, StorageRoots};
+        let env = HostEnv {
+            home: PathBuf::from("/h"),
+            other_homes: Vec::new(),
+            xdg_config_home: None,
+            xdg_data_home: None,
+            xdg_state_home: None,
+            configured_binaries: Vec::new(),
+            refused_fs_kinds: Vec::new(),
+            xdg_runtime_dir: None,
+            podman_storage: vec![PathBuf::from("/h/.local/share/containers/storage")],
+            env_dirs: Vec::new(),
+            nproc: 8,
+            mem_bytes: 16 << 30,
+        };
+        let outside = Outside {
+            root: "graph",
+            path: "/srv/store".into(),
+            within: "/h/.local/share".into(),
+            var: "XDG_DATA_HOME",
+        };
+        let check = StorageCheck {
+            roots: StorageRoots {
+                graph: "/srv/store".into(),
+                run: "/run/user/1/containers".into(),
+            },
+            verdict: Err(outside),
+        };
+        let (env, got) = with_storage(env, check.clone(), &Oplog::new(std::io::sink()));
+        assert_eq!(
+            env.podman_storage,
+            [
+                "/h/.local/share/containers/storage",
+                "/srv/store",
+                "/run/user/1/containers"
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(got, check);
+        assert_eq!(env.home, PathBuf::from("/h"));
     }
 
     /// The CLI finds the socket through `sally_core::paths`: the names agree.

@@ -6,12 +6,15 @@
 //! stdout is parsed, so it is returned whole or refused (`launch::stdout_text`, #173).
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::argv::path_arg;
 use super::launch::{LaunchError, Launcher, stderr_text, stdout_text};
+use super::podman::Podman;
+use super::storage::{self, Placed, StorageCheck};
 
 /// Bytes of podman's stdout [`Launcher::run`] returns: a longer stdout is refused whole (#173).
 /// A failed command's stderr is its error text whole up to this many bytes, else withheld whole.
@@ -124,37 +127,103 @@ impl Launcher {
         args: impl IntoIterator<Item = OsString>,
         keep: usize,
     ) -> Result<Vec<u8>, LaunchError> {
-        let fail = |msg: String| LaunchError::Command { verb, msg };
-        let mut child = self
-            .podman
-            .command()
-            .args(args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| fail(e.to_string()))?;
-        let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
-            return Err(fail("no pipes".into()));
-        };
-        let work = async {
-            // One byte past the bound, so a longer stderr is withheld rather than cut.
-            let (out, err) = tokio::join!(
-                read_capped(out, keep),
-                read_capped(err, OUTPUT_CAP.saturating_add(1))
-            );
-            let status = child.wait().await;
-            (out, err, status)
-        };
-        let (out, err, status) = tokio::time::timeout(PODMAN_TIMEOUT, work)
-            .await
-            .map_err(|_| fail(format!("timed out after {}s", PODMAN_TIMEOUT.as_secs())))?;
-        let status = status.map_err(|e| fail(e.to_string()))?;
-        if status.success() {
-            Ok(out)
-        } else {
-            Err(fail(format!("{status}: {}", stderr_text(&err, OUTPUT_CAP))))
-        }
+        run_raw(&self.podman, verb, args, keep).await
     }
+}
+
+/// One hermetic `podman` command, killed after [`PODMAN_TIMEOUT`]: up to `keep` bytes of its
+/// stdout on success, else its status and stderr (whole up to [`OUTPUT_CAP`] or withheld).
+/// The one runner of the launcher's commands and of the start-time storage read.
+async fn run_raw(
+    podman: &Podman,
+    verb: &'static str,
+    args: impl IntoIterator<Item = OsString>,
+    keep: usize,
+) -> Result<Vec<u8>, LaunchError> {
+    let fail = |msg: String| LaunchError::Command { verb, msg };
+    let mut child = podman
+        .command()
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| fail(e.to_string()))?;
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(fail("no pipes".into()));
+    };
+    let work = async {
+        // One byte past the bound, so a longer stderr is withheld rather than cut.
+        let (out, err) = tokio::join!(
+            read_capped(out, keep),
+            read_capped(err, OUTPUT_CAP.saturating_add(1))
+        );
+        let status = child.wait().await;
+        (out, err, status)
+    };
+    let (out, err, status) = tokio::time::timeout(PODMAN_TIMEOUT, work)
+        .await
+        .map_err(|_| fail(format!("timed out after {}s", PODMAN_TIMEOUT.as_secs())))?;
+    let status = status.map_err(|e| fail(e.to_string()))?;
+    if status.success() {
+        Ok(out)
+    } else {
+        Err(fail(format!("{status}: {}", stderr_text(&err, OUTPUT_CAP))))
+    }
+}
+
+/// RT-SUP-06: reads, once, the storage roots `podman` reports, and judges them against the
+/// `XDG_DATA_HOME` and `XDG_RUNTIME_DIR` of its own environment, each resolved (a path that
+/// cannot be resolved refuses). `sallyd` calls it at start, after the podman checks; the test
+/// fixtures call it too, so every launcher is given what this read found.
+///
+/// # Errors
+/// [`LaunchError::Command`] (`info`) if podman fails or times out, or its output is not two
+/// storage roots: startup stops on it, never with a guessed root.
+pub async fn read_storage(podman: &Podman) -> Result<StorageCheck, LaunchError> {
+    let args = ["info", "--format", storage::INFO_FORMAT].map(OsString::from);
+    let out = run_raw(podman, "info", args, storage::MAX_INFO.saturating_add(1)).await?;
+    let roots = storage::parse(&out).map_err(|e| LaunchError::Command {
+        verb: "info",
+        msg: format!("storage roots: {e}"),
+    })?;
+    let var = |name: &str| {
+        podman
+            .environment()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| PathBuf::from(v))
+    };
+    let (data, runtime) = (var("XDG_DATA_HOME"), var("XDG_RUNTIME_DIR"));
+    let check = roots.clone();
+    let verdict = tokio::task::spawn_blocking(move || {
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        let (graph, run) = (real(Path::new(&check.graph)), real(Path::new(&check.run)));
+        let (data_real, runtime_real) = (
+            data.as_deref().and_then(real),
+            runtime.as_deref().and_then(real),
+        );
+        storage::judge(&[
+            Placed {
+                root: "graph",
+                path: &check.graph,
+                resolved: graph.as_deref(),
+                var: "XDG_DATA_HOME",
+                within: data.as_deref(),
+                within_resolved: data_real.as_deref(),
+            },
+            Placed {
+                root: "run",
+                path: &check.run,
+                resolved: run.as_deref(),
+                var: "XDG_RUNTIME_DIR",
+                within: runtime.as_deref(),
+                within_resolved: runtime_real.as_deref(),
+            },
+        ])
+    })
+    .await
+    .map_err(|e| LaunchError::Internal(format!("storage roots: {e}")))?;
+    Ok(StorageCheck { roots, verdict })
 }
 
 /// `podman rm` of `container`, with its anonymous volumes (RT-SUP-05), stopping it at once.
