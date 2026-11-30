@@ -1580,7 +1580,7 @@ sallyport/
     `upstream-encoded` and the body is never forwarded; an unparsable head, a
     `Transfer-Encoding` beside a `Content-Length`, or a `Content-Length` other than one decimal
     value (two lines, or a list such as `6, 6`, which hyper's client accepts when the values agree)
-    is 502 `upstream-malformed`, body never forwarded (9a-2 review R4). `Connection` and what it names, `Keep-Alive`, `Proxy-*`, `TE`,
+    is 502 `upstream-malformed`, body never forwarded (from the 9a-2 review). `Connection` and what it names, `Keep-Alive`, `Proxy-*`, `TE`,
     `Trailer`, `Transfer-Encoding` and `Upgrade` are dropped. Redirects are returned, never
     followed. Trailers are never forwarded in either direction. The client gets hyper's canonical
     reason phrase, never the upstream's.
@@ -1621,8 +1621,8 @@ sallyport/
     holds wherever reads end. Its `max_buf_size` of 8 KiB / 64 KiB is the backstop: with the
     proxy handing hyper at most 1 KiB (client side) / 4 KiB (upstream side) per read, no head
     over 8 KiB / 64 KiB could pass even a hyper that checked only partial heads. So the in-tunnel
-    request head limit is 1 KiB below the CONNECT head limit (8192, Task 8). (Architect, Task
-    9a-2 part 2; `request_heads_pass_up_to_7168_bytes_and_are_refused_from_7169` and
+    request head limit is 1 KiB below the CONNECT head limit (8192, Task 8). (Task 9a-2
+    part 2; `request_heads_pass_up_to_7168_bytes_and_are_refused_from_7169` and
     `response_heads_pass_up_to_61440_bytes_and_are_refused_from_61441`, whole and split
     deliveries.)
     Body caps are `network.max_request_bytes`/`max_response_bytes`, payload bytes per message
