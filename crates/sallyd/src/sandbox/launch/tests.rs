@@ -215,3 +215,28 @@ fn missing_trust_roots_and_a_failed_session_ca_have_their_own_reasons() {
         "{files}"
     );
 }
+
+/// The launcher's unconfirmed containers are shared by every launch and taken only through
+/// [`lock`]. A panic while that set is held leaves it poisoned, and it still serves: what it
+/// holds stays readable, and an id still joins and leaves it.
+#[test]
+fn a_poisoned_unconfirmed_set_still_serves() {
+    let set = Arc::new(Mutex::new(BTreeSet::from([(
+        "workspace",
+        "s-1".to_owned(),
+    )])));
+    let held = Arc::clone(&set);
+    let poisoned = std::thread::spawn(move || {
+        let _set = held.lock().unwrap();
+        panic!("poison the unconfirmed set");
+    })
+    .join();
+    assert!(poisoned.is_err());
+    assert!(set.is_poisoned());
+    assert!(lock(&set).insert(("harness", "s-2".to_owned())));
+    assert!(lock(&set).remove(&("workspace", "s-1".to_owned())));
+    assert_eq!(
+        lock(&set).iter().cloned().collect::<Vec<_>>(),
+        [("harness", "s-2".to_owned())]
+    );
+}
