@@ -720,7 +720,7 @@ fn refusal_entry(e: NewEntry, r: Refusal, seen: Seen<'_>, forms: Option<&Redacto
 }
 
 /// Arguments of an `egress.close` entry: the address used (or `connected: false`), the byte
-/// counts, how it ended, whether it was intercepted and, if so, its requests and status classes
+/// counts, how it ended, whether it was intercepted and, if so, its requests and status classes.
 /// The `host` is the parsed authority, which no cut or escape touches before
 /// the writer masks it, so it stays a plain arg and is not declared.
 fn close_args(a: &Authority, used: Option<SocketAddr>, t: Totals, s: Option<Summary>) -> Value {

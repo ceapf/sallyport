@@ -268,8 +268,8 @@ fn checks_run_in_order_malformed_before_mismatch_before_method_before_upgrade() 
     );
 }
 
-/// The hop-by-hop headers every response loses (9a-2 review R4: this fixture used to carry both
-/// `Content-Length` and `Transfer-Encoding`, the ambiguous framing that is now refused).
+/// The hop-by-hop headers every response loses (from the 9a-2 review: this fixture used to carry
+/// both `Content-Length` and `Transfer-Encoding`, the ambiguous framing that is now refused).
 const HOP_BY_HOP: [(&str, &str); 7] = [
     ("connection", "close, x-named"),
     ("x-named", "1"),

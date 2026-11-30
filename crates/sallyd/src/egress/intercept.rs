@@ -462,7 +462,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     }
 
     /// Forwards a checked request. The sender lock is held from `ready()` to `send_request`: a
-    /// request is audited and counted only once the upstream connection is known to take it
+    /// request is audited and counted only once the upstream connection is known to take it.
     /// The grant headers are built before its `egress.request` entry
     /// (which names exactly them) and set only once that entry is written, right before the
     /// request is built; a failed append drops them unsent.

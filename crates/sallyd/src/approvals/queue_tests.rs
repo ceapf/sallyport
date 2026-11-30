@@ -902,8 +902,10 @@ async fn a_decision_takes_the_prompt_it_names() {
     assert_eq!(listed(&f), [a]);
 }
 
-/// The fifth removal site (from a security review): a prompt withdrawn before it is shown
-/// leaves at its announce, and the shown ones behind it keep their order.
+/// The fifth way a prompt leaves the list, besides the four of
+/// `the_oldest_prompt_leaving_keeps_the_rest_in_order` (from a security review): a prompt
+/// withdrawn before it is shown leaves at its announce, and the shown ones behind it keep their
+/// order.
 #[tokio::test(start_paused = true)]
 async fn a_prompt_leaving_unshown_keeps_the_rest_in_order() {
     let f = fx(5);

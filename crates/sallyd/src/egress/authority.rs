@@ -128,8 +128,7 @@ fn parse_port(s: &str) -> Option<u16> {
 }
 
 /// How text the sandbox chose (a request-target, a method) is logged: its first
-/// [`LOGGED_TARGET_BYTES`] bytes, every byte outside printable ASCII, and `\` and `"`, as `\xNN`
-/// (a hex format).
+/// [`LOGGED_TARGET_BYTES`] bytes, every byte outside printable ASCII, and `\` and `"`, as `\xNN`.
 ///
 /// The texts declared in it, and their largest raw length: an egress entry's
 /// request-target ([`with_target`]) and an intercepted request's method, each at most

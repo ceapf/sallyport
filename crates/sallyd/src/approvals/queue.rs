@@ -391,7 +391,7 @@ impl Desk {
     ///
     /// # Errors
     /// The task's [`JoinError`](tokio::task::JoinError) when it panicked, for the session's
-    /// crash reporter (R8).
+    /// crash reporter.
     pub async fn stop(&self) -> Result<(), tokio::task::JoinError> {
         let taken: Vec<Entry> = {
             let mut st = self.inner.state();
