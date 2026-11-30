@@ -9,7 +9,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use sallyd::sandbox::{Expect, LaunchError, Running, Sweep, check_in_container};
+use sallyd::sandbox::{
+    Expect, LaunchError, Running, ScanLimits, Sweep, check_in_container, scan_mounts,
+};
 
 mod common;
 use common::container::*;
@@ -601,6 +603,100 @@ fn rt_fs_16_a_nested_host_mount_is_not_visible() {
         let r = x.launch(&rw, "after").await.unwrap();
         x.stop(r).await;
     });
+}
+
+/// Set in the copy of [`rt_fs_16_a_mount_point_beneath_a_mount_refuses_the_launch`] that runs
+/// inside podman's namespace: the fixture root whose manifest that copy scans.
+const SCAN_ROOT: &str = "SALLY_TEST_SCAN_ROOT";
+
+/// The start of each line that copy prints: a mode, then `ok` or the scan's refusal.
+const SCAN_LINE: &str = "scan-in-podman-ns: ";
+
+/// The launch scan of `~/code/myproject` at `root`, in each mode, run by this test binary
+/// inside podman's rootless namespace (`podman unshare`): one line per mode.
+fn scan_in_podman_ns(root: &std::path::Path) -> Vec<String> {
+    let exe = std::env::current_exe().unwrap();
+    let var = format!("{SCAN_ROOT}={}", root.display());
+    let out = podman(&[
+        "unshare",
+        "env",
+        &var,
+        exe.to_str().unwrap(),
+        "--exact",
+        "rt_fs_16_a_mount_point_beneath_a_mount_refuses_the_launch",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<String> = text
+        .lines()
+        // libtest's own `test <name> ... ` may precede the first line.
+        .filter_map(|l| l.split_once(SCAN_LINE).map(|(_, r)| r.to_owned()))
+        .collect();
+    assert_eq!(lines.len(), MOUNT_MODES.len(), "{text}");
+    lines
+}
+
+const MOUNT_MODES: [&str; 4] = ["ro", "rw", "brokered", "staged"];
+
+/// RT-FS-16, the folder a mount point covers: a granted folder with another filesystem mounted
+/// beneath it is refused at the launch scan, in every mode, and the reason names the mount
+/// point. A non-recursive bind would show the sandbox the folder the mount covers, which the
+/// scan cannot see. The scan runs inside podman's own namespace, where RT-FS-16's fixture makes
+/// the nested mount (no privileged step). Control first: the same scan there before the mount
+/// accepts every mode.
+#[test]
+fn rt_fs_16_a_mount_point_beneath_a_mount_refuses_the_launch() {
+    if let Some(root) = std::env::var_os(SCAN_ROOT) {
+        // The copy inside podman's namespace: the parent's fixture, read and never removed.
+        let env = host_env(std::path::Path::new(&root));
+        for mode in MOUNT_MODES {
+            let body = mounts(&[mount("~/code/myproject", "/workspace/p", mode)]);
+            let v = validated_with(&env, &body).manifest;
+            let got = match scan_mounts(&v, &ScanLimits::default()) {
+                Ok(_) => "ok".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            println!("{SCAN_LINE}{mode} {got}");
+        }
+        return;
+    }
+    let f = Fx::new();
+    let granted = f.root.join("home/code/myproject");
+    let secret = f.root.join("secret");
+    std::fs::create_dir_all(granted.join("nested")).unwrap();
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(secret.join("canary"), "NESTED-SECRET").unwrap();
+    for (mode, line) in MOUNT_MODES.iter().zip(scan_in_podman_ns(&f.root)) {
+        assert_eq!(line, format!("{mode} ok"), "control: {mode}");
+    }
+    let out = podman(&[
+        "unshare",
+        "mount",
+        "--bind",
+        secret.to_str().unwrap(),
+        granted.join("nested").to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _guard = NestedMount(granted.join("nested"));
+    for (mode, line) in MOUNT_MODES.iter().zip(scan_in_podman_ns(&f.root)) {
+        assert!(
+            line.starts_with(&format!(
+                "{mode} filesystem.mounts[0]: \"nested\" is where another filesystem is mounted"
+            )),
+            "{line}"
+        );
+        assert!(line.contains("(mount-beneath)"), "{line}");
+    }
 }
 
 /// 6b reviews (Rust H1, security M3): relaunching a stopped session's id is refused before
