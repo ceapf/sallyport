@@ -36,6 +36,10 @@ pub enum LaunchError {
     /// Hermetic podman or the runtime failed a check.
     #[error(transparent)]
     Podman(#[from] PodmanError),
+    /// A storage root hermetic podman reported at start is not inside its directory
+    /// (RT-SUP-06): every launch is refused until it is moved and `sallyd` restarted.
+    #[error("storage: {0}")]
+    StorageRoot(crate::sandbox::storage::Outside),
     /// A mount inside the container is not the pinned object.
     #[error("sandbox.mount_mismatch: {0}")]
     MountMismatch(Mismatch),
@@ -157,6 +161,7 @@ impl LaunchError {
             | Self::Dirs(_)
             | Self::Argv(_)
             | Self::Podman(_)
+            | Self::StorageRoot(_)
             | Self::MountLink(_)
             | Self::Probe { .. }
             | Self::NotRunning(_)
@@ -192,6 +197,7 @@ impl LaunchError {
             Self::Dirs(_) => "session-dir",
             Self::Argv(_) => "argv",
             Self::Podman(_) => "podman-config",
+            Self::StorageRoot(_) => "storage-root",
             Self::MountMismatch(_) => "mount-mismatch",
             Self::MountLink(_) => "mount-link",
             Self::Probe { .. } => "probe",
@@ -501,6 +507,26 @@ mod tests {
         assert_eq!(e.reason(), "mount-beneath");
         assert_eq!(e.event(), "sandbox.refuse");
         assert!(e.detail().contains("\"nested\" is where"), "{}", e.detail());
+    }
+
+    /// RT-SUP-06: a storage root outside its directory refuses every launch with its own
+    /// reason, naming the root and the directory.
+    #[test]
+    fn a_storage_root_outside_is_storage_root() {
+        let e = LaunchError::StorageRoot(crate::sandbox::storage::Outside {
+            root: "graph",
+            path: "/srv/store".into(),
+            resolved: None,
+            within: "/h/share".into(),
+            var: "XDG_DATA_HOME",
+        });
+        assert_eq!(e.reason(), "storage-root");
+        assert_eq!(e.event(), "sandbox.refuse");
+        assert_eq!(
+            e.detail(),
+            "storage: podman's graph root /srv/store is not inside /h/share (XDG_DATA_HOME); \
+             move it there"
+        );
     }
 
     #[test]

@@ -82,7 +82,13 @@ pub fn verify(bytes: &[u8], intent: &Intent, facts: &Facts) -> Result<(), Mismat
         "timeout",
         "podman's .Config.Timeout is not the argv's --timeout",
     )?;
-    // Security review: the argv's --no-healthcheck is what podman recorded.
+    // RT-SUP-06: the container is under the storage roots read at start.
+    ensure(
+        facts.paths.under(&facts.storage.graph, &facts.storage.run),
+        "storage",
+        "the container's storage roots are not the ones read at start",
+    )?;
+    // RT-SUP-05: the argv's --no-healthcheck is what podman recorded.
     ensure(
         facts::health_disabled(&facts.paths.health),
         "healthcheck",

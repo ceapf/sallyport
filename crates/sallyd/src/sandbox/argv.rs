@@ -198,8 +198,8 @@ impl Argv {
             "--user",
             &format!("{}:{}", c.ids.uid, c.ids.gid),
         ]);
-        // Image-declared volumes are disabled: the image does not add mounts (RT-FS-02). Image
-        // health checks are disabled too (security review).
+        // Image-declared volumes are disabled: the image does not add mounts (RT-FS-02) or
+        // volumes (RT-SUP-05). Image health checks are disabled too (RT-SUP-05).
         a.push([
             "--workdir",
             WORKDIR,

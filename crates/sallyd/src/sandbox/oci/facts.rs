@@ -1,7 +1,7 @@
 //! What the verifier needs besides the intent, read through hermetic podman at launch time and
 //! checked here (the checks are decisions, so they are pure and in the
 //! mutation scope): the container's own directories, podman's `.Config.Timeout` (the conmon
-//! backstop, #92) and its `.Config.Healthcheck` (security review) from
+//! backstop, #92) and its `.Config.Healthcheck` (RT-SUP-05) from
 //! `podman inspect`, and the image's `Config`.
 
 use serde::Deserialize;
@@ -204,6 +204,19 @@ pub struct Facts {
     pub arch: &'static str,
     /// `sallyd`'s own hard `RLIMIT_NPROC` (`u64::MAX` for unlimited).
     pub own_nproc: u64,
+    /// The storage roots read at start (RT-SUP-06): the container's directories must lie under
+    /// exactly these.
+    pub storage: crate::sandbox::storage::StorageRoots,
+}
+
+impl ContainerPaths {
+    /// Whether the container's static directory is under graph root `graph` and its run
+    /// directory under run root `run`, exactly (RT-SUP-06).
+    #[must_use]
+    pub fn under(&self, graph: &str, run: &str) -> bool {
+        let userdata = |root: &str| format!("{root}/overlay-containers/{}/userdata", self.id);
+        self.static_dir == userdata(graph) && self.run_dir == userdata(run)
+    }
 }
 
 #[cfg(test)]
@@ -239,7 +252,25 @@ mod tests {
         ContainerPaths::parse(v.to_string().as_bytes(), &id())
     }
 
-    /// Security review: podman's record of the health check is read whole, whatever its shape
+    /// RT-SUP-06: a container's directories are under exactly the roots they were made in;
+    /// another graph root, another run root, a parent of either or the two swapped is not.
+    #[test]
+    fn a_container_is_under_exactly_its_own_roots() {
+        let [a, b, c, d] = good();
+        let p = ContainerPaths::parse(inspect(&a, &b, &c, &d).as_bytes(), &id()).unwrap();
+        assert!(p.under(G, R));
+        for (g, r) in [
+            ("/other/storage", R),
+            (G, "/run/user/2/containers"),
+            ("/h/.local/share/containers", R),
+            (G, "/run/user/1"),
+            (R, G),
+        ] {
+            assert!(!p.under(g, r), "{g} {r}");
+        }
+    }
+
+    /// RT-SUP-05: podman's record of the health check is read whole, whatever its shape
     /// (the verifier judges it); no key at all refuses as `inspect`.
     #[test]
     fn the_health_check_record_is_read_whole_and_required() {
@@ -251,7 +282,7 @@ mod tests {
         assert_eq!(with_health(None).unwrap_err().field, "inspect");
     }
 
-    /// Security review: only the form the argv's `--no-healthcheck` gives is the disabled
+    /// RT-SUP-05: only the form the argv's `--no-healthcheck` gives is the disabled
     /// health check; anything else, including that form with more in it, is not.
     #[test]
     fn only_the_recorded_disabled_form_is_a_disabled_health_check() {

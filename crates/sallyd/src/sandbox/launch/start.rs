@@ -625,8 +625,13 @@ impl Launcher {
     }
 
     /// Hermetic podman and the runtime, re-checked: the first step of every
-    /// role's preparation, before anything touches the filesystem.
+    /// role's preparation, before anything touches the filesystem. A storage root read at
+    /// start outside its directory refuses here, for every role (RT-SUP-06).
     pub(super) async fn checked_runtime(&self) -> Result<CheckedRuntime, LaunchError> {
+        self.storage
+            .verdict
+            .clone()
+            .map_err(LaunchError::StorageRoot)?;
         let podman = self.podman.clone();
         let runtime = self.runtime.path().to_owned();
         blocking(move || {

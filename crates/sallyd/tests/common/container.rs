@@ -680,6 +680,15 @@ impl Lx {
         // no root-rule bypass.
         let bin = resolve_podman(podman_bin.as_deref()).unwrap();
         let podman = Podman::setup(bin, &runtime, &state, &host).unwrap();
+        // The product's own start-time read (RT-SUP-06), on a thread of its own: this fixture is
+        // often built inside a test's runtime.
+        let storage = {
+            let p = podman.clone();
+            std::thread::spawn(move || rt().block_on(sallyd::sandbox::read_storage(&p)))
+                .join()
+                .unwrap()
+                .expect("podman's storage roots")
+        };
         let events = Arc::new(Events::default());
         let egress = super::egress::fake_egress(&f.root);
         let starter = super::egress::Starter::over(Arc::clone(&egress));
@@ -701,6 +710,7 @@ impl Lx {
         let launcher = Launcher::new(LauncherParts {
             podman: podman.clone(),
             runtime: runtime.clone(),
+            storage,
             ids: ids(),
             xdg_runtime_dir: xdg.clone(),
             data_dir: f.root.join("home/.local/share/sallyport"),

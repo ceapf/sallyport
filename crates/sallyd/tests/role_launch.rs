@@ -83,6 +83,8 @@ fn a_harness_outside_a_live_session_or_without_an_image_is_refused_first() {
     let (dir, _cleanup) = scratch("h-none");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        // The fixture's own start-time storage read ran; nothing after it may.
+        let built = logged(&dir);
         let v = x.f.load("");
         let mut no_image = x.harness(&v, "h-none");
         no_image.default_image = None;
@@ -104,7 +106,7 @@ fn a_harness_outside_a_live_session_or_without_an_image_is_refused_first() {
         let sid = x.paths("h-none").id().as_str().to_owned();
         assert!(debug.contains(&format!("Some(\"{sid}\")")), "{debug}");
         assert!(!x.paths("h-none").socket_root().exists());
-        assert_eq!(logged(&dir), "", "no podman command ran");
+        assert_eq!(logged(&dir), built, "no podman command ran");
     });
 }
 
@@ -364,6 +366,8 @@ fn gpu_inference_is_refused_first_and_names_the_instance() {
     let (dir, _cleanup) = scratch("i-gpu");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        // The fixture's own start-time storage read ran; nothing after it may.
+        let built = logged(&dir);
         let mut req = x.inference(x.model(), "i-gpu");
         req.gpu = true;
         let instance = req.instance.as_str().to_owned();
@@ -377,7 +381,7 @@ fn gpu_inference_is_refused_first_and_names_the_instance() {
         assert!(debug.contains("session: None"), "{debug}");
         let p = x.instance_paths("i-gpu");
         assert!(!p.socket_dir().exists() && !p.data_dir().exists());
-        assert_eq!(logged(&dir), "", "no podman command ran");
+        assert_eq!(logged(&dir), built, "no podman command ran");
     });
 }
 

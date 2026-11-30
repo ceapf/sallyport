@@ -1404,9 +1404,6 @@ fn failing_launch_env() -> (Env, String) {
     let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("bus");
     std::os::unix::fs::symlink(bus, env.root.join("run/bus")).unwrap();
     let image = load_test_image(&env);
-    let bin = env.root.join("wrap-bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (root, real) = (env.root.display().to_string(), trusted_podman());
     assert!(!root.contains('\''), "single-quoted in the script");
     let script = format!(
@@ -1421,6 +1418,24 @@ fn failing_launch_env() -> (Env, String) {
          exec '{}' \"$@\"\n",
         real.display()
     );
+    use_podman_wrapper(&env, &script);
+    (env, plain_manifest(&image))
+}
+
+/// A manifest for `image` with nothing else granted.
+fn plain_manifest(image: &str) -> String {
+    format!(
+        "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n\
+         runtime:\n  image: {image}\n"
+    )
+}
+
+/// Writes `script` as `<root>/wrap-bin/podman` and names it in `env`'s `sandbox.podman_path`,
+/// beside the test runtime, so the next `sallyd` started there runs it as its podman.
+fn use_podman_wrapper(env: &Env, script: &str) {
+    let bin = env.root.join("wrap-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     let wrapper = bin.join("podman");
     std::fs::write(&wrapper, script).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1433,11 +1448,6 @@ fn failing_launch_env() -> (Env, String) {
         ),
     )
     .unwrap();
-    let manifest = format!(
-        "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n\
-         runtime:\n  image: {image}\n"
-    );
-    (env, manifest)
 }
 
 /// The failed launch's session id, from the oplog line its retried cleanup writes, in `log`
@@ -1525,6 +1535,81 @@ fn a_shutdown_after_a_failed_launch_s_cleanup_finished_is_clean() {
 /// Shutdown's oplog line naming the containers the launcher is removing and has not confirmed
 /// gone (a failed launch's, or one nobody holds).
 const UNCONFIRMED_LINE: &str = "containers the launcher is removing not confirmed gone";
+
+/// RT-SUP-06 through the daemon: `serve` reads hermetic podman's storage roots at start, adds
+/// them to the mount denylist of every validation, and hands the storage check to the launcher.
+/// With `sandbox.podman_path` naming a wrapper that moves the graph root to `<root>/moved-store`
+/// (outside the data home), a manifest mounting that folder is refused `manifest-invalid` as
+/// container storage, and a plain manifest is refused `storage-root` naming the folder; the start
+/// line names the moved root. Control, first, in the same environment with the trusted podman:
+/// the manifest mounting the folder starts, and is stopped.
+#[test]
+fn rt_sup_06_the_daemon_refuses_a_mount_of_and_a_launch_on_a_moved_store() {
+    let env = Env::new();
+    let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("bus");
+    std::os::unix::fs::symlink(bus, env.root.join("run/bus")).unwrap();
+    let image = load_test_image(&env);
+    let store = env.root.join("moved-store");
+    std::fs::create_dir(&store).unwrap();
+    let plain = plain_manifest(&image);
+    let mounted = format!(
+        "{plain}filesystem:\n  mounts:\n    - {{host: \"{}\", guest: /workspace/s, mode: ro}}\n",
+        store.display()
+    );
+    let create = |c: &mut sally_cli::client::Client, m: &str| {
+        c.call("sessions.create", serde_json::json!({"manifest": m}))
+    };
+    let connect = || sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
+    let stop = |mut d: Guard| {
+        terminate(&mut d);
+        let out = d.finish();
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{log}");
+        log
+    };
+    let d = env.start();
+    let mut c = connect();
+    let s = create(&mut c, &mounted)
+        .unwrap_or_else(|e| panic!("control: it starts on the trusted podman: {e:?}"));
+    c.call("sessions.stop", serde_json::json!({"id": s["id"]}))
+        .unwrap();
+    drop(c);
+    stop(d);
+
+    let (shown, real) = (store.display().to_string(), trusted_podman());
+    assert!(!shown.contains('\''), "single-quoted in the script");
+    use_podman_wrapper(
+        &env,
+        &format!(
+            "#!/bin/sh\nexec '{}' --root '{shown}' \"$@\"\n",
+            real.display()
+        ),
+    );
+    let d = env.start();
+    let mut c = connect();
+    let r = create(&mut c, &mounted);
+    assert!(
+        matches!(&r, Err(sally_cli::client::Error::Refused(d))
+            if d.reason == "manifest-invalid"
+                && d.errors.iter().any(|e| e.contains("container storage is never mountable"))),
+        "{r:?}"
+    );
+    let r = create(&mut c, &plain);
+    assert!(
+        matches!(&r, Err(sally_cli::client::Error::Refused(d))
+            if d.reason == "storage-root"
+                && d.detail.as_deref().is_some_and(|t| t.contains(&shown))),
+        "{r:?}"
+    );
+    drop(c);
+    let log = stop(d);
+    let line = oplog_line(&log, "info", "podman resolved").unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains(&format!("graph_root=\"{shown}\"")), "{line}");
+    assert!(
+        oplog_line(&log, "error", "every launch is refused").is_some(),
+        "{log}"
+    );
+}
 
 /// Every regular file under `dir` (symlinks not followed) whose bytes hold `needle`. A
 /// directory or file it cannot read fails the test, naming it: unread is not clean.

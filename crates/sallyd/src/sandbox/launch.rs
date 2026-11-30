@@ -52,6 +52,7 @@ use super::oci::intent::Built;
 use super::overlap::{Sessions, claims};
 use super::podman::Podman;
 use super::scan::{LaunchScan, ScanLimits, scan_mounts};
+use super::storage::StorageCheck;
 use super::types::{CheckedRuntime, ImageRef, Installation, Role, SessionPaths, UserIds};
 use super::watchdog::{Target, WatchPlan, Watchdog, watch_plan};
 use crate::daemon::crash::CrashReporter;
@@ -331,6 +332,9 @@ pub struct LauncherParts {
     pub podman: Podman,
     /// The checked runtime.
     pub runtime: CheckedRuntime,
+    /// What [`crate::sandbox::read_storage`] found for this podman at start (RT-SUP-06): every
+    /// launch obeys its verdict, and the verifier holds each container to its roots.
+    pub storage: StorageCheck,
     /// The host user.
     pub ids: UserIds,
     /// `$XDG_RUNTIME_DIR`.
@@ -374,6 +378,7 @@ pub struct LauncherParts {
 pub struct Launcher {
     pub(super) podman: Podman,
     runtime: CheckedRuntime,
+    pub(super) storage: StorageCheck,
     ids: UserIds,
     xdg_runtime_dir: PathBuf,
     data_dir: PathBuf,
@@ -433,6 +438,7 @@ impl Launcher {
         Arc::new(Self {
             podman: p.podman,
             runtime: p.runtime,
+            storage: p.storage,
             ids: p.ids,
             xdg_runtime_dir: p.xdg_runtime_dir,
             data_dir: p.data_dir,

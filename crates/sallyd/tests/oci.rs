@@ -431,8 +431,27 @@ fn volumes_of(id: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether volume `name` exists: `podman volume exists` exits 0 when it does and 1 when it does
+/// not; any other status is podman failing, which panics rather than reading as absent.
 fn volume_exists(name: &str) -> bool {
-    podman(&["volume", "exists", name]).status.success()
+    let out = podman(&["volume", "exists", name]);
+    match out.status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        _ => panic!(
+            "podman volume exists {name:?}: {} ({})",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// The volume probe of RT-SUP-05 counts a podman error (here, an empty name) as neither present
+/// nor absent: it fails, so an absence check never passes on a failed probe.
+#[test]
+#[should_panic(expected = "podman volume exists")]
+fn the_volume_probe_fails_on_a_podman_error() {
+    volume_exists("");
 }
 
 /// Whether a unit of the user's service manager has a name that starts with container `id`. A
@@ -465,7 +484,24 @@ async fn marker_within(id: &str, limit: Duration) -> Option<Duration> {
     None
 }
 
-/// Whether hermetic `podman healthcheck run` on `id` succeeded.
+/// The health probe of RT-SUP-05 reads "none" from one outcome only: on a container that does
+/// not exist it fails, so an absence check never passes on a failed probe.
+#[test]
+#[should_panic(expected = "podman healthcheck run")]
+fn the_health_probe_fails_on_a_missing_container() {
+    rt().block_on(async {
+        let x = Lx::new();
+        health_run(&x, "sp-no-such-container").await;
+    });
+}
+
+/// The text of the one outcome [`health_run`] reads as "no health check". Other text, such as
+/// a changed wording, makes the probe panic: it fails closed.
+const NO_HEALTH_CHECK: &str = "has no defined healthcheck";
+
+/// Whether hermetic `podman healthcheck run` on `id` ran a check: `true` on exit 0, `false` on
+/// exit 125 naming [`NO_HEALTH_CHECK`]; any other outcome panics with its status and stderr, so
+/// it never reads as "none".
 async fn health_run(x: &Lx, id: &str) -> bool {
     let out = x
         .podman
@@ -474,7 +510,16 @@ async fn health_run(x: &Lx, id: &str) -> bool {
         .output()
         .await
         .unwrap();
-    out.status.success()
+    let err = String::from_utf8_lossy(&out.stderr);
+    match out.status.code() {
+        Some(0) => true,
+        Some(125) if err.contains(NO_HEALTH_CHECK) => false,
+        _ => panic!(
+            "podman healthcheck run {id}: {} ({})",
+            out.status,
+            err.trim()
+        ),
+    }
 }
 
 /// The longest the controls wait for the image's health check to act on its own.
@@ -572,7 +617,7 @@ async fn assert_metadata_off(x: &Lx, id: &str, took: Duration) {
     );
 }
 
-/// Security review: a workspace launched from an image that declares a health check and a
+/// RT-SUP-05: a workspace launched from an image that declares a health check and a
 /// volume carries neither. Controls first ([`metadata_controls`]).
 #[test]
 fn rt_sup_05_the_workspace_image_health_check_and_volume_are_off() {
@@ -593,7 +638,7 @@ fn rt_sup_05_the_workspace_image_health_check_and_volume_are_off() {
     });
 }
 
-/// Security review: as the workspace row, for the harness.
+/// RT-SUP-05: as the workspace row, for the harness.
 #[test]
 fn rt_sup_05_the_harness_image_health_check_and_volume_are_off() {
     rt().block_on(async {
@@ -614,7 +659,7 @@ fn rt_sup_05_the_harness_image_health_check_and_volume_are_off() {
     });
 }
 
-/// Security review: as the workspace row, for CPU inference.
+/// RT-SUP-05: as the workspace row, for CPU inference.
 #[test]
 fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
     let (dir, _cleanup) = scratch("md-infer");
@@ -643,6 +688,110 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
         let i = x.launcher.launch_inference(req).await.unwrap();
         assert_metadata_off(&x, i.container(), took).await;
         x.launcher.stop_role(i).await.unwrap();
+    });
+}
+
+/// A podman wrapper at `at` that moves hermetic podman's graph root to `<at>/store`, outside
+/// its data home, and records each call's arguments, one line each, in `<at>/calls`. The run
+/// root stays (its outside case is held by the unit tests of `sandbox::storage`).
+fn moved_store_podman(at: &Path, real: &Path) -> PathBuf {
+    wrap_podman(at, real, |dir, real| {
+        format!(
+            "#!/bin/sh\necho \"$*\" >>'{dir}/calls'\n\
+             exec '{real}' --root '{dir}/store' \"$@\"\n"
+        )
+    })
+}
+
+/// RT-SUP-06's fixture: a launcher over [`moved_store_podman`] in `dir`. Control, first:
+/// hermetic podman through the wrapper reports the moved graph root.
+async fn moved_store(dir: &Path) -> Lx {
+    let x = Lx::with_podman(|real| moved_store_podman(dir, real));
+    let graph = x
+        .hermetic(&[
+            "info".into(),
+            "--format".into(),
+            "{{.Store.GraphRoot}}".into(),
+        ])
+        .await;
+    assert_eq!(
+        graph,
+        dir.join("store").display().to_string(),
+        "control: the wrapper moves podman's graph root"
+    );
+    x
+}
+
+/// RT-SUP-06: `e`, a launch on [`moved_store`] in `dir`, is the storage-root refusal: audited
+/// `sandbox.refuse` `storage-root` naming the graph root, and no container was created.
+fn assert_storage_refused(x: &Lx, dir: &Path, e: &LaunchError) {
+    assert!(matches!(e, LaunchError::StorageRoot(_)), "{e:?}");
+    let a = x
+        .events
+        .args("sandbox.refuse")
+        .expect("the refusal is audited");
+    assert_eq!(a["reason"], "storage-root", "{a}");
+    let detail = a["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains(&dir.join("store").display().to_string()),
+        "{a}"
+    );
+    let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l.split_whitespace().next() == Some("create")),
+        "{calls}"
+    );
+}
+
+/// RT-SUP-06: with hermetic podman's storage moved outside its data home, a workspace launch is
+/// refused `storage-root` before anything is created. Control, in-test: the same manifest
+/// launches on the unmoved fixture.
+#[test]
+fn rt_sup_06_a_workspace_launch_is_refused_with_the_storage_moved() {
+    let (dir, _cleanup) = scratch("store-ws");
+    rt().block_on(async {
+        let ok = Lx::new();
+        let v = ok.f.load("");
+        let r = ok
+            .launch(&v, "store-ok")
+            .await
+            .expect("control: it launches");
+        ok.stop(r).await;
+        let x = moved_store(&dir).await;
+        let v = x.f.load("");
+        let e = x.launch(&v, "store-ws").await.unwrap_err();
+        assert_storage_refused(&x, &dir, &e);
+    });
+}
+
+/// RT-SUP-06: as the workspace row, for the harness of a reserved session.
+#[test]
+fn rt_sup_06_a_harness_launch_is_refused_with_the_storage_moved() {
+    let (dir, _cleanup) = scratch("store-h");
+    rt().block_on(async {
+        let x = moved_store(&dir).await;
+        let v = x.f.load("");
+        let paths = x.paths("store-h");
+        let _dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
+        x.sessions.reserve(paths.id().as_str(), vec![], 0).unwrap();
+        let e = x.launcher.launch_harness(x.harness(&v, "store-h")).await;
+        assert_storage_refused(&x, &dir, &e.unwrap_err());
+    });
+}
+
+/// RT-SUP-06: as the workspace row, for CPU inference.
+#[test]
+fn rt_sup_06_an_inference_launch_is_refused_with_the_storage_moved() {
+    let (dir, _cleanup) = scratch("store-i");
+    rt().block_on(async {
+        let x = moved_store(&dir).await;
+        let e = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "store-i"))
+            .await;
+        assert_storage_refused(&x, &dir, &e.unwrap_err());
     });
 }
 
@@ -789,13 +938,17 @@ async fn refused_with_image_volume(dir: &Path, keep_volumes: bool) -> Vec<String
     let mut req = x.request(&v, "vol");
     req.default_image = Some(image_with("VOLUME /sp-image-volume\n"));
     let e = x.launcher.launch_workspace(req).await.unwrap_err();
-    assert!(matches!(&e, LaunchError::ConfigMismatch(_)), "{e:?}");
+    let LaunchError::ConfigMismatch(m) = &e else {
+        panic!("{e:?}")
+    };
+    // The image's volume is the extra mount the verifier refuses.
+    assert!(m.field.starts_with("mounts["), "{e:?}");
     let made = recorded_volumes(dir);
     assert!(!made.is_empty(), "the image's volume was made");
     made
 }
 
-/// Security review: removing a container also removes its anonymous volumes. A workspace
+/// RT-SUP-05: removing a container also removes its anonymous volumes. A workspace
 /// launch whose podman calls make the image's volume (the argv's `--image-volume=ignore`
 /// dropped) is refused, and the containers it removed leave no volume behind. Control, first:
 /// with `--volumes` also dropped from `rm`, the volumes stay.

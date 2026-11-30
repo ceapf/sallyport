@@ -6,12 +6,15 @@
 //! stdout is parsed, so it is returned whole or refused (`launch::stdout_text`, #173).
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::argv::path_arg;
 use super::launch::{LaunchError, Launcher, stderr_text, stdout_text};
+use super::podman::Podman;
+use super::storage::{self, StorageCheck};
 
 /// Bytes of podman's stdout [`Launcher::run`] returns: a longer stdout is refused whole (#173).
 /// A failed command's stderr is its error text whole up to this many bytes, else withheld whole.
@@ -124,40 +127,92 @@ impl Launcher {
         args: impl IntoIterator<Item = OsString>,
         keep: usize,
     ) -> Result<Vec<u8>, LaunchError> {
-        let fail = |msg: String| LaunchError::Command { verb, msg };
-        let mut child = self
-            .podman
-            .command()
-            .args(args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| fail(e.to_string()))?;
-        let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
-            return Err(fail("no pipes".into()));
-        };
-        let work = async {
-            // One byte past the bound, so a longer stderr is withheld rather than cut.
-            let (out, err) = tokio::join!(
-                read_capped(out, keep),
-                read_capped(err, OUTPUT_CAP.saturating_add(1))
-            );
-            let status = child.wait().await;
-            (out, err, status)
-        };
-        let (out, err, status) = tokio::time::timeout(PODMAN_TIMEOUT, work)
-            .await
-            .map_err(|_| fail(format!("timed out after {}s", PODMAN_TIMEOUT.as_secs())))?;
-        let status = status.map_err(|e| fail(e.to_string()))?;
-        if status.success() {
-            Ok(out)
-        } else {
-            Err(fail(format!("{status}: {}", stderr_text(&err, OUTPUT_CAP))))
-        }
+        run_raw(&self.podman, verb, args, keep).await
     }
 }
 
-/// `podman rm` of `container`, with its anonymous volumes, stopping it at once.
+/// One hermetic `podman` command, killed after [`PODMAN_TIMEOUT`]: up to `keep` bytes of its
+/// stdout on success, else its status and stderr (whole up to [`OUTPUT_CAP`] or withheld).
+async fn run_raw(
+    podman: &Podman,
+    verb: &'static str,
+    args: impl IntoIterator<Item = OsString>,
+    keep: usize,
+) -> Result<Vec<u8>, LaunchError> {
+    run_both(podman, verb, args, keep).await.map(|(out, _)| out)
+}
+
+/// [`run_raw`], returning on success up to `keep` bytes of stdout and up to [`OUTPUT_CAP`] + 1
+/// bytes of stderr, as they are. The one runner of the launcher's commands and of the
+/// start-time storage read.
+async fn run_both(
+    podman: &Podman,
+    verb: &'static str,
+    args: impl IntoIterator<Item = OsString>,
+    keep: usize,
+) -> Result<(Vec<u8>, Vec<u8>), LaunchError> {
+    let fail = |msg: String| LaunchError::Command { verb, msg };
+    let mut child = podman
+        .command()
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| fail(e.to_string()))?;
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(fail("no pipes".into()));
+    };
+    let work = async {
+        // One byte past the bound, so a longer stderr is withheld rather than cut.
+        let (out, err) = tokio::join!(
+            read_capped(out, keep),
+            read_capped(err, OUTPUT_CAP.saturating_add(1))
+        );
+        let status = child.wait().await;
+        (out, err, status)
+    };
+    let (out, err, status) = tokio::time::timeout(PODMAN_TIMEOUT, work)
+        .await
+        .map_err(|_| fail(format!("timed out after {}s", PODMAN_TIMEOUT.as_secs())))?;
+    let status = status.map_err(|e| fail(e.to_string()))?;
+    if status.success() {
+        Ok((out, err))
+    } else {
+        Err(fail(format!("{status}: {}", stderr_text(&err, OUTPUT_CAP))))
+    }
+}
+
+/// RT-SUP-06: reads, once, the storage roots `podman` reports ([`storage::READ_ARGS`], parsed
+/// by [`storage::parse`]; its debug text is dropped after the parse), and places them
+/// ([`storage::place`], off the runtime) against the `XDG_DATA_HOME` and `XDG_RUNTIME_DIR` of
+/// its own environment. `sallyd` calls it at start, after the podman checks; the test fixtures
+/// call it too, so every launcher is given what this read found.
+///
+/// # Errors
+/// [`LaunchError::Command`] (`ps`) if podman fails or times out, or its output does not name two
+/// storage roots; [`LaunchError::Internal`] if the blocking placement could not be joined.
+/// Startup stops on either, never with a guessed root.
+pub async fn read_storage(podman: &Podman) -> Result<StorageCheck, LaunchError> {
+    const _: () = assert!(storage::MAX_DEBUG <= OUTPUT_CAP);
+    let (out, err) = run_both(podman, "ps", storage::READ_ARGS.map(OsString::from), 1).await?;
+    let roots = storage::parse(&out, &err).map_err(|e| LaunchError::Command {
+        verb: "ps",
+        msg: format!("storage roots: {e}"),
+    })?;
+    let var = |name: &str| {
+        podman
+            .environment()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| PathBuf::from(v))
+    };
+    let (data, runtime) = (var("XDG_DATA_HOME"), var("XDG_RUNTIME_DIR"));
+    tokio::task::spawn_blocking(move || storage::place(roots, data.as_deref(), runtime.as_deref()))
+        .await
+        .map_err(|e| LaunchError::Internal(format!("storage roots: {e}")))
+}
+
+/// `podman rm` of `container`, with its anonymous volumes (RT-SUP-05), stopping it at once.
 pub(super) fn rm_args(container: &str) -> [OsString; 6] {
     [
         "rm".into(),
@@ -209,8 +264,8 @@ mod tests {
 
     use super::*;
 
-    /// Security review: a removal takes the container's anonymous volumes with it, and stops it
-    /// at once.
+    /// RT-SUP-05: a removal takes the container's anonymous volumes with it, and stops it at
+    /// once.
     #[test]
     fn a_removal_takes_the_volumes_and_waits_for_nothing() {
         let got: Vec<String> = rm_args("sp-ws-x")

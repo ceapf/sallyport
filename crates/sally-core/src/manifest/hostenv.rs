@@ -215,8 +215,9 @@ impl HostEnv {
     /// (`crate::config::read_config`), so `sallyd` and the CLI derive the same facts.
     ///
     /// Podman storage defaults to the rootless graphroot (`$XDG_DATA_HOME/containers/storage`)
-    /// plus the rootful one (`/var/lib/containers/storage`); callers that know the real
-    /// graphroot from `podman info` should append it.
+    /// plus the rootful one (`/var/lib/containers/storage`). `sallyd` appends the graph and run
+    /// roots it reads from its hermetic podman at start (RT-SUP-06); the CLI runs no podman and
+    /// keeps these two.
     ///
     /// # Errors
     /// [`HostEnvError`] if the home directory, the RAM size or the kernel release (whether this
