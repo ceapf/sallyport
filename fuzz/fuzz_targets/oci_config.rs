@@ -12,6 +12,7 @@ use sallyd::sandbox::oci::config::{MAX_CONFIG, parse};
 use sallyd::sandbox::oci::facts::{ContainerPaths, Facts, ImageConfig};
 use sallyd::sandbox::oci::intent::{Intent, Wanted};
 use sallyd::sandbox::oci::verify;
+use sallyd::sandbox::storage::StorageRoots;
 use sallyd::sandbox::{Role, UserIds};
 
 /// The intent and facts of the seed corpus's config (`fuzz/corpus/oci_config/good.json`).
@@ -65,6 +66,11 @@ fn fixture() -> (Intent, Facts) {
         init: "/usr/bin/catatonit".into(),
         arch: "x86_64",
         own_nproc: 224_902,
+        // The roots the directories above lie under, so every input reaches the config parser.
+        storage: StorageRoots {
+            graph: g.into(),
+            run: "/run/user/1000/containers".into(),
+        },
     };
     (i, f)
 }
