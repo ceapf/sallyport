@@ -766,7 +766,7 @@ fn rt_sup_06_a_workspace_launch_is_refused_with_the_storage_moved() {
     });
 }
 
-/// RT-SUP-06: as the workspace row, for the harness of a live session.
+/// RT-SUP-06: as the workspace row, for the harness of a reserved session.
 #[test]
 fn rt_sup_06_a_harness_launch_is_refused_with_the_storage_moved() {
     let (dir, _cleanup) = scratch("store-h");

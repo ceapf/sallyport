@@ -664,9 +664,6 @@ fn the_place_check_refuses_a_manifest_inside_its_own_writable_mount() {
 
 // ---- RT-FS-05: denylisted mounts ---------------------------------------------------------------
 
-/// Control: return value, in-test (first): the same body, through the same `load`, differing
-/// only in the host (an ordinary folder in the home, and one by absolute path outside it), is
-/// accepted.
 /// RT-SUP-06: a storage root the daemon appends to `podman_storage` (what hermetic podman
 /// reported at start) is denylisted as a subtree: a mount of it, of a folder inside it or of
 /// its parent is refused. Control, first: without the append the same folders are accepted.
@@ -693,6 +690,9 @@ fn an_appended_storage_root_is_denylisted() {
     }
 }
 
+/// Control: return value, in-test (first): the same body, through the same `load`, differing
+/// only in the host (an ordinary folder in the home, and one by absolute path outside it), is
+/// accepted.
 #[test]
 fn rt_fs_05_denylisted_mounts_rejected() {
     let f = Fixture::new();
