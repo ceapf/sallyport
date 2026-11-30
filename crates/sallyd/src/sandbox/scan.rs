@@ -6,9 +6,10 @@
 //!   validation saw (`st_dev:st_ino`);
 //! - a Unix socket anywhere in a mount refuses the launch (`socket-in-mount`): `connect` works on
 //!   a read-only mount, and a host daemon's socket is a way out;
-//! - the walk never enters another filesystem mount: the non-recursive bind and the overlay hide
-//!   nested mounts from the sandbox (probed in Task 6b), so what is under them is not the
-//!   sandbox's to see, and a shield must never be a bind of one (6a re-review M1);
+//! - another filesystem's mount point anywhere in a mount refuses the launch (`mount-beneath`,
+//!   RT-FS-16): the non-recursive bind and the overlay hide the nested mount from the sandbox
+//!   (probed in Task 6b) but show the folder it covers, which this walk cannot see from the host;
+//!   the walk never enters it, and a shield must never be a bind of one (6a re-review M1);
 //! - in an `rw` mount, every `.git` directory and `.git` file is recorded with its identity, and
 //!   so is every directory between the root and it, for the shields and the pins;
 //! - more than [`ScanLimits::max_shields`] entries, or a walk that hits its entry or depth bound,
@@ -71,6 +72,20 @@ pub enum ScanError {
         /// Manifest index.
         mount: usize,
         /// Path relative to the mount root.
+        rel: PathBuf,
+    },
+    /// Another filesystem is mounted inside a mount (RT-FS-16): the sandbox would see the folder
+    /// that mount covers, which the scan cannot see from here.
+    #[error(
+        "filesystem.mounts[{mount}]: \"{}\" is where another filesystem is mounted; the sandbox \
+         would see the folder underneath it, which the launch scan cannot check (mount-beneath). \
+         Unmount it or mount a folder without it",
+        shown(.rel)
+    )]
+    MountBeneath {
+        /// Manifest index.
+        mount: usize,
+        /// The mount point, relative to the mount root.
         rel: PathBuf,
     },
     /// Too many `.git` entries to shield in one `rw` mount.
@@ -520,9 +535,13 @@ impl<'a> Walk<'a> {
         }
         let is_git = name == c".git" && self.rw() && !in_git;
         if e.mnt_id != self.root_mnt {
-            // A mount point (a directory or a bind-mounted file) of another mount: invisible in
-            // the sandbox; never entered, never shielded (6b Rust review M2).
-            return Ok(());
+            // A mount point (a directory or a bind-mounted file) of another mount (RT-FS-16): the
+            // non-recursive bind shows the sandbox what the mount covers, which this walk cannot
+            // see, so the launch is refused; never entered, never shielded (6b Rust review M2).
+            return Err(ScanError::MountBeneath {
+                mount: self.mount,
+                rel: child,
+            });
         }
         match e.kind {
             FileType::Directory => {
