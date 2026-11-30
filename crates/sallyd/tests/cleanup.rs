@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sallyd::sandbox::{CLEANUP_TRIES, CleanupSchedule, LaunchError, Sweep};
+use sallyd::sandbox::{CLEANUP_TRIES, CleanupSchedule, HarnessClaimError, LaunchError, Sweep};
 
 mod common;
 use common::container::*;
 use common::egress::canary;
+use common::steps::{End, STEP_PANIC, armed, step_podman};
 use common::*;
 
 /// The longest a test waits for a retry it caused.
@@ -667,10 +668,9 @@ fn running_check_failing_podman(at: &Path, real: &Path) -> PathBuf {
 /// The failed-launch cleanup removes a container that is still running: the launch fails at
 /// the check right after `start` (its `inspect` refused), and the cleanup removes the
 /// container, writes `sandbox.refuse` with cleanup "removed" and frees the claim. Control: the
-/// real `inspect` at that moment answered that the container runs. With the guard's unit tests
-/// (a task that panics hands its container's name over) this is the after-create half of
-/// RT-AG-08b's unwound-launch leg: no test panics the real launch task between `create` and
-/// its handle.
+/// real `inspect` at that moment answered that the container runs. A launch task lost at that
+/// step, rather than failing it, is RT-AG-08b's before-its-handle leg
+/// (`rt_ag_08b_a_launch_task_lost_before_its_handle_holds_nothing`).
 #[test]
 fn a_failed_launch_removes_its_container_while_it_runs() {
     let (dir, _gone) = wrapper_dir("running");
@@ -707,7 +707,8 @@ fn a_failed_launch_removes_its_container_while_it_runs() {
 /// same folder is refused `overlap` and the session's directories exist; just before the
 /// panic, the forms are registered. Then the caller gets `Lost`; the launcher's guard logs the
 /// panic and hands what the launch made to the failed-launch cleanup, which writes
-/// `sandbox.refuse` (Lost's reason and detail, cleanup "removed"), removes the directories,
+/// `sandbox.refuse` (`launch-lost`, the panic message as its detail, cleanup "removed"; the
+/// oplog never shows that message), removes the directories,
 /// frees the claim and releases the forms; nothing is left among the unconfirmed containers,
 /// and no task the launcher spawned panicked. Hand check: with the guard's hand-off removed
 /// the refusal never comes.
@@ -767,11 +768,8 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
         .await;
         let refuse = x.events.args("sandbox.refuse").unwrap();
         assert_eq!(refuse["role"], "workspace", "{refuse}");
-        assert_eq!(refuse["reason"], "start-failed", "{refuse}");
-        assert_eq!(
-            refuse["detail"], "the launch task ended without a result",
-            "{refuse}"
-        );
+        assert_eq!(refuse["reason"], "launch-lost", "{refuse}");
+        assert_eq!(refuse["detail"], common::egress::START_PANIC, "{refuse}");
         assert_eq!(refuse["cleanup"], "removed", "{refuse}");
         let debug = x.events.debug();
         let last = debug
@@ -806,4 +804,293 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
         let r = r.unwrap_or_else(|e| panic!("the unwound launch still holds its claim: {e}"));
         x.stop(r).await;
     });
+}
+
+/// How long a control waits, after its task ended with the body leaked, before it reads that
+/// nothing was handed to the cleanup (a guard's drop hands off at once, on the task).
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// The text of the guard's oplog line for a launch task that panicked.
+const GUARD_LINE: &str = "a launch task panicked before its handle was built";
+
+/// A fixture whose podman is [`step_podman`], in a wrapper directory of its own.
+fn stepped(tag: &str) -> (Lx, PathBuf, RemoveOnDrop) {
+    let (dir, gone) = wrapper_dir(tag);
+    let x = Lx::with_podman(|real| step_podman(&dir, real));
+    (x, dir, gone)
+}
+
+/// A workspace manifest over `folder` whose launch registers the session's forms.
+fn with_forms(x: &Lx, folder: &str) -> sally_core::manifest::ValidatedManifest {
+    x.f.load(&format!(
+        "{}{FORMS}",
+        mounts(&[mount(folder, "/workspace/p", "rw")])
+    ))
+}
+
+/// Every `sandbox.refuse` but the `overlap` ones the probes cause: a lost launch's.
+fn lost_refusals(x: &Lx) -> Vec<serde_json::Value> {
+    x.events
+        .all()
+        .into_iter()
+        .filter(|(e, a)| e == "sandbox.refuse" && a["reason"] != "overlap")
+        .map(|(_, a)| a)
+        .collect()
+}
+
+/// Whether `role`'s container of `id`, or its mount-link probe, is listed.
+fn any_left(role: &str, id: &str) -> bool {
+    listed_name(&format!("sp-{role}-{id}")) || listed_name(&format!("sp-probe-{role}-{id}"))
+}
+
+/// The guard's oplog lines for a panicked launch task.
+fn guard_lines(x: &Lx) -> Vec<String> {
+    x.oplog_lines
+        .text()
+        .lines()
+        .filter(|l| l.contains(GUARD_LINE))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Control: a workspace launch parked after `step` whose task ends with its body leaked, so its
+/// launch guard never drops. Through the same probes the lost-launch legs read, everything it
+/// made is still held: its container (from `create` on), its directories, its claim (the same
+/// folder is refused `overlap`), and nothing reached the cleanup (no refusal, no guard line,
+/// nothing unconfirmed). Its container is then removed by hand; its claim and forms end with
+/// the fixture. Its `launch_workspace` never resolves (the sender is in the leaked body), so it
+/// is spawned and abandoned.
+async fn leaked_at(step: &str) {
+    let (x, dir, _gone) = stepped(&format!("leak-{step}"));
+    let v = with_forms(&x, "~/code/myproject");
+    let req = x.request(&v, "leaked");
+    let paths = req.paths.clone();
+    let id = paths.id().as_str().to_owned();
+    let mut at = x.steps.arm_next(End::Leak, armed(&dir, step));
+    let launcher = Arc::clone(&x.launcher);
+    let abandoned = tokio::spawn(async move { launcher.launch_workspace(req).await });
+    at.reached().await;
+    at.go();
+    at.leaked().await;
+    tokio::time::sleep(SETTLE).await;
+    assert!(listed_name(&format!("sp-ws-{id}")), "control: no container");
+    for d in paths.created_dirs() {
+        assert!(d.exists(), "control: {} removed", d.display());
+    }
+    let e = x.launch(&v, "while-leaked").await.unwrap_err();
+    assert!(
+        matches!(e, LaunchError::Overlap(_)),
+        "control: the folder was freed: {e}"
+    );
+    assert!(x.sessions.is_live(&id), "control: the claim was freed");
+    assert!(lost_refusals(&x).is_empty(), "control: refused");
+    assert!(guard_lines(&x).is_empty(), "control: the guard acted");
+    assert!(x.launcher.unconfirmed_containers().is_empty());
+    abandoned.abort();
+    let out = podman(&["rm", "--force", &format!("sp-ws-{id}")]);
+    assert!(out.status.success(), "{out:?}");
+    x.assert_no_crash();
+}
+
+/// The lost-launch leg of a workspace launch parked after `step`: a session launched earlier is
+/// running; while the launch is parked its container is listed, its directories exist and the
+/// same folder is refused `overlap`. Then the task panics with [`STEP_PANIC`]. Its caller gets
+/// `Lost`; the guard logs one line and hands the launch to the failed-launch cleanup, whose
+/// `sandbox.refuse` says the task was lost (`launch-lost`, with the panic message as its
+/// detail, cleanup "removed"); no container or probe of it is left, its directories are gone,
+/// its claim and forms are freed, nothing is unconfirmed and no launcher task panicked. The
+/// earlier session still answers, and the same folder launches again.
+async fn lost_at(step: &str) {
+    let (x, dir, _gone) = stepped(&format!("lost-{step}"));
+    let other =
+        x.f.load(&mounts(&[mount("~/code/other", "/workspace/o", "rw")]));
+    let earlier = x.launch(&other, "earlier").await.unwrap();
+    let v = with_forms(&x, "~/code/myproject");
+    let req = x.request(&v, "lost");
+    let paths = req.paths.clone();
+    let id = paths.id().as_str().to_owned();
+    let mut at = x.steps.arm_next(End::Panic, armed(&dir, step));
+    let launcher = Arc::clone(&x.launcher);
+    let launch = tokio::spawn(async move { launcher.launch_workspace(req).await });
+
+    at.reached().await;
+    assert!(listed_name(&format!("sp-ws-{id}")), "parked: no container");
+    for d in paths.created_dirs() {
+        assert!(d.exists(), "parked: {} not made", d.display());
+    }
+    let e = x.launch(&v, "while-held").await.unwrap_err();
+    assert!(
+        matches!(e, LaunchError::Overlap(_)),
+        "parked: not held: {e}"
+    );
+    at.go();
+    let e = launch.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&e, LaunchError::Lost(s) if s.as_str() == id),
+        "{e}"
+    );
+
+    until(&x, "the lost launch's sandbox.refuse", || {
+        !lost_refusals(&x).is_empty()
+    })
+    .await;
+    let refusals = lost_refusals(&x);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    let refuse = &refusals[0];
+    assert_eq!(refuse["role"], "workspace", "{refuse}");
+    assert_eq!(refuse["reason"], "launch-lost", "{refuse}");
+    assert_eq!(refuse["detail"], STEP_PANIC, "{refuse}");
+    assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+    until(&x, "the forms released", || {
+        x.redactors.sessions().is_empty()
+    })
+    .await;
+    assert!(!any_left("ws", &id), "a container of the lost launch");
+    for d in paths.created_dirs() {
+        assert!(!d.exists(), "{} kept", d.display());
+    }
+    assert!(!x.sessions.is_live(&id), "the claim is held");
+    assert!(x.launcher.unconfirmed_containers().is_empty());
+    let lines = guard_lines(&x);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(&id), "{lines:?}");
+    x.assert_no_crash();
+
+    let (code, out) = exec(&earlier, "echo still").await;
+    assert_eq!((code, out.trim()), (0, "still"), "the earlier session");
+    let again = x.launch(&v, "after").await;
+    let again = again.unwrap_or_else(|e| panic!("the folder is still held: {e}"));
+    x.stop(again).await;
+    x.stop(earlier).await;
+    x.assert_no_crash();
+}
+
+/// RT-AG-08b, issue 113: a workspace launch task lost right after its container's `create`
+/// holds nothing ([`lost_at`]). Control first, in its own fixture ([`leaked_at`]): the same
+/// step with the task's future leaked, so its guard never drops, holds everything.
+#[test]
+fn rt_ag_08b_a_launch_task_lost_after_create_holds_nothing() {
+    rt().block_on(async {
+        leaked_at("create").await;
+        lost_at("create").await;
+    });
+}
+
+/// RT-AG-08b, issue 113: a workspace launch task lost right after `podman start` holds nothing
+/// ([`lost_at`]). Control first, in its own fixture ([`leaked_at`]): the same step with the
+/// task's future leaked, so its guard never drops, holds everything.
+#[test]
+fn rt_ag_08b_a_launch_task_lost_after_start_holds_nothing() {
+    rt().block_on(async {
+        leaked_at("start").await;
+        lost_at("start").await;
+    });
+}
+
+/// RT-AG-08b, issue 113: a workspace launch task lost after the check that its started
+/// container runs, the last step before its handle is built, holds nothing ([`lost_at`]).
+/// From there to the handed-back result there is no await; a result sent and never received
+/// is stopped by its handle's drop (the result-sent-never-received legs). Control first, in its
+/// own fixture ([`leaked_at`]): the same step with the task's future leaked, so its guard never
+/// drops, holds everything.
+#[test]
+fn rt_ag_08b_a_launch_task_lost_before_its_handle_holds_nothing() {
+    rt().block_on(async {
+        leaked_at("running").await;
+        lost_at("running").await;
+    });
+}
+
+/// RT-AG-08b, issue 113: a harness launch task lost right after `podman start` holds nothing.
+/// Control first, in its own fixture: the same step with the task's future leaked keeps the
+/// harness container and its claim (a second harness of the session is refused `overlap`), and
+/// nothing reaches the cleanup. Then, with the session's workspace running: while parked the
+/// harness container is listed and a second harness is refused; the task panics; the caller
+/// gets `Lost`; the cleanup's `sandbox.refuse` says `launch-lost` with the panic message
+/// (cleanup "removed"); no harness container or probe is left, nothing is unconfirmed, one
+/// guard line, no launcher task panicked; the workspace still answers and the session's harness
+/// launches again.
+#[test]
+fn rt_ag_08b_a_harness_launch_task_lost_after_start_holds_nothing() {
+    rt().block_on(async {
+        harness_at(End::Leak).await;
+        harness_at(End::Panic).await;
+    });
+}
+
+/// One leg of [`rt_ag_08b_a_harness_launch_task_lost_after_start_holds_nothing`]: the harness
+/// launch parked after `start`, ended as `end` says.
+async fn harness_at(end: End) {
+    let (x, dir, _gone) = stepped(&format!("harness-{end:?}"));
+    let v =
+        x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+    let ws = x.launch(&v, "h").await.unwrap();
+    let id = ws.paths().id().as_str().to_owned();
+    let name = format!("sp-h-{id}");
+    let mut at = x.steps.arm_next(end, armed(&dir, "start"));
+    let launcher = Arc::clone(&x.launcher);
+    let req = x.harness(&v, "h");
+    let launch = tokio::spawn(async move { launcher.launch_harness(req).await });
+    at.reached().await;
+    assert!(listed_name(&name), "parked: no harness container");
+    let second = x.launcher.launch_harness(x.harness(&v, "h")).await;
+    assert!(
+        matches!(
+            &second,
+            Err(LaunchError::Harness(HarnessClaimError::Claimed(_)))
+        ),
+        "parked: a second harness: {second:?}"
+    );
+    at.go();
+    if end == End::Leak {
+        at.leaked().await;
+        tokio::time::sleep(SETTLE).await;
+        assert!(listed_name(&name), "control: no harness container");
+        let again = x.launcher.launch_harness(x.harness(&v, "h")).await;
+        assert!(
+            matches!(
+                &again,
+                Err(LaunchError::Harness(HarnessClaimError::Claimed(_)))
+            ),
+            "control: the harness claim was freed: {again:?}"
+        );
+        assert!(lost_refusals(&x).is_empty(), "control: refused");
+        assert!(guard_lines(&x).is_empty(), "control: the guard acted");
+        launch.abort();
+        let out = podman(&["rm", "--force", &name]);
+        assert!(out.status.success(), "{out:?}");
+        x.stop(ws).await;
+        x.assert_no_crash();
+        return;
+    }
+    let e = launch.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&e, LaunchError::Lost(s) if s.as_str() == id),
+        "{e}"
+    );
+    until(&x, "the lost harness's sandbox.refuse", || {
+        !lost_refusals(&x).is_empty()
+    })
+    .await;
+    let refusals = lost_refusals(&x);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    let refuse = &refusals[0];
+    assert_eq!(refuse["role"], "harness", "{refuse}");
+    assert_eq!(refuse["reason"], "launch-lost", "{refuse}");
+    assert_eq!(refuse["detail"], STEP_PANIC, "{refuse}");
+    assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+    assert!(!any_left("h", &id), "a container of the lost harness");
+    assert!(x.launcher.unconfirmed_containers().is_empty());
+    let lines = guard_lines(&x);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(&id), "{lines:?}");
+    x.assert_no_crash();
+
+    let (code, out) = exec(&ws, "echo still").await;
+    assert_eq!((code, out.trim()), (0, "still"), "the workspace");
+    let h = x.launcher.launch_harness(x.harness(&v, "h")).await;
+    let h = h.unwrap_or_else(|e| panic!("the harness claim is still held: {e}"));
+    x.launcher.stop_role(h).await.unwrap();
+    x.stop(ws).await;
+    x.assert_no_crash();
 }
