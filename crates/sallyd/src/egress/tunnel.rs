@@ -33,9 +33,11 @@ pub enum End {
     UpstreamTlsFailed,
     /// Intercepted: the client's TLS handshake failed or timed out.
     ClientTlsFailed,
-    /// Intercepted: a request was refused (`egress.deny`).
+    /// Intercepted: a request was refused (`egress.deny`). Spliced: the first bytes were not a
+    /// client hello naming the `CONNECT` host (`not-tls`, `server-name-mismatch`).
     Refused,
-    /// Intercepted: a limit ended the tunnel (`egress.limit`).
+    /// Intercepted: a limit ended the tunnel (`egress.limit`). Spliced: the client hello was not
+    /// complete within its size or time bound (`hello-too-large`, `hello-timeout`).
     Limit,
     /// Intercepted: the upstream closed during an exchange.
     UpstreamClosed,

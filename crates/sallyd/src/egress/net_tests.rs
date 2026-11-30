@@ -938,6 +938,8 @@ async fn dropping_the_handle_aborts_every_connection() {
     open.read_exact(&mut ok).await.unwrap();
     drop(handle);
     let mut rest = Vec::new();
+    // The tunnel waits for its client hello (RT-NET-13); left alone it would end at the 10 s
+    // head limit, so an end within 5 s is the abort's.
     tokio::time::timeout(Duration::from_secs(5), open.read_to_end(&mut rest))
         .await
         .expect("the tunnel was aborted")
@@ -1007,6 +1009,8 @@ async fn a_connectors_connections_are_served_tagged_and_stop_with_the_session() 
         .unwrap();
     let mut ok = vec![0u8; super::super::server::ESTABLISHED.len()];
     open.read_exact(&mut ok).await.unwrap();
+    // A tunnel waiting for its client hello (RT-NET-13) when the listener stops; the stop of a
+    // tunnel whose hello passed is `server_tests::stopping_ends_checks_…`.
     handle.shutdown().await;
     let tag = r#" origin={"call":1,"tool":"fetch"}"#;
     assert_eq!(
@@ -1328,6 +1332,8 @@ async fn the_listener_serves_each_connection_and_stops_in_order() {
         .unwrap();
     let mut ok = vec![0u8; super::super::server::ESTABLISHED.len()];
     open.read_exact(&mut ok).await.unwrap();
+    // A tunnel waiting for its client hello (RT-NET-13) when the listener stops; the stop of a
+    // tunnel whose hello passed is `server_tests::stopping_ends_checks_…`.
     handle.shutdown().await;
     assert_eq!(
         audit.rows(),

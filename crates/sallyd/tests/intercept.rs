@@ -621,7 +621,13 @@ fn rt_sec_07_an_entry_written_after_the_release_holds_no_credential_in_its_host(
         let sock = lx.paths("sec07h").workspace_sockets().join("net.sock");
         // Held before the tunnel exists, so it cannot close unheld in between.
         let unhold = lx.events.held(&["egress.close"]);
-        let tunnel = connect(&sock, &host).await;
+        let mut tunnel = connect(&sock, &host).await;
+        // The hello opens the spliced tunnel (RT-NET-13): it stays open until the stop, not
+        // only until the head time limit.
+        tunnel
+            .write_all(&common::egress::client_hello(&host))
+            .await
+            .unwrap();
         // Bounded, so a stop that waited for the held append fails instead of hanging.
         let bound = Duration::from_secs(60);
         let done = tokio::time::timeout(bound, lx.launcher.stop(r))

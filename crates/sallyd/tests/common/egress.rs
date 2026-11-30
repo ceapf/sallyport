@@ -462,3 +462,27 @@ pub fn fake_egress(dir: &Path) -> Arc<FakeEgress> {
         secrets: Arc::new(sallyd::egress::inject::StoreFile { path: secrets }),
     })
 }
+
+/// A TLS client's first flight (one client hello) naming `name`, built at run time: what a
+/// spliced tunnel must see first (RT-NET-13).
+pub fn client_hello(name: &str) -> Vec<u8> {
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(name.to_owned()).unwrap();
+    let mut conn = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
+    let mut out = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut out).unwrap();
+    }
+    out
+}
+
+/// `bytes` as `printf` octal escapes (`\ooo` each), for a shell's single-quoted format.
+pub fn printf_octal(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("\\{b:03o}")).collect()
+}

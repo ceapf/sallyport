@@ -103,7 +103,7 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   `oplog.rs`, `hf/{mod,error,conn,wire}.rs` (tests hermetic: a mock Hub behind the dialer seam),
   `session/{lookup,types,exit,secrets,accepted}.rs`, `egress/{addr,authority,head,policy,server,
   hostaddrs,tunnel,net,ca,roots,rewrite,intercept,intercept_parts,intercept_tls,intercept_report,
-  meter,inject,redact,local}.rs` (net.rs tests stay hermetic: nothing leaves the machine),
+  meter,inject,redact,local,hello,splice}.rs` (net.rs tests stay hermetic: nothing leaves the machine),
   `rpc/{agent,control,control_methods,control_line,control_wire,drive,attach,line,frame,json,listen,
   mcp,message,rate,record}.rs`,
   `llm/{body,head,io,reply,scripted,server}.rs`, `approvals/{action,glob,handler,hub,policy,queue,render}.rs`,

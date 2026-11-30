@@ -7,7 +7,9 @@
 //! authority, policy (host, port, grant), the host's own addresses and connected networks,
 //! `egress.resolve`, one lookup, the address filter over every address, `egress.allow`, connect
 //! to the pinned addresses in order, `200`, tunnel, `egress.close`. Every refusal is audited
-//! before its reply; a failed audit append closes without a reply, a lookup or a dial.
+//! before its reply; a failed audit append closes without a reply, a lookup or a dial. A spliced
+//! tunnel forwards nothing until its first bytes are a client hello naming the `CONNECT` host
+//! (`splice.rs`, RT-NET-13); its refusals come after the `200` and get no reply.
 //!
 //! Latch (RT-AUD-04): once any of the session's egress appends has failed, egress stays
 //! closed. Every later connection is closed unread, without a reply, after one best-effort
@@ -33,7 +35,7 @@ use super::authority::{self, Authority, AuthorityError};
 use super::head::{self, MAX_HEAD, Parsed, read_head};
 use super::hostaddrs::HostAddrsError;
 use super::policy::{Policy, Reason, Route};
-use super::tunnel::{self, End, IDLE_LIMIT, Totals};
+use super::tunnel::{End, IDLE_LIMIT, Totals};
 use crate::sandbox::AuditSink;
 
 /// Time a client gets to send a complete request head (decision 8).
@@ -203,6 +205,8 @@ fn permits(n: usize) -> usize {
 mod intercept;
 #[path = "intercept_tls.rs"]
 mod intercept_tls;
+#[path = "splice.rs"]
+mod splice;
 /// The `egress.request` builder, for RT-SEC-15 (`session/cross_session_tests.rs`).
 #[cfg(test)]
 pub(crate) use intercept::request_entry;
@@ -523,37 +527,10 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             Box::pin(self.intercept(client, c, tls, upstream, used)).await;
             return;
         }
-        let totals = self.tunnel(client, upstream, &c.rest).await;
+        let rest = std::mem::take(&mut c.rest);
+        let totals = self.splice(client, upstream, &c.auth, rest).await;
         // TODO(#49): log a close entry that could not be written.
         let _ = self.close_with(&c.auth, Some(used), totals, None).await;
-    }
-
-    /// `200`, the bytes sent after the head, then the tunnel.
-    async fn tunnel<C, U>(&self, mut client: C, mut upstream: U, rest: &[u8]) -> Totals
-    where
-        C: AsyncRead + AsyncWrite + Unpin + Send,
-        U: AsyncRead + AsyncWrite + Unpin + Send,
-    {
-        let opened = async {
-            client.write_all(ESTABLISHED).await?;
-            upstream.write_all(rest).await
-        };
-        if !matches!(
-            tokio::time::timeout(REPLY_TIMEOUT, opened).await,
-            Ok(Ok(()))
-        ) {
-            return Totals {
-                up: 0,
-                down: 0,
-                end: End::Error,
-            };
-        }
-        let t = tunnel::run(client, upstream, self.limits.idle, self.stopped()).await;
-        let sent = u64::try_from(rest.len()).unwrap_or(u64::MAX);
-        Totals {
-            up: t.up.saturating_add(sent),
-            ..t
-        }
     }
 
     /// Tries the first [`MAX_DIALS`] pinned addresses in order.

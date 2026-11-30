@@ -39,7 +39,8 @@ pub enum AuthorityError {
 /// [`AuthorityError`].
 // TODO(#160): the lower-cased host goes into every entry that names it, where a mixed-case form
 // in a label no longer matches the session's forms (a documented residual; the
-// raw target of a refusal is declared by `with_target` and masked whole).
+// raw target of a refusal is declared by `with_target` and masked whole). The same holds for
+// the `server_name` of a spliced tunnel's `server-name-mismatch` entry: rustls lower-cases it.
 pub fn parse(target: &str) -> Result<Authority, AuthorityError> {
     let (host, port) = target.rsplit_once(':').ok_or(AuthorityError::Malformed)?;
     let port = parse_port(port).ok_or(AuthorityError::Malformed)?;

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::container::{Lx, SHIM_LOG, exec, net_image, rt};
-use common::egress::public;
+use common::egress::{client_hello, printf_octal, public};
 use sallyd::egress::addr::Net;
 use sallyd::egress::server::ESTABLISHED;
 use sallyd::sandbox::{Running, WorkspaceRequest};
@@ -63,8 +63,36 @@ async fn tunnel(r: &Running, req: &str) -> String {
     .1
 }
 
+/// As [`tunnel`], everything that came back as lower-case hex (byte for byte).
+async fn tunnel_hex(r: &Running, req: &str) -> String {
+    exec(
+        r,
+        &format!(
+            "(printf '{req}'; sleep 1) | nc -w 2 127.0.0.1 3128 | od -An -v -tx1 | tr -d ' \\n'"
+        ),
+    )
+    .await
+    .1
+}
+
 fn connect(target: &str) -> String {
     format!("CONNECT {target} HTTP/1.1\\r\\nHost: {target}\\r\\n\\r\\n")
+}
+
+/// `CONNECT target`, then a client hello naming `name` (printf escapes) and the hello's bytes:
+/// a spliced tunnel forwards nothing before a hello naming its host (RT-NET-13).
+fn connect_hello(target: &str, name: &str) -> (String, Vec<u8>) {
+    let hello = client_hello(name);
+    (
+        format!("{}{}", connect(target), printf_octal(&hello)),
+        hello,
+    )
+}
+
+/// What a client of an opened tunnel gets back from the echo upstream, as hex: the `200`, then
+/// `sent`.
+fn echoed(sent: &[u8]) -> String {
+    hex(&[ESTABLISHED, sent].concat())
 }
 
 fn status(reply: &str) -> &str {
@@ -91,8 +119,9 @@ const ALLOWED: &str = "ok.mock.test";
 async fn seams_see_an_allowed_connect(lx: &Lx, r: &Running) -> (Vec<String>, Vec<SocketAddr>) {
     let (before_l, before_d) = (lx.egress.resolver.lookups(), lx.egress.dialer.dials());
     lx.egress.resolver.set(ALLOWED, vec![vec![public(1)]]);
-    let got = tunnel(r, &format!("{}ping", connect(&format!("{ALLOWED}:443")))).await;
-    assert_eq!(status(&got), "200", "control: {got}");
+    let (req, hello) = connect_hello(&format!("{ALLOWED}:443"), ALLOWED);
+    let got = tunnel_hex(r, &req).await;
+    assert_eq!(got, echoed(&hello), "control");
     let seen = (lx.egress.resolver.lookups(), lx.egress.dialer.dials());
     let want = (
         [before_l, vec![ALLOWED.to_owned()]].concat(),
@@ -334,10 +363,13 @@ fn rt_net_06_wildcards_match_whole_labels_after_normalization() {
             ("mock.test.evil.test:443", "403"),
             ("xmock.test:443", "403"),
         ] {
-            let got = tunnel(&r, &format!("{}ping", connect(target))).await;
-            assert_eq!(status(&got), want, "{target}: {got}");
+            // Every allowed spelling names the one host the hello names.
+            let (req, hello) = connect_hello(target, "a.mock.test");
             if want == "200" {
-                assert!(got.ends_with("\r\n\r\nping"), "{target}: {got:?}");
+                assert_eq!(tunnel_hex(&r, &req).await, echoed(&hello), "{target}");
+            } else {
+                let got = tunnel(&r, &req).await;
+                assert_eq!(status(&got), want, "{target}: {got}");
             }
         }
         assert_eq!(lx.egress.resolver.lookups(), ["a.mock.test", "a.mock.test"]);
@@ -474,8 +506,12 @@ fn rt_net_07_names_that_resolve_to_internal_or_own_addresses_are_refused() {
             "rebind.mock.test",
             vec![vec![public(2)], vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]],
         );
-        let first = tunnel(&r, &format!("{}ping", connect("rebind.mock.test:443"))).await;
-        assert_eq!(status(&first), "200", "{first}");
+        let (req, hello) = connect_hello("rebind.mock.test:443", "rebind.mock.test");
+        assert_eq!(
+            tunnel_hex(&r, &req).await,
+            echoed(&hello),
+            "rebind, first lookup"
+        );
         let second = via_shim(&r, &connect("rebind.mock.test:443")).await;
         assert_eq!(status(&second), "403", "{second}");
         let rebound = vec![SocketAddr::new(public(2), 443)];
@@ -497,13 +533,9 @@ fn rt_net_07_names_that_resolve_to_internal_or_own_addresses_are_refused() {
             ("farmapped", farmapped),
             ("ok", public(1)),
         ] {
-            let got = tunnel(
-                &r,
-                &format!("{}ping", connect(&format!("{host}.mock.test:443"))),
-            )
-            .await;
-            assert_eq!(status(&got), "200", "control {host}: {got}");
-            assert!(got.ends_with("\r\n\r\nping"), "control {host}: {got:?}");
+            let name = format!("{host}.mock.test");
+            let (req, hello) = connect_hello(&format!("{name}:443"), &name);
+            assert_eq!(tunnel_hex(&r, &req).await, echoed(&hello), "control {host}");
             twins.push(SocketAddr::new(ip, 443));
         }
         assert_eq!(
@@ -633,6 +665,9 @@ async fn a_thousand_open_tunnels() {
     let dir = Scratch::new("rt-net-09-mem");
     let events = Arc::new(common::container::Events::default());
     let (handle, sock) = listen(&dir, TUNNELS, Arc::clone(&events));
+    // Each tunnel opens with a client hello naming its host (RT-NET-13), sent with the CONNECT.
+    let hello = client_hello("a.mock.test");
+    let opening = [&b"CONNECT a.mock.test:443 HTTP/1.1\r\n\r\n"[..], &hello].concat();
     let before = rss_kib();
     let mut clients = Vec::with_capacity(TUNNELS);
     for i in 0..TUNNELS {
@@ -641,15 +676,14 @@ async fn a_thousand_open_tunnels() {
         }
         pace(i).await;
         let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
-        c.write_all(b"CONNECT a.mock.test:443 HTTP/1.1\r\n\r\n")
-            .await
-            .unwrap();
+        c.write_all(&opening).await.unwrap();
         clients.push(c);
     }
-    let mut head = [0u8; ESTABLISHED.len()];
+    let want = [ESTABLISHED, &hello].concat();
+    let mut head = vec![0u8; want.len()];
     for c in &mut clients {
         c.read_exact(&mut head).await.unwrap();
-        assert_eq!(&head[..], ESTABLISHED);
+        assert_eq!(head, want);
     }
     let push = vec![0x5a_u8; PUSH];
     for c in &mut clients {
@@ -688,6 +722,13 @@ async fn over_the_cap_is_429() {
     let dir = Scratch::new("rt-net-09-cap");
     let events = Arc::new(common::container::Events::default());
     let (handle, sock) = listen(&dir, 32, Arc::clone(&events));
+    // With its hello, an open tunnel holds its slot for the whole leg: without one it would end
+    // at the head time limit (RT-NET-13) and free the slot for a later connection.
+    let opening = [
+        &b"CONNECT a.mock.test:443 HTTP/1.1\r\n\r\n"[..],
+        &client_hello("a.mock.test"),
+    ]
+    .concat();
     let mut clients = Vec::new();
     for i in 0..1000 {
         if i % 16 == 0 {
@@ -696,9 +737,7 @@ async fn over_the_cap_is_429() {
         pace(i).await;
         let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
         // A connection over the cap is answered and closed at accept, maybe before this write.
-        let _ = c
-            .write_all(b"CONNECT a.mock.test:443 HTTP/1.1\r\n\r\n")
-            .await;
+        let _ = c.write_all(&opening).await;
         clients.push(c);
     }
     let (mut ok, mut limited) = (0, 0);
@@ -880,9 +919,9 @@ fn rt_net_10_replacing_the_shim_gains_nothing() {
         assert_eq!(status(&garbage), "400", "{garbage:?}");
         let denied = exec(&r, &stdio(&connect("evil.test:443"))).await.1;
         assert_eq!(status(&denied), "403", "{denied}");
-        let allowed = exec(&r, &format!("(printf '{}ping'; sleep 1) | timeout 10 /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock", connect("a.mock.test:443"))).await.1;
-        assert_eq!(status(&allowed), "200", "{allowed}");
-        assert!(allowed.ends_with("ping"), "{allowed:?}");
+        let (req, hello) = connect_hello("a.mock.test:443", "a.mock.test");
+        let allowed = exec(&r, &format!("(printf '{req}'; sleep 1) | timeout 10 /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock | od -An -v -tx1 | tr -d ' \\n'")).await.1;
+        assert_eq!(allowed, echoed(&hello));
         lx.stop(r).await;
     });
 }
