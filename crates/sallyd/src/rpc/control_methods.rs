@@ -498,7 +498,8 @@ impl<S: SessionSet> Control<S> {
             }
             // Its `sandbox.refuse` could not be written: no reply without an entry (Q93).
             Err(StartError::Launch(LaunchError::Unaudited { .. })) => Done::Close,
-            // The launch task ended without a result: no launcher entry, so this one (Q98).
+            // The launch task ended without a result: the launcher's entry comes later, if at
+            // all, so this one.
             Err(StartError::Launch(LaunchError::Lost(sid))) => self.lost(sid, client).await,
             // The launcher audited its `sandbox.refuse` with this reason and detail.
             Err(StartError::Launch(e)) => Done::Refused(refusal(
@@ -523,8 +524,10 @@ impl<S: SessionSet> Control<S> {
         }
     }
 
-    /// A launch of session `sid` whose task ended without a result: the launcher wrote no
-    /// entry, so this `session.refuse` is the refusal's own (architect Q98).
+    /// A launch of session `sid` whose task ended without a result: the launcher's own
+    /// `sandbox.refuse` is written later by the cleanup its launch guard hands it to, and may
+    /// never be (no runtime, a refused append), so this `session.refuse`, written before the
+    /// reply, is the refusal's own.
     async fn lost(&self, sid: SessionId, client: Client) -> Done {
         let id = sid.as_str().to_owned();
         let e = LaunchError::Lost(sid);

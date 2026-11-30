@@ -37,7 +37,8 @@ impl Launcher {
     ///
     /// # Errors
     /// [`LaunchError`]; the container is removed and `sandbox.refuse` (or a mismatch event) is
-    /// audited, as for the workspace. [`LaunchError::Lost`] has no entry of its own.
+    /// audited, as for the workspace. [`LaunchError::Lost`]'s `sandbox.refuse` is written later,
+    /// by the cleanup the launch guard hands the launch to, and may never be.
     pub async fn launch_harness(
         self: &Arc<Self>,
         req: HarnessRequest,

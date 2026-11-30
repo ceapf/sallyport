@@ -23,9 +23,11 @@
 //! teardown handle). It holds the sandbox's own request text (host, target), redacted with the
 //! session's own forms by [`SessionRedacted`] whenever it lands (Q249), plus counts and secret
 //! names: the release changes nothing about what is redacted, which is forms only (Q253);
-//! watchdog entries hold no sandbox text. A launch or start task that panics after
-//! registering never releases its session's forms (TODO(#113)): its values stay redacted, and
-//! in `sallyd`'s memory, until the daemon exits.
+//! watchdog entries hold no sandbox text. A launch task that ends after registering and before
+//! its handle exists has its forms released by the failed-launch cleanup, after that cleanup's
+//! last entry (RT-AG-08b); one that ends with no runtime to clean up on, or a start task that
+//! panics once the handle exists (the handle's drop stops its container), never releases them:
+//! their values stay redacted, and in `sallyd`'s memory, until the daemon exits.
 
 use std::sync::{Arc, Mutex};
 
