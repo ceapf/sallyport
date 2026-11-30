@@ -1,5 +1,5 @@
 //! RT-SUP-06: hermetic podman's storage roots. `sallyd` reads, once at start, the graph root
-//! and the run root its podman reports ([`INFO_FORMAT`]). Both join the daemon's mount
+//! and the run root its podman reports ([`READ_ARGS`], [`parse`]). Both join the daemon's mount
 //! denylist, and every launch is refused (`storage-root`) unless each lies strictly inside the
 //! directory podman is given for it: the graph root inside its `XDG_DATA_HOME`, the run root
 //! inside its `XDG_RUNTIME_DIR`. The caller reads; [`place`] resolves and judges (blocking),
@@ -11,16 +11,25 @@ use sally_core::manifest::HostEnv;
 
 use crate::sandbox::oci::facts::is_clean;
 
-/// The `podman info --format` template of the read: the graph root, a tab, the run root.
-pub const INFO_FORMAT: &str = "{{.Store.GraphRoot}}\t{{.Store.RunRoot}}";
+/// The read's arguments: a debug-level listing that matches nothing, so podman starts its
+/// runtime, names both roots on stderr and prints nothing on stdout. RT-NET-11 traces this read
+/// with the rest of `sallyd`'s start.
+pub const READ_ARGS: [&str; 6] = ["--log-level=debug", "ps", "-a", "-q", "--filter", "id=none"];
 
 /// The bound on each path the read accepts, in bytes (`PATH_MAX`, which counts the NUL, so a
 /// real path is shorter).
 const PATH_MAX: usize = 4096;
 
-/// The most output the read keeps: two paths, a tab and a newline. Anything longer is refused,
-/// never cut.
-pub const MAX_INFO: usize = 2 * PATH_MAX + 2;
+/// The most stderr the read accepts. A longer one is refused, never cut.
+pub const MAX_DEBUG: usize = 64 * 1024;
+
+/// The messages that name the roots. Podman wording them otherwise stops startup: no root is
+/// found, none is guessed.
+const GRAPH_MSG: &str = "Using graph root ";
+const RUN_MSG: &str = "Using run root ";
+/// A root line is exactly `time="<T>" level=debug msg="<message><path>"`.
+const TIME: &str = "time=\"";
+const LEVEL_MSG: &str = " level=debug msg=\"";
 
 /// The two roots, as podman printed them (clean absolute paths).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,47 +40,93 @@ pub struct StorageRoots {
     pub run: String,
 }
 
-/// Why the read's output is not two storage roots.
+/// Why the read's output does not name two storage roots.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParseError {
-    /// More than [`MAX_INFO`] bytes.
-    #[error("over {MAX_INFO} bytes")]
+    /// The listing printed something: it was meant to match nothing.
+    #[error("the listing printed output")]
+    Stdout,
+    /// More than [`MAX_DEBUG`] bytes of stderr.
+    #[error("over {MAX_DEBUG} bytes")]
     TooLong,
-    /// Not UTF-8.
+    /// Stderr is not UTF-8.
     #[error("not UTF-8")]
     NotUtf8,
-    /// Not one line of two tab-separated fields ending in one newline.
-    #[error("not one line of two tab-separated fields")]
-    Form,
-    /// A root is not a clean absolute path.
+    /// A line naming the root is not exactly a root line.
+    #[error("a line naming the {0} root is not in the expected form")]
+    Form(&'static str),
+    /// A root is not a clean absolute path of at most `PATH_MAX` bytes (or holds a quote or a
+    /// backslash: an escaped value is refused, never unescaped).
     #[error("the {0} root is not a clean absolute path")]
     NotClean(&'static str),
+    /// No line names the root.
+    #[error("no line names the {0} root")]
+    Missing(&'static str),
+    /// Two lines name the root differently.
+    #[error("two lines name the {0} root differently")]
+    Differs(&'static str),
 }
 
-/// Parses the read's stdout: exactly `<graph>\t<run>\n`, each a clean absolute path.
+/// Parses the read's output: stdout empty; on stderr, at most [`MAX_DEBUG`] bytes of UTF-8,
+/// each root named by at least one root line, every one naming it alike (a repeat that agrees
+/// changes nothing). Lines that name no root are ignored.
 ///
 /// # Errors
-/// [`ParseError`] for any other form.
-pub fn parse(out: &[u8]) -> Result<StorageRoots, ParseError> {
-    if out.len() > MAX_INFO {
+/// [`ParseError`] for any other output.
+pub fn parse(stdout: &[u8], stderr: &[u8]) -> Result<StorageRoots, ParseError> {
+    if !stdout.is_empty() {
+        return Err(ParseError::Stdout);
+    }
+    if stderr.len() > MAX_DEBUG {
         return Err(ParseError::TooLong);
     }
-    let text = std::str::from_utf8(out).map_err(|_| ParseError::NotUtf8)?;
-    let line = text.strip_suffix('\n').ok_or(ParseError::Form)?;
-    let (graph, run) = line.split_once('\t').ok_or(ParseError::Form)?;
-    if line.contains('\n') || run.contains('\t') {
-        return Err(ParseError::Form);
-    }
-    for (name, p) in [("graph", graph), ("run", run)] {
-        if !is_clean(p) {
-            return Err(ParseError::NotClean(name));
-        }
+    let text = std::str::from_utf8(stderr).map_err(|_| ParseError::NotUtf8)?;
+    let (mut graph, mut run) = (None, None);
+    for line in text.split('\n') {
+        note(&mut graph, "graph", GRAPH_MSG, line)?;
+        note(&mut run, "run", RUN_MSG, line)?;
     }
     Ok(StorageRoots {
-        graph: graph.to_owned(),
-        run: run.to_owned(),
+        graph: graph.ok_or(ParseError::Missing("graph"))?.to_owned(),
+        run: run.ok_or(ParseError::Missing("run"))?.to_owned(),
     })
+}
+
+/// If `line` names the `name` root (holds `msg`), it must be a root line whose path is clean
+/// and agrees with any earlier one, kept in `slot`.
+fn note<'a>(
+    slot: &mut Option<&'a str>,
+    name: &'static str,
+    msg: &str,
+    line: &'a str,
+) -> Result<(), ParseError> {
+    if !line.contains(msg) {
+        return Ok(());
+    }
+    let path = root_path(line, msg).ok_or(ParseError::Form(name))?;
+    if path.len() > PATH_MAX || path.contains(['"', '\\']) || !is_clean(path) {
+        return Err(ParseError::NotClean(name));
+    }
+    match slot {
+        Some(seen) if *seen != path => Err(ParseError::Differs(name)),
+        _ => {
+            *slot = Some(path);
+            Ok(())
+        }
+    }
+}
+
+/// The path of `time="<T>" level=debug msg="<msg><path>"`, the whole line, with no backslash in
+/// `T`; `None` for any other line.
+fn root_path<'a>(line: &'a str, msg: &str) -> Option<&'a str> {
+    let (time, rest) = line.strip_prefix(TIME)?.split_once('"')?;
+    if time.contains('\\') {
+        return None;
+    }
+    rest.strip_prefix(LEVEL_MSG)?
+        .strip_prefix(msg)?
+        .strip_suffix('"')
 }
 
 /// A storage root that is not strictly inside the directory podman is given for it.
@@ -223,43 +278,166 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn two_clean_roots_on_one_line_parse() {
-        let r = parse(b"/h/.local/share/containers/storage\t/run/user/1/containers\n").unwrap();
-        assert_eq!(r.graph, "/h/.local/share/containers/storage");
-        assert_eq!(r.run, "/run/user/1/containers");
+    const G: &str = "/h/.local/share/containers/storage";
+    const R: &str = "/run/user/1/containers";
+
+    /// One debug line as podman writes it.
+    fn line(msg: &str) -> String {
+        format!("time=\"2026-11-30T16:48:19Z\" level=debug msg=\"{msg}\"\n")
+    }
+
+    fn graph(p: &str) -> String {
+        line(&format!("Using graph root {p}"))
+    }
+
+    fn run(p: &str) -> String {
+        line(&format!("Using run root {p}"))
+    }
+
+    fn roots_of(stderr: &str) -> Result<StorageRoots, ParseError> {
+        parse(b"", stderr.as_bytes())
     }
 
     #[test]
-    fn every_other_form_is_refused() {
-        for (out, want) in [
-            (&b"/a\t/b"[..], ParseError::Form),
-            (b"/a\t/b\n\n", ParseError::Form),
-            (b"/a\n/b\n", ParseError::Form),
-            (b"/a /b\n", ParseError::Form),
-            (b"/a\t/b\t/c\n", ParseError::Form),
-            (b"\n", ParseError::Form),
-            (b"/a\t\n", ParseError::NotClean("run")),
-            (b"\t/b\n", ParseError::NotClean("graph")),
-            (b"a\t/b\n", ParseError::NotClean("graph")),
-            (b"/a/../b\t/b\n", ParseError::NotClean("graph")),
-            (b"/a\t/b/./c\n", ParseError::NotClean("run")),
-            (b"/a/\t/b\n", ParseError::NotClean("graph")),
-            (b"/a\t/b\r\n", ParseError::NotClean("run")),
-            (b"/a\xff\t/b\n", ParseError::NotUtf8),
+    fn the_read_is_a_debug_listing_that_matches_nothing() {
+        assert_eq!(
+            READ_ARGS,
+            ["--log-level=debug", "ps", "-a", "-q", "--filter", "id=none"]
+        );
+    }
+
+    /// Both roots named once, or each named again alike (podman may log them twice), among
+    /// other lines, which are ignored; the run line's value never lands in `graph`.
+    #[test]
+    fn each_root_named_alike_by_its_lines_parses() {
+        let others = [
+            line("Using graph driver overlay"),
+            line("Using static dir /h/s/libpod"),
+            line("Using volume path /h/s/volumes"),
+            "time=\"t\" level=info msg=\"Using sqlite as database backend\"\n".to_owned(),
+        ]
+        .concat();
+        for text in [
+            format!("{}{}", graph(G), run(R)),
+            format!("{}{}", run(R), graph(G)),
+            format!(
+                "{others}{}{}{others}{}{}",
+                graph(G),
+                run(R),
+                graph(G),
+                run(R)
+            ),
         ] {
-            assert_eq!(parse(out), Err(want), "{out:?}");
+            assert_eq!(
+                roots_of(&text),
+                Ok(StorageRoots {
+                    graph: G.into(),
+                    run: R.into(),
+                }),
+                "{text}"
+            );
         }
     }
 
     #[test]
-    fn the_output_bound_is_two_paths_a_tab_and_a_newline() {
+    fn every_other_output_is_refused() {
+        let both = format!("{}{}", graph(G), run(R));
+        for (text, want) in [
+            (run(R), ParseError::Missing("graph")),
+            (graph(G), ParseError::Missing("run")),
+            (String::new(), ParseError::Missing("graph")),
+            (
+                format!("{both}{}", graph("/other")),
+                ParseError::Differs("graph"),
+            ),
+            (
+                format!("{both}{}", run("/other")),
+                ParseError::Differs("run"),
+            ),
+            (
+                format!("{}{}", graph(G).replace("debug", "info"), run(R)),
+                ParseError::Form("graph"),
+            ),
+            (
+                format!("{}{}", run(R), graph(G).replace("\"\n", "\" x\n")),
+                ParseError::Form("graph"),
+            ),
+            (
+                format!("{}{}", graph(G).replace(" level", " pid=1 level"), run(R)),
+                ParseError::Form("graph"),
+            ),
+            (
+                format!("{}{}", graph(G).replace("time=\"", "at=\""), run(R)),
+                ParseError::Form("graph"),
+            ),
+            (
+                format!("{}{}", graph(G).replace("16:48", "16\\:48"), run(R)),
+                ParseError::Form("graph"),
+            ),
+            (
+                format!("{}{}", graph(G).replace("\"\n", "\"\r\n"), run(R)),
+                ParseError::Form("graph"),
+            ),
+            (
+                format!("{}{}", graph("/a\\b"), run(R)),
+                ParseError::NotClean("graph"),
+            ),
+            (
+                format!("{}{}", graph("/a\"b"), run(R)),
+                ParseError::NotClean("graph"),
+            ),
+            (
+                format!("{}{}", graph("a/b"), run(R)),
+                ParseError::NotClean("graph"),
+            ),
+            (
+                format!("{}{}", graph(""), run(R)),
+                ParseError::NotClean("graph"),
+            ),
+            (
+                format!("{}{}", graph("/a/../b"), run(R)),
+                ParseError::NotClean("graph"),
+            ),
+            (
+                format!("{}{}", graph(G), run("/a/./b")),
+                ParseError::NotClean("run"),
+            ),
+            (
+                format!("{}{}", graph(G), run("/a/")),
+                ParseError::NotClean("run"),
+            ),
+            (
+                format!("{}{}", graph(G), run("/a\rb")),
+                ParseError::NotClean("run"),
+            ),
+        ] {
+            assert_eq!(roots_of(&text), Err(want), "{text}");
+        }
+        assert_eq!(
+            parse(b"x", both.as_bytes()),
+            Err(ParseError::Stdout),
+            "the listing printed something"
+        );
+        let mut bad = both.into_bytes();
+        bad.push(0xff);
+        assert_eq!(parse(b"", &bad), Err(ParseError::NotUtf8));
+    }
+
+    /// A path of `PATH_MAX` bytes is accepted and one longer refused; stderr of exactly
+    /// [`MAX_DEBUG`] bytes is accepted and one byte more refused.
+    #[test]
+    fn the_bounds_hold_at_their_edges() {
         let path = |n: usize| format!("/{}", "a".repeat(n - 1));
-        let at = format!("{}\t{}\n", path(PATH_MAX), path(PATH_MAX));
-        assert_eq!(at.len(), MAX_INFO);
-        assert!(parse(at.as_bytes()).is_ok());
-        let over = format!("{}\t{}\n", path(PATH_MAX + 1), path(PATH_MAX));
-        assert_eq!(parse(over.as_bytes()), Err(ParseError::TooLong));
+        assert!(roots_of(&format!("{}{}", graph(&path(PATH_MAX)), run(R))).is_ok());
+        assert_eq!(
+            roots_of(&format!("{}{}", graph(&path(PATH_MAX + 1)), run(R))),
+            Err(ParseError::NotClean("graph"))
+        );
+        let both = format!("{}{}", graph(G), run(R));
+        let pad = |n: usize| format!("{both}{}\n", "x".repeat(n - both.len() - 1));
+        assert_eq!(pad(MAX_DEBUG).len(), MAX_DEBUG);
+        assert!(roots_of(&pad(MAX_DEBUG)).is_ok());
+        assert_eq!(roots_of(&pad(MAX_DEBUG + 1)), Err(ParseError::TooLong));
     }
 
     #[test]

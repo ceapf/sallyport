@@ -133,13 +133,24 @@ impl Launcher {
 
 /// One hermetic `podman` command, killed after [`PODMAN_TIMEOUT`]: up to `keep` bytes of its
 /// stdout on success, else its status and stderr (whole up to [`OUTPUT_CAP`] or withheld).
-/// The one runner of the launcher's commands and of the start-time storage read.
 async fn run_raw(
     podman: &Podman,
     verb: &'static str,
     args: impl IntoIterator<Item = OsString>,
     keep: usize,
 ) -> Result<Vec<u8>, LaunchError> {
+    run_both(podman, verb, args, keep).await.map(|(out, _)| out)
+}
+
+/// [`run_raw`], returning on success up to `keep` bytes of stdout and up to [`OUTPUT_CAP`] + 1
+/// bytes of stderr, as they are. The one runner of the launcher's commands and of the
+/// start-time storage read.
+async fn run_both(
+    podman: &Podman,
+    verb: &'static str,
+    args: impl IntoIterator<Item = OsString>,
+    keep: usize,
+) -> Result<(Vec<u8>, Vec<u8>), LaunchError> {
     let fail = |msg: String| LaunchError::Command { verb, msg };
     let mut child = podman
         .command()
@@ -165,26 +176,27 @@ async fn run_raw(
         .map_err(|_| fail(format!("timed out after {}s", PODMAN_TIMEOUT.as_secs())))?;
     let status = status.map_err(|e| fail(e.to_string()))?;
     if status.success() {
-        Ok(out)
+        Ok((out, err))
     } else {
         Err(fail(format!("{status}: {}", stderr_text(&err, OUTPUT_CAP))))
     }
 }
 
-/// RT-SUP-06: reads, once, the storage roots `podman` reports, and places them
+/// RT-SUP-06: reads, once, the storage roots `podman` reports ([`storage::READ_ARGS`], parsed
+/// by [`storage::parse`]; its debug text is dropped after the parse), and places them
 /// ([`storage::place`], off the runtime) against the `XDG_DATA_HOME` and `XDG_RUNTIME_DIR` of
 /// its own environment. `sallyd` calls it at start, after the podman checks; the test fixtures
 /// call it too, so every launcher is given what this read found.
 ///
 /// # Errors
-/// [`LaunchError::Command`] (`info`) if podman fails or times out, or its output is not two
+/// [`LaunchError::Command`] (`ps`) if podman fails or times out, or its output does not name two
 /// storage roots; [`LaunchError::Internal`] if the blocking placement could not be joined.
 /// Startup stops on either, never with a guessed root.
 pub async fn read_storage(podman: &Podman) -> Result<StorageCheck, LaunchError> {
-    let args = ["info", "--format", storage::INFO_FORMAT].map(OsString::from);
-    let out = run_raw(podman, "info", args, storage::MAX_INFO.saturating_add(1)).await?;
-    let roots = storage::parse(&out).map_err(|e| LaunchError::Command {
-        verb: "info",
+    const _: () = assert!(storage::MAX_DEBUG <= OUTPUT_CAP);
+    let (out, err) = run_both(podman, "ps", storage::READ_ARGS.map(OsString::from), 1).await?;
+    let roots = storage::parse(&out, &err).map_err(|e| LaunchError::Command {
+        verb: "ps",
         msg: format!("storage roots: {e}"),
     })?;
     let var = |name: &str| {
