@@ -300,9 +300,9 @@ pub(super) trait HandOff: Send + Sync + 'static {
     /// What the launch has made so far (taken whole into the hand-off).
     type Progress: Default + Send + 'static;
 
-    /// Before the hand-off: one oplog line saying how the launch task ended, and the launch's id
-    /// among the unconfirmed containers (so a shutdown before the cleanup's first try still
-    /// names it).
+    /// Before the hand-off: one oplog line saying how the launch task ended, and, while a
+    /// container may exist, the launch's id among the unconfirmed containers (so a shutdown
+    /// before the cleanup's first try still names it).
     fn begins(&self, key: &Self::Key, made: &Self::Progress, how: Unwound);
 
     /// Spawns the cleanup of what `made` names, on the daemon's crash reporter, holding it in a

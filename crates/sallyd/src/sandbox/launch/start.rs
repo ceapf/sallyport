@@ -352,8 +352,21 @@ impl HandOff for Launcher {
 
     fn left(&self, held: &Held, made: &Progress) {
         let id = held.subject.id().as_str();
-        let may_exist = !containers_gone(made.probe.as_deref(), made.container.as_deref());
-        self.left_running(held.role, id, named(made), may_exist);
+        if !containers_gone(made.probe.as_deref(), made.container.as_deref()) {
+            self.left_running(held.role, id, named(made), true);
+            return;
+        }
+        // Its containers were removed: only the cleanup's entry or directories were left.
+        self.oplog.warn(
+            "sandbox",
+            "a failed launch's cleanup was cut short after its containers were removed \
+             (entry or directories left)",
+            &[
+                ("role", held.role.as_str()),
+                ("id", id),
+                ("container", named(made)),
+            ],
+        );
     }
 }
 
