@@ -482,4 +482,21 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.within, "unset");
     }
+
+    /// The directories are resolved too: with the data home given as a link, a root printed
+    /// through that link is placed inside it.
+    #[test]
+    fn a_linked_data_home_places_a_root_printed_through_it() {
+        let (data, run, _g) = dirs("home-link");
+        let (store, r) = (data.join("store"), run.join("containers"));
+        for d in [&store, &r] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let link = data.parent().unwrap().join("data-link");
+        std::os::unix::fs::symlink(&data, &link).unwrap();
+        assert_eq!(
+            place(roots(&link.join("store"), &r), Some(&link), Some(&run)).verdict,
+            Ok(())
+        );
+    }
 }
