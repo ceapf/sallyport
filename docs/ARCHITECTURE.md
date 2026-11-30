@@ -1741,7 +1741,12 @@ sallyport/
   sha256. A fetch names the credentials the proxy will add (`secret:NAME`, names only), before
   its URL, or says it carries none; they are part of the digest, and the run sends nothing if
   the host's grants no longer name exactly those (`tool.result` `failed`, code
-  `credentials-changed`). Model text (a reason) is a separate one-line field: quoted, escaped
+  `credentials-changed`). Only a fetch names credentials: it is the one action whose single
+  host is known at the prompt and sent through the proxy that adds them. A shell command's
+  connections, if any, reach the proxy on their own, to hosts the prompt cannot know, and each
+  is decided and logged there (its `egress.request` names the grant used). An MCP call is
+  relayed to a declared server, which the validator gives no secret-like env
+  (`secret-like-env`). Model text (a reason) is a separate one-line field: quoted, escaped
   only up to its 500-char cut (the tail names the raw bytes left and their hash), labelled
   untrusted; it is never part of the action. A prompt goes to a client as fields (`call`,
   `action`, `note`, `risk_tags`, `full`), never as text laid out by the broker; an older CLI
