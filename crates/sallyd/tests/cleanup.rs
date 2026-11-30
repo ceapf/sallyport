@@ -1094,3 +1094,67 @@ async fn harness_at(end: End) {
     x.stop(ws).await;
     x.assert_no_crash();
 }
+
+/// A launch task lost after its failed launch's `sandbox.refuse` was written and before its
+/// guard was disarmed (a window left open on purpose, and stated): the launch fails at `start`
+/// (refused by the wrapper), its cleanup removes everything and its refusal is written; the task
+/// then panics there. The guard hands the launch to the cleanup again, which writes a second
+/// refusal, `launch-lost` with the panic message: the only entry saying the task was lost. Run
+/// again, the cleanup frees nothing twice: exactly two refusals for the launch (the failure's
+/// reason first), one guard line, the claim and forms freed, no launcher task panicked, and
+/// the same folder launches again.
+#[test]
+fn a_launch_lost_after_its_refusal_was_written_is_refused_twice() {
+    let (dir, _gone) = wrapper_dir("twice");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| ws_rm_failing_podman(&dir, real));
+        let v = with_forms(&x, "~/code/myproject");
+        let req = x.request(&v, "twice");
+        let id = req.paths.id().as_str().to_owned();
+        let events = Arc::clone(&x.events);
+        let seen = id.clone();
+        let written = move || {
+            events
+                .debug()
+                .iter()
+                .any(|d| d.contains("\"sandbox.refuse\"") && d.contains(&format!("\"{seen}\"")))
+        };
+        let mut at = x.steps.arm_next(End::Panic, written);
+        std::fs::write(dir.join("start-fails"), b"").unwrap();
+        let launcher = Arc::clone(&x.launcher);
+        let launch = tokio::spawn(async move { launcher.launch_workspace(req).await });
+        at.reached().await;
+        at.go();
+        let e = launch.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&e, LaunchError::Lost(s) if s.as_str() == id),
+            "{e}"
+        );
+        until(&x, "the second sandbox.refuse", || {
+            lost_refusals(&x).len() == 2
+        })
+        .await;
+        until(&x, "the forms released", || {
+            x.redactors.sessions().is_empty()
+        })
+        .await;
+        let refusals = lost_refusals(&x);
+        assert_eq!(refusals[0]["reason"], "podman", "{refusals:?}");
+        assert_eq!(refusals[0]["cleanup"], "removed", "{refusals:?}");
+        assert_eq!(refusals[1]["reason"], "launch-lost", "{refusals:?}");
+        assert_eq!(refusals[1]["detail"], STEP_PANIC, "{refusals:?}");
+        assert_eq!(refusals[1]["cleanup"], "removed", "{refusals:?}");
+        assert_eq!(guard_lines(&x).len(), 1, "{}", x.oplog_lines.text());
+        assert!(!x.sessions.is_live(&id), "the claim is held");
+        assert!(!any_left("ws", &id), "a container of the launch");
+        assert!(x.launcher.unconfirmed_containers().is_empty());
+        x.assert_no_crash();
+        assert_eq!(lost_refusals(&x).len(), 2, "a third refusal");
+
+        std::fs::remove_file(dir.join("start-fails")).unwrap();
+        let r = x.launch(&v, "after").await;
+        let r = r.unwrap_or_else(|e| panic!("the folder is still held: {e}"));
+        x.stop(r).await;
+        x.assert_no_crash();
+    });
+}
