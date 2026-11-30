@@ -87,8 +87,8 @@ flowchart LR
 | `sallyd::rpc` | `control.sock` (trusted methods, §4.1) and per-session `agent.sock` (the MCP subset, §4.2); bounded NDJSON framing, duplicate-key-refusing JSON, per-session rate and connection caps, `SO_PEERCRED` UID check before a byte is read, an audit entry before every reply | **yes** |
 | `sallyd::llm` | Per-session `llm.sock` (§4.4): HTTP/1.1 through hyper; the broker reads and decides on the head itself and gates hyper's writes; strict body allowlist; the model backend is a constructor argument (M3 wires the engine) | **yes** |
 | `sallyd::session` | Lifecycle: validate → ensure inference loaded → create socket dir → launch agent → wire → monitor → teardown (always, even on panic — `Drop` guard) | yes |
-| `sallyd::daemon` | Startup (Task 12, architect Q42): umask 077, no core dumps, non-dumpable, refuse root and set-id, the `$XDG_RUNTIME_DIR/sallyport` fd checked and `flock`ed for life (one `sallyd` per user), `NOFILE` raised; the crash reporter that turns a session task's panic into `session.crash` (Q47) | **yes** |
-| `sallyd::oplog` | The operational log on stderr (Q43): in-tree, no `tracing` subscriber. Diagnostics only, after the audit entry; each value redacted, escaped (`sally-core::text`) and capped at 4 KiB, the line at 16 KiB; a bounded queue and a writer thread, so logging never blocks. Never manifests, argv, bodies, model output or environment | yes |
+| `sallyd::daemon` | Startup (Task 12): umask 077, no core dumps, non-dumpable, refuse root and set-id, the `$XDG_RUNTIME_DIR/sallyport` fd checked and `flock`ed for life (one `sallyd` per user), `NOFILE` raised; the crash reporter that turns a session task's panic into `session.crash` | **yes** |
+| `sallyd::oplog` | The operational log on stderr: in-tree, no `tracing` subscriber. Diagnostics only, after the audit entry; each value redacted, escaped (`sally-core::text`) and capped at 4 KiB, the line at 16 KiB; a bounded queue and a writer thread, so logging never blocks. Never manifests, argv, bodies, model output or environment | yes |
 | `sallyd::infer` | Pool of at most one loaded model (v1); start/stop inference container; forward OpenAI-compatible requests over `infer.sock`; validate request JSON (allowed fields, size caps); stream back | yes |
 | `sallyd::tools` | The built-in tools as the approvals `Executor` (§4.3, Task 11): `path` (guest path → mount + canonical rel), `args`, `fs` (openat2 beneath a checked root: the host pin for `brokered`/`ro`, the workspace's own view through the container init's `/proc/<pid>/root` for `rw`/`staged`), `tag` (destructive tagger), `shell` + `exec` (`podman exec` runner; finds, limits and kills the call's processes through pidfds), `procs`, and `fetch` (`fetch_url` the URL, `fetch` the checks and the reply, `fetch_client` one exchange through the session proxy's `Connector`, §7) | **yes** |
 | `sallyd::approvals` | Queue, canonicalization, rendering sanitization, single-use IDs, timeout, flood control, notifications to UI/CLI | **yes** |
@@ -124,7 +124,7 @@ flowchart LR
   podman/                     # 0700: hermetic podman (#11, §3.5)
   podman/containers.conf      #   generated at startup; CONTAINERS_CONF of every podman call
   podman/config/              #   empty; XDG_CONFIG_HOME of every podman call
-  podman/home/                #   empty; HOME of every podman call (Task 14, Q118)
+  podman/home/                #   empty; HOME of every podman call (Task 14)
   podman/hooks/               #   empty; --hooks-dir of every podman call
   podman/mounts.conf          #   empty; --default-mounts-file of create, init and start
   logs/
@@ -171,7 +171,7 @@ podman --runtime <checked runtime_path>          # AMENDMENTS-02 B5: never the d
   --hooks-dir <data>/podman/hooks                # empty, Sallyport-owned (#11)
   --default-mounts-file <data>/podman/mounts.conf  # empty: no system mounts.conf (6b review)
   create --rm --name sp-{ws|h|infer}-<id>
-  --label sallyport.installation=<installation id>   # Q64: the orphan sweeps match it
+  --label sallyport.installation=<installation id>   # the orphan sweeps match it
   --pull=never --http-proxy=false --log-driver=none --ulimit core=0   # AMENDMENTS-01 §6.1
   --ulimit nofile=512:512   # descriptor limit, soft = hard, every role; it does not bound descriptors in flight (#271)
   --ulimit msgqueue=0:0     # no POSIX message queue, every role: its bytes count against the host account (RT-AG-09)
@@ -237,7 +237,7 @@ accepts exactly this command with only the `-ngl`/`-c` numbers varying, so `--mo
 are refused (AMENDMENTS-01 §6.2). Each role has its own socket directory; no role can see
 another's sockets.
 
-`--timeout` (#92, architect Q60, Q191–Q197) is the bound on a session's container whose
+`--timeout` (#92) is the bound on a session's container whose
 `sallyd` was killed outright: conmon kills the container `runtime.timeout` + 300 s after its own
 `podman init` (the clock starts at `init`, not `start`; PROBE_NOTES), frozen or not, and the
 `--rm` cleanup removes it, with no `sallyd`. The workspace and the harness each carry their
@@ -306,7 +306,7 @@ doubling to 60 s); it ends with `sandbox.cleaned` (then the claims are released)
 probe or container is still not confirmed gone at the tenth try, `sandbox.cleanup_abandoned`,
 and the claims are held until `sallyd` exits.
 
-0. **Image** (architect Q58). The workspace image is resolved first: the manifest's
+0. **Image**. The workspace image is resolved first: the manifest's
    `runtime.image`, else the bundled default. While no bundled image is installed (#88) the
    default is absent, and a manifest without `runtime.image` is refused `no-default-image`
    before anything is reserved or created.
@@ -321,22 +321,22 @@ and the claims are held until `sallyd` exits.
    their mount-link probes, `sp-probe-ws-*`/`sp-probe-h-*`) a
    previous `sallyd` of this installation left running (audited `sandbox.orphan_removed` with
    the name, the full ID it removes by, and `sweep: startup`); `sallyd` calls it before it accepts the first launch, then every 60 s
-   (`sweep: periodic`, architect Q61): a `podman create` a killed `sallyd` left running can make
+   (`sweep: periodic`): a `podman create` a killed `sallyd` left running can make
    its container after the startup sweep. Each removal is one `podman rm` by full ID and an
    existence check, never `unpause`; a failure is audited `sandbox.orphan_remove_failed` and the
    sweep goes on to the others, then fails. A container is removed only if it carries this
    installation's label (`sallyport.installation`, a UUID v4 kept 0600 as `installation` in
    the state directory, created once under the single-instance lock, crash-safe (written and
    synced as `installation.new`, linked into place, which never replaces anything, directory
-   synced), and never regenerated; architect Q64), has a session container's name and no live session owns it. One without the
+   synced), and never regenerated), has a session container's name and no live session owns it. One without the
    label (another daemon's, a test run's, or one made before the label existed) is never
    removed. The label is compared in `sandbox::orphans`, after podman's own label filter. A
    launch reserves its id before it creates anything, so no sweep takes a launch in progress; a
    container a stop removes during the sweep drops out of its second listing; a failed periodic
    sweep is an oplog line, retried at the next. The listing asks podman for one label only,
    `<full ID> <name> <installation label>`, each a JSON string, never the whole label set: a
-   container's labels include its image's, so a line would be as long as an image author likes
-   (architect Q307). A line is daemon-bounded (ID, name and UUID): at most 185 bytes for a
+   container's labels include its image's, so a line would be as long as an image author likes.
+   A line is daemon-bounded (ID, name and UUID): at most 185 bytes for a
    session container or its probe, 188 for an inference instance's probe. A listing over 64 KiB
    is refused whole, never cut (#173): a cut on a line boundary would parse as a shorter listing
    that misses the containers past it. That cap bounds the sweep at about 350 containers: past it, the startup
@@ -350,7 +350,7 @@ and the claims are held until `sallyd` exits.
    accounts for: inference instances, which are listed but not counted (#134), and leftovers of
    killed predecessors or containers made outside the daemon under its label. Those can still
    push a listing past the cap (`THREAT_MODEL.md` §6). The relation is unit-tested in
-   `sandbox::orphans`. The refusal names the recovery (Q308): `podman ps --all --filter
+   `sandbox::orphans`. The refusal names the recovery: `podman ps --all --filter
    label=sallyport.installation=<id>` lists this installation's containers, where `<id>` is the
    `installation` file in the state directory. Containers are listed and removed by that label,
    never by an `sp-*` name, which other installations and test runs share.
@@ -421,7 +421,7 @@ and the claims are held until `sallyd` exits.
    own hard limit), cgroup limits with swap equal to memory, `cgroupsPath` in the systemd form only (doctor
    requires systemd), masked and read-only paths, annotations and hostname. Beside the config,
    podman's `.Config.Timeout` (read by the same `podman inspect`) must equal the argv's
-   `--timeout`, and 0 when it has none (#92, Q193), and its
+   `--timeout`, and 0 when it has none (#92), and its
    `.Config.Healthcheck` (same inspect) must be exactly the disabled form `{"Test":["NONE"]}`
    that `--no-healthcheck` records, else the field named is `healthcheck`. On a difference the
    container is removed and `sandbox.config_mismatch` is audited
@@ -432,7 +432,7 @@ and the claims are held until `sallyd` exits.
    the entry point exits at once, and a container that exited is already gone (`--rm`). Either
    way the launch is refused (`not-running`), and everything it created is removed.
 
-**One launch path for every role** (#123; architect Q129–Q131, Q139–Q143). The workspace,
+**One launch path for every role** (#123). The workspace,
 harness (`Launcher::launch_harness`) and CPU inference (`Launcher::launch_inference`) launches
 share one path (`sandbox/launch/start.rs`): each role's refusals that need nothing made and its
 claim, the re-check of step 2, the role's own preparation (its image found in local storage,
@@ -516,7 +516,7 @@ session with stage areas (`staged` mounts or `.git` overlays) also gets the stag
 container, retrying every 2 s until it is confirmed gone. It audits `session.kill_failed` once if
 the first attempt fails. The kill happens even if an audit write fails.
 
-**Cgroup observer** (#27, architect Q48, every session). Between `podman init` and `podman
+**Cgroup observer** (#27, every session). Between `podman init` and `podman
 start` (step 7), the launcher reads the init's `0::` line of `/proc/<pid>/cgroup` through the
 held `/proc/<pid>` fd (bounded, plain components only), checks that `/sys/fs/cgroup` is cgroup2,
 and opens `pids.events` and `memory.events` beneath it with `openat2(RESOLVE_BENEATH |
@@ -555,7 +555,7 @@ overlap claims. After a teardown that succeeded, the registry writes the session
 call it reads the first existing file of `$HOME/.config/containers/mounts.conf`,
 `/etc/containers/mounts.conf` and `/usr/share/containers/mounts.conf`. Until Task 14 only
 `create` had the flag, so the user's file was copied into `/run/secrets` of every container;
-the OCI config verifier found it (architect Q118, Q119). It also gets:
+the OCI config verifier found it. It also gets:
 - `CONTAINERS_CONF=<data>/podman/containers.conf`, generated at startup. On Podman 4.9.3 it
   replaces the system file, the user file and their drop-ins; probed in Task 6b.
   `CONTAINERS_CONF_OVERRIDE` would still be read, and it is never passed.
@@ -576,7 +576,7 @@ The generated file has no default volumes, devices, capabilities, environment, s
 ulimits, annotations or mounts. Namespaces are private, there is no keyring, events and logs are
 off, and remote is off. The runtime, `conmon` and `catatonit` (`--init`) are explicit paths.
 
-**Binaries** (R1, architect Q123–Q128; `sandbox/binaries.rs`). Each is resolved once, to its
+**Binaries** (`sandbox/binaries.rs`). Each is resolved once, to its
 realpath, and every check covers the file and every directory above it (a regular executable
 file, no group or other write bit, owned as the rule allows):
 - the runtime: `sandbox.runtime_path`, else `<data_home>/sallyport/bin/crun`; root or the user;
@@ -602,7 +602,7 @@ trusted input. Whoever sets `sallyd`'s environment can still pick a podman that 
 warning line is how that shows.
 Every podman command is killed after 120 s. A successful command's stdout over its caller's
 bound (64 KiB unless the caller sets one) is refused, never cut (#173); a failed command's
-stderr is held whole up to 64 KiB or withheld whole (Q295).
+stderr is held whole up to 64 KiB or withheld whole.
 
 **Consequences.**
 - A user whose image store is configured through `~/.config/containers/storage.conf` (a
@@ -619,12 +619,12 @@ stream events. Errors use JSON-RPC codes plus `data.reason`. Every socket checks
 (`SO_PEERCRED`) before it reads a byte: the expected UID is `sallyd`'s own, which under
 `--userns=keep-id` is also the sandbox user's (§7); a mismatch is closed and recorded `rpc.deny` /
 `llm.deny` with reason `peer-uid`. Every refusal that sends a reply has its own entry first; a
-refusal whose entry could not be written closes the connection unanswered. The one exception
-(architect Q93): `approvals.decide` answers `audit-failed` when the desk's entry could not be
+refusal whose entry could not be written closes the connection unanswered. The one exception:
+`approvals.decide` answers `audit-failed` when the desk's entry could not be
 written; nothing was approved and a `deny_all_session` latch stays (the maintainer's Task 11
 audit rule). The
 CLI checks the other way too: before it sends a byte to `control.sock` it requires the socket's
-peer to be its own uid (architect Q78), and it reads replies under the same 1 MiB cap
+peer to be its own uid, and it reads replies under the same 1 MiB cap
 (`sally_proto::MAX_FRAME`; a longer frame is fatal). The peer check has unit tests only
 (sally-cli `only_this_users_socket_is_spoken_to`); a red-team leg is planned (no issue yet).
 
@@ -652,7 +652,7 @@ gate, check where the manifest file is kept, show what it grants and need consen
 launch, a typed `yes` or the hash of the exact text read, before they send it, MANIFEST_SPEC
 §1.2),
 `audit verify|tail` (read-only, no `audit.lock`) and `secrets set|list|rm` itself, without
-`sallyd` (architect Q52, Q106–Q110). Paths come from `sally_core::paths`, as `sallyd`'s do.
+`sallyd`. Paths come from `sally_core::paths`, as `sallyd`'s do.
 `secrets set|rm` write the store directly under its writers' lock: an exclusive `flock` on a
 separate 0600 `secrets.lock`, given up after 10 s with nothing changed. `save` writes a temp
 file in the same directory, fsyncs and renames, so a reader never sees a partial store. A value
@@ -662,9 +662,9 @@ or the environment (the argv refusal has binary-level tests, no `rt_` test: sall
 `set_after_a_double_dash_is_refused_without_echo`,
 `set_with_an_unknown_option_is_refused_without_echo`; a red-team leg is planned, no issue yet; no
 test names the environment); every secrets command turns core dumps off first. A command line that does
-not parse is refused with a fixed message that repeats no argument (architect Q113); a secrets
+not parse is refused with a fixed message that repeats no argument; a secrets
 line adds the shell-history warning. `audit verify` exits 0 verified, 1 failed verification, 2
-unreadable (Q115). The `doctor.*`, `manifests.*`, `secrets.*` and `audit.*` methods above stay
+unreadable. The `doctor.*`, `manifests.*`, `secrets.*` and `audit.*` methods above stay
 for the UI.
 
 Task 12 serves ten of them (`sally_proto::method::ALL`: `sessions.create`, `.list`, `.stop`,
@@ -686,16 +686,16 @@ request is `-32000` with `data`
   from the secrets store, read afresh for each create through `sally_core::secrets::StoreNames`
   (the type `sally manifest validate|summary` uses too) and only when the manifest names a
   secret; a store that cannot be read refuses the create as `session.refuse` `secret-store`
-  (the store's error, never its text), not as a missing name (architect Q221). A launch refusal is told the launcher's reason and the very detail its
+  (the store's error, never its text), not as a missing name. A launch refusal is told the launcher's reason and the very detail its
   `sandbox.refuse` holds (e.g. `no-default-image`, `digest-mismatch`); a launch refusal whose
   `sandbox.refuse` could not be written gets no reply. A launch whose task ended without a
-  result is `start-failed` with its own `session.refuse` naming the session (architect Q98;
-  TODO(#113): what such a task leaves behind). Any other start failure is `shutting-down` or
+  result is `start-failed` with its own `session.refuse` naming the session
+  (TODO(#113): what such a task leaves behind). Any other start failure is `shutting-down` or
   `start-failed` with its own `session.refuse`. A start whose `manifest.acknowledged_risk` or
   `manifest.warn` entry could not be written, or whose writing task failed, launches nothing;
   its `session.refuse` (`start-failed`) carries the session's `id` and, in `detail`, the entry
   that failed.
-- `sessions.create` with a `model` (architect Q119): only `{kind: "scripted", script, driven:
+- `sessions.create` with a `model`: only `{kind: "scripted", script, driven:
   true}` starts. `script` is JSON Lines text of at most 256 KiB (`sally_proto::MAX_SCRIPT_BYTES`;
   `sallyd` opens no file), parsed whole before anything launches: each line is exactly one of
   `{"content"}`, `{"tool_calls": [{name, arguments}]}` (at most 8 calls) or `{"fail": true}`;
@@ -705,7 +705,7 @@ request is `-32000` with `data`
   `model-invalid`; each is a `session.refuse` and nothing starts. `session.start` carries
   `model: {kind, driven, sha256, turns}` for a scripted session (`{kind: "none"}` otherwise) and
   `sessions.list` shows it.
-- **Driven sessions** (`sessions.drive {id}`; architect Q117, Q120–Q122 on the maintainer's R3).
+- **Driven sessions** (`sessions.drive {id}`).
   A session declared driven at start serves no `agent.sock` and no `llm.sock`: the harness has
   no socket to reach it by, and its calls come from the script held by `sallyd`. The method
   exists only in this table, takes the session id and nothing else, and one request runs one
@@ -747,8 +747,8 @@ request is `-32000` with `data`
   call after it: it can over-report an attempt, never under-report an effect. No other method
   is raced so.
   TODO(#126): re-rule the transport once the Task 13 harness launcher lands.
-- **Line mode** (`sessions.attach {id, argv, cwd?}`, `sessions.input {id, data, eof?}`;
-  architect Q100–Q102, Q144–Q153). An attach runs one command in the session's workspace
+- **Line mode** (`sessions.attach {id, argv, cwd?}`, `sessions.input {id, data, eof?}`).
+  An attach runs one command in the session's workspace
   container, `podman exec -i --detach-keys=` (no detach sequence in the relayed stdin) through
   the shell tool's own runner, and streams its output. Params
   are strict: `argv` is 1 to 256 strings with no NUL (`MAX_ARGV`), `data` at most 64 KiB
@@ -765,7 +765,7 @@ request is `-32000` with `data`
     (one input at a time; its reply is the ack) or `input-closed` (after `eof`, or once a write
     to the command's stdin failed). Every refusal is a `session.refuse` in the control log,
     actor `sallyd`.
-  - Order (Q146): the session's attach claim, the session's operation (so a stop drains it),
+  - Order: the session's attach claim, the session's operation (so a stop drains it),
     `sandbox.exec {exec, argv, cwd, client}` (actor `user`) in the session's log, then the
     command. An entry that cannot be written runs nothing and closes the connection.
   - Output: one `StreamEscaper` per stream (the alphabet above plus `\n`; RT-CLI-01), each read
@@ -789,7 +789,7 @@ request is `-32000` with `data`
     A task that ends without a result closes the connection unanswered.
   - A **disconnect** is end of stream (a half-close included), a failed or timed-out write, or
     the connection's task dropped: the command is killed `disconnect`.
-  - `lifetime: "connection"` on `sessions.create` (Q150) binds the session to its connection
+  - `lifetime: "connection"` on `sessions.create` binds the session to its connection
     from the start's return, before the reply is written. When the connection ends the session
     is stopped, reason `disconnect`, by a task under the daemon's crash reporter; one already
     stopped is left alone; a failed stop writes `session.refuse {id, reason: stop-failed,
@@ -806,7 +806,7 @@ request is `-32000` with `data`
     run (a command may exit 1, 2 or 137 itself); for a clean run, the `sally:` line on stderr
     tells them apart.
     Anything prompt-like in that terminal is sandbox output: the exit status and `sally audit
-    tail` are authoritative (Q149, Q204).
+    tail` are authoritative.
 - `sessions.stop`: an unknown id is `unknown-session` (`session.refuse`); a container not
   confirmed gone is `stop-failed` (`session.refuse` in the control log: the session's own log
   is sealed by then).
@@ -818,7 +818,7 @@ request is `-32000` with `data`
   result are not notified later: the CLI lists again once it has answered the ones it holds
   (TODO(#107): paging).
 - `sessions.list`, `sessions.changes` and `approvals.list`, and a repeated `approvals.watch` on
-  one connection (it only lists again; architect Q94), share one daemon-wide rate, 20/s with
+  one connection (it only lists again), share one daemon-wide rate, 20/s with
   bursts of 40; an over-rate request waits before it is recorded. A connection's first watch
   never waits.
 
@@ -828,8 +828,8 @@ Every session's prompts go to the daemon's one hub; a client is *attached* while
 connection that called `approvals.watch` is open (the watch attaches first, then lists what is
 pending). A watcher that falls 64 notifications behind, or whose write blocks for 10 s, is
 dropped with its connection, so a watching connection should not also create or stop sessions
-(TODO(#110)). The CLI holds at most nine frames unread (`FRAME_QUEUE` 8, plus one in hand;
-architect Q91): an approver that does not
+(TODO(#110)). The CLI holds at most nine frames unread (`FRAME_QUEUE` 8, plus one in hand):
+an approver that does not
 read is dropped that way, and its prompts end `no-approver` or by timeout (TODO(#112)). `approvals.decide`
 finds the session holding the id; none is `unknown-id` (`approval.decide refuse`). An approve
 must carry the digest of the prompt the client showed (`digest-mismatch`) and, for a cut prompt,
@@ -841,7 +841,7 @@ entry, and latches the session: every later prompt is denied `session-denied` un
 actions that need no approval still run. It cannot be undone. There is no "allow for this
 session". With no client attached, every prompt is denied `no-approver`.
 
-**Output neutralization** (AMENDMENTS-01 §6.4; architect Q50, Q100). Untrusted text a client
+**Output neutralization** (AMENDMENTS-01 §6.4). Untrusted text a client
 prints (model output, tool output, file names, sandbox output) is shown as printable ASCII:
 printable ASCII stays as it is, `\` becomes `\\`, every other ASCII byte (`\t`, `\r`, other controls, DEL) and every byte
 that is not valid UTF-8 becomes `\xNN`, and every other character becomes `\u{…}`, so no ESC,
@@ -916,12 +916,11 @@ compiled into the broker; manifest or user text is never interpolated into them.
 | `fs_read` | `{path, offset?, len?}` | broker, as `fs_list` | same; regular files only; at most 1 MiB per call (`len` cut to it); `tool.read` (path, size, bytes, sha256; never the content) |
 | `fs_write` | `{path, content_b64}` (strict base64) | broker: on the host folder for `brokered`; in the workspace's view for `rw`/`staged` | `ro` → denied; `rw`/`staged` → runs, audited (path, bytes, sha256; staged writes land in the session's upper directory); `brokered` → `approve.writes` globs → pending; a `.git` component in any case → `protected-path` |
 | `fs_delete` | `{path}` | as `fs_write` | as `fs_write`, with `approve.deletes`; a regular file or an empty directory |
-| `fetch` | `{url, method?, headers?: [[name, value]…], body_b64?}` | broker: a client of the session's own proxy (§7, broker-originated connections) | listed only with a `Connector` (a granted call without one is `denied: tool_unavailable`, #75 ruling Q8). `https` only; no userinfo, fragment or dot segment; the host as the proxy normalizes it, IP literals refused; the ticket binds the canonical URL `https://host[:port]/path[?query]`. Method `[A-Z]{1,16}`, never `CONNECT`/`TRACE`; ≤ 64 headers, token names each at most once (sent lower-case), visible-ASCII values; any header the proxy would drop or refuse (framing, `Host`, `Connection` and hop-by-hop, `Expect`, `Accept-Encoding`, `Range`/`If-Range`/`Request-Range`, `Proxy-*`, `HTTP2-Settings`, the host's grant headers) is `bad-arguments`; body ≤ `network.max_request_bytes`; the head must fit the proxy's 7168-byte request-head limit. GET/HEAD without a body run; others per `tools.fetch_writes`; a grant host's prompt names the credential added (`secret:NAME`). Reply: `{status, headers, encoding, body, bytes, truncated}`: headers from an allowlist (≤ 32, a value over 1 KiB left out), body ≤ 1 MiB and ≤ `network.max_response_bytes`, UTF-8 or base64, never decompressed; a redirect is returned, never followed. A refused `CONNECT` answers the proxy's reason code. One call ≤ 60 s (`timeout`). `tool.run` before the `CONNECT`, `tool.result` before the reply, at every level; the proxy's own entries follow as for any tunnel |
+| `fetch` | `{url, method?, headers?: [[name, value]…], body_b64?}` | broker: a client of the session's own proxy (§7, broker-originated connections) | listed only with a `Connector` (a granted call without one is `denied: tool_unavailable`, #75). `https` only; no userinfo, fragment or dot segment; the host as the proxy normalizes it, IP literals refused; the ticket binds the canonical URL `https://host[:port]/path[?query]`. Method `[A-Z]{1,16}`, never `CONNECT`/`TRACE`; ≤ 64 headers, token names each at most once (sent lower-case), visible-ASCII values; any header the proxy would drop or refuse (framing, `Host`, `Connection` and hop-by-hop, `Expect`, `Accept-Encoding`, `Range`/`If-Range`/`Request-Range`, `Proxy-*`, `HTTP2-Settings`, the host's grant headers) is `bad-arguments`; body ≤ `network.max_request_bytes`; the head must fit the proxy's 7168-byte request-head limit. GET/HEAD without a body run; others per `tools.fetch_writes`; a grant host's prompt names the credential added (`secret:NAME`). Reply: `{status, headers, encoding, body, bytes, truncated}`: headers from an allowlist (≤ 32, a value over 1 KiB left out), body ≤ 1 MiB and ≤ `network.max_response_bytes`, UTF-8 or base64, never decompressed; a redirect is returned, never followed. A refused `CONNECT` answers the proxy's reason code. One call ≤ 60 s (`timeout`). `tool.run` before the `CONNECT`, `tool.result` before the reply, at every level; the proxy's own entries follow as for any tunnel |
 | `shell` | `{cmd: [1–256 strings], cwd?}` (default: the first mount's root, else `/`) | `podman exec --workdir=<cwd> <container> <cmd…>` in the **workspace** container: the container's environment, no stdin, no terminal | `tools.shell` deny / approve / allow (+ destructive tags); 300 s, then the call is killed; output read incrementally, 64 KiB kept per stream; one reply per call |
 | `<server>__<tool>` | the server's schema | relayed to a declared MCP server (M4) | per-server `approve` |
 
-**Where file tools resolve** (maintainer's Task 11 decisions 1–2; architect rulings Q29, Q30,
-Q37). Every path resolves with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+**Where file tools resolve** (maintainer's Task 11 decisions 1–2). Every path resolves with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
 RESOLVE_NO_MAGICLINKS)` from a checked root fd, at prepare and again at run: a `..`, any symlink
 (the last component too) or a magic link is `path_escapes_mount`. `brokered` and `ro` mounts use
 the host folder, opened by its realpath without following a symlink and compared with the launch
@@ -936,14 +935,14 @@ never reaches the host folder of a `staged` or `ro` mount. A file is reached `O_
 regular after `fstat` and is judged (below) before the same inode is opened for I/O through
 `/proc/self/fd`, so a FIFO or device is never opened. That open is `O_NONBLOCK`: a file another
 process holds a lease on fails at once instead of parking a broker thread (and, for a write,
-the exec gate) until the lease breaks (ruling Q40). A write is first held to the session's
+the exec gate) until the lease breaks. A write is first held to the session's
 free-space floor on the filesystem its parent directory is on, before it has any effect
 (`disk-floor`; see the disk watchdog, §3.5). An existing file is then truncated by that open
 (`O_TRUNC`), after the checks, so a `staged` mount's lower file is copied up empty, never with
 its data; a new one is created `O_EXCL`. On `brokered` mounts a file with more than one link is
 refused (`hard-link`).
 
-**Whose permissions** (architect ruling Q39). `sallyd` holds supplementary groups the sandbox
+**Whose permissions** (by design, accepted by the maintainer). `sallyd` holds supplementary groups the sandbox
 lacks: the workspace runs as `uid:gid` alone (§3). So in every mode, for every operation, the
 tools first judge the object's mode bits for that `uid:gid` (the launcher's `UserIds`) and refuse
 what the sandbox could not do (`permission`). Class: owner if the uid matches; else, when the
@@ -956,7 +955,7 @@ rule is the kernel's). `prepare` runs the same checks, so nobody is asked about 
 run. Brokered writes the user approves are narrowed too: a folder reachable only through a
 supplementary group is not writable through the broker.
 
-**Shell** (decision 3; #24, #62; ruling Q32). The runner holds the exec gate only until it has
+**Shell** (decision 3; #24, #62). The runner holds the exec gate only until it has
 found the started process: the new process in the container's pid namespace whose parent is
 outside it (the exec's `conmon`), still the same process a poll later. It then holds a pidfd.
 On the time limit, after a normal exit, and best-effort on drop, it kills the call: the started
@@ -1009,8 +1008,8 @@ on; the shim passes half-close on). The cost: a peer that disconnects during a w
 (non-streamed) completion is noticed only at the first write, so the backend runs on with
 nobody listening, bounded by the connection cap and the rate; the M3 backend must stop such a
 completion (#60). The backend is a constructor argument:
-until M3 none is served in production (#53). The scripted model is `sallyd::llm::scripted`
-(architect Q46, Q119): one strict parser and a `Backend` over it, used by the llm server's tests
+until M3 none is served in production (#53). The scripted model is `sallyd::llm::scripted`:
+one strict parser and a `Backend` over it, used by the llm server's tests
 and, as its turn source, by driven sessions (§4.1); only the explicit `model` param of
 `sessions.create` enables it, and it answers a driver, never a harness.
 
@@ -1110,7 +1109,7 @@ An allowed host without a grant is spliced: after `egress.allow {…, intercept:
 `plain-http-unsupported` before policy (Task 8), grant host or not.
 
 ### 5.4 Session start and stop
-The session registry (`sallyd::session`, Task 12, architect Q57) owns every live session.
+The session registry (`sallyd::session`, Task 12) owns every live session.
 
 **Start**, in this order:
 1. The session id is minted, and what the validation accepted is audited
@@ -1132,7 +1131,7 @@ A failed `session.start` append binds nothing, writes a best-effort `session.sto
 (`start-failed`: the entry may have reached the log) and stops the workspace. Any failure after it
 ends the session with reason `start-failed`. Every `session.start` gets exactly one
 `session.stop`. Every workspace the registry received gets exactly one `session.closed` once
-its stop is confirmed, including one whose session never started (`start-failed`, Q245).
+its stop is confirmed, including one whose session never started (`start-failed`).
 
 TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
 
@@ -1152,9 +1151,9 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   directory survives too: all of them stay until removed by hand (#134).
 - `start-failed`.
 - `exited`: the container ended on its own. The registry checks the init's `/proc/<pid>` fd
-  every 250 ms (Q62); a lookup through it fails once that process is gone, even if its pid is
+  every 250 ms; a lookup through it fails once that process is gone, even if its pid is
   reused. The backstop's grace outlasts every timed wait `sallyd` adds from `podman init` to the
-  end of a timeout stop plus one 120 s podman budget (a relation test, Q194, Q198). Untimed waits
+  end of a timeout stop plus one 120 s podman budget (a relation test). Untimed waits
   are outside it: audit appends with no deadline (`session.start`, `session.timeout` or
   `session.crash`, the `approval.withdraw` entries `Desk::stop` awaits before the drain deadline
   starts, `sandbox.stop`, `session.resource_limit`), `wait_out` while operations are in flight,
@@ -1162,9 +1161,9 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   meets one of them, or podman hanging past the budget, may instead end `exited`, by the
   backstop (fail closed).
 - `disconnect`: the control connection that created a session with `lifetime: "connection"`
-  ended (§4.1, architect Q102, Q150).
+  ended (§4.1).
 
-**Stop order** (Q57, amended by Q59: once a stop returns, nothing from the session has any
+**Stop order** (once a stop returns, nothing from the session has any
 further effect):
 1. The session's operations close, before anything else: a call that reaches the tools from now
    on is denied `session-stopping`.
@@ -1179,9 +1178,9 @@ further effect):
    session-stop`, and its attach answered so), and a write or delete that has not begun aborts
    (`outcome: aborted`). The agent listener shuts down meanwhile.
 5. At most 5 s (`STOP_DRAIN`) for the operations in flight to end, each with its `tool.result`.
-   A session task that panics meanwhile is audited `session.crash` (Q67), so `session.crash`
+   A session task that panics meanwhile is audited `session.crash`, so `session.crash`
    may precede a `session.stop` of any reason; the reason stays the first one.
-6. The seal, then the one `session.stop {reason, in_flight}` (ruling 1, Q63). The session's
+6. The seal, then the one `session.stop {reason, in_flight}`. The session's
    audit handle (one per session, shared by its tools, approvals desk and agent server) stops
    admitting writes; writes already in flight get what is left of the same 5 s deadline; then
    `session.stop` is written, and every later write of that handle fails. A write still in
@@ -1190,35 +1189,35 @@ further effect):
    event. `session.stop` has no other writer (the best-effort `start-failed` one included).
 7. `Launcher::stop`, retried up to 3 times.
 8. Once it succeeded (the container confirmed gone, its tunnels closed, the session released;
-   `Launcher::stop` returns a `Confirmed` token, Q252): `session.closed {reason}`, actor
-   `sallyd`, the session's last entry (#94, Q242, Q245), then the session's secrets leave the
-   logs' redactors (`Launcher::close`, which takes the token, Q219). Only then does the session
+   `Launcher::stop` returns a `Confirmed` token): `session.closed {reason}`, actor
+   `sallyd`, the session's last entry (#94), then the session's secrets leave the
+   logs' redactors (`Launcher::close`, which takes the token). Only then does the session
    leave the live set and are the stops answered, so a shutdown asking meanwhile waits for its
-   `session.closed` (Q250).
+   `session.closed`.
 
 So after `session.stop` nothing agent-originated of the session is written: no `tool.*`,
 `approval.*` or `rpc.*` entry, whatever its `in_flight`. `sandbox.exec` and
 `sandbox.exec_result` are entries of the session's handle too, so they never follow
-`session.stop` either (Q146). Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
+`session.stop` either. Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
 does), the watchdog's (`session.resource_limit`, `session.kill_failed`) and egress closes (#95,
 `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
 session follows it (RT-AUD-03), except entries of the egress and watchdog writers still
-outstanding at teardown (Q244, Q251, TODO(#156)): (i) an append whose task was aborted while it
+outstanding at teardown (TODO(#156)): (i) an append whose task was aborted while it
 waited for or ran its blocking write (`EgressHandle::shutdown` aborts after its grace without
 awaiting; the handle's and the watchdog's drop do the same); (ii) an `egress.response` started
 from a body's drop on a detached blocking task, when the abort drops the body or the client
 abandons it within the grace (#72). Such an entry holds the sandbox's own request text (host,
 target), redacted with the session's own forms whenever it lands (the session's egress sink
-redacts each entry with them, Q249; RT-SEC-07), plus counts and secret names; watchdog entries
+redacts each entry with them; RT-SEC-07), plus counts and secret names; watchdog entries
 hold no sandbox text. A panic reported after the seal is an oplog line only.
 
 A session with no `session.closed` is one whose teardown did not complete, or whose
 `session.closed` append was refused; the oplog names the latter (an error line naming only the
 session and the event), and the stop still answers stopped, since the session is already
-removed and released (Q243). A stop-failed session has none until a later stop succeeds, nor
+removed and released. A stop-failed session has none until a later stop succeeds, nor
 does a shutdown that cannot confirm its container gone. A stop that failed only after the
 container was removed (the `sandbox.stop` append, the scratch removal) also has none until a
-retry succeeds; it is reported as not confirmed gone (TODO(#157), Q246).
+retry succeeds; it is reported as not confirmed gone (TODO(#157)).
 
 A file operation already inside its blocking call is never cut. What it can still do is bounded
 in data, not in time: a write writes its own content (at most one agent frame, 256 KiB) and never
@@ -1230,7 +1229,7 @@ counts the `tool.run` entries that have no result. Residual risk: a hung or slow
 under a mount, or the release of a very large file's blocks, keeps an idle container (listener
 closed, shells killed, nothing new can start) until that operation returns; if `sallyd` shuts
 down meanwhile, the container outlives it with no watchdog until the next start's sweep
-(TODO(#96), Q66). Either way conmon's backstop ends it `runtime.timeout` + 300 s after its
+(TODO(#96)). Either way conmon's backstop ends it `runtime.timeout` + 300 s after its
 `podman init` (#92): a bound from `init`, not from the stop. A container that cannot be
 confirmed gone, whether its session started or not, also leaves the session listed as
 stop-failed. It keeps its claims and its disk watchdog until a later stop succeeds. At
@@ -1405,7 +1404,7 @@ sallyport/
   slot stays taken until its call returns, even after the 5 s timeout. Lookups and audit appends
   share tokio's blocking pool, so stuck lookups take at most 64 of its threads and never delay
   the audit log: the daemon's runtime (`sallyd::daemon::runtime`) has 512 blocking threads, a
-  relation its test pins (#47, architect Q44). Each session also has a share of its own, 16 =
+  relation its test pins (#47). Each session also has a share of its own, 16 =
   64 / 4 lookups at once (`sallyd::session::lookup`), so one session naming slow-resolving hosts
   cannot take every slot; both bounds hold, and a slot is held only while a lookup is in flight.
   A lookup over either bound is `resolve-failed` at once. Making both numbers configurable: #86.
@@ -1425,7 +1424,7 @@ sallyport/
   entry is written (past the stop grace, or a dropped handle) loses it unwritten, as either
   loses a connection's `egress.close` (RT-AUD-03's residual). Broker-originated connections
   (the fetch connector) never cross `net.sock` and draw nothing from the rate. Descriptors are
-  bounded across sessions (#48, architect Q45): `sallyd` raises its soft `NOFILE` to the hard
+  bounded across sessions (#48): `sallyd` raises its soft `NOFILE` to the hard
   limit (at most 2^20), and sessions together may reserve half of it. A session costs
   `2 * (network.max_connections + 64) + 64` (the proxy's two descriptors per connection, plus
   `agent.sock`/`llm.sock` connections and exec pipes); it is reserved with the overlap claims, in
@@ -1463,7 +1462,7 @@ sallyport/
     target masked with the session's own forms first, then cut and escaped as below (§7
     Redaction); `injected` lists `secret:NAME` for each grant set on the request (Task 9a-3;
     never a value). The grant headers are built before this entry and set only after it is
-    written (architect D13, ruling Q4); a failed append drops them unsent.
+    written; a failed append drops them unsent.
   - `egress.response` (no decision; intercepted tunnels only), one per response whose head is
     forwarded (refusals have their own entry instead): `{host, port, target, target_bytes,
     target_cut, status, end, redacted_bytes, redacted}`; `redacted` lists, in grant order,
@@ -1475,7 +1474,7 @@ sallyport/
     withholds that end and the tunnel ends `error`. A body dropped before its end (client gone,
     idle, session stop) still gets its entry, from a task, with the counts so far; it may land
     after `egress.close` (#72). Residual: redacted bytes streamed mid-body precede the entry
-    (Task 9a-3, architect Q13, superseding D13's "no redaction count").
+    (Task 9a-3, superseding the earlier "no redaction count").
   - `egress.deny` (decision `deny`), before the reply: `{reason, target, target_bytes,
     target_cut}` (the request-target masked with the session's own forms first, then cut at 256
     bytes and escaped, never a header; §7 Redaction), or `{reason, head_bytes}` when no target
@@ -1500,32 +1499,32 @@ sallyport/
     reply or the cut. Where hyper answers by itself before the proxy sees the head (a head over
     its bound, or garbled), the entry is `{reason, host, port}` (`head-too-large` as
     `egress.limit`, anything else `malformed` as `egress.deny`) and is written after hyper's own
-    400/431, whose body is not the reason code (architect Q45).
+    400/431, whose body is not the reason code.
   - `egress.close` (no decision): `{host, port, connected, address (the one used, only when
     connected), bytes_up, bytes_down, end, intercept}`, plus `requests` and `statuses` (`{"2xx":
     n, …}`, non-zero classes only) when `intercept` is true; `end` is `closed`, `idle-timeout`,
     `error`, `session-stopped` or `connect-failed` (with `connected: false`, written before the
     502); `closed` also when the client aborts a request head or body (no refusal entry, no
-    reply); `error` also when a refusal's entry could not be written (no reply; 9a-2 RQ2). On
+    reply); `error` also when a refusal's entry could not be written (no reply; 9a-2). On
     a session stop, an entry whose append was already running (`egress.request`, a body-cap
-    `egress.limit`) may land after `egress.close`; no effect precedes its entry (9a-2 RQ4,
+    `egress.limit`) may land after `egress.close`; no effect precedes its entry (9a-2,
     TODO(#72)). And for intercepted tunnels also `upstream-tls-failed` (written before the 502, no
     `200`), `client-tls-failed`, `refused`, `limit` or `upstream-closed` (written before the 502
     when no response head had arrived; the request is never replayed). For an intercepted tunnel
     `bytes_up`/`bytes_down` count the client's wire bytes, TLS framing included, so they are not
-    comparable with `max_request_bytes`/`max_response_bytes` (architect Q44).
+    comparable with `max_request_bytes`/`max_response_bytes`.
   - Reasons (reply body and `reason`): 403 `host-not-allowed`, `port-not-allowed`,
     `ip-literal`, `ip-range-denied`, `grant-host-unavailable` (a grant host the proxy holds no
     session-CA leaf for: never spliced), `upgrade-refused`; 502 `resolve-failed`,
     `connect-failed`, `upstream-tls-failed`, `upstream-encoded`, `upstream-malformed`,
     `upstream-closed`, `response-too-large`, `upstream-echoed-secret` (a form of a session secret
-    in a response header's name or across its `: `; `egress.deny`, nothing forwarded; Task 9a-3,
-    architect D5); 405 `plain-http-unsupported`; 413
+    in a response header's name or across its `: `; `egress.deny`, nothing forwarded; Task 9a-3);
+    405 `plain-http-unsupported`; 413
     `request-too-large`; 405 `method-refused` (`TRACE` inside a tunnel); 421 `host-mismatch`;
     429 `too-many-connections`; 431 `head-too-large`;
     `head-timeout` (no reply); 400 `malformed`. Replies never echo the target; in-tunnel replies
     carry `Connection: close` and end the tunnel.
-- **Broker-originated connections** (#75, `egress::local`; architect rulings Q1, Q2, Q7). The
+- **Broker-originated connections** (#75, `egress::local`). The
   `fetch` tool reaches the network only as a client of its session's proxy: a `Connector`
   (from `EgressHandle::connector`) opens an in-memory stream that the session's accept loop
   serves like an accepted one (an in-flight slot, the same connection set, the same stop
@@ -1540,10 +1539,10 @@ sallyport/
   `session::Registry::agent` through `Running::fetch_connector` (#103), with the proxy's own
   `network.max_*_bytes` caps; the launcher keeps the handle and its shutdown.
 - **Interception** (Task 9a-2, `egress::server::intercept`, `egress::rewrite`; lane decisions
-  2–6, architect Q27–Q53). Only grant hosts are intercepted, on every allowed port: a grant host
+  2–6). Only grant hosts are intercepted, on every allowed port: a grant host
   reached on 8443, say, gets its credential injected and its responses redacted exactly as on
   443, and an upstream there that does not speak TLS fails `upstream-tls-failed` (CP4 note 4,
-  #75 ruling Q10; pinned by `intercept_inject_tests.rs`). Order:
+  #75; pinned by `intercept_inject_tests.rs`). Order:
   `egress.allow`, dial, upstream TLS within `limits.connect` (rustls with the session's trust
   roots, SNI = host, ALPN `http/1.1`, TLS 1.2 and 1.3; failure is `upstream-tls-failed` with
   no retry on another address), `200`, the client's TLS within `limits.head` (the host's
@@ -1552,9 +1551,9 @@ sallyport/
   requests ends the tunnel (`closed`). When the upstream connection ends, a response in flight is
   still delivered whole, then the tunnel closes (`closed`) without waiting for the client; a
   request that arrives after the upstream closed is not forwarded and not counted: `egress.close
-  upstream-closed`, then 502 (9a-2 review R1). A head that hyper refuses after the upstream ended
+  upstream-closed`, then 502 (from the 9a-2 review). A head that hyper refuses after the upstream ended
   (too large, garbled, or stalled once started) is still audited and ends the tunnel `limit` or
-  `refused`, as it would with the upstream up (R1 amended, 9a-2 RQ1).
+  `refused`, as it would with the upstream up (9a-2).
   - Request head rules, in order: (1) check as received — not `CONNECT`, HTTP/1.1, origin-form
     target only (absolute, authority and `*` forms are 400 `malformed`), exactly one `Host`,
     normalized like a CONNECT target and naming the CONNECT host (port omitted only when the
@@ -1568,17 +1567,17 @@ sallyport/
     `If-Range`, `Request-Range` (so an echoed secret cannot be fetched in pieces: decision 4),
     the client's framing headers and every client copy of each grant header of the host; (3)
     rebuild `Host` from the CONNECT authority; (4) once `egress.request` is written, set each of
-    the host's grant headers (built before the entry), last (Task 9a-3, D13, Q4). hyper's client sets
+    the host's grant headers (built before the entry), last (Task 9a-3). hyper's client sets
     the upstream framing itself; the proxy adds no `Via`, `Forwarded` or `X-Forwarded-*`. hyper's
     server resolves two framings before the proxy sees a head: with `Transfer-Encoding` and
     `Content-Length` it discards `Content-Length` and reads chunked; equal duplicate
-    `Content-Length` values merge; unequal or malformed ones it answers 400 itself (architect
-    Q51; such a request counts as chunked for the cap).
+    `Content-Length` values merge; unequal or malformed ones it answers 400 itself (such
+    a request counts as chunked for the cap).
   - Response rules: `101`, any `Upgrade`, a `Content-Encoding` other than exactly one
     `identity` in any case (a body the redaction cannot read is never forwarded; decision 1 as
-    relaxed by R1, architect Q10; an `identity` header is forwarded unchanged), or a
+    the maintainer relaxed it; an `identity` header is forwarded unchanged), or a
     `Transfer-Encoding` other than absent or one `chunked` is 502
-    `upstream-encoded` and the body is never forwarded (Q30); an unparsable head, a
+    `upstream-encoded` and the body is never forwarded; an unparsable head, a
     `Transfer-Encoding` beside a `Content-Length`, or a `Content-Length` other than one decimal
     value (two lines, or a list such as `6, 6`, which hyper's client accepts when the values agree)
     is 502 `upstream-malformed`, body never forwarded (9a-2 review R4). `Connection` and what it names, `Keep-Alive`, `Proxy-*`, `TE`,
@@ -1586,7 +1585,7 @@ sallyport/
     followed. Trailers are never forwarded in either direction. The client gets hyper's canonical
     reason phrase, never the upstream's.
   - Credentials and redaction (Tasks 9a-3 and 9b, `egress::inject`, `egress::redact`;
-    maintainer decisions 1–7, architect D1–D13, A1–A3). At launch, a session with grants reads
+    maintainer decisions 1–7). At launch, a session with grants reads
     the grants' values through the starter's `SecretSource` (production: `StoreFile`, the 0600
     store file `sally secrets` writes, read when each session starts, without the writers'
     lock; `secret-missing` stays the launcher's check behind validation; every other value is
@@ -1602,14 +1601,14 @@ sallyport/
     padded and unpadded); it has one constructor and
     `Interception::new` refuses leaves and credentials naming different hosts. Each request builds
     a sensitive `HeaderValue`; everything drops with the session's proxy. Every response on every
-    grant host is redacted with every secret of the session (D4): each header is scanned as the
+    grant host is redacted with every secret of the session: each header is scanned as the
     line hyper writes (`name: value`); a covered byte in the name or the `: ` refuses it
     (`upstream-echoed-secret`), otherwise the value is redacted in place. The body passes through
     the redactor outside the cap: every byte any occurrence covers (found in the original bytes)
     becomes the session's filler, the first of `* # ~ ^ | ! $ @` no form holds (a session where
     every one occurs is refused `secret-filler`), so lengths and framing never change and no form
-    survives (decisions 2 and 7 as ruled R2; architect Q6, Q7). The forms are sally-core's
-    `SessionForms`, built once and read in place (Q11). A form in a header name or its `: ` is
+    survives (decisions 2 and 7, the last read literally). The forms are sally-core's
+    `SessionForms`, built once and read in place. A form in a header name or its `: ` is
     also looked for in any ASCII case. The redactor holds back the last `longest form − 1` bytes
     until more arrive or the response completes (decision 3): a streamed response lags by that
     much; a cut or failed response drops them, wiped. Spliced hosts are never scanned (they never
@@ -1635,9 +1634,9 @@ sallyport/
     redaction. hyper's head timer is `limits.head` (10 s) for every wait for a head, so an
     intercepted tunnel's keep-alive idle is 10 s (accepted for v1; revisit in #64): it ends `idle-timeout` with no entry when no
     plaintext byte arrived since the handshake or the last response, and `egress.limit
-    head-timeout` (end `limit`) when a head had started (Q53). The 300 s idle limit applies only
+    head-timeout` (end `limit`) when a head had started. The 300 s idle limit applies only
     within an exchange (request body, response wait, response body).
-- **Session CA** (Task 9a-1, `egress::ca`; architect Q38). Made at launch for a session in proxy
+- **Session CA** (Task 9a-1, `egress::ca`). Made at launch for a session in proxy
   mode with at least one secret grant (`ca::wanted`, the same condition that sets the CA
   variables in the workspace argv). ECDSA P-256; `basicConstraints` CA:true, pathlen 0;
   `keyUsage` keyCertSign only; EKU serverAuth; critical `nameConstraints` permitting `dNSName` =
@@ -1653,7 +1652,7 @@ sallyport/
   harness directory never gets them. Pathlen 0 binds OpenSSL, GnuTLS and Go clients;
   rustls-webpki ignores a trust anchor's path length (name constraints still bind it;
   `docs/dev/PROBE_NOTES.md`, RT-SEC-10).
-- **Upstream trust roots** (Task 9a-1, `egress::roots`; architect Q31). Read per session at launch
+- **Upstream trust roots** (Task 9a-1, `egress::roots`). Read per session at launch
   from the first file that exists of `/etc/ssl/certs/ca-certificates.crt`,
   `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/cert.pem`,
   `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`; `SSL_CERT_FILE`/`SSL_CERT_DIR` are not
@@ -1706,7 +1705,7 @@ sallyport/
     error?, client}`; reasons `unknown-session`, `listing-failed`, `shutting-down`,
     `start-failed`, `stop-failed`. A `start-failed` carries `id` when an audit append of the
     start (a manifest entry or `session.start`), or that append's task, failed, and after a
-    launch task that was lost (Q98); not yet for a failed `agent.sock` bind or a container
+    launch task that was lost; not yet for a failed `agent.sock` bind or a container
     that exited early (#259).
   - `rpc.cancel` (actor `harness`): `{id}`, only for a cancel that matches an in-flight call,
     before its reply is suppressed.
@@ -1724,7 +1723,7 @@ sallyport/
     true, events, bytes, sha256, cut, peer_gone}` after a stream ends (a peer that is gone ends
     it at once); `{status: 502, reason:
     "backend-error"}` before a backend failure is answered.
-- **Approval rendering** (`approvals::render`; architect ruling Q21, Task 10): the broker builds
+- **Approval rendering** (`approvals::render`; Task 10): the broker builds
   the text from the action itself. Printable ASCII is shown as is except `\` (`\\`); every other
   ASCII byte is `\xNN` and every other character `\u{…}`, so controls, ESC/CSI/OSC, bidi and
   zero-width marks, combining marks and homoglyphs are all visible. Nothing is stripped or
@@ -1779,7 +1778,7 @@ sallyport/
     stop; `deny`): `{id, call, reason}` with `reason` `cancel`, `closed` or `session-stop`; `id`
     is null when the cancel or close came before the call reached the queue (it is kept until
     the call ends, so that call is never shown). The session's stop withdraws every pending
-    prompt before its `session.stop` (Q59), and from then on no call queues (`approval.deny
+    prompt before its `session.stop`, and from then on no call queues (`approval.deny
     session-stopping`). A wait dropped by teardown leaves the queue at once with no entry; since
     the stop withdraws first, that is only a crash's path. Only live calls (begun, not yet ended)
     keep a withdraw, so the harness cannot grow that state. Decisions of a session run one at
@@ -1795,8 +1794,8 @@ sallyport/
   - `approval.flood` (sallyd): `{max_pending}`, once per episode.
   - `tool.deny` (sallyd): action fields (or `{call, tool}` when no action could be built) and
     `code`; `session-stopping` for a call that reaches the tools once the session's stop has
-    begun (Q59).
-- **Tool events** (Task 11, #62; architect ruling Q34), at every `audit.level`; a failed append
+    begun.
+- **Tool events** (Task 11, #62), at every `audit.level`; a failed append
   runs nothing more and answers nothing:
   - `tool.run` (harness, `allow`), before the effect and before any blocking section: action
     fields, `approval` (the id, or null when the policy needed none); for files `mode`, and for a
@@ -1807,10 +1806,10 @@ sallyport/
     `start-timeout`, `session-stop`), `stdout`/`stderr` `{bytes, kept, sha256 (of the kept
     bytes), cut}`, and `error` (escaped, cut) when podman could not run. Never output or content.
     Each call's section from `tool.run`/`tool.read` to `tool.result` is a task of its own
-    counted by the session's stop (Q59): a caller that goes away loses neither the effect nor
+    counted by the session's stop: a caller that goes away loses neither the effect nor
     the entry. A `tool.run` with no `tool.result` before the session's `session.stop` happens
     only when that entry carries `in_flight > 0` (the result is not written: the seal refuses
-    it, and an oplog line names it; Q63) or a `session.crash` precedes it (Q67).
+    it, and an oplog line names it) or a `session.crash` precedes it.
   - `tool.read` (harness, `allow`), after the bytes are in the broker and before the reply:
     action fields, `mode`, and `offset`, `len`, `size`, `bytes`, `sha256` (`fs_read`) or
     `entries`, `truncated`, `sha256` of the listing (`fs_list`), or `code`. Stricter than §4.3's
@@ -1855,7 +1854,7 @@ sallyport/
   sandbox-chosen text today, and a manifest a session wrote reaches `sallyd` only after the
   CLI's own validation and the user's consent). The entry
   declares it beside its args (`NewEntry::text`, `texts` and `pieces`; sally-core
-  `audit::declared`, architect Q276, Q288, Q290, Q291), raw, with a style from sally-core
+  `audit::declared`), raw, with a style from sally-core
   `text::Style`: `Hex` and `HexCounted` (a byte cap, `\xNN` for everything outside printable
   ASCII and for `\` and `"`), `Text` (the shared escape, the cap on its escaped length) or
   `Plain` (a character-boundary cut, unescaped). One text, a list of texts (`argument_keys`,
@@ -1868,22 +1867,22 @@ sallyport/
   then redacts the whole args as before; the writer and every test sink obtain args from
   `resolved` and nothing else. So no cut or escape can split or rewrite a form of any live
   session's secret, whichever session's entry holds it (RT-SEC-15). An egress builder also
-  declares its text masked with its own session's forms (`authority::own_masked`, Q253), the
+  declares its text masked with its own session's forms (`authority::own_masked`), the
   pass that keeps a late entry masked after the release (below): the passes run in sequence,
   the session's own first. `target_bytes` is the raw length and `target_cut` says whether the
   masked text was cut; the method is masked, then cut to 256 bytes, and the entry does not say
-  it was cut (Q256). Text a builder puts in plain args uncut and unescaped (an `egress.allow`
-  host, lower-cased only, Q289) needs no declaration: the writer's whole-args pass masks it.
+  it was cut. Text a builder puts in plain args uncut and unescaped (an `egress.allow`
+  host, lower-cased only) needs no declaration: the writer's whole-args pass masks it.
   A panic payload, and a failed podman command's stderr, is held whole up to 64 KiB or
-  withheld whole, never cut before the logs mask it (Q293, Q295). A path the launch scan names
-  in a refusal is shown raw, never Debug-escaped (Q303); a detail in the plain style escapes
+  withheld whole, never cut before the logs mask it. A path the launch scan names
+  in a refusal is shown raw, never Debug-escaped; a detail in the plain style escapes
   nothing itself, so it can hold DEL, C1 controls and bidi overrides that the audit line's
   JSON encoding leaves as they are: a viewer of the audit escapes them for display. A failed
   task join is a
-  daemon-chosen constant (`crash::join_text`, Q297): tokio's own text escapes the panic
+  daemon-chosen constant (`crash::join_text`): tokio's own text escapes the panic
   message, so the payload is only in the oplog's panic line. The operational log masks a value
   before it escapes and caps it; its callers pass values raw. The work under the writer's lock
-  for one entry is bounded by the largest declared text (Q298, Q306): an `llm.deny` field, a
+  for one entry is bounded by the largest declared text: an `llm.deny` field, a
   refused key's path, under `llm::body::MAX_BODY` (4 MiB raw), masked whole and then cut at 64
   bytes; it costs one mask per refused request, at most the LLM server's rate per session
   (`llm::server::RATE`, 5 per second, burst 10, taken before any refusal), measured at 0.05 s
@@ -1896,18 +1895,18 @@ sallyport/
   value under 16 bytes is stored and reported short (`SHORT_SECRET_BYTES`: its base64 forms are
   few or none); `sally secrets set` warns about it (Task 12).
   The audit log and the operational log redact every live session's forms (#85,
-  `sallyd::session::secrets`, Q219, Q220). A session's forms enter both redactors when its
+  `sallyd::session::secrets`). A session's forms enter both redactors when its
   egress has loaded them, before `net.sock` is bound or a container exists. They leave after
   the session's last entry: `sandbox.refuse` for a refused launch, `session.closed` (§5.4) for
   a session. A value two live sessions share stays redacted until both have left. A stored
-  value no live session is granted is in neither redactor (Q275): keeping every stored value
+  value no live session is granted is in neither redactor (by design): keeping every stored value
   resident would need a second store loader. Revisit this if any new path lets a store value
   reach a sandbox other than the user's own mount or an upstream echo. The egress
   sink of a proxy session with secret grants (interception) also redacts each of its entries
   with that session's own forms, read from its `Redaction` (the patterns `own_masked` masks
-  with), masking its declared texts uncut, before the writer sees it (`SessionRedacted`, Q249, Q278). So an egress entry that
+  with), masking its declared texts uncut, before the writer sees it (`SessionRedacted`). So an egress entry that
   lands after the release (§5.4: an aborted or detached append, #156, #72) is redacted exactly
-  as a live session's entry is: forms only (Q253). Residual: a launch or start task that
+  as a live session's entry is: forms only. Residual: a launch or start task that
   panics after registering never releases its forms, so they stay redacted, and in memory,
   until `sallyd` exits (TODO(#113)).
 - **Tauri bridge**: Rust side exposes one command `rpc(method: String, params: Value)` that
