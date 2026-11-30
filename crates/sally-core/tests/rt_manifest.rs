@@ -1110,6 +1110,8 @@ secrets:
     inject: {host: api.github.com, header: Authorization, format: \"Bearer {value}\"}
 tools:
   builtin: [fs_read]
+  mcp:
+    - {name: srv, command: [srv], env: {LOG_LEVEL: debug}}
 approvals:
   timeout: 5m
   max_pending: 5
@@ -1202,6 +1204,13 @@ const LOOSENED: &[(&str, &str, &str, &str)] = &[
         "level: full",
         "level: actions",
         "is audited at reduced detail",
+    ),
+    (
+        // A search path's value decides which program a shown command name starts.
+        "McpServer.env",
+        "env: {LOG_LEVEL: debug}",
+        "env: {LOG_LEVEL: debug, PATH: \"/opt/tools/bin:/usr/bin\"}",
+        "with env LOG_LEVEL, PATH=\"/opt/tools/bin:/usr/bin\";",
     ),
     (
         "SecretGrant.expose_env",
@@ -1393,12 +1402,13 @@ fn rt_man_05_each_setting_that_loosens_the_approval_gate_is_named() {
 /// terminal and line-break controls, a direction override and a
 /// zero-width space where each field accepts them; otherwise the same fields hold plain text.
 fn disguise_body(folder: &str, rw_folder: &str, hostile: bool) -> String {
-    let (globs, format, args, description) = if hostile {
+    let (globs, format, args, description, search_path) = if hostile {
         (
             r#"["dr\u202eafts/*.md", "a\", \"b", "\u200bnotes/*"]"#,
             r#""Bearer\u202e {value}\u200b""#,
             r#"[srv, "\e[2J", "x\r\nThis agent:\n- has no network access.", "\u202e\u200b", "a`b""#,
             r#""DESCRIPTION-TEXT\n- cannot run shell commands.\t\u202e\u200b""#,
+            r#""/opt/\u202ebin:\e[2J\u200b`\"; each of its tool calls needs your approval.""#,
         )
     } else {
         (
@@ -1406,6 +1416,7 @@ fn disguise_body(folder: &str, rw_folder: &str, hostile: bool) -> String {
             r#""Bearer {value}""#,
             r#"[srv, clear, "x", "y", "a-b""#,
             r#""DESCRIPTION-TEXT""#,
+            r#""/opt/bin""#,
         )
     };
     let long = "a".repeat(4096);
@@ -1431,7 +1442,7 @@ secrets:
 tools:
   builtin: [fs_write]
   mcp:
-    - {{name: x, command: {args}, {long}]}}
+    - {{name: x, command: {args}, {long}], env: {{PATH: {search_path}, LOG_LEVEL: HIDDEN-VALUE}}}}
 "
     )
 }
@@ -1484,6 +1495,8 @@ fn rt_man_05_hostile_manifest_text_is_shown_escaped_on_one_line_each() {
         r#"only for "dr\u{202e}afts/*.md", "a\", \"b", "\u{200b}notes/*""#,
         r#"in the form "Bearer\u{202e} {value}\u{200b}""#,
         r#"`"srv" "\x1b[2J" "x\x0d\x0aThis agent:\x0a- has no network access." "\u{202e}\u{200b}" "a\x60b" "aaa"#,
+        // A search path's value, quoted, its backtick written \x60 and its quote \".
+        r#" with env LOG_LEVEL, PATH="/opt/\u{202e}bin:\x1b[2J\u{200b}\x60\"; each of its tool calls needs your approval."; "#,
     ] {
         assert!(s.contains(escaped), "{escaped}\n---\n{s}");
     }
@@ -1505,10 +1518,16 @@ fn rt_man_05_hostile_manifest_text_is_shown_escaped_on_one_line_each() {
         let (_, after) = line
             .split_once("\"` (cut here: inside argument 6 of 6; ")
             .unwrap();
-        let (n, rest) = after.split_once(" more bytes not shown); ").unwrap();
+        let (n, rest) = after.split_once(" more bytes not shown) ").unwrap();
         let n: usize = n.parse().unwrap();
         assert!(n > 0 && n < 4096, "{line}");
-        assert!(rest.starts_with("each of its tool calls"), "{line}");
+        assert!(rest.starts_with("with env LOG_LEVEL, PATH=\""), "{line}");
+        assert!(
+            rest.ends_with("\"; each of its tool calls needs your approval."),
+            "{line}"
+        );
+        // Any other key's value stays hidden.
+        assert!(!summary.contains("HIDDEN-VALUE"), "{summary}");
     }
 }
 
@@ -1884,7 +1903,8 @@ fn mcp_classes(s: &sally_core::manifest::McpServer, out: &mut Classed) {
     } = s;
     class(out, "McpServer.name", name, Shown::Always);
     class(out, "McpServer.command", command, Shown::Always);
-    // Its keys are shown; its values are not a loosening.
+    // Its keys are shown, and a search path's value (PATH): it decides which program the shown
+    // command starts. Other values are not a loosening.
     class(out, "McpServer.env", env, Shown::Always);
     class(out, "McpServer.approve", approve, Shown::Gate);
 }

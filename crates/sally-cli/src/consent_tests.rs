@@ -211,6 +211,17 @@ fn a_refused_character_in_any_quoted_field_withholds_the_block() {
             "{tag}: {dirty:?}"
         );
     }
+    // A search path's value is shown, so a direction mark in it refuses the block; the same mark
+    // in a value that is not shown does not.
+    let mcp_env = |env: &str| {
+        validated(&format!(
+            "tools:\n  mcp:\n    - {{name: x, command: [srv], env: {env}}}\n"
+        ))
+    };
+    assert!(block(&mcp_env("{PATH: /usr/bin}")).is_ok());
+    let dirty = block(&mcp_env("{PATH: \"/usr/\\u202ebin\"}")).unwrap_err();
+    assert!(dirty.contains("it holds \\u{202e}:"), "{dirty}");
+    assert!(block(&mcp_env("{LOG_LEVEL: \"a\\u202eb\"}")).is_ok());
 }
 
 /// A line that fails the clean-check withholds the block and is named, escaped: the first one.

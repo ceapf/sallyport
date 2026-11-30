@@ -38,6 +38,14 @@ const UNPROTECTED_HOST_FILES: &str = "Makefile, package.json scripts, .vscode/ta
 /// Longest rendering of an MCP server's command in the summary: bytes of the escaped, quoted
 /// arguments between the backticks (RT-MAN-05).
 const MAX_COMMAND_SHOWN: usize = 200;
+/// Longest rendering of a shown MCP env value: bytes of the escaped value and its quotes.
+const MAX_ENV_VALUE_SHOWN: usize = 200;
+/// MCP env keys whose value the summary shows: each sets a search path, so its value decides
+/// which program a shown command name starts or which libraries it loads (RT-MAN-05). The `LD_`
+/// keys never reach a summary (the validator refuses every `LD_` key, as
+/// `mcp_env_cannot_change_code_loading_or_tls` pins); they stay listed as a second layer.
+// TODO(#380): other search-path keys the validator accepts keep their values hidden.
+const SEARCH_PATH_KEYS: [&str; 3] = ["PATH", "LD_LIBRARY_PATH", "LD_PRELOAD"];
 
 /// An optional `[data-can-leave]` line, an optional `[direct-write]` line (any `rw` mount; the
 /// second line when both are present), then `This agent:` and one line per capability, each
@@ -357,7 +365,7 @@ fn mcp_line(m: &Manifest, s: &McpServer) -> String {
     let env = if s.env.is_empty() {
         String::new()
     } else {
-        let keys: Vec<String> = s.env.keys().map(|k| bare(k)).collect();
+        let keys: Vec<String> = s.env.iter().map(|(k, v)| env_entry(k, v)).collect();
         format!(" with env {}", keys.join(", "))
     };
     let calls = match s.approve {
@@ -372,6 +380,30 @@ fn mcp_line(m: &Manifest, s: &McpServer) -> String {
          `{cmd}`{marker}{env}; {calls}.",
         bare(&s.name)
     )
+}
+
+/// Whether the summary shows `key`'s value ([`SEARCH_PATH_KEYS`], matched case-sensitively).
+fn shows_value(key: &str) -> bool {
+    SEARCH_PATH_KEYS.contains(&key)
+}
+
+/// An MCP env key as the summary names it: bare, or for a search path `KEY="value"`, the value
+/// quoted as a command argument is (a backtick written `\x60`, so it cannot close the command's
+/// code span), within [`MAX_ENV_VALUE_SHOWN`] bytes, a cut marked after the closing quote
+/// (RT-MAN-05). Every other value stays hidden.
+fn env_entry(key: &str, value: &str) -> String {
+    if !shows_value(key) {
+        return bare(key);
+    }
+    let (shown, cut) =
+        text::quoted_args_capped(std::slice::from_ref(&value.to_owned()), MAX_ENV_VALUE_SHOWN);
+    let marker = cut.map_or_else(String::new, |c| {
+        format!(
+            " (cut here: inside the value; {} more bytes not shown)",
+            c.bytes
+        )
+    });
+    format!("{}={shown}{marker}", bare(key))
 }
 
 /// `approvals` settings that differ from their defaults, in either direction (RT-MAN-05).
@@ -436,4 +468,19 @@ fn runtime_lines(m: &Manifest) -> Vec<String> {
         ));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shows_value;
+
+    #[test]
+    fn only_the_search_path_keys_show_their_value() {
+        for key in ["PATH", "LD_LIBRARY_PATH", "LD_PRELOAD"] {
+            assert!(shows_value(key), "{key}");
+        }
+        for key in ["path", "PATH2", "MYPATH", "LD_PRELOAD_X", "LOG_LEVEL", ""] {
+            assert!(!shows_value(key), "{key}");
+        }
+    }
 }

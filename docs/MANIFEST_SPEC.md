@@ -400,8 +400,8 @@ loads code, finds sockets or verifies TLS, and Sallyport sets the relevant ones 
 (`invalid-value`).
 
 A server's `command` runs at launch, without approval, inside the workspace (its mounts and
-egress); only its tool calls are gated by `approve`. `summary()` therefore shows the command and
-its env keys. Each argument is written between double quotes, escaped to printable ASCII (`"` as
+egress); only its tool calls are gated by `approve`. `summary()` therefore shows the command,
+its env keys and a search path's value. Each argument is written between double quotes, escaped to printable ASCII (`"` as
 `\"`, a backtick as `\x60`, so no argument closes the code span), and the arguments are joined by
 one space inside backticks. At most 200 bytes of that text are shown, built left to right and
 never cut inside an escape; an argument starts only when its quotes and its first escape fit, and
@@ -410,7 +410,11 @@ a cut argument keeps its closing quote. A cut is marked after the closing backti
 ` (cut here: before argument K of N; B more bytes not shown)` when the arguments before `K` are
 whole and `K` did not start. `K` counts from 1, `N` is the number of arguments, and `B` counts the
 argument bytes not shown (at least 1 after `inside`; 0 is possible after `before`, for empty
-arguments). Env values are not shown.
+arguments). Env keys follow in key order. The value of a key that sets a search path (`PATH`,
+`LD_LIBRARY_PATH`, `LD_PRELOAD`; the `LD_` keys are refused anyway) is shown as `KEY="value"`,
+quoted and escaped as an argument is, within its own 200 bytes, a cut marked after the closing
+quote as ` (cut here: inside the value; B more bytes not shown)`: it decides which program the
+shown command starts. Other env values are not shown (#380 lists the other search-path keys).
 
 `summary()` escapes every string it takes from the manifest or the host to printable ASCII (the
 alphabet of `sally_core::text`: `\\`, `\xNN` for controls and bytes that are not UTF-8,
