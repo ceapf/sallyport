@@ -9,7 +9,8 @@
 //! Invariants: never panics; the verdict does not depend on how the bytes are cut into reads
 //! (whole, in two pieces at a point the input picks, and one byte at a time for short inputs);
 //! a pass is for one host only (the same bytes never pass for two different hosts); a built
-//! hello naming the host passes; at most `MAX_HELLO` bytes are ever judged, so bytes past it
+//! hello naming the host passes, and a built hello passes only when its name, as rustls reads
+//! it (lower-cased, one trailing dot dropped), is the host; at most `MAX_HELLO` bytes are ever judged, so bytes past it
 //! change nothing.
 #![no_main]
 #![forbid(unsafe_code)]
@@ -69,14 +70,18 @@ fuzz_target!(|input: &[u8]| {
     let Some((&mode, rest)) = input.split_first() else {
         return;
     };
-    let data = if mode % 2 == 1 {
-        rest.to_vec()
-    } else {
-        built_hello(rest.get(..rest.len().min(1024)).unwrap_or_default())
-    };
+    let built = mode % 2 == 0;
+    let name = rest.get(..rest.len().min(1024)).unwrap_or_default();
+    let data = if built { built_hello(name) } else { rest.to_vec() };
     let whole = check(&data, HOST);
-    if mode % 2 == 0 && rest == HOST.as_bytes() {
+    if built && rest == HOST.as_bytes() {
         assert_eq!(whole, Verdict::Pass, "a well-formed hello naming the host: {data:02x?}");
+    }
+    if built && whole == Verdict::Pass {
+        // The name as rustls reads it: ASCII lower-cased, one trailing dot dropped.
+        let lower = name.to_ascii_lowercase();
+        let read = lower.strip_suffix(b".").unwrap_or(&lower);
+        assert_eq!(read, HOST.as_bytes(), "a hello passed for another name: {name:02x?}");
     }
     let cut = usize::from(mode) * data.len() / 256;
     let (a, b) = data.split_at(cut.min(data.len()));
