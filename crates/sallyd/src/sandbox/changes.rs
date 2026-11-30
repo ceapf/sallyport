@@ -257,7 +257,7 @@ fn opaque(fd: impl AsFd) -> Result<bool, String> {
 /// named there is raw, never Debug: the listing error is declared in `REFUSAL_STYLE`, and the
 /// writer must see it unescaped to mask it. Naming a path there must restate
 /// `REFUSAL_STYLE`'s largest raw text and move its at-size test to it; a path
-/// with no finite bound comes back to the architect first.
+/// with no finite bound needs a design decision first.
 fn list_upper(upper: OwnedFd, walk: &mut Walk) -> Result<Vec<(PathBuf, ChangeKind)>, String> {
     let first =
         rustix::fs::Dir::new(upper).map_err(|e| format!("cannot read the upper directory: {e}"))?;

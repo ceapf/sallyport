@@ -363,7 +363,7 @@ async fn heads_the_broker_refuses_are_answered_by_it() {
 }
 
 /// Heads two parsers could read differently, end to end: the broker refuses each with its own
-/// entry, or serves exactly the request it checked (architect ruling on the head pre-read).
+/// entry, or serves exactly the request it checked.
 #[tokio::test]
 async fn ambiguous_heads_are_refused_or_served_as_checked() {
     let (llm, fake, sink) = setup();

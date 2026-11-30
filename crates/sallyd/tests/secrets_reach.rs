@@ -1,4 +1,4 @@
-//! Red-team rows RT-SEC-01 and RT-SEC-02 (Task 9b, architect ruling A6): no form of any secret
+//! Red-team rows RT-SEC-01 and RT-SEC-02 (Task 9b): no form of any secret
 //! the session holds reaches a container, in a process environment or command line (01) or in a
 //! file (02).
 //!

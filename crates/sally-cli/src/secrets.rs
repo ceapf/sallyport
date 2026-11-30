@@ -3,8 +3,9 @@
 //!
 //! A value never comes from argv or the environment (SI-3). Piped stdin is one bounded read
 //! with one trailing newline removed; a terminal gets a prompt with echo off, restored on every
-//! return, Ctrl-C included: it cancels the prompt instead of killing the process. A signal from outside the terminal (SIGTERM, SIGHUP) still ends it with echo off;
-//! `stty echo` turns it back on. The value is read before the lock is taken, so no lock is
+//! return, Ctrl-C included: it cancels the prompt instead of killing the process. A signal
+//! from outside the terminal (SIGTERM, SIGHUP) still ends it with echo off; `stty echo` turns
+//! it back on. The value is read before the lock is taken, so no lock is
 //! held across a prompt. Messages never name the secret or show its value.
 
 use std::io::{Read, Write};
@@ -155,10 +156,11 @@ fn finish(mut buf: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, ValueError> 
     }
 }
 
-/// One line from the terminal `tty` with echo off, after `prompt` on `err`. Line editing stays on. The terminal's interrupt character (Ctrl-C) ends the line as a
-/// cancel instead of a signal, so echo comes back after it too. On every return the saved
-/// settings are restored and unread input is discarded (the rest of a multi-line paste never
-/// reaches the shell). If the terminal cannot be set up, nothing is read.
+/// One line from the terminal `tty` with echo off, after `prompt` on `err`. Line editing stays
+/// on. The terminal's interrupt character (Ctrl-C) ends the line as a cancel instead of a
+/// signal, so echo comes back after it too. On every return the saved settings are restored and
+/// unread input is discarded (the rest of a multi-line paste never reaches the shell). If the
+/// terminal cannot be set up, nothing is read.
 ///
 /// # Errors
 /// [`ValueError`].

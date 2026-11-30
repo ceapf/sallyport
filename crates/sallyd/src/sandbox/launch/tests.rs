@@ -156,8 +156,8 @@ fn a_listener_failure_has_its_own_reason() {
     assert!(e.to_string().starts_with("network: net.sock: "), "{e}");
 }
 
-/// Task 9a-3 (architect D7): each refusal of a session's credentials names its cause; a
-/// malformed `{basic}` grant is a `secret-grant` like any other (Task 9b, ruling A3).
+/// Task 9a-3: each refusal of a session's credentials names its cause; a malformed `{basic}`
+/// grant is a `secret-grant` like any other (Task 9b).
 #[test]
 fn a_missing_secret_and_an_unreadable_store_have_their_own_reasons() {
     use crate::egress::inject::CredentialsError;

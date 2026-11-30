@@ -1,6 +1,7 @@
-//! The names in the secrets store, as the manifest validator's `SecretCatalog` (#99). `sallyd` (each `sessions.create`) and the CLI (`manifest validate|summary`) build one
-//! per validation over the same path, so their verdicts agree and a `sally secrets set|rm`
-//! counts from the next validation on: nothing is cached across validations.
+//! The names in the secrets store, as the manifest validator's `SecretCatalog` (#99). `sallyd`
+//! (each `sessions.create`) and the CLI (`manifest validate|summary`) build one per validation
+//! over the same path, so their verdicts agree and a `sally secrets set|rm` counts from the next
+//! validation on: nothing is cached across validations.
 //!
 //! The store is opened lazily, on the first lookup, and at most once: a manifest that names no
 //! secret never opens it. Only the names are kept; the values are dropped (wiped) as soon as the

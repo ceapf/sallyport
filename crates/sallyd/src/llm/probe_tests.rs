@@ -160,7 +160,7 @@ async fn half_close_decides_whether_a_half_closed_peer_is_served() {
     assert!(finished);
 }
 
-/// The architect's condition on the head pre-read: the broker decides on its one parse, and hyper
+/// The condition on the head pre-read: the broker decides on its one parse, and hyper
 /// never reads a head the broker accepted as some other request. Heads two parsers could read
 /// differently: the broker either refuses each, or accepts it exactly as hyper reads it.
 #[tokio::test]

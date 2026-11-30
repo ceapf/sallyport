@@ -445,7 +445,7 @@ impl<B: Backend> Server for Llm<B> {
 /// Whether hyper read the request the broker checked: the same method, request-target and
 /// version, no `Transfer-Encoding`, and the same body length. Every allow or deny decision is
 /// made on the broker's parse ([`head::parse`]); hyper only serves it, so a request it reads any
-/// other way is closed unanswered (architect ruling on the head pre-read).
+/// other way is closed unanswered.
 pub(super) fn agrees<B: hyper::body::Body>(h: &Head, req: &hyper::Request<B>) -> bool {
     let headers = req.headers();
     let lengths = headers

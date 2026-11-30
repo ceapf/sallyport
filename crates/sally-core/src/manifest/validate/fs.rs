@@ -194,11 +194,12 @@ fn is_git_dir(dir: &Path) -> bool {
         && kind("refs").is_some_and(|m| m.is_dir())
 }
 
-/// The syntax of an `approve` glob (MANIFEST_SPEC §1 Mount, "Glob syntax"): relative to the mount root, never climbing out of it, and only `*`, `?` and whole-segment
-/// `**` as wildcards. Anything a user could read as another wildcard (classes, braces, escapes,
-/// negation) or as a directory shorthand (empty or `.` segments, a trailing `/`) is refused: the
-/// matcher would take it literally and silently ask less than the user meant. The broker's matcher
-/// uses this same check and treats a glob it refuses as `**`.
+/// The syntax of an `approve` glob (MANIFEST_SPEC §1 Mount, "Glob syntax"): relative to the
+/// mount root, never climbing out of it, and only `*`, `?` and whole-segment `**` as wildcards.
+/// Anything a user could read as another wildcard (classes, braces, escapes, negation) or as a
+/// directory shorthand (empty or `.` segments, a trailing `/`) is refused: the matcher would take
+/// it literally and silently ask less than the user meant. The broker's matcher uses this same
+/// check and treats a glob it refuses as `**`.
 ///
 /// # Errors
 /// What is wrong with `g`, for the diagnostic.

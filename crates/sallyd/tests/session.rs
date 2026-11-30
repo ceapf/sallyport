@@ -153,8 +153,8 @@ async fn until(what: &str, limit: Duration, mut f: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// The start order: `sandbox.launch` and `session.start` are written before `agent.sock` exists; the
-/// socket is 0600; a requested stop writes one `session.stop` before `sandbox.stop` and removes
+/// The start order: `sandbox.launch` and `session.start` are written before `agent.sock` exists;
+/// the socket is 0600; a requested stop writes one `session.stop` before `sandbox.stop` and removes
 /// the container.
 #[test]
 fn a_session_starts_in_order_and_stops_once_on_request() {
@@ -718,7 +718,7 @@ fn rt_ag_08_a_foreign_session_id_reaches_only_its_own_session() {
     });
 }
 
-/// #103 (architect ruling on #75 part 2): production hands each session's tools its own proxy's
+/// #103 (from #75 part 2): production hands each session's tools its own proxy's
 /// connector. (a) A proxy-mode session granting `fetch` lists it; (b) a GET through `agent.sock`
 /// reaches the fixture's TLS upstream, and the proxy's one `egress.allow` carries the fetch's
 /// `origin` and this session's id; a body over the session's `max_request_bytes` (1 KiB, below
@@ -1185,13 +1185,13 @@ fn rt_ag_15_a_call_during_the_stop_is_denied_before_anything_runs() {
     });
 }
 
-/// The seal with `in_flight > 0`, and a crash during the drain. A write whose `tool.run` append is still
-/// running past the drain keeps the operation in flight: `session.stop {in_flight: 1}` follows
-/// that `tool.run`, the stop answers failed, the write aborts without touching the file, and its
-/// `tool.result` is refused by the seal (an oplog line names it). A session task that panics
-/// during this request stop is audited `session.crash` before `session.stop`, whose reason stays
-/// `request`. Nothing agent-originated follows `session.stop`; the supervisor then removes the
-/// container by itself.
+/// The seal with `in_flight > 0`, and a crash during the drain. A write whose `tool.run` append
+/// is still running past the drain keeps the operation in flight: `session.stop {in_flight: 1}`
+/// follows that `tool.run`, the stop answers failed, the write aborts without touching the file,
+/// and its `tool.result` is refused by the seal (an oplog line names it). A session task that
+/// panics during this request stop is audited `session.crash` before `session.stop`, whose reason
+/// stays `request`. Nothing agent-originated follows `session.stop`; the supervisor then removes
+/// the container by itself.
 #[test]
 fn rt_ag_15_an_operation_past_the_drain_and_a_panic_during_the_stop_end_before_session_stop() {
     rt().block_on(async {

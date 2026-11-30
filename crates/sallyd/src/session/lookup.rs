@@ -54,7 +54,7 @@ pub(crate) fn session_resolver(lookup: &Lookup) -> SystemResolver {
 
 /// The production starter: system resolver, plain TCP, `/proc` host addresses, the default
 /// trust-root files and the named secrets source, with a fresh per-session resolver for every
-/// session. No `Default`: the secrets source is always named (architect D7).
+/// session. No `Default`: the secrets source is always named.
 #[derive(Clone)]
 pub struct SharedEgress {
     lookup: Lookup,

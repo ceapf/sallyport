@@ -262,7 +262,7 @@ async fn rt_drv_06_a_driver_that_closes_mid_step_drops_the_step_and_leaves_the_s
 }
 
 /// A driver that shuts its write side after the drive is a closed driver: the step is dropped
-/// unanswered and the seat is gone (architect ruling on the H1 fix: half-close fails closed).
+/// unanswered and the seat is gone: a half-close fails closed.
 #[tokio::test]
 async fn rt_drv_06_a_driver_that_half_closes_mid_step_is_a_closed_driver() {
     let f = fx("drive-half");

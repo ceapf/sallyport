@@ -44,7 +44,8 @@ pub struct SandboxConfig {
     pub runtime_path: Option<PathBuf>,
     /// Absolute path of the `podman` binary, checked like the runtime (root or the user, #11).
     /// `None` = `podman` in `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin` (in that order; the first
-    /// that exists), which must be owned by root, with every directory above it (R1). `sallyd`'s `PATH` is never consulted. Resolved once, at startup.
+    /// that exists), which must be owned by root, with every directory above it (R1). `sallyd`'s
+    /// `PATH` is never consulted. Resolved once, at startup.
     pub podman_path: Option<PathBuf>,
 }
 

@@ -4,7 +4,7 @@
 //! manifest is not covered: a non-ASCII value still escapes (#130).
 //!
 //! A scan of every product line of the manifest module (with its control) plus the shipped
-//! examples holds that rule, with two rules that close the scanner's silent holes: a
+//! examples checks that rule, with two rules that close the scanner's silent holes: a
 //! non-ASCII escape (`\u{..}` above 7f, `\x80` to `\xff`) on a product line is found like the
 //! character itself, and a `#[cfg(test)]` followed by anything but an inline `mod <name> {`
 //! fails the scan, since the cut at it could hide product code; so does a test module that is

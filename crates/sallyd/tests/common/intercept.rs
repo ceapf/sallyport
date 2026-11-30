@@ -189,7 +189,7 @@ fn decoded_body(resp: &str) -> String {
 }
 
 /// Every string, object key and number in `v`, as text: what a search of an entry must cover
-/// whatever JSON escaping its serialization applies (architect ruling A5 condition 3).
+/// whatever JSON escaping its serialization applies.
 fn texts(v: &serde_json::Value, out: &mut Vec<String>) {
     match v {
         serde_json::Value::String(s) => out.push(s.clone()),

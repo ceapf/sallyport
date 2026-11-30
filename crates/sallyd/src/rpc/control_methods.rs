@@ -69,7 +69,8 @@ pub trait SessionSet: Clone + Send + Sync + 'static {
     fn list(&self) -> Vec<SessionInfo>;
     /// Session `id`'s line mode.
     fn line(&self, id: &str) -> Option<Arc<Line<Self::Exec>>>;
-    /// Stops session `id` because the connection it was bound to closed: reason `disconnect`; `None`: no such session (already stopped).
+    /// Stops session `id` because the connection it was bound to closed: reason `disconnect`;
+    /// `None`: no such session (already stopped).
     fn stop_disconnected(&self, id: &str) -> impl Future<Output = Option<StopOutcome>> + Send;
     /// Session `id`'s approvals desk.
     fn desk(&self, id: &str) -> Option<Desk>;

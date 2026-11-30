@@ -1483,8 +1483,8 @@ impl crate::egress::local::Connector for Stall {
     }
 }
 
-/// The stop, for fetch (from a security re-review, #75 part 2): a fetch in flight when the stop comes
-/// ends at once, inside the drain: `tool.result` `killed: session-stop`, the reply
+/// A stop during a fetch (from a security re-review, #75 part 2): a fetch in flight when the
+/// stop comes ends at once, inside the drain: `tool.result` `killed: session-stop`, the reply
 /// `session-stopping`, and its connection is dropped (the proxy's side reads its end).
 #[tokio::test]
 async fn a_fetch_in_flight_at_the_stop_ends_killed_inside_the_drain() {

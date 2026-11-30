@@ -15,7 +15,8 @@
 //!   known or under `MIN_COLUMNS` columns, the prompt can only be denied.
 //! - The terminal closing (end of input) or failing, its typed-ahead input included when it
 //!   cannot be discarded, denies the prompt on screen, and `sally` exits non-zero.
-//! - The connection ending (sallyd stopped, or dropped this approver for falling behind) is told in one line, and `sally` exits non-zero: the prompts still pending are denied.
+//! - The connection ending (sallyd stopped, or dropped this approver for falling behind) is
+//!   told in one line, and `sally` exits non-zero: the prompts still pending are denied.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, Write};

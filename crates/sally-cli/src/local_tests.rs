@@ -148,7 +148,7 @@ fn a_secret_grant_needs_the_name_in_the_store() {
     assert!(err.contains("[secret-missing]"), "{err}");
     assert!(err.contains("sally secrets set \"GH\""), "{err}");
     store_gh(&s);
-    // Its `[data-can-leave]` warning is plain ASCII, so the run is clean (0).
+    // The manifest's `[data-can-leave]` warning is plain ASCII, so the run is clean (0).
     let (code, out, err) = run(|o| manifest_validate(&m, files(&s.store(), &s.config()), o));
     assert_eq!((code, err.as_str()), (EXIT_OK, ""), "{out}");
     assert!(
