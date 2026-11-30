@@ -495,6 +495,13 @@ pub struct Lx {
     /// panic on the launch task.
     #[allow(dead_code)] // Only the unwound-launch tests switch it on.
     pub starter: Arc<super::egress::Starter>,
+    /// The launcher's spawner: every launch task, and a switch that ends the next one at a
+    /// chosen step ([`super::steps::Steps::arm_next`]).
+    #[allow(dead_code)] // Only the lost-launch tests arm it.
+    pub steps: Arc<super::steps::Steps>,
+    /// The launcher's live sessions, for a test that reads whether one still holds its claim.
+    #[allow(dead_code)] // Only the lost-launch tests read it.
+    pub sessions: Arc<Sessions>,
     /// The launcher's live secrets, and the last redactor they swapped in. The test sink
     /// ([`Events`]) never applies it, so no red-team row is passed by a redaction it does not
     /// name.
@@ -684,18 +691,20 @@ impl Lx {
             Arc::new(oplog.clone()) as Arc<dyn sallyd::session::secrets::RedactorTarget>,
         ]));
         let (crash, crashes) = sallyd::daemon::crash::CrashReporter::channel();
+        // Well past what the test sessions need; the budget and the session limit are
+        // unit-tested in `overlap.rs`.
+        let sessions = Arc::new(Sessions::new(
+            1 << 20,
+            sallyd::sandbox::budget::MAX_LIVE_SESSIONS,
+        ));
+        let steps = super::steps::steps();
         let launcher = Launcher::new(LauncherParts {
             podman: podman.clone(),
             runtime: runtime.clone(),
             ids: ids(),
             xdg_runtime_dir: xdg.clone(),
             data_dir: f.root.join("home/.local/share/sallyport"),
-            // Well past what the test sessions need; the budget and the session limit are
-            // unit-tested in `overlap.rs`.
-            sessions: Arc::new(Sessions::new(
-                1 << 20,
-                sallyd::sandbox::budget::MAX_LIVE_SESSIONS,
-            )),
+            sessions: Arc::clone(&sessions),
             audit: events.clone(),
             limits: ScanLimits::default(),
             disk_floor: floor,
@@ -707,6 +716,7 @@ impl Lx {
             installation: installation.clone(),
             crash,
             cleanup,
+            spawner: steps.clone(),
         });
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -719,6 +729,8 @@ impl Lx {
             xdg,
             egress,
             starter,
+            steps,
+            sessions,
             redactors,
             redacted,
             oplog,

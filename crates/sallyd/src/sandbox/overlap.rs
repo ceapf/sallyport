@@ -607,4 +607,29 @@ mod tests {
         ));
         assert_eq!(s.reserve("a", vec![], 10), Ok(()));
     }
+
+    /// Every launch shares the live sessions' lock. A panic while it is held leaves it
+    /// poisoned, and the sessions still serve: what is held stays held, a conflicting folder is
+    /// still refused, a harness is still claimed, and a release still frees the folder.
+    #[test]
+    fn a_poisoned_sessions_lock_still_serves() {
+        let s = std::sync::Arc::new(Sessions::new(BIG, MANY));
+        let held = || vec![c("/w/p", MountMode::Rw)];
+        s.reserve("s-1", held(), 1).unwrap();
+        let s2 = std::sync::Arc::clone(&s);
+        let poisoned = std::thread::spawn(move || {
+            let _live = s2.live.lock().unwrap();
+            panic!("poison the sessions lock");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(s.live.is_poisoned());
+        assert!(s.is_live("s-1"));
+        assert!(s.reserve("s-2", held(), 1).is_err(), "the folder is held");
+        assert_eq!(s.claim_harness("s-1"), Ok(()));
+        assert!(s.has_harness("s-1"));
+        s.release("s-1");
+        assert!(!s.is_live("s-1"));
+        assert_eq!(s.reserve("s-2", held(), 1), Ok(()));
+    }
 }

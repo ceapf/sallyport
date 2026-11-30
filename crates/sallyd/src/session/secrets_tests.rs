@@ -485,5 +485,40 @@ impl std::io::Write for Lines {
     }
 }
 
+/// Every launch shares the live forms' lock and the audit writer's. A panic while both are
+/// held leaves them poisoned, and they still serve: a session's forms are registered, listed
+/// and released, and an appended entry is still written and redacted.
+#[test]
+fn poisoned_redactors_and_audit_locks_still_serve() {
+    let dir = scratch("poisoned");
+    let audit = Arc::new(SharedAudit(Mutex::new(
+        AuditWriter::open(&dir.join("audit"), Box::new(SystemClock)).unwrap(),
+    )));
+    let oplog = Oplog::new(Lines::default());
+    let r = Arc::new(Redactors::for_logs(&audit, &oplog));
+    let (r2, a2) = (Arc::clone(&r), Arc::clone(&audit));
+    let poisoned = std::thread::spawn(move || {
+        let _forms = r2.live.lock().unwrap();
+        let _writer = a2.0.lock().unwrap();
+        panic!("poison the forms and the audit writer");
+    })
+    .join();
+    assert!(poisoned.is_err());
+    assert!(r.live.is_poisoned() && audit.0.is_poisoned());
+    let v = value("poisoned");
+    r.register("s1", forms("GITHUB_TOKEN", &v));
+    assert_eq!(r.sessions(), ["s1"]);
+    let entry = NewEntry::new(Actor::Sallyd, "test.entry").args(json!({"t": "mark", "v": v}));
+    crate::sandbox::AuditSink::append(&*audit, entry, AuditLevel::Full).unwrap();
+    r.unregister("s1");
+    assert!(r.sessions().is_empty());
+    let text = all_text(&dir.join("audit"));
+    let mine: Vec<&str> = text.lines().filter(|l| l.contains("mark")).collect();
+    assert_eq!(mine.len(), 1, "{text}");
+    assert!(mine[0].contains("[REDACTED:GITHUB_TOKEN]"), "{}", mine[0]);
+    assert!(!mine[0].contains(&v), "{}", mine[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[path = "cross_session_tests.rs"]
 mod cross_session;

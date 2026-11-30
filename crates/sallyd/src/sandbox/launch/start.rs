@@ -29,14 +29,15 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sally_core::manifest::{AuditLevel, ValidatedManifest};
 use serde_json::Value;
 
 use super::error::{cpu_only, running_as};
 use super::parts::{
-    CleanupTries, HandOff, HostPin, Made, OnDrop, Owner, Subject, Unwind, Unwound, containers_gone,
-    free_claim_once, made_name, on_drop,
+    CleanupTries, Ended, EndedSlot, HandOff, HostPin, Made, OnDrop, Owner, Subject, Unwind,
+    Unwound, containers_gone, free_claim_once, lost_detail, made_name, on_drop,
 };
 use super::{
     HarnessRequest, InferenceRequest, LaunchError, Launcher, Progress, Running, START_GRACE,
@@ -251,14 +252,18 @@ pub(super) struct Held {
     pub(super) role: Role,
     /// Its session's (or instance's) audit level.
     pub(super) level: AuditLevel,
+    /// How its launch task ended, once the watcher of its join has read it: a lost launch's
+    /// refusal shows it.
+    pub(super) ended: EndedSlot,
 }
 
 impl Request {
-    fn held(&self) -> Held {
+    fn held(&self, ended: &EndedSlot) -> Held {
         Held {
             subject: self.subject(),
             role: self.role(),
             level: self.level(),
+            ended: ended.clone(),
         }
     }
 
@@ -304,7 +309,8 @@ fn named(p: &Progress) -> &str {
 
 /// A launch task that ended before its handle exists (RT-AG-08b): its guard hands the launch
 /// here, and the failed-launch cleanup runs in a task of its own on the daemon's crash reporter,
-/// with [`LaunchError::Lost`] as its error (the refusal's reason and detail).
+/// with [`LaunchError::Lost`] as its error (the refusal's reason, `launch-lost`) and how the
+/// task ended as the refusal's detail.
 impl HandOff for Launcher {
     type Key = Held;
     type Progress = Progress;
@@ -335,19 +341,32 @@ impl HandOff for Launcher {
         }
     }
 
-    fn hand_off(this: &Arc<Self>, held: Held, made: Progress) {
+    fn hand_off(this: &Arc<Self>, held: Held, made: Progress, how: Unwound) {
         let launcher = Arc::clone(this);
         let e = LaunchError::Lost(held.subject.id().clone());
         let guard = Unwind::for_cleanup(Arc::clone(this), held, made);
         this.crash.spawn("sandbox.cleanup", async move {
-            launcher.failed(guard, e, "").await;
+            launcher.failed(guard, e, "", Some(how)).await;
         });
     }
 
     fn left(&self, held: &Held, made: &Progress) {
         let id = held.subject.id().as_str();
-        let may_exist = !containers_gone(made.probe.as_deref(), made.container.as_deref());
-        self.left_running(held.role, id, named(made), may_exist);
+        if !containers_gone(made.probe.as_deref(), made.container.as_deref()) {
+            self.left_running(held.role, id, named(made), true);
+            return;
+        }
+        // Its containers were removed: only the cleanup's entry or directories were left.
+        self.oplog.warn(
+            "sandbox",
+            "a failed launch's cleanup was cut short after its containers were removed \
+             (entry or directories left)",
+            &[
+                ("role", held.role.as_str()),
+                ("id", id),
+                ("container", named(made)),
+            ],
+        );
     }
 }
 
@@ -361,13 +380,13 @@ impl Launcher {
         let id = req.subject().id().clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let this = Arc::clone(self);
-        tokio::spawn(async move {
-            let result = match this.launch_role(&req).await {
+        self.spawn_launch(move |slot| async move {
+            let result = match this.launch_role(&req, &slot).await {
                 Ok(Launched::Role(r)) => Ok(r),
                 Ok(Launched::Workspace(w)) => {
                     let (r, _) = *w;
                     this.stop_unreceived(r).await;
-                    Err(this.wrong_handle(&req).await)
+                    Err(this.wrong_handle(&req, &slot).await)
                 }
                 Err(e) => Err(e),
             };
@@ -377,8 +396,8 @@ impl Launcher {
         });
         // A result sent but never received is stopped by its handle's drop (RT-AG-08b). A task
         // that ends before its handle exists hands what it made to the failed-launch cleanup
-        // through its launch guard ([`Unwind`]), which writes `sandbox.refuse`; its caller gets
-        // `Lost`.
+        // through its launch guard ([`Unwind`]), which writes `sandbox.refuse` (`launch-lost`);
+        // its caller gets `Lost`.
         super::error::received(rx, id).await
     }
 
@@ -387,23 +406,29 @@ impl Launcher {
     /// until the container is gone. What the request itself made is then cleaned up as after
     /// any failed launch (its directories, then its claim), and the launch is refused
     /// `internal`.
-    pub(super) async fn wrong_handle(self: &Arc<Self>, req: &Request) -> LaunchError {
+    pub(super) async fn wrong_handle(
+        self: &Arc<Self>,
+        req: &Request,
+        slot: &EndedSlot,
+    ) -> LaunchError {
         let owned = req.owned();
         let progress = Progress {
             dirs: owned.clone(),
             owned,
             ..Progress::default()
         };
-        let guard = Unwind::arm(Arc::clone(self), req.held(), progress);
+        let guard = Unwind::arm(Arc::clone(self), req.held(slot), progress);
         let e = LaunchError::Internal("the launch made another role's handle".into());
-        self.failed(guard, e, "stopped, ").await
+        self.failed(guard, e, "stopped, ", None).await
     }
 
     /// The one launch path. Every `Err` it returns went through `refused()`:
-    /// audited, or `Unaudited`.
+    /// audited, or `Unaudited`. `slot` is where this task's end is told
+    /// ([`Launcher::spawn_launch`]); the launch's guard carries it.
     pub(super) async fn launch_role(
         self: &Arc<Self>,
         req: &Request,
+        slot: &EndedSlot,
     ) -> Result<Launched, LaunchError> {
         let image = match self.admit(req).await {
             Ok(i) => i,
@@ -420,14 +445,14 @@ impl Launcher {
             owned: req.owned(),
             ..Progress::default()
         };
-        let mut guard = Unwind::arm(Arc::clone(self), req.held(), progress);
+        let mut guard = Unwind::arm(Arc::clone(self), req.held(slot), progress);
         match self.prepare_and_start(req, &image, guard.made()).await {
             Ok(l) => {
                 // No await since `finish` built the handle: its own guard holds it now.
                 guard.disarm();
                 Ok(l)
             }
-            Err(e) => Err(self.failed(guard, e, "").await),
+            Err(e) => Err(self.failed(guard, e, "", None).await),
         }
     }
 
@@ -441,12 +466,21 @@ impl Launcher {
     /// RT-AG-08b). Its id is among [`Launcher::unconfirmed_containers`] from before the first
     /// try until its probe and container are confirmed gone. `guard` stays armed until
     /// `sandbox.refuse` has returned: a task that ends before that point hands the cleanup, from
-    /// its start, to a task of its own.
+    /// its start, to a task of its own. That task's own refusal then follows this one's, so a
+    /// launch lost there has two, the second `launch-lost` (the only entry that says it was
+    /// lost; the cleanup run again frees nothing twice).
+    ///
+    /// `lost` is how the guard of a lost launch was dropped (only the hand-off passes it): after
+    /// the cleanup and before the claim is freed, for at most [`ENDED_WAIT`], this run waits for
+    /// the watcher of the lost
+    /// task's join to say how it ended, and the refusal's detail is chosen from that
+    /// ([`lost_detail`]). A watcher that says nothing in time never holds the entry.
     async fn failed(
         self: &Arc<Self>,
         mut guard: Unwind<Self>,
         e: LaunchError,
         stopped: &str,
+        lost: Option<Unwound>,
     ) -> LaunchError {
         let held = guard.key().clone();
         let made = Made {
@@ -471,11 +505,18 @@ impl Launcher {
             Ok(()) => format!("{stopped}removed"),
             Err(c) => format!("{stopped}incomplete, kept: {c}"),
         };
+        // The wait comes before the claim is freed, so the claim is never free for the wait's
+        // length before the refusal; it is freed just before the entry, as after any failed
+        // launch.
+        let detail = match lost {
+            Some(how) => Some(lost_detail(ended(held.ended.clone()).await, how)),
+            None => None,
+        };
         if free_claim_once(cleanup.is_ok(), &mut guard.made().unclaimed) {
             self.unclaim(&held);
         }
         let refused = self
-            .refused(&held.subject, held.role, e, held.level, outcome)
+            .refused_as(&held.subject, held.role, e, held.level, detail, outcome)
             .await;
         let progress = guard.disarm();
         match cleanup {
@@ -885,6 +926,20 @@ fn open_proc(pid: u32) -> Result<rustix::fd::OwnedFd, String> {
         rustix::fs::Mode::empty(),
     )
     .map_err(|e| format!("cannot open {p}: {e}"))
+}
+
+/// The longest a lost launch's cleanup waits, after removing what the launch made, for the
+/// watcher of the task's join to say how it ended. The task has finished unwinding well before
+/// the cleanup's podman commands return, so the wait is a bound, not a pause.
+const ENDED_WAIT: Duration = Duration::from_secs(5);
+
+/// How the lost launch task ended, as `slot` says within [`ENDED_WAIT`]; `None` when the
+/// watcher said nothing in time, or ended without a word (its task's join did not fail).
+async fn ended(mut slot: EndedSlot) -> Option<Ended> {
+    match tokio::time::timeout(ENDED_WAIT, slot.wait_for(Option::is_some)).await {
+        Ok(Ok(seen)) => seen.clone(),
+        Ok(Err(_)) | Err(_) => None,
+    }
 }
 
 /// `podman inspect --format <format> <container>`.

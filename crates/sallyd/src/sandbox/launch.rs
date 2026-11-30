@@ -72,8 +72,10 @@ pub use error::{LaunchError, RoleStopError, StopError};
 pub(crate) use error::{stderr_text, stdout_text};
 pub use harness::HarnessRequest;
 pub use inference::InferenceRequest;
-pub use parts::{CLEANUP_TRIES, CleanupSchedule, PinError};
-use parts::{OnDrop, Owner, Subject, on_drop};
+pub use parts::{
+    CLEANUP_TRIES, CleanupSchedule, LaunchBody, LaunchSpawner, PinError, TokioSpawner,
+};
+use parts::{Ended, EndedSlot, OnDrop, Owner, Subject, on_drop};
 pub(crate) use parts::{logs_a_failed_round, logs_failed_stop_attempt};
 pub use start::RoleRunning;
 use start::{Extra, Launched, Prepared, Recheck, Request};
@@ -359,6 +361,9 @@ pub struct LauncherParts {
     /// The pauses of a failed launch's cleanup retries, and of the stops that retry until
     /// confirmed (their last pause repeating): `sallyd` passes [`CleanupSchedule::PRODUCTION`].
     pub cleanup: CleanupSchedule,
+    /// Runs every launch task: `sallyd` passes [`TokioSpawner`]; tests pass one that can end
+    /// a launch task at a chosen step, around the same body.
+    pub spawner: Arc<dyn LaunchSpawner>,
 }
 
 /// Launches and tears down sandboxes for one `sallyd`. Shared as `Arc<Launcher>`.
@@ -378,6 +383,7 @@ pub struct Launcher {
     pub(super) installation: Installation,
     crash: CrashReporter,
     cleanup: CleanupSchedule,
+    spawner: Arc<dyn LaunchSpawner>,
     /// By role and id (a workspace and a harness share their session's id), the containers
     /// this launcher is removing and has not confirmed gone: a failed launch's probe or
     /// container (in before the first cleanup try, out once both are confirmed gone, never at
@@ -436,6 +442,7 @@ impl Launcher {
             installation: p.installation,
             crash: p.crash,
             cleanup: p.cleanup,
+            spawner: p.spawner,
             unfinished: Mutex::new(BTreeSet::new()),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),
         })
@@ -595,6 +602,24 @@ impl Launcher {
             .map_err(LaunchError::Audit)
     }
 
+    /// Runs one launch task through the launcher's spawner: the only way a launch task starts,
+    /// for every role. The task reports its result through the channel in its body. `body` is
+    /// given the slot in which a watcher of the task's join puts how it ended when the join
+    /// failed (its panic message, or cancelled); the slot goes into the launch's guard, so the
+    /// cleanup of a lost launch can say why it was lost.
+    fn spawn_launch<F>(&self, body: impl FnOnce(EndedSlot) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (tx, slot) = tokio::sync::watch::channel(None);
+        let task = self.spawner.spawn(Box::pin(body(slot)));
+        tokio::spawn(async move {
+            if let Err(e) = task.await {
+                tx.send_replace(Some(Ended::of(e)));
+            }
+        });
+    }
+
     /// Launches the workspace container of a session and starts it once every check passed.
     /// The work runs in its own task: dropping the returned future does not interrupt it, and a
     /// launch that finishes after its caller went away is stopped again.
@@ -613,9 +638,9 @@ impl Launcher {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let this = Arc::clone(self);
         let crash = req.crash.clone();
-        tokio::spawn(async move {
+        self.spawn_launch(move |slot| async move {
             let req = Request::Workspace(req);
-            let result = match this.launch_role(&req).await {
+            let result = match this.launch_role(&req, &slot).await {
                 Ok(Launched::Workspace(w)) => {
                     let (mut r, watch) = *w;
                     let target = Target {
@@ -635,7 +660,7 @@ impl Launcher {
                 }
                 Ok(Launched::Role(r)) => {
                     this.stop_role_unreceived(r).await;
-                    Err(this.wrong_handle(&req).await)
+                    Err(this.wrong_handle(&req, &slot).await)
                 }
                 Err(e) => Err(e),
             };
@@ -648,8 +673,9 @@ impl Launcher {
         // A result sent but never received is stopped by its handle's drop (RT-AG-08b); its
         // forms stay registered until `sallyd` exits (fails safe). A task that ends before its
         // handle exists hands what it made to the failed-launch cleanup through its launch guard
-        // (`parts::Unwind`, RT-AG-08b): `sandbox.refuse`, then its directories, claim and forms
-        // freed as after any failed launch.
+        // (`parts::Unwind`, RT-AG-08b): `sandbox.refuse` (`launch-lost`, with the panic message
+        // when there was one), then its directories, claim and forms freed as after any failed
+        // launch.
         error::received(rx, sid).await
     }
 
@@ -674,11 +700,22 @@ impl Launcher {
         level: AuditLevel,
         cleanup: String,
     ) -> LaunchError {
-        let entry = subject
-            .entry(e.event(), role, [("reason", e.reason().into())])
-            .text("detail", e.to_string(), DETAIL_STYLE)
-            .text("cleanup", cleanup, DETAIL_STYLE)
-            .decision("deny");
+        self.refused_as(subject, role, e, level, None, cleanup)
+            .await
+    }
+
+    /// [`Self::refused`], with `detail`: for a lost launch, the detail [`parts::lost_detail`]
+    /// chose (its panic message, or a literal), shown as a panic message is.
+    async fn refused_as(
+        &self,
+        subject: &Subject,
+        role: Role,
+        e: LaunchError,
+        level: AuditLevel,
+        detail: Option<String>,
+        cleanup: String,
+    ) -> LaunchError {
+        let entry = parts::refusal(subject, role, &e, detail, cleanup);
         match self.audit(entry, level).await {
             Ok(()) => e,
             Err(a) => LaunchError::Unaudited {

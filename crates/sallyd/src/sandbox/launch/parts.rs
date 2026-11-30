@@ -12,6 +12,7 @@ use sally_core::audit::{Actor, NewEntry};
 use serde_json::{Map, Value};
 
 use super::DETAIL_STYLE;
+use crate::daemon::crash;
 use crate::sandbox::inside::Expect;
 use crate::sandbox::types::{Role, SessionId, VerifiedModel};
 
@@ -212,6 +213,77 @@ impl Unwound {
     }
 }
 
+/// How a lost launch task ended, as the watcher of its join read it: what its refusal shows.
+/// Its `Debug` names a panic message's size, never its text: the message reaches the audit
+/// log only through the refusal's own redaction and cut.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// It panicked: the message as [`crash::payload`] holds it (whole up to
+    /// [`crash::MAX_HELD`] bytes, else a literal naming its size), never cut.
+    Panicked(String),
+    /// It was cancelled (a runtime shutting down).
+    Cancelled,
+}
+
+impl Ended {
+    /// The task whose join failed with `e`.
+    pub(crate) fn of(e: tokio::task::JoinError) -> Self {
+        match e.try_into_panic() {
+            Ok(p) => Self::Panicked(crash::payload(p.as_ref())),
+            Err(_) => Self::Cancelled,
+        }
+    }
+}
+
+impl std::fmt::Debug for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Panicked(message) => write!(f, "Panicked(<{} bytes>)", message.len()),
+            Self::Cancelled => f.write_str("Cancelled"),
+        }
+    }
+}
+
+/// Where a lost launch's cleanup reads how its task ended: set once by the watcher of the
+/// task's join; empty if the task ended without a failed join, or before the watcher could say.
+pub(crate) type EndedSlot = tokio::sync::watch::Receiver<Option<Ended>>;
+
+/// The `detail` of a lost launch's `sandbox.refuse`: the panic message when the watcher read
+/// one; otherwise a daemon-chosen literal from what the watcher read, or, when it read nothing
+/// in time, from how the guard was dropped. The message is declared in
+/// [`crash::PAYLOAD_STYLE`] ([`refusal`]), so the writer masks it whole before it cuts it.
+#[must_use]
+pub(crate) fn lost_detail(ended: Option<Ended>, how: Unwound) -> String {
+    match (ended, how) {
+        (Some(Ended::Panicked(message)), _) => message,
+        (Some(Ended::Cancelled), _) | (None, Unwound::Dropped) => crash::JOIN_CANCELLED.into(),
+        (None, Unwound::Panicked) => crash::JOIN_PANICKED.into(),
+    }
+}
+
+/// A refused launch's entry (`e`'s event and reason, the cleanup's outcome), denied. Its
+/// `detail` is `e`'s text in [`DETAIL_STYLE`], or for a lost launch the text [`lost_detail`]
+/// chose, in [`crash::PAYLOAD_STYLE`] as every panic message is shown. Either is raw: the
+/// writer masks it whole before its cut.
+#[must_use]
+pub(crate) fn refusal(
+    subject: &Subject,
+    role: Role,
+    e: &super::LaunchError,
+    lost: Option<String>,
+    cleanup: String,
+) -> NewEntry {
+    let (detail, style) = match lost {
+        Some(text) => (text, crash::PAYLOAD_STYLE),
+        None => (e.to_string(), DETAIL_STYLE),
+    };
+    subject
+        .entry(e.event(), role, [("reason", e.reason().into())])
+        .text("detail", detail, style)
+        .text("cleanup", cleanup, DETAIL_STYLE)
+        .decision("deny")
+}
+
 /// The container a launch made, for an oplog line: its role's (named before its `create`),
 /// else its mount-link probe's, else none.
 #[must_use]
@@ -239,20 +311,44 @@ pub(super) trait HandOff: Send + Sync + 'static {
     /// What the launch has made so far (taken whole into the hand-off).
     type Progress: Default + Send + 'static;
 
-    /// Before the hand-off: one oplog line saying how the launch task ended, and the launch's id
-    /// among the unconfirmed containers (so a shutdown before the cleanup's first try still
-    /// names it).
+    /// Before the hand-off: one oplog line saying how the launch task ended, and, while a
+    /// container may exist, the launch's id among the unconfirmed containers (so a shutdown
+    /// before the cleanup's first try still names it).
     fn begins(&self, key: &Self::Key, made: &Self::Progress, how: Unwound);
 
     /// Spawns the cleanup of what `made` names, on the daemon's crash reporter, holding it in a
     /// guard of its own ([`Unwind::for_cleanup`]) built before the spawn, so a cleanup task cut
-    /// before its first poll still reports.
-    fn hand_off(this: &Arc<Self>, key: Self::Key, made: Self::Progress);
+    /// before its first poll still reports. `how` the launch's guard was dropped decides its
+    /// refusal's detail when the task's own end is not known in time ([`lost_detail`]).
+    fn hand_off(this: &Arc<Self>, key: Self::Key, made: Self::Progress, how: Unwound);
 
     /// No cleanup to come (no runtime to spawn it on, or the cleanup itself cut short): one
     /// oplog line, what `made` names left to the next start's orphan sweep, the id still among
     /// the unconfirmed containers while a container may exist.
     fn left(&self, key: &Self::Key, made: &Self::Progress);
+}
+
+/// A launch task's whole body, as the launcher hands it to its [`LaunchSpawner`].
+pub type LaunchBody = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// What runs a launcher's launch tasks: the one place a launch task is spawned, for every role.
+/// The launcher is given it once, when it is built ([`super::LauncherParts::spawner`]); a
+/// release build has one value, [`TokioSpawner`]. Tests give their own, which runs the same
+/// body and may end it at a chosen step (RT-AG-08b): nothing in the body changes, so a test
+/// reaches the real launch with no switch inside it.
+pub trait LaunchSpawner: Send + Sync {
+    /// Starts `body` as a task of its own; its handle tells how it ended.
+    fn spawn(&self, body: LaunchBody) -> tokio::task::JoinHandle<()>;
+}
+
+/// The production [`LaunchSpawner`]: one `tokio::spawn`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokioSpawner;
+
+impl LaunchSpawner for TokioSpawner {
+    fn spawn(&self, body: LaunchBody) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(body)
+    }
 }
 
 /// RT-AG-08b, what remains of issue 113: a launch's guard, armed once its role's admission
@@ -313,9 +409,10 @@ impl<H: HandOff> Drop for Unwind<H> {
         match on_drop(self.owner, runtime) {
             OnDrop::Nothing => {}
             OnDrop::Stop => {
-                self.to.begins(&self.key, &self.made, Unwound::now());
+                let how = Unwound::now();
+                self.to.begins(&self.key, &self.made, how);
                 let made = std::mem::take(&mut self.made);
-                H::hand_off(&self.to, self.key.clone(), made);
+                H::hand_off(&self.to, self.key.clone(), made, how);
             }
             OnDrop::Report => self.to.left(&self.key, &self.made),
         }
@@ -1020,8 +1117,8 @@ mod tests {
             self.push(format!("begins {key} {made:?} {how:?}"));
         }
 
-        fn hand_off(this: &Arc<Self>, key: &'static str, made: Option<String>) {
-            this.push(format!("hand_off {key} {made:?}"));
+        fn hand_off(this: &Arc<Self>, key: &'static str, made: Option<String>, how: Unwound) {
+            this.push(format!("hand_off {key} {made:?} {how:?}"));
         }
 
         fn left(&self, key: &&'static str, made: &Option<String>) {
@@ -1059,7 +1156,7 @@ mod tests {
             to.taken(),
             [
                 format!("begins s-1 Some({NAME:?}) Panicked"),
-                format!("hand_off s-1 Some({NAME:?})"),
+                format!("hand_off s-1 Some({NAME:?}) Panicked"),
             ]
         );
     }
@@ -1087,9 +1184,101 @@ mod tests {
             to.taken(),
             [
                 format!("begins s-1 Some({NAME:?}) Dropped"),
-                format!("hand_off s-1 Some({NAME:?})"),
+                format!("hand_off s-1 Some({NAME:?}) Dropped"),
             ]
         );
+    }
+
+    /// A lost launch's detail: the panic message the watcher read, whatever the guard saw; a
+    /// cancelled join, or nothing read of a task dropped without a panic, is the cancelled
+    /// literal; nothing read of a task that panicked is the panicked literal.
+    #[test]
+    fn a_lost_launch_detail_is_the_panic_message_or_a_literal() {
+        let message = || Some(Ended::Panicked("boom".into()));
+        assert_eq!(lost_detail(message(), Unwound::Panicked), "boom");
+        assert_eq!(lost_detail(message(), Unwound::Dropped), "boom");
+        for how in [Unwound::Panicked, Unwound::Dropped] {
+            assert_eq!(
+                lost_detail(Some(Ended::Cancelled), how),
+                crash::JOIN_CANCELLED
+            );
+        }
+        assert_eq!(lost_detail(None, Unwound::Dropped), crash::JOIN_CANCELLED);
+        assert_eq!(lost_detail(None, Unwound::Panicked), crash::JOIN_PANICKED);
+    }
+
+    /// A lost task's ending, printed for debugging, names a panic message's size, never its
+    /// text (the message may carry what only the refusal's redaction should see).
+    #[test]
+    fn a_lost_task_ending_debug_never_shows_the_message() {
+        let shown = format!("{:?}", Ended::Panicked("sp-secret-text".into()));
+        assert_eq!(shown, "Panicked(<14 bytes>)");
+        assert_eq!(format!("{:?}", Ended::Cancelled), "Cancelled");
+    }
+
+    /// The watcher reads a panicked join as its message, held as every panic message is (a
+    /// message past `MAX_HELD` is withheld whole, never cut), and a cancelled join as cancelled.
+    #[test]
+    fn a_joined_launch_task_is_read_as_its_message_or_cancelled() {
+        let (panicked, long, cancelled) = rt().block_on(async {
+            let p = tokio::spawn(async { panic!("sp-lost-message") }).await;
+            let huge = "x".repeat(crash::MAX_HELD + 1);
+            let l = tokio::spawn(async move { std::panic::panic_any(huge) }).await;
+            let c = tokio::spawn(std::future::pending::<()>());
+            c.abort();
+            (p, l, c.await)
+        });
+        assert_eq!(
+            Ended::of(panicked.unwrap_err()),
+            Ended::Panicked("sp-lost-message".into())
+        );
+        assert_eq!(
+            Ended::of(long.unwrap_err()),
+            Ended::Panicked(format!(
+                "panic payload of {} bytes withheld",
+                crash::MAX_HELD + 1
+            ))
+        );
+        assert_eq!(Ended::of(cancelled.unwrap_err()), Ended::Cancelled);
+    }
+
+    /// A lost launch's refusal shows its panic message as `session.crash` shows one: masked whole
+    /// first, then cut at `MAX_PAYLOAD` (a form that straddles the cut is never left in part),
+    /// with `launch-lost` as its reason. Any other refusal keeps the error's text, cut at the
+    /// launch detail's longer cap.
+    #[test]
+    fn a_lost_launch_refusal_masks_its_message_before_the_payload_cut() {
+        let form = "sp-form-straddling-the-cut-0123456789";
+        let head = "m".repeat(crash::MAX_PAYLOAD - 10);
+        let message = format!("{head}{form}{}", "t".repeat(3000));
+        let lost = super::super::LaunchError::Lost(sid("s-6"));
+        let subject = Subject::Session(sid("s-6"));
+        let entry = refusal(
+            &subject,
+            Role::Workspace,
+            &lost,
+            Some(message.clone()),
+            "removed".into(),
+        );
+        let redactor = sally_core::audit::Redactor::new([("TOKEN", form)]);
+        let args = entry.resolved(&redactor);
+        assert_eq!(args["reason"], "launch-lost");
+        assert_eq!(args["cleanup"], "removed");
+        let detail = args["detail"].as_str().unwrap();
+        // Masked first: what the cut leaves after the head is the placeholder's start, never
+        // the form's (a cut first would leave a part of the form no mask matches).
+        assert!(detail.starts_with(&format!("{head}[REDACTED")), "{detail}");
+        assert!(!detail.contains("sp-form"), "{detail}");
+        assert!(
+            detail.len() <= crash::MAX_PAYLOAD + '…'.len_utf8(),
+            "{detail}"
+        );
+
+        let other = super::super::LaunchError::Internal("t".repeat(3000));
+        let entry = refusal(&subject, Role::Workspace, &other, None, "removed".into());
+        let args = entry.resolved(&sally_core::audit::Redactor::default());
+        assert_eq!(args["reason"], "internal");
+        assert_eq!(args["detail"], other.to_string());
     }
 
     /// A guard disarmed, by the launch task or by its cleanup, hands nothing and reports

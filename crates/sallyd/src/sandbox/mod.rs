@@ -47,8 +47,8 @@ pub use inside::Mismatch;
 pub use inside::{Expect, check_in_container};
 pub use launch::{
     AuditSink, CLEANUP_TRIES, CleanupSchedule, Confirmed, HarnessRequest, InferenceRequest,
-    LaunchError, Launcher, LauncherParts, PinError, RoleRunning, RoleStopError, Running,
-    SharedAudit, StopError, Sweep, WorkspaceRequest,
+    LaunchBody, LaunchError, LaunchSpawner, Launcher, LauncherParts, PinError, RoleRunning,
+    RoleStopError, Running, SharedAudit, StopError, Sweep, TokioSpawner, WorkspaceRequest,
 };
 pub(crate) use launch::{logs_a_failed_round, logs_failed_stop_attempt};
 pub use overlap::{Claim, Conflict, HarnessClaimError, ReserveError, Sessions, claims};
