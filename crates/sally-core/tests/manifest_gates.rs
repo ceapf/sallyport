@@ -107,12 +107,15 @@ fn builtin_tools_use_function_safe_names() {
 #[test]
 fn fs_tools_without_a_suitable_mount_warn() {
     let f = Fixture::new();
-    // fs_write acts on rw and brokered mounts now (AMENDMENTS §3.1).
-    let rw = format!(
-        "{}tools:\n  builtin: [fs_read, fs_write]\n",
-        mount("~/code/myproject", "/workspace/p", "rw")
-    );
-    assert_eq!(warnings(&f.load(&rw)), vec![]);
+    // fs_write and fs_delete act on rw, staged or brokered mounts; an ro mount alone, or none,
+    // warns.
+    for mode in ["rw", "staged", "brokered"] {
+        let writable = format!(
+            "{}tools:\n  builtin: [fs_read, fs_write]\n",
+            mount("~/code/myproject", "/workspace/p", mode)
+        );
+        assert_eq!(warnings(&f.load(&writable)), vec![], "{mode}");
+    }
     let ro = format!(
         "{}tools:\n  builtin: [fs_write]\n",
         mount("~/code/myproject", "/workspace/p", "ro")
