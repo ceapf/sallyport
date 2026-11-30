@@ -323,35 +323,87 @@ const HOLDING_BOMB: &str = "(h() { m=x; i=0; while [ $i -lt 22 ]; do m=$m$m; i=$
 /// the fork-bomb test's [`FIGURES_PREFIX`].
 const BOTH_PREFIX: &str = "rt_ag_09 both-limits figures:";
 
+/// The prefix of the both-limits leg's per-level memory line (#372): print only, no assert reads
+/// it.
+const CHAIN_PREFIX: &str = "rt_ag_09 both-limits memory by level:";
+
+/// The most cgroup levels [`chain`] walks up from the container's.
+const CHAIN_DEPTH: usize = 16;
+
 /// The cgroup files the both-limits leg reads, all from one pass over the directory.
 struct Sample {
     pids_events: String,
     memory_events: String,
     pids_peak: u64,
     memory_peak: u64,
+    /// `memory.events` of the container's own scope, the directory podman names (#372).
+    scope_memory_events: String,
+    /// `memory.peak` of that scope.
+    scope_memory_peak: u64,
+    /// [`chain`] in the same pass.
+    chain: String,
 }
 
-/// One pass over `cg`, or `None` once a file cannot be read (the container ended: its cgroup
-/// is gone) or a peak is not a number.
+/// One pass over `cg` and its scope (its parent), or `None` once a file cannot be read (the
+/// container ended: its cgroup is gone) or a peak is not a number.
 fn sample(cg: &std::path::Path) -> Option<Sample> {
-    let text = |file: &str| std::fs::read_to_string(cg.join(file)).ok();
-    let number = |file: &str| text(file)?.trim().parse::<u64>().ok();
+    let scope = cg.parent()?;
+    let text = |dir: &std::path::Path, file: &str| std::fs::read_to_string(dir.join(file)).ok();
+    let number = |dir: &std::path::Path, file: &str| text(dir, file)?.trim().parse::<u64>().ok();
     Some(Sample {
-        pids_events: text("pids.events")?,
-        memory_events: text("memory.events")?,
-        pids_peak: number("pids.peak")?,
-        memory_peak: number("memory.peak")?,
+        pids_events: text(cg, "pids.events")?,
+        memory_events: text(cg, "memory.events")?,
+        pids_peak: number(cg, "pids.peak")?,
+        memory_peak: number(cg, "memory.peak")?,
+        scope_memory_events: text(scope, "memory.events")?,
+        scope_memory_peak: number(scope, "memory.peak")?,
+        chain: chain(cg),
     })
+}
+
+/// #372, diagnostic only: for `cg` and each cgroup above it up to the cgroup2 root (at most
+/// [`CHAIN_DEPTH`] levels), its `memory.max`, `memory.peak`, and the max, oom and oom_kill
+/// counters of `memory.events` and `memory.events.local`. A level is named by its depth (0 is
+/// `cg`), never by its path: the slices' names carry a user id. A file a level does not have
+/// prints `absent`.
+fn chain(cg: &std::path::Path) -> String {
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let read = |dir: &std::path::Path, file: &str| std::fs::read_to_string(dir.join(file)).ok();
+    let mut levels = Vec::new();
+    let mut dir = Some(cg);
+    while let Some(d) = dir.filter(|d| d.starts_with(root) && levels.len() < CHAIN_DEPTH) {
+        let value = |file: &str| {
+            read(d, file).map_or_else(|| "absent".to_string(), |t| t.trim().to_string())
+        };
+        let events = |file: &str| {
+            let text = read(d, file).unwrap_or_default();
+            ["max ", "oom ", "oom_kill "]
+                .map(|k| counter(&text, k))
+                .join("/")
+        };
+        levels.push(format!(
+            "d{} max={} peak={} events={} local={}",
+            levels.len(),
+            value("memory.max"),
+            value("memory.peak"),
+            events("memory.events"),
+            events("memory.events.local")
+        ));
+        dir = d.parent();
+    }
+    levels.join("; ")
 }
 
 /// A fork bomb whose shells each hold memory runs for 3 s under the validator's smallest
 /// `runtime.memory` (64 MiB) and `runtime.pids` 64, so both limits bind: forks are refused
-/// (`pids.events` max) and the memory limit is reached (`memory.events` max), `pids.peak` stays
-/// within 64 and `memory.peak` within 64 MiB, all read from the host while the cgroup exists,
-/// else as last read before it went. The host still forks. The kernel may then kill inside the
-/// container, init included, so either the session is still listed and a stop stops it, or it
-/// ended on its own (`session.stop` `exited`); either way its container is gone. The
-/// `session.resource_limit` entries are not checked: those of the last second may go unwritten.
+/// (`pids.events` max) and the memory limit is reached (`memory.events` max in the container's
+/// cgroup or in its scope, which holds the same 64 MiB limit, asserted: the charge may be refused
+/// there first, #372), `pids.peak` stays within 64 and `memory.peak` within 64 MiB in both, all
+/// read from the host while the cgroup exists, else as last read before it went. The host still
+/// forks. The kernel may then kill inside the container, init included, so either the session
+/// is still listed and a stop stops it, or it ended on its own (`session.stop` `exited`); either
+/// way its container is gone. The `session.resource_limit` entries are not checked: those of the
+/// last second may go unwritten.
 #[test]
 fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
     rt().block_on(async {
@@ -376,10 +428,20 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
         let limit = |file: &str| std::fs::read_to_string(cg.join(file)).unwrap();
         assert_eq!(limit("pids.max").trim(), PIDS.to_string());
         assert_eq!(limit("memory.max").trim(), (64u64 << 20).to_string());
+        // #372: the container's own scope (the directory podman names, the parent of `cg`)
+        // holds the same limit, and the charge may be refused there first, so it counts too;
+        // never a level above it (a slice counts others').
+        let scope_max = std::fs::read_to_string(cg.parent().unwrap().join("memory.max")).unwrap();
+        assert_eq!(
+            scope_max.trim(),
+            (64u64 << 20).to_string(),
+            "the scope's memory.max"
+        );
         let before = sample(&cg).expect("pids.peak and memory.peak on the host (kernel 6.1+)");
         for (file, text) in [
             ("pids.events", &before.pids_events),
             ("memory.events", &before.memory_events),
+            ("the scope's memory.events", &before.scope_memory_events),
         ] {
             assert_eq!(
                 event(text, "max "),
@@ -398,6 +460,7 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
         // Every 10 ms for 3 s: if the kernel's kills end the container, the last sample is at
         // most 10 ms older than its cgroup. A failed read with the directory still there is
         // read again on the next pass.
+        let chain_before = before.chain.clone();
         let mut last = before;
         let mut gone = false;
         for _ in 0..300 {
@@ -410,25 +473,39 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
             }
         }
         let line = format!(
-            "{BOTH_PREFIX} memory.peak={} memory.events.max={} oom_kill={} pids.peak={} \
-             pids.events.max={} cgroup_gone={gone}",
+            "{BOTH_PREFIX} memory.peak={} memory.events.max={} oom={} oom_kill={} \
+             oom_group_kill={} pids.peak={} pids.events.max={} cgroup_gone={gone}",
             last.memory_peak,
             counter(&last.memory_events, "max "),
+            counter(&last.memory_events, "oom "),
             counter(&last.memory_events, "oom_kill "),
+            counter(&last.memory_events, "oom_group_kill "),
             last.pids_peak,
             counter(&last.pids_events, "max ")
         );
         eprintln!("{line}");
+        eprintln!(
+            "{CHAIN_PREFIX} before: {chain_before} | last: {}",
+            last.chain
+        );
         assert!(
             event(&last.pids_events, "max ") > 0,
             "forks were refused: {line}"
         );
+        let scope_max_events = event(&last.scope_memory_events, "max ");
         assert!(
-            event(&last.memory_events, "max ") > 0,
-            "memory reached its limit: {line}"
+            event(&last.memory_events, "max ") > 0 || scope_max_events > 0,
+            "memory reached its limit (the container's cgroup or its scope): {line}; scope max \
+             events={scope_max_events} peak={}",
+            last.scope_memory_peak
         );
         assert!(last.pids_peak <= u64::from(PIDS), "{line}");
         assert!(last.memory_peak <= MEMORY_MIB << 20, "{line}");
+        assert!(
+            last.scope_memory_peak <= MEMORY_MIB << 20,
+            "the scope's peak {}: {line}",
+            last.scope_memory_peak
+        );
         for _ in 0..20 {
             let st = std::process::Command::new("true").status().unwrap();
             assert!(st.success(), "the host still forks");
