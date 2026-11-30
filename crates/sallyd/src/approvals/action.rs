@@ -4,7 +4,7 @@
 //! `podman exec`, resolved paths, a write's content, a fetch's method, URL, headers and body, an
 //! MCP call's arguments. An approval binds the [`digest`](Bound::digest) of the action together
 //! with the session and the broker's call number, and the digest covers every byte that runs
-//! (architect ruling Q24), also where the prompt shows only a size and hash. The executor runs
+//! also where the prompt shows only a size and hash. The executor runs
 //! the [`Ticket`](super::Ticket)'s copy, never the harness's arguments.
 
 use serde_json::{Value, json};
@@ -77,7 +77,7 @@ pub enum Action {
         /// Guest working directory.
         cwd: String,
     },
-    /// `fs_read` on a mount: never asked (architect ruling Q28), but bound like every action.
+    /// `fs_read` on a mount: never asked, but bound like every action.
     FsRead {
         /// The target.
         target: Target,
@@ -112,7 +112,7 @@ pub enum Action {
         /// Bound even when empty; the run sends nothing unless the host's grants still name
         /// exactly these.
         credentials: Vec<String>,
-        /// The URL, canonical, as requested (`tools::fetch_url`; #75 ruling Q4): what is shown is
+        /// The URL, canonical, as requested (`tools::fetch_url`; #75): what is shown is
         /// what goes on the wire.
         url: String,
         /// The request headers (name, value), in order, as sent.
@@ -215,7 +215,7 @@ fn target_json(t: &Target) -> Value {
 pub struct Bound {
     /// The session.
     pub session: String,
-    /// The broker's number for the `tools/call` (unique in the session; architect ruling Q19).
+    /// The broker's number for the `tools/call` (unique in the session).
     pub call: u64,
     /// The action.
     pub action: Action,

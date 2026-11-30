@@ -1,5 +1,5 @@
-//! The audit fields of the queue's entries: the bounded action [`Fields`] of a bound action
-//! (architect rulings Q24, Q288, Q291), the `tool.deny` of a call that is no action, and the
+//! The audit fields of the queue's entries: the bounded action [`Fields`] of a bound action,
+//! the `tool.deny` of a call that is no action, and the
 //! deciding client as audited.
 
 use std::sync::Arc;
@@ -13,10 +13,10 @@ use crate::approvals::render;
 use crate::rpc::record::SHORT_STYLE;
 
 /// Characters of action text in an audit entry: escaped ASCII doubles at most in JSON, so the
-/// entry stays under the writer's 4 KiB (architect ruling Q24).
+/// entry stays under the writer's 4 KiB.
 pub const AUDIT_ACTION_CHARS: usize = 1024;
 
-/// The bounded action fields of an audit entry (architect rulings Q24, Q288), from a bound
+/// The bounded action fields of an audit entry, from a bound
 /// action; the tools' own entries (`tool.run`, `tool.read`, `tool.result`) start from them too.
 /// The call and the digest are plain args; the tool's name and the action are declared texts,
 /// kept raw until the writer masks every raw part whole, then cuts and escapes the name in
@@ -49,7 +49,7 @@ impl Fields {
 }
 
 /// The `tool.deny` of a call the executor could not turn into an action: the tool's name is
-/// the harness's, so it is declared (architect Q288 f, Q291) and masked before its cut.
+/// the harness's, so it is declared and masked before its cut.
 pub(super) fn call_denied(entry: NewEntry, call: u64, tool: &str, code: &str) -> NewEntry {
     entry
         .args(json!({"call": call, "code": code}))

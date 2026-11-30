@@ -1,5 +1,5 @@
 //! The production `agent.sock` tool handler: every call goes through the approvals [`Gate`]
-//! before an [`Executor`] runs it (Task 10; architect ruling Q18).
+//! before an [`Executor`] runs it (Task 10).
 //!
 //! The executor is a constructor argument, with no test hook: Task 11 supplies the built-in
 //! tools (`shell`, `fs_*`, `fetch`), M4 the MCP relay. It turns a call's arguments into the

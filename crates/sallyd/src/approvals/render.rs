@@ -1,4 +1,4 @@
-//! What a human is shown (maintainer's Task 10 decision 4; architect ruling Q21; RT-AG-04).
+//! What a human is shown (maintainer's Task 10 decision 4; RT-AG-04).
 //!
 //! The broker builds the text from the [`Action`] itself. Everything outside printable ASCII is
 //! escaped, so control characters, terminal escapes, bidi and zero-width marks, combining marks
@@ -8,7 +8,7 @@
 //! each path is quoted (`"` escaped), so element boundaries and empty arguments are visible.
 //!
 //! The action text is cut at [`ACTION_CHARS`] with an explicit `... (+N bytes, sha256 <hex>)`
-//! tail, all ASCII so a client's printable-ASCII check passes it (architect Q74), never inside an
+//! tail, all ASCII so a client's printable-ASCII check passes it, never inside an
 //! escape; the full text travels with the prompt so a client can reveal it.
 //! Text the model supplied (a reason, a description) is never part of the action: it is one
 //! line in its own field, cut at [`NOTE_CHARS`], and the terminal labels it as untrusted.
@@ -16,9 +16,9 @@
 //! The text is built once, as pieces ([`action_pieces`]): the broker's own words are literals,
 //! everything the request chose is a raw piece. The prompt shows them assembled, unmasked (the
 //! human approves the exact request, SI-5); an audit entry declares the same pieces, so the
-//! writer masks each raw piece whole before the text is escaped and cut (architect Q276, Q288).
+//! writer masks each raw piece whole before the text is escaped and cut.
 //! The escape and the cut are sally-core's (`text::escape_backslash_quoted`, `cut_escaped`).
-//! The agent's note keeps its own `"` escape and its cut at [`NOTE_CHARS`] (architect Q300): it
+//! The agent's note keeps its own `"` escape and its cut at [`NOTE_CHARS`]: it
 //! is shown only in the prompt and never logged (the audit holds its length and digest only).
 
 use std::fmt::Write as _;
@@ -33,7 +33,7 @@ use super::action::{Action, Bound, Target, hex};
 pub const ACTION_CHARS: usize = 2000;
 /// Characters of the agent's note shown before the cut.
 pub const NOTE_CHARS: usize = 500;
-/// Most bytes of full action text a prompt carries to a client (architect Q74 (b)): the text is
+/// Most bytes of full action text a prompt carries to a client: the text is
 /// escaped ASCII and JSON at most doubles it, so a notification stays well inside the 1 MiB
 /// control frame. A longer action is never offered in full, and so can only be denied.
 pub const FULL_WIRE_BYTES: usize = 256 * 1024;
@@ -148,7 +148,7 @@ pub fn action_text(a: &Action) -> String {
     sally_core::audit::assembled(&action_pieces(a))
 }
 
-/// The action as pieces (architect Q288 a, c): the broker's fixed words and the sizes and
+/// The action as pieces: the broker's fixed words and the sizes and
 /// digests it computed are literals; every value the request chose is a raw piece, quoted, and
 /// the numbers it chose (a read's offset and length) are raw pieces unquoted. The prompt shows
 /// them assembled ([`action_text`]); an audit entry declares them, so the writer masks each raw
@@ -282,15 +282,14 @@ impl Pieces {
 }
 
 /// `s` with everything outside printable ASCII escaped (see the module docs): the shared
-/// escaper, [`sally_core::text::escape`] (architect ruling Q50).
+/// escaper, [`sally_core::text::escape`].
 #[must_use]
 pub fn escape(s: &str) -> String {
     sally_core::text::escape(s.as_bytes())
 }
 
 /// `text` (escaped ASCII) cut at `max` characters, never inside an escape, with an explicit tail
-/// naming what was cut; whether it was cut. The shared cut, [`sally_core::text::cut_escaped`]
-/// (architect Q288).
+/// naming what was cut; whether it was cut. The shared cut, [`sally_core::text::cut_escaped`].
 pub(crate) fn cut(text: &str, max: usize) -> (String, bool) {
     sally_core::text::cut_escaped(text, max)
 }
@@ -465,8 +464,7 @@ mod tests {
     }
 
     /// A fetch names the credentials the proxy adds before its URL, each name quoted, in order,
-    /// never a value; with none it says so in fixed words (architect ruling on the credentials
-    /// a fetch carries).
+    /// never a value; with none it says so in fixed words.
     #[test]
     fn a_fetch_names_its_credentials_before_the_url() {
         let f = |credentials: &[&str]| {
@@ -501,7 +499,7 @@ mod tests {
     }
 
     /// The wire cap is inclusive: a full text of exactly the cap is offered, one byte more is
-    /// not (architect Q74 (b)); 256 KiB, so JSON's doubling stays inside a 1 MiB frame.
+    /// not; 256 KiB, so JSON's doubling stays inside a 1 MiB frame.
     #[test]
     fn the_full_text_goes_on_the_wire_up_to_its_cap() {
         assert_eq!(FULL_WIRE_BYTES, 262_144);
@@ -662,7 +660,7 @@ mod tests {
             let text = laid.shown;
             // One logical line per field: no raw control character survives.
             assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{name}");
-            // All ASCII, the cut's tail included (architect Q74: a client's clean-check passes it).
+            // All ASCII, the cut's tail included (a client's clean-check passes it).
             assert!(text.is_ascii(), "{name}");
             // A quote in an argument stays inside its argument.
             assert!(!p.action.contains("x\"]"), "{name}");

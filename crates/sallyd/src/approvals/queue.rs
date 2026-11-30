@@ -1,5 +1,5 @@
 //! The pending queue: the [`Gate`] a tool handler asks, the [`Desk`] a host client answers
-//! (SI-5; maintainer's Task 10 decisions 1–7; architect rulings Q19, Q22–Q25).
+//! (SI-5; maintainer's Task 10 decisions 1–7).
 //!
 //! Its children: `types` (the public vocabulary), `fields` (the entries' audit fields) and
 //! `decide` (deciding a shown prompt).
@@ -57,7 +57,7 @@ pub(crate) use fields::{Fields, who};
 use fields::{add, call_denied};
 pub use types::{Approver, Client, DecideError, Decision, Limits, Refusal, Seen};
 
-/// One new prompt per this interval, on average (architect ruling Q22; tunable).
+/// One new prompt per this interval, on average (tunable).
 pub const REFILL: Duration = Duration::from_secs(2);
 /// Attempts at `getrandom(2)` before an id is unavailable (it is interrupted only by signals).
 const ID_ATTEMPTS: usize = 3;
@@ -100,7 +100,7 @@ struct Entry {
     id: String,
     call: u64,
     prompt: Arc<Prompt>,
-    /// The action's audit fields, raw (architect Q288 f): never the prompt's escaped text.
+    /// The action's audit fields, raw: never the prompt's escaped text.
     fields: Fields,
     /// `tool.pending` is written and the approver told: only then can it be decided.
     announced: bool,
@@ -116,7 +116,7 @@ struct State {
     /// Live calls withdrawn before they reached the queue (so at most the live ones).
     withdrawn: HashMap<u64, Withdraw>,
     latched: bool,
-    /// The session is stopping: nothing queues any more (architect Q59).
+    /// The session is stopping: nothing queues any more.
     stopping: bool,
     flooding: bool,
     rate: Rate,
@@ -151,7 +151,7 @@ pub struct Gate {
 }
 
 /// The answering half (held by control-side code only): `approvals.list`, `approvals.watch`
-/// and `approvals.decide` on `control.sock` read and answer it (architect Q85).
+/// and `approvals.decide` on `control.sock` read and answer it.
 #[derive(Clone)]
 pub struct Desk {
     inner: Arc<Inner>,
@@ -384,7 +384,7 @@ impl Gate {
 }
 
 impl Desk {
-    /// The session is stopping (architect Q59 (a) step 3): every shown prompt leaves the queue
+    /// The session is stopping: every shown prompt leaves the queue
     /// with `approval.withdraw` (`session-stop`) and its asker is denied; a prompt not yet shown
     /// never is; no call queues from now on (`approval.deny session-stopping`). Once it has
     /// taken the prompts it finishes in its own task, so dropping this future loses no entry.
@@ -447,7 +447,7 @@ impl Inner {
         })
     }
 
-    /// Queues a prompt for `bound` or says why not. Check order (architect ruling Q22): an
+    /// Queues a prompt for `bound` or says why not. Check order: an
     /// earlier withdraw, the session latch, no approver, the pending bound, the rate; only a
     /// prompt actually queued takes a rate slot.
     fn queue(
