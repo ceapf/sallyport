@@ -8,9 +8,9 @@
 //! 3. A manifest kept inside one of its own `rw` or `brokered` mounts is refused (1).
 //! 4. The block (the summary, each warning, each acknowledged risk, then the recap line just
 //!    above the question) is shown on the terminal the answer is read from when a question
-//!    follows, and on stderr otherwise. A block line that
-//!    fails the clean-check, or holds an escape of a control, direction or invisible character
-//!    (RT-MAN-05), refuses the launch (1), naming the first such line, escaped, and why.
+//!    follows, and on stderr otherwise. A block line that fails the clean-check, or holds an
+//!    escape of a control, direction or invisible character (RT-MAN-05), refuses the launch
+//!    (1), naming the first such line, escaped, and why.
 //!    Warnings and acknowledged risks decide only which lines follow the summary.
 //! 5. Every launch needs consent. A given `--accept-manifest` is the consent, on a terminal too:
 //!    it must name the SHA-256 of the text read (1 otherwise, never a question instead), and

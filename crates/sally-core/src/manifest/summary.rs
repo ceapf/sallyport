@@ -99,8 +99,15 @@ pub fn summary(v: &ValidatedManifest) -> String {
 /// - tools that run unasked: each granted tool the broker runs at least one kind of call of with
 ///   no question, as sallyd's approval policy decides it: `shell` under `shell: allow`; `fetch`
 ///   (GET and HEAD never ask); `fs_read` and `fs_list` when a mount exists; `fs_write` and
-///   `fs_delete` when a mount is `rw` or `staged`, or `brokered` with that operation's list not
-///   asking for every path; and each MCP server with `approve: never`.
+///   `fs_delete` when a mount is `rw` or `staged`, or `brokered` with that operation's list
+///   holding no `**` (a list that asks for every path by another spelling, such as `**/**`, is
+///   counted as unasked: an over-count); and each MCP server with `approve: never`. A server's
+///   command is not counted: it starts at launch, which the question below asks about, and its
+///   own line shows it.
+///
+/// sallyd's approval policy tests (`approvals/policy.rs`) hold this count against the policy
+/// itself. The launch asserts the recap is the last line (RT-MAN-03 tests in sally-cli's
+/// `tests/consent.rs`: before the create on stderr, and just above the question on a terminal).
 #[must_use]
 pub fn recap(v: &ValidatedManifest, lines_above: usize) -> String {
     let m = v.manifest();
@@ -140,6 +147,7 @@ fn unasked_change(mounts: &[ResolvedMount], globs: fn(&ResolvedMount) -> &[Strin
 }
 
 /// The recap's tools that run unasked (see [`recap`]).
+// TODO(#381): MCP servers started at launch under `approve: always` have no count.
 fn unasked_tools(m: &Manifest, mounts: &[ResolvedMount]) -> usize {
     let mounted = !mounts.is_empty();
     let builtin = m.tools.builtin.iter().filter(|t| match t {
@@ -160,7 +168,9 @@ fn unasked_tools(m: &Manifest, mounts: &[ResolvedMount]) -> usize {
 }
 
 /// Whether a brokered mount's approval list asks for every path: it holds `**`. The mount line
-/// and the recap both read it here, so they cannot disagree.
+/// and the recap both read it here, so they cannot disagree. A list that asks for every path by
+/// another spelling (`**/**`) reads as not asking: the line names its globs, and the recap
+/// over-counts.
 fn asks_every_path(globs: &[String]) -> bool {
     globs.iter().any(|g| g == "**")
 }
@@ -471,12 +481,16 @@ fn shows_value(key: &str) -> bool {
 /// quoted as a command argument is (a backtick written `\x60`, so it cannot close the command's
 /// code span), within [`MAX_ENV_VALUE_SHOWN`] bytes, a cut marked after the closing quote
 /// (RT-MAN-05). Every other value stays hidden.
+// TODO(#196): a shown value is not checked for token-shaped text, as command arguments are not.
 fn env_entry(key: &str, value: &str) -> String {
     if !shows_value(key) {
         return bare(key);
     }
     let (shown, cut) =
         text::quoted_args_capped(std::slice::from_ref(&value.to_owned()), MAX_ENV_VALUE_SHOWN);
+    // One value always starts: the budget holds both quotes and the longest single escape, so a
+    // cut falls inside it and `c.inside` needs no reading (held by
+    // `a_value_starts_with_its_longest_escape_whole`).
     let marker = cut.map_or_else(String::new, |c| {
         format!(
             " (cut here: inside the value; {} more bytes not shown)",
@@ -552,7 +566,20 @@ fn runtime_lines(m: &Manifest) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::shows_value;
+    use super::{env_entry, shows_value};
+
+    /// The budget fits both quotes and the longest single escape the summary writes (a code
+    /// point past U+FFFF, `\u{10fffd}`), so a value always starts and a cut is inside it.
+    #[test]
+    fn a_value_starts_with_its_longest_escape_whole() {
+        let value = "\u{10fffd}".repeat(40);
+        let shown = env_entry("PATH", &value);
+        assert!(shown.starts_with("PATH=\"\\u{10fffd}"), "{shown}");
+        assert!(
+            shown.contains("\" (cut here: inside the value; "),
+            "{shown}"
+        );
+    }
 
     #[test]
     fn only_the_search_path_keys_show_their_value() {

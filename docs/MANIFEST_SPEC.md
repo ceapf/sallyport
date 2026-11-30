@@ -174,8 +174,10 @@ it only reports). In order:
   validated `network.allow` rule; `C` each `secrets` entry; `D` each granted tool the broker runs
   some call of with no question (`shell` under `allow`; `fetch`; `fs_read` and `fs_list` with a
   mount; `fs_write` and `fs_delete` with an `rw` or `staged` mount, or a `brokered` one whose
-  list for that operation lacks `**`) and each MCP server with `approve: never`. No manifest text
-  can start a line, so the recap is genuine by its place. `sally manifest summary` prints none.
+  list for that operation lacks `**`) and each MCP server with `approve: never`. A server's
+  command is not counted: it starts at launch, which the question asks about, and its own line
+  shows it (#381). No manifest text can start a line, so the recap is genuine by its place.
+  `sally manifest summary` prints none.
 - **Consent.** Every launch from a manifest needs it, whatever its warnings. A given
   `--accept-manifest <sha256>` is the consent, on a terminal too, in place of a typed `yes`: it
   must be the SHA-256 of the exact text read. A malformed value fails (exit 2) before anything
@@ -410,20 +412,22 @@ loads code, finds sockets or verifies TLS, and Sallyport sets the relevant ones 
 
 A server's `command` runs at launch, without approval, inside the workspace (its mounts and
 egress); only its tool calls are gated by `approve`. `summary()` therefore shows the command,
-its env keys and a search path's value. Each argument is written between double quotes, escaped to printable ASCII (`"` as
-`\"`, a backtick as `\x60`, so no argument closes the code span), and the arguments are joined by
-one space inside backticks. At most 200 bytes of that text are shown, built left to right and
-never cut inside an escape; an argument starts only when its quotes and its first escape fit, and
-a cut argument keeps its closing quote. A cut is marked after the closing backtick, as
-` (cut here: inside argument K of N; B more bytes not shown)` when argument `K` was cut short, or
-` (cut here: before argument K of N; B more bytes not shown)` when the arguments before `K` are
-whole and `K` did not start. `K` counts from 1, `N` is the number of arguments, and `B` counts the
-argument bytes not shown (at least 1 after `inside`; 0 is possible after `before`, for empty
-arguments). Env keys follow in key order. The value of a key that sets a search path (`PATH`,
-`LD_LIBRARY_PATH`, `LD_PRELOAD`; the `LD_` keys are refused anyway) is shown as `KEY="value"`,
-quoted and escaped as an argument is, within its own 200 bytes, a cut marked after the closing
-quote as ` (cut here: inside the value; B more bytes not shown)`: it decides which program the
-shown command starts. Other env values are not shown (#380 lists the other search-path keys).
+its env keys and a search path's value. Each argument is written between double quotes, escaped
+to printable ASCII (`"` as `\"`, a backtick as `\x60`, so no argument closes the code span), and
+the arguments are joined by one space inside backticks. At most 200 bytes of that text are shown,
+built left to right and never cut inside an escape; an argument starts only when its quotes and
+its first escape fit, and a cut argument keeps its closing quote. A cut is marked after the
+closing backtick, as ` (cut here: inside argument K of N; B more bytes not shown)` when
+argument `K` was cut short, or ` (cut here: before argument K of N; B more bytes not shown)`
+when the arguments before `K` are whole and `K` did not start. `K` counts from 1, `N` is the
+number of arguments, and `B` counts the argument bytes not shown (at least 1 after `inside`; 0
+is possible after `before`, for empty arguments). Env keys follow in key order. The value of a
+key that sets a search path (`PATH`, `LD_LIBRARY_PATH`, `LD_PRELOAD`; the `LD_` keys are refused
+anyway) is shown as `KEY="value"`, quoted and escaped as an argument is, within its own 200
+bytes, a cut marked after the closing quote as ` (cut here: inside the value; B more bytes not
+shown)`: it decides which program the shown command starts. The directory a command name resolves
+from may lie past a marked cut; the marker gives the bytes not shown. Other env values are not
+shown (#380 lists the other search-path keys).
 
 `summary()` escapes every string it takes from the manifest or the host to printable ASCII (the
 alphabet of `sally_core::text`: `\\`, `\xNN` for controls and bytes that are not UTF-8,
