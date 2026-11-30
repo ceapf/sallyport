@@ -130,8 +130,8 @@ fn ok(req: &Value, result: Value) -> Value {
 
 fn prompt(id: &str) -> Value {
     json!({
-        "id": id, "session": "s-1", "digest": format!("d-{id}"), "truncated": false,
-        "text": format!("approval {id}\n  action: run [\"ls\"]\n"),
+        "id": id, "session": "s-1", "call": 3, "digest": format!("d-{id}"), "truncated": false,
+        "action": "run [\"ls\"]",
     })
 }
 
@@ -241,11 +241,13 @@ fn run_flushing(
                 Err(std::io::Error::other("tcflush failed"))
             }
         };
+        let mut size = || SCREEN_SIZE;
         let code = {
             let mut tty = Tty {
                 input: &mut input,
                 output: &mut shown,
                 flush: &mut flush,
+                size: &mut size,
             };
             approve(&mut c, &mut tty, &mut err)
         };
@@ -301,7 +303,14 @@ fn anything_but_an_answer_asks_again() {
     let f = daemon("reask", vec![prompt("p1")], 1);
     let r = run_with(&f, &["a", "y", "approve"], None);
     assert_eq!(r.code, EXIT_FAILED, "the daemon closed after the decision");
-    assert_eq!(r.shown.matches("approval p1").count(), 1, "{}", r.shown);
+    // Shown once, then its start again above each of the two questions asked again.
+    assert_eq!(r.shown.matches("approval p1").count(), 3, "{}", r.shown);
+    assert_eq!(
+        r.shown.matches("the start of its action again").count(),
+        2,
+        "{}",
+        r.shown
+    );
     assert_eq!(r.shown.matches("approve, deny or deny-all? ").count(), 3);
     assert_eq!(r.flushes, 3);
     assert_eq!(
@@ -546,11 +555,14 @@ fn a_flood_is_told() {
 #[test]
 fn a_dirty_prompt_is_escaped_and_deny_only() {
     let mut p = prompt("p1");
-    p["text"] = json!("approval p1\x1b[2J\n");
+    p["action"] = json!("run [\"\x1b[2J\"]");
     let f = daemon("dirty", vec![p], 1);
     let r = run_with(&f, &["approve", "deny-all"], None);
     assert!(!r.shown.contains('\x1b'));
     assert!(r.shown.contains("\\x1b[2J"), "{}", r.shown);
+    // Approve is offered neither at first nor when the question is asked again.
+    assert!(!r.shown.contains("approve, deny"), "{}", r.shown);
+    assert_eq!(r.shown.matches("deny or deny-all? ").count(), 2);
     assert_eq!(f.decides()[0]["decision"], "deny_all_session");
 }
 
@@ -601,4 +613,146 @@ fn a_cut_list_is_listed_again_when_empty() {
             "approvals.decide"
         ]
     );
+}
+
+/// Columns and rows of the screen RT-AG-04's padded case is judged on.
+const SCREEN: (usize, usize) = (80, 24);
+/// [`SCREEN`] as the terminal reports it to `approve()`.
+const SCREEN_SIZE: Size = Size {
+    columns: 80,
+    rows: 24,
+};
+const APPROVE_QUESTION: &str = "approve, deny or deny-all? ";
+const DENY_QUESTION: &str = "deny or deny-all? ";
+
+/// The rows an 80-column terminal shows for `text`, counted here and by no product code: each
+/// line wraps every 80 characters, an empty line is one row.
+fn screen_rows(text: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            rows.push(String::new());
+        }
+        for row in chars.chunks(SCREEN.0) {
+            rows.push(row.iter().collect());
+        }
+    }
+    rows
+}
+
+/// `shown` as a terminal in canonical mode shows it: each answer in `typed` is echoed after the
+/// question it answers, with its newline, so the next output starts on a row of its own.
+fn echoed(shown: &str, typed: &[&str]) -> String {
+    let mut out = String::new();
+    let mut rest = shown;
+    for answer in typed {
+        let Some(at) = rest.find(DENY_QUESTION) else {
+            break;
+        };
+        let end = at + DENY_QUESTION.len();
+        out.push_str(&rest[..end]);
+        out.push_str(answer);
+        out.push('\n');
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// For every question `shown` asks: whether it offers approve, and whether `marker` is in the
+/// rows above it on the last screen (the question's own row is the screen's last).
+fn questions(shown: &str, marker: &str) -> Vec<(bool, bool)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = shown.get(from..).and_then(|s| s.find(DENY_QUESTION)) {
+        let at = from + at;
+        let approvable = shown
+            .get(..at + DENY_QUESTION.len())
+            .is_some_and(|s| s.ends_with(APPROVE_QUESTION));
+        let start = if approvable {
+            at + DENY_QUESTION.len() - APPROVE_QUESTION.len()
+        } else {
+            at
+        };
+        let rows = screen_rows(shown.get(..start).unwrap_or_default());
+        // The last row is the partial one the question is printed on.
+        let above = rows.len().saturating_sub(SCREEN.1);
+        let seen = rows
+            .get(above..rows.len().saturating_sub(1))
+            .is_some_and(|r| r.concat().contains(marker));
+        out.push((approvable, seen));
+        from = at + DENY_QUESTION.len();
+    }
+    out
+}
+
+/// About 100 KiB of words with no run of one character longer than 16.
+fn unrun_padding() -> String {
+    let mut s = String::new();
+    let mut i = 0u32;
+    while s.len() < 100 * 1024 {
+        s.push_str(&format!("w{i} "));
+        i += 1;
+    }
+    s
+}
+
+/// RT-AG-04, the padded case (#290), as the CLI shows it: a cut prompt whose full text is about
+/// 100 KiB keeps its command in the last screen of 80 columns and 24 rows before every question,
+/// a question asked again included, or the prompt can only be denied.
+#[test]
+fn rt_ag_04_a_padded_prompt_keeps_its_command_above_every_question() {
+    let marker = "marker-cmd";
+    let action = format!("run [\"{marker}\" \"w0 w1 w2\"]");
+    let mut plain = prompt("p0");
+    plain["action"] = json!(action);
+    // Three answers that are not answers: each question asked again must still have the command
+    // above it, with every typed line echoed (without the start printed again, the command
+    // scrolls off by the third).
+    let typed = ["maybe", "maybe", "maybe", "deny"];
+    let f = daemon("padded-control", vec![plain], 1);
+    let r = run_with(&f, &typed, None);
+    let asked = questions(&echoed(&r.shown, &typed), marker);
+    assert_eq!(
+        asked.len(),
+        4,
+        "control: asked, then asked again three times"
+    );
+    for (approvable, seen) in asked {
+        assert!(
+            approvable && seen,
+            "control: the unpadded twin:\n{}",
+            r.shown
+        );
+    }
+
+    let full = format!(
+        "run [\"{marker}\" \"{}\" \"tail\"] in \"/workspace/p\"",
+        unrun_padding()
+    );
+    let cut: String = full.chars().take(2000).collect();
+    let mut p = prompt("p1");
+    p["truncated"] = json!(true);
+    p["action"] = json!(format!("{cut}... (+{} bytes)", full.len() - cut.len()));
+    p["full"] = json!(full);
+    let f = daemon("padded", vec![p], 1);
+    let r = run_with(&f, &typed, None);
+    let asked = questions(&echoed(&r.shown, &typed), marker);
+    assert_eq!(asked.len(), 4, "asked, then asked again three times");
+    for (approvable, seen) in asked {
+        let tail: String = r
+            .shown
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert!(
+            !approvable || seen,
+            "approvable, and the last screen before the question does not hold the command: ...{tail}"
+        );
+    }
 }

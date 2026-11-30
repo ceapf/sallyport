@@ -66,6 +66,70 @@ pub fn escape_backslash_quoted(raw: &[u8]) -> String {
     out
 }
 
+/// Equal units in a row up to which [`escape_runs_backslash_quoted`] writes each one (RT-AG-04).
+pub const RUN_SHOWN_WHOLE: usize = 16;
+
+/// [`escape_backslash_quoted`], with every run of more than [`RUN_SHOWN_WHOLE`] equal units
+/// written as the unit once and then `\{N}`, `N` the run's whole length in units (RT-AG-04). A
+/// unit is one character, or one byte that is not UTF-8; a run is taken whole, never split into
+/// two marks. A `\` the input holds is always `\\`, so `\{` comes only from here. For the text
+/// an approval prompt shows; the audit, the summary and the launch gate never use it.
+#[must_use]
+pub fn escape_runs_backslash_quoted(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len().min(RUN_MARKED_CAPACITY));
+    for piece in marked_pieces(raw) {
+        out.push_str(&piece.text);
+    }
+    out
+}
+
+/// [`escape_runs_backslash_quoted`] kept to at most `max` bytes, stopping before the first unit
+/// (with its mark) that would pass it; and how many input bytes the kept text shows. Bounds
+/// first: the input is read only as far as the end of the run the text stops in.
+#[must_use]
+pub fn escape_runs_capped(raw: &[u8], max: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut shown = 0usize;
+    for piece in marked_pieces(raw) {
+        if out.len().saturating_add(piece.text.len()) > max {
+            break;
+        }
+        out.push_str(&piece.text);
+        shown = shown.saturating_add(piece.input);
+    }
+    (out, shown)
+}
+
+/// What [`escape_runs_backslash_quoted`] reserves up front: a marked run can be far shorter than
+/// its input.
+const RUN_MARKED_CAPACITY: usize = 4096;
+
+/// The units of `raw` (`"` as `\"`), each run of more than [`RUN_SHOWN_WHOLE`] as one piece:
+/// the unit and its mark.
+fn marked_pieces(raw: &[u8]) -> impl Iterator<Item = Piece> + '_ {
+    let mut units = pieces(raw, Quote::Backslash).peekable();
+    std::iter::from_fn(move || {
+        let first = units.next()?;
+        let mut n = 1usize;
+        while units.next_if(|p| p.text == first.text).is_some() {
+            n = n.saturating_add(1);
+        }
+        Some(run_pieces(first, n))
+    })
+    .flatten()
+}
+
+/// `n` units of `unit`: one piece each when `n` is at most [`RUN_SHOWN_WHOLE`], else one marked
+/// piece. No collection: the last (or only) copy is the unit itself, moved.
+fn run_pieces(unit: Piece, n: usize) -> std::iter::RepeatN<Piece> {
+    if n > RUN_SHOWN_WHOLE {
+        let text = format!("{}\\{{{n}}}", unit.text);
+        let input = unit.input.saturating_mul(n);
+        return std::iter::repeat_n(Piece { text, input }, 1);
+    }
+    std::iter::repeat_n(unit, n)
+}
+
 /// A host path between double quotes, from its bytes: [`escape_backslash_quoted`], so a byte
 /// that is not UTF-8 is `\xNN` (RT-MAN-05). Every line that names a folder uses this form, so
 /// the lines read alike, and a folder name holding `, ` or ` (at ` stays one name.
@@ -366,31 +430,96 @@ pub fn cut_escaped(text: &str, max: usize) -> (String, bool) {
 /// The largest offset at most `max` that does not fall inside a `\…` escape or a character of
 /// `text`.
 pub(crate) fn escape_boundary(text: &str, max: usize) -> usize {
-    let bytes = text.as_bytes();
     let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        let len = match (b, bytes.get(i.saturating_add(1))) {
-            (b'\\', Some(b'x')) => 4,
-            (b'\\', Some(b'u')) => text
-                .get(i..)
-                .and_then(|r| r.find('}'))
-                .map_or(1, |e| e.saturating_add(1)),
-            (b'\\', Some(_)) => 2,
-            // One whole character. A literal piece is meant to be printable ASCII but is never
-            // escaped, so a stray character outside ASCII is not split here (a `\` just before it
-            // in the literal is still read as an escape's start).
-            _ => text
-                .get(i..)
-                .and_then(|r| r.chars().next())
-                .map_or(1, char::len_utf8),
-        };
-        let next = i.saturating_add(len);
+    while i < text.len() {
+        let next = i.saturating_add(unit_len(text, i, usize::MAX));
         if next > max {
             break;
         }
         i = next;
     }
     i
+}
+
+/// The length of the unit of escaped `text` at byte `i` (at least 1): one escape or one
+/// character, together with the run mark `\{N}` that follows it, if one does, so nothing splits
+/// a unit from its mark. A `\u` reads at most `u_reach` bytes for its `}` (see [`escape_len`]).
+fn unit_len(text: &str, i: usize, u_reach: usize) -> usize {
+    let len = escape_len(text, i, u_reach);
+    let next = i.saturating_add(len);
+    match text.get(next..) {
+        Some(rest) if rest.starts_with("\\{") => {
+            braced_len(rest, LONGEST_MARK).map_or(len, |m| len.saturating_add(m))
+        }
+        _ => len,
+    }
+}
+
+/// The length of the escape or the character of escaped `text` at byte `i` (at least 1). A run
+/// mark read on its own is at most [`LONGEST_MARK`] long. A `\u` runs to its `}` when that is
+/// within `u_reach` bytes, else it is one byte: [`escaped_rows`] passes [`LONGEST_ESCAPE`], so
+/// text the escaper did not write costs linear time there; [`escape_boundary`] reads to the `}`
+/// however far it is, so a cut never lands inside what may be one escape.
+fn escape_len(text: &str, i: usize, u_reach: usize) -> usize {
+    let bytes = text.as_bytes();
+    match (bytes.get(i), bytes.get(i.saturating_add(1))) {
+        (Some(b'\\'), Some(b'x')) => 4,
+        (Some(b'\\'), Some(b'u')) => text
+            .get(i..)
+            .and_then(|r| r.bytes().take(u_reach).position(|b| b == b'}'))
+            .map_or(1, |e| e.saturating_add(1)),
+        (Some(b'\\'), Some(b'{')) => text
+            .get(i..)
+            .and_then(|r| braced_len(r, LONGEST_MARK))
+            .unwrap_or(2),
+        (Some(b'\\'), Some(_)) => 2,
+        // One whole character. A literal piece is meant to be printable ASCII but is never
+        // escaped, so a stray character outside ASCII is not split here (a `\` just before it
+        // in the literal is still read as an escape's start).
+        _ => text
+            .get(i..)
+            .and_then(|r| r.chars().next())
+            .map_or(1, char::len_utf8),
+    }
+}
+
+/// Escaped `text` broken into rows of at most `width` bytes, never inside a unit (an escape or
+/// a character with its run mark, see [`escape_runs_backslash_quoted`]): the rows put together
+/// are `text`. A unit longer than `width` is a row of its own, so a caller keeps `width` at
+/// least [`LONGEST_UNIT`]. No row is empty; empty `text` has no rows.
+#[must_use]
+pub fn escaped_rows(text: &str, width: usize) -> Vec<&str> {
+    let mut rows = Vec::new();
+    let (mut start, mut i) = (0usize, 0usize);
+    while text.as_bytes().get(i).is_some() {
+        let next = i.saturating_add(unit_len(text, i, LONGEST_ESCAPE));
+        if next.saturating_sub(start) > width && i > start {
+            rows.push(text.get(start..i).unwrap_or_default());
+            start = i;
+        }
+        i = next;
+    }
+    if start < text.len() {
+        rows.push(text.get(start..).unwrap_or_default());
+    }
+    rows
+}
+
+/// The longest unit [`escaped_rows`] keeps whole: `\u{10ffff}` and a run mark of the largest
+/// count, `\{18446744073709551615}`.
+pub const LONGEST_UNIT: usize = LONGEST_ESCAPE + LONGEST_MARK;
+
+/// The longest run mark: `\{`, the 20 digits of `usize::MAX`, `}`.
+const LONGEST_MARK: usize = 3 + 20;
+
+/// The length of the run mark `\{…}` at the start of `rest`: up to its `}` when that is within
+/// `longest` bytes, else `None` (text the escaper does not write; the search stays bounded, so
+/// such text costs linear time and no mark makes a unit longer than [`LONGEST_UNIT`]).
+fn braced_len(rest: &str, longest: usize) -> Option<usize> {
+    rest.bytes()
+        .take(longest)
+        .position(|b| b == b'}')
+        .map(|e| e.saturating_add(1))
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -468,6 +597,7 @@ fn capped(raw: &[u8], max: usize, quote: Quote) -> (String, bool) {
 }
 
 /// One unit of output: its escaped text and the input bytes it stands for.
+#[derive(Clone)]
 struct Piece {
     text: String,
     input: usize,
@@ -601,6 +731,10 @@ fn push_unquoted(c: char, out: &mut String) {
 #[cfg(test)]
 #[path = "text_shown_tests.rs"]
 mod shown_tests;
+
+#[cfg(test)]
+#[path = "text_runs_tests.rs"]
+mod runs_tests;
 
 #[cfg(test)]
 #[path = "text_tests.rs"]
