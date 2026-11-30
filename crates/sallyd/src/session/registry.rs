@@ -527,7 +527,8 @@ impl Registry {
             }
             Err(e) => e,
         };
-        // Before the stop-failed state is listed; none when the container is gone.
+        // Before the stop-failed state is listed; none when the container is gone. This round is
+        // the stop's first, so its tries are all the tries so far.
         let reported = self
             .p
             .launcher
