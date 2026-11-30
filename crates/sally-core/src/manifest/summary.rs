@@ -408,13 +408,16 @@ fn runtime_lines(m: &Manifest) -> Vec<String> {
     if r.tmp_exec {
         lines.push("can execute files it writes to /tmp.".into());
     }
-    if m.audit.level == AuditLevel::Actions {
-        lines.push(
+    // Matched with no catch-all, so a new level does not compile until the summary names it
+    // (RT-MAN-05).
+    lines.extend(match m.audit.level {
+        AuditLevel::Full => None,
+        AuditLevel::Actions => Some(
             "is audited at reduced detail (every action, connection, intercepted HTTP request \
              line and file read is still recorded; inference response metadata is not)."
-                .into(),
-        );
-    }
+                .to_owned(),
+        ),
+    });
     lines.push(format!(
         "is limited to {} CPUs, {} memory, {} processes, and {} of wall time.",
         r.cpus, r.memory, r.pids, r.timeout
