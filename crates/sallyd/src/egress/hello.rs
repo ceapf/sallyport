@@ -8,7 +8,8 @@
 //! there is no normalising of our own on either side, and the bytes go on as sent. Only the
 //! first client hello is read: what follows it is not inspected.
 //!
-//! This module decides; `server/splice.rs` does the I/O and the time limit.
+//! This module decides; `egress/splice.rs` (mounted as `server::splice`) does the I/O and the
+//! time limit.
 #![deny(clippy::indexing_slicing)]
 
 use rustls::server::Acceptor;
