@@ -244,7 +244,7 @@ impl LaunchScan {
 }
 
 /// `rel` as a scan message shows it: raw, lossy UTF-8, `.` for the mount root; never Debug,
-/// whose escapes no mask after it can match (architect Q303). The audit writer masks it, and
+/// whose escapes no mask after it can match. The audit writer masks it, and
 /// a control reply escapes it for the terminal.
 fn shown(rel: &Path) -> std::borrow::Cow<'_, str> {
     if rel.as_os_str().is_empty() {

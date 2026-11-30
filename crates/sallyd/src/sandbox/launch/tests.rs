@@ -12,7 +12,7 @@ fn audit_text_is_capped_at_a_character_boundary() {
     assert!(c.ends_with('…'));
 }
 
-/// Architect Q288 (7, 8): a declared detail keeps `capped`'s format, and a form of a live
+/// A declared detail keeps `capped`'s format, and a form of a live
 /// session's secret straddling the cut is masked whole before it. Control: the detail
 /// capped before it is declared (the old builders).
 #[test]
@@ -30,7 +30,7 @@ fn a_declared_detail_is_masked_before_its_cut_in_the_capped_format() {
     for raw in ["short".to_owned(), "é".repeat(AUDIT_TEXT_CAP)] {
         assert_eq!(detail(&raw, &r), capped(&raw));
     }
-    // At the stated max (architect Q294 c, Q295): a command's stderr held whole up to
+    // At the stated max: a command's stderr held whole up to
     // OUTPUT_CAP, forms throughout.
     let cap = crate::sandbox::commands::OUTPUT_CAP;
     assert_eq!(cap, 64 * 1024, "the size DETAIL_STYLE's doc quotes");
@@ -74,7 +74,7 @@ fn a_declared_detail_is_masked_before_its_cut_in_the_capped_format() {
     }
 }
 
-/// Architect Q297: a launch task that panicked with a live form in its message (quote,
+/// A launch task that panicked with a live form in its message (quote,
 /// backslash, non-printable) is refused with the fixed detail; no run of the form. Control:
 /// tokio's text (the old `join_err`) escapes the message before the writer's mask.
 #[tokio::test]
@@ -97,7 +97,7 @@ async fn a_panicked_launch_tasks_detail_holds_no_byte_of_its_message() {
     }
 }
 
-/// #48 (architect Q45): a session over the descriptor budget is refused `fd-budget`, the
+/// #48: a session over the descriptor budget is refused `fd-budget`, the
 /// message naming needed, free and limit; an overlap keeps its own reason.
 #[test]
 fn an_fd_budget_refusal_has_its_own_reason() {
@@ -137,7 +137,7 @@ fn rt_ag_18_a_session_limit_refusal_has_its_own_reason() {
     );
 }
 
-/// Architect Q58: no manifest image and no bundled default.
+/// No manifest image and no bundled default.
 #[test]
 fn a_missing_default_image_has_its_own_reason() {
     let e = LaunchError::NoDefaultImage;
@@ -174,7 +174,7 @@ fn a_missing_secret_and_an_unreadable_store_have_their_own_reasons() {
         store.to_string().starts_with("network: secrets store: "),
         "{store}"
     );
-    // Architect Q8: a collective refusal, so its own reason and no secret named.
+    // A collective refusal, so its own reason and no secret named.
     let filler = LaunchError::Egress(CredentialsError::NoFiller.into());
     assert_eq!(filler.reason(), "secret-filler");
     assert_eq!(

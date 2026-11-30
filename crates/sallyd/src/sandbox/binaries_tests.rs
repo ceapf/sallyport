@@ -51,7 +51,7 @@ fn paths(p: &[&str]) -> Vec<PathBuf> {
 
 const HINT: &str = "sandbox.podman_path can name another podman";
 
-/// Architect Q123: the system list is `PODMAN_PATH_VAR`'s directories in its order, and
+/// The system list is `PODMAN_PATH_VAR`'s directories in its order, and
 /// nothing else (no `/usr/local/bin`, never `sallyd`'s `PATH`).
 #[test]
 fn the_system_candidates_are_the_podman_path_directories_in_order() {
@@ -66,7 +66,7 @@ fn the_system_candidates_are_the_podman_path_directories_in_order() {
     );
 }
 
-/// Architect Q124: the system search checks its first existing candidate as root-owned; one
+/// The system search checks its first existing candidate as root-owned; one
 /// the user owns is refused naming the check and the setting, and the root-owned one after it
 /// is never tried.
 #[test]
@@ -80,7 +80,7 @@ fn the_system_search_refuses_a_user_owned_first_candidate_without_fall_through()
     assert!(msg.ends_with(HINT), "{msg}");
 }
 
-/// Architect Q123: a dangling link exists for the search (lstat): it is checked and refused,
+/// A dangling link exists for the search (lstat): it is checked and refused,
 /// not skipped.
 #[test]
 fn the_system_search_checks_a_dangling_link_and_does_not_skip_it() {
@@ -238,7 +238,7 @@ fn each_source_has_its_name_policy_and_field() {
     assert_eq!(PodmanSource::Configured.field(), "sandbox.podman_path");
 }
 
-/// Architect Q125: the daemon says when a configured podman runs only because the setting
+/// The daemon says when a configured podman runs only because the setting
 /// names it.
 #[test]
 fn a_configured_podman_outside_the_system_rule_is_named() {
@@ -269,7 +269,7 @@ fn a_configured_podman_outside_the_system_rule_is_named() {
     assert_eq!(outside_system_rule(&mine), Some("not owned by root"));
 }
 
-/// Architect Q126: the version is the bounded token of the first line, nothing else.
+/// The version is the bounded token of the first line, nothing else.
 #[test]
 fn a_version_line_is_parsed_strictly() {
     assert_eq!(

@@ -1,5 +1,5 @@
 //! `process`: identity, command, environment, working directory, capabilities, rlimits and
-//! `no_new_privs` (architect Q101–Q104).
+//! `no_new_privs`.
 
 use std::collections::BTreeMap;
 
@@ -52,7 +52,7 @@ fn check_user(u: &User, i: &Intent) -> Result<(), Mismatch> {
 }
 
 /// `[INIT_GUEST, "--", command…]`; an image entrypoint would sit between, so an image that has
-/// one is refused (architect Q102). TODO(#117): pass `--entrypoint` instead.
+/// one is refused. TODO(#117): pass `--entrypoint` instead.
 fn check_args(args: &[String], i: &Intent, f: &Facts) -> Result<(), Mismatch> {
     let entry = f.image.entrypoint.as_deref().unwrap_or_default();
     ensure(
@@ -98,7 +98,7 @@ fn wanted_env<'a>(
 }
 
 /// Every name once, each with the value wanted, nothing extra and nothing missing. A mismatch
-/// names the variable, never its value (architect Q110).
+/// names the variable, never its value.
 fn check_env(env: &[String], i: &Intent, f: &Facts, hostname: &str) -> Result<(), Mismatch> {
     let want = wanted_env(i, f, hostname)?;
     let mut seen = BTreeMap::new();
@@ -138,7 +138,7 @@ fn check_caps(c: &Capabilities) -> Result<(), Mismatch> {
 /// [`MSGQUEUE_LIMIT`] soft and hard (`--ulimit msgqueue=0:0`, RT-AG-09), `RLIMIT_NOFILE` at the
 /// launcher's [`NOFILE_LIMIT`] soft and hard (`--ulimit nofile=…`, a lower or higher value
 /// refused alike; it does not bound descriptors in flight (#271)), and podman's
-/// inherited `RLIMIT_NPROC` with soft ≤ hard ≤ `sallyd`'s own hard limit (architect Q103).
+/// inherited `RLIMIT_NPROC` with soft ≤ hard ≤ `sallyd`'s own hard limit.
 fn check_rlimits(limits: &[Rlimit], f: &Facts) -> Result<(), Mismatch> {
     let mut seen = Vec::new();
     for r in limits {

@@ -14,7 +14,7 @@
 //! session may still be running: an entry that vanishes during the walk is skipped. The listing
 //! also keeps at most `MAX_LISTING_BYTES` of paths in memory.
 //!
-//! The listing needs no manifest (architect Q81), so it serves a live and a stopped session alike
+//! The listing needs no manifest, so it serves a live and a stopped session alike
 //! (teardown keeps the stage), across `sallyd` restarts. It trusts only directory names `sallyd`
 //! wrote (`sessions/<id>/stage/<n>/upper`) and fails closed on any other: every step is opened
 //! by fd beneath the `sessions/` directory, with no symlink and no magic link.
@@ -80,8 +80,8 @@ pub enum ChangesError {
 /// Most digits of a `stage/<n>` name: a manifest has at most 64 mounts.
 const MAX_INDEX_DIGITS: usize = 2;
 
-/// Lists the changes of session `id`, live or stopped, sorted by mount, then path (architect
-/// Q81). `sessions` is the open `sessions/` data directory. Blocking.
+/// Lists the changes of session `id`, live or stopped, sorted by mount, then path.
+/// `sessions` is the open `sessions/` data directory. Blocking.
 ///
 /// # Errors
 /// [`ChangesError`]: no such session, a name in `stage/` that is not a canonical mount index or
@@ -255,9 +255,9 @@ fn opaque(fd: impl AsFd) -> Result<bool, String> {
 /// The changes under one upper directory, depth-first with one open directory per level.
 /// TODO(#28): share one walker with `stage::measure`; name the relative path in errors. A path
 /// named there is raw, never Debug: the listing error is declared in `REFUSAL_STYLE`, and the
-/// writer must see it unescaped to mask it (architect Q303). Naming a path there must restate
-/// `REFUSAL_STYLE`'s largest raw text and move its at-size test to it (architect Q305); a path
-/// with no finite bound comes back to the architect first (Q304 (2)).
+/// writer must see it unescaped to mask it. Naming a path there must restate
+/// `REFUSAL_STYLE`'s largest raw text and move its at-size test to it; a path
+/// with no finite bound comes back to the architect first.
 fn list_upper(upper: OwnedFd, walk: &mut Walk) -> Result<Vec<(PathBuf, ChangeKind)>, String> {
     let first =
         rustix::fs::Dir::new(upper).map_err(|e| format!("cannot read the upper directory: {e}"))?;
@@ -571,7 +571,7 @@ mod tests {
 
     type Listed = Vec<(usize, String, ChangeKind)>;
 
-    /// A `sessions/` data directory holding session `s1` (architect Q81).
+    /// A `sessions/` data directory holding session `s1`.
     struct Sessions(Tmp);
 
     impl Sessions {
@@ -630,7 +630,7 @@ mod tests {
 
     /// Every `stage/<n>` that exists is listed, `stage/0` included: the listing trusts the
     /// directory set, so "only staged mounts" holds only as far as `dirs::staged_indices`, which
-    /// makes them (architect Q83). Numeric order: 2 before 10.
+    /// makes them. Numeric order: 2 before 10.
     #[test]
     fn every_stage_mount_is_listed_in_numeric_order() {
         let s = Sessions::new("order");

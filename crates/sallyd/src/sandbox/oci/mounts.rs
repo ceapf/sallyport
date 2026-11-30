@@ -1,4 +1,4 @@
-//! `mounts` (architect Q106, Q112): exactly the argv's `-v` and `--tmpfs` mounts plus podman's
+//! `mounts`: exactly the argv's `-v` and `--tmpfs` mounts plus podman's
 //! standard set, each destination once, each with exactly its type, source and options, and
 //! every parent before its children (a later parent would hide what is mounted below it).
 //! Options compare as sets: podman repeats some (`/dev/shm`), and none may be added or left out.

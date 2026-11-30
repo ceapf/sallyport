@@ -66,30 +66,30 @@ pub enum LaunchError {
     #[error("not enough free disk space: {0}")]
     DiskSpace(String),
     /// The container cgroup's `pids.events` or `memory.events` could not be opened or read
-    /// (architect Q48, Q105: fail closed, the detail names the step).
+    /// (fail closed, the detail names the step).
     #[error("cgroup events: {0}")]
     CgroupEvents(String),
     /// The pinned image is not in local storage (`images.rs`).
     #[error("runtime.image: {0}")]
     ImageMissing(String),
-    /// The manifest names no `runtime.image` and no bundled workspace image is installed
-    /// (architect Q58). TODO(#88): the bundled image and its digest source.
+    /// The manifest names no `runtime.image` and no bundled workspace image is installed.
+    /// TODO(#88): the bundled image and its digest source.
     #[error(
         "runtime.image: no bundled workspace image is installed; the manifest must name a \
          digest-pinned image"
     )]
     NoDefaultImage,
-    /// The manifest names no `harness.image` and no bundled harness image is installed
-    /// (architect Q142). TODO(#88): the bundled image and its digest source.
+    /// The manifest names no `harness.image` and no bundled harness image is installed.
+    /// TODO(#88): the bundled image and its digest source.
     #[error(
         "harness.image: no bundled harness image is installed; the manifest must name a \
          digest-pinned image"
     )]
     NoHarnessImage,
-    /// The harness's session is not live, or its harness is already claimed (architect Q139).
+    /// The harness's session is not live, or its harness is already claimed.
     #[error(transparent)]
     Harness(#[from] HarnessClaimError),
-    /// A directory the harness's session should have made is missing or not private (Q142).
+    /// A directory the harness's session should have made is missing or not private.
     #[error("session directory: {0}")]
     NoSession(#[source] DirError),
     /// GPU inference is refused until M3 (TODO(#116)): only CPU inference launches.
@@ -122,7 +122,7 @@ pub enum LaunchError {
     Internal(String),
     /// The launch task of this session ended without a result (it panicked, or was cancelled at
     /// shutdown). The one launch error with no `sandbox.refuse` of its own: whoever reports it
-    /// writes the entry (architect Q98).
+    /// writes the entry.
     /// TODO(#135): an inference launch's id is an instance's, not a session's; carry the
     /// subject.
     #[error("the launch task ended without a result")]
@@ -135,7 +135,7 @@ pub enum LaunchError {
 
 impl LaunchError {
     /// The `detail` of the `sandbox.refuse` entry: the error, capped. A control client is told
-    /// exactly this, escaped (architect Q88).
+    /// exactly this, escaped.
     #[must_use]
     pub(crate) fn detail(&self) -> String {
         super::capped(&self.to_string())
@@ -245,7 +245,7 @@ pub struct RoleStopError {
     pub error: LaunchError,
 }
 
-/// GPU inference stays refused until M3 (architect Q131, TODO(#116)): the first check of an
+/// GPU inference stays refused until M3 (TODO(#116)): the first check of an
 /// inference launch.
 pub(super) fn cpu_only(gpu: bool) -> Result<(), LaunchError> {
     if gpu {
@@ -267,7 +267,7 @@ pub(super) fn running_as(state: &str, pid: u32) -> Result<(), LaunchError> {
     }
 }
 
-/// A failed podman command's stderr as its error text (architect Q295): whole, trimmed, up to
+/// A failed podman command's stderr as its error text: whole, trimmed, up to
 /// `max` bytes; a longer one withheld whole, never cut. The text can name what a sandbox
 /// wrote, and the logs mask it before they cut it: a cut here, before the mask, could leave a
 /// partial form that masking the rest brings inside their cut.
@@ -279,11 +279,11 @@ pub(crate) fn stderr_text(err: &[u8], max: usize) -> String {
     }
 }
 
-/// A successful podman command's stdout, read with `max + 1` bytes kept (#173, architect Q295
-/// (5)): whole up to `max` bytes; a longer one is refused with a daemon-chosen text, never cut.
+/// A successful podman command's stdout, read with `max + 1` bytes kept (#173):
+/// whole up to `max` bytes; a longer one is refused with a daemon-chosen text, never cut.
 /// Stdout is parsed, so a cut on a line boundary would read as a shorter, well-formed answer
 /// (an orphan sweep missing the containers past it), and an in-band literal could be parsed as
-/// output (Q295 (4)).
+/// output.
 pub(crate) fn stdout_text(
     verb: &'static str,
     out: &[u8],
@@ -300,7 +300,7 @@ pub(crate) fn stdout_text(
 }
 
 /// A launch task that did not finish: `internal`, with a daemon-chosen detail, never tokio's
-/// text (architect Q297).
+/// text.
 pub(super) fn join_err(e: tokio::task::JoinError) -> LaunchError {
     LaunchError::Internal(crate::daemon::crash::join_text(&e).into())
 }
@@ -320,7 +320,7 @@ mod tests {
     use super::*;
     use crate::daemon::crash::JOIN_PANICKED;
 
-    /// Architect Q295: a failed command's stderr is its error text whole (trimmed) up to the
+    /// A failed command's stderr is its error text whole (trimmed) up to the
     /// bound, and withheld whole past it: no byte of it, never a cut that a mask could miss.
     #[test]
     fn stderr_is_whole_up_to_the_bound_and_withheld_past_it() {
@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(stderr_text(&[0xff, b'a'], max), "\u{fffd}a");
     }
 
-    /// #173 (architect Q295 (4), (5)): a successful command's stdout is parsed, so it is kept
+    /// #173: a successful command's stdout is parsed, so it is kept
     /// whole and untrimmed up to the bound and refused past it, with a constant text that holds
     /// no byte of it.
     #[test]
@@ -363,7 +363,7 @@ mod tests {
         SessionId::parse("s-1").unwrap()
     }
 
-    /// Architect Q98: a launch task that ends without sending is `Lost`, naming its session; a
+    /// A launch task that ends without sending is `Lost`, naming its session; a
     /// sent result passes through unchanged.
     #[tokio::test]
     async fn a_launch_that_sent_nothing_is_lost_and_names_its_session() {
@@ -441,7 +441,7 @@ mod tests {
         }
     }
 
-    /// Architect Q142: a harness with no image to run names the harness field, with the
+    /// A harness with no image to run names the harness field, with the
     /// workspace's reason.
     #[test]
     fn a_missing_harness_image_names_its_field() {
@@ -455,7 +455,7 @@ mod tests {
         );
     }
 
-    /// Architect Q139, Q142, Q131: a harness outside a live session, or without its
+    /// A harness outside a live session, or without its
     /// directories, is `no-session`; a second harness is `overlap`; GPU inference and a changed
     /// pin each have their own reason.
     #[test]
@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(e.detail(), "the launch task ended without a result");
     }
 
-    /// Architect Q297: a launch task that panicked is refused `internal` with a fixed detail,
+    /// A launch task that panicked is refused `internal` with a fixed detail,
     /// never tokio's text (the panic message escaped, before the writer's mask).
     #[tokio::test]
     async fn a_panicked_launch_task_is_internal_with_a_fixed_detail() {
@@ -505,7 +505,7 @@ mod tests {
         assert_eq!(e.to_string(), format!("internal: {JOIN_PANICKED}"));
     }
 
-    /// Architect Q105: a launch whose cgroup event files cannot be opened is refused
+    /// A launch whose cgroup event files cannot be opened is refused
     /// `cgroup-events`, and the detail names the step that failed.
     #[test]
     fn unopenable_cgroup_events_refuse_naming_the_step() {

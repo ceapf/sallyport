@@ -12,14 +12,14 @@
 //!   `~/.config/containers/{storage,registries}.conf` are not read either;
 //! - `HOME` pointing at another empty directory of it (`home/`), with `XDG_DATA_HOME` always set
 //!   so the image store stays the user's: podman reads `$HOME/.config/containers/mounts.conf`
-//!   whatever `XDG_CONFIG_HOME` says (architect Q118);
+//!   whatever `XDG_CONFIG_HOME` says;
 //! - `--hooks-dir` naming an empty Sallyport-owned directory and `--default-mounts-file` naming
 //!   an empty Sallyport-owned file (both in the checked `create` argv), and the same mounts file
 //!   on `init` and `start` ([`Podman::spec_args`]), which keep the user's and the system
 //!   `mounts.conf` and hook directories out. Podman builds the OCI spec, and with it the
 //!   `mounts.conf` subscriptions, at `init`: until Task 14 that call had no flag, so the user's
-//!   file was copied into `/run/secrets` of every container (found by the OCI config verifier,
-//!   architect Q118/Q119; the Task 6b probe that said otherwise was wrong);
+//!   file was copied into `/run/secrets` of every container (found by the OCI config verifier;
+//!   the Task 6b probe that said otherwise was wrong);
 //! - the OCI config verifier (`sandbox::oci`), which refuses a container whose generated config
 //!   holds anything the argv did not ask for, whatever podman read;
 //! - a podman binary resolved once to an absolute path: `sandbox.podman_path` with the runtime's
@@ -38,8 +38,7 @@ use super::types::CheckedRuntime;
 
 /// Directories podman and its helpers (`conmon`, `newuidmap`) may be found in. Root-owned on
 /// every supported host; never the user's `PATH`. Podman's own `PATH`, and the list (in this
-/// order) the system search looks for `podman` in when `sandbox.podman_path` is unset (R1,
-/// architect Q123).
+/// order) the system search looks for `podman` in when `sandbox.podman_path` is unset (R1).
 pub const PODMAN_PATH_VAR: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// Where `catatonit` (`--init`) lives on supported distributions, in podman's search order.
 const INIT_CANDIDATES: [&str; 4] = [
@@ -70,7 +69,7 @@ pub enum PodmanError {
     /// failed.
     #[error(transparent)]
     Binary(#[from] ConfigError),
-    /// The podman the system search found failed the root-owned checks (R1, architect Q124).
+    /// The podman the system search found failed the root-owned checks (R1).
     #[error("{0}; sandbox.podman_path can name another podman")]
     System(ConfigError),
     /// The system search found no podman.
@@ -232,14 +231,14 @@ impl Podman {
     ///
     /// # Errors
     /// [`PodmanError`] if a binary fails its checks or a directory is not private and empty.
-    /// `conmon` and `catatonit` must be root-owned (architect Q127).
+    /// `conmon` and `catatonit` must be root-owned.
     pub fn setup(
         podman: ResolvedPodman,
         runtime: &CheckedRuntime,
         state: &Path,
         host: &PodmanHost,
     ) -> Result<Self, PodmanError> {
-        // Root-only even beside a configured user-owned podman (architect Q127): `first_root_owned`
+        // Root-only even beside a configured user-owned podman: `first_root_owned`
         // is the one helper search, unit-tested in `binaries_tests.rs`.
         let bins = ConfBinaries {
             runtime: runtime.path().to_owned(),
@@ -328,7 +327,7 @@ impl Podman {
     /// `--default-mounts-file <empty file> <verb> <id>`. Podman 4.9.3 reads `mounts.conf` (the
     /// user's, `/etc/containers`, `/usr/share/containers`) when the spec is built, at `init`,
     /// not at `create`, and ignores `default_mounts_file` in `containers.conf`; only this global
-    /// flag, before the verb, switches every one of them off (Task 14, architect Q119).
+    /// flag, before the verb, switches every one of them off (Task 14).
     #[must_use]
     pub fn spec_args(&self, verb: &str, id: &str) -> [OsString; 4] {
         [
@@ -340,7 +339,7 @@ impl Podman {
     }
 
     /// The checked `catatonit` (`init_path` in `containers.conf`): the source of every
-    /// container's `/run/podman-init` (architect Q100).
+    /// container's `/run/podman-init`.
     #[must_use]
     pub fn init_path(&self) -> &Path {
         &self.init
@@ -526,7 +525,7 @@ mod tests {
             .map(|(k, v)| (k.to_str().unwrap(), v.to_str().unwrap()))
             .collect();
         // HOME is Sallyport's own empty directory, never the host home: podman reads the user's
-        // `~/.config/containers/mounts.conf` from it (Task 14, architect Q118). The image store
+        // `~/.config/containers/mounts.conf` from it (Task 14). The image store
         // stays where it is through XDG_DATA_HOME, which is always passed.
         assert_eq!(
             pairs,
@@ -566,7 +565,7 @@ mod tests {
         );
     }
 
-    /// Architect Q124: the re-check before every launch applies the policy the binary was
+    /// The re-check before every launch applies the policy the binary was
     /// resolved under. The test binary (user-owned) passes as configured and fails as a
     /// system podman.
     #[test]
@@ -644,7 +643,7 @@ mod tests {
     }
 
     /// `init` and `start` build the OCI spec (and its `mounts.conf` subscriptions); each gets
-    /// the empty mounts file before the verb, exactly (Task 14, architect Q119; probe case D).
+    /// the empty mounts file before the verb, exactly (Task 14; probe case D).
     #[test]
     fn spec_generating_verbs_carry_the_empty_mounts_file_before_the_verb() {
         let s = Scratch::new("spec");
@@ -680,7 +679,7 @@ mod tests {
                 |s| touch(&s.join("config/x")),
                 "must be empty",
             ),
-            // podman's HOME: a `.config/containers/mounts.conf` there would add mounts (Q118).
+            // podman's HOME: a `.config/containers/mounts.conf` there would add mounts.
             (
                 "home entry",
                 |s| touch(&s.join("home/.config")),

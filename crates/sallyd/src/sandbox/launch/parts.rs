@@ -1,4 +1,4 @@
-//! The pure parts of a role launch (#123, architect Q129–Q133): who a launch is for and how its
+//! The pure parts of a role launch (#123): who a launch is for and how its
 //! audit entries name it, and the host objects a harness or inference launch pins by identity.
 //! Container-free: the launcher's orchestration (`launch/start.rs`, `harness.rs`,
 //! `inference.rs`) only calls these.
@@ -17,7 +17,7 @@ use crate::sandbox::types::{Role, SessionId, VerifiedModel};
 
 /// Who a launch is for. A workspace or harness belongs to a session, whose id is the entry's
 /// session; an inference instance is not a session, so its id goes in the entry's args as
-/// `instance` (architect Q131: no entry schema change).
+/// `instance` (no entry schema change).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Subject {
     /// A session (workspace, harness).
@@ -664,7 +664,7 @@ mod tests {
     }
 
     /// A session's entry names the session and the role; an instance's names no session and
-    /// carries the instance in its args (architect Q131).
+    /// carries the instance in its args.
     #[test]
     fn a_session_entry_names_the_session_and_an_instance_entry_its_args() {
         let s = Subject::Session(sid("s-1"));

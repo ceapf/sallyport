@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::egress::scratch::Scratch;
 
-/// RT-AG-16 (#92, architect Q192): the grace is pinned as a literal, and the backstop is
+/// RT-AG-16 (#92): the grace is pinned as a literal, and the backstop is
 /// `runtime.timeout` + grace, with overflow refused.
 #[test]
 fn the_backstop_is_the_timeout_plus_300_s() {
@@ -157,7 +157,7 @@ fn common_args(dir: &Path, runtime_dir: &str) -> CommonArgs {
     }
 }
 
-/// Architect Q215 (a): `Argv::begin` passes the runtime, the hooks directory, the mounts file
+/// `Argv::begin` passes the runtime, the hooks directory, the mounts file
 /// and the role's seccomp profile through `path_arg`, and refuses each by its own label; the
 /// clean settings are the control.
 #[test]

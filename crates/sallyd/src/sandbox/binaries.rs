@@ -1,5 +1,5 @@
 //! How `sallyd` finds the binaries hermetic podman runs, and what it records about them at start
-//! (R1, architect Q123–Q128).
+//! (R1).
 //!
 //! - **podman.** `sandbox.podman_path` when set: checked with [`Owner::RootOrUser`], like the
 //!   runtime. Otherwise only `<dir>/podman` for each directory of [`PODMAN_PATH_VAR`], in order,

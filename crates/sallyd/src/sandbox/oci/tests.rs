@@ -1,5 +1,5 @@
 //! The verifier against a config shaped as Podman 4.9.3 writes it (Task 14 probe), and one
-//! tampered config per field class (architect Q99–Q112). The real configs are checked by the
+//! tampered config per field class. The real configs are checked by the
 //! container tests (`tests/oci.rs`).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -344,7 +344,7 @@ fn the_config_podman_writes_for_each_role_passes() {
     check(&good(&inf, &fi), &inf, &fi).unwrap();
 }
 
-/// RT-AG-16 (#92, architect Q193): podman's `.Config.Timeout` is exactly the argv's
+/// RT-AG-16 (#92): podman's `.Config.Timeout` is exactly the argv's
 /// `--timeout`, and 0 (none) when the argv has none; anything else is `timeout`.
 #[test]
 fn the_timeout_podman_recorded_is_exactly_the_argv_s() {

@@ -141,10 +141,10 @@ pub struct Allowed {
     pub sources: Vec<Source>,
     /// Where overlay upper and work directories may live; `None` forbids overlays.
     pub scratch: Option<PathBuf>,
-    /// The one `--label` allowed: [`INSTALLATION_LABEL`]`=<this id>` (Q64).
+    /// The one `--label` allowed: [`INSTALLATION_LABEL`]`=<this id>`.
     pub installation: Installation,
     /// The one `--timeout` allowed, in seconds: the conmon backstop of a session's container
-    /// (#92, architect Q192). `Some` exactly for the workspace and the harness, and then longer
+    /// (#92). `Some` exactly for the workspace and the harness, and then longer
     /// than [`BACKSTOP_GRACE`] (podman reads 0 as no timeout); `None` for inference, which may
     /// carry none.
     pub timeout: Option<u64>,
@@ -216,7 +216,7 @@ fn check_globals(args: &[String], a: &Allowed) -> Result<(), ArgvError> {
 }
 
 fn check_allowed(a: &Allowed) -> Result<(), ArgvError> {
-    // RT-AG-16 (#92, architect Q192): a session's container always has a backstop past the
+    // RT-AG-16 (#92): a session's container always has a backstop past the
     // grace; an inference instance never has one.
     match (a.role, a.timeout) {
         (Role::Inference, None) => {}

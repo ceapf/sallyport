@@ -1,5 +1,5 @@
 //! `root`, `hostname`, `annotations` and `linux`: namespaces, id mappings, cgroup resources and
-//! path, seccomp, masked and read-only paths (architect Q105, Q107–Q109, Q112).
+//! path, seccomp, masked and read-only paths.
 
 use std::collections::BTreeMap;
 
@@ -68,7 +68,7 @@ pub fn check_hostname(h: &str, i: &Intent, f: &Facts) -> Result<(), Mismatch> {
 }
 
 /// The stop signal annotation: `15` when the image names none; a decimal 1..=64 or `SIGTERM`
-/// otherwise, anything else unaccounted for (architect Q108).
+/// otherwise, anything else unaccounted for.
 fn stop_signal(image: Option<&str>) -> Result<String, Mismatch> {
     let Some(s) = image else {
         return Ok(SIGTERM.to_owned());
@@ -185,7 +185,7 @@ fn check_namespaces(l: &Linux) -> Result<(), Mismatch> {
     )
 }
 
-/// The keep-id shape (architect Q105): exactly one mapping covers host id 0 (the user), and it
+/// The keep-id shape: exactly one mapping covers host id 0 (the user), and it
 /// is `{id → 0, size 1}`; no mapping is empty or overflows; no two overlap inside or outside.
 fn check_map(maps: &[IdMap], id: u32, field: &str) -> Result<(), Mismatch> {
     // The kernel's limit on `uid_map`/`gid_map` lines: bounds the pairwise scan below.

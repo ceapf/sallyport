@@ -60,7 +60,7 @@ pub use types::{
     Installation, InstancePaths, OverlayDirs, Role, SessionId, SessionPaths, UserIds,
     VerifiedModel,
 };
-/// For the backstop relation test in `session/supervise.rs` (#92, architect Q194, Q198).
+/// For the backstop relation test in `session/supervise.rs` (#92).
 #[cfg(test)]
 pub(crate) use {
     argv::BACKSTOP_GRACE,

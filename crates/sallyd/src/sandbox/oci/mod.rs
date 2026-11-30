@@ -9,7 +9,7 @@
 //! - [`process`], [`linux`], [`mounts`]: the comparisons;
 //! - [`seccomp`]: the filter derived from the embedded profile, compared by content.
 //!
-//! Scope (architect Q111): workspace, harness and CPU inference. GPU inference adds CDI hooks,
+//! Scope: workspace, harness and CPU inference. GPU inference adds CDI hooks,
 //! devices and mounts this verifier cannot account for, so it is refused until M3. TODO(#116).
 
 pub mod config;
@@ -31,8 +31,7 @@ use self::intent::Intent;
 const PART_CAP: usize = 160;
 
 /// The first field of the config that is not what was intended. Its parts are escaped and
-/// capped; they never hold an environment value, an argument or the config's body (architect
-/// Q110).
+/// capped; they never hold an environment value, an argument or the config's body.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{field}: {why}")]
 pub struct Mismatch {
@@ -77,7 +76,7 @@ pub fn verify(bytes: &[u8], intent: &Intent, facts: &Facts) -> Result<(), Mismat
         "linux.devices",
         "GPU inference is not verified before M3",
     )?;
-    // RT-AG-16 (#92, architect Q193): podman's record of the conmon backstop is the argv's.
+    // RT-AG-16 (#92): podman's record of the conmon backstop is the argv's.
     ensure(
         facts.paths.timeout == intent.timeout.unwrap_or(0),
         "timeout",

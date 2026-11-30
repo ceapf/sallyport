@@ -1,4 +1,4 @@
-//! Which listed containers an orphan sweep removes (architect Q61, Q64): pure, so its every
+//! Which listed containers an orphan sweep removes: pure, so its every
 //! branch is tested without a container.
 //!
 //! A container is an orphan only when all of these hold:
@@ -13,7 +13,7 @@
 //! string ([`ps_args`]; podman prints `""` for a missing label), so a label value holding a
 //! newline cannot forge a line (PROBE_NOTES). Only that one label is asked for, never the whole
 //! set: a container's labels include its image's, so a line would otherwise be as long as an
-//! image author likes (architect Q307). A line is daemon-bounded (ID, name and UUID): at most
+//! image author likes. A line is daemon-bounded (ID, name and UUID): at most
 //! 185 bytes for a session container or its probe (`sp-probe-ws-`), 188 for an inference
 //! instance's probe (`sp-probe-infer-`), so about 350 containers fit under the launcher's 64 KiB
 //! stdout cap; a longer listing is refused there (#173). The live sessions are bounded so their worst listing fits with room to spare
@@ -123,7 +123,7 @@ pub fn orphans(
     Ok(out)
 }
 
-/// `sandbox.orphan_removed`, written before each removal (architect Q61): `deny`, the
+/// `sandbox.orphan_removed`, written before each removal: `deny`, the
 /// container's name and full ID, and the sweep (`startup`, `periodic`).
 #[must_use]
 pub(crate) fn removal_entry(o: &Orphan, sweep: &str) -> NewEntry {
@@ -212,7 +212,7 @@ mod tests {
         h.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// A listing line as podman prints it: a missing label is `""` (PROBE_NOTES, Q307).
+    /// A listing line as podman prints it: a missing label is `""` (PROBE_NOTES).
     fn line(name: &str, label: Option<&str>) -> String {
         format!(
             "\"{}\" {} {}",
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(o[1].id, "a-2");
     }
 
-    /// Architect Q307: podman prints the label as a JSON string (`""` when missing), so any other
+    /// Podman prints the label as a JSON string (`""` when missing), so any other
     /// value is not podman's format and fails the sweep. This includes the old labels-object
     /// form, which once carried every image label.
     #[test]
