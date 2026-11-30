@@ -114,10 +114,10 @@ fn open_state_dir(path: &Path) -> rustix::io::Result<OwnedFd> {
     sally_core::fd::open(path, flags, Mode::empty())
 }
 
-/// Step 4–5: creates `<runtime>/sallyport` (0700; an existing one is fine), opens it without
-/// following a symlink, checks the opened directory, and takes the single-instance lock on that
-/// fd. The returned fd holds the lock for as long as it lives (close-on-exec: no child inherits
-/// it).
+/// The runtime directory and the lock: creates `<runtime>/sallyport` (0700; an existing one is
+/// fine), opens it without following a symlink, checks the opened directory, and takes the
+/// single-instance lock on that fd. The returned fd holds the lock for as long as it lives
+/// (close-on-exec: no child inherits it).
 ///
 /// # Errors
 /// [`StartError::StateDir`], or [`StartError::AlreadyRunning`] when another `sallyd` holds it.

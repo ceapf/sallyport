@@ -24,7 +24,7 @@
 //!   holds anything the argv did not ask for, whatever podman read;
 //! - a podman binary resolved once to an absolute path: `sandbox.podman_path` with the runtime's
 //!   ownership checks, else a root-owned `podman` in a fixed system directory, never through
-//!   `sallyd`'s `PATH` (R1; `binaries.rs`), re-checked under the same policy before every
+//!   `sallyd`'s `PATH` (`binaries.rs`), re-checked under the same policy before every
 //!   launch.
 
 use std::ffi::OsString;
@@ -38,7 +38,7 @@ use super::types::CheckedRuntime;
 
 /// Directories podman and its helpers (`conmon`, `newuidmap`) may be found in. Root-owned on
 /// every supported host; never the user's `PATH`. Podman's own `PATH`, and the list (in this
-/// order) the system search looks for `podman` in when `sandbox.podman_path` is unset (R1).
+/// order) the system search looks for `podman` in when `sandbox.podman_path` is unset.
 pub const PODMAN_PATH_VAR: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// Where `catatonit` (`--init`) lives on supported distributions, in podman's search order.
 const INIT_CANDIDATES: [&str; 4] = [
@@ -69,7 +69,7 @@ pub enum PodmanError {
     /// failed.
     #[error(transparent)]
     Binary(#[from] ConfigError),
-    /// The podman the system search found failed the root-owned checks (R1).
+    /// The podman the system search found failed the root-owned checks.
     #[error("{0}; sandbox.podman_path can name another podman")]
     System(ConfigError),
     /// The system search found no podman.

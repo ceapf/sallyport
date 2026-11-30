@@ -470,8 +470,8 @@ async fn serve(
 
 /// Hermetic podman over the checked runtime (blocking checks, off the runtime), then the
 /// `--version` of podman and of the runtime, recorded in the oplog with where podman came from
-/// (R1). A configured podman that the system search would refuse gets a
-/// warning line. Any failed probe stops startup.
+/// (the system search or the setting). A configured podman that the system search would refuse
+/// gets a warning line. Any failed probe stops startup.
 async fn podman(
     log: &Oplog,
     dirs: &Dirs,

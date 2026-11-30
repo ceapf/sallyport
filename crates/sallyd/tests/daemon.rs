@@ -335,7 +335,7 @@ fn hangup_and_quit_stop_cleanly() {
     }
 }
 
-/// Startup steps 1–5 and 8, on the running daemon: umask 077, no core dumps, not dumpable (the
+/// The startup hardening, on the running daemon: umask 077, no core dumps, not dumpable (the
 /// entries under its `/proc/<pid>` belong to root; the directory itself keeps the task's owner),
 /// the locked directory 0700, and `control.sock` 0600, bound through `/proc/self/fd` although
 /// the process is not dumpable.
@@ -396,7 +396,8 @@ fn stale_sockets_are_removed_at_startup() {
     assert!(child.finish().status.success());
 }
 
-/// Startup step 4: a runtime directory others can enter is refused, and nothing is bound.
+/// The runtime directory check at startup: a runtime directory others can enter is refused, and
+/// nothing is bound.
 #[test]
 fn a_loose_state_directory_refuses_start() {
     let env = Env::new();
@@ -951,8 +952,8 @@ fn user_podman(env: &Env) -> (PathBuf, PathBuf) {
 /// `HOME` and `XDG_CONFIG_HOME` hostile in `sallyd`'s own environment, `sallyd` starts (a
 /// podman that read the hostile `containers.conf` would go remote and fail `remove_orphans`),
 /// and every podman it runs is the resolved trusted binary with exactly the allowlisted
-/// environment and no hostile value in its environment or argv. `PATH` is never consulted
-/// (R1): a user-owned `podman` first on it never runs, and every podman seen is
+/// environment and no hostile value in its environment or argv. `PATH` is never consulted:
+/// a user-owned `podman` first on it never runs, and every podman seen is
 /// the system search's root-owned binary (this fails if `sallyd` looks at `PATH`).
 /// strace holds each new process for [`EXEC_HOLD_US`] after `execve` so `/proc/<pid>/environ`
 /// can be read. A reading counts only when it is stable and past `execve`, and every exec'd pid
@@ -1048,13 +1049,13 @@ fn rt_sup_04_hostile_variables_in_sallyd_s_environment_never_reach_podman() {
         "rt_sup_04 observer: {diag}; execve lines split <unfinished (blind or readable): \
          {unfinished}"
     );
-    // R1: checked first, so a `sallyd` that consults `PATH` fails here.
+    // Checked first, so a `sallyd` that consults `PATH` fails here.
     assert!(!canary.exists(), "the podman first on PATH was run");
     assert!(
         seen.values().any(|s| s.exe == podman),
         "no podman process was seen"
     );
-    // R1: the runtime's `--version` at start, with `PATH` alone.
+    // The runtime's `--version` at start, with `PATH` alone.
     assert!(
         seen.values().any(|s| s.exe == runtime),
         "the runtime's version probe was not seen; {diag}"
@@ -1152,7 +1153,7 @@ fn oplog_line<'a>(log: &'a str, level: &str, msg: &str) -> Option<&'a str> {
         .find(|l| l.contains(&format!(" {level} ")) && l.contains(&format!("\"{msg}\"")))
 }
 
-/// R1: with no `sandbox.podman_path`, the start line names the root-owned
+/// With no `sandbox.podman_path`, the start line names the root-owned
 /// podman the system search found, its version, the source `system`, and the runtime with its
 /// version; there is no warning.
 #[test]
@@ -1178,7 +1179,7 @@ fn the_daemon_records_the_system_podman_and_the_runtime_at_start() {
     assert!(!log.contains("podman runs only because"), "{log}");
 }
 
-/// R1: a podman the user owns runs only when `sandbox.podman_path` names
+/// A podman the user owns runs only when `sandbox.podman_path` names
 /// it, and the daemon says so: the start line names the setting as the source, and a warning
 /// says why the system search would not have accepted it.
 #[test]
