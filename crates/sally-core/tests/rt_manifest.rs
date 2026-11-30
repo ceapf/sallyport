@@ -1366,6 +1366,19 @@ fn gate_rows() -> Vec<(&'static str, String, String, &'static str)> {
             brokered("deletes: [\"**\"]", "deletes: []"),
             "deletes without asking you",
         ),
+        // Only the mode changes; the approve lists left on the mount then warn and are ignored.
+        (
+            "Mount.mode",
+            GATE_BASE.to_owned(),
+            brokered("mode: brokered\n", "mode: staged\n"),
+            "The fs_write and fs_delete tools change that copy without asking you.",
+        ),
+        (
+            "Mount.mode",
+            GATE_BASE.to_owned(),
+            brokered("mode: brokered\n", "mode: rw\n"),
+            "can read, write, and delete anything in",
+        ),
     ]
 }
 
@@ -1607,7 +1620,9 @@ enum Shown {
     /// Named, with its default, when it differs from the default (or when it is set).
     WhenNotDefault,
     /// Always in a line of the summary, and it loosens the approval gate itself: each value that
-    /// lets a call run with no question is named ([`gate_rows`]).
+    /// lets a call run with no question is named ([`gate_rows`]). Today: `Tools.shell`,
+    /// `Tools.destructive_requires_approval`, `Tools.fetch_writes`, `McpServer.approve`,
+    /// `ApproveGlobs.writes`, `ApproveGlobs.deletes` and `Mount.mode`.
     Gate,
     /// Not a loosening: identity, reserved, model tuning, an acknowledgement, or text that grants
     /// nothing.
@@ -1768,7 +1783,7 @@ fn mount_classes(m: &sally_core::manifest::Mount, out: &mut Classed) {
     } = m;
     class(out, "Mount.host", host, Shown::Always);
     class(out, "Mount.guest", guest, Shown::Always);
-    class(out, "Mount.mode", mode, Shown::Always);
+    class(out, "Mount.mode", mode, Shown::Gate);
     class(out, "Mount.approve", approve, Shown::Always);
     if let Some(a) = approve {
         approve_classes(a, out);
