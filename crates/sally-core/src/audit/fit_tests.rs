@@ -191,6 +191,55 @@ fn a_form_where_the_fit_cuts_is_never_split() {
     }
 }
 
+/// A cut is measured as it is stored, after the whole-args pass: a text whose escaping spells a
+/// form (a quote shown as `\x22` before the rest of a secret) grows under the pass, and the fit
+/// still keeps the daemon's args instead of falling back to the whole-args marker.
+#[test]
+fn a_cut_is_measured_after_the_whole_args_pass() {
+    let rest = "ab12cd34ef56gh78";
+    let value = format!("x22{rest}");
+    let name = "A_LONG_SECRET_NAME_SO_ITS_MARKER_OUTGROWS_THE_FORM";
+    let r = Redactor::new([(name, value.as_str())]);
+    let raw = format!("\"{rest}").repeat(400);
+    assert!(!raw.contains(&value));
+    let style = Style::Text {
+        max: 4096,
+        quote: Quote::Hex,
+    };
+    let texts = [styled("t", &raw, style, Some("t_cut"))];
+    let s = store_with(&json!({ "container": "c" }), &texts, &r);
+    let line = serialized(&s.args);
+    assert!(line.len() <= MAX_ARGS_BYTES, "{} bytes", line.len());
+    assert_eq!(s.args["container"], "c", "{line}");
+    assert!(s.args.get(FITTED_KEY).is_some(), "{line}");
+    let t = s.args["t"].as_str().unwrap();
+    assert!(t.contains(&format!("[REDACTED:{name}]")), "{line}");
+    // The whole value, not 8-byte runs of it: the masked text held no form, so the cut may end
+    // in part of a spelling the escape made (`\x22` and the rest), which no guarantee covers.
+    assert!(!t.contains(&value), "{line}");
+    assert_eq!(s.args["t_cut"], true);
+}
+
+/// The fitted args go through the whole-args pass: a live secret in an undeclared value and in
+/// an undeclared key of a fitted entry is masked like a declared text's.
+#[test]
+fn a_fitted_entrys_undeclared_args_are_masked() {
+    let value = "zq8wv7xr6ty5ps4n";
+    let r = Redactor::new([("S", value)]);
+    let args = json!({ "host": format!("{value}.h.test"), value: "a key", "container": "c" });
+    let texts = [plain("detail", &"d".repeat(BIG))];
+    let s = store_with(&args, &texts, &r);
+    let line = serialized(&s.args);
+    assert!(s.args.get(FITTED_KEY).is_some(), "{line}");
+    assert!(line.len() <= MAX_ARGS_BYTES);
+    for run in value.as_bytes().windows(8) {
+        let run = std::str::from_utf8(run).unwrap();
+        assert!(!line.contains(run), "{run} in {line}");
+    }
+    assert_eq!(s.args["host"], "[REDACTED:S].h.test");
+    assert_eq!(s.args["[REDACTED:S]"], "a key");
+}
+
 /// A list keeps its length and order; each element is fitted on its own.
 #[test]
 fn a_list_keeps_its_length_and_order() {

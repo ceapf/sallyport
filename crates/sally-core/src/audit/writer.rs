@@ -226,8 +226,18 @@ impl NewEntry {
     /// part of a form of another live session's secret.
     #[must_use]
     pub fn redacted(mut self, own: Arc<Redactor>) -> Self {
-        self.own.push(own);
+        // A set attached twice (a builder and the session's sink both attach it) is searched
+        // once.
+        if !self.own.iter().any(|o| Arc::ptr_eq(o, &own)) {
+            self.own.push(own);
+        }
         self
+    }
+
+    /// How many sets of patterns this entry carries.
+    #[cfg(test)]
+    pub(crate) fn carried(&self) -> usize {
+        self.own.len()
     }
 
     /// Marks the entry as decision-level or detail.
@@ -797,6 +807,18 @@ mod tests {
                 assert!(matches!(got, Err(AuditError::InvalidEntry(_))));
             }
         }
+    }
+
+    /// The same set attached twice is carried once; another set is carried beside it.
+    #[test]
+    fn redacted_carries_one_set_once() {
+        let a = Arc::new(Redactor::new([("A", "value-a-123456")]));
+        let b = Arc::new(Redactor::new([("A", "value-a-123456")]));
+        let e = NewEntry::new(Actor::Sallyd, "egress.request")
+            .redacted(Arc::clone(&a))
+            .redacted(Arc::clone(&a));
+        assert_eq!(e.carried(), 1);
+        assert_eq!(e.redacted(b).carried(), 2);
     }
 
     /// The patterns `redacted` attaches redact the args as the writer's own

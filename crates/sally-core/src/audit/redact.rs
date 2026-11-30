@@ -60,8 +60,9 @@ fn text<'r>(held: &'r [Arc<SessionForms>], needle: &'r Needle) -> Option<&'r str
 /// The start of every occurrence of `needle` in `s`, overlapping ones included, so a form
 /// whose start repeats at its end is found at every place it occurs (RT-SEC-15). A
 /// prefix-function (Knuth-Morris-Pratt) search on bytes: the text's length plus the
-/// needle's, whatever the needle's period. The table is built for this call only and wiped
-/// after it. An empty needle has no occurrence.
+/// needle's, whatever the needle's period. The search starts at the first occurrence
+/// (`str::find`), so a text that holds none builds no table; the table is built for this call
+/// only and wiped after it. An empty needle has no occurrence.
 ///
 /// A byte match is a character match: a form is whole UTF-8 and never starts with a
 /// continuation byte, so a match in UTF-8 text starts and ends on a character boundary.
@@ -71,6 +72,9 @@ fn occurrences(s: &str, needle: &str) -> Vec<usize> {
     if pat.is_empty() {
         return found;
     }
+    let Some(first) = s.find(needle) else {
+        return found;
+    };
     // fail[i]: the length of the longest proper prefix of pat[..=i] that is also its suffix.
     let mut fail: Zeroizing<Vec<usize>> = Zeroizing::new(vec![0; pat.len()]);
     let mut k = 0usize;
@@ -86,7 +90,8 @@ fn occurrences(s: &str, needle: &str) -> Vec<usize> {
         }
     }
     let mut k = 0usize;
-    for (i, b) in text.iter().enumerate() {
+    // No occurrence starts before `first`, so the search starts there with nothing matched.
+    for (i, b) in text.iter().enumerate().skip(first) {
         while k > 0 && pat.get(k) != Some(b) {
             k = fail.get(k.saturating_sub(1)).copied().unwrap_or(0);
         }
@@ -204,15 +209,15 @@ impl Redactor {
         }
     }
 
-    /// `s` with every known secret form replaced: [`Masks::redact_str`] with no patterns of an
-    /// entry's own.
+    /// `s` with every known secret form replaced, in one pass (as an entry's masks replace them,
+    /// with no patterns of an entry's own).
     #[must_use]
     pub fn redact_str<'s>(&self, s: &'s str) -> Cow<'s, str> {
         self.with_own(&[]).redact_str(s)
     }
 
-    /// `v` with every string, object key and number redacted: [`Masks::redact_value`] with no
-    /// patterns of an entry's own.
+    /// `v` with every string, object key and number redacted, in one pass (as an entry's masks
+    /// redact it, with no patterns of an entry's own).
     #[must_use]
     pub fn redact_value(&self, v: &Value) -> Value {
         self.with_own(&[]).redact_value(v)
@@ -221,7 +226,7 @@ impl Redactor {
     /// This redactor's patterns together with `own`, the patterns an entry carries for its
     /// session, as one set that masks in one pass.
     #[must_use]
-    pub const fn with_own<'a>(&'a self, own: &'a [Arc<Self>]) -> Masks<'a> {
+    pub(crate) const fn with_own<'a>(&'a self, own: &'a [Arc<Self>]) -> Masks<'a> {
         Masks { own, writer: self }
     }
 
@@ -244,7 +249,7 @@ impl Redactor {
 
 /// The patterns an entry carries for its session and the writer's, masking as one set
 /// ([`Redactor::with_own`]): a session's own patterns never replace text before the writer's.
-pub struct Masks<'a> {
+pub(crate) struct Masks<'a> {
     own: &'a [Arc<Redactor>],
     writer: &'a Redactor,
 }
@@ -256,7 +261,8 @@ impl Masks<'_> {
     /// replacement eat characters of the second and leave part of it in the clear). A match
     /// that overlaps an earlier match of the same form is located too ([`occurrences`];
     /// RT-SEC-15). Where two matches cover the same bytes, the entry's own placeholder is
-    /// shown. The work is at most the text's length times the longest form's.
+    /// shown. The work is, per pattern, linear in the text's length plus the form's, and then
+    /// a sort of the hits found.
     #[must_use]
     pub fn redact_str<'s>(&self, s: &'s str) -> Cow<'s, str> {
         let mut hits: Vec<(usize, usize, &str)> = Vec::new();

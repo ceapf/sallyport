@@ -13,7 +13,11 @@
 //!
 //! A fitted entry carries `"fitted": {"bytes": N, "sha256": H}`, `N` and `H` the size and the
 //! SHA-256 of the args it would have stored whole, and its `args_sha256` is the SHA-256 of the
-//! args it stores, so the verifier checks a fitted entry as any other.
+//! args it stores, so the verifier checks a fitted entry as any other. `fitted` is inserted
+//! after the whole-args pass, so its hash stays as computed; its numbers are the writer's own
+//! (a size a sandbox can steer could spell a numeric value, which tells it nothing it chose not
+//! to send). A text cut by the fit says so only through `fitted` when its style has no cut
+//! key, and a text with no room left is stored empty.
 
 use serde_json::{Map, Value, json};
 
@@ -95,11 +99,39 @@ struct Unit {
     full: Shown,
 }
 
-/// A unit's text as stored, and whether it is not the whole masked text.
+/// A unit's text as stored, whether it is not the whole masked text, and what it adds to the
+/// stored line after the whole-args pass.
 #[derive(Clone)]
 struct Shown {
     text: String,
     cut: bool,
+    /// Measured on the text as the pass leaves it: escaping can spell a form the masked text
+    /// did not hold (a quote shown as `\x22`), and the pass may replace it with a longer marker.
+    bytes: usize,
+}
+
+impl Shown {
+    /// An empty text, `cut` saying whether the unit's text was not empty.
+    const fn empty(cut: bool) -> Self {
+        Self {
+            text: String::new(),
+            cut,
+            bytes: 0,
+        }
+    }
+}
+
+/// `masked` cut by `cut` at `max`, measured after the whole-args pass under `masks`.
+fn show(masked: &str, cut: Cut, max: usize, masks: &Masks<'_>) -> Shown {
+    let (text, was_cut) = match cut {
+        Cut::Styled(style) => text::styled(masked, with_max(style, max)),
+        Cut::Escaped(_) => text::cut_escaped(masked, max),
+    };
+    Shown {
+        bytes: cost(&masks.redact_str(&text)),
+        text,
+        cut: was_cut,
+    }
 }
 
 impl Cut {
@@ -133,44 +165,28 @@ const fn with_max(style: Style, max: usize) -> Style {
 }
 
 impl Unit {
-    fn of(slot: Slot, masked: String, cut: Cut) -> Self {
-        let mut u = Self {
+    fn of(slot: Slot, masked: String, cut: Cut, masks: &Masks<'_>) -> Self {
+        let full = show(&masked, cut, cut.max(), masks);
+        Self {
             slot,
             masked,
             cut,
-            full: Shown {
-                text: String::new(),
-                cut: false,
-            },
-        };
-        u.full = u.show(cut.max());
-        u
+            full,
+        }
     }
 
-    /// The masked text cut at `max`.
-    fn show(&self, max: usize) -> Shown {
-        let (text, cut) = match self.cut {
-            Cut::Styled(style) => text::styled(&self.masked, with_max(style, max)),
-            Cut::Escaped(_) => text::cut_escaped(&self.masked, max),
-        };
-        Shown { text, cut }
-    }
-
-    /// The longest cut of the text whose cost is at most `share`: the whole when it fits, else
-    /// the largest smaller `max` that fits, else an empty text.
-    fn within(&self, share: usize) -> Shown {
-        if cost(&self.full.text) <= share {
+    /// The longest cut of the text that adds at most `share` bytes once stored: the whole when
+    /// it fits, else the largest smaller `max` found to fit, else an empty text.
+    fn within(&self, share: usize, masks: &Masks<'_>) -> Shown {
+        if self.full.bytes <= share {
             return self.full.clone();
         }
         let fits = |max: usize| {
-            let s = self.show(max);
-            (cost(&s.text) <= share).then_some(s)
+            let s = show(&self.masked, self.cut, max, masks);
+            (s.bytes <= share).then_some(s)
         };
         let Some(mut best) = fits(0) else {
-            return Shown {
-                text: String::new(),
-                cut: true,
-            };
+            return Shown::empty(true);
         };
         let (mut lo, mut hi) = (0usize, self.cut.max());
         while lo < hi {
@@ -201,18 +217,25 @@ fn units(texts: &[Declared], masks: &Masks<'_>) -> Vec<Unit> {
                     .into_iter()
                     .next()
                     .unwrap_or_default();
-                out.push(Unit::of(slot(None, *cut_key), masked, Cut::Styled(*style)));
+                let cut = Cut::Styled(*style);
+                out.push(Unit::of(slot(None, *cut_key), masked, cut, masks));
             }
             Shape::Pieces { max, .. } => {
                 let masked = masked_whole(d, masks)
                     .into_iter()
                     .next()
                     .unwrap_or_default();
-                out.push(Unit::of(slot(None, None), masked, Cut::Escaped(*max)));
+                out.push(Unit::of(
+                    slot(None, None),
+                    masked,
+                    Cut::Escaped(*max),
+                    masks,
+                ));
             }
             Shape::List { style, .. } => {
                 for (i, masked) in masked_whole(d, masks).into_iter().enumerate() {
-                    out.push(Unit::of(slot(Some(i), None), masked, Cut::Styled(*style)));
+                    let cut = Cut::Styled(*style);
+                    out.push(Unit::of(slot(Some(i), None), masked, cut, masks));
                 }
             }
         }
@@ -301,19 +324,15 @@ fn split(
     masks: &Masks<'_>,
     fitted: &Value,
 ) -> Option<Value> {
-    let empty = Shown {
-        text: String::new(),
-        cut: false,
-    };
-    let mut shown = vec![empty; units.len()];
+    let mut shown = vec![Shown::empty(false); units.len()];
     let floor = serialized(&assembled(base, texts, units, &shown, masks, fitted)).len();
     let mut left = MAX_ARGS_BYTES.checked_sub(floor)?;
     let mut order: Vec<(usize, &Unit)> = units.iter().enumerate().collect();
-    order.sort_by_key(|(_, u)| cost(&u.full.text));
+    order.sort_by_key(|(_, u)| u.full.bytes);
     let count = order.len();
     for (done, (i, u)) in order.into_iter().enumerate() {
-        let s = u.within(left / count.saturating_sub(done).max(1));
-        left = left.saturating_sub(cost(&s.text));
+        let s = u.within(left / count.saturating_sub(done).max(1), masks);
+        left = left.saturating_sub(s.bytes);
         if let Some(slot) = shown.get_mut(i) {
             *slot = s;
         }

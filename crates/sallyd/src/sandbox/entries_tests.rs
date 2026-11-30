@@ -143,15 +143,22 @@ fn rt_aud_05_an_entry_keeps_the_daemons_args_whatever_its_declared_text() {
         let stored = &line["args"];
         assert_eq!(line["event"], event.as_str());
         let at = format!("{event} at {n}: {stored}");
+        let size = serde_json::to_string(stored).unwrap().len();
+        assert!(size <= MAX_ARGS_BYTES, "{size} bytes: {at}");
         for (k, v) in args.as_object().unwrap() {
-            assert_eq!(&stored[k], v, "{at}");
+            assert_eq!(stored.get(k), Some(v), "{at}");
         }
         for k in *declared {
             assert!(stored[k].is_string(), "{k}: {at}");
         }
         if *over {
-            let bytes = stored["fitted"]["bytes"].as_u64().unwrap();
-            assert!(bytes > MAX_ARGS_BYTES as u64, "{at}");
+            let whole = serde_json::to_string(whole).unwrap();
+            assert_eq!(stored["fitted"]["bytes"], whole.len(), "{at}");
+            let sha = {
+                use sha2::Digest;
+                crate::approvals::action::hex(&sha2::Sha256::digest(whole.as_bytes()))
+            };
+            assert_eq!(stored["fitted"]["sha256"], sha.as_str(), "{at}");
         } else {
             assert_eq!(stored, whole, "under the cap, stored as resolved: {at}");
         }

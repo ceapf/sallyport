@@ -1,5 +1,6 @@
-//! Audit entries the watchdog writes with a declared text, built by pure functions so each
-//! builder's largest entry is tested through the real writer (RT-AUD-05).
+//! Audit entries the watchdog built inline, now pure functions, so each builder's largest entry
+//! is tested through the real writer. RT-AUD-05 covers these with the other declaring builders
+//! (`launch/parts.rs`, `orphans.rs`, `daemon/crash.rs`).
 
 use sally_core::audit::{Actor, NewEntry};
 use serde_json::{Value, json};
