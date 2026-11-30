@@ -256,3 +256,7 @@ pub fn approvals(c: &mut Client, size: Option<Size>, o: &mut Out<'_>) -> u8 {
     );
     EXIT_REFUSED
 }
+
+#[cfg(test)]
+#[path = "commands_tests.rs"]
+mod tests;
