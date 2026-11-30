@@ -6,6 +6,7 @@ pub mod addr;
 pub mod authority;
 pub mod ca;
 pub mod head;
+pub mod hello;
 pub mod hostaddrs;
 pub mod inject;
 pub mod local;

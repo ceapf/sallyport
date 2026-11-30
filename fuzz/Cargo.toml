@@ -49,6 +49,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "egress_hello"
+path = "fuzz_targets/egress_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "audit_line"
 path = "fuzz_targets/audit_line.rs"
 test = false
