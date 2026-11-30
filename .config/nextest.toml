@@ -1,5 +1,12 @@
 # cargo-nextest configuration. Only mutation runs use a profile of their own; `make nextest`,
-# `make redteam` and CI run the default profile, which this file leaves unchanged (#82).
+# `make redteam` and CI run the default profile, which this file leaves unchanged (#82) but for
+# one override below (#372).
+
+# #372: RT-AG-09's both-limits leg prints its memory figures per cgroup level; CI shows them for a
+# passing run too, so each run's figures can be read. Output only: no timing or retry changes.
+[[profile.default.overrides]]
+filter = "test(=rt_ag_09_a_fork_bomb_under_both_limits_is_contained)"
+success-output = "final"
 
 # Mutation runs (.cargo/mutants.toml `test_tool`, Makefile MUTANTS_ENV `NEXTEST_PROFILE`): a test
 # that runs past the limit is terminated and fails, so its mutant is caught in seconds instead of

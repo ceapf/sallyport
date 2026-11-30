@@ -323,12 +323,21 @@ const HOLDING_BOMB: &str = "(h() { m=x; i=0; while [ $i -lt 22 ]; do m=$m$m; i=$
 /// the fork-bomb test's [`FIGURES_PREFIX`].
 const BOTH_PREFIX: &str = "rt_ag_09 both-limits figures:";
 
+/// The prefix of the both-limits leg's per-level memory line (#372): print only, no assert reads
+/// it.
+const CHAIN_PREFIX: &str = "rt_ag_09 both-limits memory by level:";
+
+/// The most cgroup levels [`chain`] walks up from the container's.
+const CHAIN_DEPTH: usize = 16;
+
 /// The cgroup files the both-limits leg reads, all from one pass over the directory.
 struct Sample {
     pids_events: String,
     memory_events: String,
     pids_peak: u64,
     memory_peak: u64,
+    /// [`chain`] in the same pass.
+    chain: String,
 }
 
 /// One pass over `cg`, or `None` once a file cannot be read (the container ended: its cgroup
@@ -341,7 +350,41 @@ fn sample(cg: &std::path::Path) -> Option<Sample> {
         memory_events: text("memory.events")?,
         pids_peak: number("pids.peak")?,
         memory_peak: number("memory.peak")?,
+        chain: chain(cg),
     })
+}
+
+/// #372, diagnostic only: for `cg` and each cgroup above it up to the cgroup2 root (at most
+/// [`CHAIN_DEPTH`] levels), its `memory.max`, `memory.peak`, and the max, oom and oom_kill
+/// counters of `memory.events` and `memory.events.local`. A level is named by its depth (0 is
+/// `cg`), never by its path: the slices' names carry a user id. A file a level does not have
+/// prints `absent`.
+fn chain(cg: &std::path::Path) -> String {
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let read = |dir: &std::path::Path, file: &str| std::fs::read_to_string(dir.join(file)).ok();
+    let mut levels = Vec::new();
+    let mut dir = Some(cg);
+    while let Some(d) = dir.filter(|d| d.starts_with(root) && levels.len() < CHAIN_DEPTH) {
+        let value = |file: &str| {
+            read(d, file).map_or_else(|| "absent".to_string(), |t| t.trim().to_string())
+        };
+        let events = |file: &str| {
+            let text = read(d, file).unwrap_or_default();
+            ["max ", "oom ", "oom_kill "]
+                .map(|k| counter(&text, k))
+                .join("/")
+        };
+        levels.push(format!(
+            "d{} max={} peak={} events={} local={}",
+            levels.len(),
+            value("memory.max"),
+            value("memory.peak"),
+            events("memory.events"),
+            events("memory.events.local")
+        ));
+        dir = d.parent();
+    }
+    levels.join("; ")
 }
 
 /// A fork bomb whose shells each hold memory runs for 3 s under the validator's smallest
@@ -398,6 +441,7 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
         // Every 10 ms for 3 s: if the kernel's kills end the container, the last sample is at
         // most 10 ms older than its cgroup. A failed read with the directory still there is
         // read again on the next pass.
+        let chain_before = before.chain.clone();
         let mut last = before;
         let mut gone = false;
         for _ in 0..300 {
@@ -410,15 +454,21 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
             }
         }
         let line = format!(
-            "{BOTH_PREFIX} memory.peak={} memory.events.max={} oom_kill={} pids.peak={} \
-             pids.events.max={} cgroup_gone={gone}",
+            "{BOTH_PREFIX} memory.peak={} memory.events.max={} oom={} oom_kill={} \
+             oom_group_kill={} pids.peak={} pids.events.max={} cgroup_gone={gone}",
             last.memory_peak,
             counter(&last.memory_events, "max "),
+            counter(&last.memory_events, "oom "),
             counter(&last.memory_events, "oom_kill "),
+            counter(&last.memory_events, "oom_group_kill "),
             last.pids_peak,
             counter(&last.pids_events, "max ")
         );
         eprintln!("{line}");
+        eprintln!(
+            "{CHAIN_PREFIX} before: {chain_before} | last: {}",
+            last.chain
+        );
         assert!(
             event(&last.pids_events, "max ") > 0,
             "forks were refused: {line}"
