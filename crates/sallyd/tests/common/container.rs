@@ -685,6 +685,7 @@ impl Lx {
             (k == "HOME").then(|| f.root.join("home").into_os_string())
         })
         .unwrap();
+        std::fs::create_dir_all(layout.state()).unwrap();
         let audit_dir = layout.audit();
         std::fs::create_dir_all(&audit_dir).unwrap();
         std::fs::set_permissions(&audit_dir, std::fs::Permissions::from_mode(0o700)).unwrap();

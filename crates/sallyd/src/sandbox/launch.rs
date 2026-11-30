@@ -158,8 +158,8 @@ pub struct Running {
     name: String,
     paths: SessionPaths,
     level: AuditLevel,
-    /// The watchdog (the cgroup observer, and the disk tasks if the sandbox can write to the
-    /// host disk), set once the launch returns; stopped on drop.
+    /// The watchdog (the cgroup observer, the floor, and the stage task when there are stage
+    /// areas), set once the launch returns; stopped on drop.
     watchdog: Option<Watchdog>,
     /// The egress listener (`network.mode: proxy`); aborted on drop.
     egress: Option<EgressHandle>,

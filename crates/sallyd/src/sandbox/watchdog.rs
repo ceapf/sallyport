@@ -1,5 +1,6 @@
-//! A session's watchdog: the disk tasks (#14; maintainer design after the 6c-1 reviews) when the
-//! sandbox can write to the host disk, and the cgroup observer for every session.
+//! A session's watchdog, for every session: the cgroup observer, the floor (#14; maintainer
+//! design after the 6c-1 reviews; the audit log's filesystem is watched for every session,
+//! RT-AG-09), and the stage task when the session has stage areas.
 //!
 //! - **Observer** (#27): every [`EVENTS_POLL`] it re-reads the container cgroup's
 //!   `pids.events` and `memory.events` (`cgroup.rs`) and audits `session.resource_limit` for each
@@ -13,7 +14,8 @@
 //!   it is contained, not audited.
 //!
 //! - **Floor** (the hard guarantee, `disk.rs`): every [`FLOOR_POLL`] it reads the free space of
-//!   every filesystem the sandbox can write to and kills the session when one is below the floor.
+//!   every filesystem the sandbox can write to, and of the audit log's, and kills the session
+//!   when one is below the floor.
 //!   It never waits for a walk, the walk permit or the exec gate, so another session's slow tree
 //!   cannot delay it.
 //! - **Stage** (`runtime.stage_size`, a soft limit): it has no periodic walk. The floor task tracks
