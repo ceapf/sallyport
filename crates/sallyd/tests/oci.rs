@@ -446,8 +446,8 @@ fn volume_exists(name: &str) -> bool {
     }
 }
 
-/// The volume probe of RT-SUP-05 counts a podman error (exit 125 for an empty name) as neither
-/// present nor absent: it fails, so an absence check never passes on a failed probe.
+/// The volume probe of RT-SUP-05 counts a podman error (here, an empty name) as neither present
+/// nor absent: it fails, so an absence check never passes on a failed probe.
 #[test]
 #[should_panic(expected = "podman volume exists")]
 fn the_volume_probe_fails_on_a_podman_error() {
@@ -484,7 +484,24 @@ async fn marker_within(id: &str, limit: Duration) -> Option<Duration> {
     None
 }
 
-/// Whether hermetic `podman healthcheck run` on `id` succeeded.
+/// The health probe of RT-SUP-05 reads "none" from one outcome only: on a container that does
+/// not exist it fails, so an absence check never passes on a failed probe.
+#[test]
+#[should_panic(expected = "podman healthcheck run")]
+fn the_health_probe_fails_on_a_missing_container() {
+    rt().block_on(async {
+        let x = Lx::new();
+        health_run(&x, "sp-no-such-container").await;
+    });
+}
+
+/// The text of the one outcome [`health_run`] reads as "no health check". Other text, such as
+/// a changed wording, makes the probe panic: it fails closed.
+const NO_HEALTH_CHECK: &str = "has no defined healthcheck";
+
+/// Whether hermetic `podman healthcheck run` on `id` ran a check: `true` on exit 0, `false` on
+/// exit 125 naming [`NO_HEALTH_CHECK`]; any other outcome panics with its status and stderr, so
+/// it never reads as "none".
 async fn health_run(x: &Lx, id: &str) -> bool {
     let out = x
         .podman
@@ -493,7 +510,16 @@ async fn health_run(x: &Lx, id: &str) -> bool {
         .output()
         .await
         .unwrap();
-    out.status.success()
+    let err = String::from_utf8_lossy(&out.stderr);
+    match out.status.code() {
+        Some(0) => true,
+        Some(125) if err.contains(NO_HEALTH_CHECK) => false,
+        _ => panic!(
+            "podman healthcheck run {id}: {} ({})",
+            out.status,
+            err.trim()
+        ),
+    }
 }
 
 /// The longest the controls wait for the image's health check to act on its own.
