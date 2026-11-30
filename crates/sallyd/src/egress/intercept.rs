@@ -8,7 +8,7 @@
 //! audited (`egress.request`) and forwarded; each response head is checked and its body streamed
 //! back under the response cap. Every refusal is audited before its reply and ends the tunnel,
 //! except a head hyper refuses itself (too large, unparsable): hyper answers first, and the entry
-//! follows when its connection future returns (a recorded deviation).
+//! follows when its connection future returns (a deliberate deviation; ARCHITECTURE §7).
 //!
 //! Task 9a-3: the grant headers are built from the session's [`Credentials`] before the request's
 //! `egress.request` entry and set only after that entry is written,
@@ -396,7 +396,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         }
     }
 
-    /// How the client side ended (idle, and the item-5 mapping for heads hyper refused itself).
+    /// How the client side ended (idle, and hyper's own mapping for heads it refused).
     async fn served(&self, r: Result<(), hyper::Error>, st: &State) -> End {
         if let Some(end) = st.end() {
             return end;

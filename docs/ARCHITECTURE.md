@@ -1499,7 +1499,7 @@ sallyport/
     reply or the cut. Where hyper answers by itself before the proxy sees the head (a head over
     its bound, or garbled), the entry is `{reason, host, port}` (`head-too-large` as
     `egress.limit`, anything else `malformed` as `egress.deny`) and is written after hyper's own
-    400/431, whose body is not the reason code.
+    400/431, whose body is not the reason code (by design: nothing reaches the upstream).
   - `egress.close` (no decision): `{host, port, connected, address (the one used, only when
     connected), bytes_up, bytes_down, end, intercept}`, plus `requests` and `statuses` (`{"2xx":
     n, …}`, non-zero classes only) when `intercept` is true; `end` is `closed`, `idle-timeout`,
@@ -1541,8 +1541,8 @@ sallyport/
 - **Interception** (Task 9a-2, `egress::server::intercept`, `egress::rewrite`; lane decisions
   2–6). Only grant hosts are intercepted, on every allowed port: a grant host
   reached on 8443, say, gets its credential injected and its responses redacted exactly as on
-  443, and an upstream there that does not speak TLS fails `upstream-tls-failed` (CP4 note 4,
-  #75; pinned by `intercept_inject_tests.rs`). Order:
+  443, and an upstream there that does not speak TLS fails `upstream-tls-failed` (from the
+  Checkpoint 4 review, #75; pinned by `intercept_inject_tests.rs`). Order:
   `egress.allow`, dial, upstream TLS within `limits.connect` (rustls with the session's trust
   roots, SNI = host, ALPN `http/1.1`, TLS 1.2 and 1.3; failure is `upstream-tls-failed` with
   no retry on another address), `200`, the client's TLS within `limits.head` (the host's
@@ -1871,7 +1871,7 @@ sallyport/
   pass that keeps a late entry masked after the release (below): the passes run in sequence,
   the session's own first. `target_bytes` is the raw length and `target_cut` says whether the
   masked text was cut; the method is masked, then cut to 256 bytes, and the entry does not say
-  it was cut. Text a builder puts in plain args uncut and unescaped (an `egress.allow`
+  it was cut (by design). Text a builder puts in plain args uncut and unescaped (an `egress.allow`
   host, lower-cased only) needs no declaration: the writer's whole-args pass masks it.
   A panic payload, and a failed podman command's stderr, is held whole up to 64 KiB or
   withheld whole, never cut before the logs mask it. A path the launch scan names

@@ -92,7 +92,7 @@ async fn an_echoed_credential_is_redacted_in_headers_and_across_body_writes() {
     assert_eq!(entry["end"], json!("complete"));
 }
 
-/// CP4 note 4: a grant host reached on another allowed port (8443 here)
+/// From the Checkpoint 4 review: a grant host reached on another allowed port (8443 here)
 /// is intercepted like 443: the upstream gets the credential, the client's copy is dropped, and
 /// the echo comes back redacted. Fails if the grant check looked at the port.
 #[tokio::test]
