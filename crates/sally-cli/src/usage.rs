@@ -1,4 +1,4 @@
-//! What `sally` prints when its command line does not parse (architect Q113; maintainer ruling
+//! What `sally` prints when its command line does not parse (maintainer ruling
 //! 2026-11-14): fixed text chosen by the kind of error alone. The parser's own message quotes
 //! the argument it rejected, and an argument may be a secret value typed where it does not
 //! belong, so no argument byte is ever printed.

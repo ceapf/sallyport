@@ -1,4 +1,4 @@
-//! The clean-check (architect Q80): `sallyd` escapes everything a sandbox chose before it sends
+//! The clean-check: `sallyd` escapes everything a sandbox chose before it sends
 //! it, so a well-behaved reply is printable ASCII (plus newlines in multi-line text). Anything
 //! else is escaped here with the shared escaper and marked dirty: a dirty prompt can only be
 //! denied, and a command that printed dirty text exits non-zero.

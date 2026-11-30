@@ -472,7 +472,7 @@ proptest! {
         prop_assert_eq!(whole.matches('\n').count(), raw.iter().filter(|&&b| b == b'\n').count());
         prop_assert_eq!(streamed(&raw, &cuts), whole.clone());
         if !raw.contains(&b'\n') {
-            prop_assert_eq!(whole, escape(&raw), "the Q50 alphabet plus newline only");
+            prop_assert_eq!(whole, escape(&raw), "the escape alphabet plus newline only");
         }
     }
 

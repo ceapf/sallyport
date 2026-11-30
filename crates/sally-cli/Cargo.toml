@@ -20,18 +20,18 @@ name = "sally"
 path = "src/main.rs"
 
 [dependencies]
-# Argument parsing for the `sally` binary (architect Q78): derive, no colour, no suggestions
+# Argument parsing for the `sally` binary: derive, no colour, no suggestions
 # (default-features off); `help`, `usage` and `error-context` keep its messages readable.
 clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-# The shared escaper the clean-check falls back to (architect Q50, Q80); the manifest size cap.
+# The shared escaper the clean-check falls back to; the manifest size cap.
 sally-core = { path = "../sally-core", version = "0.1.0" }
-# The control socket's wire types, shared with sallyd (architect Q78).
+# The control socket's wire types, shared with sallyd.
 sally-proto = { path = "../sally-proto", version = "0.1.0" }
 # `net`: SO_PEERCRED, the socket's owner checked before a byte is sent; `termios`: tcflush of
-# typed-ahead input before each approval answer (architect Q80); `process`: the own uid;
-# `fs`: `sally doctor`'s statfs of /sys/fs/cgroup (architect Q106).
+# typed-ahead input before each approval answer; `process`: the own uid;
+# `fs`: `sally doctor`'s statfs of /sys/fs/cgroup.
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "net", "process", "std", "termios"] }
-# `sally secrets set`: the plaintext value is wiped from the CLI's buffers (architect Q108);
+# `sally secrets set`: the plaintext value is wiped from the CLI's buffers;
 # already in the tree through sally-core.
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 serde = "1.0.229"

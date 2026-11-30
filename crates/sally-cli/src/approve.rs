@@ -1,4 +1,4 @@
-//! `sally approve` (architect Q80): watches for prompts and asks a human, one at a time, on the
+//! `sally approve`: watches for prompts and asks a human, one at a time, on the
 //! terminal (`/dev/tty`, never stdin or stdout, so nothing piped in can answer).
 //!
 //! - Answers are whole words: `approve`, `deny`, `deny-all`; anything else asks again.
@@ -15,8 +15,7 @@
 //!   known or under `MIN_COLUMNS` columns, the prompt can only be denied.
 //! - The terminal closing (end of input) or failing, its typed-ahead input included when it
 //!   cannot be discarded, denies the prompt on screen, and `sally` exits non-zero.
-//! - The connection ending (sallyd stopped, or dropped this approver for falling behind; architect
-//!   Q91) is told in one line, and `sally` exits non-zero: the prompts still pending are denied.
+//! - The connection ending (sallyd stopped, or dropped this approver for falling behind) is told in one line, and `sally` exits non-zero: the prompts still pending are denied.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, Write};
@@ -337,7 +336,7 @@ pub fn parse_answer(line: &str, deny_only: bool) -> Option<Answer> {
     }
 }
 
-/// The prompts still to ask about, de-duplicated by id (architect Q73.4). It holds only live
+/// The prompts still to ask about, de-duplicated by id. It holds only live
 /// prompts: a closed one leaves `seen` too (sallyd removes a prompt before it tells the close
 /// and never reuses an id, so no later list or notification carries it again).
 #[derive(Default)]
@@ -347,7 +346,7 @@ struct Queue {
     /// The prompt on screen, and whether it closed while it was asked about.
     on_screen: Option<String>,
     on_screen_closed: bool,
-    /// The last list was cut: list again once the queue is empty (architect Q84) ...
+    /// The last list was cut: list again once the queue is empty ...
     cut: bool,
     /// ... and something was answered or closed since, so a new list can differ.
     progress: bool,

@@ -137,7 +137,7 @@ impl Drop for Gone {
     }
 }
 
-/// Architect Q221: the CLI reads the store's names as `sallyd` does. A grant of a name the
+/// The CLI reads the store's names as `sallyd` does. A grant of a name the
 /// store lacks is refused, naming the `sally secrets set` line; once stored it is valid.
 #[test]
 fn a_secret_grant_needs_the_name_in_the_store() {
@@ -148,7 +148,7 @@ fn a_secret_grant_needs_the_name_in_the_store() {
     assert!(err.contains("[secret-missing]"), "{err}");
     assert!(err.contains("sally secrets set \"GH\""), "{err}");
     store_gh(&s);
-    // Architect Q226: its `[data-can-leave]` warning is plain ASCII, so the run is clean (0).
+    // Its `[data-can-leave]` warning is plain ASCII, so the run is clean (0).
     let (code, out, err) = run(|o| manifest_validate(&m, files(&s.store(), &s.config()), o));
     assert_eq!((code, err.as_str()), (EXIT_OK, ""), "{out}");
     assert!(
@@ -277,7 +277,7 @@ fn a_long_non_ascii_mount_path_is_cut_between_escapes_and_can_be_accepted() {
     assert!(out.contains("sha256 "), "{out}");
 }
 
-/// Architect Q221: a store that cannot be read fails a manifest naming a secret with 2 (could
+/// A store that cannot be read fails a manifest naming a secret with 2 (could
 /// not read), naming the file and never its text; a manifest naming none never opens it.
 #[test]
 fn an_unreadable_store_fails_a_grant_and_is_not_opened_without_one() {
@@ -401,7 +401,7 @@ fn verify_reports_a_good_log_and_names_a_bad_one() {
     assert!(err.contains("seq 2"), "{err}");
 }
 
-/// Architect Q115: a log that cannot be read is exit 2, not a verdict.
+/// A log that cannot be read is exit 2, not a verdict.
 #[test]
 fn verify_of_a_log_that_cannot_be_read_fails() {
     let s = Scratch::new("verify-io");
@@ -459,7 +459,7 @@ fn tail_counts_lines_that_are_not_entries_and_fails() {
     );
 }
 
-/// Architect Q115: a log that cannot be read is exit 2, and the error names the path.
+/// A log that cannot be read is exit 2, and the error names the path.
 #[test]
 fn tail_of_a_log_that_cannot_be_read_fails_naming_it() {
     let s = Scratch::new("tail-io");

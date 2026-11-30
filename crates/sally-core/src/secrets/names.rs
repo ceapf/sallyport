@@ -1,5 +1,4 @@
-//! The names in the secrets store, as the manifest validator's `SecretCatalog` (#99; architect
-//! Q221). `sallyd` (each `sessions.create`) and the CLI (`manifest validate|summary`) build one
+//! The names in the secrets store, as the manifest validator's `SecretCatalog` (#99). `sallyd` (each `sessions.create`) and the CLI (`manifest validate|summary`) build one
 //! per validation over the same path, so their verdicts agree and a `sally secrets set|rm`
 //! counts from the next validation on: nothing is cached across validations.
 //!

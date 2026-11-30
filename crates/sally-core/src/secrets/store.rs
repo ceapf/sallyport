@@ -296,7 +296,7 @@ impl SecretStore {
     /// Takes the writers' lock for the store at `path`: an exclusive `flock` on `secrets.lock`
     /// (the store's name with `.lock`) beside it, 0600, never through a symlink, waiting at most
     /// [`LOCK_WAIT`] for another writer. An editor holds it across [`open`](Self::open), its
-    /// changes and [`save`](Self::save), so two editors cannot undo each other (architect Q108);
+    /// changes and [`save`](Self::save), so two editors cannot undo each other;
     /// readers take no lock. Creates the directory with mode 0700 if missing.
     ///
     /// # Errors

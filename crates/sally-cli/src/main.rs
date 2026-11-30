@@ -180,7 +180,7 @@ fn main() -> ExitCode {
 }
 
 /// Help and version print as usual; any other parse error prints fixed text that repeats no
-/// argument (architect Q113).
+/// argument.
 fn parse_failed(e: &clap::Error, args: &[OsString]) -> u8 {
     use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
     if matches!(e.kind(), DisplayHelp | DisplayVersion) {
@@ -266,7 +266,7 @@ fn run_secrets(cmd: SecretsCmd, paths: &Paths, o: &mut Out<'_>) -> u8 {
 
 fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
     let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
-    // The terminal first: without one, `approve` exits before it watches (architect Q80).
+    // The terminal first: without one, `approve` exits before it watches.
     let tty = match cmd {
         Remote::Approve => match open_tty() {
             Ok(t) => Some(t),

@@ -1,4 +1,4 @@
-//! The commands that need no daemon (architect Q52, Q109, Q110): `manifest validate|summary`
+//! The commands that need no daemon: `manifest validate|summary`
 //! and `audit verify|tail`. They read files of the user's own (the secrets store's names too,
 //! when a manifest names a secret); nothing here writes.
 //!
@@ -30,7 +30,7 @@ pub struct Files<'a> {
 }
 
 /// Loads `path` as `sallyd` does: the CLI's host facts and the names in the secrets store,
-/// read through the same catalog type, only if the manifest names a secret (architect Q221). A
+/// read through the same catalog type, only if the manifest names a secret. A
 /// store that cannot be read is a failure to read (2), never a missing name.
 fn validated(
     path: &Path,
@@ -140,7 +140,7 @@ pub fn manifest_summary(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
     }
 }
 
-/// `sally audit verify` (architect Q115): 0 verified; 1 the log failed verification (the first
+/// `sally audit verify`: 0 verified; 1 the log failed verification (the first
 /// bad `seq` is named); 2 the log could not be read (a missing directory, a file that cannot be
 /// opened, or one replaced by a directory or symlink). Scripts treat any non-zero as not
 /// verified.
@@ -180,8 +180,7 @@ fn report(r: &VerifyReport) -> String {
 
 /// `sally audit tail [-n N]`: the newest entries, one line each, escaped (it does not verify).
 /// TODO(#120): `--follow` across rotation, and `--session`/`--event` filters.
-/// 1 when a line in the files read was not an entry; 2 when the log could not be read
-/// (architect Q115).
+/// 1 when a line in the files read was not an entry; 2 when the log could not be read.
 pub fn audit_tail(dir: &Path, n: usize, o: &mut Out<'_>) -> u8 {
     let t = match tail(dir, n) {
         Ok(t) => t,

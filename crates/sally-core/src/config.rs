@@ -44,8 +44,7 @@ pub struct SandboxConfig {
     pub runtime_path: Option<PathBuf>,
     /// Absolute path of the `podman` binary, checked like the runtime (root or the user, #11).
     /// `None` = `podman` in `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin` (in that order; the first
-    /// that exists), which must be owned by root, with every directory above it (R1, architect
-    /// Q123/Q124). `sallyd`'s `PATH` is never consulted. Resolved once, at startup.
+    /// that exists), which must be owned by root, with every directory above it (R1). `sallyd`'s `PATH` is never consulted. Resolved once, at startup.
     pub podman_path: Option<PathBuf>,
 }
 
@@ -199,7 +198,7 @@ pub fn check_trusted_binary(path: &Path, field: &'static str) -> Result<PathBuf,
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
     /// Root only: a binary `sallyd` finds by searching fixed system directories (podman when
-    /// `sandbox.podman_path` is unset, `conmon`, `catatonit`; R1, architect Q124/Q127).
+    /// `sandbox.podman_path` is unset, `conmon`, `catatonit`; R1).
     Root,
     /// Root or the current user: a binary a setting names (`sandbox.runtime_path`,
     /// `sandbox.podman_path`).
@@ -287,7 +286,7 @@ mod tests {
         assert!(!owner_ok(1000, 1001, Owner::RootOrUser));
     }
 
-    /// R1 (architect Q124): a searched binary is root's alone, even when the user owns it.
+    /// R1: a searched binary is root's alone, even when the user owns it.
     #[test]
     fn a_searched_binary_must_be_owned_by_root() {
         assert!(owner_ok(0, 1000, Owner::Root));

@@ -1,4 +1,4 @@
-//! Neutralizing untrusted text for a terminal or a log line (architect rulings Q43, Q50, Q56).
+//! Neutralizing untrusted text for a terminal or a log line.
 //!
 //! [`escape`] turns any bytes into printable ASCII: printable ASCII stays as it is, `\` becomes
 //! `\\`, every other ASCII byte (controls, DEL) and every byte that is not valid UTF-8 becomes
@@ -8,7 +8,7 @@
 //! escapes `"`, for a value written between quotes. [`quoted_args_capped`] writes a list of
 //! arguments each between quotes, a backtick as `\x60` too, within a size bound, and says where a
 //! cut fell ([`ArgsCut`]), for the launch summary's command line (RT-MAN-05).
-//! [`StreamEscaper`] is the line-mode form (architect Q100): the same alphabet plus `\n`, for
+//! [`StreamEscaper`] is the line-mode form: the same alphabet plus `\n`, for
 //! output that arrives in chunks.
 //!
 //! What a launch may show a person who consents to it (RT-MAN-05): [`quoted_path`] writes a host
@@ -20,7 +20,7 @@
 //! UTF-8. It fails closed: a backslash that does not start `\\`, `\"`, `\xHH` or `\u{H…}`
 //! refuses too.
 //!
-//! Every cut and escape of sandbox-chosen audit text lives here too (architect Q276, Q288), as
+//! Every cut and escape of sandbox-chosen audit text lives here too, as
 //! the closed set [`Style`]: the hex formats ([`hex_capped`], [`hex_counted`]), the text format
 //! above, and the plain cut ([`plain_capped`]); plus the approval action text's
 //! [`escape_backslash_quoted`] and [`cut_escaped`]. An audit entry declares such text raw and
@@ -373,7 +373,7 @@ fn backtick_escaped(piece: Piece) -> Piece {
     }
 }
 
-/// The hex format (architect Q288): printable ASCII other than `\` and `"` as is, every other
+/// The hex format: printable ASCII other than `\` and `"` as is, every other
 /// byte `\xNN`, of the first `max` bytes of `raw`; and whether `raw` was longer.
 #[must_use]
 pub fn hex_capped(raw: &[u8], max: usize) -> (String, bool) {
@@ -541,7 +541,7 @@ pub enum Quote {
     Backslash,
 }
 
-/// How sandbox-chosen text is cut and escaped for an audit entry (architect Q288). The text is
+/// How sandbox-chosen text is cut and escaped for an audit entry. The text is
 /// always masked whole before it is styled, so a cut or an escape cannot split or rewrite a form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
@@ -617,7 +617,7 @@ fn pieces(raw: &[u8], quote: Quote) -> impl Iterator<Item = Piece> + '_ {
     })
 }
 
-/// The line-mode escaper (architect ruling Q100): [`escape`]'s alphabet plus `\n`, for one
+/// The line-mode escaper: [`escape`]'s alphabet plus `\n`, for one
 /// stream of output that arrives in chunks. Printable ASCII stays, `\` becomes `\\`, `\n` stays;
 /// `\t`, `\r`, every other control and DEL become `\xNN`, every other character `\u{…}`, and
 /// every byte that is not valid UTF-8 `\xNN`. A character cut across two chunks is carried

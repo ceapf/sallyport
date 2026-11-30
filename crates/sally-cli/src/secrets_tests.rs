@@ -343,7 +343,7 @@ fn a_terminal_value_is_read_without_echo_or_signals_and_all_comes_back() {
     restored(&t);
 }
 
-/// Architect Q112: Ctrl-C cancels the prompt (no signal), shows nothing, and restores all.
+/// Ctrl-C cancels the prompt (no signal), shows nothing, and restores all.
 #[test]
 fn ctrl_c_at_the_prompt_cancels_and_restores_echo() {
     let t = type_at_prompt(b"partial\x03");
@@ -377,7 +377,7 @@ fn the_rest_of_a_pasted_block_is_discarded() {
     restored(&t);
 }
 
-/// Architect Q114, probed: the kernel keeps 4095 bytes of a longer line, so 4094 is the most
+/// Probed: the kernel keeps 4095 bytes of a longer line, so 4094 is the most
 /// the prompt accepts; longer is refused, never stored cut.
 #[test]
 fn the_prompt_takes_4094_bytes_and_refuses_more() {
@@ -442,7 +442,7 @@ fn a_value_that_was_not_given_is_refused() {
     assert!(!s.store().exists());
 }
 
-/// Architect Q115: a terminal or stdin that cannot be read fails (2), nothing stored.
+/// A terminal or stdin that cannot be read fails (2), nothing stored.
 #[test]
 fn a_value_that_could_not_be_read_fails() {
     let s = Scratch::new("readfail");

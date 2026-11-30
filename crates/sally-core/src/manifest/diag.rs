@@ -182,7 +182,7 @@ pub(crate) fn scrub(s: &str) -> String {
 
 /// Paths can contain user-supplied keys (an unknown field's name is its last segment), so
 /// token-looking segments are masked too, before the cut: a cut first could leave a token's
-/// remainder too short, or without its digits, to look like one (architect Q248).
+/// remainder too short, or without its digits, to look like one.
 fn scrub_path(path: &str) -> String {
     bounded(mask_segments(&mask_quoted(&flattened(path))))
 }
@@ -484,7 +484,7 @@ mod tests {
         format!("{}.", "a".repeat(len - 1))
     }
 
-    /// Architect Q248: a token segment that starts at any of the 19 characters before the cut
+    /// A token segment that starts at any of the 19 characters before the cut
     /// is masked before it; cutting first left a remainder too short to look like a token.
     #[test]
     fn a_token_segment_just_before_the_cut_is_masked_before_it() {
@@ -504,7 +504,7 @@ mod tests {
         }
     }
 
-    /// Architect Q248: a long token whose digits all lie after the cut is masked: cutting first
+    /// A long token whose digits all lie after the cut is masked: cutting first
     /// left a digit-free remainder that did not look like a token.
     #[test]
     fn a_token_segment_whose_digits_follow_the_cut_is_masked() {
@@ -546,7 +546,7 @@ mod tests {
         );
     }
 
-    /// Architect Q351: each entry point that builds a diagnostic masks and bounds both fields.
+    /// Each entry point that builds a diagnostic masks and bounds both fields.
     #[test]
     fn every_entry_point_masks_and_bounds_path_and_message() {
         let (token, path, message) = hostile();

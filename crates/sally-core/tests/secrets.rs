@@ -808,7 +808,7 @@ fn fuzz_corpus_satisfies_the_no_leak_oracle() {
     assert!(seen >= 3, "corpus went missing");
 }
 
-// ---- the writers' lock (architect Q108) ---------------------------------------------------
+// ---- the writers' lock --------------------------------------------------------------------
 
 /// Two editors, one holding the lock while the other starts: both changes survive. Without the
 /// lock the second opens the old snapshot, and the first's save (which comes last) drops the

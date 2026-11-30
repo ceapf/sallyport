@@ -1,6 +1,6 @@
 //! Shared JSON-RPC request/response types for `sallyd` clients.
 //!
-//! The control socket's wire types (ARCHITECTURE §4.1; architect Q78): params, results and
+//! The control socket's wire types (ARCHITECTURE §4.1): params, results and
 //! notifications, shared by `sallyd` and the `sally` CLI. Types only, no logic. Every params
 //! type refuses unknown fields, so a field the daemon does not know (a `client`, a `model` before
 //! PR C) is `invalid-params`, never ignored. Text a sandbox chose (paths, prompt text) arrives
@@ -13,10 +13,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Largest frame either side of `control.sock` reads (ARCHITECTURE §4: 1 MiB). `sallyd` refuses
-/// a longer request; a client treats a longer reply or notification as fatal (architect Q78).
+/// a longer request; a client treats a longer reply or notification as fatal.
 pub const MAX_FRAME: usize = 1024 * 1024;
 
-/// Bytes of a model script at most (architect Q103). `sallyd` refuses a longer one; the CLI
+/// Bytes of a model script at most. `sallyd` refuses a longer one; the CLI
 /// does not send it.
 pub const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 
@@ -24,16 +24,16 @@ pub const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 /// turn, then one `end` step.
 pub const MAX_TURNS: usize = 1024;
 
-/// Strings of an attach's argv at most (architect Q101); at least one.
+/// Strings of an attach's argv at most; at least one.
 pub const MAX_ARGV: usize = 256;
 
-/// Bytes of one `sessions.input` at most (architect Q101).
+/// Bytes of one `sessions.input` at most.
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 
-/// Bytes of sandbox output, before escaping, in one `session.output` at most (architect Q101).
+/// Bytes of sandbox output, before escaping, in one `session.output` at most.
 pub const MAX_OUTPUT_CHUNK: usize = 16 * 1024;
 
-/// The control methods, exactly what `control.sock` serves (architect Q72).
+/// The control methods, exactly what `control.sock` serves.
 pub mod method {
     /// Start a session from a manifest's text.
     pub const SESSIONS_CREATE: &str = "sessions.create";
@@ -88,10 +88,10 @@ pub mod notification {
 pub struct CreateParams {
     /// The manifest's YAML text (its host paths are absolute or `~`-prefixed).
     pub manifest: String,
-    /// The session's model; absent means none (architect Q119).
+    /// The session's model; absent means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelParams>,
-    /// What the session lives as long as; absent: until it is stopped (architect Q102).
+    /// What the session lives as long as; absent: until it is stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<Lifetime>,
 }
@@ -104,7 +104,7 @@ pub enum Lifetime {
     Connection,
 }
 
-/// `sessions.attach` params (architect Q101).
+/// `sessions.attach` params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachParams {
@@ -117,7 +117,7 @@ pub struct AttachParams {
     pub cwd: Option<String>,
 }
 
-/// `sessions.input` params (architect Q101).
+/// `sessions.input` params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputParams {
@@ -142,7 +142,7 @@ pub enum KillReason {
     StartTimeout,
 }
 
-/// `sessions.attach` result: sent once both output streams are drained (architect Q101).
+/// `sessions.attach` result: sent once both output streams are drained.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Attached {
@@ -169,7 +169,7 @@ pub enum Stream {
 }
 
 /// `session.output` params: at most [`MAX_OUTPUT_CHUNK`] bytes of one stream, escaped by
-/// `sallyd` to printable ASCII and newline (architect Q100).
+/// `sallyd` to printable ASCII and newline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     /// The session.
@@ -190,7 +190,7 @@ pub enum ModelKind {
     Scripted,
 }
 
-/// A session's requested model (architect Q119): strict, `driven` required.
+/// A session's requested model: strict, `driven` required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelParams {
@@ -253,7 +253,7 @@ pub struct StepCall {
     pub result: String,
 }
 
-/// `sessions.drive` result: one scripted turn (architect Q117). Text arrives escaped.
+/// `sessions.drive` result: one scripted turn. Text arrives escaped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     /// The turn's 1-based number; 0 once the script has ended.
@@ -375,7 +375,7 @@ pub struct Change {
     pub path: String,
 }
 
-/// `sessions.changes` result (architect Q75).
+/// `sessions.changes` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changes {
     /// The changes listed, by mount, then path.
@@ -387,7 +387,7 @@ pub struct Changes {
 }
 
 /// One approval prompt as a client shows it (`approval.requested` params, `approvals.list`
-/// and `approvals.watch` entries; architect Q74).
+/// and `approvals.watch` entries).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
     /// The approval id (single use).
@@ -429,14 +429,14 @@ pub struct Prompts {
     /// The prompts waiting, by session id, then oldest first.
     pub prompts: Vec<Prompt>,
     /// Whether `prompts` holds every waiting prompt; `false` when the reply's byte budget cut
-    /// it (architect Q84). Prompts cut from a watch result are not notified later: a client
+    /// it. Prompts cut from a watch result are not notified later: a client
     /// lists again once it has answered the ones it holds.
     pub complete: bool,
     /// How many prompts are waiting, listed or not.
     pub total: usize,
 }
 
-/// The `data` of every control error reply (architect Q88).
+/// The `data` of every control error reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorData {
     /// The reason code (`unknown-session`, `manifest-invalid`, ...).
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(to_value(&deny_only).unwrap()["full_unavailable"], true);
     }
 
-    /// Architect Q84: a prompt list says whether the reply's budget cut it.
+    /// A prompt list says whether the reply's budget cut it.
     #[test]
     fn a_prompt_list_says_if_it_was_cut() {
         let p: Prompts = from_value(json!({"prompts": [], "complete": false, "total": 3})).unwrap();
@@ -553,7 +553,7 @@ mod tests {
         assert_eq!(p.total, 3);
     }
 
-    /// Architect Q88: the error data of every control reply; `detail` and `errors` only when
+    /// The error data of every control reply; `detail` and `errors` only when
     /// there are some.
     #[test]
     fn error_data_in_wire_form() {
@@ -658,7 +658,7 @@ mod tests {
         );
     }
 
-    /// Architect Q101: attach takes an argv of 1–256 strings and an optional cwd, strictly.
+    /// Attach takes an argv of 1–256 strings and an optional cwd, strictly.
     #[test]
     fn attach_params_are_strict() {
         let p: AttachParams = from_value(json!({"id": "a", "argv": ["sh"]})).unwrap();
@@ -677,7 +677,7 @@ mod tests {
         }
     }
 
-    /// Architect Q101: input is data with an optional end of input, strictly.
+    /// Input is data with an optional end of input, strictly.
     #[test]
     fn input_params_are_strict() {
         let p: InputParams = from_value(json!({"id": "a", "data": "ls\n"})).unwrap();
@@ -689,7 +689,7 @@ mod tests {
         assert!(from_value::<InputParams>(json!({"id": "a", "data": "", "x": 1})).is_err());
     }
 
-    /// Architect Q101: an attach ends with the exit code or why it was killed, never both.
+    /// An attach ends with the exit code or why it was killed, never both.
     #[test]
     fn an_attach_result_in_wire_form() {
         let code = Attached::Exited { exit_code: 3 };
@@ -717,7 +717,7 @@ mod tests {
         );
     }
 
-    /// Architect Q101: one output notification names its stream.
+    /// One output notification names its stream.
     #[test]
     fn an_output_notification_in_wire_form() {
         let o = Output {
@@ -732,7 +732,7 @@ mod tests {
         assert_eq!(notification::SESSION_OUTPUT, "session.output");
     }
 
-    /// Architect Q102: a session bound to its connection says so; absent is today's.
+    /// A session bound to its connection says so; absent is today's.
     #[test]
     fn create_params_take_a_connection_lifetime() {
         let bare: CreateParams = from_value(json!({"manifest": "x"})).unwrap();

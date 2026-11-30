@@ -213,7 +213,7 @@ fn trusted_binary_errors_name_their_field() {
     assert!(check_trusted_binary(Path::new("/bin/sh"), "sandbox.podman_path").is_ok());
 }
 
-/// R1 (architect Q124): a binary found by a system search must be owned by root. The user's own
+/// R1: a binary found by a system search must be owned by root. The user's own
 /// executable passes the root-or-user policy of a configured path and fails the root policy,
 /// the error naming the field and the check.
 #[test]

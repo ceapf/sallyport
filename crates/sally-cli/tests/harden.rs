@@ -1,4 +1,4 @@
-//! `secrets::harden` (architect Q108), alone in its own test binary: it makes the whole process
+//! `secrets::harden`, alone in its own test binary: it makes the whole process
 //! non-dumpable, which would change `/proc/self` for any test sharing the process.
 #![allow(clippy::unwrap_used)]
 

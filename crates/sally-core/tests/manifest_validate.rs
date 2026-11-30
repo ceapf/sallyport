@@ -453,7 +453,7 @@ fn approve_globs() {
         "filesystem.mounts[0].approve.writes[0]",
         Code::InvalidValue,
     );
-    // Glob syntax (architect ruling Q20): no classes, braces, escapes or negation, no empty or
+    // Glob syntax: no classes, braces, escapes or negation, no empty or
     // `.` segments, no trailing `/`; each would silently match less than the user meant.
     for bad in [
         "[ab].md", "a]", "{a,b}", "a}", "a\\\\*", "!a", "a//b", "./a", "a/./b", "a/.", "notes/",

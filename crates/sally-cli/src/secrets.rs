@@ -1,10 +1,9 @@
-//! `sally secrets set|list|rm` (architect Q52, Q108): the CLI edits the 0600 store directly,
+//! `sally secrets set|list|rm`: the CLI edits the 0600 store directly,
 //! through [`SecretStore`] only, holding the writers' lock across open, change and save.
 //!
 //! A value never comes from argv or the environment (SI-3). Piped stdin is one bounded read
 //! with one trailing newline removed; a terminal gets a prompt with echo off, restored on every
-//! return, Ctrl-C included: it cancels the prompt instead of killing the process (architect
-//! Q112). A signal from outside the terminal (SIGTERM, SIGHUP) still ends it with echo off;
+//! return, Ctrl-C included: it cancels the prompt instead of killing the process. A signal from outside the terminal (SIGTERM, SIGHUP) still ends it with echo off;
 //! `stty echo` turns it back on. The value is read before the lock is taken, so no lock is
 //! held across a prompt. Messages never name the secret or show its value.
 
@@ -28,7 +27,7 @@ secret.\nA value is never an argument. Run `sally secrets set NAME` and type it 
 NAME | sally secrets list | sally secrets rm NAME";
 
 /// Whether a command line that did not parse also gets [`ARGV_WARNING`] after the fixed parse
-/// error ([`crate::usage::parse_error`], architect Q113): any argument holding `secret` in any
+/// error ([`crate::usage::parse_error`]): any argument holding `secret` in any
 /// case, so `secret` and `Secrets` typos count too. A false match only adds the warning.
 #[must_use]
 pub fn names_secrets(args: &[std::ffi::OsString]) -> bool {
@@ -39,7 +38,7 @@ pub fn names_secrets(args: &[std::ffi::OsString]) -> bool {
     })
 }
 
-/// The longest value typed at the prompt (architect Q114). A canonical-mode terminal line holds
+/// The longest value typed at the prompt. A canonical-mode terminal line holds
 /// at most 4095 bytes and the kernel drops the rest without an error, so a line of 4095 cannot
 /// be told from a cut one (probed: PROBE_NOTES). Longer values come on stdin.
 pub const TTY_MAX_VALUE_BYTES: usize = 4094;
@@ -74,7 +73,7 @@ pub enum ValueError {
 }
 
 impl ValueError {
-    /// The exit code (architect Q115): 2 when the terminal or stdin could not be read, 1 when
+    /// The exit code: 2 when the terminal or stdin could not be read, 1 when
     /// what was given was refused or the prompt was cancelled.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
@@ -103,7 +102,7 @@ pub fn read_piped(r: &mut dyn Read) -> Result<Zeroizing<String>, ValueError> {
     finish(buf)
 }
 
-/// One line typed at a terminal (architect Q112, Q114), read a byte at a time into wiped
+/// One line typed at a terminal, read a byte at a time into wiped
 /// buffers: up to `\n` (removed) or EOF. The `cancel` byte ends it with
 /// [`ValueError::Cancelled`]; more than [`TTY_MAX_VALUE_BYTES`] is
 /// [`ValueError::TooLongForTerminal`], since the kernel would have cut the line silently.
@@ -156,8 +155,7 @@ fn finish(mut buf: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, ValueError> 
     }
 }
 
-/// One line from the terminal `tty` with echo off, after `prompt` on `err` (architect Q108,
-/// Q112). Line editing stays on. The terminal's interrupt character (Ctrl-C) ends the line as a
+/// One line from the terminal `tty` with echo off, after `prompt` on `err`. Line editing stays on. The terminal's interrupt character (Ctrl-C) ends the line as a
 /// cancel instead of a signal, so echo comes back after it too. On every return the saved
 /// settings are restored and unread input is discarded (the rest of a multi-line paste never
 /// reaches the shell). If the terminal cannot be set up, nothing is read.

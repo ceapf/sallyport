@@ -12,7 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-# Already in the tree through sally-core: the control socket's wire types (architect Q78).
+# Already in the tree through sally-core: the control socket's wire types.
 serde = { version = "1.0.229", features = ["derive"] }
 
 [dev-dependencies]

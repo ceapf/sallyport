@@ -5,7 +5,7 @@
 //! acknowledgement cannot linger), and `ValidatedManifest::acknowledged_risks` reports exactly
 //! the listed, needed entries. A missing entry for a server whose name failed its own check is
 //! not reported: the reason would echo the unchecked name, and the name error already rejects
-//! the manifest (architect Q376).
+//! the manifest.
 
 use std::collections::HashSet;
 
@@ -117,7 +117,7 @@ pub(super) fn check(m: &Manifest, data_can_leave: bool, d: &mut Diags) {
         }
     }
     for entry in &needed {
-        // A server name that failed its own check is not echoed here (Q376): its name error
+        // A server name that failed its own check is not echoed here: its name error
         // already rejects the manifest.
         let named_ok = entry.strip_prefix(MCP_PREFIX).is_none_or(is_slug);
         if named_ok && !listed.contains(entry) {

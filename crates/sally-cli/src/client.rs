@@ -1,9 +1,9 @@
-//! The `control.sock` client (architect Q78): std, blocking. Before it sends a byte it checks
+//! The `control.sock` client: std, blocking. Before it sends a byte it checks
 //! that the socket's owner is this user (a socket someone else bound gets nothing). A reader
 //! thread reads every frame under [`MAX_FRAME`](sally_proto::MAX_FRAME); a longer one is fatal.
 //! Replies come back to the call that sent the request; notifications wait in a queue.
 //!
-//! What the client holds unread is bounded (architect Q91). The reader hands frames over
+//! What the client holds unread is bounded. The reader hands frames over
 //! through a queue of [`FRAME_QUEUE`] frames and stops reading when it is full, so at most
 //! `FRAME_QUEUE + 1` frames (`(FRAME_QUEUE + 1) × MAX_FRAME` bytes) wait in the client. Then
 //! the socket fills and sallyd drops a watcher that does not read (its watch channel is full,
@@ -23,7 +23,7 @@ use sally_core::paths::Paths;
 use sally_proto::{ErrorData, MAX_FRAME};
 use serde_json::{Value, json};
 
-/// Frames read but not yet taken: the reader waits when this many are queued (architect Q91).
+/// Frames read but not yet taken: the reader waits when this many are queued.
 /// TODO(#112): fold requested/closed pairs instead, so a busy session cannot get a reading
 /// approver dropped.
 pub const FRAME_QUEUE: usize = 8;
@@ -79,7 +79,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
-/// `$XDG_RUNTIME_DIR/sallyport/control.sock`, derived as `sallyd` derives it (architect Q107).
+/// `$XDG_RUNTIME_DIR/sallyport/control.sock`, derived as `sallyd` derives it.
 ///
 /// # Errors
 /// [`Error::NoRuntimeDir`].

@@ -1,4 +1,4 @@
-//! A fake `sallyd` for the `sally` binary's tests (architect Q79). The fake listens where the
+//! A fake `sallyd` for the `sally` binary's tests. The fake listens where the
 //! binary looks, under a temporary `$XDG_RUNTIME_DIR`.
 #![allow(
     clippy::unwrap_used,

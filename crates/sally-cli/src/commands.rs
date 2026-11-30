@@ -118,8 +118,8 @@ fn session_line(p: &mut Printer<'_, '_>, s: &Session) {
     };
     let base: [&str; 7] = [&s.id, "  ", state, "  ", &s.manifest, "  ", &s.container];
     match (&s.model.kind, &s.model.sha256) {
-        // The hash `sallyd` computed of the script it parsed (architect Q103), with its turns.
-        // A scripted session is always driven in M1 (architect Q119).
+        // The hash `sallyd` computed of the script it parsed, with its turns.
+        // A scripted session is always driven in M1.
         (ModelKind::Scripted, Some(sha)) => {
             let turns = s.model.turns.unwrap_or_default().to_string();
             let tail = ["  scripted, driven, ", &turns, " turns, sha256 ", sha];
@@ -131,7 +131,7 @@ fn session_line(p: &mut Printer<'_, '_>, s: &Session) {
 
 /// `sally session start <manifest> [--script <file>]`: sends `text`, the manifest's text as the
 /// launch gate read and checked it ([`crate::consent::launch_text`]), and with a script a
-/// scripted model declared driven (architect Q119); prints the session.
+/// scripted model declared driven; prints the session.
 pub fn session_start(c: &mut Client, text: &str, script: Option<&Path>, o: &mut Out<'_>) -> u8 {
     let unreadable = |path: &Path, msg: &str, o: &mut Out<'_>| {
         let shown = clean::line(&path.display().to_string()).text;
@@ -207,7 +207,7 @@ pub fn session_stop(c: &mut Client, id: &str, o: &mut Out<'_>) -> u8 {
     }
 }
 
-/// `sally session changes <id>`: `<kind> mounts[<n>] <path>` per change (architect Q75); a cut
+/// `sally session changes <id>`: `<kind> mounts[<n>] <path>` per change; a cut
 /// list ends with a line naming how many are not shown, and exits non-zero.
 pub fn session_changes(c: &mut Client, id: &str, o: &mut Out<'_>) -> u8 {
     let all = match call::<Changes>(c, method::SESSIONS_CHANGES, json!({"id": id})) {

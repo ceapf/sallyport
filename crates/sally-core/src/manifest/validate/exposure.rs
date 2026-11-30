@@ -58,8 +58,8 @@ const FETCH_GET: &str =
 /// summary's mount lines, so the finding is printable ASCII and the summary's first line, its
 /// mount lines and this warning name a folder alike (RT-MAN-05).
 ///
-/// A grant is named only when its secret name and its host both passed their own checks
-/// (architect Q376): on a rejected manifest either may hold a pasted credential with a quote,
+/// A grant is named only when its secret name and its host both passed their own checks:
+/// on a rejected manifest either may hold a pasted credential with a quote,
 /// backslash, space or slash, which the diagnostic mask does not cover.
 fn readable(m: &Manifest, mounts: &[ResolvedMount]) -> Vec<String> {
     let mut out: Vec<String> = mounts

@@ -1,5 +1,5 @@
 //! `sally session drive <id>`: runs a driven session's script to its end, one `sessions.drive`
-//! request per scripted turn (architect Q117, Q121). The command opens one connection and sends
+//! request per scripted turn. The command opens one connection and sends
 //! nothing but `sessions.drive` with the session id: the script lives in `sallyd`, and what a
 //! turn does is decided there. Every line printed passed the clean-check, as everywhere.
 
