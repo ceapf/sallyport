@@ -166,8 +166,8 @@ run leaked 1 1 leak
 has leaked "run=1 loaded red fork-bomb=ok memory.peak=1001 max=0 oom_kill=0 pids.peak=64"
 has leaked "exit=3"
 
-# One test fewer than the binary has passed (the stale count that once made every repeat red,
-# here the other way round): red.
+# The log's count of passed tests differs from the script's (here one fewer; a stale count in
+# the script once made every repeat red the same way): red.
 run wrong-count 1 1 fewer
 has wrong-count "run=1 loaded red"
 

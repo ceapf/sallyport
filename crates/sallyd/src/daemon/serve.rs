@@ -369,7 +369,7 @@ async fn serve(
     // reads them.
     let (crash, mut crashes) = CrashReporter::channel();
     // Every field, by name: a choice the literal below leaves out is an unused binding, which
-    // the lint refuses.
+    // `clippy -D warnings` refuses.
     let DaemonChoices {
         sessions,
         limits,
@@ -618,7 +618,7 @@ mod tests {
     /// floor. The egress starter and the spawner are trait objects with nothing to compare;
     /// they are not asserted.
     #[test]
-    fn rt_ag_18_the_daemons_launcher_holds_the_session_limit() {
+    fn rt_ag_18_the_daemons_choices_hold_the_session_limit() {
         use crate::sandbox::ReserveError;
         use crate::sandbox::budget::{FdRefusal, SessionLimit};
         let DaemonChoices {
