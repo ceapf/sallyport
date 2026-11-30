@@ -36,7 +36,7 @@ use serde_json::Value;
 use super::error::{cpu_only, running_as};
 use super::parts::{
     CleanupTries, HandOff, HostPin, Made, OnDrop, Owner, Subject, Unwind, Unwound, containers_gone,
-    made_name, on_drop,
+    free_claim_once, made_name, on_drop,
 };
 use super::{
     HarnessRequest, InferenceRequest, LaunchError, Launcher, Progress, Running, START_GRACE,
@@ -328,7 +328,11 @@ impl HandOff for Launcher {
                 ("container", named(made)),
             ],
         );
-        self.cleanup_begins(held.role, id);
+        // Only while a container may exist: a run that already removed both leaves the role's
+        // unconfirmed id (which a newer harness of the session may share) alone.
+        if !containers_gone(made.probe.as_deref(), made.container.as_deref()) {
+            self.cleanup_begins(held.role, id);
+        }
     }
 
     fn hand_off(this: &Arc<Self>, held: Held, made: Progress) {
@@ -450,22 +454,25 @@ impl Launcher {
             container: guard.made().container.clone(),
         };
         let id = held.subject.id().as_str().to_owned();
-        self.cleanup_begins(held.role, &id);
+        // The role's unconfirmed id is touched only when this run has a container to remove: a
+        // run handed off after an earlier one removed both leaves it to whoever holds it now (a
+        // newer harness of the session may).
+        let named = !containers_gone(made.probe.as_deref(), made.container.as_deref());
+        if named {
+            self.cleanup_begins(held.role, &id);
+        }
         let cleanup = self.clean_failed(guard.made()).await;
         let p = guard.made();
         let gone = containers_gone(p.probe.as_deref(), p.container.as_deref());
-        if gone {
+        if gone && named {
             self.cleanup_confirmed(held.role, &id);
         }
         let outcome = match &cleanup {
             Ok(()) => format!("{stopped}removed"),
             Err(c) => format!("{stopped}incomplete, kept: {c}"),
         };
-        // Once only: a run handed off from inside this one (after the claim was freed) must not
-        // free a newer harness's claim of the same session.
-        if cleanup.is_ok() && !guard.made().unclaimed {
+        if free_claim_once(cleanup.is_ok(), &mut guard.made().unclaimed) {
             self.unclaim(&held);
-            guard.made().unclaimed = true;
         }
         let refused = self
             .refused(&held.subject, held.role, e, held.level, outcome)

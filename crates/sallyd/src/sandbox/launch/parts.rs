@@ -219,6 +219,19 @@ pub(crate) fn made_name<'a>(container: Option<&'a str>, probe: Option<&'a str>) 
     container.or(probe).unwrap_or("none")
 }
 
+/// Whether a failed launch's cleanup frees its claim now: only when the cleanup removed
+/// everything, and only once (`unclaimed` records it). A cleanup run again from its start (handed
+/// off by the launch guard after the first run freed the claim) must not free it twice: for a
+/// harness, the claim is the session's, and a newer harness of that session may hold it by then.
+#[must_use]
+pub(crate) fn free_claim_once(removed: bool, unclaimed: &mut bool) -> bool {
+    let free = removed && !*unclaimed;
+    if free {
+        *unclaimed = true;
+    }
+    free
+}
+
 /// Where an [`Unwind`] guard hands an unwound launch: the launcher in production.
 pub(super) trait HandOff: Send + Sync + 'static {
     /// Who the launch is for (copied into the hand-off).
@@ -1103,6 +1116,30 @@ mod tests {
         assert_eq!(made_name(Some(NAME), None), NAME);
         assert_eq!(made_name(None, Some("sp-probe-s-1")), "sp-probe-s-1");
         assert_eq!(made_name(None, None), "none");
+    }
+
+    /// A failed launch's claim is freed once, and only after a cleanup that removed everything:
+    /// a cleanup run again after the claim was freed leaves it (a newer harness of the session
+    /// may hold it by then), and an incomplete cleanup keeps it.
+    #[test]
+    fn a_failed_launchs_claim_is_freed_once_and_only_after_a_full_cleanup() {
+        let mut unclaimed = false;
+        assert!(
+            !free_claim_once(false, &mut unclaimed),
+            "an incomplete cleanup"
+        );
+        assert!(!unclaimed);
+        assert!(
+            free_claim_once(true, &mut unclaimed),
+            "the first full cleanup"
+        );
+        assert!(unclaimed);
+        assert!(
+            !free_claim_once(true, &mut unclaimed),
+            "a cleanup run again"
+        );
+        assert!(!free_claim_once(false, &mut unclaimed));
+        assert!(unclaimed);
     }
 
     /// A launch task's guard dropped where no runtime runs (a plain thread) reports what is
