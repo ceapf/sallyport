@@ -116,7 +116,7 @@ impl HostAddrs for FakeHost {
 /// Records (event, decision, arguments); while `fail` holds it refuses every append, and while
 /// `panic` holds it panics. An append of the event `hold_on` names waits until `release`
 /// (counted in `held` while it waits). Each entry is resolved with `redactor` as the writer
-/// resolves it (empty by default; architect Q301).
+/// resolves it (empty by default).
 #[derive(Default)]
 struct Sink {
     entries: Mutex<Vec<(String, Option<String>, Value)>>,
@@ -282,7 +282,7 @@ fn connect(target: &str) -> Vec<u8> {
     format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").into_bytes()
 }
 
-/// RT-SEC-15, the host case (#162, architect Q289 (2), Q301 (i)): session X, without grants,
+/// RT-SEC-15, the host case (#162): session X, without grants,
 /// CONNECTs under the `*.mock.test` rule to a host whose label is live session Y's value. The
 /// proxy's own `egress.resolve`, `egress.allow` and `egress.close` builders put the host in
 /// plain args in its parsed spelling, and the writer's pass with Y's forms masks it whole.
@@ -491,7 +491,7 @@ fn straddling_connect() -> String {
     format!("{}{}{}.test", "h".repeat(at), value(0), "z".repeat(60))
 }
 
-/// Architect Q253: in a session with secret grants, a form in a refused CONNECT target is masked
+/// In a session with secret grants, a form in a refused CONNECT target is masked
 /// before the cut, so none of it is left.
 #[tokio::test]
 async fn a_form_across_the_cut_of_a_refused_connect_is_masked() {
@@ -514,7 +514,7 @@ async fn a_form_across_the_cut_of_a_refused_connect_is_masked() {
     assert!(run.is_none(), "{args}");
 }
 
-/// The `None` branch's regression test, not a masking test (architect Q255): a session without
+/// The `None` branch's regression test, not a masking test: a session without
 /// secret grants has no forms, so a refused target is cut and escaped as before. The two bytes
 /// before the cut are escaped (`\` and `"`), the bytes after it are not shown.
 #[tokio::test]
@@ -530,7 +530,7 @@ async fn a_session_without_grants_cuts_and_escapes_a_target() {
     assert_eq!(args["target_cut"], json!(true));
 }
 
-/// Architect Q39: a grant host the proxy cannot intercept (no session CA) is refused, never
+/// A grant host the proxy cannot intercept (no session CA) is refused, never
 /// spliced, before any lookup or dial.
 #[tokio::test]
 async fn a_grant_host_without_a_session_ca_is_refused_before_any_lookup() {
@@ -549,7 +549,7 @@ async fn a_grant_host_without_a_session_ca_is_refused_before_any_lookup() {
     );
 }
 
-/// Architect Q39: a session CA without a leaf for this grant host refuses it too.
+/// A session CA without a leaf for this grant host refuses it too.
 #[tokio::test]
 async fn a_grant_host_without_its_own_leaf_is_refused() {
     use crate::egress::ca::{SessionTls, Validity};
@@ -1371,7 +1371,7 @@ fn replies_carry_the_status_phrase_and_reason_only() {
         (HeadTooLarge, "431 Request Header Fields Too Large"),
         (HeadTimeout, "408 Request Timeout"),
         (Malformed, "400 Bad Request"),
-        // The in-tunnel reasons (Task 9a-2, architect Q42).
+        // The in-tunnel reasons (Task 9a-2).
         (HostMismatch, "421 Misdirected Request"),
         (UpgradeRefused, "403 Forbidden"),
         (MethodRefused, "405 Method Not Allowed"),
@@ -1428,7 +1428,7 @@ fn the_limits_are_pinned() {
         (256 * 1024, Duration::from_secs(1))
     );
     // A reply written after the stop (429, connect-failed, a pre-`200` 502) finishes and drains
-    // within the grace the stop gives (architect ruling on the #71 drain, Q3).
+    // within the grace the stop gives (the #71 drain).
     assert!(REPLY_TIMEOUT + DRAIN_TIMEOUT < crate::egress::net::STOP_GRACE);
 }
 

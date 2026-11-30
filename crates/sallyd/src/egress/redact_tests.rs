@@ -1,4 +1,4 @@
-//! The response redactor (Task 9a-3, decisions 2, 3 and 7 as ruled R2; architect Q6–Q13).
+//! The response redactor (Task 9a-3, decisions 2, 3 and 7 as ruled R2).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::sync::Mutex;
@@ -31,7 +31,7 @@ fn star(n: usize) -> String {
 
 const TOKEN: &str = "tok_abcdefghijklmnopqrstuvwxyz0123";
 
-/// Architect Q253: the audit redactor masks every form of every secret of the session, each
+/// The audit redactor masks every form of every secret of the session, each
 /// under its secret's name, and nothing else.
 #[test]
 fn the_audit_redactor_masks_every_form_by_name() {
@@ -92,7 +92,7 @@ fn every_filler_candidate_is_a_visible_header_byte() {
     }
 }
 
-/// Architect Q7: no encoding sally-core produces adds a candidate a value lacks.
+/// No encoding sally-core produces adds a candidate a value lacks.
 #[test]
 fn a_value_without_a_candidate_has_no_form_holding_it() {
     let value = Secret::new("Ab0 /?&=+-_.%\"\\é'()".to_owned());
@@ -132,7 +132,7 @@ fn a_form_longer_than_the_bound_is_refused_naming_the_secret_before_the_filler()
     );
 }
 
-/// Architect Q11: the redaction reads the session's forms in place, never a copy.
+/// The redaction reads the session's forms in place, never a copy.
 #[test]
 fn the_redaction_reads_the_session_forms_in_place() {
     let forms = session(&[("A", &["abcdefgh"])]);
@@ -226,7 +226,7 @@ fn an_occurrence_split_across_every_boundary_is_redacted() {
     assert!(!text(&whole.bytes).contains(TOKEN));
 }
 
-/// Architect Q13: only emitted bytes count; what a cut discards does not.
+/// Only emitted bytes count; what a cut discards does not.
 #[test]
 fn a_tally_counts_emitted_bytes_only() {
     let r = redaction(&[("A", &["0123456789"])]);
@@ -381,7 +381,7 @@ fn a_redacted_body_streams_holds_back_and_reports_before_its_last_bytes() {
     assert_eq!(*on.ends.lock().unwrap(), [(Ending::Complete, 10)]);
 }
 
-/// Architect Q13: a report that fails turns the end into an error; nothing after it goes out.
+/// A report that fails turns the end into an error; nothing after it goes out.
 #[test]
 fn a_failed_report_withholds_the_last_bytes_and_errors() {
     let r = redaction(&[("A", &["0123456789"])]);
@@ -453,7 +453,7 @@ fn a_redacted_body_drops_trailers_discards_held_bytes_and_reports_a_cut() {
     assert_eq!(*on.ends.lock().unwrap(), [(Ending::Cut, 0)]);
 }
 
-/// Architect Q13: a body dropped before its end still reports, with the counts so far.
+/// A body dropped before its end still reports, with the counts so far.
 #[test]
 fn a_body_dropped_before_its_end_reports_it_once() {
     let r = redaction(&[("A", &["0123"])]);
@@ -562,7 +562,7 @@ fn header_values_are_redacted_in_place_counted_and_others_kept() {
     );
 }
 
-/// The check behind `in_lead_any_case` (architect D5): a first covered byte in the name or the
+/// The check behind `in_lead_any_case`: a first covered byte in the name or the
 /// separator refuses the header; one at the value's first byte or later is redacted, unless the
 /// result is no header value.
 #[test]
@@ -657,7 +657,7 @@ fn occurs(hay: &[u8], needle: &[u8]) -> bool {
 /// Named secrets with their forms.
 type Named = Vec<(String, Vec<String>)>;
 
-/// Secrets drawn with the filler candidates in their alphabet (architect Q7: the selection is
+/// Secrets drawn with the filler candidates in their alphabet (the selection is
 /// exercised, not always `*`), a body of noise and forms, and a split of it into pieces.
 fn case() -> impl Strategy<Value = (Named, Vec<u8>, Vec<usize>)> {
     let secret = "[a-c0-1*#~^|!$@]{1,12}";
@@ -729,7 +729,7 @@ fn split_run(r: &Arc<Redaction>, body: &[u8], cuts: &[usize]) -> (Vec<u8>, Tally
 }
 
 proptest! {
-    /// Decision 7 with the forms the proxy uses (architect D3): no sally-core form and no
+    /// Decision 7 with the forms the proxy uses: no sally-core form and no
     /// base64 of a string containing the secret survives any split, and the length is
     /// unchanged.
     #[test]
@@ -757,7 +757,7 @@ proptest! {
 
     /// Decision 7, literal (R2): for any split of any response, no form survives, the length
     /// never changes, and the result and the per-secret counts equal an independent redaction's
-    /// (architect Q13: each count at most the total, the total at most their sum). A session
+    /// (each count at most the total, the total at most their sum). A session
     /// whose forms hold every candidate is refused instead.
     #[test]
     fn no_form_survives_any_split((secrets, body, cuts) in case()) {

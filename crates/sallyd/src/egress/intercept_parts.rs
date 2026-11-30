@@ -2,7 +2,7 @@
 //! either side, the reply to a refusal inside the tunnel and the builders of its audit entries.
 //!
 //! This file holds no `Proxy` method and decides no order of audit and reply: the state machine
-//! in `intercept.rs` calls each of these and keeps that order (architect Q3).
+//! in `intercept.rs` calls each of these and keeps that order.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ type HeldEntry = Mutex<Option<(NewEntry, Arc<dyn crate::sandbox::AuditSink>)>>;
 type BeforeCut = Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>;
 
 /// Appends the held entry (the first call only); the returned future finishes with the append.
-/// A failed or panicked append marks the tunnel's end `error` (architect ruling RQ2).
+/// A failed or panicked append marks the tunnel's end `error`.
 fn append_held(
     held: &HeldEntry,
     level: sally_core::manifest::AuditLevel,
@@ -47,7 +47,7 @@ fn append_held(
     }))
 }
 
-/// The request body's end (Q35; architect rulings R2 and R3). Past the cap: the tunnel ends
+/// The request body's end. Past the cap: the tunnel ends
 /// `limit` at once, and `egress.limit request-too-large` is appended before hyper's client sees
 /// the cut, whether or not a response head was already forwarded (the 413, when there is one,
 /// adds no second entry). A body the client broke off ends the tunnel `closed`: no entry, no
@@ -77,7 +77,7 @@ impl OnEnd for RequestEnd {
 }
 
 /// The response body's end: complete (the exchange is over), past the cap (audited, then cut),
-/// or failed (the upstream closed mid-body: cut, Q43).
+/// or failed (the upstream closed mid-body: cut).
 pub(super) struct ResponseEnd {
     pub(super) state: Arc<State>,
     pub(super) limit: HeldEntry,
@@ -126,8 +126,8 @@ pub(super) fn upstream_request(
 }
 
 /// hyper's client toward the upstream: response heads up to `MAX_RESPONSE_HEAD - RESPONSE_READ`
-/// bytes (exact) and `MAX_HEADERS` lines. The `fetch` tool parses with it too (architect ruling
-/// Q5): on a spliced host it is the only parser of the upstream's bytes.
+/// bytes (exact) and `MAX_HEADERS` lines. The `fetch` tool parses with it too: on a spliced
+/// host it is the only parser of the upstream's bytes.
 #[must_use]
 pub fn upstream_builder() -> hyper::client::conn::http1::Builder {
     let mut b = hyper::client::conn::http1::Builder::new();
@@ -163,11 +163,11 @@ pub(super) fn reply_response(reason: Reason) -> Response<Out> {
     r
 }
 
-/// Arguments of `egress.request` (Q34): `injected` lists the grants set on the request as
-/// `secret:NAME`, never a value (Task 9a-3, architect D9, D13). The method and target are the
+/// Arguments of `egress.request`: `injected` lists the grants set on the request as
+/// `secret:NAME`, never a value (Task 9a-3). The method and target are the
 /// sandbox's text, declared masked with the session's own forms; the writer masks them with every
-/// live session's forms before it cuts and escapes them (architect Q253, Q276). The method is cut
-/// to 256 bytes like the target, but the entry does not say it was (Q256).
+/// live session's forms before it cuts and escapes them. The method is cut
+/// to 256 bytes like the target, but the entry does not say it was.
 pub(crate) fn request_entry(
     e: NewEntry,
     a: &Authority,
@@ -185,7 +185,7 @@ pub(crate) fn request_entry(
     with_target(e, args, target, Some(r.audit())).text("method", method, TARGET_STYLE)
 }
 
-/// A refusal inside the tunnel (Q34): reason, host, port, and the target declared as
+/// A refusal inside the tunnel: reason, host, port, and the target declared as
 /// [`with_target`] does.
 pub(super) fn inside_entry(
     e: NewEntry,

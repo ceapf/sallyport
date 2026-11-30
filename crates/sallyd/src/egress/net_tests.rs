@@ -136,7 +136,7 @@ async fn a_neighbour_on_a_connected_network_is_denied() {
 
 #[tokio::test]
 async fn the_dialer_connects_to_a_loopback_listener_and_reports_refusal() {
-    // Test-only listener on an ephemeral loopback port (architect Q16).
+    // Test-only listener on an ephemeral loopback port.
     let l = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -958,7 +958,7 @@ async fn dropping_the_handle_aborts_every_connection() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Architect rulings Q1 and Q7: a connector's connections are served by the session's accept
+/// A connector's connections are served by the session's accept
 /// loop like accepted ones, every entry of theirs carries the origin and no other does, and a
 /// stop ends them with their close entry; afterwards the connector is refused.
 #[tokio::test]

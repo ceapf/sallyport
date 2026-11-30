@@ -215,7 +215,7 @@ fn expect_is_absent_or_one_100_continue() {
     }
 }
 
-/// Architect ruling R6 (9a-2 review): ordinary methods pass; `TRACE` would echo the request
+/// From the 9a-2 review: ordinary methods pass; `TRACE` would echo the request
 /// (and, from 9a-3, an injected credential) back into the sandbox; `CONNECT` inside a tunnel is
 /// not a request this proxy forwards. Matched ASCII case-insensitively, since an upstream may be.
 #[test]
@@ -295,7 +295,7 @@ fn identity_responses_pass_without_hop_by_hop_headers() {
     assert_eq!(names(&out), ["content-type", "location"]);
 }
 
-/// Architect ruling R4 (9a-2 review): a response framed two ways, or with two lengths, is
+/// From the 9a-2 review: a response framed two ways, or with two lengths, is
 /// `upstream-malformed`; an encoding refusal comes first.
 #[test]
 fn ambiguous_response_framing_is_upstream_malformed() {
@@ -323,7 +323,7 @@ fn ambiguous_response_framing_is_upstream_malformed() {
     );
 }
 
-/// Allow (R1, architect Q10): no `Content-Encoding`, or exactly one `identity` in any case,
+/// Allow (R1): no `Content-Encoding`, or exactly one `identity` in any case,
 /// forwarded unchanged.
 #[test]
 fn an_identity_content_encoding_passes_unchanged() {
@@ -342,7 +342,7 @@ fn encoded_or_upgraded_responses_are_refused() {
         response(StatusCode::SWITCHING_PROTOCOLS, &HeaderMap::new()),
         Err(Reason::UpstreamEncoded)
     );
-    // Task 9a-3 (decision 1 as relaxed by R1, architect Q10): any Content-Encoding but one
+    // Task 9a-3 (decision 1 as relaxed by R1): any Content-Encoding but one
     // `identity`.
     let bad: [&[(&str, &str)]; 11] = [
         &[("content-encoding", "gzip")],

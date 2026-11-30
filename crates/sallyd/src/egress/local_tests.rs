@@ -1,4 +1,4 @@
-//! Broker-originated connections (#75; architect rulings Q1, Q2 and Q7), without containers.
+//! Broker-originated connections (#75), without containers.
 
 #![allow(clippy::unwrap_used)]
 

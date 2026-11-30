@@ -1,11 +1,11 @@
-//! Request and response heads inside an intercepted tunnel (Task 9a-2, decision 5, architect
-//! Q29/Q30/Q41). Pure: each function reads a head hyper already parsed and returns the head to
-//! send on, or the reason it is refused. No secret reaches this module, from Task 9a-3 on too
-//! (Q27): the grant headers arrive as names only.
+//! Request and response heads inside an intercepted tunnel (Task 9a-2, decision 5). Pure:
+//! each function reads a head hyper already parsed and returns the head to send on, or the
+//! reason it is refused. No secret reaches this module, from Task 9a-3 on too: the grant headers
+//! arrive as names only.
 //!
-//! Request order (Q41): check the head as received, drop, then rebuild `Host` from the CONNECT
+//! Request order: check the head as received, drop, then rebuild `Host` from the CONNECT
 //! authority. The injected header is set after all of this, in `intercept.rs` once the request
-//! is audited (architect D13), so a `Connection` token can never remove what the proxy adds.
+//! is audited, so a `Connection` token can never remove what the proxy adds.
 
 use hyper::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::http::{Method, StatusCode, Uri, Version};
@@ -14,7 +14,7 @@ use super::authority::{self, Authority, HostHeaderError};
 use super::policy::Reason;
 
 /// Request headers dropped on the way upstream, besides `Connection`'s own tokens, every
-/// `Proxy-*` header and the grant headers (Q41). Framing (`Transfer-Encoding`, `Content-Length`)
+/// `Proxy-*` header and the grant headers. Framing (`Transfer-Encoding`, `Content-Length`)
 /// is dropped too: hyper's client frames the body it sends. `Range`, `If-Range` and the legacy
 /// `Request-Range` go too, so a secret an endpoint echoes cannot be fetched in pieces (Task
 /// 9a-3, decision 4; security review L3).
@@ -111,11 +111,11 @@ pub fn request(
 /// # Errors
 /// [`Reason::UpstreamEncoded`] for `101`, a `Content-Encoding` other than absent or exactly one
 /// `identity` in any case (a body the redaction cannot read is never forwarded; Task 9a-3,
-/// decision 1 as relaxed by R1, architect Q10), or a `Transfer-Encoding` other than absent or
-/// one `chunked` (Q30); then
+/// decision 1 as relaxed by R1), or a `Transfer-Encoding` other than absent or one
+/// `chunked`; then
 /// [`Reason::UpstreamMalformed`] for `Transfer-Encoding` beside `Content-Length`, or a
 /// `Content-Length` other than one decimal value (two lines, or a list such as `6, 6`, which
-/// hyper accepts when the values agree: architect ruling R4, 9a-2 review).
+/// hyper accepts when the values agree; from the 9a-2 review).
 pub fn response(status: StatusCode, headers: &HeaderMap) -> Result<HeaderMap, Reason> {
     if status == StatusCode::SWITCHING_PROTOCOLS || headers.contains_key(header::UPGRADE) {
         return Err(Reason::UpstreamEncoded);
@@ -154,13 +154,13 @@ pub fn declared_length(headers: &HeaderMap) -> Option<u64> {
     decimal(first.as_bytes())
 }
 
-/// Whether a body of `declared` bytes is within `cap` (at the cap passes, Q49).
+/// Whether a body of `declared` bytes is within `cap` (at the cap passes).
 #[must_use]
 pub fn within(declared: Option<u64>, cap: u64) -> bool {
     declared.is_none_or(|n| n <= cap)
 }
 
-/// Origin-form only: a path starting with `/`, no scheme and no authority (Q29). `*` and the
+/// Origin-form only: a path starting with `/`, no scheme and no authority. `*` and the
 /// absolute and authority forms are refused.
 fn origin_form(uri: &Uri) -> bool {
     uri.scheme().is_none()
@@ -176,7 +176,7 @@ fn is_method(method: &Method, want: &Method) -> bool {
     method.as_str().eq_ignore_ascii_case(want.as_str())
 }
 
-/// Exactly one `Host`, naming the CONNECT authority (Q29).
+/// Exactly one `Host`, naming the CONNECT authority.
 fn check_host(headers: &HeaderMap, connect: &Authority) -> Result<(), Reason> {
     let mut all = headers.get_all(header::HOST).iter();
     let (Some(host), None) = (all.next(), all.next()) else {
@@ -188,14 +188,14 @@ fn check_host(headers: &HeaderMap, connect: &Authority) -> Result<(), Reason> {
     })
 }
 
-/// Any `Upgrade` or `HTTP2-Settings` header, or a `Connection` token `upgrade` (Q41).
+/// Any `Upgrade` or `HTTP2-Settings` header, or a `Connection` token `upgrade`.
 fn asks_upgrade(headers: &HeaderMap) -> bool {
     headers.contains_key(header::UPGRADE)
         || headers.contains_key("http2-settings")
         || connection_tokens(headers).iter().any(|t| t == "upgrade")
 }
 
-/// The request's framing (Q41): `Transfer-Encoding` must be absent or one `chunked`, never
+/// The request's framing: `Transfer-Encoding` must be absent or one `chunked`, never
 /// beside `Content-Length`; `Content-Length` at most once and decimal. Returns the length.
 fn framing(headers: &HeaderMap) -> Result<Option<u64>, Reason> {
     let te = headers.get_all(header::TRANSFER_ENCODING).iter().count();
@@ -208,7 +208,7 @@ fn framing(headers: &HeaderMap) -> Result<Option<u64>, Reason> {
     }
 }
 
-/// `Expect` absent, or one `100-continue` (Q41).
+/// `Expect` absent, or one `100-continue`.
 fn check_expect(headers: &HeaderMap) -> Result<(), Reason> {
     if at_most_one_equal(headers, &header::EXPECT, CONTINUE) {
         Ok(())
@@ -241,8 +241,7 @@ fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
 /// Whether a request header `name` never reaches the upstream, whatever its value: one of
 /// [`REQUEST_DROPPED`], a `Proxy-*` header, or one of `grants` (the host's grant header names,
 /// lower-case). Besides these, the tokens a `Connection` header names are dropped too. The
-/// `fetch` tool refuses such a header at prepare, so no ticket shows a header that is never sent
-/// (architect ruling Q3).
+/// `fetch` tool refuses such a header at prepare, so no ticket shows a header that is never sent.
 #[must_use]
 pub fn dropped_request_header(name: &HeaderName, grants: &[String]) -> bool {
     REQUEST_DROPPED.contains(name)
@@ -250,7 +249,7 @@ pub fn dropped_request_header(name: &HeaderName, grants: &[String]) -> bool {
         || grants.iter().any(|g| g == name.as_str())
 }
 
-/// `Proxy-*` (Q41: every one, not only `Proxy-Authorization` and `Proxy-Connection`).
+/// `Proxy-*` (every one, not only `Proxy-Authorization` and `Proxy-Connection`).
 fn is_proxy_header(name: &HeaderName) -> bool {
     name.as_str().starts_with("proxy-")
 }

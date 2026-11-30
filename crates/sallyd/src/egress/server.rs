@@ -2,7 +2,7 @@
 //! dialer and host-address source it is built with (Task 8 decision 10), so every decision is
 //! tested without containers; `net.rs` holds the real ones.
 //!
-//! Order (decision 3, architect Q1/Q8): admission (the in-flight slot and the admission rate, in
+//! Order (decision 3): admission (the in-flight slot and the admission rate, in
 //! `net.rs`; a connection over the rate is closed unread and only counted), head, CONNECT only,
 //! authority, policy (host, port, grant), the host's own addresses and connected networks,
 //! `egress.resolve`, one lookup, the address filter over every address, `egress.allow`, connect
@@ -42,7 +42,7 @@ pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time each connect attempt may take (decision 4).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Time a reply may take to write; a client that does not read is closed (architect Q10).
+/// Time a reply may take to write; a client that does not read is closed.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// After a reply, the proxy reads and discards what the client still sends, at most this many
 /// bytes, before it closes (#71): closing on a client still sending failed the client's send,
@@ -52,14 +52,14 @@ pub const DRAIN_BYTES: u64 = 256 * 1024;
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Pinned addresses tried at most, in the resolver's order (decision 4).
 pub const MAX_DIALS: usize = 3;
-/// Addresses kept from one lookup (all are filtered; architect Q9 bounds the audit entry).
+/// Addresses kept from one lookup (all are filtered; the count bounds the audit entry).
 pub const MAX_ADDRS: usize = 16;
-/// Addresses one lookup may return at all (architect Q21). Checked on the raw answer, before
+/// Addresses one lookup may return at all. Checked on the raw answer, before
 /// duplicates are dropped and before the filter: a longer answer is `resolve-failed`. Every one of
 /// up to this many is filtered; only the first [`MAX_ADDRS`] distinct ones are kept.
 pub const MAX_ANSWER: usize = 64;
-/// Connections accepted past `max_connections` at one time, each only to be answered 429 (architect
-/// Q20). Beyond the sum, the accept loop stops accepting until one ends. Descriptors across
+/// Connections accepted past `max_connections` at one time, each only to be answered 429.
+/// Beyond the sum, the accept loop stops accepting until one ends. Descriptors across
 /// sessions are bounded at the daemon: `daemon::process::raise_nofile` raises `RLIMIT_NOFILE`
 /// (`daemon::startup::nofile_target`) at start, and a launch is admitted only while its
 /// `sandbox::budget::session_cost`, added to the live sessions', fits half of it
@@ -689,8 +689,7 @@ fn pinned(found: &[SocketAddr], port: u16) -> Vec<SocketAddr> {
 
 /// An `egress.deny` / `egress.limit` entry. A target is declared as [`authority::with_target`]
 /// does, masked with `forms`, the session's secret forms (`None` for a session without secret
-/// grants), and then by the writer with every live session's forms, before it is cut (architect
-/// Q253, Q276).
+/// grants), and then by the writer with every live session's forms, before it is cut.
 fn refusal_entry(e: NewEntry, r: Refusal, seen: Seen<'_>, forms: Option<&Redactor>) -> NewEntry {
     let mut v = json!({"reason": r.reason.as_str()});
     let mut target = None;
@@ -722,8 +721,8 @@ fn refusal_entry(e: NewEntry, r: Refusal, seen: Seen<'_>, forms: Option<&Redacto
 
 /// Arguments of an `egress.close` entry: the address used (or `connected: false`), the byte
 /// counts, how it ended, whether it was intercepted and, if so, its requests and status classes
-/// (architect Q34). The `host` is the parsed authority, which no cut or escape touches before
-/// the writer masks it, so it stays a plain arg and is not declared (architect Q289).
+/// The `host` is the parsed authority, which no cut or escape touches before
+/// the writer masks it, so it stays a plain arg and is not declared.
 fn close_args(a: &Authority, used: Option<SocketAddr>, t: Totals, s: Option<Summary>) -> Value {
     let mut v = json!({
         "host": a.host,

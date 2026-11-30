@@ -1,5 +1,4 @@
-//! Broker-originated connections into a session's proxy: the `fetch` tool's way out (#75;
-//! architect rulings Q1, Q2 and Q7).
+//! Broker-originated connections into a session's proxy: the `fetch` tool's way out (#75).
 //!
 //! `fetch` is a client of the session's own [`Proxy`](super::server::Proxy): it opens an
 //! in-memory stream with a [`Connector`], sends `CONNECT`, and speaks TLS and HTTP/1.1 inside the

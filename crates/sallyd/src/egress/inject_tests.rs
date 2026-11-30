@@ -72,7 +72,7 @@ fn a_grant_host_gets_its_rendered_header_replacing_any_client_copy() {
         HeaderValue::from_static("Bearer two"),
     );
     h.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
-    // Architect Q2: this test alone tells `insert` from `append` (RT-SEC-04 guards the pair).
+    // This test alone tells `insert` from `append` (RT-SEC-04 guards the pair).
     assert_eq!(set(&c, "a.mock.test", &mut h), ["secret:GH"]);
     let all: Vec<_> = h.get_all(header::AUTHORIZATION).iter().collect();
     assert_eq!(all.len(), 1);
@@ -104,7 +104,7 @@ fn another_grants_credential_is_never_set_on_this_host() {
     assert!(none.is_empty());
 }
 
-/// Architect ruling Q4: the names `egress.request` reports are exactly the headers set, in order;
+/// The names `egress.request` reports are exactly the headers set, in order;
 /// a prepared set shows its names and never a value.
 #[test]
 fn a_host_with_two_grants_gets_both_headers_and_reports_them_in_order() {
@@ -178,7 +178,7 @@ fn a_basic_grant_gets_the_padded_base64_of_user_colon_secret() {
     assert_eq!(h.get("x-git").unwrap(), want.as_str());
 }
 
-/// Architect ruling A2 condition 1: `render` is a full second guard behind the validator.
+/// `render` is a full second guard behind the validator.
 /// Exactly one placeholder in all, `basic_user` exactly with `{basic}`, and a user that is
 /// neither empty nor holds `:`.
 #[test]
@@ -296,7 +296,7 @@ fn the_redaction_covers_every_secret_its_forms_and_each_rendered_value() {
     let c = Credentials::new(&specs, values(&["GH", "KEY", "UNUSED"])).unwrap();
     let r = c.redaction();
     let gh = value("GH");
-    // Architect D4: a response from a.mock.test echoing b.mock.test's secret is redacted too.
+    // A response from a.mock.test echoing b.mock.test's secret is redacted too.
     for echo in [
         gh.clone(),
         value("KEY"),
@@ -317,7 +317,7 @@ fn the_redaction_covers_every_secret_its_forms_and_each_rendered_value() {
     assert_eq!(r.longest(), 32);
 }
 
-/// Architect ruling A2 (ARCHITECTURE §7): a `{basic}` grant's redaction covers the rendered
+/// ARCHITECTURE §7: a `{basic}` grant's redaction covers the rendered
 /// value, the whole blob with its padding, and the blob with the padding stripped. Each check
 /// covers bytes the secret's own forms cannot: the `Basic ` prefix, and the blob's first
 /// characters (the user's) and its last.
@@ -343,7 +343,7 @@ fn a_basic_grants_redaction_covers_its_rendered_value_and_blob_with_and_without_
     }
 }
 
-/// Allow (architect ruling A2 condition 4): the longest user the manifest accepts with the
+/// Allow: the longest user the manifest accepts with the
 /// largest store value still builds.
 #[test]
 fn the_longest_basic_user_with_the_largest_store_value_builds() {
@@ -364,7 +364,7 @@ const _: () = assert!(
         <= super::super::redact::MAX_FORM
 );
 
-/// Decision 5 (architect D7): the store file gives the named values that exist and nothing else;
+/// Decision 5: the store file gives the named values that exist and nothing else;
 /// a store it refuses is an error that carries no value.
 #[test]
 fn the_store_file_gives_only_the_named_values() {
@@ -393,7 +393,7 @@ fn the_store_file_gives_only_the_named_values() {
     assert!(!err.to_string().contains(&value("A")), "{err}");
 }
 
-/// #99 (architect Q222): each load reads the file again, so a `sally secrets set` between two
+/// #99: each load reads the file again, so a `sally secrets set` between two
 /// sessions gives the next one the new value; nothing is cached.
 #[test]
 fn the_store_file_is_read_again_for_each_load() {

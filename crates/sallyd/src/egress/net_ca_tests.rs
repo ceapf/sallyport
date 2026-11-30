@@ -240,7 +240,7 @@ fn a_session_without_a_ca_passes_through_and_nothing_is_read_or_written() {
     assert!(entries(&dir).is_empty());
 }
 
-/// Architect ruling Q2: a session that grants `fetch` gets its upstream trust roots without a
+/// A session that grants `fetch` gets its upstream trust roots without a
 /// CA (no CA, no file, no secret read), and without roots it is refused.
 #[test]
 fn a_fetch_session_without_a_ca_gets_its_roots_only_and_none_refuses_it() {
@@ -339,7 +339,7 @@ fn without_trust_roots_the_session_is_refused_before_anything_is_written() {
     assert!(entries(&dir).is_empty());
 }
 
-/// Architect D7 (MANIFEST_SPEC §3 `secrets[].name`): a grant whose secret left the store refuses
+/// MANIFEST_SPEC §3 `secrets[].name`: a grant whose secret left the store refuses
 /// the session by name, before the trust roots are read or anything is written.
 #[test]
 fn a_secret_missing_from_the_store_refuses_the_session_before_anything_else() {
@@ -369,7 +369,7 @@ fn a_secret_missing_from_the_store_refuses_the_session_before_anything_else() {
     );
 }
 
-/// Architect D7: a store that cannot be read (here: mode 0644) refuses the session.
+/// A store that cannot be read (here: mode 0644) refuses the session.
 #[test]
 fn an_unreadable_store_refuses_the_session() {
     let dir = scratch("badstore");
@@ -387,7 +387,7 @@ fn an_unreadable_store_refuses_the_session() {
     assert!(entries(&ws).is_empty());
 }
 
-/// Task 9b (#80, ruling A3): a session with a `{basic}` grant prepares from the store and
+/// Task 9b (#80): a session with a `{basic}` grant prepares from the store and
 /// injects the grant's blob; a `{basic}` grant without its user is a credentials refusal.
 #[test]
 fn a_basic_grant_prepares_and_injects_its_blob() {
@@ -424,7 +424,7 @@ fn a_basic_grant_prepares_and_injects_its_blob() {
     assert!(entries(&other).is_empty());
 }
 
-/// Decision 5 (architect D8): the credentials live with the session's proxy and are gone (their
+/// Decision 5: the credentials live with the session's proxy and are gone (their
 /// `Secret`s wiped on drop) once the listener has shut down.
 #[tokio::test]
 async fn the_credentials_are_dropped_when_the_session_listener_shuts_down() {

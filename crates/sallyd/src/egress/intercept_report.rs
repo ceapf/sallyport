@@ -1,5 +1,5 @@
-//! The `egress.response` entry of an intercepted exchange (Task 9a-3; the maintainer's approval
-//! of the label's removal, architect Q13): which secrets the response's redaction covered and
+//! The `egress.response` entry of an intercepted exchange (Task 9a-3; the maintainer approved
+//! the label's removal): which secrets the response's redaction covered and
 //! how many bytes, names and counts only. One entry per response whose head is forwarded,
 //! `redacted: []` when nothing was covered. It is written before the body's end reaches the
 //! client; a failed append turns that end into an error and the tunnel ends `error`; a body
@@ -87,7 +87,7 @@ impl OnRedacted for ResponseReport {
 }
 
 /// `egress.response`: the exchange (the target declared as [`with_target`] does, masked before
-/// it is cut, architect Q253, Q276), how its body ended, and per secret (in grant order,
+/// it is cut), how its body ended, and per secret (in grant order,
 /// `secret:NAME` as in `injected`) the bytes its forms covered, with the total.
 pub(super) fn response_entry(
     e: NewEntry,

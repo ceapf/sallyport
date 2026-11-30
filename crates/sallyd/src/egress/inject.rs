@@ -1,11 +1,11 @@
 //! Credential injection inside intercepted tunnels (Tasks 9a-3 and 9b; ARCHITECTURE §7,
-//! maintainer decision 5, architect Q27, D7–D13 and A2–A3).
+//! maintainer decision 5).
 //!
 //! [`Credentials`] is the only holder of secret values in the proxy, and it cannot exist without
-//! the response redaction of exactly those values (Q27: one constructor, no `Default`). Each
+//! the response redaction of exactly those values (one constructor, no `Default`). Each
 //! grant's header value is rendered once from its format and kept as a [`Secret`]; a
 //! `HeaderValue` (whose bytes cannot be wiped) is built per request, marked sensitive, and
-//! dropped with the request (architect D8). Everything here is wiped when the session's proxy
+//! dropped with the request. Everything here is wiped when the session's proxy
 //! drops. The audit path sees grant names only ([`Prepared::names`] gives `secret:NAME`).
 
 use std::fmt;
@@ -24,7 +24,7 @@ const VALUE: &str = "{value}";
 /// The placeholder for `base64(basic_user:secret)` (Task 9b; MANIFEST_SPEC `secrets[]`).
 const BASIC: &str = "{basic}";
 
-/// Where a session's secret values come from (architect D7): a constructor argument of the
+/// Where a session's secret values come from: a constructor argument of the
 /// starter, like the trust roots. Production reads the 0600 store ([`StoreFile`]).
 pub trait SecretSource: Send + Sync + fmt::Debug {
     /// The values of `names` that exist, and only those. A name the source lacks is left out;
@@ -101,7 +101,7 @@ pub enum CredentialsError {
     #[error("secret {0}: not in the secrets store")]
     Missing(String),
     /// A grant's format does not hold exactly one placeholder, or its `basic_user` does not pair
-    /// with it (architect ruling A2: the validator's rule, checked again).
+    /// with it (the validator's rule, checked again).
     #[error(
         "secret {0}: the format must hold exactly one {{value}}, or one {{basic}} with a \
          basic_user that is not empty and holds no ':'"
@@ -121,8 +121,8 @@ pub enum CredentialsError {
     /// A form of the secret is too long to redact.
     #[error(transparent)]
     TooLong(#[from] TooLong),
-    /// Every redaction filler candidate occurs in a form of the session's secrets (architect
-    /// Q8). Names no secret: it is a property of them all.
+    /// Every redaction filler candidate occurs in a form of the session's secrets.
+    /// Names no secret: it is a property of them all.
     #[error("no redaction filler: every candidate occurs in a secret form")]
     NoFiller,
 }
@@ -228,7 +228,7 @@ impl Credentials {
         out
     }
 
-    /// The redaction every intercepted response goes through (architect D4: every secret of the
+    /// The redaction every intercepted response goes through (every secret of the
     /// session, on every grant host).
     #[must_use]
     pub fn redaction(&self) -> &Arc<Redaction> {
@@ -237,7 +237,7 @@ impl Credentials {
 
     /// The grant headers of one request to `host`: built before its `egress.request` entry (whose
     /// `injected` is [`Prepared::names`]) and set by [`Prepared::apply`] once that entry is
-    /// written (architect D13, ruling Q4). A failed append drops it unused.
+    /// written. A failed append drops it unused.
     #[must_use]
     pub fn prepare(&self, host: &str) -> Prepared {
         let mut names = Vec::new();
@@ -255,7 +255,7 @@ impl Credentials {
     }
 }
 
-/// One request's grant headers, sensitive values built for it alone (architect D8). Consumed by
+/// One request's grant headers, sensitive values built for it alone. Consumed by
 /// [`Prepared::apply`]; no `Clone`, no `Default`; `Debug` prints the names only.
 pub struct Prepared {
     names: Vec<String>,
@@ -278,7 +278,7 @@ impl Prepared {
     }
 
     /// Sets each header in `headers`, replacing every value there (the client's copies were
-    /// dropped already: architect Q40; this is the second guard).
+    /// dropped already; this is the second guard).
     pub fn apply(self, headers: &mut HeaderMap) {
         for (name, value) in self.pairs {
             headers.insert(name, value);
@@ -293,10 +293,10 @@ struct Rendered {
 }
 
 /// The grant's header value: its format with its one placeholder replaced, by splitting at the
-/// placeholder (architect D11), never by a replace that could recurse. `{value}` takes the
+/// placeholder, never by a replace that could recurse. `{value}` takes the
 /// secret; `{basic}` takes [`basic_credential`] of `basic_user` and the secret, and adds that
 /// blob, padded and unpadded, to the forms (ARCHITECTURE §7). The pairing of placeholder and
-/// user is checked again here (architect ruling A2).
+/// user is checked again here.
 fn render(s: &Spec, secret: &Secret<String>) -> Result<Rendered, CredentialsError> {
     let refused = || CredentialsError::Format(s.name.clone());
     let placeholders = (
@@ -326,8 +326,8 @@ fn render(s: &Spec, secret: &Secret<String>) -> Result<Rendered, CredentialsErro
 }
 
 /// The session's forms, one secret per grant name in grant order: sally-core's forms of its
-/// value (architect D3) and each grant's [`Rendered::forms`] (its rendered header value, and a
-/// `{basic}` blob), built once and read in place by the redaction (architect Q11). Each
+/// value and each grant's [`Rendered::forms`] (its rendered header value, and a
+/// `{basic}` blob), built once and read in place by the redaction. Each
 /// injection keeps its own copy of its rendered value, a [`Secret`] wiped on drop like the forms.
 fn redaction(
     injections: &[Injection],

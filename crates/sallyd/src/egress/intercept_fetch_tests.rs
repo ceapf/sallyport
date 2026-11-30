@@ -1,4 +1,4 @@
-//! The `fetch` tool's client through a real proxy (#75; architect rulings Q1, Q5–Q7), on the rig
+//! The `fetch` tool's client through a real proxy (#75), on the rig
 //! in `intercept_rig.rs`: injection and redaction on the grant host, verification against the
 //! upstream roots on a spliced host, the TLS choice both ways, refusals read back as reason
 //! codes, redirects returned, the body cap, `HEAD`, the timeout, and the origin on every entry.
@@ -320,7 +320,7 @@ fn call(f: &Arc<crate::tools::tests::Fx>, args: Value) -> tokio::task::JoinHandl
     tokio::spawn(async move { f.text("fetch", args).await })
 }
 
-/// RT-AG-14, fetch on the wire (architect ruling Q9): a `POST` with `fetch_writes: approve`
+/// RT-AG-14, fetch on the wire: a `POST` with `fetch_writes: approve`
 /// stays pending with nothing dialled or sent upstream, is denied on timeout and on a human
 /// deny with nothing sent, reaches the upstream exactly once when approved, and its approval
 /// cannot be used again; a `GET` runs without a prompt. Fails without the approvals gate in
@@ -339,7 +339,7 @@ async fn rt_ag_14_fetch_a_write_reaches_the_upstream_only_once_approved() {
     // review M1: a loaded runner must not turn a deny or an approve into a timeout).
     let short = gated(&r, Duration::from_millis(400));
     let f = gated(&r, Duration::from_secs(30));
-    // With a connector a granted fetch is listed (without one: `tools::tests`, ruling Q8).
+    // With a connector a granted fetch is listed (without one: `tools::tests`).
     assert!(f.listed().contains(&"fetch"), "{:?}", f.listed());
     let post = json!({"url": format!("https://{HOST}/echo"), "method": "POST",
                       "headers": [["X-Trace", "t-1"]], "body_b64": "c2VjcmV0IG5vdGVz"});
@@ -355,8 +355,7 @@ async fn rt_ag_14_fetch_a_write_reaches_the_upstream_only_once_approved() {
     assert_eq!(bounded("timeout", h).await.unwrap(), "denied: timeout");
     nothing_sent("after the timeout");
     // Deny. The prompt's action shows the canonical URL and the harness's header, and names
-    // the credential the proxy adds before the URL, never its value (architect rulings Q3, Q4
-    // and the ruling on the credentials a fetch carries); a fetch has no note.
+    // the credential the proxy adds before the URL, never its value; a fetch has no note.
     let h = call(&f, post.clone());
     let p = f.until_shown(1).await;
     assert!(
@@ -386,7 +385,7 @@ async fn rt_ag_14_fetch_a_write_reaches_the_upstream_only_once_approved() {
             .unwrap()
             .starts_with("POST /echo HTTP/1.1")
     );
-    // The approved leg is the in-test control of every `nothing_sent` above (architect Q168):
+    // The approved leg is the in-test control of every `nothing_sent` above:
     // the same dial count, upstream log and egress sink record it, exactly once.
     assert_eq!(r.seen().len(), 1);
     assert!(r.seen()[0].ends_with("secret notes"));
@@ -452,7 +451,7 @@ async fn the_grant_hosts_header_is_refused_at_prepare_on_that_host_only() {
     assert_eq!(*r.dials.lock().unwrap(), 1);
 }
 
-/// Architect ruling Q7: `tool.run` before anything goes out, at the lowest audit level too, and
+/// `tool.run` before anything goes out, at the lowest audit level too, and
 /// `tool.result` before the reply; the proxy's entries carry the call as their origin.
 #[tokio::test]
 async fn a_fetch_is_audited_before_it_goes_out_and_before_its_reply() {

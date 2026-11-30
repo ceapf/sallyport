@@ -1,5 +1,5 @@
-//! The rig for the intercepted-tunnel tests (Task 9a-2; split out of `intercept_tests.rs` by
-//! architect ruling R9): a real proxy, a raw TLS mock upstream that records the bytes it
+//! The rig for the intercepted-tunnel tests (Task 9a-2; split out of
+//! `intercept_tests.rs`): a real proxy, a raw TLS mock upstream that records the bytes it
 //! receives, a TLS client that trusts the session CA only, and bounded waits.
 
 use std::io;
@@ -49,7 +49,7 @@ pub(super) fn canned(req: &str) -> Option<String> {
                 .into()
         }
         "/garbage" => "NOT HTTP AT ALL\r\n\r\n".into(),
-        // Framed two ways, or with two lengths (architect ruling R4).
+        // Framed two ways, or with two lengths.
         "/te-cl" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 6\r\n\r\n\
                      6\r\nSMUGGL\r\n0\r\n\r\n"
             .into(),
@@ -60,7 +60,7 @@ pub(super) fn canned(req: &str) -> Option<String> {
             "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nContent-Length: 7\r\n\r\nSMUGGL".into()
         }
         "/cl-list" => "HTTP/1.1 200 OK\r\nContent-Length: 6, 6\r\n\r\nSMUGGL".into(),
-        // The upstream ends its connection with the response (architect ruling R1); the slow
+        // The upstream ends its connection with the response; the slow
         // one pauses mid-body.
         "/close-after" => {
             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok".into()

@@ -114,7 +114,7 @@ pub(super) struct HostTls {
     pub(super) credentials: Arc<Credentials>,
 }
 
-/// The one verifying client configuration toward an upstream (architect ruling Q2): rustls
+/// The one verifying client configuration toward an upstream: rustls
 /// defaults (TLS 1.2 and 1.3), `roots` only, ALPN `http/1.1`. The proxy's interception and the
 /// `fetch` tool's spliced connections both use it.
 ///
@@ -146,7 +146,7 @@ fn client(store: Arc<RootCertStore>) -> Result<Arc<ClientConfig>, CaError> {
     Ok(Arc::new(cfg))
 }
 
-/// Every leaf host has a credential and every credential a leaf (architect D10). Outside
+/// Every leaf host has a credential and every credential a leaf. Outside
 /// `Interception::new`, so cargo-mutants mutates it.
 fn hosts_match(tls: &SessionTls, credentials: &Credentials) -> Result<(), CaError> {
     let leaves: BTreeSet<&str> = tls.leaves.iter().map(|l| l.host.as_str()).collect();
@@ -158,7 +158,7 @@ fn hosts_match(tls: &SessionTls, credentials: &Credentials) -> Result<(), CaErro
     }
 }
 
-/// The leaf and its signing key, read from the leaf's DER key in place (architect ruling R7):
+/// The leaf and its signing key, read from the leaf's DER key in place:
 /// the proxy makes no copy of the key bytes of its own; the only plain copy outside ring is the
 /// leaf's `Secret`, wiped when the session ends. ring's parsed key and rustls's objects built
 /// from it are freed, not wiped (THREAT_MODEL, Session CA limits (3); TODO(#69)).
@@ -191,7 +191,7 @@ mod tests {
         SessionTls::mint(&hosts, v).unwrap()
     }
 
-    /// Architect D10: every leaf host has a credential and every credential a leaf.
+    /// Every leaf host has a credential and every credential a leaf.
     #[test]
     fn leaves_and_credentials_must_name_the_same_hosts() {
         let both = ["a.mock.test", "b.mock.test"];
@@ -220,7 +220,7 @@ mod tests {
         }
     }
 
-    /// Architect ruling R7: each leaf's signer is built from its key in place, and a key that
+    /// Each leaf's signer is built from its key in place, and a key that
     /// does not belong to its certificate is refused (as `with_single_cert` refused it before).
     #[test]
     fn a_leaf_whose_key_is_not_its_certificates_is_refused() {

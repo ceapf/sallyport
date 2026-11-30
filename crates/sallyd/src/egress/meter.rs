@@ -2,8 +2,8 @@
 //!
 //! [`Meter`] wraps a stream: it counts what was read and written and marks activity for the
 //! idle limit, and it first replays bytes the client sent after its CONNECT head (they belong to
-//! the TLS handshake). [`Capped`] wraps a message body: it forwards data frames, drops trailers
-//! (architect Q41), counts payload bytes against a cap (Q49) and reports how the body ended.
+//! the TLS handshake). [`Capped`] wraps a message body: it forwards data frames, drops trailers,
+//! counts payload bytes against a cap and reports how the body ended.
 
 use std::io;
 use std::pin::Pin;
@@ -68,7 +68,7 @@ impl<S> Meter<S> {
     /// Hands at most `n` bytes (at least one) to each read. Defense in depth: hyper 1.12 checks
     /// its head-size limit on complete heads too, so this is not what bounds a head; should a
     /// hyper version check only partial heads, it bounds how far one read can carry a head past
-    /// that limit (architect, Task 9a-2 part 2). Replayed bytes ignore it: the proxy sets it
+    /// that limit (Task 9a-2 part 2). Replayed bytes ignore it: the proxy sets it
     /// only on streams it builds with an empty `replay`.
     #[must_use]
     pub fn max_read(self, n: usize) -> Self {
