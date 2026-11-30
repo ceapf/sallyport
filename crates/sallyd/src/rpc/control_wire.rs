@@ -151,7 +151,7 @@ pub(crate) fn prompt(p: &Prompt) -> WirePrompt {
         action: p.action.clone(),
         truncated: p.truncated,
         note: p.note.clone(),
-        risk_tags: p.risk_tags.clone(),
+        risk_tags: p.risk_tags.iter().map(|t| (*t).to_owned()).collect(),
         full: full.map(str::to_owned),
         full_unavailable: p.truncated && full.is_none(),
     }

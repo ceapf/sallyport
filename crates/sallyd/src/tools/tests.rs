@@ -1161,6 +1161,10 @@ async fn rt_ag_07_destructive_commands_ask_and_ls_runs() {
             json!(["destructive"])
         );
         decide(&f.desk, &p.id, Decision::Deny, ME).await.unwrap();
+        assert_eq!(
+            f.sink.last("approval.decide")["risk_tags"],
+            json!(["destructive"])
+        );
         assert_eq!(h.await.unwrap().unwrap().text, "denied: denied");
     }
     assert_eq!(f.ran.lock().unwrap().len(), 1);
@@ -1479,10 +1483,10 @@ async fn rt_ag_15_a_ticket_issued_during_the_stop_does_not_run() {
         .iter()
         .filter(|r| r.event == "approval.decide" && r.decision.as_deref() == Some("approve"))
         .count();
-    assert_eq!(approvals, 2, "the second ticket was issued");
+    assert_eq!(approvals, 2, "the second approval was not given");
     assert_eq!(f.ran.lock().unwrap().len(), 1, "the ticket ran");
     let runs = f.sink.events().iter().filter(|e| *e == "tool.run").count();
-    assert_eq!(runs, 1, "a tool.run for the ticket");
+    assert_eq!(runs, 1, "the ticket has a tool.run");
     let d = f.sink.last("tool.deny");
     assert_eq!(
         (d["code"].as_str(), d["tool"].as_str()),

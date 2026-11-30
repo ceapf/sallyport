@@ -31,8 +31,8 @@ impl Desk {
     /// text was shown (`seen`); refused, it leaves the prompt pending.
     ///
     /// A withdraw (a cancel, a closed connection, the session's stop) that reaches a prompt
-    /// while its `approval.decide` is written is written after it, and its asker gets
-    /// `withdrawn` whatever the decision.
+    /// before the decision settles its call, once its `approval.decide` append returned, is
+    /// written after that entry, and its asker gets `withdrawn` whatever the decision.
     ///
     /// # Errors
     /// `UnknownId`, `DigestMismatch` or `FullTextNotShown` (each audited); `Unrecorded` if an
@@ -151,15 +151,18 @@ impl Inner {
         result
     }
 
-    /// Answers the asker of a taken entry once its `approval.decide` append returned
-    /// (`written`): `answer`, or `Unrecorded` if the entry failed. A withdraw that reached it
-    /// meanwhile is written first and its asker gets `withdrawn` instead. The call is no longer
-    /// taken or live, so nothing is kept for it. Whether every entry was written.
+    /// Settles the call of a taken entry once its `approval.decide` append returned
+    /// (`written`), and answers its asker: `answer`, or `Unrecorded` if the entry failed. A
+    /// withdraw that reached it meanwhile is written after the decision's entry and before the
+    /// answer, and the asker gets `withdrawn` instead. In the one lock section that reads the
+    /// cause the call stops being taken or live, so nothing is kept for it and a withdraw from
+    /// then on has no effect, even one that lands before the answer is delivered. (A taken call
+    /// never has a withdraw kept in `withdrawn`: `queue` refuses such a call, and `withdraw`
+    /// never keeps one for a pending or taken call.) Whether every entry was written.
     async fn settle(&self, e: Entry, written: bool, answer: Answer) -> bool {
         let cause = {
             let mut st = self.state();
             st.live.remove(&e.call);
-            st.withdrawn.remove(&e.call);
             st.taken.remove(&e.call).flatten()
         };
         let (answer, ok) = match (written, cause) {
@@ -179,7 +182,8 @@ impl Inner {
     async fn decided(&self, e: &Entry, d: Decision, client: Client, how: How<'_>) -> bool {
         let mut f = e.fields.clone();
         add(&mut f.args, "id", Value::from(e.id.as_str()));
-        // A plain arg, as in `tool.pending`: the broker's own closed vocabulary.
+        // A plain arg, as in `tool.pending`: the tags are `&'static str`, the broker's own
+        // literals; a tag that ever holds sandbox text must become a declared text.
         add(&mut f.args, "risk_tags", json!(e.prompt.risk_tags));
         add(&mut f.args, "client", who(client));
         match how {

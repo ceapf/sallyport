@@ -16,8 +16,10 @@
 //!   A withdraw that arrives before the call reaches the queue is kept until the call ends, so
 //!   the call is never shown. One that arrives once a decision has taken the prompt, while its
 //!   `approval.decide` is written, is written after it and wins over the decision: the asker gets
-//!   `withdrawn`, never a ticket. Once the asker is answered nothing is kept for the call, so a
-//!   later withdraw has no effect here (a stop's step 1 keeps a ticket from running).
+//!   `withdrawn`, never a ticket. Once the decision has settled the call, in the lock section
+//!   just before it answers, nothing is kept for it and a later withdraw has no effect here, even
+//!   one that lands before the answer is delivered (a stop's step 1 keeps a ticket from
+//!   running).
 //! - **Bounds.** Per session at most `max_pending` prompts wait, and new prompts come at most one
 //!   per [`REFILL`] with a burst of `max_pending`; over either bound a call is denied
 //!   `approval-flood`, each with its own entry, and each flood episode is announced once
@@ -62,6 +64,8 @@ pub use types::{Approver, Client, DecideError, Decision, Limits, Refusal, Seen};
 
 /// One new prompt per this interval, on average (tunable).
 pub const REFILL: Duration = Duration::from_secs(2);
+/// The risk tag of a command the shell tagger calls destructive (RT-AG-07).
+pub const DESTRUCTIVE: &str = "destructive";
 /// Attempts at `getrandom(2)` before an id is unavailable (it is interrupted only by signals).
 const ID_ATTEMPTS: usize = 3;
 
@@ -248,7 +252,7 @@ impl Gate {
             }
             Need::Ask => {
                 let tags = if destructive == Some(true) {
-                    vec!["destructive".to_owned()]
+                    vec![DESTRUCTIVE]
                 } else {
                     Vec::new()
                 };
@@ -261,7 +265,7 @@ impl Gate {
         &self,
         bound: Bound,
         note: Option<&str>,
-        tags: Vec<String>,
+        tags: Vec<&'static str>,
     ) -> Result<Ticket, Refusal> {
         let inner = &self.inner;
         let mut f = Fields::of(&bound);
@@ -327,7 +331,8 @@ impl Gate {
 
     /// Withdraws the prompt of `call` (#54): a shown prompt leaves the queue and its asker gets
     /// `withdrawn`; a call not yet shown is never shown; a prompt a decision has taken is
-    /// withdrawn by that decision once its entry is written. Once it has taken the prompt it
+    /// withdrawn by that decision once its entry is written, so for it this returns before the
+    /// `approval.withdraw` is written (the decision writes it). Once it has taken the prompt it
     /// finishes in its own task, so dropping this future loses no entry.
     pub async fn withdraw(&self, call: u64, why: Withdraw) {
         let taken = {
@@ -376,6 +381,9 @@ impl Gate {
         let mut st = self.inner.state();
         st.live.remove(&call);
         st.withdrawn.remove(&call);
+        // A cause marked on a taken call is dropped here unwritten; its asker is gone, so no
+        // ticket follows. Only the listener's shutdown, after `Desk::stop` returned, or the
+        // call's own panic unwinding ends a call whose decision is still being written.
         st.taken.remove(&call);
     }
 
@@ -421,7 +429,9 @@ impl Desk {
                 let answer = inner.withdrawn(&e, Withdraw::SessionStop).await;
                 inner.close(e, answer);
             }
-            // The decision holding the turn writes its withdraw before it lets the turn go.
+            // The decision holding the turn writes its withdraw before it lets the turn go. The
+            // turn is held across audit appends only, so this wait has the bound of those
+            // appends (none of its own, like the withdraws above).
             drop(inner.deciding.lock().await);
         });
         task.await
@@ -458,7 +468,7 @@ impl Inner {
         bound: &Bound,
         fields: Fields,
         note: Option<&str>,
-        tags: Vec<String>,
+        tags: Vec<&'static str>,
     ) -> Result<(String, oneshot::Receiver<Answer>), NotQueued> {
         let mut st = self.state();
         if st.flooding && st.pending.is_empty() && st.rate.full() {
@@ -505,11 +515,12 @@ impl Inner {
         id: &str,
         mut f: Fields,
         note: Option<&str>,
-        tags: &[String],
+        tags: &[&'static str],
     ) -> bool {
         add(&mut f.args, "id", Value::from(id));
-        // A plain arg: the tags are the broker's own closed vocabulary. A tag that ever holds
-        // sandbox text must become a declared text (masked, escaped and cut by the writer).
+        // A plain arg: the tags are `&'static str`, the broker's own literals, so sandbox text
+        // does not reach them without a leak or a type change, both visible in review. A tag
+        // that ever holds sandbox text must become a declared text (masked, escaped and cut).
         add(&mut f.args, "risk_tags", json!(tags));
         if let Some(n) = note {
             add(&mut f.args, "note_bytes", Value::from(n.len()));

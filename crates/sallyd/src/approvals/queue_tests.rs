@@ -534,11 +534,7 @@ async fn a_withdraw_while_an_approval_is_written_is_recorded_and_denies() {
     let f = fx(5);
     let call = f.gate.begin();
     let (id, h) = asking(&f, shell(call, &["ls"])).await;
-    let held = f.sink.held();
-    let desk = f.desk.clone();
-    let d = id.clone();
-    let approve = tokio::spawn(async move { decide(&desk, &d, Decision::Approve, ME).await });
-    until("prompt taken", || f.desk.list().is_empty()).await;
+    let (held, approve) = deciding_held(&f, &id, Decision::Approve).await;
     f.gate.withdraw(call, Withdraw::Cancel).await;
     // A second cause changes nothing: the first is the one recorded.
     f.gate.withdraw(call, Withdraw::Closed).await;
@@ -653,6 +649,68 @@ async fn a_withdraw_after_a_decision_that_cannot_be_written_is_unrecorded() {
     assert_eq!(count(&f.sink, "approval.withdraw"), 0);
 }
 
+/// A decision whose own entry cannot be written, with a withdraw marked on its call, writes no
+/// withdraw: the decider and the asker are both `Unrecorded`, and nothing is kept for the call.
+#[tokio::test]
+async fn a_failed_decision_with_a_withdraw_marked_writes_no_withdraw() {
+    let f = fx(5);
+    let call = f.gate.begin();
+    let (id, h) = asking(&f, shell(call, &["ls"])).await;
+    let (held, approve) = deciding_held(&f, &id, Decision::Approve).await;
+    f.gate.withdraw(call, Withdraw::Cancel).await;
+    f.sink.set_failing(true);
+    drop(held);
+    assert_eq!(joined(approve).await, Err(DecideError::Unrecorded));
+    assert_eq!(joined(h).await, Err(Refusal::Unrecorded));
+    assert_eq!(count(&f.sink, "approval.withdraw"), 0);
+    assert_eq!(count(&f.sink, "approval.decide"), 0);
+    assert_eq!(f.gate.kept(), (0, 0));
+}
+
+/// A call ended while its decision is still written leaves nothing kept, even with a cause
+/// marked on it; the decision then answers as usual.
+#[tokio::test]
+async fn forgetting_a_call_whose_decision_is_written_keeps_nothing() {
+    let f = fx(5);
+    let call = f.gate.begin();
+    let (id, h) = asking(&f, shell(call, &["ls"])).await;
+    let (held, approve) = deciding_held(&f, &id, Decision::Deny).await;
+    f.gate.withdraw(call, Withdraw::Cancel).await;
+    assert_eq!(
+        f.gate.kept(),
+        (1, 1),
+        "the cause is marked on the taken call"
+    );
+    f.gate.forget(call);
+    assert_eq!(f.gate.kept(), (0, 0), "the forgotten call is still kept");
+    drop(held);
+    assert_eq!(joined(approve).await, Ok(()));
+    assert_eq!(joined(h).await, Err(Refusal::Denied("denied")));
+    assert_eq!(count(&f.sink, "approval.withdraw"), 0);
+}
+
+/// A cancel that reached a decision first keeps its cause when the session's stop comes after
+/// it: the withdraw records `cancel`.
+#[tokio::test]
+async fn a_cancel_before_the_stop_keeps_its_cause_on_a_decision_in_flight() {
+    let f = fx(5);
+    let (id, h) = asking(&f, shell(6, &["ls"])).await;
+    let (held, approve) = deciding_held(&f, &id, Decision::Approve).await;
+    f.gate.withdraw(6, Withdraw::Cancel).await;
+    let desk = f.desk.clone();
+    let stop = tokio::spawn(async move { desk.stop().await });
+    drop(held);
+    joined(stop).await.unwrap();
+    assert_eq!(joined(approve).await, Ok(()));
+    assert_eq!(joined(h).await, Err(Refusal::Denied("withdrawn")));
+    let w = f.sink.last("approval.withdraw");
+    assert_eq!(
+        (w["id"].as_str(), w["reason"].as_str()),
+        (Some(id.as_str()), Some("cancel"))
+    );
+    assert_eq!(count(&f.sink, "approval.withdraw"), 1);
+}
+
 /// The session's stop reaches a decision still being written: the stop returns only once that
 /// decision has written its entries, the asker is denied `withdrawn` (`session-stop`), and both
 /// entries land before the session's last one.
@@ -663,6 +721,8 @@ async fn a_stop_during_an_approval_being_written_withdraws_it_first() {
     let (held, approve) = deciding_held(&f, &id, Decision::Approve).await;
     let desk = f.desk.clone();
     let stop = tokio::spawn(async move { desk.stop().await });
+    // A real 50 ms: correct code can never fail this check. On a loaded runner a stop that did
+    // not wait might still look unfinished here; the withdraw count below then catches it.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         !stop.is_finished(),

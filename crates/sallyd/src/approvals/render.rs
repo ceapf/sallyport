@@ -59,14 +59,20 @@ pub struct Prompt {
     pub digest: String,
     /// The agent's note, escaped, one line, cut at [`NOTE_CHARS`]: untrusted text.
     pub note: Option<String>,
-    /// Risk tags (`destructive`, from `tools::shell`'s tagger, Task 11); empty until then.
-    pub risk_tags: Vec<String>,
+    /// Risk tags (`destructive`, from `tools::shell`'s tagger, Task 11): the broker's own
+    /// literals, never sandbox text (they are logged as a plain arg).
+    pub risk_tags: Vec<&'static str>,
 }
 
 impl Prompt {
     /// The prompt for `bound` under approval `id`.
     #[must_use]
-    pub fn new(id: String, bound: &Bound, note: Option<&str>, risk_tags: Vec<String>) -> Self {
+    pub fn new(
+        id: String,
+        bound: &Bound,
+        note: Option<&str>,
+        risk_tags: Vec<&'static str>,
+    ) -> Self {
         Self::for_bound(id, bound, note, risk_tags)
     }
 
@@ -77,7 +83,7 @@ impl Prompt {
         id: String,
         bound: &Bound,
         note: Option<&str>,
-        risk_tags: Vec<String>,
+        risk_tags: Vec<&'static str>,
     ) -> Self {
         let full = shown_text(&action_pieces(&bound.action));
         let (action, truncated) = cut(&full, ACTION_CHARS);
@@ -588,7 +594,7 @@ mod tests {
     #[test]
     fn the_prompt_carries_the_bound_digest_and_its_identity() {
         let b = bound(shell(&["ls"]));
-        let p = Prompt::for_bound("ap-9".to_owned(), &b, None, vec!["destructive".to_owned()]);
+        let p = Prompt::for_bound("ap-9".to_owned(), &b, None, vec!["destructive"]);
         assert_eq!(p.digest, b.digest());
         assert_eq!((&p.action, p.truncated), (&action_text(&b.action), false));
         assert_eq!(p.full, p.action);
