@@ -532,6 +532,83 @@ fn overlapping_hits_merge_and_adjacent_ones_do_not() {
     }
 }
 
+/// An occurrence that overlaps an earlier occurrence of the same form is found too (RT-SEC-15):
+/// a value whose start repeats at its end, followed by the value without its first bytes, holds
+/// two whole occurrences, and both are removed.
+#[test]
+fn an_occurrence_overlapping_one_of_the_same_form_is_found() {
+    let r = Redactor::new([("S", "abcabcab")]);
+    assert_eq!(r.redact_str("abcabcabcab"), "[REDACTED:S]");
+    assert_eq!(r.redact_str("<abcabcabcab>"), "<[REDACTED:S]>");
+    // Control: two occurrences that do not overlap stay two placeholders.
+    assert_eq!(
+        r.redact_str("abcabcab-abcabcab"),
+        "[REDACTED:S]-[REDACTED:S]"
+    );
+}
+
+/// The search's worst case at size: an 8 KiB value of one repeated byte (the store's largest
+/// value, a period of one) across a frame-size text of that byte is one placeholder. A search
+/// that restarts after each hit takes seconds here, which the test time limits catch.
+#[test]
+fn a_one_byte_period_value_across_a_frame_size_text_is_one_placeholder() {
+    let r = Redactor::new([("S", "a".repeat(8 * 1024).as_str())]);
+    assert_eq!(r.redact_str(&"a".repeat(256 * 1024)), "[REDACTED:S]");
+}
+
+/// `text` with every occurrence of `value` (at every start, overlapping ones included), those
+/// that overlap merged (adjacent ones are not) and each merged run replaced by `[REDACTED:S]`:
+/// the reference [`Redactor::redact_str`] is held to for text a value's other forms cannot
+/// match.
+fn naive_redact(value: &str, text: &str) -> String {
+    let starts: Vec<usize> = (0..text.len())
+        .filter(|&i| text.is_char_boundary(i) && text[i..].starts_with(value))
+        .collect();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for s in starts {
+        let e = s + value.len();
+        match runs.last_mut() {
+            Some(last) if s < last.1 => last.1 = last.1.max(e),
+            _ => runs.push((s, e)),
+        }
+    }
+    let mut out = String::new();
+    let mut pos = 0;
+    for (s, e) in runs {
+        out.push_str(&text[pos..s]);
+        out.push_str("[REDACTED:S]");
+        pos = e;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+proptest! {
+    /// Over two letters (`a` and `b`, or `a` and the two-byte `é`), which no other form of
+    /// such a value can match, the redactor removes every occurrence of a value, at every shift
+    /// at which it overlaps itself, as the reference does.
+    #[test]
+    fn every_occurrence_at_every_shift_is_removed(
+        value in "[ab]{8,12}|[aé]{8,12}",
+        parts in proptest::collection::vec((0usize..4, 0usize..12), 1..5),
+    ) {
+        let chars: Vec<char> = value.chars().collect();
+        let other = chars.iter().copied().find(|&c| c != 'a').unwrap_or('b');
+        let mut text = String::new();
+        for (kind, k) in parts {
+            let k = k % chars.len();
+            match kind {
+                0 => text.push_str(&value),
+                1 => text.extend(&chars[k..]),
+                2 => text.extend(&chars[..k]),
+                _ => text.push(if k.is_multiple_of(2) { 'a' } else { other }),
+            }
+        }
+        let r = Redactor::new([("S", value.as_str())]);
+        prop_assert_eq!(r.redact_str(&text).into_owned(), naive_redact(&value, &text));
+    }
+}
+
 /// Nesting is cut at depth 32, in arrays and objects alike: a leaf at depth 32 is redacted
 /// normally, one at depth 33 becomes the marker.
 #[test]
@@ -558,6 +635,9 @@ fn values_are_kept_to_depth_32_and_cut_below() {
     }
 }
 
+/// An oversized undeclared value is replaced by a marker of its own, its key kept; the entry's
+/// `fitted` carries the size and the hash of the full args, and `args_sha256` hashes the args
+/// stored, so the log verifies.
 #[test]
 fn oversized_args_are_replaced_by_a_marker_and_a_hash_of_the_full_value() {
     let s = Scratch::new("big");
@@ -581,10 +661,13 @@ fn oversized_args_are_replaced_by_a_marker_and_a_hash_of_the_full_value() {
         "entry line must not carry the oversized args"
     );
     let v: serde_json::Value = serde_json::from_str(&l[0]).unwrap();
-    assert_eq!(v["args"]["truncated"], true);
-    assert!(v["args"]["bytes"].as_u64().unwrap() > MAX_ARGS_BYTES as u64);
+    assert_eq!(v["args"]["body"]["truncated"], true);
+    assert!(v["args"]["body"]["bytes"].as_u64().unwrap() > MAX_ARGS_BYTES as u64);
     let full = serde_json::to_string(&json!({ "body": big })).unwrap();
-    assert_eq!(v["args_sha256"], sha256_hex(full.as_bytes()));
+    assert_eq!(v["args"]["fitted"]["bytes"], full.len());
+    assert_eq!(v["args"]["fitted"]["sha256"], sha256_hex(full.as_bytes()));
+    let stored = serde_json::to_string(&v["args"]).unwrap();
+    assert_eq!(v["args_sha256"], sha256_hex(stored.as_bytes()));
     verify(&s.dir()).unwrap();
 }
 

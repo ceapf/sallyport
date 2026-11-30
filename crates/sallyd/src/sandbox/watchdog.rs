@@ -34,13 +34,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sally_core::audit::{Actor, NewEntry};
 use sally_core::manifest::{AuditLevel, ByteSize, MountMode, ValidatedManifest};
 use serde_json::{Value, json};
 
 use super::cgroup::{Events, ReadError, Resource, cgroup_root, risen};
 use super::disk::{DiskFloor, Space, Watched, admits, below, watch};
-use super::launch::{DETAIL_STYLE, LaunchError, Launcher};
+use super::entries::{kill_failed_entry, resource_limit_entry};
+use super::launch::{LaunchError, Launcher};
 use super::scan::LaunchScan;
 use super::stage::{Area, StageBounds, Verdict, measure};
 use super::types::SessionPaths;
@@ -266,11 +266,9 @@ impl Shared {
             }
         };
         for (resource, count) in risen(&last, &now) {
-            let entry = NewEntry::new(Actor::Sallyd, "session.resource_limit")
-                .session(&self.target.sid)
-                .decision("deny")
-                .args(json!({"role": "workspace", "resource": resource.name(),
-                    "reason": resource.reason(), "count": count}));
+            let args = json!({"role": "workspace", "resource": resource.name(),
+                "reason": resource.reason(), "count": count});
+            let entry = resource_limit_entry(&self.target.sid, args, None);
             if self.launcher.audit(entry, self.target.level).await.is_err() {
                 self.launcher
                     .unaudited("session.resource_limit", &self.target.sid);
@@ -304,14 +302,7 @@ impl Shared {
         if self.ended.swap(true, Ordering::Relaxed) {
             return;
         }
-        let entry = NewEntry::new(Actor::Sallyd, "session.resource_limit")
-            .session(&self.target.sid)
-            .decision("deny")
-            .args(args);
-        let entry = match detail {
-            Some(d) => entry.text("detail", d, DETAIL_STYLE),
-            None => entry,
-        };
+        let entry = resource_limit_entry(&self.target.sid, args, detail);
         if self.launcher.audit(entry, self.target.level).await.is_err() {
             self.launcher
                 .unaudited("session.resource_limit", &self.target.sid);
@@ -674,11 +665,7 @@ async fn kill(launcher: &Launcher, t: &Target) {
                 Ok(_) => error.to_string(),
                 Err(k) => format!("{k}; {error}"),
             };
-            let entry = NewEntry::new(Actor::Sallyd, "session.kill_failed")
-                .session(&t.sid)
-                .decision("deny")
-                .args(json!({"container": t.container}))
-                .text("detail", detail, DETAIL_STYLE);
+            let entry = kill_failed_entry(&t.sid, t.container.as_str(), detail);
             if launcher.audit(entry, t.level).await.is_err() {
                 launcher.unaudited("session.kill_failed", &t.sid);
             }

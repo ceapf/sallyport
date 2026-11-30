@@ -57,6 +57,50 @@ fn text<'r>(held: &'r [Arc<SessionForms>], needle: &'r Needle) -> Option<&'r str
     }
 }
 
+/// The start of every occurrence of `needle` in `s`, overlapping ones included, so a form
+/// whose start repeats at its end is found at every place it occurs (RT-SEC-15). A
+/// prefix-function (Knuth-Morris-Pratt) search on bytes: the text's length plus the
+/// needle's, whatever the needle's period. The table is built for this call only and wiped
+/// after it. An empty needle has no occurrence.
+///
+/// A byte match is a character match: a form is whole UTF-8 and never starts with a
+/// continuation byte, so a match in UTF-8 text starts and ends on a character boundary.
+fn occurrences(s: &str, needle: &str) -> Vec<usize> {
+    let (text, pat) = (s.as_bytes(), needle.as_bytes());
+    let mut found = Vec::new();
+    if pat.is_empty() {
+        return found;
+    }
+    // fail[i]: the length of the longest proper prefix of pat[..=i] that is also its suffix.
+    let mut fail: Zeroizing<Vec<usize>> = Zeroizing::new(vec![0; pat.len()]);
+    let mut k = 0usize;
+    for i in 1..pat.len() {
+        while k > 0 && pat.get(i) != pat.get(k) {
+            k = fail.get(k.saturating_sub(1)).copied().unwrap_or(0);
+        }
+        if pat.get(i) == pat.get(k) {
+            k = k.saturating_add(1);
+        }
+        if let Some(f) = fail.get_mut(i) {
+            *f = k;
+        }
+    }
+    let mut k = 0usize;
+    for (i, b) in text.iter().enumerate() {
+        while k > 0 && pat.get(k) != Some(b) {
+            k = fail.get(k.saturating_sub(1)).copied().unwrap_or(0);
+        }
+        if pat.get(k) == Some(b) {
+            k = k.saturating_add(1);
+        }
+        if k == pat.len() {
+            found.push(i.saturating_add(1).saturating_sub(k));
+            k = fail.get(k.saturating_sub(1)).copied().unwrap_or(0);
+        }
+    }
+    found
+}
+
 /// Replaces secret values (and their encodings) in strings and JSON values.
 pub struct Redactor {
     secrets: usize,
@@ -160,18 +204,34 @@ impl Redactor {
         }
     }
 
-    /// `s` with every known secret form replaced. All matches are located in the original
-    /// text and overlapping ones merged before replacing, so two secrets that overlap are both
-    /// removed whole (replacing one pattern at a time would let the first replacement eat
-    /// characters of the second and leave part of it in the clear).
+    /// `s` with every known secret form replaced, in one pass (as an entry's masks replace them,
+    /// with no patterns of an entry's own).
     #[must_use]
     pub fn redact_str<'s>(&self, s: &'s str) -> Cow<'s, str> {
-        let mut hits: Vec<(usize, usize, &str)> = Vec::new();
+        self.with_own(&[]).redact_str(s)
+    }
+
+    /// `v` with every string, object key and number redacted, in one pass (as an entry's masks
+    /// redact it, with no patterns of an entry's own).
+    #[must_use]
+    pub fn redact_value(&self, v: &Value) -> Value {
+        self.with_own(&[]).redact_value(v)
+    }
+
+    /// This redactor's patterns together with `own`, the patterns an entry carries for its
+    /// session, as one set that masks in one pass.
+    #[must_use]
+    pub(crate) const fn with_own<'a>(&'a self, own: &'a [Arc<Self>]) -> Masks<'a> {
+        Masks { own, writer: self }
+    }
+
+    /// Pushes a hit for every occurrence of each of this redactor's patterns in `s`.
+    fn push_hits<'p>(&'p self, s: &str, hits: &mut Vec<(usize, usize, &'p str)>) {
         for p in &self.patterns {
             let Some(needle) = text(&self.held, &p.needle) else {
                 continue;
             };
-            for (start, _) in s.match_indices(needle) {
+            for start in occurrences(s, needle) {
                 hits.push((
                     start,
                     start.saturating_add(needle.len()),
@@ -179,9 +239,36 @@ impl Redactor {
                 ));
             }
         }
+    }
+}
+
+/// The patterns an entry carries for its session and the writer's, masking as one set
+/// ([`Redactor::with_own`]): a session's own patterns never replace text before the writer's.
+pub(crate) struct Masks<'a> {
+    own: &'a [Arc<Redactor>],
+    writer: &'a Redactor,
+}
+
+impl Masks<'_> {
+    /// `s` with every form of either set replaced. All matches are located in the original
+    /// text and overlapping ones merged before replacing, so two secrets that overlap are both
+    /// removed whole (replacing one pattern, or one set, at a time would let the first
+    /// replacement eat characters of the second and leave part of it in the clear). A match
+    /// that overlaps an earlier match of the same form is located too ([`occurrences`];
+    /// RT-SEC-15). Where two matches cover the same bytes, the entry's own placeholder is
+    /// shown. The work is, per pattern, linear in the text's length plus the form's, and then
+    /// a sort of the hits found.
+    #[must_use]
+    pub fn redact_str<'s>(&self, s: &'s str) -> Cow<'s, str> {
+        let mut hits: Vec<(usize, usize, &str)> = Vec::new();
+        for r in self.own {
+            r.push_hits(s, &mut hits);
+        }
+        self.writer.push_hits(s, &mut hits);
         if hits.is_empty() {
             return Cow::Borrowed(s);
         }
+        // Stable: on equal ranges the hit pushed first (the entry's own) keeps its placeholder.
         hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         let mut out = String::with_capacity(s.len());
         let mut pos = 0usize;
@@ -443,6 +530,20 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
+
+    /// Every start, overlapping ones included; a needle as long as the text, longer than it,
+    /// or empty; a multi-byte needle starts on a character boundary.
+    #[test]
+    fn occurrences_finds_every_start_and_none_of_an_empty_needle() {
+        assert_eq!(occurrences("aaaa", "aa"), [0, 1, 2]);
+        assert_eq!(occurrences("abcabcabcab", "abcabcab"), [0, 3]);
+        assert_eq!(occurrences("xabaabab", "abab"), [4]);
+        assert_eq!(occurrences("abab", "abab"), [0]);
+        assert!(occurrences("aba", "abab").is_empty());
+        assert!(occurrences("abc", "").is_empty());
+        assert!(occurrences("", "a").is_empty());
+        assert_eq!(occurrences("éaéaé", "éaé"), [0, 3]);
+    }
 
     fn s(v: &str) -> Secret<String> {
         Secret::new(v.to_owned())

@@ -102,4 +102,10 @@ exclude_re = [
   # Same value (rule i): `Value::default()` is `Value::Null`, which is what visit_unit returns
   # (Task 7). Proof: json.rs `null_parses_to_the_default_value`.
   '''crates/sallyd/src/rpc/json\.rs:\d+:\d+: replace <impl Visitor<'de> for StrictVisitor>::visit_unit -> Result<Value, E> with Ok\(Default::default\(\)\)$''',
+  # Same value (rule i): `>` -> `>=` in the fit's "only a value longer than its marker" differs
+  # only for a value exactly as long as its marker (29 bytes, the one such size); replacing it
+  # changes no size, so whether the args fit is unchanged, and every later candidate is no
+  # longer than its own marker. Proof: fit_tests.rs `a_value_as_long_as_its_marker_is_the_only_tie`.
+  # `fit` holds exactly this one `>`; a second would need its own line here.
+  'crates/sally-core/src/audit/fit\.rs:\d+:\d+: replace > with >= in fit$',
 ]

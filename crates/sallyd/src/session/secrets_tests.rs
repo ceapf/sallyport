@@ -302,7 +302,7 @@ fn the_audit_writer_and_the_oplog_redact_what_is_registered() {
 /// An egress entry written through a session's [`SessionRedacted`] sink is
 /// redacted with that session's own forms even when the writer's redactor no longer holds them
 /// (the state after the session's release): the sandbox-chosen `host` of `egress.allow` and
-/// `egress.close` (a wildcard-allowed CONNECT host, which `own_masked` does not mask)
+/// `egress.close` (a wildcard-allowed CONNECT host, a plain arg no builder attaches for)
 /// and `target` of `egress.request`, `egress.deny`, `egress.limit` and a dropped
 /// `egress.response` hold no form. Control: the same entries appended to the writer directly
 /// are in the clear.
@@ -373,7 +373,8 @@ fn a_sessions_egress_entries_are_redacted_with_its_own_forms_after_the_release()
 
 /// A declared target holding a form of the session's secret that straddles
 /// the 256-byte cut goes through the session sink to a writer with no redactor: the wrapper
-/// masks the declared raw text uncut, so the writer's cut finds the placeholder whole.
+/// attaches the session's forms, and the writer masks the raw text with them before its cut,
+/// which finds the placeholder whole.
 /// Control: the same entry appended to the writer directly keeps a cut prefix of the form.
 #[test]
 fn the_session_sink_masks_a_declared_target_before_the_writers_cut() {
@@ -462,6 +463,69 @@ fn the_session_sink_redacts_a_form_in_a_value_a_key_and_a_number() {
     for want in [host.as_str(), key.as_str(), digits] {
         assert!(raw.contains(want), "control: {want} in {raw}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Masking is one pass through the session sink too (RT-SEC-15): session Y's values hold
+/// session X's own values with 8 bytes on each side, and X's sandbox sends them in a plain
+/// `host`, as an object key and as a number. X's wrapper carries X's own forms and the writer
+/// holds both sessions' forms (as `serve` wires them), so the line masks each of Y's values
+/// whole: no 8-byte run of either is left. Control: the same entry appended to the writer
+/// directly gives the same args.
+#[test]
+fn the_session_sink_and_the_writer_mask_a_value_holding_its_own_in_one_pass() {
+    let dir = scratch("one-pass");
+    let audit = Arc::new(SharedAudit(Mutex::new(
+        AuditWriter::open(&dir.join("audit"), Box::new(SystemClock)).unwrap(),
+    )));
+    let redactors = Redactors::for_logs(&audit, &Oplog::new(Lines::default()));
+    let x_word = value("own");
+    let x_digits = "567";
+    let y_word = format!("pq7rs8tu{x_word}vw9xy0za");
+    let y_digits = format!("11223344{x_digits}88990011");
+    let secret = |v: &str| Secret::new(v.to_owned());
+    let (xw, xd) = (secret(&x_word), secret(x_digits));
+    let (yw, yd) = (secret(&y_word), secret(&y_digits));
+    let x = Arc::new(
+        Redaction::of(SessionForms::build([
+            ("WORD", &xw, vec![]),
+            ("DIGITS", &xd, vec![]),
+        ]))
+        .unwrap(),
+    );
+    let y = SessionForms::build([("Y_WORD", &yw, vec![]), ("Y_DIGITS", &yd, vec![])]);
+    redactors.register("x", Arc::clone(x.forms()));
+    redactors.register("y", y);
+    let sink = SessionRedacted::over(Arc::clone(&audit) as Arc<dyn AuditSink>, x);
+    let entry = |mark: &str| {
+        let args = json!({
+            "host": format!("{y_word}.h.test"),
+            y_word.clone(): "a key",
+            "n": y_digits.parse::<u64>().unwrap(),
+            "m": mark,
+        });
+        NewEntry::new(Actor::Sallyd, "egress.close")
+            .session("x")
+            .args(args)
+    };
+    sink.append(entry("mark-own"), AuditLevel::Full).unwrap();
+    audit.append(entry("mark-raw"), AuditLevel::Full).unwrap();
+    let text = all_text(&dir.join("audit"));
+    let args = |mark: &str| -> serde_json::Value {
+        let l = text.lines().find(|l| l.contains(mark)).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+        v["args"].as_object_mut().unwrap().remove("m");
+        v["args"].take()
+    };
+    let own = args("mark-own");
+    let shown = own.to_string();
+    for value in [y_word.as_str(), y_digits.as_str()] {
+        for run in value.as_bytes().windows(8) {
+            let run = std::str::from_utf8(run).unwrap();
+            assert!(!shown.contains(run), "keeps {run:?}: {shown}");
+        }
+    }
+    assert_eq!(own, args("mark-raw"), "control: the writer alone");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

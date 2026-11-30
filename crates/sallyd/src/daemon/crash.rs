@@ -27,7 +27,8 @@ pub const MAX_PAYLOAD: usize = 1024;
 pub const MAX_HELD: usize = 64 * 1024;
 const _: () = assert!(MAX_HELD >= crate::oplog::MAX_VALUE && MAX_HELD >= MAX_PAYLOAD);
 /// How `session.crash` shows the payload: cut at [`MAX_PAYLOAD`] on a character boundary, `…`
-/// after a cut, unescaped (the writer's JSON escapes it).
+/// after a cut, unescaped (the writer's JSON escapes it, six bytes for a control byte, so an
+/// entry can pass the args cap; the writer then cuts the payload lower to fit).
 pub const PAYLOAD_STYLE: Style = Style::Plain { max: MAX_PAYLOAD };
 
 /// One panicked task.

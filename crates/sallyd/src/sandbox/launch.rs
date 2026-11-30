@@ -72,10 +72,13 @@ pub use error::{LaunchError, RoleStopError, StopError};
 pub(crate) use error::{stderr_text, stdout_text};
 pub use harness::HarnessRequest;
 pub use inference::InferenceRequest;
+pub(crate) use parts::Subject;
 pub use parts::{
     CLEANUP_TRIES, CleanupSchedule, LaunchBody, LaunchSpawner, PinError, TokioSpawner,
 };
-use parts::{Ended, EndedSlot, OnDrop, Owner, Subject, on_drop};
+#[cfg(test)]
+pub(crate) use parts::{Directories, Made, abandoned_entry, refusal, stop_failed_entry};
+use parts::{Ended, EndedSlot, OnDrop, Owner, on_drop};
 pub(crate) use parts::{logs_a_failed_round, logs_failed_stop_attempt};
 pub use start::RoleRunning;
 use start::{Extra, Launched, Prepared, Recheck, Request};
@@ -88,7 +91,8 @@ const AUDIT_TEXT_CAP: usize = 4096;
 /// kernel's messages can name what the sandbox wrote, so an entry declares its detail raw and
 /// the writer masks it whole before the cut. The largest raw detail is a [`LaunchError`]'s
 /// text over a failed command's stderr, held whole up to `OUTPUT_CAP` (64 KiB) and withheld
-/// whole past it, never cut.
+/// whole past it, never cut. The cut is an upper bound: an entry over the args cap has its
+/// declared texts cut lower to fit.
 pub(crate) const DETAIL_STYLE: Style = Style::Plain {
     max: AUDIT_TEXT_CAP,
 };

@@ -139,26 +139,19 @@ pub const TARGET_STYLE: Style = Style::Hex {
     max: LOGGED_TARGET_BYTES,
 };
 
-/// Text the sandbox chose, as an egress entry declares it: masked with the session's own forms
-/// (`None` for a session without secret grants), uncut and unescaped. The audit writer then
-/// masks it whole with every live session's forms, and only then cuts and escapes it in
-/// [`TARGET_STYLE`], so no cut or escape can split or rewrite a form of
-/// any live session's secret. The session's own pass keeps a late entry masked after its forms
-/// left the writer.
-#[must_use]
-pub fn own_masked(raw: &str, forms: Option<&Redactor>) -> Arc<str> {
-    match forms {
-        Some(r) => Arc::from(r.redact_str(raw).as_ref()),
-        None => Arc::from(raw),
-    }
-}
-
 /// `e` with `args`, the raw length of the sandbox's request-target `raw` in `target_bytes`
 /// (the one place that writes it), and `raw` declared as its `target`, with
 /// `target_cut` saying whether the masked text was cut. `args` is an object or `Null`; any
 /// other value is passed through as it is, so the writer refuses the entry.
+///
+/// `forms` is the session's own patterns (`None` for a session without secret grants): the
+/// entry carries them ([`NewEntry::redacted`]), and the audit writer masks every declared text
+/// whole with them and every live session's forms in one pass, and only then cuts and escapes
+/// it in [`TARGET_STYLE`], so no cut, escape or earlier pass can split
+/// or rewrite a form of any live session's secret. The carried patterns keep a late entry
+/// masked after its session's forms left the writer.
 #[must_use]
-pub fn with_target(e: NewEntry, args: Value, raw: &str, forms: Option<&Redactor>) -> NewEntry {
+pub fn with_target(e: NewEntry, args: Value, raw: &str, forms: Option<&Arc<Redactor>>) -> NewEntry {
     let len = Value::from(raw.len());
     let args = match args {
         Value::Null => serde_json::json!({ "target_bytes": len }),
@@ -168,8 +161,13 @@ pub fn with_target(e: NewEntry, args: Value, raw: &str, forms: Option<&Redactor>
         }
         other => other,
     };
-    e.args(args)
-        .text_and_cut("target", "target_cut", own_masked(raw, forms), TARGET_STYLE)
+    let e = e
+        .args(args)
+        .text_and_cut("target", "target_cut", raw, TARGET_STYLE);
+    match forms {
+        Some(r) => e.redacted(Arc::clone(r)),
+        None => e,
+    }
 }
 
 #[cfg(test)]
@@ -179,8 +177,8 @@ mod tests {
     use sally_core::audit::Actor;
 
     /// The target as a writer with no secrets logs it: the text, the raw length, and whether
-    /// it was cut. `forms` is the session's own pass.
-    fn logged(raw: &str, forms: Option<&Redactor>) -> (String, usize, bool) {
+    /// it was cut. `forms` is the session's own patterns, which the entry carries.
+    fn logged(raw: &str, forms: Option<&Arc<Redactor>>) -> (String, usize, bool) {
         let e = NewEntry::new(Actor::Sallyd, "egress.deny");
         let v = with_target(e, Value::Null, raw, forms).resolved(&Redactor::default());
         let text = v["target"].as_str().unwrap().to_owned();
@@ -201,8 +199,8 @@ mod tests {
         let args = serde_json::json!({"reason": "r"});
         let v = with_target(e(), args, "/abc", None).resolved(&none);
         assert_eq!((&v["reason"], &v["target_bytes"]), (&"r".into(), &4.into()));
-        // The raw length, not the length after the session's own pass.
-        let forms = Redactor::new([("S", "abc")]);
+        // The raw length, not the length after the session's own patterns masked it.
+        let forms = Arc::new(Redactor::new([("S", "abc")]));
         let v = with_target(e(), Value::Null, "/abc", Some(&forms)).resolved(&none);
         assert_eq!(v["target_bytes"], 4);
         let odd = with_target(e(), serde_json::json!([1]), "/abc", None);
@@ -245,6 +243,17 @@ mod tests {
             (&MAX_HEAD.into(), &true.into())
         );
         assert!(v.to_string().len() <= MAX_ARGS_BYTES);
+        crate::written::assert_stored_as_resolved(
+            || {
+                with_target(
+                    NewEntry::new(Actor::Sallyd, "egress.deny"),
+                    Value::Null,
+                    &raw,
+                    None,
+                )
+            },
+            || Redactor::new([("Y", value)]),
+        );
     }
 
     fn ok(host: &str, port: u16) -> Result<Authority, AuthorityError> {
@@ -447,7 +456,7 @@ mod tests {
     #[test]
     fn a_form_is_masked_before_the_cut() {
         let canary = canary();
-        let forms = Redactor::new([("C", canary.as_str())]);
+        let forms = Arc::new(Redactor::new([("C", canary.as_str())]));
         for at in [220, 250] {
             let pad = "/".to_owned() + &"p".repeat(at - 1);
             let raw = format!("{pad}{canary}{}", "q".repeat(60));
@@ -466,7 +475,7 @@ mod tests {
     #[test]
     fn the_cut_is_judged_on_the_masked_text() {
         let canary = canary();
-        let forms = Redactor::new([("C", canary.as_str())]);
+        let forms = Arc::new(Redactor::new([("C", canary.as_str())]));
         let placeholder = "[REDACTED:C]".len();
         let pad = "p".repeat(LOGGED_TARGET_BYTES - placeholder);
         let raw = format!("{pad}{canary}");
@@ -491,7 +500,7 @@ mod tests {
             &canary()[12..24],
             &canary()[24..]
         );
-        let forms = Redactor::new([("Q", value.as_str())]);
+        let forms = Arc::new(Redactor::new([("Q", value.as_str())]));
         let (text, len, cut) = logged(&format!("/x{value}/y"), Some(&forms));
         assert_eq!(text, "/x[REDACTED:Q]/y");
         assert_eq!((len, cut), (value.len() + 4, false));

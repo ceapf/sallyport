@@ -1391,6 +1391,11 @@ fn a_frame_sized_piece_is_masked_whole_and_cut_once() {
         assert!(shown.contains("[REDACTED:Y]"), "{shown}");
         assert!(shown.len() < AUDIT_ACTION_CHARS + 100, "{}", shown.len());
         assert_eq!(shown, masked_by_hand(&action));
+        let b = on_call(1, action);
+        crate::written::assert_stored_as_resolved(
+            || Fields::of(&b).on(NewEntry::new(Actor::Harness, "tool.pending")),
+            form_redactor,
+        );
     }
 }
 

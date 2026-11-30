@@ -1208,7 +1208,7 @@ awaiting; the handle's and the watchdog's drop do the same); (ii) an `egress.res
 from a body's drop on a detached blocking task, when the abort drops the body or the client
 abandons it within the grace (#72). Such an entry holds the sandbox's own request text (host,
 target), redacted with the session's own forms whenever it lands (the session's egress sink
-redacts each entry with them; RT-SEC-07), plus counts and secret names; watchdog entries
+attaches them to each entry and the writer masks with them; RT-SEC-07), plus counts and secret names; watchdog entries
 hold no sandbox text. A panic reported after the seal is an oplog line only.
 
 A session with no `session.closed` is one whose teardown did not complete, or whose
@@ -1459,8 +1459,8 @@ sallyport/
     are tried; `intercept` is true for a grant host (Task 9a-2).
   - `egress.request` (decision `allow`, intercepted tunnels only), before the head goes
     upstream: `{host, port, method, target, target_bytes, target_cut, injected}`; method and
-    target masked with the session's own forms first, then cut and escaped as below (§7
-    Redaction); `injected` lists `secret:NAME` for each grant set on the request (Task 9a-3;
+    target masked once, with the session's own forms and every live session's together, then
+    cut and escaped as below (§7 Redaction); `injected` lists `secret:NAME` for each grant set on the request (Task 9a-3;
     never a value). The grant headers are built before this entry and set only after it is
     written; a failed append drops them unsent.
   - `egress.response` (no decision; intercepted tunnels only), one per response whose head is
@@ -1476,8 +1476,8 @@ sallyport/
     after `egress.close` (#72). Residual: redacted bytes streamed mid-body precede the entry
     (Task 9a-3, superseding the earlier "no redaction count").
   - `egress.deny` (decision `deny`), before the reply: `{reason, target, target_bytes,
-    target_cut}` (the request-target masked with the session's own forms first, then cut at 256
-    bytes and escaped, never a header; §7 Redaction), or `{reason, head_bytes}` when no target
+    target_cut}` (the request-target masked once, with the session's own forms and every live
+    session's together, then cut at 256 bytes and escaped, never a header; §7 Redaction), or `{reason, head_bytes}` when no target
     was parsed, or `{reason: "audit-failed"}` alone, with no reply, for a connection closed
     because the session's egress is closed (RT-AUD-04); `filter: "host-addresses-unavailable"`
     when the host's own addresses could not be read, with `cause` from a closed set: a table
@@ -1675,11 +1675,11 @@ sallyport/
     most 8 keys, each escaped and cut). Argument values are never recorded by the rpc layer: the
     tool handler's own entry carries each tool's fields of §4.3 before the effect (#62). The
     entry is bounded so the writer never truncates it, with 512 bytes to spare because
-    redaction can lengthen a string (`[REDACTED:NAME]`). Residual: a peer that already knew a
-    stored secret value could repeat it in the id, tool name and keys until redaction pushes
-    the entry past the cap and the writer truncates it; SI-3 never gives a sandbox a secret
-    value, `args_sha256` still covers the whole entry, and the handler's entry names the tool
-    (#62). A tool's entry with no completion
+    redaction can lengthen a string (`[REDACTED:NAME]`). A peer that already knew a stored
+    secret value could repeat it in the id, tool name and keys until redaction pushes the entry
+    past the cap; the writer then cuts those declared texts lower to fit, and the daemon's own
+    args stay (`fitted` carries the whole args' size and hash; the handler's entry names the
+    tool, #62). A tool's entry with no completion
     entry before the session's stop entry means the call was interrupted by teardown.
   - `rpc.deny` (decision `deny`): `{reason, method?, id?}`; on `control.sock` also `{socket:
     "control"}`; a failed peer check is `{reason: "peer-uid", uid}`. Reasons: `parse-error`,
@@ -1818,9 +1818,19 @@ sallyport/
   (redacted, ≤ 4 KiB), args_sha256, prev_hash, hash}` with `hash = sha256(prev_hash ||
   canonical_json(entry_without_hash))`; canonical JSON is compact with the fields in that order
   and object keys sorted, and a reader rejects any line that is not byte-for-byte what the
-  writer would produce. `args` longer than 4 KiB is stored as `{"truncated":true,"bytes":N}`.
-  `args_sha256` hashes the **redacted** full args, never the raw ones (a hash of the raw value
-  would let a short secret be brute-forced). Monthly files (UTC); the chain continues across
+  writer would produce. `args` longer than 4 KiB are fitted under it (sally-core
+  `audit::fit`), never dropped for a long text: each declared text is cut lower by its own
+  style at a smaller `max`, on the same masked whole text; the room the args leave with every
+  declared text empty is shared among the texts (each element of a list on its own), smallest
+  first, each taking at most an equal share of what is left. A declaration's `max` is then an
+  upper bound. When the args alone leave no room, their largest top-level values are replaced,
+  one at a time, by `{"truncated":true,"bytes":N}` of their own (the key kept); the whole args
+  are that marker only when keys and markers alone overflow, or the args are not an object. A
+  fitted entry carries `"fitted": {"bytes": N, "sha256": H}`, the size and hash of the args it
+  would have stored whole; no builder may use that key. `args_sha256` hashes the stored
+  **redacted** args (under the whole-args marker, the full redacted args), never the raw ones
+  (a hash of the raw value would let a short secret be brute-forced), so the verifier checks a
+  fitted entry as any other (RT-AUD-05). Monthly files (UTC); the chain continues across
   files via the first entry's `prev_hash`, and files only rotate forward. `audit.head`
   (`{seq, hash}`, rewritten after every entry) makes deleting the newest entries detectable,
   because a prefix of a valid chain is itself valid; the log may be one entry ahead of it after
@@ -1866,10 +1876,15 @@ sallyport/
   with every live session's forms, then cuts and escapes it, inserts it into the args, and
   then redacts the whole args as before; the writer and every test sink obtain args from
   `resolved` and nothing else. So no cut or escape can split or rewrite a form of any live
-  session's secret, whichever session's entry holds it (RT-SEC-15). An egress builder also
-  declares its text masked with its own session's forms (`authority::own_masked`), the
-  pass that keeps a late entry masked after the release (below): the passes run in sequence,
-  the session's own first. `target_bytes` is the raw length and `target_cut` says whether the
+  session's secret, whichever session's entry holds it (RT-SEC-15). An entry may also carry
+  its own session's patterns (`NewEntry::redacted`): an egress builder attaches them
+  (`authority::with_target`), so a late entry stays masked after the release (below). They
+  replace nothing themselves: the writer masks each text once, with its own patterns and every
+  carried set together, every hit located in the original text and overlapping hits merged, so
+  no earlier pass can eat part of a form of another live session's secret (RT-SEC-15). The
+  search finds every occurrence of a form, those that overlap one of the same form included (a
+  value whose start repeats at its end), in time linear in the text plus the form
+  (`redact_str`). `target_bytes` is the raw length and `target_cut` says whether the
   masked text was cut; the method is masked, then cut to 256 bytes, and the entry does not say
   it was cut (by design). Text a builder puts in plain args uncut and unescaped (an `egress.allow`
   host, lower-cased only) needs no declaration: the writer's whole-args pass masks it.
@@ -1902,9 +1917,9 @@ sallyport/
   value no live session is granted is in neither redactor (by design): keeping every stored value
   resident would need a second store loader. Revisit this if any new path lets a store value
   reach a sandbox other than the user's own mount or an upstream echo. The egress
-  sink of a proxy session with secret grants (interception) also redacts each of its entries
-  with that session's own forms, read from its `Redaction` (the patterns `own_masked` masks
-  with), masking its declared texts uncut, before the writer sees it (`SessionRedacted`). So an egress entry that
+  sink of a proxy session with secret grants (interception) also attaches that session's own
+  patterns to each of its entries, read from its `Redaction` (the patterns the egress builders
+  attach), for the writer's one pass (`SessionRedacted`). So an egress entry that
   lands after the release (§5.4: an aborted or detached append, #156, #72) is redacted exactly
   as a live session's entry is: forms only. Residual: a launch or start task that
   panics after registering never releases its forms, so they stay redacted, and in memory,

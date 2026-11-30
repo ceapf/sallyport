@@ -6,23 +6,23 @@
 //! slice of the input; an accepted authority is canonical (it round-trips through `host:port`)
 //! and never an IP literal; the audit text of a target is bounded and printable ASCII, both for
 //! a session without secret grants (`None`: cut as the raw text is) and with a fixed secret,
-//! masked by the session's own pass or by the writer's pass over every live session's forms
-//! (the secret's value never appears, and a cut text holds the full 256 bytes). In
-//! every case `target_bytes` is the raw target's length, never the masked text's.
+//! masked through the session's own carried patterns or the writer's over every live session's
+//! forms (the secret's value never appears, and a cut text holds the full 256 bytes). In every
+//! case `target_bytes` is the raw target's length, never the masked text's.
 #![no_main]
 #![forbid(unsafe_code)]
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use libfuzzer_sys::fuzz_target;
 use sally_core::audit::{Actor, NewEntry, Redactor};
 use sallyd::egress::authority::{self, LOGGED_TARGET_BYTES, with_target};
 use sallyd::egress::head::{self, MAX_HEAD, Parsed};
 
-/// The target as the audit writer logs it: declared with the session's
-/// own pass `forms`, resolved with the writer's `writer` redactor. The text, whether it was
-/// cut, and the raw length the entry reports.
-fn logged(raw: &str, forms: Option<&Redactor>, writer: &Redactor) -> (String, bool, u64) {
+/// The target as the audit writer logs it: declared carrying the session's own patterns
+/// `forms`, resolved with the writer's `writer` redactor. The text, whether it was cut, and
+/// the raw length the entry reports.
+fn logged(raw: &str, forms: Option<&Arc<Redactor>>, writer: &Redactor) -> (String, bool, u64) {
     let e = NewEntry::new(Actor::Sallyd, "egress.deny");
     let v = with_target(e, serde_json::Value::Null, raw, forms).resolved(writer);
     let text = v["target"].as_str().unwrap_or_default().to_owned();
@@ -33,11 +33,11 @@ fn logged(raw: &str, forms: Option<&Redactor>, writer: &Redactor) -> (String, bo
 /// The fixed secret and its redactor. The value is 14 lower-case letters assembled at run time,
 /// none of them a letter of the placeholder `[REDACTED:C]`, so masking can never rebuild it; a
 /// seed in the corpus carries it as a CONNECT host label.
-fn secret() -> &'static (String, Redactor) {
-    static SECRET: OnceLock<(String, Redactor)> = OnceLock::new();
+fn secret() -> &'static (String, Arc<Redactor>) {
+    static SECRET: OnceLock<(String, Arc<Redactor>)> = OnceLock::new();
     SECRET.get_or_init(|| {
         let value: String = (b'j'..=b'q').chain(b'u'..=b'z').map(char::from).collect();
-        let redactor = Redactor::new([("C", value.as_str())]);
+        let redactor = Arc::new(Redactor::new([("C", value.as_str())]));
         (value, redactor)
     })
 }
@@ -58,8 +58,8 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(cut, h.target.len() > LOGGED_TARGET_BYTES);
         assert_eq!(len, raw_len, "raw length not reported");
         let (value, redactor) = secret();
-        // The session's own pass, and the writer's pass over every live session's forms.
-        for (forms, writer) in [(Some(redactor), &none), (None, redactor)] {
+        // The session's own patterns carried, and the writer's over every live session's forms.
+        for (forms, writer) in [(Some(redactor), &none), (None, &**redactor)] {
             let (text, cut, len) = logged(h.target, forms, writer);
             check_printable(&text);
             assert_eq!(len, raw_len, "raw length not reported");

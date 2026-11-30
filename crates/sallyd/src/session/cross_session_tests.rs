@@ -19,7 +19,7 @@
 //!
 //! Each value is plain, or holds a quote, a backslash and a non-printable byte. The oplog's
 //! values straddle its 4096 cap. X runs once without grants and once with its own grant (its
-//! own pass intact).
+//! own patterns carried).
 //!
 //! Control: the same entries in a writer the redactors never reach (the union pass removed)
 //! keep a run of Y's secret in every case. Checked by hand once: the writer masking after it
@@ -45,18 +45,38 @@ fn y_host() -> String {
     format!("yhost{}", "h".repeat(20))
 }
 const X_OWN: &str = "sp-x-own-xxxxxxxxxxxxxxxxxxxx";
+/// Y's value holding X's own value whole, with 10 bytes before it and 15 after.
+const Y_HOLDS_X: &str = "sp-y-wrap-sp-x-own-xxxxxxxxxxxxxxxxxxxx-sp-y-wrap-tail";
+/// Y's value whose first 9 bytes repeat as its last 9: sent as two overlapping occurrences.
+const Y_SELF: &str = "sp-y-self-zzzzzzzz-sp-y-self";
+/// Y's DNS-safe value holding X's own value, 8 bytes on each side: a label under 64 bytes.
+fn y_pair_host() -> String {
+    format!("yhostwrp{X_OWN}hhhhhhhh")
+}
 
 fn y_forms() -> Arc<SessionForms> {
-    let (p, o, h) = (
-        Secret::new(Y_PLAIN.to_owned()),
-        Secret::new(Y_ODD.to_owned()),
-        Secret::new(y_host()),
-    );
+    let s = |v: &str| Secret::new(v.to_owned());
+    let (p, o, h) = (s(Y_PLAIN), s(Y_ODD), s(&y_host()));
+    let (w, f, ph) = (s(Y_HOLDS_X), s(Y_SELF), s(&y_pair_host()));
     SessionForms::build([
         ("Y_PLAIN", &p, vec![]),
         ("Y_ODD", &o, vec![]),
         ("Y_HOST", &h, vec![]),
+        ("Y_HOLDS_X", &w, vec![]),
+        ("Y_SELF", &f, vec![]),
+        ("Y_PAIR_HOST", &ph, vec![]),
     ])
+}
+
+/// Each of Y's values X's sandbox sends, as it sends it: the self-overlapping value as two
+/// occurrences sharing its repeated 9 bytes.
+fn sent() -> [(&'static str, String); 4] {
+    [
+        (Y_PLAIN, Y_PLAIN.to_owned()),
+        (Y_ODD, Y_ODD.to_owned()),
+        (Y_HOLDS_X, Y_HOLDS_X.to_owned()),
+        (Y_SELF, format!("{Y_SELF}{}", &Y_SELF[9..])),
+    ]
 }
 
 /// `v` at the start of the text, and placed so it straddles a cut at `cut` bytes of `lead`.
@@ -67,7 +87,8 @@ fn placed(v: &str, lead: usize, cut: usize) -> [String; 2] {
     ]
 }
 
-/// Every entry X's builders write with `v` in each sandbox-chosen place; `own` is X's own pass.
+/// Every entry X's builders write with `v` in each sandbox-chosen place; `own` is X's own
+/// patterns.
 fn entries(v: &str, own: Option<&Redaction>) -> Vec<NewEntry> {
     let x = |event: &str| NewEntry::new(Actor::Harness, event).session("x");
     let mut out = Vec::new();
@@ -158,8 +179,8 @@ fn entries(v: &str, own: Option<&Redaction>) -> Vec<NewEntry> {
 /// lower-cased host in plain args, undeclared. It proves the real writer's whole-args pass
 /// under the union masks a plain arg; `egress::server_tests`'s RT-SEC-15 case
 /// drives the proxy's own `egress.allow` and `egress.close` builders.
-fn allow_entry() -> NewEntry {
-    let a = authority::parse(&format!("{}.mock.test:443", y_host())).unwrap();
+fn allow_entry(host: &str) -> NewEntry {
+    let a = authority::parse(&format!("{host}.mock.test:443")).unwrap();
     NewEntry::new(Actor::Sallyd, "egress.allow")
         .session("x")
         .args(json!({"host": a.host, "port": a.port}))
@@ -211,38 +232,57 @@ fn rt_sec_15_no_form_of_a_live_sessions_secret_reaches_a_log_from_another_sessio
     let raw_oplog = Oplog::new(raw_lines_out.clone());
     let redactors = Redactors::for_logs(&audit, &oplog);
     redactors.register("y", y_forms());
-    let x_own = Redaction::of(forms("X_OWN", X_OWN)).unwrap();
+    assert!(Y_HOLDS_X.contains(X_OWN) && y_pair_host().contains(X_OWN));
+    assert!(y_pair_host().len() < 64 && Y_SELF.starts_with(&Y_SELF[Y_SELF.len() - 9..]));
+    let x_own = Arc::new(Redaction::of(forms("X_OWN", X_OWN)).unwrap());
     redactors.register("x", forms("X_OWN", X_OWN));
     for own in [None, Some(&x_own)] {
-        for v in [Y_PLAIN, Y_ODD] {
-            for e in entries(v, own) {
-                audit.append(e.clone(), AuditLevel::Full).unwrap();
-                control.append(e, AuditLevel::Full).unwrap();
+        // With its own grant, X's entries go through its session sink, as the launcher wires
+        // it; without, straight to the writer.
+        let sink = |inner: &Arc<SharedAudit>| -> Arc<dyn AuditSink> {
+            let inner = Arc::clone(inner) as Arc<dyn AuditSink>;
+            match own {
+                Some(r) => Arc::new(SessionRedacted::over(inner, Arc::clone(r))),
+                None => inner,
+            }
+        };
+        let (to_audit, to_control) = (sink(&audit), sink(&control));
+        for (_, v) in sent() {
+            for e in entries(&v, own.map(|r| &**r)) {
+                to_audit.append(e.clone(), AuditLevel::Full).unwrap();
+                to_control.append(e, AuditLevel::Full).unwrap();
             }
             // An oplog value, raw as every caller passes it, across the oplog's 4096 cap.
-            for t in placed(v, 0, 4096) {
+            for t in placed(&v, 0, 4096) {
                 oplog.info("test", "x text", &[("session", "x"), ("detail", &t)]);
                 raw_oplog.info("test", "x text", &[("session", "x"), ("detail", &t)]);
             }
         }
+        for host in [y_host(), y_pair_host()] {
+            to_audit
+                .append(allow_entry(&host), AuditLevel::Full)
+                .unwrap();
+            to_control
+                .append(allow_entry(&host), AuditLevel::Full)
+                .unwrap();
+        }
     }
-    audit.append(allow_entry(), AuditLevel::Full).unwrap();
-    control.append(allow_entry(), AuditLevel::Full).unwrap();
     assert!(oplog.flush(std::time::Duration::from_secs(10)));
     assert!(raw_oplog.flush(std::time::Duration::from_secs(10)));
     let raw_text = raw_lines_out.text();
     let raw_op: Vec<&str> = raw_text.lines().filter(|l| l.contains("x text")).collect();
-    assert_eq!(raw_op.len(), 8, "{raw_text}");
+    assert_eq!(raw_op.len(), 16, "{raw_text}");
     for l in &raw_op {
         assert!(
-            [Y_PLAIN, Y_ODD].iter().any(|v| run_of(l, v).is_some()),
+            sent().iter().any(|(v, _)| run_of(l, v).is_some()),
             "control: no run of Y's secret in the unredacted oplog line ending {:?}",
             &l[l.len().saturating_sub(80)..]
         );
     }
     let logged = format!("{}{}", all_text(&dir.join("audit")), lines.text());
-    let host = y_host();
-    for v in [Y_PLAIN, Y_ODD, host.as_str()] {
+    let (host, pair) = (y_host(), y_pair_host());
+    let every = [Y_PLAIN, Y_ODD, &host, Y_HOLDS_X, Y_SELF, &pair];
+    for v in every {
         assert_eq!(run_of(&logged, v), None, "a run of {v:?} in the logs");
     }
     // Presence in each log on its own, and on every audit line of session x (each held a run
@@ -258,18 +298,18 @@ fn rt_sec_15_no_form_of_a_live_sessions_secret_reaches_a_log_from_another_sessio
         );
     }
     let x_lines: Vec<&str> = audit_text.lines().filter(|l| l.contains("\"x\"")).collect();
-    assert!(x_lines.len() > 20, "{}", x_lines.len());
+    // Every entry session x's two passes write (the `entries` of each sent value, and the two
+    // `egress.allow`, per pass), counted: a builder that adds or drops an entry changes it.
+    assert_eq!(x_lines.len(), 98, "{audit_text}");
     for l in &x_lines {
         assert!(l.contains("[REDACTED"), "no placeholder in {l}");
     }
     // Control: without the writer's union pass, every entry keeps a run of Y's secret.
     let raw = all_text(&dir.join("control"));
     let raw_lines: Vec<&str> = raw.lines().filter(|l| l.contains("\"x\"")).collect();
-    assert!(raw_lines.len() > 20, "{}", raw_lines.len());
+    assert_eq!(raw_lines.len(), 98, "{raw}");
     for l in &raw_lines {
-        let leaked = [Y_PLAIN, Y_ODD, host.as_str()]
-            .iter()
-            .any(|v| run_of(l, v).is_some());
+        let leaked = every.iter().any(|v| run_of(l, v).is_some());
         assert!(leaked, "control: no run of Y's secret in {l}");
     }
     let _ = std::fs::remove_dir_all(&dir);

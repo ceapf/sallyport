@@ -12,3 +12,5 @@ pub mod rpc;
 pub mod sandbox;
 pub mod session;
 pub mod tools;
+#[cfg(test)]
+pub(crate) mod written;
