@@ -1,4 +1,4 @@
-//! RT-AUD-01 through the `sally` binary (architect Q110): `sally audit verify` fails, naming the
+//! RT-AUD-01 through the `sally` binary: `sally audit verify` fails, naming the
 //! first bad `seq`, for each tampering the row lists, and an untouched log verifies. The log is
 //! at `$HOME/.local/share/sallyport/audit`, as `sallyd` writes it.
 //! Control: `sally_core::audit::verify` (the chain check); `audit_verify` only reports it.

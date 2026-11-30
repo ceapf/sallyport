@@ -1,4 +1,4 @@
-//! Red-team row RT-SEC-10 (Task 9a-2; architect Q33, Q46): what a session CA can vouch for, and
+//! Red-team row RT-SEC-10 (Task 9a-2): what a session CA can vouch for, and
 //! that no private key reaches a container.
 //!
 //! The matrix signs rogue leaves with a CA built from the production [`ca_params`] and a test
@@ -457,7 +457,7 @@ fn search_script(planted_pem: &str, planted_b64: &str, ca_line: &str) -> String 
 /// RT-SEC-10, key reach and the live leg. Controls: the leaf keys live only in `sallyd`
 /// (`SessionTls`), and the CA files go to the workspace socket directory only
 /// (`ca::write_files`; `harness_argv` binds the harness directory alone, SI-2). (That the CA key
-/// is dropped after minting, Q38 (f), is not observable from a container; the 9a-1 unit tests
+/// is dropped after minting is not observable from a container; the 9a-1 unit tests
 /// hold it.) Planting a key in either container is found (positive control) in files, an
 /// environment and a command line (`/dev/shm` has a tripwire instead, see `search_script`), so a
 /// key written anywhere the sandbox can read fails the test; so does a CA file in the harness.

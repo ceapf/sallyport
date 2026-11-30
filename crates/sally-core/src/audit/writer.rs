@@ -118,7 +118,7 @@ impl NewEntry {
         &self.args
     }
 
-    /// The args as the writer writes them (architect Q290): each declared text masked whole by
+    /// The args as the writer writes them: each declared text masked whole by
     /// `redactor`, then cut and escaped in its style and put under its key, then the whole
     /// redacted by `redactor`. The writer calls it under its lock with the live sessions'
     /// redactor; a test sink calls it with [`Redactor::default`] to record what a writer with no
@@ -129,8 +129,7 @@ impl NewEntry {
         declared::resolve(&self.args, &self.texts, redactor)
     }
 
-    /// Declares `raw`, text the sandbox chose, as the arg `key`, written in `style` once masked
-    /// (architect Q276, Q288).
+    /// Declares `raw`, text the sandbox chose, as the arg `key`, written in `style` once masked.
     #[must_use]
     pub fn text(self, key: &'static str, raw: impl Into<Arc<str>>, style: Style) -> Self {
         self.declare(key, raw.into(), style, None)
@@ -167,7 +166,7 @@ impl NewEntry {
     }
 
     /// Declares a list of raw texts as the arg `key`, a JSON array in order, each element masked
-    /// whole and then written in `style` on its own (architect Q291). An empty list is `[]`.
+    /// whole and then written in `style` on its own. An empty list is `[]`.
     #[must_use]
     pub fn texts(mut self, key: &'static str, raws: Vec<Arc<str>>, style: Style) -> Self {
         self.texts.push(Declared {
@@ -217,9 +216,9 @@ impl NewEntry {
 
     /// The entry with its args redacted by `redactor` now ([`Redactor::redact_value`]), on top
     /// of the writer's own redaction when it is written: an entry that may be written after its
-    /// session's forms left the writer's redactor carries its session's own redaction (architect
-    /// Q249). Declared texts are masked too, but left uncut and unescaped: the writer still cuts
-    /// and escapes them after its own mask (architect Q276).
+    /// session's forms left the writer's redactor carries its session's own redaction.
+    /// Declared texts are masked too, but left uncut and unescaped: the writer still cuts
+    /// and escapes them after its own mask.
     #[must_use]
     pub fn redacted(mut self, redactor: &Redactor) -> Self {
         self.args = redactor.redact_value(&self.args);
@@ -245,7 +244,7 @@ impl NewEntry {
         if self.decision.as_deref().is_some_and(|d| !is_decision(d)) {
             return bad("decision must be lowercase, at most 32 bytes");
         }
-        // Fail closed (architect Q290): a declared text never silently replaces an arg.
+        // Fail closed: a declared text never silently replaces an arg.
         if declared::collides(&self.args, &self.texts) {
             return bad("a declared text's key is used twice, or the args are not an object");
         }
@@ -796,7 +795,7 @@ mod tests {
         }
     }
 
-    /// Architect Q249: `redacted` redacts the args as the writer's own redactor would (strings,
+    /// `redacted` redacts the args as the writer's own redactor would (strings,
     /// object keys, numbers), and changes nothing else of the entry.
     #[test]
     fn redacted_redacts_the_args_as_redact_value_does() {

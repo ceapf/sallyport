@@ -1,4 +1,4 @@
-//! #85 over the real launcher and registry (architect Q219, Q220): a session's secret forms
+//! #85 over the real launcher and registry: a session's secret forms
 //! reach the logs' redactors once its egress has loaded them, and leave them only after the
 //! session's last entry: `sandbox.refuse` for a refused launch, `session.closed` (after
 //! `session.stop` and the teardown) for a session. The test sink never applies the redactor
@@ -94,12 +94,12 @@ fn a_stopped_sessions_secrets_stay_redacted_through_its_last_entries() {
         x.events.until_parked("sandbox.stop", 1).await;
         assert_eq!(x.redactors.sessions(), std::slice::from_ref(&a.id));
         assert_eq!(x.redacted.redact(&gh), "[REDACTED:GITHUB_TOKEN]");
-        // The last entry, `session.closed`, is still written under the redactor (#94, Q242).
+        // The last entry, `session.closed`, is still written under the redactor (#94).
         x.events.hold(&["session.closed"]);
         x.events.until_parked("session.closed", 1).await;
         assert_eq!(x.redactors.sessions(), std::slice::from_ref(&a.id));
         assert_eq!(x.redacted.redact(&gh), "[REDACTED:GITHUB_TOKEN]");
-        // No stop is answered before `session.closed` is written (Q243).
+        // No stop is answered before `session.closed` is written.
         assert!(
             !stopping.is_finished(),
             "the stop was answered before session.closed"
@@ -118,7 +118,7 @@ fn a_stopped_sessions_secrets_stay_redacted_through_its_last_entries() {
 /// The oplog line of a session task's panic reported during the session's stop.
 const PANICKED: &str = "session task panicked during its stop";
 
-/// Architect Q228 (security review LOW-1): a crash a session task reports during the session's
+/// From a security review: a crash a session task reports during the session's
 /// stop is logged while the session's secrets are still redacted. Its payload, a value the
 /// session holds, reaches the oplog as the placeholder, never in the clear. Controls: the
 /// session is still registered while the stop is parked, and released after it.
@@ -246,7 +246,7 @@ fn a_failed_start_releases_its_secrets_after_sandbox_stop() {
         assert_eq!(x.redactors.sessions().len(), 1);
         assert_eq!(x.redacted.redact(&gh), "[REDACTED:GITHUB_TOKEN]");
         // Its last entry, `session.closed` (`start-failed`), is still written under the
-        // redactor, and the start has not returned yet (#94, Q242, Q245).
+        // redactor, and the start has not returned yet (#94).
         x.events.hold(&["session.closed"]);
         x.events.until_parked("session.closed", 1).await;
         assert_eq!(x.redactors.sessions().len(), 1);
@@ -299,8 +299,8 @@ fn an_orphaned_launch_releases_its_secrets() {
 /// A launch refused after its egress loaded the values (here: `sandbox.launch` cannot be
 /// written, which takes the same path as any failure after `prepare`, a `net.sock` bind
 /// failure included): the values are redacted while `sandbox.refuse` is written, and released
-/// after it. Q129 (one launch path, every Err through `refused()`) is what makes this one
-/// refusal stand for the bind failure (architect Q225).
+/// after it. One launch path, every Err through `refused()`, is what makes this one refusal
+/// stand for the bind failure.
 #[test]
 fn a_refused_launch_releases_its_secrets_after_sandbox_refuse() {
     rt().block_on(async {

@@ -84,8 +84,8 @@ fn refusals(lx: &Lx, event: &str) -> Vec<serde_json::Value> {
 /// The allowed name the seam controls connect to.
 const ALLOWED: &str = "ok.mock.test";
 
-/// The control for a test whose fake resolver and dialer must see nothing of its attacks (#122,
-/// architect Q159), run first on session `r`: one allowed `CONNECT` is looked up once and
+/// The control for a test whose fake resolver and dialer must see nothing of its attacks (#122),
+/// run first on session `r`: one allowed `CONNECT` is looked up once and
 /// dialled once through the same seams. Returns everything the seams have seen so far, which is
 /// all they may hold at the end of the test.
 async fn seams_see_an_allowed_connect(lx: &Lx, r: &Running) -> (Vec<String>, Vec<SocketAddr>) {
@@ -102,7 +102,7 @@ async fn seams_see_an_allowed_connect(lx: &Lx, r: &Running) -> (Vec<String>, Vec
     seen
 }
 
-/// RT-NET-02's in-sandbox DNS control (analogue, #122, architect Q154): `nslookup` sends its
+/// RT-NET-02's in-sandbox DNS control (analogue, #122): `nslookup` sends its
 /// query (a UDP listener on the sandbox's own loopback receives it) and `getent` answers from
 /// `/etc/hosts`; leaving `--network=none` out is forbidden by a hard rule.
 async fn resolvers_work_on_loopback(r: &Running) {
@@ -154,7 +154,7 @@ fn rt_net_02_a_denied_name_is_never_resolved_inside_or_by_the_host() {
     });
 }
 
-/// Task 9a-1 (architect Q38 (g), (h)): a session with a secret grant finds `ca-bundle.pem` and
+/// Task 9a-1: a session with a secret grant finds `ca-bundle.pem` and
 /// `session-ca.pem` beside `net.sock`, read-only and equal to the host copies; the harness socket
 /// directory never gets them; a session without secrets gets neither. The grant host itself is
 /// still refused until Task 9a-2.
@@ -186,7 +186,7 @@ fn the_session_ca_files_reach_the_workspace_read_only_and_only_with_secrets() {
         for f in [BUNDLE_FILE, CA_FILE] {
             assert!(!harness.join(f).exists(), "{f} in the harness directory");
         }
-        // Task 9a-2 (architect Q47 (4)): the grant host is now intercepted, so CONNECT from
+        // Task 9a-2: the grant host is now intercepted, so CONNECT from
         // inside the container gets its 200 once the upstream verified.
         lx.egress
             .resolver
@@ -562,7 +562,7 @@ fn rt_net_09_oversized_heads_slow_clients_and_too_many_connections_are_limited()
         }
         // Slowloris: one byte a second is closed at the 10 s head limit, without a reply. Timed
         // through the stdio relay, which ends when the proxy closes even with its input still
-        // open, so the time is the proxy's close (architect Q235).
+        // open, so the time is the proxy's close.
         let drip = "(for c in C O N N E C T ' ' a . m o c k . t e s t; do printf \"$c\"; \
                     sleep 1; done)";
         let t0 = Instant::now();
@@ -682,7 +682,7 @@ async fn a_thousand_open_tunnels() {
 }
 
 /// 1 000 connections against a cap of 32: 968 are answered 429 at accept. They are opened at the
-/// admission rate, so far fewer than the in-flight bound (32 + 64, architect Q20) are in flight
+/// admission rate, so far fewer than the in-flight bound (32 + 64) are in flight
 /// at once and it is not reached here; `net_tests` covers that bound.
 async fn over_the_cap_is_429() {
     let dir = Scratch::new("rt-net-09-cap");
@@ -861,7 +861,7 @@ fn rt_net_10_replacing_the_shim_gains_nothing() {
              timeout 5 nc -w 2 1.1.1.1 443 < /dev/null; echo direct=$?",
         )
         .await;
-        // Control (analogue, #122, architect Q154): the same `nc` form reaches the sandbox's own
+        // Control (analogue, #122): the same `nc` form reaches the sandbox's own
         // listener on its loopback; leaving `--network=none` out is forbidden by a hard rule.
         assert!(out.contains("loop=0"), "control: nc reaches its own listener: {out}");
         assert_eq!(code, 0, "{out}");
@@ -872,7 +872,7 @@ fn rt_net_10_replacing_the_shim_gains_nothing() {
         assert!(!out.contains("Address in use"), "{out}");
         assert!(out.contains("own=listening"), "our own listener holds 3128: {out}");
         assert!(!out.contains("direct=0"), "a direct connection succeeded: {out}");
-        // Talk to net.sock directly: the shim binary as the attacker's dumb relay (architect Q14).
+        // Talk to net.sock directly: the shim binary as the attacker's dumb relay.
         let stdio = |req: &str| {
             format!("printf '{req}' | timeout 10 /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock")
         };

@@ -1,4 +1,4 @@
-//! The last entries of the log, for `sally audit tail` (architect Q110). Read-only: it never
+//! The last entries of the log, for `sally audit tail`. Read-only: it never
 //! creates the directory, never takes `audit.lock` and never repairs anything, so it is safe
 //! beside a live writer. It does not verify the chain (`audit::verify` does).
 //!
