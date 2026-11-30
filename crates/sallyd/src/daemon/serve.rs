@@ -565,6 +565,8 @@ async fn podman(
     )?;
     // TODO(#369): an image store or additional image stores apart from the graph root, and
     // the volume path, are not read here.
+    // TODO(#377): a first start on a data home podman never used leaves its private config dir
+    // not empty: every launch is then refused `podman-config`, and the next start stops.
     let storage = read_storage(&podman).await.map_err(DaemonError::Storage)?;
     let path = podman.bin().display().to_string();
     log.info(
