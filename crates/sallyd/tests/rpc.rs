@@ -1,12 +1,12 @@
-//! Task 7 with a real harness-role container (architect ruling Q5): one test per socket, each
+//! Task 7 with a real harness-role container: one test per socket, each
 //! through the static shim the way a harness reaches the broker. The broker side runs in this
 //! process: the sockets are bound owner-only (0600) in the session's harness directory, which
 //! the harness argv mounts read-only at `/run/sallyport`, and served with the production peer-UID
 //! check (keep-id: the container's user is the host user, ARCHITECTURE §4).
 //!
 //! Rows: RT-FS-10 (the harness directory holds exactly `agent.sock`, plus `llm.sock` only when
-//! the session has a model; architect Q55: the agent test's socket is bound by the session
-//! registry), and the peer-UID check passing for the harness (ruling Q1). The fixture is
+//! the session has a model; the agent test's socket is bound by the session
+//! registry), and the peer-UID check passing for the harness. The fixture is
 //! `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -185,7 +185,7 @@ fn meta() -> Value {
 }
 
 /// RT-FS-10, from inside the harness: `/run/sallyport` lists exactly `want` (sorted), each a
-/// socket the harness's user owns with mode 0600 (architect Q55: exactly `agent.sock` for a
+/// socket the harness's user owns with mode 0600 (exactly `agent.sock` for a
 /// registry session without a model, plus `llm.sock` only when the session has one). The ENOENT
 /// half of the row is `roles.rs` `rt_fs_10_broker_state_is_enoent_from_every_role`.
 async fn sockets_are_exactly(container: &str, want: &[&str]) {
@@ -230,10 +230,10 @@ async fn registry_harness(x: &Lx) -> (Arc<Registry>, SessionInfo, String) {
     (reg, info, container)
 }
 
-/// agent.sock through the shim's stdio mode, in both lifecycles (architect ruling Q6), with the
-/// peer-UID check passing for the harness (ruling Q1). The socket is the one the session
-/// registry bound for a session without a model, served by the production tools (architect
-/// Q55): `fs_list` of the granted mount.
+/// agent.sock through the shim's stdio mode, in both lifecycles, with the
+/// peer-UID check passing for the harness. The socket is the one the session
+/// registry bound for a session without a model, served by the production tools:
+/// `fs_list` of the granted mount.
 #[test]
 fn rt_fs_10_agent_sock_serves_the_harness_in_both_lifecycles() {
     rt().block_on(async {

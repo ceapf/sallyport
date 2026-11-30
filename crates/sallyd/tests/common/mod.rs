@@ -22,7 +22,7 @@ use sallyd::sandbox::{
 };
 
 /// The staged changes of the session at `paths`, as `sessions.changes` lists them: from the
-/// `sessions/` data directory and the session id alone, live or stopped (architect Q81).
+/// `sessions/` data directory and the session id alone, live or stopped.
 pub fn changes(
     paths: &SessionPaths,
 ) -> Result<Vec<sallyd::sandbox::Change>, sallyd::sandbox::ChangesError> {

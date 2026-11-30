@@ -1,5 +1,5 @@
-//! The harness and inference launches through the one launch path (#123; architect Q130,
-//! Q131, Q139–Q143): the refusals before anything is made, the harness's claim on its session,
+//! The harness and inference launches through the one launch path (#123):
+//! the refusals before anything is made, the harness's claim on its session,
 //! the image check of every role, and what `stop_role` removes and keeps. The per-role
 //! RT-SUP-04 tests (private `HOME`, empty mounts file, verifier) are in `tests/oci.rs`.
 //!
@@ -76,7 +76,7 @@ fn last(x: &Lx) -> (String, serde_json::Value, String) {
     (event, args, x.events.debug().last().cloned().unwrap())
 }
 
-/// Q130, Q142: a harness needs an image first, then a live session; refused, it creates
+/// A harness needs an image first, then a live session; refused, it creates
 /// nothing and runs no podman command.
 #[test]
 fn a_harness_outside_a_live_session_or_without_an_image_is_refused_first() {
@@ -273,7 +273,7 @@ fn a_swapped_model_blob_is_refused_for_inference() {
     });
 }
 
-/// Q139, Q143 (h): a second harness for the same session is refused `overlap` before it can
+/// A second harness for the same session is refused `overlap` before it can
 /// create or remove anything: the first keeps running, with the same id, and no `rm` named it.
 #[test]
 fn a_second_harness_is_refused_and_the_first_keeps_running() {
@@ -313,7 +313,7 @@ fn a_second_harness_is_refused_and_the_first_keeps_running() {
     });
 }
 
-/// Q130, Q143 (h): `stop_role` removes the harness container only: both session roots and the
+/// `stop_role` removes the harness container only: both session roots and the
 /// harness socket directory stay, the session stays live and its harness can launch again.
 #[test]
 fn stopping_the_harness_keeps_the_session_and_frees_its_claim() {
@@ -357,7 +357,7 @@ fn stopping_the_harness_keeps_the_session_and_frees_its_claim() {
     });
 }
 
-/// Q131, Q143 (h): GPU inference is refused first, audited with no session and the instance
+/// GPU inference is refused first, audited with no session and the instance
 /// in its args, and nothing is made.
 #[test]
 fn gpu_inference_is_refused_first_and_names_the_instance() {
@@ -381,7 +381,7 @@ fn gpu_inference_is_refused_first_and_names_the_instance() {
     });
 }
 
-/// Q131: an inference instance's stop is audited with the instance and removes its container
+/// An inference instance's stop is audited with the instance and removes its container
 /// and both of its directories; its id is never reused.
 #[test]
 fn stopping_inference_removes_its_container_and_directories() {
@@ -408,7 +408,7 @@ fn stopping_inference_removes_its_container_and_directories() {
     });
 }
 
-/// Q143 (g): every role checks its image before it makes anything: absent, it is refused
+/// Every role checks its image before it makes anything: absent, it is refused
 /// `digest-mismatch`, no directory of that launch exists and no `create` ran.
 #[test]
 fn an_absent_image_is_refused_for_every_role_before_anything_is_made() {

@@ -87,7 +87,7 @@ fn probe_binary(out: &Path) {
 }
 
 /// This run's id: `SALLYPORT_TEST_RUN` when `scripts/test-run.sh` set it (a malformed value
-/// panics, never falls back), otherwise a per-process token of the same shape (architect Q24).
+/// panics, never falls back), otherwise a per-process token of the same shape.
 /// Every container name a fixture makes carries it ([`Lx::scope`]), so the wrapper's sweep finds
 /// exactly this run's leftovers and a reused pid never meets another run's.
 pub fn run_id() -> &'static str {
@@ -132,7 +132,7 @@ pub fn parse_run_id(s: &str) -> Option<&str> {
 }
 
 /// The run part of test image tags: the wrapper's id, or `local` for ad-hoc runs, whose images
-/// stay cached and are never swept (architect Q25).
+/// stay cached and are never swept.
 pub fn image_run() -> &'static str {
     if std::env::var_os("SALLYPORT_TEST_RUN").is_some() {
         run_id()
@@ -150,7 +150,7 @@ pub use super::locks::*;
 /// finding the tag reuses it. So a tag never moves to another image, and an earlier process's
 /// `name@digest` always resolves (CI saw "image not known" when parallel builds re-tagged one
 /// name). Each run owns its tags: `scripts/test-run.sh` untags only its own afterwards, and
-/// `--layers=false` leaves no untagged intermediate images (architect Q25).
+/// `--layers=false` leaves no untagged intermediate images.
 fn build(name: &str, entry: &str, shim: Option<&[u8]>) -> (String, String) {
     build_with(name, entry, shim, "", None)
 }
@@ -256,7 +256,7 @@ pub const SHIM: &str = "/usr/local/bin/sally-shim";
 pub const SHIM_LOG: &str = "/tmp/shim.log";
 
 /// The static shim, built as `make shim` builds the shipped one. A missing musl target or a
-/// failed build fails the test (architect Q15).
+/// failed build fails the test.
 fn shim_binary() -> Vec<u8> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -365,7 +365,7 @@ impl AuditSink for Events {
         if self.1.lock().unwrap().contains(&e.event()) {
             return Err(AuditError::InvalidEntry("fake failure"));
         }
-        // The args as a writer with no secrets writes them, declared texts included (Q290).
+        // The args as a writer with no secrets writes them, declared texts included.
         let args = e.resolved(&sally_core::audit::Redactor::default());
         self.4.lock().unwrap().push(format!("{e:?}"));
         self.0.lock().unwrap().push((e.event().to_owned(), args));
@@ -505,8 +505,8 @@ pub struct Lx {
     /// redacts.
     pub oplog: sallyd::oplog::Oplog,
     pub oplog_lines: super::Lines,
-    /// Prefix of every session id this fixture makes: `t<run>-<pid>-<n>`, with [`run_id`]
-    /// (architect Q24), so every container name carries the run and `Drop` and the wrapper's
+    /// Prefix of every session id this fixture makes: `t<run>-<pid>-<n>`, with [`run_id`],
+    /// so every container name carries the run and `Drop` and the wrapper's
     /// sweep remove only their own.
     pub scope: String,
     /// This fixture's installation id: the label of every container its launcher creates.
@@ -594,7 +594,7 @@ impl Lx {
     }
 
     /// The next `sallyd` of this fixture's installation (same id, so the same label): a new
-    /// launcher with no live sessions, as after a crash (architect Q64).
+    /// launcher with no live sessions, as after a crash.
     #[allow(dead_code)] // Only the orphan tests play a second sallyd.
     pub fn next_sallyd(&self) -> Self {
         Self::build_as(
@@ -669,8 +669,8 @@ impl Lx {
         let runtime = CheckedRuntime::check(runtime.unwrap_or(&test_runtime())).unwrap();
         let state = f.root.join("home/.local/share/sallyport/podman");
         std::fs::create_dir_all(state.parent().unwrap()).unwrap();
-        // A test wrapper enters as a configured podman, through the product's own resolution
-        // (architect Q128): no root-rule bypass.
+        // A test wrapper enters as a configured podman, through the product's own resolution:
+        // no root-rule bypass.
         let bin = resolve_podman(podman_bin.as_deref()).unwrap();
         let podman = Podman::setup(bin, &runtime, &state, &host).unwrap();
         let events = Arc::new(Events::default());
@@ -975,7 +975,7 @@ impl Lx {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    /// A red-team control (#122, architect Q155): the product-built workspace argv for `v` and
+    /// A red-team control (#122): the product-built workspace argv for `v` and
     /// session `tag` with exactly one defence left out (`leave_out`), created and started by
     /// hermetic podman outside the launcher; the container id. The container carries the
     /// session's name, so the fixture removes it.
@@ -1023,7 +1023,7 @@ impl Lx {
             .unwrap()
     }
 
-    /// RT-AG-16 (#92, architect Q196): the product-built workspace argv for `v` and session
+    /// RT-AG-16 (#92): the product-built workspace argv for `v` and session
     /// `tag`, checked to carry exactly one `--timeout` of `runtime.timeout` + 300 s, with that
     /// value replaced by `secs` (a short stand-in), created and started by hermetic podman with
     /// no `sallyd` at all; the container id.
@@ -1148,7 +1148,7 @@ impl Lx {
 pub enum LeaveOut<'a> {
     /// The mount set: one more `ro` bind of `host` (below the fixture root) at `guest`.
     Bind { host: &'a Path, guest: &'a str },
-    /// The mount set, for one class of host state (architect Q167): one `ro` bind per
+    /// The mount set, for one class of host state: one `ro` bind per
     /// `(host, guest)`, each below the fixture root.
     Binds(&'a [(&'a Path, &'a str)]),
     /// The mount set at `guest`: its bind's source becomes `host` (below the fixture root).

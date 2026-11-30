@@ -294,7 +294,7 @@ const SCALARS: [(u32, &[u8]); 11] = [
 ];
 
 /// A chat template must be a string: the engine turns a scalar into template text ("42",
-/// "true") and drops an array, so neither is the text the parser checked (architect Q377).
+/// "true") and drops an array, so neither is the text the parser checked.
 #[test]
 fn a_chat_template_must_be_a_string() {
     for key in [

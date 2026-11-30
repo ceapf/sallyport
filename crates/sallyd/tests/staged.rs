@@ -1,7 +1,7 @@
 //! RT-FS-15: in a `staged` mount the sandbox creates, modifies and deletes files, including
 //! `.vscode/settings.json` and a nested `sub/.git/config`. The host tree is identical during and
 //! after the session, and `session_changes` lists exactly those paths, from the session id
-//! alone (architect Q81). Control (#122, architect Q182): each test first runs the same exec in
+//! alone. Control (#122): each test first runs the same exec in
 //! a sibling directory mounted `rw` and shows `tree_state` sees the host change. The fixture is
 //! `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -18,7 +18,7 @@ use common::*;
 /// `~/code`, filled by the same `fill`, mounted `rw` at the same guest path, and the same
 /// `script` run in it. During that session the host tree has changed, seen by the same
 /// `tree_state`: read from its value before and after, `absent` is there before and gone after,
-/// and `present` the other way round (architect Q190). The session is stopped after.
+/// and `present` the other way round. The session is stopped after.
 async fn rw_control(x: &Lx, rel: &str, fill: fn(&Path), script: &str, present: &str, absent: &str) {
     let c = x.f.root.join("home/code").join(rel);
     fill(&c);

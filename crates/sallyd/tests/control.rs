@@ -1,4 +1,4 @@
-//! `control.sock`'s methods over the real registry (architect Q86): what the unit tests' fake
+//! `control.sock`'s methods over the real registry: what the unit tests' fake
 //! stands in for. `sessions.create` starts a container, `sessions.list` shows it,
 //! `sessions.changes` lists what it staged live and after `sessions.stop`, and a prompt of the
 //! live session is answered through `approvals.watch` / `approvals.decide`.
@@ -189,7 +189,7 @@ fn a_session_runs_from_create_to_stop_over_control() {
     });
 }
 
-/// RT-FS-15 through the CLI, live and after the stop (architect Q79, Q81, Q90): a name the
+/// RT-FS-15 through the CLI, live and after the stop: a name the
 /// sandbox chose (`\n`, an escape sequence, a byte that is not UTF-8) is listed by the CLI's own
 /// code over a real `control.sock` (its peer check runs) as exactly the escaped bytes `sally
 /// session changes` prints. Controls: `sallyd`'s path escaping (`control_methods::change`); the

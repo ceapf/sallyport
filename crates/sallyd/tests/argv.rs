@@ -23,7 +23,7 @@ use common::*;
 
 // ---- snapshots: workspace, every mount mode -------------------------------------------------
 
-/// Architect Q58: with no bundled default, a manifest without `runtime.image` gets no argv; a
+/// With no bundled default, a manifest without `runtime.image` gets no argv; a
 /// manifest that names one is unaffected.
 #[test]
 fn no_default_image_and_no_manifest_image_is_refused() {
@@ -100,7 +100,7 @@ fn snapshot_workspace_all_modes_secrets_and_custom_image() {
     insta::assert_snapshot!("workspace-all-modes-secrets", f.redact(&a));
 }
 
-/// Task 14 (architect Q100): the intent the OCI config verifier compares against is what the
+/// Task 14: the intent the OCI config verifier compares against is what the
 /// argv asks for, flag by flag, in every role.
 #[test]
 fn the_intent_records_exactly_what_the_argv_asks_for() {
@@ -170,8 +170,8 @@ fn the_intent_records_exactly_what_the_argv_asks_for() {
     );
 }
 
-/// The CA variables are set exactly when the launcher writes the two CA files (`ca::wanted`,
-/// architect Q38 (g)), and name the files it writes.
+/// The CA variables are set exactly when the launcher writes the two CA files (`ca::wanted`),
+/// and name the files it writes.
 #[test]
 fn ca_variables_follow_the_session_ca_condition_and_name_its_files() {
     use sallyd::egress::ca::{BUNDLE_FILE, CA_FILE, wanted};
@@ -854,7 +854,7 @@ fn an_rw_mount_without_git_entries_gets_an_empty_scan() {
     workspace_argv(&f.common, &f.paths, &v, &scan, Some(&ws_image())).unwrap();
 }
 
-// ---- the installation id (architect Q64) ------------------------------------------------------
+// ---- the installation id ----------------------------------------------------------------------
 
 #[test]
 fn installation_ids_are_lowercase_uuid_v4() {
@@ -1664,7 +1664,7 @@ fn checker_keeps_overlay_scratch_disjoint() {
     );
 }
 
-/// Q64: every container carries exactly one label, this installation's id; any other label,
+/// Every container carries exactly one label, this installation's id; any other label,
 /// another installation's id or a malformed value is refused.
 #[test]
 fn checker_allows_only_this_installations_label() {
@@ -1722,7 +1722,7 @@ fn checker_requires_every_hardening_option_exactly_once() {
     }
 }
 
-/// RT-AG-16 (#92, architect Q192): the workspace and the harness carry exactly one
+/// RT-AG-16 (#92): the workspace and the harness carry exactly one
 /// `--timeout`, their manifest's `runtime.timeout` + 300 s in canonical digits, as two tokens;
 /// inference carries none; and an `Allowed` that does not fit its role is refused.
 #[test]

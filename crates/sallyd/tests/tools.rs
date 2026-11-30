@@ -1,6 +1,6 @@
 //! The built-in tools against a real workspace container (Task 11): the RT-AG-02 clauses with the
 //! real shell (#66), the shell's kills (#62) and exec gate (#24, RT-AG-09), file tools in the
-//! workspace's own view of `rw` and `staged` mounts (architect ruling Q29), and RT-AG-05's
+//! workspace's own view of `rw` and `staged` mounts, and RT-AG-05's
 //! read-only bind. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -116,7 +116,7 @@ fn rt_ag_02_the_real_shell_runs_an_approved_command_once_and_nothing_else() {
     });
 }
 
-/// #62, ruling Q32: the time limit kills the command and everything it started; killing only
+/// #62: the time limit kills the command and everything it started; killing only
 /// the `podman exec` client would leave them running (probed).
 #[test]
 fn a_command_past_its_time_limit_is_killed_with_what_it_started() {
@@ -432,7 +432,7 @@ fn rt_ag_09_a_write_to_a_large_lower_file_copies_nothing_up() {
     });
 }
 
-/// Ruling Q29: a staged write lands in the session's upper directory, the host folder is
+/// A staged write lands in the session's upper directory, the host folder is
 /// byte-identical, and the change is listed; an `rw` write lands in the host folder through the
 /// workspace's view. After the session, nothing resolves (the init is gone).
 #[test]

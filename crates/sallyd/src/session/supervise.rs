@@ -254,7 +254,7 @@ impl Registry {
     /// in_flight}` within what is left of `deadline`, after which no entry of the
     /// session's handle is written. A panic reported after this check (during the seal's wait,
     /// or later) cannot follow `session.stop`, so it is an oplog line only, written once the
-    /// container is stopped (ruling 1; security review PS-L4).
+    /// container is stopped (from a security review).
     async fn seal_session(
         &self,
         record: &Recorder,

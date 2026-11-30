@@ -1,4 +1,4 @@
-//! Task 12 (architect Q57) with real containers: the session registry's start order, its stop
+//! Task 12 with real containers: the session registry's start order, its stop
 //! reasons, and exactly one `session.stop` per `session.start`.
 //!
 //! The fixture is `common::container`; these tests never skip.
@@ -153,7 +153,7 @@ async fn until(what: &str, limit: Duration, mut f: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// Q57 order: `sandbox.launch` and `session.start` are written before `agent.sock` exists; the
+/// The start order: `sandbox.launch` and `session.start` are written before `agent.sock` exists; the
 /// socket is 0600; a requested stop writes one `session.stop` before `sandbox.stop` and removes
 /// the container.
 #[test]
@@ -386,7 +386,7 @@ fn an_unaudited_session_start_binds_nothing_and_stops_the_workspace() {
 /// Rust review HIGH: the workspace of a failed start that cannot be confirmed gone is not left to
 /// an untracked retry loop. It stays listed as stop-failed (with no desk: its session never
 /// started); a stop request retries it, and shutdown counts it while it still fails and clears
-/// it once it stops. Its `session.closed` (`start-failed`) is written only then (#94, Q245).
+/// it once it stops. Its `session.closed` (`start-failed`) is written only then (#94).
 /// Here the stop fails after removal (the `sandbox.stop` append), which is reported as not
 /// confirmed gone (TODO(#157)); `tests/closed.rs` covers a container that really stays.
 #[test]
@@ -408,7 +408,7 @@ fn a_failed_starts_workspace_not_confirmed_gone_stays_listed_and_is_retried() {
             Some(StopOutcome::Failed(_))
         ));
         assert_eq!(r.reg.shutdown().await, std::slice::from_ref(&id));
-        // Stop-failed: no `session.closed` yet, at the request or at shutdown (#94, Q246).
+        // Stop-failed: no `session.closed` yet, at the request or at shutdown (#94).
         assert!(
             !session_events(&r.x)
                 .iter()
@@ -417,7 +417,7 @@ fn a_failed_starts_workspace_not_confirmed_gone_stays_listed_and_is_retried() {
         r.x.events.fail(&[]);
         assert!(r.reg.shutdown().await.is_empty());
         assert!(r.reg.list().is_empty());
-        // Once its stop succeeded: `session.closed` once, last, its only session entry (Q245).
+        // Once its stop succeeded: `session.closed` once, last, its only session entry.
         let session: Vec<String> = session_events(&r.x)
             .into_iter()
             .filter(|e| e.starts_with("session."))
@@ -428,7 +428,7 @@ fn a_failed_starts_workspace_not_confirmed_gone_stays_listed_and_is_retried() {
     });
 }
 
-/// Architect Q58: with no bundled image, a manifest without `runtime.image` fails at the
+/// With no bundled image, a manifest without `runtime.image` fails at the
 /// launcher: no `session.start`, no socket, nothing listed.
 #[test]
 fn no_default_image_starts_nothing() {
@@ -505,7 +505,7 @@ fn a_container_that_exits_ends_its_session_and_frees_its_mounts() {
     });
 }
 
-/// Q47: a panicking session task ends that session with `session.crash` then `session.stop
+/// A panicking session task ends that session with `session.crash` then `session.stop
 /// crash`; another session stays live.
 #[test]
 fn a_panicking_session_task_ends_only_its_session() {
@@ -642,7 +642,7 @@ fn rt_ag_08_a_foreign_session_id_reaches_only_its_own_session() {
         let a = r.reg.start(va.clone()).await.unwrap();
         let b = r.reg.start(session("rt-b", "only-b.txt")).await.unwrap();
         // B's paths are absent in A: B's harness socket directory and B's granted directory,
-        // by their host paths. Control (#122, architect Q155), asserted first: the same `ls`, in
+        // by their host paths. Control (#122), asserted first: the same `ls`, in
         // a container from A's product argv with one of B's directories bound at its host path,
         // lists it.
         let b_sockets = r.x.session_paths(&b.id).harness_sockets();
@@ -830,7 +830,7 @@ fn a_session_fetches_through_its_own_proxy_and_only_with_one() {
     });
 }
 
-/// RT-AG-15 (architect Q59; the maintainer's rule: once stop returns, nothing from the session
+/// RT-AG-15 (the maintainer's rule: once stop returns, nothing from the session
 /// has any further effect): a command running when the stop comes is killed by it, and its
 /// `tool.result` (`killed: session-stop`) is written before the session's `session.stop
 /// {in_flight: 0}`; after that entry no tool, approval or rpc entry of the session follows, and
@@ -911,7 +911,7 @@ fn rt_ag_15_nothing_of_a_session_follows_its_stop() {
     });
 }
 
-/// RT-AG-15 with a prompt pending at the stop (#65; architect Q59, Q73): with a watcher
+/// RT-AG-15 with a prompt pending at the stop (#65): with a watcher
 /// attached, a shell call waits for its answer; the stop withdraws the prompt (`approval.withdraw`
 /// `session-stop`) and denies the call before `session.stop`, the watcher is told the prompt
 /// closed, the call gets its refusal, and nothing of the session follows. Control: the desk's
@@ -993,7 +993,7 @@ fn rt_ag_15_a_prompt_pending_at_the_stop_is_withdrawn_before_it() {
     });
 }
 
-/// Entries the harness's own actions cause (sealed at `session.stop`, ruling 1 / Q63).
+/// Entries the harness's own actions cause (sealed at `session.stop`).
 fn agent_originated(event: &str) -> bool {
     ["tool.", "approval.", "rpc."]
         .iter()
@@ -1032,7 +1032,7 @@ fn meta() -> Value {
     })
 }
 
-/// #91 (ruling 1, Q63): a connection task's `rpc.request` whose append is still running when the
+/// #91: a connection task's `rpc.request` whose append is still running when the
 /// listener aborts the task at its grace lands before `session.stop`, never after it. Control:
 /// the seal (`session.stop` written through the session's handle after its writes in flight).
 #[test]
@@ -1073,8 +1073,8 @@ fn rt_ag_15_an_rpc_entry_being_written_at_the_stop_lands_before_session_stop() {
     });
 }
 
-/// Security re-review S6, architect Q68: the session's operations close before anything else
-/// in its stop (Q59 step 1). Two-phase hold: the `shell` call's `rpc.request` is held first, so
+/// From a security re-review: the session's operations close before anything else
+/// in its stop (step 1). Two-phase hold: the `shell` call's `rpc.request` is held first, so
 /// the call is past its last write before the tools when the stop comes; then the supervisor is
 /// held in its `session.crash` append (step 2), with the listener still up, while that
 /// `rpc.request` lands. The call reaches the tools during step 2 and is denied
@@ -1185,7 +1185,7 @@ fn rt_ag_15_a_call_during_the_stop_is_denied_before_anything_runs() {
     });
 }
 
-/// Ruling 1 with `in_flight > 0` (Q63), and Q67. A write whose `tool.run` append is still
+/// The seal with `in_flight > 0`, and a crash during the drain. A write whose `tool.run` append is still
 /// running past the drain keeps the operation in flight: `session.stop {in_flight: 1}` follows
 /// that `tool.run`, the stop answers failed, the write aborts without touching the file, and its
 /// `tool.result` is refused by the seal (an oplog line names it). A session task that panics
@@ -1264,7 +1264,7 @@ fn rt_ag_15_an_operation_past_the_drain_and_a_panic_during_the_stop_end_before_s
         // Past the drain (5 s): the operation is still in flight, its entry still being written.
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(!x.events.list().contains(&"session.stop".to_owned()));
-        // In flight: no `session.closed` until the later stop succeeds (#94, Q246).
+        // In flight: no `session.closed` until the later stop succeeds (#94).
         assert!(!x.events.list().contains(&"session.closed".to_owned()));
         x.events.hold(&[]);
         let outcome = stopping.await.unwrap();

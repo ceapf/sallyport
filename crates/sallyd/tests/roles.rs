@@ -232,7 +232,7 @@ fn nc_connect(host: &str, port: u16) -> String {
     format!("nc -w 3 {host} {port} </dev/null")
 }
 
-/// RT-NET-01's control (analogue, architect Q154): in workspace and harness, the same probe
+/// RT-NET-01's control (analogue): in workspace and harness, the same probe
 /// `connect` and the same `nc` form reach a listener on the container's own loopback (its own
 /// network namespace: nothing is bound on the host); in inference, which may open no IP socket,
 /// an `AF_UNIX` socket is created. Leaving `--network=none` out is forbidden by a hard rule.
@@ -493,7 +493,7 @@ async fn harness_control(x: &Lx, tag: &str, leave_out: LeaveOut<'_>) -> String {
     x.control(argv, leave_out).await
 }
 
-/// RT-FS-10's controls (#122, architect Q167), harness role only: every role's probe strings
+/// RT-FS-10's controls (#122), harness role only: every role's probe strings
 /// (`tried`) print `found` in a container with each broker path bound in at its host path and at
 /// the guest path its climb reaches; `control.sock` is found beside the role's sockets when the
 /// broker's socket directory is the source of `/run/sallyport`.
@@ -533,7 +533,7 @@ async fn fs10_controls(x: &Lx, boxes: &[Boxed], host: &[PathBuf], tried: &[Vec<S
     assert_eq!(line, "found", "control: {CONTROL_SOCK}");
 }
 
-/// RT-FS-10, the ENOENT half (#61 item 1; architect Q82): from every role, the broker's state is
+/// RT-FS-10, the ENOENT half (#61 item 1): from every role, the broker's state is
 /// out of reach. Each host path by its absolute path, under `/run/sallyport/../..`, and by the
 /// `..` chain that climbs from the role's host socket directory (mounted at `/run/sallyport`) to
 /// it, and `control.sock` beside the role's own sockets: all ENOENT. `/run/sallyport` itself is

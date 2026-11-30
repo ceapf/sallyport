@@ -85,7 +85,7 @@ fn an_entry_that_exits_at_once_refuses_the_launch() {
     });
 }
 
-/// Architect Q58: with no bundled image, a manifest without `runtime.image` is refused
+/// With no bundled image, a manifest without `runtime.image` is refused
 /// `no-default-image` before anything is reserved or created: one `sandbox.refuse`, no
 /// `sandbox.launch`, no directories, and the same writable mount launches next.
 #[test]
@@ -163,7 +163,7 @@ fn a_mount_swapped_during_init_is_a_mismatch() {
 /// every container to be started and probed, under a parallel test run, well before it.
 const BACKSTOP_STAND_IN: u64 = 30;
 
-/// RT-AG-16 (#92, architect Q60, Q196): with no `sallyd` at all, conmon ends a session's
+/// RT-AG-16 (#92): with no `sallyd` at all, conmon ends a session's
 /// workspace container at its `--timeout`, whether it runs or is frozen with `podman pause`
 /// (as the disk watchdog freezes one), and the `--rm` cleanup then removes it. The helper
 /// asserts the product argv carries exactly `runtime.timeout` + 300 s before a short stand-in
@@ -550,7 +550,7 @@ fn rt_fs_16_a_nested_host_mount_is_not_visible() {
             "NESTED-SECRET",
             "the nested mount exists"
         );
-        // Control (#122, architect Q156), asserted first: the same probe, in a container from
+        // Control (#122), asserted first: the same probe, in a container from
         // the same product argv with the granted bind made recursive, finds the canary.
         for mode in ["ro", "rw", "brokered"] {
             let v =
@@ -710,7 +710,7 @@ fn ps_padding_podman(at: &std::path::Path, real: &std::path::Path) -> PathBuf {
     })
 }
 
-/// #173 (architect Q295 (5)): a `podman ps` listing longer than `OUTPUT_CAP` is refused, never
+/// #173: a `podman ps` listing longer than `OUTPUT_CAP` is refused, never
 /// cut. Here the first 64 KiB end on a line boundary, so a cut listing parses and misses the
 /// orphan line past it; the sweep must fail instead, audit nothing, and name no byte of the
 /// listing.
@@ -775,7 +775,7 @@ fn create_out_of_band(name: &str, label: Option<&str>) {
     );
 }
 
-/// RT-AG-08b, architect Q61 (security review M4) and Q64: a session container of this
+/// RT-AG-08b (from a security review): a session container of this
 /// installation that appears after the startup sweep (a `podman create` a killed `sallyd` left
 /// running) is removed by the periodic sweep within one period, audited first, while a live
 /// session's container survives the same sweeps. Without the sweep it would hold mounts the

@@ -143,7 +143,7 @@ fn traced(x: &Lx, args: &[&str], store: &str, code: i32, stderr: &str) {
     assert!(inet.is_empty(), "podman {args:?} addressed an IP: {inet:?}");
 }
 
-/// RT-SUP-02's control (#122, architect Q157): the same trace and scan, with `--pull=never`
+/// RT-SUP-02's control (#122): the same trace and scan, with `--pull=never`
 /// replaced by `--pull=missing` against a registry on loopback port 1 (nothing listens there;
 /// nothing is bound), flag podman's connect, and every flagged line is loopback.
 fn the_scan_sees_a_pull(x: &Lx, image: &str) {

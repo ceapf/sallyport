@@ -1,4 +1,4 @@
-//! Driven sessions with real containers (architect Q117–Q122 on R3). Red-team rows: a driven
+//! Driven sessions with real containers. Red-team rows: a driven
 //! session serves no `agent.sock` or `llm.sock`; a driven call meets the same gate; no driven
 //! entry is the agent's; nothing of a drive follows `session.stop`.
 
@@ -247,13 +247,13 @@ const EARLY_WRITE: &str = "{\"tool_calls\":[{\"name\":\"fs_write\",\"arguments\"
 const LATE_WRITE: &str = "{\"tool_calls\":[{\"name\":\"fs_write\",\"arguments\":\
     {\"path\":\"/workspace/p/late.txt\",\"content_b64\":\"bGF0ZQ==\"}}]}\n";
 
-/// RT-DRV-03, the seal (#122, architect Q176): a driven `fs_write` whose `tool.run` append is
+/// RT-DRV-03, the seal (#122): a driven `fs_write` whose `tool.run` append is
 /// still running past the drain keeps one operation in flight. The step began before the stop,
 /// so `Seat::step`'s check cannot refuse it: only the seal holds it. The stop answers failed,
 /// `session.stop {in_flight: 1}` follows that `tool.run`, the file is untouched, and no entry of
 /// the session follows `session.stop`. The write's `tool.result` either lands before it, aborted,
 /// or is refused by the seal with an oplog line naming it (the order is a race once the append is
-/// released, as in RT-AG-15). Control (architect Q181): the script's first turn, stepped on the
+/// released, as in RT-AG-15). Control: the script's first turn, stepped on the
 /// same seat before anything is held, writes `early.txt` and the host sees it.
 #[test]
 fn rt_drv_03_a_driven_call_past_the_drain_writes_nothing_after_the_stop() {

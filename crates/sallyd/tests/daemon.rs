@@ -1,4 +1,4 @@
-//! Task 12 (architect Q42): the `sallyd` binary's startup, single instance and shutdown.
+//! Task 12: the `sallyd` binary's startup, single instance and shutdown.
 //!
 //! Each test runs the real binary with a private `$HOME`, `$XDG_*` directories and so a private,
 //! empty podman store: its `remove_orphans` never sees another test's (or the user's)
@@ -178,7 +178,7 @@ fn status_field(pid: u32, field: &str) -> String {
         .to_owned()
 }
 
-/// Q42: one `sallyd` per user. A second one exits non-zero naming the lock; the first keeps
+/// One `sallyd` per user. A second one exits non-zero naming the lock; the first keeps
 /// serving and stops cleanly on SIGTERM, closing `control.sock`.
 #[test]
 fn a_second_sallyd_exits_already_running() {
@@ -197,7 +197,7 @@ fn a_second_sallyd_exits_already_running() {
     assert!(!env.state().join("control.sock").exists());
 }
 
-/// RT-FS-15 through the CLI against the real daemon (architect Q79, Q81): a session's kept stage
+/// RT-FS-15 through the CLI against the real daemon: a session's kept stage
 /// (one stopped before this `sallyd` started) is listed through `control.sock` by the CLI's own
 /// code, its sandbox-chosen names escaped: the exact bytes `sally session changes` prints.
 /// Also the control socket's wiring in `serve`: the sessions directory, an unknown session,
@@ -283,7 +283,7 @@ fn rt_fs_15_a_kept_stage_is_listed_escaped_through_the_cli() {
     }
 }
 
-/// Security re-review S3, architect Q61/Q64: `serve` starts the periodic orphan sweep, at its
+/// From a security re-review: `serve` starts the periodic orphan sweep, at its
 /// production period, after it serves; and the installation id whose label the sweep matches is
 /// kept 0600 in this daemon's own (private) state directory. Control: the `crash.spawn` of the
 /// sweep in `serve`.
@@ -335,7 +335,7 @@ fn hangup_and_quit_stop_cleanly() {
     }
 }
 
-/// Q42 steps 1–5 and 8, on the running daemon: umask 077, no core dumps, not dumpable (the
+/// Startup steps 1–5 and 8, on the running daemon: umask 077, no core dumps, not dumpable (the
 /// entries under its `/proc/<pid>` belong to root; the directory itself keeps the task's owner),
 /// the locked directory 0700, and `control.sock` 0600, bound through `/proc/self/fd` although
 /// the process is not dumpable.
@@ -367,7 +367,7 @@ fn the_running_daemon_is_hardened() {
     assert!(child.finish().status.success());
 }
 
-/// Q42: a stale `control.sock` and stale session socket directories from a previous `sallyd`
+/// A stale `control.sock` and stale session socket directories from a previous `sallyd`
 /// are removed under the lock before the new socket is bound.
 #[test]
 fn stale_sockets_are_removed_at_startup() {
@@ -396,7 +396,7 @@ fn stale_sockets_are_removed_at_startup() {
     assert!(child.finish().status.success());
 }
 
-/// Q42 step 4: a runtime directory others can enter is refused, and nothing is bound.
+/// Startup step 4: a runtime directory others can enter is refused, and nothing is bound.
 #[test]
 fn a_loose_state_directory_refuses_start() {
     let env = Env::new();
@@ -518,7 +518,7 @@ fn rt_net_11_an_idle_sallyd_connects_nowhere() {
     // Control (analogue, #122): the trace shows sallyd's own socket() with its family decoded,
     // which the filter's first clause (any AF_INET/AF_INET6 socket fails) depends on.
     let socket = format!("{sallyd} socket(AF_UNIX");
-    // A finished call that returned a descriptor (architect Q190): an `<unfinished ...>` line has
+    // A finished call that returned a descriptor: an `<unfinished ...>` line has
     // no " = ", `= ?` and `= -1 …` do not start with a digit. A call split across lines resumes
     // on a line without this prefix, so it never counts: that fails the control, never passes it.
     let succeeded = |l: &str| {
@@ -533,7 +533,7 @@ fn rt_net_11_an_idle_sallyd_connects_nowhere() {
     assert!(bad.is_empty(), "outbound connects: {bad:#?}");
 }
 
-/// RT-SUP-04 (architect Q120): the variables Podman (or its libraries) may honour for
+/// RT-SUP-04: the variables Podman (or its libraries) may honour for
 /// configuration, storage, registries, auth and remote use, and the XDG variables. Coverage, not
 /// the defence: the defence is that podman's environment is an allowlist (`Podman::env` after
 /// `env_clear`), asserted as "envp equals the allowlist". Some may not be honoured by Podman
@@ -678,7 +678,7 @@ enum Dropped {
 }
 
 /// The reading of two back-to-back raw readings of a process picked by its executable `picked`
-/// that counts (architect Q390, Q394, #187): both whole, byte-identical, naming `picked`, with a
+/// that counts (#187): both whole, byte-identical, naming `picked`, with a
 /// non-empty argv. A process that exits during the reads gives none: a read opened before the
 /// exit returns 0 bytes `Ok`, but a later `exe` read fails, or the two readings differ. Nor does
 /// one caught inside `execve`
@@ -816,7 +816,7 @@ fn known_children(parent: i32, exes: &[&Path]) -> Vec<(i32, Result<Seen, Dropped
 }
 
 /// The pids in an `strace -f` trace that exec'd with their arguments unreadable (`execve(0x…`):
-/// the children of the non-dumpable `sallyd` (architect Q393). strace splits a call that another
+/// the children of the non-dumpable `sallyd`. strace splits a call that another
 /// process's event interrupts into `… <unfinished ...>` and `<pid> <... execve resumed>) = …`;
 /// such an exec counts unless it resumed with `= -1`, and one never resumed in the trace counts
 /// too (fail-closed). A resumed line counts only for a blind exec it finishes, so a split exec
@@ -947,16 +947,16 @@ fn user_podman(env: &Env) -> (PathBuf, PathBuf) {
     (bin, canary)
 }
 
-/// RT-SUP-04 (maintainer ruling 3, architect Q120): with every variable of [`HOSTILE_VARS`],
+/// RT-SUP-04: with every variable of [`HOSTILE_VARS`],
 /// `HOME` and `XDG_CONFIG_HOME` hostile in `sallyd`'s own environment, `sallyd` starts (a
 /// podman that read the hostile `containers.conf` would go remote and fail `remove_orphans`),
 /// and every podman it runs is the resolved trusted binary with exactly the allowlisted
 /// environment and no hostile value in its environment or argv. `PATH` is never consulted
-/// (R1, architect Q128): a user-owned `podman` first on it never runs, and every podman seen is
+/// (R1): a user-owned `podman` first on it never runs, and every podman seen is
 /// the system search's root-owned binary (this fails if `sallyd` looks at `PATH`).
 /// strace holds each new process for [`EXEC_HOLD_US`] after `execve` so `/proc/<pid>/environ`
 /// can be read. A reading counts only when it is stable and past `execve`, and every exec'd pid
-/// must have one (architect Q390, #187). The control: the same scan finds every hostile value
+/// must have one (#187). The control: the same scan finds every hostile value
 /// in `sallyd`'s own `execve`.
 #[test]
 fn rt_sup_04_hostile_variables_in_sallyd_s_environment_never_reach_podman() {
@@ -1048,13 +1048,13 @@ fn rt_sup_04_hostile_variables_in_sallyd_s_environment_never_reach_podman() {
         "rt_sup_04 observer: {diag}; execve lines split <unfinished (blind or readable): \
          {unfinished}"
     );
-    // R1 (architect Q128): checked first, so a `sallyd` that consults `PATH` fails here.
+    // R1: checked first, so a `sallyd` that consults `PATH` fails here.
     assert!(!canary.exists(), "the podman first on PATH was run");
     assert!(
         seen.values().any(|s| s.exe == podman),
         "no podman process was seen"
     );
-    // R1 (architect Q127): the runtime's `--version` at start, with `PATH` alone.
+    // R1: the runtime's `--version` at start, with `PATH` alone.
     assert!(
         seen.values().any(|s| s.exe == runtime),
         "the runtime's version probe was not seen; {diag}"
@@ -1152,7 +1152,7 @@ fn oplog_line<'a>(log: &'a str, level: &str, msg: &str) -> Option<&'a str> {
         .find(|l| l.contains(&format!(" {level} ")) && l.contains(&format!("\"{msg}\"")))
 }
 
-/// R1 (architect Q125, Q128): with no `sandbox.podman_path`, the start line names the root-owned
+/// R1: with no `sandbox.podman_path`, the start line names the root-owned
 /// podman the system search found, its version, the source `system`, and the runtime with its
 /// version; there is no warning.
 #[test]
@@ -1178,7 +1178,7 @@ fn the_daemon_records_the_system_podman_and_the_runtime_at_start() {
     assert!(!log.contains("podman runs only because"), "{log}");
 }
 
-/// R1 (architect Q125, Q128): a podman the user owns runs only when `sandbox.podman_path` names
+/// R1: a podman the user owns runs only when `sandbox.podman_path` names
 /// it, and the daemon says so: the start line names the setting as the source, and a warning
 /// says why the system search would not have accepted it.
 #[test]
@@ -1250,14 +1250,14 @@ fn load_test_image(env: &Env) -> String {
     format!("{name}@{}", digest.trim())
 }
 
-/// #99 (architect Q222): `serve` reads the secrets store `sally secrets` writes, at the path the
+/// #99: `serve` reads the secrets store `sally secrets` writes, at the path the
 /// CLI computes (`Paths::secrets_file`, here through the CLI's own `secrets::set` and `rm`),
 /// afresh at each `sessions.create`. With no store a grant is refused at validation; once the
 /// name is stored, the session starts and its egress writes the session CA files (with the old
 /// value-less source the launch was refused `secret-missing`: the control for the wiring);
 /// after `rm` the next create is refused again, and after another `set` it starts. No outbound
 /// connection: the session is created and stopped, nothing is dialled. The store is written
-/// in-process (architect Q236); that the `sally` binary writes it at this same path is
+/// in-process; that the `sally` binary writes it at this same path is
 /// sally-cli's `set_stores_under_xdg_config_home_when_it_is_set` (tests/secrets_argv.rs).
 #[test]
 fn the_daemon_validates_and_injects_from_the_store_the_cli_writes() {

@@ -1,11 +1,11 @@
-//! The per-user test locks (architect Q23) and the not-run list of `scripts/test-run.sh`
-//! (ruling 3, architect Q65). Moved out of `container.rs`, which re-exports them.
+//! The per-user test locks and the not-run list of `scripts/test-run.sh`.
+//! Moved out of `container.rs`, which re-exports them.
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 /// `<xdg>/sallyport-test`, created 0700. Panics unless both it and `xdg` are real directories
-/// owned by this user with no group or other access (architect Q23): the locks are shared by
+/// owned by this user with no group or other access: the locks are shared by
 /// every worktree of this user, so nobody else may plant or hold them.
 pub fn lock_dir_in(xdg: &Path) -> PathBuf {
     let private = |d: &Path| {
@@ -54,8 +54,8 @@ pub const DISK_FREE_WAIT: std::time::Duration = std::time::Duration::from_secs(2
 /// Those tests take it exclusively, before the I/O lock. Back-to-back mutation runs in both
 /// lanes can starve it (shared holders win over a polling exclusive one).
 ///
-/// Past [`DISK_FREE_WAIT`] the test has not run, which is not a failure (ruling 3, architect
-/// Q65): under `scripts/test-run.sh` it lists itself ([`record_not_run`]) and the caller returns
+/// Past [`DISK_FREE_WAIT`] the test has not run, which is not a failure:
+/// under `scripts/test-run.sh` it lists itself ([`record_not_run`]) and the caller returns
 /// at once (`None`); the wrapper re-runs it once at the end and exits 6 if it still cannot run.
 /// Outside the wrapper it panics naming the lock, as before. Never a hang.
 pub fn disk_free_lock(test: &str) -> Option<std::fs::File> {
@@ -75,7 +75,7 @@ pub fn disk_free_lock(test: &str) -> Option<std::fs::File> {
 /// Lists `test` as not run, for `scripts/test-run.sh` to re-run: one line `<package> <test
 /// binary> <test>` appended to `$SALLYPORT_TEST_NOT_RUN/list`. Honoured only under the wrapper
 /// (`SALLYPORT_TEST_RUN` set too); otherwise it panics with `why`. It also panics when the
-/// directory is not private or the line cannot be written (fail closed, Q65).
+/// directory is not private or the line cannot be written (fail closed).
 pub fn record_not_run(test: &str, why: &str) {
     let dir = std::env::var_os("SALLYPORT_TEST_RUN")
         .and(std::env::var_os("SALLYPORT_TEST_NOT_RUN"))
@@ -177,7 +177,7 @@ pub fn lock(name: &str, exclusive: bool) -> std::fs::File {
 /// (seen on CI: `podman rm` timing out on a process blocked in I/O). The lock is per user, so
 /// two worktrees share it. `flock` gives a waiting exclusive holder no priority: if two runs'
 /// shared holders ever starve a disk test, add a turnstile lock rather than a longer timeout
-/// (architect Q23 (6); not seen in the two-worktree proof).
+/// (not seen in the two-worktree proof).
 pub fn io_lock(exclusive: bool) -> std::fs::File {
     lock("container-io", exclusive)
 }

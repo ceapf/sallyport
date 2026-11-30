@@ -1,5 +1,5 @@
-//! RT-SUP-04 and the OCI config verifier on real containers (Task 14, #15; architect Q111,
-//! Q113, Q114): the config Podman 4.9.3 generates for each in-scope role passes, a config
+//! RT-SUP-04 and the OCI config verifier on real containers (Task 14, #15):
+//! the config Podman 4.9.3 generates for each in-scope role passes, a config
 //! altered after `podman init` is refused before `start`, and hostile podman configuration in
 //! every location podman consults never reaches a container.
 //!
@@ -185,7 +185,7 @@ fn verb_of(line: &str) -> &str {
 
 /// [`wrapper`] that, after a successful `init` of a container whose name starts with `prefix`,
 /// adds a capability to the config podman generated: the window between create and start
-/// (architect Q114; Q132: the harness case alters only the harness).
+/// (the harness case alters only the harness).
 fn altering_podman(at: &Path, real: &Path, prefix: &str) -> PathBuf {
     let r = real.display();
     wrapper(
@@ -203,7 +203,7 @@ fn altering_podman(at: &Path, real: &Path, prefix: &str) -> PathBuf {
     )
 }
 
-/// Q132, one helper for every role: the podman calls logged from line `from` on (one launch of
+/// One helper for every role: the podman calls logged from line `from` on (one launch of
 /// `container`) all ran with the private `HOME`; the mount-link probe was created and inited
 /// once (its `init` with exactly the empty mounts file), never started, and removed before the
 /// real `create`; the container had exactly one `create`, one `init` and one `start`; its `init`
@@ -646,7 +646,7 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
     });
 }
 
-/// RT-SUP-04, #123, Q132 phase 2: a harness whose config is altered between `init` and
+/// RT-SUP-04, #123, phase 2: a harness whose config is altered between `init` and
 /// `start` is refused `config-mismatch` and never started; the workspace beside it was not
 /// altered and still runs.
 #[test]
@@ -689,7 +689,7 @@ fn rt_sup_04_a_harness_config_altered_between_create_and_start_is_refused() {
     });
 }
 
-/// RT-SUP-04, #123, Q132 phase 2: an inference config altered between `init` and `start` is
+/// RT-SUP-04, #123, phase 2: an inference config altered between `init` and `start` is
 /// refused `config-mismatch`, never started, and the instance's directories are gone.
 #[test]
 fn rt_sup_04_an_inference_config_altered_between_create_and_start_is_refused() {
@@ -819,7 +819,7 @@ fn rt_sup_05_a_removed_container_leaves_no_image_volume() {
 }
 
 /// Every location podman consults for configuration, under a test `HOME` given to hermetic
-/// podman (architect Q113: never the maintainer's real directory, which the other lane's and
+/// podman (never the maintainer's real directory, which the other lane's and
 /// the user's own podman read too). Returns the paths a leak would show.
 struct Hostile {
     home: PathBuf,
@@ -908,12 +908,12 @@ fn hostile_home() -> Hostile {
 /// never ran. `CONTAINERS_CONF` replaces the user's files, `XDG_CONFIG_HOME` is Sallyport's own
 /// empty directory, and podman's environment is an allowlist (`env_clear`;
 /// `podman.rs::the_environment_is_an_allowlist`), so the same variables in `sallyd`'s own
-/// environment cannot point podman at these files either (architect Q113: no `set_var`).
+/// environment cannot point podman at these files either (no `set_var`).
 ///
 /// This test is defence in depth, not the control of each defence: with any one of the private
 /// `HOME`, `CONTAINERS_CONF`, `XDG_CONFIG_HOME`, `env_clear` or the verifier removed it still
 /// passes, the others keeping the files out; only the exact `init`/`start` argv lines fail it.
-/// Each defence's own failing test (architect Q121): the flag,
+/// Each defence's own failing test: the flag,
 /// `rt_sup_04_the_empty_mounts_file_on_init_keeps_every_mounts_conf_out`; the private `HOME`,
 /// `rt_sup_04_the_private_home_keeps_the_user_mounts_conf_out`; the environment, the daemon
 /// test's exact envp; the verifier, (i) and the altered-config test. The probe's control is
@@ -980,7 +980,7 @@ fn assert_probe_clean(out: &str) {
     assert!(!out.contains("LEAK") && !out.contains("canary"), "{out}");
 }
 
-/// One raw case (architect Q121): the product-built harness argv created by hermetic podman,
+/// One raw case: the product-built harness argv created by hermetic podman,
 /// then `init` and `start` by raw podman with the hermetic environment, differing only in
 /// `HOME` (`home`) and in the empty mounts file on both calls (`flag`). `init` runs under
 /// strace (file syscalls; `-b execve` lets conmon go). The container id, the probe's output,
@@ -1067,7 +1067,7 @@ fn mounts_conf_paths(trace: &str) -> Vec<&str> {
         .collect()
 }
 
-/// (i) The control (maintainer ruling 5): with the defences off (a hostile `HOME`, no flag on
+/// (i) The control: with the defences off (a hostile `HOME`, no flag on
 /// `init`), the same probe finds the canary, and the verifier refuses the config podman wrote.
 #[test]
 fn rt_sup_04_the_probe_finds_the_canary_when_init_reads_a_hostile_home() {
