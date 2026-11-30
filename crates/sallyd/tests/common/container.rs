@@ -491,6 +491,10 @@ pub struct Lx {
     pub xdg: PathBuf,
     /// The fake network side of every session's egress listener.
     pub egress: Arc<super::egress::FakeEgress>,
+    /// The launcher's egress starter: [`Self::egress`], and a switch that makes the next start
+    /// panic on the launch task.
+    #[allow(dead_code)] // Only the unwound-launch tests switch it on.
+    pub starter: Arc<super::egress::Starter>,
     /// The launcher's live secrets, and the last redactor they swapped in. The test sink
     /// ([`Events`]) never applies it, so no red-team row is passed by a redaction it does not
     /// name.
@@ -671,6 +675,7 @@ impl Lx {
         let podman = Podman::setup(bin, &runtime, &state, &host).unwrap();
         let events = Arc::new(Events::default());
         let egress = super::egress::fake_egress(&f.root);
+        let starter = super::egress::Starter::over(Arc::clone(&egress));
         let redacted = Arc::new(Swapped::default());
         let oplog_lines = super::Lines::default();
         let oplog = sallyd::oplog::Oplog::new(oplog_lines.clone());
@@ -694,7 +699,7 @@ impl Lx {
             audit: events.clone(),
             limits: ScanLimits::default(),
             disk_floor: floor,
-            egress: egress.clone(),
+            egress: starter.clone(),
             redactors: Arc::clone(&redactors),
             // The same readable oplog as the redactors' second target, so a test reads the
             // launcher's lines too (`session.closed` not audited, for one).
@@ -713,6 +718,7 @@ impl Lx {
             events,
             xdg,
             egress,
+            starter,
             redactors,
             redacted,
             oplog,

@@ -289,8 +289,111 @@ impl HostAddrs for Owned {
     }
 }
 
-/// The starter the fixtures hand the launcher.
+/// The fake network side every fixture's starter ([`Starter`]) runs.
 pub type FakeEgress = Egress<Names, Upstream, Owned>;
+
+/// The starter the fixtures hand the launcher: the fake, a switch that makes the next `start`
+/// panic, and a park for the next `prepare`. `start` runs on the launch task itself (not off
+/// the runtime), so the panic unwinds that task before `podman create`, as a bug there would;
+/// `prepare` runs off the runtime, so a parked one holds the launch without holding the
+/// runtime's thread.
+pub struct Starter {
+    /// What every call goes to while the switch is off.
+    pub fake: Arc<FakeEgress>,
+    /// Set: the next `start` runs this, then panics.
+    panic_next: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Set: the next `prepare` says so on the first, then waits on the second.
+    park: Mutex<Option<Park>>,
+}
+
+/// A parked `prepare`'s two ends: it says so on the first, then waits on the second.
+type Park = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// The text the switched `start` panics with.
+#[allow(dead_code)] // Only the unwound-launch tests switch it on.
+pub const START_PANIC: &str = "test: the egress start panics on the launch task";
+
+/// The longest a parked `prepare` waits, and a test waits for one to park.
+const PREPARE_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A `prepare` parked by [`Starter::park_next_prepare`]. Dropped, it lets the `prepare` go on.
+#[allow(dead_code)] // Only the unwound-launch tests park.
+pub struct Parked {
+    reached: tokio::sync::oneshot::Receiver<()>,
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+#[allow(dead_code)] // Only the unwound-launch tests park.
+impl Parked {
+    /// Waits, within a bound, until the `prepare` is parked.
+    pub async fn reached(&mut self) {
+        tokio::time::timeout(PREPARE_BOUND, &mut self.reached)
+            .await
+            .expect("the prepare never parked")
+            .expect("the starter dropped the park");
+    }
+}
+
+impl Starter {
+    /// Over `fake`, nothing switched or parked.
+    pub fn over(fake: Arc<FakeEgress>) -> Arc<Self> {
+        Arc::new(Self {
+            fake,
+            panic_next: Mutex::new(None),
+            park: Mutex::new(None),
+        })
+    }
+
+    /// The next `start` runs `before`, then panics with [`START_PANIC`]; later ones run the
+    /// fake again.
+    #[allow(dead_code)] // Only the unwound-launch tests switch it on.
+    pub fn panic_next_start(&self, before: impl FnOnce() + Send + 'static) {
+        *self.panic_next.lock().unwrap() = Some(Box::new(before));
+    }
+
+    /// The next `prepare` parks until the returned [`Parked`] is dropped (or a bound passes).
+    #[allow(dead_code)] // Only the unwound-launch tests park.
+    pub fn park_next_prepare(&self) -> Parked {
+        let (said, reached) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *self.park.lock().unwrap() = Some((said, wait));
+        Parked {
+            reached,
+            _release: release,
+        }
+    }
+}
+
+impl sallyd::egress::net::EgressStarter for Starter {
+    fn prepare(
+        &self,
+        dir: &Path,
+        s: sallyd::egress::net::SessionEgress,
+    ) -> Result<sallyd::egress::net::SessionEgress, sallyd::egress::net::EgressError> {
+        let park = self.park.lock().unwrap().take();
+        if let Some((said, wait)) = park {
+            let _ = said.send(());
+            let _ = wait.recv_timeout(PREPARE_BOUND);
+        }
+        self.fake.prepare(dir, s)
+    }
+
+    fn start(
+        &self,
+        sock: &Path,
+        s: sallyd::egress::net::SessionEgress,
+    ) -> io::Result<sallyd::egress::net::EgressHandle> {
+        let switched = self.panic_next.lock().unwrap().take();
+        if let Some(before) = switched {
+            before();
+            panic!("{START_PANIC}");
+        }
+        self.fake.start(sock, s)
+    }
+}
 
 /// The secrets the fixtures' store holds (the names the test manifests grant).
 pub const STORED: [&str; 4] = ["GITHUB_TOKEN", "MOCK3_TOKEN", "GIT_TOKEN", "HOST_TOKEN"];

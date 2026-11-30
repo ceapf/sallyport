@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sallyd::sandbox::{CLEANUP_TRIES, CleanupSchedule, LaunchError, Sweep};
@@ -641,5 +642,163 @@ fn a_failed_orphan_removal_is_audited_and_the_sweep_goes_on() {
             .unwrap();
         assert_eq!(removed, std::slice::from_ref(&stuck));
         assert!(!exists(&stuck));
+    });
+}
+
+/// What the launcher's check that a started container runs asks `inspect` for.
+const RUNNING_FORMAT: &str = "{{.State.Running}} {{.State.Pid}}";
+
+/// A podman whose `inspect` for [`RUNNING_FORMAT`] (the check right after `start`) fails while
+/// `<at>/inspect-fails` exists, after writing what the real one answered to `<at>/state`.
+fn running_check_failing_podman(at: &Path, real: &Path) -> PathBuf {
+    wrap_podman(at, real, |at, real| {
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = inspect ] && [ \"$3\" = '{RUNNING_FORMAT}' ] \
+             && [ -e '{at}/inspect-fails' ]; then\n\
+             '{real}' \"$@\" > '{at}/state' 2>&1\n\
+             echo 'inspect refused by the test' >&2; exit 125\n\
+             fi\n\
+             exec '{real}' \"$@\"\n"
+        )
+    })
+}
+
+/// The failed-launch cleanup removes a container that is still running: the launch fails at
+/// the check right after `start` (its `inspect` refused), and the cleanup removes the
+/// container, writes `sandbox.refuse` with cleanup "removed" and frees the claim. Control: the
+/// real `inspect` at that moment answered that the container runs. With the guard's unit tests
+/// (a task that panics hands its container's name over) this is the after-create half of
+/// RT-AG-08b's unwound-launch leg: no test panics the real launch task between `create` and
+/// its handle.
+#[test]
+fn a_failed_launch_removes_its_container_while_it_runs() {
+    let (dir, _gone) = wrapper_dir("running");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| running_check_failing_podman(&dir, real));
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let req = x.request(&v, "running");
+        let name = format!("sp-ws-{}", req.paths.id().as_str());
+        std::fs::write(dir.join("inspect-fails"), b"").unwrap();
+        let e = x.launcher.launch_workspace(req).await.unwrap_err();
+        assert!(matches!(e, LaunchError::NotRunning(_)), "{e}");
+        let state = std::fs::read_to_string(dir.join("state")).unwrap();
+        assert!(
+            state.starts_with("true "),
+            "control: not running: {state:?}"
+        );
+        let refuse = x.events.args("sandbox.refuse").unwrap();
+        assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+        assert!(!exists(&name), "the running container was kept");
+        assert!(x.launcher.unconfirmed_containers().is_empty());
+        std::fs::remove_file(dir.join("inspect-fails")).unwrap();
+        let r = x.launch(&v, "after").await;
+        let r = r.unwrap_or_else(|e| panic!("the claim is still held: {e}"));
+        x.stop(r).await;
+        x.assert_no_crash();
+    });
+}
+
+/// RT-AG-08b, issue 113's remainder: a launch task that unwinds after its claim and before its
+/// handle exists (here the egress start panics on the task, after the session's directories
+/// and forms, before the mount-link probe and `podman create`) leaves nothing held. Controls
+/// first, through the same probes: while the launch is parked in the egress `prepare`, the
+/// same folder is refused `overlap` and the session's directories exist; just before the
+/// panic, the forms are registered. Then the caller gets `Lost`; the launcher's guard logs the
+/// panic and hands what the launch made to the failed-launch cleanup, which writes
+/// `sandbox.refuse` (Lost's reason and detail, cleanup "removed"), removes the directories,
+/// frees the claim and releases the forms; nothing is left among the unconfirmed containers,
+/// and no task the launcher spawned panicked. Hand check: with the guard's hand-off removed
+/// the refusal never comes.
+#[test]
+fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let body = format!(
+            "{}{FORMS}",
+            mounts(&[mount("~/code/myproject", "/workspace/p", "rw")])
+        );
+        let v = x.f.load(&body);
+        let req = x.request(&v, "unwound");
+        let paths = req.paths.clone();
+        let id = paths.id().as_str().to_owned();
+        let at_panic = Arc::new(std::sync::Mutex::new(None));
+        let (seen, redactors) = (Arc::clone(&at_panic), Arc::clone(&x.redactors));
+        x.starter.panic_next_start(move || {
+            *seen.lock().unwrap() = Some(redactors.sessions());
+        });
+        let mut parked = x.starter.park_next_prepare();
+        let launcher = Arc::clone(&x.launcher);
+        let launch = tokio::spawn(async move { launcher.launch_workspace(req).await });
+
+        parked.reached().await;
+        let e = x.launch(&v, "while-held").await.unwrap_err();
+        assert!(
+            matches!(e, LaunchError::Overlap(_)),
+            "control: the folder is not held: {e}"
+        );
+        for d in paths.created_dirs() {
+            assert!(d.exists(), "control: {} not made", d.display());
+        }
+        drop(parked);
+        let e = launch.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&e, LaunchError::Lost(s) if s.as_str() == id),
+            "{e}"
+        );
+        let registered = at_panic.lock().unwrap().clone();
+        assert_eq!(
+            registered.as_deref(),
+            Some(std::slice::from_ref(&id)),
+            "control: the forms at the panic"
+        );
+
+        let refusals = || {
+            x.events
+                .list()
+                .iter()
+                .filter(|e| *e == "sandbox.refuse")
+                .count()
+        };
+        until(&x, "the unwound launch's sandbox.refuse", || {
+            refusals() == 2
+        })
+        .await;
+        let refuse = x.events.args("sandbox.refuse").unwrap();
+        assert_eq!(refuse["role"], "workspace", "{refuse}");
+        assert_eq!(refuse["reason"], "start-failed", "{refuse}");
+        assert_eq!(
+            refuse["detail"], "the launch task ended without a result",
+            "{refuse}"
+        );
+        assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+        let debug = x.events.debug();
+        let last = debug
+            .iter()
+            .rfind(|d| d.contains("\"sandbox.refuse\""))
+            .unwrap();
+        assert!(last.contains(&format!("\"{id}\"")), "{last}");
+        assert!(last.contains("decision: Some(\"deny\")"), "{last}");
+        until(&x, "the forms released", || {
+            x.redactors.sessions().is_empty()
+        })
+        .await;
+        for d in paths.created_dirs() {
+            assert!(!d.exists(), "{} kept", d.display());
+        }
+        assert!(x.launcher.unconfirmed_containers().is_empty());
+        let log = x.oplog_lines.text();
+        let line: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("a launch task panicked before its handle was built"))
+            .collect();
+        assert_eq!(line.len(), 1, "{log}");
+        assert!(line[0].contains(&id), "{log}");
+        x.assert_no_crash();
+
+        let r = x.launch(&v, "after").await;
+        let r = r.unwrap_or_else(|e| panic!("the unwound launch still holds its claim: {e}"));
+        x.stop(r).await;
     });
 }
