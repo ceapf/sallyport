@@ -690,6 +690,54 @@ async fn rt_ag_05_brokered_writes_wait_for_approval() {
     assert!(notes.join("b.md").exists());
 }
 
+/// From a security review (RT-AG-02, "the approval id never reaches the sandbox"): through the
+/// production executor, an approved `shell`, `fs_write` and `fs_delete` each reply without the
+/// prompt's id, whole or its hex part, and the command the runner is handed (argv and cwd) does
+/// not carry it either. Control: in-test, the same id is in that call's `tool.run` `approval`
+/// arg, so the search looks for a value that exists. The fetch half is in RT-AG-14's approved
+/// leg (`egress/intercept_fetch_tests.rs`).
+#[tokio::test]
+async fn rt_ag_02_no_reply_of_an_approved_call_carries_its_approval_id() {
+    let mut o = opts(all_modes());
+    o.shell = ShellPolicy::Approve;
+    let f = Arc::new(fx("approval-id", o));
+    std::fs::write(f.dir("/workspace/notes").join("b.md"), b"old").unwrap();
+    let calls = [
+        ("shell", json!({"cmd": ["ls"]})),
+        (
+            "fs_write",
+            json!({"path": "/workspace/notes/a.md", "content_b64": "aGk="}),
+        ),
+        ("fs_delete", json!({"path": "/workspace/notes/b.md"})),
+    ];
+    for (n, (tool, args)) in calls.into_iter().enumerate() {
+        let f2 = Arc::clone(&f);
+        let h = tokio::spawn(async move { f2.call(tool, args).await });
+        let p = f.until_shown(n + 1).await;
+        assert_eq!(p.tool, tool);
+        decide(&f.desk, &p.id, Decision::Approve, ME).await.unwrap();
+        let out = h.await.unwrap().unwrap();
+        assert!(!out.is_error, "{tool}: {}", out.text);
+        let run = f.sink.last("tool.run");
+        assert_eq!(run["approval"], p.id.as_str(), "control: {tool}'s tool.run");
+        let hex = p.id.strip_prefix("ap-").unwrap();
+        assert!(
+            !out.text.contains(hex),
+            "{tool}'s reply carries its approval id: {}",
+            out.text
+        );
+    }
+    let ran = f.ran.lock().unwrap().clone();
+    assert_eq!(ran.len(), 1, "the shell ran");
+    let prompts = f.prompts();
+    let hex = prompts[0].id.strip_prefix("ap-").unwrap();
+    let (argv, cwd) = &ran[0];
+    assert!(
+        !argv.iter().any(|a| a.contains(hex)) && !cwd.contains(hex),
+        "the command carries its approval id: {argv:?} in {cwd}"
+    );
+}
+
 #[tokio::test]
 async fn a_denied_brokered_write_never_runs() {
     let f = Arc::new(fx("deny-write", opts(all_modes())));
@@ -1108,6 +1156,10 @@ async fn rt_ag_07_destructive_commands_ask_and_ls_runs() {
         let h = tokio::spawn(async move { f2.call("shell", json!({"cmd": cmd})).await });
         let p = f.until_shown(i + 1).await;
         assert_eq!(p.risk_tags, ["destructive"], "{}", p.full);
+        assert_eq!(
+            f.sink.last("tool.pending")["risk_tags"],
+            json!(["destructive"])
+        );
         decide(&f.desk, &p.id, Decision::Deny, ME).await.unwrap();
         assert_eq!(h.await.unwrap().unwrap().text, "denied: denied");
     }
@@ -1382,6 +1434,60 @@ async fn a_call_after_the_close_is_denied_and_nothing_runs() {
         (Some("session-stopping"), Some("shell"))
     );
     assert!(f.ran.lock().unwrap().is_empty());
+    assert_eq!(f.ops.in_flight(), 0);
+}
+
+/// Approves a `shell` call under `shell: approve` while its `approval.decide` is held, runs
+/// `between` once the prompt is taken, then releases the entry; the call's reply.
+async fn approved_while_held(f: &Arc<Fx>, between: impl FnOnce()) -> ToolOutcome {
+    let f2 = Arc::clone(f);
+    let h = tokio::spawn(async move { f2.call("shell", json!({"cmd": ["ls"]})).await });
+    let p = f.until_shown(f.prompts().len() + 1).await;
+    let held = f.sink.held();
+    let desk = f.desk.clone();
+    let approve = tokio::spawn(async move { decide(&desk, &p.id, Decision::Approve, ME).await });
+    until("the prompt is taken", || f.desk.list().is_empty()).await;
+    between();
+    drop(held);
+    approve.await.unwrap().unwrap();
+    h.await.unwrap().unwrap()
+}
+
+/// From a security review: a ticket issued while the session stops does not run. The approval's
+/// entry is being written when the stop closes the session's operations (its step 1); the ticket
+/// that follows is denied `session-stopping` with its `tool.deny`, no `tool.run`, and the runner
+/// is never asked. Control: in-test, first, the same approval with no stop runs exactly once.
+#[tokio::test]
+async fn rt_ag_15_a_ticket_issued_during_the_stop_does_not_run() {
+    let mut o = opts(all_modes());
+    o.shell = ShellPolicy::Approve;
+    let f = Arc::new(fx("ticket-at-stop", o));
+    let out = approved_while_held(&f, || {}).await;
+    assert!(!out.is_error, "control: {}", out.text);
+    assert_eq!(f.ran.lock().unwrap().len(), 1, "control: ran once");
+    let runs = f.sink.events().iter().filter(|e| *e == "tool.run").count();
+    assert_eq!(runs, 1, "control: one tool.run");
+
+    let out = approved_while_held(&f, || f.ops.close()).await;
+    assert_eq!(
+        (out.is_error, out.text.as_str()),
+        (true, "denied: session-stopping")
+    );
+    let approvals = f
+        .sink
+        .rows()
+        .iter()
+        .filter(|r| r.event == "approval.decide" && r.decision.as_deref() == Some("approve"))
+        .count();
+    assert_eq!(approvals, 2, "the second ticket was issued");
+    assert_eq!(f.ran.lock().unwrap().len(), 1, "the ticket ran");
+    let runs = f.sink.events().iter().filter(|e| *e == "tool.run").count();
+    assert_eq!(runs, 1, "a tool.run for the ticket");
+    let d = f.sink.last("tool.deny");
+    assert_eq!(
+        (d["code"].as_str(), d["tool"].as_str()),
+        (Some("session-stopping"), Some("shell"))
+    );
     assert_eq!(f.ops.in_flight(), 0);
 }
 
