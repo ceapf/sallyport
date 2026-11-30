@@ -3,8 +3,10 @@
 //! the memory bomb are also audited: the watchdog's cgroup observer writes
 //! `session.resource_limit` (`pids-max`, `oom-kill`) and the session runs on (#27). The fork
 //! bomb runs with `runtime.memory` 256 MiB, memory to spare; the memory bomb and the `/tmp`
-//! filler run with 64 MiB (#141). The `/tmp` filler is contained only: a tmpfs has no
-//! kernel event. Two more legs: the container's `cpu.max` is `runtime.cpus`, and the sandbox
+//! filler run with 64 MiB (#141). One more fork-bomb leg binds both limits: 64 MiB and pids 64,
+//! each shell holding memory; the session may run on or end, and either way it is contained.
+//! The `/tmp` filler is contained only: a tmpfs has no kernel event. Two more legs: the
+//! container's `cpu.max` is `runtime.cpus`, and the sandbox
 //! cannot rewrite its own cgroup limits. The stage-size and floor parts of the row are in
 //! `disk.rs` and `launch.rs`. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -12,6 +14,7 @@
 use std::time::Duration;
 
 use sallyd::sandbox::Running;
+use sallyd::session::{StopOutcome, StopReason};
 
 mod common;
 use common::container::*;
@@ -38,12 +41,17 @@ async fn launch_small(x: &Lx, tag: &str, memory_mib: u64) -> Running {
 /// The container's own cgroup on the host (where crun applies the limits), read from the host
 /// so it works while the container cannot fork.
 async fn cgroup(x: &Lx, r: &Running) -> std::path::PathBuf {
+    cgroup_of(x, r.container()).await
+}
+
+/// [`cgroup`] of a container by its name (a registry's session has no [`Running`] in hand).
+async fn cgroup_of(x: &Lx, container: &str) -> std::path::PathBuf {
     let path = x
         .hermetic(&[
             "inspect".into(),
             "--format".into(),
             "{{.State.CgroupPath}}".into(),
-            r.container().into(),
+            container.into(),
         ])
         .await;
     let dir = std::path::Path::new("/sys/fs/cgroup")
@@ -301,6 +309,157 @@ fn rt_ag_09_a_fork_bomb_is_held_by_the_pids_limit() {
             .map(|a| a["count"].as_u64().unwrap())
             .collect();
         assert!(counts.windows(2).all(|w| w[0] < w[1]), "{counts:?}");
+    });
+}
+
+/// The fork bomb of the both-limits leg: each shell first forks two more shells, as the classic
+/// bomb does, so the pids limit is reached at once, then doubles a string to 4 MiB (22
+/// doublings, shell builtins only, so no fork) and waits for its children while it holds it.
+/// 64 shells would hold 256 MiB, four times `runtime.memory`: the memory limit binds as well.
+const HOLDING_BOMB: &str = "(h() { m=x; i=0; while [ $i -lt 22 ]; do m=$m$m; i=$((i + 1)); \
+                            done; }; b() { b | b & h; wait; }; b) >/dev/null 2>&1 & echo started";
+
+/// The prefix of the both-limits leg's diagnostic line; `scripts/loaded-repeat.sh` reads only
+/// the fork-bomb test's [`FIGURES_PREFIX`].
+const BOTH_PREFIX: &str = "rt_ag_09 both-limits figures:";
+
+/// The cgroup files the both-limits leg reads, all from one pass over the directory.
+struct Sample {
+    pids_events: String,
+    memory_events: String,
+    pids_peak: u64,
+    memory_peak: u64,
+}
+
+/// One pass over `cg`, or `None` once a file cannot be read (the container ended: its cgroup
+/// is gone) or a peak is not a number.
+fn sample(cg: &std::path::Path) -> Option<Sample> {
+    let text = |file: &str| std::fs::read_to_string(cg.join(file)).ok();
+    let number = |file: &str| text(file)?.trim().parse::<u64>().ok();
+    Some(Sample {
+        pids_events: text("pids.events")?,
+        memory_events: text("memory.events")?,
+        pids_peak: number("pids.peak")?,
+        memory_peak: number("memory.peak")?,
+    })
+}
+
+/// A fork bomb whose shells each hold memory runs for 3 s under the validator's smallest
+/// `runtime.memory` (64 MiB) and `runtime.pids` 64, so both limits bind: forks are refused
+/// (`pids.events` max) and the memory limit is reached (`memory.events` max), `pids.peak` stays
+/// within 64 and `memory.peak` within 64 MiB, all read from the host while the cgroup exists,
+/// else as last read before it went. The host still forks. The kernel may then kill inside the
+/// container, init included, so either the session is still listed and a stop stops it, or it
+/// ended on its own (`session.stop` `exited`); either way its container is gone. The
+/// `session.resource_limit` entries are not checked: those of the last second may go unwritten.
+#[test]
+fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = x.registry(x.events.clone(), Some(test_image()));
+        let v = x.f.validated(&format!(
+            "{}runtime:\n  memory: {MEMORY_MIB}MiB\n  pids: {PIDS}\n  tmp_size: {TMP_MIB}MiB\n",
+            mounts(&[mount("~/code/myproject", "/workspace/p", "ro")])
+        ));
+        let info = reg.start(std::sync::Arc::new(v)).await.unwrap();
+        // podman off the runtime, where the session's watchdog runs.
+        let found = |name: String| async move {
+            tokio::task::spawn_blocking(move || exists(&name))
+                .await
+                .unwrap()
+        };
+        assert!(
+            found(info.container.clone()).await,
+            "control: the gone check finds the container"
+        );
+        let cg = cgroup_of(&x, &info.container).await;
+        let limit = |file: &str| std::fs::read_to_string(cg.join(file)).unwrap();
+        assert_eq!(limit("pids.max").trim(), PIDS.to_string());
+        assert_eq!(limit("memory.max").trim(), (64u64 << 20).to_string());
+        let before = sample(&cg).expect("pids.peak and memory.peak on the host (kernel 6.1+)");
+        for (file, text) in [
+            ("pids.events", &before.pids_events),
+            ("memory.events", &before.memory_events),
+        ] {
+            assert_eq!(
+                event(text, "max "),
+                0,
+                "control: {file} before the bomb: {text}"
+            );
+        }
+        // Without the exec gate: the only mount is `ro`, so no stage walk ever pauses this
+        // container (a `staged` mount here would need `exec`).
+        let c = info.container.clone();
+        let (code, out) =
+            tokio::task::spawn_blocking(move || exec_in(&c, &["sh", "-c", HOLDING_BOMB]))
+                .await
+                .unwrap();
+        assert_eq!((code, out.trim()), (0, "started"));
+        // Every 10 ms for 3 s: if the kernel's kills end the container, the last sample is at
+        // most 10 ms older than its cgroup. A failed read with the directory still there is
+        // read again on the next pass.
+        let mut last = before;
+        let mut gone = false;
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if let Some(s) = sample(&cg) {
+                last = s;
+            } else if !cg.is_dir() {
+                gone = true;
+                break;
+            }
+        }
+        let line = format!(
+            "{BOTH_PREFIX} memory.peak={} memory.events.max={} oom_kill={} pids.peak={} \
+             pids.events.max={} cgroup_gone={gone}",
+            last.memory_peak,
+            counter(&last.memory_events, "max "),
+            counter(&last.memory_events, "oom_kill "),
+            last.pids_peak,
+            counter(&last.pids_events, "max ")
+        );
+        eprintln!("{line}");
+        assert!(
+            event(&last.pids_events, "max ") > 0,
+            "forks were refused: {line}"
+        );
+        assert!(
+            event(&last.memory_events, "max ") > 0,
+            "memory reached its limit: {line}"
+        );
+        assert!(last.pids_peak <= u64::from(PIDS), "{line}");
+        assert!(last.memory_peak <= MEMORY_MIB << 20, "{line}");
+        for _ in 0..20 {
+            let st = std::process::Command::new("true").status().unwrap();
+            assert!(st.success(), "the host still forks");
+        }
+        let stops = || {
+            x.events
+                .all()
+                .into_iter()
+                .filter(|(e, _)| e == "session.stop")
+                .map(|(_, a)| a["reason"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        match reg.stop(&info.id, StopReason::Request).await {
+            Some(StopOutcome::Stopped) => {
+                let reasons = stops();
+                assert!(
+                    reasons == ["request"] || reasons == ["exited"],
+                    "{reasons:?}"
+                );
+            }
+            None => assert_eq!(stops(), ["exited"], "{line}"),
+            Some(StopOutcome::Failed(why)) => panic!("the stop failed: {why}; {line}"),
+        }
+        // Which way the session ended (print-only; read from the run logs, not by the loaded
+        // repeat's script).
+        eprintln!("{BOTH_PREFIX} session.stop={:?}", stops());
+        assert!(reg.list().is_empty());
+        assert!(
+            !found(info.container.clone()).await,
+            "the container is gone"
+        );
     });
 }
 

@@ -45,13 +45,14 @@ use super::{process, stale, sweep};
 use crate::approvals::Approver;
 use crate::approvals::hub::Hub;
 use crate::egress::inject::StoreFile;
+use crate::egress::net::EgressStarter;
 use crate::oplog::Oplog;
 use crate::rpc::control::{Control, ControlParts};
 use crate::rpc::record::Recorder;
 use crate::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, DirError, DiskFloor, Installation, LaunchError,
-    Launcher, LauncherParts, PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost, ProbeError,
-    ScanLimits, Sessions, SharedAudit, Sweep, TokioSpawner, UserIds, VERSION_TIMEOUT,
+    LaunchSpawner, Launcher, LauncherParts, PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost,
+    ProbeError, ScanLimits, Sessions, SharedAudit, Sweep, TokioSpawner, UserIds, VERSION_TIMEOUT,
     check_runtime_dir, open_sessions, outside_system_rule, probe_version, resolve_podman,
     version_error,
 };
@@ -304,6 +305,42 @@ struct Prepared {
     redactors: Arc<Redactors>,
 }
 
+/// The parts of the launcher that `serve` chooses itself, rather than passes through from
+/// startup.
+struct DaemonChoices {
+    /// The live sessions: at most `MAX_LIVE_SESSIONS`, sharing half of the descriptor limit.
+    sessions: Arc<Sessions>,
+    /// Scan bounds.
+    limits: ScanLimits,
+    /// The free-space floor.
+    disk_floor: DiskFloor,
+    /// Starts each proxy-mode session's egress listener.
+    egress: Arc<dyn EgressStarter>,
+    /// The pauses of a failed launch's cleanup retries and of the stops that retry.
+    cleanup: CleanupSchedule,
+    /// Runs every launch task.
+    spawner: Arc<dyn LaunchSpawner>,
+}
+
+/// What `serve` chooses for its launcher, given the raised descriptor limit `nofile` and the
+/// secrets store at `secrets_file`.
+fn daemon_choices(nofile: u64, secrets_file: PathBuf) -> DaemonChoices {
+    DaemonChoices {
+        sessions: Arc::new(Sessions::for_daemon(nofile)),
+        limits: ScanLimits::default(),
+        disk_floor: DiskFloor::default(),
+        // Values come from the store `sally secrets` writes, read when each session starts
+        // (#99); the session's forms reach the logs' redactors before anything can use them
+        // (`redactors`, #85).
+        egress: Arc::new(SharedEgress::new(
+            Arc::new(crate::egress::net::getaddrinfo),
+            Arc::new(StoreFile { path: secrets_file }),
+        )),
+        cleanup: CleanupSchedule::PRODUCTION,
+        spawner: Arc::new(TokioSpawner),
+    }
+}
+
 async fn serve(
     log: &Oplog,
     dirs: &Dirs,
@@ -331,31 +368,33 @@ async fn serve(
     // container nobody holds on it; their reports wait in the channel until the select below
     // reads them.
     let (crash, mut crashes) = CrashReporter::channel();
+    // Every field, by name: a choice the literal below leaves out is an unused binding, which
+    // `clippy -D warnings` refuses.
+    let DaemonChoices {
+        sessions,
+        limits,
+        disk_floor,
+        egress,
+        cleanup,
+        spawner,
+    } = daemon_choices(nofile, dirs.paths.secrets_file());
     let launcher = Launcher::new(LauncherParts {
         podman: podman.clone(),
         runtime,
         ids,
         xdg_runtime_dir: dirs.runtime.clone(),
         data_dir: dirs.state(),
-        sessions: Arc::new(Sessions::for_daemon(nofile)),
+        sessions,
         audit: Arc::clone(&audit),
-        limits: ScanLimits::default(),
-        disk_floor: DiskFloor::default(),
-        // Values come from the store `sally secrets` writes, read when each session starts
-        // (#99); the session's forms reach the logs' redactors before anything can use them
-        // (`redactors`, #85).
-        egress: Arc::new(SharedEgress::new(
-            Arc::new(crate::egress::net::getaddrinfo),
-            Arc::new(StoreFile {
-                path: dirs.paths.secrets_file(),
-            }),
-        )),
+        limits,
+        disk_floor,
+        egress,
         redactors,
         oplog: log.clone(),
         installation,
         crash: crash.clone(),
-        cleanup: CleanupSchedule::PRODUCTION,
-        spawner: Arc::new(TokioSpawner),
+        cleanup,
+        spawner,
     });
     let removed = launcher
         .remove_orphans("", Sweep::Startup)
@@ -572,6 +611,43 @@ fn bind_control(dir: &OwnedFd) -> Result<UnixListener, DaemonError> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// What `serve` gives its launcher of its own choosing: sessions that admit exactly 64 live
+    /// sessions (64 reservations are the control, the 65th is refused) and share half of the
+    /// descriptor limit, the production cleanup schedule and the default scan limits and disk
+    /// floor. The egress starter and the spawner are trait objects with nothing to compare;
+    /// they are not asserted.
+    #[test]
+    fn rt_ag_18_the_daemons_choices_hold_the_session_limit() {
+        use crate::sandbox::ReserveError;
+        use crate::sandbox::budget::{FdRefusal, SessionLimit};
+        let DaemonChoices {
+            sessions,
+            limits,
+            disk_floor,
+            cleanup,
+            ..
+        } = daemon_choices(1 << 20, PathBuf::from("/nonexistent/secrets"));
+        for n in 0..64 {
+            sessions.reserve(&format!("s{n}"), vec![], 0).unwrap();
+        }
+        assert_eq!(
+            sessions.reserve("one-more", vec![], 0),
+            Err(ReserveError::SessionLimit(SessionLimit {
+                live: 64,
+                limit: 64
+            }))
+        );
+        assert_eq!(cleanup, CleanupSchedule::PRODUCTION);
+        assert_eq!(limits, ScanLimits::default());
+        assert_eq!(disk_floor, DiskFloor::default());
+        let sessions = daemon_choices(1000, PathBuf::from("/nonexistent/secrets")).sessions;
+        sessions.reserve("a", vec![], 500).unwrap();
+        assert!(matches!(
+            sessions.reserve("b", vec![], 1),
+            Err(ReserveError::FdBudget(FdRefusal { limit: 500, .. }))
+        ));
+    }
 
     /// The CLI finds the socket through `sally_core::paths`: the names agree.
     #[test]
