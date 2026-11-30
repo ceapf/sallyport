@@ -1,4 +1,4 @@
-//! Arguments of the built-in tools (ARCHITECTURE §4.3; architect ruling Q35). Pure: the
+//! Arguments of the built-in tools (ARCHITECTURE §4.3). Pure: the
 //! harness's `arguments` object in, typed arguments out. A wrong type, a missing or unknown key,
 //! a non-canonical base64 body, or a bound crossed is `bad-arguments`; paths are checked later by
 //! `path.rs`, against the session's mounts.
@@ -52,7 +52,7 @@ pub enum Args {
         /// Absolute guest working directory, canonical (`None`: the tool's default).
         cwd: Option<String>,
     },
-    /// `fetch {url, method?, headers?, body_b64?}` (architect ruling Q3); `fetch.rs` checks the
+    /// `fetch {url, method?, headers?, body_b64?}`; `fetch.rs` checks the
     /// values.
     Fetch {
         /// The URL as given.
@@ -205,7 +205,7 @@ fn argv_len_ok(n: usize) -> bool {
 
 /// 1 to [`MAX_ARGV`] strings; the first not empty; no NUL anywhere (it would cut the argument
 /// short in `execve`, so what ran would not be what was shown). The shell tool's `cmd` and an
-/// attach's `argv` (architect Q101).
+/// attach's `argv`.
 pub(crate) fn argv_shaped(cmd: &[String]) -> bool {
     argv_len_ok(cmd.len())
         && cmd.first().is_some_and(|a| !a.is_empty())
@@ -213,7 +213,7 @@ pub(crate) fn argv_shaped(cmd: &[String]) -> bool {
 }
 
 /// An absolute guest directory with no `..` and no control bytes, in canonical form: the shell
-/// tool's `cwd`, and an attach's (architect Q101).
+/// tool's `cwd`, and an attach's.
 pub(crate) fn cwd(s: &str) -> Result<String, &'static str> {
     if !s.starts_with('/') || s.len() > MAX_PATH || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(BAD);

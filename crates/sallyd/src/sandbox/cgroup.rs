@@ -1,4 +1,4 @@
-//! The container cgroup's event counters (#27, architect Q48). `pids.events` `max` counts the
+//! The container cgroup's event counters (#27). `pids.events` `max` counts the
 //! forks the pids limit refused; `memory.events` `oom_kill` counts the processes the memory limit
 //! killed. Both sit in the cgroup the container's init is in (`<CgroupPath>/container` under
 //! crun, `docs/dev/PROBE_NOTES.md`).

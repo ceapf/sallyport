@@ -1,4 +1,4 @@
-//! Which processes a `shell` call started, and which to kill (architect ruling Q32). Pure: a
+//! Which processes a `shell` call started, and which to kill. Pure: a
 //! snapshot of the container's processes in, pids out; `exec.rs` takes the snapshots from
 //! `/proc` and sends the signals.
 //!

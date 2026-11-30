@@ -1,4 +1,4 @@
-//! The `sallyd` process itself (Task 12, architect Q42): startup hardening, the single-instance
+//! The `sallyd` process itself (Task 12): startup hardening, the single-instance
 //! lock, the crash reporter and the runtime.
 
 pub mod crash;
@@ -11,7 +11,7 @@ pub mod sweep;
 
 /// tokio's blocking-pool size for the daemon. Stuck name lookups take at most
 /// [`crate::egress::net::MAX_LOOKUPS`] of these threads; audit appends, file walks and the rest
-/// share the remainder, so the pool stays well above the lookup cap (architect Q44).
+/// share the remainder, so the pool stays well above the lookup cap.
 pub const MAX_BLOCKING_THREADS: usize = 512;
 
 /// Shutdown's verdict (#239): the ids whose containers were not confirmed gone, from the

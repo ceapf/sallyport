@@ -114,7 +114,7 @@ fn dropping_a_client_closes_its_connection() {
     assert_eq!(server.read(&mut buf).unwrap(), 0, "the server sees the end");
 }
 
-/// Architect Q91: with nothing taken, the reader stops reading once its queue is full, so the
+/// With nothing taken, the reader stops reading once its queue is full, so the
 /// server's writes block; dropping the client lets it go.
 #[test]
 fn a_client_that_takes_nothing_stops_reading() {
@@ -165,7 +165,7 @@ fn a_client_that_takes_nothing_stops_reading() {
     );
 }
 
-/// Architect Q91: the reader returns once the client is gone, even with frames still to read.
+/// The reader returns once the client is gone, even with frames still to read.
 #[test]
 fn the_reader_ends_when_its_client_is_gone() {
     let many = "{\"method\":\"n\"}\n".repeat(100);
@@ -255,7 +255,7 @@ fn a_reply_must_carry_the_calls_id_and_notes_come_back_whole() {
     assert_eq!(c.next_note().unwrap(), n, "one taken from the queue too");
 }
 
-/// Architect Q91: a call holds the notifications before its reply up to `NOTES_BYTES`; one
+/// A call holds the notifications before its reply up to `NOTES_BYTES`; one
 /// byte more is fatal.
 #[test]
 fn a_call_holds_notes_up_to_the_byte_cap() {

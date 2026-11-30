@@ -68,9 +68,9 @@ const HARNESS_PIDS: u32 = 128;
 const SMALL_TMP: u64 = 256 * 1024 * 1024;
 const INFERENCE_PIDS: u32 = 64;
 /// How long past `runtime.timeout` conmon kills a session's container by itself (`--timeout`,
-/// #92, architect Q60, Q192): the bound on a workspace or harness container whose `sallyd` was
+/// #92): the bound on a workspace or harness container whose `sallyd` was
 /// killed outright. Longer than the supervisor's whole timeout stop, so `session.timeout` comes
-/// first (the relation test in `session/supervise.rs`, Q194). Counted from `podman init`.
+/// first (the relation test in `session/supervise.rs`). Counted from `podman init`.
 pub(crate) const BACKSTOP_GRACE: Duration = Duration::from_secs(300);
 
 /// The `--timeout` of a session's container, in seconds: `runtime.timeout` +
@@ -133,7 +133,7 @@ fn git_rel(p: &Path, what: &str) -> Result<String, ArgvError> {
     Ok(s.to_owned())
 }
 
-/// The argv being built, and what it asks for (architect Q100: every method that pushes a flag
+/// The argv being built, and what it asks for (every method that pushes a flag
 /// the verifier compares also records it).
 struct Argv {
     args: Vec<String>,
@@ -162,7 +162,7 @@ impl Argv {
             "--rm",
         ]);
         a.push(["--name", &name]);
-        // Q64: the orphan sweeps remove only this installation's containers.
+        // The orphan sweeps remove only this installation's containers.
         a.push([
             "--label",
             &format!("{INSTALLATION_LABEL}={}", c.installation.as_str()),
@@ -239,7 +239,7 @@ impl Argv {
         }
     }
 
-    /// RT-AG-16: the conmon backstop of a session's container (#92, architect Q192).
+    /// RT-AG-16: the conmon backstop of a session's container (#92).
     fn backstop(&mut self, secs: u64) {
         self.intent.timeout = Some(secs);
         self.push(["--timeout", &secs.to_string()]);
@@ -353,7 +353,7 @@ fn source(path: &Path, guest: &str, grant: Grant) -> Source {
 /// bound onto itself so it cannot be renamed away from under its shield (EBUSY).
 ///
 /// `default_image` is the bundled workspace image, used when the manifest names none; `None`
-/// while no bundled image is installed (architect Q58).
+/// while no bundled image is installed.
 ///
 /// # Errors
 /// [`ArgvError::Input`] for a malformed input, or for no image at all; [`ArgvError::Forbidden`]
@@ -442,7 +442,7 @@ fn workspace_env(a: &mut Argv, v: &ValidatedManifest) {
         a.env("NO_PROXY", "");
         a.env("no_proxy", "");
     }
-    // The same condition under which the launcher writes the two files (architect Q38 (g)).
+    // The same condition under which the launcher writes the two files.
     if crate::egress::ca::wanted(m) {
         for var in CA_BUNDLE_VARS {
             a.env(var, CA_BUNDLE);

@@ -1,4 +1,4 @@
-//! The CPU inference launch (#123; architect Q131, Q140): GPU inference is refused first
+//! The CPU inference launch (#123): GPU inference is refused first
 //! (TODO(#116), M3). An instance is not a session: its entries carry `instance` in their args,
 //! and its two directories (the socket directory and the profiles) are made fresh by this
 //! launch, which is also its claim on the id, and removed by its stop. The model blob and the
@@ -22,8 +22,8 @@ use crate::sandbox::types::{
 };
 
 /// What an inference launch needs: [`InferenceSpec`] without its socket directory, which the
-/// launcher derives from the instance id (`$XDG_RUNTIME_DIR/sallyport/infer/<id>`, architect
-/// Q140), and the audit level of its entries.
+/// launcher derives from the instance id (`$XDG_RUNTIME_DIR/sallyport/infer/<id>`),
+/// and the audit level of its entries.
 #[derive(Debug, Clone)]
 pub struct InferenceRequest {
     /// Instance id; never reused.

@@ -170,7 +170,7 @@ fn budget() -> Duration {
 }
 
 // RT-MAN-01's 10 000 cases, split into four tests so no one of them runs long under the per-test
-// limit of mutation runs (#82, architect rulings Q2 and R3). Generation is separate from the part
+// limit of mutation runs (#82). Generation is separate from the part
 // filter: `mutated_cases` yields every case in order from one stream and knows nothing about
 // parts, so every part sees the identical inputs and a part can only choose which of them to
 // check. A block of one case per seed goes to part `(case / seeds) % PARTS`, so each part sees
@@ -488,7 +488,7 @@ fn rt_man_02_privilege_escalation_attempts_rejected_with_documented_codes() {
         ),
         (
             "network:\n  mode: proxy\n  allow:\n    - host: \"*\"\n".into(),
-            // The acknowledgement is the defence's own switch (architect Q184).
+            // The acknowledgement is the defence's own switch.
             "network:\n  mode: proxy\n  allow:\n    - host: \"*\"\n  acknowledge_unrestricted_egress: true\n"
                 .into(),
             "network.allow[0].host",
@@ -935,7 +935,7 @@ fn rt_sec_08_secret_values_cannot_enter_through_the_manifest() {
 
 /// A token pasted as a secret name that its check refuses, with a slash, a space or a quote in
 /// it, is not echoed by the warnings either: with an allow rule, the `[data-can-leave]` warning
-/// names grants, and only a checked name is masked whole when quoted (architect Q376). Control:
+/// names grants, and only a checked name is masked whole when quoted. Control:
 /// in-test (first), the same body with a name its check accepts, holding the token's upper-case
 /// run, through the same `load` and `rendered_all`, shows that run in the warning; so the
 /// warning names a grant's secret and only the name guard in `validate/exposure.rs` keeps the
@@ -1003,7 +1003,7 @@ fn rt_sec_08_original_rows(f: &Fixture) {
     };
     // The canary value is refused on its own too (shown here: an ordinary name with the canary,
     // refused by the value, not echoed), so the pair that differs only in the name carries a
-    // plain value; the canary case below is the original row (architect Q189).
+    // plain value; the canary case below is the original row.
     let by_value = f.load(&env("LLM_MODE", &canary));
     assert_rejects(&by_value, "tools.mcp[0].env.LLM_MODE", Code::SecretLikeEnv);
     assert!(

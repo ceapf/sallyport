@@ -1,7 +1,7 @@
 //! What the verifier needs besides the intent, read through hermetic podman at launch time and
-//! checked here (architect Q99, Q101, Q116: the checks are decisions, so they are pure and in the
+//! checked here (the checks are decisions, so they are pure and in the
 //! mutation scope): the container's own directories, podman's `.Config.Timeout` (the conmon
-//! backstop, #92, architect Q193) and its `.Config.Healthcheck` (security review) from
+//! backstop, #92) and its `.Config.Healthcheck` (security review) from
 //! `podman inspect`, and the image's `Config`.
 
 use serde::Deserialize;
@@ -153,7 +153,7 @@ impl ContainerPaths {
     }
 }
 
-/// The fields of an image's `Config` that reach the OCI config (architect Q101). Not
+/// The fields of an image's `Config` that reach the OCI config. Not
 /// `deny_unknown_fields`: the other fields are not read here. Image health checks and
 /// image-declared volumes are disabled by the argv (`--no-healthcheck`, `--image-volume=ignore`),
 /// and a container whose inspect output shows a health check is refused. Whatever reaches
@@ -288,7 +288,7 @@ mod tests {
         ContainerPaths::parse(v.to_string().as_bytes(), &id())
     }
 
-    /// RT-AG-16 (#92, architect Q193): podman's `.Config.Timeout` is read as a non-negative
+    /// RT-AG-16 (#92): podman's `.Config.Timeout` is read as a non-negative
     /// integer; any other shape, or no key at all, refuses as `inspect`.
     #[test]
     fn the_timeout_is_a_strict_non_negative_integer() {

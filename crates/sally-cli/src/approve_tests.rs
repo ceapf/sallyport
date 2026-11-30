@@ -296,7 +296,7 @@ fn answers_are_whole_words() {
     assert_eq!(parse_answer("deny-all", true), Some(Answer::DenyAll));
 }
 
-/// Q80.4, Q80.5: `a` and `y` ask again; input is flushed before every read; the decision names
+/// `a` and `y` ask again; input is flushed before every read; the decision names
 /// the prompt's id and digest.
 #[test]
 fn anything_but_an_answer_asks_again() {
@@ -319,7 +319,7 @@ fn anything_but_an_answer_asks_again() {
     );
 }
 
-/// Q80.3: the terminal closing denies the prompt on screen and exits non-zero.
+/// The terminal closing denies the prompt on screen and exits non-zero.
 #[test]
 fn end_of_input_denies_the_prompt_on_screen() {
     let f = daemon("eof", vec![prompt("p1")], 9);
@@ -351,7 +351,7 @@ fn queued(frame: &Value) -> Frame {
     Ok((frame.clone(), frame.to_string().len()))
 }
 
-/// Q80.6: a line typed while the prompt on screen closed is discarded: never sent for it, never
+/// A line typed while the prompt on screen closed is discarded: never sent for it, never
 /// applied to the next prompt.
 #[test]
 fn a_line_for_a_closed_prompt_is_not_applied_to_the_next() {
@@ -376,7 +376,7 @@ fn a_line_for_a_closed_prompt_is_not_applied_to_the_next() {
     );
 }
 
-/// Q91: the connection ending while a question is shown sends nothing for the line typed,
+/// The connection ending while a question is shown sends nothing for the line typed,
 /// says so in one line, and exits non-zero.
 #[test]
 fn a_lost_connection_sends_nothing_for_the_line_typed() {
@@ -415,7 +415,7 @@ fn an_answer_lost_before_its_reply_may_have_been_taken() {
     );
 }
 
-/// Q91: requested and closed prompts leave nothing behind but the one on screen.
+/// Requested and closed prompts leave nothing behind but the one on screen.
 #[test]
 fn closed_prompts_leave_the_queue_empty() {
     let mut q = Queue::default();
@@ -485,7 +485,7 @@ fn a_cut_list_is_listed_again_only_after_progress() {
     );
 }
 
-/// Q80.8: a cut prompt shows its full text before the question, and its approval says so.
+/// A cut prompt shows its full text before the question, and its approval says so.
 #[test]
 fn a_cut_prompt_shows_its_full_text_first() {
     let mut p = prompt("p1");
@@ -499,7 +499,7 @@ fn a_cut_prompt_shows_its_full_text_first() {
     assert_eq!(f.decides()[0]["full_shown"], json!(true));
 }
 
-/// Q74b, Q80.8: a cut prompt whose full text could not be sent can only be denied.
+/// A cut prompt whose full text could not be sent can only be denied.
 #[test]
 fn a_prompt_without_its_full_text_can_only_be_denied() {
     let mut p = prompt("p1");
@@ -550,7 +550,7 @@ fn a_flood_is_told() {
     );
 }
 
-/// Q80 clean-check: prompt text that is not printable ASCII is shown escaped and can only be
+/// The clean-check: prompt text that is not printable ASCII is shown escaped and can only be
 /// denied.
 #[test]
 fn a_dirty_prompt_is_escaped_and_deny_only() {
@@ -566,7 +566,7 @@ fn a_dirty_prompt_is_escaped_and_deny_only() {
     assert_eq!(f.decides()[0]["decision"], "deny_all_session");
 }
 
-/// Q73.4: a prompt is asked about once however often it arrives; one closed before it is shown
+/// A prompt is asked about once however often it arrives; one closed before it is shown
 /// is never asked about.
 #[test]
 fn prompts_are_asked_once_and_never_after_they_close() {
@@ -590,7 +590,7 @@ fn prompts_are_asked_once_and_never_after_they_close() {
     assert_eq!(f.methods(), ["approvals.watch", "approvals.decide"]);
 }
 
-/// Q84: a cut list is listed again once the shown prompts are answered.
+/// A cut list is listed again once the shown prompts are answered.
 #[test]
 fn a_cut_list_is_listed_again_when_empty() {
     let f = Fake::new(

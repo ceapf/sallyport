@@ -1,4 +1,4 @@
-//! What an argv builder meant (architect Q100): recorded by the same `Argv` methods that push the
+//! What an argv builder meant: recorded by the same `Argv` methods that push the
 //! flags, so the argv and the verifier's expectation come from one place. What every container
 //! of a role gets regardless of the manifest (no capabilities, `no_new_privs`, a read-only root,
 //! the namespace list, `--init`) is not recorded: the verifier knows it per role.
@@ -51,7 +51,7 @@ pub struct Intent {
     pub memory: Option<u64>,
     /// `--hostname`; `None` lets podman use the container id.
     pub hostname: Option<String>,
-    /// `--timeout`, in seconds: the conmon backstop (#92, architect Q192). Not in the OCI
+    /// `--timeout`, in seconds: the conmon backstop (#92). Not in the OCI
     /// config: the verifier compares it with podman's `.Config.Timeout`, and `None` requires 0.
     pub timeout: Option<u64>,
     /// `--env` pairs, in order.

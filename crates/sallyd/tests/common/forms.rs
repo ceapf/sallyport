@@ -1,5 +1,5 @@
 //! The encodings of a secret an honest upstream may echo, computed here independently of
-//! `sally_core::audit::secret_forms` (architect rulings A4, A5): RT-SEC-12's mock echoes them,
+//! `sally_core::audit::secret_forms`: RT-SEC-12's mock echoes them,
 //! RT-SEC-07, RT-SEC-01 and RT-SEC-02 search for them. Percent-encoding and base64 follow RFC
 //! 3986 and RFC 4648 as common encoders apply them; nothing here calls the code under test.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
@@ -168,7 +168,7 @@ pub enum Line {
 /// The `/echo-forms` lines before the echoed request, for `secret` and the `Basic` credential
 /// `blob` the request carried: the raw secret, each percent spelling, the JSON-string spelling,
 /// `base64(prefix ‖ secret ‖ suffix)` padded for prefixes of 0, 1 and 2 bytes in both alphabets
-/// with a suffix of 1, 2 and 3 bytes (architect ruling A4 conditions 3, 5), the padded blob, and
+/// with a suffix of 1, 2 and 3 bytes, the padded blob, and
 /// the unpadded blob before a `"`. No line holds a `\n`.
 pub fn echo_lines(secret: &str, blob: &str) -> Vec<(String, Line)> {
     let mut out = vec![(secret.to_owned(), Line::Whole)];

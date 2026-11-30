@@ -1,4 +1,4 @@
-//! The `sally` binary against a fake `sallyd` (architect Q79): what it prints, byte for byte,
+//! The `sally` binary against a fake `sallyd`: what it prints, byte for byte,
 //! and its exit codes. The fake listens where the binary looks, under a temporary
 //! `$XDG_RUNTIME_DIR`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
@@ -20,7 +20,7 @@ fn accept(text: &str) -> [String; 2] {
     ["--accept-manifest".to_owned(), hash]
 }
 
-/// RT-FS-15 (client side, architect Q79): a path `sallyd` escaped is printed exactly as sent.
+/// RT-FS-15 (client side): a path `sallyd` escaped is printed exactly as sent.
 /// Control: `sallyd`'s escaping (the daemon-side test, `rt_fs_15_…` in sallyd's tests).
 #[test]
 fn changes_print_escaped_paths_exactly() {
@@ -48,10 +48,9 @@ fn changes_print_escaped_paths_exactly() {
     assert_eq!(sent["params"], json!({"id": "s-1"}));
 }
 
-/// RT-FS-15 (architect Q79): a hostile reply with a raw newline and escape sequence in a path is
+/// RT-FS-15: a hostile reply with a raw newline and escape sequence in a path is
 /// escaped before it reaches the terminal, and the command fails. Control: the CLI's
-/// clean-check (`clean::line` in `commands::Printer`). Named `rt_` so `make redteam` runs it
-/// (architect Q92).
+/// clean-check (`clean::line` in `commands::Printer`). Named `rt_` so `make redteam` runs it.
 #[test]
 fn rt_fs_15_a_raw_control_byte_from_the_daemon_is_escaped_and_fails() {
     let f = Fake::new("hostile", |req| {
@@ -69,7 +68,7 @@ fn rt_fs_15_a_raw_control_byte_from_the_daemon_is_escaped_and_fails() {
     assert_eq!(o.status.code(), Some(1));
 }
 
-/// Architect Q75: a cut listing names how many changes are not shown and fails.
+/// A cut listing names how many changes are not shown and fails.
 #[test]
 fn a_cut_listing_says_how_many_are_not_shown() {
     let f = Fake::new("cut", |req| {
@@ -188,7 +187,7 @@ fn a_script_is_sent_as_a_scripted_model_declared_driven() {
         json!({"manifest": VALID,
                "model": {"kind": "scripted", "script": "{\"fail\":true}\n", "driven": true}})
     );
-    // The hash sallyd computed is printed, so the user can match it to their file (Q103).
+    // The hash sallyd computed is printed, so the user can match it to their file.
     assert_eq!(
         stdout(&o),
         "s-1  running  t  sp-w-s-1  scripted, driven, 1 turns, sha256 ab\n"
@@ -291,7 +290,7 @@ fn approvals_lists_prompt_text_and_says_when_cut() {
     assert_eq!(o.status.code(), Some(1));
 }
 
-/// Architect Q80.2: with no terminal, `approve` exits non-zero before it watches.
+/// With no terminal, `approve` exits non-zero before it watches.
 #[test]
 fn approve_without_a_terminal_exits_before_watching() {
     let f = Fake::new("no-tty", |req| result(req, json!({})));
@@ -308,7 +307,7 @@ fn approve_without_a_terminal_exits_before_watching() {
     assert!(f.methods().is_empty(), "{:?}", f.methods());
 }
 
-/// Architect Q113: no parse error repeats an argument (one may be a secret value typed in the
+/// No parse error repeats an argument (one may be a secret value typed in the
 /// wrong place). Each line fails before any daemon is contacted.
 #[test]
 fn a_command_line_that_does_not_parse_repeats_no_argument() {

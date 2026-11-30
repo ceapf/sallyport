@@ -1,7 +1,7 @@
 //! A session's watchdog: the disk tasks (#14; maintainer design after the 6c-1 reviews) when the
 //! sandbox can write to the host disk, and the cgroup observer for every session.
 //!
-//! - **Observer** (#27, architect Q48): every [`EVENTS_POLL`] it re-reads the container cgroup's
+//! - **Observer** (#27): every [`EVENTS_POLL`] it re-reads the container cgroup's
 //!   `pids.events` and `memory.events` (`cgroup.rs`) and audits `session.resource_limit` for each
 //!   counter that grew (`pids-max`, `oom-kill`, with the counter's new value). It only observes:
 //!   the kernel already refused the fork or killed the process, and the session runs on. A kill by
@@ -54,10 +54,10 @@ const STATFS_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`WALK_SPACING`] times its own duration. Also the kill retry interval.
 const MIN_GAP: Duration = Duration::from_secs(2);
 const WALK_SPACING: u32 = 4;
-/// How often the observer reads the cgroup's event counters (architect Q48).
+/// How often the observer reads the cgroup's event counters.
 const EVENTS_POLL: Duration = Duration::from_secs(1);
 /// A read of the two event files that takes longer counts as unreadable. A stop's last reading
-/// may wait for two of them (the backstop relation test, #92, architect Q198).
+/// may wait for two of them (the backstop relation test, #92).
 pub(crate) const EVENTS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a session's stage task measures.
@@ -191,7 +191,7 @@ impl Observed {
     /// is in and takes the first reading as the baseline. Blocking.
     ///
     /// # Errors
-    /// The step that failed, named (architect Q105).
+    /// The step that failed, named.
     pub(super) fn at_launch(init: &rustix::fd::OwnedFd) -> Result<Self, String> {
         let root = cgroup_root()?;
         let events = Events::open(init, &root)?;
@@ -256,7 +256,7 @@ impl Shared {
         let read = tokio::task::spawn_blocking(move || events.read());
         let now = match tokio::time::timeout(EVENTS_TIMEOUT, read).await {
             Ok(Ok(r)) => r?,
-            // Never tokio's text: it escapes the panic message before the oplog's mask (Q297).
+            // Never tokio's text: it escapes the panic message before the oplog's mask.
             Ok(Err(e)) => return Err(ReadError::Failed(join_text(&e).into())),
             Err(_) => {
                 return Err(ReadError::Failed(format!(
@@ -298,7 +298,7 @@ impl Shared {
     }
 
     /// Audits `session.resource_limit` with `args` and, if given, a `detail` declared raw
-    /// (it can name what the sandbox wrote: the writer masks it before its cut, Q288), then
+    /// (it can name what the sandbox wrote: the writer masks it before its cut), then
     /// kills the container. Only the first caller acts.
     async fn enforce(&self, args: Value, detail: Option<&str>) {
         if self.ended.swap(true, Ordering::Relaxed) {
@@ -339,8 +339,7 @@ impl std::fmt::Debug for Watchdog {
 
 impl Watchdog {
     /// Starts the watchdog of a started session: the observer always, the disk tasks when
-    /// there is a `plan`. A panic in any task is reported to `crash` as `watchdog` (architect
-    /// Q47).
+    /// there is a `plan`. A panic in any task is reported to `crash` as `watchdog`.
     pub(super) fn spawn(
         launcher: &Arc<Launcher>,
         target: Target,
@@ -382,12 +381,12 @@ impl Watchdog {
         }
     }
 
-    /// The cgroup's counters one last time, before the container is removed (architect Q48).
+    /// The cgroup's counters one last time, before the container is removed.
     pub(super) async fn last_reading(&self) {
         let s = &self.shared;
         // A container that ended on its own has no cgroup left: nothing more to report.
         if let Err(ReadError::Failed(detail)) = s.observe().await {
-            // Raw: the oplog masks a value before it escapes and caps it (Q276).
+            // Raw: the oplog masks a value before it escapes and caps it.
             s.launcher.events_unreadable(&s.target.sid, &detail);
         }
     }

@@ -382,7 +382,7 @@ fn exclusions_match_by_file_function_and_operator() {
     }
 }
 
-/// Q367: exclusion `e`, with its one `:\d+:\d+: ` and its final `$` cut out, is literal, so it
+/// Exclusion `e`, with its one `:\d+:\d+: ` and its final `$` cut out, is literal, so it
 /// names one mutant and never a family (`.* in .*$` would drop a whole file's).
 fn literal_entry(e: &str) -> Result<(), String> {
     let (file, rest) = e.split_once(WILDCARD).ok_or("no wildcard")?;
@@ -686,7 +686,7 @@ fn news(src: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (at, open) in new_sites(src) {
         let Some(open) = open else {
-            continue; // a trait's declaration: no body, so Q358's count disagrees (Q370)
+            continue; // a trait's declaration: no body, so the simple count disagrees
         };
         let close = matching_brace(src, open);
         let ty = blocks
@@ -745,7 +745,7 @@ fn block_open(rest: &str) -> Option<usize> {
 }
 
 /// Each function with a body inside an `impl … Default for T` block in `src` (stripped): `T`, the
-/// function's name, and its body. cargo-mutants skips every such block (Q356), whatever its
+/// function's name, and its body. cargo-mutants skips every such block, whatever its
 /// functions are named. A trait path counts when its last segment is exactly `Default`.
 fn defaults(src: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
@@ -854,7 +854,7 @@ fn past_generics(rest: &str) -> &str {
 /// a statement, `?`, `..`, a control-flow keyword or a nested `fn`, a closure, a `!` that is not
 /// a macro's, a binary operator (rustfmt spaces every one), or a method call other than a
 /// conversion. A false positive is fixed by delegating to a named function, never by
-/// allowlisting (architect Q12).
+/// allowlisting.
 fn logic_in(body: &str) -> Option<String> {
     const OPERATORS: [&str; 18] = [
         " + ", " - ", " * ", " / ", " % ", " == ", " != ", " < ", " > ", " <= ", " >= ", " && ",
@@ -880,7 +880,7 @@ fn logic_in(body: &str) -> Option<String> {
     if flat.contains('?') {
         return Some("`?`".into());
     }
-    // cargo-mutants deletes a field from a struct literal that has a `..base` (Q356).
+    // cargo-mutants deletes a field from a struct literal that has a `..base`.
     if flat.contains("..") {
         return Some("`..` (a struct base or a range)".into());
     }
@@ -1000,10 +1000,10 @@ fn std_path_call(path: &str) -> bool {
 /// must find it and judge it clean, so a scan that finds no `fn new` at all cannot pass.
 const CLEAN_NEW: (&str, &str) = ("crates/sallyd/src/rpc/rate.rs", "Rate");
 
-/// Architect Q12 (R3): decision logic never lives in a function named `new` in mutation scope.
+/// Decision logic never lives in a function named `new` in mutation scope.
 /// cargo-mutants skips a method or trait function named `new`, so logic there would go untested
 /// by the nightly; this rule also covers a free `fn new`, which cargo-mutants does mutate. There
-/// is no allowlist (Q354). Per file, a simple token count is the coverage proof (Q358).
+/// is no allowlist. Per file, a simple token count is the coverage proof.
 #[test]
 fn no_fn_new_in_mutation_scope_holds_logic() {
     let mut found = Vec::new();
@@ -1014,7 +1014,7 @@ fn no_fn_new_in_mutation_scope_holds_logic() {
         let code = without_test_modules(&strip_literals(&src));
         let found_here = news(&code);
         let simple = word_pairs(&code, "fn", "new");
-        let what = "fn new (a body-less `fn new(..);` is a disagreement too, Q370)";
+        let what = "fn new (a body-less `fn new(..);` is a disagreement too)";
         assert_scanned(&file, what, simple, found_here.len());
         for (ty, body) in found_here {
             match logic_in(&body) {
@@ -1039,9 +1039,9 @@ fn no_fn_new_in_mutation_scope_holds_logic() {
 /// the guard must find it and judge it clean, so a scan that finds no block cannot pass.
 const CLEAN_DEFAULT: (&str, &str) = ("crates/sallyd/src/sandbox/scan.rs", "ScanLimits");
 
-/// Q356: cargo-mutants skips every `impl … Default for` block, so in mutation scope each of its
+/// cargo-mutants skips every `impl … Default for` block, so in mutation scope each of its
 /// functions is a delegating call or a plain struct literal, as for `fn new`. No allowlist. Per
-/// file, a simple token count is the coverage proof (Q358).
+/// file, a simple token count is the coverage proof.
 #[test]
 fn no_default_impl_in_mutation_scope_holds_logic() {
     let mut found = Vec::new();
@@ -1172,7 +1172,7 @@ fn the_guard_finds_each_fn_new_with_its_impl_type() {
     let found = news(&code);
     let types: Vec<&str> = found.iter().map(|(t, _)| t.as_str()).collect();
     assert_eq!(types, ["Foo", "Baz"]);
-    // Q370: trait Q's body-less `fn new` is a token the scanner does not return, so the
+    // Trait Q's body-less `fn new` is a token the scanner does not return, so the
     // coverage check would refuse it.
     assert_eq!(word_pairs(&code, "fn", "new"), found.len() + 1);
     assert!(
@@ -1194,7 +1194,7 @@ fn a_delegating_call_or_a_plain_struct_literal_is_no_logic() {
     }
 }
 
-/// cargo-mutants deletes a field of a struct literal with a base (Q356): not a plain literal.
+/// cargo-mutants deletes a field of a struct literal with a base: not a plain literal.
 #[test]
 #[should_panic(expected = "holds")]
 fn the_guard_refuses_a_struct_base() {
@@ -1323,7 +1323,7 @@ fn the_guard_finds_the_body_after_a_braced_return_type() {
     assert_eq!(
         word_pairs(&src, "fn", "new"),
         3,
-        "trait Q's declaration disagrees (Q370)"
+        "trait Q's declaration disagrees"
     );
     assert_eq!(found[0].0, "Foo");
     assert!(logic_in(&found[0].1).is_some(), "{found:?}");
@@ -1331,10 +1331,10 @@ fn the_guard_finds_the_body_after_a_braced_return_type() {
 }
 
 /// The cargo-mutants version whose src/visit.rs and src/config.rs the skip-rule guards in this
-/// file were read against (Q359).
+/// file were read against.
 const CARGO_MUTANTS_READ_AT: &str = "27.1.0";
 
-/// Q359: the nightly runs the version the guards were read at, and the public sentence in
+/// The nightly runs the version the guards were read at, and the public sentence in
 /// `.cargo/mutants.toml` names it. A bump fails here until the re-read is done.
 #[test]
 fn the_nightly_pins_the_cargo_mutants_version_the_guards_were_read_at() {
@@ -1355,7 +1355,7 @@ fn the_nightly_pins_the_cargo_mutants_version_the_guards_were_read_at() {
     );
 }
 
-/// Q360: cargo-mutants 27.1.0 config.rs also takes `exclude_globs`, `examine_globs`,
+/// cargo-mutants 27.1.0 config.rs also takes `exclude_globs`, `examine_globs`,
 /// `examine_re`, `skip_calls` and `skip_calls_defaults`, which no check here reads; each would
 /// narrow the nightly unseen.
 #[test]
@@ -1402,7 +1402,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Q360: cargo-mutants skips an item, a `mod foo;` and with it a whole file, or a file through
+/// cargo-mutants skips an item, a `mod foo;` and with it a whole file, or a file through
 /// its inner attributes, when it carries `mutants::skip`, even inside a `cfg_attr` whose
 /// predicate is false (`#[cfg_attr(miri, mutants::skip)]` needs no dependency and never
 /// expands). So no source file of a crate with a file in mutation scope names it, listed or not.
@@ -1468,7 +1468,7 @@ fn the_skip_scan_sees_every_spelling_and_nothing_else() {
 
 /// Occurrences in `code` of the word `first`, whitespace, then the word `second` (no identifier
 /// character before `first` or after `second`): a count simple enough to trust, which each
-/// guard's structural scanner must match (Q358).
+/// guard's structural scanner must match.
 fn word_pairs(code: &str, first: &str, second: &str) -> usize {
     // Not `is_ident`, which takes `:` for paths: `std::default::Default for` is a pair.
     let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -1484,7 +1484,7 @@ fn word_pairs(code: &str, first: &str, second: &str) -> usize {
         .count()
 }
 
-/// Q358, the coverage proof: in `file` the scanner found as many `what` as the simple count
+/// The coverage proof: in `file` the scanner found as many `what` as the simple count
 /// says are there. A false alarm is fixed by teaching the scanner the shape, never by an
 /// allowlist.
 fn assert_scanned(file: &str, what: &str, simple: usize, scanned: usize) {
@@ -1509,7 +1509,7 @@ fn the_simple_counts_skip_identifiers_and_cross_lines() {
     assert_eq!(word_pairs(code, "fn", "new"), 2);
 }
 
-/// Q369: block comments nest, so the tail of an outer one stays blank (its `|` adds no operand,
+/// Block comments nest, so the tail of an outer one stays blank (its `|` adds no operand,
 /// its `{` opens no body) and `/*/` does not close one.
 #[test]
 fn a_nested_block_comment_is_one_comment() {

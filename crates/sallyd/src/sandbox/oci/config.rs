@@ -243,7 +243,7 @@ struct Sections {
     linux: Value,
 }
 
-/// A serde error as a field path and a kind of fault (architect Q110): serde's own text can echo
+/// A serde error as a field path and a kind of fault: serde's own text can echo
 /// a value, so only the key name it reports is kept, escaped and capped by [`Mismatch::new`].
 fn shape(section: &str, e: &serde_json::Error) -> Mismatch {
     let msg = e.to_string();

@@ -1,4 +1,4 @@
-//! The daemon's file-descriptor budget (#48, architect Q45). `sallyd` raises its soft
+//! The daemon's file-descriptor budget (#48). `sallyd` raises its soft
 //! `RLIMIT_NOFILE` to the hard limit at startup; half of the raised limit is shared by the live
 //! sessions, the other half stays for the daemon itself (control connections, audit, podman
 //! pipes). A session reserves its worst case together with its overlap claim

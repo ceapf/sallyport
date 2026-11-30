@@ -1,4 +1,4 @@
-//! #94 (architect Q242–Q246) with real containers: `session.closed`, a session's last entry,
+//! #94 with real containers: `session.closed`, a session's last entry,
 //! written once its teardown has finished (the container confirmed gone, the session released),
 //! exactly once per `Running` the registry received, and never for a launch the launcher refused.
 //!
@@ -82,14 +82,14 @@ fn assert_closed_last(x: &Lx, id: &str, reason: &str) {
     );
 }
 
-/// RT-AUD-03 (#94, architect Q246): nothing of a session follows its `session.closed`. A session
+/// RT-AUD-03 (#94): nothing of a session follows its `session.closed`. A session
 /// stopped with a tunnel still open writes `session.stop`, the teardown's `sandbox.stop` and the
 /// tunnel's `egress.close` (`session-stopped`) first; `session.closed {reason}` comes last,
 /// exactly once, and nothing is written after it.
 ///
 /// Control (hand-checked once, uncommitted): `session.closed` appended before `Launcher::stop`
 /// in `retry_stop`, or before `egress.shutdown` in `Launcher::stop`, fails the order assertion.
-/// Residual (Q244, Q251, #156): entries of the egress and watchdog writers still outstanding at
+/// Residual (#156): entries of the egress and watchdog writers still outstanding at
 /// teardown may land after it: an append whose task was aborted while it waited for or ran its
 /// blocking write, and an `egress.response` started from a body's drop on a detached task (#72).
 #[test]
@@ -136,7 +136,7 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
     });
 }
 
-/// RT-AUD-03, failed start (Q245): a workspace whose session never started (`session.start`
+/// RT-AUD-03, failed start: a workspace whose session never started (`session.start`
 /// and its best-effort `session.stop` both refused by the sink) ends `sandbox.launch`,
 /// `sandbox.stop`, `session.closed {reason: start-failed}`; a launch the launcher refused
 /// (`no_default_image_starts_nothing` in `tests/session.rs`) writes none.
@@ -164,7 +164,7 @@ fn rt_aud_03_a_failed_start_ends_with_session_closed() {
     });
 }
 
-/// Q250 (amending Q243's order): a session stays listed until its `session.closed` is written,
+/// A session stays listed until its `session.closed` is written,
 /// so a shutdown and a stop asked while that append runs both wait for it, and both are then
 /// answered `Stopped`, with `session.closed` written once. Control: with the session removed
 /// from the live set before `close` (the old order), the shutdown returns at once and the
@@ -216,7 +216,7 @@ fn a_session_stays_listed_until_its_session_closed_is_written() {
     });
 }
 
-/// Q245: a launch the launcher refused after its egress loaded the session's forms (here
+/// A launch the launcher refused after its egress loaded the session's forms (here
 /// `sandbox.launch` cannot be written, the same `refused` path as any failure after `prepare`)
 /// writes no `session.closed`: `sandbox.refuse` stays its last entry, and the forms are released.
 #[test]
@@ -233,7 +233,7 @@ fn a_launch_refused_after_its_egress_started_writes_no_session_closed() {
     });
 }
 
-/// Q243: a refused `session.closed` append still answers `Stopped` and releases the session's
+/// A refused `session.closed` append still answers `Stopped` and releases the session's
 /// forms; one oplog line names only the session and the event, and carries no secret.
 #[test]
 fn a_refused_session_closed_still_answers_stopped_and_releases_the_forms() {
@@ -289,7 +289,7 @@ fn rm_failing_podman(at: &Path, real: &Path) -> PathBuf {
     })
 }
 
-/// Q246: a container not confirmed gone writes no `session.closed`, neither at its failed stop
+/// A container not confirmed gone writes no `session.closed`, neither at its failed stop
 /// nor at a shutdown that still cannot confirm it (#96); once a later stop confirms it gone,
 /// exactly one, with the stop's first reason.
 #[test]

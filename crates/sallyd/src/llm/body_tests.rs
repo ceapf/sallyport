@@ -38,7 +38,7 @@ fn msg(m: Value) -> Value {
     json!({ "messages": [m] })
 }
 
-/// Architect Q306 (3): a refused key's path is shorter than the body that holds it, for every
+/// A refused key's path is shorter than the body that holds it, for every
 /// shape that puts a body-chosen key into the field, so a field is under [`MAX_BODY`]. A
 /// one-byte key is the tightest case: the path's prefix and the body's syntax around the key
 /// do not grow with it. An escaped key decodes shorter than its spelling. The shapes are
@@ -110,7 +110,7 @@ fn a_minimal_body_passes() {
     let c = run(&base()).unwrap();
     assert_eq!(c.messages, 1);
     assert!(!c.stream);
-    // No limit requested: the session's context is the explicit bound (ruling Q2).
+    // No limit requested: the session's context is the explicit bound.
     assert_eq!(c.max_tokens, CONTEXT);
     assert_eq!(Value::Object(c.body), base());
 }

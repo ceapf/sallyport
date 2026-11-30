@@ -18,7 +18,7 @@ use super::profiles::write_profiles;
 use super::types::{InstancePaths, OverlayDirs, SessionPaths};
 
 /// The manifest indices of `v`'s `staged` mounts: the only `stage/<n>` directories a session
-/// gets. The staged-changes listing trusts that set (architect Q83), so this is where "only
+/// gets. The staged-changes listing trusts that set, so this is where "only
 /// staged mounts are listed" holds.
 #[must_use]
 pub fn staged_indices(v: &ValidatedManifest) -> Vec<usize> {
@@ -32,7 +32,7 @@ pub fn staged_indices(v: &ValidatedManifest) -> Vec<usize> {
 
 /// Opens `<data>/sessions`, the directory every session's data directory is made in, creating
 /// it (and `data`) 0700 if missing. The daemon opens it once at start; the staged-changes
-/// listing opens each session beneath this fd (architect Q81.1). It is checked like a session
+/// listing opens each session beneath this fd. It is checked like a session
 /// directory (a directory, not a symlink, the current user's, exactly 0700), then opened
 /// without following a symlink. Only the user could swap it in between, inside their own 0700
 /// state directory.
@@ -147,8 +147,8 @@ fn is_private(dir: &Path) -> Result<(), DirError> {
     Ok(())
 }
 
-/// The directories a harness launch uses, which its session's workspace launch made
-/// (architect Q130, Q142): `sessions/<id>` under both roots, the harness socket directory and
+/// The directories a harness launch uses, which its session's workspace launch made:
+/// `sessions/<id>` under both roots, the harness socket directory and
 /// the profiles directory, each private. A harness launch never creates them. Blocking.
 ///
 /// # Errors
@@ -173,9 +173,9 @@ pub(crate) struct InstanceDirs {
 
 impl InstanceDirs {
     /// Creates the instance's socket directory and data directory (fresh, 0700, under private
-    /// `infer/` directories), and `profiles/` with the embedded seccomp profiles (architect
-    /// Q131). A fresh directory is the instance's reservation: an id in use is refused before
-    /// anything is created, with no directory recorded as created (Q139).
+    /// `infer/` directories), and `profiles/` with the embedded seccomp profiles.
+    /// A fresh directory is the instance's reservation: an id in use is refused before
+    /// anything is created, with no directory recorded as created.
     ///
     /// # Errors
     /// [`DirError`]; its `created` lists what this call made.
@@ -445,7 +445,7 @@ mod tests {
         assert!(msg(root_dir(&r)).contains("not writable by group or others"));
     }
 
-    /// Architect Q81.1: the daemon's one `sessions/` fd, made 0700 if missing and the same
+    /// The daemon's one `sessions/` fd, made 0700 if missing and the same
     /// directory sessions are created in.
     #[test]
     fn the_sessions_dir_is_opened_once_and_made_0700() {
@@ -496,7 +496,7 @@ mod tests {
         super::super::types::SessionId::parse(s).unwrap()
     }
 
-    /// Architect Q142: each directory a harness uses must exist and be private; each failure
+    /// Each directory a harness uses must exist and be private; each failure
     /// (missing, a symlink, loose mode, a file) names that directory, and nothing is created.
     #[test]
     fn a_harness_needs_each_session_dir_private_and_creates_none() {
@@ -534,7 +534,7 @@ mod tests {
         }
     }
 
-    /// Architect Q131: an instance gets fresh private directories under `infer/` in both roots
+    /// An instance gets fresh private directories under `infer/` in both roots
     /// and its profiles; an id in use is refused with nothing recorded as created.
     #[test]
     fn an_instance_gets_fresh_private_dirs_and_its_profiles() {

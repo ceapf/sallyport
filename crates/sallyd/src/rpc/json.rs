@@ -1,6 +1,6 @@
 //! Strict JSON for untrusted peers: `serde_json` keeps the last of two equal keys, so a peer
 //! could show one value to a reader and another to the broker. This parse refuses an object
-//! that repeats a key, at any depth (architect ruling Q11, Task 7). Depth is bounded by the
+//! that repeats a key, at any depth (Task 7). Depth is bounded by the
 //! caller before this runs.
 
 use std::fmt;

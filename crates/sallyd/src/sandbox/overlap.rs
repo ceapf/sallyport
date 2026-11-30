@@ -11,10 +11,10 @@
 //!
 //! The rule is a pure function ([`conflict`]); [`Sessions`] holds the live claims of this
 //! `sallyd` and reserves atomically, together with each session's file-descriptor budget (#48).
-//! One `sallyd` runs per user: it holds an exclusive `flock` on its runtime directory for life
-//! (architect Q42), and under that lock removes the containers a previous `sallyd` of this
+//! One `sallyd` runs per user: it holds an exclusive `flock` on its runtime directory for life,
+//! and under that lock removes the containers a previous `sallyd` of this
 //! installation left behind ([`super::Launcher::remove_orphans`], matched on the installation
-//! label: architect Q64) before the first launch, so in-process state is the whole picture.
+//! label) before the first launch, so in-process state is the whole picture.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -161,11 +161,11 @@ pub struct Sessions {
     max_sessions: usize,
 }
 
-/// Why a harness launch could not claim its session's harness (architect Q139).
+/// Why a harness launch could not claim its session's harness.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HarnessClaimError {
-    /// The session is not live: a harness runs only beside a live workspace (Q130).
+    /// The session is not live: a harness runs only beside a live workspace.
     #[error("session {0} is not live")]
     NotLive(String),
     /// The session's harness is already launched or launching.
@@ -238,7 +238,7 @@ impl Sessions {
     }
 
     /// Claims the harness of live session `id`, atomically with the liveness check, so a release
-    /// cannot come between them (architect Q139).
+    /// cannot come between them.
     ///
     /// # Errors
     /// [`HarnessClaimError`] when `id` is not live or its harness is already claimed.
@@ -372,7 +372,7 @@ mod tests {
         assert!(link.is_err(), "symlinked root: {link:?}");
     }
 
-    /// Architect Q139: a harness claims only a live session, once; freeing it allows the next
+    /// A harness claims only a live session, once; freeing it allows the next
     /// claim, and the session's release drops it.
     #[test]
     fn a_harness_claims_a_live_session_once_until_freed_or_released() {
@@ -489,7 +489,7 @@ mod tests {
         );
     }
 
-    /// #48 (architect Q45): the descriptors are reserved with the claims, in the same lock, and
+    /// #48: the descriptors are reserved with the claims, in the same lock, and
     /// freed with them.
     #[test]
     fn the_fd_budget_is_reserved_and_released_with_the_claims() {

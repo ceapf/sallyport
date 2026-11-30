@@ -1,4 +1,4 @@
-//! One session's life after its start (architect Q57, stop order amended by Q59).
+//! One session's life after its start.
 //!
 //! The supervisor waits for the first reason (a request, the timeout, a crash, the container's
 //! exit) and ends the session once:
@@ -9,8 +9,8 @@
 //! 4. the stop signal: a running shell is killed, a write or delete that has not begun aborts;
 //!    the agent listener shuts down meanwhile;
 //! 5. at most [`STOP_DRAIN`] for the operations in flight to end, each with its `tool.result`;
-//!    a panic reported meanwhile is audited `session.crash` (Q67);
-//! 6. the seal (ruling 1, Q63): the session's audit handle stops admitting writes, those in
+//!    a panic reported meanwhile is audited `session.crash`;
+//! 6. the seal: the session's audit handle stops admitting writes, those in
 //!    flight get what is left of the same deadline, then the one `session.stop {reason,
 //!    in_flight}` is written, and every later write of the handle fails (an oplog line names
 //!    its session and event);
@@ -18,17 +18,17 @@
 //!    confirmed gone (`retry_stop`);
 //! 8. once it succeeded (the container confirmed gone, the session released; its
 //!    `Confirmed` token): `session.closed {reason}`, the session's last entry, then its secrets
-//!    leave the logs' redactors (`Launcher::close`, #94, architect Q242, Q252); only then is
-//!    it removed from the live set and are the stops answered (Q243 as amended by Q250).
+//!    leave the logs' redactors (`Launcher::close`, #94); only then is
+//!    it removed from the live set and are the stops answered.
 //!
 //! So after `session.stop` no tool, approval or rpc entry of the session is written, whatever
 //! its `in_flight`: a write in flight at the deadline lands before it or fails, and a failed
 //! write means no effect. Teardown entries (`sandbox.*`, the watchdog's, egress closes) follow
 //! it, and `session.closed` follows them, except entries of the egress and watchdog writers
-//! still outstanding at teardown (Q244, Q251, TODO(#156)): an append whose task was aborted
+//! still outstanding at teardown (TODO(#156)): an append whose task was aborted
 //! while it waited for or ran its blocking write, and an `egress.response` started from a
 //! body's drop on a detached task (#72). Such an entry holds the sandbox's own request text
-//! (host, target), redacted with the session's own forms whenever it lands (Q249), plus counts
+//! (host, target), redacted with the session's own forms whenever it lands, plus counts
 //! and secret names; watchdog entries hold no sandbox text. A stop-failed session has no
 //! `session.closed` until a later stop succeeds; a refused `session.closed` append is an oplog
 //! line, and the stop still answers `Stopped`. A shell is killed and a fetch's exchange dropped
@@ -134,7 +134,7 @@ impl Why {
 
 /// Steps 3, 4 and 5: prompts withdrawn, the stop signal, then at most [`STOP_DRAIN`] for the
 /// operations in flight while the agent listener shuts down. One deadline covers the drain and
-/// the seal's wait (Q63); it is returned with the operations still in flight.
+/// the seal's wait; it is returned with the operations still in flight.
 async fn drain(
     desk: Desk,
     crash: &CrashReporter,
@@ -250,11 +250,11 @@ impl Registry {
     }
 
     /// The end of step 5 and step 6. A panic reported during the drain is audited
-    /// `session.crash` (Q67; the reason stays), then the seal writes `session.stop {reason,
-    /// in_flight}` within what is left of `deadline` (Q63), after which no entry of the
+    /// `session.crash` (the reason stays), then the seal writes `session.stop {reason,
+    /// in_flight}` within what is left of `deadline`, after which no entry of the
     /// session's handle is written. A panic reported after this check (during the seal's wait,
     /// or later) cannot follow `session.stop`, so it is an oplog line only, written once the
-    /// container is stopped (ruling 1; security review PS-L4).
+    /// container is stopped (from a security review).
     async fn seal_session(
         &self,
         record: &Recorder,
@@ -290,7 +290,7 @@ impl Registry {
 
     /// Operations still run past the drain: the session stays stop-failed, every request is
     /// answered `Failed`, until the last one returns. TODO(#96): a Shutdown request is answered
-    /// `Failed` too, so the container outlives `sallyd` until the next startup sweep (Q66), or
+    /// `Failed` too, so the container outlives `sallyd` until the next startup sweep, or
     /// until conmon's backstop ends it `runtime.timeout` + 300 s after its `podman init` (#92;
     /// a bound from `init`, not from the stop).
     async fn wait_out(
@@ -395,17 +395,16 @@ impl Registry {
             match self.stop_bounded(running, before).await {
                 Ok(done) => {
                     if let Some(c) = crashes.as_mut() {
-                        // Before the release, so a payload is still redacted (architect Q228;
+                        // Before the release, so a payload is still redacted (see
                         // tests/redactors.rs `a_crash_reported_during_a_stop_is_logged_redacted`).
                         self.late_crashes(c, true);
                     }
                     // After `session.stop` (or a failed start's last entry), the teardown and
                     // the late crashes' lines: `session.closed`, then the session's secrets
-                    // leave the logs' redactors, before any stop is answered (#94, architect
-                    // Q219, Q243 as amended by Q250).
+                    // leave the logs' redactors, before any stop is answered (#94).
                     self.p.launcher.close(done, reason).await;
                     // Listed until its last entry is written, so a shutdown asking meanwhile
-                    // waits for it (Q250); removed before the requests close, so an ask in
+                    // waits for it; removed before the requests close, so an ask in
                     // between is still answered here.
                     self.live().remove(&sid);
                     requests.close();
@@ -496,7 +495,7 @@ impl Registry {
         }
     }
 
-    /// Q47: the oplog line, then `session.crash`. A failed append still ends the session.
+    /// The oplog line, then `session.crash`. A failed append still ends the session.
     async fn crashed(&self, record: &Recorder, c: &Crash) {
         self.p.oplog.error(
             LOG,
@@ -549,7 +548,7 @@ mod tests {
     use crate::session::exit::EXIT_POLL;
     use crate::tools::ops::STOP_DRAIN;
 
-    /// RT-AG-16 (#92, architect Q194, amended by Q198): conmon's backstop (`--timeout`, counted
+    /// RT-AG-16 (#92): conmon's backstop (`--timeout`, counted
     /// from `podman init`) outlasts every **timed** wait `sallyd` itself adds between `init` and
     /// the end of a timeout stop, plus one [`PODMAN_TIMEOUT`] as the budget for all real podman
     /// time on that path (the in-container check after `init` included), so `session.timeout`
@@ -573,7 +572,7 @@ mod tests {
     /// `session.resource_limit` under the observer's lock), `wait_out` while operations
     /// are in flight, and a file-system call blocked inside a stage walk or `statvfs`. Podman
     /// hanging past the budget does too. Conmon then fires first: the session ends `exited`, or
-    /// the stop finds the container gone (accepted by Q60, Q194).
+    /// the stop finds the container gone (accepted by design).
     #[test]
     fn the_backstop_grace_outlasts_the_timeout_stop_path() {
         assert!(

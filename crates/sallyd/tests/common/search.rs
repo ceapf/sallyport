@@ -1,5 +1,5 @@
 //! The search of a running container for material that must never reach it (RT-SEC-10's key
-//! search, moved here for RT-SEC-01 and RT-SEC-02: architect ruling A6). A shell script plants
+//! search, moved here for RT-SEC-01 and RT-SEC-02). A shell script plants
 //! positive controls, then prints what holds a pattern: files outside `/proc`, `/sys` and
 //! `/dev`, files in `/dev/shm`, and every `/proc/*/environ` and `/proc/*/cmdline` but the
 //! search's own.

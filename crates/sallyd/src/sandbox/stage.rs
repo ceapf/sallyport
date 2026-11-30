@@ -35,7 +35,7 @@ pub(crate) struct StageBounds {
 }
 
 /// The default [`StageBounds::deadline`]: how long a stage walk may hold the container frozen
-/// and its exec gate. A stop waits behind it (the backstop relation test, #92, architect Q198).
+/// and its exec gate. A stop waits behind it (the backstop relation test, #92).
 pub(crate) const WALK_DEADLINE: Duration = Duration::from_secs(10);
 
 impl Default for StageBounds {
@@ -236,7 +236,7 @@ mod tests {
 
     use super::*;
 
-    /// The walk deadline is pinned as a literal and is the default bound (#92, architect Q198:
+    /// The walk deadline is pinned as a literal and is the default bound (#92:
     /// the backstop relation test counts it).
     #[test]
     fn the_walk_deadline_is_10_s_and_the_default() {

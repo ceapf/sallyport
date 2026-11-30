@@ -75,7 +75,7 @@ impl SessionId {
     }
 }
 
-/// The container label naming the installation that created a container (architect Q64).
+/// The container label naming the installation that created a container.
 pub const INSTALLATION_LABEL: &str = "sallyport.installation";
 
 /// Every container's working directory, chosen by the launcher (`--workdir`), never by the
@@ -110,7 +110,7 @@ pub fn msgqueue_ulimit() -> String {
 /// The id of one Sallyport installation (one state directory): a random UUID v4 in its
 /// lowercase hyphenated form. Every container the launcher creates carries it as
 /// [`INSTALLATION_LABEL`], and the orphan sweeps remove only containers that carry this
-/// installation's id (Q64), never another daemon's or a test run's. It never leaves the
+/// installation's id, never another daemon's or a test run's. It never leaves the
 /// machine and never reaches the audit log (SI-12).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installation(String);
@@ -259,7 +259,7 @@ pub struct CommonArgs {
     /// Sallyport's empty mounts file, passed as `--default-mounts-file` so no system
     /// `mounts.conf` adds a mount (6b security review M4).
     pub mounts_file: PathBuf,
-    /// This installation's id, the container's [`INSTALLATION_LABEL`] (Q64).
+    /// This installation's id, the container's [`INSTALLATION_LABEL`].
     pub installation: Installation,
 }
 
@@ -345,7 +345,7 @@ impl SessionPaths {
     }
 }
 
-/// Host directories of one inference instance (architect Q131): `infer/<id>` under the socket
+/// Host directories of one inference instance: `infer/<id>` under the socket
 /// root (the socket directory, bound read-write) and under the data root (its seccomp
 /// profiles). An instance is not a session: these are never a session's directories.
 #[derive(Debug, Clone)]

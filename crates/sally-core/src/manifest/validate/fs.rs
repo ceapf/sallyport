@@ -194,12 +194,12 @@ fn is_git_dir(dir: &Path) -> bool {
         && kind("refs").is_some_and(|m| m.is_dir())
 }
 
-/// The syntax of an `approve` glob (MANIFEST_SPEC §1 Mount, "Glob syntax"; architect ruling
-/// Q20): relative to the mount root, never climbing out of it, and only `*`, `?` and whole-segment
-/// `**` as wildcards. Anything a user could read as another wildcard (classes, braces, escapes,
-/// negation) or as a directory shorthand (empty or `.` segments, a trailing `/`) is refused: the
-/// matcher would take it literally and silently ask less than the user meant. The broker's matcher
-/// uses this same check and treats a glob it refuses as `**`.
+/// The syntax of an `approve` glob (MANIFEST_SPEC §1 Mount, "Glob syntax"): relative to the
+/// mount root, never climbing out of it, and only `*`, `?` and whole-segment `**` as wildcards.
+/// Anything a user could read as another wildcard (classes, braces, escapes, negation) or as a
+/// directory shorthand (empty or `.` segments, a trailing `/`) is refused: the matcher would take
+/// it literally and silently ask less than the user meant. The broker's matcher uses this same
+/// check and treats a glob it refuses as `**`.
 ///
 /// # Errors
 /// What is wrong with `g`, for the diagnostic.
@@ -285,7 +285,7 @@ pub enum GlobError {
 ///
 /// A guest that failed its own check (it already has that error) takes no part in the guest
 /// checks, and the host-overlap error names the other mount by index, never by its guest: a
-/// diagnostic about one field never echoes another field's unchecked value (Q376, Q395).
+/// diagnostic about one field never echoes another field's unchecked value.
 ///
 /// TODO(#241): a hard-linked file shared by a `rw` mount and a `brokered` mount is one inode
 /// under two unrelated folders, which neither test sees; a write through the `rw` name is not

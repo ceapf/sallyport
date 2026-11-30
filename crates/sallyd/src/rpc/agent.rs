@@ -2,8 +2,7 @@
 //! Every byte on it is untrusted.
 //!
 //! Per connection: read one frame (at most [`MAX_FRAME`]), wait for a rate token, parse it
-//! ([`message`]), classify it ([`mcp`]), audit, then reply. Order of effects (architect rulings
-//! Q7–Q9):
+//! ([`message`]), classify it ([`mcp`]), audit, then reply. Order of effects:
 //! - Over the rate the server stops reading until a token is free (backpressure; one frame per
 //!   connection is read ahead): no request is refused for rate, so none goes unaudited. The rate
 //!   and the in-flight cap are per session, shared by its connections; at most
@@ -12,18 +11,18 @@
 //!   notifications are recorded and get no reply. An oversize frame is recorded, answered and
 //!   the connection closed.
 //! - Every allowed request is recorded (`rpc.request`) before it is served; `tools/call` records
-//!   the tool and the shape of its arguments (never their values, architect ruling Q16) before
+//!   the tool and the shape of its arguments (never their values) before
 //!   the handler runs. A failed append closes the connection without a reply or a dispatch.
 //! - Each `tools/call` gets the broker's call number from the handler, unique in the session;
-//!   approvals bind it, never the harness's id (architect ruling Q19).
+//!   approvals bind it, never the harness's id.
 //! - A cancel or a closed connection never drops a call: it runs to its end (so its own audit
 //!   entries are written) and only its reply is suppressed; a prompt it waits on is withdrawn
-//!   through the handler (#54; ruling Q27). Its in-flight slot is held until its reply has been
+//!   through the handler (#54). Its in-flight slot is held until its reply has been
 //!   written or dropped, so the replies the broker holds for a session are at most
 //!   [`MAX_IN_FLIGHT`], however many connections it has and whether or not they read
 //!   (RT-AG-17). A call whose handler could not write an entry gets no reply. Session
 //!   teardown does drop calls: after [`listen::STOP_GRACE`] (`Handle::shutdown`) or at once (the
-//!   `Handle` dropped) (architect ruling Q17). Teardown ends each connection's writer too:
+//!   `Handle` dropped). Teardown ends each connection's writer too:
 //!   nothing more is written to the peer (a line in mid-write is cut short, then the stream
 //!   ends), and every queued reply and its slot are dropped.
 //! - Finished calls are reaped as they end (RT-AG-17). A call whose task panics is reported to
@@ -60,7 +59,7 @@ pub enum Withdraw {
     Cancel,
     /// The connection that sent the call closed.
     Closed,
-    /// The session is stopping (architect Q59).
+    /// The session is stopping.
     SessionStop,
 }
 
@@ -96,7 +95,7 @@ struct WithdrawOnDrop<T: ToolHandler> {
 impl<T: ToolHandler> Drop for WithdrawOnDrop<T> {
     fn drop(&mut self) {
         // Without a runtime (it is shutting down) there is no prompt left to withdraw: the
-        // session's stop withdraws every prompt (architect Q59).
+        // session's stop withdraws every prompt.
         if let (true, Ok(rt)) = (self.armed, tokio::runtime::Handle::try_current()) {
             let (handler, call) = (Arc::clone(&self.handler), self.call);
             // TODO(#343): a bare spawn, so a panic in this withdraw is not a session crash.
@@ -107,14 +106,14 @@ impl<T: ToolHandler> Drop for WithdrawOnDrop<T> {
 
 /// Largest frame accepted (ARCHITECTURE §4: 256 KiB on the session socket).
 pub const MAX_FRAME: usize = 256 * 1024;
-/// `tools/call` requests running at once per session (architect Q8), counting each until its
+/// `tools/call` requests running at once per session, counting each until its
 /// reply has been written or dropped: also the most replies the broker holds for a session.
 pub const MAX_IN_FLIGHT: usize = 16;
-/// Frames read per second per session, on average (architect Q8).
+/// Frames read per second per session, on average.
 pub const RATE: u32 = 20;
-/// Frames read back to back per session at most (architect Q8).
+/// Frames read back to back per session at most.
 pub const BURST: u32 = 40;
-/// Connections per session at once (architect Q8).
+/// Connections per session at once.
 pub const MAX_CONNECTIONS: usize = 8;
 /// Time a reply may take to write; a peer that does not read is closed.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -124,7 +123,7 @@ const OUTBOX: usize = 32;
 /// The crash reporter's name for a `tools/call` task, harness or driven (`agent.sock` names
 /// the connection task, `listen.rs`).
 const CALL_TASK: &str = "agent.call";
-/// Argument keys a `tools/call` entry names, at most (architect ruling Q16).
+/// Argument keys a `tools/call` entry names, at most.
 pub const LOGGED_KEYS: usize = 8;
 
 /// What `tools/call` dispatches to (Task 7 decision 4): the built-in tools (Task 11) behind
@@ -134,7 +133,7 @@ pub trait ToolHandler: Send + Sync + 'static {
     /// The session's tools, as `tools/list` returns them.
     fn tools(&self) -> Vec<Tool>;
     /// A new call starts: its number, unique in the session (the harness's JSON-RPC id is
-    /// unique only per connection; architect ruling Q19). Called before the call is spawned, so
+    /// unique only per connection). Called before the call is spawned, so
     /// a withdraw that arrives before it runs is kept; [`call`](Self::call) ends it.
     fn begin(&self) -> u64;
     /// Runs one call. `call` is the number [`begin`](Self::begin) gave it. It must write
@@ -149,7 +148,7 @@ pub trait ToolHandler: Send + Sync + 'static {
     /// handler must be safe to drop at any await. A drop before the effect starts means nothing
     /// ran (a dropped approval wait is a deny). The production handler (`approvals::Gated` over
     /// `tools::Tools`) runs each call's section from `tool.run` to `tool.result` as a task of its
-    /// own, counted by the session's `tools::ops::Ops` (architect Q59): a dropped caller loses
+    /// own, counted by the session's `tools::ops::Ops`: a dropped caller loses
     /// neither the effect nor its entry, and the session's stop withdraws prompts, kills
     /// commands and aborts writes not yet begun before it waits for that count.
     fn call(
@@ -333,9 +332,9 @@ impl<T: ToolHandler> Agent<T> {
 
     /// Ends a connection whose frames are done.
     async fn close(&self, conn: Conn, mut writer: Writer) {
-        // Dispatched calls run to their end, though the peer is gone (rulings Q7, Q17; only
+        // Dispatched calls run to their end, though the peer is gone (only
         // session teardown aborts them), but a prompt one waits on is withdrawn: nobody is
-        // left to receive its result (architect ruling Q27). Then the writer drains and closes,
+        // left to receive its result. Then the writer drains and closes,
         // awaited through its guard, so a teardown during the drain still aborts it.
         // TODO(#343): a call that panics while this loop runs during the stop's grace, and is
         // then aborted with the listener, is dropped unreported.
@@ -359,7 +358,7 @@ impl<T: ToolHandler> Agent<T> {
         }
     }
 
-    /// One tool call of a driven session (architect ruling Q117): the transport-free front half
+    /// One tool call of a driven session: the transport-free front half
     /// of [`dispatch`](Self::dispatch), so a driven call meets the same classifier, in-flight
     /// slot, `rpc.request` entry and handler as the harness's. Nothing here comes from a peer:
     /// the caller is the session's drive step, which got `name` and `arguments` from the script.
@@ -506,7 +505,7 @@ impl<T: ToolHandler> Agent<T> {
         send(conn, success(&id, result)).await
     }
 
-    /// The front half every `tools/call` meets, the harness's and the driver's (architect Q117):
+    /// The front half every `tools/call` meets, the harness's and the driver's:
     /// an in-flight slot, the `rpc.request` entry, then the handler's number for the call.
     async fn admit(
         &self,
@@ -632,7 +631,7 @@ impl<T: ToolHandler> Agent<T> {
 }
 
 /// An `rpc.deny` entry: the reason, and the peer's id and method (an unknown or extension
-/// method is the sandbox's text) declared raw, masked whole before their cut (architect Q276).
+/// method is the sandbox's text) declared raw, masked whole before their cut.
 pub(crate) fn deny_entry(
     e: NewEntry,
     id: Option<&Id>,
@@ -703,12 +702,12 @@ fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The `rpc.request` arguments of a `tools/call` (architect ruling Q16): which tool, and the
+/// The `rpc.request` arguments of a `tools/call`: which tool, and the
 /// shape of its arguments, never their values. The handler's own entry carries each tool's
 /// fields (ARCHITECTURE §4.3) before its effect. Bounded so the writer never truncates it: at
 /// most [`LOGGED_KEYS`] keys, each escaped and cut like every peer string. The tool name, a
-/// string id and the keys (a declared list, Q291) are declared raw, so the writer masks them
-/// whole before their cut (architect Q276).
+/// string id and the keys (a declared list) are declared raw, so the writer masks them
+/// whole before their cut.
 pub(crate) fn call_entry(
     e: NewEntry,
     id: &Id,
@@ -716,8 +715,8 @@ pub(crate) fn call_entry(
     name: &str,
     arguments: &Map<String, Value>,
 ) -> NewEntry {
-    // The keys go raw to the writer, which masks each whole before it cuts and escapes it
-    // (architect Q291); how many are logged is the builder's choice.
+    // The keys go raw to the writer, which masks each whole before it cuts and escapes it;
+    // how many are logged is the builder's choice.
     let keys: Vec<Arc<str>> = arguments
         .keys()
         .take(LOGGED_KEYS)
@@ -736,7 +735,7 @@ pub(crate) fn call_entry(
 }
 
 /// `e` with `args` and `id` as an audit entry shows it: a number as the arg `id`, a string
-/// declared in [`SHORT_STYLE`], masked whole before its cut (architect Q276).
+/// declared in [`SHORT_STYLE`], masked whole before its cut.
 fn with_id(e: NewEntry, mut args: Value, id: &Id) -> NewEntry {
     match id {
         Id::Num(n) => {

@@ -1,5 +1,6 @@
-//! Removing what a previous `sallyd` left in the locked runtime directory (architect Q42 step 6;
-//! security review L1): the session socket directories (`sessions/`) and `control.sock`.
+//! Removing what a previous `sallyd` left in the locked runtime directory (at startup, under
+//! the lock; from a security review): the session socket directories (`sessions/`) and
+//! `control.sock`.
 //!
 //! Everything is reached relative to the locked directory's fd, never by path, so a rename of
 //! a path component cannot redirect the removal; symlinks are removed, never followed. A sandbox

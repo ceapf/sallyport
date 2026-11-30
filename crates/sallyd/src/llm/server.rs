@@ -1,7 +1,7 @@
 //! The `llm.sock` server (ARCHITECTURE §4.4; Task 7 decisions 1, 2 and 5). HTTP/1.1 through
 //! hyper, one request per connection (keep-alive off).
 //!
-//! Per connection (architect rulings Q8, Q9): the broker reads the head itself (at most
+//! Per connection: the broker reads the head itself (at most
 //! [`head::MAX_HEAD`], within [`HEAD_TIMEOUT`]), waits for a rate token, checks the route and the
 //! body framing, and answers every refusal itself after its `llm.deny` entry. Only a request it
 //! accepts goes to hyper, which replays the head ([`io::Io`]); hyper's writes stay gated until
@@ -15,7 +15,7 @@
 //!
 //! The backend is a constructor argument (Task 7 decision 2). Until M3 none is served in
 //! production: `llm.sock` stays unserved, and the scripted model ([`super::scripted`]) answers
-//! a driven session's driver, never a harness (architect rulings Q46, Q119).
+//! a driven session's driver, never a harness.
 // TODO(#53): Task 12 serves no llm.sock backend until M3.
 
 use std::fmt::Write as _;
@@ -43,17 +43,17 @@ use crate::rpc::listen::{self, Peer, Server, until_true};
 use crate::rpc::rate::Rate;
 use crate::rpc::record::{Recorder, SHORT_STYLE};
 
-/// Connections per session at once (architect Q8).
+/// Connections per session at once.
 pub const MAX_CONNECTIONS: usize = 4;
-/// Time a client gets to send its request head (architect Q8).
+/// Time a client gets to send its request head.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
-/// Time a client gets to send its body (architect Q8).
+/// Time a client gets to send its body.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
-/// Time a write may stay pending before the connection fails (architect Q8).
+/// Time a write may stay pending before the connection fails.
 pub const WRITE_STALL: Duration = Duration::from_secs(10);
-/// Requests read per second per session, on average (architect Q8).
+/// Requests read per second per session, on average.
 pub const RATE: u32 = 5;
-/// Requests read back to back per session at most (architect Q8).
+/// Requests read back to back per session at most.
 pub const BURST: u32 = 10;
 /// Bytes of one reply body at most; a longer stream is cut.
 pub const MAX_RESPONSE: usize = 16 * 1024 * 1024;
@@ -88,7 +88,7 @@ pub struct BackendError;
 pub struct Settings {
     /// The model id `GET /v1/models` names.
     pub model: String,
-    /// `model.context`: the bound on the token limit (architect Q2).
+    /// `model.context`: the bound on the token limit.
     pub context: u64,
 }
 
@@ -244,7 +244,7 @@ impl<B: Backend> Llm<B> {
             }
         });
         // A peer that shuts its write side after its request is still answered (the shim passes
-        // half-close on; architect ruling Q14). The write-stall limit and the connection cap
+        // half-close on). The write-stall limit and the connection cap
         // bound a peer that never reads.
         // TODO(#60): with this on, a read EOF no longer drops the service, so the M3 backend
         // must stop a completion whose peer is gone.
@@ -445,7 +445,7 @@ impl<B: Backend> Server for Llm<B> {
 /// Whether hyper read the request the broker checked: the same method, request-target and
 /// version, no `Transfer-Encoding`, and the same body length. Every allow or deny decision is
 /// made on the broker's parse ([`head::parse`]); hyper only serves it, so a request it reads any
-/// other way is closed unanswered (architect ruling on the head pre-read).
+/// other way is closed unanswered.
 pub(super) fn agrees<B: hyper::body::Body>(h: &Head, req: &hyper::Request<B>) -> bool {
     let headers = req.headers();
     let lengths = headers
@@ -547,8 +547,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The `llm.deny` entry. The harness chose the request's method and path and the field:
-/// declared raw, so the writer masks them whole before it cuts and escapes them (architect
-/// Q276, Q304).
+/// declared raw, so the writer masks them whole before it cuts and escapes them.
 fn deny_entry(
     e: NewEntry,
     reason: &str,

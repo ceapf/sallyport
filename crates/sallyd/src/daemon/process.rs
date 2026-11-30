@@ -1,4 +1,5 @@
-//! The startup calls that change the `sallyd` process for good (architect Q42 steps 1–3 and 7).
+//! The startup calls that change the `sallyd` process for good: the first hardening, the root
+//! and set-id refusal, and the raised `NOFILE`.
 //! A test process cannot make them and keep working (a non-dumpable process cannot read its own
 //! `/proc/self/…` files as other tests do), so the binary's tests in `tests/daemon.rs` cover
 //! them; the decisions are the pure functions of `startup.rs`.
@@ -8,8 +9,8 @@ use rustix::process::{DumpableBehavior, Resource, Rlimit};
 
 use super::startup::{StartError, check_ids, nofile_target};
 
-/// Steps 1–2: umask 077, no core dumps, not dumpable. Runs first, before the runtime, secrets
-/// and the audit log exist.
+/// The first hardening: umask 077, no core dumps, not dumpable. Runs first, before the runtime,
+/// secrets and the audit log exist.
 ///
 /// # Errors
 /// [`StartError::Harden`] naming the call.
@@ -31,7 +32,7 @@ pub fn harden() -> Result<(), StartError> {
     })
 }
 
-/// Step 3 for this process.
+/// The root and set-id refusal, for this process.
 ///
 /// # Errors
 /// As [`check_ids`].
@@ -45,7 +46,7 @@ pub fn check_own_ids() -> Result<(), StartError> {
     )
 }
 
-/// Step 7: raises the soft `NOFILE` toward the hard limit; the limit now in force.
+/// Raises the soft `NOFILE` toward the hard limit; the limit now in force.
 ///
 /// # Errors
 /// [`StartError::Harden`].

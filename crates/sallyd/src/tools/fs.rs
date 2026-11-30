@@ -1,5 +1,5 @@
 //! The file tools' effects, confined by `openat2` beneath a pinned mount root (SI-8; ARCHITECTURE
-//! §4.3; maintainer's Task 11 decisions 1–2; architect rulings Q29, Q30, Q35, Q37 and Q39).
+//! §4.3; maintainer's Task 11 decisions 1–2).
 //! Blocking: callers run these from `spawn_blocking`.
 //!
 //! Where a mount's files are reached ([`RootSource`]):
@@ -17,14 +17,14 @@
 //! A path is walked one component at a time from the root, each opened from the previous fd
 //! with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`: a `..`, a symlink
 //! anywhere (the last component too) or a magic link is `path_escapes_mount`. Every object met
-//! is judged by the sandbox's own identity before the next step ([`super::dac`], ruling Q39):
+//! is judged by the sandbox's own identity before the next step ([`super::dac`]):
 //! search on each directory (the root included), read on a file read, read and search on a
 //! directory listed, write on a file written, write and search on the parent of a file created
 //! or deleted; a refusal is `permission`, whether or not anything lies deeper. A file's last
 //! component is first reached `O_PATH`, checked regular and judged on that fd; only then is the
 //! same inode opened for I/O through `/proc/self/fd`, so a FIFO or device is never opened, read
 //! from or written to (RT-FS-21). That open is `O_NONBLOCK`, so a file another process holds a
-//! lease on fails at once instead of stalling the call (ruling Q40, RT-FS-23). An existing file
+//! lease on fails at once instead of stalling the call (RT-FS-23). An existing file
 //! is truncated by that open (`O_TRUNC`), after the checks, so a `staged` mount's lower file is
 //! never copied up with its data; a new one is created `O_EXCL`, so the case judged is the case
 //! that happened. On `brokered` mounts a regular file with more than one link is refused
@@ -275,7 +275,7 @@ impl Root {
 
 /// Whether `f` carries an access ACL, read through `/proc/self/fd/<n>` (an `O_PATH` fd refuses
 /// `fgetxattr`; the magic link names this fd's object, never the guest path again). "No such
-/// attribute" or "not supported" is no ACL; any other answer counts as one (ruling Q39).
+/// attribute" or "not supported" is no ACL; any other answer counts as one.
 fn has_acl(f: &OwnedFd) -> bool {
     let link = format!("/proc/self/fd/{}", f.as_raw_fd());
     let none: &mut [u8] = &mut [];

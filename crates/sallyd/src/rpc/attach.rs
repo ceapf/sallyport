@@ -1,4 +1,4 @@
-//! Line mode's pure decisions (architect Q101, Q144–Q152): what a control connection may ask
+//! Line mode's pure decisions: what a control connection may ask
 //! while it is attached, whether an input is taken, how much of a pipe is read at once, and
 //! what an attached command's end is told and audited. The serve loop that holds the attach is
 //! in `control.rs`; the runner is `tools/exec.rs`.
@@ -21,7 +21,7 @@ use crate::tools::args::argv_shaped;
 use crate::tools::shell::{Ran, Status};
 
 /// Output chunks queued for one attached connection at most; a pipe reader waits for room, so
-/// nothing is dropped and nothing grows without bound (architect Q152).
+/// nothing is dropped and nothing grows without bound.
 pub const OUTPUT_QUEUE: usize = 8;
 
 /// An admitted `sessions.attach`.
@@ -37,8 +37,7 @@ pub struct AttachCall {
 
 impl AttachCall {
     /// `p` admitted: its id canonical, its argv as the shell tool's `cmd` (1 to
-    /// [`MAX_ARGV`](crate::tools::args::MAX_ARGV) strings, the first not empty, none with a NUL;
-    /// architect Q101).
+    /// [`MAX_ARGV`](crate::tools::args::MAX_ARGV) strings, the first not empty, none with a NUL).
     ///
     /// # Errors
     /// [`NotAdmitted::InvalidParams`].
@@ -82,7 +81,7 @@ impl InputCall {
     }
 }
 
-/// What a control connection is now (architect Q144).
+/// What a control connection is now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnState {
     /// None of the others.
@@ -171,7 +170,7 @@ pub fn admit_input(attached: &str, asked: &str, s: InputState) -> Result<(), &'s
 pub enum Ended {
     /// The reply.
     Reply(Attached),
-    /// `podman exec` could not be run: refused `exec-failed` (architect Q147).
+    /// `podman exec` could not be run: refused `exec-failed`.
     Failed,
 }
 
@@ -200,7 +199,7 @@ fn kill_reason(why: &str) -> Option<KillReason> {
     }
 }
 
-/// `sandbox.exec`'s args (architect Q101): the session's `exec` number, the argv (the audit
+/// `sandbox.exec`'s args: the session's `exec` number, the argv (the audit
 /// writer redacts it and hashes it past 4 KiB), the guest directory and the client.
 #[must_use]
 pub fn exec_args(exec: u64, argv: &[String], cwd: &str, client: Client) -> Value {
@@ -258,7 +257,7 @@ mod tests {
         assert_eq!(ConnState::of(true, false, true), ConnState::Attached);
     }
 
-    /// Architect Q144: each state against each kind of method, allow and deny.
+    /// Each state against each kind of method, allow and deny.
     #[test]
     fn the_gate_for_every_state_and_method() {
         for s in STATES {
@@ -288,7 +287,7 @@ mod tests {
         }
     }
 
-    /// Architect Q101, Q147: an input is taken only for the attached session, one at a time,
+    /// An input is taken only for the attached session, one at a time,
     /// and never after the input ended.
     #[test]
     fn an_input_is_taken_once_at_a_time_for_the_attached_session() {
@@ -372,7 +371,7 @@ mod tests {
         );
     }
 
-    /// Architect Q152: the largest output notification, a full chunk of bytes that each escape
+    /// The largest output notification, a full chunk of bytes that each escape
     /// to `\xNN` and then to JSON, fits the client's frame cap.
     #[test]
     fn the_worst_output_frame_fits_a_frame() {
@@ -388,7 +387,7 @@ mod tests {
         assert!(serde_json::to_vec(&text).unwrap().len() < len);
     }
 
-    /// Architect Q148: the largest input request, every byte a control that JSON writes as
+    /// The largest input request, every byte a control that JSON writes as
     /// `\u00NN`, fits the daemon's frame cap.
     #[test]
     fn the_worst_input_frame_fits_a_frame() {

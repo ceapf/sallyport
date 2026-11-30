@@ -2,18 +2,18 @@
 //! `fs_read`, `fs_write`, `fs_delete`, `shell` and `fetch` (#75), as one [`Executor`].
 //!
 //! - **List.** `tools/list` shows the tools the manifest grants; `fetch` only with a way out
-//!   ([`FetchParts`]), else a granted call is `tool_unavailable` (#75 ruling Q8).
+//!   ([`FetchParts`]), else a granted call is `tool_unavailable` (#75).
 //! - **Prepare** (no effect): the grant first, so an ungranted tool is `tool_not_granted` and no
-//!   existence oracle (architect ruling Q28); then the arguments (`args.rs`), the path
+//!   existence oracle; then the arguments (`args.rs`), the path
 //!   (`path.rs`), a `.git` component for writes and deletes (`protected-path`, #19), and the
 //!   file system as the effect will see it (`fs.rs`), so nobody is asked about an action that
 //!   cannot run. `shell` gets its `destructive` tag (`tag.rs`).
 //! - **Run** (the ticket only): reads write `tool.read` (path, size, bytes, sha256; never the
 //!   content) once the bytes are in memory and before the reply; writes, deletes and commands
-//!   write `tool.run` before the effect and `tool.result` after it, at every `audit.level`
-//!   (architect ruling Q34). A failed append runs nothing more and answers nothing (`None`).
+//!   write `tool.run` before the effect and `tool.result` after it, at every `audit.level`.
+//!   A failed append runs nothing more and answers nothing (`None`).
 //!   Writes and deletes on `rw`/`staged` mounts hold the session's exec gate for the whole
-//!   operation, so the disk watchdog never walks a tree the broker is changing (ruling Q29).
+//!   operation, so the disk watchdog never walks a tree the broker is changing.
 
 pub mod args;
 pub mod dac;
@@ -52,7 +52,7 @@ use fs::{FsError, RootSource};
 use ops::Ops;
 use shell::{Output, Runner, Status};
 
-/// The code of a call refused, or a write aborted, because its session is stopping (Q59).
+/// The code of a call refused, or a write aborted, because its session is stopping.
 pub const STOPPING: &str = "session-stopping";
 
 /// The code of a fetch that sent nothing because the credentials the proxy would add for its
@@ -85,7 +85,7 @@ pub struct Mount {
 }
 
 /// Where a command runs when its call names no directory: the first mount's guest path, else
-/// `/`. The shell tool's default, and an attach's (architect Q101).
+/// `/`. The shell tool's default, and an attach's.
 #[must_use]
 pub fn default_cwd(mounts: &[Mount]) -> String {
     mounts
@@ -141,17 +141,17 @@ pub struct Parts<R> {
     pub record: Recorder,
     /// The session's exec gate (`Running::exec_gate`).
     pub exec_gate: Arc<tokio::sync::Mutex<()>>,
-    /// The session's operations, closed and drained by its stop (architect Q59).
+    /// The session's operations, closed and drained by its stop.
     pub ops: Ops,
     /// The session's crash reporter: each run section is a task of its own.
     pub crash: CrashReporter,
     /// The sandbox's identity, the launcher's own `UserIds` (the `--user` of the workspace): every
-    /// file object is judged by it (architect ruling Q39). Never read from `getuid` here.
+    /// file object is judged by it. Never read from `getuid` here.
     pub ids: UserIds,
     /// Runs `shell` commands ([`exec::PodmanExec`] in production).
     pub shell: R,
     /// The way out for `fetch`: `None` leaves a granted `fetch` unlisted and `tool_unavailable`
-    /// (architect ruling Q8: a session without a proxy, or without trust roots). Production
+    /// (a session without a proxy, or without trust roots). Production
     /// (`session::Registry`) passes `Running::fetch_connector` (#103).
     pub fetch: Option<FetchParts>,
 }
@@ -313,7 +313,7 @@ impl<R: Runner> Core<R> {
     }
 
     /// [`Self::record`] for an entry that starts from an action's [`Fields`], whose tool name and
-    /// action text the writer masks before their cut (architect Q288).
+    /// action text the writer masks before their cut.
     async fn record_fields(
         &self,
         actor: Actor,
@@ -430,7 +430,7 @@ impl<R: Runner> Core<R> {
         let brokered = m.mode == MountMode::Brokered;
         // In the workspace's view the watchdog may be walking the same tree: hold the gate. The
         // guard moves into the blocking work, so a dropped call cannot release it while the
-        // write still runs (rust review M5). A stop while it waits aborts it (Q59 (b)).
+        // write still runs (from a review). A stop while it waits aborts it.
         let held = if brokered {
             None
         } else {
@@ -546,9 +546,8 @@ impl<R: Runner> Core<R> {
     }
 
     /// `fetch` at prepare: the URL first (its host names the grants), then the checks of
-    /// `fetch.rs`; the action binds the canonical URL (architect ruling Q4) and the credentials
-    /// the proxy adds, by name, never a value (Q3); the prompt shows them before the URL, and a
-    /// fetch has no note.
+    /// `fetch.rs`; the action binds the canonical URL and the credentials the proxy adds, by
+    /// name, never a value; the prompt shows them before the URL, and a fetch has no note.
     fn prepare_fetch(
         &self,
         url: &str,
@@ -577,7 +576,7 @@ impl<R: Runner> Core<R> {
     }
 
     /// `fetch` at run: `tool.run` before the `CONNECT`, the exchange through the proxy (whose
-    /// own entries carry this call as their origin), `tool.result` before the reply (Q7).
+    /// own entries carry this call as their origin), `tool.result` before the reply.
     async fn run_fetch(&self, ticket: &Ticket) -> Option<ToolOutcome> {
         let b = ticket.bound();
         let Action::Fetch {
@@ -623,7 +622,7 @@ impl<R: Runner> Core<R> {
                 body.bytes(),
                 cap,
             );
-            // Q59: the session's stop ends the exchange at once; dropping it drops the
+            // The session's stop ends the exchange at once; dropping it drops the
             // connection, whose end the proxy records itself (security re-review M1).
             tokio::select! {
                 biased;
@@ -696,7 +695,7 @@ impl<R: Runner> Executor for Tools<R> {
         self.core.prepare(name, arguments).await
     }
 
-    /// Q59: the call enters the session's operations or is denied `session-stopping`; its run
+    /// The call enters the session's operations or is denied `session-stopping`; its run
     /// section, from `tool.run`/`tool.read` to `tool.result`, is a task of its own holding the
     /// operation, so a caller dropped meanwhile loses no effect and no entry, and the session's
     /// stop waits for it.

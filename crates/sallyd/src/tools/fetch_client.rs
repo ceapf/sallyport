@@ -1,4 +1,4 @@
-//! The `fetch` tool's client (#75; architect rulings Q1, Q5 and Q6): one request through the
+//! The `fetch` tool's client (#75): one request through the
 //! session's own proxy over an in-memory [`Connector`] stream. `CONNECT host:port`; a reply
 //! other than `200` is the proxy's refusal, read back as its reason code; after the `200`, TLS
 //! with the configuration the connector chooses for the host (the session CA for an intercepted

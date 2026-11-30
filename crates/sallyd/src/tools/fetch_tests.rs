@@ -1,4 +1,4 @@
-//! The `fetch` tool's decisions: allow and deny for each rule (architect rulings Q3–Q5, Q13).
+//! The `fetch` tool's decisions: allow and deny for each rule.
 
 #![allow(clippy::unwrap_used)]
 

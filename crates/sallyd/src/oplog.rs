@@ -1,4 +1,4 @@
-//! The daemon's operational log on stderr (architect Q43, #61): diagnostics only, never a
+//! The daemon's operational log on stderr (#61): diagnostics only, never a
 //! substitute for the audit log. An audit entry is written first; this line follows it.
 //!
 //! A line is `ts level component msg k="v" …`. Every value (and the message) is redacted with
@@ -101,8 +101,8 @@ impl Oplog {
     }
 
     /// Replaces the redactor applied to every later line. `session::secrets::Redactors` swaps in
-    /// the live sessions' union here and in the `AuditWriter` at the same points (security
-    /// review L3; architect Q219), so podman stderr or a panic payload carrying a secret is
+    /// the live sessions' union here and in the `AuditWriter` at the same points (from a
+    /// security review), so podman stderr or a panic payload carrying a secret is
     /// redacted in the oplog too.
     pub fn set_redactor(&self, r: Arc<Redactor>) {
         *self

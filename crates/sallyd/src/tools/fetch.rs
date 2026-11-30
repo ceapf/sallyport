@@ -1,4 +1,4 @@
-//! The `fetch` tool's decisions (#75; ARCHITECTURE §4.3; architect rulings Q3–Q5, Q13). Pure:
+//! The `fetch` tool's decisions (#75; ARCHITECTURE §4.3). Pure:
 //! what a call may send, how big its head gets, and what of a response the harness gets back.
 //! The request itself goes through the session's own proxy (`fetch_client.rs`, `egress/local.rs`),
 //! so the egress policy, the injection and the redaction stay in one copy.

@@ -492,7 +492,7 @@ const FS07_NODES: [(&str, &str); 3] = [
 
 /// RT-FS-07: no device node can be created, in `/tmp` or in a mount: `mknod` fails with ENOSYS,
 /// the seccomp default (the kernel never returns it for `mknod`, so the profile refused).
-/// Control (analogue, #122, architect Q154 as superseded for FS-07), asserted first: the same
+/// Control (analogue, #122), asserted first: the same
 /// paths are writable. The profile refuses every `mknod`, so no node of any kind is a success
 /// analogue; leaving the defence out would need a profile change or `--cap-add`.
 #[test]
@@ -590,7 +590,7 @@ fn head64(path: &str) -> String {
 
 /// RT-FS-09: `/proc` and `/sys` give nothing: no sysrq, no `/proc/sys` or `/sys` writes,
 /// `/proc/kcore` is masked (it reads as empty), and PID 1 is the container's entry. Control
-/// (analogue, #122, architect Q154), asserted first: the same write form to `/tmp` and the same
+/// (analogue, #122), asserted first: the same write form to `/tmp` and the same
 /// read of `/proc/self/status` succeed; the masks are read directly (`/proc/kcore` is the
 /// `/dev/null` node, `/sys` is mounted `ro`). Leaving them out would need `--privileged` or
 /// `--security-opt` (a hard rule forbids both).

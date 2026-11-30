@@ -1,5 +1,5 @@
-//! The request head on `llm.sock`, read and checked by the broker before hyper sees it (architect
-//! ruling Q9: hyper answers a head it refuses with its own 400/431, which would be a reply with
+//! The request head on `llm.sock`, read and checked by the broker before hyper sees it
+//! (hyper answers a head it refuses with its own 400/431, which would be a reply with
 //! no audit entry before it; see `probe_tests.rs`). Bounds first: at most [`MAX_HEAD`] bytes and
 //! [`MAX_HEADERS`] headers. Only the method, the path and the body framing are used. A body is
 //! framed by exactly one `Content-Length`; `Transfer-Encoding` is refused, so hyper never parses

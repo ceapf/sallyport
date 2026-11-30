@@ -1,4 +1,4 @@
-//! The one start path of every role (#123; architect Q129): each role's launch prepares a
+//! The one start path of every role (#123): each role's launch prepares a
 //! [`Prepared`] value, and this file takes it from the `sandbox.launch` entry to a running
 //! container:
 //!
@@ -85,7 +85,7 @@ pub(super) struct Prepared {
     pub(super) level: AuditLevel,
     /// The container name.
     pub(super) name: String,
-    /// The image, as found in local storage; must be the argv's (architect Q143).
+    /// The image, as found in local storage; must be the argv's.
     pub(super) image: PresentImage,
     /// The checked argv and its intent.
     pub(super) built: Built,
@@ -215,8 +215,8 @@ impl RoleRunning {
     }
 }
 
-/// A launch of any role (architect Q129: an enum over the roles, not a trait). An inference
-/// launch carries its instance's directories, which the launcher derives (Q140).
+/// A launch of any role (an enum over the roles, not a trait). An inference
+/// launch carries its instance's directories, which the launcher derives.
 pub(super) enum Request {
     Workspace(WorkspaceRequest),
     Harness(HarnessRequest),
@@ -399,8 +399,8 @@ impl Launcher {
         self.failed(guard, e, "stopped, ").await
     }
 
-    /// The one launch path (architect Q129). Every `Err` it returns went through `refused()`:
-    /// audited, or `Unaudited` (architect Q98).
+    /// The one launch path. Every `Err` it returns went through `refused()`:
+    /// audited, or `Unaudited`.
     pub(super) async fn launch_role(
         self: &Arc<Self>,
         req: &Request,
@@ -502,7 +502,7 @@ impl Launcher {
 
     /// After a refused workspace's last entry (`sandbox.refuse`, or `sandbox.cleaned` or
     /// `sandbox.cleanup_abandoned` after a retried cleanup), its secrets leave the logs'
-    /// redactors (architect Q219). A harness shares its session's id, so only a workspace
+    /// redactors. A harness shares its session's id, so only a workspace
     /// releases them.
     pub(super) async fn forget(&self, held: &Held) {
         if held.role == Role::Workspace {
@@ -583,7 +583,7 @@ impl Launcher {
         }
     }
 
-    /// Hermetic podman and the runtime, re-checked (architect Q143 (f)): the first step of every
+    /// Hermetic podman and the runtime, re-checked: the first step of every
     /// role's preparation, before anything touches the filesystem.
     pub(super) async fn checked_runtime(&self) -> Result<CheckedRuntime, LaunchError> {
         let podman = self.podman.clone();

@@ -1,4 +1,4 @@
-//! One session's line mode (architect Q101, Q146): its one attach at a time, the attached
+//! One session's line mode: its one attach at a time, the attached
 //! command's audit entries and the task that runs it. The connection side is `control.rs`;
 //! the runner is `tools/exec.rs`, the shell tool's own.
 //!

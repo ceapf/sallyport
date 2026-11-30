@@ -1,4 +1,4 @@
-//! The accept loop every broker socket shares (architect rulings Q1 and Q8): at most `max`
+//! The accept loop every broker socket shares: at most `max`
 //! connections at once (past that nothing more is accepted until one ends), and a peer-UID check
 //! before a single byte is read. Rootless Podman runs the sandboxes with `--userns=keep-id` and
 //! the user's own UID, so a legitimate peer is always that UID; any other peer is refused, its
@@ -30,7 +30,7 @@ pub trait Server: Send + Sync + 'static {
     fn stop(&self);
 }
 
-/// A connected peer, from `SO_PEERCRED`, read once at accept (architect Q76). The uid is what
+/// A connected peer, from `SO_PEERCRED`, read once at accept. The uid is what
 /// the loop checks; the pid is audit detail only (the pid at connect time, which can be reused),
 /// never used to authorize anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +83,7 @@ impl Drop for Handle {
 
 /// Runs the accept loop of `listener` for `server`: one task per connection, at most `max` at
 /// once, each checked against `uid` before the server sees it. A connection task that panics is
-/// reported to `crash` as `task` (architect Q47); the session's registry then ends the session.
+/// reported to `crash` as `task`; the session's registry then ends the session.
 pub fn spawn<S: Server>(
     listener: UnixListener,
     server: Arc<S>,
@@ -258,7 +258,7 @@ mod tests {
         let (_c, ok) = echo(&d.path().join("s.sock")).await;
         assert!(ok);
         assert_eq!(p.served.load(Ordering::SeqCst), 1);
-        // The peer's credentials, read at accept: this process's own (architect Q76).
+        // The peer's credentials, read at accept: this process's own.
         let own = Peer {
             uid: me(),
             pid: i32::try_from(std::process::id()).unwrap(),
@@ -322,7 +322,7 @@ mod tests {
         fn stop(&self) {}
     }
 
-    /// Architect Q47: a connection task's panic reaches the session's crash reporter, named
+    /// A connection task's panic reaches the session's crash reporter, named
     /// after the socket; the loop keeps accepting until the registry stops it.
     #[tokio::test]
     async fn a_panicking_connection_is_reported_as_a_crash() {

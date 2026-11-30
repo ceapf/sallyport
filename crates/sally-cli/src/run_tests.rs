@@ -36,7 +36,7 @@ fn bytes_that_are_not_utf8_are_refused() {
     assert_eq!(c.finish(), Err(NotUtf8), "cut short by the end");
 }
 
-/// Architect Q148: a full read of text, carry included, is one input at the bound.
+/// A full read of text, carry included, is one input at the bound.
 #[test]
 fn a_full_read_is_one_input_at_the_bound() {
     let mut c = Utf8Cut::default();
@@ -50,7 +50,7 @@ fn a_full_read_is_one_input_at_the_bound() {
     assert_eq!(sent.len(), MAX_INPUT_BYTES);
 }
 
-/// Architect Q149: the command's code, 137 for a kill; a code that is no exit status is not
+/// The command's code, 137 for a kill; a code that is no exit status is not
 /// passed on.
 #[test]
 fn the_exit_code_is_the_commands() {
@@ -258,7 +258,7 @@ fn methods(reqs: &[Value]) -> Vec<&str> {
     reqs.iter().map(|r| r["method"].as_str().unwrap()).collect()
 }
 
-/// Architect Q101, Q102, Q149: a bound session, its output on stdout and stderr, stdin sent one
+/// A bound session, its output on stdout and stderr, stdin sent one
 /// input at a time and then its end, the stop, and the command's code. Nothing of `sally`'s
 /// own is printed in between.
 #[test]
@@ -300,7 +300,7 @@ fn a_run_relays_both_ways_and_exits_with_the_code() {
     assert!(reqs[2]["id"].as_i64().unwrap() >= INPUT_IDS);
 }
 
-/// Architect Q149: a killed command is one `sally:` line and 137.
+/// A killed command is one `sally:` line and 137.
 #[test]
 fn a_killed_command_exits_137() {
     let d = daemon(
@@ -506,7 +506,7 @@ fn stdin_reads_retry_an_interrupt_end_at_an_error_and_wait_for_whole_characters(
     );
 }
 
-/// Architect Q147: `input-closed` stops stdin's inputs; the run goes on to the attach's reply.
+/// `input-closed` stops stdin's inputs; the run goes on to the attach's reply.
 #[test]
 fn input_closed_stops_the_inputs_and_the_run_goes_on() {
     let mut d = daemon(
@@ -528,7 +528,7 @@ fn input_closed_stops_the_inputs_and_the_run_goes_on() {
     assert_eq!(inputs, 1, "{reqs:?}");
 }
 
-/// Architect Q149: output that fails the clean-check is shown escaped and makes the run fail;
+/// Output that fails the clean-check is shown escaped and makes the run fail;
 /// prompt-like output is only output, and changes nothing.
 #[test]
 fn dirty_output_is_escaped_and_prompt_like_output_is_only_output() {
@@ -655,7 +655,7 @@ const ENDS: [End; 7] = [
     },
 ];
 
-/// Architect Q149, Q204: dirty output exits `EXIT_REFUSED` however the run ended (the
+/// Dirty output exits `EXIT_REFUSED` however the run ended (the
 /// command's code, a kill, a code out of range, a lost connection, a stray frame, a refused
 /// attach). The run's own line comes first and the not-clean line last; a clean run keeps its
 /// code and prints no not-clean line. Only a run that got its reply asks for the stop.
@@ -718,7 +718,7 @@ impl Read for AfterShown {
     }
 }
 
-/// Architect Q148, Q204: stdin that turns out not to be UTF-8 after dirty output exits
+/// Stdin that turns out not to be UTF-8 after dirty output exits
 /// `EXIT_REFUSED`, its own line first; after clean output, `EXIT_FAILED`. No stop is asked.
 #[test]
 fn dirty_output_then_stdin_not_utf8_exits_refused() {
@@ -779,7 +779,7 @@ fn a_refused_stop_keeps_a_higher_code() {
     assert_eq!((code, err.as_str()), (3, "sally: refused: stop-failed\n"));
 }
 
-/// Architect Q148: stdin that is not UTF-8 ends the run without an end of input: the
+/// Stdin that is not UTF-8 ends the run without an end of input: the
 /// connection closes, which kills the command; no stop is asked.
 #[test]
 fn stdin_that_is_not_utf8_ends_the_run_without_an_end_of_input() {

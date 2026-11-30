@@ -21,7 +21,7 @@ use crate::sandbox::orphans::{
 };
 use crate::sandbox::types::{Role, SessionPaths};
 
-/// Which orphan sweep runs (architect Q61), named in each `sandbox.orphan_removed` and
+/// Which orphan sweep runs, named in each `sandbox.orphan_removed` and
 /// `sandbox.orphan_remove_failed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sweep {
@@ -45,11 +45,11 @@ impl Sweep {
 impl Launcher {
     /// Removes this installation's session containers that no live session of this launcher
     /// owns (`sp-ws-<scope>[-…]`, `sp-h-<scope>[-…]`, labelled with this installation's id:
-    /// [`crate::sandbox::orphans`], architect Q64), so the overlap rule starts from what is
+    /// [`crate::sandbox::orphans`]), so the overlap rule starts from what is
     /// really running. A container without that label (another daemon's, a test run's) is never
     /// removed. `sallyd` (`daemon::serve`) calls it with an empty scope while it holds the
     /// single-instance lock (the `flock` on its runtime directory, `daemon::startup`) and before
-    /// it binds `control.sock`, then periodically (`daemon::sweep`, architect Q61): a `podman
+    /// it binds `control.sock`, then periodically (`daemon::sweep`): a `podman
     /// create` a killed `sallyd` of this installation left running can make its container after
     /// the startup sweep. A launch reserves its id before it creates anything and keeps it until
     /// its container is confirmed gone, and ids are never reused, so no sweep removes a launch in
@@ -433,7 +433,7 @@ impl Launcher {
     /// Stops and removes a harness or inference container, then the directories its launch
     /// created (an instance's; a harness has none, its session's directories stay). Audits
     /// `sandbox.stop` {role} first ({role, instance} for an instance), and frees the harness
-    /// claim once the container is gone (architect Q130, Q139).
+    /// claim once the container is gone.
     ///
     /// A retry with the returned handle does only what is left: the entry if it failed, the
     /// container (by its id, never its name: a harness name is reused within a live session
@@ -576,7 +576,7 @@ impl Launcher {
         // The container is gone: nothing left to watch, and no client left for the proxy. Its
         // open tunnels end with `session-stopped` before the socket directory goes. Until here a
         // failed stop hands the handle back alive, so the policy holds while the container may
-        // still exist (architect Q7).
+        // still exist.
         drop(r.watchdog.take());
         if let Some(egress) = r.egress.take() {
             egress.shutdown().await;

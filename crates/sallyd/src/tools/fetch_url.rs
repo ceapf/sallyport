@@ -1,4 +1,4 @@
-//! The `fetch` tool's URL (#75; architect ruling Q4). Pure and hand-written: `https` only, no
+//! The `fetch` tool's URL (#75). Pure and hand-written: `https` only, no
 //! userinfo, no fragment, the host through the egress copy of host normalization
 //! ([`authority::parse`]: lower-case, one trailing dot stripped, IP literals refused in every
 //! spelling), the port 1–65535 (443 when absent), and a path and query of RFC 3986 characters and

@@ -1,7 +1,7 @@
-//! `sally`, the command-line client of `sallyd` (Task 12; architect Q78, Q80). The session and
+//! `sally`, the command-line client of `sallyd` (Task 12). The session and
 //! approval commands talk to `control.sock` only, and print nothing from the daemon that has
 //! not passed the clean-check ([`clean`]). `doctor`, `manifest`, `audit` and `secrets` run here
-//! without `sallyd` ([`doctor`], [`local`], [`secrets`]; architect Q52, Q106–Q110), reading and
+//! without `sallyd` ([`doctor`], [`local`], [`secrets`]), reading and
 //! writing only the user's own files.
 //!
 //! The binary (`main.rs`) parses arguments and calls one command here; every command takes the
@@ -9,7 +9,7 @@
 //! command line that does not parse gets fixed text ([`usage`]).
 //!
 //! Exit codes are [`EXIT_OK`], [`EXIT_REFUSED`] and [`EXIT_FAILED`], with one exception:
-//! `sally sandbox run` ([`run`]; architect Q149, Q204) exits with the sandboxed command's own
+//! `sally sandbox run` ([`run`]) exits with the sandboxed command's own
 //! code (0–255), or [`run::EXIT_KILLED`] (137) when `sallyd` killed the command. A refused stop
 //! makes that code at least `EXIT_REFUSED`. A run that could not go on, or a code outside
 //! 0–255, is `EXIT_FAILED` (or `EXIT_REFUSED` for a refusal) when no output was dirty. Any

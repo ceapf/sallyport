@@ -1,5 +1,5 @@
-//! The daemon's egress starter with a per-session share of the name lookups (#47, architect
-//! Q44). The egress proxy caps `getaddrinfo` calls at [`MAX_LOOKUPS`] in flight across the
+//! The daemon's egress starter with a per-session share of the name lookups (#47).
+//! The egress proxy caps `getaddrinfo` calls at [`MAX_LOOKUPS`] in flight across the
 //! daemon; a lookup that finds no free slot fails at once (`resolve-failed`) and a slot stays
 //! taken until its blocking call returns. Without a share, one session naming slow-resolving
 //! hosts could hold all of them for a resolver timeout.
@@ -54,7 +54,7 @@ pub(crate) fn session_resolver(lookup: &Lookup) -> SystemResolver {
 
 /// The production starter: system resolver, plain TCP, `/proc` host addresses, the default
 /// trust-root files and the named secrets source, with a fresh per-session resolver for every
-/// session. No `Default`: the secrets source is always named (architect D7).
+/// session. No `Default`: the secrets source is always named.
 #[derive(Clone)]
 pub struct SharedEgress {
     lookup: Lookup,
@@ -180,7 +180,7 @@ mod tests {
     }
 
     /// #47: session 1 saturates its share; its next lookup fails at once while session 2 still
-    /// resolves. Runs on the daemon's own runtime builder (architect Q44).
+    /// resolves. Runs on the daemon's own runtime builder.
     #[test]
     fn one_session_cannot_take_another_sessions_lookups() {
         crate::daemon::runtime().unwrap().block_on(async {

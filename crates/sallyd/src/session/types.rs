@@ -1,4 +1,4 @@
-//! Session ids and stop reasons (Task 12, architect Q57).
+//! Session ids and stop reasons (Task 12).
 
 use std::io;
 
@@ -23,8 +23,7 @@ pub enum StopReason {
     StartFailed,
     /// The container ended on its own.
     Exited,
-    /// The control connection the session was bound to closed (`lifetime: "connection"`;
-    /// architect Q102).
+    /// The control connection the session was bound to closed (`lifetime: "connection"`).
     Disconnect,
 }
 

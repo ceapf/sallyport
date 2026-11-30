@@ -13,7 +13,7 @@ impl WorkspaceRequest {
     /// The workspace image: the manifest's `runtime.image`, or the bundled default.
     ///
     /// # Errors
-    /// [`LaunchError::NoDefaultImage`] when there is neither (architect Q58);
+    /// [`LaunchError::NoDefaultImage`] when there is neither;
     /// [`LaunchError::Argv`] for a manifest image that is not a pinned reference.
     pub(super) fn image(&self) -> Result<ImageRef, LaunchError> {
         match (&self.manifest.manifest().runtime.image, &self.default_image) {
@@ -28,7 +28,7 @@ impl HarnessRequest {
     /// The harness image: the manifest's `harness.image`, or the bundled default.
     ///
     /// # Errors
-    /// [`LaunchError::NoHarnessImage`] when there is neither (architect Q142);
+    /// [`LaunchError::NoHarnessImage`] when there is neither;
     /// [`LaunchError::Argv`] for a manifest image that is not a pinned reference.
     pub(super) fn image(&self) -> Result<ImageRef, LaunchError> {
         match (&self.manifest.manifest().harness, &self.default_image) {
@@ -41,7 +41,7 @@ impl HarnessRequest {
 
 /// An image [`Launcher::image_present`] found in local storage with its pinned digest. Only that
 /// check makes one, and every role's launch must hand one to the one start path, which compares
-/// it with the argv's image (architect Q143): a launch that skips the check does not compile.
+/// it with the argv's image: a launch that skips the check does not compile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PresentImage(ImageRef);
 
@@ -52,7 +52,7 @@ impl PresentImage {
         self.0.as_str()
     }
 
-    /// The argv runs exactly the image that was checked (architect Q143).
+    /// The argv runs exactly the image that was checked.
     ///
     /// # Errors
     /// [`LaunchError::Internal`] naming both when it does not (a bug).
@@ -153,7 +153,7 @@ mod tests {
         ));
     }
 
-    /// Architect Q143: the start path runs only the image that was found.
+    /// The start path runs only the image that was found.
     #[test]
     fn a_checked_image_matches_only_itself() {
         #![allow(clippy::unwrap_used)]
@@ -186,7 +186,7 @@ mod tests {
     }
 
     /// The manifest's `runtime.image` wins; without one the bundled default is used, and with
-    /// no default either the launch is refused `no-default-image` (architect Q58).
+    /// no default either the launch is refused `no-default-image`.
     #[test]
     fn the_workspace_image_is_the_manifests_else_the_default() {
         #![allow(clippy::unwrap_used)]
@@ -242,7 +242,7 @@ mod tests {
         let e = request("", None).image().unwrap_err();
         assert!(matches!(e, LaunchError::NoDefaultImage), "{e}");
         assert!(e.to_string().starts_with("runtime.image: "), "{e}");
-        // The harness (architect Q142): `harness.image`, else its bundled default.
+        // The harness: `harness.image`, else its bundled default.
         let harness = |body: &str, default: Option<&str>| {
             let w = request(body, None);
             super::super::launch::HarnessRequest {

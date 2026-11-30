@@ -342,7 +342,7 @@ fn a_piped_value_is_stored_and_only_its_name_listed() {
     );
 }
 
-/// Architect Q236: the binary stores under `$XDG_CONFIG_HOME` when it is set, at the literal
+/// The binary stores under `$XDG_CONFIG_HOME` when it is set, at the literal
 /// path `sallyd` reads (`$XDG_CONFIG_HOME/sallyport/secrets.toml`), and nothing under `$HOME`'s
 /// own `.config`: the binary-side link of the daemon test that writes the store in-process.
 #[test]

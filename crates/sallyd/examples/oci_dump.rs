@@ -1,5 +1,5 @@
-//! `oci-dump`: the checkpoint-report summary of a live container's OCI config (Task 14, #15;
-//! architect Q115). It runs no podman itself; capture the config and pipe it in:
+//! `oci-dump`: the checkpoint-report summary of a live container's OCI config (Task 14, #15).
+//! It runs no podman itself; capture the config and pipe it in:
 //!
 //! ```sh
 //! podman unshare cat "$(podman inspect --format '{{.OCIConfigPath}}' <container>)" \

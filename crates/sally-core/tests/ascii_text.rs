@@ -1,10 +1,10 @@
-//! Architect Q226: the manifest's own diagnostic and summary text is ASCII. The CLI prints it
+//! The manifest's own diagnostic and summary text is ASCII. The CLI prints it
 //! through its clean-check (`sally-cli` `Printer`), where any escaped character makes the run
 //! exit 1; a valid manifest must not fail on sally-core's own punctuation. Text quoted from the
 //! manifest is not covered: a non-ASCII value still escapes (#130).
 //!
-//! Architect Q237: a scan of every product line of the manifest module (with its control) plus
-//! the shipped examples meets Q226, with two rules that close the scanner's silent holes: a
+//! A scan of every product line of the manifest module (with its control) plus the shipped
+//! examples checks that rule, with two rules that close the scanner's silent holes: a
 //! non-ASCII escape (`\u{..}` above 7f, `\x80` to `\xff`) on a product line is found like the
 //! character itself, and a `#[cfg(test)]` followed by anything but an inline `mod <name> {`
 //! fails the scan, since the cut at it could hide product code; so does a test module that is
@@ -140,7 +140,7 @@ fn the_scan_finds_a_non_ascii_product_line_only() {
     );
 }
 
-/// The cut's control (architect Q237): a `#[cfg(test)]` on an item, on an out-of-line module,
+/// The cut's control: a `#[cfg(test)]` on an item, on an out-of-line module,
 /// sharing its line, indented (a test module nested in product code), or whose module is
 /// followed by product code fails the scan at its line, so no product code can be hidden.
 #[test]

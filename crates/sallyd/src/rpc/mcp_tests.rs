@@ -300,7 +300,7 @@ fn methods_off_the_allowlist_are_not_found() {
 
 #[test]
 fn no_control_method_resolves_on_the_session_table() {
-    // Architect Q1: two tables, never shared. The control table's own names, and every method
+    // Two tables, never shared. The control table's own names, and every method
     // the control socket will ever serve (ARCHITECTURE §4.1 families), miss the session table.
     for m in CONTROL_METHODS {
         assert!(!SESSION_METHODS.contains(&m));

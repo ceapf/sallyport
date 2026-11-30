@@ -5,7 +5,7 @@
 //! these tests run on whatever filesystem holds the target directory. They place the floor a few
 //! hundred MiB below its current free space, so a full-speed writer crosses it quickly. There is
 //! no test-only path in the launcher. The fixture is `common::container`; these tests never skip.
-//! A floor writer test whose disk-free lock never came free has not run (ruling 3, Q65): under
+//! A floor writer test whose disk-free lock never came free has not run: under
 //! `scripts/test-run.sh` it lists itself and returns, so its first-pass PASS is not a verdict;
 //! the wrapper re-runs it once and exits 6 if it still cannot run. Outside the wrapper it fails.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -35,9 +35,9 @@ fn serial() -> std::fs::File {
 }
 
 /// The floor writer tests: the disk-free lock first (a mutation run in either lane frees and
-/// takes gigabytes and so moves their margin; architect ruling D1), then [`serial`]. `None`:
+/// takes gigabytes and so moves their margin), then [`serial`]. `None`:
 /// the lock never came free, so test `name` has not run; under the wrapper it is listed for a
-/// re-run (ruling 3, Q65) and the caller returns at once.
+/// re-run and the caller returns at once.
 fn floor_serial(name: &str) -> Option<(std::fs::File, std::fs::File)> {
     let disk = disk_free_lock(name)?;
     Some((disk, serial()))
@@ -259,9 +259,9 @@ fn rt_ag_09_a_full_speed_writer_in_a_staged_mount_is_stopped_by_the_floor() {
 }
 
 /// A launch is refused when the floor plus `stage_size` is not free. `stage_size` is the
-/// maximum, so no other process's freed space can admit this launch (architect ruling D1: with
-/// 1 GiB, 512 MiB freed elsewhere between the floor's reading and the launch admitted it, as a
-/// mutation run in the other lane deleting its tree copy did).
+/// maximum, so no other process's freed space can admit this launch (with 1 GiB, 512 MiB freed
+/// elsewhere between the floor's reading and the launch admitted it, as a mutation run in the
+/// other lane deleting its tree copy did).
 #[test]
 fn a_launch_without_room_for_stage_size_above_the_floor_is_refused() {
     let _serial = serial();
@@ -281,8 +281,8 @@ fn a_launch_without_room_for_stage_size_above_the_floor_is_refused() {
     });
 }
 
-/// A launch is refused when the configured floor alone is above the free space (architect ruling
-/// on the D1 follow-up, Q2). The test above fails if `stage_size` does not reach admission, this
+/// A launch is refused when the configured floor alone is above the free space.
+/// The test above fails if `stage_size` does not reach admission, this
 /// one if the configured floor does not; their sum is unit-tested in
 /// `launch_needs_the_floor_plus_stage_size_and_kills_below_the_floor`. Both are 1 TiB away from
 /// admission, so no other process's freed space admits them and no disk-free lock is needed.

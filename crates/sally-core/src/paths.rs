@@ -1,6 +1,6 @@
 //! Where Sallyport keeps its files (ARCHITECTURE §3.1, D9), derived once for `sallyd` and the
 //! `sally` CLI alike, so the CLI's `secrets.toml` and audit directory can never differ from the
-//! daemon's (architect Q107).
+//! daemon's.
 //!
 //! The derivation takes the environment lookup as an argument: production passes
 //! [`std::env::var_os`], tests pass a table. A variable that is unset or not an absolute path is

@@ -539,7 +539,7 @@ fn rt_fs_20_a_brokered_write_refuses_a_hard_link_and_leaves_its_other_name_untou
     );
 }
 
-/// Architect ruling Q37: the target is re-resolved from the pinned root at run time.
+/// The target is re-resolved from the pinned root at run time.
 #[test]
 fn rt_fs_22_a_directory_swapped_for_a_symlink_after_prepare_is_refused_at_run() {
     let (m, out) = mount("swap");
@@ -622,7 +622,7 @@ fn host_paths_join_the_root_and_rel() {
     assert_eq!(host_path(r, "a/b.md"), "/home/u/notes/a/b.md");
 }
 
-// Architect ruling Q39: objects are judged by the sandbox's identity, never by sallyd's. The ids
+// Objects are judged by the sandbox's identity, never by sallyd's. The ids
 // passed are the seam: another uid with this process's gid is judged by the group bits, another
 // uid and gid by the other bits, while the kernel still lets this process do everything.
 
@@ -800,7 +800,7 @@ fn rt_fs_18_a_refused_file_is_never_opened() {
 
 /// Holds a write lease on a file: the open that breaks it ends the holder (`SIGIO`, default
 /// action), releasing the lease. Rust has no lease call without `unsafe` or a new crate, so a
-/// `python3` process takes it (architect ruling Q40). Killed and reaped on drop.
+/// `python3` process takes it. Killed and reaped on drop.
 struct Lease(std::process::Child);
 
 impl Lease {
@@ -841,7 +841,7 @@ impl Drop for Lease {
     }
 }
 
-/// Q40: a file another process holds a lease on fails at once (`O_NONBLOCK`) instead of parking
+/// A file another process holds a lease on fails at once (`O_NONBLOCK`) instead of parking
 /// a broker thread, and with it the exec gate on a write, until the lease breaks.
 #[test]
 fn rt_fs_23_a_leased_file_fails_at_once_instead_of_stalling_the_broker() {

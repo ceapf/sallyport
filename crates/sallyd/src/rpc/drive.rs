@@ -1,5 +1,4 @@
-//! `sessions.drive`: the host drives a session whose model is a script (architect rulings
-//! Q117–Q122 on R3).
+//! `sessions.drive`: the host drives a session whose model is a script.
 //!
 //! A driven session serves no `agent.sock` and no `llm.sock`. The script is untrusted data: it
 //! can only name tool calls, and each goes through [`Agent::drive_call`], the same classifier,

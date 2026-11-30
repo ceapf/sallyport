@@ -1,4 +1,4 @@
-//! What the sandbox's own identity may do with a file, by its mode bits (architect ruling Q39).
+//! What the sandbox's own identity may do with a file, by its mode bits.
 //! Pure. The workspace runs as `uid:gid` with no supplementary groups (`--userns=keep-id
 //! --user uid:gid`), while `sallyd` keeps all of the user's groups; the file tools judge every
 //! object they touch with this before they act, so the broker never does what the sandbox could

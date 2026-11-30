@@ -111,7 +111,7 @@ fn unregistering_twice_or_an_unknown_id_changes_nothing() {
     assert_eq!(a.redact(&v), "[REDACTED:N]");
 }
 
-/// Architect Q220: concurrent changes end with the exact union, in every target, one swap per
+/// Concurrent changes end with the exact union, in every target, one swap per
 /// change. A swap moved outside the lock fails this test only when a stale union happens to
 /// land last; `a_change_waits_for_a_swap_in_progress` holds that the swap runs under it.
 #[test]
@@ -299,11 +299,11 @@ fn the_audit_writer_and_the_oplog_redact_what_is_registered() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Architect Q249: an egress entry written through a session's [`SessionRedacted`] sink is
+/// An egress entry written through a session's [`SessionRedacted`] sink is
 /// redacted with that session's own forms even when the writer's redactor no longer holds them
 /// (the state after the session's release): the sandbox-chosen `host` of `egress.allow` and
-/// `egress.close` (a wildcard-allowed CONNECT host, which `own_masked` does not mask; Q266,
-/// Q279) and `target` of `egress.request`, `egress.deny`, `egress.limit` and a dropped
+/// `egress.close` (a wildcard-allowed CONNECT host, which `own_masked` does not mask)
+/// and `target` of `egress.request`, `egress.deny`, `egress.limit` and a dropped
 /// `egress.response` hold no form. Control: the same entries appended to the writer directly
 /// are in the clear.
 #[test]
@@ -371,7 +371,7 @@ fn a_sessions_egress_entries_are_redacted_with_its_own_forms_after_the_release()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Architect Q290 (6): a declared target holding a form of the session's secret that straddles
+/// A declared target holding a form of the session's secret that straddles
 /// the 256-byte cut goes through the session sink to a writer with no redactor: the wrapper
 /// masks the declared raw text uncut, so the writer's cut finds the placeholder whole.
 /// Control: the same entry appended to the writer directly keeps a cut prefix of the form.
@@ -411,7 +411,7 @@ fn the_session_sink_masks_a_declared_target_before_the_writers_cut() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Architect Q266 (1): the wrapper alone, under a writer with no redactor, redacts a form of
+/// The wrapper alone, under a writer with no redactor, redacts a form of
 /// the session's secrets wherever an entry holds it: in a string value, as an object key and as
 /// a number. The entries are appended after the session's forms were registered with the logs'
 /// redactors and unregistered again (the release), so the wrapper's forms outlive the release.

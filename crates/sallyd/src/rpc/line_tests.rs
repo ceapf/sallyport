@@ -51,7 +51,7 @@ async fn end(r: Running) -> Option<Ended> {
         .flatten()
 }
 
-/// Architect Q101, Q147: `sandbox.exec` (the user's) before the command, `sandbox.exec_result`
+/// `sandbox.exec` (the user's) before the command, `sandbox.exec_result`
 /// (sallyd's) after it, numbered per session; never the output.
 #[tokio::test]
 async fn an_attach_is_audited_before_and_after_and_numbered() {
@@ -85,7 +85,7 @@ async fn an_attach_is_audited_before_and_after_and_numbered() {
     assert_eq!(f.sink.last("sandbox.exec_result")["exec"], 2);
 }
 
-/// Architect Q101: one attach per session at a time; the claim is freed when the command's
+/// One attach per session at a time; the claim is freed when the command's
 /// task ends, after its result entry.
 #[tokio::test]
 async fn one_attach_per_session_at_a_time() {
@@ -106,7 +106,7 @@ async fn one_attach_per_session_at_a_time() {
     assert!(f.line.claim().is_some());
 }
 
-/// Architect Q146: the attach is an operation of the session from before `sandbox.exec` to
+/// The attach is an operation of the session from before `sandbox.exec` to
 /// after `sandbox.exec_result`, so the stop's drain waits for its result.
 #[tokio::test]
 async fn the_command_is_an_operation_until_its_result_is_written() {
@@ -125,7 +125,7 @@ async fn the_command_is_an_operation_until_its_result_is_written() {
     assert_eq!(f.sink.last("sandbox.exec_result")["killed"], "disconnect");
 }
 
-/// Architect Q146: once the stop began nothing starts and nothing is written.
+/// Once the stop began nothing starts and nothing is written.
 #[tokio::test]
 async fn nothing_starts_once_the_session_is_stopping() {
     let f = fx(Mode::Exit(0));
@@ -137,7 +137,7 @@ async fn nothing_starts_once_the_session_is_stopping() {
     assert!(f.line.claim().is_some(), "the claim went with the refusal");
 }
 
-/// Architect Q146: no `sandbox.exec`, no command; the operation ends with the refusal.
+/// No `sandbox.exec`, no command; the operation ends with the refusal.
 #[tokio::test]
 async fn an_unwritable_exec_entry_runs_nothing() {
     let f = fx(Mode::Exit(0));
@@ -147,7 +147,7 @@ async fn an_unwritable_exec_entry_runs_nothing() {
     assert_eq!(f.ops.in_flight(), 0);
 }
 
-/// Architect Q146: a result that cannot be written gets no reply.
+/// A result that cannot be written gets no reply.
 #[tokio::test]
 async fn an_unwritable_result_entry_has_no_reply() {
     let f = fx(Mode::Exit(0));
@@ -182,7 +182,7 @@ async fn inputs_reach_the_command_in_order() {
     assert_eq!(f.sink.last("sandbox.exec_result")["stdin_bytes"], 4);
 }
 
-/// Architect Q101: the shell tool's default directory, and its check of an asked one.
+/// The shell tool's default directory, and its check of an asked one.
 #[test]
 fn the_directory_is_the_shell_tools() {
     let f = fx(Mode::Exit(0));

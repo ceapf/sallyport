@@ -1,4 +1,4 @@
-//! Line mode over the real registry (architect Q100–Q102, Q144–Q153): `sessions.attach` runs
+//! Line mode over the real registry: `sessions.attach` runs
 //! `podman exec -i` in the session's container, its output arrives as escaped `session.output`
 //! notes, `sessions.input` reaches its stdin, and a stop or a dropped connection kills it. A
 //! session created with `lifetime: "connection"` stops when its connection ends.
@@ -353,11 +353,11 @@ fn input_reaches_the_attached_command_and_eof_ends_it() {
     });
 }
 
-/// Maintainer Q202: an attached command's bytes reach the audit log and the operational log only
+/// An attached command's bytes reach the audit log and the operational log only
 /// as counts. A canary goes in through `sessions.input` (never argv, which is audited) and comes
 /// back on both streams; the control is that the client sees it on each. No audit entry and no
 /// oplog line carries it, and `sandbox.exec_result` counts every byte of it. The session runs at
-/// the default `audit.level`, full (architect Q223), and the test sink keeps every entry's
+/// the default `audit.level`, full, and the test sink keeps every entry's
 /// arguments whatever the level, so no level could record more than is checked here.
 #[test]
 fn attached_bytes_reach_the_logs_only_as_counts() {
@@ -414,7 +414,7 @@ fn attached_bytes_reach_the_logs_only_as_counts() {
     });
 }
 
-/// Q102 (a): a bound session whose connection ends before any attach stops `disconnect`, and
+/// A bound session whose connection ends before any attach stops `disconnect`, and
 /// its container is gone.
 #[test]
 fn a_bound_session_stops_when_its_connection_ends() {
@@ -439,7 +439,7 @@ fn a_bound_session_stops_when_its_connection_ends() {
     });
 }
 
-/// Q102 (b): a connection dropped mid-exec kills the command (`killed: disconnect`), and then
+/// A connection dropped mid-exec kills the command (`killed: disconnect`), and then
 /// its bound session stops; the result is written before the stop, and the container is gone.
 #[test]
 fn a_bound_session_dropped_mid_exec_kills_the_command_then_stops() {
@@ -464,7 +464,7 @@ fn a_bound_session_dropped_mid_exec_kills_the_command_then_stops() {
     });
 }
 
-/// Q102 (b), unbound: the dropped connection kills the command and leaves no exec process in
+/// Unbound: the dropped connection kills the command and leaves no exec process in
 /// the container, which keeps running.
 #[test]
 fn a_dropped_connection_leaves_no_exec_process_behind() {
@@ -491,7 +491,7 @@ fn a_dropped_connection_leaves_no_exec_process_behind() {
     });
 }
 
-/// Q101: a stop during an attach answers it `killed: session-stop`, and the exec's result is
+/// A stop during an attach answers it `killed: session-stop`, and the exec's result is
 /// written before `session.stop`.
 #[test]
 fn a_stop_during_an_attach_kills_it_before_session_stop() {
@@ -535,9 +535,9 @@ async fn gone(container: &str) {
     }
 }
 
-/// `manifests/examples/coding-agent.yaml` as M1 Acceptance line 1 runs it (architect Q217):
+/// `manifests/examples/coding-agent.yaml` as M1 Acceptance line 1 runs it:
 /// read at test time, with exactly one line replaced: `runtime.image` names the developer test
-/// image (with the shim) by digest, since no product image exists (#88, Q199). Every other line
+/// image (with the shim) by digest, since no product image exists (#88). Every other line
 /// is the example's own, asserted (`runtime.cpus: 6` included: podman accepts more CPUs than
 /// the host has, PROBE_NOTES).
 fn line_1_manifest() -> String {
@@ -576,7 +576,7 @@ const LINE_1_HOSTS: [&str; 4] = [
 /// What the line 1 shell checks and prints, in order, once the shim listens; then it waits on
 /// stdin until the host-side half is done. No secret value is in it, and none goes in on stdin.
 /// The image's busybox has no client that sends `CONNECT` (its `wget` sends absolute-form
-/// requests), so the proxy checks write one raw with `nc` (architect Q218).
+/// requests), so the proxy checks write one raw with `nc`.
 const LINE_1_SCRIPT: &str = "\
 i=0
 until grep -q 'listening on 127.0.0.1:3128' /tmp/shim.log 2>/dev/null; do
@@ -640,16 +640,16 @@ async fn line_1_search(container: &str) -> Vec<String> {
     found(&out)
 }
 
-/// M1 Acceptance line 1 through `sally sandbox run` in line mode (maintainer Q199, Q201;
-/// architect Q217, Q218): the example manifest ([`line_1_manifest`]), a session made by
+/// M1 Acceptance line 1 through `sally sandbox run` in line mode:
+/// the example manifest ([`line_1_manifest`]), a session made by
 /// `sessions.create` with egress and the `GITHUB_TOKEN` grants, one `sh` attached. It is also
-/// the proof that `sessions.create` starts egress when the manifest grants it (Q201).
+/// the proof that `sessions.create` starts egress when the manifest grants it.
 ///
 /// In the shell: DNS and direct TCP fail; a raw `CONNECT` through `127.0.0.1:3128` is 200 for
 /// `pypi.org` and `api.github.com` and 403 for `example.org`; `/workspace` holds only
 /// `myproject`; `GH_TOKEN` is the placeholder. While the session lives, RT-SEC-01/02's search
 /// finds no form of the canary in the container (only its planted controls), and the TLS leg
-/// (Q47: the image has no TLS client) runs host-side over the same session's `net.sock`,
+/// (the image has no TLS client) runs host-side over the same session's `net.sock`,
 /// trusting the session CA whose hash the shell printed: the mock upstream gets
 /// `Authorization: Bearer <canary>`, its echoes come back as filler of the same length, and
 /// after the run the `egress.response` entry names `secret:GITHUB_TOKEN` and the bytes.

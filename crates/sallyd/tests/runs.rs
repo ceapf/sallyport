@@ -1,4 +1,4 @@
-//! Two runs at once (Task 8 PR C, architect Q23–Q25): two worktrees can run the container
+//! Two runs at once (Task 8 PR C): two worktrees can run the container
 //! tests side by side. Each run's container and image names carry its own run id, and the locks
 //! that serialize disk-heavy work are per user, not per target directory.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -141,7 +141,7 @@ fn a_bounded_lock_fails_naming_the_lock_once_its_wait_runs_out() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-/// Ruling 3 / Q65: a bounded wait that runs out is `None` from the `try_` form (the caller then
+/// A bounded wait that runs out is `None` from the `try_` form (the caller then
 /// lists the test as not run).
 #[test]
 fn a_bounded_try_lock_gives_none_once_its_wait_runs_out() {

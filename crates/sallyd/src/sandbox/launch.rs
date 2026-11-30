@@ -1,6 +1,6 @@
 //! Launch and teardown of the sandboxes (Task 6b, #123; ARCHITECTURE §3.5). Every role
-//! (workspace, harness, CPU inference) goes through one launch path (`launch/start.rs`,
-//! architect Q129): its refusals that need nothing made and its claim, the hermetic podman and
+//! (workspace, harness, CPU inference) goes through one launch path (`launch/start.rs`):
+//! its refusals that need nothing made and its claim, the hermetic podman and
 //! runtime re-check, the role's preparation (this file for the workspace, `launch/harness.rs`,
 //! `launch/inference.rs`), then the one start path. For the workspace, order matters:
 //!
@@ -10,8 +10,8 @@
 //!    pins);
 //! 3. create the 0700 session directories and write the seccomp profiles; build and check the
 //!    argv (`create`, never `run`); with `network.mode: proxy`, bind the session's `net.sock`
-//!    (0600) in the workspace socket directory and start its egress listener (Task 8, architect
-//!    Q7; `none` binds nothing). The listener lives in [`Running`]: `stop` shuts it down after
+//!    (0600) in the workspace socket directory and start its egress listener (Task 8;
+//!    `none` binds nothing). The listener lives in [`Running`]: `stop` shuts it down after
 //!    the container is gone, and a failed launch drops it;
 //! 4. to 7. the one start path (`launch/start.rs`): audit `sandbox.launch`, the mount-link probe
 //!    (`mount_probe.rs`: a link at or above a mount destination in the image refuses the launch
@@ -81,12 +81,12 @@ pub use teardown::Sweep;
 
 /// Longest free-text value in an audit entry (CLAUDE.md: nothing above 4 KiB is logged).
 const AUDIT_TEXT_CAP: usize = 4096;
-/// The style of a launch or teardown `detail` in an audit entry (architect Q288 (7, 8)): cut at
+/// The style of a launch or teardown `detail` in an audit entry: cut at
 /// [`AUDIT_TEXT_CAP`] on a character boundary, unescaped, as [`capped`]. Podman's and the
 /// kernel's messages can name what the sandbox wrote, so an entry declares its detail raw and
 /// the writer masks it whole before the cut. The largest raw detail is a [`LaunchError`]'s
 /// text over a failed command's stderr, held whole up to `OUTPUT_CAP` (64 KiB) and withheld
-/// whole past it, never cut (architect Q294 c, Q295).
+/// whole past it, never cut.
 pub(crate) const DETAIL_STYLE: Style = Style::Plain {
     max: AUDIT_TEXT_CAP,
 };
@@ -159,7 +159,7 @@ pub struct Running {
     exec_gate: Arc<tokio::sync::Mutex<()>>,
     /// The container's init: its pid and its `/proc/<pid>` directory, opened right after the
     /// mount check on that pid. Lookups through the fd fail once that process is gone, even if
-    /// the pid is reused (architect ruling Q29).
+    /// the pid is reused.
     init_pid: u32,
     init_dir: Arc<rustix::fd::OwnedFd>,
     /// The launcher's free-space floor, which the file tools' own writes are held to.
@@ -259,15 +259,15 @@ impl Running {
     /// measurement, so a new `podman exec` never meets a paused container. An exec holds it only
     /// while starting: a running exec process is in the container's cgroup and freezes with it.
     /// `tools::exec` follows that contract (#24; RT-AG-09 in `tests/tools.rs`); the file tools
-    /// hold it for a whole write or delete in the workspace's view (architect ruling Q29).
+    /// hold it for a whole write or delete in the workspace's view.
     #[must_use]
     pub fn exec_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.exec_gate)
     }
 
     /// The session proxy's connector for the `fetch` tool: `Some` only for a proxy-mode session
-    /// whose listener loaded upstream trust roots ([`EgressHandle::connector`], architect ruling
-    /// Q2). It hands out the connector only; the handle, and its shutdown, stay here (#103).
+    /// whose listener loaded upstream trust roots ([`EgressHandle::connector`]).
+    /// It hands out the connector only; the handle, and its shutdown, stay here (#103).
     #[must_use]
     pub fn fetch_connector(&self) -> Option<Arc<dyn Connector>> {
         self.egress.as_ref().and_then(EgressHandle::connector)
@@ -295,7 +295,7 @@ impl Running {
 /// Proof that a workspace's stop succeeded: its container confirmed gone, its tunnels closed,
 /// its scratch removed and its claims released. Only [`Launcher::stop`] makes one, on its Ok
 /// path, and only [`Launcher::close`] takes it, so a received session's `session.closed` and
-/// the release of its forms follow a confirmed stop by construction (#94, architect Q252). No
+/// the release of its forms follow a confirmed stop by construction (#94). No
 /// `Clone` and no public constructor.
 #[derive(Debug)]
 #[must_use = "dropping it skips the session's `session.closed` and the release of its forms"]
@@ -313,10 +313,9 @@ pub struct WorkspaceRequest {
     pub manifest: Arc<ValidatedManifest>,
     /// The bundled workspace image, used when the manifest names none. `None` while no bundled
     /// image is installed: such a launch is refused `no-default-image` before anything is
-    /// reserved (architect Q58; TODO(#88)).
+    /// reserved (TODO(#88)).
     pub default_image: Option<ImageRef>,
-    /// The session's crash reporter: a panic in its disk watchdog is reported here (architect
-    /// Q47).
+    /// The session's crash reporter: a panic in its disk watchdog is reported here.
     pub crash: CrashReporter,
 }
 
@@ -331,7 +330,7 @@ pub struct LauncherParts {
     /// `$XDG_RUNTIME_DIR`.
     pub xdg_runtime_dir: PathBuf,
     /// Sallyport's data root, `~/.local/share/sallyport`: an inference instance's profiles go
-    /// under `infer/<id>` in it (architect Q140).
+    /// under `infer/<id>` in it.
     pub data_dir: PathBuf,
     /// Live sessions.
     pub sessions: Arc<Sessions>,
@@ -345,13 +344,13 @@ pub struct LauncherParts {
     /// in production; tests pass fakes through the same field).
     pub egress: Arc<dyn EgressStarter>,
     /// The live sessions' secrets, for the audit and operational logs' redactors: a session's
-    /// forms are registered as soon as its egress has loaded them (architect Q219).
+    /// forms are registered as soon as its egress has loaded them.
     pub redactors: Arc<Redactors>,
     /// The operational log: an audit entry that cannot be written while the launcher acts
-    /// anyway (a kill, a retried stop) gets an error line here (architect Q43).
+    /// anyway (a kill, a retried stop) gets an error line here.
     pub oplog: Oplog,
     /// This installation's id (`daemon::install`): the label of every container this launcher
-    /// creates, and the only one its orphan sweeps remove (Q64).
+    /// creates, and the only one its orphan sweeps remove.
     pub installation: Installation,
     /// The daemon's crash reporter: a failed launch's cleanup retried in its own task, and the
     /// stop of a container whose handle was dropped (task `sandbox.stop`), report a panic
@@ -527,11 +526,11 @@ fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
 
 impl Launcher {
     /// The session's last entry, `session.closed {reason}`, written once its teardown has
-    /// finished, which `done` proves (#94, architect Q242, Q245, Q252). Then its secrets leave
-    /// the logs' redactors (Q219). The registry calls it once per `Running` it received; a
+    /// finished, which `done` proves (#94). Then its secrets leave
+    /// the logs' redactors. The registry calls it once per `Running` it received; a
     /// launch the launcher refused or stopped itself gets none. A refused append is an oplog
     /// line naming only the session and the event, and the forms are released anyway: the
-    /// stop is done (Q243). RT-AUD-03 (`tests/closed.rs`).
+    /// stop is done. RT-AUD-03 (`tests/closed.rs`).
     pub async fn close(&self, done: Confirmed, reason: StopReason) {
         let Confirmed { id, level } = done;
         let entry = NewEntry::new(Actor::Sallyd, "session.closed")
@@ -546,7 +545,7 @@ impl Launcher {
     /// Drops session `id`'s secrets from the logs' redactors, once its last entry is written:
     /// after `sandbox.refuse` for a refused launch (after `sandbox.cleaned` or
     /// `sandbox.cleanup_abandoned` when its cleanup was retried), after `session.closed`
-    /// ([`Self::close`]) for a session (architect Q219). Safe to call more than once. Off the
+    /// ([`Self::close`]) for a session. Safe to call more than once. Off the
     /// runtime: the swap takes the audit writer's lock, which an append holds through its fsync.
     async fn release_secrets(&self, id: &str) {
         let redactors = Arc::clone(&self.redactors);
@@ -565,7 +564,7 @@ impl Launcher {
     }
 
     /// The oplog line for a session's cgroup event files that stopped being readable, which
-    /// they do once the container has ended (the observer stops; architect Q48).
+    /// they do once the container has ended (the observer stops).
     pub(super) fn events_unreadable(&self, sid: &str, detail: &str) {
         self.oplog.info(
             "sandbox",
@@ -654,7 +653,7 @@ impl Launcher {
         error::received(rx, sid).await
     }
 
-    /// The workspace's step 0 and step 1: the image (architect Q58), before anything is
+    /// The workspace's step 0 and step 1: the image, before anything is
     /// reserved or created; then the session's mounts and descriptors, reserved.
     async fn admit_workspace(&self, req: &WorkspaceRequest) -> Result<ImageRef, LaunchError> {
         let image = req.image()?;
@@ -758,9 +757,9 @@ impl Launcher {
             req.paths.id().as_str().to_owned(),
         );
         // The forms are registered in the same closure that loaded them: no await point between,
-        // and before `net.sock` is bound or the container exists (architect Q219). The session's
+        // and before `net.sock` is bound or the container exists. The session's
         // egress entries are redacted with its own forms too, so one that lands after the
-        // release is still redacted (Q249, Q278).
+        // release is still redacted.
         let s = blocking(move || {
             let mut s = egress.prepare(&dir, s).map_err(LaunchError::Egress)?;
             if let Some(i) = &s.interception {

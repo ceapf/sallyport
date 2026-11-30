@@ -1,5 +1,5 @@
 //! Reading the generated OCI config through hermetic podman and verifying it (Task 14, #15,
-//! RT-SUP-04; architect Q99, Q111). The comparison is pure (`sandbox::oci`); this file only
+//! RT-SUP-04). The comparison is pure (`sandbox::oci`); this file only
 //! fetches its inputs, each bounded: the container's directories (`podman inspect`), the image's
 //! `Config` (`podman image inspect`), and the config itself (`podman unshare cat`: the userdata
 //! directory belongs to the subordinate root). A podman command that fails is `podman`; output

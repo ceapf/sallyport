@@ -1,4 +1,4 @@
-//! Unit tests of [`Walk::of_mount`] (architect Q216 (iii): every named constructor of the
+//! Unit tests of [`Walk::of_mount`] (every named constructor of the
 //! `fn new` sweep has direct tests).
 #![allow(clippy::unwrap_used)]
 
@@ -114,7 +114,7 @@ fn run_of(text: &str) -> bool {
         .any(|w| text.contains(w))
 }
 
-/// Architect Q303: a path in a scan message is shown raw (lossy UTF-8, `.` for the root),
+/// A path in a scan message is shown raw (lossy UTF-8, `.` for the root),
 /// never Debug-escaped, so the audit writer can mask a form in it.
 #[test]
 fn a_path_is_shown_raw() {
@@ -140,7 +140,7 @@ fn a_path_is_shown_raw() {
     );
 }
 
-/// Architect Q303: a Unix socket a sandbox named with a live form refuses the launch, and the
+/// A Unix socket a sandbox named with a live form refuses the launch, and the
 /// `sandbox.refuse` detail built from it holds the placeholder and no run of the value.
 /// Control: the old `{rel:?}` escaped the quote and backslash, so the mask missed it.
 #[test]

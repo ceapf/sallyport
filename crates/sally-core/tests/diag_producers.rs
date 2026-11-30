@@ -1,9 +1,9 @@
-//! Architect Q351, Q374, Q376 (#158): the diagnostic producers that name a secret or MCP server
+//! #158: the diagnostic producers that name a secret or MCP server
 //! name outside that name's own check. `manifest/diag.rs` masks a token-shaped quoted span whole,
-//! so these producers quote the name (Q374). Quoting masks a name only when it admits no quote,
+//! so these producers quote the name. Quoting masks a name only when it admits no quote,
 //! backslash, space or slash, which holds only for a name that passed its field's check; so a
-//! diagnostic that is not the value's own check error names a value only if it passed that check
-//! (Q376). The first tests pin the quoting of valid names; the rest pin that a malformed name
+//! diagnostic that is not the value's own check error names a value only if it passed that check.
+//! The first tests pin the quoting of valid names; the rest pin that a malformed name
 //! (or a grant whose host is malformed) is never named by another field's diagnostic.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -105,7 +105,7 @@ fn assert_not_echoed(texts: &[String]) {
     }
 }
 
-/// exposure.rs (Q376): a secret name that fails its check is not named in the warning, whatever
+/// exposure.rs: a secret name that fails its check is not named in the warning, whatever
 /// it holds: a slash, a space (a pasted `Bearer` header) or a quote and backslash.
 #[test]
 fn a_malformed_secret_name_is_not_named_in_the_data_can_leave_warning() {
@@ -132,7 +132,7 @@ fn a_malformed_secret_name_is_not_named_in_the_data_can_leave_warning() {
     }
 }
 
-/// exposure.rs (Q376): a valid grant beside a malformed one is still named, before the
+/// exposure.rs: a valid grant beside a malformed one is still named, before the
 /// placeholder.
 #[test]
 fn a_valid_sibling_grant_is_still_named() {
@@ -153,7 +153,7 @@ fn a_valid_sibling_grant_is_still_named() {
     );
 }
 
-/// exposure.rs (Q376): a valid name whose host fails its check is not named either, and the
+/// exposure.rs: a valid name whose host fails its check is not named either, and the
 /// host is not echoed in the warning. (The host's own check error still echoes it: #195.)
 #[test]
 fn a_grant_with_a_malformed_host_is_not_named_in_the_warning() {
@@ -175,7 +175,7 @@ fn a_grant_with_a_malformed_host_is_not_named_in_the_warning() {
     );
 }
 
-/// ack.rs (Q376): an `approve: never` server whose name fails its check gets only the name
+/// ack.rs: an `approve: never` server whose name fails its check gets only the name
 /// error, whether or not `mcp:<name>` is listed.
 #[test]
 fn a_malformed_mcp_name_gets_only_its_own_error() {
@@ -200,7 +200,7 @@ fn a_malformed_mcp_name_gets_only_its_own_error() {
     }
 }
 
-/// secrets.rs (Q376): two grants sharing a malformed `expose_env` get its own error each, and
+/// secrets.rs: two grants sharing a malformed `expose_env` get its own error each, and
 /// no duplicate error echoes it.
 #[test]
 fn a_shared_malformed_expose_env_gets_only_its_own_errors() {
@@ -276,7 +276,7 @@ fn assert_overlap_names(r: &Result<Validated, Rejected>, path: &str, j: usize, c
     }
 }
 
-/// fs.rs (Q395): a guest that failed its check is not echoed by another mount's host-overlap
+/// fs.rs: a guest that failed its check is not echoed by another mount's host-overlap
 /// error, which names the other mount by its index (also pinned on short paths in fs.rs, since
 /// a mutation copy's long realpaths can push the index past the diagnostic cut).
 #[test]
@@ -301,7 +301,7 @@ fn a_host_overlap_does_not_echo_the_other_mounts_guest() {
     assert_overlap_names(&r, "filesystem.mounts[1].host", 0, 2);
 }
 
-/// fs.rs (Q395): the host-overlap error names the other mount by its manifest index, not by its
+/// fs.rs: the host-overlap error names the other mount by its manifest index, not by its
 /// place among the mounts whose host resolved, nor by the erring mount's own index or place.
 /// Here all four differ: the other mount is mounts[1] at place 0 (mounts[0] does not resolve),
 /// and the erring one is mounts[3] at place 2.
@@ -324,7 +324,7 @@ fn a_host_overlap_names_the_other_mount_by_its_manifest_index() {
     assert_overlap_names(&r, "filesystem.mounts[3].host", 1, 4);
 }
 
-/// fs.rs (Q395): two mounts sharing a guest that failed its check get its own error each, and
+/// fs.rs: two mounts sharing a guest that failed its check get its own error each, and
 /// no duplicate error.
 #[test]
 fn a_shared_invalid_guest_gets_only_its_own_errors() {
@@ -342,7 +342,7 @@ fn a_shared_invalid_guest_gets_only_its_own_errors() {
     );
 }
 
-/// fs.rs (Q395): a valid guest nested with one that failed its check gets no nested error, in
+/// fs.rs: a valid guest nested with one that failed its check gets no nested error, in
 /// either order.
 #[test]
 fn a_valid_guest_is_not_nested_with_an_invalid_one() {
@@ -363,7 +363,7 @@ fn a_valid_guest_is_not_nested_with_an_invalid_one() {
     }
 }
 
-/// fs.rs (Q395), the allowed twins: valid guests still get the duplicate and nested errors, and
+/// fs.rs, the allowed twins: valid guests still get the duplicate and nested errors, and
 /// valid guests on overlapping hosts still get the host-overlap error.
 #[test]
 fn valid_guests_still_get_duplicate_nested_and_overlap_errors() {

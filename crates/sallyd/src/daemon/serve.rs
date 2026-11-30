@@ -1,4 +1,4 @@
-//! The daemon's life (architect Q42, Q47 and Q57.5): start up in a fixed order, serve
+//! The daemon's life: start up in a fixed order, serve
 //! `control.sock`, and shut down.
 //!
 //! 1. umask 077, no core dumps, not dumpable; then the panic hook that writes through the
@@ -10,7 +10,7 @@
 //!    `remove_orphans` (a failure refuses start), then the stale `sessions/` socket directories
 //!    and the stale `control.sock` are removed relative to the locked directory's fd, in a
 //!    bounded walk (`daemon::stale`). 5. `control.sock` is bound last, through that fd, 0600.
-//!    6. The periodic orphan sweep starts (`daemon::sweep`, architect Q61).
+//!    6. The periodic orphan sweep starts (`daemon::sweep`).
 //!
 //! Shutdown (SIGTERM, SIGINT, SIGHUP, SIGQUIT, or a panic in a task that is not a session's;
 //! a signal that arrives during startup is handled once it is done): `control.sock` is closed
@@ -21,7 +21,7 @@
 //! removing, or a panic, makes `sallyd` exit non-zero; so does a second
 //! signal during the shutdown, at once. A session's workspace or harness container that
 //! `sallyd` cannot stop because it was killed outright is bounded by conmon's `--timeout`
-//! backstop (#92, architect Q60): it ends `runtime.timeout` + 300 s after its `podman init`;
+//! backstop (#92): it ends `runtime.timeout` + 300 s after its `podman init`;
 //! the next start's orphan sweep removes the workspace and harness containers and probes
 //! still left. An inference container has no
 //! backstop and no sweep yet, and step 4 removes only `sessions/` and `control.sock`, so the
@@ -87,20 +87,20 @@ pub enum DaemonError {
     /// The audit log could not be opened.
     #[error("audit: {0}")]
     Audit(#[from] AuditError),
-    /// This installation's id could not be read or made (architect Q64).
+    /// This installation's id could not be read or made.
     #[error(transparent)]
     Installation(#[from] super::install::InstallError),
-    /// The host facts manifests are validated against could not be read (architect Q87).
+    /// The host facts manifests are validated against could not be read.
     #[error("host facts: {0}")]
     HostEnv(#[from] HostEnvError),
-    /// The sessions' data directory could not be opened (architect Q81).
+    /// The sessions' data directory could not be opened.
     #[error("sessions directory: {0}")]
     SessionsDir(#[source] DirError),
     /// Podman or the runtime failed a check.
     #[error(transparent)]
     Podman(#[from] PodmanError),
     /// Containers a previous `sallyd` left could not be removed. The text says how to list them
-    /// by this installation's label, never by name (architect Q308, Q64).
+    /// by this installation's label, never by name.
     #[error(
         "removing orphaned containers: {0} (list them with `podman ps --all --filter \
          label=sallyport.installation=<id>`; the id is the `installation` file in sallyd's \
@@ -184,7 +184,7 @@ pub struct Dirs {
     pub data_home: PathBuf,
     /// `$XDG_CONFIG_HOME`, or `~/.config`.
     pub config_home: PathBuf,
-    /// The derivation the CLI shares (`sally_core::paths`, architect Q107).
+    /// The derivation the CLI shares (`sally_core::paths`).
     pub paths: Paths,
 }
 
@@ -231,7 +231,7 @@ pub fn run(log: &Oplog) -> Result<(), DaemonError> {
     let config = read_config(&dirs.paths.config_file())?;
     let audit = AuditWriter::open(&dirs.paths.audit(), Box::new(SystemClock))?;
     let shared = Arc::new(SharedAudit(Mutex::new(audit)));
-    // The same writer the launcher appends to, and the oplog (architect Q220).
+    // The same writer the launcher appends to, and the oplog.
     let redactors = Arc::new(Redactors::for_logs(&shared, log));
     let audit: Arc<dyn AuditSink> = shared;
     // Under the single-instance lock, in the state directory the audit log just made.
@@ -373,7 +373,7 @@ async fn serve(
             source: std::io::Error::other(super::crash::join_text(&e)),
         })?
         .map_err(io("removing stale sockets"))?;
-    // The one approver: every session's desk tells it, control watchers hear it (Q73).
+    // The one approver: every session's desk tells it, control watchers hear it.
     let hub = Arc::new(Hub::default());
     let registry = Registry::new(RegistryParts {
         launcher: Arc::clone(&launcher),
@@ -382,7 +382,7 @@ async fn serve(
         ids,
         sockets: state,
         data: dirs.state(),
-        // Architect Q58: no bundled workspace image yet, so none; a manifest without
+        // No bundled workspace image yet, so none; a manifest without
         // `runtime.image` is refused `no-default-image`. TODO(#88): the bundled image.
         default_image: None,
         oplog: log.clone(),
@@ -396,7 +396,7 @@ async fn serve(
         hub,
         sessions_dir: Arc::new(sessions_dir),
         env: Arc::new(env),
-        // The names a manifest may grant: read afresh for each validation (architect Q221),
+        // The names a manifest may grant: read afresh for each validation,
         // from the store `sally secrets` writes and the egress reads values from.
         secrets: Arc::new(dirs.paths.secrets_file()),
         crash: crash.clone(),
@@ -470,8 +470,8 @@ async fn serve(
 
 /// Hermetic podman over the checked runtime (blocking checks, off the runtime), then the
 /// `--version` of podman and of the runtime, recorded in the oplog with where podman came from
-/// (R1, architect Q125–Q127). A configured podman that the system search would refuse gets a
-/// warning line. Any failed probe stops startup.
+/// (the system search or the setting). A configured podman that the system search would refuse
+/// gets a warning line. Any failed probe stops startup.
 async fn podman(
     log: &Oplog,
     dirs: &Dirs,
@@ -571,15 +571,15 @@ fn bind_control(dir: &OwnedFd) -> Result<UnixListener, DaemonError> {
 mod tests {
     use super::*;
 
-    /// The CLI finds the socket through `sally_core::paths` (architect Q107): the names agree.
+    /// The CLI finds the socket through `sally_core::paths`: the names agree.
     #[test]
     fn the_socket_names_are_the_ones_the_cli_derives() {
         assert_eq!(STATE_DIR, sally_core::paths::STATE_DIR);
         assert_eq!(CONTROL_SOCK, sally_core::paths::CONTROL_SOCKET);
     }
 
-    /// Architect Q308: a start refused at the orphan sweep says how to list this installation's
-    /// containers, by its label (never by an `sp-*` name, Q64), in constant text that adds no
+    /// A start refused at the orphan sweep says how to list this installation's
+    /// containers, by its label (never by an `sp-*` name), in constant text that adds no
     /// byte of the listing.
     #[test]
     fn a_refused_orphan_sweep_names_the_label_to_list_by() {

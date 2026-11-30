@@ -1,5 +1,5 @@
 //! `sally sandbox run --manifest <file> -- <cmd>…`: runs a command in a session's workspace,
-//! in line mode (architect Q49, Q100–Q102, Q144–Q152).
+//! in line mode.
 //!
 //! The command starts a session bound to its connection (`lifetime: "connection"`), attaches
 //! the command, and then only relays: the command's output, which `sallyd` escaped to printable
@@ -9,8 +9,8 @@
 //! command's code (137 if `sallyd` killed it); a refused stop makes it at least 1. A run that
 //! could not go on, or a code outside 0–255, exits 2 (1 for a refusal), its line printed, and
 //! leaves the session to its connection's end. Any output that failed the clean-check (it is
-//! shown escaped) makes the exit 1 however the run ended, its line last (architect Q149,
-//! Q204). Ctrl-C ends `sally`; its connection's end kills the command and stops the session.
+//! shown escaped) makes the exit 1 however the run ended, its line last. Ctrl-C ends `sally`;
+//! its connection's end kills the command and stops the session.
 //!
 //! Nothing here asks for a decision: approvals are answered in another terminal (`sally
 //! approve`). Anything prompt-like in the run terminal is the command's output; the exit status
@@ -18,7 +18,7 @@
 //! attach and its reply; its own lines go to stderr, prefixed `sally: `.
 //!
 //! A reader that stops reading for over 10 s (output piped into a paused pager) gets the
-//! command killed: `sallyd` drops a connection whose write blocks that long (architect Q152).
+//! command killed: `sallyd` drops a connection whose write blocks that long.
 //! TODO(#139): binary stdin; invalid UTF-8 on stdin ends the run (`disconnect`), never with an
 //! end of input. TODO(#138): `--tty`, raw terminal passthrough, after a threat-model row and a design.
 
@@ -137,7 +137,7 @@ pub fn sandbox_run(
         Err(code) => code,
     };
     if dirty {
-        // Q149, Q204: dirty is EXIT_REFUSED, whatever the command's code and however the run
+        // Dirty is EXIT_REFUSED, whatever the command's code and however the run
         // ended: a run that showed something escaped is refused, never mistaken for the
         // command's own result. Its own line, if any, came first.
         let _ = writeln!(

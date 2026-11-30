@@ -1,11 +1,11 @@
 //! `control.sock`: the trusted clients' socket (the CLI, the UI bridge; ARCHITECTURE §4.1). Its
 //! method table ([`CONTROL_METHODS`]) is separate from the session socket's and never shared
-//! with it (architect ruling Q1). The methods are in `control_methods.rs`.
+//! with it. The methods are in `control_methods.rs`.
 //!
 //! Every request is recorded before its effect: one that is never admitted (a frame error, an
 //! unknown method, invalid params) as `rpc.deny`; an admitted one as `rpc.request` with the
-//! client's uid and pid from `SO_PEERCRED` (architect Q76). An entry that cannot be written
-//! closes the connection with no effect and no reply. The one exception (architect Q93 ii):
+//! client's uid and pid from `SO_PEERCRED`. An entry that cannot be written
+//! closes the connection with no effect and no reply. The one exception:
 //! `approvals.decide` answers `audit-failed` when the desk's own entry could not be written;
 //! nothing was approved and a `deny_all_session` latch stays (the maintainer's Task 11 rule).
 //!
@@ -13,7 +13,7 @@
 //! its replies; the read in progress is kept across them, so none splits a frame. A watching
 //! connection should not also create or stop sessions: a watcher that falls `WATCH_QUEUE`
 //! notifications behind during a long request is dropped with its connection, and the reply
-//! is lost (architect Q89 f). TODO(#110): the M5 UI bridge watches on a connection of its own.
+//! is lost. TODO(#110): the M5 UI bridge watches on a connection of its own.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -57,25 +57,25 @@ pub struct ControlParts<S> {
     pub record: Recorder,
     /// The live sessions.
     pub sessions: S,
-    /// The daemon's one approver: `approvals.watch` attaches to it (architect Q73).
+    /// The daemon's one approver: `approvals.watch` attaches to it.
     pub hub: Arc<Hub>,
-    /// The open `sessions/` data directory, for `sessions.changes` (architect Q81).
+    /// The open `sessions/` data directory, for `sessions.changes`.
     pub sessions_dir: Arc<OwnedFd>,
-    /// The host facts a manifest is validated against, read once at start (architect Q87).
+    /// The host facts a manifest is validated against, read once at start.
     pub env: Arc<HostEnv>,
     /// The secrets store file: the names a manifest may grant are read from it afresh for each
-    /// validation (`StoreNames`, architect Q221), so a `sally secrets set|rm` counts from the
+    /// validation (`StoreNames`), so a `sally secrets set|rm` counts from the
     /// next `sessions.create` on.
     pub secrets: Arc<PathBuf>,
     /// The daemon's crash reporter: the stop of a session whose bound connection closed runs
-    /// in a task of the daemon's (architect Q150).
+    /// in a task of the daemon's.
     pub crash: CrashReporter,
 }
 
 /// The control socket's server.
 pub struct Control<S> {
     pub(super) p: ControlParts<S>,
-    /// The daemon-wide read rate (architect Q77).
+    /// The daemon-wide read rate.
     rate: Mutex<Rate>,
     stop: watch::Sender<bool>,
 }
@@ -87,10 +87,10 @@ pub(crate) struct Conn {
     /// Attached by `approvals.watch`; dropped with the connection.
     pub(crate) watch: Option<Watch>,
     /// The drive seats this connection holds, one per driven session; dropped with the
-    /// connection, which makes each seat gone (architect Q121). A connection with a seat is
+    /// connection, which makes each seat gone. A connection with a seat is
     /// never an approver.
     pub(crate) seats: Vec<Seat>,
-    /// The command it attached, while it runs (architect Q144).
+    /// The command it attached, while it runs.
     pub(crate) attach: Option<Attachment>,
     /// The sessions it created bound to it (`lifetime: "connection"`), stopped when it ends.
     /// Declared last: dropped after the attach.
@@ -137,8 +137,8 @@ impl<S: SessionSet> Control<S> {
     }
 
     /// Serves one stream of `peer` to its end. Then a command it attached is killed
-    /// (`disconnect`) and its end awaited, and only then are the sessions bound to it stopped
-    /// (architect Q150); a dropped future kills and stops the same way, unawaited.
+    /// (`disconnect`) and its end awaited, and only then are the sessions bound to it stopped;
+    /// a dropped future kills and stops the same way, unawaited.
     pub async fn serve_stream<T: AsyncRead + AsyncWrite + Send + 'static>(
         self: Arc<Self>,
         stream: T,
@@ -181,7 +181,7 @@ impl<S: SessionSet> Control<S> {
                         () = &mut stopped => return,
                         f = &mut read => break f,
                         note = next_note(&mut conn.watch) => {
-                            // `None`: the hub dropped this watcher as too slow (architect Q73.5).
+                            // `None`: the hub dropped this watcher as too slow.
                             let Some(note) = note else { return };
                             if !write(&mut w, &notify(&note)).await {
                                 return;

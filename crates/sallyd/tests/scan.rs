@@ -482,8 +482,8 @@ fn pending_paths_are_bounded_at_exactly_16_mib() {
 }
 
 /// Only a `staged` mount gets a stage directory, so only it is listed (the RT-FS-15 listing,
-/// host side). The listing reads no manifest (architect Q81) and lists every stage directory;
-/// the guarantee is where those are made (`staged_indices`, architect Q83): for a `rw` mount at
+/// host side). The listing reads no manifest and lists every stage directory;
+/// the guarantee is where those are made (`staged_indices`): for a `rw` mount at
 /// 0 and a `staged` one at 1, `stage/1` exists and `stage/0` does not.
 #[test]
 fn only_staged_mounts_get_a_stage_dir_and_a_listing() {

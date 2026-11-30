@@ -1,7 +1,7 @@
 //! Running hermetic podman commands for the launcher: bounded output, a timeout per command,
 //! container removal that confirms the container is gone, and `podman unshare rm`. Moved out of
 //! `launch.rs` unchanged in Task 6c, to keep it under the file-size ceiling. A failed command's
-//! stderr becomes its error text whole or not at all (`launch::stderr_text`, architect Q295):
+//! stderr becomes its error text whole or not at all (`launch::stderr_text`):
 //! the logs mask that text before they cut it, so it is never cut here. A successful command's
 //! stdout is parsed, so it is returned whole or refused (`launch::stdout_text`, #173).
 
@@ -14,8 +14,7 @@ use super::argv::path_arg;
 use super::launch::{LaunchError, Launcher, stderr_text, stdout_text};
 
 /// Bytes of podman's stdout [`Launcher::run`] returns: a longer stdout is refused whole (#173).
-/// A failed command's stderr is its error text whole up to this many bytes, else withheld whole
-/// (architect Q295).
+/// A failed command's stderr is its error text whole up to this many bytes, else withheld whole.
 pub(crate) const OUTPUT_CAP: usize = 64 * 1024;
 /// A podman command that takes longer is killed.
 pub(crate) const PODMAN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -118,7 +117,7 @@ impl Launcher {
 
     /// [`run`](Self::run), keeping up to `keep` bytes of stdout as they are. A caller that
     /// bounds its input passes its bound + 1, so an over-long output is refused by its parser
-    /// rather than cut (architect Q99).
+    /// rather than cut.
     pub(super) async fn run_raw(
         &self,
         verb: &'static str,
@@ -138,7 +137,7 @@ impl Launcher {
             return Err(fail("no pipes".into()));
         };
         let work = async {
-            // One byte past the bound, so a longer stderr is withheld rather than cut (Q295).
+            // One byte past the bound, so a longer stderr is withheld rather than cut.
             let (out, err) = tokio::join!(
                 read_capped(out, keep),
                 read_capped(err, OUTPUT_CAP.saturating_add(1))

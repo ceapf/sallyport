@@ -1,4 +1,4 @@
-//! The scripted model: a script is data, never code (architect rulings on R3, Q46, Q103).
+//! The scripted model: a script is data, never code.
 //!
 //! A script is JSON Lines text; each line is exactly one of:
 //! - `{"content": "<text>"}`: an assistant message;
@@ -23,7 +23,7 @@ use super::server::{Backend, BackendError, Reply};
 use crate::rpc::json;
 use crate::rpc::message::{MAX_DEPTH, too_deep};
 
-/// Bytes of a script at most (Q103).
+/// Bytes of a script at most.
 pub const MAX_SCRIPT_BYTES: usize = sally_proto::MAX_SCRIPT_BYTES;
 /// Bytes of one script line at most.
 pub const MAX_LINE_BYTES: usize = 65_536;
@@ -84,7 +84,7 @@ pub enum ScriptError {
 }
 
 /// One line as JSON: nested at most as deep as a frame on the agent socket, then parsed by the
-/// broker's one strict parse (duplicate keys refused at every depth; architect ruling Q11).
+/// broker's one strict parse (duplicate keys refused at every depth).
 fn strict(text: &str) -> Result<Value, String> {
     if too_deep(text.as_bytes(), MAX_DEPTH) {
         return Err(format!("nested deeper than {MAX_DEPTH}"));

@@ -1,4 +1,4 @@
-//! The harness launch (#123; architect Q130, Q139, Q142): into a live session only, beside its
+//! The harness launch (#123): into a live session only, beside its
 //! workspace. The harness binds only its own socket directory, which the session's workspace
 //! launch made, and creates nothing; its claim on the session's harness keeps a second launch
 //! from creating, or cleaning up, a container of the same name.

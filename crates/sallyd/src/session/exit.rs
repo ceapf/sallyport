@@ -1,8 +1,8 @@
-//! Noticing that a session's container ended on its own (architect Q57, reason `exited`).
+//! Noticing that a session's container ended on its own (reason `exited`).
 //!
 //! The launcher opens the container init's `/proc/<pid>` directory right after the mount check
 //! on that pid; a lookup through that fd fails once the process is gone, even if the pid is
-//! reused (architect Q29). So the registry asks it every [`EXIT_POLL`] (250 ms, architect Q62:
+//! reused. So the registry asks it every [`EXIT_POLL`] (250 ms:
 //! an exit is noticed within a fraction of a second): no `podman wait` child per session and no
 //! extra podman state. (A pidfd would wake at once, but tokio 1.54 offers no safe way left to
 //! register one: `AsyncFd::new` is deprecated for its `unsafe` replacement.)

@@ -1,4 +1,4 @@
-//! Panics in background tasks (architect Q47). Each session has a [`CrashReporter`] that its
+//! Panics in background tasks. Each session has a [`CrashReporter`] that its
 //! tasks (the `agent.sock` and `llm.sock` accept loops and their connections, the disk watchdog)
 //! report a panic through; the session registry owns the receiving end and answers a crash with
 //! `session.crash`, then a normal teardown with `session.stop reason "crash"`. The daemon's own
@@ -8,7 +8,7 @@
 //! A task that is aborted (a stopping session, a dropped handle) is not a crash.
 //!
 //! A panic message can quote data the sandbox sent (std's own panics and `expect` on an error
-//! do), so it is never cut before the logs mask it (architect Q293): it is held whole up to
+//! do), so it is never cut before the logs mask it: it is held whole up to
 //! [`MAX_HELD`] bytes or withheld whole; `session.crash` declares it and the writer masks it
 //! before its cut at [`MAX_PAYLOAD`]; the oplog masks it before its own cap.
 
@@ -86,7 +86,7 @@ impl CrashReporter {
 }
 
 /// The text of a panic payload (`&str` or `String`; anything else is named as such): whole up
-/// to [`MAX_HELD`] bytes, and past it a literal naming its size, never a cut (architect Q293).
+/// to [`MAX_HELD`] bytes, and past it a literal naming its size, never a cut.
 #[must_use]
 pub fn payload(p: &(dyn Any + Send)) -> String {
     let text = p
@@ -101,14 +101,14 @@ pub fn payload(p: &(dyn Any + Send)) -> String {
     }
 }
 
-/// What a log says of a task that panicked when it was joined (architect Q297): its message is
+/// What a log says of a task that panicked when it was joined: its message is
 /// only in the oplog's panic line, held whole by [`payload`] and masked there.
 pub const JOIN_PANICKED: &str = "the task panicked (its message is in the oplog's panic line)";
 /// What a log says of a task that was cancelled when it was joined.
 pub const JOIN_CANCELLED: &str = "the task was cancelled";
 
 /// A failed join as a log shows it: a daemon-chosen literal, never tokio's text, which quotes
-/// the panic message escaped (`{:?}`) where no mask after it can match (architect Q297).
+/// the panic message escaped (`{:?}`) where no mask after it can match.
 #[must_use]
 pub fn join_text(e: &JoinError) -> &'static str {
     if e.is_panic() {
@@ -119,7 +119,7 @@ pub fn join_text(e: &JoinError) -> &'static str {
 }
 
 /// `e` as the `session.crash` of `c`: the task and the reason as args, the payload declared in
-/// [`PAYLOAD_STYLE`], so the writer masks it whole before it cuts it (architect Q293).
+/// [`PAYLOAD_STYLE`], so the writer masks it whole before it cuts it.
 #[must_use]
 pub fn crash_entry(e: NewEntry, c: &Crash) -> NewEntry {
     e.args(json!({"task": c.task, "reason": "panic"})).text(
@@ -135,7 +135,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Architect Q293 (1): a payload is held whole up to [`MAX_HELD`] bytes and withheld whole
+    /// A payload is held whole up to [`MAX_HELD`] bytes and withheld whole
     /// past it, never cut: the sinks mask it before they cut it.
     #[test]
     fn payloads_are_text_held_whole_or_withheld_whole() {
@@ -220,7 +220,7 @@ mod tests {
         String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned()
     }
 
-    /// Architect Q293 (2, 3, 4): a form straddling the audit entry's 1024-byte cut and one
+    /// A form straddling the audit entry's 1024-byte cut and one
     /// straddling the oplog's 4096-byte cap are masked whole before the cut, and a payload of
     /// [`MAX_HELD`] bytes of forms leaves no remnant in either sink. Control: the old cut at
     /// 1024 bytes in `payload()`.
@@ -281,7 +281,7 @@ mod tests {
         r.joined("agent.sock", h.await.unwrap_err());
     }
 
-    /// Architect Q297: a failed join says only which way it failed. tokio's own text quotes the
+    /// A failed join says only which way it failed. tokio's own text quotes the
     /// panic message escaped (`{:?}`), which no mask after it can match.
     #[tokio::test]
     async fn a_failed_join_is_a_literal_with_no_byte_of_the_message() {
