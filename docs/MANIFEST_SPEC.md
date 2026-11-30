@@ -166,7 +166,16 @@ it only reports). In order:
   character (a tab or a newline included), a direction mark or an invisible character
   (whitespace other than the space, Unicode's default-ignorable and format characters,
   noncharacters, a byte that is not UTF-8), refuses the launch (exit 1), naming the line and
-  why. Warnings and acknowledged risks decide only which lines follow the summary.
+  why. Warnings and acknowledged risks decide only which lines follow the summary. The last line,
+  just above the question, is the recap, digits the only text that varies:
+  `Recap: N lines above; writable mounts A, allowed host rules B, credential grants C, tools that
+  run unasked D.` `N` counts the lines written above it (not terminal rows). `A` counts each `rw`
+  and `staged` mount and each `brokered` one when `fs_write` or `fs_delete` is granted; `B` each
+  validated `network.allow` rule; `C` each `secrets` entry; `D` each granted tool the broker runs
+  some call of with no question (`shell` under `allow`; `fetch`; `fs_read` and `fs_list` with a
+  mount; `fs_write` and `fs_delete` with an `rw` or `staged` mount, or a `brokered` one whose
+  list for that operation lacks `**`) and each MCP server with `approve: never`. No manifest text
+  can start a line, so the recap is genuine by its place. `sally manifest summary` prints none.
 - **Consent.** Every launch from a manifest needs it, whatever its warnings. A given
   `--accept-manifest <sha256>` is the consent, on a terminal too, in place of a typed `yes`: it
   must be the SHA-256 of the exact text read. A malformed value fails (exit 2) before anything

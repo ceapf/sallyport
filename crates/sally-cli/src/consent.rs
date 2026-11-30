@@ -6,8 +6,9 @@
 //!    once. That text is validated here as `sally manifest validate` does it; a rejected
 //!    manifest prints every diagnostic (1). `sallyd` validates the same text again.
 //! 3. A manifest kept inside one of its own `rw` or `brokered` mounts is refused (1).
-//! 4. The block (the summary, each warning, each acknowledged risk) is shown on the terminal the
-//!    answer is read from when a question follows, and on stderr otherwise. A block line that
+//! 4. The block (the summary, each warning, each acknowledged risk, then the recap line just
+//!    above the question) is shown on the terminal the answer is read from when a question
+//!    follows, and on stderr otherwise. A block line that
 //!    fails the clean-check, or holds an escape of a control, direction or invisible character
 //!    (RT-MAN-05), refuses the launch (1), naming the first such line, escaped, and why.
 //!    Warnings and acknowledged risks decide only which lines follow the summary.
@@ -25,7 +26,7 @@
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 
-use sally_core::manifest::{HostEnv, ManifestPlace, Validated, summary};
+use sally_core::manifest::{HostEnv, ManifestPlace, Validated, recap, summary};
 use sally_core::model::hash::{Digest, Hasher};
 use sally_core::text;
 
@@ -202,7 +203,9 @@ pub fn besides_summary(v: &Validated) -> Vec<String> {
     warned.chain(acks).collect()
 }
 
-/// The lines shown before a launch of `v`: the summary's, then [`besides_summary`].
+/// The lines shown before a launch of `v`: the summary's, then [`besides_summary`], then the
+/// recap ([`recap`]: how many lines are above it and what the manifest grants, in numbers), the
+/// last line, just above the question.
 ///
 /// Manifest and host text reaches these lines escaped, so text outside ASCII (letters, marks,
 /// symbols, private-use and unassigned code points) is shown escaped and can be consented to. A
@@ -216,11 +219,13 @@ pub fn besides_summary(v: &Validated) -> Vec<String> {
 /// nothing, and `sally manifest summary` prints no hash for it.
 pub fn block(v: &Validated) -> Result<Vec<String>, String> {
     let s = summary(&v.manifest);
-    s.lines()
+    let mut lines: Vec<String> = s
+        .lines()
         .map(ToOwned::to_owned)
         .chain(besides_summary(v))
-        .map(|l| shown(&l))
-        .collect()
+        .collect();
+    lines.push(recap(&v.manifest, lines.len()));
+    lines.iter().map(|l| shown(l)).collect()
 }
 
 /// `line` as a launch shows it, or why it cannot be shown.

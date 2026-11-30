@@ -85,6 +85,86 @@ pub fn summary(v: &ValidatedManifest) -> String {
     out
 }
 
+/// The recap a launch shows as the last line of its block, just above its question
+/// (RT-MAN-05), so a reader whose earlier lines scrolled away still sees how much there was:
+/// `lines_above` (every line of the block written above it, counted as written lines, not
+/// terminal rows) and four counts. It holds no manifest text, and its nouns never change form,
+/// so only its digits vary. A genuine recap is the last line before the question; no manifest
+/// text can start a line of the block.
+///
+/// - writable mounts: each `rw` and `staged` mount, and each `brokered` mount when `fs_write` or
+///   `fs_delete` is granted (approval asked or not), as the mount lines say;
+/// - allowed host rules: each validated egress rule (none under `network.mode: none`);
+/// - credential grants: each `secrets` entry (one secret toward two hosts is two);
+/// - tools that run unasked: each granted tool the broker runs at least one kind of call of with
+///   no question, as sallyd's approval policy decides it: `shell` under `shell: allow`; `fetch`
+///   (GET and HEAD never ask); `fs_read` and `fs_list` when a mount exists; `fs_write` and
+///   `fs_delete` when a mount is `rw` or `staged`, or `brokered` with that operation's list not
+///   asking for every path; and each MCP server with `approve: never`.
+#[must_use]
+pub fn recap(v: &ValidatedManifest, lines_above: usize) -> String {
+    let m = v.manifest();
+    format!(
+        "Recap: {lines_above} lines above; writable mounts {}, allowed host rules {}, credential \
+         grants {}, tools that run unasked {}.",
+        writable_mounts(m, v.mounts()),
+        v.egress().len(),
+        m.secrets.len(),
+        unasked_tools(m, v.mounts())
+    )
+}
+
+/// The recap's writable mounts: those whose line says their content can change.
+fn writable_mounts(m: &Manifest, mounts: &[ResolvedMount]) -> usize {
+    let tools = &m.tools.builtin;
+    let write_tool =
+        tools.contains(&BuiltinTool::FsWrite) || tools.contains(&BuiltinTool::FsDelete);
+    mounts
+        .iter()
+        .filter(|mt| match mt.mode {
+            MountMode::Ro => false,
+            MountMode::Rw | MountMode::Staged => true,
+            MountMode::Brokered => write_tool,
+        })
+        .count()
+}
+
+/// Whether some mount lets a change run with no question: `globs` picks that operation's list
+/// (the writes list for `fs_write`, the deletes list for `fs_delete`).
+fn unasked_change(mounts: &[ResolvedMount], globs: fn(&ResolvedMount) -> &[String]) -> bool {
+    mounts.iter().any(|mt| match mt.mode {
+        MountMode::Ro => false,
+        MountMode::Rw | MountMode::Staged => true,
+        MountMode::Brokered => !asks_every_path(globs(mt)),
+    })
+}
+
+/// The recap's tools that run unasked (see [`recap`]).
+fn unasked_tools(m: &Manifest, mounts: &[ResolvedMount]) -> usize {
+    let mounted = !mounts.is_empty();
+    let builtin = m.tools.builtin.iter().filter(|t| match t {
+        BuiltinTool::Shell => match m.tools.shell {
+            ShellPolicy::Deny | ShellPolicy::Approve => false,
+            ShellPolicy::Allow => true,
+        },
+        BuiltinTool::Fetch => true,
+        BuiltinTool::FsRead | BuiltinTool::FsList => mounted,
+        BuiltinTool::FsWrite => unasked_change(mounts, |mt| &mt.approve.writes),
+        BuiltinTool::FsDelete => unasked_change(mounts, |mt| &mt.approve.deletes),
+    });
+    let servers = m.tools.mcp.iter().filter(|s| match s.approve {
+        McpApproval::Always => false,
+        McpApproval::Never => true,
+    });
+    builtin.count().saturating_add(servers.count())
+}
+
+/// Whether a brokered mount's approval list asks for every path: it holds `**`. The mount line
+/// and the recap both read it here, so they cannot disagree.
+fn asks_every_path(globs: &[String]) -> bool {
+    globs.iter().any(|g| g == "**")
+}
+
 /// Manifest or host text shown as it is, escaped to printable ASCII (RT-MAN-05).
 fn bare(s: &str) -> String {
     text::escape(s.as_bytes())
@@ -184,7 +264,7 @@ fn brokered_op(enabled: bool, globs: &[String], verb: &str) -> String {
     match (enabled, globs.is_empty()) {
         (false, _) => format!("cannot {verb} there"),
         (true, true) => format!("{verb}s without asking you"),
-        (true, false) if globs.iter().any(|g| g == "**") => {
+        (true, false) if asks_every_path(globs) => {
             format!("can {verb} there with your approval")
         }
         (true, false) => {

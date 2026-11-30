@@ -135,7 +135,18 @@ fn the_block_is_the_summary_then_the_warnings_then_the_acknowledged_risks() {
         .map(ToOwned::to_owned)
         .collect();
     let rest = besides_summary(&v);
-    assert_eq!(lines, [summary_lines, rest.clone()].concat());
+    let above = summary_lines.len() + rest.len();
+    let last = vec![recap(&v.manifest, above)];
+    assert_eq!(lines, [summary_lines, rest.clone(), last].concat());
+    // The recap is the last line and counts every line before it.
+    assert_eq!(
+        lines.last().unwrap(),
+        &format!(
+            "Recap: {} lines above; writable mounts 0, allowed host rules 0, credential grants \
+             0, tools that run unasked 1.",
+            lines.len() - 1
+        )
+    );
     assert_eq!(rest.len(), 2, "{rest:?}");
     assert_eq!(rest[0], v.warnings[0].to_string());
     assert_eq!(rest[1], "acknowledged: tools.acknowledge_unapproved: shell");
@@ -181,7 +192,11 @@ fn a_refused_character_in_any_quoted_field_withholds_the_block() {
         "Bearer\\u00e9 {value}",
         "\\u00e9t\\u00e9",
     );
-    let lines = block(&v).unwrap().join("\n");
+    let shown = block(&v).unwrap();
+    // Escaped text changes no count: the recap reads as the plain twin's.
+    let (plain_v, _plain_gone) = showing("plain-recap", plain.0, plain.1, plain.2);
+    assert_eq!(shown.last(), block(&plain_v).unwrap().last());
+    let lines = shown.join("\n");
     for escaped in [
         "\"caf\\u{e9}/*.md\"",
         "\"Bearer\\u{e9} {value}\"",
@@ -402,6 +417,18 @@ fn on_a_terminal_every_manifest_is_asked_unless_the_hash_is_given() {
     assert_eq!(r, Ok(risky_text.clone()));
     assert!(
         shown.contains("acknowledged: ") && shown.ends_with(QUESTION),
+        "{shown}"
+    );
+    // The line just above the question is the recap.
+    let before = shown.strip_suffix(QUESTION).unwrap();
+    let last = before
+        .strip_suffix('\n')
+        .unwrap()
+        .rsplit('\n')
+        .next()
+        .unwrap();
+    assert!(
+        last.starts_with("Recap: ") && last.ends_with("tools that run unasked 1."),
         "{shown}"
     );
     // The right hash replaces the question: nothing is shown on the terminal or read from it.

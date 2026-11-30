@@ -97,7 +97,8 @@ It names the folder, says shell commands need your approval and that there is no
 Its last line is `sha256 <hex>`, the hash of the text it read.
 
 Every launch from a manifest needs your consent. In a terminal, `sally session start` and
-`sally sandbox run` print the summary again and ask
+`sally sandbox run` print the summary again, then a `Recap:` line with how many lines are above
+it and what the manifest grants in numbers, and ask
 `Start a session with this manifest? Type yes to start:`; type `yes` (each launch below asks).
 Off a terminal (input piped in, a script) pass `--accept-manifest <hex>` with that hash
 instead; a hash of any other text refuses. Never use a hash that came with a manifest.
