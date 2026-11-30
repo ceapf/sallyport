@@ -243,6 +243,17 @@ mod tests {
             (&MAX_HEAD.into(), &true.into())
         );
         assert!(v.to_string().len() <= MAX_ARGS_BYTES);
+        crate::written::assert_stored_as_resolved(
+            || {
+                with_target(
+                    NewEntry::new(Actor::Sallyd, "egress.deny"),
+                    Value::Null,
+                    &raw,
+                    None,
+                )
+            },
+            || Redactor::new([("Y", value)]),
+        );
     }
 
     fn ok(host: &str, port: u16) -> Result<Authority, AuthorityError> {

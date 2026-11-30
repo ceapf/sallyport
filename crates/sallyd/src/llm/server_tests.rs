@@ -953,4 +953,11 @@ fn a_refused_key_filling_the_largest_body_is_masked_before_its_cut() {
         assert!(!shown.contains(w), "{w:?} in {shown}");
     }
     assert!(v.to_string().len() <= MAX_ARGS_BYTES);
+    crate::written::assert_stored_as_resolved(
+        || {
+            let e = NewEntry::new(Actor::Sallyd, "llm.deny");
+            deny_entry(e, r.reason.as_str(), Some(400), None, Some(&r.field))
+        },
+        || Redactor::new([("Y", value)]),
+    );
 }

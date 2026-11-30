@@ -72,10 +72,13 @@ pub use error::{LaunchError, RoleStopError, StopError};
 pub(crate) use error::{stderr_text, stdout_text};
 pub use harness::HarnessRequest;
 pub use inference::InferenceRequest;
+pub(crate) use parts::Subject;
 pub use parts::{
     CLEANUP_TRIES, CleanupSchedule, LaunchBody, LaunchSpawner, PinError, TokioSpawner,
 };
-use parts::{Ended, EndedSlot, OnDrop, Owner, Subject, on_drop};
+#[cfg(test)]
+pub(crate) use parts::{Directories, Made, abandoned_entry, refusal, stop_failed_entry};
+use parts::{Ended, EndedSlot, OnDrop, Owner, on_drop};
 pub(crate) use parts::{logs_a_failed_round, logs_failed_stop_attempt};
 pub use start::RoleRunning;
 use start::{Extra, Launched, Prepared, Recheck, Request};

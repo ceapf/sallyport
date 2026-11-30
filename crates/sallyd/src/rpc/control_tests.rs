@@ -1730,6 +1730,13 @@ fn a_refusal_text_at_its_bound_is_masked_before_its_cut() {
         assert!(!got.contains(w), "{w:?} in {got:?}");
     }
     assert!(v.to_string().len() <= MAX_ARGS_BYTES);
+    crate::written::assert_stored_as_resolved(
+        || {
+            let e = NewEntry::new(Actor::Sallyd, "session.refuse");
+            refusal_entry(e, json!({"reason": "listing-failed"}), "error", &raw)
+        },
+        || Redactor::new([("Y", value)]),
+    );
 }
 
 #[path = "control_drive_tests.rs"]

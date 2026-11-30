@@ -15,6 +15,7 @@ mod check;
 mod commands;
 mod dirs;
 pub(crate) mod disk;
+mod entries;
 mod images;
 mod inside;
 mod launch;

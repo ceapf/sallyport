@@ -1102,6 +1102,13 @@ fn the_worst_case_call_entry_with_a_form_in_every_key_is_masked_and_bounded() {
         size <= sally_core::audit::MAX_ARGS_BYTES - 512,
         "{size} bytes"
     );
+    crate::written::assert_stored_as_resolved(
+        || {
+            let e = NewEntry::new(Actor::Harness, "rpc.request");
+            call_entry(e, &id, Era::Modern, &name, &arguments)
+        },
+        || sally_core::audit::Redactor::new([("Y", value)]),
+    );
 }
 
 /// Session teardown drops in-flight calls. A dropped handle aborts a

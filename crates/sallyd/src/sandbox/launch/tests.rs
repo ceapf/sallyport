@@ -74,6 +74,21 @@ fn a_declared_detail_is_masked_before_its_cut_in_the_capped_format() {
     }
 }
 
+/// An entry with a long declared detail keeps its other args through the real writer: the
+/// detail is cut to fit, never the whole args replaced by the truncation marker. A detail
+/// over the style's cut and one just under it.
+#[test]
+fn a_long_detail_keeps_the_entrys_args_through_the_writer() {
+    for n in [5_000, 4_090] {
+        let e = NewEntry::new(Actor::Sallyd, "sandbox.stop_failed")
+            .args(serde_json::json!({ "container": "c" }))
+            .text("detail", "d".repeat(n), DETAIL_STYLE);
+        let line = crate::written::written(e);
+        assert_eq!(line["args"]["container"], "c", "{n}: {line}");
+        assert!(line["args"]["detail"].is_string(), "{n}: {line}");
+    }
+}
+
 /// A launch task that panicked with a live form in its message (quote,
 /// backslash, non-printable) is refused with the fixed detail; no run of the form. Control:
 /// tokio's text (the old `join_err`) escapes the message before the writer's mask.
