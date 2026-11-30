@@ -2,16 +2,20 @@
 //! and the run root its podman reports ([`INFO_FORMAT`]). Both join the daemon's mount
 //! denylist, and every launch is refused (`storage-root`) unless each lies strictly inside the
 //! directory podman is given for it: the graph root inside its `XDG_DATA_HOME`, the run root
-//! inside its `XDG_RUNTIME_DIR`. The decisions here are pure: the caller reads and resolves.
+//! inside its `XDG_RUNTIME_DIR`. The caller reads; [`place`] resolves and judges (blocking),
+//! and the decisions it makes are pure functions here.
 
 use std::path::{Path, PathBuf};
+
+use sally_core::manifest::HostEnv;
 
 use crate::sandbox::oci::facts::is_clean;
 
 /// The `podman info --format` template of the read: the graph root, a tab, the run root.
 pub const INFO_FORMAT: &str = "{{.Store.GraphRoot}}\t{{.Store.RunRoot}}";
 
-/// The longest path the read accepts, in bytes (`PATH_MAX`).
+/// The bound on each path the read accepts, in bytes (`PATH_MAX`, which counts the NUL, so a
+/// real path is shorter).
 const PATH_MAX: usize = 4096;
 
 /// The most output the read keeps: two paths, a tab and a newline. Anything longer is refused,
@@ -71,18 +75,35 @@ pub fn parse(out: &[u8]) -> Result<StorageRoots, ParseError> {
 }
 
 /// A storage root that is not strictly inside the directory podman is given for it.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("podman's {root} root {path} is not inside {within} ({var}); move it there")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outside {
     /// `graph` or `run`.
     pub root: &'static str,
     /// The root as podman printed it.
     pub path: String,
+    /// Where the root resolves, when that is not `path` (`None`: the same, or unresolved).
+    pub resolved: Option<String>,
     /// The directory it must lie in, as podman's environment names it, or `unset`.
     pub within: String,
     /// The variable that names that directory.
     pub var: &'static str,
 }
+
+impl std::fmt::Display for Outside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "podman's {} root {}", self.root, self.path)?;
+        if let Some(r) = &self.resolved {
+            write!(f, " (resolves to {r})")?;
+        }
+        write!(
+            f,
+            " is not inside {} ({}); move it there",
+            self.within, self.var
+        )
+    }
+}
+
+impl std::error::Error for Outside {}
 
 /// One root to judge: as printed, resolved (`None`: it could not be resolved), and the
 /// directory it must lie in, as named and resolved.
@@ -126,6 +147,10 @@ pub fn judge(roots: &[Placed<'_>]) -> Result<(), Outside> {
             return Err(Outside {
                 root: p.root,
                 path: p.path.to_owned(),
+                resolved: p
+                    .resolved
+                    .filter(|r| *r != Path::new(p.path))
+                    .map(|r| r.display().to_string()),
                 within: p
                     .within
                     .map_or_else(|| "unset".to_owned(), |d| d.display().to_string()),
@@ -146,14 +171,50 @@ pub struct StorageCheck {
 }
 
 impl StorageCheck {
-    /// The roots as paths, for the daemon's mount denylist.
+    /// `env` with both roots added to its storage denylist entries, after the ones it has: the
+    /// host facts of every validation the daemon performs.
     #[must_use]
-    pub fn denied(&self) -> [PathBuf; 2] {
-        [
+    pub fn deny_in(&self, env: HostEnv) -> HostEnv {
+        let mut podman_storage = env.podman_storage;
+        podman_storage.extend([
             PathBuf::from(&self.roots.graph),
             PathBuf::from(&self.roots.run),
-        ]
+        ]);
+        HostEnv {
+            podman_storage,
+            ..env
+        }
     }
+}
+
+/// Judges `roots` on this host's filesystem (blocking): the graph root against `data` (podman's
+/// `XDG_DATA_HOME`), the run root against `runtime` (its `XDG_RUNTIME_DIR`), each root and
+/// directory resolved first, so a link cannot place a root that lies elsewhere. A path that
+/// cannot be resolved, or an unset directory, refuses.
+#[must_use]
+pub fn place(roots: StorageRoots, data: Option<&Path>, runtime: Option<&Path>) -> StorageCheck {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let (graph, run) = (real(Path::new(&roots.graph)), real(Path::new(&roots.run)));
+    let (data_real, runtime_real) = (data.and_then(real), runtime.and_then(real));
+    let verdict = judge(&[
+        Placed {
+            root: "graph",
+            path: &roots.graph,
+            resolved: graph.as_deref(),
+            var: "XDG_DATA_HOME",
+            within: data,
+            within_resolved: data_real.as_deref(),
+        },
+        Placed {
+            root: "run",
+            path: &roots.run,
+            resolved: run.as_deref(),
+            var: "XDG_RUNTIME_DIR",
+            within: runtime,
+            within_resolved: runtime_real.as_deref(),
+        },
+    ]);
+    StorageCheck { roots, verdict }
 }
 
 #[cfg(test)]
@@ -259,11 +320,27 @@ mod tests {
                 Outside {
                     root: "graph",
                     path: path.to_owned(),
+                    resolved: None,
                     within: within.unwrap_or("unset").to_owned(),
                     var: "XDG_DATA_HOME",
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_root_that_resolves_elsewhere_is_named_with_where_it_resolves() {
+        let p = Placed {
+            resolved: Some(Path::new("/srv/x")),
+            ..placed("/h/share/containers/storage", Some("/h/share"), true)
+        };
+        let e = judge(&[p]).unwrap_err();
+        assert_eq!(e.resolved.as_deref(), Some("/srv/x"));
+        assert_eq!(
+            e.to_string(),
+            "podman's graph root /h/share/containers/storage (resolves to /srv/x) is not inside \
+             /h/share (XDG_DATA_HOME); move it there"
+        );
     }
 
     #[test]
@@ -291,8 +368,24 @@ mod tests {
         assert_eq!(judge(&[p]).unwrap_err().within, "/h/share");
     }
 
+    /// Both roots join the storage denylist entries, after the ones `env` has; nothing else in
+    /// `env` changes.
     #[test]
-    fn both_roots_join_the_denylist() {
+    fn both_roots_join_the_denylist_after_the_defaults() {
+        let env = HostEnv {
+            home: PathBuf::from("/h"),
+            other_homes: Vec::new(),
+            xdg_config_home: None,
+            xdg_data_home: None,
+            xdg_state_home: None,
+            configured_binaries: Vec::new(),
+            refused_fs_kinds: Vec::new(),
+            xdg_runtime_dir: None,
+            podman_storage: vec![PathBuf::from("/h/.local/share/containers/storage")],
+            env_dirs: Vec::new(),
+            nproc: 8,
+            mem_bytes: 16 << 30,
+        };
         let c = StorageCheck {
             roots: StorageRoots {
                 graph: "/g".into(),
@@ -300,6 +393,93 @@ mod tests {
             },
             verdict: Ok(()),
         };
-        assert_eq!(c.denied(), [PathBuf::from("/g"), PathBuf::from("/r")]);
+        let got = c.deny_in(env.clone());
+        assert_eq!(
+            got.podman_storage,
+            ["/h/.local/share/containers/storage", "/g", "/r"].map(PathBuf::from)
+        );
+        assert_eq!(
+            HostEnv {
+                podman_storage: env.podman_storage.clone(),
+                ..got
+            },
+            env
+        );
+    }
+
+    /// Two real directories, `data` and `run`, under a fresh scratch directory (canonical), and
+    /// its guard.
+    fn dirs(tag: &str) -> (PathBuf, PathBuf, crate::egress::scratch::Scratch) {
+        let guard = crate::egress::scratch::scratch("storage-unit", tag);
+        let base = std::fs::canonicalize(&*guard).unwrap();
+        let (data, run) = (base.join("data"), base.join("run"));
+        for d in [&data, &run, &base.join("elsewhere")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        (data, run, guard)
+    }
+
+    fn roots(graph: &Path, run: &Path) -> StorageRoots {
+        StorageRoots {
+            graph: graph.display().to_string(),
+            run: run.display().to_string(),
+        }
+    }
+
+    /// The pairing: the graph root is judged against the data home and the run root against the
+    /// runtime directory, on real paths; swapped, both are refused.
+    #[test]
+    fn each_root_is_placed_in_its_own_directory() {
+        let (data, run, _g) = dirs("pair");
+        let (g, r) = (data.join("containers/storage"), run.join("containers"));
+        for d in [&g, &r] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = place(roots(&g, &r), Some(&data), Some(&run));
+        assert_eq!(c.verdict, Ok(()));
+        assert_eq!(c.roots, roots(&g, &r));
+        let e = place(roots(&r, &g), Some(&data), Some(&run))
+            .verdict
+            .unwrap_err();
+        assert_eq!((e.root, e.var), ("graph", "XDG_DATA_HOME"));
+        let e = place(roots(&g, &g), Some(&data), Some(&run))
+            .verdict
+            .unwrap_err();
+        assert_eq!((e.root, e.var), ("run", "XDG_RUNTIME_DIR"));
+    }
+
+    /// Resolution comes first: a root named inside the data home that links outside it is
+    /// refused, naming where it resolves; one named outside that links inside is placed by
+    /// where it resolves. A root that does not exist, or an unset directory, refuses.
+    #[test]
+    fn a_root_is_placed_where_it_resolves() {
+        let (data, run, _g) = dirs("links");
+        let elsewhere = data.parent().unwrap().join("elsewhere");
+        let r = run.join("containers");
+        std::fs::create_dir_all(&r).unwrap();
+        let out = data.join("out");
+        std::os::unix::fs::symlink(&elsewhere, &out).unwrap();
+        let e = place(roots(&out, &r), Some(&data), Some(&run))
+            .verdict
+            .unwrap_err();
+        assert_eq!(e.path, out.display().to_string());
+        assert_eq!(e.resolved, Some(elsewhere.display().to_string()));
+        let store = data.join("store");
+        std::fs::create_dir(&store).unwrap();
+        let into = elsewhere.join("into");
+        std::os::unix::fs::symlink(&store, &into).unwrap();
+        assert_eq!(
+            place(roots(&into, &r), Some(&data), Some(&run)).verdict,
+            Ok(())
+        );
+        let gone = data.join("gone");
+        let e = place(roots(&gone, &r), Some(&data), Some(&run))
+            .verdict
+            .unwrap_err();
+        assert_eq!((e.root, e.resolved), ("graph", None));
+        let e = place(roots(&store, &r), None, Some(&run))
+            .verdict
+            .unwrap_err();
+        assert_eq!(e.within, "unset");
     }
 }

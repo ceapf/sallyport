@@ -358,15 +358,7 @@ fn with_storage(env: HostEnv, storage: StorageCheck, log: &Oplog) -> (HostEnv, S
             &[("why", &outside.to_string())],
         );
     }
-    let mut podman_storage = env.podman_storage;
-    podman_storage.extend(storage.denied());
-    (
-        HostEnv {
-            podman_storage,
-            ..env
-        },
-        storage,
-    )
+    (storage.deny_in(env), storage)
 }
 
 async fn serve(
@@ -707,6 +699,7 @@ mod tests {
         let outside = Outside {
             root: "graph",
             path: "/srv/store".into(),
+            resolved: None,
             within: "/h/.local/share".into(),
             var: "XDG_DATA_HOME",
         };

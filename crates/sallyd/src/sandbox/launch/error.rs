@@ -516,6 +516,7 @@ mod tests {
         let e = LaunchError::StorageRoot(crate::sandbox::storage::Outside {
             root: "graph",
             path: "/srv/store".into(),
+            resolved: None,
             within: "/h/share".into(),
             var: "XDG_DATA_HOME",
         });
