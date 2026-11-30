@@ -704,7 +704,7 @@ impl Launcher {
             .await
     }
 
-    /// [`Self::refused`], with `lost`: for a lost launch, the detail [`parts::lost_detail`]
+    /// [`Self::refused`], with `detail`: for a lost launch, the detail [`parts::lost_detail`]
     /// chose (its panic message, or a literal), shown as a panic message is.
     async fn refused_as(
         &self,
@@ -712,10 +712,10 @@ impl Launcher {
         role: Role,
         e: LaunchError,
         level: AuditLevel,
-        lost: Option<String>,
+        detail: Option<String>,
         cleanup: String,
     ) -> LaunchError {
-        let entry = parts::refusal(subject, role, &e, lost, cleanup);
+        let entry = parts::refusal(subject, role, &e, detail, cleanup);
         match self.audit(entry, level).await {
             Ok(()) => e,
             Err(a) => LaunchError::Unaudited {

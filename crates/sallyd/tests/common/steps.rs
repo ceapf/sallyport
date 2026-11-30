@@ -148,6 +148,10 @@ fn marker(at: &Path) -> PathBuf {
     at.join("reached")
 }
 
+/// Seconds an armed step of [`step_podman`] holds after touching the marker: far longer than
+/// the spawner takes to see the marker and end the task.
+const HOLD_AFTER_MARK: u32 = 2;
+
 /// What `launch.rs` asks `inspect` for to confirm a started container runs.
 const RUNNING_FORMAT: &str = "{{.State.Running}} {{.State.Pid}}";
 
@@ -155,7 +159,8 @@ const RUNNING_FORMAT: &str = "{{.State.Running}} {{.State.Pid}}";
 /// its mount-link probe: `--name sp-ws-…` or `--name sp-h-…`), `start`, and `running` (the
 /// `inspect` that confirms a started container runs as the checked pid, the last podman
 /// command before the handle is built). An armed step runs the real command, then touches the
-/// marker and exits with the real command's status. One-shot: the arm is taken by a rename.
+/// marker and holds ([`HOLD_AFTER_MARK`]) before it exits with the real command's status, so the
+/// task cannot see the step end before the trigger holds. One-shot: the arm is taken by a rename.
 pub fn step_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
         format!(
@@ -168,6 +173,7 @@ pub fn step_podman(at: &Path, real: &Path) -> PathBuf {
              if mv '{at}/arm-'\"$step\" '{at}/taken' 2>/dev/null; then\n\
              '{real}' \"$@\"; rc=$?\n\
              touch '{at}/reached'\n\
+             sleep {HOLD_AFTER_MARK}\n\
              exit $rc\n\
              fi\n\
              exec '{real}' \"$@\"\n"

@@ -471,7 +471,8 @@ impl Launcher {
     /// lost; the cleanup run again frees nothing twice).
     ///
     /// `lost` is how the guard of a lost launch was dropped (only the hand-off passes it): after
-    /// the cleanup, and for at most [`ENDED_WAIT`], this run waits for the watcher of the lost
+    /// the cleanup and before the claim is freed, for at most [`ENDED_WAIT`], this run waits for
+    /// the watcher of the lost
     /// task's join to say how it ended, and the refusal's detail is chosen from that
     /// ([`lost_detail`]). A watcher that says nothing in time never holds the entry.
     async fn failed(
@@ -504,13 +505,16 @@ impl Launcher {
             Ok(()) => format!("{stopped}removed"),
             Err(c) => format!("{stopped}incomplete, kept: {c}"),
         };
-        if free_claim_once(cleanup.is_ok(), &mut guard.made().unclaimed) {
-            self.unclaim(&held);
-        }
+        // The wait comes before the claim is freed, so the claim is never free for the wait's
+        // length before the refusal; it is freed just before the entry, as after any failed
+        // launch.
         let detail = match lost {
             Some(how) => Some(lost_detail(ended(held.ended.clone()).await, how)),
             None => None,
         };
+        if free_claim_once(cleanup.is_ok(), &mut guard.made().unclaimed) {
+            self.unclaim(&held);
+        }
         let refused = self
             .refused_as(&held.subject, held.role, e, held.level, detail, outcome)
             .await;

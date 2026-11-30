@@ -214,7 +214,9 @@ impl Unwound {
 }
 
 /// How a lost launch task ended, as the watcher of its join read it: what its refusal shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Its `Debug` names a panic message's size, never its text: the message reaches the audit
+/// log only through the refusal's own redaction and cut.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Ended {
     /// It panicked: the message as [`crash::payload`] holds it (whole up to
     /// [`crash::MAX_HELD`] bytes, else a literal naming its size), never cut.
@@ -229,6 +231,15 @@ impl Ended {
         match e.try_into_panic() {
             Ok(p) => Self::Panicked(crash::payload(p.as_ref())),
             Err(_) => Self::Cancelled,
+        }
+    }
+}
+
+impl std::fmt::Debug for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Panicked(message) => write!(f, "Panicked(<{} bytes>)", message.len()),
+            Self::Cancelled => f.write_str("Cancelled"),
         }
     }
 }
@@ -1194,6 +1205,15 @@ mod tests {
         }
         assert_eq!(lost_detail(None, Unwound::Dropped), crash::JOIN_CANCELLED);
         assert_eq!(lost_detail(None, Unwound::Panicked), crash::JOIN_PANICKED);
+    }
+
+    /// A lost task's ending, printed for debugging, names a panic message's size, never its
+    /// text (the message may carry what only the refusal's redaction should see).
+    #[test]
+    fn a_lost_task_ending_debug_never_shows_the_message() {
+        let shown = format!("{:?}", Ended::Panicked("sp-secret-text".into()));
+        assert_eq!(shown, "Panicked(<14 bytes>)");
+        assert_eq!(format!("{:?}", Ended::Cancelled), "Cancelled");
     }
 
     /// The watcher reads a panicked join as its message, held as every panic message is (a

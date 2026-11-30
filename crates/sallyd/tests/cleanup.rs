@@ -941,6 +941,10 @@ async fn lost_at(step: &str) {
     assert_eq!(refuse["reason"], "launch-lost", "{refuse}");
     assert_eq!(refuse["detail"], STEP_PANIC, "{refuse}");
     assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+    assert!(
+        !x.oplog_lines.text().contains(STEP_PANIC),
+        "the message in the oplog"
+    );
     until(&x, "the forms released", || {
         x.redactors.sessions().is_empty()
     })
@@ -1079,6 +1083,10 @@ async fn harness_at(end: End) {
     assert_eq!(refuse["reason"], "launch-lost", "{refuse}");
     assert_eq!(refuse["detail"], STEP_PANIC, "{refuse}");
     assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+    assert!(
+        !x.oplog_lines.text().contains(STEP_PANIC),
+        "the message in the oplog"
+    );
     assert!(!any_left("h", &id), "a container of the lost harness");
     assert!(x.launcher.unconfirmed_containers().is_empty());
     let lines = guard_lines(&x);
