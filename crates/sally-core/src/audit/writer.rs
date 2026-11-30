@@ -23,9 +23,9 @@ use serde_json::{Value, json};
 
 use super::declared::{self, Declared, Piece, Shape};
 use super::entry::{
-    Actor, Entry, GENESIS_HASH, MAX_ARGS_BYTES, MAX_LINE_BYTES, is_decision, is_event, is_session,
-    parse_line, sha256_hex, truncation_marker,
+    Actor, Entry, GENESIS_HASH, MAX_LINE_BYTES, is_decision, is_event, is_session, parse_line,
 };
+use super::fit;
 use super::layout::{HEAD_FILE, HEAD_TMP, Head, LOCK_FILE, list_log_files, log_file_name};
 use super::redact::Redactor;
 use crate::fsutil::{FsIssue, check_private_dir};
@@ -250,7 +250,10 @@ impl NewEntry {
         }
         // Fail closed: a declared text never silently replaces an arg.
         if declared::collides(&self.args, &self.texts) {
-            return bad("a declared text's key is used twice, or the args are not an object");
+            return bad(
+                "a declared text's key is used twice, the args are not an object, or a key is \
+                 the writer's own \"fitted\"",
+            );
         }
         // The level sets detail, never coverage (SI-4): only the listed events may be dropped.
         if self.detail == Detail::Full && !DETAIL_EVENTS.contains(&self.event.as_str()) {
@@ -501,14 +504,10 @@ impl AuditWriter {
     }
 
     fn build_entry(&self, new: &NewEntry, now: Timestamp) -> Entry {
-        let redacted = new.resolved(&self.redactor);
-        let full = serde_json::to_string(&redacted).unwrap_or_default();
-        let args_sha256 = sha256_hex(full.as_bytes());
-        let args = if full.len() > MAX_ARGS_BYTES {
-            truncation_marker(full.len())
-        } else {
-            redacted
-        };
+        let fit::Stored {
+            args,
+            sha256: args_sha256,
+        } = fit::stored(&new.args, &new.texts, &self.redactor.with_own(&new.own));
         let mut entry = Entry {
             seq: self.tip_seq.saturating_add(1),
             ts: now.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
@@ -785,6 +784,7 @@ fn write_head(dir: &Path, head: &Head) -> Result<(), AuditError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::MAX_ARGS_BYTES;
 
     /// The limit is inclusive: a line of exactly `MAX_LINE_BYTES` is written, one byte more is
     /// refused.

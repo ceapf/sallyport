@@ -601,7 +601,7 @@ proptest! {
                 0 => text.push_str(&value),
                 1 => text.extend(&chars[k..]),
                 2 => text.extend(&chars[..k]),
-                _ => text.push(if k % 2 == 0 { 'a' } else { other }),
+                _ => text.push(if k.is_multiple_of(2) { 'a' } else { other }),
             }
         }
         let r = Redactor::new([("S", value.as_str())]);
@@ -635,6 +635,9 @@ fn values_are_kept_to_depth_32_and_cut_below() {
     }
 }
 
+/// An oversized undeclared value is replaced by a marker of its own, its key kept; the entry's
+/// `fitted` carries the size and the hash of the full args, and `args_sha256` hashes the args
+/// stored, so the log verifies.
 #[test]
 fn oversized_args_are_replaced_by_a_marker_and_a_hash_of_the_full_value() {
     let s = Scratch::new("big");
@@ -658,10 +661,13 @@ fn oversized_args_are_replaced_by_a_marker_and_a_hash_of_the_full_value() {
         "entry line must not carry the oversized args"
     );
     let v: serde_json::Value = serde_json::from_str(&l[0]).unwrap();
-    assert_eq!(v["args"]["truncated"], true);
-    assert!(v["args"]["bytes"].as_u64().unwrap() > MAX_ARGS_BYTES as u64);
+    assert_eq!(v["args"]["body"]["truncated"], true);
+    assert!(v["args"]["body"]["bytes"].as_u64().unwrap() > MAX_ARGS_BYTES as u64);
     let full = serde_json::to_string(&json!({ "body": big })).unwrap();
-    assert_eq!(v["args_sha256"], sha256_hex(full.as_bytes()));
+    assert_eq!(v["args"]["fitted"]["bytes"], full.len());
+    assert_eq!(v["args"]["fitted"]["sha256"], sha256_hex(full.as_bytes()));
+    let stored = serde_json::to_string(&v["args"]).unwrap();
+    assert_eq!(v["args_sha256"], sha256_hex(stored.as_bytes()));
     verify(&s.dir()).unwrap();
 }
 

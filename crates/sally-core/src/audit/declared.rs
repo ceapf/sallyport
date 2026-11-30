@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
+use super::fit::FITTED_KEY;
 use super::redact::Masks;
 use crate::text::{self, Style};
 
@@ -57,7 +58,7 @@ pub(super) struct Declared {
 
 impl Declared {
     /// The args this text fills.
-    fn keys(&self) -> impl Iterator<Item = &'static str> {
+    pub(super) fn keys(&self) -> impl Iterator<Item = &'static str> {
         let cut = match &self.shape {
             Shape::Styled { cut_key, .. } => *cut_key,
             Shape::Pieces { .. } | Shape::List { .. } => None,
@@ -67,32 +68,41 @@ impl Declared {
 
     /// Writes this text into `args`: masked whole, then cut and escaped.
     fn fill(&self, redactor: &Masks<'_>, args: &mut Map<String, Value>) {
+        let whole = masked_whole(self, redactor);
         match &self.shape {
-            Shape::Styled {
-                raw,
-                style,
-                cut_key,
-            } => {
-                let (shown, cut) = text::styled(&redactor.redact_str(raw), *style);
+            Shape::Styled { style, cut_key, .. } => {
+                let masked = whole.first().map_or("", String::as_str);
+                let (shown, cut) = text::styled(masked, *style);
                 args.insert(self.key.to_owned(), Value::from(shown));
                 if let Some(k) = cut_key {
                     args.insert((*k).to_owned(), Value::from(cut));
                 }
             }
-            Shape::Pieces { pieces, max } => {
-                // TODO(#174): stream the escape and the digest past `max`; the mask stays whole.
-                let whole = assemble(pieces, |r| redactor.redact_str(r));
-                let (shown, _) = text::cut_escaped(&whole, *max);
+            Shape::Pieces { max, .. } => {
+                let masked = whole.first().map_or("", String::as_str);
+                let (shown, _) = text::cut_escaped(masked, *max);
                 args.insert(self.key.to_owned(), Value::from(shown));
             }
-            Shape::List { raws, style } => {
-                let shown: Vec<Value> = raws
+            Shape::List { style, .. } => {
+                let shown: Vec<Value> = whole
                     .iter()
-                    .map(|r| Value::from(text::styled(&redactor.redact_str(r), *style).0))
+                    .map(|m| Value::from(text::styled(m, *style).0))
                     .collect();
                 args.insert(self.key.to_owned(), Value::Array(shown));
             }
         }
+    }
+}
+
+/// `d`'s text masked whole by `masks`, before any cut or escape: one text for a styled or a
+/// composite text (the composite assembled, each raw piece escaped), one per element of a list.
+pub(super) fn masked_whole(d: &Declared, masks: &Masks<'_>) -> Vec<String> {
+    let mask = |raw: &str| masks.redact_str(raw).into_owned();
+    match &d.shape {
+        Shape::Styled { raw, .. } => vec![mask(raw)],
+        // TODO(#174): stream the escape and the digest past `max`; the mask stays whole.
+        Shape::Pieces { pieces, .. } => vec![assemble(pieces, |r| masks.redact_str(r))],
+        Shape::List { raws, .. } => raws.iter().map(|r| mask(r)).collect(),
     }
 }
 
@@ -135,8 +145,17 @@ pub(super) fn resolve(args: &Value, texts: &[Declared], redactor: &Masks<'_>) ->
 }
 
 /// Whether declared texts clash with `args` or with each other: a key used twice, or args that
-/// are neither null nor an object while texts are declared.
+/// are neither null nor an object while texts are declared; or whether an arg or a declared
+/// text uses [`FITTED_KEY`], which only the writer writes.
 pub(super) fn collides(args: &Value, texts: &[Declared]) -> bool {
+    let reserved = args.get(FITTED_KEY).is_some()
+        || texts
+            .iter()
+            .flat_map(Declared::keys)
+            .any(|k| k == FITTED_KEY);
+    if reserved {
+        return true;
+    }
     if texts.is_empty() {
         return false;
     }

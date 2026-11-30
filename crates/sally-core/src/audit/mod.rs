@@ -26,6 +26,7 @@
 
 mod declared;
 mod entry;
+mod fit;
 mod layout;
 mod redact;
 mod tail;
