@@ -1115,11 +1115,15 @@ fn a_tampered_podman_state_refuses_the_launch() {
 }
 
 /// The open-file limits, soft and hard, of the container's init and of a process `podman exec`
-/// starts (as a tool's command is started), then whether setting the limit, soft and hard, to
-/// 513 succeeded (`set`) or not (`refused`).
+/// starts (as a tool's command is started), then whether setting the hard limit alone to 513
+/// succeeded (`set`) or not (`refused`). The soft limit goes to 512 first, and a refusal there is
+/// its own line (`soft refused`): a hard limit below the soft one is invalid, so without it the
+/// hard step would fail in a control whose soft limit is above 513, for that reason and not for
+/// a raise.
 const NOFILE_PROBE: &str = "grep 'Max open files' /proc/1/limits; \
      grep 'Max open files' /proc/self/limits; \
-     if ulimit -n 513 2>/dev/null; then echo set; else echo refused; fi";
+     ulimit -Sn 512 2>/dev/null || echo 'soft refused'; \
+     if ulimit -Hn 513 2>/dev/null; then echo set; else echo refused; fi";
 
 /// Soft and hard, as `/proc/<pid>/limits` prints them.
 type Limit = (String, String);
@@ -1142,9 +1146,9 @@ fn nofile_read(out: &str) -> (Limit, Limit, String) {
 }
 
 /// RT-AG-09: in a launched workspace, the init and a process `podman exec` starts both have 512
-/// open files, soft and hard, and raising the limit to 513 is refused. Control first: the
+/// open files, soft and hard, and raising the hard limit to 513 is refused. Control first: the
 /// product argv with the `nofile` pair left out shows podman's inherited limit, above 512,
-/// through the same reads, and there the same `ulimit -n 513` (no raise) succeeds.
+/// through the same reads, and there the same `ulimit -Hn 513` (a lowering, no raise) succeeds.
 #[test]
 fn rt_ag_09_the_descriptor_limit_holds_for_init_and_exec() {
     rt().block_on(async {
@@ -1158,6 +1162,7 @@ fn rt_ag_09_the_descriptor_limit_holds_for_init_and_exec() {
         let inherited: u64 = init.1.parse().expect("control: a number");
         assert!(inherited > 512, "control: podman's inherited limit: {out}");
         assert_eq!(init, execd, "control: {out}");
+        assert!(!out.contains("soft refused"), "control: {out}");
         assert_eq!(
             last, "set",
             "control: 513 is within the inherited limit: {out}"
@@ -1170,7 +1175,11 @@ fn rt_ag_09_the_descriptor_limit_holds_for_init_and_exec() {
         let limit = ("512".to_owned(), "512".to_owned());
         assert_eq!(init, limit, "the init: {out}");
         assert_eq!(execd, limit, "a process exec started: {out}");
-        assert_eq!(last, "refused", "raising the limit: {out}");
+        assert!(
+            !out.contains("soft refused"),
+            "the soft limit at 512: {out}"
+        );
+        assert_eq!(last, "refused", "raising the hard limit: {out}");
         x.stop(r).await;
     });
 }
