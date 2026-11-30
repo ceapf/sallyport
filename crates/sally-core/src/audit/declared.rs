@@ -4,7 +4,8 @@
 //! carries for its session, in one pass, then cut and escaped in its
 //! [`Style`], then inserted into the args, and then the whole args are redacted by the same set.
 //! So no cut can split a form of a live session's secret and no escape can rewrite one,
-//! whichever session's entry holds it.
+//! whichever session's entry holds it. A style's `max` is an upper bound: an entry over the
+//! args cap has its texts cut lower to fit (`fit`), from the same masked whole text.
 //!
 //! A composite text (the approval action text) is a list of [`Piece`]s: daemon-chosen literals
 //! pass through; each raw piece is masked whole and escaped with `"` as `\"`; the assembled text

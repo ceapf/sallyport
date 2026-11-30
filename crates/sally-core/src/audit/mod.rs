@@ -3,9 +3,12 @@
 //!
 //! **Entry:** `{seq, ts, session, actor, event, decision, args, args_sha256, prev_hash, hash}`,
 //! with `hash = sha256(prev_hash ‖ canonical_json(entry without hash))`. `args` is redacted and
-//! at most [`MAX_ARGS_BYTES`]; larger ones are stored as `{"truncated":true,"bytes":N}`.
-//! `args_sha256` hashes the **redacted** full args, never the raw ones: a hash of the raw value
-//! would let someone brute-force a short secret.
+//! at most [`MAX_ARGS_BYTES`]; larger ones are fitted under it (`fit`): declared texts cut
+//! lower, then the largest undeclared values replaced by `{"truncated":true,"bytes":N}` of
+//! their own, with `"fitted": {"bytes": N, "sha256": H}` naming the whole args; only args that
+//! cannot be fitted are stored as that marker whole. `args_sha256` hashes the **redacted**
+//! stored args (the full ones under the whole marker), never the raw ones: a hash of the raw
+//! value would let someone brute-force a short secret.
 //!
 //! **Files:** `audit-YYYYMM.jsonl` (UTC month), `audit.head` (`{seq, hash}` of the newest entry,
 //! written after every entry), `audit.lock` (single writer). The chain continues across files

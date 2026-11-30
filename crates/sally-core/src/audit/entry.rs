@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 /// `prev_hash` of the first entry ever written.
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-/// Largest serialized `args` kept in an entry; larger ones become a marker plus a hash.
+/// Largest serialized `args` kept in an entry; larger ones are fitted under it.
 pub const MAX_ARGS_BYTES: usize = 4 * 1024;
 /// Longest accepted log line, newline excluded. Readers refuse longer lines without buffering
 /// them.
@@ -55,9 +55,11 @@ pub struct Entry {
     pub event: String,
     /// `allow`, `deny`, … when the entry records a decision.
     pub decision: Option<String>,
-    /// Redacted arguments, at most [`MAX_ARGS_BYTES`] serialized, or a truncation marker.
+    /// Redacted arguments, at most [`MAX_ARGS_BYTES`] serialized: as resolved, fitted under the
+    /// cap (with `fitted`), or the truncation marker.
     pub args: Value,
-    /// SHA-256 (hex) of the serialized **redacted** full arguments.
+    /// SHA-256 (hex) of the serialized **redacted** stored arguments; under the truncation
+    /// marker, of the full ones.
     pub args_sha256: String,
     /// `hash` of the previous entry, or [`GENESIS_HASH`].
     pub prev_hash: String,

@@ -91,7 +91,8 @@ const AUDIT_TEXT_CAP: usize = 4096;
 /// kernel's messages can name what the sandbox wrote, so an entry declares its detail raw and
 /// the writer masks it whole before the cut. The largest raw detail is a [`LaunchError`]'s
 /// text over a failed command's stderr, held whole up to `OUTPUT_CAP` (64 KiB) and withheld
-/// whole past it, never cut.
+/// whole past it, never cut. The cut is an upper bound: an entry over the args cap has its
+/// declared texts cut lower to fit.
 pub(crate) const DETAIL_STYLE: Style = Style::Plain {
     max: AUDIT_TEXT_CAP,
 };

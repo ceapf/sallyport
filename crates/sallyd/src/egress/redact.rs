@@ -332,6 +332,8 @@ impl Stream {
     /// Marks every byte that an occurrence lying wholly inside `held` and ending after its first
     /// `before` bytes covers (the others were marked by earlier pushes), and records the
     /// occurrence's range for its secret.
+    // TODO(#362): the window scan costs the piece's length times the form's per form, bounded by
+    // the response cap, not the frame cap; move to the audit writer's linear search.
     fn mark(&mut self, before: usize) {
         let redaction = Arc::clone(&self.redaction);
         for (secret, (_, forms)) in redaction.forms.secrets().enumerate() {

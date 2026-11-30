@@ -1675,11 +1675,11 @@ sallyport/
     most 8 keys, each escaped and cut). Argument values are never recorded by the rpc layer: the
     tool handler's own entry carries each tool's fields of §4.3 before the effect (#62). The
     entry is bounded so the writer never truncates it, with 512 bytes to spare because
-    redaction can lengthen a string (`[REDACTED:NAME]`). Residual: a peer that already knew a
-    stored secret value could repeat it in the id, tool name and keys until redaction pushes
-    the entry past the cap and the writer truncates it; SI-3 never gives a sandbox a secret
-    value, `args_sha256` still covers the whole entry, and the handler's entry names the tool
-    (#62). A tool's entry with no completion
+    redaction can lengthen a string (`[REDACTED:NAME]`). A peer that already knew a stored
+    secret value could repeat it in the id, tool name and keys until redaction pushes the entry
+    past the cap; the writer then cuts those declared texts lower to fit, and the daemon's own
+    args stay (`fitted` carries the whole args' size and hash; the handler's entry names the
+    tool, #62). A tool's entry with no completion
     entry before the session's stop entry means the call was interrupted by teardown.
   - `rpc.deny` (decision `deny`): `{reason, method?, id?}`; on `control.sock` also `{socket:
     "control"}`; a failed peer check is `{reason: "peer-uid", uid}`. Reasons: `parse-error`,
@@ -1818,9 +1818,19 @@ sallyport/
   (redacted, ≤ 4 KiB), args_sha256, prev_hash, hash}` with `hash = sha256(prev_hash ||
   canonical_json(entry_without_hash))`; canonical JSON is compact with the fields in that order
   and object keys sorted, and a reader rejects any line that is not byte-for-byte what the
-  writer would produce. `args` longer than 4 KiB is stored as `{"truncated":true,"bytes":N}`.
-  `args_sha256` hashes the **redacted** full args, never the raw ones (a hash of the raw value
-  would let a short secret be brute-forced). Monthly files (UTC); the chain continues across
+  writer would produce. `args` longer than 4 KiB are fitted under it (sally-core
+  `audit::fit`), never dropped for a long text: each declared text is cut lower by its own
+  style at a smaller `max`, on the same masked whole text; the room the args leave with every
+  declared text empty is shared among the texts (each element of a list on its own), smallest
+  first, each taking at most an equal share of what is left. A declaration's `max` is then an
+  upper bound. When the args alone leave no room, their largest top-level values are replaced,
+  one at a time, by `{"truncated":true,"bytes":N}` of their own (the key kept); the whole args
+  are that marker only when keys and markers alone overflow, or the args are not an object. A
+  fitted entry carries `"fitted": {"bytes": N, "sha256": H}`, the size and hash of the args it
+  would have stored whole; no builder may use that key. `args_sha256` hashes the stored
+  **redacted** args (under the whole-args marker, the full redacted args), never the raw ones
+  (a hash of the raw value would let a short secret be brute-forced), so the verifier checks a
+  fitted entry as any other (RT-AUD-05). Monthly files (UTC); the chain continues across
   files via the first entry's `prev_hash`, and files only rotate forward. `audit.head`
   (`{seq, hash}`, rewritten after every entry) makes deleting the newest entries detectable,
   because a prefix of a valid chain is itself valid; the log may be one entry ahead of it after
