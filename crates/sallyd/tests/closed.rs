@@ -102,10 +102,12 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
         let s = reg.start(Arc::new(x.f.validated(SPLICED))).await.unwrap();
         let sock = x.session_paths(&s.id).workspace_sockets().join("net.sock");
         let mut tunnel = connect(&sock, "mock2.test").await;
-        tunnel.write_all(b"ping").await.unwrap();
-        let mut back = [0_u8; 4];
+        // A spliced tunnel opens with a client hello naming its host (RT-NET-13).
+        let hello = common::egress::client_hello("mock2.test");
+        tunnel.write_all(&hello).await.unwrap();
+        let mut back = vec![0_u8; hello.len()];
         tunnel.read_exact(&mut back).await.unwrap();
-        assert_eq!(&back, b"ping", "the tunnel is open");
+        assert_eq!(back, hello, "the tunnel is open");
         assert_eq!(
             reg.stop(&s.id, StopReason::Request).await,
             Some(StopOutcome::Stopped)
