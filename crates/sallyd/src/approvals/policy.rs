@@ -633,4 +633,139 @@ mod tests {
         assert_eq!(need(&p, &mcp("calc")), Need::Run);
         assert_eq!(need(&p, &mcp("other")), Need::Deny("unknown-server"));
     }
+
+    /// `body` (after the header) validated with two host folders, `~a` and `~b` in it written as
+    /// their absolute paths.
+    fn recap_fixture(body: &str) -> sally_core::manifest::ValidatedManifest {
+        use sally_core::manifest::{HostEnv, load};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/approvals-policy-fixture/recap");
+        let mut body = body.to_owned();
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            let host = std::fs::canonicalize(root.join(name)).unwrap();
+            body = body.replace(&format!("~{name}"), &host.display().to_string());
+        }
+        let env = HostEnv {
+            home: "/nonexistent/home".into(),
+            other_homes: Vec::new(),
+            xdg_config_home: None,
+            xdg_data_home: None,
+            xdg_state_home: None,
+            configured_binaries: Vec::new(),
+            refused_fs_kinds: Vec::new(),
+            xdg_runtime_dir: None,
+            podman_storage: Vec::new(),
+            env_dirs: Vec::new(),
+            nproc: 8,
+            mem_bytes: 16 << 30,
+        };
+        let text = format!(
+            "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n{body}"
+        );
+        load(&text, &env, &std::collections::BTreeSet::new())
+            .unwrap_or_else(|e| panic!("{e:#?}\n{text}"))
+            .manifest
+    }
+
+    /// How many tools this policy runs some call of with no question, by probing [`Policy::need`]:
+    /// shell tagged not destructive, a bare GET, a read and a listing on each mount, a write and
+    /// a delete on each mount at a path no narrowed glob in these fixtures matches; and each MCP
+    /// server.
+    fn unasked_by_policy(p: &Policy) -> usize {
+        const PROBE: &str = "probe-unmatched.bin";
+        let runs = |a: &Action, destructive: Option<bool>| p.need(a, destructive) == Need::Run;
+        let on_mounts =
+            |make: &dyn Fn(&str) -> Action| p.mounts.iter().any(|m| runs(&make(&m.guest), None));
+        let tools = p.builtin.iter().filter(|t| match t {
+            BuiltinTool::Shell => runs(&shell(), Some(false)),
+            BuiltinTool::Fetch => runs(&fetch("GET"), None),
+            BuiltinTool::FsRead => on_mounts(&|g| read(g, PROBE)),
+            BuiltinTool::FsList => on_mounts(&|g| list(g, PROBE)),
+            BuiltinTool::FsWrite => on_mounts(&|g| write(g, PROBE)),
+            BuiltinTool::FsDelete => on_mounts(&|g| delete(g, PROBE)),
+        });
+        let servers = p.mcp.iter().filter(|(name, _)| runs(&mcp(name), None));
+        tools.count() + servers.count()
+    }
+
+    /// The recap's last count, read from its line.
+    fn unasked_by_recap(v: &sally_core::manifest::ValidatedManifest) -> usize {
+        let line = sally_core::manifest::recap(v, 0);
+        let (_, n) = line.rsplit_once("tools that run unasked ").unwrap();
+        n.trim_end_matches('.').parse().unwrap()
+    }
+
+    /// The launch recap's "tools that run unasked" is held against this policy: equal on every
+    /// leg, counted and not counted, so a change here that the recap does not follow turns red;
+    /// and never less, the one known over-count (`**/**`, which asks for every path) pinned.
+    #[test]
+    fn the_launch_recap_counts_what_this_policy_runs_unasked() {
+        let mount = |name: &str, guest: &str, mode: &str, approve: &str| {
+            format!(
+                "    - host: \"~{name}\"\n      guest: /workspace/{guest}\n      mode: {mode}\n\
+                 {approve}"
+            )
+        };
+        let globs = |w: &str, d: &str| {
+            format!("      approve:\n        writes: {w}\n        deletes: {d}\n")
+        };
+        let mounts = |m: &[String]| format!("filesystem:\n  mounts:\n{}", m.concat());
+        let tools = |b: &str| format!("tools:\n  builtin: [{b}]\n");
+        let ro = mounts(&[mount("a", "a", "ro", "")]);
+        let rw = mounts(&[mount("a", "a", "rw", "")]);
+        let staged = mounts(&[mount("a", "a", "staged", "")]);
+        let brokered = |w: &str, d: &str| mounts(&[mount("a", "a", "brokered", &globs(w, d))]);
+        let all = "[\"**\"]";
+        let cases: Vec<String> = vec![
+            String::new(),
+            tools("shell"),
+            format!("{}  shell: allow\n", tools("shell")),
+            format!(
+                "{}  shell: allow\n  destructive_requires_approval: false\n  \
+                 acknowledge_unapproved: [shell]\n",
+                tools("shell")
+            ),
+            format!(
+                "network:\n  mode: proxy\n  allow:\n    - host: api.github.com\n{}",
+                tools("fetch")
+            ),
+            tools("fs_read, fs_list"),
+            format!("{ro}{}", tools("fs_read, fs_list, fs_write, fs_delete")),
+            format!("{rw}{}", tools("fs_write, fs_delete")),
+            format!("{staged}{}", tools("fs_write, fs_delete")),
+            format!("{}{}", brokered(all, all), tools("fs_write, fs_delete")),
+            format!("{}{}", brokered("[]", all), tools("fs_write, fs_delete")),
+            format!("{}{}", brokered(all, "[]"), tools("fs_write, fs_delete")),
+            format!(
+                "{}{}",
+                brokered("[\"drafts/*.md\"]", "[\"old/*\"]"),
+                tools("fs_write, fs_delete")
+            ),
+            format!(
+                "{}{}",
+                mounts(&[
+                    mount("a", "a", "ro", ""),
+                    mount("b", "b", "brokered", &globs("[]", all))
+                ]),
+                tools("fs_read, fs_write, fs_delete")
+            ),
+            "tools:\n  mcp:\n    - {name: x, command: [x], approve: always}\n    - {name: y, \
+             command: [y], approve: never}\n"
+                .to_owned(),
+        ];
+        for body in &cases {
+            let v = recap_fixture(body);
+            let p = Policy::from_manifest(&v);
+            assert_eq!(unasked_by_recap(&v), unasked_by_policy(&p), "{body}");
+        }
+        // The over-count: `**/**` asks for every path here, and the recap counts the tool.
+        let spelled = recap_fixture(&format!(
+            "{}{}",
+            brokered("[\"**/**\"]", all),
+            tools("fs_write")
+        ));
+        let p = Policy::from_manifest(&spelled);
+        assert_eq!((unasked_by_recap(&spelled), unasked_by_policy(&p)), (1, 0));
+    }
 }
