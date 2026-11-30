@@ -36,7 +36,7 @@ use serde_json::Value;
 use super::error::{cpu_only, running_as};
 use super::parts::{
     CleanupTries, HandOff, HostPin, Made, OnDrop, Owner, Subject, Unwind, Unwound, containers_gone,
-    on_drop,
+    made_name, on_drop,
 };
 use super::{
     HarnessRequest, InferenceRequest, LaunchError, Launcher, Progress, Running, START_GRACE,
@@ -297,13 +297,9 @@ impl Request {
     }
 }
 
-/// The container a launch made, for an oplog line: the role's (named before its `create`), else
-/// the mount-link probe's, else none.
-fn made_name(p: &Progress) -> &str {
-    p.container
-        .as_deref()
-        .or(p.probe.as_deref())
-        .unwrap_or("none")
+/// The container `p` names, for an oplog line.
+fn named(p: &Progress) -> &str {
+    made_name(p.container.as_deref(), p.probe.as_deref())
 }
 
 /// A launch task that ended before its handle exists (RT-AG-08b): its guard hands the launch
@@ -311,7 +307,7 @@ fn made_name(p: &Progress) -> &str {
 /// with [`LaunchError::Lost`] as its error (the refusal's reason and detail).
 impl HandOff for Launcher {
     type Key = Held;
-    type Made = Progress;
+    type Progress = Progress;
 
     fn begins(&self, held: &Held, made: &Progress, how: Unwound) {
         let text = match how {
@@ -328,8 +324,8 @@ impl HandOff for Launcher {
             text,
             &[
                 ("role", held.role.as_str()),
-                (held.subject.kind(), id),
-                ("container", made_name(made)),
+                ("id", id),
+                ("container", named(made)),
             ],
         );
         self.cleanup_begins(held.role, id);
@@ -337,16 +333,17 @@ impl HandOff for Launcher {
 
     fn hand_off(this: &Arc<Self>, held: Held, made: Progress) {
         let launcher = Arc::clone(this);
+        let e = LaunchError::Lost(held.subject.id().clone());
+        let guard = Unwind::for_cleanup(Arc::clone(this), held, made);
         this.crash.spawn("sandbox.cleanup", async move {
-            let e = LaunchError::Lost(held.subject.id().clone());
-            let guard = Unwind::for_cleanup(Arc::clone(&launcher), held, made);
             launcher.failed(guard, e, "").await;
         });
     }
 
     fn left(&self, held: &Held, made: &Progress) {
         let id = held.subject.id().as_str();
-        self.left_running(held.role, id, made_name(made), true);
+        let may_exist = !containers_gone(made.probe.as_deref(), made.container.as_deref());
+        self.left_running(held.role, id, named(made), may_exist);
     }
 }
 
@@ -464,13 +461,16 @@ impl Launcher {
             Ok(()) => format!("{stopped}removed"),
             Err(c) => format!("{stopped}incomplete, kept: {c}"),
         };
-        if cleanup.is_ok() {
+        // Once only: a run handed off from inside this one (after the claim was freed) must not
+        // free a newer harness's claim of the same session.
+        if cleanup.is_ok() && !guard.made().unclaimed {
             self.unclaim(&held);
+            guard.made().unclaimed = true;
         }
         let refused = self
             .refused(&held.subject, held.role, e, held.level, outcome)
             .await;
-        let (held, progress) = guard.disarm();
+        let progress = guard.disarm();
         match cleanup {
             Ok(()) => self.forget(&held).await,
             Err(first) => {

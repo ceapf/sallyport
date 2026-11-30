@@ -313,7 +313,7 @@ type Park = (
 );
 
 /// The text the switched `start` panics with.
-#[allow(dead_code)] // Only the unwound-launch tests switch it on.
+#[allow(dead_code)] // Only the unwound-launch tests look for it.
 pub const START_PANIC: &str = "test: the egress start panics on the launch task";
 
 /// The longest a parked `prepare` waits, and a test waits for one to park.

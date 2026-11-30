@@ -795,6 +795,11 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
             .collect();
         assert_eq!(line.len(), 1, "{log}");
         assert!(line[0].contains(&id), "{log}");
+        assert!(
+            !log.contains(common::egress::START_PANIC),
+            "the panic's text reached the oplog: {log}"
+        );
+        assert_eq!(refusals(), 2, "a second refusal for the unwound launch");
         x.assert_no_crash();
 
         let r = x.launch(&v, "after").await;

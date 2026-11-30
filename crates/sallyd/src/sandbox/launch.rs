@@ -411,6 +411,10 @@ struct Progress {
     /// confirmed gone, so a failed launch removes it too.
     probe: Option<String>,
     container: Option<String>,
+    /// The launch's claim was freed: a cleanup run again from its start (handed off by the
+    /// launch guard) never frees it a second time, which for a harness could free a newer
+    /// harness's claim of the same session.
+    unclaimed: bool,
 }
 
 impl Launcher {

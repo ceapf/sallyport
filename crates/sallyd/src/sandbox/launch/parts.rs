@@ -194,7 +194,8 @@ pub(crate) fn on_drop(owner: Owner, runtime: bool) -> OnDrop {
 /// How a launch's guard was dropped while armed: only the text of its oplog line differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unwound {
-    /// The thread was panicking (a panic in the launch task).
+    /// The thread was unwinding: a panic in the launch task (or, rarely, a runtime dropped by
+    /// a panicking frame that the task itself did not cause).
     Panicked,
     /// The task was dropped without a panic (aborted, or cut by a runtime shutting down).
     Dropped,
@@ -211,51 +212,63 @@ impl Unwound {
     }
 }
 
+/// The container a launch made, for an oplog line: its role's (named before its `create`),
+/// else its mount-link probe's, else none.
+#[must_use]
+pub(crate) fn made_name<'a>(container: Option<&'a str>, probe: Option<&'a str>) -> &'a str {
+    container.or(probe).unwrap_or("none")
+}
+
 /// Where an [`Unwind`] guard hands an unwound launch: the launcher in production.
-pub(super) trait HandOff: Send + Sync + Sized + 'static {
+pub(super) trait HandOff: Send + Sync + 'static {
     /// Who the launch is for (copied into the hand-off).
     type Key: Clone + Send + 'static;
     /// What the launch has made so far (taken whole into the hand-off).
-    type Made: Default + Send + 'static;
+    type Progress: Default + Send + 'static;
 
     /// Before the hand-off: one oplog line saying how the launch task ended, and the launch's id
-    /// among the unconfirmed containers.
-    fn begins(&self, key: &Self::Key, made: &Self::Made, how: Unwound);
+    /// among the unconfirmed containers (so a shutdown before the cleanup's first try still
+    /// names it).
+    fn begins(&self, key: &Self::Key, made: &Self::Progress, how: Unwound);
 
-    /// Spawns the cleanup of what `made` names, on the daemon's crash reporter.
-    fn hand_off(this: &Arc<Self>, key: Self::Key, made: Self::Made);
+    /// Spawns the cleanup of what `made` names, on the daemon's crash reporter, holding it in a
+    /// guard of its own ([`Unwind::for_cleanup`]) built before the spawn, so a cleanup task cut
+    /// before its first poll still reports.
+    fn hand_off(this: &Arc<Self>, key: Self::Key, made: Self::Progress);
 
     /// No cleanup to come (no runtime to spawn it on, or the cleanup itself cut short): one
     /// oplog line, what `made` names left to the next start's orphan sweep, the id still among
-    /// the unconfirmed containers.
-    fn left(&self, key: &Self::Key, made: &Self::Made);
+    /// the unconfirmed containers while a container may exist.
+    fn left(&self, key: &Self::Key, made: &Self::Progress);
 }
 
-/// RT-AG-08b, what remains of issue 113: a launch's guard, armed as soon as its claim is held
-/// and before anything is created. Dropped while the launch task holds it (a panic, or the task
-/// dropped before its handle exists), it hands what the launch made to the failed-launch
-/// cleanup; dropped while that cleanup holds it, it reports and never hands off again. It is
-/// disarmed at two points only: the launch's handle built (its own guard takes over), and a
-/// failed launch's `sandbox.refuse` returned. A drop never panics: it runs while unwinding.
+/// RT-AG-08b, what remains of issue 113: a launch's guard, armed once its role's admission
+/// (and claim) returns and before anything is created. Dropped while the launch task holds it
+/// (a panic, or the task dropped before its handle exists), it hands what the launch made to
+/// the failed-launch cleanup; dropped while that cleanup holds it, it reports and never hands
+/// off again. It is disarmed at two points only: the launch's handle built (its own guard takes
+/// over), and a failed launch's `sandbox.refuse` returned. A drop never panics: it runs while
+/// unwinding.
+#[must_use = "a guard dropped at once hands its launch to the cleanup"]
 pub(super) struct Unwind<H: HandOff> {
     owner: Owner,
     key: H::Key,
-    made: H::Made,
+    made: H::Progress,
     to: Arc<H>,
 }
 
 impl<H: HandOff> Unwind<H> {
     /// Armed by the launch task, over `made`.
-    pub(super) fn arm(to: Arc<H>, key: H::Key, made: H::Made) -> Self {
+    pub(super) fn arm(to: Arc<H>, key: H::Key, made: H::Progress) -> Self {
         Self::held(Owner::Caller, to, key, made)
     }
 
     /// Held by the cleanup an unwound launch was handed to.
-    pub(super) fn for_cleanup(to: Arc<H>, key: H::Key, made: H::Made) -> Self {
+    pub(super) fn for_cleanup(to: Arc<H>, key: H::Key, made: H::Progress) -> Self {
         Self::held(Owner::Launcher, to, key, made)
     }
 
-    fn held(owner: Owner, to: Arc<H>, key: H::Key, made: H::Made) -> Self {
+    fn held(owner: Owner, to: Arc<H>, key: H::Key, made: H::Progress) -> Self {
         Self {
             owner,
             key,
@@ -270,14 +283,14 @@ impl<H: HandOff> Unwind<H> {
     }
 
     /// What the launch has made so far, for the launch or its cleanup to record in.
-    pub(super) fn made(&mut self) -> &mut H::Made {
+    pub(super) fn made(&mut self) -> &mut H::Progress {
         &mut self.made
     }
 
-    /// Disarmed: the guard's key and what it held, for the caller to finish with.
-    pub(super) fn disarm(mut self) -> (H::Key, H::Made) {
+    /// Disarmed: what it held, for the caller to finish with.
+    pub(super) fn disarm(mut self) -> H::Progress {
         self.owner = Owner::Ended;
-        (self.key.clone(), std::mem::take(&mut self.made))
+        std::mem::take(&mut self.made)
     }
 }
 
@@ -988,7 +1001,7 @@ mod tests {
 
     impl HandOff for Steps {
         type Key = &'static str;
-        type Made = Option<String>;
+        type Progress = Option<String>;
 
         fn begins(&self, key: &&'static str, made: &Option<String>, how: Unwound) {
             self.push(format!("begins {key} {made:?} {how:?}"));
@@ -1075,11 +1088,21 @@ mod tests {
             let mut armed = Unwind::arm(Arc::clone(&to), "s-1", None);
             *armed.made() = Some(NAME.to_owned());
             assert_eq!(armed.key(), &"s-1");
-            assert_eq!(armed.disarm(), ("s-1", Some(NAME.to_owned())));
+            assert_eq!(armed.disarm(), Some(NAME.to_owned()));
             let cleanup = Unwind::for_cleanup(Arc::clone(&to), "s-2", Some(NAME.to_owned()));
-            assert_eq!(cleanup.disarm(), ("s-2", Some(NAME.to_owned())));
+            assert_eq!(cleanup.disarm(), Some(NAME.to_owned()));
         });
         assert!(to.taken().is_empty(), "{:?}", to.taken());
+    }
+
+    /// An unwound launch's oplog line names its role's container when its name was recorded,
+    /// else its mount-link probe, else none.
+    #[test]
+    fn an_unwound_launch_names_the_container_it_made() {
+        assert_eq!(made_name(Some(NAME), Some("sp-probe-s-1")), NAME);
+        assert_eq!(made_name(Some(NAME), None), NAME);
+        assert_eq!(made_name(None, Some("sp-probe-s-1")), "sp-probe-s-1");
+        assert_eq!(made_name(None, None), "none");
     }
 
     /// A launch task's guard dropped where no runtime runs (a plain thread) reports what is
