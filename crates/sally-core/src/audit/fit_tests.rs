@@ -263,6 +263,30 @@ fn the_whole_marker_only_when_nothing_else_fits() {
     }
 }
 
+/// Null args with an over-cap declared text are fitted as an object of the texts, never the
+/// whole marker.
+#[test]
+fn null_args_with_a_long_text_are_fitted() {
+    let texts = [plain("detail", &"d".repeat(BIG))];
+    let s = store(&Value::Null, &texts);
+    check_fitted(&s, &Value::Null, &texts);
+    assert!(s.args["detail"].as_str().unwrap().starts_with("ddd"));
+}
+
+/// A value is replaced by its marker only when it is longer. The one size at which a value is
+/// as long as its marker is 29 bytes: replacing such a value changes no size, so whether the
+/// args fit is the same, and every later candidate is no longer than its own marker. So `>`
+/// and `>=` there store the same args.
+#[test]
+fn a_value_as_long_as_its_marker_is_the_only_tie() {
+    let ties: Vec<usize> = (0..100_000)
+        .filter(|&n| serialized(&truncation_marker(n)).len() == n)
+        .collect();
+    assert_eq!(ties, [29]);
+    let shorter = (0..100_000).filter(|&n| n < serialized(&truncation_marker(n)).len());
+    assert_eq!(shorter.max(), Some(28));
+}
+
 /// No builder may use the writer's own key, as an arg or as a declared text.
 #[test]
 fn the_fitted_key_is_refused_from_a_builder() {
