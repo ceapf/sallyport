@@ -4,6 +4,7 @@
 //! `inference.rs`) only calls these.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags, ResolveFlags};
@@ -177,12 +178,121 @@ pub(crate) enum OnDrop {
 /// What dropping a handle owned by `owner` does, with or without a runtime to spawn the stop
 /// on. Only a caller's handle is stopped; a launcher's stop that is itself dropped is never
 /// spawned again (no stop chases its own drop).
+///
+/// The same table decides a launch's [`Unwind`] guard: held by the launch task ([`Owner::Caller`])
+/// its drop hands the launch to the cleanup, held by that cleanup ([`Owner::Launcher`]) it only
+/// reports, and once disarmed ([`Owner::Ended`]) it does nothing.
 #[must_use]
 pub(crate) fn on_drop(owner: Owner, runtime: bool) -> OnDrop {
     match owner {
         Owner::Caller if runtime => OnDrop::Stop,
         Owner::Caller | Owner::Launcher => OnDrop::Report,
         Owner::Ended => OnDrop::Nothing,
+    }
+}
+
+/// How a launch's guard was dropped while armed: only the text of its oplog line differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unwound {
+    /// The thread was panicking (a panic in the launch task).
+    Panicked,
+    /// The task was dropped without a panic (aborted, or cut by a runtime shutting down).
+    Dropped,
+}
+
+impl Unwound {
+    /// How the current thread is dropping the guard.
+    fn now() -> Self {
+        if std::thread::panicking() {
+            Self::Panicked
+        } else {
+            Self::Dropped
+        }
+    }
+}
+
+/// Where an [`Unwind`] guard hands an unwound launch: the launcher in production.
+pub(super) trait HandOff: Send + Sync + Sized + 'static {
+    /// Who the launch is for (copied into the hand-off).
+    type Key: Clone + Send + 'static;
+    /// What the launch has made so far (taken whole into the hand-off).
+    type Made: Default + Send + 'static;
+
+    /// Before the hand-off: one oplog line saying how the launch task ended, and the launch's id
+    /// among the unconfirmed containers.
+    fn begins(&self, key: &Self::Key, made: &Self::Made, how: Unwound);
+
+    /// Spawns the cleanup of what `made` names, on the daemon's crash reporter.
+    fn hand_off(this: &Arc<Self>, key: Self::Key, made: Self::Made);
+
+    /// No cleanup to come (no runtime to spawn it on, or the cleanup itself cut short): one
+    /// oplog line, what `made` names left to the next start's orphan sweep, the id still among
+    /// the unconfirmed containers.
+    fn left(&self, key: &Self::Key, made: &Self::Made);
+}
+
+/// RT-AG-08b, what remains of issue 113: a launch's guard, armed as soon as its claim is held
+/// and before anything is created. Dropped while the launch task holds it (a panic, or the task
+/// dropped before its handle exists), it hands what the launch made to the failed-launch
+/// cleanup; dropped while that cleanup holds it, it reports and never hands off again. It is
+/// disarmed at two points only: the launch's handle built (its own guard takes over), and a
+/// failed launch's `sandbox.refuse` returned. A drop never panics: it runs while unwinding.
+pub(super) struct Unwind<H: HandOff> {
+    owner: Owner,
+    key: H::Key,
+    made: H::Made,
+    to: Arc<H>,
+}
+
+impl<H: HandOff> Unwind<H> {
+    /// Armed by the launch task, over `made`.
+    pub(super) fn arm(to: Arc<H>, key: H::Key, made: H::Made) -> Self {
+        Self::held(Owner::Caller, to, key, made)
+    }
+
+    /// Held by the cleanup an unwound launch was handed to.
+    pub(super) fn for_cleanup(to: Arc<H>, key: H::Key, made: H::Made) -> Self {
+        Self::held(Owner::Launcher, to, key, made)
+    }
+
+    fn held(owner: Owner, to: Arc<H>, key: H::Key, made: H::Made) -> Self {
+        Self {
+            owner,
+            key,
+            made,
+            to,
+        }
+    }
+
+    /// Who the launch is for.
+    pub(super) fn key(&self) -> &H::Key {
+        &self.key
+    }
+
+    /// What the launch has made so far, for the launch or its cleanup to record in.
+    pub(super) fn made(&mut self) -> &mut H::Made {
+        &mut self.made
+    }
+
+    /// Disarmed: the guard's key and what it held, for the caller to finish with.
+    pub(super) fn disarm(mut self) -> (H::Key, H::Made) {
+        self.owner = Owner::Ended;
+        (self.key.clone(), std::mem::take(&mut self.made))
+    }
+}
+
+impl<H: HandOff> Drop for Unwind<H> {
+    fn drop(&mut self) {
+        let runtime = tokio::runtime::Handle::try_current().is_ok();
+        match on_drop(self.owner, runtime) {
+            OnDrop::Nothing => {}
+            OnDrop::Stop => {
+                self.to.begins(&self.key, &self.made, Unwound::now());
+                let made = std::mem::take(&mut self.made);
+                H::hand_off(&self.to, self.key.clone(), made);
+            }
+            OnDrop::Report => self.to.left(&self.key, &self.made),
+        }
     }
 }
 
@@ -859,6 +969,158 @@ mod tests {
         assert_eq!(on_drop(Owner::Launcher, false), OnDrop::Report);
         assert_eq!(on_drop(Owner::Ended, true), OnDrop::Nothing);
         assert_eq!(on_drop(Owner::Ended, false), OnDrop::Nothing);
+    }
+
+    /// A hand-off that records each step it is given, in order. Its `hand_off` stands for the
+    /// production spawn.
+    #[derive(Default)]
+    struct Steps(std::sync::Mutex<Vec<String>>);
+
+    impl Steps {
+        fn push(&self, step: String) {
+            self.0.lock().unwrap().push(step);
+        }
+
+        fn taken(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl HandOff for Steps {
+        type Key = &'static str;
+        type Made = Option<String>;
+
+        fn begins(&self, key: &&'static str, made: &Option<String>, how: Unwound) {
+            self.push(format!("begins {key} {made:?} {how:?}"));
+        }
+
+        fn hand_off(this: &Arc<Self>, key: &'static str, made: Option<String>) {
+            this.push(format!("hand_off {key} {made:?}"));
+        }
+
+        fn left(&self, key: &&'static str, made: &Option<String>) {
+            self.push(format!("left {key} {made:?}"));
+        }
+    }
+
+    const NAME: &str = "sp-ws-s-1";
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// RT-AG-08b (issue 113's remainder): a launch task that records its container's name and
+    /// then panics hands that name to the cleanup exactly once, its line and unconfirmed id
+    /// (`begins`) before the hand-off.
+    #[test]
+    fn a_launch_task_that_panics_hands_what_it_made_to_the_cleanup_once() {
+        let to = Arc::new(Steps::default());
+        let t = Arc::clone(&to);
+        let got = rt().block_on(async move {
+            tokio::spawn(async move {
+                let mut guard = Unwind::arm(t, "s-1", None);
+                *guard.made() = Some(NAME.to_owned());
+                tokio::task::yield_now().await;
+                panic!("the launch task panics");
+            })
+            .await
+        });
+        assert!(got.unwrap_err().is_panic());
+        assert_eq!(
+            to.taken(),
+            [
+                format!("begins s-1 Some({NAME:?}) Panicked"),
+                format!("hand_off s-1 Some({NAME:?})"),
+            ]
+        );
+    }
+
+    /// The same for a launch task aborted while it waits, without a panic: only the line says
+    /// so.
+    #[test]
+    fn an_aborted_launch_task_hands_what_it_made_to_the_cleanup_once() {
+        let to = Arc::new(Steps::default());
+        let t = Arc::clone(&to);
+        rt().block_on(async move {
+            let (armed, ready) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let mut guard = Unwind::arm(t, "s-1", None);
+                *guard.made() = Some(NAME.to_owned());
+                let _ = armed.send(());
+                std::future::pending::<()>().await;
+                drop(guard);
+            });
+            ready.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        });
+        assert_eq!(
+            to.taken(),
+            [
+                format!("begins s-1 Some({NAME:?}) Dropped"),
+                format!("hand_off s-1 Some({NAME:?})"),
+            ]
+        );
+    }
+
+    /// A guard disarmed, by the launch task or by its cleanup, hands nothing and reports
+    /// nothing: the caller gets back what it held.
+    #[test]
+    fn a_disarmed_guard_hands_nothing() {
+        let to = Arc::new(Steps::default());
+        rt().block_on(async {
+            let mut armed = Unwind::arm(Arc::clone(&to), "s-1", None);
+            *armed.made() = Some(NAME.to_owned());
+            assert_eq!(armed.key(), &"s-1");
+            assert_eq!(armed.disarm(), ("s-1", Some(NAME.to_owned())));
+            let cleanup = Unwind::for_cleanup(Arc::clone(&to), "s-2", Some(NAME.to_owned()));
+            assert_eq!(cleanup.disarm(), ("s-2", Some(NAME.to_owned())));
+        });
+        assert!(to.taken().is_empty(), "{:?}", to.taken());
+    }
+
+    /// A launch task's guard dropped where no runtime runs (a plain thread) reports what is
+    /// left and spawns nothing.
+    #[test]
+    fn a_guard_dropped_with_no_runtime_reports_and_hands_nothing() {
+        let to = Arc::new(Steps::default());
+        let t = Arc::clone(&to);
+        std::thread::spawn(move || drop(Unwind::arm(t, "s-1", Some(NAME.to_owned()))))
+            .join()
+            .unwrap();
+        assert_eq!(to.taken(), [format!("left s-1 Some({NAME:?})")]);
+    }
+
+    /// A cleanup's guard dropped with a runtime, by a panic or by an abort, reports what is
+    /// left and never hands it off again; whether the thread panics is no input of that
+    /// decision.
+    #[test]
+    fn a_cleanups_guard_dropped_reports_and_never_hands_off_again() {
+        let to = Arc::new(Steps::default());
+        let t = Arc::clone(&to);
+        let got = rt().block_on(async move {
+            tokio::spawn(async move {
+                let _guard = Unwind::for_cleanup(t, "s-1", Some(NAME.to_owned()));
+                tokio::task::yield_now().await;
+                panic!("the cleanup panics");
+            })
+            .await
+        });
+        assert!(got.unwrap_err().is_panic());
+        let t = Arc::clone(&to);
+        rt().block_on(async move {
+            drop(Unwind::for_cleanup(t, "s-2", None));
+        });
+        assert_eq!(
+            to.taken(),
+            [
+                format!("left s-1 Some({NAME:?})"),
+                "left s-2 None".to_owned()
+            ]
+        );
     }
 
     /// The strict probe: exit 0 present, exit 1 absent, an error unknown; a failed stop is

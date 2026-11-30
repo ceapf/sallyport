@@ -34,7 +34,10 @@ use sally_core::manifest::{AuditLevel, ValidatedManifest};
 use serde_json::Value;
 
 use super::error::{cpu_only, running_as};
-use super::parts::{CleanupTries, HostPin, Made, OnDrop, Owner, Subject, containers_gone, on_drop};
+use super::parts::{
+    CleanupTries, HandOff, HostPin, Made, OnDrop, Owner, Subject, Unwind, Unwound, containers_gone,
+    on_drop,
+};
 use super::{
     HarnessRequest, InferenceRequest, LaunchError, Launcher, Progress, Running, START_GRACE,
     Stopper, WorkspaceRequest, blocking,
@@ -240,7 +243,7 @@ pub(super) enum Launched {
 
 /// What a failed launch holds until its cleanup ends (its claim; a workspace's forms too), and
 /// how its entries name it: owned, so a cleanup retried in its own task outlives the request.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Held {
     /// Who the launch was for.
     pub(super) subject: Subject,
@@ -294,6 +297,59 @@ impl Request {
     }
 }
 
+/// The container a launch made, for an oplog line: the role's (named before its `create`), else
+/// the mount-link probe's, else none.
+fn made_name(p: &Progress) -> &str {
+    p.container
+        .as_deref()
+        .or(p.probe.as_deref())
+        .unwrap_or("none")
+}
+
+/// A launch task that ended before its handle exists (RT-AG-08b): its guard hands the launch
+/// here, and the failed-launch cleanup runs in a task of its own on the daemon's crash reporter,
+/// with [`LaunchError::Lost`] as its error (the refusal's reason and detail).
+impl HandOff for Launcher {
+    type Key = Held;
+    type Made = Progress;
+
+    fn begins(&self, held: &Held, made: &Progress, how: Unwound) {
+        let text = match how {
+            Unwound::Panicked => {
+                "a launch task panicked before its handle was built; the launcher cleans up"
+            }
+            Unwound::Dropped => {
+                "a launch task was dropped before its handle was built; the launcher cleans up"
+            }
+        };
+        let id = held.subject.id().as_str();
+        self.oplog.error(
+            "sandbox",
+            text,
+            &[
+                ("role", held.role.as_str()),
+                (held.subject.kind(), id),
+                ("container", made_name(made)),
+            ],
+        );
+        self.cleanup_begins(held.role, id);
+    }
+
+    fn hand_off(this: &Arc<Self>, held: Held, made: Progress) {
+        let launcher = Arc::clone(this);
+        this.crash.spawn("sandbox.cleanup", async move {
+            let e = LaunchError::Lost(held.subject.id().clone());
+            let guard = Unwind::for_cleanup(Arc::clone(&launcher), held, made);
+            launcher.failed(guard, e, "").await;
+        });
+    }
+
+    fn left(&self, held: &Held, made: &Progress) {
+        let id = held.subject.id().as_str();
+        self.left_running(held.role, id, made_name(made), true);
+    }
+}
+
 impl Launcher {
     /// Runs `req` in its own task: dropping the returned future does not interrupt it, and a
     /// launch that finishes after its caller went away is stopped again.
@@ -318,9 +374,10 @@ impl Launcher {
                 this.stop_role_unreceived(orphan).await;
             }
         });
-        // A result sent but never received is stopped by its handle's drop (RT-AG-08b).
-        // TODO(#113): a panic in the launch task before its handle exists (between `podman
-        // create` and the handle) leaves its container, claim and live id to the next start.
+        // A result sent but never received is stopped by its handle's drop (RT-AG-08b). A task
+        // that ends before its handle exists hands what it made to the failed-launch cleanup
+        // through its launch guard ([`Unwind`]), which writes `sandbox.refuse`; its caller gets
+        // `Lost`.
         super::error::received(rx, id).await
     }
 
@@ -336,8 +393,9 @@ impl Launcher {
             owned,
             ..Progress::default()
         };
+        let guard = Unwind::arm(Arc::clone(self), req.held(), progress);
         let e = LaunchError::Internal("the launch made another role's handle".into());
-        self.failed(req, progress, e, "stopped, ").await
+        self.failed(guard, e, "stopped, ").await
     }
 
     /// The one launch path (architect Q129). Every `Err` it returns went through `refused()`:
@@ -355,13 +413,20 @@ impl Launcher {
                     .await);
             }
         };
-        let mut progress = Progress {
+        // Armed with the claim held, before anything is made (RT-AG-08b): a task that ends from
+        // here until the handle exists hands what it made to the cleanup.
+        let progress = Progress {
             owned: req.owned(),
             ..Progress::default()
         };
-        match self.prepare_and_start(req, &image, &mut progress).await {
-            Ok(l) => Ok(l),
-            Err(e) => Err(self.failed(req, progress, e, "").await),
+        let mut guard = Unwind::arm(Arc::clone(self), req.held(), progress);
+        match self.prepare_and_start(req, &image, guard.made()).await {
+            Ok(l) => {
+                // No await since `finish` built the handle: its own guard holds it now.
+                guard.disarm();
+                Ok(l)
+            }
+            Err(e) => Err(self.failed(guard, e, "").await),
         }
     }
 
@@ -373,23 +438,25 @@ impl Launcher {
     /// (`finish_failed`): its claim stays held while a container may exist (a workspace's
     /// session stays live; a harness keeps its session's harness claim; ARCHITECTURE §3.5,
     /// RT-AG-08b). Its id is among [`Launcher::unconfirmed_containers`] from before the first
-    /// try until its probe and container are confirmed gone.
+    /// try until its probe and container are confirmed gone. `guard` stays armed until
+    /// `sandbox.refuse` has returned: a task that ends before that point hands the cleanup, from
+    /// its start, to a task of its own.
     async fn failed(
         self: &Arc<Self>,
-        req: &Request,
-        mut progress: Progress,
+        mut guard: Unwind<Self>,
         e: LaunchError,
         stopped: &str,
     ) -> LaunchError {
-        let held = req.held();
+        let held = guard.key().clone();
         let made = Made {
-            probe: progress.probe.clone(),
-            container: progress.container.clone(),
+            probe: guard.made().probe.clone(),
+            container: guard.made().container.clone(),
         };
         let id = held.subject.id().as_str().to_owned();
         self.cleanup_begins(held.role, &id);
-        let cleanup = self.clean_failed(&mut progress).await;
-        let gone = containers_gone(progress.probe.as_deref(), progress.container.as_deref());
+        let cleanup = self.clean_failed(guard.made()).await;
+        let p = guard.made();
+        let gone = containers_gone(p.probe.as_deref(), p.container.as_deref());
         if gone {
             self.cleanup_confirmed(held.role, &id);
         }
@@ -403,6 +470,7 @@ impl Launcher {
         let refused = self
             .refused(&held.subject, held.role, e, held.level, outcome)
             .await;
+        let (held, progress) = guard.disarm();
         match cleanup {
             Ok(()) => self.forget(&held).await,
             Err(first) => {

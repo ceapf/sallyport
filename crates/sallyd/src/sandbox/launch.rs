@@ -599,8 +599,9 @@ impl Launcher {
     /// # Errors
     /// [`LaunchError`]; what was created is removed and `sandbox.refuse` (or
     /// `sandbox.mount_mismatch`) is audited. The one exception is [`LaunchError::Lost`] (the
-    /// launch task ended without a result): it has no launcher entry, so its caller writes one
-    /// (architect Q98).
+    /// launch task ended without a result): its launcher entry is written later, by the
+    /// cleanup the task's launch guard hands it to, and may never be (no runtime, a refused
+    /// append), so its caller writes one of its own before replying.
     pub async fn launch_workspace(
         self: &Arc<Self>,
         req: WorkspaceRequest,
@@ -642,9 +643,10 @@ impl Launcher {
             }
         });
         // A result sent but never received is stopped by its handle's drop (RT-AG-08b); its
-        // forms stay registered until `sallyd` exits (fails safe).
-        // TODO(#113): a panic in the launch task before its handle exists (between `podman
-        // create` and the handle) leaves its container, claim and live id to the next start.
+        // forms stay registered until `sallyd` exits (fails safe). A task that ends before its
+        // handle exists hands what it made to the failed-launch cleanup through its launch guard
+        // (`parts::Unwind`, RT-AG-08b): `sandbox.refuse`, then its directories, claim and forms
+        // freed as after any failed launch.
         error::received(rx, sid).await
     }
 
