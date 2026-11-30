@@ -494,7 +494,10 @@ fn a_dropped_handles_failed_stop_attempts_are_logged_to_the_tenth_then_at_each_d
 /// RT-AUD-03: a stop round that fails writes `sandbox.stop_failed` only when the container may
 /// still be there. The probe answers present (control: the entry, naming the container), absent
 /// (the stop failed at the scratch removal after the container went: no entry), or neither (the
-/// entry). Each session's stop then succeeds at a request once podman works again.
+/// entry). A probe that answers neither way writes the entry even when an earlier round of the
+/// same stop found the container gone: an unknown answer is never taken for gone. The entry
+/// counts the stop's tries so far: a stop whose first entry comes in its second round counts
+/// both rounds' tries. Each session's stop then succeeds at a request once podman works again.
 #[test]
 fn rt_aud_03_a_failed_stop_is_audited_only_while_the_container_may_be_there() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -516,6 +519,7 @@ fn rt_aud_03_a_failed_stop_is_audited_only_while_the_container_may_be_there() {
         );
         let entry = x.events.args("sandbox.stop_failed").unwrap();
         assert_eq!(entry["container"], present.container, "{entry}");
+        assert_eq!(entry["attempts"], 3, "the first round's tries: {entry}");
         let again = stop_with(&reg, &dir, &present.id, &["fail-rm"]).await;
         assert!(matches!(again, Some(StopOutcome::Failed(_))), "{again:?}");
         assert_eq!(
@@ -536,17 +540,31 @@ fn rt_aud_03_a_failed_stop_is_audited_only_while_the_container_may_be_there() {
             "a stop failed after the container went writes no entry: {:?}",
             x.events.list()
         );
+        // The same stop's next round fails with the probe answering neither way: its entry is
+        // the stop's first, and counts every try so far, the first round's three included.
+        let later = stop_with(&reg, &dir, &gone.id, &["fail-unshare", "probe-unknown"]).await;
+        assert!(matches!(later, Some(StopOutcome::Failed(_))), "{later:?}");
+        assert_eq!(
+            count(&x, "sandbox.stop_failed"),
+            2,
+            "a later round whose probe answers neither way is audited: {:?}",
+            x.events.list()
+        );
+        let entry = x.events.args("sandbox.stop_failed").unwrap();
+        assert_eq!(entry["container"], gone.container, "{entry}");
+        assert_eq!(entry["attempts"], 6, "two rounds of three tries: {entry}");
 
         let unknown = failed_stop(&x, &reg, &dir, &["fail-rm", "probe-unknown"]).await;
         assert!(exists(&unknown.container), "the container is still there");
         assert_eq!(
             count(&x, "sandbox.stop_failed"),
-            2,
+            3,
             "a stop whose probe answers neither way is audited: {:?}",
             x.events.list()
         );
         let entry = x.events.args("sandbox.stop_failed").unwrap();
         assert_eq!(entry["container"], unknown.container, "{entry}");
+        assert_eq!(entry["attempts"], 3, "the first round's tries: {entry}");
         assert!(
             entry["detail"]
                 .as_str()
@@ -569,8 +587,9 @@ fn rt_aud_03_a_failed_stop_is_audited_only_while_the_container_may_be_there() {
 
 /// RT-AUD-03, failed start: a workspace whose session never started and whose stop then fails
 /// writes `sandbox.stop_failed` while the container is there (once: a later failed round writes
-/// none), and none when the container went before the failure. Each is listed stop-failed and
-/// stops at a request once podman works.
+/// none), and none when the container went before the failure; that one's first entry, written
+/// in a later round whose probe answers neither way, counts the discard's tries too. Each is
+/// listed stop-failed and stops at a request once podman works.
 #[test]
 fn a_failed_starts_failed_stop_is_audited_once_while_the_container_is_there() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -613,6 +632,17 @@ fn a_failed_starts_failed_stop_is_audited_once_while_the_container_is_there() {
             );
             // The discard's round made attempts 1-3; the supervisor's count goes on from there.
             assert_eq!(logged_attempts(&x, &s.id), [1, 2, 3, 4, 5, 6], "{flags:?}");
+            if !there {
+                // A third round whose probe answers neither way writes the stop's first entry,
+                // counting the discard's round and the supervisor's two: nine tries.
+                let late = ["fail-unshare", "probe-unknown"];
+                let third = stop_with(&reg, &dir, &s.id, &late).await;
+                assert!(matches!(third, Some(StopOutcome::Failed(_))), "{third:?}");
+                assert_eq!(count(&x, "sandbox.stop_failed"), entries + 1);
+                let entry = x.events.args("sandbox.stop_failed").unwrap();
+                assert_eq!(entry["container"], s.container, "{entry}");
+                assert_eq!(entry["attempts"], 9, "three rounds of three tries: {entry}");
+            }
             let outcome = reg.stop(&s.id, StopReason::Request).await;
             assert!(matches!(outcome, Some(StopOutcome::Stopped)), "{outcome:?}");
             assert!(!exists(&s.container));

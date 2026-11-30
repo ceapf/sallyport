@@ -431,10 +431,13 @@ impl Registry {
                     // confirmed gone, and its rounds are not bounded.
                     let StopError { running: r, error } = *e;
                     if !reported {
+                        // The stop's tries so far: a first entry written in a later round (an
+                        // earlier one failed with the container gone) counts them all.
+                        let tries = before.saturating_add(STOP_ATTEMPTS);
                         reported = self
                             .p
                             .launcher
-                            .report_workspace_stop_failed(&r, STOP_ATTEMPTS, &error)
+                            .report_workspace_stop_failed(&r, tries, &error)
                             .await;
                     }
                     failed = failed.saturating_add(1);
