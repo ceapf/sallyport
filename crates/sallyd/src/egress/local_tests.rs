@@ -124,6 +124,106 @@ fn a_leaf_host_trusts_the_session_ca_only_and_any_other_host_the_proxys_upstream
     assert_eq!(ca.alpn_protocols, vec![b"http/1.1".to_vec()]);
 }
 
+/// An upstream CA in the session's trust roots, and a server for `name` whose leaf it signed.
+fn upstream_root_and_server(name: &str) -> (Roots, Arc<rustls::ServerConfig>) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca, ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec![name.to_owned()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![leaf.der().clone()], key)
+    .unwrap();
+    let mut store = RootCertStore::empty();
+    store.add(ca_cert.der().clone()).unwrap();
+    let roots = Roots {
+        store: Arc::new(store),
+        ..roots()
+    };
+    (roots, Arc::new(server))
+}
+
+/// A TLS handshake for `name` between `client` and `server`: `Ok` when it completes, else the
+/// client's rustls error.
+async fn handshake(
+    client: Arc<ClientConfig>,
+    server: Arc<rustls::ServerConfig>,
+    name: &str,
+) -> Result<(), rustls::Error> {
+    let (c, s) = tokio::io::duplex(64 * 1024);
+    let accept = tokio::spawn(async move {
+        tokio_rustls::TlsAcceptor::from(server)
+            .accept(s)
+            .await
+            .is_ok()
+    });
+    let name = rustls::pki_types::ServerName::try_from(name.to_owned()).unwrap();
+    let connect = tokio_rustls::TlsConnector::from(client).connect(name, c);
+    let out = tokio::time::timeout(Duration::from_secs(10), connect)
+        .await
+        .expect("the handshake ends");
+    let _ = tokio::time::timeout(Duration::from_secs(10), accept).await;
+    match out {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            .cloned()
+            .unwrap_or_else(|| panic!("not a rustls error: {e}"))),
+    }
+}
+
+/// The client a leaf host is reached with trusts the session CA and nothing else: a leaf an
+/// upstream root in the session's trust roots signed fails the handshake (never a union of the
+/// two; the pointer test above cannot see one). Controls:
+/// the same configuration completes against the session's own leaf, and the upstream
+/// configuration completes against the upstream leaf, so the root really verifies it.
+#[tokio::test]
+async fn a_leaf_hosts_client_refuses_a_leaf_an_upstream_root_signed() {
+    let (upstream_roots, upstream_server) = upstream_root_and_server("a.mock.test");
+    let v = Validity::for_session(SystemTime::now(), Duration::from_secs(600)).unwrap();
+    let tls = SessionTls::mint(&["a.mock.test".to_owned()], v).unwrap();
+    let i = Interception::new(tls, upstream_roots, credentials(&["a.mock.test"])).unwrap();
+    let t = ClientTls::of(Some(&i), None).unwrap().unwrap();
+    let session_server = i.server("a.mock.test").unwrap();
+
+    assert_eq!(
+        handshake(t.choose("a.mock.test"), session_server, "a.mock.test").await,
+        Ok(()),
+        "control: the session's own leaf verifies"
+    );
+    assert_eq!(
+        handshake(
+            t.choose("c.mock.test"),
+            Arc::clone(&upstream_server),
+            "a.mock.test"
+        )
+        .await,
+        Ok(()),
+        "control: the upstream root verifies its leaf"
+    );
+    assert_eq!(
+        handshake(t.choose("a.mock.test"), upstream_server, "a.mock.test").await,
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer
+        )),
+        "a leaf host's client must not trust the upstream roots"
+    );
+}
+
 #[tokio::test]
 async fn open_hands_the_proxys_half_and_the_origin_to_the_accept_loop() {
     let (tx, mut rx) = mpsc::channel::<Opened>(1);

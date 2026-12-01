@@ -215,4 +215,24 @@ mod tests {
             assert_eq!(parse(bad), Parsed::Malformed, "{bad:?}");
         }
     }
+
+    /// A request-target is text: bytes that are not UTF-8 never reach the authority parse as a
+    /// target. `httparse` refuses such a target with a token error, and `parse` maps every error
+    /// but too many headers to `Malformed`. Control: the same head with an ASCII target parses.
+    #[test]
+    fn a_target_that_is_not_utf8_is_malformed() {
+        let ok = b"CONNECT mock.test:443 HTTP/1.1\r\n\r\n";
+        assert!(
+            matches!(parse(ok), Parsed::Complete(h) if h.target == "mock.test:443"),
+            "control"
+        );
+        for bad in [
+            &b"CONNECT mock\xff.test:443 HTTP/1.1\r\n\r\n"[..],
+            b"CONNECT \xc3\x28.test:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT mock.test\x80:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT \xed\xa0\x80.test:443 HTTP/1.1\r\n\r\n",
+        ] {
+            assert_eq!(parse(bad), Parsed::Malformed, "{bad:?}");
+        }
+    }
 }

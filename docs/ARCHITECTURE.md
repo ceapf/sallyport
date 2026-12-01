@@ -1636,6 +1636,7 @@ sallyport/
     value; `Expect` absent or `100-continue`; (2) drop `Connection` and every header it names,
     `Keep-Alive`, every `Proxy-*`, `TE`, `Trailer`, `Expect`, `Accept-Encoding`, `Range`,
     `If-Range`, `Request-Range` (so an echoed secret cannot be fetched in pieces: decision 4),
+    `A-IM` (a delta encoding, RFC 3229, asks for the same encodings and ranges),
     the client's framing headers and every client copy of each grant header of the host; (3)
     rebuild `Host` from the CONNECT authority; (4) once `egress.request` is written, set each of
     the host's grant headers (built before the entry), last (Task 9a-3). hyper's client sets
@@ -1646,7 +1647,8 @@ sallyport/
     a request counts as chunked for the cap).
   - Response rules: `101`, any `Upgrade`, a `Content-Encoding` other than exactly one
     `identity` in any case (a body the redaction cannot read is never forwarded; decision 1 as
-    the maintainer relaxed it; an `identity` header is forwarded unchanged), or a
+    the maintainer relaxed it; an `identity` header is forwarded unchanged), a `226 IM Used` or
+    any `IM` header (a delta encoding names its encoding there, not in `Content-Encoding`), or a
     `Transfer-Encoding` other than absent or one `chunked` is 502
     `upstream-encoded` and the body is never forwarded; an unparsable head, a
     `Transfer-Encoding` beside a `Content-Length`, or a `Content-Length` other than one decimal

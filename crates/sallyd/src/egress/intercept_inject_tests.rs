@@ -264,6 +264,39 @@ async fn an_encoded_response_is_refused_unforwarded_and_identity_passes() {
     assert!(out.ends_with("\r\n\r\nbody"), "{out}");
 }
 
+/// The upstream answers with `<status>`, then `<extra>` header lines, and a 4-byte body.
+fn answering(status: &'static str, extra: &'static str) -> Rig {
+    rig(Opts {
+        handler: Arc::new(move |_| {
+            Some(format!(
+                "HTTP/1.1 {status}\r\n{extra}Content-Length: 4\r\n\r\nbody"
+            ))
+        }),
+        ..Opts::default()
+    })
+}
+
+/// A delta encoding (RFC 3229) is another way to ask for a body the redaction cannot read:
+/// `A-IM` never reaches the upstream, and a `226` or an `IM` header is refused with nothing
+/// forwarded. Control: the same answer without either passes whole.
+#[tokio::test]
+async fn an_instance_manipulation_is_never_asked_for_or_forwarded() {
+    let r = rig(Opts::default());
+    let _ = r.talk(&get("/echo", "A-IM: gzip, range\r\n")).await;
+    let up = r.seen()[0].to_ascii_lowercase();
+    assert!(up.contains("get /echo"), "{up}");
+    assert!(!up.contains("a-im"), "{up}");
+    for (status, extra) in [("226 IM Used", ""), ("200 OK", "IM: gzip\r\n")] {
+        let out = answering(status, extra).talk(&get("/echo", "")).await;
+        assert!(out.starts_with("HTTP/1.1 502 "), "{status}: {out}");
+        assert!(out.ends_with("upstream-encoded\n"), "{status}: {out}");
+        assert!(!out.contains("body"), "{status}: {out}");
+    }
+    let out = answering("200 OK", "").talk(&get("/echo", "")).await;
+    assert!(out.starts_with("HTTP/1.1 200 "), "{out}");
+    assert!(out.ends_with("\r\n\r\nbody"), "{out}");
+}
+
 /// The response's entry is written before its end reaches the client; when
 /// it cannot be, the end never does and the tunnel ends `error`.
 #[tokio::test]

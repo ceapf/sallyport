@@ -17,8 +17,9 @@ use super::policy::Reason;
 /// `Proxy-*` header and the grant headers. Framing (`Transfer-Encoding`, `Content-Length`)
 /// is dropped too: hyper's client frames the body it sends. `Range`, `If-Range` and the legacy
 /// `Request-Range` go too, so a secret an endpoint echoes cannot be fetched in pieces (Task
-/// 9a-3, decision 4; security review L3; RT-SEC-06b).
-const REQUEST_DROPPED: [HeaderName; 13] = [
+/// 9a-3, decision 4; security review L3; RT-SEC-06b). `A-IM` (RFC 3229) asks for the same
+/// encodings and ranges under another name, so it goes as well (RT-SEC-06b).
+const REQUEST_DROPPED: [HeaderName; 14] = [
     header::CONNECTION,
     HeaderName::from_static("keep-alive"),
     header::TE,
@@ -32,6 +33,7 @@ const REQUEST_DROPPED: [HeaderName; 13] = [
     header::RANGE,
     header::IF_RANGE,
     HeaderName::from_static("request-range"),
+    HeaderName::from_static("a-im"),
 ];
 
 /// Response headers dropped on the way to the client, besides `Connection`'s own tokens and
@@ -44,6 +46,9 @@ const RESPONSE_DROPPED: [HeaderName; 6] = [
     header::TRANSFER_ENCODING,
     header::UPGRADE,
 ];
+
+/// The response header naming a delta encoding's manipulations (RFC 3229, `IM`).
+const INSTANCE_MANIPULATION: &str = "im";
 
 /// The one `Expect` value a request may carry.
 const CONTINUE: &str = "100-continue";
@@ -111,13 +116,17 @@ pub fn request(
 /// # Errors
 /// [`Reason::UpstreamEncoded`] for `101`, a `Content-Encoding` other than absent or exactly one
 /// `identity` in any case (a body the redaction cannot read is never forwarded; Task 9a-3,
-/// decision 1 as the maintainer relaxed it), or a `Transfer-Encoding` other than absent or
-/// one `chunked`; then
+/// decision 1 as the maintainer relaxed it), a `226 IM Used` or any `IM` header (a delta
+/// encoding, RFC 3229, names its encoding there instead; RT-SEC-06b), or a
+/// `Transfer-Encoding` other than absent or one `chunked`; then
 /// [`Reason::UpstreamMalformed`] for `Transfer-Encoding` beside `Content-Length`, or a
 /// `Content-Length` other than one decimal value (two lines, or a list such as `6, 6`, which
 /// hyper accepts when the values agree; from the 9a-2 review).
 pub fn response(status: StatusCode, headers: &HeaderMap) -> Result<HeaderMap, Reason> {
     if status == StatusCode::SWITCHING_PROTOCOLS || headers.contains_key(header::UPGRADE) {
+        return Err(Reason::UpstreamEncoded);
+    }
+    if status == StatusCode::IM_USED || headers.contains_key(INSTANCE_MANIPULATION) {
         return Err(Reason::UpstreamEncoded);
     }
     if !at_most_one_equal(headers, &header::CONTENT_ENCODING, "identity")
