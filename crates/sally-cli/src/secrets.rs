@@ -309,4 +309,4 @@ fn store_error(o: &mut Out<'_>, e: &SecretsError) -> u8 {
 
 #[cfg(test)]
 #[path = "secrets_tests.rs"]
-mod tests;
+pub(crate) mod tests;

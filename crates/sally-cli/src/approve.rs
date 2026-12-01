@@ -14,7 +14,8 @@
 //!   question; when fewer than `MIN_HEAD_ROWS` rows of it fit, or the terminal's size is not
 //!   known or under `MIN_COLUMNS` columns, the prompt can only be denied.
 //! - The terminal closing (end of input) or failing, its typed-ahead input included when it
-//!   cannot be discarded, denies the prompt on screen, and `sally` exits non-zero.
+//!   cannot be discarded, denies the prompt on screen, and `sally` exits non-zero. A deny that
+//!   was refused is told as not taken (the prompt may still be pending), never as denied.
 //! - The connection ending (sallyd stopped, or dropped this approver for falling behind) is
 //!   told in one line, and `sally` exits non-zero: the prompts still pending are denied.
 
@@ -404,6 +405,42 @@ impl Queue {
     }
 }
 
+/// Runs the approver on the terminal `tty` (`/dev/tty`) until it closes or the connection
+/// ends: answers are read one byte at a time, so a read never takes input past the answer's
+/// newline and nothing typed ahead waits in a buffer that tcflush cannot reach; the terminal's
+/// input is discarded (tcflush) before each read.
+pub fn on_terminal(tty: &std::fs::File, c: &mut Client, err: &mut dyn Write) -> u8 {
+    let (Ok(r), Ok(mut w)) = (tty.try_clone(), tty.try_clone()) else {
+        return EXIT_FAILED;
+    };
+    let mut input = std::io::BufReader::with_capacity(1, r);
+    let mut flush = || {
+        rustix::termios::tcflush(tty, rustix::termios::QueueSelector::IFlush).map_err(Into::into)
+    };
+    let mut size = || terminal_size(tty);
+    let mut t = Tty {
+        input: &mut input,
+        output: &mut w,
+        flush: &mut flush,
+        size: &mut size,
+    };
+    approve(c, &mut t, err)
+}
+
+/// `fd`'s terminal size; 0 by 0 (not known) when it cannot be read.
+pub fn terminal_size(fd: impl rustix::fd::AsFd) -> Size {
+    rustix::termios::tcgetwinsize(fd).map_or(
+        Size {
+            columns: 0,
+            rows: 0,
+        },
+        |w| Size {
+            columns: w.ws_col,
+            rows: w.ws_row,
+        },
+    )
+}
+
 /// Runs the approver until the terminal closes or the connection ends.
 pub fn approve(c: &mut Client, tty: &mut Tty<'_>, err: &mut dyn Write) -> u8 {
     match run(c, tty) {
@@ -478,13 +515,7 @@ fn ask(c: &mut Client, tty: &mut Tty<'_>, q: &mut Queue, p: &Prompt) -> Result<O
         if !matches!(read, Ok(n) if n > 0) {
             // The terminal is gone, or what it holds may have been typed before the question:
             // the prompt on screen is denied.
-            let _ = decide(c, p, Answer::Deny, false);
-            let _ = writeln!(
-                tty.output,
-                "\nno terminal input: denied {}",
-                clean::line(&p.id).text
-            );
-            return Ok(Some(EXIT_REFUSED));
+            return no_input(c, tty, p).map(Some);
         }
         while let Some(n) = c.try_note()? {
             q.note(&n, tty.output);
@@ -519,6 +550,35 @@ fn ask(c: &mut Client, tty: &mut Tty<'_>, q: &mut Queue, p: &Prompt) -> Result<O
             }
         }
         return Ok(None);
+    }
+}
+
+/// Denies `p` when the terminal gave no answer, and tells the deny as it went: a refused deny
+/// leaves the prompt pending (another approver can still approve it), so it is never told as a
+/// deny; one whose reply never came may have been taken. The exit code, or the connection's
+/// error.
+fn no_input(c: &mut Client, tty: &mut Tty<'_>, p: &Prompt) -> Result<u8, Error> {
+    let id = clean::line(&p.id).text;
+    match decide(c, p, Answer::Deny, false) {
+        Ok(()) => {
+            let _ = writeln!(tty.output, "\nno terminal input: denied {id}");
+            Ok(EXIT_REFUSED)
+        }
+        Err(Error::Refused(d)) => {
+            let reason = clean::line(&d.reason).text;
+            let _ = writeln!(
+                tty.output,
+                "\nno terminal input: the deny for {id} was not taken: {reason}"
+            );
+            Ok(EXIT_FAILED)
+        }
+        Err(e) => {
+            let _ = writeln!(
+                tty.output,
+                "\nno terminal input: the deny for {id} may have been taken (see the audit log)"
+            );
+            Err(e)
+        }
     }
 }
 
