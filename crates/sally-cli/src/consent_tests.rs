@@ -243,8 +243,8 @@ fn a_refused_character_in_any_quoted_field_withholds_the_block() {
             "{tag}: {dirty:?}"
         );
     }
-    // A search path's value is shown, so a direction mark in it refuses the block; the same mark
-    // in a value that is not shown does not.
+    // A search path's value is shown, so a direction override in it refuses the block; the same
+    // override in a value that is not shown does not.
     let mcp_env = |env: &str| {
         validated(&format!(
             "tools:\n  mcp:\n    - {{name: x, command: [srv], env: {env}}}\n"

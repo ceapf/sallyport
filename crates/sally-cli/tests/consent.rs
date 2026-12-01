@@ -402,7 +402,7 @@ fn rt_man_03_sandbox_run_refuses_a_manifest_inside_a_folder_it_mounts_writable()
     refuses_a_manifest_inside_a_folder_it_mounts_writable(Launch::Run, "in-r");
 }
 
-// ---- RT-MAN-05: a direction mark in a shown path ------------------------------------------------
+// ---- RT-MAN-05: a direction override in a shown path --------------------------------------------
 
 /// A read-only mount of `~/<folder>` with a reachable host, so the `[data-can-leave]` finding
 /// names the folder on the summary's first line and in the warning, besides its own mount line.
@@ -413,13 +413,13 @@ fn reading(folder: &str) -> String {
     )
 }
 
-/// RT-MAN-05 (G5): the launch gate refuses a shown line holding a direction mark, which the
-/// validator accepts in a mount's folder name; non-ASCII letters are shown escaped and can be
+/// RT-MAN-05 (G5): the launch gate refuses a shown line holding a direction override, which
+/// the validator accepts in a mount's folder name; non-ASCII letters are shown escaped and can be
 /// consented to. Control first: a folder named with a letter outside ASCII launches by its hash,
 /// the fake receives exactly its text, and the first line, the mount line and the warning show
 /// the same quoted, escaped realpath. Then U+202E in the folder name: the review gives no hash,
 /// the launch (with the hash of its text) exits 1 naming the line, and nothing is sent.
-fn refuses_a_mount_path_holding_a_direction_mark(l: Launch, tag: &str) {
+fn refuses_a_mount_path_holding_a_direction_override(l: Launch, tag: &str) {
     let h = Home::new(tag);
     let f = daemon(tag, || {});
     let real = std::fs::canonicalize(&h.0).unwrap();
@@ -471,13 +471,13 @@ fn refuses_a_mount_path_holding_a_direction_mark(l: Launch, tag: &str) {
 }
 
 #[test]
-fn rt_man_05_session_start_refuses_a_mount_path_holding_a_direction_mark() {
-    refuses_a_mount_path_holding_a_direction_mark(Launch::Start, "dm-s");
+fn rt_man_05_session_start_refuses_a_mount_path_holding_a_direction_override() {
+    refuses_a_mount_path_holding_a_direction_override(Launch::Start, "dm-s");
 }
 
 #[test]
-fn rt_man_05_sandbox_run_refuses_a_mount_path_holding_a_direction_mark() {
-    refuses_a_mount_path_holding_a_direction_mark(Launch::Run, "dm-r");
+fn rt_man_05_sandbox_run_refuses_a_mount_path_holding_a_direction_override() {
+    refuses_a_mount_path_holding_a_direction_override(Launch::Run, "dm-r");
 }
 
 // ---- off a terminal: the hash of the text sent ------------------------------------------------

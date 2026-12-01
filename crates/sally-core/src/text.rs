@@ -142,10 +142,11 @@ pub fn quoted_path(raw: &[u8]) -> String {
 const BIDI_CONTROLS: &[(u32, u32)] = &[(0x202a, 0x202e), (0x2066, 0x2069)];
 
 /// Whether a launch refuses to show `c` (RT-MAN-05): a control (std's `is_control`: C0, DEL and
-/// C1, a tab and a line break included) or one of the [`BIDI_CONTROLS`]. Everything else is
-/// shown escaped and can be consented to: letters, marks, symbols, private-use and unassigned
-/// code points, and the invisible ones too (zero-width joiners, U+FE0F, the soft hyphen, the
-/// no-break space, U+3000, direction marks, noncharacters).
+/// C1, so a tab, LF and CR included) or a bidirectional embedding, override or isolate control
+/// (U+202A..=U+202E, U+2066..=U+2069). Everything else is shown escaped and can be consented
+/// to: letters, marks, symbols, private-use and unassigned code points, and the invisible ones
+/// too (zero-width joiners, U+FE0F, the soft hyphen, the no-break space, U+3000, direction
+/// marks, noncharacters).
 #[must_use]
 pub fn is_refused(c: char) -> bool {
     let n = u32::from(c);

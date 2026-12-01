@@ -171,8 +171,9 @@ it only reports). In order:
   clean-check, or holds an escape of a control character (C0, DEL and C1; a tab or a newline
   included), of a direction control (the bidirectional embedding, override and isolate
   controls U+202A to U+202E and U+2066 to U+2069) or of a byte that is not UTF-8, refuses the
-  launch (exit 1), naming the line and why. Warnings and acknowledged risks decide only which lines follow the summary. The last line,
-  just above the question, is the recap, digits the only text that varies:
+  launch (exit 1), naming the line and why. Warnings and acknowledged risks decide only which
+  lines follow the summary. The last line, just above the question, is the recap, digits the
+  only text that varies:
   `Recap: N lines above; writable mounts A, allowed host rules B, credential grants C, tools that
   run unasked D.` `N` counts the lines written above it (not terminal rows). `A` counts each `rw`
   and `staged` mount and each `brokered` one when `fs_write` or `fs_delete` is granted; `B` each
