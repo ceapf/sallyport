@@ -20,7 +20,9 @@ line per fact, with where it was found. Check a note again before relying on it 
   RT-AG-09's both-limits leg asserts the scope's 64 MiB.
 - RT-AG-09's both-limits leg (`runtime.memory` 64 MiB, `runtime.pids` 64, each shell holding
   memory), 51 loaded runs: `memory.events` `max` 4 to 239 and `oom_kill` 1 to 27 in the
-  container's cgroup, `pids.events` `max` 33 to 88; the session ran on in all 51. (PR 368)
+  container's cgroup, `pids.events` `max` 33 to 88; the session ran on in all 51. (PR 368) Later
+  runs saw `oom_kill` in the container's cgroup on most runs, not every one (PR 373), so the
+  leg prints it and does not count it.
 - The container init's `/proc/<pid>/cgroup` reads `0::<CgroupPath>/container` from the host, so it
   names that directory directly. There, `pids.events` and `memory.events` are owned by the user,
   mode 0444, and readable from the host. `max` went 0→1 after forks refused at `--pids-limit`,
@@ -263,6 +265,10 @@ line per fact, with where it was found. Check a note again before relying on it 
 - Unprivileged `mknod` of a 0/0 character device (an overlay whiteout) works (kernel ≥ 5.8). (6c-2)
 - `user.*` xattrs on a tmpfs need kernel ≥ 6.6; unit tests that set them live under `target/`.
 - `pids.peak` is not on every kernel; fall back to `pids.current`. (6c-2 review)
+- The removed system calls answered, unfiltered, with all arguments 0, on Linux 6.18.58: `bpf`
+  EINVAL, `open_by_handle_at` EFAULT, `userfaultfd` 1 ok (`unprivileged_userfaultfd`), `mount`
+  EFAULT, `io_uring_setup` EFAULT, `keyctl` EINVAL. An older kernel may answer EPERM for
+  `open_by_handle_at` and `bpf`. (RT-FS-24)
 - WSL: `/proc/sys/fs/binfmt_misc/WSLInterop` (flags `PF`, interpreter `/init`) marks interop;
   the host's `cmd.exe` is `/mnt/c/Windows/System32/cmd.exe`. (6c-2a, FS-11)
 - WSL: a Windows drive is a 9p mount. `statfs` gives `f_type` `0x01021997` (`V9FS_MAGIC`, `stat

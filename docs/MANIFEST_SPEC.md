@@ -483,13 +483,18 @@ environment (passwd entry only if `$HOME` is unset or relative).
   - `/etc`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `/boot`, `/root`, `/mnt`,
     `/usr/lib/wsl`, `/tmp`, `/var/tmp` (`/tmp` holds other programs' Unix sockets — ssh-agent,
     X11 — and a read-only bind does not stop `connect()`, so it would be a path around SI-1);
-  - the folder of each binary `config.toml` names (`sandbox.runtime_path`,
-    `sandbox.podman_path`), as written and the folder of the file it resolves to: the host runs
-    it on every launch. Messages name the setting ("is inside /home/u/tools/crun (the folder of
-    sandbox.runtime_path)"). These folders are not read for links, and a folder that is `/`, a
-    home or an ancestor of one is kept as a rule. `sallyd` takes them from the `config.toml` it
-    read at start, the CLI from its own read of the same file. The folders of the links in the
-    middle of a chain of two or more are not rules yet (#280);
+  - the folder of each step of the link chain of each binary `config.toml` names
+    (`sandbox.runtime_path`, `sandbox.podman_path`): the folder of the path as written, then of
+    each link's target in turn, at most 40 links, ending at the folder of the file it resolves
+    to: the host runs it on every launch. Messages name the setting. These folders are not read
+    for links, and a folder that is `/`, a home or an ancestor of one is kept as a rule.
+    `sallyd` takes them from the `config.toml` it read at start, the CLI from its own read of
+    the same file. `sallyd` also holds, from its start until it restarts, the folder of the
+    file it resolved and runs and the real form of each folder of the chain as it was then, so
+    repointing a link while it runs frees none of them; when `sandbox.runtime_path` is unset,
+    `sallyd` treats the default runtime's path the same way (its messages name
+    `sandbox.runtime_path`, #391). The CLI holds nothing, so `sallyd` may refuse a mount the
+    CLI's own check accepted, never the reverse;
   - the Podman storage dirs (rootless graphroot and `/var/lib/containers/storage`) and, in
     `sallyd`, the graph and run roots its podman reported at start (the CLI keeps the two
     defaults); and every `filesystem.deny` entry.
@@ -710,7 +715,13 @@ See `manifests/examples/`:
   (`denylist-incomplete`).
 - **A binary `config.toml` names directly under `/` or a home refuses every mount under it**
   (`runtime_path = "/crun"` makes `/` a rule); the message names the setting. Keep a configured
-  runtime or podman in a folder of its own (the default runtime's folder is already a rule).
+  runtime or podman in a folder of its own (the default runtime's own folder is already a rule,
+  and `sallyd` holds its link's target as well). The same holds for a default runtime path the
+  user linked to a file directly under a home: `sallyd` then refuses every mount under that
+  home, naming `sandbox.runtime_path`.
+- **The denylist follows the binary `sallyd` runs.** The folders `sallyd` held at its start (the
+  folder of the file it runs, and the real form of each folder of its link chain) stay rules
+  until it restarts, even after a link is repointed. Restart `sallyd` to free them.
 - **A folder the user can enter but not list (mode `--x`) inside a listed folder refuses every
   manifest with mounts** (`denylist-incomplete`, naming it), since its files still run by name
   and its links cannot be read. Make it listable, or remove it.
