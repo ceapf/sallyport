@@ -97,7 +97,11 @@ the byte counts, and per intercepted request `egress.request` (method + path, ne
 response `egress.response` with the secrets redacted and the bytes, names only; ARCHITECTURE §7
 "Egress audit events"), approval, launch and teardown (`sandbox.cleaned`,
 `sandbox.cleanup_abandoned` after a failed launch's retried cleanup,
-`sandbox.orphan_remove_failed`; ARCHITECTURE §3.5), and model import. The audit writer
+`sandbox.orphan_remove_failed`; `sandbox.stop_failed` {role, container, attempts, detail},
+denied, written by the supervisor, a discard and both loops that stop a container nobody holds
+(a launch nobody received, a dropped handle),
+once per stop and only while the container may still be there: the strict probe answers
+present or unknown, and absent writes none; ARCHITECTURE §3.5), and model import. The audit writer
 refuses the detail mark on any other event.
 
 ### 1.1 Approval gates, acknowledgements, and `[data-can-leave]` (SI-5)
@@ -484,8 +488,9 @@ environment (passwd entry only if `$HOME` is unset or relative).
     home or an ancestor of one is kept as a rule. `sallyd` takes them from the `config.toml` it
     read at start, the CLI from its own read of the same file. The folders of the links in the
     middle of a chain of two or more are not rules yet (#280);
-  - the Podman storage dirs (rootless graphroot and `/var/lib/containers/storage`) and every
-    `filesystem.deny` entry.
+  - the Podman storage dirs (rootless graphroot and `/var/lib/containers/storage`) and, in
+    `sallyd`, the graph and run roots its podman reported at start (the CLI keeps the two
+    defaults); and every `filesystem.deny` entry.
 
   **Windows drives (WSL).** On WSL a mount root that lies on a filesystem of type `9p` or
   `virtiofs` is refused `denylisted` wherever it is mounted, not only under `/mnt`: Windows
@@ -575,7 +580,7 @@ yet (TODO(#231)).
 | `runtime.timeout` | `sallyd::session` timer → `podman kill`; backstop: `--timeout <runtime.timeout + 300 s>` on the workspace and harness `create`, enforced by conmon from `podman init` without `sallyd` (#92, RT-AG-16) | runtime | session stopped, audit `session.timeout`; a container whose `sallyd` was killed outright is killed by conmon at the backstop and removed (`--rm`), with no entry |
 | `runtime.tmp_size/tmp_exec` | `podman create --tmpfs /tmp:…` | launch | a full `/tmp` returns ENOSPC; contained, not audited (a tmpfs has no kernel event) |
 | `runtime.stage_size` (soft) | `sallyd::sandbox` disk watchdog: when the state filesystem's usage grows past the session's headroom, `podman pause`, walk the staged and `.git` overlay upper dirs (10 s deadline), `unpause` → `podman kill` + `rm` until gone; launch needs the floor plus `stage_size` free | launch + runtime | session killed, audit `session.resource_limit` (before the kill; `session.kill_failed` if the first kill fails); staged data kept |
-| (no field) free-space floor, `max(4 GiB, 5 %)` | `sallyd::sandbox` disk watchdog: `fstatfs` every 250 ms of every filesystem the sandbox can write to, itself or through the broker (state, `rw` and `brokered` mount roots); the broker's file tools check the floor before each write (`tools::fs::write`) | launch + runtime + each broker write | below the floor: session killed, audit `session.resource_limit` reason `disk-floor`; launch refused `disk-floor`; a broker write refused `disk-floor` |
+| (no field) free-space floor, `max(4 GiB, 5 %)` | `sallyd::sandbox` disk watchdog: `fstatfs` every 250 ms of every filesystem the sandbox can write to, itself or through the broker (state, `rw` and `brokered` mount roots), and the audit log's directory (every session); the broker's file tools check the floor before each write (`tools::fs::write`) | launch + runtime + each broker write | below the floor: session killed, audit `session.resource_limit` reason `disk-floor`; launch refused `disk-floor`; a broker write refused `disk-floor` |
 | `model.ref` | `sallyd::infer` resolves in library; refuses unverified/unknown | session start | error to UI |
 | `model.context/gpu_layers` | `sallyd::infer` → llama-server args, clamped by fit estimator | load | clamped, warning |
 | `model.context` (token limit) | `sallyd::llm` (`body::check`): a request's `max_tokens` / `max_completion_tokens` above it is refused (and 0 always is); absent, the backend is given `model.context` as the bound. The M3 fit estimator clamps further | each `llm.sock` request | 400 `token-limit` (0: `bad-value`) + audit `llm.deny` |
@@ -654,6 +659,7 @@ never on message text); the field path uses `a.b[0].c` form.
 | `mount-changed` | launch-time re-check: mount root replaced since validation; or replaced between its own check and the walk of its ancestors during validation |
 | `digest-mismatch` | launch refusal (`sandbox.refuse`): the pinned image is not in local storage, or the local image does not carry the pinned digest (`sallyd::sandbox::images`); images are never pulled |
 | `no-default-image` | launch refusal (`sandbox.refuse`): the manifest names no `runtime.image` and no bundled workspace image is installed (#88); nothing is reserved or created |
+| `storage-root` | launch refusal (`sandbox.refuse`): podman's graph root is not inside its data home, or its run root not inside its runtime directory (`sallyd::sandbox::storage`) |
 | `unacknowledged-risk` | an `acknowledge_*` flag is needed (§1.1) |
 | `protected-path` | writable mount inside `.git`; also the broker's denial code for protected-path writes |
 | `socket-in-mount` | launch-time bounded scan found a Unix socket in a mount tree (sandbox driver, task 6) |
