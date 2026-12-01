@@ -342,6 +342,160 @@ fn rt_man_01_deep_nesting_is_refused() {
     }
 }
 
+// ---- RT-MAN-01: bounded memory -----------------------------------------------------------------
+
+/// This test's name, for its measuring children.
+const MEMORY_TEST: &str = "rt_man_01_worst_case_batches_parse_in_bounded_memory";
+
+/// The most that parsing one batch may add to the peak resident memory of a child that built the
+/// same inputs and parsed nothing, in KiB: 16 MiB. Parsing any of these batches adds 3 to 4 MiB
+/// in a debug test build (unoptimised: `cargo test`, `make redteam` and mutation runs all build
+/// one), the same for the smallest input, so it is the parser's own working set; the bound is
+/// four times that; an alias that copied its string, or nodes past the node limit, would go far
+/// past it.
+const PARSE_PEAK_BOUND_KIB: u64 = 16 * 1024;
+
+/// The 10 MiB input of the `oversized` batch, in bytes.
+const OVERSIZED: usize = 10 << 20;
+
+/// The anchored string of the `aliases` batch, in bytes.
+const ALIASED: usize = 2048;
+
+/// RT-MAN-01's worst cases for memory, one batch each: input over the size limit; input at it
+/// (a long comment, a long string); as many nodes as fit in a list of strings (flow and block);
+/// an anchored string aliased as often as fits in a list of strings, the alias ladder and an
+/// in-field alias; nesting past the depth limit (flow and block); duplicate keys; a `!!binary`
+/// value as long as fits.
+const MEMORY_BATCHES: &[&str] = &[
+    "oversized",
+    "at-limit",
+    "nodes",
+    "aliases",
+    "nesting",
+    "duplicates",
+    "binary",
+];
+
+/// `text` cut to the size limit, so the parser, not the length check, sees it.
+fn at_limit(text: String) -> Vec<u8> {
+    let mut b = text.into_bytes();
+    b.truncate(MAX_MANIFEST_BYTES);
+    b
+}
+
+/// The inputs of one batch of [`MEMORY_BATCHES`] (`empty`: none).
+fn memory_batch(name: &str) -> Vec<Vec<u8>> {
+    let fill = MAX_MANIFEST_BYTES;
+    match name {
+        "empty" => Vec::new(),
+        "oversized" => {
+            vec![format!("{HEADER}description: \"{}\"\n", "a".repeat(OVERSIZED)).into_bytes()]
+        }
+        "at-limit" => {
+            let pad = MAX_MANIFEST_BYTES - HEADER.len() - 2;
+            vec![
+                format!("{HEADER}#{}\n", "x".repeat(pad)).into_bytes(),
+                at_limit(format!("{HEADER}description: \"{}\"\n", "a".repeat(fill))),
+            ]
+        }
+        "nodes" => vec![
+            at_limit(format!(
+                "{HEADER}filesystem:\n  deny: [{}]\n",
+                "x,".repeat(fill / 2)
+            )),
+            at_limit(format!(
+                "{HEADER}filesystem:\n  deny:\n{}",
+                "  - x\n".repeat(fill / 6)
+            )),
+        ],
+        "aliases" => vec![
+            // A field that takes a list of strings, its one anchored string aliased as often
+            // as fits: each alias would copy the string.
+            at_limit(format!(
+                "{HEADER}description: &a \"{}\"\nfilesystem:\n  deny: [{}]\n",
+                "a".repeat(ALIASED),
+                "*a,".repeat(fill / 3)
+            )),
+            "a: &a [x, x, x, x, x, x, x, x, x, x]\n\
+             b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n\
+             c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n\
+             d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n\
+             e: [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\n"
+                .into(),
+            format!("{HEADER}description: &x hi\nfilesystem:\n  deny: [*x, *x]\n").into_bytes(),
+        ],
+        "nesting" => vec![
+            at_limit(format!("{HEADER}description: {}", "[".repeat(fill))),
+            at_limit(
+                "a:\n".to_owned()
+                    + &(1..fill / 64)
+                        .map(|i| format!("{}a:\n", " ".repeat(i % 60 + 1)))
+                        .collect::<String>(),
+            ),
+        ],
+        "duplicates" => vec![at_limit(format!(
+            "{HEADER}{}",
+            "description: hi\n".repeat(fill / 16)
+        ))],
+        "binary" => vec![at_limit(format!(
+            "{HEADER}description: !!binary {}\n",
+            "QUFB".repeat(fill / 4)
+        ))],
+        other => panic!("no memory batch {other:?}"),
+    }
+}
+
+/// A measuring child of [`rt_man_01_worst_case_batches_parse_in_bounded_memory`]: `<batch>:parse`
+/// builds the batch's inputs and parses each; `<batch>:build` builds them and parses nothing.
+/// Both modes build their inputs from the one [`memory_batch`] call below, so a control child
+/// holds exactly the inputs its parsing child holds.
+fn memory_child(spec: &str) {
+    let (name, mode) = spec.split_once(':').expect("<batch>:<mode>");
+    let inputs = memory_batch(name);
+    match mode {
+        "parse" => {
+            for input in &inputs {
+                let _ = std::hint::black_box(parse_bytes(std::hint::black_box(input)));
+            }
+        }
+        "build" => {
+            std::hint::black_box(&inputs);
+        }
+        other => panic!("no mode {other:?}"),
+    }
+    common::peak::report();
+}
+
+/// RT-MAN-01's memory clause: each worst-case batch is parsed in a child of its own, and its
+/// peak resident memory is compared with a control child that builds the same inputs and parses
+/// nothing; the difference stays under [`PARSE_PEAK_BOUND_KIB`]. Control of the measure, first:
+/// the `oversized` batch's control child shows its 10 MiB input above a child that builds
+/// nothing, so the measure sees what a child holds.
+#[test]
+fn rt_man_01_worst_case_batches_parse_in_bounded_memory() {
+    if let Some(spec) = common::peak::batch() {
+        return memory_child(&spec);
+    }
+    let empty = common::peak::measure(MEMORY_TEST, "empty:build");
+    let big = common::peak::measure(MEMORY_TEST, "oversized:build");
+    let input_kib = u64::try_from(OVERSIZED / 1024).unwrap();
+    assert!(
+        big >= empty + input_kib,
+        "control: the measure sees a 10 MiB input: {big} KiB, empty {empty} KiB"
+    );
+    for name in MEMORY_BATCHES {
+        let built = common::peak::measure(MEMORY_TEST, &format!("{name}:build"));
+        let parsed = common::peak::measure(MEMORY_TEST, &format!("{name}:parse"));
+        let added = parsed.saturating_sub(built);
+        eprintln!("{name}: built {built} KiB, parsed {parsed} KiB, added {added} KiB");
+        assert!(
+            added < PARSE_PEAK_BOUND_KIB,
+            "{name}: parsing added {added} KiB (built {built}, parsed {parsed}); the bound is \
+             {PARSE_PEAK_BOUND_KIB} KiB"
+        );
+    }
+}
+
 #[test]
 fn rt_man_01_duplicate_keys_tags_and_documents() {
     let cases = [

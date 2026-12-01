@@ -1,6 +1,8 @@
 //! Shared fixtures: a throwaway `$HOME` with the sensitive directories real homes have.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod peak;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
