@@ -185,11 +185,14 @@ fn rt_aud_01_entries_chained_past_the_head_are_named() {
         let o = h.verify();
         if refused {
             fails_at(&o, 5);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(err.contains("past audit.head"), "{err}");
         } else {
-            assert_eq!(
-                String::from_utf8_lossy(&o.stdout),
-                "ok: 4 entries in 1 file(s), last seq 4, head behind the log (an append in flight)\n"
+            let want = concat!(
+                "ok: 4 entries in 1 file(s), last seq 4, ",
+                "head behind the log (an append in flight)\n"
             );
+            assert_eq!(String::from_utf8_lossy(&o.stdout), want);
             assert_eq!(o.status.code(), Some(0));
         }
     }

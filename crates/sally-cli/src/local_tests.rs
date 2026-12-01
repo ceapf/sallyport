@@ -412,6 +412,13 @@ fn verify_of_a_log_with_no_entries_needs_allow_empty() {
     let (code, out, err) = run(|o| audit_verify(&s.audit(), true, o));
     assert_eq!(code, EXIT_OK, "{err}");
     assert_eq!(out, "ok: 0 entries in 0 file(s), last seq 0, head absent\n");
+    // A first entry torn by a crash is no entry either, and the message says so.
+    let torn = s.audit().join("audit-202601.jsonl");
+    std::fs::write(&torn, b"{\"seq\":1").unwrap();
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), false, o));
+    assert_eq!((code, out.as_str()), (EXIT_REFUSED, ""));
+    assert!(err.contains("only an unterminated first line"), "{err}");
+    std::fs::remove_file(&torn).unwrap();
     s.log(1, "x");
     let (code, out, err) = run(|o| audit_verify(&s.audit(), false, o));
     assert_eq!(code, EXIT_OK, "{err}");

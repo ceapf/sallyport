@@ -80,7 +80,8 @@ enum AuditCmd {
     /// as not verified.
     Verify {
         /// Accept a log that holds no entries (nothing has been written to it yet). Without it,
-        /// a log whose files and head are gone is not verified.
+        /// a log whose files and head are gone is not verified. The folder itself must exist
+        /// (sallyd makes it when it starts); a missing folder is exit 2 either way.
         #[arg(long)]
         allow_empty: bool,
     },

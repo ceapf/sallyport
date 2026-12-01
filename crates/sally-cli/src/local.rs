@@ -148,10 +148,15 @@ pub fn manifest_summary(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
 pub fn audit_verify(dir: &Path, allow_empty: bool, o: &mut Out<'_>) -> u8 {
     match verify(dir) {
         Ok(r) if r.entries == 0 && !allow_empty => {
+            let why = if r.torn_tail {
+                "only an unterminated first line (a crash during the first write?)"
+            } else {
+                "no entries, so its files and head may have been removed"
+            };
             let _ = writeln!(
                 o.err,
-                "sally: the audit log holds no entries, so its files and head may have been \
-                 removed; --allow-empty accepts a log nothing has been written to yet"
+                "sally: the audit log holds {why}; --allow-empty accepts a log nothing has been \
+                 written to yet"
             );
             EXIT_REFUSED
         }
