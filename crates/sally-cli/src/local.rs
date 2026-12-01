@@ -59,7 +59,9 @@ pub(crate) fn validated_text(
         EXIT_FAILED
     };
     // The file sallyd reads at its start, through the same reader. TODO(#255): sallyd's copy
-    // is read at another time, so a folder rule may differ (it only ever adds a refusal).
+    // is read at another time, so a folder rule may differ (it only ever adds a refusal). So
+    // do the rules sallyd alone makes: the folders it holds from its start for the binaries it
+    // runs, and the default runtime's when the setting is unset (sallyd only ever refuses more).
     let config = read_config(files.config).map_err(|e| fail(&e, err))?;
     let env = HostEnv::from_process(&config).map_err(|e| fail(&e, err))?;
     let names = StoreNames::new(files.store.to_owned());

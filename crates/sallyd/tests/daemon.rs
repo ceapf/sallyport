@@ -1226,6 +1226,7 @@ fn a_configured_user_owned_podman_runs_and_the_daemon_says_so() {
 /// setting resolves now, and the sibling still passes. Fails if `serve` builds its
 /// facts from a default config (no rule names the setting), or does not hold the binaries it
 /// resolved at start (the mount loads after the repoint).
+// TODO(#392): a leg with the setting unset, the default runtime's path made a link.
 #[test]
 fn rt_fs_05_the_daemon_refuses_a_mount_of_the_folder_of_the_runtime_it_runs() {
     let env = Env::new();

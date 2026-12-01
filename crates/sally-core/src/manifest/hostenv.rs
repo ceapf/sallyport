@@ -292,6 +292,8 @@ impl HostEnv {
     /// none for it: `sallyd` runs its default runtime from `path`, which a user may have made a
     /// link, so its folders are rules like a configured binary's, labelled with the setting. A
     /// binary the config names is kept as it is.
+    // TODO(#391): its label names `sandbox.runtime_path`, which is unset, and its rules come
+    // before the default XDG homes, so they name a mount of the data home's `sallyport/`.
     #[must_use]
     pub fn naming(mut self, setting: &'static str, path: &Path) -> Self {
         if !self
