@@ -14,6 +14,7 @@
 
 mod common;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +27,9 @@ use common::intercept::{
     allow_routes, body_and_length, check_echo_forms, connect, credential_in, filled, get_req, gh,
     git, header_values, mock3, over, rendered, responses, session_ca, test_ca, tls, upstream_reply,
 };
-use sallyd::sandbox::{Running, WorkspaceRequest};
+use sally_core::audit::{Actor, NewEntry};
+use sally_core::manifest::AuditLevel;
+use sallyd::sandbox::{AuditSink, Running, WorkspaceRequest};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -103,7 +106,8 @@ async fn session_of(lx: &Lx, tag: &str, manifest: &str) -> Running {
 /// hosts) and the leaf selection (`Interception::server`, by the CONNECT host). Splicing a grant
 /// host fails the session-CA handshake; intercepting the other host fails the byte-equal leaf
 /// assertion; presenting one grant host's leaf for the other (say, the first leaf for every
-/// host) fails that host's own-name handshake.
+/// host) fails that host's own-name handshake. The in-container `CONNECT` through the shim runs
+/// first: splicing grant hosts fails it on its `egress.allow`, before any host-side leg runs.
 #[test]
 fn rt_sec_09_a_grant_host_gets_a_session_ca_leaf_and_any_other_host_its_own_chain() {
     rt().block_on(async {
@@ -111,6 +115,25 @@ fn rt_sec_09_a_grant_host_gets_a_session_ca_leaf_and_any_other_host_its_own_chai
         let r = session(&lx, "sec09").await;
         let sock = lx.paths("sec09").workspace_sockets().join("net.sock");
         let ca = session_ca(&lx, "sec09");
+
+        // From inside the container, through the shim, first: the grant host's CONNECT gets 200
+        // and its `egress.allow` is intercepted. In-test control: the same probe, for a host off
+        // the list, gets the proxy's 403, so the 200 is the proxy's answer to this CONNECT.
+        let probe = |host: &str| {
+            format!(
+                "printf 'CONNECT {host}:443 HTTP/1.1\\r\\nHost: {host}:443\\r\\n\\r\\n' \
+                 | nc -w 2 127.0.0.1 3128"
+            )
+        };
+        let (_, refused) = exec(&r, &probe("off-list.test")).await;
+        assert!(refused.starts_with("HTTP/1.1 403 "), "control: {refused}");
+        let (_, inside) = exec(&r, &probe("mock.test")).await;
+        assert!(inside.starts_with("HTTP/1.1 200 "), "{inside}");
+        assert_eq!(
+            allow_routes(&lx),
+            [("mock.test".to_owned(), true)],
+            "the in-container CONNECT"
+        );
 
         for (grant, other_grant) in [("mock.test", "mock3.test"), ("mock3.test", "mock.test")] {
             let t = tls(connect(&sock, grant).await, grant, &ca)
@@ -536,6 +559,60 @@ fn rt_sec_06_an_echo_in_body_and_header_is_redacted_at_the_same_length() {
     });
 }
 
+/// RT-SEC-06, a name: the upstream puts the credential it received into a response header's
+/// name, where no filler of the same length can stand. The response is refused with 502
+/// `upstream-echoed-secret` and nothing of it is forwarded; one `egress.deny` names the
+/// reason, without the value. Control: the any-case search of the name and separator in
+/// `redact::headers` (`in_lead_any_case`). hyper lower-cases the name and this canary holds
+/// upper-case letters, so the case-sensitive scan never covers the name here, and the second check (the
+/// first covered byte's place in `redacted_value`) is held by the unit tests
+/// `a_form_in_a_header_name_or_across_its_separator_is_refused` and
+/// `a_covered_byte_before_the_value_is_refused_and_at_it_redacted`. The absence checks compare
+/// lower-cased, the form a leaked name would take. In-test control: the mock, asked around the
+/// proxy with the same credential, does send that header and the body the 502 must not carry.
+#[test]
+fn rt_sec_06_a_credential_in_a_response_header_name_is_refused_unforwarded() {
+    rt().block_on(async {
+        let lx = Lx::new();
+        let r = session(&lx, "sec06n").await;
+        let out = over(
+            &lx,
+            "sec06n",
+            "mock.test",
+            &get_req("mock.test", "/echo-name", ""),
+        )
+        .await;
+        let seen = lx.egress.dialer.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].contains(&gh()), "{}", seen[0]);
+        assert!(out.starts_with("HTTP/1.1 502 "), "{out}");
+        assert!(out.contains("upstream-echoed-secret"), "{out}");
+        assert!(!out.contains("NAMED"), "{out}");
+        let lower = gh().to_ascii_lowercase();
+        assert!(!out.to_ascii_lowercase().contains(&lower), "{out}");
+        // The control of the lines above: asked around the proxy, the mock sends both.
+        let auth = format!("Authorization: {}\r\n", rendered());
+        let direct =
+            upstream_reply(&lx, "mock.test", &get_req("mock.test", "/echo-name", &auth)).await;
+        assert!(direct.starts_with("HTTP/1.1 200 OK"), "{direct}");
+        assert_eq!(header_values(&direct, &format!("x-{}", gh())), ["1"]);
+        assert!(direct.ends_with("NAMED"), "{direct}");
+        lx.stop(r).await;
+        let denies: Vec<_> = lx
+            .events
+            .all()
+            .into_iter()
+            .filter(|(e, _)| e == "egress.deny")
+            .map(|(_, a)| a)
+            .collect();
+        assert_eq!(denies.len(), 1, "{denies:?}");
+        assert_eq!(denies[0]["reason"], json!("upstream-echoed-secret"));
+        assert_eq!(denies[0]["host"], json!("mock.test"));
+        let deny = denies[0].to_string().to_ascii_lowercase();
+        assert!(!deny.contains(&lower), "{}", denies[0]);
+    });
+}
+
 /// RT-SEC-06b: compressed echoes. `Accept-Encoding` never reaches the grant host, so its echo
 /// comes back uncompressed and redacted; a response encoded anyway is refused with 502
 /// `upstream-encoded` and never forwarded (decision 1). Controls: `Accept-Encoding` in
@@ -586,6 +663,330 @@ fn rt_sec_06b_compression_is_stripped_and_an_encoded_echo_is_refused() {
     });
 }
 
+/// RT-SEC-06b, ranges: `Range`, `If-Range` and `Request-Range` never reach a grant host, so an
+/// echo cannot be fetched in pieces the redaction sees only one at a time. Controls: the three
+/// entries of `rewrite::REQUEST_DROPPED` (each removed on its own lets its header through). In-test
+/// controls: an `X-Kept` header on the same request reaches the grant host, and the same request
+/// to `mock2.test` (spliced, never rewritten) arrives with all three.
+#[test]
+fn rt_sec_06b_range_headers_never_reach_a_grant_host() {
+    const RANGED: [&str; 3] = ["range", "if-range", "request-range"];
+    rt().block_on(async {
+        let lx = Lx::new();
+        let r = session(&lx, "sec06r").await;
+        let extra = "Range: bytes=0-3\r\nIf-Range: \"v1\"\r\nRequest-Range: bytes=0-3\r\n\
+                     X-Kept: yes\r\n";
+        let granted = over(
+            &lx,
+            "sec06r",
+            "mock.test",
+            &get_req("mock.test", "/echo-headers", extra),
+        )
+        .await;
+        let spliced = over(
+            &lx,
+            "sec06r",
+            "mock2.test",
+            &get_req("mock2.test", "/echo-headers", extra),
+        )
+        .await;
+        let seen = lx.egress.dialer.seen();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(granted.starts_with("HTTP/1.1 200 OK"), "{granted}");
+        assert!(spliced.starts_with("HTTP/1.1 200 OK"), "{spliced}");
+        assert!(seen[0].contains(&gh()), "{}", seen[0]);
+        for name in RANGED {
+            assert!(
+                header_values(&seen[0], name).is_empty(),
+                "{name}: {}",
+                seen[0]
+            );
+            assert_eq!(
+                header_values(&seen[1], name).len(),
+                1,
+                "{name}: {}",
+                seen[1]
+            );
+        }
+        assert_eq!(header_values(&seen[0], "x-kept"), ["yes"], "{}", seen[0]);
+        assert_eq!(header_values(&seen[1], "x-kept"), ["yes"], "{}", seen[1]);
+        lx.stop(r).await;
+    });
+}
+
+/// `mock.test` with a `GITHUB_TOKEN` grant (so intercepted) and both body caps at the smallest
+/// value the validator takes, 1 KiB (RT-NET-09).
+const CAP_MANIFEST: &str = "network:\n  mode: proxy\n  allow:\n    - host: mock.test\n  \
+                            max_request_bytes: 1KiB\n  max_response_bytes: 1KiB\n\
+                            secrets:\n  - name: GITHUB_TOKEN\n    inject: {host: mock.test, \
+                            header: Authorization, format: \"Bearer {value}\"}\n";
+
+/// RT-NET-09, body caps: inside an intercepted tunnel of a real session, the manifest's
+/// `max_request_bytes` and `max_response_bytes` hold. A request body whose declared length is
+/// one byte over is 413 `request-too-large` and no complete request reaches the upstream (the
+/// mock logs only complete requests); a response body whose declared length is one byte over
+/// is 502 `response-too-large` and none of it is forwarded; each refusal has its `egress.limit`
+/// entry. The head-length refusal on its own and the streamed caps are unit-tested only.
+/// Controls: the session's `body_caps`, taken from the manifest's `network` in `egress::net` and
+/// handed to `Limits::of_session`; either one left unwired lets its one-over body through.
+/// In-test controls: a body exactly at each cap passes, on the same session.
+#[test]
+fn rt_net_09_body_caps_hold_inside_an_intercepted_tunnel() {
+    const CAP: usize = 1024;
+    rt().block_on(async {
+        let lx = Lx::new();
+        let r = session_of(&lx, "net09b", CAP_MANIFEST).await;
+        let post = |n: usize| {
+            format!(
+                "POST /sink HTTP/1.1\r\nHost: mock.test\r\nContent-Length: {n}\r\n\r\n{}",
+                "q".repeat(n)
+            )
+        };
+        let at = over(&lx, "net09b", "mock.test", &post(CAP)).await;
+        assert!(at.starts_with("HTTP/1.1 200 OK"), "{at}");
+        let over_req = over(&lx, "net09b", "mock.test", &post(CAP + 1)).await;
+        assert!(over_req.starts_with("HTTP/1.1 413 "), "{over_req}");
+        assert!(over_req.contains("request-too-large"), "{over_req}");
+        let seen = lx.egress.dialer.seen();
+        assert_eq!(seen.len(), 1, "the body over the cap reached the upstream");
+        assert!(seen[0].ends_with(&"q".repeat(CAP)), "{}", seen[0]);
+        let len = |n: usize| get_req("mock.test", &format!("/len/{n}"), "");
+        let at = over(&lx, "net09b", "mock.test", &len(CAP)).await;
+        assert!(at.starts_with("HTTP/1.1 200 OK"), "{at}");
+        assert!(at.ends_with(&"b".repeat(CAP)), "{at}");
+        let over_resp = over(&lx, "net09b", "mock.test", &len(CAP + 1)).await;
+        assert!(over_resp.starts_with("HTTP/1.1 502 "), "{over_resp}");
+        assert!(over_resp.contains("response-too-large"), "{over_resp}");
+        assert!(!over_resp.contains("bbbb"), "{over_resp}");
+        lx.stop(r).await;
+        let limits: Vec<_> = lx
+            .events
+            .all()
+            .into_iter()
+            .filter(|(e, _)| e == "egress.limit")
+            .map(|(_, a)| (a["reason"].clone(), a["host"].clone()))
+            .collect();
+        assert_eq!(
+            limits,
+            [
+                (json!("request-too-large"), json!("mock.test")),
+                (json!("response-too-large"), json!("mock.test")),
+            ]
+        );
+    });
+}
+
+/// How one launch against a spoiled roots file ended.
+enum RootsLaunch {
+    /// Refused, with this error.
+    Refused(sallyd::sandbox::LaunchError),
+    /// It launched (and was stopped).
+    Launched,
+    /// It did not end within the bound.
+    Hung,
+}
+
+/// RT-SEC-16, a session's launch against the trust roots file `fake_egress` wrote: refused,
+/// launched, or hung past the bound. A FIFO that blocked the launch is opened for writing
+/// first, so the stuck read ends and the test fails instead of hanging.
+async fn launch_against_roots(lx: &Lx, tag: &str) -> RootsLaunch {
+    let req = WorkspaceRequest {
+        paths: lx.paths(tag),
+        manifest: Arc::new(lx.f.load(MANIFEST)),
+        default_image: Some(net_image()),
+        crash: sallyd::daemon::crash::CrashReporter::channel().0,
+    };
+    match tokio::time::timeout(Duration::from_secs(20), lx.launcher.launch_workspace(req)).await {
+        Ok(Ok(r)) => {
+            lx.stop(r).await;
+            RootsLaunch::Launched
+        }
+        Ok(Err(e)) => RootsLaunch::Refused(e),
+        Err(_) => {
+            // Never a blocking open here: on this one-thread runtime it would stall the launch
+            // it waits for. A FIFO's reader, once blocked, is woken by a writer's open.
+            use rustix::fs::{Mode, OFlags};
+            use std::os::unix::fs::FileTypeExt;
+            let roots = common::egress::roots_path(&lx.f.root);
+            let is_fifo = std::fs::symlink_metadata(&roots).is_ok_and(|m| m.file_type().is_fifo());
+            for _ in 0..50 {
+                let flags = OFlags::WRONLY | OFlags::NONBLOCK;
+                if !is_fifo || sally_core::fd::open(&roots, flags, Mode::empty()).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            RootsLaunch::Hung
+        }
+    }
+}
+
+/// RT-SEC-16's checks of one refused launch: the reason the file checks give, the
+/// `sandbox.refuse` entry, no egress listener started (`starts`: the starter's count before the
+/// launch), and nothing of the session left (no socket, no CA file, no container, no registered
+/// forms).
+fn assert_roots_refused(
+    lx: &Lx,
+    tag: &str,
+    outcome: RootsLaunch,
+    want: &str,
+    (refusals, starts): (&mut usize, usize),
+) {
+    use sallyd::egress::net::EgressError;
+    use sallyd::egress::roots::RootsError;
+    use sallyd::sandbox::LaunchError;
+    let e = match outcome {
+        RootsLaunch::Refused(e) => e,
+        RootsLaunch::Launched => panic!("{tag}: the launch was not refused"),
+        RootsLaunch::Hung => panic!("{tag}: the launch hung"),
+    };
+    match &e {
+        LaunchError::Egress(EgressError::Roots(RootsError::Untrusted { why, .. })) => {
+            assert_eq!(*why, want, "{tag}: {e}");
+        }
+        other => panic!("{tag}: {other}"),
+    }
+    let refuses: Vec<_> = lx
+        .events
+        .all()
+        .into_iter()
+        .filter(|(n, _)| n == "sandbox.refuse")
+        .map(|(_, a)| a)
+        .collect();
+    *refusals += 1;
+    assert_eq!(refuses.len(), *refusals, "{tag}: {refuses:?}");
+    assert_eq!(
+        refuses[*refusals - 1]["reason"],
+        json!("trust-roots"),
+        "{tag}"
+    );
+    assert_eq!(
+        lx.starter.starts(),
+        starts,
+        "{tag}: an egress listener was started"
+    );
+    let sockets = lx.paths(tag).workspace_sockets();
+    for f in ["net.sock", "ca-bundle.pem", "session-ca.pem"] {
+        assert!(!sockets.join(f).exists(), "{tag}: {f} exists");
+    }
+    assert!(!lx.listed(), "{tag}: a container was created");
+    let id = lx.paths(tag).id().as_str().to_owned();
+    assert!(
+        !lx.redactors.sessions().contains(&id),
+        "{tag}: its forms were registered"
+    );
+}
+
+/// RT-SEC-16: a session with a secret grant takes its upstream trust roots only from a file that
+/// passes the type, owner, write-bit and size checks. Launched against a roots file that is
+/// group- or other-writable, a directory, a FIFO, over 4 MiB, or owned by another user than the
+/// one required, the launch is refused `trust-roots` before the egress listener is started (the
+/// starter's count is unchanged), and none of `net.sock`, the CA files or the container is left;
+/// a FIFO does not block it. Controls: each check of `egress::roots::read`
+/// (the file type, the owner, the write bits, the size cap, the non-blocking open); the exact
+/// reason is asserted, since a directory or a FIFO with the type check gone still refuses, for
+/// another reason. In-test control, first: the same session against the intact file launches,
+/// intercepts one exchange and is listed. Not covered here: the owner and paths production
+/// requires (root, the system bundles: unit test `production_reads_the_system_bundles_as_root_owned`;
+/// the rig requires the test user), the `fetch`-only session's roots and the Hugging Face
+/// client's (unit tests), and the 4 MiB boundary itself (unit test).
+#[test]
+fn rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    rt().block_on(async {
+        let lx = Lx::new();
+        let roots = common::egress::roots_path(&lx.f.root);
+        let original = std::fs::read(&roots).unwrap();
+        let restore = |p: &Path| {
+            if p.is_dir() {
+                std::fs::remove_dir(p).unwrap();
+            } else {
+                std::fs::remove_file(p).unwrap();
+            }
+            std::fs::write(p, &original).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        };
+
+        let r = session(&lx, "sec16ok").await;
+        let back = over(
+            &lx,
+            "sec16ok",
+            "mock.test",
+            &get_req("mock.test", "/echo-headers", ""),
+        )
+        .await;
+        assert!(back.starts_with("HTTP/1.1 200 "), "control: {back}");
+        assert!(lx.listed(), "control: the session's container is listed");
+        let sockets = lx.paths("sec16ok").workspace_sockets();
+        for f in ["net.sock", "ca-bundle.pem", "session-ca.pem"] {
+            assert!(sockets.join(f).exists(), "control: {f}");
+        }
+        lx.stop(r).await;
+        assert!(!lx.listed(), "control: listed after its stop");
+        assert_eq!(
+            (
+                lx.egress.dialer.dials().len(),
+                lx.egress.dialer.seen().len()
+            ),
+            (1, 1),
+            "control: one exchange"
+        );
+        let started = lx.starter.starts();
+        assert_eq!(started, 1, "control: one egress listener started");
+
+        let mut refusals = 0;
+        let mode = |m: u32| {
+            move |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let group = mode(0o664);
+        let other = mode(0o646);
+        let directory = |p: &Path| {
+            std::fs::remove_file(p).unwrap();
+            std::fs::create_dir(p).unwrap();
+        };
+        let fifo = |p: &Path| {
+            std::fs::remove_file(p).unwrap();
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                p,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o644),
+                0,
+            )
+            .unwrap();
+        };
+        let large = |p: &Path| {
+            let mut big = original.clone();
+            big.resize(4 * 1024 * 1024 + 1, b'\n');
+            std::fs::write(p, big).unwrap();
+        };
+        // (tag, how the file is spoiled, the reason the check gives)
+        type Case<'a> = (&'a str, &'a dyn Fn(&Path), &'a str);
+        let cases: [Case; 5] = [
+            ("sec16g", &group, "group- or other-writable"),
+            ("sec16o", &other, "group- or other-writable"),
+            ("sec16d", &directory, "not a regular file"),
+            ("sec16f", &fifo, "not a regular file"),
+            ("sec16l", &large, "larger than 4 MiB"),
+        ];
+        for (tag, spoil, want) in cases {
+            spoil(&roots);
+            let outcome = launch_against_roots(&lx, tag).await;
+            restore(&roots);
+            assert_roots_refused(&lx, tag, outcome, want, (&mut refusals, started));
+        }
+        drop(lx);
+
+        let me = rustix::process::getuid().as_raw();
+        // Another user than the test's: root, or uid 1 when the test runs as root.
+        let owner = if me == 0 { 1 } else { 0 };
+        let lx2 = Lx::with_roots_owner(owner);
+        let outcome = launch_against_roots(&lx2, "sec16u").await;
+        let want = "not owned by the expected user";
+        assert_roots_refused(&lx2, "sec16u", outcome, want, (&mut 0, 0));
+    });
+}
+
 /// `mock.test` (a `GITHUB_TOKEN` grant), `mock3.test` (a `HOST_TOKEN` grant) and any host
 /// under `*.mock.test` (allowed, no grant, so spliced: a grant host must be exact).
 const HOST_MANIFEST: &str = "network:\n  mode: proxy\n  allow:\n    - host: mock.test\n    \
@@ -606,8 +1007,13 @@ const HOST_MANIFEST: &str = "network:\n  mode: proxy\n  allow:\n    - host: mock
 /// forms. Only the raw form can stand in a host (a lower-case DNS label); this test proves
 /// nothing about the other forms. The test sink never redacts, so the per-session redaction is
 /// the only one it shows; `egress.allow`, written while the session is live, is checked too,
-/// as an extra. Control (hand-checked once, uncommitted): the launcher passing the session's
-/// unwrapped sink to its egress fails it, the raw value in the host.
+/// as an extra. Control: in-test, the session's own redaction left out. The same host, appended
+/// to the launcher's sink while the session is live under a test-only event, is recorded with
+/// the value and found by the same two checks. In this fixture nothing but the session's own
+/// sink could have masked the late entry; as evidence for production, where the writer also
+/// applies the logs' redactor, that redactor masks the host while the session is live and no
+/// longer after the release. The session sink's wrap in the launcher (`start_egress`) is held by
+/// this test alone: without it the late entry's host holds the raw value.
 #[test]
 fn rt_sec_07_an_entry_written_after_the_release_holds_no_credential_in_its_host() {
     rt().block_on(async {
@@ -617,6 +1023,24 @@ fn rt_sec_07_an_entry_written_after_the_release_holds_no_credential_in_its_host(
         assert_eq!(lx.redactors.sessions(), std::slice::from_ref(&id));
         let value = common::egress::canary("HOST_TOKEN");
         let host = format!("{value}.mock.test");
+        // The two absence checks of this test, as (raw text, any computed form).
+        let checks = |event: &str, entry: &serde_json::Value| {
+            (
+                entry.to_string().contains(&value),
+                credential_in(event, entry, &forms_of(&value)).is_some(),
+            )
+        };
+        // Control, while the session is live: the host appended to the launcher's own sink under
+        // a test-only event, with no session redaction around it, is recorded as given; and the
+        // logs' redactor masks it while the session's forms are registered.
+        let planted = NewEntry::new(Actor::Sallyd, "test.planted")
+            .session(id.clone())
+            .args(json!({ "host": host }));
+        lx.events.append(planted, AuditLevel::Actions).unwrap();
+        assert!(
+            !lx.redacted.redact(&host).contains(&value),
+            "control: the logs' redactor masks the host while the session is live"
+        );
         lx.egress.resolver.set(&host, vec![vec![tls_upstream()]]);
         let sock = lx.paths("sec07h").workspace_sockets().join("net.sock");
         // Held before the tunnel exists, so it cannot close unheld in between.
@@ -643,6 +1067,11 @@ fn rt_sec_07_an_entry_written_after_the_release_holds_no_credential_in_its_host(
         .await
         .expect("session.closed waited for the held append");
         assert!(lx.redactors.sessions().is_empty(), "the forms stayed");
+        assert_eq!(
+            lx.redacted.redact(&host),
+            host,
+            "control: after the release the logs' redactor no longer masks the host"
+        );
         drop(unhold);
         let mut close = None;
         for _ in 0..200 {
@@ -664,15 +1093,25 @@ fn rt_sec_07_an_entry_written_after_the_release_holds_no_credential_in_its_host(
             .find(|(e, a)| e == "egress.allow" && a["intercept"] == json!(false))
             .expect("the tunnel's egress.allow")
             .1;
+        let planted = lx
+            .events
+            .all()
+            .into_iter()
+            .find(|(e, _)| e == "test.planted")
+            .expect("control: the planted entry was recorded")
+            .1;
+        assert_eq!(
+            checks("test.planted", &planted),
+            (true, true),
+            "control: both checks find the value in {planted}"
+        );
         for (event, entry) in [("egress.close", &close), ("egress.allow", &allow)] {
             assert_eq!(
                 entry["host"],
                 json!("[REDACTED:HOST_TOKEN].mock.test"),
                 "{event}: {entry}"
             );
-            assert!(!entry.to_string().contains(&value), "{event}: {entry}");
-            let found = credential_in(event, entry, &forms_of(&value));
-            assert!(found.is_none(), "{found:?}");
+            assert_eq!(checks(event, entry), (false, false), "{event}: {entry}");
         }
         drop(tunnel);
     });
@@ -681,8 +1120,8 @@ fn rt_sec_07_an_entry_written_after_the_release_holds_no_credential_in_its_host(
 /// RT-SEC-07: after injected and echoed exchanges on every grant host (`Bearer`, a bare value,
 /// three `{basic}` grants, the encoded echoes of `/echo-forms`), no audit entry holds any form
 /// of any canary (each independently computed: raw, percent, JSON-string, base64 cores,
-/// rendered values, blobs; searched in every decoded string, key and number, so JSON escaping cannot hide one),
-/// and each `egress.request` names its grant. Control: `request_args` builds `injected` from
+/// rendered values, blobs; searched in every decoded string, key and number, so JSON escaping
+/// cannot hide one), and each `egress.request` names its grant. Control: `request_args` builds `injected` from
 /// grant names (`Prepared::names`), and no entry is built from a header map or a body. In-test
 /// control of the search (#122): [`credential_in`] finds every form planted in an entry.
 #[test]

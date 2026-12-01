@@ -17,7 +17,7 @@ use super::policy::Reason;
 /// `Proxy-*` header and the grant headers. Framing (`Transfer-Encoding`, `Content-Length`)
 /// is dropped too: hyper's client frames the body it sends. `Range`, `If-Range` and the legacy
 /// `Request-Range` go too, so a secret an endpoint echoes cannot be fetched in pieces (Task
-/// 9a-3, decision 4; security review L3).
+/// 9a-3, decision 4; security review L3; RT-SEC-06b).
 const REQUEST_DROPPED: [HeaderName; 13] = [
     header::CONNECTION,
     HeaderName::from_static("keep-alive"),

@@ -261,7 +261,8 @@ impl Policy {
     }
 
     /// Decides on `a` before anything is resolved: refused, or the route it takes. A grant host
-    /// is intercepted on every allowed port, whichever rule matched, and never spliced.
+    /// is intercepted on every allowed port, whichever rule matched, and never spliced
+    /// (RT-SEC-09).
     ///
     /// # Errors
     /// [`Reason::HostNotAllowed`] or [`Reason::PortNotAllowed`].

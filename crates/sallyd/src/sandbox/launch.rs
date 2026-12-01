@@ -811,7 +811,7 @@ impl Launcher {
         // The forms are registered in the same closure that loaded them: no await point between,
         // and before `net.sock` is bound or the container exists. The session's
         // egress entries are redacted with its own forms too, so one that lands after the
-        // release is still redacted.
+        // release is still redacted (RT-SEC-07, post-release clause).
         let s = blocking(move || {
             let mut s = egress.prepare(&dir, s).map_err(LaunchError::Egress)?;
             if let Some(i) = &s.interception {

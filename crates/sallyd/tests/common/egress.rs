@@ -168,7 +168,11 @@ impl Pki {
 /// as its body and the request's `Authorization` value in an `X-Echo-Authorization` header
 /// (RT-SEC-06), `/redirect` a 302 to `https://mock2.test/echo-headers`, `/echo-gzip` a
 /// gzip-encoded body, `/echo-forms` the encodings of `GIT_TOKEN` chunked ([`echo_forms`],
-/// RT-SEC-12), anything else `ok`.
+/// RT-SEC-12), `/echo-name` the last word of the request's `Authorization` value in a response
+/// header's name (`X-<word>: 1`, body `NAMED`; RT-SEC-06; only for a credential of HTTP token
+/// characters: one holding `/`, `+` or `=`, as a `Basic` blob may, makes a head hyper refuses,
+/// a 502 for another reason), `/len/<n>` a body of `n` bytes `b`
+/// (RT-NET-09's response cap), anything else `ok`.
 async fn serve_tls(
     far: DuplexStream,
     cfg: Arc<rustls::ServerConfig>,
@@ -189,12 +193,7 @@ async fn serve_tls(
         }
         let (status, extra, body) = match path {
             "/echo-headers" => {
-                let auth = req
-                    .split("\r\n")
-                    .find_map(|l| {
-                        let (n, v) = l.split_once(':')?;
-                        n.eq_ignore_ascii_case("authorization").then(|| v.trim())
-                    })
+                let auth = authorization(&req)
                     .map(|v| format!("X-Echo-Authorization: {v}\r\n"))
                     .unwrap_or_default();
                 ("200 OK", auth, req.clone())
@@ -209,6 +208,20 @@ async fn serve_tls(
                 "Content-Encoding: gzip\r\n".into(),
                 "GZIPPED".into(),
             ),
+            "/echo-name" => {
+                let token = authorization(&req)
+                    .and_then(|v| v.split(' ').next_back())
+                    .unwrap_or("none");
+                ("200 OK", format!("X-{token}: 1\r\n"), "NAMED".into())
+            }
+            p if p.starts_with("/len/") => {
+                let n = p
+                    .strip_prefix("/len/")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(1 << 24);
+                ("200 OK", String::new(), "b".repeat(n))
+            }
             _ => ("200 OK", String::new(), "ok".into()),
         };
         let resp = format!(
@@ -221,6 +234,14 @@ async fn serve_tls(
     }
 }
 
+/// The value of the first `Authorization` line of the request head `req`, trimmed.
+fn authorization(req: &str) -> Option<&str> {
+    req.split("\r\n").find_map(|l| {
+        let (n, v) = l.split_once(':')?;
+        n.eq_ignore_ascii_case("authorization").then(|| v.trim())
+    })
+}
+
 /// The size of each chunk `/echo-forms` sends (RT-SEC-12: every form is split across chunks).
 pub const FORMS_CHUNK: usize = 5;
 
@@ -228,12 +249,7 @@ pub const FORMS_CHUNK: usize = 5;
 /// `Basic` credential the request carried, chunked in [`FORMS_CHUNK`]-byte chunks, each written
 /// and flushed on its own.
 async fn echo_forms<S: AsyncWriteExt + Unpin>(tls: &mut S, req: &str) -> io::Result<()> {
-    let blob = req
-        .split("\r\n")
-        .find_map(|l| {
-            let (n, v) = l.split_once(':')?;
-            n.eq_ignore_ascii_case("authorization").then(|| v.trim())
-        })
+    let blob = authorization(req)
         .and_then(|v| v.strip_prefix("Basic "))
         .unwrap_or_default();
     let body = super::forms::echo_body(&canary("GIT_TOKEN"), blob, req);
@@ -304,6 +320,8 @@ pub struct Starter {
     panic_next: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Set: the next `prepare` says so on the first, then waits on the second.
     park: Mutex<Option<Park>>,
+    /// How many times `start` (which binds `net.sock`) was called.
+    starts: std::sync::atomic::AtomicUsize,
 }
 
 /// A parked `prepare`'s two ends: it says so on the first, then waits on the second.
@@ -344,7 +362,14 @@ impl Starter {
             fake,
             panic_next: Mutex::new(None),
             park: Mutex::new(None),
+            starts: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// How many times the launcher called `start`, the step that binds `net.sock`.
+    #[allow(dead_code)] // Only RT-SEC-16 counts them.
+    pub fn starts(&self) -> usize {
+        self.starts.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The next `start` runs `before`, then panics with [`START_PANIC`]; later ones run the
@@ -386,6 +411,8 @@ impl sallyd::egress::net::EgressStarter for Starter {
         sock: &Path,
         s: sallyd::egress::net::SessionEgress,
     ) -> io::Result<sallyd::egress::net::EgressHandle> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let switched = self.panic_next.lock().unwrap().take();
         if let Some(before) = switched {
             before();
@@ -442,8 +469,19 @@ pub fn canary_store(dir: &Path) -> std::path::PathBuf {
 /// starter is built to require; production passes the system bundle and uid 0), and as secrets
 /// source the production store file at [`canary_store`].
 pub fn fake_egress(dir: &Path) -> Arc<FakeEgress> {
+    fake_egress_owned(dir, rustix::process::getuid().as_raw())
+}
+
+/// Where [`fake_egress`] writes the trust roots file under `dir`.
+pub fn roots_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("upstream-ca.pem")
+}
+
+/// [`fake_egress`], with the trust roots file required to be owned by `owner` (RT-SEC-16: a
+/// file owned by another user than the one required is refused).
+pub fn fake_egress_owned(dir: &Path, owner: u32) -> Arc<FakeEgress> {
     let pki = Pki::new();
-    let roots = dir.join("upstream-ca.pem");
+    let roots = roots_path(dir);
     std::fs::write(&roots, &pki.ca_pem).unwrap();
     std::fs::set_permissions(&roots, std::fs::Permissions::from_mode(0o644)).unwrap();
     let secrets = canary_store(dir);
@@ -457,7 +495,7 @@ pub fn fake_egress(dir: &Path) -> Arc<FakeEgress> {
         host: Arc::new(Owned::default()),
         roots: sallyd::egress::roots::BundleFiles {
             paths: vec![roots],
-            owner: rustix::process::getuid().as_raw(),
+            owner,
         },
         secrets: Arc::new(sallyd::egress::inject::StoreFile { path: secrets }),
     })
