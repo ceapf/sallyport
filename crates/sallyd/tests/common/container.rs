@@ -409,6 +409,13 @@ impl Events {
     /// Waits until `n` appends of `event` are waiting in a hold; panics after 10 s.
     #[allow(dead_code)] // Not every test binary that includes this module holds appends.
     pub async fn until_parked(&self, event: &str, n: usize) {
+        self.until_parked_as(event, n, "hold").await;
+    }
+
+    /// [`Self::until_parked`], with `who` leading the failure message (`control` for a
+    /// control's wait).
+    #[allow(dead_code)] // Not every test binary that includes this module holds appends.
+    pub async fn until_parked_as(&self, event: &str, n: usize, who: &str) {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let now = self
@@ -423,7 +430,7 @@ impl Events {
             }
             assert!(
                 std::time::Instant::now() < end,
-                "{n} appends of {event} never waited in the hold ({now} do)"
+                "{who}: {n} appends of {event} never waited in the hold ({now} do)"
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }

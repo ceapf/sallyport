@@ -69,10 +69,12 @@ pub fn tls_upstream() -> IpAddr {
 }
 
 /// Connects every pinned address to an in-process server: [`tls_upstream`] to a TLS mock HTTP
-/// server presenting [`Pki::server`], any other to an echo server. Records the attempts and the
-/// requests the TLS server received.
+/// server presenting [`Pki::server`], any other to an echo server. Records the attempts, the
+/// request heads the TLS server received (each as soon as it is whole, before its body) and the
+/// complete requests.
 pub struct Upstream {
     dials: Mutex<Vec<SocketAddr>>,
+    heads: Arc<Mutex<Vec<String>>>,
     seen: Arc<Mutex<Vec<String>>>,
     /// The test PKI the TLS server uses.
     pub pki: Pki,
@@ -82,6 +84,12 @@ impl Upstream {
     /// Every address dialled so far, in order.
     pub fn dials(&self) -> Vec<SocketAddr> {
         self.dials.lock().unwrap().clone()
+    }
+
+    /// Every request head the TLS server received, in order, each recorded as soon as its blank
+    /// line arrived: a head whose body never came, or came only in part, is here too.
+    pub fn heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
     }
 
     /// Every request (head and body) the TLS server received, in order.
@@ -96,8 +104,12 @@ impl Dialer for Upstream {
         self.dials.lock().unwrap().push(to);
         let (near, mut far) = tokio::io::duplex(64 * 1024);
         if to.ip() == tls_upstream() {
-            let (cfg, seen) = (Arc::clone(&self.pki.server), Arc::clone(&self.seen));
-            tokio::spawn(serve_tls(far, cfg, seen));
+            let cfg = Arc::clone(&self.pki.server);
+            let log = Log {
+                heads: Arc::clone(&self.heads),
+                seen: Arc::clone(&self.seen),
+            };
+            tokio::spawn(serve_tls(far, cfg, log));
             return Ok(near);
         }
         tokio::spawn(async move {
@@ -175,17 +187,13 @@ impl Pki {
 /// characters: one holding `/`, `+` or `=`, as a `Basic` blob may, makes a head hyper refuses,
 /// a 502 for another reason), `/len/<n>` a body of `n` bytes `b`
 /// (RT-NET-09's response cap), anything else `ok`.
-async fn serve_tls(
-    far: DuplexStream,
-    cfg: Arc<rustls::ServerConfig>,
-    seen: Arc<Mutex<Vec<String>>>,
-) {
+async fn serve_tls(far: DuplexStream, cfg: Arc<rustls::ServerConfig>, log: Log) {
     let Ok(mut tls) = tokio_rustls::TlsAcceptor::from(cfg).accept(far).await else {
         return;
     };
     let mut buf = Vec::new();
-    while let Some(req) = read_request(&mut tls, &mut buf).await {
-        seen.lock().unwrap().push(req.clone());
+    while let Some(req) = read_request(&mut tls, &mut buf, &log.heads).await {
+        log.seen.lock().unwrap().push(req.clone());
         let path = req.split(' ').nth(1).unwrap_or("/");
         if path == "/echo-forms" {
             if echo_forms(&mut tls, &req).await.is_err() {
@@ -270,11 +278,30 @@ async fn echo_forms<S: AsyncWriteExt + Unpin>(tls: &mut S, req: &str) -> io::Res
     tls.flush().await
 }
 
-/// One request (head, and a `Content-Length` body) from `s`.
-async fn read_request<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>) -> Option<String> {
+/// What the TLS mock server records, shared with its [`Upstream`].
+struct Log {
+    /// Each request head, pushed as soon as it is whole.
+    heads: Arc<Mutex<Vec<String>>>,
+    /// Each complete request.
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+/// One request (head, and a `Content-Length` body) from `s`. Its head is pushed to `heads` as
+/// soon as it is whole, before any of the body is waited for.
+async fn read_request<S: AsyncRead + Unpin>(
+    s: &mut S,
+    buf: &mut Vec<u8>,
+    heads: &Mutex<Vec<String>>,
+) -> Option<String> {
+    let mut recorded = false;
     loop {
         if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buf[..end + 4]).to_ascii_lowercase();
+            let raw = String::from_utf8_lossy(&buf[..end + 4]);
+            if !recorded {
+                heads.lock().unwrap().push(raw.clone().into_owned());
+                recorded = true;
+            }
+            let head = raw.to_ascii_lowercase();
             let n = head
                 .lines()
                 .find_map(|l| l.strip_prefix("content-length: "))
@@ -493,6 +520,7 @@ pub fn fake_egress_owned(dir: &Path, owner: u32) -> Arc<FakeEgress> {
         resolver: Arc::new(Names::default()),
         dialer: Arc::new(Upstream {
             dials: Mutex::default(),
+            heads: Arc::default(),
             seen: Arc::default(),
             pki,
         }),

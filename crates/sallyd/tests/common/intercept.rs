@@ -33,21 +33,38 @@ pub(crate) fn test_ca(lx: &Lx) -> CertificateDer<'static> {
 /// `CONNECT host:443` over `net.sock`; the stream after the `200`. The socket directory's path is
 /// longer than `sun_path` allows, so the connect goes through an open descriptor of it.
 pub(crate) async fn connect(sock: &Path, host: &str) -> UnixStream {
+    connect_as(sock, host, "connect").await
+}
+
+/// [`connect`], with `who` leading each failure message (`control` for a control's tunnel).
+pub(crate) async fn connect_as(sock: &Path, host: &str, who: &str) -> UnixStream {
     use std::os::fd::AsRawFd;
-    let dir = std::fs::File::open(sock.parent().unwrap()).unwrap();
+    let parent = sock
+        .parent()
+        .unwrap_or_else(|| panic!("{who}: {} has no folder", sock.display()));
+    let dir = std::fs::File::open(parent)
+        .unwrap_or_else(|e| panic!("{who}: the socket folder does not open: {e}"));
     let short = format!("/proc/self/fd/{}/net.sock", dir.as_raw_fd());
-    let mut s = UnixStream::connect(short).await.unwrap();
+    let mut s = UnixStream::connect(short)
+        .await
+        .unwrap_or_else(|e| panic!("{who}: net.sock does not accept: {e}"));
     drop(dir);
     let req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
-    s.write_all(req.as_bytes()).await.unwrap();
+    s.write_all(req.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("{who}: the CONNECT is not sent: {e}"));
     let mut head = Vec::new();
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        assert_eq!(s.read(&mut b).await.unwrap(), 1, "closed: {head:?}");
+        let n = s
+            .read(&mut b)
+            .await
+            .unwrap_or_else(|e| panic!("{who}: the CONNECT's reply is not read: {e}"));
+        assert_eq!(n, 1, "{who}: closed: {head:?}");
         head.push(b[0]);
     }
     let head = String::from_utf8_lossy(&head);
-    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(head.starts_with("HTTP/1.1 200 "), "{who}: {head}");
     s
 }
 
