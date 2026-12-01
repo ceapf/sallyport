@@ -156,12 +156,13 @@ fn upstream_root_and_server(name: &str) -> (Roots, Arc<rustls::ServerConfig>) {
     (roots, Arc::new(server))
 }
 
-/// Whether a TLS handshake for `name` completes between `client` and `server`.
-async fn handshakes(
+/// A TLS handshake for `name` between `client` and `server`: `Ok` when it completes, else the
+/// client's rustls error.
+async fn handshake(
     client: Arc<ClientConfig>,
     server: Arc<rustls::ServerConfig>,
     name: &str,
-) -> bool {
+) -> Result<(), rustls::Error> {
     let (c, s) = tokio::io::duplex(64 * 1024);
     let accept = tokio::spawn(async move {
         tokio_rustls::TlsAcceptor::from(server)
@@ -171,12 +172,18 @@ async fn handshakes(
     });
     let name = rustls::pki_types::ServerName::try_from(name.to_owned()).unwrap();
     let connect = tokio_rustls::TlsConnector::from(client).connect(name, c);
-    let ok = tokio::time::timeout(Duration::from_secs(10), connect)
+    let out = tokio::time::timeout(Duration::from_secs(10), connect)
         .await
-        .expect("the handshake ends")
-        .is_ok();
+        .expect("the handshake ends");
     let _ = tokio::time::timeout(Duration::from_secs(10), accept).await;
-    ok
+    match out {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            .cloned()
+            .unwrap_or_else(|| panic!("not a rustls error: {e}"))),
+    }
 }
 
 /// The client a leaf host is reached with trusts the session CA and nothing else: a leaf an
@@ -193,21 +200,26 @@ async fn a_leaf_hosts_client_refuses_a_leaf_an_upstream_root_signed() {
     let t = ClientTls::of(Some(&i), None).unwrap().unwrap();
     let session_server = i.server("a.mock.test").unwrap();
 
-    assert!(
-        handshakes(t.choose("a.mock.test"), session_server, "a.mock.test").await,
+    assert_eq!(
+        handshake(t.choose("a.mock.test"), session_server, "a.mock.test").await,
+        Ok(()),
         "control: the session's own leaf verifies"
     );
-    assert!(
-        handshakes(
+    assert_eq!(
+        handshake(
             t.choose("c.mock.test"),
             Arc::clone(&upstream_server),
             "a.mock.test"
         )
         .await,
+        Ok(()),
         "control: the upstream root verifies its leaf"
     );
-    assert!(
-        !handshakes(t.choose("a.mock.test"), upstream_server, "a.mock.test").await,
+    assert_eq!(
+        handshake(t.choose("a.mock.test"), upstream_server, "a.mock.test").await,
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer
+        )),
         "a leaf host's client must not trust the upstream roots"
     );
 }

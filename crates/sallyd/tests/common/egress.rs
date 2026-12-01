@@ -167,8 +167,9 @@ impl Pki {
 /// The TLS mock HTTP server: one request at a time; `/echo-headers` returns the request it got
 /// as its body and the request's `Authorization` value in an `X-Echo-Authorization` header
 /// (RT-SEC-06), `/redirect` a 302 to `https://mock2.test/echo-headers`, `/echo-gzip` a
-/// gzip-encoded body, `/echo-delta` a `226 IM Used` and `/echo-im` a `200` with `IM: gzip`
-/// (body `DELTA`, RT-SEC-06b), `/echo-forms` the encodings of `GIT_TOKEN` chunked ([`echo_forms`],
+/// gzip-encoded body, `/echo-delta` a `226 IM Used` without an `IM` header and `/echo-im` a
+/// `200` with `IM: gzip` (each body `DELTA`, RT-SEC-06b: one route per half of the check),
+/// `/echo-forms` the encodings of `GIT_TOKEN` chunked ([`echo_forms`],
 /// RT-SEC-12), `/echo-name` the last word of the request's `Authorization` value in a response
 /// header's name (`X-<word>: 1`, body `NAMED`; RT-SEC-06; only for a credential of HTTP token
 /// characters: one holding `/`, `+` or `=`, as a `Basic` blob may, makes a head hyper refuses,
@@ -209,7 +210,7 @@ async fn serve_tls(
                 "Content-Encoding: gzip\r\n".into(),
                 "GZIPPED".into(),
             ),
-            "/echo-delta" => ("226 IM Used", "IM: gzip\r\n".into(), "DELTA".into()),
+            "/echo-delta" => ("226 IM Used", String::new(), "DELTA".into()),
             "/echo-im" => ("200 OK", "IM: gzip\r\n".into(), "DELTA".into()),
             "/echo-name" => {
                 let token = authorization(&req)
