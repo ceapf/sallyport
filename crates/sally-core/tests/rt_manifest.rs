@@ -2272,6 +2272,51 @@ fn refused_naming(f: &Fixture, host: &str, mode: &str, named: &str) {
     }
 }
 
+/// RT-FS-19: a denylist whose link scan could not be completed fails closed. A manifest with a
+/// mount is refused `denylist-incomplete` at `filesystem` when the scan passes its entry budget,
+/// when `$PATH` names more folders than become rules, and when a scanned folder can be entered
+/// but not listed. Control: after each cause is taken away, the same manifest loads.
+#[test]
+fn rt_fs_19_an_incomplete_denylist_refuses_a_mount() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new();
+    let body = mount("~/code/myproject", "rw");
+    twin_ok(&f, &body);
+    let refused = |f: &Fixture, why: &str| {
+        let r = f.load(&body);
+        assert_rejects(&r, "filesystem", Code::DenylistIncomplete);
+        let msg = rendered(&r).join("\n");
+        assert!(msg.contains(why), "{msg}");
+    };
+    // Past the entry budget (the scan reads `~/.cache` to depth 2).
+    let many = f.home().join(".cache/many");
+    std::fs::create_dir_all(&many).unwrap();
+    for n in 0..65_536 {
+        std::fs::File::create(many.join(n.to_string())).unwrap();
+    }
+    refused(&f, "passed the budget of 65536 entries");
+    std::fs::remove_dir_all(&many).unwrap();
+    twin_ok(&f, &body);
+    // Past the `$PATH` bound.
+    f.env.env_dirs = (0..=256)
+        .map(|n| EnvDir {
+            path: f.root.join(format!("p{n}")),
+            var: "PATH",
+        })
+        .collect();
+    refused(&f, "$PATH names more than 256 folders");
+    f.env.env_dirs.pop();
+    twin_ok(&f, &body);
+    f.env.env_dirs.clear();
+    // A scanned folder that can be entered but not listed.
+    let shut = f.home().join(".cache/shut");
+    std::fs::create_dir_all(&shut).unwrap();
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o111)).unwrap();
+    refused(&f, "could not be read for links out of protected folders");
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+    twin_ok(&f, &body);
+}
+
 /// A symlink inside a protected folder makes its target part of what the host runs or loads:
 /// mounting the target's folder is refused, naming the link (MANIFEST_SPEC §2). Control: the
 /// same mount is accepted before the link exists, by the same validator.
