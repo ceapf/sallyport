@@ -178,7 +178,8 @@ impl Limits {
     }
 
     /// A session's limits: the documented ones with its connection cap and its own body caps
-    /// `(max_request, max_response)` (`network.max_request_bytes`, `max_response_bytes`).
+    /// `(max_request, max_response)` (`network.max_request_bytes`, `max_response_bytes`;
+    /// RT-NET-09's body-cap leg).
     #[must_use]
     pub fn of_session(max_connections: usize, body_caps: (u64, u64)) -> Self {
         Self {

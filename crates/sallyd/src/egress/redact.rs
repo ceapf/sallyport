@@ -709,7 +709,7 @@ fn redacted_value(line: &[u8], first: u64, lead: usize) -> Result<HeaderValue, E
 }
 
 /// Whether a form occurs in `line`, ignoring ASCII case, starting within its first `lead`
-/// bytes (the name and the separator).
+/// bytes (the name and the separator). Held through a session by RT-SEC-06's header-name leg.
 fn in_lead_any_case(r: &Redaction, line: &[u8], lead: usize) -> bool {
     r.forms.secrets().flat_map(|(_, list)| list).any(|form| {
         let needle = form.expose().as_bytes();
