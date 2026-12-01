@@ -14,8 +14,8 @@ line per fact, with where it was found. Check a note again before relying on it 
   '{{.State.CgroupPath}}'`. (6c-2, AG-09) The `libpod-<id>.scope` itself also reads the
   container's limit for `memory.max` on Podman 4.9.3 rootless with crun (the development host and
   the GitHub Ubuntu runner, Nov 2026, #372), not the host default; `pids.max` and
-  `memory.swap.max` at the scope were not re-read. Per level: depth 0 (the scope) and depth 1
-  (`container`) both read 64 MiB under `runtime.memory` 64 MiB, and the scope counts most of the
+  `memory.swap.max` at the scope were not re-read. Per level: depth 0 (`container`) and depth 1
+  (the scope) both read 64 MiB under `runtime.memory` 64 MiB, and the scope counts most of the
   `memory.events` `max` events (CI 29020 against 6 in the leaf; locally about 289000 against 15).
   RT-AG-09's both-limits leg asserts the scope's 64 MiB.
 - RT-AG-09's both-limits leg (`runtime.memory` 64 MiB, `runtime.pids` 64, each shell holding
@@ -359,7 +359,8 @@ line per fact, with where it was found. Check a note again before relying on it 
 - `/proc/net/fib_trie` lists each IPv4 address as a `|-- <ip>` leaf followed by `/<len> <scope>
   <type>` lines; an address the host owns has `/32 host LOCAL`. The leaf `127.0.0.0` (of
   127.0.0.0/8) carries `/8 host LOCAL` (the loopback route), `127.0.0.1` its own `/32 host
-  LOCAL`; broadcast leaves are `/32 link BROADCAST`. The table appears twice (`Main:` and `Local:`). About 1.3 KiB on WSL2.
+  LOCAL`; broadcast leaves are `/32 link BROADCAST`. The table appears twice (`Main:` and
+  `Local:`). About 1.3 KiB on WSL2.
 - `/proc/net/if_inet6`: one line per IPv6 address, 32 hex digits then index, prefix length,
   scope, flags and the interface name. Absent when IPv6 is disabled. (Task 8, `egress/hostaddrs.rs`)
 - Seen on WSL2 (kernel 6.18): `fib_trie` holds only table headers, `+-- <ip>/<len> <n> <n> <n>`

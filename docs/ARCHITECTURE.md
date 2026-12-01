@@ -605,14 +605,15 @@ or not one of its candidates) runs, and a warning line says why. The setting com
 `config.toml` under `$XDG_CONFIG_HOME/sallyport/`, which is `sallyd`'s own configuration and a
 trusted input. Whoever sets `sallyd`'s environment can still pick a podman that way; the
 warning line is how that shows.
-After the version probes, `sallyd` reads the graph root and run root hermetic podman reports,
-through the same bounded podman command function, and parses them strictly; a failed read stops
-startup, and the `podman resolved` line gains `graph_root` and `run_root`. Both join the
-daemon's mount denylist (the CLI keeps the two defaults). Unless the graph root lies strictly
+After the version probes, `sallyd` reads the graph root and run root that hermetic podman
+reports, through the same bounded podman command function, and parses them strictly; a failed
+read stops startup, and the `podman resolved` line gains `graph_root` and `run_root`. Both join
+the daemon's mount denylist (the CLI keeps the two defaults). Unless the graph root lies strictly
 inside podman's `XDG_DATA_HOME` and the run root strictly inside its `XDG_RUNTIME_DIR` (resolved,
 compared by components), `sallyd` runs with an error line and every launch is refused
 `storage-root` (RT-SUP-06). The OCI verifier holds each container's directories to exactly those
-roots (field `storage`).
+roots (field `storage`). Other image stores a configuration can name, and the volume path,
+are not read (#369).
 Every podman command is killed after 120 s. A successful command's stdout over its caller's
 bound (64 KiB unless the caller sets one) is refused, never cut (#173); a failed command's
 stderr is held whole up to 64 KiB or withheld whole.
@@ -1265,22 +1266,22 @@ confirmed gone, whether its session started or not, also leaves the session list
 stop-failed. It keeps its claims and its disk watchdog until a later stop succeeds. A stop that
 cannot confirm its container gone writes one `sandbox.stop_failed` (writers: the supervisor, a
 discard, and both loops that stop a container nobody holds: a launch nobody received, a dropped
-handle), and only while the strict
-existence probe answers present or unknown, never absent; `sandbox.stop` is written once per
-stop, when it is confirmed (RT-AUD-03). The supervisor then retries by itself, with no request,
-pausing 2 s, then longer up to 60 s, the last pause repeating; the loops for containers nobody
-holds pause the same way. Attempts are never capped. Their oplog warnings are bounded: a
-stop's failed attempts, counted over all its rounds, are logged up to the tenth, then only at
-each doubling of the count (20, 40, 80 and so on), each line carrying the count so far; a
-supervisor round writes its line only with a logged attempt, and the loops log "container stop
-failed" under the same rule. A started container always has an owner: a launch result sent but
-never received, or a handle dropped without a confirmed stop, is stopped by a launcher task
-until it is confirmed gone, its claims and slot held meanwhile (RT-AG-08b). At shutdown, which
-stops every session at once, it makes `sallyd` exit non-zero; the shutdown error (from
-`Launcher::unconfirmed_containers`) names the sessions, the failed launches and the launches nobody
-holds whose containers are not confirmed gone. A launch that
-failed was never registered as a session (a harness launch's session was, but not the harness),
-so nothing lists it stop-failed and no disk watchdog watches its container. Its cleanup is
+handle), and only while the strict existence probe answers present or unknown, never absent;
+`sandbox.stop` is written once per stop, when it is confirmed (RT-AUD-03). The supervisor then
+retries by itself, with no request, pausing 2 s, then longer up to 60 s, the last pause
+repeating; the loops for containers nobody holds pause the same way. Attempts are never
+capped. Their oplog warnings are bounded: a stop's failed attempts, counted over all its
+rounds, are logged up to the tenth, then only at each doubling of the count (20, 40, 80 and so
+on), each line carrying the count so far; a supervisor round writes its line only with a logged
+attempt, and the loops log "container stop failed" under the same rule. A started container
+always has an owner: a launch result sent but never received, or a handle dropped without a
+confirmed stop, is stopped by a launcher task until it is confirmed gone, its claims and slot
+held meanwhile (RT-AG-08b). At shutdown, which stops every session at once, it makes `sallyd`
+exit non-zero; the shutdown error (from
+`Launcher::unconfirmed_containers`) names the sessions, the failed launches and the launches
+nobody holds whose containers are not confirmed gone. A launch that failed was never registered
+as a session (a harness launch's session was, but not the harness), so nothing lists it
+stop-failed and no disk watchdog watches its container. Its cleanup is
 retried in its own task, backed off and capped (ten tries): the launch's claims are released when
 the cleanup finishes. After `sandbox.cleanup_abandoned` a workspace launch's claims are held until
 `sallyd` exits, so no periodic sweep takes its container; a harness launch's claim goes when its
@@ -1857,11 +1858,12 @@ sallyport/
     drops a running call). The session's stop withdraws every pending prompt, and every decision
     in flight as above, before its `session.stop`, and from then on no call queues
     (`approval.deny session-stopping`). A wait dropped by teardown leaves the queue at once with
-    no entry; since the stop withdraws first, that is only a crash's path. Only live calls (begun, not yet ended)
-    keep a withdraw, so the harness cannot grow that state. Decisions of a session run one at
-    a time; one that has taken its prompt finishes in its own task, so a dropped caller loses no
-    entry. A `deny_all_session` latches first, then writes its entry and denies every other
-    shown prompt (maintainer's Task 11 audit): if that write fails, the latch stays and the
+    no entry; since the stop withdraws first, that is only a crash's path. Only live calls
+    (begun, not yet ended) keep a withdraw, so the harness cannot grow that state. Decisions of
+    a session run one at a time; one that has taken its prompt finishes in its own task, so a
+    dropped caller loses no entry. A `deny_all_session` latches first, then writes its entry
+    and denies every other shown prompt (maintainer's Task 11 audit): if that write fails, the
+    latch stays and the
     client is told `audit-failed`. A panic under the queue's
     lock latches the session. A panic anywhere in a call, its prepare and gate half included,
     is reported as a session crash (`session.crash`) and the session is taken down, as for any
