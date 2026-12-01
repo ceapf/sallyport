@@ -400,7 +400,8 @@ fn verify_reports_a_good_log_and_names_a_bad_one() {
     assert!(err.contains("seq 2"), "{err}");
 }
 
-/// A log with no entries is not verified unless `allow_empty`; a log with one is, either way.
+/// A log with no entries is not verified unless `allow_empty`; a log with one and its head is,
+/// either way.
 #[test]
 fn verify_of_a_log_with_no_entries_needs_allow_empty() {
     let s = Scratch::new("verify-empty");
@@ -425,6 +426,38 @@ fn verify_of_a_log_with_no_entries_needs_allow_empty() {
         out,
         "ok: 1 entries in 1 file(s), last seq 1, head current\n"
     );
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), true, o));
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(
+        out,
+        "ok: 1 entries in 1 file(s), last seq 1, head current\n"
+    );
+}
+
+/// One entry and no head (a crash before the first head write, or a log cut to its first entry
+/// and its head removed) is not verified unless `allow_empty`, and the message names the crash.
+#[test]
+fn verify_of_a_lone_entry_without_a_head_needs_allow_empty() {
+    let s = Scratch::new("verify-headless");
+    s.log(1, "x");
+    std::fs::remove_file(s.audit().join("audit.head")).unwrap();
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), false, o));
+    assert_eq!((code, out.as_str()), (EXIT_REFUSED, ""));
+    assert!(err.contains("one entry and no head"), "{err}");
+    assert!(
+        err.contains("a crash between the first entry and its head"),
+        "{err}"
+    );
+    assert!(err.contains("--allow-empty"), "{err}");
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), true, o));
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(out, "ok: 1 entries in 1 file(s), last seq 1, head absent\n");
+    // Two entries and no head stay a chain error, flag or not.
+    s.log(1, "y");
+    std::fs::remove_file(s.audit().join("audit.head")).unwrap();
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), true, o));
+    assert_eq!((code, out.as_str()), (EXIT_REFUSED, ""));
+    assert!(err.contains("audit.head is missing"), "{err}");
 }
 
 /// A log that cannot be read is exit 2, not a verdict.

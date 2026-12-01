@@ -143,29 +143,27 @@ pub fn manifest_summary(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
 }
 
 /// `sally audit verify`: 0 verified; 1 the log failed verification (the first
-/// bad `seq` is named), or holds no entries and `allow_empty` is false (RT-AUD-01: removing
-/// every file of the log and its head leaves a chain with nothing to break); 2 the log could
+/// bad `seq` is named), or holds no entry a head confirms and `allow_empty` is false
+/// (RT-AUD-01: removing every file of the log and its head leaves a chain with nothing to
+/// break, and so does cutting it to its first entry and removing the head); 2 the log could
 /// not be read (a missing directory, a file that cannot be opened, or one replaced by a
 /// directory or symlink). Scripts treat any non-zero as not verified.
 pub fn audit_verify(dir: &Path, allow_empty: bool, o: &mut Out<'_>) -> u8 {
     match verify(dir) {
-        Ok(r) if r.entries == 0 && !allow_empty => {
-            let why = if r.torn_tail {
-                "only an unterminated first line (a crash during the first write?)"
-            } else {
-                "no entries, so its files and head may have been removed"
-            };
-            let _ = writeln!(
-                o.err,
-                "sally: the audit log holds {why}; --allow-empty accepts a log nothing has been \
-                 written to yet"
-            );
-            EXIT_REFUSED
-        }
-        Ok(r) => {
-            let _ = writeln!(o.out, "{}", report(&r));
-            EXIT_OK
-        }
+        Ok(r) => match unconfirmed(&r).filter(|_| !allow_empty) {
+            Some(why) => {
+                let _ = writeln!(
+                    o.err,
+                    "sally: the audit log holds {why}; --allow-empty accepts a log nothing has \
+                     been written to yet, or whose first write did not finish"
+                );
+                EXIT_REFUSED
+            }
+            None => {
+                let _ = writeln!(o.out, "{}", report(&r));
+                EXIT_OK
+            }
+        },
         Err(e) => {
             let _ = writeln!(o.err, "sally: {}", clean::line(&e.to_string()).text);
             if e.kind == VerifyErrorKind::Unreadable {
@@ -174,6 +172,23 @@ pub fn audit_verify(dir: &Path, allow_empty: bool, o: &mut Out<'_>) -> u8 {
                 EXIT_REFUSED
             }
         }
+    }
+}
+
+/// Why a log that verified holds no entry a head confirms, or `None` when it holds one: no
+/// entries at all, or one entry and no head. Both are what a first write cut short leaves, and
+/// what removing the files, or all but the first entry, and the head leaves.
+fn unconfirmed(r: &VerifyReport) -> Option<&'static str> {
+    match (r.entries, r.head) {
+        (0, _) if r.torn_tail => {
+            Some("only an unterminated first line (a crash during the first write?)")
+        }
+        (0, _) => Some("no entries, so its files and head may have been removed"),
+        (1, HeadStatus::Absent) => Some(
+            "one entry and no head (a crash between the first entry and its head?), so it may \
+             have been cut to its first entry and its head removed",
+        ),
+        _ => None,
     }
 }
 
