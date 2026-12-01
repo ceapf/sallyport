@@ -100,6 +100,37 @@ fn listen(tag: &str) -> (UnixListener, PathBuf) {
     (UnixListener::bind(&path).unwrap(), path)
 }
 
+/// The CLI's own peer check, through a real socket: a client that expects another UID than the
+/// listener's (this test's own) is refused before it exists, so it sends nothing; the server
+/// sees the connection end with no byte. Control: the same listener, expected as this user's,
+/// is spoken to.
+#[test]
+fn a_socket_of_another_uid_is_refused_before_a_byte_is_sent() {
+    let me = rustix::process::getuid().as_raw();
+    let (listener, path) = listen("peer");
+    let refused = Client::connect_as(&path, me.wrapping_add(1));
+    assert!(
+        matches!(refused, Err(Error::Owner { owner: Some(o) }) if o == me),
+        "{:?}",
+        refused.err()
+    );
+    let (mut server, _) = listener.accept().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut got = Vec::new();
+    server.read_to_end(&mut got).unwrap();
+    assert!(got.is_empty(), "sent {got:?}");
+    // Control: this user's socket is spoken to.
+    let mut c = Client::connect_as(&path, me).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    let _ = std::fs::remove_file(&path);
+    c.send("m", json!({})).unwrap();
+    let mut line = String::new();
+    BufReader::new(&mut server).read_line(&mut line).unwrap();
+    assert!(line.contains("\"method\":\"m\""), "{line}");
+}
+
 #[test]
 fn dropping_a_client_closes_its_connection() {
     let (listener, path) = listen("drop");
@@ -163,6 +194,55 @@ fn a_client_that_takes_nothing_stops_reading() {
         server.write_all(&frame).is_err(),
         "the connection is shut down"
     );
+}
+
+/// Endless one-line notes, one byte per read, counting the lines handed out.
+struct Endless {
+    at: usize,
+    lines: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::io::Read for Endless {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        const LINE: &[u8] = b"{\"method\":\"n\"}\n";
+        let (Some(b), Some(out)) = (LINE.get(self.at % LINE.len()), buf.first_mut()) else {
+            return Ok(0);
+        };
+        *out = *b;
+        self.at += 1;
+        if *b == b'\n' {
+            self.lines.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(1)
+    }
+}
+
+/// While a question of `sally approve` is open the client takes no frame, so the frames it
+/// holds are the reader's queue and the one in its hand: nine (`FRAME_QUEUE` 8, plus one), the
+/// number the architecture and the threat model give. The reader then reads no further frame.
+#[test]
+fn while_nothing_is_taken_the_client_holds_nine_frames() {
+    let lines = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let source = Endless {
+        at: 0,
+        lines: Arc::clone(&lines),
+    };
+    let (tx, rx) = mpsc::sync_channel(FRAME_QUEUE);
+    let t = std::thread::spawn(move || read_frames(BufReader::with_capacity(1, source), &tx));
+    let read = || lines.load(std::sync::atomic::Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    let mut last = (read(), std::time::Instant::now());
+    while last.1.elapsed() < Duration::from_millis(300) {
+        assert!(start.elapsed() < Duration::from_secs(5), "never stopped");
+        std::thread::sleep(Duration::from_millis(10));
+        if read() != last.0 {
+            last = (read(), std::time::Instant::now());
+        }
+    }
+    assert_eq!(last.0, FRAME_QUEUE + 1);
+    assert_eq!(last.0, 9, "the documents' count");
+    drop(rx);
+    t.join().unwrap();
 }
 
 /// The reader returns once the client is gone, even with frames still to read.
