@@ -402,7 +402,7 @@ G4 Run attacker code outside any sandbox
 │                                                    the folders `sallyd` held at its start (the
 │                                                    running file's, the chain's real folders), are
 │                                                    denylist rules naming the setting → RT-FS-05
-│                                                    (`rt_fs_05_the_daemon_refuses_a_mount_of_the_folder_of_the_runtime_it_runs`,
+│                                                    (its daemon leg, `rt_fs_05_the_daemon_refuses_…`,
 │                                                    plus the unit tests). The rule follows the binary
 │                                                    `sallyd` runs, not only the link as it reads at
 │                                                    each validation, and holds until `sallyd`
