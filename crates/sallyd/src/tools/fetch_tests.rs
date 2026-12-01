@@ -109,6 +109,7 @@ fn every_header_the_proxy_drops_and_the_grant_headers_are_refused_in_any_case() 
         "Range",
         "If-Range",
         "Request-Range",
+        "A-IM",
         "Proxy-Authorization",
         "proxy-anything",
         "HTTP2-Settings",
