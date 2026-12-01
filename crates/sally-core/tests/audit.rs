@@ -205,6 +205,20 @@ fn each_field_rule_refuses_a_correctly_hashed_line() {
             resealed(|e| e.args = json!({ "truncated": false, "bytes": 1 }), true),
             Err(ArgsHashMismatch),
         ),
+        // Args that only look like the marker: a third key, or a size that is not a count.
+        (
+            "marker with a third key",
+            resealed(
+                |e| e.args = json!({ "truncated": true, "bytes": 1, "x": 0 }),
+                true,
+            ),
+            Err(ArgsHashMismatch),
+        ),
+        (
+            "marker with a size that is not a count",
+            resealed(|e| e.args = json!({ "truncated": true, "bytes": -1 }), true),
+            Err(ArgsHashMismatch),
+        ),
     ];
     for (what, line, want) in cases {
         assert_eq!(parse_line(&line).map(|_| ()), want, "{what}");
@@ -668,6 +682,27 @@ fn oversized_args_are_replaced_by_a_marker_and_a_hash_of_the_full_value() {
     assert_eq!(v["args"]["fitted"]["sha256"], sha256_hex(full.as_bytes()));
     let stored = serde_json::to_string(&v["args"]).unwrap();
     assert_eq!(v["args_sha256"], sha256_hex(stored.as_bytes()));
+    verify(&s.dir()).unwrap();
+}
+
+/// Oversized args that cannot be fitted (not an object) are stored as the whole-args marker,
+/// and `args_sha256` keeps the hash of the full args, not of the marker. The verifier knows
+/// the marker and skips the args hash for it alone, so the log still verifies.
+#[test]
+fn args_that_cannot_be_fitted_are_the_whole_marker_and_still_verify() {
+    let s = Scratch::new("whole");
+    let clock = TestClock::at(JAN);
+    let mut w = open(&s, &clock);
+    let big = json!(["y".repeat(MAX_ARGS_BYTES * 2)]);
+    w.append(note("tool.executed").args(big.clone()), AuditLevel::Full)
+        .unwrap();
+    drop(w);
+    let l = lines(&s.dir().join("audit-202601.jsonl"));
+    let v: serde_json::Value = serde_json::from_str(&l[0]).unwrap();
+    let full = serde_json::to_string(&big).unwrap();
+    assert_eq!(v["args"], json!({ "truncated": true, "bytes": full.len() }));
+    assert_eq!(v["args_sha256"], sha256_hex(full.as_bytes()));
+    assert!(parse_line(l[0].as_bytes()).is_ok());
     verify(&s.dir()).unwrap();
 }
 
