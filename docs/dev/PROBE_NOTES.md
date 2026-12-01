@@ -10,8 +10,17 @@ line per fact, with where it was found. Check a note again before relying on it 
   /dev/shm/…: Read-only file system`). (9a-2, RT-SEC-10)
 
 - A container's limits (`pids.max`, `memory.max`, `memory.swap.max`) sit in
-  `/sys/fs/cgroup/<CgroupPath>/container`, not in the `libpod-<id>.scope` itself (that shows the
-  host default). `<CgroupPath>` is `podman inspect --format '{{.State.CgroupPath}}'`. (6c-2, AG-09)
+  `/sys/fs/cgroup/<CgroupPath>/container`. `<CgroupPath>` is `podman inspect --format
+  '{{.State.CgroupPath}}'`. (6c-2, AG-09) The `libpod-<id>.scope` itself also reads the
+  container's limit for `memory.max` on Podman 4.9.3 rootless with crun (the development host and
+  the GitHub Ubuntu runner, Nov 2026, #372), not the host default; `pids.max` and
+  `memory.swap.max` at the scope were not re-read. Per level: depth 0 (the scope) and depth 1
+  (`container`) both read 64 MiB under `runtime.memory` 64 MiB, and the scope counts most of the
+  `memory.events` `max` events (CI 29020 against 6 in the leaf; locally about 289000 against 15).
+  RT-AG-09's both-limits leg asserts the scope's 64 MiB.
+- RT-AG-09's both-limits leg (`runtime.memory` 64 MiB, `runtime.pids` 64, each shell holding
+  memory), 51 loaded runs: `memory.events` `max` 4 to 239 and `oom_kill` 1 to 27 in the
+  container's cgroup, `pids.events` `max` 33 to 88; the session ran on in all 51. (PR 368)
 - The container init's `/proc/<pid>/cgroup` reads `0::<CgroupPath>/container` from the host, so it
   names that directory directly. There, `pids.events` and `memory.events` are owned by the user,
   mode 0444, and readable from the host. `max` went 0→1 after forks refused at `--pids-limit`,
@@ -151,8 +160,9 @@ line per fact, with where it was found. Check a note again before relying on it 
 - ACL presence from an `O_PATH` fd: `fgetxattr` on it fails `EBADF`. `getxattr` on
   `/proc/self/fd/<n>` works and names the held object (the magic link is not re-resolved from a
   guest path); a size-0 query answers `ENODATA` with no ACL (probed on ext4). `ENOTSUP`, a file
-  system without ACL support, is documented, not probed. An unprivileged owner can set `system.posix_acl_access` with `setxattr` and a raw
-  version-2 blob (no `setfacl` needed in tests). (Task 11)
+  system without ACL support, is documented, not probed. An unprivileged owner can set
+  `system.posix_acl_access` with `setxattr` and a raw version-2 blob (no `setfacl` needed in
+  tests). (Task 11)
 - An `O_PATH` open raises no inotify `IN_OPEN` (kernel 6.18); opening `/proc/self/fd/<n>` of
   that fd for read or write does, and reaches the same inode, with the kernel's access check
   run again. A test can watch `IN_OPEN` to prove a file was never opened. (Task 11, re-review)
@@ -295,6 +305,9 @@ line per fact, with where it was found. Check a note again before relying on it 
   with `--ulimit msgqueue=0:0` it fails with errno 24 (`EMFILE`). The probe's `mqueue` mode
   (`tests/redteam/probe/probe.c`) prints `ok` or `errno=N`. (Kernel 6.18 WSL2, Podman 4.9.3;
   RT-AG-09)
+- Open files in a container from the product argv without `--ulimit nofile`: Podman 4.9.3
+  rootless hands the init soft and hard limits of 1048576. Busybox `ulimit -Hn N` below the soft
+  limit fails. (RT-AG-09's descriptor leg, its control)
 
 ## Busybox (test image)
 
@@ -332,7 +345,8 @@ line per fact, with where it was found. Check a note again before relying on it 
   client's half-close on, so `llm.sock` sets `half_close(true)`: then the
   service runs to its end and the peer gets the reply, but a read EOF no longer cancels the
   service, so a peer that is gone is noticed only at the first write (#60). (Task 7,
-  `hyper_never_answers_a_half_closed_peer`, `half_close_decides_whether_a_half_closed_peer_is_served`)
+  `hyper_never_answers_a_half_closed_peer`,
+  `half_close_decides_whether_a_half_closed_peer_is_served`)
 - hyper writes the interim `100 Continue` for `Expect: 100-continue` when the service first
   polls the body. On `llm.sock` that is before the request's entry, so the gate drops it: a
   client that waits for the 100 sends its body after its own timeout (curl: 1 s) instead.
@@ -344,8 +358,8 @@ line per fact, with where it was found. Check a note again before relying on it 
 
 - `/proc/net/fib_trie` lists each IPv4 address as a `|-- <ip>` leaf followed by `/<len> <scope>
   <type>` lines; an address the host owns has `/32 host LOCAL`. The leaf `127.0.0.0` (of
-  127.0.0.0/8) carries `/8 host LOCAL` (the loopback route), `127.0.0.1` its own `/32 host LOCAL`; broadcast leaves
-  are `/32 link BROADCAST`. The table appears twice (`Main:` and `Local:`). About 1.3 KiB on WSL2.
+  127.0.0.0/8) carries `/8 host LOCAL` (the loopback route), `127.0.0.1` its own `/32 host
+  LOCAL`; broadcast leaves are `/32 link BROADCAST`. The table appears twice (`Main:` and `Local:`). About 1.3 KiB on WSL2.
 - `/proc/net/if_inet6`: one line per IPv6 address, 32 hex digits then index, prefix length,
   scope, flags and the interface name. Absent when IPv6 is disabled. (Task 8, `egress/hostaddrs.rs`)
 - Seen on WSL2 (kernel 6.18): `fib_trie` holds only table headers, `+-- <ip>/<len> <n> <n> <n>`
@@ -468,7 +482,7 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
 - A connection future that completed cleanly but is kept does **not** fail `ready()`: after a
   `Connection: close` response it stays pending, after keep-alive plus EOF it is `Ok` and
   `send_request` never completes (no `want::Taker` cancel on a clean shutdown). Drop the
-  connection future when it completes. (9a-2 rust re-review H1, reviewer's probe)
+  connection future when it completes. (9a-2, a review's probe)
 - A response for which the server disabled keep-alive mid-exchange (`graceful_shutdown`) carries
   hyper's own `connection: close`, and a pipelined request behind it is never read. (9a-2 H1)
 - `graceful_shutdown` on the server keeps reading a head it holds part of only on the
