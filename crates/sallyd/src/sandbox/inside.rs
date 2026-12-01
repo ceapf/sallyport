@@ -1,4 +1,4 @@
-//! The post-init mount check (AMENDMENTS-02 B4). After `podman init` the runtime has built the
+//! The post-init mount check (RT-FS-26). After `podman init` the runtime has built the
 //! container's mounts but has not started its process. From the host, `/proc/<init-pid>/root`
 //! shows that mount namespace; every bind-mounted pin (mount roots, `.git` parent self-binds,
 //! `.git` pointer files, the model blob) must show the pinned `st_dev:st_ino` at its guest path.
@@ -6,9 +6,11 @@
 //! race): the launcher removes the container and audits `sandbox.mount_mismatch`.
 //!
 //! Overlay lower layers cannot be compared this way (an overlay reports its own device); they are
-//! re-checked on the host just before `podman create` ([`super::LaunchScan::recheck_host`]), and
-//! the overlap rule keeps every other live sandbox from writing there. Blocking I/O. The
-//! launcher-level test is `a_mount_swapped_during_init_is_a_mismatch` in `tests/launch.rs`.
+//! re-checked on the host after `podman create`, just before `podman init`
+//! ([`super::LaunchScan::recheck_host`]), and the overlap rule keeps every other live sandbox
+//! from writing there. Blocking I/O. The launcher-level tests are RT-FS-26's: the workspace leg
+//! `rt_fs_26_a_mount_swapped_during_init_is_a_mismatch` in `tests/launch.rs`, and the socket
+//! directory and model blob legs in `tests/role_launch.rs`.
 
 use rustix::fd::AsFd;
 use rustix::fs::{Mode, OFlags, ResolveFlags};

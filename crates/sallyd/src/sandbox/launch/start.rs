@@ -10,10 +10,10 @@
 //!    gone whatever the walk found. Any failure refuses the launch;
 //! 3. `podman create` (the container name is recorded first, so a failed launch removes it even
 //!    when `create` printed no id), and its image id compared with the probe's;
-//! 4. re-check every pin on the host;
+//! 4. re-check every pin on the host (RT-FS-26);
 //! 5. `podman init` with Sallyport's empty mounts file ([`Podman::spec_args`]): the runtime builds
 //!    the mounts but runs nothing;
-//! 6. compare every bind pin inside the container's mount namespace (B4);
+//! 6. compare every bind pin inside the container's mount namespace (RT-FS-26);
 //! 7. the OCI config verifier (Task 14, RT-SUP-04), last before start, so the config read is the
 //!    one started;
 //! 8. `podman start` with the empty mounts file, then confirm after a short grace that the
@@ -60,7 +60,7 @@ use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
 
 /// What a launch pinned: re-checked on the host after `podman create`, and every bind pin
 /// compared inside the container after `init`. One list serves both, so no pin can be left out
-/// of either (AMENDMENTS-02 B4, extended to every role from a review).
+/// of either, for every role (RT-FS-26: a pin swapped between launch and run).
 pub(super) enum Recheck {
     /// The workspace's launch scan (mount roots, `.git` shields and their parents).
     Scan(LaunchScan, Arc<ValidatedManifest>),

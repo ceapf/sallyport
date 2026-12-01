@@ -148,19 +148,37 @@ fn a_retried_harness_stop_never_touches_the_next_harness() {
     });
 }
 
-/// Security review M2 (B4 for the harness and inference): the socket directory swapped after
-/// `create` is caught by the host re-check (`mount-changed`), swapped after that re-check but
-/// before `init` by the in-container check (`sandbox.mount_mismatch`). Each refusal frees the
-/// harness claim, and so does a directory check that fails (Rust review M3): the harness
-/// launches afterwards.
+/// RT-FS-26, the socket-directory legs (harness and inference): the socket directory swapped
+/// after `create` is caught by the host re-check (`mount-changed`), swapped after that re-check
+/// but before `init` by the in-container check (`sandbox.mount_mismatch`). Each refusal frees
+/// the harness claim, and so does a directory check that fails: the harness launches
+/// afterwards. Controls, first: through the same podman wrapper with nothing armed, the
+/// harness launches and the inference instance launches. The inference leg changes at the
+/// inference stage, where the socket directory's design may move.
 #[test]
-fn a_swapped_socket_directory_is_refused_for_the_harness_and_inference() {
+fn rt_fs_26_a_swapped_socket_directory_is_refused_for_the_harness_and_inference() {
     let (dir, _cleanup) = scratch("swap");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
         let v = x.f.load("");
         let ws = x.launch(&v, "swap").await.unwrap();
         let sock = ws.paths().harness_sockets();
+        let h = x
+            .launcher
+            .launch_harness(x.harness(&v, "swap"))
+            .await
+            .expect("control: the harness launch with nothing swapped succeeds");
+        x.launcher.stop_role(h).await.unwrap();
+        let i = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "swap-ictl"))
+            .await
+            .expect("control: the inference launch with nothing swapped succeeds");
+        x.launcher.stop_role(i).await.unwrap();
+        assert!(
+            !Path::new(&format!("{}.old", sock.display())).exists(),
+            "control: nothing swapped"
+        );
         let cases = [
             ("create", "sandbox.refuse", "mount-changed"),
             ("init", "sandbox.mount_mismatch", "mount-mismatch"),
@@ -243,15 +261,28 @@ fn a_retried_stop_after_a_failed_removal_writes_one_entry() {
     });
 }
 
-/// Re-review M1 (SI-6, B4 for the model): the model blob replaced by a copy of itself (same
+/// RT-FS-26, the model-blob leg (SI-6): the model blob replaced by a copy of itself (same
 /// bytes, another inode) after `create` is caught by the host re-check (`mount-changed`), and
 /// after that re-check but before `init` by the in-container check (`sandbox.mount_mismatch`).
-/// Either way the instance's directories are gone.
+/// Either way the instance's directories are gone. Control, first: through the same podman
+/// wrapper with nothing armed, inference serving a freshly pinned blob launches.
 #[test]
-fn a_swapped_model_blob_is_refused_for_inference() {
+fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
     let (dir, _cleanup) = scratch("blob");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        let model = x.model();
+        let blob = model.path().to_owned();
+        let i = x
+            .launcher
+            .launch_inference(x.inference(model, "blob-ctl"))
+            .await
+            .expect("control: the inference launch with nothing swapped succeeds");
+        x.launcher.stop_role(i).await.unwrap();
+        assert!(
+            !Path::new(&format!("{}.old", blob.display())).exists(),
+            "control: nothing swapped"
+        );
         let cases = [
             ("create", "sandbox.refuse", "mount-changed"),
             ("init", "sandbox.mount_mismatch", "mount-mismatch"),
