@@ -1548,9 +1548,12 @@ fn secret_forms_are_the_forms_the_redactor_replaces_each_once() {
     );
     assert!(sally_core::audit::secret_forms("").is_empty());
     // A short value keeps its raw and percent forms but no base64 form under 12 characters.
+    // Every percent and JSON form of these letters is the raw value, and their base64 cores
+    // are 10 characters, so the raw value is the only form: a base64 core shorter than
+    // MIN_BASE64_PATTERN that slipped in would make a second one.
     let short = sally_core::audit::secret_forms("abcdefgh");
-    assert!(short.iter().all(|f| f.expose().len() >= 8));
-    assert!(short.iter().any(|f| f.expose() == "abcdefgh"));
+    let shown: Vec<&str> = short.iter().map(|f| f.expose().as_str()).collect();
+    assert_eq!(shown, ["abcdefgh"]);
 }
 
 #[test]
