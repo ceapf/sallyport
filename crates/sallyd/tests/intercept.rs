@@ -1038,7 +1038,9 @@ fn assert_roots_refused(
 /// (the file type, the owner, the write bits, the size cap, the non-blocking open); the exact
 /// reason is asserted, since a directory or a FIFO with the type check gone still refuses, for
 /// another reason. In-test control, first: the same session against the intact file launches,
-/// intercepts one exchange and is listed. Not covered here: the owner and paths production
+/// intercepts one exchange and is listed, and its `sandbox.launch` entry records the roots it
+/// loaded (`trust_roots`; control: the push in the workspace's launch args, without which the
+/// field is absent). Not covered here: the owner and paths production
 /// requires (root, the system bundles: unit test `production_reads_the_system_bundles_as_root_owned`;
 /// the rig requires the test user), the `fetch`-only session's roots and the Hugging Face
 /// client's (unit tests), and the 4 MiB boundary itself (unit test).
@@ -1085,6 +1087,22 @@ fn rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch() {
         );
         let started = lx.starter.starts();
         assert_eq!(started, 1, "control: one egress listener started");
+        // The launch entry names the roots the session loaded: the file, its one anchor (the
+        // test CA) and nothing skipped.
+        let launches: Vec<_> = lx
+            .events
+            .all()
+            .into_iter()
+            .filter(|(e, _)| e == "sandbox.launch")
+            .map(|(_, a)| a)
+            .collect();
+        assert_eq!(launches.len(), 1, "{launches:?}");
+        assert_eq!(
+            launches[0]["trust_roots"],
+            json!({ "path": roots.display().to_string(), "anchors": 1, "skipped": 0 }),
+            "{}",
+            launches[0]
+        );
 
         let mut refusals = 0;
         let mode = |m: u32| {

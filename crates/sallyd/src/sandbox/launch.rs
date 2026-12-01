@@ -749,7 +749,7 @@ impl Launcher {
         let (scan, plan) = self.scan(req).await?;
         let image = self.image_present(image).await?;
         let built = self.dirs_and_argv(req, runtime, &scan, progress).await?;
-        let egress = self.start_egress(req).await?;
+        let (egress, trust_roots) = self.start_egress(req).await?;
         let mounts: Vec<_> = req
             .manifest
             .mounts()
@@ -762,15 +762,20 @@ impl Launcher {
             .map(|g| g.dirs().len() + g.files().len())
             .sum();
         let sid = req.paths.id();
+        let mut launch_args = vec![
+            ("image", image.as_str().into()),
+            ("mounts", mounts.into()),
+            ("git_shields", shields.into()),
+        ];
+        // The trust roots the session loaded (RT-SEC-16): every level, absent when none.
+        if let Some(roots) = trust_roots {
+            launch_args.push(("trust_roots", roots));
+        }
         let prepared = Prepared {
             subject: Subject::Session(sid.clone()),
             level: req.manifest.manifest().audit.level,
             name: format!("sp-ws-{}", sid.as_str()),
-            launch_args: vec![
-                ("image", image.as_str().into()),
-                ("mounts", mounts.into()),
-                ("git_shields", shields.into()),
-            ],
+            launch_args,
             image,
             built,
             recheck: Recheck::Scan(scan, Arc::clone(&req.manifest)),
@@ -785,13 +790,15 @@ impl Launcher {
 
     /// Step 3a: the session's egress listener on `net.sock`, for `network.mode: proxy` only. A
     /// session with secret grants first gets its session CA and the two CA files (off the
-    /// runtime: the trust roots are read from disk), before the container exists.
+    /// runtime: the trust roots are read from disk), before the container exists. With the
+    /// listener comes what the launch entry records of the trust roots the session loaded
+    /// ([`SessionEgress::trust_roots`]).
     async fn start_egress(
         &self,
         req: &WorkspaceRequest,
-    ) -> Result<Option<EgressHandle>, LaunchError> {
+    ) -> Result<(Option<EgressHandle>, Option<serde_json::Value>), LaunchError> {
         if req.manifest.manifest().network.mode != NetworkMode::Proxy {
-            return Ok(None);
+            return Ok((None, None));
         }
         let dir = req.paths.workspace_sockets();
         let sock = dir.join(NET_SOCK);
@@ -819,9 +826,10 @@ impl Launcher {
             Ok(s)
         })
         .await?;
+        let trust_roots = s.trust_roots();
         self.egress
             .start(&sock, s)
-            .map(Some)
+            .map(|h| (Some(h), trust_roots))
             .map_err(|e| LaunchError::Egress(EgressError::Listener(e)))
     }
 

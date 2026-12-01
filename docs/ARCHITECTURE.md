@@ -1740,6 +1740,12 @@ sallyport/
   file list and owner are constructor arguments of the egress starter (Task 8 decision 10);
   production passes these. Doctor V17 applies the same checks. The file checks through a
   session launch: RT-SEC-16 (`rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch`).
+  The session's `sandbox.launch` entry records the roots at every `audit.level` as
+  `trust_roots: {path, anchors, skipped}`: the file read (as listed above, symlinks not
+  resolved), the anchors the verifier holds and the `CERTIFICATE` sections it could not use
+  (sections of other kinds are passed over and not counted). Any session that loads
+  roots has it (one with secret grants, or one that grants `fetch`); a session that loads none
+  has no `trust_roots`.
 - **RPC and LLM audit events** (Task 7). All are written at every `audit.level` except
   `llm.response`, which is detail (`Detail::Full`, dropped at `actions`). Each is appended off the
   runtime before the reply it covers; a failed append means no dispatch, no reply, and the

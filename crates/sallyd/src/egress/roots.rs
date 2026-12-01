@@ -76,11 +76,25 @@ pub struct Roots {
     pub store: Arc<RootCertStore>,
     /// The accepted certificates, PEM (LF line ends), in file order.
     pub pem: String,
-    /// Certificates in the file that the verifier could not use.
-    // TODO(#56): audit the path, the anchors and this count where a session loads its roots.
+    /// `CERTIFICATE` sections in the file that the verifier could not use. Sections of any other
+    /// kind (a `TRUSTED CERTIFICATE`, a key) are passed over by the PEM reader and not counted.
     pub skipped: usize,
     /// The file they came from.
     pub path: PathBuf,
+}
+
+impl Roots {
+    /// `{path, anchors, skipped}`: the file, the anchors the verifier holds and the `CERTIFICATE`
+    /// sections it could not use ([`Roots::skipped`]), as the session's `sandbox.launch` entry
+    /// records them. Never the bundle.
+    #[must_use]
+    pub fn audit_args(&self) -> serde_json::Value {
+        serde_json::json!({
+            "path": self.path.display().to_string(),
+            "anchors": self.store.len(),
+            "skipped": self.skipped,
+        })
+    }
 }
 
 impl std::fmt::Debug for Roots {

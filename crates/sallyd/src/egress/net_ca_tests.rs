@@ -323,6 +323,38 @@ fn a_session_with_a_ca_gets_its_files_leaves_and_roots() {
     );
 }
 
+/// What a session's `sandbox.launch` entry records of its trust roots (`trust_roots`): the file
+/// they came from, the anchors the verifier holds and the certificates it could not use. A grant
+/// session and a fetch-only one both load roots and both report them once prepared; a session
+/// that loads none reports none.
+#[test]
+fn a_session_that_loads_roots_reports_their_path_anchors_and_skipped() {
+    let dir = scratch("facts");
+    let (roots, root_pem) = roots_file(&dir);
+    let f = roots.paths[0].clone();
+    // One usable root, then two certificates the verifier cannot use (each a DER SEQUENCE holding
+    // one INTEGER, not a certificate): the two counts differ, so a swap of them shows.
+    let junk = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n";
+    std::fs::write(&f, format!("{root_pem}{junk}{junk}")).unwrap();
+    let want = serde_json::json!({
+        "path": f.display().to_string(),
+        "anchors": 1,
+        "skipped": 2,
+    });
+    let mut fetch_only = session(false, &[]);
+    fetch_only.fetch = true;
+    for (tag, s, reported) in [
+        ("grant", session(true, &["a.mock.test"]), Some(&want)),
+        ("fetch", fetch_only, Some(&want)),
+        ("none", session(false, &[]), None),
+    ] {
+        let ws = dir.join(tag);
+        std::fs::create_dir(&ws).unwrap();
+        let s = starter(&dir, roots.clone()).prepare(&ws, s).unwrap();
+        assert_eq!(s.trust_roots().as_ref(), reported, "{tag}");
+    }
+}
+
 #[test]
 fn without_trust_roots_the_session_is_refused_before_anything_is_written() {
     let dir = scratch("noroots");

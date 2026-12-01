@@ -522,6 +522,18 @@ pub struct SessionEgress {
 }
 
 impl SessionEgress {
+    /// What the session's `sandbox.launch` entry records of the trust roots it loaded
+    /// (`trust_roots`, at every audit level): [`Roots::audit_args`]. `None` before
+    /// [`EgressStarter::prepare`] has run, and for a session that loads none.
+    #[must_use]
+    pub fn trust_roots(&self) -> Option<serde_json::Value> {
+        self.interception
+            .as_ref()
+            .map(|i| &i.roots)
+            .or(self.roots.as_ref())
+            .map(Roots::audit_args)
+    }
+
     /// The settings of a validated manifest.
     #[must_use]
     pub fn from_manifest(v: &ValidatedManifest, session: &str, audit: Arc<dyn AuditSink>) -> Self {
