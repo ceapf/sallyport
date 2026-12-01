@@ -371,6 +371,81 @@ fn sandbox_run_parse_errors_are_fixed_texts_and_tty_is_unknown() {
     assert!(f.methods().is_empty(), "{:?}", f.methods());
 }
 
+/// A fake for `sandbox run`: the command ends with code 0 once its stdin has ended.
+fn run_fake(tag: &str) -> Fake {
+    let attach = std::sync::Mutex::new(serde_json::Value::Null);
+    Fake::new(tag, move |req| match req["method"].as_str().unwrap() {
+        "sessions.create" => {
+            let none = json!({"kind": "none", "driven": false});
+            let s = json!({"id": "s-1", "manifest": "t", "container": "sp-w-s-1",
+                           "state": "running", "model": none});
+            result(req, s)
+        }
+        "sessions.attach" => {
+            *attach.lock().unwrap() = req["id"].clone();
+            String::new()
+        }
+        "sessions.input" if req["params"]["eof"] == json!(true) => {
+            let ended = json!({"id": attach.lock().unwrap().clone()});
+            let code = result(&ended, json!({"exit_code": 0}));
+            format!("{}{code}", result(req, json!({})))
+        }
+        _ => result(req, json!({})),
+    })
+}
+
+/// The caller's input reaches the command only with `--stdin`. Without it the command's stdin
+/// is empty, one end of input sent at once, so input piped into a script or typed ahead never
+/// goes into the sandbox.
+#[test]
+fn sandbox_run_sends_the_callers_input_only_with_the_stdin_flag() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let end = json!({"id": "s-1", "data": "", "eof": true});
+    let text = json!({"id": "s-1", "data": "typed-ahead\n", "eof": false});
+    for (tag, forward, want) in [
+        ("in-no", false, vec![end.clone()]),
+        ("in-yes", true, vec![text, end]),
+    ] {
+        let f = run_fake(tag);
+        let manifest = f.runtime.join("m.yaml");
+        std::fs::write(&manifest, VALID).unwrap();
+        let [flag, hash] = accept(VALID);
+        let mut args = vec![
+            "sandbox",
+            "run",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            &flag,
+            &hash,
+        ];
+        if forward {
+            args.push("--stdin");
+        }
+        args.extend(["--", "cat"]);
+        let mut child = f
+            .command(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A run that does not read its stdin may be gone before this lands.
+        let _ = child.stdin.take().unwrap().write_all(b"typed-ahead\n");
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{tag}: {}", stderr(&o));
+        let inputs: Vec<_> = f
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "sessions.input")
+            .map(|r| r["params"].clone())
+            .collect();
+        assert_eq!(inputs, want, "{tag}");
+    }
+}
+
 #[test]
 fn help_and_version_still_print() {
     let f = Fake::new("help", |req| result(req, json!({})));

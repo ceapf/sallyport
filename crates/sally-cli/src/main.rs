@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use sally_cli::approve::{Size, Tty, approve};
+use sally_cli::approve::{Tty, on_terminal, terminal_size};
 use sally_cli::client::{Client, socket_path};
 use sally_cli::commands::{self, Out, failed};
 use sally_cli::{EXIT_FAILED, EXIT_OK, clean, consent, doctor, drive, local, run, secrets, usage};
@@ -149,8 +149,8 @@ enum SessionCmd {
 #[derive(Subcommand)]
 enum SandboxCmd {
     /// Run a command in a new session's workspace, in line mode: its output is shown as
-    /// printable ASCII and newlines, stdin is sent as UTF-8 text, and the session stops when
-    /// the command ends or this command is interrupted. Exits with the command's code (137 if
+    /// printable ASCII and newlines, its stdin is empty unless `--stdin` is given, and the
+    /// session stops when the command ends or this command is interrupted. Exits with the command's code (137 if
     /// it was killed). Approvals are answered in another terminal (`sally approve`); anything
     /// prompt-like here is the command's output, and the exit status and `sally audit tail`
     /// are what to trust. A reader paused over 10 s gets the command killed.
@@ -163,6 +163,11 @@ enum SandboxCmd {
         /// you have read this exact manifest. Never use a hash that came with the manifest.
         #[arg(long = "accept-manifest", value_name = "SHA256")]
         accept_manifest: Option<String>,
+        /// Send this terminal's stdin to the command, as UTF-8 text. Without it the command's
+        /// stdin is empty (it reads end of input at once), so nothing piped in or typed ahead
+        /// reaches the sandbox.
+        #[arg(long)]
+        stdin: bool,
         /// The command and its arguments, after `--`.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -326,8 +331,16 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
             (SessionCmd::Stop { id }, _) => commands::session_stop(&mut client, &id, &mut o),
             (SessionCmd::Changes { id }, _) => commands::session_changes(&mut client, &id, &mut o),
         },
-        (Remote::Sandbox(SandboxCmd::Run { argv, .. }), _) => match launch {
-            Some(text) => run::sandbox_run(&mut client, &text, &argv, std::io::stdin(), &mut o),
+        (Remote::Sandbox(SandboxCmd::Run { argv, stdin, .. }), _) => match launch {
+            Some(text) => {
+                // The caller's input goes into the sandbox only when asked for.
+                let input: Box<dyn std::io::Read + Send> = if stdin {
+                    Box::new(std::io::stdin())
+                } else {
+                    Box::new(std::io::empty())
+                };
+                run::sandbox_run(&mut client, &text, &argv, input, &mut o)
+            }
             None => {
                 let _ = writeln!(o.err, "sally: internal: the launch has no checked text");
                 EXIT_FAILED
@@ -338,7 +351,7 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
                 .then(|| terminal_size(std::io::stdout()));
             commands::approvals(&mut client, size, &mut o)
         }
-        (Remote::Approve, Some(tty)) => approve_on(&tty, &mut client, o.err),
+        (Remote::Approve, Some(tty)) => on_terminal(&tty, &mut client, o.err),
         (Remote::Approve, None) => EXIT_FAILED,
     }
 }
@@ -397,40 +410,6 @@ fn gated(
         terminal: Some(&mut t),
     };
     consent::launch_text(manifest, g, err)
-}
-
-fn approve_on(tty: &std::fs::File, client: &mut Client, err: &mut dyn std::io::Write) -> u8 {
-    let (Ok(r), Ok(mut w)) = (tty.try_clone(), tty.try_clone()) else {
-        return EXIT_FAILED;
-    };
-    // One byte at a time: a read never takes input past the answer's newline, so nothing
-    // typed ahead waits in a buffer that tcflush cannot reach.
-    let mut input = BufReader::with_capacity(1, r);
-    let mut flush = || {
-        rustix::termios::tcflush(tty, rustix::termios::QueueSelector::IFlush).map_err(Into::into)
-    };
-    let mut size = || terminal_size(tty);
-    let mut t = Tty {
-        input: &mut input,
-        output: &mut w,
-        flush: &mut flush,
-        size: &mut size,
-    };
-    approve(client, &mut t, err)
-}
-
-/// `fd`'s terminal size; 0 by 0 (not known) when it cannot be read.
-fn terminal_size(fd: impl rustix::fd::AsFd) -> Size {
-    rustix::termios::tcgetwinsize(fd).map_or(
-        Size {
-            columns: 0,
-            rows: 0,
-        },
-        |w| Size {
-            columns: w.ws_col,
-            rows: w.ws_row,
-        },
-    )
 }
 
 /// The secret's value: a prompt with echo off when stdin is a terminal, else piped stdin.
