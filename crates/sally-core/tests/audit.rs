@@ -1228,8 +1228,29 @@ fn verify_distinguishes_a_wrong_head_from_a_lagging_one() {
         verify(&s.dir()).unwrap_err().kind,
         VerifyErrorKind::HeadMismatch
     );
-    // A writer may be a few entries ahead of the head while verify runs.
-    set_head(&s, 2, &hash_of(&l[1]));
+    // The writer updates the head after every entry: one entry past it is an append in flight
+    // or a crash leftover.
+    set_head(&s, 3, &hash_of(&l[2]));
+    assert_eq!(
+        verify(&s.dir()).unwrap().head,
+        sally_core::audit::HeadStatus::LogAhead
+    );
+}
+
+/// RT-AUD-01: entries appended past the head with the right `seq`, `prev_hash` and `hash` (the
+/// entry hash has no key, so anyone who can write the log can make them) verify only while
+/// one lags the head; two are refused, naming the second.
+#[test]
+fn entries_chained_two_past_the_head_are_refused() {
+    let s = Scratch::new("pasthead");
+    let log = filled(&s, 5);
+    let l = lines(&log);
+    set_head(&s, 3, &hash_of(&l[2]));
+    let e = verify(&s.dir()).unwrap_err();
+    assert_eq!((e.kind, e.seq), (VerifyErrorKind::PastHead, 5));
+    assert_eq!(e.location, "audit.head");
+    // Control: the same log one entry past its head verifies.
+    set_head(&s, 4, &hash_of(&l[3]));
     assert_eq!(
         verify(&s.dir()).unwrap().head,
         sally_core::audit::HeadStatus::LogAhead
@@ -1527,9 +1548,12 @@ fn secret_forms_are_the_forms_the_redactor_replaces_each_once() {
     );
     assert!(sally_core::audit::secret_forms("").is_empty());
     // A short value keeps its raw and percent forms but no base64 form under 12 characters.
+    // Every percent and JSON form of these letters is the raw value, and their base64 cores
+    // are 10 characters, so the raw value is the only form: a base64 core shorter than
+    // MIN_BASE64_PATTERN that slipped in would make a second one.
     let short = sally_core::audit::secret_forms("abcdefgh");
-    assert!(short.iter().all(|f| f.expose().len() >= 8));
-    assert!(short.iter().any(|f| f.expose() == "abcdefgh"));
+    let shown: Vec<&str> = short.iter().map(|f| f.expose().as_str()).collect();
+    assert_eq!(shown, ["abcdefgh"]);
 }
 
 #[test]

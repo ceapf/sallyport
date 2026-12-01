@@ -53,8 +53,13 @@ impl Home {
     }
 
     fn verify(&self) -> Output {
+        self.verify_with(&[])
+    }
+
+    fn verify_with(&self, extra: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_sally"))
             .args(["audit", "verify"])
+            .args(extra)
             .env_clear()
             .env("HOME", &self.0)
             .output()
@@ -162,4 +167,56 @@ fn rt_aud_01_truncation_at_a_rotation_boundary_is_named() {
     h.log(2, 1);
     std::fs::remove_file(h.audit().join("audit-202602.jsonl")).unwrap();
     fails_at(&h.verify(), 3);
+}
+
+/// Entries appended past the head, each with the right `seq`, `prev_hash` and `hash` (the
+/// writer makes them here; the entry hash has no key, so anyone who can write the log can):
+/// the head is put back as it was after the third entry. Two past it are named at the second.
+/// Control: in-test, the same steps with one entry past the head verify (an append in flight).
+#[test]
+fn rt_aud_01_entries_chained_past_the_head_are_named() {
+    for (extra, refused) in [(2, true), (1, false)] {
+        let h = Home::new(&format!("past{extra}"));
+        h.log(3, 0);
+        let head = h.audit().join("audit.head");
+        let kept = std::fs::read(&head).unwrap();
+        h.log(extra, 0);
+        std::fs::write(&head, kept).unwrap();
+        let o = h.verify();
+        if refused {
+            fails_at(&o, 5);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(err.contains("past audit.head"), "{err}");
+        } else {
+            let want = concat!(
+                "ok: 4 entries in 1 file(s), last seq 4, ",
+                "head behind the log (an append in flight)\n"
+            );
+            assert_eq!(String::from_utf8_lossy(&o.stdout), want);
+            assert_eq!(o.status.code(), Some(0));
+        }
+    }
+}
+
+/// Every file of the log removed, the head too: not verified unless `--allow-empty` says a log
+/// nothing has been written to yet is expected. Control: in-test, the flag's exit 0 on the same
+/// folder.
+#[test]
+fn rt_aud_01_an_emptied_log_does_not_verify() {
+    let h = Home::new("emptied");
+    h.log(2, 1);
+    for e in std::fs::read_dir(h.audit()).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    let o = h.verify();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(o.stdout.is_empty());
+    assert!(err.contains("holds no entries"), "{err}");
+    let o = h.verify_with(&["--allow-empty"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "ok: 0 entries in 0 file(s), last seq 0, head absent\n"
+    );
 }

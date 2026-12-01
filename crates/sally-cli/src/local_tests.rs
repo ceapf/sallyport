@@ -383,7 +383,7 @@ fn an_unreadable_or_oversized_manifest_fails() {
 fn verify_reports_a_good_log_and_names_a_bad_one() {
     let s = Scratch::new("verify");
     s.log(3, "x");
-    let (code, out, _) = run(|o| audit_verify(&s.audit(), o));
+    let (code, out, _) = run(|o| audit_verify(&s.audit(), false, o));
     assert_eq!(code, EXIT_OK);
     assert_eq!(
         out,
@@ -396,16 +396,43 @@ fn verify_reports_a_good_log_and_names_a_bad_one() {
         .unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, text.replacen("\"i\":1", "\"i\":7", 1)).unwrap();
-    let (code, out, err) = run(|o| audit_verify(&s.audit(), o));
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), false, o));
     assert_eq!((code, out.as_str()), (EXIT_REFUSED, ""));
     assert!(err.contains("seq 2"), "{err}");
+}
+
+/// A log with no entries is not verified unless `allow_empty`; a log with one is, either way.
+#[test]
+fn verify_of_a_log_with_no_entries_needs_allow_empty() {
+    let s = Scratch::new("verify-empty");
+    std::fs::create_dir_all(s.audit()).unwrap();
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), false, o));
+    assert_eq!((code, out.as_str()), (EXIT_REFUSED, ""));
+    assert!(err.contains("holds no entries"), "{err}");
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), true, o));
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(out, "ok: 0 entries in 0 file(s), last seq 0, head absent\n");
+    // A first entry torn by a crash is no entry either, and the message says so.
+    let torn = s.audit().join("audit-202601.jsonl");
+    std::fs::write(&torn, b"{\"seq\":1").unwrap();
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), false, o));
+    assert_eq!((code, out.as_str()), (EXIT_REFUSED, ""));
+    assert!(err.contains("only an unterminated first line"), "{err}");
+    std::fs::remove_file(&torn).unwrap();
+    s.log(1, "x");
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), false, o));
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(
+        out,
+        "ok: 1 entries in 1 file(s), last seq 1, head current\n"
+    );
 }
 
 /// A log that cannot be read is exit 2, not a verdict.
 #[test]
 fn verify_of_a_log_that_cannot_be_read_fails() {
     let s = Scratch::new("verify-io");
-    let (code, out, err) = run(|o| audit_verify(&s.0.join("none"), o));
+    let (code, out, err) = run(|o| audit_verify(&s.0.join("none"), true, o));
     assert_eq!((code, out.as_str()), (EXIT_FAILED, ""), "{err}");
     s.log(2, "x");
     let file = std::fs::read_dir(s.audit())
@@ -415,7 +442,7 @@ fn verify_of_a_log_that_cannot_be_read_fails() {
         .unwrap();
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
-    let (code, _, err) = run(|o| audit_verify(&s.audit(), o));
+    let (code, _, err) = run(|o| audit_verify(&s.audit(), true, o));
     assert_eq!(code, EXIT_FAILED, "{err}");
 }
 

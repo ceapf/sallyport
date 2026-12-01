@@ -145,6 +145,11 @@ pub enum VerifyErrorKind {
     /// The newest entries are gone: `audit.head` records more than the log holds.
     #[error("log ends before the head records (entries were removed)")]
     TailMissing,
+    /// The log runs more than one entry past `audit.head`, read again after the walk. The writer
+    /// updates the head after every entry, so only an entry in flight (or left by a crash)
+    /// lags it; any more were appended by something else.
+    #[error("log runs more than one entry past audit.head (entries were appended)")]
+    PastHead,
     /// There is more than one entry but no `audit.head`.
     #[error("audit.head is missing")]
     HeadMissing,

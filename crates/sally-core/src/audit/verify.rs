@@ -2,10 +2,13 @@
 //! hash, link to its predecessor and sequence number, then compare the chain with `audit.head`.
 //! Reports the first bad `seq`. Memory is bounded by the line limit.
 //!
-//! Safe to run beside a live writer: the head is read **first**, and the log may run past it
-//! (the writer appends an entry and then updates the head), while a log that ends before the
-//! head is tail deletion. An unterminated final line is treated as an append in flight (or a
-//! crash-torn tail), not as damage; the head comparison still catches a removed entry.
+//! Safe to run beside a live writer: the head is read **first**, and the log may run one entry
+//! past it (the writer appends an entry and then updates the head), while a log that ends before
+//! the head is tail deletion. A log more than one entry past that head has the head read again
+//! after the walk (a writer may have appended during it) and fails if it is still more than one
+//! entry past (RT-AUD-01: entries appended by something other than the writer). An unterminated
+//! final line is treated as an append in flight (or a crash-torn tail), not as damage; the head
+//! comparison still catches a removed entry.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -36,10 +39,11 @@ fn line_suffix(line: Option<u64>) -> String {
 /// How the head file relates to the end of the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadStatus {
-    /// `audit.head` names the newest entry.
+    /// `audit.head` names the newest entry walked (or, read again after the walk, one a running
+    /// writer appended since).
     Current,
-    /// The log runs past the head: a writer is mid-append, or crashed between the entry and the
-    /// head update. Harmless; the writer repairs a one-entry lag on open.
+    /// The log runs one entry past the head: a writer is mid-append, or crashed between the
+    /// entry and the head update. Harmless; the writer repairs a one-entry lag on open.
     LogAhead,
     /// No head and at most one entry (nothing written yet, or a crash during the very first
     /// write).
@@ -77,15 +81,36 @@ fn fail(seq: u64, kind: VerifyErrorKind, location: &str, line: Option<u64>) -> V
 struct Chain {
     next_seq: u64,
     prev_hash: String,
+    /// The hash before `prev_hash`: the second newest entry's ([`GENESIS_HASH`] until there is
+    /// one).
+    before: String,
     torn: bool,
 }
 
 /// Verifies the audit directory `dir`.
 ///
+/// A directory with no entries (nothing written yet, or every file and the head removed) is
+/// `Ok` with `entries: 0`: the caller decides whether that is acceptable. `sally audit verify`
+/// refuses it unless `--allow-empty` (RT-AUD-01).
+///
 /// # Errors
 /// [`VerifyError`] naming the first bad `seq`; never includes log text.
 pub fn verify(dir: &Path) -> Result<VerifyReport, VerifyError> {
-    let head = Head::read(dir).map_err(|k| fail(0, k, HEAD_FILE, None))?;
+    verify_with(dir, || read_head(dir))
+}
+
+/// The head file of `dir`, its errors as [`VerifyError`]s.
+fn read_head(dir: &Path) -> Result<Option<Head>, VerifyError> {
+    Head::read(dir).map_err(|k| fail(0, k, HEAD_FILE, None))
+}
+
+/// [`verify`], with the head read again after the walk taken from `reread`: a test moves the
+/// head there, as a writer appending during the walk would.
+fn verify_with(
+    dir: &Path,
+    reread: impl FnOnce() -> Result<Option<Head>, VerifyError>,
+) -> Result<VerifyReport, VerifyError> {
+    let head = read_head(dir)?;
     let files = list_log_files(dir).map_err(|_| {
         fail(
             1,
@@ -97,6 +122,7 @@ pub fn verify(dir: &Path) -> Result<VerifyReport, VerifyError> {
     let mut chain = Chain {
         next_seq: 1,
         prev_hash: GENESIS_HASH.to_owned(),
+        before: GENESIS_HASH.to_owned(),
         torn: false,
     };
     for (i, (_, path)) in files.iter().enumerate() {
@@ -107,7 +133,12 @@ pub fn verify(dir: &Path) -> Result<VerifyReport, VerifyError> {
         walk_file(path, &name, last_file, head.as_ref(), &mut chain)?;
     }
     let last_seq = chain.next_seq.saturating_sub(1);
-    let status = check_head(head.as_ref(), last_seq)?;
+    let end = End {
+        seq: last_seq,
+        last: &chain.prev_hash,
+        before: &chain.before,
+    };
+    let status = check_head(head.as_ref(), &end, reread)?;
     Ok(VerifyReport {
         entries: last_seq,
         files: files.len(),
@@ -165,35 +196,87 @@ fn walk_file(
                 None,
             ));
         }
-        chain.prev_hash = entry.hash;
+        chain.before = std::mem::replace(&mut chain.prev_hash, entry.hash);
         chain.next_seq = chain.next_seq.saturating_add(1);
     }
 }
 
-/// Compares the head with the end of the verified chain. A head naming an entry that exists
-/// with the same hash was already confirmed during the walk.
-fn check_head(head: Option<&Head>, last_seq: u64) -> Result<HeadStatus, VerifyError> {
+/// The end of the verified chain: its last `seq` and the hashes of its last two entries.
+struct End<'a> {
+    seq: u64,
+    last: &'a str,
+    before: &'a str,
+}
+
+/// Compares the head read before the walk with the end of the verified chain. A head naming an
+/// entry that exists with the same hash was already confirmed during the walk. A log more than
+/// one entry past it is judged by the head `reread` returns (see [`recheck`]).
+fn check_head(
+    head: Option<&Head>,
+    end: &End<'_>,
+    reread: impl FnOnce() -> Result<Option<Head>, VerifyError>,
+) -> Result<HeadStatus, VerifyError> {
     let Some(head) = head else {
-        return if last_seq <= 1 {
+        return if end.seq <= 1 {
             Ok(HeadStatus::Absent)
         } else {
-            Err(fail(
-                last_seq,
-                VerifyErrorKind::HeadMissing,
-                HEAD_FILE,
-                None,
-            ))
+            Err(fail(end.seq, VerifyErrorKind::HeadMissing, HEAD_FILE, None))
         };
     };
-    match head.seq.cmp(&last_seq) {
+    match head.seq.cmp(&end.seq) {
         std::cmp::Ordering::Greater => Err(fail(
-            last_seq.saturating_add(1),
+            end.seq.saturating_add(1),
             VerifyErrorKind::TailMissing,
             HEAD_FILE,
             None,
         )),
         std::cmp::Ordering::Equal => Ok(HeadStatus::Current),
-        std::cmp::Ordering::Less => Ok(HeadStatus::LogAhead),
+        std::cmp::Ordering::Less if head.seq.saturating_add(1) == end.seq => {
+            Ok(HeadStatus::LogAhead)
+        }
+        std::cmp::Ordering::Less => recheck(reread()?.as_ref(), end),
+    }
+}
+
+/// Judges a log that ran more than one entry past the first head by the head read again after
+/// the walk. Every entry walked was written before that read, and the writer moves the head
+/// after each entry, so the writer's head is now at most one entry behind the walk's end, and
+/// names a walked entry by its hash when it is not past the end. Anything else is refused:
+/// entries chained past the head by something other than the writer (`PastHead`, at the first
+/// entry the head does not allow), a head that disagrees with the walked entry it names, or a
+/// head gone since.
+///
+/// Two cases are accepted as they are. A head past the walk's end names an entry a running
+/// writer appended after the walk, which this run did not read; the next run reads it. And an
+/// entry the writer rolled back after a failed sync, then wrote again differently under the
+/// same `seq`, makes a false `HeadMismatch` if the walk read the first copy; that fails closed,
+/// and a run after it passes.
+fn recheck(head: Option<&Head>, end: &End<'_>) -> Result<HeadStatus, VerifyError> {
+    let Some(head) = head else {
+        return Err(fail(end.seq, VerifyErrorKind::HeadMissing, HEAD_FILE, None));
+    };
+    let (named, status) = match end.seq.checked_sub(head.seq) {
+        None => return Ok(HeadStatus::Current),
+        Some(0) => (end.last, HeadStatus::Current),
+        Some(1) => (end.before, HeadStatus::LogAhead),
+        Some(_) => {
+            return Err(fail(
+                head.seq.saturating_add(2),
+                VerifyErrorKind::PastHead,
+                HEAD_FILE,
+                None,
+            ));
+        }
+    };
+    if named == head.hash {
+        Ok(status)
+    } else {
+        Err(fail(
+            head.seq,
+            VerifyErrorKind::HeadMismatch,
+            HEAD_FILE,
+            None,
+        ))
     }
 }
 
@@ -228,4 +311,146 @@ pub(super) fn read_line(r: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Res
     } else {
         Line::Unterminated
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::{Actor, AuditWriter, NewEntry, SystemClock};
+    use crate::manifest::AuditLevel;
+
+    /// A folder removed when dropped, so a failing assertion leaves nothing behind.
+    struct Gone(std::path::PathBuf);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A real log of five entries whose head names the second, as if a writer appended three
+    /// during the walk; the hashes of the entries, in order.
+    fn lagging_log(tag: &str) -> (Gone, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("sp-verify-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = Gone(dir);
+        let mut w = AuditWriter::open(&dir.0, Box::new(SystemClock)).unwrap();
+        for _ in 0..5 {
+            w.append(NewEntry::new(Actor::Sallyd, "tool.run"), AuditLevel::Full)
+                .unwrap();
+        }
+        drop(w);
+        let mut hashes = Vec::new();
+        for (_, path) in list_log_files(&dir.0).unwrap() {
+            for line in std::fs::read_to_string(path).unwrap().lines() {
+                hashes.push(parse_line(line.as_bytes()).unwrap().hash);
+            }
+        }
+        let second = head(2, &hashes[1]);
+        std::fs::write(dir.0.join(HEAD_FILE), second.line()).unwrap();
+        (dir, hashes)
+    }
+
+    /// The walk's own hashes reach the second head: the entry before the end and the end are
+    /// matched by hash, so a regression in how the walk keeps them fails here.
+    #[test]
+    fn a_real_log_is_judged_by_the_head_read_after_its_walk() {
+        let (gone, h) = lagging_log("real");
+        let dir = &gone.0;
+        let again = |seq: u64, hash: &str| {
+            let moved = head(seq, hash);
+            verify_with(dir, move || Ok(Some(moved)))
+        };
+        assert_eq!(again(4, &h[3]).unwrap().head, HeadStatus::LogAhead);
+        assert_eq!(again(5, &h[4]).unwrap().head, HeadStatus::Current);
+        assert_eq!(kind_at(again(4, &h[4])), (VerifyErrorKind::HeadMismatch, 4));
+        assert_eq!(kind_at(again(5, &h[3])), (VerifyErrorKind::HeadMismatch, 5));
+        assert_eq!(kind_at(again(3, &h[2])), (VerifyErrorKind::PastHead, 5));
+        // Read for real, the head still names the second entry.
+        let e = verify(dir).unwrap_err();
+        assert_eq!((e.kind, e.seq), (VerifyErrorKind::PastHead, 4));
+    }
+
+    const LAST: &str = "hash-of-5";
+    const BEFORE: &str = "hash-of-4";
+
+    fn end() -> End<'static> {
+        End {
+            seq: 5,
+            last: LAST,
+            before: BEFORE,
+        }
+    }
+
+    fn head(seq: u64, hash: &str) -> Head {
+        Head {
+            seq,
+            hash: hash.to_owned(),
+        }
+    }
+
+    fn kind_at<T: std::fmt::Debug>(r: Result<T, VerifyError>) -> (VerifyErrorKind, u64) {
+        let e = r.unwrap_err();
+        assert_eq!(e.location, HEAD_FILE);
+        (e.kind, e.seq)
+    }
+
+    #[test]
+    fn a_head_within_one_entry_is_judged_without_reading_it_again() {
+        let never = || -> Result<Option<Head>, VerifyError> { panic!("read again") };
+        let first = head(4, BEFORE);
+        assert_eq!(
+            check_head(Some(&first), &end(), never).unwrap(),
+            HeadStatus::LogAhead
+        );
+        let first = head(5, LAST);
+        assert_eq!(
+            check_head(Some(&first), &end(), never).unwrap(),
+            HeadStatus::Current
+        );
+    }
+
+    /// A writer appending during the walk: the first head lags by three, the head read after
+    /// it names the walked end or the entry before it, or one appended since.
+    #[test]
+    fn a_head_moved_by_a_writer_during_the_walk_is_accepted() {
+        let first = head(2, "hash-of-2");
+        for (again, status) in [
+            (head(4, BEFORE), HeadStatus::LogAhead),
+            (head(5, LAST), HeadStatus::Current),
+            (head(7, "hash-of-7"), HeadStatus::Current),
+        ] {
+            let got = check_head(Some(&first), &end(), || Ok(Some(again.clone())));
+            assert_eq!(got.unwrap(), status, "{again:?}");
+        }
+    }
+
+    #[test]
+    fn a_log_still_past_the_head_read_again_is_refused_at_its_second_extra_entry() {
+        let first = head(2, "hash-of-2");
+        let got = check_head(Some(&first), &end(), || Ok(Some(head(3, "hash-of-3"))));
+        assert_eq!(kind_at(got), (VerifyErrorKind::PastHead, 5));
+        let got = check_head(Some(&first), &end(), || Ok(Some(first.clone())));
+        assert_eq!(kind_at(got), (VerifyErrorKind::PastHead, 4));
+    }
+
+    #[test]
+    fn a_head_read_again_that_disagrees_with_the_walk_or_is_gone_is_refused() {
+        let first = head(2, "hash-of-2");
+        let got = check_head(Some(&first), &end(), || Ok(Some(head(4, LAST))));
+        assert_eq!(kind_at(got), (VerifyErrorKind::HeadMismatch, 4));
+        let got = check_head(Some(&first), &end(), || Ok(Some(head(5, BEFORE))));
+        assert_eq!(kind_at(got), (VerifyErrorKind::HeadMismatch, 5));
+        let got = check_head(Some(&first), &end(), || Ok(None));
+        assert_eq!(kind_at(got), (VerifyErrorKind::HeadMissing, 5));
+    }
+
+    #[test]
+    fn a_head_that_cannot_be_read_again_fails_as_its_read_does() {
+        let first = head(2, "hash-of-2");
+        let got = check_head(Some(&first), &end(), || {
+            Err(fail(0, VerifyErrorKind::HeadInvalid, HEAD_FILE, None))
+        });
+        assert_eq!(kind_at(got), (VerifyErrorKind::HeadInvalid, 0));
+    }
 }
