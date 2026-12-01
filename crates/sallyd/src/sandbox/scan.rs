@@ -214,7 +214,7 @@ impl LaunchScan {
         &self.pins
     }
 
-    /// What the post-init check compares (B4): every bind pin at its guest path. Overlay lower
+    /// What the post-init check compares (RT-FS-26): every bind pin at its guest path. Overlay lower
     /// layers are left out (an overlay shows its own device); the host re-check covers them.
     #[must_use]
     pub fn bind_expects(&self) -> Vec<super::inside::Expect> {
@@ -230,7 +230,8 @@ impl LaunchScan {
     }
 
     /// Re-opens every pin on the host, without following symlinks or leaving its mount, and
-    /// compares identities: the last host-side check before `podman create`.
+    /// compares identities: the last host-side check, after `podman create` and before
+    /// `podman init` (RT-FS-26).
     ///
     /// # Errors
     /// [`ScanError::Changed`] for the first pin that no longer matches.

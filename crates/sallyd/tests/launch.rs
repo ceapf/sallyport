@@ -117,8 +117,10 @@ fn no_default_image_refuses_before_anything_is_reserved() {
 /// another in its place when `crun create` is called for a bundle whose config mounts it: the
 /// real container's, not the mount-link probe's, which has no bind and runs first). The
 /// post-init check sees another object, the launch is refused before `start` and audited as
-/// `sandbox.mount_mismatch`, and nothing ran. Control, first: the same launch through the same
-/// wrapper with the marker already there (nothing swapped) succeeds.
+/// `sandbox.mount_mismatch`, and nothing ran (the runtime saw no `start`). Control, first: the
+/// same launch through the same wrapper with the marker already there (nothing swapped)
+/// succeeds, started through the wrapper. The swap after `create` is the host re-check's leg,
+/// in `tests/role_launch.rs`.
 #[test]
 fn rt_fs_26_a_mount_swapped_during_init_is_a_mismatch() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -127,13 +129,21 @@ fn rt_fs_26_a_mount_swapped_during_init_is_a_mismatch() {
     let _cleanup = RemoveOnDrop(dir.clone());
     let marker = dir.join("swapped");
     let wrapper = dir.join("crun-swap");
+    let log = dir.join("calls");
+    // The runtime calls since `from`: each logged line is one call's argv.
+    let calls_since = |from: usize| -> Vec<String> {
+        let all = std::fs::read_to_string(&log).unwrap_or_default();
+        all.lines().skip(from).map(str::to_owned).collect()
+    };
+    let started = |calls: &[String]| calls.iter().any(|c| c.split(' ').any(|w| w == "start"));
     let write_wrapper = |granted: &std::path::Path| {
         let script = format!(
-            "#!/bin/sh\ncreate=; bundle=; prev=\nfor a in \"$@\"; do\n  \
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{l}'\ncreate=; bundle=; prev=\nfor a in \"$@\"; do\n  \
              [ \"$a\" = create ] && create=1\n  \
              [ \"$prev\" = --bundle ] || [ \"$prev\" = -b ] && bundle=\"$a\"\n  prev=\"$a\"\ndone\n\
              if [ -n \"$create\" ] && [ ! -e '{m}' ] && grep -qF '{g}' \"$bundle/config.json\"; then\n  \
              touch '{m}'; mv '{g}' '{g}.orig' && mkdir '{g}'\nfi\nexec '{rt}' \"$@\"\n",
+            l = log.display(),
             m = marker.display(),
             g = granted.display(),
             rt = test_runtime().display(),
@@ -150,23 +160,27 @@ fn rt_fs_26_a_mount_swapped_during_init_is_a_mismatch() {
         let v =
             x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
         std::fs::write(&marker, b"").unwrap();
+        let from = calls_since(0).len();
         let ok = x
             .launcher
             .launch_workspace(x.request(&v, "swap-control"))
             .await
             .expect("control: the same launch with nothing swapped succeeds");
+        let seen = calls_since(from);
+        assert!(started(&seen), "control: through the wrapper: {seen:?}");
         x.stop(ok).await;
-        assert!(
-            !granted.with_extension("orig").exists(),
-            "control: nothing swapped"
-        );
+        let orig = PathBuf::from(format!("{}.orig", granted.display()));
+        assert!(!orig.exists(), "control: nothing swapped");
         assert_eq!(x.events.list(), ["sandbox.launch", "sandbox.stop"]);
         std::fs::remove_file(&marker).unwrap();
         let req = x.request(&v, "swap");
         let paths = req.paths.clone();
+        let from = calls_since(0).len();
         let e = x.launcher.launch_workspace(req).await.unwrap_err();
-        assert!(marker.exists(), "the wrapper ran");
+        assert!(marker.exists() && orig.exists(), "the wrapper swapped");
         assert!(matches!(e, LaunchError::MountMismatch(_)), "{e}");
+        let seen = calls_since(from);
+        assert!(!started(&seen), "nothing started: {seen:?}");
         assert_eq!(
             x.events.list(),
             [
@@ -429,7 +443,7 @@ fn rt_ag_08b_overlapping_sessions_are_refused_while_the_first_is_live() {
     });
 }
 
-/// The B4 post-init check sees the container's mounts from the host: a correct expectation
+/// The post-init check (RT-FS-26) sees the container's mounts from the host: a correct expectation
 /// passes, any other identity is a mismatch.
 #[test]
 fn the_in_container_check_compares_identities_from_the_host() {
