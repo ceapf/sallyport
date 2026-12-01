@@ -296,7 +296,7 @@ impl Argv {
         Ok(())
     }
 
-    /// The checked argv, and its mount-link probe's (security review): the same argv with no
+    /// The checked argv, and its mount-link probe's (RT-FS-02): the same argv with no
     /// bind, overlay or GPU device and the probe's name, checked under [`Allowed::probe`].
     fn finish(self, allowed: &Allowed) -> Result<Built, ArgvError> {
         check_argv(&self.args, allowed)?;

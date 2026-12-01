@@ -31,12 +31,12 @@ use serde_json::{Value, json};
 use super::launch::DETAIL_STYLE;
 use super::types::{INSTALLATION_LABEL, Installation};
 
-/// The name prefixes of session containers, and of their mount-link probes (security review): a
+/// The name prefixes of session containers, and of their mount-link probes (RT-FS-02): a
 /// probe left by a killed launch carries its session's id, so it is swept exactly when that
-/// session is not live, never while its launch runs. An inference instance (`sp-infer-<id>`), and
-/// its probe (`sp-probe-infer-<id>`), is not a session: its liveness is not in `Sessions`, so it
-/// is not swept here. TODO(#134): sweep instances and their probes against their own liveness
-/// set before any RPC reaches the inference launch.
+/// session is not live, never while its launch runs (the sweep, RT-AG-08b). An inference
+/// instance (`sp-infer-<id>`), and its probe (`sp-probe-infer-<id>`), is not a session: its
+/// liveness is not in `Sessions`, so it is not swept here. TODO(#134): sweep instances and
+/// their probes against their own liveness set before any RPC reaches the inference launch.
 pub const SESSION_PREFIXES: [&str; 4] = ["sp-ws-", "sp-h-", "sp-probe-ws-", "sp-probe-h-"];
 
 /// `podman ps` arguments listing this installation's containers, one per line.
@@ -250,7 +250,7 @@ mod tests {
         );
     }
 
-    /// The removal names the listed container by its full ID (security review PS-L5): a name
+    /// The removal names the listed container by its full ID (RT-AG-08b): a name
     /// re-used between the listing and the removal is another container, and not equal.
     #[test]
     fn an_orphan_carries_its_full_container_id() {

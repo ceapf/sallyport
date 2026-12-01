@@ -81,7 +81,7 @@ impl Launcher {
             // Before each removal; one that cannot be written ends the sweep (fail closed).
             self.audit(removal_entry(o, sweep.as_str()), AuditLevel::default())
                 .await?;
-            // By ID: a name re-used since the listing is another container (PS-L5). A plain
+            // By ID: a name re-used since the listing is another container (RT-AG-08b). A plain
             // `rm`, never the stop's removal that thaws: an orphan the disk watchdog left
             // paused stays frozen, so inert, if its removal fails.
             match self.remove_orphan(&o.container).await {

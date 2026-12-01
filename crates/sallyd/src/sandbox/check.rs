@@ -149,7 +149,7 @@ pub struct Allowed {
     /// than [`BACKSTOP_GRACE`] (podman reads 0 as no timeout); `None` for inference, which may
     /// carry none.
     pub timeout: Option<u64>,
-    /// The argv is a mount-link probe's (security review): its name has the role's probe prefix,
+    /// The argv is a mount-link probe's (RT-FS-02): its name has the role's probe prefix,
     /// and it may carry no `-v` source, no overlay scratch and no GPU device.
     pub probe: bool,
 }

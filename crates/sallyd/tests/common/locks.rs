@@ -51,15 +51,15 @@ pub const DISK_FREE_WAIT: std::time::Duration = std::time::Duration::from_secs(2
 /// The `disk-free` lock, exclusive, for the disk-floor test `test` (its function name). A local
 /// mutation run holds it shared for its whole length (`scripts/disk-lock.sh`): its tree copies
 /// and builds move the free space that the disk-floor writer tests set their floor against.
-/// Those tests take it exclusively, before the I/O lock. Back-to-back mutation runs in both
-/// lanes can starve it (shared holders win over a polling exclusive one).
+/// Those tests take it exclusively, before the I/O lock. Back-to-back mutation runs in either
+/// worktree can starve it (shared holders win over a polling exclusive one).
 ///
 /// Past [`DISK_FREE_WAIT`] the test has not run, which is not a failure:
 /// under `scripts/test-run.sh` it lists itself ([`record_not_run`]) and the caller returns
 /// at once (`None`); the wrapper re-runs it once at the end and exits 6 if it still cannot run.
 /// Outside the wrapper it panics naming the lock, as before. Never a hang.
 pub fn disk_free_lock(test: &str) -> Option<std::fs::File> {
-    let holder = "a local mutation run (scripts/disk-lock.sh) in either lane";
+    let holder = "a local mutation run (scripts/disk-lock.sh) in either worktree";
     let path = lock_path("disk-free");
     if let Some(f) = try_lock_exclusive_within(&path, DISK_FREE_WAIT, holder) {
         return Some(f);

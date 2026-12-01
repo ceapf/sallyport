@@ -117,10 +117,17 @@ fn mkfifo(p: &Path) {
     .unwrap();
 }
 
+/// RT-FS-25, `ro` and `brokered` roots: at a tool call the host folder must be the directory
+/// pinned at launch, reached without a symlink. Another directory's pin, a wrong device, the
+/// folder named through a symlink and a missing folder are each `mount-changed`. Control,
+/// first: the folder with its own pin opens.
 #[test]
-fn a_host_root_must_be_the_pinned_directory_reached_without_symlinks() {
+fn rt_fs_25_a_host_root_must_be_the_pinned_directory_reached_without_symlinks() {
     let (m, out) = mount("host-root");
-    assert!(host(&m).open(me()).is_ok());
+    assert!(
+        host(&m).open(me()).is_ok(),
+        "control: the folder with its own pin"
+    );
     let (dev, ino) = pin(&out);
     let other = RootSource::Host {
         path: m.to_path_buf(),
@@ -281,10 +288,17 @@ fn the_host_side_never_crosses_into_another_file_system() {
     assert!(read(&in_container, "proc/version", 0, 16).is_ok());
 }
 
+/// RT-FS-25, `rw` roots: at a tool call the guest root, reached through the init's
+/// `/proc/<pid>/root`, must be the directory pinned at launch. Another directory's pin, a
+/// missing guest path and a guest root reached through a symlink are each `mount-changed`.
+/// Control, first: the guest root with its own pin opens.
 #[test]
-fn a_container_root_needs_the_live_init_and_the_pinned_guest_root() {
+fn rt_fs_25_a_container_root_needs_the_live_init_and_the_pinned_guest_root() {
     let (m, out) = mount("bind");
-    assert!(bind(&m).open(me()).is_ok());
+    assert!(
+        bind(&m).open(me()).is_ok(),
+        "control: the guest root with its own pin"
+    );
     let (dev, ino) = pin(&out);
     let other = RootSource::Bind {
         proc_dir: proc_dir(std::process::id()),
@@ -336,10 +350,25 @@ fn a_container_root_needs_the_live_init_and_the_pinned_guest_root() {
     }
 }
 
+/// RT-FS-25, `staged` roots, without a container: a guest root that is not on overlayfs (a
+/// scratch directory, and `/` where the host's root is not overlayfs) is `mount-changed`.
+/// Control (analogue), first: each of the same guests, as a `Bind` root with its own pin, opens,
+/// so the guest resolves and the refusal is the overlay check's. The overlay source's allowed
+/// case is the container test's in-test control (`tests/tools.rs`).
 #[test]
-fn a_staged_root_must_be_an_overlay_mount_root() {
+fn rt_fs_25_a_staged_root_must_be_an_overlay_mount_root() {
     let (m, _) = mount("overlay");
     for guest in [m.display().to_string(), "/".to_owned()] {
+        let (dev, ino) = pin(Path::new(&guest));
+        let pinned = RootSource::Bind {
+            proc_dir: proc_dir(std::process::id()),
+            guest: guest.clone(),
+            dev,
+            ino,
+        };
+        if let Err(e) = pinned.open(me()) {
+            panic!("control: {guest} as a pinned root: {e:?}");
+        }
         let src = RootSource::Overlay {
             proc_dir: proc_dir(std::process::id()),
             guest: guest.clone(),

@@ -576,6 +576,68 @@ mod tests {
         assert_eq!(MSGQUEUE_LIMIT, 0);
     }
 
+    /// The comment block (the run of `//` lines) that holds `anchor` on one of its comment lines,
+    /// as one line with its whitespace collapsed; `None` when no comment line holds it.
+    fn comment_block(src: &str, anchor: &str) -> Option<String> {
+        let lines: Vec<&str> = src.lines().map(str::trim_start).collect();
+        let is_comment = |l: &&str| l.starts_with("//");
+        let at = lines
+            .iter()
+            .position(|l| is_comment(l) && l.contains(anchor))?;
+        let start = lines[..at]
+            .iter()
+            .rposition(|l| !is_comment(l))
+            .map_or(0, |i| i + 1);
+        let end = lines[at..]
+            .iter()
+            .position(|l| !is_comment(l))
+            .map_or(lines.len(), |i| at + i);
+        let words: Vec<&str> = lines[start..end]
+            .iter()
+            .flat_map(|l| l.trim_start_matches('/').split_whitespace())
+            .collect();
+        Some(words.join(" "))
+    }
+
+    /// The wording of the three comments on the descriptor limit: each keeps saying what the
+    /// limit does not bound, so none drifts back to claiming a bound on descriptors in flight.
+    /// The sentence and this test change in the pull request that fixes #271. Each block is
+    /// found by a phrase of its own; a block reworded past that phrase fails here too. Controls,
+    /// first: a block with the phrase and without the sentence reads false, and the sentence
+    /// wrapped over two comment lines reads true.
+    #[test]
+    fn the_descriptor_limit_comments_say_what_it_does_not_bound() {
+        const SENTENCE: &str = "does not bound descriptors in flight (#271)";
+        let without = "let a = 1;\n// The limit X caps open files.\n// Nothing more.\nlet b = 2;\n";
+        let without = comment_block(without, "The limit X").expect("control: the block is found");
+        assert!(!without.contains(SENTENCE), "control: {without}");
+        let wrapped =
+            "    /// The limit X: it does not bound\n    /// descriptors in flight (#271).\n";
+        let wrapped = comment_block(wrapped, "The limit X").expect("control: the block is found");
+        assert!(wrapped.contains(SENTENCE), "control: {wrapped}");
+        for (file, src, anchor) in [
+            (
+                "types.rs",
+                include_str!("types.rs"),
+                "Every container's descriptor limit",
+            ),
+            (
+                "argv.rs",
+                include_str!("argv.rs"),
+                "The descriptor limit (`NOFILE_LIMIT`",
+            ),
+            (
+                "oci/process.rs",
+                include_str!("oci/process.rs"),
+                "`RLIMIT_NOFILE` at the",
+            ),
+        ] {
+            let block = comment_block(src, anchor)
+                .unwrap_or_else(|| panic!("{file}: no comment holds {anchor:?}"));
+            assert!(block.contains(SENTENCE), "{file}: {block}");
+        }
+    }
+
     #[test]
     fn each_role_has_its_own_audit_name() {
         assert_eq!(Role::Workspace.as_str(), "workspace");

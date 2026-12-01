@@ -44,7 +44,7 @@ pub enum LaunchError {
     #[error("sandbox.mount_mismatch: {0}")]
     MountMismatch(Mismatch),
     /// The image's root filesystem holds a link at or above a mount destination, or a
-    /// destination that is neither a directory nor a regular file (security review): found in
+    /// destination that is neither a directory nor a regular file (RT-FS-02): found in
     /// the mount-link probe, before the runtime places any mount. Names the guest destination
     /// only.
     #[error("image link at a mount destination: {0}")]

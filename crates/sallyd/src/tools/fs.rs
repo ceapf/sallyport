@@ -4,16 +4,17 @@
 //!
 //! Where a mount's files are reached ([`RootSource`]):
 //! - `brokered` and `ro`: the host folder, opened by its realpath without following a symlink and
-//!   compared with the launch pin (`dev:ino`), on every call; a mismatch is `mount-changed`.
-//!   Resolution adds `RESOLVE_NO_XDEV`: a file system mounted inside the folder on the host
-//!   refuses the launch (`mount-beneath`, RT-FS-16), and one mounted there after the launch is
-//!   not reached by the tools either.
+//!   compared with the launch pin (`dev:ino`), on every call; a mismatch is `mount-changed`
+//!   (RT-FS-25). Resolution adds `RESOLVE_NO_XDEV`: a file system mounted inside the folder on
+//!   the host refuses the launch (`mount-beneath`, RT-FS-16), and one mounted there after the
+//!   launch is not reached by the tools either.
 //! - `rw` and `staged`: the workspace's own view, through `/proc/<init>/root` of the container's
 //!   init (a `/proc/<pid>` directory fd taken at launch, so a dead or reused pid fails the open
 //!   and nothing resolves on the host root). The guest root of an `rw` mount must show the pin;
-//!   a `staged` one must be a mount root on overlayfs. A write there lands where an in-container
-//!   write would: the host folder for `rw` (with the `.git` shields of the launch), the session's
-//!   upper directory for `staged`; the host folder of a staged mount is never written.
+//!   a `staged` one must be a mount root on overlayfs (both RT-FS-25). A write there lands where
+//!   an in-container write would: the host folder for `rw` (with the `.git` shields of the
+//!   launch), the session's upper directory for `staged`; the host folder of a staged mount is
+//!   never written.
 //!
 //! A path is walked one component at a time from the root, each opened from the previous fd
 //! with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`: a `..`, a symlink
@@ -287,7 +288,8 @@ fn has_acl(f: &OwnedFd) -> bool {
 }
 
 impl RootSource {
-    /// Opens and checks the mount root; objects beneath it are judged as `ids`.
+    /// Opens and checks the mount root, per mount kind (RT-FS-25); objects beneath it are judged
+    /// as `ids`.
     ///
     /// # Errors
     /// `mount-changed`, `container-gone`, or the open's error.
@@ -344,6 +346,7 @@ fn container_root(proc_dir: &OwnedFd) -> Result<OwnedFd, FsError> {
     fd::openat(proc_dir, "root", dir_path(), Mode::empty()).map_err(|_| FsError::ContainerGone)
 }
 
+/// The opened root is the directory pinned at launch (`dev:ino`; RT-FS-25).
 fn same(fd: &OwnedFd, dev: u64, ino: u64) -> Result<(), FsError> {
     let st = rustix::fs::fstat(fd).map_err(|_| FsError::MountChanged)?;
     if (st.st_dev, st.st_ino) == (dev, ino) {
@@ -353,7 +356,7 @@ fn same(fd: &OwnedFd, dev: u64, ino: u64) -> Result<(), FsError> {
     }
 }
 
-/// A mount root on overlayfs (`STATX_ATTR_MOUNT_ROOT`, `OVERLAYFS_SUPER_MAGIC`).
+/// A mount root on overlayfs (`STATX_ATTR_MOUNT_ROOT`, `OVERLAYFS_SUPER_MAGIC`; RT-FS-25).
 fn overlay_root(fd: &OwnedFd) -> Result<(), FsError> {
     let sx = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS)
         .map_err(|_| FsError::MountChanged)?;

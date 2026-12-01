@@ -511,11 +511,12 @@ fn file_tools_write_where_the_workspace_writes() {
     });
 }
 
-/// A `staged` root must be a mount root on overlayfs: the staged mount's own root source,
-/// pointed at a directory inside the mount (on overlayfs, but not a mount root), is refused
-/// `mount-changed`. Control, first: the same source with the mount's own guest opens.
+/// RT-FS-25, `staged` roots: a `staged` root must be a mount root on overlayfs. The staged
+/// mount's own root source, pointed at a directory inside the mount (on overlayfs, but not a
+/// mount root), is refused `mount-changed`. Control, first: the same source with the mount's
+/// own guest opens.
 #[test]
-fn a_staged_root_must_be_a_mount_root() {
+fn rt_fs_25_a_staged_root_must_be_a_mount_root() {
     use sallyd::tools::exec::session_mounts;
     use sallyd::tools::fs::{FsError, RootSource};
     rt().block_on(async {

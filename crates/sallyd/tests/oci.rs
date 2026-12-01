@@ -972,8 +972,8 @@ fn rt_sup_05_a_removed_container_leaves_no_image_volume() {
 }
 
 /// Every location podman consults for configuration, under a test `HOME` given to hermetic
-/// podman (never the maintainer's real directory, which the other lane's and
-/// the user's own podman read too). Returns the paths a leak would show.
+/// podman (never the maintainer's real directory, which another worktree's test run and the
+/// user's own podman read too). Returns the paths a leak would show.
 struct Hostile {
     home: PathBuf,
     /// A host file a hook would create.

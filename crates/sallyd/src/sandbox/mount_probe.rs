@@ -1,4 +1,4 @@
-//! The mount-link probe (security review). Every existing check of a container runs after
+//! The mount-link probe (RT-FS-02). Every existing check of a container runs after
 //! `podman init`, when the runtime has already placed its mounts. A link in the image's root
 //! filesystem at or above a mount destination is followed while the runtime places them, and can
 //! make it create a directory inside an earlier mount's host folder. So before the real

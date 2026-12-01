@@ -3,7 +3,7 @@
 //! container:
 //!
 //! 1. audit `sandbox.launch` (SI-4: before anything is visible);
-//! 2. the mount-link probe (security review, `sandbox/mount_probe.rs`): a container of the same
+//! 2. the mount-link probe (RT-FS-02, `sandbox/mount_probe.rs`): a container of the same
 //!    image from the checked probe argv (no bind, overlay or GPU device; its name recorded
 //!    first), `create` and `init`, its pid and image id read, every mount destination of the
 //!    launch walked inside its root filesystem with no link allowed, then removed and confirmed
@@ -60,7 +60,7 @@ use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
 
 /// What a launch pinned: re-checked on the host after `podman create`, and every bind pin
 /// compared inside the container after `init`. One list serves both, so no pin can be left out
-/// of either (security review M2).
+/// of either (AMENDMENTS-02 B4, for every role; from a review).
 pub(super) enum Recheck {
     /// The workspace's launch scan (mount roots, `.git` shields and their parents).
     Scan(LaunchScan, Arc<ValidatedManifest>),
@@ -700,7 +700,7 @@ impl Launcher {
         })
     }
 
-    /// Step 2 (security review): the mount-link probe, created, inited, read, walked and then
+    /// Step 2 (RT-FS-02): the mount-link probe, created, inited, read, walked and then
     /// removed, whatever the walk found; any failure refuses the launch. Returns the image id the
     /// probe ran.
     async fn probe(&self, built: &Built) -> Result<String, LaunchError> {

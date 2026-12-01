@@ -35,7 +35,7 @@ fn serial() -> std::fs::File {
     io_lock(true)
 }
 
-/// The floor writer tests: the disk-free lock first (a mutation run in either lane frees and
+/// The floor writer tests: the disk-free lock first (a mutation run in either worktree frees and
 /// takes gigabytes and so moves their margin), then [`serial`]. `None`:
 /// the lock never came free, so test `name` has not run; under the wrapper it is listed for a
 /// re-run and the caller returns at once.
@@ -261,8 +261,8 @@ fn rt_ag_09_a_full_speed_writer_in_a_staged_mount_is_stopped_by_the_floor() {
 
 /// A launch is refused when the floor plus `stage_size` is not free. `stage_size` is the
 /// maximum, so no other process's freed space can admit this launch (with 1 GiB, 512 MiB freed
-/// elsewhere between the floor's reading and the launch admitted it, as a mutation run in the
-/// other lane deleting its tree copy did).
+/// elsewhere between the floor's reading and the launch admitted it, as a mutation run in
+/// another worktree deleting its tree copy did).
 #[test]
 fn a_launch_without_room_for_stage_size_above_the_floor_is_refused() {
     let _serial = serial();

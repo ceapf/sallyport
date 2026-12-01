@@ -1210,7 +1210,7 @@ pub enum LeaveOut<'a> {
     /// The message-queue limit: `--ulimit msgqueue=0:0` is removed, so podman's inherited limit
     /// applies.
     Msgqueue,
-    /// The mount-link probe (security review): the argv is unedited. Running it outside the
+    /// The mount-link probe (RT-FS-02): the argv is unedited. Running it outside the
     /// launcher leaves out every launcher-side check, and of those only the probe runs before
     /// `init`, so it is the one defence left out of what the runtime does at `init`.
     Probe,
