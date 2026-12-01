@@ -794,12 +794,15 @@ const CAP_MANIFEST: &str = "network:\n  mode: proxy\n  allow:\n    - host: mock.
 /// `max_request_bytes` and `max_response_bytes` hold. A request body whose declared length is
 /// one byte over is 413 `request-too-large` and no part of it reaches the upstream (the mock
 /// logs each request head as soon as it is whole, so not even its head arrived); a response
-/// body whose declared length is one byte over
-/// is 502 `response-too-large` and none of it is forwarded; each refusal has its `egress.limit`
-/// entry. The head-length refusal on its own and the streamed caps are unit-tested only.
+/// body whose declared length is one byte over is 502 `response-too-large` and none of it is
+/// forwarded; each refusal has its `egress.limit` entry. The declared-length refusal is held on
+/// its own too: without it the streamed cut still answers 413 and no complete request arrives,
+/// but the head has already gone upstream, which the heads check catches. The streamed caps of
+/// a body with no declared length are unit-tested only.
 /// Controls: the session's `body_caps`, taken from the manifest's `network` in `egress::net` and
 /// handed to `Limits::of_session`; either one left unwired lets its one-over body through.
-/// In-test controls: a body exactly at each cap passes, on the same session.
+/// In-test controls: a body exactly at each cap passes, on the same session, and the at-cap
+/// request's head is the one head the upstream recorded.
 #[test]
 fn rt_net_09_body_caps_hold_inside_an_intercepted_tunnel() {
     const CAP: usize = 1024;
