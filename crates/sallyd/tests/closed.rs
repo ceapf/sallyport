@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod common;
 use common::container::*;
 use common::egress::{canary, public};
-use common::intercept::connect;
+use common::intercept::connect_as;
 use common::{mount, mounts};
 
 /// A proxy-mode session allowed `mock2.test`, which is spliced (no grant): its tunnel stays open
@@ -79,7 +79,7 @@ fn after_closed(all: &[(String, Value)]) -> Vec<&str> {
 /// the session stops. `who` leads each failure message (`control` for a control's tunnel).
 async fn open_tunnel(x: &Lx, id: &str, who: &str) -> tokio::net::UnixStream {
     let sock = x.session_paths(id).workspace_sockets().join("net.sock");
-    let mut tunnel = connect(&sock, "mock2.test").await;
+    let mut tunnel = connect_as(&sock, "mock2.test", who).await;
     let hello = common::egress::client_hello("mock2.test");
     tunnel
         .write_all(&hello)
@@ -151,7 +151,7 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
             let (reg, id) = (Arc::clone(&reg), c.id.clone());
             tokio::spawn(async move { reg.stop(&id, StopReason::Request).await })
         };
-        x.events.until_parked("egress.close", 1).await;
+        x.events.until_parked_as("egress.close", 1, "control").await;
         let outcome = tokio::time::timeout(BOUND, stopping)
             .await
             .expect("control: the stop never ended")
@@ -258,7 +258,9 @@ fn a_session_stays_listed_until_its_session_closed_is_written() {
             let (reg, id) = (Arc::clone(&reg), c.id.clone());
             tokio::spawn(async move { reg.stop(&id, StopReason::Request).await })
         };
-        x.events.until_parked("session.closed", 1).await;
+        x.events
+            .until_parked_as("session.closed", 1, "control")
+            .await;
         assert_eq!(reg.list().len(), 1, "control: the probe sees it listed");
         drop(unhold);
         tokio::time::sleep(Duration::from_millis(500)).await;
