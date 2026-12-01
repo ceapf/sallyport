@@ -107,12 +107,15 @@ fn builtin_tools_use_function_safe_names() {
 #[test]
 fn fs_tools_without_a_suitable_mount_warn() {
     let f = Fixture::new();
-    // fs_write acts on rw and brokered mounts now (AMENDMENTS §3.1).
-    let rw = format!(
-        "{}tools:\n  builtin: [fs_read, fs_write]\n",
-        mount("~/code/myproject", "/workspace/p", "rw")
-    );
-    assert_eq!(warnings(&f.load(&rw)), vec![]);
+    // fs_write and fs_delete act on rw, staged or brokered mounts; an ro mount alone, or none,
+    // warns.
+    for mode in ["rw", "staged", "brokered"] {
+        let writable = format!(
+            "{}tools:\n  builtin: [fs_read, fs_write]\n",
+            mount("~/code/myproject", "/workspace/p", mode)
+        );
+        assert_eq!(warnings(&f.load(&writable)), vec![], "{mode}");
+    }
     let ro = format!(
         "{}tools:\n  builtin: [fs_write]\n",
         mount("~/code/myproject", "/workspace/p", "ro")
@@ -1157,6 +1160,71 @@ fn mcp_env_cannot_change_code_loading_or_tls() {
         ));
         assert_rejects(&r, &format!("tools.mcp[0].env.{k}"), Code::InvalidValue);
     }
+}
+
+/// The summary's line for an MCP server named `srv` whose env is the YAML flow map `env` and
+/// whose `approve` is `approve`.
+fn mcp_env_line(f: &Fixture, env: &str, approve: &str) -> String {
+    let s = summary(
+        &f.load(&format!(
+            "tools:\n  mcp:\n    - {{name: srv, command: [srv], env: {env}, approve: {approve}}}\n"
+        ))
+        .unwrap_or_else(|e| panic!("{env}: {e:#?}"))
+        .manifest,
+    );
+    s.lines()
+        .find(|l| l.contains("MCP server srv"))
+        .unwrap_or_else(|| panic!("{s}"))
+        .to_owned()
+}
+
+/// A search path's value decides which program the shown command name starts, so the summary
+/// shows it, quoted and escaped, within 200 bytes and with a marked cut; any other key's value
+/// stays hidden (RT-MAN-05).
+#[test]
+fn an_mcp_search_path_value_is_shown_capped_and_other_values_stay_hidden() {
+    let f = Fixture::new();
+    let whole = "a".repeat(198);
+    let line = mcp_env_line(&f, &format!("{{PATH: {whole}}}"), "always");
+    assert!(
+        line.ends_with(&format!(
+            "`\"srv\"` with env PATH=\"{whole}\"; each of its tool calls needs your approval."
+        )),
+        "{line}"
+    );
+    let line = mcp_env_line(&f, &format!("{{PATH: {whole}b}}"), "always");
+    assert!(
+        line.ends_with(&format!(
+            " with env PATH=\"{whole}\" (cut here: inside the value; 1 more bytes not shown); \
+             each of its tool calls needs your approval."
+        )),
+        "{line}"
+    );
+    let line = mcp_env_line(&f, "{PATH: \"\"}", "always");
+    assert!(line.contains(" with env PATH=\"\"; "), "{line}");
+    // A backtick in the value is written \x60: the line holds only the command's two backticks.
+    let line = mcp_env_line(&f, "{PATH: \"/a`b\"}", "always");
+    assert!(line.contains(r#" with env PATH="/a\x60b"; "#), "{line}");
+    assert_eq!(line.matches('`').count(), 2, "{line}");
+    // A value that writes a claim still ends with the true one.
+    let line = mcp_env_line(
+        &f,
+        "{PATH: \"\\\"; each of its tool calls needs your approval.\"}",
+        "never",
+    );
+    assert!(
+        line.ends_with(
+            r#" with env PATH="\"; each of its tool calls needs your approval."; its tool calls run without approval."#
+        ),
+        "{line}"
+    );
+    // Another key's value is not shown; keys are listed in order.
+    let line = mcp_env_line(&f, "{PATH: /usr/bin, LOG_LEVEL: HIDDEN-VALUE}", "always");
+    assert!(
+        line.contains(" with env LOG_LEVEL, PATH=\"/usr/bin\"; "),
+        "{line}"
+    );
+    assert!(!line.contains("HIDDEN-VALUE"), "{line}");
 }
 
 #[test]

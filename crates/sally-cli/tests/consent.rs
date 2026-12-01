@@ -230,6 +230,25 @@ fn shows_the_summary_and_warnings_before_the_create(l: Launch, tag: &str) {
         !shown.contains(&hash),
         "{l:?}: the hash is never printed: {shown}"
     );
+    // The block's last line is the recap, counting every line shown above it.
+    let (last, above) = shown.lines().collect::<Vec<_>>().split_last().map_or_else(
+        || panic!("{l:?}: nothing shown"),
+        |(last, above)| ((*last).to_owned(), above.len()),
+    );
+    assert!(
+        last.starts_with(&format!("Recap: {above} lines above; writable mounts ")),
+        "{l:?}: {shown}"
+    );
+}
+
+/// The line just above the question on `screen` (a terminal's output, up to the question).
+fn above_the_question(screen: &str) -> &str {
+    let (before, _) = screen.rsplit_once(QUESTION).unwrap();
+    before
+        .trim_end_matches(['\r', '\n'])
+        .rsplit(['\r', '\n'])
+        .next()
+        .unwrap()
 }
 
 #[test]
@@ -679,6 +698,11 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
         "{screen:?}"
     );
     assert!(screen.contains(ACKNOWLEDGED), "{screen:?}");
+    // The line just above the question is the recap.
+    assert!(
+        above_the_question(&screen).starts_with("Recap: "),
+        "{l:?}: {screen:?}"
+    );
     t.answer("no\n");
     let (code, err) = t.end();
     assert_eq!(code, Some(1), "{l:?}: {err}");

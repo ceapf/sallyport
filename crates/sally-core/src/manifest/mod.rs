@@ -34,7 +34,7 @@ pub use image::is_pinned_image_ref;
 pub use location::{HostAsWritten, LocationError, ManifestPlace};
 pub use mountinfo::{MountInfoError, mount_fs_type};
 pub use parse::{MAX_MANIFEST_BYTES, parse, parse_bytes, to_yaml};
-pub use summary::summary;
+pub use summary::{recap, summary};
 pub use types::{
     ApiVersion, Approvals, ApproveGlobs, Audit, AuditLevel, BuiltinTool, FetchWrites, Filesystem,
     Harness, HostRule, Inject, Kind, Manifest, McpApproval, McpServer, Model, Mount, MountMode,
