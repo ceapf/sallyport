@@ -119,7 +119,8 @@ fn shown_path(p: &serde_path_to_error::Path) -> String {
                 continue;
             }
             Segment::Map { key } if plain(key) => key.as_str(),
-            Segment::Enum { variant } if plain(variant) => variant.as_str(),
+            // No manifest field is an externally tagged enum, so an enum segment is never a
+            // field's name: it is shown as a key.
             Segment::Map { .. } | Segment::Enum { .. } => "<key>",
             Segment::Unknown => "?",
         };
@@ -134,8 +135,8 @@ fn shown_path(p: &serde_path_to_error::Path) -> String {
 /// What a diagnostic says of `e`, without any text of the manifest it carries (RT-SEC-08,
 /// #195): a value, a field or a key the schema refused is named by the path, and the message
 /// gives the reason and what the schema expected. A YAML-level error that carries no manifest
-/// text is shown whole; any other kind, one a later serde-saphyr adds included, by its class
-/// only. The location is kept.
+/// text is shown whole; any other kind, one a later serde-saphyr adds included, by a fixed
+/// sentence. The location is kept.
 fn said(e: &serde_saphyr::Error) -> String {
     use serde_saphyr::Error as E;
     let what = match e {
@@ -149,6 +150,7 @@ fn said(e: &serde_saphyr::Error) -> String {
         }
         E::DuplicateMappingKey { .. } => "duplicate mapping key".to_owned(),
         E::UnsupportedTag { .. } => "unsupported tag".to_owned(),
+        E::QuotingRequired { .. } => "must be quoted".to_owned(),
         // No manifest text in these: the parser's own messages, limits and fixed names.
         E::ExternalMessage { .. }
         | E::Unexpected { .. }
@@ -174,8 +176,8 @@ fn said(e: &serde_saphyr::Error) -> String {
         | E::InvalidBooleanStrict { .. }
         | E::SerdeMissingField { .. }
         | E::NullIntoString { .. } => return e.to_string(),
-        _ if is_syntax_error(e) => "the YAML cannot be read here".to_owned(),
-        _ => "does not match the schema".to_owned(),
+        // The code still tells syntax from schema.
+        _ => "cannot be read here".to_owned(),
     };
     match e.location() {
         Some(l) => format!("{what} at line {}, column {}", l.line(), l.column()),
@@ -371,6 +373,17 @@ mod tests {
                 "description: !foo x\n".to_owned(),
                 "",
                 "unsupported tag at line ",
+            ),
+            (
+                "description: 123\n".to_owned(),
+                "description",
+                "must be quoted at line ",
+            ),
+            // A kind with no wording of its own: the fixed sentence.
+            (
+                "runtime:\n  cpus: .nan\n".to_owned(),
+                "runtime.cpus",
+                "cannot be read here at line ",
             ),
         ] {
             let e = parse(&format!("{header}{body}")).expect_err(path);
