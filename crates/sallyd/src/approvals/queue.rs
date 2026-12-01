@@ -418,6 +418,7 @@ impl Desk {
             for e in &mut st.pending {
                 e.withdrawn.get_or_insert(Withdraw::SessionStop);
             }
+            // A decision in flight is withdrawn by the stop too, with no ticket (RT-AG-15).
             for cause in st.taken.values_mut() {
                 cause.get_or_insert(Withdraw::SessionStop);
             }
@@ -429,9 +430,10 @@ impl Desk {
                 let answer = inner.withdrawn(&e, Withdraw::SessionStop).await;
                 inner.close(e, answer);
             }
-            // The decision holding the turn writes its withdraw before it lets the turn go. The
-            // turn is held across audit appends only, so this wait has the bound of those
-            // appends (none of its own, like the withdraws above).
+            // The decision holding the turn writes its withdraw before it lets the turn go, so
+            // it lands before the session's last entry (RT-AG-15). The turn is held across audit
+            // appends only, so this wait has the bound of those appends (none of its own, like
+            // the withdraws above).
             drop(inner.deciding.lock().await);
         });
         task.await
