@@ -1,4 +1,4 @@
-//! The launch scan (AMENDMENTS-02 B2(a), B4; RT-FS-13; #10). One bounded walk per mount, from a
+//! The launch scan (RT-FS-12, RT-FS-13, RT-FS-26; #10). One bounded walk per mount, from a
 //! pinned directory fd with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
 //! RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)` (SI-8):
 //!
@@ -9,7 +9,7 @@
 //! - another filesystem's mount point anywhere in a mount refuses the launch (`mount-beneath`,
 //!   RT-FS-16): the non-recursive bind and the overlay hide the nested mount from the sandbox
 //!   (probed in Task 6b) but show the folder it covers, which this walk cannot see from the host;
-//!   the walk never enters it, and a shield must never be a bind of one (6a re-review M1);
+//!   the walk never enters it, and a shield must never be a bind of one;
 //! - in an `rw` mount, every `.git` directory and `.git` file is recorded with its identity, and
 //!   so is every directory between the root and it, for the shields and the pins;
 //! - more than [`ScanLimits::max_shields`] entries, or a walk that hits its entry or depth bound,
@@ -128,11 +128,12 @@ pub enum ScanError {
 pub enum PinKind {
     /// A bind mount: the post-init check compares what the container sees.
     Bind,
-    /// An overlay lower layer: re-checked on the host just before `podman create`.
+    /// An overlay lower layer: re-checked on the host after `podman create`, just before
+    /// `podman init` (RT-FS-26); the post-init check cannot compare it.
     OverlayLower,
 }
 
-/// A host object the launch depends on, by identity (#10, AMENDMENTS-02 B4).
+/// A host object the launch depends on, by identity (#10, RT-FS-26).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {
     /// Manifest index of the mount it belongs to.
@@ -338,7 +339,7 @@ struct Entry {
 
 /// What the scan needs from `statx`; a kernel that does not fill all of it (`STATX_MNT_ID`
 /// arrived in 5.8) would make every entry look like it is on the root's mount, so the scan
-/// refuses rather than walking into nested mounts (6b Rust review M1).
+/// refuses rather than walking into nested mounts.
 const NEEDED: StatxFlags = StatxFlags::TYPE
     .union(StatxFlags::INO)
     .union(StatxFlags::MNT_ID);
@@ -538,7 +539,7 @@ impl<'a> Walk<'a> {
         if e.mnt_id != self.root_mnt {
             // A mount point (a directory or a bind-mounted file) of another mount (RT-FS-16): the
             // non-recursive bind shows the sandbox what the mount covers, which this walk cannot
-            // see, so the launch is refused; never entered, never shielded (6b Rust review M2).
+            // see, so the launch is refused; never entered, never shielded.
             return Err(ScanError::MountBeneath {
                 mount: self.mount,
                 rel: child,
