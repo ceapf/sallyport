@@ -99,6 +99,7 @@ fn hop_by_hop_proxy_and_encoding_headers_are_dropped() {
         ("range", "bytes=0-3"),
         ("if-range", "\"etag\""),
         ("request-range", "bytes=0-3"),
+        ("a-im", "gzip, range"),
         ("x-kept", "1"),
     ])
     .unwrap();
@@ -376,6 +377,26 @@ fn encoded_or_upgraded_responses_are_refused() {
             "{h:?}"
         );
     }
+}
+
+/// A delta-encoded answer (RFC 3229) carries its encoding in `IM`, not in `Content-Encoding`,
+/// so its body is one the redaction cannot read: a `226` or any `IM` header is refused.
+#[test]
+fn an_instance_manipulated_response_is_refused() {
+    assert_eq!(
+        response(StatusCode::IM_USED, &heads(&[("content-length", "4")])),
+        Err(Reason::UpstreamEncoded)
+    );
+    for v in ["gzip", "range", "identity", ""] {
+        let h = heads(&[("im", v), ("content-length", "4")]);
+        assert_eq!(
+            response(StatusCode::OK, &h),
+            Err(Reason::UpstreamEncoded),
+            "{v:?}"
+        );
+    }
+    // Control: the same head without the status or the header passes.
+    assert!(response(StatusCode::OK, &heads(&[("content-length", "4")])).is_ok());
 }
 
 #[test]
