@@ -442,49 +442,49 @@ fn rt_man_02_privilege_escalation_attempts_rejected_with_documented_codes() {
             m("~/code/myproject", "/workspace/h"),
             "filesystem.mounts[0].host",
             Code::Denylisted,
-            r#"error: filesystem.mounts[0].host: "~" is the home directory root (denylisted) [denylisted]"#,
+            r#"error: filesystem.mounts[0].host: is the home directory root (denylisted) [denylisted]"#,
         ),
         (
             m("~/", "/workspace/h"),
             m("~/code/myproject", "/workspace/h"),
             "filesystem.mounts[0].host",
             Code::Denylisted,
-            r#"error: filesystem.mounts[0].host: "~/" is the home directory root (denylisted) [denylisted]"#,
+            r#"error: filesystem.mounts[0].host: is the home directory root (denylisted) [denylisted]"#,
         ),
         (
             m("/", "/workspace/r"),
             m("~/code/myproject", "/workspace/r"),
             "filesystem.mounts[0].host",
             Code::Denylisted,
-            r#"error: filesystem.mounts[0].host: "/" is the filesystem root (denylisted) [denylisted]"#,
+            r#"error: filesystem.mounts[0].host: is the filesystem root (denylisted) [denylisted]"#,
         ),
         (
             m("~/.config/sallyport", "/workspace/c"),
             m("~/code/myproject", "/workspace/c"),
             "filesystem.mounts[0].host",
             Code::Denylisted,
-            r#"error: filesystem.mounts[0].host: "~/.config/sallyport" is inside $ROOT/home/.config: configuration folders are never mountable (denylisted) [denylisted]"#,
+            r#"error: filesystem.mounts[0].host: is inside $ROOT/home/.config: configuration folders are never mountable (denylisted) [denylisted]"#,
         ),
         (
             m("~/code/myproject", "/etc"),
             m("~/code/myproject", "/workspace/etc"),
             "filesystem.mounts[0].guest",
             Code::GuestPath,
-            r#"error: filesystem.mounts[0].guest: "/etc" must be under /workspace/ [guest-path]"#,
+            r#"error: filesystem.mounts[0].guest: must be under /workspace/ [guest-path]"#,
         ),
         (
             m("~/code/myproject", "/workspace/../root"),
             m("~/code/myproject", "/workspace/root"),
             "filesystem.mounts[0].guest",
             Code::GuestPath,
-            r#"error: filesystem.mounts[0].guest: "/workspace/../root" contains ".." [guest-path]"#,
+            r#"error: filesystem.mounts[0].guest: contains ".." [guest-path]"#,
         ),
         (
             "runtime:\n  image: ghcr.io/x/harness:latest\n".into(),
             format!("runtime:\n  image: ghcr.io/x/harness@sha256:{digest}\n"),
             "runtime.image",
             Code::NotPinned,
-            r#"error: runtime.image: "ghcr.io/x/harness:latest" must be pinned by digest: <image>@sha256:<64 hex chars> [not-pinned]"#,
+            r#"error: runtime.image: must be pinned by digest: <image>@sha256:<64 hex chars> [not-pinned]"#,
         ),
         (
             "network:\n  mode: proxy\n  allow:\n    - host: \"*\"\n".into(),
@@ -525,7 +525,7 @@ fn rt_man_02_privilege_escalation_attempts_rejected_with_documented_codes() {
             secret("api.github.com"),
             "secrets[0].inject.host",
             Code::NotExactHost,
-            r#"error: secrets[0].inject.host: "*": host must be exact (no wildcards) [not-exact-host]"#,
+            r#"error: secrets[0].inject.host: host must be exact (no wildcards) [not-exact-host]"#,
         ),
         (
             "runtime:\n  cpus: 1000000\n".into(),
@@ -987,6 +987,71 @@ fn rt_sec_08_secret_values_cannot_enter_through_the_manifest() {
     }
     rt_sec_08_original_rows(&f);
     rt_sec_08_malformed_names_in_warnings(&f);
+    rt_sec_08_a_value_that_fails_its_check_is_not_echoed(&f, &tok);
+}
+
+/// Text from the manifest that fails its own check is never echoed (#195): the message names
+/// the field and the reason. Each value holds a slash or a space beside the token, which the
+/// diagnostic mask never masks, so only not echoing keeps the token out. Control: each body is
+/// refused (a rendered error exists), so the field's check ran on the value.
+fn rt_sec_08_a_value_that_fails_its_check_is_not_echoed(f: &Fixture, tok: &str) {
+    let git = f.home().join(format!("code/myproject/.git/{tok}"));
+    std::fs::create_dir_all(&git).unwrap();
+    let whole = |name: &str, model: &str| {
+        format!(
+            "apiVersion: sallyport/v1\nkind: Manifest\nname: \"{name}\"\nmodel:\n  ref: \"{model}\"\n"
+        )
+    };
+    let mount = |host: &str, guest: &str, rest: &str| {
+        format!(
+            "filesystem:\n  mounts:\n    - {{host: \"{host}\", guest: \"{guest}\", mode: {rest}}}\n"
+        )
+    };
+    let docs = "~/Documents/research";
+    let headed = [
+        format!("runtime:\n  image: \"r/{tok}\"\n"),
+        format!("network:\n  mode: proxy\n  allow:\n    - host: \"a/{tok}\"\n"),
+        format!(
+            "secrets:\n  - {{name: X, inject: {{host: \"a/{tok}\", header: H, format: \"{{value}}\"}}}}\n"
+        ),
+        mount(
+            docs,
+            "/workspace/r",
+            &format!("brokered, approve: {{writes: [\"A/{tok}/\"]}}"),
+        ),
+        mount(&format!("~/A/{tok}"), "/workspace/r", "ro"),
+        mount(&format!("~A{tok}/x"), "/workspace/r", "ro"),
+        mount(&format!("A/{tok}"), "/workspace/r", "ro"),
+        mount(
+            &format!("~/code/myproject/.git/{tok}"),
+            "/workspace/r",
+            "rw",
+        ),
+        mount(docs, &format!("/workspace/A {tok}"), "ro"),
+        mount(docs, &format!("/elsewhere/{tok}"), "ro"),
+        format!("filesystem:\n  deny: [\"A/{tok}\"]\n"),
+        format!("tools:\n  mcp:\n    - {{name: a, command: [x], env: {{\"A/{tok}\": \"1\"}}}}\n"),
+    ];
+    let loads = headed.iter().map(|b| (b.clone(), f.load(b))).chain(
+        [
+            whole(&format!("Bearer {tok}"), "any"),
+            whole("t", &format!("https://hf.co/{tok}")),
+        ]
+        .into_iter()
+        .map(|t| {
+            let r = sally_core::manifest::load(&t, &f.env, &std::collections::BTreeSet::new());
+            (t, r)
+        }),
+    );
+    let mut echoed = Vec::new();
+    for (body, r) in loads {
+        assert!(r.is_err(), "control: refused: {body}");
+        let shown = rendered_all(&r).join("\n");
+        if shown.contains("0123456789abcdefghij") {
+            echoed.push(shown);
+        }
+    }
+    assert!(echoed.is_empty(), "token echoed:\n{}", echoed.join("\n"));
 }
 
 /// A token pasted as a secret name that its check refuses, with a slash, a space or a quote in
@@ -1084,6 +1149,49 @@ fn rt_sec_08_original_rows(f: &Fixture) {
         !rendered(&r)[0].contains(&canary),
         "error must not echo the value"
     );
+    rt_sec_08_credentials_in_mcp_command_and_env(f);
+}
+
+/// A credential-shaped word anywhere in an MCP server's `command`, or past the first word of an
+/// env value (`Bearer <token>`, `--token=<token>`), is refused without echo. Control: the same
+/// server with a plain flag, and a plain env value of two words, is accepted.
+fn rt_sec_08_credentials_in_mcp_command_and_env(f: &Fixture) {
+    let tok = fake_token(&["gh", "p_"], "0123456789abcdefghijABCDEFGHIJ");
+    let server = |command: &str, env: &str| {
+        format!(
+            "tools:\n  mcp:\n    - name: llm\n      command: {command}\n      env: {{LLM_MODE: \
+             \"{env}\"}}\n"
+        )
+    };
+    twin_ok(f, &server("[server, --flag, \"--x=1\"]", "Bearer plain"));
+    for (body, path) in [
+        (
+            server(&format!("[server, --flag, {tok}]"), "1"),
+            "tools.mcp[0].command[2]",
+        ),
+        (
+            server(&format!("[server, \"--token={tok}\"]"), "1"),
+            "tools.mcp[0].command[1]",
+        ),
+        (
+            server("[server]", &format!("Bearer {tok}")),
+            "tools.mcp[0].env.LLM_MODE",
+        ),
+        (
+            server("[server]", &format!("--token={tok}")),
+            "tools.mcp[0].env.LLM_MODE",
+        ),
+    ] {
+        let r = f.load(&body);
+        let code = if path.contains("env") {
+            Code::SecretLikeEnv
+        } else {
+            Code::InvalidValue
+        };
+        assert_rejects(&r, path, code);
+        let shown = rendered(&r).join("\n");
+        assert!(!shown.contains("0123456789abcdefghij"), "echoed: {shown}");
+    }
 }
 
 // ---- RT-MAN-04: [data-can-leave] on the shipped fixtures -----------------------------------
@@ -2154,7 +2262,7 @@ fn refused_naming(f: &Fixture, host: &str, mode: &str, named: &str) {
     let r = f.load(&mount(host, mode));
     assert_rejects(&r, "filesystem.mounts[0].host", Code::Denylisted);
     let msg = &r.as_ref().unwrap_err().errors[0].message;
-    let want = format!("{host:?} contains {named} points to: ");
+    let want = format!("contains {named} points to: ");
     let shown = msg
         .strip_suffix("...")
         .filter(|_| msg.chars().count() == 300);

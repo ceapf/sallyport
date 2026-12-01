@@ -175,7 +175,7 @@ fn check_inject_host(
     d: &mut Diags,
 ) {
     match parse_hostname(&s.inject.host) {
-        Err(e) => host_error(d, path.to_owned(), &s.inject.host, e),
+        Err(e) => host_error(d, path.to_owned(), e),
         Ok(h)
             if mode == NetworkMode::Proxy
                 && !egress
@@ -200,7 +200,8 @@ fn check_header(h: &str) -> Result<(), String> {
     }
     let lower = h.to_ascii_lowercase();
     if RESERVED_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-") {
-        return Err(format!("{h:?} is reserved for the proxy"));
+        // RT-SEC-08: a refused header is not echoed (#195).
+        return Err("is reserved for the proxy".into());
     }
     Ok(())
 }
@@ -316,9 +317,10 @@ const SECRET_VALUE_PREFIXES: [&str; 12] = [
     "ASIA",
     "hf_",
 ];
-/// Any whitespace/comma-separated word starts with a known credential prefix.
+/// Any word, split at whitespace, `,` and `=` (`--token=<value>`), starts with a known credential
+/// prefix.
 fn looks_like_credential(s: &str) -> bool {
-    s.split(|c: char| c.is_whitespace() || c == ',')
+    s.split(|c: char| c.is_whitespace() || c == ',' || c == '=')
         .any(|w| SECRET_VALUE_PREFIXES.iter().any(|p| w.starts_with(p)))
 }
 
@@ -358,12 +360,19 @@ fn check_command(s: &McpServer, i: usize, d: &mut Diags) {
         d.error(format!("tools.mcp[{i}].command"), Code::InvalidValue, msg);
     }
     for (j, arg) in s.command.iter().enumerate() {
+        let path = || format!("tools.mcp[{i}].command[{j}]");
         if arg.contains('\0') || arg.len() > MAX_ARG_LEN {
-            let path = format!("tools.mcp[{i}].command[{j}]");
             d.error(
-                path,
+                path(),
                 Code::InvalidValue,
                 "argument has a NUL byte or is too long",
+            );
+        } else if looks_like_credential(arg) {
+            // RT-SEC-08: the workspace would see it in the server's argv. Never echoed.
+            d.error(
+                path(),
+                Code::InvalidValue,
+                "argument looks like a credential; grant secrets via `secrets:` injection",
             );
         }
     }
@@ -371,14 +380,14 @@ fn check_command(s: &McpServer, i: usize, d: &mut Diags) {
 
 fn check_env(s: &McpServer, i: usize, d: &mut Diags) {
     const ADVICE: &str = "grant secrets via `secrets:` injection, never env";
-    for (k, v) in &s.env {
+    for (n, (k, v)) in s.env.iter().enumerate() {
         if !is_env_name(k) {
-            // Quoted index form so a hostile key cannot inject text into the path.
-            let path = format!("tools.mcp[{i}].env[{k:?}]");
+            // RT-SEC-08: a refused key is never echoed, not even in the path (#195); it is
+            // named by its place among the keys, which are kept in name order.
             d.error(
-                path,
+                format!("tools.mcp[{i}].env"),
                 Code::InvalidValue,
-                "not a valid environment variable name",
+                format!("key {n} (in name order) is not a valid environment variable name"),
             );
             continue;
         }
@@ -387,21 +396,16 @@ fn check_env(s: &McpServer, i: usize, d: &mut Diags) {
             d.error(
                 path,
                 Code::InvalidValue,
-                format!(
-                    "{k:?} changes how the workspace loads code, finds sockets, or verifies TLS; \
-                     Sallyport sets these itself"
-                ),
+                "changes how the workspace loads code, finds sockets, or verifies TLS; Sallyport \
+                 sets these itself",
             );
         } else if is_secret_like_name(k) {
             d.error(
                 path,
                 Code::SecretLikeEnv,
-                format!("{k:?} is a secret-like env name; {ADVICE}"),
+                format!("is a secret-like env name; {ADVICE}"),
             );
-        } else if SECRET_VALUE_PREFIXES
-            .iter()
-            .any(|p| v.trim_start().starts_with(p))
-        {
+        } else if looks_like_credential(v) {
             // Never echo the value.
             d.error(
                 path,

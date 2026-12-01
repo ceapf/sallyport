@@ -155,9 +155,10 @@ pub struct Diagnostic {
 
 impl Diagnostic {
     /// Every diagnostic goes through here: path and message become single-line, bounded, and
-    /// token-looking quoted values and path segments are masked before the cut, so diagnostics
-    /// are safe for the UI and the audit log even when the user pasted a token-looking secret
-    /// into the wrong field.
+    /// token-looking quoted values and path segments are masked before the cut. The mask is a
+    /// second line: manifest text that fails its own check is never put in a diagnostic at all
+    /// (RT-SEC-08, #195), since a value holding a space, `/` or quote beside a token is not
+    /// masked; the message names the field and the reason.
     fn new(severity: Severity, path: String, code: Code, message: &str) -> Self {
         Self {
             severity,

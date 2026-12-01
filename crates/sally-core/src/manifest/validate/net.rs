@@ -12,23 +12,21 @@ use super::rest::in_range;
 const MAX_RULES: usize = 256;
 const MAX_CONNECTIONS: u32 = 1024;
 
-// TODO(#195): the rejected host is echoed quoted; one holding a backslash, space, slash or any
-// character `{:?}` escapes (such as a quote, a control or a non-printable character) is not
-// masked; a `"` in it (written `\"`) re-pairs `mask_quoted`'s spans, after which a backtick can
-// open one too, so a part of it can still be judged, and masked, on its own.
-pub(super) fn host_error(d: &mut Diags, path: String, raw: &str, e: HostError) {
+/// Reports a host that failed its check at `path`, by the reason only: the host is never echoed
+/// (RT-SEC-08, #195).
+pub(super) fn host_error(d: &mut Diags, path: String, e: HostError) {
     match e {
         HostError::IpLiteral => d.error(
             path,
             Code::IpLiteral,
-            format!("{raw:?} is an IP literal; only hostnames are allowed"),
+            "is an IP literal; only hostnames are allowed",
         ),
         HostError::Wildcard => d.error(
             path,
             Code::NotExactHost,
-            format!("{raw:?}: host must be exact (no wildcards)"),
+            "host must be exact (no wildcards)",
         ),
-        HostError::Invalid(why) => d.error(path, Code::BadHost, format!("{raw:?}: {why}")),
+        HostError::Invalid(why) => d.error(path, Code::BadHost, why),
     }
 }
 
@@ -79,7 +77,7 @@ fn check_rule(
     let host = match parse_host_pattern(&rule.host) {
         Ok(h) => h,
         Err(e) => {
-            host_error(d, path, &rule.host, e);
+            host_error(d, path, e);
             return None;
         }
     };

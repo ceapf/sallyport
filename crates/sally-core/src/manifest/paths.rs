@@ -384,12 +384,16 @@ impl Refusal {
         }
     }
 
-    /// The refusal of a host shown as `shown` (the host as written, and its realpath if the
-    /// realpath is what is refused): the lead, then `shown`, then the reason.
-    fn of(&self, shown: &str) -> String {
+    /// The refusal's message: the lead, then `shown` if any (the realpath, when the realpath is
+    /// what is refused), then the reason. The host as written is never shown (#195).
+    fn of(&self, shown: Option<&str>) -> String {
+        let rest = match shown {
+            Some(shown) => format!("{shown} {} (denylisted)", self.why),
+            None => format!("{} (denylisted)", self.why),
+        };
         match &self.lead {
-            Some(lead) => format!("{lead}: {shown} {} (denylisted)", self.why),
-            None => format!("{shown} {} (denylisted)", self.why),
+            Some(lead) => format!("{lead}: {rest}"),
+            None => rest,
         }
     }
 }
@@ -662,16 +666,15 @@ pub(crate) fn expand(raw: &str, home: &Path) -> Result<PathBuf, String> {
     } else if let Some(rest) = raw.strip_prefix("~/") {
         home.join(rest)
     } else if raw.starts_with('~') {
-        return Err(format!(
-            "{raw:?}: only \"~\" and \"~/...\" are supported, not \"~user\""
-        ));
+        // RT-SEC-08: a refused path is never echoed (#195); the caller names the field.
+        return Err("only \"~\" and \"~/...\" are supported, not \"~user\"".into());
     } else {
         PathBuf::from(raw)
     };
     if p.is_absolute() {
         Ok(p)
     } else {
-        Err(format!("{raw:?} must be absolute or start with \"~/\""))
+        Err("must be absolute or start with \"~/\"".into())
     }
 }
 
@@ -753,13 +756,10 @@ fn climb(
 /// authoritative denylist check on the realpath and on the identity, and last the filesystem
 /// type, which the mount table gives a handle on the identified root (on WSL, 9p and virtiofs
 /// are refused wherever mounted).
-// TODO(#195): these errors quote the host as written, or its realpath (of `expand`'s errors, the
-// `~user` and not-absolute ones quote it as written). One holding a backslash, space, slash or
-// any character `{:?}` escapes (such as a quote, a control or a non-printable character) is not
-// masked; a `"` in a value (written `\"`) re-pairs `mask_quoted`'s spans across the message,
-// after which a backtick can open one too, so a part of a value can still be judged, and masked,
-// on its own. Past `expand` both hold `/` (a bare `~` as written holds none, and no token
-// either).
+///
+/// RT-SEC-08: the host as written is never echoed, since every error here means it failed its
+/// check (#195); the caller's path names the field. The realpath, which the filesystem gives,
+/// is shown whole, and so are the denylist's labels.
 pub(crate) fn check_mount_host(
     raw: &str,
     home: &Path,
@@ -769,38 +769,35 @@ pub(crate) fn check_mount_host(
     // RT-FS-06: `x/` and `x/.` are judged as `x`, so a link there is still a link.
     let expanded = without_dot_components(&expand(raw, home).map_err(|m| (Code::InvalidValue, m))?);
     if let Some(r) = deny.refused(&normalize(&expanded)) {
-        return Err((Code::Denylisted, r.of(&format!("{raw:?}"))));
+        return Err((Code::Denylisted, r.of(None)));
     }
     let meta = std::fs::symlink_metadata(&expanded).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => (Code::NotFound, format!("{raw:?} does not exist")),
-        _ => (Code::NotFound, format!("{raw:?} cannot be inspected: {e}")),
+        ErrorKind::NotFound => (Code::NotFound, "does not exist".to_owned()),
+        _ => (Code::NotFound, format!("cannot be inspected: {e}")),
     })?;
     if meta.file_type().is_symlink() {
         return Err((
             Code::IsSymlink,
-            format!("{raw:?} is a symlink; mount its target directly"),
+            "is a symlink; mount its target directly".to_owned(),
         ));
     }
     if !meta.is_dir() {
-        return Err((Code::NotDirectory, format!("{raw:?} is not a directory")));
+        return Err((Code::NotDirectory, "is not a directory".to_owned()));
     }
     let real = std::fs::canonicalize(&expanded)
-        .map_err(|e| (Code::NotFound, format!("{raw:?} cannot be resolved: {e}")))?;
+        .map_err(|e| (Code::NotFound, format!("cannot be resolved: {e}")))?;
     let Some(real_str) = real.to_str() else {
-        return Err((
-            Code::PathChars,
-            format!("{raw:?} resolves to a non-UTF-8 path"),
-        ));
+        return Err((Code::PathChars, "resolves to a non-UTF-8 path".to_owned()));
     };
     if has_separator_char(real_str) {
         return Err((
             Code::PathChars,
-            format!("{real_str:?} contains ':', ',' or a control character"),
+            format!("resolves to {real_str:?}, which contains ':', ',' or a control character"),
         ));
     }
     if let Some(r) = deny.refused(&real) {
-        let shown = format!("{raw:?} resolves to {real_str:?}, which");
-        return Err((Code::Denylisted, r.of(&shown)));
+        let shown = format!("resolves to {real_str:?}, which");
+        return Err((Code::Denylisted, r.of(Some(&shown))));
     }
     // The root is not a symlink (checked above), so lstat describes the directory itself.
     let id = DirId {
@@ -808,16 +805,15 @@ pub(crate) fn check_mount_host(
         ino: meta.ino(),
     };
     if let Some(r) = deny.refused_by_id(id) {
-        return Err((Code::Denylisted, r.of(&format!("{raw:?}"))));
+        return Err((Code::Denylisted, r.of(None)));
     }
     // RT-FS-11: on WSL a root on a Windows drive's filesystem type is refused, wherever mounted.
-    let kind = root_kind(&real, id, &deny.refused_kinds, Path::new(MOUNT_TABLE))
-        .map_err(|(code, why)| (code, format!("{raw:?} {why}")))?;
+    let kind = root_kind(&real, id, &deny.refused_kinds, Path::new(MOUNT_TABLE))?;
     if let Some(kind) = kind {
         return Err((
             Code::Denylisted,
             format!(
-                "{raw:?} resolves to {real_str:?}, which is on a {} filesystem {WINDOWS_KIND} \
+                "resolves to {real_str:?}, which is on a {} filesystem {WINDOWS_KIND} \
                  (denylisted)",
                 kind.name
             ),
@@ -898,33 +894,27 @@ fn read_mount_table(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Guest paths: `/workspace/<seg>(/<seg>)*`, each segment `[A-Za-z0-9._-]`, not `.`/`..`.
-// TODO(#195): these errors, all but the length one, quote the rejected guest. One holding a
-// backslash, space, slash or any character `{:?}` escapes (such as a quote, a control or a
-// non-printable character) is not masked; a `"` in it (written `\"`) re-pairs `mask_quoted`'s
-// spans, after which a backtick can open one too, so a part of it can still be judged, and
-// masked, on its own. Past the `/workspace/` prefix check it holds `/`.
+/// Guest paths: `/workspace/<seg>(/<seg>)*`, each segment `[A-Za-z0-9._-]`, not `.`/`..`. A
+/// refused guest is never echoed (RT-SEC-08, #195); the caller names the field.
 pub(crate) fn check_guest(raw: &str) -> Result<(), String> {
     if raw.len() > MAX_PATH_LEN {
         return Err(format!("path is longer than {MAX_PATH_LEN} bytes"));
     }
     let Some(rest) = raw.strip_prefix("/workspace/") else {
-        return Err(format!("{raw:?} must be under /workspace/"));
+        return Err("must be under /workspace/".into());
     };
     for seg in rest.split('/') {
         if seg.is_empty() {
-            return Err(format!("{raw:?} has an empty segment or trailing '/'"));
+            return Err("has an empty segment or trailing '/'".into());
         }
         if seg == "." || seg == ".." {
-            return Err(format!("{raw:?} contains {seg:?}"));
+            return Err(format!("contains {seg:?}"));
         }
         if !seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         {
-            return Err(format!(
-                "{raw:?}: segments may only contain A-Z a-z 0-9 . _ -"
-            ));
+            return Err("segments may only contain A-Z a-z 0-9 . _ -".into());
         }
     }
     Ok(())
@@ -958,8 +948,8 @@ mod tests {
         }
     }
 
-    /// The lead comes first in the message, before the host as written and its realpath; a
-    /// rule with none starts with the host.
+    /// The lead comes first in the message, before the realpath; a rule with none starts with
+    /// the realpath, or the reason.
     #[test]
     fn a_refusal_s_lead_comes_before_the_host() {
         let led = Refusal {
@@ -967,14 +957,19 @@ mod tests {
             why: "contains /x: r".into(),
         };
         assert_eq!(
-            led.of("\"/h\""),
-            "sandbox.runtime_path: \"/h\" contains /x: r (denylisted)"
+            led.of(None),
+            "sandbox.runtime_path: contains /x: r (denylisted)"
+        );
+        assert_eq!(
+            led.of(Some("resolves to \"/h\", which")),
+            "sandbox.runtime_path: resolves to \"/h\", which contains /x: r (denylisted)"
         );
         let plain = Refusal {
             lead: None,
             why: "is /: r".into(),
         };
-        assert_eq!(plain.of("\"/\""), "\"/\" is /: r (denylisted)");
+        assert_eq!(plain.of(None), "is /: r (denylisted)");
+        assert_eq!(plain.of(Some("s")), "s is /: r (denylisted)");
     }
 
     fn env(home: &str) -> HostEnv {

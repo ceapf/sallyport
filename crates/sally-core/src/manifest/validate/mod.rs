@@ -144,20 +144,18 @@ impl ValidatedManifest {
             let path = format!("filesystem.mounts[{i}].host");
             match super::paths::check_mount_host(&raw.host, &env.home, &deny) {
                 Ok((real, id)) if real == resolved.host && id == resolved.id => {}
+                // RT-SEC-08: the host as written is not echoed where it fails a check (#195);
+                // the realpaths, which the filesystem gives, are shown whole.
                 Ok((real, _)) if real == resolved.host => d.error(
                     path,
                     Code::MountChanged,
-                    format!(
-                        "{:?} was replaced by a different directory since validation",
-                        raw.host
-                    ),
+                    "was replaced by a different directory since validation",
                 ),
                 Ok((real, _)) => d.error(
                     path,
                     Code::MountChanged,
                     format!(
-                        "{:?} now resolves to {:?}, not {:?} as validated",
-                        raw.host,
+                        "now resolves to {:?}, not {:?} as validated",
                         real.display().to_string(),
                         resolved.host.display().to_string()
                     ),
