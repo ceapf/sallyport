@@ -1320,6 +1320,36 @@ fn malformed_secret_names_are_not_echoed_by_duplicate_checks() {
     );
 }
 
+/// The two guards that keep a malformed secret name out of the duplicate errors each hold a
+/// case of their own: (a) the same malformed name granted twice toward one host, different
+/// headers (the grant-duplicate guard); (b) two different malformed names sharing a valid
+/// `expose_env` (the exposure-duplicate guard). Each name holds a slash, so a quoted echo would
+/// not be masked. Only the two names' own errors are reported, and no text holds the token.
+#[test]
+fn each_duplicate_guard_keeps_a_malformed_name_out() {
+    let f = Fixture::new();
+    let pasted = fake_token(&["gh", "p_"], "0123456789abcdefghij");
+    let grant = |name: &str, header: &str, env: &str| {
+        format!(
+            "  - {{name: \"{name}\", inject: {{host: api.github.com, header: {header}, format: \
+             \"{{value}}\"}}{env}}}\n"
+        )
+    };
+    let same = format!("A/{pasted}");
+    let cases = [
+        grant(&same, "A", "") + &grant(&same, "B", ""),
+        grant(&format!("A/{pasted}"), "A", ", expose_env: GH_TOKEN")
+            + &grant(&format!("B/{pasted}"), "B", ", expose_env: GH_TOKEN"),
+    ];
+    for secrets in cases {
+        let r = f.load(&grants(&["api.github.com"], &secrets));
+        let paths: Vec<String> = errors(&r).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(paths, ["secrets[0].name", "secrets[1].name"], "{r:#?}");
+        let shown = common::rendered_all(&r).join("\n");
+        assert!(!shown.contains("0123456789abcdefghij"), "{shown}");
+    }
+}
+
 #[test]
 fn more_host_loaded_folders_are_denylisted() {
     let f = Fixture::new();
