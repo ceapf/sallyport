@@ -406,9 +406,10 @@ impl Queue {
 }
 
 /// Runs the approver on the terminal `tty` (`/dev/tty`) until it closes or the connection
-/// ends: answers are read one byte at a time, so a read never takes input past the answer's
-/// newline and nothing typed ahead waits in a buffer that tcflush cannot reach; the terminal's
-/// input is discarded (tcflush) before each read.
+/// ends: the terminal's input is discarded (tcflush) before each read, and answers are read one
+/// byte at a time, so a read never takes input past the answer's newline and nothing typed
+/// ahead waits in a buffer that tcflush cannot reach. (A terminal in canonical mode hands out
+/// at most one line per read anyway; the one-byte reads keep that true in any mode.)
 pub fn on_terminal(tty: &std::fs::File, c: &mut Client, err: &mut dyn Write) -> u8 {
     let (Ok(r), Ok(mut w)) = (tty.try_clone(), tty.try_clone()) else {
         return EXIT_FAILED;

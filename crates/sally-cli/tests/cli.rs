@@ -432,6 +432,16 @@ fn sandbox_run_sends_the_callers_input_only_with_the_stdin_flag() {
             .unwrap();
         // A run that does not read its stdin may be gone before this lands.
         let _ = child.stdin.take().unwrap().write_all(b"typed-ahead\n");
+        // Bounded below cargo-mutants' 20 s minimum timeout: a run whose end of input never
+        // comes (the fake answers the attach only after it) fails here instead of hanging.
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(6) {
+                let _ = child.kill();
+                panic!("{tag}: the run did not end within 6 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let o = child.wait_with_output().unwrap();
         assert_eq!(o.status.code(), Some(0), "{tag}: {}", stderr(&o));
         let inputs: Vec<_> = f

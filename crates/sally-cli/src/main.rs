@@ -150,8 +150,9 @@ enum SessionCmd {
 enum SandboxCmd {
     /// Run a command in a new session's workspace, in line mode: its output is shown as
     /// printable ASCII and newlines, its stdin is empty unless `--stdin` is given, and the
-    /// session stops when the command ends or this command is interrupted. Exits with the command's code (137 if
-    /// it was killed). Approvals are answered in another terminal (`sally approve`); anything
+    /// session stops when the command ends or this command is interrupted. Exits with the
+    /// command's code (137 if it was killed). Approvals are answered in another terminal
+    /// (`sally approve`); anything
     /// prompt-like here is the command's output, and the exit status and `sally audit tail`
     /// are what to trust. A reader paused over 10 s gets the command killed.
     Run {

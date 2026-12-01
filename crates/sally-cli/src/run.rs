@@ -6,8 +6,9 @@
 //! ASCII and newline, goes to stdout and stderr after the clean-check; with `--stdin`, this
 //! terminal's stdin goes to the command as UTF-8 text, one `sessions.input` at a time, each sent
 //! after the last was written (without it the command's stdin is empty: one end of input, sent
-//! at once, so nothing piped in or typed ahead reaches the sandbox). When the command ends, the session is stopped and `sally` exits with the
-//! command's code (137 if `sallyd` killed it); a refused stop makes it at least 1. A run that
+//! at once, so nothing piped in or typed ahead reaches the sandbox). When the command ends, the
+//! session is stopped and `sally` exits with the command's code (137 if `sallyd` killed it); a
+//! refused stop makes it at least 1. A run that
 //! could not go on, or a code outside 0–255, exits 2 (1 for a refusal), its line printed, and
 //! leaves the session to its connection's end. Any output that failed the clean-check (it is
 //! shown escaped) makes the exit 1 however the run ended, its line last. Ctrl-C ends `sally`;
@@ -21,7 +22,8 @@
 //! A reader that stops reading for over 10 s (output piped into a paused pager) gets the
 //! command killed: `sallyd` drops a connection whose write blocks that long.
 //! TODO(#139): binary stdin; invalid UTF-8 on stdin ends the run (`disconnect`), never with an
-//! end of input. TODO(#138): `--tty`, raw terminal passthrough, after a threat-model row and a design.
+//! end of input. TODO(#138): `--tty`, raw terminal passthrough, after a threat-model row and a
+//! design.
 
 use std::io::{Read, Write};
 use std::sync::Arc;

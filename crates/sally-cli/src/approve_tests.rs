@@ -861,7 +861,9 @@ fn shown_until_questions(
 /// `deny` answers the first, and an `approve` typed in the same write waits in the terminal
 /// until the second is asked. Without the discard the second prompt is approved; with it, the
 /// terminal's hang-up denies it. The first `deny` is typed a while after its question shows, so
-/// it is not discarded by that question's own flush.
+/// it is not discarded by that question's own flush (on a starved machine it could be, and the
+/// test then fails; it never passes falsely). The pty is in canonical mode, where a read returns
+/// at most one line, so this guards the tcflush, not the one-byte reads.
 #[test]
 fn on_a_real_terminal_input_typed_ahead_of_a_question_is_discarded() {
     let mut f = daemon("pty", vec![prompt("p1"), prompt("p2")], 2);
