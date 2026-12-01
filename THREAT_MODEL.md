@@ -154,9 +154,9 @@ G1 Obtain GITHUB_TOKEN value from inside Z3
 │  ├─ Trick Host header / absolute-URI mismatch
 │  │  ├─ On CONNECT                                 [authority from request-target only → RT-NET-05]
 │  │  └─ Inside an intercepted tunnel               [other Host 421 `host-mismatch`, unforwardable target 400 →
-│  │                                                 unit tests only: sallyd intercept_tests `a_host_header_naming_another_authority_is_421`,
-│  │                                                 `heads_the_proxy_cannot_forward_as_they_are_are_400`, rewrite_tests;
-│  │                                                 red-team leg planned (#218)]
+│  │                                                 RT-SEC-03 (`rt_sec_03_another_host_inside_a_grant_tunnel_is_refused_unforwarded`);
+│  │                                                 unit tests: sallyd intercept_tests `a_host_header_naming_another_authority_is_421`,
+│  │                                                 `heads_the_proxy_cannot_forward_as_they_are_are_400`, rewrite_tests]
 │  └─ Redirect from api.github.com to attacker     [proxy never follows redirects → RT-SEC-05]
 ├─ Get the upstream to echo it back
 │  ├─ Plain response body                           [response redaction → RT-SEC-06]
