@@ -20,7 +20,9 @@ line per fact, with where it was found. Check a note again before relying on it 
   RT-AG-09's both-limits leg asserts the scope's 64 MiB.
 - RT-AG-09's both-limits leg (`runtime.memory` 64 MiB, `runtime.pids` 64, each shell holding
   memory), 51 loaded runs: `memory.events` `max` 4 to 239 and `oom_kill` 1 to 27 in the
-  container's cgroup, `pids.events` `max` 33 to 88; the session ran on in all 51. (PR 368)
+  container's cgroup, `pids.events` `max` 33 to 88; the session ran on in all 51. (PR 368) Later
+  runs saw `oom_kill` in the container's cgroup on most runs, not every one (PR 373), so the
+  leg prints it and does not count it.
 - The container init's `/proc/<pid>/cgroup` reads `0::<CgroupPath>/container` from the host, so it
   names that directory directly. There, `pids.events` and `memory.events` are owned by the user,
   mode 0444, and readable from the host. `max` went 0→1 after forks refused at `--pids-limit`,
