@@ -217,6 +217,16 @@ fn model_ref_and_ranges() {
         "model.ref",
         Code::InvalidValue,
     );
+    // A name a resolver could join to a folder as itself or its parent, or read as a flag.
+    for name in [".", "..", "-x", "--help"] {
+        assert_rejects(
+            &with(&format!("  ref: \"library://{name}\"\n")),
+            "model.ref",
+            Code::InvalidValue,
+        );
+    }
+    assert_ok(&with("  ref: library://x.-_y\n"));
+    assert_ok(&with("  ref: library://.x\n"));
     assert_rejects(
         &with("  ref: any\n  context: 0\n"),
         "model.context",
@@ -851,12 +861,19 @@ fn mcp_servers() {
     );
     assert_rejects(
         &f.load("tools:\n  mcp:\n    - {name: a, command: [x], env: {\"1BAD\": v}}\n"),
-        "tools.mcp[0].env[\"1BAD\"]",
+        "tools.mcp[0].env",
         Code::InvalidValue,
     );
-    // A hostile key cannot put a newline into the diagnostic path.
+    // A hostile key cannot put a newline into the diagnostic: the key is not echoed at all.
     let r = f.load("tools:\n  mcp:\n    - {name: a, command: [x], env: {\"A\\nB\": v}}\n");
-    assert_rejects(&r, "tools.mcp[0].env[\"A\\nB\"]", Code::InvalidValue);
+    assert_rejects(&r, "tools.mcp[0].env", Code::InvalidValue);
+    assert_eq!(
+        common::rendered(&r),
+        [
+            "error: tools.mcp[0].env: key 0 (in name order) is not a valid environment variable \
+          name [invalid-value]"
+        ]
+    );
 }
 
 #[test]

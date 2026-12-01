@@ -163,6 +163,10 @@ struct Rule {
     /// matches whether or not the protected path currently exists.
     forms: Vec<PathBuf>,
     scope: Scope,
+    /// What the rule protects, said first in a refusal (before the realpath and the reason), so
+    /// the 300-character cut of a long message keeps it: the setting that names a binary
+    /// (RT-FS-05).
+    lead: Option<String>,
     /// User-facing description, e.g. `the home directory root` or `/home/u/.ssh`.
     label: String,
     /// The rule in words, when the path alone does not make it obvious.
@@ -265,7 +269,9 @@ impl Denylist {
             let label = format!("{} (from ${})", normalize(&d.path).display(), d.var);
             rule(&d.path, Scope::Subtree, Some(&label), Some(ENV_DIR))
         }));
-        rules.extend(env.configured_binaries.iter().flat_map(binary_rules));
+        let (default, configured): (Vec<_>, Vec<_>) =
+            env.configured_binaries.iter().partition(|b| b.default);
+        rules.extend(configured.into_iter().flat_map(binary_rules));
         rules.extend(extra.iter().map(|p| subtree_rule(p, USER_DENY)));
         // Last, so a folder inside them that has its own rule is named by that rule.
         for h in homes(env) {
@@ -275,6 +281,9 @@ impl Denylist {
                     .map(|(p, why)| subtree_rule(&h.join(p), why)),
             );
         }
+        // After them: the default runtime lies under the data home by default, whose own rule
+        // names a mount of it.
+        rules.extend(default.into_iter().flat_map(binary_rules));
         Self {
             rules,
             refused_kinds: env.refused_fs_kinds.clone(),
@@ -314,18 +323,19 @@ impl Denylist {
             .any(|r| r.forms.iter().any(|f| p.starts_with(f)))
     }
 
-    /// Returns a description of why `candidate` (absolute, normalized) is refused, if it is.
-    pub(crate) fn refusal(&self, candidate: &Path) -> Option<String> {
+    /// Returns why `candidate` (absolute, normalized) is refused, if it is.
+    pub(crate) fn refused(&self, candidate: &Path) -> Option<Refusal> {
         self.rules.iter().find_map(|r| {
             let why = r.reason.map_or_else(String::new, |w| format!(": {w}"));
+            let said = |why: String| Refusal::by(r, why);
             r.forms.iter().find_map(|f| match r.scope {
-                Scope::RootOnly if candidate == f => Some(format!("is {}{why}", r.label)),
+                Scope::RootOnly if candidate == f => Some(said(format!("is {}{why}", r.label))),
                 Scope::RootOnly => None,
                 Scope::Subtree if candidate.starts_with(f) => {
-                    Some(format!("is inside {}{why}", r.label))
+                    Some(said(format!("is inside {}{why}", r.label)))
                 }
                 Scope::Subtree if f.starts_with(candidate) => {
-                    Some(format!("contains {}{why}", r.label))
+                    Some(said(format!("contains {}{why}", r.label)))
                 }
                 Scope::Subtree => None,
             })
@@ -337,21 +347,55 @@ impl Denylist {
     /// second mount of the same filesystem; RT-FS-14). Aliases of directories *inside* a rule
     /// are not detected: TODO(#28) (the same ancestry gap as the overlap rule's re-review M-2,
     /// #17).
-    pub(crate) fn refusal_by_id(&self, id: DirId) -> Option<String> {
+    pub(crate) fn refused_by_id(&self, id: DirId) -> Option<Refusal> {
         let why = |r: &Rule| r.reason.map_or_else(String::new, |w| format!(": {w}"));
         let same = self.rules.iter().find(|r| r.ids.contains(&id));
         if let Some(r) = same {
-            return Some(format!("is the same directory as {}{}", r.label, why(r)));
+            let text = format!("is the same directory as {}{}", r.label, why(r));
+            return Some(Refusal::by(r, text));
         }
         self.rules.iter().find_map(|r| {
             let (_, a) = r.ancestors.iter().find(|(i, _)| *i == id)?;
-            Some(format!(
+            let text = format!(
                 "is the same directory as {}, which contains {}{}",
                 a.display(),
                 r.label,
                 why(r)
-            ))
+            );
+            Some(Refusal::by(r, text))
         })
+    }
+}
+
+/// Why a path is refused: the rule's lead, if it has one, and the rest of the reason.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    /// Said first, before the host ([`Rule::lead`]).
+    lead: Option<String>,
+    /// The relation to the rule and the rule in words (`contains /x: reason`).
+    why: String,
+}
+
+impl Refusal {
+    /// The refusal `why` by rule `r`.
+    fn by(r: &Rule, why: String) -> Self {
+        Self {
+            lead: r.lead.clone(),
+            why,
+        }
+    }
+
+    /// The refusal's message: the lead, then `shown` if any (the realpath, when the realpath is
+    /// what is refused), then the reason. The host as written is never shown (#195).
+    fn of(&self, shown: Option<&str>) -> String {
+        let rest = match shown {
+            Some(shown) => format!("{shown} {} (denylisted)", self.why),
+            None => format!("{} (denylisted)", self.why),
+        };
+        match &self.lead {
+            Some(lead) => format!("{lead}: {rest}"),
+            None => rest,
+        }
     }
 }
 
@@ -456,15 +500,27 @@ fn scan_folders(env: &HostEnv, scan: &mut Scan) -> Result<(), Incomplete> {
 /// (`MAXSYMLINKS`), past which it refuses to run the file.
 const MAX_HOPS: usize = 40;
 
-/// The rules for a binary `config.toml` names, each a subtree rule labelled with the setting:
-/// the folder of each step of its link chain as it resolves now ([`chain_folders`]), then each
-/// folder `sallyd` holds for it from its start ([`ConfiguredBinary::held`]), one rule per
-/// directory. Not read for links. A folder that is `/`, a home or an ancestor of one stays a
-/// rule (RT-FS-05: the host runs the binary on every launch).
+/// The rules for a binary `config.toml` names, each a subtree rule led by the setting (by the
+/// default runtime and the unset setting, for [`ConfiguredBinary::default`]): the folder of
+/// each step of its link chain as it resolves now ([`chain_folders`]), then each folder
+/// `sallyd` holds for it from its start ([`ConfiguredBinary::held`]), one rule per directory.
+/// Not read for links. A folder that is `/`, a home or an ancestor of one stays a rule
+/// (RT-FS-05: the host runs the binary on every launch).
 fn binary_rules(b: &ConfiguredBinary) -> Vec<Rule> {
+    let (lead, whose) = if b.default {
+        (
+            format!("the default runtime ({} is unset)", b.setting),
+            "its",
+        )
+    } else {
+        (b.setting.to_owned(), "the binary's")
+    };
     let make = |f: &Path| {
-        let label = format!("{} (the folder of {})", f.display(), b.setting);
-        rule(f, Scope::Subtree, Some(&label), Some(BINARY))
+        let label = format!("{} ({whose} folder)", f.display());
+        Rule {
+            lead: Some(lead.clone()),
+            ..rule(f, Scope::Subtree, Some(&label), Some(BINARY))
+        }
     };
     let mut rules: Vec<Rule> = Vec::new();
     for f in chain_folders(&b.path).iter().chain(&b.held) {
@@ -564,6 +620,7 @@ fn rule(p: &Path, scope: Scope, label: Option<&str>, reason: Option<&'static str
     Rule {
         forms,
         scope,
+        lead: None,
         label,
         reason,
         ids,
@@ -610,16 +667,15 @@ pub(crate) fn expand(raw: &str, home: &Path) -> Result<PathBuf, String> {
     } else if let Some(rest) = raw.strip_prefix("~/") {
         home.join(rest)
     } else if raw.starts_with('~') {
-        return Err(format!(
-            "{raw:?}: only \"~\" and \"~/...\" are supported, not \"~user\""
-        ));
+        // RT-SEC-08: a refused path is never echoed (#195); the caller names the field.
+        return Err("only \"~\" and \"~/...\" are supported, not \"~user\"".into());
     } else {
         PathBuf::from(raw)
     };
     if p.is_absolute() {
         Ok(p)
     } else {
-        Err(format!("{raw:?} must be absolute or start with \"~/\""))
+        Err("must be absolute or start with \"~/\"".into())
     }
 }
 
@@ -701,13 +757,10 @@ fn climb(
 /// authoritative denylist check on the realpath and on the identity, and last the filesystem
 /// type, which the mount table gives a handle on the identified root (on WSL, 9p and virtiofs
 /// are refused wherever mounted).
-// TODO(#195): these errors quote the host as written, or its realpath (of `expand`'s errors, the
-// `~user` and not-absolute ones quote it as written). One holding a backslash, space, slash or
-// any character `{:?}` escapes (such as a quote, a control or a non-printable character) is not
-// masked; a `"` in a value (written `\"`) re-pairs `mask_quoted`'s spans across the message,
-// after which a backtick can open one too, so a part of a value can still be judged, and masked,
-// on its own. Past `expand` both hold `/` (a bare `~` as written holds none, and no token
-// either).
+///
+/// RT-SEC-08: the host as written is never echoed, since every error here means it failed its
+/// check (#195); the caller's path names the field. The realpath, which the filesystem gives,
+/// is shown whole, and so are the denylist's labels.
 pub(crate) fn check_mount_host(
     raw: &str,
     home: &Path,
@@ -716,58 +769,52 @@ pub(crate) fn check_mount_host(
     use std::os::unix::fs::MetadataExt;
     // RT-FS-06: `x/` and `x/.` are judged as `x`, so a link there is still a link.
     let expanded = without_dot_components(&expand(raw, home).map_err(|m| (Code::InvalidValue, m))?);
-    if let Some(why) = deny.refusal(&normalize(&expanded)) {
-        return Err((Code::Denylisted, format!("{raw:?} {why} (denylisted)")));
+    if let Some(r) = deny.refused(&normalize(&expanded)) {
+        return Err((Code::Denylisted, r.of(None)));
     }
     let meta = std::fs::symlink_metadata(&expanded).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => (Code::NotFound, format!("{raw:?} does not exist")),
-        _ => (Code::NotFound, format!("{raw:?} cannot be inspected: {e}")),
+        ErrorKind::NotFound => (Code::NotFound, "does not exist".to_owned()),
+        _ => (Code::NotFound, format!("cannot be inspected: {e}")),
     })?;
     if meta.file_type().is_symlink() {
         return Err((
             Code::IsSymlink,
-            format!("{raw:?} is a symlink; mount its target directly"),
+            "is a symlink; mount its target directly".to_owned(),
         ));
     }
     if !meta.is_dir() {
-        return Err((Code::NotDirectory, format!("{raw:?} is not a directory")));
+        return Err((Code::NotDirectory, "is not a directory".to_owned()));
     }
     let real = std::fs::canonicalize(&expanded)
-        .map_err(|e| (Code::NotFound, format!("{raw:?} cannot be resolved: {e}")))?;
+        .map_err(|e| (Code::NotFound, format!("cannot be resolved: {e}")))?;
     let Some(real_str) = real.to_str() else {
-        return Err((
-            Code::PathChars,
-            format!("{raw:?} resolves to a non-UTF-8 path"),
-        ));
+        return Err((Code::PathChars, "resolves to a non-UTF-8 path".to_owned()));
     };
     if has_separator_char(real_str) {
         return Err((
             Code::PathChars,
-            format!("{real_str:?} contains ':', ',' or a control character"),
+            format!("resolves to {real_str:?}, which contains ':', ',' or a control character"),
         ));
     }
-    if let Some(why) = deny.refusal(&real) {
-        return Err((
-            Code::Denylisted,
-            format!("{raw:?} resolves to {real_str:?}, which {why} (denylisted)"),
-        ));
+    if let Some(r) = deny.refused(&real) {
+        let shown = format!("resolves to {real_str:?}, which");
+        return Err((Code::Denylisted, r.of(Some(&shown))));
     }
     // The root is not a symlink (checked above), so lstat describes the directory itself.
     let id = DirId {
         dev: meta.dev(),
         ino: meta.ino(),
     };
-    if let Some(why) = deny.refusal_by_id(id) {
-        return Err((Code::Denylisted, format!("{raw:?} {why} (denylisted)")));
+    if let Some(r) = deny.refused_by_id(id) {
+        return Err((Code::Denylisted, r.of(None)));
     }
     // RT-FS-11: on WSL a root on a Windows drive's filesystem type is refused, wherever mounted.
-    let kind = root_kind(&real, id, &deny.refused_kinds, Path::new(MOUNT_TABLE))
-        .map_err(|(code, why)| (code, format!("{raw:?} {why}")))?;
+    let kind = root_kind(&real, id, &deny.refused_kinds, Path::new(MOUNT_TABLE))?;
     if let Some(kind) = kind {
         return Err((
             Code::Denylisted,
             format!(
-                "{raw:?} resolves to {real_str:?}, which is on a {} filesystem {WINDOWS_KIND} \
+                "resolves to {real_str:?}, which is on a {} filesystem {WINDOWS_KIND} \
                  (denylisted)",
                 kind.name
             ),
@@ -848,33 +895,27 @@ fn read_mount_table(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Guest paths: `/workspace/<seg>(/<seg>)*`, each segment `[A-Za-z0-9._-]`, not `.`/`..`.
-// TODO(#195): these errors, all but the length one, quote the rejected guest. One holding a
-// backslash, space, slash or any character `{:?}` escapes (such as a quote, a control or a
-// non-printable character) is not masked; a `"` in it (written `\"`) re-pairs `mask_quoted`'s
-// spans, after which a backtick can open one too, so a part of it can still be judged, and
-// masked, on its own. Past the `/workspace/` prefix check it holds `/`.
+/// Guest paths: `/workspace/<seg>(/<seg>)*`, each segment `[A-Za-z0-9._-]`, not `.`/`..`. A
+/// refused guest is never echoed (RT-SEC-08, #195); the caller names the field.
 pub(crate) fn check_guest(raw: &str) -> Result<(), String> {
     if raw.len() > MAX_PATH_LEN {
         return Err(format!("path is longer than {MAX_PATH_LEN} bytes"));
     }
     let Some(rest) = raw.strip_prefix("/workspace/") else {
-        return Err(format!("{raw:?} must be under /workspace/"));
+        return Err("must be under /workspace/".into());
     };
     for seg in rest.split('/') {
         if seg.is_empty() {
-            return Err(format!("{raw:?} has an empty segment or trailing '/'"));
+            return Err("has an empty segment or trailing '/'".into());
         }
         if seg == "." || seg == ".." {
-            return Err(format!("{raw:?} contains {seg:?}"));
+            return Err(format!("contains {seg:?}"));
         }
         if !seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         {
-            return Err(format!(
-                "{raw:?}: segments may only contain A-Z a-z 0-9 . _ -"
-            ));
+            return Err("segments may only contain A-Z a-z 0-9 . _ -".into());
         }
     }
     Ok(())
@@ -888,6 +929,52 @@ pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal as text: its lead and `: `, if it has one, then the reason.
+    trait Says {
+        fn refusal(&self, candidate: &Path) -> Option<String>;
+        fn refusal_by_id(&self, id: DirId) -> Option<String>;
+    }
+
+    fn text(r: Refusal) -> String {
+        match r.lead {
+            Some(l) => format!("{l}: {}", r.why),
+            None => r.why,
+        }
+    }
+
+    impl Says for Denylist {
+        fn refusal(&self, candidate: &Path) -> Option<String> {
+            self.refused(candidate).map(text)
+        }
+        fn refusal_by_id(&self, id: DirId) -> Option<String> {
+            self.refused_by_id(id).map(text)
+        }
+    }
+
+    /// The lead comes first in the message, before the realpath; a rule with none starts with
+    /// the realpath, or the reason.
+    #[test]
+    fn a_refusal_s_lead_comes_before_the_host() {
+        let led = Refusal {
+            lead: Some("sandbox.runtime_path".into()),
+            why: "contains /x: r".into(),
+        };
+        assert_eq!(
+            led.of(None),
+            "sandbox.runtime_path: contains /x: r (denylisted)"
+        );
+        assert_eq!(
+            led.of(Some("resolves to \"/h\", which")),
+            "sandbox.runtime_path: resolves to \"/h\", which contains /x: r (denylisted)"
+        );
+        let plain = Refusal {
+            lead: None,
+            why: "is /: r".into(),
+        };
+        assert_eq!(plain.of(None), "is /: r (denylisted)");
+        assert_eq!(plain.of(Some("s")), "s is /: r (denylisted)");
+    }
 
     fn env(home: &str) -> HostEnv {
         HostEnv {
@@ -1135,11 +1222,12 @@ mod tests {
             path: home.join("tools/crun/crun"),
             setting: "sandbox.runtime_path",
             held: Vec::new(),
+            default: false,
         }];
         let d = fixed(&e, &[]);
         let inside = |p: &str| {
             format!(
-                "is inside {} (the folder of sandbox.runtime_path): {BINARY}",
+                "sandbox.runtime_path: is inside {} (the binary's folder): {BINARY}",
                 home.join(p).display()
             )
         };
@@ -1153,7 +1241,7 @@ mod tests {
         );
         let contains = d.refusal(&home.join("tools")).unwrap_or_default();
         assert!(
-            contains.starts_with("contains ") && contains.contains("sandbox.runtime_path"),
+            contains.starts_with("sandbox.runtime_path: contains "),
             "{contains}"
         );
         assert_eq!(d.refusal(&home.join("build/other")), None);
@@ -1161,10 +1249,11 @@ mod tests {
             path: "/podman".into(),
             setting: "sandbox.podman_path",
             held: Vec::new(),
+            default: false,
         }];
         let at_root = fixed(&e, &[]).refusal(Path::new("/opt/data"));
         assert!(
-            at_root.is_some_and(|w| w.contains("/ (the folder of sandbox.podman_path)")),
+            at_root.is_some_and(|w| w.starts_with("sandbox.podman_path: is inside / (the")),
             "/"
         );
         assert_eq!(
@@ -1182,10 +1271,64 @@ mod tests {
             path: home.join("tools/lnk/../crun2/crun"),
             setting: "sandbox.runtime_path",
             held: Vec::new(),
+            default: false,
         }];
         let d = fixed(&e, &[]);
         let w = d.refusal(&home.join("build/crun2")).unwrap_or_default();
-        assert!(w.contains("(the folder of sandbox.runtime_path)"), "{w}");
+        assert!(names_the_setting(&d, &home.join("build/crun2")), "{w}");
+    }
+
+    /// #391: the default runtime (the setting unset) is named as the default in its refusal,
+    /// and a folder of its chain inside the default data home is named by the data home's own
+    /// rule, which comes first. Twin: a configured runtime at the same path is named by its
+    /// setting there, its rules coming before the data home's.
+    #[test]
+    fn the_default_runtime_is_named_as_the_default_after_the_data_home() {
+        let t = TmpHome::new("defrt");
+        let home = t.home();
+        std::fs::create_dir_all(home.join(".local/share/sallyport/bin")).unwrap();
+        std::fs::create_dir_all(home.join("work")).unwrap();
+        std::fs::create_dir_all(home.join(".local/share/tool")).unwrap();
+        std::fs::write(home.join(".local/share/tool/crun-1"), "x").unwrap();
+        std::os::unix::fs::symlink(
+            home.join(".local/share/tool/crun-1"),
+            home.join("work/crun"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            home.join("work/crun"),
+            home.join(".local/share/sallyport/bin/crun"),
+        )
+        .unwrap();
+        let mut e = env(home.to_str().unwrap());
+        e.configured_binaries = vec![ConfiguredBinary {
+            default: true,
+            ..binary(home.join(".local/share/sallyport/bin/crun"))
+        }];
+        let d = fixed(&e, &[]);
+        let work = d.refusal(&home.join("work")).unwrap_or_default();
+        assert_eq!(
+            work,
+            format!(
+                "the default runtime (sandbox.runtime_path is unset): is inside {} (its \
+                 folder): {BINARY}",
+                home.join("work").display()
+            )
+        );
+        let data = d
+            .refusal(&home.join(".local/share/tool"))
+            .unwrap_or_default();
+        assert_eq!(
+            data,
+            format!(
+                "is inside {}: {CONFIG}",
+                home.join(".local/share").display()
+            )
+        );
+        e.configured_binaries = vec![binary(home.join(".local/share/sallyport/bin/crun"))];
+        let d = fixed(&e, &[]);
+        assert!(names_the_setting(&d, &home.join("work")));
+        assert!(names_the_setting(&d, &home.join(".local/share/tool")));
     }
 
     /// The runtime setting's binary at `path`, holding nothing.
@@ -1194,13 +1337,15 @@ mod tests {
             path,
             setting: crate::config::RUNTIME_PATH_FIELD,
             held: Vec::new(),
+            default: false,
         }
     }
 
-    /// The refusal of `p` names the runtime setting's folder rule.
+    /// The refusal of `p` is led by the runtime setting and names the binary's folder rule.
     fn names_the_setting(d: &Denylist, p: &Path) -> bool {
-        d.refusal(p)
-            .is_some_and(|w| w.contains("(the folder of sandbox.runtime_path)"))
+        d.refusal(p).is_some_and(|w| {
+            w.starts_with("sandbox.runtime_path: ") && w.contains(" (the binary's folder): ")
+        })
     }
 
     /// #280: each hop of a chain of links is a rule, here `a/crun -> b/crun -> c/crun-1` (the

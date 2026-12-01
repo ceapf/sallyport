@@ -63,6 +63,10 @@ pub struct ConfiguredBinary {
     /// stays a rule however a link of the binary is repointed later, because `sallyd` runs the
     /// file it resolved at start until it restarts. Empty in the CLI, which runs no binary.
     pub held: Vec<PathBuf>,
+    /// The binary `sallyd` runs by default because the setting is unset ([`HostEnv::naming`]):
+    /// its refusal says so, and its rules come after the default data and state homes, so a
+    /// mount of the data home is named by the data home's own rule.
+    pub default: bool,
 }
 
 /// The binaries `config` names, in a fixed order: the runtime, then podman. A setting left to
@@ -80,6 +84,7 @@ pub fn configured_binaries(config: &Config) -> Vec<ConfiguredBinary> {
             path: p.clone(),
             setting,
             held: Vec::new(),
+            default: false,
         })
     })
     .collect()
@@ -290,10 +295,8 @@ impl HostEnv {
 
     /// These facts with `path` as the binary `setting` names, first, when `config.toml` names
     /// none for it: `sallyd` runs its default runtime from `path`, which a user may have made a
-    /// link, so its folders are rules like a configured binary's, labelled with the setting. A
-    /// binary the config names is kept as it is.
-    // TODO(#391): its label names `sandbox.runtime_path`, which is unset, and its rules come
-    // before the default XDG homes, so they name a mount of the data home's `sallyport/`.
+    /// link, so its folders are rules like a configured binary's, marked as the default one
+    /// ([`ConfiguredBinary::default`]). A binary the config names is kept as it is.
     #[must_use]
     pub fn naming(mut self, setting: &'static str, path: &Path) -> Self {
         if !self
@@ -307,6 +310,7 @@ impl HostEnv {
                     path: path.to_owned(),
                     setting,
                     held: Vec::new(),
+                    default: true,
                 },
             );
         }
@@ -456,6 +460,7 @@ mod tests {
             path: "/opt/p/podman".into(),
             setting: "sandbox.podman_path",
             held: Vec::new(),
+            default: false,
         };
         assert_eq!(configured_binaries(&c), std::slice::from_ref(&podman));
         c.sandbox.runtime_path = Some("/opt/r/crun".into());
@@ -463,6 +468,7 @@ mod tests {
             path: "/opt/r/crun".into(),
             setting: "sandbox.runtime_path",
             held: Vec::new(),
+            default: false,
         };
         assert_eq!(configured_binaries(&c), [runtime, podman]);
         let env = HostEnv::from_process(&c).unwrap_or_else(|e| panic!("{e}"));
@@ -506,6 +512,7 @@ mod tests {
             path: "/d/sallyport/bin/crun".into(),
             setting: "sandbox.runtime_path",
             held: Vec::new(),
+            default: true,
         };
         let mut want = vec![default];
         want.extend(configured_binaries(&c));

@@ -482,6 +482,7 @@ fn shows_value(key: &str) -> bool {
 /// code span), within [`MAX_ENV_VALUE_SHOWN`] bytes, a cut marked after the closing quote
 /// (RT-MAN-05). Every other value stays hidden.
 // TODO(#196): a shown value is not checked for token-shaped text, as command arguments are not.
+// (Validation refuses either one with a word that starts with a known credential prefix.)
 fn env_entry(key: &str, value: &str) -> String {
     if !shows_value(key) {
         return bare(key);

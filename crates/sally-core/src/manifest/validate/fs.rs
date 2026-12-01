@@ -98,29 +98,29 @@ fn checked_root(
     deny: &Denylist,
 ) -> Result<(PathBuf, DirId, Vec<DirId>), (Code, String)> {
     let (real, id) = paths::check_mount_host(raw, home, deny)?;
+    // RT-SEC-08: the refused host is not echoed (#195); the path names the field.
     if mode != MountMode::Ro && in_git_metadata(&real) {
         return Err((
             Code::ProtectedPath,
-            format!(
-                "{raw:?} is inside git metadata, which your host runs (hooks, config); mount the \
-                 project directory instead, or use mode: ro"
-            ),
+            "is inside git metadata, which your host runs (hooks, config); mount the project \
+             directory instead, or use mode: ro"
+                .to_owned(),
         ));
     }
-    let chain = chain_of(raw, &real, id)?;
+    let chain = chain_of(&real, id)?;
     Ok((real, id, chain))
 }
 
 /// The identity chain of a checked mount root, failing closed: a walk that fails refuses the
 /// mount (a root whose ancestors cannot all be searched included), and so does a chain that does
 /// not start at the identity the root's check saw (the folder was swapped in between).
-fn chain_of(raw: &str, real: &Path, id: DirId) -> Result<Vec<DirId>, (Code, String)> {
+fn chain_of(real: &Path, id: DirId) -> Result<Vec<DirId>, (Code, String)> {
     let chain = paths::identity_chain(real)
-        .map_err(|e| (Code::NotFound, format!("{raw:?} cannot be inspected: {e}")))?;
+        .map_err(|e| (Code::NotFound, format!("cannot be inspected: {e}")))?;
     if chain.first() != Some(&id) {
         return Err((
             Code::MountChanged,
-            format!("{raw:?} was replaced by a different directory during validation"),
+            "was replaced by a different directory during validation".to_owned(),
         ));
     }
     Ok(chain)
@@ -186,12 +186,19 @@ fn in_git_metadata(real: &Path) -> bool {
     real.components().any(|c| c.as_os_str() == ".git") || real.ancestors().any(is_git_dir)
 }
 
-/// `HEAD` file + `objects/` + `refs/` directories: what git itself checks for a git dir.
+/// What git itself checks for a git dir, read the way git reads it: a `HEAD` that is a file or
+/// a link, and either a `commondir` file (a linked worktree's git dir, whose objects and refs
+/// are the common dir's) or `objects/` and `refs/` directories, links followed. Wider than git
+/// where git reads contents (HEAD's, commondir's target): a writable mount is refused, so it
+/// errs toward refusing.
 fn is_git_dir(dir: &Path) -> bool {
-    let kind = |name: &str| std::fs::symlink_metadata(dir.join(name)).ok();
-    kind("HEAD").is_some_and(|m| m.is_file())
-        && kind("objects").is_some_and(|m| m.is_dir())
-        && kind("refs").is_some_and(|m| m.is_dir())
+    let own = |name: &str| std::fs::symlink_metadata(dir.join(name)).ok();
+    let followed = |name: &str| std::fs::metadata(dir.join(name)).ok();
+    let head = own("HEAD").is_some_and(|m| m.is_file() || m.is_symlink());
+    let common = followed("commondir").is_some_and(|m| m.is_file());
+    let store = followed("objects").is_some_and(|m| m.is_dir())
+        && followed("refs").is_some_and(|m| m.is_dir());
+    head && (common || store)
 }
 
 /// The syntax of an `approve` glob (MANIFEST_SPEC §1 Mount, "Glob syntax"): relative to the
@@ -204,78 +211,77 @@ fn is_git_dir(dir: &Path) -> bool {
 /// # Errors
 /// What is wrong with `g`, for the diagnostic.
 pub fn check_glob(g: &str) -> Result<(), GlobError> {
-    let own = || g.to_owned();
     if g.is_empty() || g.len() > MAX_GLOB_LEN {
         return Err(GlobError::Length);
     }
     if g.starts_with('/') {
-        return Err(GlobError::Absolute(own()));
+        return Err(GlobError::Absolute);
     }
     if g.chars().any(char::is_control) {
-        return Err(GlobError::Control(own()));
+        return Err(GlobError::Control);
     }
     // RT-MAN-05: a space at either end is invisible in the summary's quoted glob too.
     if g.starts_with(char::is_whitespace) || g.ends_with(char::is_whitespace) {
         return Err(GlobError::EdgeSpace);
     }
     if g.ends_with('/') {
-        return Err(GlobError::TrailingSlash(own()));
+        return Err(GlobError::TrailingSlash);
     }
     if let Some(c) = g
         .chars()
         .find(|c| matches!(c, '[' | ']' | '{' | '}' | '\\'))
     {
-        return Err(GlobError::Metachar(own(), c));
+        return Err(GlobError::Metachar(c));
     }
     if g.starts_with('!') {
-        return Err(GlobError::Negated(own()));
+        return Err(GlobError::Negated);
     }
     for s in g.split('/') {
         match s {
-            ".." => return Err(GlobError::Parent(own())),
-            "" | "." => return Err(GlobError::EmptySegment(own())),
+            ".." => return Err(GlobError::Parent),
+            "" | "." => return Err(GlobError::EmptySegment),
             "**" => {}
-            _ if s.contains("**") => return Err(GlobError::PartialDoubleStar(own())),
+            _ if s.contains("**") => return Err(GlobError::PartialDoubleStar),
             _ => {}
         }
     }
     Ok(())
 }
 
-/// Why an `approve` glob is refused ([`check_glob`]).
+/// Why an `approve` glob is refused ([`check_glob`]). The glob is never echoed: manifest text
+/// that failed its own check is named by field and reason only (RT-SEC-08, #195).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GlobError {
     /// Empty or longer than the limit.
     #[error("glob must be 1 to {} bytes", MAX_GLOB_LEN)]
     Length,
     /// Starts with `/`.
-    #[error("{0:?} must be relative to the mount")]
-    Absolute(String),
+    #[error("glob must be relative to the mount")]
+    Absolute,
     /// Contains a control character.
-    #[error("{0:?} contains a control character")]
-    Control(String),
-    /// Starts or ends with a whitespace character. The glob is not echoed: manifest text that
-    /// failed its own check is named by field and reason only (#195).
+    #[error("glob contains a control character")]
+    Control,
+    /// Starts or ends with a whitespace character.
     #[error("glob starts or ends with a whitespace character")]
     EdgeSpace,
     /// Ends with `/`.
-    #[error("{0:?} ends with \"/\"; use \"dir/**\" for a directory")]
-    TrailingSlash(String),
+    #[error("glob ends with \"/\"; use \"dir/**\" for a directory")]
+    TrailingSlash,
     /// Contains a character other glob dialects treat as syntax.
-    #[error("{0:?} contains {1:?}; only *, ? and ** are wildcards")]
-    Metachar(String, char),
+    #[error("glob contains {0:?}; only *, ? and ** are wildcards")]
+    Metachar(char),
     /// Starts with `!`.
-    #[error("{0:?} starts with \"!\"; globs cannot be negated")]
-    Negated(String),
+    #[error("glob starts with \"!\"; globs cannot be negated")]
+    Negated,
     /// Has a `..` segment.
-    #[error("{0:?} contains \"..\"")]
-    Parent(String),
+    #[error("glob contains \"..\"")]
+    Parent,
     /// Has an empty or `.` segment.
-    #[error("{0:?} contains an empty or \".\" segment")]
-    EmptySegment(String),
+    #[error("glob contains an empty or \".\" segment")]
+    EmptySegment,
     /// Has `**` inside a longer segment, where it would match within one segment only.
-    #[error("{0:?} has \"**\" inside a segment; it must be a whole segment, as in \"**/*.md\"")]
-    PartialDoubleStar(String),
+    #[error("glob has \"**\" inside a segment; it must be a whole segment, as in \"**/*.md\"")]
+    PartialDoubleStar,
 }
 
 /// Guests must be unique and non-nested (a nested mount shadows part of another). Hosts must not
@@ -292,10 +298,8 @@ pub enum GlobError {
 /// approved.
 fn check_overlaps(m: &Manifest, resolved: &[Checked], d: &mut Diags) {
     let checked = |guest: &str| paths::check_guest(guest).is_ok();
-    // TODO(#195): a guest that passed its check and a host realpath both hold `/`, so a quoted
-    // one is not masked. Only a realpath can hold a `"` or a backtick: a `"` in one (written
-    // `\"`) re-pairs `mask_quoted`'s spans, after which a backtick can open one too, so a part of
-    // either realpath can still be judged, and masked, on its own.
+    // Only values that passed their checks are named here: guests that passed `check_guest` and
+    // host realpaths, which the filesystem gives and which are shown whole (#195).
     let mounts = &m.filesystem.mounts;
     let mut seen_guest = HashSet::new();
     for (i, a) in mounts.iter().enumerate() {
@@ -425,7 +429,7 @@ mod tests {
         // A zero-width character is not whitespace: accepted at an edge, shown escaped.
         assert_eq!(check_glob("\u{200b}a"), Ok(()));
         // The control check runs first.
-        assert!(matches!(check_glob(" \u{1b}"), Err(GlobError::Control(_))));
+        assert_eq!(check_glob(" \u{1b}"), Err(GlobError::Control));
     }
 
     /// Pinned on short paths: through the validator, a long checkout path can push the index
@@ -587,18 +591,21 @@ mod tests {
             dev: meta.dev(),
             ino: meta.ino() ^ 1,
         };
-        let good = chain_of("~/d", &base.join("d"), real);
-        let swapped = chain_of("~/d", &base.join("d"), other);
-        let gone = chain_of("~/gone", &base.join("gone"), real);
+        let good = chain_of(&base.join("d"), real);
+        let swapped = chain_of(&base.join("d"), other);
+        let gone = chain_of(&base.join("gone"), real);
         std::fs::remove_dir_all(&base).unwrap();
         let good = good.unwrap();
         assert_eq!(good.first(), Some(&real));
         assert!(good.len() >= 2, "{good:?}");
         let (code, msg) = swapped.unwrap_err();
         assert_eq!(code, Code::MountChanged);
-        assert!(msg.starts_with("\"~/d\" "), "{msg}");
+        assert_eq!(
+            msg,
+            "was replaced by a different directory during validation"
+        );
         let (code, msg) = gone.unwrap_err();
         assert_eq!(code, Code::NotFound);
-        assert!(msg.starts_with("\"~/gone\" cannot be inspected: "), "{msg}");
+        assert!(msg.starts_with("cannot be inspected: "), "{msg}");
     }
 }

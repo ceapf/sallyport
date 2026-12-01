@@ -220,7 +220,7 @@ consent. A `config.toml` the CLI cannot read fails the launch (2) before anythin
 | `runtime.tmp_size` | 1MiB – `runtime.memory` (tmpfs pages are charged to the memory cgroup) |
 | `runtime.stage_size` | 1MiB – 1TiB |
 | `runtime.image`, `harness.image` | `<lowercase name>@sha256:<64 lowercase hex>` |
-| `model.ref` | `any` or `library://[a-z0-9._-]{1,128}` |
+| `model.ref` | `any` or `library://[a-z0-9._-]{1,128}`, the name not `.` or `..` and not starting with `-` |
 | `model.context` / `gpu_layers` | 1 – 2²⁰ / 0 – 1024 |
 | `network.max_request_bytes` / `max_response_bytes` / `max_connections` | 1KiB–1GiB / 1KiB–16GiB / 1–1024 |
 | `approvals.max_pending` | 1 – 64 |
@@ -305,8 +305,9 @@ an object carrying a POSIX ACL is open to its owner only (accepted by the mainta
   compared ASCII case-insensitively, in every mode (`protected-path`, #19). Residual: other
   spellings a file system may fold to `.git` (`.git.` or an 8.3 short name on a foreign file
   system) are not caught. The validator refuses an `rw`/`brokered`/`staged` mount whose realpath has a
-  `.git` component or is (inside) a git directory by structure (`HEAD` + `objects/` + `refs/`,
-  i.e. bare repos and separate git dirs; `protected-path`). `summary()` names what an `rw` mount
+  `.git` component or is (inside) a git directory by structure (`HEAD`, a file or a link, with
+  `objects/` + `refs/`, links followed, or with a `commondir` file; i.e. bare repos, separate
+  git dirs, shared stores and linked worktrees' git dirs; `protected-path`). `summary()` names what an `rw` mount
   cannot protect: `Makefile`, `package.json` scripts, `.vscode/tasks.json`, `.envrc`, new
   nested `.git` folders, and git repositories inside the mount that are not named `.git` (a bare
   `project.git`, a separate git dir).
@@ -406,8 +407,11 @@ Env names are split on `_` and refused when any segment (case-insensitive) is on
 `KEY`, `KEYS`, `KEYFILE`, `APIKEY`, `SECRET`, `SECRETS`, `PASS`, `PASSWD`, `PASSWORD`,
 `PASSPHRASE`, `PWD`, `PAT`, `CREDENTIAL`, `CREDENTIALS`, `CREDS`, `AUTH`, `BEARER`, `COOKIE`,
 `PRIVATE`, or ends with `TOKEN`/`KEY`/`SECRET`/`PASSWORD` (`ACCESSTOKEN`). A bare `PWD` is the
-working directory and is allowed; so are `AUTHOR_NAME` and `KEYBOARD_LAYOUT`. Values starting
-`ghp_`/`github_pat_`/`glpat-`/`sk-`/`xox`/`AKIA`/`ASIA`/`hf_` … are refused and never echoed.
+working directory and is allowed; so are `AUTHOR_NAME` and `KEYBOARD_LAYOUT`. A value, or an
+MCP `command` element, with any word (split at every character but ASCII letters, digits, `_` and
+`-`) starting `ghp_`/`github_pat_`/`glpat-`/`sk-`/`xox`/`AKIA`/`ASIA`/`hf_` … is refused and
+never echoed. The prefixes are short, so an ordinary word that starts with one is refused too;
+the error names the element.
 
 **Reserved variables** (MCP `env` and `expose_env`, case-insensitive) change how the workspace
 loads code, finds sockets or verifies TLS, and Sallyport sets the relevant ones itself: prefixes
@@ -486,15 +490,17 @@ environment (passwd entry only if `$HOME` is unset or relative).
   - the folder of each step of the link chain of each binary `config.toml` names
     (`sandbox.runtime_path`, `sandbox.podman_path`): the folder of the path as written, then of
     each link's target in turn, at most 40 links, ending at the folder of the file it resolves
-    to: the host runs it on every launch. Messages name the setting. These folders are not read
-    for links, and a folder that is `/`, a home or an ancestor of one is kept as a rule.
-    `sallyd` takes them from the `config.toml` it read at start, the CLI from its own read of
-    the same file. `sallyd` also holds, from its start until it restarts, the folder of the
-    file it resolved and runs and the real form of each folder of the chain as it was then, so
-    repointing a link while it runs frees none of them; when `sandbox.runtime_path` is unset,
-    `sallyd` treats the default runtime's path the same way (its messages name
-    `sandbox.runtime_path`, #391). The CLI holds nothing, so `sallyd` may refuse a mount the
-    CLI's own check accepted, never the reverse;
+    to: the host runs it on every launch. Messages lead with the setting, so a cut message
+    keeps it ("sandbox.runtime_path: contains /home/u/tools/crun (the binary's folder): …").
+    These folders are not read for links, and a folder that is `/`, a home or an
+    ancestor of one is kept as a rule. `sallyd` takes them from the `config.toml` it read at
+    start, the CLI from its own read of the same file. `sallyd` also holds, from its start until
+    it restarts, the folder of the file it resolved and runs and the real form of each folder of
+    the chain as it was then, so repointing a link while it runs frees none of them; when
+    `sandbox.runtime_path` is unset, `sallyd` treats the default runtime's path the same way
+    (its messages name it as "the default runtime (sandbox.runtime_path is unset)", and its
+    rules come after the default data and state homes'). The CLI holds nothing, so `sallyd` may
+    refuse a mount the CLI's own check accepted, never the reverse;
   - the Podman storage dirs (rootless graphroot and `/var/lib/containers/storage`) and, in
     `sallyd`, the graph and run roots its podman reported at start (the CLI keeps the two
     defaults); and every `filesystem.deny` entry.
@@ -629,8 +635,8 @@ standard error then names). It prints no summary: `sally manifest summary` does
 host facts or secrets store that cannot be read exits 2. The errors look like:
 
 ```
-error: filesystem.mounts[0].host: "~/" is the home directory root (denylisted) [denylisted]
-error: secrets[0].inject.host: "*.github.com": host must be exact (no wildcards) [not-exact-host]
+error: filesystem.mounts[0].host: is the home directory root (denylisted) [denylisted]
+error: secrets[0].inject.host: host must be exact (no wildcards) [not-exact-host]
 error: network.allow[2].host: "*" requires network.acknowledge_unrestricted_egress: true [unacknowledged-wildcard]
 error: tools.acknowledge_unapproved: shell: allow with destructive_requires_approval: false runs every command without approval; add "shell" to tools.acknowledge_unapproved to accept this [unacknowledged-risk]
 warning: tools.shell: "allow": shell commands run without approval unless tagged destructive [risky]
@@ -638,10 +644,14 @@ warning: tools.shell: "allow": shell commands run without approval unless tagged
 
 All errors are reported at once. Diagnostics are single-line (control characters become
 spaces); a diagnostic's path and its message are each at most 300 characters, the cut marker
-included (a cut one ends in `...`). Token-looking values (20 or more characters with a digit and
-no space, slash or backslash) are masked before the cut: in the message when it quotes them (in
-`"…"` or backticks), in the path as any dot-separated segment, so a credential pasted into the
-wrong field does not reach the UI or the audit log. The bracketed code is stable (tests and the UI match on it,
+included (a cut one ends in `...`). Text from the manifest that fails its own check is never
+echoed: the path names the field (an MCP `env` key that is not a valid name by its place among
+the keys, in name order; in a schema error, a map key that is not a plain name as `<key>`) and
+the message gives the reason, with what the schema expected. Paths the filesystem gives (a mount's
+realpath, a denylist rule's folder) are shown whole. As a second line, token-looking values (20
+or more characters with a digit and no space, slash or backslash) are masked before the cut: in
+the message when it quotes them (in `"…"` or backticks), in the path as any dot-separated
+segment, so a credential pasted into the wrong field does not reach the UI or the audit log. The bracketed code is stable (tests and the UI match on it,
 never on message text); the field path uses `a.b[0].c` form.
 
 | Code | Meaning |

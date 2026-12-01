@@ -11,6 +11,10 @@
 //! the pause namespace that later podman calls share (CLAUDE.md); the outer run checks that.
 //! Aliases of directories *inside* a protected folder are not detected: the same ancestry gap as
 //! the overlap rule's re-review M-2 (open, optional: #17, #28).
+//!
+//! RT-SUP-04 (a trusted binary's folders): the user namespace's view of ownership, where the
+//! host's root-owned folders read as another uid, is the one layout that shows the refusal of a
+//! folder above a root-owned binary; that leg needs no mount namespace.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;
@@ -369,4 +373,88 @@ fn inner() {
     }
     drop(root);
     println!("{DONE}");
+}
+
+const SUP_INNER: &str = "SP_RT_SUP_04_INNER";
+const SUP_NAME: &str = "rt_sup_04_a_directory_above_a_trusted_binary_must_be_owned_by_root";
+const SUP_DONE: &str = "RT-SUP-04 inner: the directory refusal checked";
+
+/// RT-SUP-04, "root-owned with every directory above it": a root-owned binary under a folder
+/// someone else owns is refused, naming that folder. On the host no such layout can be made
+/// without root, so the check runs in podman's rootless user namespace, where this user's files
+/// read as root's and the host's root-owned folders as the overflow uid: the binary passes its
+/// own owner check and the first folder above it that the namespace shows as not root's is
+/// refused. Control: on the host the same binary passes as the user's own.
+#[test]
+fn rt_sup_04_a_directory_above_a_trusted_binary_must_be_owned_by_root() {
+    use sally_core::config::{Owner, check_binary};
+    if std::env::var_os(SUP_INNER).is_some() {
+        return sup_inner();
+    }
+    let root = Root(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sallyd-sup04-{}", std::process::id())),
+    );
+    let tool = sup_tool(&root.0);
+    check_binary(&tool, "sandbox.runtime_path", Owner::RootOrUser).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let flag = format!("{SUP_INNER}=1");
+    let out = podman(&[
+        "unshare",
+        "env",
+        &flag,
+        exe.to_str().unwrap(),
+        "--exact",
+        SUP_NAME,
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains(SUP_DONE), "the inner run happened: {text}");
+}
+
+/// An executable `<dir>/bin/tool`, its folders not writable by group or others. The folders
+/// above `<dir>` (the checkout's) must not be either: a checkout under a group-writable folder
+/// fails the host-side control loudly, never passes.
+fn sup_tool(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for d in [dir, bin.as_path()] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let tool = bin.join("tool");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::canonicalize(tool).unwrap()
+}
+
+/// Runs in the user namespace: the binary reads as root's, and the refusal names the first
+/// folder above it that does not.
+fn sup_inner() {
+    use sally_core::config::{Owner, check_binary};
+    let root = Root(
+        Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("sallyd-sup04i-{}", std::process::id())),
+    );
+    let tool = sup_tool(&root.0);
+    assert_eq!(
+        std::fs::metadata(&tool).unwrap().uid(),
+        0,
+        "the namespace's view"
+    );
+    let other = tool
+        .ancestors()
+        .skip(1)
+        .find(|d| std::fs::metadata(d).unwrap().uid() != 0)
+        .expect("a host folder above the checkout reads as another uid");
+    let e = check_binary(&tool, "sandbox.runtime_path", Owner::Root).unwrap_err();
+    let want = format!("{}: directory is not owned by root", other.display());
+    assert!(e.to_string().ends_with(&want), "{e}");
+    drop(root);
+    println!("{SUP_DONE}");
 }

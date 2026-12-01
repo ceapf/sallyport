@@ -52,16 +52,9 @@ pub(super) fn is_slug(s: &str) -> bool {
 }
 
 pub(super) fn check_identity(m: &Manifest, d: &mut Diags) {
-    // TODO(#195): the rejected name is echoed quoted; one holding a backslash, space, slash or any
-    // character `{:?}` escapes (such as a quote, a control or a non-printable character) is not
-    // masked; a `"` in it (written `\"`) re-pairs `mask_quoted`'s spans, after which a backtick
-    // can open one too, so a part of it can still be judged, and masked, on its own.
+    // RT-SEC-08: a value that fails its check is never echoed (#195); the path names the field.
     if !is_slug(&m.name) {
-        d.error(
-            "name",
-            Code::InvalidValue,
-            format!("{:?} must match [a-z0-9-]{{1,64}}", m.name),
-        );
+        d.error("name", Code::InvalidValue, "must match [a-z0-9-]{1,64}");
     }
     if let Some(desc) = &m.description {
         if desc.chars().count() > MAX_DESCRIPTION {
@@ -144,34 +137,41 @@ pub(super) fn check_runtime(r: &Runtime, env: &HostEnv, d: &mut Diags) {
     );
 }
 
-/// SI-11: the shared grammar in [`crate::manifest::is_pinned_image_ref`].
-fn check_image(s: &str) -> Result<(), String> {
+/// SI-11: the shared grammar in [`crate::manifest::is_pinned_image_ref`]. A refused reference is
+/// not echoed (RT-SEC-08, #195).
+fn check_image(s: &str) -> Result<(), &'static str> {
     if is_pinned_image_ref(s) {
         Ok(())
     } else {
-        Err(format!(
-            "{s:?} must be pinned by digest: <image>@sha256:<64 hex chars>"
-        ))
+        Err("must be pinned by digest: <image>@sha256:<64 hex chars>")
     }
+}
+
+/// A library model name: `[a-z0-9._-]`, at most [`MAX_MODEL_NAME`] bytes, not `.` or `..` (a
+/// resolver joining it to a folder would get the folder or its parent) and not starting with
+/// `-` (read as a flag by a tool it is passed to).
+fn is_model_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= MAX_MODEL_NAME
+        && n != "."
+        && n != ".."
+        && !n.starts_with('-')
+        && n.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
 }
 
 pub(super) fn check_model(m: &Model, d: &mut Diags) {
     let ok = m.reference == "any"
-        || m.reference.strip_prefix("library://").is_some_and(|n| {
-            !n.is_empty()
-                && n.len() <= MAX_MODEL_NAME
-                && n.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-                })
-        });
+        || m.reference
+            .strip_prefix("library://")
+            .is_some_and(is_model_name);
     if !ok {
+        // RT-SEC-08: a refused reference is not echoed (#195).
         d.error(
             "model.ref",
             Code::InvalidValue,
-            format!(
-                "{:?} must be \"any\" or library://<name-or-sha256>",
-                m.reference
-            ),
+            "must be \"any\" or library://<name-or-sha256>",
         );
     }
     in_range(d, "model.context", m.context, 1, MAX_CONTEXT, |x| {

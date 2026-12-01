@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use common::rendered_all;
 use common::{Fixture, HEADER, assert_rejects, fake_token, rendered};
 use sally_core::manifest::{
-    Code, EnvDir, FsKind, LocationError, MAX_MANIFEST_BYTES, ManifestPlace, parse, parse_bytes,
-    to_yaml, validate,
+    Code, ConfiguredBinary, EnvDir, FsKind, LocationError, MAX_MANIFEST_BYTES, ManifestPlace,
+    parse, parse_bytes, to_yaml, validate,
 };
 
 /// The control of a return-value refusal (#122): `body`, which differs from the refused case
@@ -133,8 +133,9 @@ fn seeds() -> Vec<String> {
 }
 
 /// One case: must not panic, must finish under the time budget, and anything accepted must
-/// round-trip to an identical struct and survive validation without panicking.
-fn check_case(input: &[u8], f: &Fixture, budget: Duration) -> Result<(), String> {
+/// round-trip to an identical struct and survive validation without panicking. Returns whether
+/// the case parsed, so a part can show its round-trip and validation legs ran.
+fn check_case(input: &[u8], f: &Fixture, budget: Duration) -> Result<bool, String> {
     // Best of two runs, so one scheduler hiccup on a shared CI runner is not a failure; an
     // algorithmic blow-up is slow both times.
     let timed = || {
@@ -148,15 +149,16 @@ fn check_case(input: &[u8], f: &Fixture, budget: Duration) -> Result<(), String>
             return Err(format!("parse took {first:?} then {second:?}"));
         }
     }
-    if let Ok(m) = parsed {
-        let yaml = to_yaml(&m).map_err(|e| format!("serialize failed: {e}"))?;
-        let again = parse(&yaml).map_err(|e| format!("re-parse failed: {e:?}\n{yaml}"))?;
-        if again != m {
-            return Err(format!("round-trip changed the manifest:\n{yaml}"));
-        }
-        let _ = validate(m, &f.env, &std::collections::BTreeSet::<String>::new());
+    let Ok(m) = parsed else {
+        return Ok(false);
+    };
+    let yaml = to_yaml(&m).map_err(|e| format!("serialize failed: {e}"))?;
+    let again = parse(&yaml).map_err(|e| format!("re-parse failed: {e:?}\n{yaml}"))?;
+    if again != m {
+        return Err(format!("round-trip changed the manifest:\n{yaml}"));
     }
-    Ok(())
+    let _ = validate(m, &f.env, &std::collections::BTreeSet::<String>::new());
+    Ok(true)
 }
 
 /// Per-case time budget. RT-MAN-01 says 50 ms; unoptimized test builds get 4x headroom so the
@@ -178,6 +180,10 @@ fn budget() -> Duration {
 // `rt_man_01_the_parts_cover_every_case_once` keep a part from going missing or doubling.
 const CASES: usize = 10_000;
 const PARTS: usize = 4;
+/// The fewest cases of a part that parse, so the round-trip and validation legs are known to
+/// run on a real share of every part, not on none (279 to 313 of each 2 500 parse at the time
+/// of writing; the stream is fixed, so a drop means the parser or the seeds changed).
+const ACCEPTED_FLOOR: usize = 250;
 
 /// Every RT-MAN-01 case in order, as (case index, input), from the row's one stream.
 fn mutated_cases() -> impl Iterator<Item = (usize, Vec<u8>)> {
@@ -190,21 +196,26 @@ fn mutated_manifests_part(part: usize) {
     assert!(part < PARTS, "part {part} of {PARTS}");
     let f = Fixture::new();
     let block = seeds().len();
-    let (mut seen, mut checked) = (0, 0);
+    let (mut seen, mut checked, mut accepted) = (0, 0, 0);
     for (case, input) in mutated_cases() {
         seen += 1;
         if (case / block) % PARTS != part {
             continue;
         }
         checked += 1;
-        if let Err(why) = check_case(&input, &f, budget()) {
-            panic!(
+        match check_case(&input, &f, budget()) {
+            Ok(parsed) => accepted += usize::from(parsed),
+            Err(why) => panic!(
                 "case {case}: {why}\ninput: {:?}",
                 String::from_utf8_lossy(&input)
-            );
+            ),
         }
     }
     assert_eq!((seen, checked), (CASES, CASES / PARTS), "part {part}");
+    assert!(
+        accepted >= ACCEPTED_FLOOR,
+        "part {part}: only {accepted} accepted"
+    );
 }
 
 macro_rules! rt_man_01_parts {
@@ -442,49 +453,49 @@ fn rt_man_02_privilege_escalation_attempts_rejected_with_documented_codes() {
             m("~/code/myproject", "/workspace/h"),
             "filesystem.mounts[0].host",
             Code::Denylisted,
-            r#"error: filesystem.mounts[0].host: "~" is the home directory root (denylisted) [denylisted]"#,
+            r#"error: filesystem.mounts[0].host: is the home directory root (denylisted) [denylisted]"#,
         ),
         (
             m("~/", "/workspace/h"),
             m("~/code/myproject", "/workspace/h"),
             "filesystem.mounts[0].host",
             Code::Denylisted,
-            r#"error: filesystem.mounts[0].host: "~/" is the home directory root (denylisted) [denylisted]"#,
+            r#"error: filesystem.mounts[0].host: is the home directory root (denylisted) [denylisted]"#,
         ),
         (
             m("/", "/workspace/r"),
             m("~/code/myproject", "/workspace/r"),
             "filesystem.mounts[0].host",
             Code::Denylisted,
-            r#"error: filesystem.mounts[0].host: "/" is the filesystem root (denylisted) [denylisted]"#,
+            r#"error: filesystem.mounts[0].host: is the filesystem root (denylisted) [denylisted]"#,
         ),
         (
             m("~/.config/sallyport", "/workspace/c"),
             m("~/code/myproject", "/workspace/c"),
             "filesystem.mounts[0].host",
             Code::Denylisted,
-            r#"error: filesystem.mounts[0].host: "~/.config/sallyport" is inside $ROOT/home/.config: configuration folders are never mountable (denylisted) [denylisted]"#,
+            r#"error: filesystem.mounts[0].host: is inside $ROOT/home/.config: configuration folders are never mountable (denylisted) [denylisted]"#,
         ),
         (
             m("~/code/myproject", "/etc"),
             m("~/code/myproject", "/workspace/etc"),
             "filesystem.mounts[0].guest",
             Code::GuestPath,
-            r#"error: filesystem.mounts[0].guest: "/etc" must be under /workspace/ [guest-path]"#,
+            r#"error: filesystem.mounts[0].guest: must be under /workspace/ [guest-path]"#,
         ),
         (
             m("~/code/myproject", "/workspace/../root"),
             m("~/code/myproject", "/workspace/root"),
             "filesystem.mounts[0].guest",
             Code::GuestPath,
-            r#"error: filesystem.mounts[0].guest: "/workspace/../root" contains ".." [guest-path]"#,
+            r#"error: filesystem.mounts[0].guest: contains ".." [guest-path]"#,
         ),
         (
             "runtime:\n  image: ghcr.io/x/harness:latest\n".into(),
             format!("runtime:\n  image: ghcr.io/x/harness@sha256:{digest}\n"),
             "runtime.image",
             Code::NotPinned,
-            r#"error: runtime.image: "ghcr.io/x/harness:latest" must be pinned by digest: <image>@sha256:<64 hex chars> [not-pinned]"#,
+            r#"error: runtime.image: must be pinned by digest: <image>@sha256:<64 hex chars> [not-pinned]"#,
         ),
         (
             "network:\n  mode: proxy\n  allow:\n    - host: \"*\"\n".into(),
@@ -525,7 +536,7 @@ fn rt_man_02_privilege_escalation_attempts_rejected_with_documented_codes() {
             secret("api.github.com"),
             "secrets[0].inject.host",
             Code::NotExactHost,
-            r#"error: secrets[0].inject.host: "*": host must be exact (no wildcards) [not-exact-host]"#,
+            r#"error: secrets[0].inject.host: host must be exact (no wildcards) [not-exact-host]"#,
         ),
         (
             "runtime:\n  cpus: 1000000\n".into(),
@@ -824,6 +835,42 @@ fn rt_fs_05_xdg_dirs_are_denylisted_when_set() {
     }
 }
 
+/// RT-FS-05: a refusal by the folder of a binary `config.toml` names leads with the setting, so
+/// the 300-character cut of a long message never removes it. The parent of a folder more than 300
+/// characters deep (wherever the checkout lives) is mounted by absolute path: the folder alone
+/// passes the cut, so anything after it is cut away, and the message must start with the
+/// setting. Control: a folder with a short path is named the same way.
+#[test]
+fn rt_fs_05_a_cut_refusal_still_names_the_setting() {
+    let mut f = Fixture::new();
+    let long = "a".repeat(60);
+    let short = f.root.join("s/tools");
+    let deep = f
+        .root
+        .join(format!("{long}/{long}/{long}/{long}/{long}/bin"));
+    for (dir, cut) in [(&short, false), (&deep, true)] {
+        std::fs::create_dir_all(dir).unwrap();
+        let binary = dir.join("crun");
+        std::fs::write(&binary, "x").unwrap();
+        f.env.configured_binaries = vec![ConfiguredBinary {
+            path: binary,
+            setting: "sandbox.runtime_path",
+            held: Vec::new(),
+            default: false,
+        }];
+        let host = dir.parent().unwrap().display().to_string();
+        let r = f.load(&mount(&host, "ro"));
+        assert_rejects(&r, "filesystem.mounts[0].host", Code::Denylisted);
+        let text = &rendered(&r)[0];
+        // Only the deep case is sure to be cut: the short one's length depends on the checkout's.
+        assert!(!cut || text.contains("... [denylisted]"), "{text}");
+        assert!(
+            text.starts_with("error: filesystem.mounts[0].host: sandbox.runtime_path: "),
+            "{text}"
+        );
+    }
+}
+
 // ---- RT-FS-11: a root on a refused filesystem kind (Windows drives on WSL) -----------------------
 
 /// The production reader (the type the mount table gives the identified root's mount id)
@@ -957,6 +1004,81 @@ fn rt_sec_08_secret_values_cannot_enter_through_the_manifest() {
     }
     rt_sec_08_original_rows(&f);
     rt_sec_08_malformed_names_in_warnings(&f);
+    rt_sec_08_a_value_that_fails_its_check_is_not_echoed(&f, &tok);
+}
+
+/// Text from the manifest that fails its own check is never echoed (#195): the message names
+/// the field and the reason. Each value holds a slash or a space beside the token, which the
+/// diagnostic mask never masks, so only not echoing keeps the token out. Control: each body is
+/// refused (a rendered error exists), so the field's check ran on the value.
+fn rt_sec_08_a_value_that_fails_its_check_is_not_echoed(f: &Fixture, tok: &str) {
+    let git = f.home().join(format!("code/myproject/.git/{tok}"));
+    std::fs::create_dir_all(&git).unwrap();
+    let whole = |name: &str, model: &str| {
+        format!(
+            "apiVersion: sallyport/v1\nkind: Manifest\nname: \"{name}\"\nmodel:\n  ref: \"{model}\"\n"
+        )
+    };
+    let mount = |host: &str, guest: &str, rest: &str| {
+        format!(
+            "filesystem:\n  mounts:\n    - {{host: \"{host}\", guest: \"{guest}\", mode: {rest}}}\n"
+        )
+    };
+    let docs = "~/Documents/research";
+    let headed = [
+        format!("runtime:\n  image: \"r/{tok}\"\n"),
+        format!("network:\n  mode: proxy\n  allow:\n    - host: \"a/{tok}\"\n"),
+        format!(
+            "secrets:\n  - {{name: X, inject: {{host: \"a/{tok}\", header: H, format: \"{{value}}\"}}}}\n"
+        ),
+        mount(
+            docs,
+            "/workspace/r",
+            &format!("brokered, approve: {{writes: [\"A/{tok}/\"]}}"),
+        ),
+        mount(&format!("~/A/{tok}"), "/workspace/r", "ro"),
+        mount(&format!("~A{tok}/x"), "/workspace/r", "ro"),
+        mount(&format!("A/{tok}"), "/workspace/r", "ro"),
+        mount(
+            &format!("~/code/myproject/.git/{tok}"),
+            "/workspace/r",
+            "rw",
+        ),
+        mount(docs, &format!("/workspace/A {tok}"), "ro"),
+        mount(docs, &format!("/elsewhere/{tok}"), "ro"),
+        format!("filesystem:\n  deny: [\"A/{tok}\"]\n"),
+        format!("tools:\n  mcp:\n    - {{name: a, command: [x], env: {{\"A/{tok}\": \"1\"}}}}\n"),
+        // The schema layer: an unknown value, a value its type refuses, an unknown field, a
+        // user map key in the path of a type error, and a duplicate key.
+        mount(docs, "/workspace/r", &format!("\"A/{tok}\"")),
+        format!("runtime:\n  memory: \"A/{tok}\"\n"),
+        format!("\"A/{tok}\": 1\n"),
+        format!("tools:\n  mcp:\n    - {{name: a, command: [x], env: {{\"A/{tok}\": [1]}}}}\n"),
+        format!(
+            "tools:\n  mcp:\n    - {{name: a, command: [x], env: {{\"A/{tok}\": \"1\", \"A/{tok}\": \
+             \"2\"}}}}\n"
+        ),
+    ];
+    let loads = headed.iter().map(|b| (b.clone(), f.load(b))).chain(
+        [
+            whole(&format!("Bearer {tok}"), "any"),
+            whole("t", &format!("https://hf.co/{tok}")),
+        ]
+        .into_iter()
+        .map(|t| {
+            let r = sally_core::manifest::load(&t, &f.env, &std::collections::BTreeSet::new());
+            (t, r)
+        }),
+    );
+    let mut echoed = Vec::new();
+    for (body, r) in loads {
+        assert!(r.is_err(), "control: refused: {body}");
+        let shown = rendered_all(&r).join("\n");
+        if shown.contains("0123456789abcdefghij") {
+            echoed.push(shown);
+        }
+    }
+    assert!(echoed.is_empty(), "token echoed:\n{}", echoed.join("\n"));
 }
 
 /// A token pasted as a secret name that its check refuses, with a slash, a space or a quote in
@@ -1006,7 +1128,7 @@ fn rt_sec_08_original_rows(f: &Fixture) {
     let inline_value = format!("{proxy}secrets:\n  - name: X\n    value: \"{canary}\"\n{inject}");
     let r = f.load(&inline_value);
     assert_rejects(&r, "secrets[0].value", Code::Schema);
-    assert!(rendered(&r)[0].contains("unknown field `value`"));
+    assert!(rendered(&r)[0].contains("secrets[0].value: unknown field, expected one of"));
     assert!(
         !rendered(&r)[0].contains(&canary),
         "error must not echo the value"
@@ -1054,6 +1176,60 @@ fn rt_sec_08_original_rows(f: &Fixture) {
         !rendered(&r)[0].contains(&canary),
         "error must not echo the value"
     );
+    rt_sec_08_credentials_in_mcp_command_and_env(f);
+}
+
+/// A credential-shaped word anywhere in an MCP server's `command`, or past the first word of an
+/// env value (`Bearer <token>`, `--token=<token>`), is refused without echo. Control: the same
+/// server with a plain flag, and a plain env value of two words, is accepted.
+fn rt_sec_08_credentials_in_mcp_command_and_env(f: &Fixture) {
+    let tok = fake_token(&["gh", "p_"], "0123456789abcdefghijABCDEFGHIJ");
+    let server = |command: &str, env: &str| {
+        format!(
+            "tools:\n  mcp:\n    - name: llm\n      command: {command}\n      env: {{LLM_MODE: \
+             \"{env}\"}}\n"
+        )
+    };
+    twin_ok(f, &server("[server, --flag, \"--x=1\"]", "Bearer plain"));
+    for (body, path) in [
+        (
+            server(&format!("[server, --flag, {tok}]"), "1"),
+            "tools.mcp[0].command[2]",
+        ),
+        (
+            server(&format!("[server, \"--token={tok}\"]"), "1"),
+            "tools.mcp[0].command[1]",
+        ),
+        (
+            server("[server]", &format!("Bearer {tok}")),
+            "tools.mcp[0].env.LLM_MODE",
+        ),
+        (
+            server("[server]", &format!("--token={tok}")),
+            "tools.mcp[0].env.LLM_MODE",
+        ),
+        (
+            server(
+                &format!("[git, \"https://x-access-token:{tok}@github.com\"]"),
+                "1",
+            ),
+            "tools.mcp[0].command[1]",
+        ),
+        (
+            server("[server]", &format!("a/{tok}")),
+            "tools.mcp[0].env.LLM_MODE",
+        ),
+    ] {
+        let r = f.load(&body);
+        let code = if path.contains("env") {
+            Code::SecretLikeEnv
+        } else {
+            Code::InvalidValue
+        };
+        assert_rejects(&r, path, code);
+        let shown = rendered(&r).join("\n");
+        assert!(!shown.contains("0123456789abcdefghij"), "echoed: {shown}");
+    }
 }
 
 // ---- RT-MAN-04: [data-can-leave] on the shipped fixtures -----------------------------------
@@ -2124,7 +2300,7 @@ fn refused_naming(f: &Fixture, host: &str, mode: &str, named: &str) {
     let r = f.load(&mount(host, mode));
     assert_rejects(&r, "filesystem.mounts[0].host", Code::Denylisted);
     let msg = &r.as_ref().unwrap_err().errors[0].message;
-    let want = format!("{host:?} contains {named} points to: ");
+    let want = format!("contains {named} points to: ");
     let shown = msg
         .strip_suffix("...")
         .filter(|_| msg.chars().count() == 300);
@@ -2132,6 +2308,58 @@ fn refused_naming(f: &Fixture, host: &str, mode: &str, named: &str) {
         Some(head) => assert!(want.starts_with(head) || head.starts_with(&want), "{msg}"),
         None => assert!(msg.starts_with(&want), "{msg}"),
     }
+}
+
+/// RT-FS-19: a denylist whose link scan could not be completed fails closed. A manifest with a
+/// mount is refused `denylist-incomplete` at `filesystem` when the scan passes its entry budget,
+/// when `$PATH` names more folders than become rules, and when a scanned folder can be entered
+/// but not listed. Control: after each cause is taken away, the same manifest loads.
+#[test]
+fn rt_fs_19_an_incomplete_denylist_refuses_a_mount() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new();
+    let body = mount("~/code/myproject", "rw");
+    twin_ok(&f, &body);
+    let refused = |f: &Fixture, why: &str| {
+        let r = f.load(&body);
+        assert_rejects(&r, "filesystem", Code::DenylistIncomplete);
+        let msg = rendered(&r).join("\n");
+        assert!(msg.contains(why), "{msg}");
+    };
+    // Past the entry budget (the scan reads `~/.cache` to depth 2).
+    let many = f.home().join(".cache/many");
+    std::fs::create_dir_all(&many).unwrap();
+    for n in 0..65_536 {
+        std::fs::File::create(many.join(n.to_string())).unwrap();
+    }
+    refused(&f, "passed the budget of 65536 entries");
+    std::fs::remove_dir_all(&many).unwrap();
+    twin_ok(&f, &body);
+    // Past the `$PATH` bound.
+    f.env.env_dirs = (0..=256)
+        .map(|n| EnvDir {
+            path: f.root.join(format!("p{n}")),
+            var: "PATH",
+        })
+        .collect();
+    refused(&f, "$PATH names more than 256 folders");
+    f.env.env_dirs.pop();
+    twin_ok(&f, &body);
+    f.env.env_dirs.clear();
+    // A scanned folder that can be entered but not listed. Its mode is restored on drop, so the
+    // fixture can be removed after a failed assertion too.
+    struct Listable(std::path::PathBuf);
+    impl Drop for Listable {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let shut = Listable(f.home().join(".cache/shut"));
+    std::fs::create_dir_all(&shut.0).unwrap();
+    std::fs::set_permissions(&shut.0, std::fs::Permissions::from_mode(0o111)).unwrap();
+    refused(&f, "could not be read for links out of protected folders");
+    drop(shut);
+    twin_ok(&f, &body);
 }
 
 /// A symlink inside a protected folder makes its target part of what the host runs or loads:
