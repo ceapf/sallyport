@@ -1488,8 +1488,9 @@ fn rt_man_05_hostile_manifest_text_is_shown_escaped_on_one_line_each() {
         plain.lines().count(),
         "{s}\n---\n{plain}"
     );
-    // Shown escaped is not consentable: the launch gate reads each line's escapes and refuses one
-    // showing a control, a direction mark or an invisible character; the plain twin reads clean.
+    // Shown escaped is not consentable by itself: the launch gate reads each line's escapes and
+    // refuses one showing a control or a direction control (here U+202E); the plain twin reads
+    // clean.
     assert!(
         s.lines()
             .any(|l| sally_core::text::refused_escape(l).is_some()),
