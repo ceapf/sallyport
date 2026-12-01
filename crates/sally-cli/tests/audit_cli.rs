@@ -2,7 +2,8 @@
 //! first bad `seq`, for each tampering the row lists, and an untouched log verifies. The log is
 //! at `$HOME/.local/share/sallyport/audit`, as `sallyd` writes it.
 //! Control: `sally_core::audit::verify` (the chain check), which `audit_verify` reports; for a
-//! log with no entries `audit_verify` itself decides (`--allow-empty`).
+//! log with no entries, or one entry and no head, `audit_verify` itself decides
+//! (`--allow-empty`).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::path::{Path, PathBuf};
@@ -219,5 +220,36 @@ fn rt_aud_01_an_emptied_log_does_not_verify() {
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
         "ok: 0 entries in 0 file(s), last seq 0, head absent\n"
+    );
+}
+
+/// The log cut to its first entry and the head removed: a whole chain of one, and the state a
+/// crash between the first entry and the first head write leaves, so it is not verified unless
+/// `--allow-empty`, and the message names that crash. Control: in-test, the flag's exit 0 on
+/// the same folder.
+#[test]
+fn rt_aud_01_a_log_cut_to_its_first_entry_without_its_head_does_not_verify() {
+    let h = Home::new("headless");
+    h.log(2, 1);
+    let jan = h.audit().join("audit-202601.jsonl");
+    let first = lines(&jan).into_iter().next().unwrap();
+    write_lines(&jan, &[first]);
+    std::fs::remove_file(h.audit().join("audit-202602.jsonl")).unwrap();
+    std::fs::remove_file(h.audit().join("audit.head")).unwrap();
+    let o = h.verify();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(o.stdout.is_empty());
+    assert!(err.contains("one entry and no head"), "{err}");
+    assert!(err.contains("crash"), "{err}");
+    let o = h.verify_with(&["--allow-empty"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "control: --allow-empty accepts it"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "ok: 1 entries in 1 file(s), last seq 1, head absent\n"
     );
 }
