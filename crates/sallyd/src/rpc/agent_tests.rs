@@ -1111,6 +1111,59 @@ fn the_worst_case_call_entry_with_a_form_in_every_key_is_masked_and_bounded() {
     );
 }
 
+/// The worst-case `rpc.deny`: a string id of [`MAX_ID_BYTES`] bytes that each escape to
+/// `\xNN`, with a form of a live session's secret straddling the 64-byte cut, and a method of
+/// [`MAX_METHOD_BYTES`] holding the form. Both are masked whole before their cut and escape;
+/// the entry stays under the writer's cap, and a real writer stores it as resolved.
+///
+/// [`MAX_ID_BYTES`]: crate::rpc::message::MAX_ID_BYTES
+/// [`MAX_METHOD_BYTES`]: crate::rpc::message::MAX_METHOD_BYTES
+#[test]
+fn the_worst_case_deny_entry_with_a_form_in_its_id_and_method_is_masked_and_bounded() {
+    use crate::rpc::message::{MAX_ID_BYTES, MAX_METHOD_BYTES};
+    let value = "q\"u\\o\x01te-secret-value-0123456789";
+    let r = sally_core::audit::Redactor::new([("Y", value)]);
+    let lead = "\u{1}".repeat(40);
+    let id = Id::Str(format!(
+        "{lead}{value}{}",
+        "\u{1}".repeat(MAX_ID_BYTES - lead.len() - value.len())
+    ));
+    let method = format!("{value}{}", "\u{1}".repeat(MAX_METHOD_BYTES - value.len()));
+    let reason = "invalid-request";
+    let entry = || {
+        let e = NewEntry::new(Actor::Sallyd, "rpc.deny");
+        deny_entry(e, Some(&id), Some(&method), reason)
+    };
+    let args = entry().resolved(&r);
+    assert_eq!(args["reason"], json!(reason));
+    let spelt = sally_core::text::hex_capped(value.as_bytes(), usize::MAX).0;
+    for key in ["id", "method"] {
+        let shown = args[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("{key}: {args}"));
+        assert!(shown.contains("[REDACTED:Y]"), "{key}: {shown}");
+        // Declared in its style: a control byte is shown escaped, never raw.
+        assert!(shown.contains("\\x01"), "{key}: {shown:?}");
+        assert!(!shown.contains('\u{1}'), "{key}: {shown:?}");
+        for w in value
+            .as_bytes()
+            .windows(8)
+            .chain(spelt.as_bytes().windows(8))
+        {
+            let w = std::str::from_utf8(w).unwrap();
+            assert!(!shown.contains(w), "{key}: {w:?} in {shown:?}");
+        }
+    }
+    let size = serde_json::to_vec(&args).unwrap().len();
+    assert!(
+        size <= sally_core::audit::MAX_ARGS_BYTES - 512,
+        "{size} bytes"
+    );
+    crate::written::assert_stored_as_resolved(entry, || {
+        sally_core::audit::Redactor::new([("Y", value)])
+    });
+}
+
 /// Session teardown drops in-flight calls. A dropped handle aborts a
 /// blocked call at once and frees its slot; an orderly shutdown waits STOP_GRACE first.
 #[tokio::test(start_paused = true)]
