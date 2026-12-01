@@ -54,8 +54,8 @@ use crate::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, DirError, DiskFloor, Installation, LaunchError,
     LaunchSpawner, Launcher, LauncherParts, PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost,
     ProbeError, ScanLimits, Sessions, SharedAudit, Sweep, TokioSpawner, UserIds, VERSION_TIMEOUT,
-    check_runtime_dir, open_sessions, outside_system_rule, probe_version, read_storage,
-    resolve_podman, version_error,
+    check_runtime_dir, hold_running, open_sessions, outside_system_rule, probe_version,
+    read_storage, resolve_podman, version_error,
 };
 use crate::session::lookup::SharedEgress;
 use crate::session::secrets::Redactors;
@@ -385,6 +385,16 @@ async fn serve(
     };
     let (podman, runtime, storage) = podman(log, dirs, config).await?;
     let (env, storage) = with_storage(env, storage, log);
+    // RT-FS-05: the folders of the binaries this daemon runs stay rules until it restarts.
+    let env = {
+        let (runtime, bin) = (runtime.clone(), podman.bin().to_owned());
+        tokio::task::spawn_blocking(move || hold_running(env, &runtime, &bin))
+            .await
+            .map_err(|e| DaemonError::Io {
+                what: "holding the running binaries",
+                source: std::io::Error::other(super::crash::join_text(&e)),
+            })?
+    };
     // Before the launcher, which spawns a failed launch's retried cleanup and the stop of a
     // container nobody holds on it; their reports wait in the channel until the select below
     // reads them.

@@ -57,6 +57,10 @@ pub struct ConfiguredBinary {
     pub path: PathBuf,
     /// The setting's dotted name (`sandbox.runtime_path`, `sandbox.podman_path`).
     pub setting: &'static str,
+    /// The folders `sallyd` holds for this binary from its start ([`HostEnv::holding`]): each
+    /// stays a rule however a link of the binary is repointed later, because `sallyd` runs the
+    /// file it resolved at start until it restarts. Empty in the CLI, which runs no binary.
+    pub held: Vec<PathBuf>,
 }
 
 /// The binaries `config` names, in a fixed order: the runtime, then podman. A setting left to
@@ -73,6 +77,7 @@ pub fn configured_binaries(config: &Config) -> Vec<ConfiguredBinary> {
         path.as_ref().map(|p| ConfiguredBinary {
             path: p.clone(),
             setting,
+            held: Vec::new(),
         })
     })
     .collect()
@@ -263,6 +268,22 @@ impl HostEnv {
             mem_bytes: mem_total()?,
         })
     }
+
+    /// These facts with the binary that `setting` names held as `sallyd` runs it (RT-FS-05):
+    /// `running` is the realpath `sallyd` resolved and checked at its start, and runs until it
+    /// restarts. The binary's held folders become the folder of `running` and the real form,
+    /// now, of each folder of its link chain (the path as written, then each link's target);
+    /// each stays a rule in every later validation, however a link is repointed. A setting
+    /// left to its default names no binary and holds nothing. Performs blocking I/O.
+    #[must_use]
+    pub fn holding(mut self, setting: &str, running: &Path) -> Self {
+        for b in &mut self.configured_binaries {
+            if b.setting == setting {
+                b.held = super::paths::held_folders(&b.path, running);
+            }
+        }
+        self
+    }
 }
 
 /// Home directory from `/etc/passwd`, for the current effective uid (owner of `/proc/self`).
@@ -406,16 +427,42 @@ mod tests {
         let podman = ConfiguredBinary {
             path: "/opt/p/podman".into(),
             setting: "sandbox.podman_path",
+            held: Vec::new(),
         };
         assert_eq!(configured_binaries(&c), std::slice::from_ref(&podman));
         c.sandbox.runtime_path = Some("/opt/r/crun".into());
         let runtime = ConfiguredBinary {
             path: "/opt/r/crun".into(),
             setting: "sandbox.runtime_path",
+            held: Vec::new(),
         };
         assert_eq!(configured_binaries(&c), [runtime, podman]);
         let env = HostEnv::from_process(&c).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(env.configured_binaries, configured_binaries(&c));
+    }
+
+    /// `holding` fills the held folders of the binary its setting names and no other's (a
+    /// folder of a chain that does not resolve is not held; the running file's always is). A
+    /// setting left unset holds nothing.
+    #[test]
+    fn holding_fills_only_the_named_binary() {
+        let held = |e: &HostEnv| -> Vec<Vec<PathBuf>> {
+            e.configured_binaries
+                .iter()
+                .map(|b| b.held.clone())
+                .collect()
+        };
+        let mut c = Config::default();
+        c.sandbox.runtime_path = Some("/nonexistent/r/crun".into());
+        let e = HostEnv::from_process(&c)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .holding(PODMAN_PATH_FIELD, Path::new("/opt/p/podman"));
+        assert_eq!(held(&e), [Vec::<PathBuf>::new()]);
+        c.sandbox.podman_path = Some("/nonexistent/p/podman".into());
+        let e = HostEnv::from_process(&c)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .holding(RUNTIME_PATH_FIELD, Path::new("/opt/run/crun-1"));
+        assert_eq!(held(&e), [vec![PathBuf::from("/opt/run")], Vec::new()]);
     }
 
     /// The two type names, pinned against the names the kernel registers (`9p`, `virtiofs`).
