@@ -342,6 +342,44 @@ fn a_piped_value_is_stored_and_only_its_name_listed() {
     );
 }
 
+/// A credential value is never taken from the command line, even with a store in place and a
+/// value piped in as well: the store's bytes do not change, the stored value stays, and the
+/// command-line value is in no file of the store's folder.
+#[test]
+fn a_value_on_the_command_line_never_reaches_an_existing_store() {
+    let h = Home::new("argv-store");
+    let first = format!("{VALUE}-first-value");
+    let o = h.sally(&["secrets", "set", NAME], format!("{first}\n").as_bytes());
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let before = std::fs::read(h.store()).unwrap();
+    let argv_value = "ARGVv9Qm-from-the-command-line";
+    let piped = format!("{VALUE}-piped-value\n");
+    for args in [
+        &["secrets", "set", NAME, argv_value][..],
+        &["secrets", "set", "--", NAME, argv_value],
+        &["secrets", "set", &format!("--value={argv_value}"), NAME],
+    ] {
+        let o = h.sally(args, piped.as_bytes());
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", text(&o));
+        echoes_nothing(&o, args);
+        assert_eq!(std::fs::read(h.store()).unwrap(), before, "{args:?}");
+    }
+    let store = sally_core::secrets::SecretStore::open(&h.store()).unwrap();
+    assert_eq!(store.get(NAME).unwrap().expose(), &first);
+    let folder = h.store().parent().unwrap().to_owned();
+    for entry in std::fs::read_dir(&folder).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        let found = bytes
+            .windows(argv_value.len())
+            .any(|w| w == argv_value.as_bytes());
+        assert!(
+            !found,
+            "the command-line value reached {}",
+            folder.display()
+        );
+    }
+}
+
 /// The binary stores under `$XDG_CONFIG_HOME` when it is set, at the literal
 /// path `sallyd` reads (`$XDG_CONFIG_HOME/sallyport/secrets.toml`), and nothing under `$HOME`'s
 /// own `.config`: the binary-side link of the daemon test that writes the store in-process.

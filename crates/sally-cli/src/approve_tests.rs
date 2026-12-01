@@ -332,6 +332,55 @@ fn end_of_input_denies_the_prompt_on_screen() {
     assert!(r.shown.contains("denied p1"), "{}", r.shown);
 }
 
+/// The terminal closing is never told as a deny that was not taken: a refused deny leaves the
+/// prompt pending (another approver can still approve it), so it is told as not taken; a deny
+/// whose reply never came may have been taken. Either way `sally` exits failed.
+#[test]
+fn end_of_input_tells_a_deny_that_was_not_taken_as_such() {
+    let f = Fake::new(
+        "eof-refused",
+        Box::new(|req| match req["method"].as_str().unwrap() {
+            "approvals.watch" => (vec![ok(req, list(&[prompt("p1")], true))], false),
+            "approvals.decide" => {
+                let refused = json!({"code": -32000, "message": "Server error",
+                                     "data": {"reason": "digest-mismatch"}});
+                let e = json!({"jsonrpc": "2.0", "id": req["id"], "error": refused});
+                (vec![e], true)
+            }
+            _ => (vec![], true),
+        }),
+    );
+    let r = run_with(&f, &[], None);
+    assert_eq!(f.decides()[0]["decision"], "deny");
+    assert!(!r.shown.contains("denied p1"), "{}", r.shown);
+    assert!(
+        r.shown
+            .contains("no terminal input: the deny for p1 was not taken: digest-mismatch\n"),
+        "{}",
+        r.shown
+    );
+    assert_eq!(r.code, EXIT_FAILED);
+    // The deny is sent and the connection ends before its reply.
+    let f = Fake::new(
+        "eof-lost",
+        Box::new(|req| match req["method"].as_str().unwrap() {
+            "approvals.watch" => (vec![ok(req, list(&[prompt("p1")], true))], false),
+            _ => (vec![], true),
+        }),
+    );
+    let r = run_with(&f, &[], None);
+    assert_eq!(f.decides()[0]["decision"], "deny");
+    assert!(!r.shown.contains("denied p1"), "{}", r.shown);
+    assert!(
+        r.shown.contains(
+            "no terminal input: the deny for p1 may have been taken (see the audit log)\n"
+        ),
+        "{}",
+        r.shown
+    );
+    assert_eq!(r.code, EXIT_FAILED);
+}
+
 /// A terminal whose typed-ahead input cannot be discarded is not read: the `approve` it holds
 /// could have been typed before the question, so the prompt on screen is denied.
 #[test]
@@ -557,6 +606,28 @@ fn a_flood_is_told() {
     );
 }
 
+/// RT-AG-03's CLI banner: an `approval.flood` frame the daemon sends reaches the terminal
+/// through `approve()` as its one line.
+#[test]
+fn a_flood_frame_from_the_daemon_is_told_on_the_terminal() {
+    let f = Fake::new(
+        "flood",
+        Box::new(|req| match req["method"].as_str().unwrap() {
+            "approvals.watch" => {
+                let flood = note("approval.flood", json!({"session": "s-1"}));
+                (vec![ok(req, list(&[], true)), flood], true)
+            }
+            _ => (vec![], true),
+        }),
+    );
+    let r = run_with(&f, &[], None);
+    assert_eq!(r.code, EXIT_FAILED, "the daemon closed after the flood");
+    assert_eq!(
+        r.shown,
+        "session s-1 is asking too often: its prompts are denied for now\n"
+    );
+}
+
 /// The clean-check: prompt text that is not printable ASCII is shown escaped and can only be
 /// denied.
 #[test]
@@ -762,4 +833,74 @@ fn rt_ag_04_a_padded_prompt_keeps_its_command_above_every_question() {
             "approvable, and the last screen before the question does not hold the command: ...{tail}"
         );
     }
+}
+
+/// Reads what the terminal shows from `controller` until it holds `count` questions; panics
+/// after 10 s.
+fn shown_until_questions(
+    controller: &mut std::fs::File,
+    shown: &mut Vec<u8>,
+    count: usize,
+) -> String {
+    let start = std::time::Instant::now();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let text = String::from_utf8_lossy(shown).into_owned();
+        if text.matches(APPROVE_QUESTION).count() >= count {
+            return text;
+        }
+        assert!(start.elapsed() < RUN_WAIT, "no question {count}: {text}");
+        let n = controller.read(&mut chunk).unwrap();
+        assert!(n > 0, "the terminal closed: {text}");
+        shown.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// On a real terminal (a pty), input typed ahead of a question is never its answer:
+/// `on_terminal` discards the terminal's input (tcflush) before each read. Two prompts;
+/// `deny` answers the first, and an `approve` typed in the same write waits in the terminal
+/// until the second is asked. Without the discard the second prompt is approved; with it, the
+/// terminal's hang-up denies it. The first `deny` is typed a while after its question shows, so
+/// it is not discarded by that question's own flush (on a starved machine it could be, and the
+/// test then fails; it never passes falsely). The pty is in canonical mode, where a read returns
+/// at most one line, so this guards the tcflush, not the one-byte reads.
+#[test]
+fn on_a_real_terminal_input_typed_ahead_of_a_question_is_discarded() {
+    let mut f = daemon("pty", vec![prompt("p1"), prompt("p2")], 2);
+    let (mut controller, terminal) = crate::secrets::tests::pty();
+    let size = rustix::termios::Winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    rustix::termios::tcsetwinsize(&terminal, size).unwrap();
+    let (mut c, queue) = client(&f);
+    drop(queue);
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut err = Vec::new();
+        let code = on_terminal(&terminal, &mut c, &mut err);
+        let _ = done.send((code, String::from_utf8(err).unwrap()));
+    });
+    let mut shown = Vec::new();
+    shown_until_questions(&mut controller, &mut shown, 1);
+    // The read waits behind the question's flush: type after it.
+    std::thread::sleep(Duration::from_millis(300));
+    controller.write_all(b"deny\napprove\n").unwrap();
+    let text = shown_until_questions(&mut controller, &mut shown, 2);
+    assert!(text.contains("deny: p1"), "{text}");
+    // Long enough for a typed-ahead `approve` to be read and sent, if it were not discarded.
+    std::thread::sleep(Duration::from_millis(300));
+    drop(controller);
+    let (code, err) = result.recv_timeout(RUN_WAIT).expect("on_terminal returned");
+    f.join();
+    assert_eq!(
+        f.decides(),
+        [
+            json!({"id": "p1", "decision": "deny", "digest": "d-p1", "full_shown": false}),
+            json!({"id": "p2", "decision": "deny", "digest": "d-p2", "full_shown": false}),
+        ]
+    );
+    assert_eq!(code, EXIT_REFUSED, "{err}");
 }

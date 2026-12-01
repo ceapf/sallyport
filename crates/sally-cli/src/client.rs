@@ -135,6 +135,12 @@ impl Client {
     /// # Errors
     /// [`Error::Connect`], [`Error::Owner`], or [`Error::Io`].
     pub fn connect(path: &Path) -> Result<Self, Error> {
+        Self::connect_as(path, rustix::process::getuid().as_raw())
+    }
+
+    /// Connects to `path` and checks the peer's UID is `me` (tests expect another UID than
+    /// their own, as no test can listen as another user).
+    fn connect_as(path: &Path, me: u32) -> Result<Self, Error> {
         let s = UnixStream::connect(path).map_err(|source| Error::Connect {
             path: path.display().to_string(),
             source,
@@ -142,7 +148,7 @@ impl Client {
         let owner = rustix::net::sockopt::socket_peercred(&s)
             .ok()
             .map(|c| c.uid.as_raw());
-        check_owner(owner, rustix::process::getuid().as_raw())?;
+        check_owner(owner, me)?;
         let (tx, rx) = mpsc::sync_channel(FRAME_QUEUE);
         spawn_reader(&s, tx)?;
         Ok(Self::from_parts(s, rx))

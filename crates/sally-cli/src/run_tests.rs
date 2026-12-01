@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use std::io::{BufRead as _, BufReader, Cursor, Write as _};
+use std::io::{BufRead as _, BufReader, Cursor};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
@@ -348,6 +348,61 @@ fn sallys_own_line_starts_a_line_of_its_own() {
     assert_eq!(
         (code, out.as_str(), err.as_str()),
         (EXIT_OK, "ok\n", "Continue? ")
+    );
+}
+
+/// `sally`'s own stderr: the newline for an open line goes first, once, and a flush reaches
+/// stderr.
+#[test]
+fn own_lines_write_the_newline_once_and_pass_a_flush_on() {
+    struct Err {
+        text: Vec<u8>,
+        flushes: usize,
+    }
+    impl Write for Err {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.text.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+    let mut err = Err {
+        text: Vec::new(),
+        flushes: 0,
+    };
+    let mut own = OwnLines {
+        w: &mut err,
+        open: true,
+    };
+    writeln!(own, "sally: a").unwrap();
+    writeln!(own, "sally: b").unwrap();
+    own.flush().unwrap();
+    assert_eq!(
+        (String::from_utf8(err.text).unwrap().as_str(), err.flushes),
+        ("\nsally: a\nsally: b\n", 1)
+    );
+}
+
+/// Split streams: stderr captured apart from stdout. A stdout line that ended does not end
+/// stderr's unfinished one, so `sally`'s own line, on stderr, still starts a line of its own.
+#[test]
+fn sallys_own_line_starts_its_own_line_on_stderr_when_stdout_ended_last() {
+    let d = daemon(
+        "split",
+        Script {
+            at_attach: vec![note("stderr", "Continue? "), note("stdout", "ok\n")],
+            reply: json!({"killed": "disconnect"}),
+            ..Script::default()
+        },
+    );
+    let (code, out, err) = run(&d, "split", Vec::new());
+    assert_eq!((code, out.as_str()), (EXIT_KILLED, "ok\n"));
+    assert_eq!(
+        err,
+        "Continue? \nsally: the command was killed: the connection closed\n"
     );
 }
 

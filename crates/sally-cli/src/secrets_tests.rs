@@ -206,8 +206,8 @@ fn an_illegal_name_is_a_usage_error_before_any_value_is_read() {
     assert!(err.ends_with(&format!("{ARGV_WARNING}\n")), "{err}");
 }
 
-/// A pseudo-terminal: (controller, terminal).
-fn pty() -> (std::fs::File, std::fs::File) {
+/// A pseudo-terminal: (controller, terminal). The approver's terminal tests use it too.
+pub(crate) fn pty() -> (std::fs::File, std::fs::File) {
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
     use std::os::unix::fs::OpenOptionsExt;
     let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();

@@ -815,8 +815,10 @@ request is `-32000` with `data`
     stopped is left alone; a failed stop writes `session.refuse {id, reason: stop-failed,
     detail, cause: disconnect}` in the control log and an oplog line. A bound session may be
     driven. Absent, a session lives until it is stopped.
-  - `sally sandbox run --manifest <file> -- <cmd>…` is the CLI's line mode: a bound create, one
-    attach, stdin relayed as inputs, output printed through `clean::text`, then `sessions.stop`.
+  - `sally sandbox run --manifest <file> [--stdin] -- <cmd>…` is the CLI's line mode: a bound
+    create, one attach, with `--stdin` the caller's stdin relayed as inputs (without it one end
+    of input, sent at once, so nothing piped in or typed ahead reaches the sandbox), output
+    printed through `clean::text`, then `sessions.stop`.
     It exits with the command's code, 137 for a kill (`EXIT_KILLED`); a refused stop makes it at
     least 1. It refuses (exit 1) when any output failed the clean-check, however the run ended:
     a run that could not go on (a lost connection, a stray frame, a refused attach, stdin that
