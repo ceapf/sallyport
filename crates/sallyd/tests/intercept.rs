@@ -714,6 +714,68 @@ fn rt_sec_06b_range_headers_never_reach_a_grant_host() {
     });
 }
 
+/// RT-SEC-06b, delta encodings (RFC 3229): `A-IM` never reaches a grant host, and a `226 IM Used`
+/// or any response with an `IM` header is refused 502 `upstream-encoded`, its body never
+/// forwarded. Controls: `A-IM` in `rewrite::REQUEST_DROPPED`; the `226`/`IM` check in
+/// `rewrite::response`. In-test controls: the same request to `mock2.test` (spliced) arrives with
+/// `A-IM`, and the mock, asked around the proxy, sends both answers with the `DELTA` marker the
+/// 502s must not carry.
+#[test]
+fn rt_sec_06b_a_delta_encoding_is_never_asked_for_or_forwarded() {
+    rt().block_on(async {
+        let lx = Lx::new();
+        let r = session(&lx, "sec06d").await;
+        let aim = "A-IM: gzip, range\r\n";
+        let granted = over(
+            &lx,
+            "sec06d",
+            "mock.test",
+            &get_req("mock.test", "/echo-headers", aim),
+        )
+        .await;
+        let spliced = over(
+            &lx,
+            "sec06d",
+            "mock2.test",
+            &get_req("mock2.test", "/echo-headers", aim),
+        )
+        .await;
+        let mut refused = Vec::new();
+        for path in ["/echo-delta", "/echo-im"] {
+            let out = over(&lx, "sec06d", "mock.test", &get_req("mock.test", path, "")).await;
+            refused.push((path, out));
+        }
+        let seen = lx.egress.dialer.seen();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(granted.starts_with("HTTP/1.1 200 OK"), "{granted}");
+        assert!(spliced.starts_with("HTTP/1.1 200 OK"), "{spliced}");
+        assert!(seen[0].contains(&gh()), "{}", seen[0]);
+        assert!(header_values(&seen[0], "a-im").is_empty(), "{}", seen[0]);
+        assert_eq!(
+            header_values(&seen[1], "a-im"),
+            ["gzip, range"],
+            "{}",
+            seen[1]
+        );
+        for (path, out) in &refused {
+            assert!(out.starts_with("HTTP/1.1 502 "), "{path}: {out}");
+            assert!(out.contains("upstream-encoded"), "{path}: {out}");
+            assert!(!out.contains("DELTA"), "{path}: {out}");
+        }
+        // The control of the lines above: asked around the proxy, the mock sends each answer.
+        for (path, status) in [("/echo-delta", "226 IM Used"), ("/echo-im", "200 OK")] {
+            let direct = upstream_reply(&lx, "mock.test", &get_req("mock.test", path, "")).await;
+            assert!(
+                direct.starts_with(&format!("HTTP/1.1 {status}")),
+                "{direct}"
+            );
+            assert_eq!(header_values(&direct, "im"), ["gzip"], "{direct}");
+            assert_eq!(body_and_length(&direct), ("DELTA", 5), "{direct}");
+        }
+        lx.stop(r).await;
+    });
+}
+
 /// `mock.test` with a `GITHUB_TOKEN` grant (so intercepted) and both body caps at the smallest
 /// value the validator takes, 1 KiB (RT-NET-09).
 const CAP_MANIFEST: &str = "network:\n  mode: proxy\n  allow:\n    - host: mock.test\n  \
