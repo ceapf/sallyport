@@ -256,6 +256,26 @@ fn a_refused_character_in_any_quoted_field_withholds_the_block() {
     assert!(block(&mcp_env("{LOG_LEVEL: \"a\\u202eb\"}")).is_ok());
 }
 
+/// The reason a refused line gives holds for every refusal the reader makes: a control, a
+/// direction control, a byte that is not UTF-8 and an escape no escaper writes.
+#[test]
+fn a_refused_line_gives_a_reason_true_of_every_refusal() {
+    let reason = "a control, a direction control, a byte that is not UTF-8 or an escape no \
+                  escaper writes, which a launch never shows";
+    for (line, escape) in [
+        ("path \"/h/\\x1b\"", "\\x1b"),
+        ("path \"/h/\\u{2066}\"", "\\u{2066}"),
+        ("path \"/h/\\xff\"", "\\xff"),
+        ("path \"/h/\\q\"", "\\q"),
+    ] {
+        assert_eq!(
+            shown(line),
+            Err(format!("{line} (it holds {escape}: {reason})")),
+            "{line}"
+        );
+    }
+}
+
 /// A line that fails the clean-check withholds the block and is named, escaped: the first one.
 #[test]
 fn a_line_that_cannot_be_shown_withholds_the_block_and_is_named() {
