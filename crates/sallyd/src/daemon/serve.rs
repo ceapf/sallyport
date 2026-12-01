@@ -607,8 +607,6 @@ async fn podman(
     Ok((podman, runtime, storage))
 }
 
-/// The blocking half of [`podman`]: the runtime and podman checked, hermetic podman set up, and
-/// why a configured podman is outside the system rule, if it is.
 /// The runtime's path as start checks it: `sandbox.runtime_path`, else the default under the
 /// data home.
 fn runtime_path(dirs: &Dirs, config: &Config) -> PathBuf {
@@ -619,6 +617,8 @@ fn runtime_path(dirs: &Dirs, config: &Config) -> PathBuf {
         .unwrap_or_else(|| default_runtime_path(&dirs.data_home))
 }
 
+/// The blocking half of [`podman`]: the runtime and podman checked, hermetic podman set up, and
+/// why a configured podman is outside the system rule, if it is.
 async fn checked_podman(
     dirs: &Dirs,
     config: &Config,
