@@ -305,8 +305,9 @@ an object carrying a POSIX ACL is open to its owner only (accepted by the mainta
   compared ASCII case-insensitively, in every mode (`protected-path`, #19). Residual: other
   spellings a file system may fold to `.git` (`.git.` or an 8.3 short name on a foreign file
   system) are not caught. The validator refuses an `rw`/`brokered`/`staged` mount whose realpath has a
-  `.git` component or is (inside) a git directory by structure (`HEAD` + `objects/` + `refs/`,
-  i.e. bare repos and separate git dirs; `protected-path`). `summary()` names what an `rw` mount
+  `.git` component or is (inside) a git directory by structure (`HEAD`, a file or a link, with
+  `objects/` + `refs/`, links followed, or with a `commondir` file; i.e. bare repos, separate
+  git dirs, shared stores and linked worktrees' git dirs; `protected-path`). `summary()` names what an `rw` mount
   cannot protect: `Makefile`, `package.json` scripts, `.vscode/tasks.json`, `.envrc`, new
   nested `.git` folders, and git repositories inside the mount that are not named `.git` (a bare
   `project.git`, a separate git dir).

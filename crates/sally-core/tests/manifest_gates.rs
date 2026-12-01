@@ -705,6 +705,52 @@ fn writable_mounts_of_bare_or_separate_git_dirs_are_refused() {
     assert_ok(&f.load(&mount("~/code/myproject", "/workspace/p", "rw")));
 }
 
+/// Git follows links for `objects` and `refs`, accepts a linked `HEAD`, and takes both from
+/// the folder a `commondir` file names (a linked worktree's git dir), so each of those layouts
+/// is a git dir too: a writable mount of it is refused. Control: the same folders with no
+/// `HEAD` are ordinary directories.
+#[test]
+fn writable_mounts_of_git_dirs_with_linked_parts_are_refused() {
+    let f = Fixture::new();
+    let code = f.home().join("code");
+    let store = code.join("store");
+    for d in ["objects", "refs"] {
+        std::fs::create_dir_all(store.join(d)).unwrap();
+    }
+    std::fs::write(store.join("HEAD.real"), "ref: refs/heads/main\n").unwrap();
+    // `objects` and `refs` linked to a shared store.
+    let shared = code.join("shared.git");
+    std::fs::create_dir_all(shared.join("hooks")).unwrap();
+    std::fs::write(shared.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    for d in ["objects", "refs"] {
+        std::os::unix::fs::symlink(store.join(d), shared.join(d)).unwrap();
+    }
+    // A linked HEAD.
+    let linked = code.join("linked.git");
+    for d in ["objects", "refs"] {
+        std::fs::create_dir_all(linked.join(d)).unwrap();
+    }
+    std::os::unix::fs::symlink(store.join("HEAD.real"), linked.join("HEAD")).unwrap();
+    // A worktree's git dir: HEAD and commondir, no objects or refs of its own.
+    let worktree = code.join("wt-gitdir");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+    std::fs::write(worktree.join("commondir"), "../store\n").unwrap();
+    for host in ["~/code/shared.git", "~/code/linked.git", "~/code/wt-gitdir"] {
+        assert_rejects(
+            &f.load(&mount(host, "/workspace/g", "rw")),
+            "filesystem.mounts[0].host",
+            Code::ProtectedPath,
+        );
+    }
+    for dir in [&shared, &linked, &worktree] {
+        std::fs::remove_file(dir.join("HEAD")).unwrap();
+    }
+    for host in ["~/code/shared.git", "~/code/linked.git", "~/code/wt-gitdir"] {
+        assert_ok(&f.load(&mount(host, "/workspace/g", "rw")));
+    }
+}
+
 #[test]
 fn summary_explains_protected_git_files_and_what_is_not_covered() {
     let f = Fixture::new();

@@ -186,12 +186,19 @@ fn in_git_metadata(real: &Path) -> bool {
     real.components().any(|c| c.as_os_str() == ".git") || real.ancestors().any(is_git_dir)
 }
 
-/// `HEAD` file + `objects/` + `refs/` directories: what git itself checks for a git dir.
+/// What git itself checks for a git dir, read the way git reads it: a `HEAD` that is a file or
+/// a link, and either a `commondir` file (a linked worktree's git dir, whose objects and refs
+/// are the common dir's) or `objects/` and `refs/` directories, links followed. Wider than git
+/// where git reads contents (HEAD's, commondir's target): a writable mount is refused, so it
+/// errs toward refusing.
 fn is_git_dir(dir: &Path) -> bool {
-    let kind = |name: &str| std::fs::symlink_metadata(dir.join(name)).ok();
-    kind("HEAD").is_some_and(|m| m.is_file())
-        && kind("objects").is_some_and(|m| m.is_dir())
-        && kind("refs").is_some_and(|m| m.is_dir())
+    let own = |name: &str| std::fs::symlink_metadata(dir.join(name)).ok();
+    let followed = |name: &str| std::fs::metadata(dir.join(name)).ok();
+    let head = own("HEAD").is_some_and(|m| m.is_file() || m.is_symlink());
+    let common = followed("commondir").is_some_and(|m| m.is_file());
+    let store = followed("objects").is_some_and(|m| m.is_dir())
+        && followed("refs").is_some_and(|m| m.is_dir());
+    head && (common || store)
 }
 
 /// The syntax of an `approve` glob (MANIFEST_SPEC §1 Mount, "Glob syntax"): relative to the
