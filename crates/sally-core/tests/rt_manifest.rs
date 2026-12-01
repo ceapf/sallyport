@@ -1460,6 +1460,68 @@ tools:
     )
 }
 
+/// RT-MAN-05, the refused class's edges, read by the launch gate's reader over the summary: a
+/// direction isolate (U+2066, in the injection format) and a C1 control (U+0085, in an MCP
+/// argument) each refuse the line that shows them. Control, first: the twin with invisible
+/// characters in the same fields (U+200B, U+3000) is shown escaped and every line reads clean.
+#[test]
+fn rt_man_05_an_isolate_or_a_c1_control_refuses_its_line_and_an_invisible_character_does_not() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.home().join("code/p")).unwrap();
+    let summary_of = |format: &str, arg: &str| {
+        let body = format!(
+            "filesystem:
+  mounts:
+    - host: \"~/code/p\"
+      guest: /workspace/p
+      mode: rw
+network:
+  mode: proxy
+  allow:
+    - host: api.github.com
+secrets:
+  - name: GITHUB_TOKEN
+    inject: {{host: api.github.com, header: Authorization, format: \"{format}\"}}
+tools:
+  mcp:
+    - {{name: x, command: [srv, \"{arg}\"]}}
+"
+        );
+        let v = f
+            .load(&body)
+            .unwrap_or_else(|e| panic!("{format} {arg}: {e:#?}"));
+        sally_core::manifest::summary(&v.manifest)
+    };
+    let line = |s: &str, has: &str| -> String {
+        s.lines()
+            .find(|l| l.contains(has))
+            .unwrap_or_else(|| panic!("no line holds {has}:\n{s}"))
+            .to_owned()
+    };
+    let clean = summary_of("Bearer\\u200b {value}", "a\\u3000b");
+    assert!(
+        clean
+            .lines()
+            .all(|l| sally_core::text::refused_escape(l).is_none()),
+        "control: {clean}"
+    );
+    assert!(line(&clean, "in the form").contains(r"Bearer\u{200b} {value}"));
+    assert!(line(&clean, "MCP server x").contains(r#""a\u{3000}b""#));
+    let dirty = summary_of("Bearer\\u2066 {value}", "a\\u0085b");
+    let format_line = line(&dirty, "in the form");
+    assert_eq!(
+        sally_core::text::refused_escape(&format_line),
+        Some(r"\u{2066}"),
+        "{format_line}"
+    );
+    let arg_line = line(&dirty, "MCP server x");
+    assert_eq!(
+        sally_core::text::refused_escape(&arg_line),
+        Some(r"\u{85}"),
+        "{arg_line}"
+    );
+}
+
 /// G5 "disguise", for the launch summary: hostile manifest text is shown escaped to printable
 /// ASCII, one line per item as for plain text, with the cut marked outside the backticks. The
 /// control is the plain twin, accepted, with the same line count; and the escaped forms are
@@ -1488,12 +1550,23 @@ fn rt_man_05_hostile_manifest_text_is_shown_escaped_on_one_line_each() {
         plain.lines().count(),
         "{s}\n---\n{plain}"
     );
-    // Shown escaped is not consentable: the launch gate reads each line's escapes and refuses one
-    // showing a control, a direction mark or an invisible character; the plain twin reads clean.
+    // Shown escaped is not consentable by itself: the launch gate reads each line's escapes and
+    // refuses one showing a control or a direction control (here U+202E); the plain twin reads
+    // clean.
     assert!(
         s.lines()
             .any(|l| sally_core::text::refused_escape(l).is_some()),
         "{s}"
+    );
+    // The globs' line is refused for its override, not for a terminal control elsewhere.
+    let globs = s
+        .lines()
+        .find(|l| l.contains(r#"only for "dr\u{202e}afts"#))
+        .unwrap_or_else(|| panic!("no globs line:\n{s}"));
+    assert_eq!(
+        sally_core::text::refused_escape(globs),
+        Some(r"\u{202e}"),
+        "{globs}"
     );
     assert!(
         plain

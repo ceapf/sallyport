@@ -230,11 +230,11 @@ fn a_non_ascii_letter_in_a_mount_path_is_shown_escaped_and_can_be_accepted() {
     );
 }
 
-/// RT-MAN-05, the twin: a direction mark in a mount path (the validator accepts it) is shown
+/// RT-MAN-05, the twin: a direction override in a mount path (the validator accepts it) is shown
 /// escaped too, but a launch never shows it, so `manifest validate` prints `valid` and exits 1,
 /// and `manifest summary` prints no hash and exits 1, each naming the line and the escape.
 #[test]
-fn a_direction_mark_in_a_mount_path_is_shown_escaped_and_starts_nothing() {
+fn a_direction_override_in_a_mount_path_is_shown_escaped_and_starts_nothing() {
     let (s, m, quoted, _gone) = mounting("mark", "a\u{202e}b");
     assert!(quoted.ends_with("/a\\u{202e}b\""), "{quoted}");
     let (code, out, err) = run(|o| manifest_validate(&m, files(&s.store(), &s.config()), o));

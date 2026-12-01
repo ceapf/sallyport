@@ -165,13 +165,15 @@ it only reports). In order:
 - **What is shown.** Before anything is sent, the launch shows the summary, each warning and each
   acknowledged risk, on the terminal the answer is read from when a question follows and on
   stderr otherwise. Manifest and host text reaches these lines escaped, so text outside ASCII
-  (letters, marks, symbols, private-use and unassigned code points) is shown escaped and can be
-  consented to. A line that fails the CLI's clean-check, or holds an escape of a control
-  character (a tab or a newline included), a direction mark or an invisible character
-  (whitespace other than the space, Unicode's default-ignorable and format characters,
-  noncharacters, a byte that is not UTF-8), refuses the launch (exit 1), naming the line and
-  why. Warnings and acknowledged risks decide only which lines follow the summary. The last line,
-  just above the question, is the recap, digits the only text that varies:
+  (letters, marks, symbols, private-use and unassigned code points, and invisible characters:
+  zero-width joiners, U+FE0F, the soft hyphen, the no-break space, U+3000, direction marks,
+  noncharacters) is shown escaped and can be consented to. A line that fails the CLI's
+  clean-check, or holds an escape of a control character (C0, DEL and C1; a tab or a newline
+  included), of a direction control (the bidirectional embedding, override and isolate
+  controls U+202A to U+202E and U+2066 to U+2069) or of a byte that is not UTF-8, or an escape
+  no escaper writes, refuses the launch (exit 1), naming the line and why. Warnings and acknowledged risks decide only which
+  lines follow the summary. The last line, just above the question, is the recap, digits the
+  only text that varies:
   `Recap: N lines above; writable mounts A, allowed host rules B, credential grants C, tools that
   run unasked D.` `N` counts the lines written above it (not terminal rows). `A` counts each `rw`
   and `staged` mount and each `brokered` one when `fs_write` or `fs_delete` is granted; `B` each
@@ -440,8 +442,8 @@ are quoted and escaped from their bytes (`"` as `\"`), the same form in the moun
 `[direct-write]` line and the `[data-can-leave]` finding, which is built that way, so the
 summary's first line and the validator's warning read alike. Hostnames, names and images are
 shown bare; globs, MCP arguments and the injection header and format are quoted. Escaped is not
-consentable by itself: the launch refuses a control, a direction mark or an invisible
-character in any shown line (§1.2). `description` is not shown. Besides the gates above, the summary
+consentable by itself: the launch refuses any shown line holding an escape §1.2 names as
+refused. `description` is not shown. Besides the gates above, the summary
 names, with the default, each of `approvals.timeout`, `approvals.max_pending`,
 `runtime.tmp_size` and `runtime.stage_size` that differs from its default, and, while a host is
 reachable, each of `network.max_request_bytes`, `max_response_bytes` and `max_connections`. Each

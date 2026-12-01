@@ -13,9 +13,8 @@
 //!
 //! What a launch may show a person who consents to it (RT-MAN-05): [`quoted_path`] writes a host
 //! path between quotes, byte for byte, the one form for every line that names a folder.
-//! [`is_refused`] is the class of characters a launch never shows: controls, whitespace other
-//! than the space, Unicode's default-ignorable and format characters (direction marks and
-//! invisible characters among them) and noncharacters. [`refused_escape`] reads a line these
+//! [`is_refused`] is the class of characters a launch never shows: controls and the
+//! bidirectional embedding, override and isolate controls. [`refused_escape`] reads a line these
 //! escapers wrote and names its first escape of a refused character or of a byte that is not
 //! UTF-8. It fails closed: a backslash that does not start `\\`, `\"`, `\xHH` or `\u{H…}`
 //! refuses too.
@@ -138,87 +137,20 @@ pub fn quoted_path(raw: &[u8]) -> String {
     format!("\"{}\"", escape_backslash_quoted(raw))
 }
 
-/// Unicode 17.0.0's `Default_Ignorable_Code_Point` (DerivedCoreProperties-17.0.0.txt, "Total
-/// code points: 4174"), ranges that touch merged.
-const DEFAULT_IGNORABLE: &[(u32, u32)] = &[
-    (0x00ad, 0x00ad),
-    (0x034f, 0x034f),
-    (0x061c, 0x061c),
-    (0x115f, 0x1160),
-    (0x17b4, 0x17b5),
-    (0x180b, 0x180f),
-    (0x200b, 0x200f),
-    (0x202a, 0x202e),
-    (0x2060, 0x206f),
-    (0x3164, 0x3164),
-    (0xfe00, 0xfe0f),
-    (0xfeff, 0xfeff),
-    (0xffa0, 0xffa0),
-    (0xfff0, 0xfff8),
-    (0x1bca0, 0x1bca3),
-    (0x1d173, 0x1d17a),
-    (0xe0000, 0xe0fff),
-];
+/// The bidirectional embedding, override and isolate controls: LRE, RLE, PDF, LRO, RLO
+/// (U+202A..=U+202E) and LRI, RLI, FSI, PDI (U+2066..=U+2069).
+const BIDI_CONTROLS: &[(u32, u32)] = &[(0x202a, 0x202e), (0x2066, 0x2069)];
 
-/// Unicode 17.0.0's general category `Cf`, format characters
-/// (extracted/DerivedGeneralCategory-17.0.0.txt, "Total code points: 170").
-const FORMAT: &[(u32, u32)] = &[
-    (0x00ad, 0x00ad),
-    (0x0600, 0x0605),
-    (0x061c, 0x061c),
-    (0x06dd, 0x06dd),
-    (0x070f, 0x070f),
-    (0x0890, 0x0891),
-    (0x08e2, 0x08e2),
-    (0x180e, 0x180e),
-    (0x200b, 0x200f),
-    (0x202a, 0x202e),
-    (0x2060, 0x2064),
-    (0x2066, 0x206f),
-    (0xfeff, 0xfeff),
-    (0xfff9, 0xfffb),
-    (0x110bd, 0x110bd),
-    (0x110cd, 0x110cd),
-    (0x13430, 0x1343f),
-    (0x1bca0, 0x1bca3),
-    (0x1d173, 0x1d17a),
-    (0xe0001, 0xe0001),
-    (0xe0020, 0xe007f),
-];
-
-/// Whether a launch refuses to show `c` (RT-MAN-05): a control (C1 included), whitespace other
-/// than the space, a default-ignorable or format character (direction marks, zero-width and
-/// other invisible characters) or a noncharacter. std's two classes follow the pinned
-/// toolchain's Unicode version; the two tables are Unicode 17.0.0. Letters, marks, symbols,
-/// private-use and unassigned code points are not refused: they are shown escaped.
+/// Whether a launch refuses to show `c` (RT-MAN-05): a control (std's `is_control`: C0, DEL and
+/// C1, so a tab, LF and CR included) or a bidirectional embedding, override or isolate control
+/// (U+202A..=U+202E, U+2066..=U+2069). Everything else is shown escaped and can be consented
+/// to: letters, marks, symbols, private-use and unassigned code points, and the invisible ones
+/// too (zero-width joiners, U+FE0F, the soft hyphen, the no-break space, U+3000, direction
+/// marks, noncharacters).
 #[must_use]
 pub fn is_refused(c: char) -> bool {
-    c.is_control()
-        || (c.is_whitespace() && c != ' ')
-        || in_table(DEFAULT_IGNORABLE, c)
-        || in_table(FORMAT, c)
-        || is_noncharacter(c)
-}
-
-fn in_table(table: &[(u32, u32)], c: char) -> bool {
     let n = u32::from(c);
-    table
-        .binary_search_by(|&(lo, hi)| {
-            if hi < n {
-                std::cmp::Ordering::Less
-            } else if lo > n {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
-}
-
-/// U+FDD0..=U+FDEF and the last two code points of every plane.
-fn is_noncharacter(c: char) -> bool {
-    let n = u32::from(c);
-    (0xfdd0..=0xfdef).contains(&n) || n & 0xfffe == 0xfffe
+    c.is_control() || BIDI_CONTROLS.iter().any(|&(lo, hi)| (lo..=hi).contains(&n))
 }
 
 /// The longest escape the escapers here write, `\u{10ffff}`: six hex digits.

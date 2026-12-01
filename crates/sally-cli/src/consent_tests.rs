@@ -177,9 +177,10 @@ fn showing(tag: &str, glob: &str, format: &str, arg: &str) -> (Validated, Gone) 
     (v, gone)
 }
 
-/// RT-MAN-05: each field the summary quotes refuses the block when it holds a direction mark
-/// (a glob), an invisible character (the injection format) or a terminal control (an MCP
-/// argument), naming the line and the escape; letters outside ASCII in the same fields are shown
+/// RT-MAN-05: each field the summary quotes refuses the block when it holds a direction override
+/// (a glob), a direction isolate (the injection format) or a terminal control (an MCP argument),
+/// naming the line and the escape; letters outside ASCII and invisible characters (zero-width
+/// joiners, U+FE0F, the soft hyphen, the no-break space, U+3000) in the same fields are shown
 /// escaped and accepted.
 #[test]
 fn a_refused_character_in_any_quoted_field_withholds_the_block() {
@@ -204,14 +205,30 @@ fn a_refused_character_in_any_quoted_field_withholds_the_block() {
     ] {
         assert!(lines.contains(escaped), "{escaped}: {lines}");
     }
+    let (v, _gone) = showing(
+        "invisible",
+        "dr\\u200dafts\\ufe0f/*.md",
+        "Bearer\\u200b {value}\\u00ad",
+        "\\u00a0\\u3000",
+    );
+    let shown = block(&v).unwrap_or_else(|e| panic!("invisible characters refused: {e}"));
+    assert_eq!(shown.last(), block(&plain_v).unwrap().last());
+    let lines = shown.join("\n");
+    for escaped in [
+        "\"dr\\u{200d}afts\\u{fe0f}/*.md\"",
+        "\"Bearer\\u{200b} {value}\\u{ad}\"",
+        "\"\\u{a0}\\u{3000}\"",
+    ] {
+        assert!(lines.contains(escaped), "{escaped}: {lines}");
+    }
     for (tag, glob, format, arg, escape) in [
         ("glob", "dr\\u202eafts/*.md", plain.1, plain.2, "\\u{202e}"),
         (
             "format",
             plain.0,
-            "Bearer\\u200b {value}",
+            "Bearer\\u2066 {value}",
             plain.2,
-            "\\u{200b}",
+            "\\u{2066}",
         ),
         ("arg", plain.0, plain.1, "\\e[2J", "\\x1b"),
     ] {
@@ -226,8 +243,8 @@ fn a_refused_character_in_any_quoted_field_withholds_the_block() {
             "{tag}: {dirty:?}"
         );
     }
-    // A search path's value is shown, so a direction mark in it refuses the block; the same mark
-    // in a value that is not shown does not.
+    // A search path's value is shown, so a direction override in it refuses the block; the same
+    // override in a value that is not shown does not.
     let mcp_env = |env: &str| {
         validated(&format!(
             "tools:\n  mcp:\n    - {{name: x, command: [srv], env: {env}}}\n"
@@ -237,6 +254,26 @@ fn a_refused_character_in_any_quoted_field_withholds_the_block() {
     let dirty = block(&mcp_env("{PATH: \"/usr/\\u202ebin\"}")).unwrap_err();
     assert!(dirty.contains("it holds \\u{202e}:"), "{dirty}");
     assert!(block(&mcp_env("{LOG_LEVEL: \"a\\u202eb\"}")).is_ok());
+}
+
+/// The reason a refused line gives holds for every refusal the reader makes: a control, a
+/// direction control, a byte that is not UTF-8 and an escape no escaper writes.
+#[test]
+fn a_refused_line_gives_a_reason_true_of_every_refusal() {
+    let reason = "a control, a direction control, a byte that is not UTF-8 or an escape no \
+                  escaper writes, which a launch never shows";
+    for (line, escape) in [
+        ("path \"/h/\\x1b\"", "\\x1b"),
+        ("path \"/h/\\u{2066}\"", "\\u{2066}"),
+        ("path \"/h/\\xff\"", "\\xff"),
+        ("path \"/h/\\q\"", "\\q"),
+    ] {
+        assert_eq!(
+            shown(line),
+            Err(format!("{line} (it holds {escape}: {reason})")),
+            "{line}"
+        );
+    }
 }
 
 /// A line that fails the clean-check withholds the block and is named, escaped: the first one.

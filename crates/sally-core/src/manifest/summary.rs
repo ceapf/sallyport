@@ -7,7 +7,7 @@
 //!
 //! RT-MAN-05 (launch summary disguise): every string that comes from the manifest or the host is
 //! escaped to printable ASCII by the shared [`crate::text`] alphabet before it is placed in a line,
-//! so no text can add a line, drive a terminal or hide behind a direction mark. A list a reader
+//! so no text can add a line, drive a terminal or hide behind a direction control. A list a reader
 //! could misjoin is quoted item by item (globs, MCP arguments, the injection header and format),
 //! and a cut is marked outside the quoted text. Realpaths are quoted from their bytes
 //! ([`text::quoted_path`]), in every line that names one, the `[data-can-leave]` line included.
