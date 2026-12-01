@@ -76,15 +76,21 @@ fn after_closed(all: &[(String, Value)]) -> Vec<&str> {
 
 /// Opens a spliced tunnel to `mock2.test` through session `id`'s `net.sock` and checks it echoes
 /// (a spliced tunnel opens with a client hello naming its host, RT-NET-13): it stays open until
-/// the session stops.
-async fn open_tunnel(x: &Lx, id: &str) -> tokio::net::UnixStream {
+/// the session stops. `who` leads each failure message (`control` for a control's tunnel).
+async fn open_tunnel(x: &Lx, id: &str, who: &str) -> tokio::net::UnixStream {
     let sock = x.session_paths(id).workspace_sockets().join("net.sock");
     let mut tunnel = connect(&sock, "mock2.test").await;
     let hello = common::egress::client_hello("mock2.test");
-    tunnel.write_all(&hello).await.unwrap();
+    tunnel
+        .write_all(&hello)
+        .await
+        .unwrap_or_else(|e| panic!("{who}: the hello is not sent: {e}"));
     let mut back = vec![0_u8; hello.len()];
-    tunnel.read_exact(&mut back).await.unwrap();
-    assert_eq!(back, hello, "the tunnel is open");
+    tunnel
+        .read_exact(&mut back)
+        .await
+        .unwrap_or_else(|e| panic!("{who}: the hello is not echoed: {e}"));
+    assert_eq!(back, hello, "{who}: the tunnel is open");
     tunnel
 }
 
@@ -135,8 +141,11 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
             .set("mock2.test", vec![vec![public(1)], vec![public(1)]]);
         let reg = registry(&x);
 
-        let c = reg.start(Arc::new(x.f.validated(SPLICED))).await.unwrap();
-        let tunnel = open_tunnel(&x, &c.id).await;
+        let c = reg
+            .start(Arc::new(x.f.validated(SPLICED)))
+            .await
+            .expect("control: the session starts");
+        let tunnel = open_tunnel(&x, &c.id, "control").await;
         let unhold = x.events.held(&["egress.close"]);
         let stopping = {
             let (reg, id) = (Arc::clone(&reg), c.id.clone());
@@ -168,7 +177,7 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
         let from = x.events.all().len();
 
         let s = reg.start(Arc::new(x.f.validated(SPLICED))).await.unwrap();
-        let tunnel = open_tunnel(&x, &s.id).await;
+        let tunnel = open_tunnel(&x, &s.id, "the test").await;
         assert_eq!(
             reg.stop(&s.id, StopReason::Request).await,
             Some(StopOutcome::Stopped)
@@ -240,7 +249,10 @@ fn a_session_stays_listed_until_its_session_closed_is_written() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
-        let c = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let c = reg
+            .start(Arc::new(x.f.validated("")))
+            .await
+            .expect("control: the session starts");
         let unhold = x.events.held(&["session.closed"]);
         let stopping = {
             let (reg, id) = (Arc::clone(&reg), c.id.clone());
