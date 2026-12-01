@@ -246,7 +246,7 @@ fn snapshot_inference_gpu_and_cpu() {
     assert!(!a.iter().any(|x| x.starts_with("--device")), "{a:?}");
 }
 
-// ---- the mount-link probe's argv (security review) ------------------------------------------
+// ---- the mount-link probe's argv (RT-FS-02) -------------------------------------------------
 
 /// `real` with every `-v` and `--device` pair left out and `--name`'s value replaced by `probe`.
 fn without_binds(real: &[String], probe: &str) -> Vec<String> {

@@ -342,10 +342,13 @@ const PROFILE_EPERM: &str = "errno=1";
 /// keyring, userfaultfd, handle-based open) answers as the profile says, in every role: the
 /// default's ENOSYS, or EPERM where an explicit rule names the call. Each runs with every
 /// argument 0, except `userfaultfd` with `UFFD_USER_MODE_ONLY` (1), which an unprivileged process
-/// may use. Unfiltered, the kernel runs `ptrace` and that `userfaultfd`, and answers the others
-/// EFAULT or EINVAL: never ENOSYS, and never EPERM for the three EPERM calls, so the profile is
-/// what refused. Control, first in each role: an allowed call (`getpid`) through the same probe
-/// answers `ok`.
+/// may use. Unfiltered, on the kernel this was measured on (Linux 6.18), the kernel runs
+/// `ptrace` and that `userfaultfd`, and answers the others EFAULT or EINVAL: never ENOSYS, and
+/// never EPERM for the three EPERM calls, so the profile is what refused. An older kernel may
+/// answer two of them EPERM unfiltered too: `open_by_handle_at` (a capability check first) and
+/// `bpf` (with unprivileged BPF disabled). There those two legs show the profile's answer but
+/// cannot tell it from the kernel's (TODO(#383)). Control, first in each role: an allowed call
+/// (`getpid`) through the same probe answers `ok`.
 #[test]
 fn rt_fs_24_removed_system_calls_answer_as_the_profile_says() {
     rt().block_on(async {

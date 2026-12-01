@@ -372,13 +372,16 @@ fn the_timeout_podman_recorded_is_exactly_the_argv_s() {
     }
 }
 
-/// RT-SUP-06: a container whose directories lie under another graph or run root than the ones
-/// read at start is refused on `storage`.
+/// RT-SUP-06, the verifier's leg: a container whose directories lie under another graph or run
+/// root than the ones read at start is refused on `storage`. Control, first: the same container
+/// under the roots read at start passes.
 #[test]
-fn a_container_under_other_storage_roots_is_refused() {
+fn rt_sup_06_a_container_under_other_storage_roots_is_refused() {
     let i = intent();
     let v = good(&i, &facts());
-    check(&v, &i, &facts()).unwrap();
+    if let Err(e) = check(&v, &i, &facts()) {
+        panic!("control: the roots read at start: {e:?}");
+    }
     for (graph, run) in [("/elsewhere/storage", R), (G, "/elsewhere/run")] {
         let mut f = facts();
         f.storage = StorageRoots {

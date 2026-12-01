@@ -96,11 +96,11 @@ pub struct Built {
     pub argv: Vec<String>,
     /// What the argv asked for.
     pub intent: Intent,
-    /// Its mount-link probe (security review).
+    /// Its mount-link probe (RT-FS-02).
     pub probe: Probe,
 }
 
-/// The mount-link probe of a container (security review): created and inited before the real
+/// The mount-link probe of a container (RT-FS-02): created and inited before the real
 /// container, never started, removed before the real `create`.
 #[derive(Debug, Clone)]
 pub struct Probe {
