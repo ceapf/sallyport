@@ -486,15 +486,17 @@ environment (passwd entry only if `$HOME` is unset or relative).
   - the folder of each step of the link chain of each binary `config.toml` names
     (`sandbox.runtime_path`, `sandbox.podman_path`): the folder of the path as written, then of
     each link's target in turn, at most 40 links, ending at the folder of the file it resolves
-    to: the host runs it on every launch. Messages name the setting. These folders are not read
-    for links, and a folder that is `/`, a home or an ancestor of one is kept as a rule.
-    `sallyd` takes them from the `config.toml` it read at start, the CLI from its own read of
-    the same file. `sallyd` also holds, from its start until it restarts, the folder of the
-    file it resolved and runs and the real form of each folder of the chain as it was then, so
-    repointing a link while it runs frees none of them; when `sandbox.runtime_path` is unset,
-    `sallyd` treats the default runtime's path the same way (its messages name
-    `sandbox.runtime_path`, #391). The CLI holds nothing, so `sallyd` may refuse a mount the
-    CLI's own check accepted, never the reverse;
+    to: the host runs it on every launch. Messages lead with the setting, so a cut message
+    keeps it ("sandbox.runtime_path: \"~/tools\" contains /home/u/tools/crun (the binary's
+    folder): …"). These folders are not read for links, and a folder that is `/`, a home or an
+    ancestor of one is kept as a rule. `sallyd` takes them from the `config.toml` it read at
+    start, the CLI from its own read of the same file. `sallyd` also holds, from its start until
+    it restarts, the folder of the file it resolved and runs and the real form of each folder of
+    the chain as it was then, so repointing a link while it runs frees none of them; when
+    `sandbox.runtime_path` is unset, `sallyd` treats the default runtime's path the same way
+    (its messages name it as "the default runtime (sandbox.runtime_path is unset)", and its
+    rules come after the default data and state homes'). The CLI holds nothing, so `sallyd` may
+    refuse a mount the CLI's own check accepted, never the reverse;
   - the Podman storage dirs (rootless graphroot and `/var/lib/containers/storage`) and, in
     `sallyd`, the graph and run roots its podman reported at start (the CLI keeps the two
     defaults); and every `filesystem.deny` entry.

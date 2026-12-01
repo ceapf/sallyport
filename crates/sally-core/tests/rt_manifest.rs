@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use common::rendered_all;
 use common::{Fixture, HEADER, assert_rejects, fake_token, rendered};
 use sally_core::manifest::{
-    Code, EnvDir, FsKind, LocationError, MAX_MANIFEST_BYTES, ManifestPlace, parse, parse_bytes,
-    to_yaml, validate,
+    Code, ConfiguredBinary, EnvDir, FsKind, LocationError, MAX_MANIFEST_BYTES, ManifestPlace,
+    parse, parse_bytes, to_yaml, validate,
 };
 
 /// The control of a return-value refusal (#122): `body`, which differs from the refused case
@@ -821,6 +821,36 @@ fn rt_fs_05_xdg_dirs_are_denylisted_when_set() {
             "filesystem.mounts[0].host",
             Code::Denylisted,
         );
+    }
+}
+
+/// RT-FS-05: a refusal by the folder of a binary `config.toml` names leads with the setting, so
+/// the 300-character cut of a long message never removes it. The parent of a folder about 190
+/// characters deep is mounted by absolute path: the host and the folder together pass 300, and
+/// the message is cut. Control: a folder with a short path is named the same way.
+#[test]
+fn rt_fs_05_a_cut_refusal_still_names_the_setting() {
+    let mut f = Fixture::new();
+    let long = "a".repeat(60);
+    let short = f.root.join("s/tools");
+    let deep = f.root.join(format!("{long}/{long}/{long}/bin"));
+    for (dir, cut) in [(&short, false), (&deep, true)] {
+        std::fs::create_dir_all(dir).unwrap();
+        let binary = dir.join("crun");
+        std::fs::write(&binary, "x").unwrap();
+        f.env.configured_binaries = vec![ConfiguredBinary {
+            path: binary,
+            setting: "sandbox.runtime_path",
+            held: Vec::new(),
+            default: false,
+        }];
+        let host = dir.parent().unwrap().display().to_string();
+        let r = f.load(&mount(&host, "ro"));
+        assert_rejects(&r, "filesystem.mounts[0].host", Code::Denylisted);
+        let text = &rendered(&r)[0];
+        // Only the deep case is sure to be cut: the short one's length depends on the checkout's.
+        assert!(!cut || text.contains("... [denylisted]"), "{text}");
+        assert!(text.contains("sandbox.runtime_path"), "{text}");
     }
 }
 

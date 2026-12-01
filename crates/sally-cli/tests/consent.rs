@@ -808,8 +808,8 @@ fn the_cli_refuses_the_folder_of_a_binary_its_config_names() {
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     let err = stderr(&o);
     assert!(
-        err.contains("filesystem.mounts[0].host")
-            && err.contains("(the folder of sandbox.runtime_path)")
+        err.contains("filesystem.mounts[0].host: sandbox.runtime_path: ")
+            && err.contains("(the binary's folder)")
             && err.contains("denylisted"),
         "{err}"
     );
