@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use std::io::{BufRead as _, BufReader, Cursor, Write as _};
+use std::io::{BufRead as _, BufReader, Cursor};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
@@ -348,6 +348,26 @@ fn sallys_own_line_starts_a_line_of_its_own() {
     assert_eq!(
         (code, out.as_str(), err.as_str()),
         (EXIT_OK, "ok\n", "Continue? ")
+    );
+}
+
+/// Split streams: stderr captured apart from stdout. A stdout line that ended does not end
+/// stderr's unfinished one, so `sally`'s own line, on stderr, still starts a line of its own.
+#[test]
+fn sallys_own_line_starts_its_own_line_on_stderr_when_stdout_ended_last() {
+    let d = daemon(
+        "split",
+        Script {
+            at_attach: vec![note("stderr", "Continue? "), note("stdout", "ok\n")],
+            reply: json!({"killed": "disconnect"}),
+            ..Script::default()
+        },
+    );
+    let (code, out, err) = run(&d, "split", Vec::new());
+    assert_eq!((code, out.as_str()), (EXIT_KILLED, "ok\n"));
+    assert_eq!(
+        err,
+        "Continue? \nsally: the command was killed: the connection closed\n"
     );
 }
 
