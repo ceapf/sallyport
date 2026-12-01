@@ -1,7 +1,8 @@
 //! RT-AUD-01 through the `sally` binary: `sally audit verify` fails, naming the
 //! first bad `seq`, for each tampering the row lists, and an untouched log verifies. The log is
 //! at `$HOME/.local/share/sallyport/audit`, as `sallyd` writes it.
-//! Control: `sally_core::audit::verify` (the chain check); `audit_verify` only reports it.
+//! Control: `sally_core::audit::verify` (the chain check), which `audit_verify` reports; for a
+//! log with no entries `audit_verify` itself decides (`--allow-empty`).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::path::{Path, PathBuf};

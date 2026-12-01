@@ -64,10 +64,40 @@ fn closed_shape(id: &str) -> String {
     )
 }
 
+/// The events written after the first `session.closed` in `all` (none when there is none): the
+/// probe of RT-AUD-03's order clause.
+fn after_closed(all: &[(String, Value)]) -> Vec<&str> {
+    all.iter()
+        .skip_while(|(e, _)| e != "session.closed")
+        .skip(1)
+        .map(|(e, _)| e.as_str())
+        .collect()
+}
+
+/// Opens a spliced tunnel to `mock2.test` through session `id`'s `net.sock` and checks it echoes
+/// (a spliced tunnel opens with a client hello naming its host, RT-NET-13): it stays open until
+/// the session stops.
+async fn open_tunnel(x: &Lx, id: &str) -> tokio::net::UnixStream {
+    let sock = x.session_paths(id).workspace_sockets().join("net.sock");
+    let mut tunnel = connect(&sock, "mock2.test").await;
+    let hello = common::egress::client_hello("mock2.test");
+    tunnel.write_all(&hello).await.unwrap();
+    let mut back = vec![0_u8; hello.len()];
+    tunnel.read_exact(&mut back).await.unwrap();
+    assert_eq!(back, hello, "the tunnel is open");
+    tunnel
+}
+
 /// Asserts that `session.closed` is the last entry, written once, with `{reason}` and the exact
 /// shape of [`closed_shape`].
 fn assert_closed_last(x: &Lx, id: &str, reason: &str) {
-    let all = x.events.all();
+    assert_closed_last_from(x, 0, id, reason);
+}
+
+/// [`assert_closed_last`] over the entries from position `from` on (a test whose control ran an
+/// earlier session first).
+fn assert_closed_last_from(x: &Lx, from: usize, id: &str, reason: &str) {
+    let all = x.events.all().split_off(from);
     let closed = at(&all, "session.closed");
     assert_eq!(
         closed,
@@ -87,8 +117,10 @@ fn assert_closed_last(x: &Lx, id: &str, reason: &str) {
 /// tunnel's `egress.close` (`session-stopped`) first; `session.closed {reason}` comes last,
 /// exactly once, and nothing is written after it.
 ///
-/// Control (hand-checked once, uncommitted): `session.closed` appended before `Launcher::stop`
-/// in `retry_stop`, or before `egress.shutdown` in `Launcher::stop`, fails the order assertion.
+/// Control: in-test, first. The same tunnel in an earlier session, its `egress.close` append held
+/// past the egress stop's grace (`STOP_GRACE`), so the defence's wait for it ends unmet (the
+/// residual below): the same probes, [`after_closed`] and the later count, find that
+/// `egress.close` after the session's `session.closed`.
 /// Residual (#156): entries of the egress and watchdog writers still outstanding at
 /// teardown may land after it: an append whose task was aborted while it waited for or ran its
 /// blocking write, and an `egress.response` started from a body's drop on a detached task (#72).
@@ -96,24 +128,53 @@ fn assert_closed_last(x: &Lx, id: &str, reason: &str) {
 fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
     rt().block_on(async {
         let x = Lx::new();
-        // Not the TLS upstream: the fake dialer echoes, so the spliced tunnel stays open.
-        x.egress.resolver.set("mock2.test", vec![vec![public(1)]]);
+        // Not the TLS upstream: the fake dialer echoes, so the spliced tunnel stays open. One
+        // answer for the control's tunnel, one for the test's.
+        x.egress
+            .resolver
+            .set("mock2.test", vec![vec![public(1)], vec![public(1)]]);
         let reg = registry(&x);
+
+        let c = reg.start(Arc::new(x.f.validated(SPLICED))).await.unwrap();
+        let tunnel = open_tunnel(&x, &c.id).await;
+        let unhold = x.events.held(&["egress.close"]);
+        let stopping = {
+            let (reg, id) = (Arc::clone(&reg), c.id.clone());
+            tokio::spawn(async move { reg.stop(&id, StopReason::Request).await })
+        };
+        x.events.until_parked("egress.close", 1).await;
+        let outcome = tokio::time::timeout(BOUND, stopping)
+            .await
+            .expect("control: the stop never ended")
+            .expect("control: the stop's task failed");
+        assert_eq!(outcome, Some(StopOutcome::Stopped), "control: the stop");
+        drop(tunnel);
+        let closed_at = x.events.all().len();
+        drop(unhold);
+        let end = std::time::Instant::now() + BOUND;
+        while x.events.all().len() == closed_at {
+            assert!(
+                std::time::Instant::now() < end,
+                "control: the held egress.close never landed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            after_closed(&x.events.all()),
+            ["egress.close"],
+            "control: the probe misses an entry after session.closed: {:#?}",
+            x.events.all()
+        );
+        let from = x.events.all().len();
+
         let s = reg.start(Arc::new(x.f.validated(SPLICED))).await.unwrap();
-        let sock = x.session_paths(&s.id).workspace_sockets().join("net.sock");
-        let mut tunnel = connect(&sock, "mock2.test").await;
-        // A spliced tunnel opens with a client hello naming its host (RT-NET-13).
-        let hello = common::egress::client_hello("mock2.test");
-        tunnel.write_all(&hello).await.unwrap();
-        let mut back = vec![0_u8; hello.len()];
-        tunnel.read_exact(&mut back).await.unwrap();
-        assert_eq!(back, hello, "the tunnel is open");
+        let tunnel = open_tunnel(&x, &s.id).await;
         assert_eq!(
             reg.stop(&s.id, StopReason::Request).await,
             Some(StopOutcome::Stopped)
         );
         drop(tunnel);
-        let all = x.events.all();
+        let all = x.events.all().split_off(from);
         let stop = at(&all, "session.stop");
         let sandbox_stop = at(&all, "sandbox.stop");
         let egress_close: Vec<usize> = at(&all, "egress.close");
@@ -121,7 +182,7 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
         assert_eq!(sandbox_stop.len(), 1, "{all:#?}");
         assert_eq!(egress_close.len(), 1, "{all:#?}");
         assert_eq!(all[egress_close[0]].1["end"], "session-stopped", "{all:#?}");
-        assert_closed_last(&x, &s.id, "request");
+        assert_closed_last_from(&x, from, &s.id, "request");
         let closed = all.len() - 1;
         assert!(stop[0] < sandbox_stop[0], "{all:#?}");
         assert!(
@@ -130,11 +191,12 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
         );
         // Nothing lands later either: the egress grace has passed with the stop.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(
-            x.events.all().len(),
-            all.len(),
-            "an entry followed session.closed"
+        let later = x.events.all().split_off(from);
+        assert!(
+            after_closed(&later).is_empty(),
+            "an entry followed session.closed: {later:#?}"
         );
+        assert_eq!(later.len(), all.len(), "an entry followed session.closed");
     });
 }
 
@@ -168,14 +230,42 @@ fn rt_aud_03_a_failed_start_ends_with_session_closed() {
 
 /// A session stays listed until its `session.closed` is written,
 /// so a shutdown and a stop asked while that append runs both wait for it, and both are then
-/// answered `Stopped`, with `session.closed` written once. Control: with the session removed
-/// from the live set before `close` (the old order), the shutdown returns at once and the
-/// listing is empty while `session.closed` waits.
+/// answered `Stopped`, with `session.closed` written once.
+///
+/// Control: in-test, first. An earlier session stopped the same way, its held `session.closed`
+/// released before the same wait: the same probes, the stop's `is_finished` after that wait and
+/// the listing, see the stop answered and the session unlisted.
 #[test]
 fn a_session_stays_listed_until_its_session_closed_is_written() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
+        let c = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let unhold = x.events.held(&["session.closed"]);
+        let stopping = {
+            let (reg, id) = (Arc::clone(&reg), c.id.clone());
+            tokio::spawn(async move { reg.stop(&id, StopReason::Request).await })
+        };
+        x.events.until_parked("session.closed", 1).await;
+        assert_eq!(reg.list().len(), 1, "control: the probe sees it listed");
+        drop(unhold);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            stopping.is_finished(),
+            "control: the probe misses a stop answered after session.closed"
+        );
+        assert!(
+            reg.list().is_empty(),
+            "control: the probe misses an unlisted session: {:?}",
+            reg.list()
+        );
+        assert_eq!(
+            stopping.await.expect("control: the stop's task failed"),
+            Some(StopOutcome::Stopped),
+            "control: the stop"
+        );
+        let from = x.events.all().len();
+
         let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
         let _unhold = x.events.held(&["session.closed"]);
         let ask = |reg: &Arc<Registry>| {
@@ -214,7 +304,7 @@ fn a_session_stays_listed_until_its_session_closed_is_written() {
             .unwrap();
         assert!(unconfirmed.is_empty(), "{unconfirmed:?}");
         assert!(reg.list().is_empty());
-        assert_closed_last(&x, &s.id, "request");
+        assert_closed_last_from(&x, from, &s.id, "request");
     });
 }
 

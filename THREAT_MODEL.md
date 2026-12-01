@@ -584,7 +584,9 @@ G6 Hide what happened
 │                                                    with no entries unless --allow-empty → RT-AUD-01;
 │                                                    RESIDUAL: the head is unkeyed, so entries appended
 │                                                    with the head rewritten to the last verify; one
-│                                                    entry past the head reads as an append in flight; §6]
+│                                                    entry past the head reads as an append in flight;
+│                                                    a log cut to its first entry with the head
+│                                                    removed verifies; §6]
 ├─ Put secrets in the log to poison exports         [the audit writer masks every live session's
 │                                                    secret forms before disk → RT-SEC-15; a grant
 │                                                    session's egress entries carry its own
