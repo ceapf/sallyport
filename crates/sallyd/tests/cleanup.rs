@@ -649,16 +649,24 @@ fn a_failed_orphan_removal_is_audited_and_the_sweep_goes_on() {
 /// What the launcher's check that a started container runs asks `inspect` for.
 const RUNNING_FORMAT: &str = "{{.State.Running}} {{.State.Pid}}";
 
-/// A podman whose `inspect` for [`RUNNING_FORMAT`] (the check right after `start`) fails while
-/// `<at>/inspect-fails` exists, after writing what the real one answered to `<at>/state`.
+/// A podman whose check that a started container runs (`inspect` for [`RUNNING_FORMAT`]) fails
+/// while `<at>/inspect-fails` exists, after writing what the real one answered to `<at>/state`
+/// (the launch fails with its container started), and whose `rm` of a workspace container
+/// (`sp-ws-…`, never its probe) fails while `<at>/rm-fails` exists, adding a line to
+/// `<at>/rm-refused` each time.
 fn running_check_failing_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
         format!(
             "#!/bin/sh\n\
+             for a in \"$@\"; do last=\"$a\"; done\n\
              if [ \"$1\" = inspect ] && [ \"$3\" = '{RUNNING_FORMAT}' ] \
              && [ -e '{at}/inspect-fails' ]; then\n\
              '{real}' \"$@\" > '{at}/state' 2>&1\n\
              echo 'inspect refused by the test' >&2; exit 125\n\
+             fi\n\
+             if [ \"$1\" = rm ] && [ -e '{at}/rm-fails' ]; then\n\
+             case \"$last\" in sp-ws-*) echo x >> '{at}/rm-refused';\n\
+             echo 'rm refused by the test' >&2; exit 125;; esac\n\
              fi\n\
              exec '{real}' \"$@\"\n"
         )
@@ -701,50 +709,24 @@ fn a_failed_launch_removes_its_container_while_it_runs() {
 }
 
 /// A failed launch's cleanup schedule with five-second pauses: a test reads its deny leg
-/// between two tries, and the cap (about 100 s of tries whose `rm` keeps failing) stays far.
+/// between two tries, and the cap (about two minutes of tries whose `rm` keeps failing) stays
+/// far.
 const SLOW: CleanupSchedule = CleanupSchedule::with_pauses([Duration::from_secs(5); 9]);
 
-/// A podman whose check that a started container runs (`inspect` for [`RUNNING_FORMAT`]) fails
-/// while `<at>/inspect-fails` exists, after writing what the real one answered to `<at>/state`
-/// (the launch fails with its container started), and whose `rm` of a workspace container
-/// (`sp-ws-…`, never its probe) fails while `<at>/rm-fails` exists, adding a line to
-/// `<at>/rm-refused` each time.
-fn running_rm_failing_podman(at: &Path, real: &Path) -> PathBuf {
-    wrap_podman(at, real, |at, real| {
-        format!(
-            "#!/bin/sh\n\
-             for a in \"$@\"; do last=\"$a\"; done\n\
-             if [ \"$1\" = inspect ] && [ \"$3\" = '{RUNNING_FORMAT}' ] \
-             && [ -e '{at}/inspect-fails' ]; then\n\
-             '{real}' \"$@\" > '{at}/state' 2>&1\n\
-             echo 'inspect refused by the test' >&2; exit 125\n\
-             fi\n\
-             if [ \"$1\" = rm ] && [ -e '{at}/rm-fails' ]; then\n\
-             case \"$last\" in sp-ws-*) echo x >> '{at}/rm-refused';\n\
-             echo 'rm refused by the test' >&2; exit 125;; esac\n\
-             fi\n\
-             exec '{real}' \"$@\"\n"
-        )
-    })
-}
-
 /// Whether something listens on the Unix socket `sock`, connected through an open descriptor
-/// of its directory (the path is longer than `sun_path` allows). No directory, no socket file
-/// and no listener each answer `false`; any other error fails the test, so a probe that cannot
-/// look never reads as "no listener".
-fn listens(sock: &Path) -> bool {
-    use std::io::ErrorKind;
+/// of its directory (the path is longer than `sun_path` allows). Only a refused connect answers
+/// `false`: a missing directory or socket file, or any other error, fails the test, so the
+/// answer is never "no listener" for a socket that is not there.
+async fn listens(sock: &Path) -> bool {
     use std::os::fd::AsRawFd;
-    let dir = match std::fs::File::open(sock.parent().unwrap()) {
-        Ok(d) => d,
-        Err(e) if e.kind() == ErrorKind::NotFound => return false,
-        Err(e) => panic!("open {}: {e}", sock.display()),
-    };
+    let parent = sock.parent().unwrap();
+    let dir =
+        std::fs::File::open(parent).unwrap_or_else(|e| panic!("open {}: {e}", parent.display()));
     let file = sock.file_name().unwrap().to_str().unwrap();
     let short = format!("/proc/self/fd/{}/{file}", dir.as_raw_fd());
-    match std::os::unix::net::UnixStream::connect(&short) {
+    match tokio::net::UnixStream::connect(&short).await {
         Ok(_) => true,
-        Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => false,
         Err(e) => panic!("connect {}: {e}", sock.display()),
     }
 }
@@ -765,13 +747,14 @@ fn runs(name: &str) -> bool {
 ///
 /// Controls (their messages start `control:`): in a launch that works, `net.sock` has a
 /// listener, so the probe can see one; the real `inspect` at the failed check answered that
-/// the container runs. Hand checks: the failed preparation's egress handle kept alive fails
-/// the listener leg; the claim freed at the launch's own failed try fails the overlap leg.
+/// the container runs. Hand checks: the failed preparation's egress handle kept alive
+/// (`std::mem::forget` in place of its shutdown; a plain drop also ends the listener) fails the
+/// listener leg; the claim freed at the launch's own failed try fails the overlap leg.
 #[test]
 fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_listener() {
     let (dir, _gone) = wrapper_dir("started");
     rt().block_on(async {
-        let x = Lx::with_podman_and_cleanup(|real| running_rm_failing_podman(&dir, real), SLOW);
+        let x = Lx::with_podman_and_cleanup(|real| running_check_failing_podman(&dir, real), SLOW);
         let mark = |m: &str| std::fs::write(dir.join(m), b"").unwrap();
         let unmark = |m: &str| std::fs::remove_file(dir.join(m)).unwrap();
         let body = format!(
@@ -784,7 +767,7 @@ fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_l
         let sock = req.paths.workspace_sockets().join("net.sock");
         let r = x.launcher.launch_workspace(req).await.unwrap();
         assert!(
-            listens(&sock),
+            listens(&sock).await,
             "control: no listener in a launch that works"
         );
         x.stop(r).await;
@@ -806,11 +789,14 @@ fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_l
         let cleanup = refuse["cleanup"].as_str().unwrap_or_default();
         assert!(cleanup.starts_with("incomplete, kept: "), "{refuse}");
         assert!(refused(&dir) > 0, "the first cleanup never tried rm");
+        // From here only `rm` fails: a launch the overlap check wrongly let through fails for
+        // that one cause.
+        unmark("inspect-fails");
 
         // Deny leg: the cleanup's retries hold the claim.
         assert!(runs(&name), "the container no longer runs");
         assert!(
-            !listens(&sock),
+            !listens(&sock).await,
             "a listener on the failed launch's net.sock"
         );
         let e = x.launch(&v, "while-kept").await.unwrap_err();
@@ -823,7 +809,6 @@ fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_l
 
         // Allow leg: rm works again, and the next try removes the container.
         unmark("rm-fails");
-        unmark("inspect-fails");
         until(&x, "the container removed", || !exists(&name)).await;
         until(&x, "sandbox.cleaned", || {
             x.events.list().iter().any(|e| e == "sandbox.cleaned")

@@ -310,11 +310,12 @@ impl Launcher {
     /// an oplog error line first when the directories are kept), the claim freed, the session's
     /// forms released. A last try with the probe or the container not confirmed gone writes an
     /// oplog error line and `sandbox.cleanup_abandoned` and releases the forms, but keeps the
-    /// claim until `sallyd` exits (a workspace's: its mounts, slot and live id; a harness's:
-    /// its session's harness claim; RT-AG-08b): no overlapping launch starts while the
-    /// container may still run. The next start's orphan sweep removes a session's; an
-    /// instance's stays until removed by hand (TODO(#134); [`abandoned_line`]). Shutdown waits
-    /// for none of this ([`Launcher::unconfirmed_containers`]).
+    /// claim (a workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's:
+    /// its session's harness claim, until that session stops; RT-AG-08b): no overlapping launch
+    /// starts while the container may still run. The next start's orphan sweep removes a
+    /// session's container and probe, never its directories; an instance's stay until removed
+    /// by hand (TODO(#134); [`abandoned_line`]). Shutdown waits for none of this
+    /// ([`Launcher::unconfirmed_containers`]).
     pub(super) async fn finish_failed(
         &self,
         held: Held,
@@ -389,10 +390,10 @@ impl Launcher {
 
     /// A failed launch's cleanup reached its cap with its probe or container not confirmed
     /// gone: one oplog error line naming them, then `sandbox.cleanup_abandoned` (a refused
-    /// append is the `unaudited` line), then the forms released. No unclaim: the claim stays
-    /// until `sallyd` exits (a workspace's: its mounts, slot and live id; a harness's: its
-    /// session's harness claim; an instance has none; RT-AG-08b), and the id stays among the
-    /// unconfirmed containers.
+    /// append is the `unaudited` line), then the forms released. No unclaim: the claim stays (a
+    /// workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's: its
+    /// session's harness claim, until that session stops; an instance has none; RT-AG-08b), and
+    /// the id stays among the unconfirmed containers.
     async fn abandon(&self, held: &Held, p: &Progress, attempts: u32, last: &LaunchError) {
         let subject = &held.subject;
         let left = Made {
