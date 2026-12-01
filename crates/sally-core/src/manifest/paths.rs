@@ -483,7 +483,7 @@ fn binary_rules(b: &ConfiguredBinary) -> Vec<Rule> {
 
 /// The folders of a binary's link chain: the folder of `path` as written, then the folder of
 /// each link's target in turn (a relative target joined to its link's folder, which the kernel
-/// reads it against), for at most [`MAX_HOPS`] links, ending at the file's (#280: replacing any
+/// reads it against), ending at the file's, or after [`MAX_HOPS`] links (#280: replacing any
 /// link of the chain changes which file runs). Each is left for [`rule`] to resolve as the
 /// kernel does (a `..` after a link).
 fn chain_folders(path: &Path) -> Vec<PathBuf> {
@@ -501,13 +501,16 @@ fn chain_folders(path: &Path) -> Vec<PathBuf> {
 
 /// The folders [`HostEnv::holding`] holds for the binary at `path` that `sallyd` runs as
 /// `running`: the real form, now, of each of its [`chain_folders`] (a linked parent folder as
-/// it resolves at start), then the folder of `running`.
+/// it resolves at start), then the folder of `running`, with a folder repeated in a row (the
+/// chain's last and the running file's, usually) kept once.
 pub(crate) fn held_folders(path: &Path, running: &Path) -> Vec<PathBuf> {
-    chain_folders(path)
+    let mut held: Vec<PathBuf> = chain_folders(path)
         .iter()
         .filter_map(|f| std::fs::canonicalize(f).ok())
         .chain(std::iter::once(folder_of(running)))
-        .collect()
+        .collect();
+    held.dedup();
+    held
 }
 
 /// The folder holding `p`; `/` for `/` itself.
@@ -1185,11 +1188,11 @@ mod tests {
         assert!(w.contains("(the folder of sandbox.runtime_path)"), "{w}");
     }
 
-    /// A binary named by `setting` at `path`, holding nothing.
+    /// The runtime setting's binary at `path`, holding nothing.
     fn binary(path: PathBuf) -> ConfiguredBinary {
         ConfiguredBinary {
             path,
-            setting: "sandbox.runtime_path",
+            setting: crate::config::RUNTIME_PATH_FIELD,
             held: Vec::new(),
         }
     }
@@ -1254,17 +1257,15 @@ mod tests {
         for p in ["real/a", "build/out"] {
             assert!(names_the_setting(&before, &home.join(p)), "control: {p}");
         }
-        let held = e.clone().holding("sandbox.runtime_path", &running);
+        let held = e
+            .clone()
+            .holding(crate::config::RUNTIME_PATH_FIELD, &running);
         assert_eq!(
             held.configured_binaries
                 .first()
                 .map(|b| b.held.clone())
                 .unwrap_or_default(),
-            [
-                home.join("real/a"),
-                home.join("build/out"),
-                home.join("build/out")
-            ]
+            [home.join("real/a"), home.join("build/out")]
         );
         std::fs::remove_file(home.join("tools/crun")).unwrap();
         std::os::unix::fs::symlink(home.join("real/b"), home.join("tools/crun")).unwrap();

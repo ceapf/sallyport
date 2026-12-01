@@ -1221,8 +1221,9 @@ fn a_configured_user_owned_podman_runs_and_the_daemon_says_so() {
 /// runtime). `sessions.create` of a manifest mounting `~/build/out` is refused
 /// `manifest-invalid`, its error `denylisted` naming the setting; a sibling folder passes
 /// validation (the manifest names no image, so it is refused `no-default-image` and nothing
-/// launches). The link is then repointed to `~/build2/crun-2` while `sallyd` runs, and
-/// `~/build/out`, which holds the file it runs, is still refused. Fails if `serve` builds its
+/// launches). The link is then repointed to `~/build2/crun-2` while `sallyd` runs:
+/// `~/build/out`, which holds the file it runs, is still refused, so is `~/build2`, where the
+/// setting resolves now, and the sibling still passes. Fails if `serve` builds its
 /// facts from a default config (no rule names the setting), or does not hold the binaries it
 /// resolved at start (the mount loads after the repoint).
 #[test]
@@ -1276,6 +1277,13 @@ fn rt_fs_05_the_daemon_refuses_a_mount_of_the_folder_of_the_runtime_it_runs() {
     std::os::unix::fs::symlink(home.join("build2/crun-2"), &link).unwrap();
     let r = create("~/build/out");
     assert!(denylisted(&r), "after the repoint: {r:?}");
+    let r = create("~/build2");
+    assert!(denylisted(&r), "where the setting resolves now: {r:?}");
+    let sibling = create("~/elsewhere");
+    assert!(
+        matches!(&sibling, Err(sally_cli::client::Error::Refused(d)) if d.reason == "no-default-image"),
+        "the sibling still passes validation: {sibling:?}"
+    );
     drop(c);
     terminate(&mut d);
     let out = d.finish();

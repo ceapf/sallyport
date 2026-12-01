@@ -183,13 +183,21 @@ fn first_existing(what: &'static str, candidates: &[PathBuf]) -> Result<PathBuf,
 }
 
 /// RT-FS-05: the host facts every validation the daemon performs, with the runtime and podman
-/// held as `sallyd` runs them: `runtime` and `podman` are the realpaths it resolved and checked
-/// at start, which every launch re-checks and runs ([`HostEnv::holding`]). Repointing a
-/// configured binary's link while `sallyd` runs leaves the folder of the file it runs a rule.
-/// A binary its setting leaves to the default holds nothing. Performs blocking I/O.
+/// held as `sallyd` runs them. `runtime_path` is the path start checked the runtime at (the
+/// setting's, or the default under the data home, which then joins the facts as the runtime's
+/// binary: [`HostEnv::naming`]); `runtime` and `podman` are the realpaths start resolved and
+/// checked, which every launch re-checks and runs ([`HostEnv::holding`]). Repointing a link of
+/// either while `sallyd` runs leaves the folder of the file it runs a rule. A podman from the
+/// system search holds nothing: it and every folder above it are root's. Performs blocking I/O.
 #[must_use]
-pub fn hold_running(env: HostEnv, runtime: &CheckedRuntime, podman: &Path) -> HostEnv {
-    env.holding(RUNTIME_PATH_FIELD, runtime.path())
+pub fn hold_running(
+    env: HostEnv,
+    runtime_path: &Path,
+    runtime: &CheckedRuntime,
+    podman: &Path,
+) -> HostEnv {
+    env.naming(RUNTIME_PATH_FIELD, runtime_path)
+        .holding(RUNTIME_PATH_FIELD, runtime.path())
         .holding(PODMAN_PATH_FIELD, podman)
 }
 

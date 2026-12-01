@@ -387,8 +387,12 @@ async fn serve(
     let (env, storage) = with_storage(env, storage, log);
     // RT-FS-05: the folders of the binaries this daemon runs stay rules until it restarts.
     let env = {
-        let (runtime, bin) = (runtime.clone(), podman.bin().to_owned());
-        tokio::task::spawn_blocking(move || hold_running(env, &runtime, &bin))
+        let (path, runtime, bin) = (
+            runtime_path(dirs, config),
+            runtime.clone(),
+            podman.bin().to_owned(),
+        );
+        tokio::task::spawn_blocking(move || hold_running(env, &path, &runtime, &bin))
             .await
             .map_err(|e| DaemonError::Io {
                 what: "holding the running binaries",
@@ -605,15 +609,21 @@ async fn podman(
 
 /// The blocking half of [`podman`]: the runtime and podman checked, hermetic podman set up, and
 /// why a configured podman is outside the system rule, if it is.
+/// The runtime's path as start checks it: `sandbox.runtime_path`, else the default under the
+/// data home.
+fn runtime_path(dirs: &Dirs, config: &Config) -> PathBuf {
+    config
+        .sandbox
+        .runtime_path
+        .clone()
+        .unwrap_or_else(|| default_runtime_path(&dirs.data_home))
+}
+
 async fn checked_podman(
     dirs: &Dirs,
     config: &Config,
 ) -> Result<(Podman, CheckedRuntime, Option<&'static str>), DaemonError> {
-    let runtime_path = config
-        .sandbox
-        .runtime_path
-        .clone()
-        .unwrap_or_else(|| default_runtime_path(&dirs.data_home));
+    let runtime_path = runtime_path(dirs, config);
     let configured = config.sandbox.podman_path.clone();
     let host = PodmanHost {
         home: dirs.home.clone(),
