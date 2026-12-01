@@ -54,8 +54,8 @@ use crate::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, DirError, DiskFloor, Installation, LaunchError,
     LaunchSpawner, Launcher, LauncherParts, PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost,
     ProbeError, ScanLimits, Sessions, SharedAudit, Sweep, TokioSpawner, UserIds, VERSION_TIMEOUT,
-    check_runtime_dir, open_sessions, outside_system_rule, probe_version, read_storage,
-    resolve_podman, version_error,
+    check_runtime_dir, hold_running, open_sessions, outside_system_rule, probe_version,
+    read_storage, resolve_podman, version_error,
 };
 use crate::session::lookup::SharedEgress;
 use crate::session::secrets::Redactors;
@@ -385,6 +385,20 @@ async fn serve(
     };
     let (podman, runtime, storage) = podman(log, dirs, config).await?;
     let (env, storage) = with_storage(env, storage, log);
+    // RT-FS-05: the folders of the binaries this daemon runs stay rules until it restarts.
+    let env = {
+        let (path, runtime, bin) = (
+            runtime_path(dirs, config),
+            runtime.clone(),
+            podman.bin().to_owned(),
+        );
+        tokio::task::spawn_blocking(move || hold_running(env, &path, &runtime, &bin))
+            .await
+            .map_err(|e| DaemonError::Io {
+                what: "holding the running binaries",
+                source: std::io::Error::other(super::crash::join_text(&e)),
+            })?
+    };
     // Before the launcher, which spawns a failed launch's retried cleanup and the stop of a
     // container nobody holds on it; their reports wait in the channel until the select below
     // reads them.
@@ -593,17 +607,23 @@ async fn podman(
     Ok((podman, runtime, storage))
 }
 
+/// The runtime's path as start checks it: `sandbox.runtime_path`, else the default under the
+/// data home.
+fn runtime_path(dirs: &Dirs, config: &Config) -> PathBuf {
+    config
+        .sandbox
+        .runtime_path
+        .clone()
+        .unwrap_or_else(|| default_runtime_path(&dirs.data_home))
+}
+
 /// The blocking half of [`podman`]: the runtime and podman checked, hermetic podman set up, and
 /// why a configured podman is outside the system rule, if it is.
 async fn checked_podman(
     dirs: &Dirs,
     config: &Config,
 ) -> Result<(Podman, CheckedRuntime, Option<&'static str>), DaemonError> {
-    let runtime_path = config
-        .sandbox
-        .runtime_path
-        .clone()
-        .unwrap_or_else(|| default_runtime_path(&dirs.data_home));
+    let runtime_path = runtime_path(dirs, config);
     let configured = config.sandbox.podman_path.clone();
     let host = PodmanHost {
         home: dirs.home.clone(),

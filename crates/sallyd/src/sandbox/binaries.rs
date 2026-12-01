@@ -18,10 +18,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use sally_core::config::{ConfigError, Owner, check_binary};
+use sally_core::config::{ConfigError, Owner, PODMAN_PATH_FIELD, RUNTIME_PATH_FIELD, check_binary};
+use sally_core::manifest::HostEnv;
 
 use super::commands::read_capped;
 use super::podman::{PODMAN_PATH_VAR, PodmanError};
+use super::types::CheckedRuntime;
 
 /// How long a `--version` probe may take before the binary is refused.
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -178,6 +180,25 @@ fn first_existing(what: &'static str, candidates: &[PathBuf]) -> Result<PathBuf,
         }
     }
     Err(PodmanError::Missing(what, candidates.to_vec()))
+}
+
+/// RT-FS-05: the host facts every validation the daemon performs, with the runtime and podman
+/// held as `sallyd` runs them. `runtime_path` is the path start checked the runtime at (the
+/// setting's, or the default under the data home, which then joins the facts as the runtime's
+/// binary: [`HostEnv::naming`]); `runtime` and `podman` are the realpaths start resolved and
+/// checked, which every launch re-checks and runs ([`HostEnv::holding`]). Repointing a link of
+/// either while `sallyd` runs leaves the folder of the file it runs a rule. A podman from the
+/// system search holds nothing: it and every folder above it are root's. Performs blocking I/O.
+#[must_use]
+pub fn hold_running(
+    env: HostEnv,
+    runtime_path: &Path,
+    runtime: &CheckedRuntime,
+    podman: &Path,
+) -> HostEnv {
+    env.naming(RUNTIME_PATH_FIELD, runtime_path)
+        .holding(RUNTIME_PATH_FIELD, runtime.path())
+        .holding(PODMAN_PATH_FIELD, podman)
 }
 
 /// Why a configured podman would not have been accepted by the system search, so it runs only

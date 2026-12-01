@@ -164,41 +164,207 @@ fn the_folder_of_a_configured_binary_is_not_mountable() {
     std::fs::write(&crun, "#!/bin/sh\n").unwrap();
     std::fs::set_permissions(&crun, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(crate::sandbox::CheckedRuntime::check(&crun).is_ok());
-    let text = |host: &str| {
-        format!(
-            "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\nfilesystem:\n  \
-             mounts:\n    - {{host: \"{host}\", guest: /workspace/x, mode: rw}}\n"
-        )
-    };
-    let facts = |config: &str| {
-        let config = sally_core::config::parse_config(config).unwrap();
-        let mut env = sally_core::manifest::HostEnv::from_process(&config).unwrap();
-        env.home.clone_from(&home);
-        env.other_homes.clear();
-        env.xdg_data_home = None;
-        env.xdg_state_home = None;
-        env.xdg_config_home = None;
-        env.xdg_runtime_dir = None;
-        env.podman_storage.clear();
-        env.env_dirs.clear();
-        env
-    };
-    let none = std::collections::BTreeSet::new();
-    let defaults = facts("");
+    let defaults = fixture_facts("", &home);
     for host in ["~/tools", "~/tools/crun"] {
-        let r = sally_core::manifest::load(&text(host), &defaults, &none);
+        let r = sally_core::manifest::load(&mount_text(host), &defaults, &no_secrets());
         assert!(r.is_ok(), "control: {host}: {r:?}");
     }
     for setting in ["runtime_path", "podman_path"] {
-        let env = facts(&format!("[sandbox]\n{setting} = \"{}\"\n", crun.display()));
+        let env = fixture_facts(
+            &format!("[sandbox]\n{setting} = \"{}\"\n", crun.display()),
+            &home,
+        );
         for host in ["~/tools", "~/tools/crun"] {
-            let e = sally_core::manifest::load(&text(host), &env, &none).unwrap_err();
-            let d = e.errors.first().unwrap();
-            assert_eq!(d.code, sally_core::manifest::Code::Denylisted, "{host}");
-            assert_eq!(d.path, "filesystem.mounts[0].host");
-            assert!(d.message.contains(&format!("sandbox.{setting}")), "{d:?}");
+            assert_refused_naming(&env, host, setting);
         }
     }
+}
+
+/// RT-FS-05, the folder of the binary `sallyd` runs: a fixture home with user-owned executables
+/// `build/out/crun-1` and `build2/crun-2`, and a link `tools/crun/crun` to the first, which the
+/// setting names. The facts are taken as `serve` takes them: from the config, then
+/// [`hold_running`] over what start resolved (the runtime check's realpath; for podman, the
+/// path [`resolve_podman`] gives and `Podman::setup` stores for its re-check). Control: a
+/// mount of `~/build/out` is refused `denylisted`, naming the setting. Then the link is
+/// repointed to `build2/crun-2`: re-checking the stored path still gives `build/out/crun-1`,
+/// and the same mount is still refused (it loaded while the rule followed the link at each
+/// validation); `~/build2`, where the setting resolves now, is refused too, and a sibling
+/// folder loads.
+#[test]
+fn the_folder_of_the_binary_sallyd_runs_stays_a_rule_after_its_link_is_repointed() {
+    for setting in ["runtime_path", "podman_path"] {
+        let s = Scratch::new(&format!("running-{setting}"));
+        let home = s.0.join("home");
+        for d in ["tools/crun", "build/out", "build2", "elsewhere"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let (first, second) = (home.join("build/out/crun-1"), home.join("build2/crun-2"));
+        for f in [&first, &second] {
+            std::fs::write(f, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let link = home.join("tools/crun/crun");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        // What start resolves and stores, as `checked_podman` does; the other binary is one the
+        // config leaves unset (a runtime at its own path, the system's podman).
+        let is_runtime = setting == "runtime_path";
+        let runtime_path = if is_runtime {
+            link.clone()
+        } else {
+            script_at(&home, "other/crun")
+        };
+        let runtime = crate::sandbox::CheckedRuntime::check(&runtime_path).unwrap();
+        let podman = if is_runtime {
+            PathBuf::from("/usr/bin/podman")
+        } else {
+            resolve_podman(Some(&link)).unwrap().path().to_owned()
+        };
+        assert_eq!(if is_runtime { runtime.path() } else { &podman }, first);
+        let config = format!("[sandbox]\n{setting} = \"{}\"\n", link.display());
+        let env = hold_running(
+            fixture_facts(&config, &home),
+            &runtime_path,
+            &runtime,
+            &podman,
+        );
+        assert_refused_naming(&env, "~/build/out", setting);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        // The per-launch re-check of the stored path still gives the first file.
+        if is_runtime {
+            assert_eq!(
+                crate::sandbox::CheckedRuntime::check(runtime.path()).unwrap(),
+                runtime
+            );
+        } else {
+            assert_eq!(
+                check_podman(&podman, PodmanSource::Configured).unwrap(),
+                first
+            );
+        }
+        assert_refused_naming(&env, "~/build/out", setting);
+        assert_refused_naming(&env, "~/build2", setting);
+        let r = sally_core::manifest::load(&mount_text("~/elsewhere"), &env, &no_secrets());
+        assert!(r.is_ok(), "sibling: {r:?}");
+    }
+}
+
+/// A user-owned executable script at `<home>/<rel>`, with its folders.
+fn script_at(home: &Path, rel: &str) -> PathBuf {
+    let p = home.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// RT-FS-05: [`hold_running`] holds each binary's own running file. Both settings name links
+/// to different files (`rt/out/crun-1`, `pd/out/podman-1`), and both links are repointed after
+/// start resolved them and before the hold (a repoint in that window): each running file's
+/// folder is still refused, naming its own setting, though no link leads there any more.
+#[test]
+fn each_binary_s_running_file_is_held_under_its_own_setting() {
+    let s = Scratch::new("running-both");
+    let home = s.0.join("home");
+    let runtime_file = script_at(&home, "rt/out/crun-1");
+    let podman_file = script_at(&home, "pd/out/podman-1");
+    let (runtime_next, podman_next) = (
+        script_at(&home, "rt2/crun-2"),
+        script_at(&home, "pd2/podman-2"),
+    );
+    std::fs::create_dir_all(home.join("tools")).unwrap();
+    let (runtime_link, podman_link) = (home.join("tools/crun"), home.join("tools/podman"));
+    std::os::unix::fs::symlink(&runtime_file, &runtime_link).unwrap();
+    std::os::unix::fs::symlink(&podman_file, &podman_link).unwrap();
+    let runtime = crate::sandbox::CheckedRuntime::check(&runtime_link).unwrap();
+    let podman = resolve_podman(Some(&podman_link)).unwrap();
+    let config = format!(
+        "[sandbox]\nruntime_path = \"{}\"\npodman_path = \"{}\"\n",
+        runtime_link.display(),
+        podman_link.display()
+    );
+    std::fs::remove_file(&runtime_link).unwrap();
+    std::os::unix::fs::symlink(&runtime_next, &runtime_link).unwrap();
+    std::fs::remove_file(&podman_link).unwrap();
+    std::os::unix::fs::symlink(&podman_next, &podman_link).unwrap();
+    let env = hold_running(
+        fixture_facts(&config, &home),
+        &runtime_link,
+        &runtime,
+        podman.path(),
+    );
+    assert_refused_naming(&env, "~/rt/out", "runtime_path");
+    assert_refused_naming(&env, "~/pd/out", "podman_path");
+}
+
+/// RT-FS-05: the default runtime, which the setting leaves unset, is held too. Its path under
+/// the data home (`~/.local/share/sallyport/bin/crun`) is a link the user made to
+/// `~/build/crun-x`; after start resolved it, the link is repointed to `~/build2/crun-y`.
+/// `~/build`, which holds the file `sallyd` runs, is still refused naming the runtime setting,
+/// and so is `~/build2`, where the default path resolves now. (Unheld, the link scan of the
+/// data home's `sallyport` folder follows the link at each validation and leaves `~/build`
+/// free.)
+#[test]
+fn a_default_runtime_made_a_link_is_held() {
+    let s = Scratch::new("running-default");
+    let home = s.0.join("home");
+    let first = script_at(&home, "build/crun-x");
+    let next = script_at(&home, "build2/crun-y");
+    let default = sally_core::config::default_runtime_path(&home.join(".local/share"));
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&first, &default).unwrap();
+    let runtime = crate::sandbox::CheckedRuntime::check(&default).unwrap();
+    assert_eq!(runtime.path(), first);
+    let env = hold_running(
+        fixture_facts("", &home),
+        &default,
+        &runtime,
+        Path::new("/usr/bin/podman"),
+    );
+    std::fs::remove_file(&default).unwrap();
+    std::os::unix::fs::symlink(&next, &default).unwrap();
+    assert_refused_naming(&env, "~/build", "runtime_path");
+    assert_refused_naming(&env, "~/build2", "runtime_path");
+}
+
+/// A manifest mounting `host` read-write at `/workspace/x`.
+fn mount_text(host: &str) -> String {
+    format!(
+        "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\nfilesystem:\n  \
+         mounts:\n    - {{host: \"{host}\", guest: /workspace/x, mode: rw}}\n"
+    )
+}
+
+fn no_secrets() -> std::collections::BTreeSet<String> {
+    std::collections::BTreeSet::new()
+}
+
+/// The host facts from `HostEnv::from_process` over the parsed `config`, as `serve` passes it,
+/// with the folders that depend on the caller's environment replaced by the fixture's `home`.
+fn fixture_facts(config: &str, home: &Path) -> sally_core::manifest::HostEnv {
+    let config = sally_core::config::parse_config(config).unwrap();
+    let mut env = sally_core::manifest::HostEnv::from_process(&config).unwrap();
+    home.clone_into(&mut env.home);
+    env.other_homes.clear();
+    env.xdg_data_home = None;
+    env.xdg_state_home = None;
+    env.xdg_config_home = None;
+    env.xdg_runtime_dir = None;
+    env.podman_storage.clear();
+    env.env_dirs.clear();
+    env
+}
+
+/// A mount of `host` is refused `denylisted` under `env`, naming `sandbox.<setting>`.
+fn assert_refused_naming(env: &sally_core::manifest::HostEnv, host: &str, setting: &str) {
+    let e = sally_core::manifest::load(&mount_text(host), env, &no_secrets()).unwrap_err();
+    let d = e.errors.first().unwrap();
+    assert_eq!(d.code, sally_core::manifest::Code::Denylisted, "{host}");
+    assert_eq!(d.path, "filesystem.mounts[0].host");
+    assert!(
+        d.message.contains(&format!("sandbox.{setting}")),
+        "{host}: {d:?}"
+    );
 }
 
 /// A configured podman may be the user's own (the runtime's rule), the system list is not

@@ -452,30 +452,71 @@ fn scan_folders(env: &HostEnv, scan: &mut Scan) -> Result<(), Incomplete> {
     Ok(())
 }
 
-/// The rules for a binary `config.toml` names: the folder of its path as written and the folder
-/// of the file it resolves to (a link's target), each a subtree rule labelled with the setting.
-/// Not read for links. A folder that is `/`, a home or an ancestor of one stays a rule
-/// (RT-FS-05: the host runs the binary on every launch).
-// TODO(#280): in a chain of two or more links, the folders of the links between the first and
-// the file are not rules.
+/// The most links of a configured binary's chain that are followed: the kernel's own limit
+/// (`MAXSYMLINKS`), past which it refuses to run the file.
+const MAX_HOPS: usize = 40;
+
+/// The rules for a binary `config.toml` names, each a subtree rule labelled with the setting:
+/// the folder of each step of its link chain as it resolves now ([`chain_folders`]), then each
+/// folder `sallyd` holds for it from its start ([`ConfiguredBinary::held`]), one rule per
+/// directory. Not read for links. A folder that is `/`, a home or an ancestor of one stays a
+/// rule (RT-FS-05: the host runs the binary on every launch).
 fn binary_rules(b: &ConfiguredBinary) -> Vec<Rule> {
-    let folder = |p: &Path| {
-        p.parent()
-            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
-    };
     let make = |f: &Path| {
         let label = format!("{} (the folder of {})", f.display(), b.setting);
         rule(f, Scope::Subtree, Some(&label), Some(BINARY))
     };
-    // From the path as given: `rule` resolves it as the kernel does (a `..` after a link).
-    let written = make(&folder(&b.path));
-    // The written folder's rule holds its real form too; the file's own target may lie apart.
-    let resolved = std::fs::canonicalize(&b.path)
-        .ok()
-        .map(|r| folder(&r))
-        .filter(|r| !written.forms.contains(r))
-        .map(|r| make(&r));
-    std::iter::once(written).chain(resolved).collect()
+    let mut rules: Vec<Rule> = Vec::new();
+    for f in chain_folders(&b.path).iter().chain(&b.held) {
+        let r = make(f);
+        // A folder whose every form an earlier rule already has adds nothing.
+        if !r
+            .forms
+            .iter()
+            .all(|x| rules.iter().any(|k| k.forms.contains(x)))
+        {
+            rules.push(r);
+        }
+    }
+    rules
+}
+
+/// The folders of a binary's link chain: the folder of `path` as written, then the folder of
+/// each link's target in turn (a relative target joined to its link's folder, which the kernel
+/// reads it against), ending at the file's, or after [`MAX_HOPS`] links (#280: replacing any
+/// link of the chain changes which file runs). Each is left for [`rule`] to resolve as the
+/// kernel does (a `..` after a link).
+fn chain_folders(path: &Path) -> Vec<PathBuf> {
+    let mut at = path.to_owned();
+    let mut folders = vec![folder_of(&at)];
+    for _ in 0..MAX_HOPS {
+        let Ok(target) = std::fs::read_link(&at) else {
+            break;
+        };
+        at = folder_of(&at).join(target);
+        folders.push(folder_of(&at));
+    }
+    folders
+}
+
+/// The folders [`HostEnv::holding`] holds for the binary at `path` that `sallyd` runs as
+/// `running`: the real form, now, of each of its [`chain_folders`] (a linked parent folder as
+/// it resolves at start), then the folder of `running`, with a folder repeated in a row (the
+/// chain's last and the running file's, usually) kept once.
+pub(crate) fn held_folders(path: &Path, running: &Path) -> Vec<PathBuf> {
+    let mut held: Vec<PathBuf> = chain_folders(path)
+        .iter()
+        .filter_map(|f| std::fs::canonicalize(f).ok())
+        .chain(std::iter::once(folder_of(running)))
+        .collect();
+    held.dedup();
+    held
+}
+
+/// The folder holding `p`; `/` for `/` itself.
+fn folder_of(p: &Path) -> PathBuf {
+    p.parent()
+        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
 }
 
 /// The identity of the directory at `p` (symlinks followed), if it exists.
@@ -1093,6 +1134,7 @@ mod tests {
         e.configured_binaries = vec![ConfiguredBinary {
             path: home.join("tools/crun/crun"),
             setting: "sandbox.runtime_path",
+            held: Vec::new(),
         }];
         let d = fixed(&e, &[]);
         let inside = |p: &str| {
@@ -1118,6 +1160,7 @@ mod tests {
         e.configured_binaries = vec![ConfiguredBinary {
             path: "/podman".into(),
             setting: "sandbox.podman_path",
+            held: Vec::new(),
         }];
         let at_root = fixed(&e, &[]).refusal(Path::new("/opt/data"));
         assert!(
@@ -1138,10 +1181,124 @@ mod tests {
         e.configured_binaries = vec![ConfiguredBinary {
             path: home.join("tools/lnk/../crun2/crun"),
             setting: "sandbox.runtime_path",
+            held: Vec::new(),
         }];
         let d = fixed(&e, &[]);
         let w = d.refusal(&home.join("build/crun2")).unwrap_or_default();
         assert!(w.contains("(the folder of sandbox.runtime_path)"), "{w}");
+    }
+
+    /// The runtime setting's binary at `path`, holding nothing.
+    fn binary(path: PathBuf) -> ConfiguredBinary {
+        ConfiguredBinary {
+            path,
+            setting: crate::config::RUNTIME_PATH_FIELD,
+            held: Vec::new(),
+        }
+    }
+
+    /// The refusal of `p` names the runtime setting's folder rule.
+    fn names_the_setting(d: &Denylist, p: &Path) -> bool {
+        d.refusal(p)
+            .is_some_and(|w| w.contains("(the folder of sandbox.runtime_path)"))
+    }
+
+    /// #280: each hop of a chain of links is a rule, here `a/crun -> b/crun -> c/crun-1` (the
+    /// middle one relative), so replacing the middle link is refused too. Twin: without the
+    /// setting the three folders and a sibling are free; with it, the sibling still is.
+    #[test]
+    fn each_hop_of_a_configured_binary_s_link_chain_is_a_rule() {
+        let t = TmpHome::new("chain");
+        let home = t.home();
+        for d in ["a", "b", "c", "d"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join("c/crun-1"), "x").unwrap();
+        std::os::unix::fs::symlink("../c/crun-1", home.join("b/crun")).unwrap();
+        std::os::unix::fs::symlink(home.join("b/crun"), home.join("a/crun")).unwrap();
+        let mut e = env(home.to_str().unwrap());
+        let free = fixed(&e, &[]);
+        for p in ["a", "b", "c", "d"] {
+            assert_eq!(free.refusal(&home.join(p)), None, "twin: {p}");
+        }
+        e.configured_binaries = vec![binary(home.join("a/crun"))];
+        let d = fixed(&e, &[]);
+        for p in ["a", "b", "c"] {
+            assert!(names_the_setting(&d, &home.join(p)), "{p}");
+        }
+        assert_eq!(d.refusal(&home.join("d")), None);
+    }
+
+    /// RT-FS-05: the folders `sallyd` held at start stay rules after the setting's links are
+    /// repointed. The setting names `tools/crun/crun`, where `tools/crun` is a link to `real/a`
+    /// and `real/a/crun` a link to `build/out/crun-1`, the file `sallyd` runs. Control: before
+    /// the repoint, with nothing held, `real/a` and `build/out` are rules. Then `tools/crun` is
+    /// repointed to `real/b`, whose `crun` links to `build2/crun-2`: with nothing held, `real/a`
+    /// and `build/out` are free (the old rule followed the links at each validation); held, the
+    /// running file's folder and the linked parent folder as it was at start are still rules,
+    /// beside the folders the setting resolves to now.
+    #[test]
+    fn the_folders_held_at_start_stay_rules_after_a_repoint() {
+        let t = TmpHome::new("held");
+        let home = t.home();
+        for d in ["tools", "real/a", "real/b", "build/out", "build2"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let running = home.join("build/out/crun-1");
+        std::fs::write(&running, "x").unwrap();
+        std::fs::write(home.join("build2/crun-2"), "x").unwrap();
+        std::os::unix::fs::symlink(&running, home.join("real/a/crun")).unwrap();
+        std::os::unix::fs::symlink(home.join("build2/crun-2"), home.join("real/b/crun")).unwrap();
+        std::os::unix::fs::symlink(home.join("real/a"), home.join("tools/crun")).unwrap();
+        let path = home.join("tools/crun/crun");
+        let mut e = env(home.to_str().unwrap());
+        e.configured_binaries = vec![binary(path.clone())];
+        let before = fixed(&e, &[]);
+        for p in ["real/a", "build/out"] {
+            assert!(names_the_setting(&before, &home.join(p)), "control: {p}");
+        }
+        let held = e
+            .clone()
+            .holding(crate::config::RUNTIME_PATH_FIELD, &running);
+        assert_eq!(
+            held.configured_binaries
+                .first()
+                .map(|b| b.held.clone())
+                .unwrap_or_default(),
+            [home.join("real/a"), home.join("build/out")]
+        );
+        std::fs::remove_file(home.join("tools/crun")).unwrap();
+        std::os::unix::fs::symlink(home.join("real/b"), home.join("tools/crun")).unwrap();
+        let unheld = fixed(&e, &[]);
+        for p in ["real/a", "build/out"] {
+            assert_eq!(unheld.refusal(&home.join(p)), None, "unheld: {p}");
+        }
+        let d = fixed(&held, &[]);
+        for p in ["real/a", "build/out", "real/b", "build2", "tools/crun"] {
+            assert!(names_the_setting(&d, &home.join(p)), "held: {p}");
+        }
+        assert_eq!(d.refusal(&home.join("real/c")), None);
+    }
+
+    /// One rule per directory: a link to a file beside it, held at that same folder, makes one
+    /// rule. A chain that loops is followed for [`MAX_HOPS`] links, the kernel's limit, and
+    /// still makes one rule per folder.
+    #[test]
+    fn a_configured_binary_makes_one_rule_per_folder_and_a_loop_ends() {
+        let t = TmpHome::new("once");
+        let home = t.home();
+        std::fs::create_dir_all(home.join("x")).unwrap();
+        std::fs::create_dir_all(home.join("y")).unwrap();
+        std::fs::write(home.join("x/crun-1"), "x").unwrap();
+        std::os::unix::fs::symlink("crun-1", home.join("x/crun")).unwrap();
+        let mut b = binary(home.join("x/crun"));
+        b.held = vec![home.join("x")];
+        assert_eq!(binary_rules(&b).len(), 1);
+        std::os::unix::fs::symlink(home.join("y/l"), home.join("x/l")).unwrap();
+        std::os::unix::fs::symlink(home.join("x/l"), home.join("y/l")).unwrap();
+        assert_eq!(chain_folders(&home.join("x/l")).len(), MAX_HOPS + 1);
+        assert_eq!(MAX_HOPS, 40);
+        assert_eq!(binary_rules(&binary(home.join("x/l"))).len(), 2);
     }
 
     /// The kind is read only from the root that was identified: another directory's identity
