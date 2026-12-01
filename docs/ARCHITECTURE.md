@@ -679,8 +679,8 @@ or the environment (the argv refusal has binary-level tests, no `rt_` test: sall
 test names the environment); every secrets command turns core dumps off first. A command line that does
 not parse is refused with a fixed message that repeats no argument; a secrets
 line adds the shell-history warning. `audit verify` exits 0 verified, 1 failed verification (a
-log with no entries too, unless `--allow-empty`), 2 unreadable. The `doctor.*`, `manifests.*`,
-`secrets.*` and `audit.*` methods above stay for the UI.
+log with no entries, or one entry and no head, too, unless `--allow-empty`), 2 unreadable. The
+`doctor.*`, `manifests.*`, `secrets.*` and `audit.*` methods above stay for the UI.
 
 Task 12 serves ten of them (`sally_proto::method::ALL`: `sessions.create`, `.list`, `.stop`,
 `.changes`, `.drive`, `.attach`, `.input`, `approvals.list`, `.decide`, `.watch`); every other method is `-32601` and
@@ -1923,7 +1923,9 @@ sallyport/
   must not perform the action, and a failed head update stops the writer. `sally audit verify`
   reads the head first and accepts a log that runs one entry past it; a log further past has the
   head read again after the walk and fails if it is still more than one entry past (RT-AUD-01),
-  so it is safe beside a live writer. A log with no entries fails unless `--allow-empty`.
+  so it is safe beside a live writer. A log with no entries, or with one entry and no head (a
+  crash between the first entry and its head, or a log cut to its first entry and its head
+  removed), fails unless `--allow-empty`.
 - **Redaction** (`sally-core::audit::Redactor`). This is the one full list of the forms; other
   documents point here. The forms of a secret (`sally-core::audit::secret_forms`):
   - the raw value;
