@@ -1952,10 +1952,9 @@ sallyport/
   §6 (encodings, gaps of the redaction forms, #249).
   Text the sandbox chose, and any text that can carry it (podman's and the kernel's messages,
   a panic payload), is never cut or escaped by the code that builds an entry (open, fix planned:
-  several control-socket refusal entries still escape and cut their text first, #293, and
-  validation errors still repeat some manifest values, #195; the refusal texts carry no
-  sandbox-chosen text today, and a manifest a session wrote reaches `sallyd` only after the
-  CLI's own validation and the user's consent). The entry
+  several control-socket refusal entries still escape and cut their text first, #293; the
+  refusal texts carry no sandbox-chosen text today). A manifest value that fails its own check
+  is never echoed in a validation error, so none reaches `manifest.refuse` (RT-SEC-08). The entry
   declares it beside its args (`NewEntry::text`, `texts` and `pieces`; sally-core
   `audit::declared`), raw, with a style from sally-core
   `text::Style`: `Hex` and `HexCounted` (a byte cap, `\xNN` for everything outside printable

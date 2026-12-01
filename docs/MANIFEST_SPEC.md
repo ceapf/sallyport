@@ -728,7 +728,7 @@ See `manifests/examples/`:
   runtime or podman in a folder of its own (the default runtime's own folder is already a rule,
   and `sallyd` holds its link's target as well). The same holds for a default runtime path the
   user linked to a file directly under a home: `sallyd` then refuses every mount under that
-  home, naming `sandbox.runtime_path`.
+  home, naming it as "the default runtime (sandbox.runtime_path is unset)".
 - **The denylist follows the binary `sallyd` runs.** The folders `sallyd` held at its start (the
   folder of the file it runs, and the real form of each folder of its link chain) stay rules
   until it restarts, even after a link is repointed. Restart `sallyd` to free them.
