@@ -319,25 +319,35 @@ mod tests {
     use crate::audit::{Actor, AuditWriter, NewEntry, SystemClock};
     use crate::manifest::AuditLevel;
 
+    /// A folder removed when dropped, so a failing assertion leaves nothing behind.
+    struct Gone(std::path::PathBuf);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A real log of five entries whose head names the second, as if a writer appended three
     /// during the walk; the hashes of the entries, in order.
-    fn lagging_log(tag: &str) -> (std::path::PathBuf, Vec<String>) {
+    fn lagging_log(tag: &str) -> (Gone, Vec<String>) {
         let dir = std::env::temp_dir().join(format!("sp-verify-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut w = AuditWriter::open(&dir, Box::new(SystemClock)).unwrap();
+        let dir = Gone(dir);
+        let mut w = AuditWriter::open(&dir.0, Box::new(SystemClock)).unwrap();
         for _ in 0..5 {
             w.append(NewEntry::new(Actor::Sallyd, "tool.run"), AuditLevel::Full)
                 .unwrap();
         }
         drop(w);
         let mut hashes = Vec::new();
-        for (_, path) in list_log_files(&dir).unwrap() {
+        for (_, path) in list_log_files(&dir.0).unwrap() {
             for line in std::fs::read_to_string(path).unwrap().lines() {
                 hashes.push(parse_line(line.as_bytes()).unwrap().hash);
             }
         }
         let second = head(2, &hashes[1]);
-        std::fs::write(dir.join(HEAD_FILE), second.line()).unwrap();
+        std::fs::write(dir.0.join(HEAD_FILE), second.line()).unwrap();
         (dir, hashes)
     }
 
@@ -345,10 +355,11 @@ mod tests {
     /// matched by hash, so a regression in how the walk keeps them fails here.
     #[test]
     fn a_real_log_is_judged_by_the_head_read_after_its_walk() {
-        let (dir, h) = lagging_log("real");
+        let (gone, h) = lagging_log("real");
+        let dir = &gone.0;
         let again = |seq: u64, hash: &str| {
             let moved = head(seq, hash);
-            verify_with(&dir, move || Ok(Some(moved)))
+            verify_with(dir, move || Ok(Some(moved)))
         };
         assert_eq!(again(4, &h[3]).unwrap().head, HeadStatus::LogAhead);
         assert_eq!(again(5, &h[4]).unwrap().head, HeadStatus::Current);
@@ -356,9 +367,8 @@ mod tests {
         assert_eq!(kind_at(again(5, &h[3])), (VerifyErrorKind::HeadMismatch, 5));
         assert_eq!(kind_at(again(3, &h[2])), (VerifyErrorKind::PastHead, 5));
         // Read for real, the head still names the second entry.
-        let e = verify(&dir).unwrap_err();
+        let e = verify(dir).unwrap_err();
         assert_eq!((e.kind, e.seq), (VerifyErrorKind::PastHead, 4));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     const LAST: &str = "hash-of-5";
