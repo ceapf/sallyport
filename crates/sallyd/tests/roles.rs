@@ -347,8 +347,8 @@ const PROFILE_EPERM: &str = "errno=1";
 /// never EPERM for the three EPERM calls, so the profile is what refused. An older kernel may
 /// answer two of them EPERM unfiltered too: `open_by_handle_at` (a capability check first) and
 /// `bpf` (with unprivileged BPF disabled). There those two legs show the profile's answer but
-/// cannot tell it from the kernel's. Control, first in each role: an allowed call (`getpid`)
-/// through the same probe answers `ok`.
+/// cannot tell it from the kernel's (TODO(#383)). Control, first in each role: an allowed call
+/// (`getpid`) through the same probe answers `ok`.
 #[test]
 fn rt_fs_24_removed_system_calls_answer_as_the_profile_says() {
     rt().block_on(async {

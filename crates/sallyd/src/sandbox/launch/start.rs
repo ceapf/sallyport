@@ -60,7 +60,7 @@ use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
 
 /// What a launch pinned: re-checked on the host after `podman create`, and every bind pin
 /// compared inside the container after `init`. One list serves both, so no pin can be left out
-/// of either (AMENDMENTS-02 B4, for every role; from a review).
+/// of either (AMENDMENTS-02 B4, extended to every role).
 pub(super) enum Recheck {
     /// The workspace's launch scan (mount roots, `.git` shields and their parents).
     Scan(LaunchScan, Arc<ValidatedManifest>),

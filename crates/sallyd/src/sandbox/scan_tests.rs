@@ -179,8 +179,7 @@ fn a_socket_named_with_a_form_is_masked_in_the_refusal_detail() {
 /// RT-FS-16, without a container: an entry on another mount than the walk's root (the root's
 /// mount id set apart, as an entry beneath a mount point would differ from it) refuses the walk,
 /// in both modes the fixture holds (`rw` and `staged`), naming that entry under the mount's own
-/// index. Control: the same walk with the
-/// root's own mount id accepts the same tree.
+/// index. Control: the same walk with the root's own mount id accepts the same tree.
 #[test]
 fn an_entry_on_another_mount_refuses_the_walk_and_is_named() {
     let (dir, _gone) = scratch("beneath");

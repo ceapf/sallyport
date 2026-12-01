@@ -250,8 +250,9 @@ mod tests {
         );
     }
 
-    /// The removal names the listed container by its full ID (RT-AG-08b): a name
-    /// re-used between the listing and the removal is another container, and not equal.
+    /// The removal names the listed container by its full ID (RT-AG-08b's orphan sweep; no
+    /// `rt_` test re-uses a name, so this test holds it): a name re-used between the listing
+    /// and the removal is another container, and not equal.
     #[test]
     fn an_orphan_carries_its_full_container_id() {
         let listing = line("sp-ws-a-1", Some(OWN));

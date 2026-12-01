@@ -290,8 +290,9 @@ fn the_host_side_never_crosses_into_another_file_system() {
 
 /// RT-FS-25, `rw` roots: at a tool call the guest root, reached through the init's
 /// `/proc/<pid>/root`, must be the directory pinned at launch. Another directory's pin, a
-/// missing guest path and a guest root reached through a symlink are each `mount-changed`.
-/// Control, first: the guest root with its own pin opens.
+/// missing guest path and a guest root reached through a symlink are each `mount-changed`; an
+/// init that is gone is `container-gone` for a `Bind` and an `Overlay` source alike. Control,
+/// first: the guest root with its own pin opens.
 #[test]
 fn rt_fs_25_a_container_root_needs_the_live_init_and_the_pinned_guest_root() {
     let (m, out) = mount("bind");
@@ -354,9 +355,16 @@ fn rt_fs_25_a_container_root_needs_the_live_init_and_the_pinned_guest_root() {
 /// scratch directory, and `/` where the host's root is not overlayfs) is `mount-changed`.
 /// Control (analogue), first: each of the same guests, as a `Bind` root with its own pin, opens,
 /// so the guest resolves and the refusal is the overlay check's. The overlay source's allowed
-/// case is the container test's in-test control (`tests/tools.rs`).
+/// case is the container test's in-test control (`tests/tools.rs`). Only the `/` leg (a mount
+/// root) holds the overlayfs half on its own; the mount-root half is held by the container test.
+/// The suite's row is written with RT-FS-20 to RT-FS-24's (TODO(#285)).
 #[test]
 fn rt_fs_25_a_staged_root_must_be_an_overlay_mount_root() {
+    let host_root = rustix::fs::statfs("/").expect("control: statfs of /");
+    assert_ne!(
+        host_root.f_type, OVERLAYFS_MAGIC,
+        "control: this host's / is overlayfs, so the `/` leg cannot be refused here"
+    );
     let (m, _) = mount("overlay");
     for guest in [m.display().to_string(), "/".to_owned()] {
         let (dev, ino) = pin(Path::new(&guest));

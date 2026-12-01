@@ -513,8 +513,9 @@ fn file_tools_write_where_the_workspace_writes() {
 
 /// RT-FS-25, `staged` roots: a `staged` root must be a mount root on overlayfs. The staged
 /// mount's own root source, pointed at a directory inside the mount (on overlayfs, but not a
-/// mount root), is refused `mount-changed`. Control, first: the same source with the mount's
-/// own guest opens.
+/// mount root), is refused `mount-changed`. Controls, first: the same source with the mount's
+/// own guest opens; and the inner directory, as a `Bind` root with its own pin, opens, so it
+/// resolves in the container and the refusal is the mount-root check's.
 #[test]
 fn rt_fs_25_a_staged_root_must_be_a_mount_root() {
     use sallyd::tools::exec::session_mounts;
@@ -542,9 +543,25 @@ fn rt_fs_25_a_staged_root_must_be_a_mount_root() {
         if let Err(e) = own.open(ids()) {
             panic!("control: the mount's own guest root: {e:?}");
         }
+        let sub = format!("{guest}/sub");
+        let st = rustix::fs::statat(
+            &*proc_dir,
+            format!("root{sub}"),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap_or_else(|e| panic!("control: {sub} resolves in the container: {e}"));
+        let pinned = RootSource::Bind {
+            proc_dir: Arc::clone(&proc_dir),
+            guest: sub.clone(),
+            dev: st.st_dev,
+            ino: st.st_ino,
+        };
+        if let Err(e) = pinned.open(ids()) {
+            panic!("control: the inner directory as a pinned root: {e:?}");
+        }
         let inner = RootSource::Overlay {
             proc_dir,
-            guest: format!("{guest}/sub"),
+            guest: sub,
         };
         assert_eq!(inner.open(ids()).err(), Some(FsError::MountChanged));
         x.stop(r).await;
