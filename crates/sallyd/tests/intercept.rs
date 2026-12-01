@@ -776,9 +776,6 @@ fn rt_net_09_body_caps_hold_inside_an_intercepted_tunnel() {
     });
 }
 
-/// RT-SEC-16, a session's launch against the trust roots file `fake_egress` wrote, `None` when
-/// it was not refused within the bound. A FIFO that blocked the launch is opened for writing
-/// first, so the stuck read ends and the test fails instead of hanging.
 /// How one launch against a spoiled roots file ended.
 enum RootsLaunch {
     /// Refused, with this error.
@@ -789,6 +786,9 @@ enum RootsLaunch {
     Hung,
 }
 
+/// RT-SEC-16, a session's launch against the trust roots file `fake_egress` wrote: refused,
+/// launched, or hung past the bound. A FIFO that blocked the launch is opened for writing
+/// first, so the stuck read ends and the test fails instead of hanging.
 async fn launch_against_roots(lx: &Lx, tag: &str) -> RootsLaunch {
     let req = WorkspaceRequest {
         paths: lx.paths(tag),
