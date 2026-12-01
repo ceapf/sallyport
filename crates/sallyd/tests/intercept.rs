@@ -563,8 +563,8 @@ fn rt_sec_06_an_echo_in_body_and_header_is_redacted_at_the_same_length() {
 /// name, where no filler of the same length can stand. The response is refused with 502
 /// `upstream-echoed-secret` and nothing of it is forwarded; one `egress.deny` names the
 /// reason, without the value. Control: the any-case search of the name and separator in
-/// `redact::headers` (`in_lead_any_case`). hyper lower-cases the name and this canary is
-/// upper-case, so the case-sensitive scan never covers the name here, and the second check (the
+/// `redact::headers` (`in_lead_any_case`). hyper lower-cases the name and this canary holds
+/// upper-case letters, so the case-sensitive scan never covers the name here, and the second check (the
 /// first covered byte's place in `redacted_value`) is held by the unit tests
 /// `a_form_in_a_header_name_or_across_its_separator_is_refused` and
 /// `a_covered_byte_before_the_value_is_refused_and_at_it_redacted`. The absence checks compare
@@ -779,7 +779,17 @@ fn rt_net_09_body_caps_hold_inside_an_intercepted_tunnel() {
 /// RT-SEC-16, a session's launch against the trust roots file `fake_egress` wrote, `None` when
 /// it was not refused within the bound. A FIFO that blocked the launch is opened for writing
 /// first, so the stuck read ends and the test fails instead of hanging.
-async fn launch_against_roots(lx: &Lx, tag: &str) -> Option<sallyd::sandbox::LaunchError> {
+/// How one launch against a spoiled roots file ended.
+enum RootsLaunch {
+    /// Refused, with this error.
+    Refused(sallyd::sandbox::LaunchError),
+    /// It launched (and was stopped).
+    Launched,
+    /// It did not end within the bound.
+    Hung,
+}
+
+async fn launch_against_roots(lx: &Lx, tag: &str) -> RootsLaunch {
     let req = WorkspaceRequest {
         paths: lx.paths(tag),
         manifest: Arc::new(lx.f.load(MANIFEST)),
@@ -789,9 +799,9 @@ async fn launch_against_roots(lx: &Lx, tag: &str) -> Option<sallyd::sandbox::Lau
     match tokio::time::timeout(Duration::from_secs(20), lx.launcher.launch_workspace(req)).await {
         Ok(Ok(r)) => {
             lx.stop(r).await;
-            None
+            RootsLaunch::Launched
         }
-        Ok(Err(e)) => Some(e),
+        Ok(Err(e)) => RootsLaunch::Refused(e),
         Err(_) => {
             // Never a blocking open here: on this one-thread runtime it would stall the launch
             // it waits for. A FIFO's reader, once blocked, is woken by a writer's open.
@@ -806,25 +816,30 @@ async fn launch_against_roots(lx: &Lx, tag: &str) -> Option<sallyd::sandbox::Lau
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            None
+            RootsLaunch::Hung
         }
     }
 }
 
 /// RT-SEC-16's checks of one refused launch: the reason the file checks give, the
-/// `sandbox.refuse` entry, and nothing of the session left (no socket, no CA file, no container,
-/// no registered forms).
+/// `sandbox.refuse` entry, no egress listener started (`starts`: the starter's count before the
+/// launch), and nothing of the session left (no socket, no CA file, no container, no registered
+/// forms).
 fn assert_roots_refused(
     lx: &Lx,
     tag: &str,
-    e: Option<sallyd::sandbox::LaunchError>,
+    outcome: RootsLaunch,
     want: &str,
-    refusals: &mut usize,
+    (refusals, starts): (&mut usize, usize),
 ) {
     use sallyd::egress::net::EgressError;
     use sallyd::egress::roots::RootsError;
     use sallyd::sandbox::LaunchError;
-    let e = e.unwrap_or_else(|| panic!("{tag}: the launch was not refused"));
+    let e = match outcome {
+        RootsLaunch::Refused(e) => e,
+        RootsLaunch::Launched => panic!("{tag}: the launch was not refused"),
+        RootsLaunch::Hung => panic!("{tag}: the launch hung"),
+    };
     match &e {
         LaunchError::Egress(EgressError::Roots(RootsError::Untrusted { why, .. })) => {
             assert_eq!(*why, want, "{tag}: {e}");
@@ -845,6 +860,11 @@ fn assert_roots_refused(
         json!("trust-roots"),
         "{tag}"
     );
+    assert_eq!(
+        lx.starter.starts(),
+        starts,
+        "{tag}: an egress listener was started"
+    );
     let sockets = lx.paths(tag).workspace_sockets();
     for f in ["net.sock", "ca-bundle.pem", "session-ca.pem"] {
         assert!(!sockets.join(f).exists(), "{tag}: {f} exists");
@@ -857,16 +877,19 @@ fn assert_roots_refused(
     );
 }
 
-/// RT-SEC-16: a session with a secret grant takes its upstream trust roots only from a file the
-/// user's own processes cannot have rewritten. Launched against a roots file that is group- or
-/// other-writable, a directory, a FIFO, over 4 MiB, or owned by another user than the one
-/// required, the launch is refused `trust-roots` and none of `net.sock`, the CA files or the
-/// container is left; a FIFO does not block it. Controls: each check of `egress::roots::read`
+/// RT-SEC-16: a session with a secret grant takes its upstream trust roots only from a file that
+/// passes the type, owner, write-bit and size checks. Launched against a roots file that is
+/// group- or other-writable, a directory, a FIFO, over 4 MiB, or owned by another user than the
+/// one required, the launch is refused `trust-roots` before the egress listener is started (the
+/// starter's count is unchanged), and none of `net.sock`, the CA files or the container is left;
+/// a FIFO does not block it. Controls: each check of `egress::roots::read`
 /// (the file type, the owner, the write bits, the size cap, the non-blocking open); the exact
 /// reason is asserted, since a directory or a FIFO with the type check gone still refuses, for
 /// another reason. In-test control, first: the same session against the intact file launches,
-/// intercepts one exchange and is listed. Not covered here: the `fetch`-only session's roots and
-/// the Hugging Face client's (unit tests), and the 4 MiB boundary itself (unit test).
+/// intercepts one exchange and is listed. Not covered here: the owner and paths production
+/// requires (root, the system bundles: unit test `production_reads_the_system_bundles_as_root_owned`;
+/// the rig requires the test user), the `fetch`-only session's roots and the Hugging Face
+/// client's (unit tests), and the 4 MiB boundary itself (unit test).
 #[test]
 fn rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch() {
     use std::os::unix::fs::PermissionsExt;
@@ -900,11 +923,16 @@ fn rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch() {
         }
         lx.stop(r).await;
         assert!(!lx.listed(), "control: listed after its stop");
-        let (dials, seen) = (
-            lx.egress.dialer.dials().len(),
-            lx.egress.dialer.seen().len(),
+        assert_eq!(
+            (
+                lx.egress.dialer.dials().len(),
+                lx.egress.dialer.seen().len()
+            ),
+            (1, 1),
+            "control: one exchange"
         );
-        assert_eq!((dials, seen), (1, 1), "control: one exchange");
+        let started = lx.starter.starts();
+        assert_eq!(started, 1, "control: one egress listener started");
 
         let mut refusals = 0;
         let mode = |m: u32| {
@@ -943,27 +971,19 @@ fn rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch() {
         ];
         for (tag, spoil, want) in cases {
             spoil(&roots);
-            let e = launch_against_roots(&lx, tag).await;
+            let outcome = launch_against_roots(&lx, tag).await;
             restore(&roots);
-            assert_roots_refused(&lx, tag, e, want, &mut refusals);
+            assert_roots_refused(&lx, tag, outcome, want, (&mut refusals, started));
         }
-        assert_eq!(
-            lx.egress.dialer.dials().len(),
-            dials,
-            "a refused launch dialled"
-        );
-        assert_eq!(lx.egress.dialer.seen().len(), seen);
+        drop(lx);
 
         let me = rustix::process::getuid().as_raw();
         // Another user than the test's: root, or uid 1 when the test runs as root.
         let owner = if me == 0 { 1 } else { 0 };
         let lx2 = Lx::with_roots_owner(owner);
-        let e = launch_against_roots(&lx2, "sec16u").await;
-        assert!(
-            lx2.egress.dialer.dials().is_empty(),
-            "the owner case dialled"
-        );
-        assert_roots_refused(&lx2, "sec16u", e, "not owned by the expected user", &mut 0);
+        let outcome = launch_against_roots(&lx2, "sec16u").await;
+        let want = "not owned by the expected user";
+        assert_roots_refused(&lx2, "sec16u", outcome, want, (&mut 0, 0));
     });
 }
 
@@ -989,9 +1009,10 @@ const HOST_MANIFEST: &str = "network:\n  mode: proxy\n  allow:\n    - host: mock
 /// the only one it shows; `egress.allow`, written while the session is live, is checked too,
 /// as an extra. Control: in-test, the session's own redaction left out. The same host, appended
 /// to the launcher's sink while the session is live under a test-only event, is recorded with
-/// the value and found by the same two checks; and the logs' redactor masks the host while the
-/// session is live and no longer after the release, so only the session's own forms can have
-/// masked the late entry. The session sink's wrap in the launcher (`start_egress`) is held by
+/// the value and found by the same two checks. In this fixture nothing but the session's own
+/// sink could have masked the late entry; as evidence for production, where the writer also
+/// applies the logs' redactor, that redactor masks the host while the session is live and no
+/// longer after the release. The session sink's wrap in the launcher (`start_egress`) is held by
 /// this test alone: without it the late entry's host holds the raw value.
 #[test]
 fn rt_sec_07_an_entry_written_after_the_release_holds_no_credential_in_its_host() {

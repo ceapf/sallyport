@@ -169,7 +169,9 @@ impl Pki {
 /// (RT-SEC-06), `/redirect` a 302 to `https://mock2.test/echo-headers`, `/echo-gzip` a
 /// gzip-encoded body, `/echo-forms` the encodings of `GIT_TOKEN` chunked ([`echo_forms`],
 /// RT-SEC-12), `/echo-name` the last word of the request's `Authorization` value in a response
-/// header's name (`X-<word>: 1`, body `NAMED`; RT-SEC-06), `/len/<n>` a body of `n` bytes `b`
+/// header's name (`X-<word>: 1`, body `NAMED`; RT-SEC-06; only for a credential of HTTP token
+/// characters: one holding `/`, `+` or `=`, as a `Basic` blob may, makes a head hyper refuses,
+/// a 502 for another reason), `/len/<n>` a body of `n` bytes `b`
 /// (RT-NET-09's response cap), anything else `ok`.
 async fn serve_tls(
     far: DuplexStream,
@@ -191,12 +193,7 @@ async fn serve_tls(
         }
         let (status, extra, body) = match path {
             "/echo-headers" => {
-                let auth = req
-                    .split("\r\n")
-                    .find_map(|l| {
-                        let (n, v) = l.split_once(':')?;
-                        n.eq_ignore_ascii_case("authorization").then(|| v.trim())
-                    })
+                let auth = authorization(&req)
                     .map(|v| format!("X-Echo-Authorization: {v}\r\n"))
                     .unwrap_or_default();
                 ("200 OK", auth, req.clone())
@@ -212,12 +209,7 @@ async fn serve_tls(
                 "GZIPPED".into(),
             ),
             "/echo-name" => {
-                let token = req
-                    .split("\r\n")
-                    .find_map(|l| {
-                        let (n, v) = l.split_once(':')?;
-                        n.eq_ignore_ascii_case("authorization").then(|| v.trim())
-                    })
+                let token = authorization(&req)
                     .and_then(|v| v.split(' ').next_back())
                     .unwrap_or("none");
                 ("200 OK", format!("X-{token}: 1\r\n"), "NAMED".into())
@@ -242,6 +234,14 @@ async fn serve_tls(
     }
 }
 
+/// The value of the first `Authorization` line of the request head `req`, trimmed.
+fn authorization(req: &str) -> Option<&str> {
+    req.split("\r\n").find_map(|l| {
+        let (n, v) = l.split_once(':')?;
+        n.eq_ignore_ascii_case("authorization").then(|| v.trim())
+    })
+}
+
 /// The size of each chunk `/echo-forms` sends (RT-SEC-12: every form is split across chunks).
 pub const FORMS_CHUNK: usize = 5;
 
@@ -249,12 +249,7 @@ pub const FORMS_CHUNK: usize = 5;
 /// `Basic` credential the request carried, chunked in [`FORMS_CHUNK`]-byte chunks, each written
 /// and flushed on its own.
 async fn echo_forms<S: AsyncWriteExt + Unpin>(tls: &mut S, req: &str) -> io::Result<()> {
-    let blob = req
-        .split("\r\n")
-        .find_map(|l| {
-            let (n, v) = l.split_once(':')?;
-            n.eq_ignore_ascii_case("authorization").then(|| v.trim())
-        })
+    let blob = authorization(req)
         .and_then(|v| v.strip_prefix("Basic "))
         .unwrap_or_default();
     let body = super::forms::echo_body(&canary("GIT_TOKEN"), blob, req);
@@ -325,6 +320,8 @@ pub struct Starter {
     panic_next: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Set: the next `prepare` says so on the first, then waits on the second.
     park: Mutex<Option<Park>>,
+    /// How many times `start` (which binds `net.sock`) was called.
+    starts: std::sync::atomic::AtomicUsize,
 }
 
 /// A parked `prepare`'s two ends: it says so on the first, then waits on the second.
@@ -365,7 +362,14 @@ impl Starter {
             fake,
             panic_next: Mutex::new(None),
             park: Mutex::new(None),
+            starts: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// How many times the launcher called `start`, the step that binds `net.sock`.
+    #[allow(dead_code)] // Only RT-SEC-16 counts them.
+    pub fn starts(&self) -> usize {
+        self.starts.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The next `start` runs `before`, then panics with [`START_PANIC`]; later ones run the
@@ -407,6 +411,8 @@ impl sallyd::egress::net::EgressStarter for Starter {
         sock: &Path,
         s: sallyd::egress::net::SessionEgress,
     ) -> io::Result<sallyd::egress::net::EgressHandle> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let switched = self.panic_next.lock().unwrap().take();
         if let Some(before) = switched {
             before();
