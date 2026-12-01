@@ -10,8 +10,8 @@
 //! (whole, in two pieces at a point the input picks, and one byte at a time for short inputs);
 //! a pass is for one host only (the same bytes never pass for two different hosts); a built
 //! hello naming the host passes, and a built hello passes only when its name, as rustls reads
-//! it (lower-cased, one trailing dot dropped), is the host; at most `MAX_HELLO` bytes are ever judged, so bytes past it
-//! change nothing.
+//! it (lower-cased, one trailing dot dropped), is the host; at most `MAX_HELLO` bytes are ever
+//! judged, so bytes past it change nothing.
 #![no_main]
 #![forbid(unsafe_code)]
 

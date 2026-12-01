@@ -97,7 +97,7 @@ MUTANTS_FILES := crates/sally-core/src/manifest/validate/*.rs crates/sally-core/
 # test fixtures under its target dir) must live elsewhere. Move the fixtures, not the wall.
 # Every mutation run holds the per-user `disk-free` lock shared (scripts/disk-lock.sh): its
 # copies and builds move the free space the disk-floor tests measure, so those
-# tests wait for it, in either lane. Never add --test=disk to a mutants test list. Run local
+# tests wait for it, in either worktree. Never add --test=disk to a mutants test list. Run local
 # mutation runs only through these targets, with a file override and an output directory (e.g.
 # `make mutants-wide-sallyd MUTANTS_WIDE_SALLYD=<file> MUTANTS_OUT=target/<dir>` or `make mutants
 # MUTANTS_FILES=<file> MUTANTS_OUT=target/<dir>`; unset, mutants.out lands in the repo root, the

@@ -3,7 +3,7 @@
 # `disk-free` lock, held shared. A mutation run copies the tree and builds
 # into it, taking and freeing gigabytes; the disk-floor writer tests set their floor against the
 # free space they see, so they take this lock exclusively and wait for the run to end, in either
-# lane (`disk_free_lock` in crates/sallyd/tests/common/container.rs, bounded at 20 minutes).
+# worktree (`disk_free_lock` in crates/sallyd/tests/common/container.rs, bounded at 20 minutes).
 # Same lock directory and checks as scripts/test-run.sh. Exit: 78 on a usage error or a bad lock
 # directory (not 2, which the mutants gate reads as "missed mutants"), otherwise the command's
 # own status. `flock -o`: only the command's own run holds the lock, never a process it leaves.
@@ -22,5 +22,5 @@ private_dir "$XDG_RUNTIME_DIR" && mkdir -p -m 700 "$locks" && private_dir "$lock
   exit 78
 }
 
-echo "disk-lock: taking $locks/disk-free.lock (shared; waits for a running disk-floor test); disk-floor tests in either lane then wait for this run" >&2
+echo "disk-lock: taking $locks/disk-free.lock (shared; waits for a running disk-floor test); disk-floor tests in either worktree then wait for this run" >&2
 exec flock -o -s "$locks/disk-free.lock" "$@"
