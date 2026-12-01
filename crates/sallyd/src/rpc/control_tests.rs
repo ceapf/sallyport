@@ -1232,7 +1232,7 @@ fn raw_prompt(action: String, full: String, truncated: bool) -> Prompt {
         full,
         digest: "d".repeat(64),
         note: Some("\"".repeat(NOTE_CHARS)),
-        risk_tags: vec!["destructive".to_owned()],
+        risk_tags: vec!["destructive"],
     }
 }
 

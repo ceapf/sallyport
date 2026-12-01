@@ -485,9 +485,11 @@ fn a_cut_list_is_listed_again_only_after_progress() {
     );
 }
 
-/// A cut prompt shows its full text before the question, and its approval says so.
+/// RT-AG-20: a cut prompt shows its full text before the question, and its approval says so.
+/// It is the control (return value) of the two deny-only tests below: the same `daemon` and
+/// `run_with` with a usable full text offer and send an approve.
 #[test]
-fn a_cut_prompt_shows_its_full_text_first() {
+fn rt_ag_20_a_cut_prompt_shows_its_full_text_first() {
     let mut p = prompt("p1");
     p["truncated"] = json!(true);
     p["full"] = json!("FULL ACTION TEXT");
@@ -497,11 +499,16 @@ fn a_cut_prompt_shows_its_full_text_first() {
     let question = r.shown.find("approve, deny or deny-all? ").unwrap();
     assert!(full < question, "{}", r.shown);
     assert_eq!(f.decides()[0]["full_shown"], json!(true));
+    assert_eq!(
+        f.decides()[0]["decision"],
+        "approve",
+        "control: the approve is sent"
+    );
 }
 
-/// A cut prompt whose full text could not be sent can only be denied.
+/// RT-AG-20: a cut prompt whose full text could not be sent can only be denied.
 #[test]
-fn a_prompt_without_its_full_text_can_only_be_denied() {
+fn rt_ag_20_a_prompt_without_its_full_text_can_only_be_denied() {
     let mut p = prompt("p1");
     p["truncated"] = json!(true);
     p["full_unavailable"] = json!(true);
@@ -515,11 +522,11 @@ fn a_prompt_without_its_full_text_can_only_be_denied() {
     );
 }
 
-/// A cut prompt can be approved only when its full text came and is clean: one marked
+/// RT-AG-20: a cut prompt can be approved only when its full text came and is clean: one marked
 /// unavailable stays deny-only even if a full text came with it, and a dirty full text makes
 /// it deny-only.
 #[test]
-fn a_cut_prompt_with_an_unusable_full_text_is_deny_only() {
+fn rt_ag_20_a_cut_prompt_with_an_unusable_full_text_is_deny_only() {
     for (tag, unavailable, full) in [
         ("cut-unav", true, "FULL"),
         ("cut-dirty", false, "FULL\x1b[2J"),

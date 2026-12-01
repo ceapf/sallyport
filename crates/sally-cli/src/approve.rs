@@ -184,6 +184,7 @@ pub fn layout(p: &Prompt, size: Option<Size>) -> Layout {
     footer(&mut l, p);
     let mut full_shown = false;
     let mut deny_only = refusal.is_some();
+    // RT-AG-20: a cut prompt is approvable only with its full text shown (and clean, below).
     if p.truncated {
         match &p.full {
             Some(full) if !p.full_unavailable => {

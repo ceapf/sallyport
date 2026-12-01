@@ -14,7 +14,12 @@
 //!   single use: deciding removes the entry under the lock, so a second decide is `unknown-id`.
 //! - **Default deny.** No approver attached, a timeout, a dropped wait, a withdrawn call: deny.
 //!   A withdraw that arrives before the call reaches the queue is kept until the call ends, so
-//!   the call is never shown.
+//!   the call is never shown. One that arrives once a decision has taken the prompt, while its
+//!   `approval.decide` is written, is written after it and wins over the decision: the asker gets
+//!   `withdrawn`, never a ticket. Once the decision has settled the call, in the lock section
+//!   just before it answers, nothing is kept for it and a later withdraw has no effect here, even
+//!   one that lands before the answer is delivered (a stop's step 1 keeps a ticket from
+//!   running).
 //! - **Bounds.** Per session at most `max_pending` prompts wait, and new prompts come at most one
 //!   per [`REFILL`] with a burst of `max_pending`; over either bound a call is denied
 //!   `approval-flood`, each with its own entry, and each flood episode is announced once
@@ -22,7 +27,7 @@
 //!   is never reached.
 //! - **Audit.** `tool.pending` before the prompt is shown; `approval.decide` (with the deciding
 //!   client) before the asker learns the answer (a `deny_all_session` latches first, so a
-//!   failed entry still leaves the session latched);
+//!   failed entry still leaves the session latched); both carry the prompt's `risk_tags`;
 //!   `approval.expire`, `approval.withdraw`, `approval.deny`, `approval.flood`, `tool.deny`
 //!   before the denial is returned. A failed append is [`Refusal::Unrecorded`]: nothing runs and
 //!   no reply is sent. A decision or withdraw, once it has taken an entry, finishes in its own
@@ -59,6 +64,8 @@ pub use types::{Approver, Client, DecideError, Decision, Limits, Refusal, Seen};
 
 /// One new prompt per this interval, on average (tunable).
 pub const REFILL: Duration = Duration::from_secs(2);
+/// The risk tag of a command the shell tagger calls destructive (RT-AG-07).
+pub const DESTRUCTIVE: &str = "destructive";
 /// Attempts at `getrandom(2)` before an id is unavailable (it is interrupted only by signals).
 const ID_ATTEMPTS: usize = 3;
 
@@ -111,10 +118,14 @@ struct Entry {
 
 struct State {
     pending: Vec<Entry>,
-    /// Calls begun and not yet ended ([`Gate::begin`] to [`Gate::forget`]).
+    /// Calls begun and not yet ended ([`Gate::begin`] to [`Gate::forget`]) or answered by a
+    /// decision.
     live: HashSet<u64>,
     /// Live calls withdrawn before they reached the queue (so at most the live ones).
     withdrawn: HashMap<u64, Withdraw>,
+    /// Calls whose prompt a decision has taken and not yet answered, each with the first
+    /// withdraw that reached it meanwhile (so at most the live ones).
+    taken: HashMap<u64, Option<Withdraw>>,
     latched: bool,
     /// The session is stopping: nothing queues any more.
     stopping: bool,
@@ -187,6 +198,7 @@ fn halves(
             pending: Vec::new(),
             live: HashSet::new(),
             withdrawn: HashMap::new(),
+            taken: HashMap::new(),
             latched: false,
             stopping: false,
             flooding: false,
@@ -240,7 +252,7 @@ impl Gate {
             }
             Need::Ask => {
                 let tags = if destructive == Some(true) {
-                    vec!["destructive".to_owned()]
+                    vec![DESTRUCTIVE]
                 } else {
                     Vec::new()
                 };
@@ -253,11 +265,11 @@ impl Gate {
         &self,
         bound: Bound,
         note: Option<&str>,
-        tags: Vec<String>,
+        tags: Vec<&'static str>,
     ) -> Result<Ticket, Refusal> {
         let inner = &self.inner;
         let mut f = Fields::of(&bound);
-        let (id, rx) = match inner.queue(&bound, f.clone(), note, tags) {
+        let (id, rx) = match inner.queue(&bound, f.clone(), note, tags.clone()) {
             Ok(q) => q,
             Err(NotQueued::Withdrawn(why)) => {
                 return Err(inner.withdrawn_before_shown(bound.call, None, why).await);
@@ -275,7 +287,7 @@ impl Gate {
             inner: Arc::clone(inner),
             id: id.clone(),
         };
-        if !inner.pending_entry(&id, f, note).await {
+        if !inner.pending_entry(&id, f, note, &tags).await {
             return Err(Refusal::Unrecorded);
         }
         match inner.announce(&id) {
@@ -318,12 +330,18 @@ impl Gate {
     }
 
     /// Withdraws the prompt of `call` (#54): a shown prompt leaves the queue and its asker gets
-    /// `withdrawn`; a call not yet shown is never shown. Once it has taken the prompt it
+    /// `withdrawn`; a call not yet shown is never shown; a prompt a decision has taken is
+    /// withdrawn by that decision once its entry is written, so for it this returns before the
+    /// `approval.withdraw` is written (the decision writes it). Once it has taken the prompt it
     /// finishes in its own task, so dropping this future loses no entry.
     pub async fn withdraw(&self, call: u64, why: Withdraw) {
         let taken = {
             let mut st = self.inner.state();
             // The first cause is the one recorded (a cancel, then the connection closing).
+            if let Some(cause) = st.taken.get_mut(&call) {
+                cause.get_or_insert(why);
+                return;
+            }
             match st.pending.iter().position(|e| e.call == call) {
                 None => {
                     // Only a call still running can reach the queue later; one that ended is
@@ -344,17 +362,7 @@ impl Gate {
         };
         let inner = Arc::clone(&self.inner);
         let task = tokio::spawn(async move {
-            let (actor, reason) = withdraw_by(why);
-            let args = json!({"id": taken.id, "call": call, "reason": reason});
-            let entry = inner
-                .record
-                .entry(actor, "approval.withdraw", Some("deny"))
-                .args(args);
-            let answer = if inner.record.append(entry).await {
-                Answer::Withdrawn
-            } else {
-                Answer::Unrecorded
-            };
+            let answer = inner.withdrawn(&taken, why).await;
             inner.close(taken, answer);
         });
         let _ = task.await;
@@ -373,21 +381,29 @@ impl Gate {
         let mut st = self.inner.state();
         st.live.remove(&call);
         st.withdrawn.remove(&call);
+        // A cause marked on a taken call is dropped here unwritten; its asker is gone, so no
+        // ticket follows. Only the listener's shutdown, after `Desk::stop` returned, or the
+        // call's own panic unwinding ends a call whose decision is still being written.
+        st.taken.remove(&call);
     }
 
-    /// How many calls are live and how many withdraws are kept (tests).
+    /// How many calls are live and how many withdraws are kept, before or after a decision took
+    /// the prompt (tests).
     #[cfg(test)]
     pub(crate) fn kept(&self) -> (usize, usize) {
         let st = self.inner.state();
-        (st.live.len(), st.withdrawn.len())
+        (st.live.len(), st.withdrawn.len() + st.taken.len())
     }
 }
 
 impl Desk {
     /// The session is stopping: every shown prompt leaves the queue
     /// with `approval.withdraw` (`session-stop`) and its asker is denied; a prompt not yet shown
-    /// never is; no call queues from now on (`approval.deny session-stopping`). Once it has
-    /// taken the prompts it finishes in its own task, so dropping this future loses no entry.
+    /// never is; a prompt a decision has taken is withdrawn by that decision, and the stop
+    /// returns only once the decision in flight has written its entries, so they land before
+    /// the session's last entry; no call queues from now on (`approval.deny session-stopping`).
+    /// Once it has taken the prompts it finishes in its own task, so dropping this future loses
+    /// no entry.
     ///
     /// # Errors
     /// The task's [`JoinError`](tokio::task::JoinError) when it panicked, for the session's
@@ -402,24 +418,23 @@ impl Desk {
             for e in &mut st.pending {
                 e.withdrawn.get_or_insert(Withdraw::SessionStop);
             }
+            // A decision in flight is withdrawn by the stop too, with no ticket (RT-AG-15).
+            for cause in st.taken.values_mut() {
+                cause.get_or_insert(Withdraw::SessionStop);
+            }
             shown
         };
         let inner = Arc::clone(&self.inner);
         let task = tokio::spawn(async move {
-            let (actor, reason) = withdraw_by(Withdraw::SessionStop);
             for e in taken {
-                let args = json!({"id": e.id, "call": e.call, "reason": reason});
-                let entry = inner
-                    .record
-                    .entry(actor, "approval.withdraw", Some("deny"))
-                    .args(args);
-                let answer = if inner.record.append(entry).await {
-                    Answer::Withdrawn
-                } else {
-                    Answer::Unrecorded
-                };
+                let answer = inner.withdrawn(&e, Withdraw::SessionStop).await;
                 inner.close(e, answer);
             }
+            // The decision holding the turn writes its withdraw before it lets the turn go, so
+            // it lands before the session's last entry (RT-AG-15). The turn is held across audit
+            // appends only, so this wait has the bound of those appends (none of its own, like
+            // the withdraws above).
+            drop(inner.deciding.lock().await);
         });
         task.await
     }
@@ -455,7 +470,7 @@ impl Inner {
         bound: &Bound,
         fields: Fields,
         note: Option<&str>,
-        tags: Vec<String>,
+        tags: Vec<&'static str>,
     ) -> Result<(String, oneshot::Receiver<Answer>), NotQueued> {
         let mut st = self.state();
         if st.flooding && st.pending.is_empty() && st.rate.full() {
@@ -495,9 +510,20 @@ impl Inner {
         Ok((id, rx))
     }
 
-    /// Writes `tool.pending` for the queued prompt `id`; whether it was written.
-    async fn pending_entry(&self, id: &str, mut f: Fields, note: Option<&str>) -> bool {
+    /// Writes `tool.pending` for the queued prompt `id`, with `tags`, the risk tags its prompt
+    /// was given; whether it was written.
+    async fn pending_entry(
+        &self,
+        id: &str,
+        mut f: Fields,
+        note: Option<&str>,
+        tags: &[&'static str],
+    ) -> bool {
         add(&mut f.args, "id", Value::from(id));
+        // A plain arg: the tags are `&'static str`, the broker's own literals, so sandbox text
+        // does not reach them without a leak or a type change, both visible in review. A tag
+        // that ever holds sandbox text must become a declared text (masked, escaped and cut).
+        add(&mut f.args, "risk_tags", json!(tags));
         if let Some(n) = note {
             add(&mut f.args, "note_bytes", Value::from(n.len()));
             add(
@@ -597,6 +623,22 @@ impl Inner {
             .args(args);
         if self.record.append(entry).await {
             Answer::Deny("timeout")
+        } else {
+            Answer::Unrecorded
+        }
+    }
+
+    /// Writes the `approval.withdraw` of the taken, shown entry `e` for `why`; the asker's
+    /// answer: `Withdrawn`, or `Unrecorded` if the entry failed.
+    async fn withdrawn(&self, e: &Entry, why: Withdraw) -> Answer {
+        let (actor, reason) = withdraw_by(why);
+        let args = json!({"id": e.id, "call": e.call, "reason": reason});
+        let entry = self
+            .record
+            .entry(actor, "approval.withdraw", Some("deny"))
+            .args(args);
+        if self.record.append(entry).await {
+            Answer::Withdrawn
         } else {
             Answer::Unrecorded
         }

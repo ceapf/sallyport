@@ -1162,9 +1162,10 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   reused. The backstop's grace outlasts every timed wait `sallyd` adds from `podman init` to the
   end of a timeout stop plus one 120 s podman budget (a relation test). Untimed waits
   are outside it: audit appends with no deadline (`session.start`, `session.timeout` or
-  `session.crash`, the `approval.withdraw` entries `Desk::stop` awaits before the drain deadline
-  starts, `sandbox.stop`, `session.resource_limit`), `wait_out` while operations are in flight,
-  and a file-system call blocked in a stage walk or `statvfs`. A session whose launch tail or stop
+  `session.crash`, the entries `Desk::stop` awaits before the drain deadline starts: its own
+  `approval.withdraw` entries and, for a decision in flight, that decision's `approval.decide`
+  entries and withdraws (up to twice `max_pending` for a `deny_all_session`), `sandbox.stop`,
+  `session.resource_limit`), `wait_out` while operations are in flight, and a file-system call blocked in a stage walk or `statvfs`. A session whose launch tail or stop
   meets one of them, or podman hanging past the budget, may instead end `exited`, by the
   backstop (fail closed).
 - `disconnect`: the control connection that created a session with `lifetime: "connection"`
@@ -1176,10 +1177,12 @@ further effect):
    on is denied `session-stopping`.
 2. `session.timeout` or `session.crash`, for those reasons.
 3. Every pending prompt is withdrawn (`approval.withdraw`, `session-stop`); no call queues after
-   it. A prompt whose decision entry is still being written is not pending any more: its ticket
-   is issued, and only the executor's own stop check (step 4) stands before the run; a cancel
-   or a closed connection in that window does not stop the approved call (open, fix planned,
-   #297).
+   it. A prompt whose decision has not yet settled its call (its entry is still being written)
+   is withdrawn by that decision: its `approval.withdraw` (`session-stop`) follows its
+   `approval.decide`, its asker is denied `withdrawn` and no ticket is issued; the step waits for
+   that decision's entries (and the step 4 signal waits behind them). A cancel or a closed
+   connection in that window is recorded the same way. A ticket issued before this step still
+   meets step 1's closed operations (`session-stopping`, RT-AG-15).
 4. The stop signal: a running `shell` is killed (`killed: session-stop`, the kill finished before
    its `tool.result`), an attached command likewise (its `sandbox.exec_result` `killed:
    session-stop`, and its attach answered so), and a write or delete that has not begun aborts
@@ -1797,10 +1800,12 @@ sallyport/
   failed append runs nothing and answers nothing). Action fields are `{call, tool, action
   (≤ 1 024 chars), action_sha256}`, where `action_sha256` is the digest the approval binds
   (session, call number and every byte that runs):
-  - `tool.pending` (harness, `pending`): action fields, `id`, `note_bytes`/`note_sha256` (never
-    the note; a fetch has no note: the credentials it carries are in its action).
-  - `approval.decide` (user, `approve|deny|deny_all_session`): action fields, `id`, `client
-    {uid, pid}`, `via` (the id whose `deny_all_session` took it); `refuse` with `reason:
+  - `tool.pending` (harness, `pending`): action fields, `id`, `risk_tags` (the prompt's tags,
+    `[]` when untagged), `note_bytes`/`note_sha256` (never the note; a fetch has no note: the
+    credentials it carries are in its action).
+  - `approval.decide` (user, `approve|deny|deny_all_session`): action fields, `id`,
+    `risk_tags` (that prompt's own tags), `client {uid, pid}`, `via` (the id whose
+    `deny_all_session` took it); a `refuse` carries no tags; `refuse` with `reason:
     unknown-id` for an id that is not waiting (written by `control.sock` itself, with no session,
     when no live session holds it), `digest-mismatch` or `full-text-not-shown` for an approve
     that does not match the prompt shown (the prompt stays pending).
@@ -1808,9 +1813,15 @@ sallyport/
   - `approval.withdraw` (harness for a cancel, sallyd for a closed connection or the session's
     stop; `deny`): `{id, call, reason}` with `reason` `cancel`, `closed` or `session-stop`; `id`
     is null when the cancel or close came before the call reached the queue (it is kept until
-    the call ends, so that call is never shown). The session's stop withdraws every pending
-    prompt before its `session.stop`, and from then on no call queues (`approval.deny
-    session-stopping`). A wait dropped by teardown leaves the queue at once with no entry; since
+    the call ends, so that call is never shown). A withdraw that reaches a prompt a decision has
+    taken, while its `approval.decide` is written, is written right after it, and the asker is
+    denied `withdrawn` whatever the decision (no ticket); once the decision has settled the call,
+    in the lock section just before it answers, nothing is kept for the call and a later
+    withdraw writes nothing, even one that lands before the answer is delivered (a cancel never
+    drops a running
+    call). The session's stop withdraws every pending
+    prompt, and every decision in flight as above, before its `session.stop`, and from then on no
+    call queues (`approval.deny session-stopping`). A wait dropped by teardown leaves the queue at once with no entry; since
     the stop withdraws first, that is only a crash's path. Only live calls (begun, not yet ended)
     keep a withdraw, so the harness cannot grow that state. Decisions of a session run one at
     a time; one that has taken its prompt finishes in its own task, so a dropped caller loses no

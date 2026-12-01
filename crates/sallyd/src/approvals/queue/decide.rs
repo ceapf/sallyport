@@ -1,6 +1,7 @@
 //! Deciding a prompt: [`Desk::decide`](super::Desk::decide) takes the shown prompt once,
-//! checks what the client saw on an approve, then writes each `approval.decide` entry before
-//! its asker learns the answer (SI-5).
+//! checks what the client saw on an approve (RT-AG-20), then writes each `approval.decide` entry
+//! before its asker learns the answer, and a withdraw that reached a taken prompt meanwhile after
+//! it (SI-5).
 
 use std::sync::Arc;
 
@@ -29,9 +30,13 @@ impl Desk {
     /// An approve must name the digest the client showed and, for a cut prompt, say the full
     /// text was shown (`seen`); refused, it leaves the prompt pending.
     ///
+    /// A withdraw (a cancel, a closed connection, the session's stop) that reaches a prompt
+    /// before the decision settles its call, once its `approval.decide` append returned, is
+    /// written after that entry, and its asker gets `withdrawn` whatever the decision.
+    ///
     /// # Errors
     /// `UnknownId`, `DigestMismatch` or `FullTextNotShown` (each audited); `Unrecorded` if an
-    /// entry failed.
+    /// entry failed, the decision's or a withdraw's.
     pub async fn decide(
         &self,
         id: &str,
@@ -72,7 +77,9 @@ impl Desk {
 
 impl Inner {
     /// Takes the shown prompt `id` out of the queue, so it is decided once; an approve whose
-    /// `seen` does not fit the prompt leaves it there.
+    /// `seen` does not fit the prompt leaves it there (RT-AG-20: the digest the client showed,
+    /// and for a cut prompt its full text). The taken call is registered under the same lock, so
+    /// a withdraw from now on reaches the decision.
     fn take_checked(&self, id: &str, d: Decision, seen: Seen<'_>) -> Result<Entry, DecideError> {
         let mut st = self.state();
         let i = st
@@ -89,7 +96,9 @@ impl Inner {
                 return Err(DecideError::FullTextNotShown);
             }
         }
-        Ok(st.pending.remove(i))
+        let e = st.pending.remove(i);
+        st.taken.insert(e.call, None);
+        Ok(e)
     }
 
     /// Writes and delivers a decision on a taken prompt. A `DenyAllSession` latches the session
@@ -107,43 +116,75 @@ impl Inner {
         let rest: Vec<Entry> = if d == Decision::DenyAllSession {
             let mut st = self.state();
             st.latched = true;
-            let (rest, keep) = st.pending.drain(..).partition(|e| e.announced);
+            let (rest, keep): (Vec<Entry>, Vec<Entry>) =
+                st.pending.drain(..).partition(|e| e.announced);
             st.pending = keep;
+            for e in &rest {
+                st.taken.insert(e.call, None);
+            }
             rest
         } else {
             Vec::new()
         };
         let via = first.id.clone();
-        let mut result = Ok(());
-        if self
+        let written = self
             .decided(&first, d, client, How::Asked { full_shown })
-            .await
-        {
-            let answer = match d {
-                Decision::Approve => Answer::Approve,
-                Decision::Deny | Decision::DenyAllSession => Answer::Deny("denied"),
-            };
-            self.close(first, answer);
+            .await;
+        let answer = match d {
+            Decision::Approve => Answer::Approve,
+            Decision::Deny | Decision::DenyAllSession => Answer::Deny("denied"),
+        };
+        let mut result = if self.settle(first, written, answer).await {
+            Ok(())
         } else {
-            self.close(first, Answer::Unrecorded);
-            result = Err(DecideError::Unrecorded);
-        }
+            Err(DecideError::Unrecorded)
+        };
         for e in rest {
-            let answer = if self.decided(&e, d, client, How::Via(&via)).await {
-                Answer::Deny("session-denied")
-            } else {
+            let written = self.decided(&e, d, client, How::Via(&via)).await;
+            if !self
+                .settle(e, written, Answer::Deny("session-denied"))
+                .await
+            {
                 result = Err(DecideError::Unrecorded);
-                Answer::Unrecorded
-            };
-            self.close(e, answer);
+            }
         }
         result
     }
 
-    /// Writes one `approval.decide` entry; whether it was written.
+    /// Settles the call of a taken entry once its `approval.decide` append returned
+    /// (`written`), and answers its asker: `answer`, or `Unrecorded` if the entry failed. A
+    /// withdraw that reached it meanwhile is written after the decision's entry and before the
+    /// answer, and the asker gets `withdrawn` instead. In the one lock section that reads the
+    /// cause the call stops being taken or live, so nothing is kept for it and a withdraw from
+    /// then on has no effect, even one that lands before the answer is delivered. (A taken call
+    /// never has a withdraw kept in `withdrawn`: `queue` refuses such a call, and `withdraw`
+    /// never keeps one for a pending or taken call.) Whether every entry was written.
+    async fn settle(&self, e: Entry, written: bool, answer: Answer) -> bool {
+        let cause = {
+            let mut st = self.state();
+            st.live.remove(&e.call);
+            st.taken.remove(&e.call).flatten()
+        };
+        let (answer, ok) = match (written, cause) {
+            (false, _) => (Answer::Unrecorded, false),
+            (true, None) => (answer, true),
+            (true, Some(why)) => match self.withdrawn(&e, why).await {
+                Answer::Withdrawn => (Answer::Withdrawn, true),
+                other => (other, false),
+            },
+        };
+        self.close(e, answer);
+        ok
+    }
+
+    /// Writes one `approval.decide` entry, with the risk tags its prompt was shown with; whether
+    /// it was written.
     async fn decided(&self, e: &Entry, d: Decision, client: Client, how: How<'_>) -> bool {
         let mut f = e.fields.clone();
         add(&mut f.args, "id", Value::from(e.id.as_str()));
+        // A plain arg, as in `tool.pending`: the tags are `&'static str`, the broker's own
+        // literals; a tag that ever holds sandbox text must become a declared text.
+        add(&mut f.args, "risk_tags", json!(e.prompt.risk_tags));
         add(&mut f.args, "client", who(client));
         match how {
             How::Asked { full_shown: true } => add(&mut f.args, "full_shown", Value::Bool(true)),

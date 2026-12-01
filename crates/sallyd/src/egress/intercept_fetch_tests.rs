@@ -377,8 +377,25 @@ async fn rt_ag_14_fetch_a_write_reaches_the_upstream_only_once_approved() {
     let p = f.until_shown(2).await;
     nothing_sent("pending a third time");
     decide(&f.desk, &p.id, Decision::Approve, ME).await.unwrap();
-    let out: Value = serde_json::from_str(&bounded("approve", h).await.unwrap()).unwrap();
+    let text = bounded("approve", h).await.unwrap();
+    let out: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(out["status"], 200);
+    // RT-AG-02, the fetch half of "the approval id never reaches the sandbox". Control: the
+    // id is in this call's `tool.run`; then neither the reply nor the request sent carries it.
+    assert_eq!(
+        f.sink.last("tool.run")["approval"],
+        p.id.as_str(),
+        "control: the fetch's tool.run"
+    );
+    let hex = p.id.strip_prefix("ap-").unwrap();
+    assert!(
+        !text.contains(hex),
+        "the reply carries its approval id: {text}"
+    );
+    assert!(
+        !r.seen().iter().any(|s| s.contains(hex)),
+        "the request carries its approval id"
+    );
     assert!(
         out["body"]
             .as_str()
