@@ -145,8 +145,8 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
         x.events.until_parked("egress.close", 1).await;
         let outcome = tokio::time::timeout(BOUND, stopping)
             .await
-            .unwrap()
-            .unwrap();
+            .expect("control: the stop never ended")
+            .expect("control: the stop's task failed");
         assert_eq!(outcome, Some(StopOutcome::Stopped), "control: the stop");
         drop(tunnel);
         let closed_at = x.events.all().len();
@@ -259,7 +259,11 @@ fn a_session_stays_listed_until_its_session_closed_is_written() {
             "control: the probe misses an unlisted session: {:?}",
             reg.list()
         );
-        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        assert_eq!(
+            stopping.await.expect("control: the stop's task failed"),
+            Some(StopOutcome::Stopped),
+            "control: the stop"
+        );
         let from = x.events.all().len();
 
         let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
