@@ -147,7 +147,7 @@ mod tests {
     use serde::Deserialize;
     use serde::de::IgnoredAny;
 
-    use super::options;
+    use super::{Code, MAX_MANIFEST_BYTES, options, parse};
 
     /// `text` read under the manifest's options into a type that takes any YAML, so only the
     /// options' own limits can refuse it: through [`super::parse`] a deep or aliased value meets
@@ -200,5 +200,45 @@ mod tests {
         let ladder = format!("a: &a {a}\nb: &b {}\nc: {}\n", ten("*a"), ten("*b"));
         let e = untyped(&ladder).expect_err("the ladder");
         assert!(e.contains("budget breached: Anchors"), "{e}");
+    }
+
+    /// RT-MAN-01, the node and document limits, each refused by its own error on input the
+    /// schema would otherwise read: a flat list one node past the limit, and a second document.
+    /// Through `parse`, the same list in `filesystem.deny` is a `syntax` error. Control: return
+    /// value, in-test: the list at the limit, and the first document alone, are accepted.
+    #[test]
+    fn rt_man_01_the_node_and_document_limits_answer_with_their_own_errors() {
+        // The sequence is a node too: 19 999 items are 20 000 nodes.
+        let list = |n: usize| format!("[{}]\n", vec!["a"; n].join(", "));
+        assert_eq!(untyped(&list(19_999)), Ok(()), "control: at the node limit");
+        let e = untyped(&list(20_000)).expect_err("one node past the limit");
+        assert!(e.contains("budget breached: Nodes"), "{e}");
+        let header = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
+        let deny = |n: usize| format!("{header}filesystem:\n  deny: {}", list(n));
+        let e = parse(&deny(20_000)).expect_err("the node limit through parse");
+        assert_eq!(
+            e.errors.first().map(|d| d.code),
+            Some(Code::Syntax),
+            "{e:?}"
+        );
+        assert!(parse(&deny(100)).is_ok(), "control: a short list");
+        assert_eq!(untyped("a: 1\n"), Ok(()), "control: one document");
+        let e = untyped("a: 1\n---\nb: 2\n").expect_err("a second document");
+        assert!(e.contains("budget breached: Documents"), "{e}");
+    }
+
+    /// RT-MAN-01's budgets, pinned. The event limit cannot answer first (a node gives at most
+    /// two events, so 50 000 events need more than the 20 000 nodes allowed), and the reader's
+    /// byte limit equals the size check `parse` makes before reading; each is a second line.
+    #[test]
+    fn rt_man_01_the_budgets_are_pinned() {
+        let b = options().budget.expect("a budget");
+        assert_eq!(
+            (b.max_events, b.max_aliases, b.max_anchors, b.max_depth),
+            (50_000, 0, 0, 16)
+        );
+        assert_eq!((b.max_documents, b.max_nodes), (1, 20_000));
+        assert_eq!(b.max_reader_input_bytes, Some(MAX_MANIFEST_BYTES));
+        assert_eq!(MAX_MANIFEST_BYTES, 256 * 1024);
     }
 }

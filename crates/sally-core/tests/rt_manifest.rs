@@ -133,8 +133,9 @@ fn seeds() -> Vec<String> {
 }
 
 /// One case: must not panic, must finish under the time budget, and anything accepted must
-/// round-trip to an identical struct and survive validation without panicking.
-fn check_case(input: &[u8], f: &Fixture, budget: Duration) -> Result<(), String> {
+/// round-trip to an identical struct and survive validation without panicking. Returns whether
+/// the case parsed, so a part can show its round-trip and validation legs ran.
+fn check_case(input: &[u8], f: &Fixture, budget: Duration) -> Result<bool, String> {
     // Best of two runs, so one scheduler hiccup on a shared CI runner is not a failure; an
     // algorithmic blow-up is slow both times.
     let timed = || {
@@ -148,15 +149,16 @@ fn check_case(input: &[u8], f: &Fixture, budget: Duration) -> Result<(), String>
             return Err(format!("parse took {first:?} then {second:?}"));
         }
     }
-    if let Ok(m) = parsed {
-        let yaml = to_yaml(&m).map_err(|e| format!("serialize failed: {e}"))?;
-        let again = parse(&yaml).map_err(|e| format!("re-parse failed: {e:?}\n{yaml}"))?;
-        if again != m {
-            return Err(format!("round-trip changed the manifest:\n{yaml}"));
-        }
-        let _ = validate(m, &f.env, &std::collections::BTreeSet::<String>::new());
+    let Ok(m) = parsed else {
+        return Ok(false);
+    };
+    let yaml = to_yaml(&m).map_err(|e| format!("serialize failed: {e}"))?;
+    let again = parse(&yaml).map_err(|e| format!("re-parse failed: {e:?}\n{yaml}"))?;
+    if again != m {
+        return Err(format!("round-trip changed the manifest:\n{yaml}"));
     }
-    Ok(())
+    let _ = validate(m, &f.env, &std::collections::BTreeSet::<String>::new());
+    Ok(true)
 }
 
 /// Per-case time budget. RT-MAN-01 says 50 ms; unoptimized test builds get 4x headroom so the
@@ -178,6 +180,10 @@ fn budget() -> Duration {
 // `rt_man_01_the_parts_cover_every_case_once` keep a part from going missing or doubling.
 const CASES: usize = 10_000;
 const PARTS: usize = 4;
+/// The fewest cases of a part that parse, so the round-trip and validation legs are known to
+/// run on a real share of every part, not on none (279 to 313 of each 2 500 parse at the time
+/// of writing; the stream is fixed, so a drop means the parser or the seeds changed).
+const ACCEPTED_FLOOR: usize = 250;
 
 /// Every RT-MAN-01 case in order, as (case index, input), from the row's one stream.
 fn mutated_cases() -> impl Iterator<Item = (usize, Vec<u8>)> {
@@ -190,21 +196,26 @@ fn mutated_manifests_part(part: usize) {
     assert!(part < PARTS, "part {part} of {PARTS}");
     let f = Fixture::new();
     let block = seeds().len();
-    let (mut seen, mut checked) = (0, 0);
+    let (mut seen, mut checked, mut accepted) = (0, 0, 0);
     for (case, input) in mutated_cases() {
         seen += 1;
         if (case / block) % PARTS != part {
             continue;
         }
         checked += 1;
-        if let Err(why) = check_case(&input, &f, budget()) {
-            panic!(
+        match check_case(&input, &f, budget()) {
+            Ok(parsed) => accepted += usize::from(parsed),
+            Err(why) => panic!(
                 "case {case}: {why}\ninput: {:?}",
                 String::from_utf8_lossy(&input)
-            );
+            ),
         }
     }
     assert_eq!((seen, checked), (CASES, CASES / PARTS), "part {part}");
+    assert!(
+        accepted >= ACCEPTED_FLOOR,
+        "part {part}: only {accepted} accepted"
+    );
 }
 
 macro_rules! rt_man_01_parts {
