@@ -89,10 +89,28 @@ struct Chain {
 
 /// Verifies the audit directory `dir`.
 ///
+/// A directory with no entries (nothing written yet, or every file and the head removed) is
+/// `Ok` with `entries: 0`: the caller decides whether that is acceptable. `sally audit verify`
+/// refuses it unless `--allow-empty` (RT-AUD-01).
+///
 /// # Errors
 /// [`VerifyError`] naming the first bad `seq`; never includes log text.
 pub fn verify(dir: &Path) -> Result<VerifyReport, VerifyError> {
-    let head = Head::read(dir).map_err(|k| fail(0, k, HEAD_FILE, None))?;
+    verify_with(dir, || read_head(dir))
+}
+
+/// The head file of `dir`, its errors as [`VerifyError`]s.
+fn read_head(dir: &Path) -> Result<Option<Head>, VerifyError> {
+    Head::read(dir).map_err(|k| fail(0, k, HEAD_FILE, None))
+}
+
+/// [`verify`], with the head read again after the walk taken from `reread`: a test moves the
+/// head there, as a writer appending during the walk would.
+fn verify_with(
+    dir: &Path,
+    reread: impl FnOnce() -> Result<Option<Head>, VerifyError>,
+) -> Result<VerifyReport, VerifyError> {
+    let head = read_head(dir)?;
     let files = list_log_files(dir).map_err(|_| {
         fail(
             1,
@@ -120,9 +138,7 @@ pub fn verify(dir: &Path) -> Result<VerifyReport, VerifyError> {
         last: &chain.prev_hash,
         before: &chain.before,
     };
-    let status = check_head(head.as_ref(), &end, || {
-        Head::read(dir).map_err(|k| fail(0, k, HEAD_FILE, None))
-    })?;
+    let status = check_head(head.as_ref(), &end, reread)?;
     Ok(VerifyReport {
         entries: last_seq,
         files: files.len(),
@@ -229,40 +245,39 @@ fn check_head(
 /// entries chained past the head by something other than the writer (`PastHead`, at the first
 /// entry the head does not allow), a head that disagrees with the walked entry it names, or a
 /// head gone since.
+///
+/// Two cases are accepted as they are. A head past the walk's end names an entry a running
+/// writer appended after the walk, which this run did not read; the next run reads it. And an
+/// entry the writer rolled back after a failed sync, then wrote again differently under the
+/// same `seq`, makes a false `HeadMismatch` if the walk read the first copy; that fails closed,
+/// and a run after it passes.
 fn recheck(head: Option<&Head>, end: &End<'_>) -> Result<HeadStatus, VerifyError> {
     let Some(head) = head else {
         return Err(fail(end.seq, VerifyErrorKind::HeadMissing, HEAD_FILE, None));
     };
-    let lag = end.seq.saturating_sub(head.seq);
-    if lag > 1 {
-        return Err(fail(
-            head.seq.saturating_add(2),
-            VerifyErrorKind::PastHead,
-            HEAD_FILE,
-            None,
-        ));
-    }
-    // A head past the end names an entry a running writer appended after the walk: unread.
-    let named = if lag == 1 {
-        Some(end.before)
-    } else if head.seq == end.seq {
-        Some(end.last)
-    } else {
-        None
+    let (named, status) = match end.seq.checked_sub(head.seq) {
+        None => return Ok(HeadStatus::Current),
+        Some(0) => (end.last, HeadStatus::Current),
+        Some(1) => (end.before, HeadStatus::LogAhead),
+        Some(_) => {
+            return Err(fail(
+                head.seq.saturating_add(2),
+                VerifyErrorKind::PastHead,
+                HEAD_FILE,
+                None,
+            ));
+        }
     };
-    if named.is_some_and(|hash| hash != head.hash) {
-        return Err(fail(
+    if named == head.hash {
+        Ok(status)
+    } else {
+        Err(fail(
             head.seq,
             VerifyErrorKind::HeadMismatch,
             HEAD_FILE,
             None,
-        ));
+        ))
     }
-    Ok(if lag == 1 {
-        HeadStatus::LogAhead
-    } else {
-        HeadStatus::Current
-    })
 }
 
 pub(super) enum Line {
@@ -300,9 +315,51 @@ pub(super) fn read_line(r: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Res
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
+    use crate::audit::{Actor, AuditWriter, NewEntry, SystemClock};
+    use crate::manifest::AuditLevel;
+
+    /// A real log of five entries whose head names the second, as if a writer appended three
+    /// during the walk; the hashes of the entries, in order.
+    fn lagging_log(tag: &str) -> (std::path::PathBuf, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("sp-verify-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = AuditWriter::open(&dir, Box::new(SystemClock)).unwrap();
+        for _ in 0..5 {
+            w.append(NewEntry::new(Actor::Sallyd, "tool.run"), AuditLevel::Full)
+                .unwrap();
+        }
+        drop(w);
+        let mut hashes = Vec::new();
+        for (_, path) in list_log_files(&dir).unwrap() {
+            for line in std::fs::read_to_string(path).unwrap().lines() {
+                hashes.push(parse_line(line.as_bytes()).unwrap().hash);
+            }
+        }
+        let second = head(2, &hashes[1]);
+        std::fs::write(dir.join(HEAD_FILE), second.line()).unwrap();
+        (dir, hashes)
+    }
+
+    /// The walk's own hashes reach the second head: the entry before the end and the end are
+    /// matched by hash, so a regression in how the walk keeps them fails here.
+    #[test]
+    fn a_real_log_is_judged_by_the_head_read_after_its_walk() {
+        let (dir, h) = lagging_log("real");
+        let again = |seq: u64, hash: &str| {
+            let moved = head(seq, hash);
+            verify_with(&dir, move || Ok(Some(moved)))
+        };
+        assert_eq!(again(4, &h[3]).unwrap().head, HeadStatus::LogAhead);
+        assert_eq!(again(5, &h[4]).unwrap().head, HeadStatus::Current);
+        assert_eq!(kind_at(again(4, &h[4])), (VerifyErrorKind::HeadMismatch, 4));
+        assert_eq!(kind_at(again(5, &h[3])), (VerifyErrorKind::HeadMismatch, 5));
+        assert_eq!(kind_at(again(3, &h[2])), (VerifyErrorKind::PastHead, 5));
+        // Read for real, the head still names the second entry.
+        let e = verify(&dir).unwrap_err();
+        assert_eq!((e.kind, e.seq), (VerifyErrorKind::PastHead, 4));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     const LAST: &str = "hash-of-5";
     const BEFORE: &str = "hash-of-4";
@@ -322,7 +379,7 @@ mod tests {
         }
     }
 
-    fn kind_at(r: Result<HeadStatus, VerifyError>) -> (VerifyErrorKind, u64) {
+    fn kind_at<T: std::fmt::Debug>(r: Result<T, VerifyError>) -> (VerifyErrorKind, u64) {
         let e = r.unwrap_err();
         assert_eq!(e.location, HEAD_FILE);
         (e.kind, e.seq)
