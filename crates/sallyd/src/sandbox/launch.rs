@@ -508,8 +508,9 @@ impl Launcher {
 
     /// A handle of `role`'s container of `id` was dropped with no stop to come: no runtime to
     /// spawn one on, or the launcher's own stop cut short (a runtime shutting down). One oplog
-    /// error line; while the container `may_exist`, the id stays among the unconfirmed
-    /// containers.
+    /// error line, [`parts::left_line`] (the next start's sweep for a session's container, by
+    /// hand for an instance's); while the container `may_exist`, the id stays among the
+    /// unconfirmed containers.
     fn left_running(&self, role: Role, id: &str, container: &str, may_exist: bool) {
         let fields = [
             ("role", role.as_str()),
@@ -517,11 +518,7 @@ impl Launcher {
             ("container", container),
         ];
         if may_exist {
-            self.oplog.error(
-                "sandbox",
-                "container not confirmed gone, left to the next start's sweep",
-                &fields,
-            );
+            self.oplog.error("sandbox", parts::left_line(role), &fields);
             self.cleanup_begins(role, id);
         } else {
             // An earlier stop removed it: only its entry or directories were left to do.
