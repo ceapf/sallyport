@@ -836,15 +836,18 @@ fn rt_fs_05_xdg_dirs_are_denylisted_when_set() {
 }
 
 /// RT-FS-05: a refusal by the folder of a binary `config.toml` names leads with the setting, so
-/// the 300-character cut of a long message never removes it. The parent of a folder about 190
-/// characters deep is mounted by absolute path: the host and the folder together pass 300, and
-/// the message is cut. Control: a folder with a short path is named the same way.
+/// the 300-character cut of a long message never removes it. The parent of a folder more than 300
+/// characters deep (wherever the checkout lives) is mounted by absolute path: the folder alone
+/// passes the cut, so anything after it is cut away, and the message must start with the
+/// setting. Control: a folder with a short path is named the same way.
 #[test]
 fn rt_fs_05_a_cut_refusal_still_names_the_setting() {
     let mut f = Fixture::new();
     let long = "a".repeat(60);
     let short = f.root.join("s/tools");
-    let deep = f.root.join(format!("{long}/{long}/{long}/bin"));
+    let deep = f
+        .root
+        .join(format!("{long}/{long}/{long}/{long}/{long}/bin"));
     for (dir, cut) in [(&short, false), (&deep, true)] {
         std::fs::create_dir_all(dir).unwrap();
         let binary = dir.join("crun");
@@ -861,7 +864,10 @@ fn rt_fs_05_a_cut_refusal_still_names_the_setting() {
         let text = &rendered(&r)[0];
         // Only the deep case is sure to be cut: the short one's length depends on the checkout's.
         assert!(!cut || text.contains("... [denylisted]"), "{text}");
-        assert!(text.contains("sandbox.runtime_path"), "{text}");
+        assert!(
+            text.starts_with("error: filesystem.mounts[0].host: sandbox.runtime_path: "),
+            "{text}"
+        );
     }
 }
 
@@ -1042,6 +1048,16 @@ fn rt_sec_08_a_value_that_fails_its_check_is_not_echoed(f: &Fixture, tok: &str) 
         mount(docs, &format!("/elsewhere/{tok}"), "ro"),
         format!("filesystem:\n  deny: [\"A/{tok}\"]\n"),
         format!("tools:\n  mcp:\n    - {{name: a, command: [x], env: {{\"A/{tok}\": \"1\"}}}}\n"),
+        // The schema layer: an unknown value, a value its type refuses, an unknown field, a
+        // user map key in the path of a type error, and a duplicate key.
+        mount(docs, "/workspace/r", &format!("\"A/{tok}\"")),
+        format!("runtime:\n  memory: \"A/{tok}\"\n"),
+        format!("\"A/{tok}\": 1\n"),
+        format!("tools:\n  mcp:\n    - {{name: a, command: [x], env: {{\"A/{tok}\": [1]}}}}\n"),
+        format!(
+            "tools:\n  mcp:\n    - {{name: a, command: [x], env: {{\"A/{tok}\": \"1\", \"A/{tok}\": \
+             \"2\"}}}}\n"
+        ),
     ];
     let loads = headed.iter().map(|b| (b.clone(), f.load(b))).chain(
         [
@@ -1112,7 +1128,7 @@ fn rt_sec_08_original_rows(f: &Fixture) {
     let inline_value = format!("{proxy}secrets:\n  - name: X\n    value: \"{canary}\"\n{inject}");
     let r = f.load(&inline_value);
     assert_rejects(&r, "secrets[0].value", Code::Schema);
-    assert!(rendered(&r)[0].contains("unknown field `value`"));
+    assert!(rendered(&r)[0].contains("secrets[0].value: unknown field, expected one of"));
     assert!(
         !rendered(&r)[0].contains(&canary),
         "error must not echo the value"
@@ -1190,6 +1206,17 @@ fn rt_sec_08_credentials_in_mcp_command_and_env(f: &Fixture) {
         ),
         (
             server("[server]", &format!("--token={tok}")),
+            "tools.mcp[0].env.LLM_MODE",
+        ),
+        (
+            server(
+                &format!("[git, \"https://x-access-token:{tok}@github.com\"]"),
+                "1",
+            ),
+            "tools.mcp[0].command[1]",
+        ),
+        (
+            server("[server]", &format!("a/{tok}")),
             "tools.mcp[0].env.LLM_MODE",
         ),
     ] {
@@ -2319,12 +2346,19 @@ fn rt_fs_19_an_incomplete_denylist_refuses_a_mount() {
     f.env.env_dirs.pop();
     twin_ok(&f, &body);
     f.env.env_dirs.clear();
-    // A scanned folder that can be entered but not listed.
-    let shut = f.home().join(".cache/shut");
-    std::fs::create_dir_all(&shut).unwrap();
-    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o111)).unwrap();
+    // A scanned folder that can be entered but not listed. Its mode is restored on drop, so the
+    // fixture can be removed after a failed assertion too.
+    struct Listable(std::path::PathBuf);
+    impl Drop for Listable {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let shut = Listable(f.home().join(".cache/shut"));
+    std::fs::create_dir_all(&shut.0).unwrap();
+    std::fs::set_permissions(&shut.0, std::fs::Permissions::from_mode(0o111)).unwrap();
     refused(&f, "could not be read for links out of protected folders");
-    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(shut);
     twin_ok(&f, &body);
 }
 

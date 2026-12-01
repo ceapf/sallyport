@@ -417,7 +417,9 @@ fn rt_sup_04_a_directory_above_a_trusted_binary_must_be_owned_by_root() {
     assert!(text.contains(SUP_DONE), "the inner run happened: {text}");
 }
 
-/// An executable `<dir>/bin/tool`, its folders not writable by group or others.
+/// An executable `<dir>/bin/tool`, its folders not writable by group or others. The folders
+/// above `<dir>` (the checkout's) must not be either: a checkout under a group-writable folder
+/// fails the host-side control loudly, never passes.
 fn sup_tool(dir: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");

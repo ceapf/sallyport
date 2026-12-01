@@ -163,8 +163,9 @@ struct Rule {
     /// matches whether or not the protected path currently exists.
     forms: Vec<PathBuf>,
     scope: Scope,
-    /// What the rule protects, said before the host in a refusal, so the 300-character cut of
-    /// a long message keeps it: the setting that names a binary (RT-FS-05).
+    /// What the rule protects, said first in a refusal (before the realpath and the reason), so
+    /// the 300-character cut of a long message keeps it: the setting that names a binary
+    /// (RT-FS-05).
     lead: Option<String>,
     /// User-facing description, e.g. `the home directory root` or `/home/u/.ssh`.
     label: String,
@@ -367,7 +368,7 @@ impl Denylist {
 }
 
 /// Why a path is refused: the rule's lead, if it has one, and the rest of the reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Refusal {
     /// Said first, before the host ([`Rule::lead`]).
     lead: Option<String>,
@@ -936,7 +937,10 @@ mod tests {
     }
 
     fn text(r: Refusal) -> String {
-        r.lead.map_or(r.why.clone(), |l| format!("{l}: {}", r.why))
+        match r.lead {
+            Some(l) => format!("{l}: {}", r.why),
+            None => r.why,
+        }
     }
 
     impl Says for Denylist {

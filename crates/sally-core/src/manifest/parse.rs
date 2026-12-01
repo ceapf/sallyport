@@ -81,7 +81,7 @@ pub fn parse(text: &str) -> Result<Manifest, Rejected> {
     let mut schema_path: Option<String> = None;
     let result = serde_saphyr::with_deserializer_from_str_with_options(text, options(), |de| {
         serde_path_to_error::deserialize::<_, Manifest>(de).map_err(|e| {
-            schema_path = Some(e.path().to_string());
+            schema_path = Some(shown_path(e.path()));
             e.into_inner()
         })
     });
@@ -91,14 +91,96 @@ pub fn parse(text: &str) -> Result<Manifest, Rejected> {
         } else {
             Code::Schema
         };
-        // serde_path_to_error prints the root as "." (or "?" when unknown); any deeper path is kept even for
-        // syntax errors (a duplicate key is more useful as `runtime.pids` than as nothing).
+        // An unknown segment is shown as "?"; any deeper path is kept even for syntax errors (a
+        // duplicate key is more useful as `runtime.pids` than as nothing).
         let path = schema_path
             .map(|p| p.trim_end_matches(".?").trim_end_matches('?').to_owned())
-            .filter(|p| !p.is_empty() && p != ".")
             .unwrap_or_default();
-        Rejected::single(path, code, e.to_string())
+        Rejected::single(path, code, said(&e))
     })
+}
+
+/// The path a schema error names, `a.b[0].c`, with a map key that is not a plain name (ASCII
+/// letters, digits, `_`, `-`) shown as `<key>`: a key the manifest gave that failed its check is
+/// never echoed (RT-SEC-08, #195). A plain key that looks like a token is masked by the
+/// diagnostic like any path segment.
+fn shown_path(p: &serde_path_to_error::Path) -> String {
+    use serde_path_to_error::Segment;
+    let plain = |k: &str| {
+        !k.is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    let mut out = String::new();
+    for s in p.iter() {
+        let name = match s {
+            Segment::Seq { index } => {
+                out.push_str(&format!("[{index}]"));
+                continue;
+            }
+            Segment::Map { key } if plain(key) => key.as_str(),
+            Segment::Enum { variant } if plain(variant) => variant.as_str(),
+            Segment::Map { .. } | Segment::Enum { .. } => "<key>",
+            Segment::Unknown => "?",
+        };
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(name);
+    }
+    out
+}
+
+/// What a diagnostic says of `e`, without any text of the manifest it carries (RT-SEC-08,
+/// #195): a value, a field or a key the schema refused is named by the path, and the message
+/// gives the reason and what the schema expected. A YAML-level error that carries no manifest
+/// text is shown whole; any other kind, one a later serde-saphyr adds included, by its class
+/// only. The location is kept.
+fn said(e: &serde_saphyr::Error) -> String {
+    use serde_saphyr::Error as E;
+    let what = match e {
+        E::SerdeInvalidType { expected, .. } => format!("wrong type, expected {expected}"),
+        E::SerdeInvalidValue { expected, .. } => format!("invalid value, expected {expected}"),
+        E::SerdeUnknownVariant { expected, .. } => {
+            format!("unknown value, expected one of {}", expected.join(", "))
+        }
+        E::SerdeUnknownField { expected, .. } => {
+            format!("unknown field, expected one of {}", expected.join(", "))
+        }
+        E::DuplicateMappingKey { .. } => "duplicate mapping key".to_owned(),
+        E::UnsupportedTag { .. } => "unsupported tag".to_owned(),
+        // No manifest text in these: the parser's own messages, limits and fixed names.
+        E::ExternalMessage { .. }
+        | E::Unexpected { .. }
+        | E::Eof { .. }
+        | E::MultipleDocuments { .. }
+        | E::MergeKeyNotAllowed { .. }
+        | E::MergeValueNotMapOrSeqOfMaps { .. }
+        | E::UnexpectedSequenceEnd { .. }
+        | E::UnexpectedMappingEnd { .. }
+        | E::UnexpectedContainerEndWhileSkippingNode { .. }
+        | E::UnexpectedContainerEndWhileReadingKeyNode { .. }
+        | E::ContainerEndMismatch { .. }
+        | E::InvalidUtf8Input
+        | E::UnknownAnchor { .. }
+        | E::AliasReplayCounterOverflow { .. }
+        | E::AliasReplayLimitExceeded { .. }
+        | E::AliasExpansionLimitExceeded { .. }
+        | E::AliasReplayStackDepthExceeded { .. }
+        | E::FoldedBlockScalarMustIndentContent { .. }
+        | E::IndentationError { .. }
+        | E::Budget { .. }
+        | E::InvalidScalar { .. }
+        | E::InvalidBooleanStrict { .. }
+        | E::SerdeMissingField { .. }
+        | E::NullIntoString { .. } => return e.to_string(),
+        _ if is_syntax_error(e) => "the YAML cannot be read here".to_owned(),
+        _ => "does not match the schema".to_owned(),
+    };
+    match e.location() {
+        Some(l) => format!("{what} at line {}, column {}", l.line(), l.column()),
+        None => what,
+    }
 }
 
 /// YAML-level and resource-budget failures. Everything else, including any variant a future
@@ -225,6 +307,81 @@ mod tests {
         assert_eq!(untyped("a: 1\n"), Ok(()), "control: one document");
         let e = untyped("a: 1\n---\nb: 2\n").expect_err("a second document");
         assert!(e.contains("budget breached: Documents"), "{e}");
+    }
+
+    /// RT-SEC-08: a schema or syntax error names the field by its path and says the reason and
+    /// what the schema expected, never the value, field or key the manifest gave (#195). A
+    /// map key that is not a plain name is `<key>` in the path; a plain one is kept.
+    #[test]
+    fn a_schema_error_names_the_field_and_the_reason_only() {
+        let header = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
+        let env = |entries: &str| {
+            format!("tools:\n  mcp:\n    - {{name: a, command: [x], env: {{{entries}}}}}\n")
+        };
+        let mode =
+            "filesystem:\n  mounts:\n    - {host: ~/a, guest: /workspace/a, mode: \"x y\"}\n";
+        for (body, path, starts) in [
+            (
+                "runtime:\n  cpus: {a: 1}\n".to_owned(),
+                "runtime.cpus",
+                "wrong type, expected ",
+            ),
+            // The parser's own structural message, which holds no manifest text.
+            (
+                "tools:\n  builtin: x\n".to_owned(),
+                "tools.builtin",
+                "expected sequence start at line ",
+            ),
+            (
+                "runtime:\n  memory: \"x y\"\n".to_owned(),
+                "runtime.memory",
+                "invalid value, expected ",
+            ),
+            (
+                mode.to_owned(),
+                "filesystem.mounts[0].mode",
+                "unknown value, expected one of ro, ",
+            ),
+            (
+                "\"x y\": 1\n".to_owned(),
+                "<key>",
+                "unknown field, expected one of apiVersion, ",
+            ),
+            (
+                env("\"x y\": [1]"),
+                "tools.mcp[0].env.<key>",
+                "expected string scalar",
+            ),
+            (
+                env("\"\": [1]"),
+                "tools.mcp[0].env.<key>",
+                "expected string scalar",
+            ),
+            (
+                env("Ab-9_c: [1]"),
+                "tools.mcp[0].env.Ab-9_c",
+                "expected string scalar",
+            ),
+            (
+                env("\"x y\": \"1\", \"x y\": \"2\""),
+                "tools.mcp[0].env",
+                "duplicate mapping key at line ",
+            ),
+            (
+                "description: !foo x\n".to_owned(),
+                "",
+                "unsupported tag at line ",
+            ),
+        ] {
+            let e = parse(&format!("{header}{body}")).expect_err(path);
+            let d = e.errors.first().expect("one error");
+            assert_eq!(d.path, path, "{body}: {d:?}");
+            assert!(d.message.starts_with(starts), "{body}: {d:?}");
+            assert!(
+                !d.message.contains("x y") && !d.message.contains("foo"),
+                "{d:?}"
+            );
+        }
     }
 
     /// RT-MAN-01's budgets, pinned. The event limit cannot answer first (a node gives at most

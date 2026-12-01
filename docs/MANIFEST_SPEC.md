@@ -408,8 +408,10 @@ Env names are split on `_` and refused when any segment (case-insensitive) is on
 `PASSPHRASE`, `PWD`, `PAT`, `CREDENTIAL`, `CREDENTIALS`, `CREDS`, `AUTH`, `BEARER`, `COOKIE`,
 `PRIVATE`, or ends with `TOKEN`/`KEY`/`SECRET`/`PASSWORD` (`ACCESSTOKEN`). A bare `PWD` is the
 working directory and is allowed; so are `AUTHOR_NAME` and `KEYBOARD_LAYOUT`. A value, or an
-MCP `command` element, with any word (split at whitespace, `,` and `=`) starting
-`ghp_`/`github_pat_`/`glpat-`/`sk-`/`xox`/`AKIA`/`ASIA`/`hf_` … is refused and never echoed.
+MCP `command` element, with any word (split at every character but ASCII letters, digits, `_` and
+`-`) starting `ghp_`/`github_pat_`/`glpat-`/`sk-`/`xox`/`AKIA`/`ASIA`/`hf_` … is refused and
+never echoed. The prefixes are short, so an ordinary word that starts with one is refused too;
+the error names the element.
 
 **Reserved variables** (MCP `env` and `expose_env`, case-insensitive) change how the workspace
 loads code, finds sockets or verifies TLS, and Sallyport sets the relevant ones itself: prefixes
@@ -489,8 +491,8 @@ environment (passwd entry only if `$HOME` is unset or relative).
     (`sandbox.runtime_path`, `sandbox.podman_path`): the folder of the path as written, then of
     each link's target in turn, at most 40 links, ending at the folder of the file it resolves
     to: the host runs it on every launch. Messages lead with the setting, so a cut message
-    keeps it ("sandbox.runtime_path: \"~/tools\" contains /home/u/tools/crun (the binary's
-    folder): …"). These folders are not read for links, and a folder that is `/`, a home or an
+    keeps it ("sandbox.runtime_path: contains /home/u/tools/crun (the binary's folder): …").
+    These folders are not read for links, and a folder that is `/`, a home or an
     ancestor of one is kept as a rule. `sallyd` takes them from the `config.toml` it read at
     start, the CLI from its own read of the same file. `sallyd` also holds, from its start until
     it restarts, the folder of the file it resolved and runs and the real form of each folder of
@@ -644,7 +646,8 @@ All errors are reported at once. Diagnostics are single-line (control characters
 spaces); a diagnostic's path and its message are each at most 300 characters, the cut marker
 included (a cut one ends in `...`). Text from the manifest that fails its own check is never
 echoed: the path names the field (an MCP `env` key that is not a valid name by its place among
-the keys, in name order) and the message gives the reason. Paths the filesystem gives (a mount's
+the keys, in name order; in a schema error, a map key that is not a plain name as `<key>`) and
+the message gives the reason, with what the schema expected. Paths the filesystem gives (a mount's
 realpath, a denylist rule's folder) are shown whole. As a second line, token-looking values (20
 or more characters with a digit and no space, slash or backslash) are masked before the cut: in
 the message when it quotes them (in `"…"` or backticks), in the path as any dot-separated

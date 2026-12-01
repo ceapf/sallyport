@@ -317,10 +317,12 @@ const SECRET_VALUE_PREFIXES: [&str; 12] = [
     "ASIA",
     "hf_",
 ];
-/// Any word, split at whitespace, `,` and `=` (`--token=<value>`), starts with a known credential
-/// prefix.
+/// Any word, split at every character but ASCII letters, digits, `_` and `-` (so `--token=<value>`,
+/// `user:<value>@host`, `a/<value>` and a quoted JSON value are words too), starts with a known
+/// credential prefix. The prefixes are short, so an ordinary word that starts with one (`sk-`,
+/// `xox`) is refused too: a refusal names the element, and the user can grant it as a secret.
 fn looks_like_credential(s: &str) -> bool {
-    s.split(|c: char| c.is_whitespace() || c == ',' || c == '=')
+    s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .any(|w| SECRET_VALUE_PREFIXES.iter().any(|p| w.starts_with(p)))
 }
 
