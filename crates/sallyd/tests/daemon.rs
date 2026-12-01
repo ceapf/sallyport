@@ -1216,6 +1216,76 @@ fn a_configured_user_owned_podman_runs_and_the_daemon_says_so() {
     assert!(warn.contains("why=\"not owned by root\""), "{warn}");
 }
 
+/// RT-FS-05 through the running daemon: `sandbox.runtime_path` names a link
+/// `~/tools/crun/crun` to a user-owned runtime `~/build/out/crun-1` (a script that runs the test
+/// runtime). `sessions.create` of a manifest mounting `~/build/out` is refused
+/// `manifest-invalid`, its error `denylisted` naming the setting; a sibling folder passes
+/// validation (the manifest names no image, so it is refused `no-default-image` and nothing
+/// launches). The link is then repointed to `~/build2/crun-2` while `sallyd` runs, and
+/// `~/build/out`, which holds the file it runs, is still refused. Fails if `serve` builds its
+/// facts from a default config (no rule names the setting), or does not hold the binaries it
+/// resolved at start (the mount loads after the repoint).
+#[test]
+fn rt_fs_05_the_daemon_refuses_a_mount_of_the_folder_of_the_runtime_it_runs() {
+    let env = Env::new();
+    let home = env.root.join("home");
+    for d in ["tools/crun", "build/out", "build2", "elsewhere"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    for d in ["", "tools", "tools/crun", "build", "build/out", "build2"] {
+        std::fs::set_permissions(home.join(d), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let real = test_runtime();
+    assert!(!real.display().to_string().contains('\''), "single-quoted");
+    let script = format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.display());
+    for f in ["build/out/crun-1", "build2/crun-2"] {
+        std::fs::write(home.join(f), &script).unwrap();
+        std::fs::set_permissions(home.join(f), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let link = home.join("tools/crun/crun");
+    std::os::unix::fs::symlink(home.join("build/out/crun-1"), &link).unwrap();
+    sally_core::config::check_runtime_binary(&link).unwrap();
+    std::fs::write(
+        env.root.join("config/sallyport/config.toml"),
+        format!("[sandbox]\nruntime_path = \"{}\"\n", link.display()),
+    )
+    .unwrap();
+    let mut d = env.start();
+    let mut c = sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
+    let mut create = |host: &str| {
+        let manifest = format!(
+            "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\nfilesystem:\n  \
+             mounts:\n    - {{host: \"{host}\", guest: /workspace/x, mode: rw}}\n"
+        );
+        c.call("sessions.create", serde_json::json!({"manifest": manifest}))
+    };
+    let denylisted = |r: &Result<serde_json::Value, sally_cli::client::Error>| {
+        matches!(r, Err(sally_cli::client::Error::Refused(d))
+            if d.reason == "manifest-invalid"
+                && d.errors.iter().any(|e| e.contains("denylisted")
+                    && e.contains("sandbox.runtime_path")))
+    };
+    let r = create("~/build/out");
+    assert!(denylisted(&r), "the runtime's folder: {r:?}");
+    let sibling = create("~/elsewhere");
+    assert!(
+        matches!(&sibling, Err(sally_cli::client::Error::Refused(d)) if d.reason == "no-default-image"),
+        "the sibling passes validation: {sibling:?}"
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(home.join("build2/crun-2"), &link).unwrap();
+    let r = create("~/build/out");
+    assert!(denylisted(&r), "after the repoint: {r:?}");
+    drop(c);
+    terminate(&mut d);
+    let out = d.finish();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The test image, loaded into `env`'s private podman store (the one `sallyd` uses there), as
 /// `localhost/<name>@sha256:…` with the digest that store gives it.
 fn load_test_image(env: &Env) -> String {
