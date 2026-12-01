@@ -1,6 +1,7 @@
 //! The harness and inference launches through the one launch path (#123):
 //! the refusals before anything is made, the harness's claim on its session,
-//! the image check of every role, and what `stop_role` removes and keeps. The per-role
+//! the image check of every role, and what `stop_role` removes and keeps; RT-FS-26's
+//! socket-directory, model-blob and workspace host re-check legs. The per-role
 //! RT-SUP-04 tests (private `HOME`, empty mounts file, verifier) are in `tests/oci.rs`.
 //!
 //! The fixture is `common::container`; these tests never skip.
@@ -9,10 +10,11 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use sallyd::sandbox::{ImageRef, LaunchError};
+use sallyd::sandbox::{ImageRef, InstancePaths, LaunchError};
 
 mod common;
 use common::container::*;
+use common::{mount, mounts};
 
 /// A digest-pinned image that is not in local storage.
 fn absent_image() -> ImageRef {
@@ -23,7 +25,8 @@ fn absent_image() -> ImageRef {
     .unwrap()
 }
 
-/// A podman wrapper that appends each call's argv to `<at>/argv`, then runs the real podman.
+/// A podman wrapper that appends each call's argv to `<at>/argv` and its verb to `<at>/verbs`,
+/// then runs the real podman.
 /// Armed (`<at>/when` holds `create` or `init`, `<at>/sock` a path), it swaps that path once:
 /// a directory for a new empty one, a file for a copy of itself (same bytes, another inode).
 /// The swap happens after a successful `create`, or before `init` runs (after the host
@@ -38,6 +41,7 @@ fn logging_podman(at: &Path, real: &Path) -> PathBuf {
              if [ -n \"$skip\" ]; then skip=; continue; fi\n\
              case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
              done\n\
+             printf '%s\\n' \"$v\" >>'{at}/verbs'\n\
              when=$(cat '{at}/when' 2>/dev/null); sock=$(cat '{at}/sock' 2>/dev/null)\n\
              case \"$*\" in *sp-probe-*) when= ;; esac\n\
              swap() {{ rm -f '{at}/when'; mv \"$sock\" \"$sock.old\" && \
@@ -68,6 +72,28 @@ fn scratch(tag: &str) -> (PathBuf, RemoveOnDrop) {
 
 fn logged(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("argv")).unwrap_or_default()
+}
+
+/// The verbs [`logging_podman`] has seen, one per podman call, in order.
+fn verbs(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("verbs"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Runs `launch` and returns the verbs of the podman calls it made: a control shows its launch
+/// went through the wrapper by a `start` among them, a refusal that nothing started by none.
+async fn calls<T>(dir: &Path, launch: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
+    let from = verbs(dir).len();
+    let out = launch.await;
+    (out, verbs(dir).split_off(from))
+}
+
+/// Whether `seen` holds a podman `start`.
+fn started(seen: &[String]) -> bool {
+    seen.iter().any(|v| v == "start")
 }
 
 /// The last entry: its event and args, and whether it named a session.
@@ -110,7 +136,7 @@ fn a_harness_outside_a_live_session_or_without_an_image_is_refused_first() {
     });
 }
 
-/// Security and Rust reviews H1/M1: a stop whose entry failed hands the handle back, the
+/// A stop whose entry failed hands the handle back, the
 /// container already gone and the claim freed; a retry after the session's next harness
 /// launched writes the entry and never touches that harness (removal is by id, once).
 #[test]
@@ -148,26 +174,38 @@ fn a_retried_harness_stop_never_touches_the_next_harness() {
     });
 }
 
-/// Security review M2 (B4 for the harness and inference): the socket directory swapped after
-/// `create` is caught by the host re-check (`mount-changed`), swapped after that re-check but
-/// before `init` by the in-container check (`sandbox.mount_mismatch`). Each refusal frees the
-/// harness claim, and so does a directory check that fails (Rust review M3): the harness
-/// launches afterwards.
+/// RT-FS-26, the socket-directory legs (harness and inference): the socket directory swapped
+/// after `create` is caught by the host re-check (`mount-changed`), swapped after that re-check
+/// but before `init` by the in-container check (`sandbox.mount_mismatch`). Each refusal frees
+/// the harness claim, and so does a directory check that fails: the harness launches
+/// afterwards. Each refused case started nothing. Controls, first: through the same podman
+/// wrapper with nothing armed, the harness launches and the inference instance launches, each
+/// started through the wrapper. The inference leg changes at the inference stage, where the
+/// socket directory's design may move.
 #[test]
-fn a_swapped_socket_directory_is_refused_for_the_harness_and_inference() {
+fn rt_fs_26_a_swapped_socket_directory_is_refused_for_the_harness_and_inference() {
     let (dir, _cleanup) = scratch("swap");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
         let v = x.f.load("");
         let ws = x.launch(&v, "swap").await.unwrap();
         let sock = ws.paths().harness_sockets();
+        let (h, seen) = calls(&dir, x.launcher.launch_harness(x.harness(&v, "swap"))).await;
+        let h = h.expect("control: the harness launch with nothing swapped succeeds");
+        assert!(started(&seen), "control: through the wrapper: {seen:?}");
+        x.launcher.stop_role(h).await.unwrap();
+        let ictl = x.inference(x.model(), "swap-ictl");
+        let (i, seen) = calls(&dir, x.launcher.launch_inference(ictl)).await;
+        let i = i.expect("control: the inference launch with nothing swapped succeeds");
+        assert!(started(&seen), "control: through the wrapper: {seen:?}");
+        x.launcher.stop_role(i).await.unwrap();
         let cases = [
             ("create", "sandbox.refuse", "mount-changed"),
             ("init", "sandbox.mount_mismatch", "mount-mismatch"),
         ];
         for (when, event, reason) in cases {
             arm(&dir, when, &sock);
-            let e = x.launcher.launch_harness(x.harness(&v, "swap")).await;
+            let (e, seen) = calls(&dir, x.launcher.launch_harness(x.harness(&v, "swap"))).await;
             let (got, args, _) = last(&x);
             assert_eq!(
                 (got.as_str(), &args["reason"]),
@@ -175,6 +213,8 @@ fn a_swapped_socket_directory_is_refused_for_the_harness_and_inference() {
                 "{e:?}"
             );
             assert_eq!(args["role"], "harness");
+            assert!(!std::fs::exists(dir.join("when")).unwrap(), "not swapped");
+            assert!(!started(&seen), "{seen:?}");
             assert!(!exists(&format!("sp-h-{}", ws.paths().id().as_str())));
         }
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o750)).unwrap();
@@ -190,11 +230,10 @@ fn a_swapped_socket_directory_is_refused_for_the_harness_and_inference() {
         x.stop(ws).await;
         for (n, (when, event, reason)) in cases.into_iter().enumerate() {
             let tag = format!("swap-i{n}");
-            arm(&dir, when, x.instance_paths(&tag).socket_dir());
-            let e = x
-                .launcher
-                .launch_inference(x.inference(x.model(), &tag))
-                .await;
+            let p = x.instance_paths(&tag);
+            arm(&dir, when, p.socket_dir());
+            let req = x.inference(x.model(), &tag);
+            let (e, seen) = calls(&dir, x.launcher.launch_inference(req)).await;
             let (got, args, _) = last(&x);
             assert_eq!(
                 (got.as_str(), &args["reason"]),
@@ -202,12 +241,65 @@ fn a_swapped_socket_directory_is_refused_for_the_harness_and_inference() {
                 "{e:?}"
             );
             assert_eq!(args["role"], "inference");
-            assert!(!x.instance_paths(&tag).data_dir().exists());
+            assert!(!std::fs::exists(dir.join("when")).unwrap(), "not swapped");
+            assert_gone(&p, &seen);
         }
     });
 }
 
-/// Re-review L3: a stop whose entry was written but whose removal failed hands the handle back
+/// RT-FS-26, the workspace's host re-check leg: a granted directory, `rw` and `staged`, replaced
+/// by a new directory after `create` is caught by the host re-check (`mount-changed`) before
+/// `init`. For the `staged` root it is the only launch-time check: an overlay lower layer
+/// cannot be compared inside the container. Each refused case started nothing, and the
+/// session's container and directories are gone. (The swap during `init` is
+/// `rt_fs_26_a_mount_swapped_during_init_is_a_mismatch` in `tests/launch.rs`.) Controls, first
+/// for each mode: through the same podman wrapper with nothing armed, the same mount launches,
+/// started through the wrapper.
+#[test]
+fn rt_fs_26_a_workspace_mount_swapped_after_create_is_refused_by_the_host_recheck() {
+    let (dir, _cleanup) = scratch("ws-swap");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        for (host, mode) in [("code/myproject", "rw"), ("code/other", "staged")] {
+            let granted = x.f.root.join("home").join(host);
+            let v = x.f.load(&mounts(&[mount(
+                &format!("~/{host}"),
+                "/workspace/p",
+                mode,
+            )]));
+            let (ok, seen) = calls(&dir, x.launch(&v, &format!("ws-{mode}-ctl"))).await;
+            let ok = ok.expect("control: the same launch with nothing swapped succeeds");
+            assert!(started(&seen), "control: through the wrapper: {seen:?}");
+            x.stop(ok).await;
+            let tag = format!("ws-{mode}");
+            arm(&dir, "create", &granted);
+            let (e, seen) = calls(&dir, x.launch(&v, &tag)).await;
+            let (got, args, _) = last(&x);
+            assert_eq!(
+                (got.as_str(), &args["reason"]),
+                ("sandbox.refuse", &"mount-changed".into()),
+                "{mode}: {:?}",
+                e.err()
+            );
+            assert!(!std::fs::exists(dir.join("when")).unwrap(), "not swapped");
+            assert!(!started(&seen), "{mode}: {seen:?}");
+            let paths = x.paths(&tag);
+            assert!(!exists(&format!("sp-ws-{}", paths.id().as_str())));
+            assert!(!paths.data_root().exists() && !paths.socket_root().exists());
+        }
+    });
+}
+
+/// A refused inference launch started nothing, and its container and both of its directories
+/// are gone.
+#[track_caller]
+fn assert_gone(p: &InstancePaths, seen: &[String]) {
+    assert!(!started(seen), "{seen:?}");
+    assert!(!exists(&format!("sp-infer-{}", p.id().as_str())));
+    assert!(!p.socket_dir().exists() && !p.data_dir().exists());
+}
+
+/// A stop whose entry was written but whose removal failed hands the handle back
 /// with the container and the claim kept; the retry removes it without a second
 /// `sandbox.stop`.
 #[test]
@@ -243,15 +335,22 @@ fn a_retried_stop_after_a_failed_removal_writes_one_entry() {
     });
 }
 
-/// Re-review M1 (SI-6, B4 for the model): the model blob replaced by a copy of itself (same
+/// RT-FS-26, the model-blob leg (SI-6): the model blob replaced by a copy of itself (same
 /// bytes, another inode) after `create` is caught by the host re-check (`mount-changed`), and
 /// after that re-check but before `init` by the in-container check (`sandbox.mount_mismatch`).
-/// Either way the instance's directories are gone.
+/// Either way nothing started, and the instance's container and directories are gone.
+/// Control, first: through the same podman wrapper with nothing armed, inference serving a
+/// freshly pinned blob launches, started through the wrapper.
 #[test]
-fn a_swapped_model_blob_is_refused_for_inference() {
+fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
     let (dir, _cleanup) = scratch("blob");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        let ctl = x.inference(x.model(), "blob-ctl");
+        let (i, seen) = calls(&dir, x.launcher.launch_inference(ctl)).await;
+        let i = i.expect("control: the inference launch with nothing swapped succeeds");
+        assert!(started(&seen), "control: through the wrapper: {seen:?}");
+        x.launcher.stop_role(i).await.unwrap();
         let cases = [
             ("create", "sandbox.refuse", "mount-changed"),
             ("init", "sandbox.mount_mismatch", "mount-mismatch"),
@@ -261,7 +360,8 @@ fn a_swapped_model_blob_is_refused_for_inference() {
             // Pinned anew each time: the previous case left the copy in place.
             let model = x.model();
             arm(&dir, when, model.path());
-            let e = x.launcher.launch_inference(x.inference(model, &tag)).await;
+            let req = x.inference(model, &tag);
+            let (e, seen) = calls(&dir, x.launcher.launch_inference(req)).await;
             let (got, args, _) = last(&x);
             assert_eq!(
                 (got.as_str(), &args["reason"]),
@@ -270,7 +370,7 @@ fn a_swapped_model_blob_is_refused_for_inference() {
             );
             assert_eq!(args["role"], "inference");
             assert!(!std::fs::exists(dir.join("when")).unwrap(), "not swapped");
-            assert!(!x.instance_paths(&tag).data_dir().exists());
+            assert_gone(&x.instance_paths(&tag), &seen);
         }
     });
 }
@@ -443,7 +543,7 @@ fn an_absent_image_is_refused_for_every_role_before_anything_is_made() {
         assert_eq!(last(&x).1["reason"], "digest-mismatch");
         assert_eq!(last(&x).1["role"], "harness");
         assert_eq!(creates(), before);
-        // The refusal freed the claim (Rust review M3): the harness launches with its image.
+        // The refusal freed the claim: the harness launches with its image.
         let ok = x
             .launcher
             .launch_harness(x.harness(&v, "absent-h"))

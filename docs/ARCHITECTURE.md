@@ -405,7 +405,7 @@ and the claims are held until `sallyd` exits.
    and step 7's pin check. Then `podman create`, its image id compared with the probe's; then
    every pin is re-checked on the host (`LaunchScan::recheck_host`), then `podman init`. The
    runtime builds the mounts but starts nothing.
-7. **Post-init mount check** (B4). From the host, under `/proc/<init-pid>/root` with
+7. **Post-init mount check** (RT-FS-26). From the host, under `/proc/<init-pid>/root` with
    `RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS`, every bind-mounted pin (mount roots, the `.git`
    parent self-binds, `.git` pointer files) must show its pinned `st_dev:st_ino`. On a mismatch
    the container is removed and `sandbox.mount_mismatch` is audited. Overlay lower layers report
