@@ -288,8 +288,10 @@ OCI config verifier compares each container's `linux.seccomp` with the embedded 
 content before `start` (`sandbox::oci` `the_cgroup_path_seccomp_and_masked_paths_are_checked`;
 RT-SUP-04). In a container, three probes meet the filter: RT-FS-07 (`mknod`, `ENOSYS`), RT-FS-17
 (`unshare`, `clone` with namespace flags, `clone3`) and RT-NET-12 (`socket` and `socketpair`
-families outside the role's list, with `AF_UNIX` pairs made as its analogue control). The other
-removals are checked in the JSON only, by no system call in a container. RT-FS-09 tests the
+families outside the role's list, with `AF_UNIX` pairs made as its analogue control). RT-FS-24
+calls one system call per other removed class from each role (`mount`, `ptrace`, `bpf`,
+`io_uring_setup`, `keyctl`, `userfaultfd`, `open_by_handle_at`) and checks each answers as the
+role's profile says (`ENOSYS`, or `EPERM` for the explicit rules). RT-FS-09 tests the
 masked and read-only `/proc` and `/sys` paths, not the profile.
 
 ### 3.5 Launch (normative, Task 6b)
@@ -464,14 +466,16 @@ refusal audits the real role.
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to
 the host disk through its `rw` mounts and through the upper directories of its `staged` mounts
 and of its `.git` overlays; the broker's file tools write to the host folder of its `brokered`
-mounts on its behalf. Each session whose sandbox can do any of these gets the floor task; a
-session with stage areas (`staged` mounts or `.git` overlays) also gets the stage task
-(`watchdog.rs`):
+mounts on its behalf, and every session's entries grow the audit log. Every workspace session
+gets the floor task; a session with stage areas (`staged` mounts or `.git` overlays) also gets
+the stage task (`watchdog.rs`):
 
 - **Free-space floor** (the hard, race-free guarantee; `disk.rs`).
   - It watches every filesystem the sandbox can write to: the state filesystem, when the session
     has staged mounts or `.git` overlays, and the filesystem of each `rw` and each `brokered`
-    mount root. Each is held by an `O_PATH` fd.
+    mount root; and the audit log's directory, last, once per device (label `audit` on its own
+    device). Each is held by an `O_PATH` fd. One reading is taken per device, at the first
+    watched directory on it.
   - The broker is a writer outside the container, which the kill does not reach, so each file
     tool write is first held to the same floor on the filesystem its parent directory is on, and
     is refused `disk-floor` below it (`tools::fs::write`). This is the watchdog's own predicate,
@@ -481,8 +485,9 @@ session with stage areas (`staged` mounts or `.git` overlays) also gets the stag
     the floor, `max(4 GiB, 5 %)` by default, the session is killed. The audit reason is
     `disk-floor`, with the filesystem, the free bytes and the floor.
   - A `statfs` that fails or takes over 5 s fails closed.
-  - A launch is refused (`disk-floor`) unless every watched filesystem has the floor free, plus
-    `runtime.stage_size` on the state filesystem.
+  - A launch is refused (`disk-floor`) unless every watched filesystem, the audit log's
+    included, has the floor free, plus `runtime.stage_size` on the state filesystem. A missing
+    audit directory refuses the launch.
   - It reads the filesystem's own accounting, so renames, open unlinked files and `O_TMPFILE`s
     all count.
   - It never waits for a walk, the walk permit or the exec gate.
@@ -600,13 +605,23 @@ or not one of its candidates) runs, and a warning line says why. The setting com
 `config.toml` under `$XDG_CONFIG_HOME/sallyport/`, which is `sallyd`'s own configuration and a
 trusted input. Whoever sets `sallyd`'s environment can still pick a podman that way; the
 warning line is how that shows.
+After the version probes, `sallyd` reads the graph root and run root that hermetic podman
+reports, through the same bounded podman command function, and parses them strictly; a failed
+read stops startup, and the `podman resolved` line gains `graph_root` and `run_root`. Both join
+the daemon's mount denylist (the CLI keeps the two defaults). Unless the graph root lies strictly
+inside podman's `XDG_DATA_HOME` and the run root strictly inside its `XDG_RUNTIME_DIR` (resolved,
+compared by components), `sallyd` runs with an error line and every launch is refused
+`storage-root` (RT-SUP-06). The OCI verifier holds each container's directories to exactly those
+roots (field `storage`). Other image stores a configuration can name, and the volume path,
+are not read (#369).
 Every podman command is killed after 120 s. A successful command's stdout over its caller's
 bound (64 KiB unless the caller sets one) is refused, never cut (#173); a failed command's
 stderr is held whole up to 64 KiB or withheld whole.
 
 **Consequences.**
-- A user whose image store is configured through `~/.config/containers/storage.conf` (a
-  non-default `graphroot`) must move it to the default location. `sally doctor` will report it.
+- Hermetic podman does not read the user's `~/.config/containers/storage.conf` (its
+  `XDG_CONFIG_HOME` is private). A graph root outside podman's data home refuses every launch
+  `storage-root`, and `sallyd` says so in an error line at start.
 - On Podman 4.9.3, a `staged` mount over a folder with another filesystem mounted inside it
   cannot launch: the runtime refuses the overlay in the keep-id user namespace (`EINVAL`, probed
   in Task 6b). The launch fails closed after `init`, and nothing runs.
@@ -689,8 +704,13 @@ request is `-32000` with `data`
   (the store's error, never its text), not as a missing name. A launch refusal is told the launcher's reason and the very detail its
   `sandbox.refuse` holds (e.g. `no-default-image`, `digest-mismatch`); a launch refusal whose
   `sandbox.refuse` could not be written gets no reply. A launch whose task ended without a
-  result is `start-failed` with its own `session.refuse` naming the session
-  (TODO(#113): what such a task leaves behind). Any other start failure is `shutting-down` or
+  result (a panic, or the task dropped) is `launch-lost`, with two entries carrying the same
+  reason: its own `session.refuse` naming the session, in the control log before the reply,
+  with the error's fixed text; and the launcher's `sandbox.refuse` in the session's log, after
+  the cleanup's first try, whose detail is the panic message (masked before any cut) or a fixed
+  literal. The launch's guard hands the container, the directories, the claim and the forms to
+  that cleanup, which releases the forms of a launch that ends before its handle exists. Any
+  other start failure is `shutting-down` or
   `start-failed` with its own `session.refuse`. A start whose `manifest.acknowledged_risk` or
   `manifest.warn` entry could not be written, or whose writing task failed, launches nothing;
   its `session.refuse` (`start-failed`) carries the session's `id` and, in `detail`, the entry
@@ -1146,7 +1166,8 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
 - `request`: a client asked.
 - `timeout`: `runtime.timeout`; `session.timeout` is audited first.
 - `crash`: a session task panicked, including a panic anywhere in a tool call, its prepare and
-  gate half included; the oplog line comes first, then `session.crash`.
+  gate half included, and a panic in a tool call's blocking section; the oplog line comes first,
+  then `session.crash`.
 - `shutdown`: SIGTERM, SIGINT, SIGHUP or SIGQUIT (handlers installed before startup work, so a
   signal during it is handled once `control.sock` is bound); `control.sock` is closed first,
   then every session stops at once. A second signal meanwhile exits non-zero at once.
@@ -1165,9 +1186,9 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   `session.crash`, the entries `Desk::stop` awaits before the drain deadline starts: its own
   `approval.withdraw` entries and, for a decision in flight, that decision's `approval.decide`
   entries and withdraws (up to twice `max_pending` for a `deny_all_session`), `sandbox.stop`,
-  `session.resource_limit`), `wait_out` while operations are in flight, and a file-system call blocked in a stage walk or `statvfs`. A session whose launch tail or stop
-  meets one of them, or podman hanging past the budget, may instead end `exited`, by the
-  backstop (fail closed).
+  `session.resource_limit`), `wait_out` while operations are in flight, and a file-system call
+  blocked in a stage walk or `statvfs`. A session whose launch tail or stop meets one of them,
+  or podman hanging past the budget, may instead end `exited`, by the backstop (fail closed).
 - `disconnect`: the control connection that created a session with `lifetime: "connection"`
   ended (§4.1).
 
@@ -1242,10 +1263,25 @@ down meanwhile, the container outlives it with no watchdog until the next start'
 (TODO(#96)). Either way conmon's backstop ends it `runtime.timeout` + 300 s after its
 `podman init` (#92): a bound from `init`, not from the stop. A container that cannot be
 confirmed gone, whether its session started or not, also leaves the session listed as
-stop-failed. It keeps its claims and its disk watchdog until a later stop succeeds. At
-shutdown, which stops every session at once, it makes `sallyd` exit non-zero. A launch that
-failed was never registered as a session (a harness launch's session was, but not the harness),
-so nothing lists it stop-failed and no disk watchdog watches its container. Its cleanup is
+stop-failed. It keeps its claims and its disk watchdog until a later stop succeeds. A stop that
+cannot confirm its container gone writes one `sandbox.stop_failed` (writers: the supervisor, a
+discard, and both loops that stop a container nobody holds: a launch nobody received, a dropped
+handle), and only while the strict existence probe answers present or unknown, never absent;
+`sandbox.stop` is written once per stop, when it is confirmed (RT-AUD-03). The supervisor then
+retries by itself, with no request, pausing 2 s, then longer up to 60 s, the last pause
+repeating; the loops for containers nobody holds pause the same way. Attempts are never
+capped. Their oplog warnings are bounded: a stop's failed attempts, counted over all its
+rounds, are logged up to the tenth, then only at each doubling of the count (20, 40, 80 and so
+on), each line carrying the count so far; a supervisor round writes its line only with a logged
+attempt, and the loops log "container stop failed" under the same rule. A started container
+always has an owner: a launch result sent but never received, or a handle dropped without a
+confirmed stop, is stopped by a launcher task until it is confirmed gone, its claims and slot
+held meanwhile (RT-AG-08b). At shutdown, which stops every session at once, it makes `sallyd`
+exit non-zero; the shutdown error (from
+`Launcher::unconfirmed_containers`) names the sessions, the failed launches and the launches
+nobody holds whose containers are not confirmed gone. A launch that failed was never registered
+as a session (a harness launch's session was, but not the harness), so nothing lists it
+stop-failed and no disk watchdog watches its container. Its cleanup is
 retried in its own task, backed off and capped (ten tries): the launch's claims are released when
 the cleanup finishes. After `sandbox.cleanup_abandoned` a workspace launch's claims are held until
 `sallyd` exits, so no periodic sweep takes its container; a harness launch's claim goes when its
@@ -1332,7 +1368,8 @@ sallyport/
   V14 reports its provenance. The distro crun 1.14.1 is never used.
 - **Podman invocation**: shell out to the `podman` binary with `tokio::process::Command` and an
   argv built by the pure functions `sallyd::sandbox::{workspace,harness,inference}_argv` (§3.2)
-  that are unit-tested by snapshot (RT-SUP-01 also asserts digest pinning on it). No REST API in v1.
+  that are unit-tested by snapshot (RT-SUP-01 also asserts that no builder's argv carries a
+  forbidden flag; an unpinned image is refused at validation, RT-MAN-02). No REST API in v1.
 - **Unix socket bidirectionality with `--userns=keep-id`**: host UID == container UID, so
   `llama-server` can create `infer.sock` in a bind-mounted dir and `sallyd` can connect, and vice
   versa for `agent.sock`. Verify in M1 (V5).
@@ -1572,8 +1609,8 @@ sallyport/
   `egress.close` of a fetch may land after the call's `tool.result`. Production wires it in
   `session::Registry::agent` through `Running::fetch_connector` (#103), with the proxy's own
   `network.max_*_bytes` caps; the launcher keeps the handle and its shutdown.
-- **Interception** (Task 9a-2, `egress::server::intercept`, `egress::rewrite`; lane decisions
-  2–6). Only grant hosts are intercepted, on every allowed port: a grant host
+- **Interception** (Task 9a-2, `egress::server::intercept`, `egress::rewrite`; design
+  decisions 2–6). Only grant hosts are intercepted, on every allowed port: a grant host
   reached on 8443, say, gets its credential injected and its responses redacted exactly as on
   443, and an upstream there that does not speak TLS fails `upstream-tls-failed` (from the
   Checkpoint 4 review, #75; pinned by `intercept_inject_tests.rs`). Order:
@@ -1737,10 +1774,10 @@ sallyport/
     `sandbox.launch`.
   - `session.refuse` (actor `sallyd`, decision `refuse`): `{method, id?, reason, detail?,
     error?, client}`; reasons `unknown-session`, `listing-failed`, `shutting-down`,
-    `start-failed`, `stop-failed`. A `start-failed` carries `id` when an audit append of the
-    start (a manifest entry or `session.start`), or that append's task, failed, and after a
-    launch task that was lost; not yet for a failed `agent.sock` bind or a container
-    that exited early (#259).
+    `start-failed`, `launch-lost`, `stop-failed`. A `start-failed` carries `id` when an audit
+    append of the start (a manifest entry or `session.start`), or that append's task, failed;
+    not yet for a failed `agent.sock` bind or a container that exited early (#259). A
+    `launch-lost` (a launch task that was lost) carries `id`.
   - `rpc.cancel` (actor `harness`): `{id}`, only for a cancel that matches an in-flight call,
     before its reply is suppressed.
   - `llm.request` (actor `harness`, decision `allow`): `{path}` for `/v1/models`; for a chat
@@ -1818,15 +1855,15 @@ sallyport/
     denied `withdrawn` whatever the decision (no ticket); once the decision has settled the call,
     in the lock section just before it answers, nothing is kept for the call and a later
     withdraw writes nothing, even one that lands before the answer is delivered (a cancel never
-    drops a running
-    call). The session's stop withdraws every pending
-    prompt, and every decision in flight as above, before its `session.stop`, and from then on no
-    call queues (`approval.deny session-stopping`). A wait dropped by teardown leaves the queue at once with no entry; since
-    the stop withdraws first, that is only a crash's path. Only live calls (begun, not yet ended)
-    keep a withdraw, so the harness cannot grow that state. Decisions of a session run one at
-    a time; one that has taken its prompt finishes in its own task, so a dropped caller loses no
-    entry. A `deny_all_session` latches first, then writes its entry and denies every other
-    shown prompt (maintainer's Task 11 audit): if that write fails, the latch stays and the
+    drops a running call). The session's stop withdraws every pending prompt, and every decision
+    in flight as above, before its `session.stop`, and from then on no call queues
+    (`approval.deny session-stopping`). A wait dropped by teardown leaves the queue at once with
+    no entry; since the stop withdraws first, that is only a crash's path. Only live calls
+    (begun, not yet ended) keep a withdraw, so the harness cannot grow that state. Decisions of
+    a session run one at a time; one that has taken its prompt finishes in its own task, so a
+    dropped caller loses no entry. A `deny_all_session` latches first, then writes its entry
+    and denies every other shown prompt (maintainer's Task 11 audit): if that write fails, the
+    latch stays and the
     client is told `audit-failed`. A panic under the queue's
     lock latches the session. A panic anywhere in a call, its prepare and gate half included,
     is reported as a session crash (`session.crash`) and the session is taken down, as for any
@@ -1954,8 +1991,9 @@ sallyport/
   The audit log and the operational log redact every live session's forms (#85,
   `sallyd::session::secrets`). A session's forms enter both redactors when its
   egress has loaded them, before `net.sock` is bound or a container exists. They leave after
-  the session's last entry: `sandbox.refuse` for a refused launch, `session.closed` (§5.4) for
-  a session. A value two live sessions share stays redacted until both have left. A stored
+  the session's last entry: `sandbox.refuse` for a refused launch (for one whose cleanup was
+  retried, `sandbox.cleaned` or `sandbox.cleanup_abandoned`), `session.closed` (§5.4) for a
+  session. A value two live sessions share stays redacted until both have left. A stored
   value no live session is granted is in neither redactor (by design): keeping every stored value
   resident would need a second store loader. Revisit this if any new path lets a store value
   reach a sandbox other than the user's own mount or an upstream echo. The egress
@@ -1963,9 +2001,9 @@ sallyport/
   patterns to each of its entries, read from its `Redaction` (the patterns the egress builders
   attach), for the writer's one pass (`SessionRedacted`). So an egress entry that
   lands after the release (§5.4: an aborted or detached append, #156, #72) is redacted exactly
-  as a live session's entry is: forms only. Residual: a launch or start task that
-  panics after registering never releases its forms, so they stay redacted, and in memory,
-  until `sallyd` exits (TODO(#113)).
+  as a live session's entry is: forms only. A launch task that ends before its handle exists
+  has its forms released by the cleanup its guard hands it to. Residual, by design: the forms of
+  a launch handle dropped without a stop stay redacted, and in memory, until `sallyd` exits.
 - **Tauri bridge**: Rust side exposes one command `rpc(method: String, params: Value)` that
   forwards to `control.sock` **only** for methods in a compile-time allowlist (no
   `secrets.list` of values exists anyway). Capabilities file grants `core:default` only.
