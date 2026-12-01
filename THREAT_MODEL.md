@@ -459,9 +459,9 @@ G5 Get a denied action executed
 │                                                    included (`consent.rs` `block`) → RT-MAN-05
 │                                                    (sally-cli `tests/consent.rs`, two `rt_man_05_`
 │                                                    tests: a mount folder holding U+202E); unit:
-│                                                    sally-cli `consent_tests.rs`
-│                                                    `a_line_that_cannot_be_shown_withholds_the_block_and_is_named`
-│                                                    (a warning line).
+│                                                    sally-cli `consent_tests.rs`, the test that a
+│                                                    line that cannot be shown withholds the block
+│                                                    and is named (a warning line).
 │                                                    Summary lines are escaped at their source, so for
 │                                                    them the gate's check is a second layer; every
 │                                                    line that names a mount realpath quotes it from
