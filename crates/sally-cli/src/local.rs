@@ -141,11 +141,20 @@ pub fn manifest_summary(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
 }
 
 /// `sally audit verify`: 0 verified; 1 the log failed verification (the first
-/// bad `seq` is named); 2 the log could not be read (a missing directory, a file that cannot be
-/// opened, or one replaced by a directory or symlink). Scripts treat any non-zero as not
-/// verified.
-pub fn audit_verify(dir: &Path, o: &mut Out<'_>) -> u8 {
+/// bad `seq` is named), or holds no entries and `allow_empty` is false (RT-AUD-01: removing
+/// every file of the log and its head leaves a chain with nothing to break); 2 the log could
+/// not be read (a missing directory, a file that cannot be opened, or one replaced by a
+/// directory or symlink). Scripts treat any non-zero as not verified.
+pub fn audit_verify(dir: &Path, allow_empty: bool, o: &mut Out<'_>) -> u8 {
     match verify(dir) {
+        Ok(r) if r.entries == 0 && !allow_empty => {
+            let _ = writeln!(
+                o.err,
+                "sally: the audit log holds no entries, so its files and head may have been \
+                 removed; --allow-empty accepts a log nothing has been written to yet"
+            );
+            EXIT_REFUSED
+        }
         Ok(r) => {
             let _ = writeln!(o.out, "{}", report(&r));
             EXIT_OK

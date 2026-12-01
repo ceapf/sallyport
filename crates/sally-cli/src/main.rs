@@ -75,9 +75,15 @@ enum ManifestCmd {
 
 #[derive(Subcommand)]
 enum AuditCmd {
-    /// Check the hash chain. Exit 0 verified, 1 the log failed verification, 2 the log could
-    /// not be read; treat any non-zero as not verified.
-    Verify,
+    /// Check the hash chain. Exit 0 verified, 1 the log failed verification (a log with no
+    /// entries fails too, unless --allow-empty), 2 the log could not be read; treat any non-zero
+    /// as not verified.
+    Verify {
+        /// Accept a log that holds no entries (nothing has been written to it yet). Without it,
+        /// a log whose files and head are gone is not verified.
+        #[arg(long)]
+        allow_empty: bool,
+    },
     /// Print the newest entries (does not verify them).
     Tail {
         /// How many (larger values are cut to 1000).
@@ -235,7 +241,9 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
             }
         }
         Cmd::Audit { cmd } => match cmd {
-            AuditCmd::Verify => local::audit_verify(&paths.audit(), &mut o),
+            AuditCmd::Verify { allow_empty } => {
+                local::audit_verify(&paths.audit(), allow_empty, &mut o)
+            }
             AuditCmd::Tail { n } => local::audit_tail(&paths.audit(), n, &mut o),
         },
         Cmd::Secrets { cmd } => run_secrets(cmd, paths, &mut o),
