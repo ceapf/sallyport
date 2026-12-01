@@ -508,8 +508,9 @@ pub(crate) enum NextTry {
     Done(Directories),
     /// The last try ended with the probe or the container not confirmed gone: write
     /// `sandbox.cleanup_abandoned` and end, keeping the claim (a workspace's or a harness's; an
-    /// instance has none) until `sallyd` exits (RT-AG-08b).
-    /// The next start's orphan sweep removes what is left.
+    /// instance has none) until `sallyd` exits (RT-AG-08b). The next start's orphan sweep
+    /// removes what a session's launch left; an instance's stays (TODO(#134);
+    /// [`abandoned_line`]).
     Abandoned,
 }
 
@@ -603,11 +604,27 @@ pub(crate) fn cleaned_entry(
     )
 }
 
+/// The oplog line of a failed launch's abandoned cleanup. It promises the next start's orphan
+/// sweep only for a role whose container and probe names that sweep covers (a session's): no
+/// sweep removes an inference instance's (TODO(#134)), so its line says what is left stays.
+#[must_use]
+pub(crate) const fn abandoned_line(role: Role) -> &'static str {
+    match role {
+        Role::Workspace | Role::Harness => {
+            "a failed launch's cleanup abandoned; the next start's sweep removes what is left"
+        }
+        Role::Inference => {
+            "a failed launch's cleanup abandoned; an instance is never swept, so what is left \
+             stays until removed by hand"
+        }
+    }
+}
+
 /// `sandbox.cleanup_abandoned`: a failed launch's cleanup reached its last try with its
 /// mount-link probe or container not confirmed gone. Denied: `left` names only what may still
 /// exist; its claim (a workspace's or a harness's) stays held until `sallyd` exits, and the
-/// next start's orphan sweep removes it. `last` is the last try's error, declared raw text as
-/// every teardown `detail`.
+/// next start's orphan sweep removes a session's (an instance's stays: [`abandoned_line`]).
+/// `last` is the last try's error, declared raw text as every teardown `detail`.
 #[must_use]
 pub(crate) fn abandoned_entry(
     subject: &Subject,
@@ -1016,6 +1033,28 @@ mod tests {
                 "detail": "x",
             })
         );
+    }
+
+    /// The abandon line promises the next start's sweep only for a role whose container and
+    /// probe names the sweep covers (an inference instance's are not, TODO(#134)); every role's
+    /// line says the cleanup was abandoned.
+    #[test]
+    fn the_abandon_line_promises_a_sweep_only_for_a_role_the_sweep_covers() {
+        use crate::sandbox::check::container_prefix;
+        use crate::sandbox::mount_probe::probe_prefix;
+        use crate::sandbox::orphans::SESSION_PREFIXES;
+        for role in [Role::Workspace, Role::Harness, Role::Inference] {
+            let line = abandoned_line(role);
+            let swept = [container_prefix(role), probe_prefix(role)]
+                .iter()
+                .all(|p| SESSION_PREFIXES.contains(p));
+            let promised = line.contains("the next start's sweep removes");
+            assert_eq!(promised, swept, "{role:?}: {line}");
+            assert!(
+                line.starts_with("a failed launch's cleanup abandoned; "),
+                "{role:?}: {line}"
+            );
+        }
     }
 
     /// The shared bound is three tries, the one `stop_role_unreceived` already used.

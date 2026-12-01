@@ -8,7 +8,8 @@ use serde_json::json;
 
 use super::parts::{
     CleanupTries, Directories, Made, NextTry, Owner, Presence, STOP_RETRIES_AFTER_REMOVAL, Subject,
-    abandoned_entry, cleaned_entry, containers_gone, logs_failed_stop_attempt, stop_failed_entry,
+    abandoned_entry, abandoned_line, cleaned_entry, containers_gone, logs_failed_stop_attempt,
+    stop_failed_entry,
 };
 use super::start::Held;
 use super::{
@@ -311,7 +312,8 @@ impl Launcher {
     /// oplog error line and `sandbox.cleanup_abandoned` and releases the forms, but keeps the
     /// claim until `sallyd` exits (a workspace's: its mounts, slot and live id; a harness's:
     /// its session's harness claim; RT-AG-08b): no overlapping launch starts while the
-    /// container may still run, and the next start's orphan sweep removes it. Shutdown waits
+    /// container may still run. The next start's orphan sweep removes a session's; an
+    /// instance's stays until removed by hand (TODO(#134); [`abandoned_line`]). Shutdown waits
     /// for none of this ([`Launcher::unconfirmed_containers`]).
     pub(super) async fn finish_failed(
         &self,
@@ -404,7 +406,7 @@ impl Launcher {
             .join(",");
         self.oplog.error(
             "sandbox",
-            "a failed launch's cleanup abandoned; the next start's sweep removes what is left",
+            abandoned_line(held.role),
             &[
                 (subject.kind(), subject.id().as_str()),
                 ("containers", &names),
