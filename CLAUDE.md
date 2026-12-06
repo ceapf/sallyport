@@ -92,7 +92,7 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
 - `make mutants-wide-{core,sallyd,shim,cli}` (sharded): sally-core `manifest/{image,hostenv,parse,
   summary,types,units,diag}.rs`, `secrets/{store,secret,names}.rs`,
   `audit/{entry,redact,verify,writer,declared,layout,tail,fit}.rs`, `fsutil.rs`, `fd.rs`, `text.rs`,
-  `paths.rs`, `model/{mod,detect,hash}.rs`, `model/gguf/{mod,error,read,types,meta,tensors}.rs`,
+  `paths.rs`, `model/{mod,detect,fit,hash}.rs`, `model/gguf/{mod,error,read,types,meta,tensors}.rs`,
   `library/{mod,error,dirs,index,quarantine,import,blob,name,download}.rs`,
   `hf/{mod,error,names,list,plan,head}.rs`; sallyd
   `sandbox/{argv,check,types,profiles,overlap,scan,images,

@@ -1,10 +1,11 @@
 //! The ggml tensor types a GGUF file may name, with the block layout that sizes a tensor's data.
 //!
-//! The table is llama.cpp's `type_traits` (ggml/src/ggml.c) at commit
-//! a49db739fba21964e5a05c4d8c35e352b293242e (2026-11-17): block size and bytes per block, the
-//! byte counts summed from the block structs in ggml/src/ggml-common.h. Ids whose support was
-//! removed upstream (4, 5, 31-33, 36-38) and every id past the last row are not types: a file
-//! that names one is refused. A type added upstream later is refused until this table gains it.
+//! The table is llama.cpp's `type_traits` (ggml/src/ggml.c) at
+//! [`ENGINE_COMMIT`](crate::model::ENGINE_COMMIT), read 2026-11-17: block size and bytes per
+//! block, the byte counts summed from the block structs in ggml/src/ggml-common.h. Ids whose
+//! support was removed upstream (4, 5, 31-33, 36-38) and every id past the last row are not
+//! types: a file that names one is refused. A type added upstream later is refused until this
+//! table gains it.
 // TODO(#182): once M3 pins the engine, a test compares this table with the pin's type_traits.
 #![deny(clippy::indexing_slicing)]
 
