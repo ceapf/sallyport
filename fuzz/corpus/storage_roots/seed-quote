@@ -1,0 +1,2 @@
+btime="2026-11-30T16:48:19Z" level=debug msg="Using graph root /srv/con"tainers/storage"
+time="2026-11-30T16:48:19Z" level=debug msg="Using run root /run/user/1/containers"
