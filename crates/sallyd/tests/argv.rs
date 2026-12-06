@@ -1111,7 +1111,16 @@ fn sup01_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
         scratch: None,
         ..wa.clone()
     };
-    let spec = inference(f, true, None);
+    let mut out = vec![(ws, wa.clone()), (h, ha)];
+    for gpu in [true, false] {
+        out.push(sup01_inference(f, gpu, &wa));
+    }
+    out
+}
+
+/// The inference argv (with or without the GPU) and the policy its launch checks it under.
+fn sup01_inference(f: &Fx, gpu: bool, wa: &Allowed) -> (Vec<String>, Allowed) {
+    let spec = inference(f, gpu, None);
     let i = inference_argv(&f.common, &spec).unwrap();
     let ia = Allowed {
         role: Role::Inference,
@@ -1131,7 +1140,7 @@ fn sup01_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
         timeout: None,
         ..wa.clone()
     };
-    vec![(ws, wa), (h, ha), (i, ia)]
+    (i, ia)
 }
 
 /// RT-SUP-01, the argv clause: the argv each product builder gives carries none of the row's
@@ -1157,6 +1166,29 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
                 "control: the scan misses {extra:?}"
             );
             assert_forbidden(&spliced, &policy, &format!("{role:?} {extra:?}"));
+        }
+        // The builder's own value replaced, not joined by a second flag: only the value rule
+        // can refuse these, never the once-only rule.
+        let seccomp = a
+            .iter()
+            .find(|t| t.starts_with("seccomp="))
+            .unwrap_or_else(|| panic!("{role:?}: no seccomp value: {a:?}"))
+            .clone();
+        let swaps: [(&str, &[&str]); 6] = [
+            ("--network=none", &["--network=host"]),
+            ("--network=none", &["--network", "bridge"]),
+            ("--network=none", &["--network=pasta"]),
+            ("--network=none", &["--network=slirp4netns"]),
+            ("--userns=keep-id", &["--userns=host"]),
+            (&seccomp, &["seccomp=unconfined"]),
+        ];
+        for (old, new) in swaps {
+            let swapped = replacing(&a, old, new);
+            assert!(
+                carries_a_sup01_token(&swapped),
+                "control: the scan misses {new:?}"
+            );
+            assert_forbidden(&swapped, &policy, &format!("{role:?} {old} -> {new:?}"));
         }
     }
 }
