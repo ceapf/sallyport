@@ -667,10 +667,10 @@ fn the_verifier_step_does_not_accept_the_image_working_directory() {
     );
 }
 
-/// The checker requires image-declared volumes to be ignored, as one token: a missing flag,
-/// another mode, the two-token spelling and a second copy are refused.
+/// RT-SUP-05: the checker requires image-declared volumes to be ignored, as one token: a missing
+/// flag, another mode, the two-token spelling and a second copy are refused.
 #[test]
-fn checker_requires_image_volumes_ignored() {
+fn rt_sup_05_the_checker_requires_image_volumes_ignored() {
     let f = Fx::new();
     let (a, allowed) = base(&f);
     check_argv(&a, &allowed).unwrap();
@@ -691,10 +691,10 @@ fn checker_requires_image_volumes_ignored() {
     );
 }
 
-/// Security review: the checker requires image health checks to be switched off, as the bare
-/// flag: a missing flag, a second copy, a value, and any health-check option are refused.
+/// RT-SUP-05: the checker requires image health checks to be switched off, as the bare flag: a
+/// missing flag, a second copy, a value, and any health-check option are refused.
 #[test]
-fn checker_requires_image_health_checks_off() {
+fn rt_sup_05_the_checker_requires_image_health_checks_off() {
     let f = Fx::new();
     let (a, allowed) = base(&f);
     check_argv(&a, &allowed).unwrap();

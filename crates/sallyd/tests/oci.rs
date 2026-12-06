@@ -453,7 +453,7 @@ fn volume_exists(name: &str) -> bool {
 /// nor absent: it fails, so an absence check never passes on a failed probe.
 #[test]
 #[should_panic(expected = "podman volume exists")]
-fn the_volume_probe_fails_on_a_podman_error() {
+fn rt_sup_05_the_volume_probe_fails_on_a_podman_error() {
     volume_exists("");
 }
 
@@ -491,7 +491,7 @@ async fn marker_within(id: &str, limit: Duration) -> Option<Duration> {
 /// not exist it fails, so an absence check never passes on a failed probe.
 #[test]
 #[should_panic(expected = "podman healthcheck run")]
-fn the_health_probe_fails_on_a_missing_container() {
+fn rt_sup_05_the_health_probe_fails_on_a_missing_container() {
     rt().block_on(async {
         let x = Lx::new();
         health_run(&x, "sp-no-such-container").await;
