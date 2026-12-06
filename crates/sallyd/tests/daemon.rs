@@ -450,9 +450,6 @@ fn only_unix_and_loopback_lines_pass_the_trace_filter() {
     }
 }
 
-/// Traced processes run setuid helpers without their privilege, so podman could not create its
-/// user namespace (`newuidmap`); an untraced podman creates the pause process first, and the
-/// traced ones join it.
 /// The entries of `dir`, by name.
 fn entries(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
@@ -496,7 +493,7 @@ fn a_first_start_on_a_new_data_home_leaves_the_private_podman_dirs_empty() {
         std::fs::create_dir_all(state.join(d)).unwrap();
         std::fs::set_permissions(state.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    std::fs::write(state.join("containers.conf"), format!("{without}\n")).unwrap();
+    std::fs::write(state.join("containers.conf"), without).unwrap();
     let host = sallyd::sandbox::PodmanHost {
         home: ctl.root.join("home"),
         xdg_runtime_dir: ctl.root.join("run"),
@@ -522,6 +519,9 @@ fn a_first_start_on_a_new_data_home_leaves_the_private_podman_dirs_empty() {
     );
 }
 
+/// Traced processes run setuid helpers without their privilege, so podman could not create its
+/// user namespace (`newuidmap`); an untraced podman creates the pause process first, and the
+/// traced ones join it.
 fn make_pause(env: &Env) {
     let mut pause = Command::new("podman");
     pause.args(["unshare", "true"]);

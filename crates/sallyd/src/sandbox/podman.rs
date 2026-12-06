@@ -7,9 +7,9 @@
 //! - a cleared environment plus a short allowlist ([`Podman::env`]);
 //! - `CONTAINERS_CONF` pointing at a file `sallyd` generates in its 0700 state directory, which
 //!   replaces (does not merge with) every system and user file on Podman 4.9.3 (probed in
-//!   Task 6b); `CONTAINERS_CONF_OVERRIDE` is never passed. It names the network backend, so
-//!   podman on a store it has never used writes nothing into the private directories below
-//!   while it chooses one ([`containers_conf`]);
+//!   Task 6b); `CONTAINERS_CONF_OVERRIDE` is never passed. The file names the network
+//!   backend, so podman on a store it has never used writes nothing into the private
+//!   directories below while it chooses one ([`containers_conf`]);
 //! - `XDG_CONFIG_HOME` pointing at an empty directory of that state directory, so the user's
 //!   `~/.config/containers/{storage,registries}.conf` are not read either;
 //! - `HOME` pointing at another empty directory of it (`home/`), with `XDG_DATA_HOME` always set
@@ -163,9 +163,9 @@ pub struct ConfBinaries {
 /// events and logs off; never remote; the network backend named. Podman 4.9.3 on a store it has
 /// never used probes the CNI configuration directory while it chooses a backend, leaving
 /// `cni/net.d/cni.lock` in the private `config/` that every start and launch requires empty
-/// (#377); naming netavark skips the probe. A host whose podman cannot find netavark stops
-/// at start with podman's own message; with the CNI backend it was refused by the empty-directory
-/// check already.
+/// (#377); naming netavark skips the probe. A host whose podman cannot find netavark stops at
+/// start: the storage read fails (podman exits 125). With the CNI backend it was refused by the
+/// empty-directory check already.
 ///
 /// # Errors
 /// [`PodmanError::Dir`] if a path cannot be written as a TOML string.
