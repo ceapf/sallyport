@@ -592,6 +592,8 @@ async fn requests_are_read_at_the_session_rate() {
 /// so the refusals' entries grow at most at BURST + RATE per second.
 #[tokio::test(start_paused = true)]
 async fn rt_aud_02_a_flood_of_bad_heads_is_read_at_the_session_rate() {
+    // The bound below comes from RATE and BURST, so it holds for any rate: pin the row's numbers.
+    assert_eq!((RATE, BURST), (5, 10), "the RT-AUD-02 row: 5/s, burst 10");
     let (llm, _, sink) = setup();
     let started = tokio::time::Instant::now();
     let n = 20u32;
