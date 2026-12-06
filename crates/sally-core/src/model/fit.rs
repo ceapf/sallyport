@@ -2,7 +2,13 @@
 //! Uncalibrated.
 //!
 //! `estimate = file_size + cache + MARGIN_BYTES`, where
-//! `cache = block_count * context * head_count_kv * (k + v) * 2 bytes` (an f16 cache).
+//! `cache = block_count * cells * head_count_kv * (k + v) * 2 bytes` and `cells` is the context
+//! rounded up to a multiple of 256, as the engine pads it (llama.cpp src/llama-context.cpp 409).
+//! It assumes one sequence or a unified cache (a cache split over several slots is larger) and
+//! an f16 cache, the engine's default (src/llama-context.cpp 4442-4443).
+//!
+//! It covers only architectures whose engine memory is the plain key-value cache or the plain
+//! sliding-window pair; [`shape_of`] refuses the others by name (#413).
 //!
 //! - The cache term is ARCHITECTURE §7's key-value cache, extended by the row lengths the model
 //!   file may state. §7 takes each head's key and value rows as `embedding_length / head_count`;
@@ -36,6 +42,57 @@ pub const MARGIN_BYTES: u64 = 1_073_741_824;
 
 /// Bytes per cache element: an f16 cache.
 const ELEMENT_BYTES: u64 = 2;
+
+/// The engine pads the context to a multiple of this many cells (llama.cpp
+/// src/llama-context.cpp 409).
+const CELL_PAD: u64 = 256;
+
+/// The architectures whose engine memory is not the plain key-value cache or the plain
+/// sliding-window pair, which [`shape_of`] refuses: read at llama.cpp
+/// a49db739fba21964e5a05c4d8c35e352b293242e in `llm_arch_is_recurrent` and
+/// `llm_arch_is_hybrid` (src/llama-arch.cpp 1381-1426) and the own cases of `create_memory`
+/// (src/llama-model.cpp 2975-3282). Re-read on every engine bump.
+// TODO(#413): model their memory.
+const UNMODELLED: [&str; 38] = [
+    "mamba",
+    "mamba2",
+    "rwkv6",
+    "rwkv6qwen2",
+    "rwkv7",
+    "arwkv7",
+    "jamba",
+    "falcon-h1",
+    "plamo2",
+    "granitehybrid",
+    "lfm2",
+    "lfm2moe",
+    "lfm3",
+    "nemotron_h",
+    "nemotron_h_moe",
+    "metis16",
+    "qwen3next",
+    "kimi-linear",
+    "bailingmoe3",
+    "kimi-k3",
+    "kimi-k31",
+    "glm5-next",
+    "qwen35",
+    "qwen35moe",
+    "clover_moe",
+    "qwen4exp",
+    "deepseek4",
+    "deepseek41",
+    "minimax-01",
+    "zonos3",
+    "inkling2",
+    "minimax-m3",
+    "glm-dsa",
+    "deepseek32",
+    "mistral-large4",
+    "hy_v4",
+    "dots3note",
+    "dflash",
+];
 
 /// The key that names the architecture, the prefix of every other key read.
 const ARCH_KEY: &str = "general.architecture";
@@ -82,6 +139,9 @@ pub enum ModelUnfit {
         /// The caller's bound in bytes.
         bound: u64,
     },
+    /// The architecture's engine memory is not what the formula covers (#413).
+    #[error("model-unfit: the architecture {0} is not modelled")]
+    Architecture(String),
     /// A key the estimate reads is missing or not what it must be.
     #[error("model-unfit: {key} {problem}")]
     Key {
@@ -137,9 +197,11 @@ pub fn engine_memory(shape: &ModelShape, context: u32, bound: u64) -> Result<u64
         head_size,
     )?);
     let rows = k.checked_add(v).ok_or(ModelUnfit::Overflow)?;
+    // Widened first, so the rounding cannot overflow (u32::MAX gives 2^32).
+    let cells = u64::from(context.get()).div_ceil(CELL_PAD) * CELL_PAD;
     let cache = [
         u64::from(block_count.get()),
-        u64::from(context.get()),
+        cells,
         u64::from(head_count_kv.get()),
         u64::from(rows),
         ELEMENT_BYTES,
@@ -198,6 +260,9 @@ pub fn shape_of(header: &GgufHeader) -> Result<ModelShape, ModelUnfit> {
         Some(Value::String(a)) => a.as_str(),
         found => return Err(key_error(ARCH_KEY.to_owned(), found, "string")),
     };
+    if UNMODELLED.contains(&arch) {
+        return Err(ModelUnfit::Architecture(arch.to_owned()));
+    }
     let u32_of = |suffix: &str| {
         let key = format!("{arch}.{suffix}");
         match find(&key) {

@@ -273,10 +273,28 @@ fn every_zero_input_is_refused() {
 }
 
 #[test]
+fn the_context_is_charged_in_whole_blocks_of_256_cells() {
+    // One cell of the 8B shape: 32 * 8 * (128 + 128) * 2 bytes = 131 072.
+    for (context, cells) in [
+        (1, 256),
+        (255, 256),
+        (256, 256),
+        (257, 512),
+        (u32::MAX, 4_294_967_296),
+    ] {
+        assert_eq!(
+            cache(&EIGHT_B, context),
+            cells * 131_072,
+            "context {context}"
+        );
+    }
+}
+
+#[test]
 fn the_sum_past_the_cache_overflowing_is_refused() {
-    // The cache at one token: 32 * 1 * 8 * (128 + 128) * 2 bytes = 131 072.
+    // The cache at one token, padded to 256 cells: 32 * 256 * 8 * (128 + 128) * 2 bytes.
     let at_the_top = ModelShape {
-        file_size: u64::MAX - MARGIN_BYTES - 131_071,
+        file_size: u64::MAX - MARGIN_BYTES - 33_554_431,
         ..EIGHT_B
     };
     assert_eq!(
@@ -284,7 +302,7 @@ fn the_sum_past_the_cache_overflowing_is_refused() {
         Err(ModelUnfit::Overflow)
     );
     let fits = ModelShape {
-        file_size: u64::MAX - MARGIN_BYTES - 131_072,
+        file_size: u64::MAX - MARGIN_BYTES - 33_554_432,
         ..EIGHT_B
     };
     assert_eq!(engine_memory(&fits, 1, u64::MAX), Ok(u64::MAX));
@@ -438,6 +456,107 @@ fn a_key_missing_an_array_or_of_another_type_is_refused_by_name() {
     }
 }
 
+/// A GGUF file of architecture `arch` with the three required keys under its name.
+fn of_arch(arch: &str) -> Gguf {
+    Gguf::empty()
+        .kv_str("general.architecture", arch.as_bytes())
+        .kv_u32(&format!("{arch}.block_count"), 32)
+        .kv_u32(&format!("{arch}.embedding_length"), 4_096)
+        .kv_u32(&format!("{arch}.attention.head_count"), 32)
+        .tensor(crate::model::gguf::build::Tensor::of("w", 0, &[8]))
+}
+
+#[test]
+fn architectures_whose_memory_is_not_the_plain_cache_are_refused_by_name() {
+    let unmodelled = [
+        "mamba",
+        "mamba2",
+        "rwkv6",
+        "rwkv6qwen2",
+        "rwkv7",
+        "arwkv7",
+        "jamba",
+        "falcon-h1",
+        "plamo2",
+        "granitehybrid",
+        "lfm2",
+        "lfm2moe",
+        "lfm3",
+        "nemotron_h",
+        "nemotron_h_moe",
+        "metis16",
+        "qwen3next",
+        "kimi-linear",
+        "bailingmoe3",
+        "kimi-k3",
+        "kimi-k31",
+        "glm5-next",
+        "qwen35",
+        "qwen35moe",
+        "clover_moe",
+        "qwen4exp",
+        "deepseek4",
+        "deepseek41",
+        "minimax-01",
+        "zonos3",
+        "inkling2",
+        "minimax-m3",
+        "glm-dsa",
+        "deepseek32",
+        "mistral-large4",
+        "hy_v4",
+        "dots3note",
+        "dflash",
+    ];
+    for arch in unmodelled {
+        assert_eq!(
+            shape_of(&of_arch(arch).parse().unwrap()),
+            Err(ModelUnfit::Architecture(arch.to_owned())),
+            "{arch}"
+        );
+    }
+    // Refused before any key is read: a listed name with no head count says so.
+    let bare = Gguf::empty()
+        .kv_str("general.architecture", b"mamba")
+        .tensor(crate::model::gguf::build::Tensor::of("w", 0, &[8]));
+    assert_eq!(
+        shape_of(&bare.parse().unwrap()),
+        Err(ModelUnfit::Architecture("mamba".to_owned()))
+    );
+    assert_eq!(
+        ModelUnfit::Architecture("mamba".to_owned()).to_string(),
+        "model-unfit: the architecture mamba is not modelled"
+    );
+}
+
+#[test]
+fn near_misses_of_a_refused_name_are_read() {
+    // A key cannot hold a space, so this one is read up to its first missing key, not refused
+    // by name.
+    let spaced = Gguf::empty()
+        .kv_str("general.architecture", b"qwen35 ")
+        .tensor(crate::model::gguf::build::Tensor::of("w", 0, &[8]));
+    assert_eq!(
+        shape_of(&spaced.parse().unwrap()),
+        Err(ModelUnfit::Key {
+            key: "qwen35 .attention.head_count".to_owned(),
+            problem: KeyProblem::Missing
+        })
+    );
+    for arch in ["llama", "QWEN35", "falcon_h1", "mamba3"] {
+        let file = of_arch(arch);
+        assert_eq!(
+            shape_of(&file.parse().unwrap()),
+            Ok(ModelShape {
+                file_size: file.bytes().len() as u64,
+                head_count_kv: 32,
+                ..EIGHT_B
+            }),
+            "{arch:?}"
+        );
+    }
+}
+
 #[test]
 fn the_architecture_must_be_a_string() {
     let without = Gguf::empty()
@@ -525,7 +644,8 @@ proptest! {
         };
         let k = largest(key_length, key_length_swa);
         let v = largest(value_length, value_length_swa);
-        let cache = u64::from(block_count) * u64::from(context) * u64::from(head_count_kv)
+        let cells = u64::from(context).div_ceil(256) * 256;
+        let cache = u64::from(block_count) * cells * u64::from(head_count_kv)
             * u64::from(k + v) * 2;
         prop_assert_eq!(
             engine_memory(&shape, context, u64::MAX),
