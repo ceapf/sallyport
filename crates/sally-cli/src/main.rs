@@ -76,12 +76,14 @@ enum ManifestCmd {
 #[derive(Subcommand)]
 enum AuditCmd {
     /// Check the hash chain. Exit 0 verified, 1 the log failed verification (a log with no
-    /// entries fails too, unless --allow-empty), 2 the log could not be read; treat any non-zero
-    /// as not verified.
+    /// entries, or one entry and no head, fails too, unless --allow-empty), 2 the log could not
+    /// be read; treat any non-zero as not verified.
     Verify {
-        /// Accept a log that holds no entries (nothing has been written to it yet). Without it,
-        /// a log whose files and head are gone is not verified. The folder itself must exist
-        /// (sallyd makes it when it starts); a missing folder is exit 2 either way.
+        /// Accept a log that holds no entries (nothing has been written to it yet), or one entry
+        /// and no head (the first write did not finish). Without it, a log whose files and head
+        /// are gone, or that was cut to its first entry with the head removed, is not verified.
+        /// The folder itself must exist (sallyd makes it when it starts); a missing folder is
+        /// exit 2 either way.
         #[arg(long)]
         allow_empty: bool,
     },
