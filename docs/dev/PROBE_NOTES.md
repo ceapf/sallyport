@@ -612,6 +612,34 @@ reconciles the type table with the pin (#182).
   alignment below 8, non-printable keys, NUL in names and templates, a chat-template key whose
   value is not a string, and `split.count` other than a u16 of 0 or 1 are refused.
 
+## llama.cpp memory dispatch (for the memory estimate)
+
+Read at the same commit a49db739 (2026-12-06) for `sally_core::model::fit`.
+- Row lengths: `src/llama-model.cpp` 1626-1630 sets each head's key and value rows to
+  `n_embd / n_head`, then reads `<arch>.attention.key_length` and `.value_length` over them;
+  1650-1653 does the same for `.key_length_swa` and `.value_length_swa` (key strings at
+  `src/llama-arch.cpp` 295-296 and 325-326). `src/llama-hparams.cpp` 140-166: a layer's rows are
+  the sliding-window ones on a sliding-window layer, times its key-value heads;
+  `src/llama-kv-cache.cpp` 209-234 allocates K and V per layer of that size, times the cells.
+- Cells: `src/llama-context.cpp` 409 and 415 pad the context to a multiple of 256; with several
+  slots and a split cache each slot is padded (414-422), so the total is larger.
+  `src/llama-kv-cache-iswa.cpp` 69-80: the sliding-window cache is at most the base cache.
+- Dispatch: `create_memory` (`src/llama-model.cpp` 2942-3526) picks the memory type from the
+  architecture alone: no cache for the encoder and diffusion cases (2956-2971); its own cache for
+  minimax-m3, glm-dsa, deepseek32, mistral-large4, glm5-next, hy_v4, dots3note, deepseek4,
+  deepseek41 and dflash (2975-3282); recurrent or hybrid memory for the names in
+  `llm_arch_is_recurrent` and `llm_arch_is_hybrid` (`src/llama-arch.cpp` 1381-1426, exact name
+  match at 1367-1371); otherwise the plain cache, or the plain sliding-window pair.
+- Per-architecture setup (`load_arch_hparams`, the 182 files of `src/models/`), grepped for
+  writes by assignment and by reference to `n_layer_all`, `n_head_kv_arr`, `n_head_arr` and
+  `n_embd_head_{k,v}_{full,swa}`: `n_embd_head_v_full` in kimi-k3.cpp 27, kimi-k31.cpp 27 and
+  glm5-next.cpp 19 (all refused); plamo2.cpp 15-16 (refused); gemma4.cpp 25-26 and
+  gemma4-assistant.cpp 17-18 (the sliding-window row keys, read); nanbeige.cpp 19-32
+  (`n_layer_all = block_count * num_loops`) and granite-switch.cpp 61-71 (one extra layer at one
+  key-value head), both refused. gemma3n.cpp and gemma4.cpp only remove cache layers.
+- On every engine bump: re-read `create_memory`, the two predicates, and the `src/models/` grep
+  above, and update `UNMODELLED` in `fit.rs` (#413).
+
 ## Hugging Face Hub API shapes (for the HF client)
 
 Read 2026-11-18 from the `huggingface_hub` Python client's source (client code only; nothing
