@@ -15,13 +15,17 @@
 //! - `HOME` pointing at another empty directory of it (`home/`), with `XDG_DATA_HOME` always set
 //!   so the image store stays the user's: podman reads `$HOME/.config/containers/mounts.conf`
 //!   whatever `XDG_CONFIG_HOME` says;
-//! - `--hooks-dir` naming an empty Sallyport-owned directory and `--default-mounts-file` naming
-//!   an empty Sallyport-owned file (both in the checked `create` argv), and the same mounts file
-//!   on `init` and `start` ([`Podman::spec_args`]), which keep the user's and the system
-//!   `mounts.conf` and hook directories out. Podman builds the OCI spec, and with it the
-//!   `mounts.conf` subscriptions, at `init`: until Task 14 that call had no flag, so the user's
-//!   file was copied into `/run/secrets` of every container (found by the OCI config verifier;
-//!   the Task 6b probe that said otherwise was wrong);
+//! - `--default-mounts-file` naming an empty Sallyport-owned file on `create` (in the checked
+//!   argv), `init` and `start` ([`Podman::spec_args`]), which keeps the user's and the system
+//!   `mounts.conf` out. Podman builds the OCI spec, and with it the `mounts.conf`
+//!   subscriptions, at `init`: until Task 14 that call had no flag, so the user's file was
+//!   copied into `/run/secrets` of every container (found by the OCI config verifier; the
+//!   Task 6b probe that said otherwise was wrong);
+//! - an empty Sallyport-owned hooks directory, named by `hooks_dir` in the generated
+//!   `containers.conf` and by `--hooks-dir` in the checked `create` argv. The generated file is
+//!   what keeps host hooks out (RT-SUP-04): on Podman 4.9.3 hooks are resolved at `init` from
+//!   that call's configuration, and the `create` flag alone did not stop one (probed,
+//!   `docs/dev/PROBE_NOTES.md`);
 //! - the OCI config verifier (`sandbox::oci`), which refuses a container whose generated config
 //!   holds anything the argv did not ask for, whatever podman read;
 //! - a podman binary resolved once to an absolute path: `sandbox.podman_path` with the runtime's
@@ -339,6 +343,8 @@ impl Podman {
     /// user's, `/etc/containers`, `/usr/share/containers`) when the spec is built, at `init`,
     /// not at `create`, and ignores `default_mounts_file` in `containers.conf`; only this global
     /// flag, before the verb, switches every one of them off (Task 14).
+    ///
+    /// TODO(#410): the empty hooks directory on these calls too.
     #[must_use]
     pub fn spec_args(&self, verb: &str, id: &str) -> [OsString; 4] {
         [

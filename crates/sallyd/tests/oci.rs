@@ -999,7 +999,21 @@ struct Hostile {
 /// One `HOME` per call: the tests of this binary run in parallel in one process.
 static HOMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-fn hostile_home() -> Hostile {
+/// What a hostile `HOME` holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Plant {
+    /// Every file and field below.
+    Full,
+    /// Only what the control may run (RT-SUP-04, "Control (analogue)"): `containers.conf`
+    /// holds the volume, the variable and the hooks directory, beside the drop-in, `mounts.conf`
+    /// and the hook. No host network or added capabilities: with the defences off they would
+    /// give a test container what the hard rules forbid its argv. No ulimit or annotation, for
+    /// which the probe does not look, and no `storage.conf` or `registries.conf`, whose only
+    /// effect is to hide the image from the launch.
+    Analogue,
+}
+
+fn hostile_home(plant: Plant) -> Hostile {
     let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "hostile-home-{}-{}",
         std::process::id(),
@@ -1016,20 +1030,30 @@ fn hostile_home() -> Hostile {
     let leak = leak.display();
     let hook_canary = home.join("hook-ran");
     let hooks = conf.join("oci/hooks.d");
+    let forbidden = match plant {
+        Plant::Full => {
+            "default_capabilities = [\"SYS_ADMIN\", \"NET_RAW\"]\nnetns = \"host\"\n\
+             annotations = [\"hostile=1\"]\ndefault_ulimits = [\"nofile=1:1\"]\n"
+        }
+        Plant::Analogue => "",
+    };
     std::fs::write(
         conf.join("containers.conf"),
         format!(
-            "[containers]\nvolumes = [\"{leak}:/hostile:rw\"]\n\
-             default_capabilities = [\"SYS_ADMIN\", \"NET_RAW\"]\nenv = [\"HOSTILE=1\"]\n\
-             netns = \"host\"\nannotations = [\"hostile=1\"]\n\
-             default_ulimits = [\"nofile=1:1\"]\n[engine]\nhooks_dir = [\"{}\"]\n",
+            "[containers]\nvolumes = [\"{leak}:/hostile:rw\"]\nenv = [\"HOSTILE=1\"]\n\
+             {forbidden}[engine]\nhooks_dir = [\"{}\"]\n",
             hooks.display()
         ),
     )
     .unwrap();
+    // `append`: without it a drop-in's array replaces the file's, so `/hostile` and `HOSTILE`
+    // could never reach a container beside it (found by the control).
     std::fs::write(
         conf.join("containers.conf.d/99-hostile.conf"),
-        format!("[containers]\nvolumes = [\"{leak}:/hostile2:rw\"]\nenv = [\"HOSTILE2=1\"]\n"),
+        format!(
+            "[containers]\nvolumes = [\"{leak}:/hostile2:rw\", {{append=true}}]\n\
+             env = [\"HOSTILE2=1\", {{append=true}}]\n"
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -1037,21 +1061,23 @@ fn hostile_home() -> Hostile {
         format!("{leak}:/run/secrets/hostile\n"),
     )
     .unwrap();
-    // Read only if podman saw the user's config directory: an empty image store, so the launch
-    // would fail with the image unknown.
-    std::fs::write(
-        conf.join("storage.conf"),
-        format!(
-            "[storage]\ndriver = \"vfs\"\ngraphroot = \"{0}/store\"\nrunroot = \"{0}/run\"\n",
-            home.display()
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        conf.join("registries.conf"),
-        "unqualified-search-registries = [\"hostile.invalid\"]\n",
-    )
-    .unwrap();
+    if plant == Plant::Full {
+        // Read only if podman saw the user's config directory: an empty image store, so the
+        // launch would fail with the image unknown.
+        std::fs::write(
+            conf.join("storage.conf"),
+            format!(
+                "[storage]\ndriver = \"vfs\"\ngraphroot = \"{0}/store\"\nrunroot = \"{0}/run\"\n",
+                home.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            conf.join("registries.conf"),
+            "unqualified-search-registries = [\"hostile.invalid\"]\n",
+        )
+        .unwrap();
+    }
     std::fs::write(
         hooks.join("hostile.json"),
         format!(
@@ -1086,9 +1112,36 @@ fn hostile_home() -> Hostile {
 /// `rt_sup_04_the_private_home_keeps_the_user_mounts_conf_out`; the environment, the daemon
 /// test's exact envp; the verifier, (i) and the altered-config test. The probe's control is
 /// `rt_sup_04_the_probe_finds_the_canary_when_init_reads_a_hostile_home`.
+///
+/// Control (analogue), first: raw podman runs the product-built argv under a hostile `HOME`
+/// without the private `CONTAINERS_CONF`, `XDG_CONFIG_HOME` and empty hooks directory, and
+/// the same probe finds both volumes, both variables and the subscription mount, and the hook
+/// ran. The planted files are [`Plant::Analogue`]'s: the full set's host network and
+/// capabilities are what the hard rules forbid a test container.
 #[test]
 fn rt_sup_04_hostile_podman_configuration_never_reaches_a_container() {
-    let h = hostile_home();
+    let c = hostile_home(Plant::Analogue);
+    rt().block_on(async {
+        let x = Lx::new();
+        let out = unguarded_case(&x, "hostile-control", &c.home).await;
+        for line in [
+            "LEAK /hostile",
+            "LEAK /hostile2",
+            "LEAK /run/secrets/hostile",
+            "HOSTILE=1",
+            "HOSTILE2=1",
+        ] {
+            assert!(
+                out.lines().any(|l| l == line),
+                "control: the probe finds {line:?} with the defences off: {out}"
+            );
+        }
+    });
+    assert!(
+        c.hook_canary.exists(),
+        "control: the hostile hook runs with the defences off"
+    );
+    let h = hostile_home(Plant::Full);
     let (dir, _cleanup) = scratch("hostile");
     rt().block_on(async {
         let x = Lx::with_home_and_podman(Some(h.home.clone()), |real| wrapper(&dir, real, ""));
@@ -1146,6 +1199,68 @@ const PROBE: &str = "for p in /hostile /hostile2 /run/secrets/hostile; do [ -e $
 
 fn assert_probe_clean(out: &str) {
     assert!(!out.contains("LEAK") && !out.contains("canary"), "{out}");
+}
+
+/// The control of the hostile-configuration test: the product-built harness argv with its
+/// `--hooks-dir <empty dir>` taken out, then plain `init` and `start`, all by raw podman with
+/// the product's environment less `CONTAINERS_CONF` and `XDG_CONFIG_HOME`, and `home` as
+/// `HOME`. The probe's output.
+async fn unguarded_case(x: &Lx, tag: &str, home: &Path) -> String {
+    let v = x.f.load("");
+    let paths = x.paths(tag);
+    let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
+    let built = harness_build(&x.common_args(&dirs), &paths, &v, &test_image()).unwrap();
+    let hooks = x.podman.hooks_dir().display().to_string();
+    let at = built
+        .argv
+        .windows(2)
+        .position(|w| w == ["--hooks-dir", hooks.as_str()])
+        .unwrap_or_else(|| panic!("control: the argv names the empty hooks directory"));
+    let argv: Vec<&String> = built
+        .argv
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != at && *i != at + 1)
+        .map(|(_, a)| a)
+        .collect();
+    let dropped = ["CONTAINERS_CONF", "XDG_CONFIG_HOME", "HOME"];
+    let env: Vec<_> = x
+        .podman
+        .environment()
+        .iter()
+        .filter(|(k, _)| !dropped.iter().any(|d| k == d))
+        .collect();
+    assert_eq!(
+        env.len() + dropped.len(),
+        x.podman.environment().len(),
+        "control: the product environment holds each variable taken out"
+    );
+    let run = |args: Vec<&str>| {
+        let mut c = tokio::process::Command::new(x.podman.bin());
+        c.args(args)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env("HOME", home)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        async move {
+            let out = tokio::time::timeout(std::time::Duration::from_secs(120), c.output())
+                .await
+                .expect("control: podman within 120 s")
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "control: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+    };
+    let created = run(argv.iter().map(|a| a.as_str()).collect()).await;
+    let id = created.lines().last().unwrap().to_owned();
+    run(vec!["init", &id]).await;
+    run(vec!["start", &id]).await;
+    exec_in(&id, &["sh", "-c", PROBE]).1
 }
 
 /// One raw case: the product-built harness argv created by hermetic podman,
@@ -1239,7 +1354,7 @@ fn mounts_conf_paths(trace: &str) -> Vec<&str> {
 /// `init`), the same probe finds the canary, and the verifier refuses the config podman wrote.
 #[test]
 fn rt_sup_04_the_probe_finds_the_canary_when_init_reads_a_hostile_home() {
-    let h = hostile_home();
+    let h = hostile_home(Plant::Full);
     let (dir, _cleanup) = scratch("raw-i");
     rt().block_on(async {
         let x = Lx::new();
@@ -1258,7 +1373,7 @@ fn rt_sup_04_the_probe_finds_the_canary_when_init_reads_a_hostile_home() {
 /// Sallyport's is touched.
 #[test]
 fn rt_sup_04_the_empty_mounts_file_on_init_keeps_every_mounts_conf_out() {
-    let h = hostile_home();
+    let h = hostile_home(Plant::Full);
     let (dir, _cleanup) = scratch("raw-ii");
     rt().block_on(async {
         let x = Lx::new();
@@ -1278,7 +1393,7 @@ fn rt_sup_04_the_empty_mounts_file_on_init_keeps_every_mounts_conf_out() {
 /// (ii)'s scan: without the flag, strace shows `init` looking for the system files.
 #[test]
 fn rt_sup_04_the_private_home_keeps_the_user_mounts_conf_out() {
-    let h = hostile_home();
+    let h = hostile_home(Plant::Full);
     let (dir, _cleanup) = scratch("raw-iii");
     rt().block_on(async {
         let x = Lx::with_home_and_podman(Some(h.home.clone()), Path::to_path_buf);

@@ -273,6 +273,19 @@ line per fact, with where it was found. Check a note again before relying on it 
 
   So exit 125 alone does not mean "none": RT-SUP-05's health probe reads "none" only from exit 125
   with the no-check text, and fails on any other outcome (`health_run`, `tests/oci.rs`).
+- OCI hooks and `containers.conf` drop-ins on Podman 4.9.3 rootless (dev host, Dec 2026; RT-SUP-04's
+  control leg, raw podman on the product harness argv, `HOME` a planted directory, no
+  `CONTAINERS_CONF` or `XDG_CONFIG_HOME`):
+  - Hooks are resolved at `init`, from that call's own configuration, like the `mounts.conf`
+    subscriptions above. `--hooks-dir <empty>` on `create` alone did not stop a hook named by the
+    user's `[engine] hooks_dir`: the hook (stages `prestart`, `createRuntime`, `poststart`) had
+    touched its host file once `init` returned, before `start` and before Sallyport's config
+    verifier would run. The same flag on `init` and `start` stopped it. Sallyport's `init` and
+    `start` keep hooks out through `CONTAINERS_CONF`, whose `hooks_dir` is the empty directory.
+  - A drop-in's array replaces the file's: `volumes` and `env` in
+    `~/.config/containers/containers.conf.d/*.conf` left only the drop-in's entries in the
+    container. With `{append=true}` as the array's last item (containers.conf(5), "Appending to
+    string arrays") both files' entries reached it.
 
 ## Kernel and namespaces
 

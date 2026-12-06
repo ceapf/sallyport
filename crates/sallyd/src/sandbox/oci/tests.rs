@@ -1046,12 +1046,12 @@ fn the_fuzz_seed_is_an_accepted_config() {
     verify(seed, &intent(), &facts()).unwrap();
 }
 
-/// A mount podman adds of its own accord is refused whatever reached it: a `mounts.conf`
-/// subscription (user, `/etc/containers` or `/usr/share/containers`), in exactly the shape
-/// Podman 4.9.3 writes (probed in Task 14: a copy in the run directory, bound `bind,rprivate`),
-/// and a FIPS-mode host's `system-fips` file (such hosts: #121).
+/// RT-SUP-04: a mount podman adds of its own accord is refused whatever reached it: a
+/// `mounts.conf` subscription (user, `/etc/containers` or `/usr/share/containers`), in exactly
+/// the shape Podman 4.9.3 writes (probed in Task 14: a copy in the run directory, bound
+/// `bind,rprivate`), and a FIPS-mode host's `system-fips` file (such hosts: #121).
 #[test]
-fn a_subscription_mount_podman_adds_is_refused() {
+fn rt_sup_04_a_subscription_mount_podman_adds_is_refused() {
     let run = facts().paths.run_dir;
     for name in ["x", "system-fips"] {
         let dest = format!("/run/secrets/{name}");
