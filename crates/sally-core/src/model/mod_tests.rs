@@ -6,8 +6,9 @@ use super::ENGINE_COMMIT;
 use super::detect::DetectError;
 use super::gguf::error::tests::every_variant;
 
-/// The engine commit is a full llama.cpp commit id: 40 lowercase hex digits. The image build
-/// compares its pinned commit with it by equality, so a short or uppercase id would never match.
+/// The engine commit is a full llama.cpp commit id: 40 lowercase hex digits. The image build will
+/// compare its pinned commit with it by equality (#182), so a short or uppercase id would never
+/// match.
 #[test]
 fn the_engine_commit_is_forty_lowercase_hex_digits() {
     assert_eq!(ENGINE_COMMIT.len(), 40, "{ENGINE_COMMIT}");

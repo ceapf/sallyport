@@ -478,7 +478,8 @@ fn the_unmodelled_list_was_read_at_the_engine_commit() {
         "the engine commit moved: re-read create_memory, llm_arch_is_recurrent, \
          llm_arch_is_hybrid, the src/models/ grep, the row-length and padding lines at the new \
          commit (docs/dev/PROBE_NOTES.md, llama.cpp memory dispatch), update UNMODELLED, the \
-         list below and the module doc's line references, then move READ_AT"
+         list in architectures_whose_memory_is_not_the_plain_cache_are_refused_by_name and the \
+         module doc's line references, then move READ_AT"
     );
 }
 

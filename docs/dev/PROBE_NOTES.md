@@ -611,6 +611,10 @@ reconciles the type table with the pin (#182).
 - The strict parser is narrower on purpose: zero dims, zero tensors, bool bytes other than 0/1,
   alignment below 8, non-printable keys, NUL in names and templates, a chat-template key whose
   value is not a string, and `split.count` other than a u16 of 0 or 1 are refused.
+- On every engine bump: re-read `type_traits` and the block structs, update `TYPES` in
+  `gguf/types.rs` and its second writing `UPSTREAM` in `gguf/types_tests.rs`, then move that
+  test's `READ_AT`. `sally_core::model::ENGINE_COMMIT` moves only once every table it lists has
+  been re-read (this one and the memory dispatch's below).
 
 ## llama.cpp memory dispatch (for the memory estimate)
 
@@ -639,9 +643,9 @@ Read at the same commit a49db739 (2026-12-06) for `sally_core::model::fit`.
   key-value head), both refused. gemma3n.cpp and gemma4.cpp only remove cache layers.
 - On every engine bump: re-read the row lengths, the cell padding, `create_memory`, the two
   predicates and the `src/models/` grep above, update `UNMODELLED` in `fit.rs` (#413) and the
-  module doc's line references, then move `sally_core::model::ENGINE_COMMIT` and each table's
-  test literal (`READ_AT` in `fit_tests.rs` and `gguf/types_tests.rs`). The dated readings in
-  this file keep the commit they were read at.
+  module doc's line references, then move `READ_AT` in `fit_tests.rs`. With the GGUF read
+  path's bump step above also done, move `sally_core::model::ENGINE_COMMIT`. The dated readings
+  in this file keep the commit they were read at.
 
 ## Hugging Face Hub API shapes (for the HF client)
 
