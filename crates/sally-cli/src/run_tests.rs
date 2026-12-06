@@ -583,10 +583,10 @@ fn input_closed_stops_the_inputs_and_the_run_goes_on() {
     assert_eq!(inputs, 1, "{reqs:?}");
 }
 
-/// Output that fails the clean-check is shown escaped and makes the run fail;
-/// prompt-like output is only output, and changes nothing.
+/// RT-CLI-01, the CLI's own layer: output that fails the clean-check is shown escaped and makes
+/// the run fail; prompt-like output is only output, and changes nothing.
 #[test]
-fn dirty_output_is_escaped_and_prompt_like_output_is_only_output() {
+fn rt_cli_01_dirty_output_is_escaped_and_prompt_like_output_is_only_output() {
     let d = daemon(
         "dirty",
         Script {
