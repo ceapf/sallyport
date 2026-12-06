@@ -1,43 +1,64 @@
-//! The engine's memory estimate (ARCHITECTURE §7): what an engine needs to hold a model with a
-//! given context. The model file's size, plus the key-value cache, plus a fixed margin.
+//! The engine's memory estimate: what an engine needs to hold a model with a given context.
 //! Uncalibrated.
 //!
+//! `estimate = file_size + cache + MARGIN_BYTES`, where
+//! `cache = block_count * context * head_count_kv * (k + v) * 2 bytes` (an f16 cache).
+//!
+//! - The cache term is ARCHITECTURE §7's key-value cache, extended by the row lengths the model
+//!   file may state. §7 takes each head's key and value rows as `embedding_length / head_count`;
+//!   the engine takes `<arch>.attention.key_length` and `.value_length` instead when the file
+//!   states them (llama.cpp a49db739fba21964e5a05c4d8c35e352b293242e, src/llama-model.cpp
+//!   1626-1630, with the per-layer rows of src/llama-hparams.cpp 156-166 that
+//!   src/llama-kv-cache.cpp 209-234 allocates). Here `k` and `v` are each the larger of the
+//!   stated length and the head size, so the cache is never below §7's, and equals it when the
+//!   file states neither.
+//! - Our own, not §7's: the head size is rounded up (`embedding_length / head_count`, rounded
+//!   up), the fixed margin is [`MARGIN_BYTES`], and every refusal is `model-unfit`.
+//!
 //! The inputs are the model author's numbers, so nothing about them is trusted: the arithmetic
-//! is checked throughout, every factor must be at least 1, and a zero, an overflow or an answer
-//! above the caller's bound is the refusal `model-unfit`. The estimate never panics and is never
-//! less than the file's size.
+//! is checked throughout, every factor of the cache must be at least 1, and a zero, an overflow
+//! or an answer above the caller's bound is the refusal `model-unfit`. The estimate never panics
+//! and is never less than the file's size. [`shape_of`] reads the numbers from a parsed GGUF
+//! header.
 #![deny(clippy::indexing_slicing)]
 
-/// The fixed margin every estimate adds: 1 GiB. Uncalibrated.
-pub const MARGIN_BYTES: u64 = 1_073_741_824;
+use std::num::{NonZeroU32, NonZeroU64};
 
-/// Keys and values: two caches per layer.
-const CACHES: u64 = 2;
+use super::gguf::{GgufHeader, Metadata, Value};
+
+/// The fixed margin every estimate adds: 1 GiB. Uncalibrated.
+// TODO(#411): measure what it must cover (compute buffers, logits) at the engine's pinned flags.
+pub const MARGIN_BYTES: u64 = 1_073_741_824;
 
 /// Bytes per cache element: an f16 cache.
 const ELEMENT_BYTES: u64 = 2;
 
-/// The model author's numbers the estimate reads (GGUF `<arch>.block_count`,
-/// `<arch>.embedding_length`, `<arch>.attention.head_count`, `<arch>.attention.head_count_kv`)
-/// and the model file's size in bytes.
+/// The key that names the architecture, the prefix of every other key read.
+const ARCH_KEY: &str = "general.architecture";
+
+/// The model author's numbers the estimate reads, and the model file's size in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelShape {
     /// The model file's size in bytes.
     pub file_size: u64,
-    /// Layers (`block_count`).
+    /// Layers (`<arch>.block_count`).
     pub block_count: u32,
-    /// The embedding length.
+    /// The embedding length (`<arch>.embedding_length`).
     pub embedding_length: u32,
-    /// Attention heads.
+    /// Attention heads (`<arch>.attention.head_count`).
     pub head_count: u32,
-    /// Key-value heads.
+    /// Key-value heads (`<arch>.attention.head_count_kv`).
     pub head_count_kv: u32,
+    /// Each head's key row, when the file states it (`<arch>.attention.key_length`).
+    pub key_length: Option<u32>,
+    /// Each head's value row, when the file states it (`<arch>.attention.value_length`).
+    pub value_length: Option<u32>,
 }
 
 /// Why a model does not fit: the refusal `model-unfit`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModelUnfit {
-    /// An input, or the head size it gives, is zero.
+    /// An input is zero.
     #[error("model-unfit: {0} is zero")]
     Zero(&'static str),
     /// The estimate does not fit in 64 bits.
@@ -51,6 +72,14 @@ pub enum ModelUnfit {
         /// The caller's bound in bytes.
         bound: u64,
     },
+    /// A key the estimate reads is missing or not what it must be.
+    #[error("model-unfit: {key} {problem}")]
+    Key {
+        /// The key, in full.
+        key: String,
+        /// What is wrong with it.
+        problem: KeyProblem,
+    },
 }
 
 impl ModelUnfit {
@@ -58,49 +87,133 @@ impl ModelUnfit {
     pub const CODE: &'static str = "model-unfit";
 }
 
-/// The engine's memory in bytes for `shape` with a context of `context` tokens:
-/// `file_size + 2 * block_count * context * head_count_kv * (embedding_length / head_count) * 2
-/// + MARGIN_BYTES`, at most `bound`.
+/// What is wrong with a key [`shape_of`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum KeyProblem {
+    /// The file does not have it.
+    #[error("is missing")]
+    Missing,
+    /// It is an array (a value per layer), whose elements the parser does not keep.
+    #[error("is an array")]
+    Array,
+    /// It has another type than the one it must have.
+    #[error("is not a {0}")]
+    Type(&'static str),
+}
+
+/// The engine's memory in bytes for `shape` with a context of `context` tokens (the module's
+/// formula), at most `bound`. The shape is not checked for sense: an odd one (more key-value
+/// heads than heads, say) only raises the answer.
 ///
 /// # Errors
-/// [`ModelUnfit`]: an input or the head size is zero, the sum overflows, or it is above `bound`.
+/// [`ModelUnfit`]: an input is zero, the product or the sum overflows, or the answer is above
+/// `bound`.
 pub fn engine_memory(shape: &ModelShape, context: u32, bound: u64) -> Result<u64, ModelUnfit> {
-    let inputs = [
-        ("file_size", shape.file_size),
-        ("block_count", u64::from(shape.block_count)),
-        ("embedding_length", u64::from(shape.embedding_length)),
-        ("head_count", u64::from(shape.head_count)),
-        ("head_count_kv", u64::from(shape.head_count_kv)),
-        ("context", u64::from(context)),
-    ];
-    if let Some((name, _)) = inputs.iter().find(|(_, v)| *v == 0) {
-        return Err(ModelUnfit::Zero(name));
-    }
-    let head_size = shape
-        .embedding_length
-        .checked_div(shape.head_count)
-        .filter(|h| *h != 0)
-        .ok_or(ModelUnfit::Zero("embedding_length / head_count"))?;
-    let kv = [
-        CACHES,
-        u64::from(shape.block_count),
-        u64::from(context),
-        u64::from(shape.head_count_kv),
-        u64::from(head_size),
+    let file_size = NonZeroU64::new(shape.file_size).ok_or(ModelUnfit::Zero("file_size"))?;
+    let block_count = non_zero(shape.block_count, "block_count")?;
+    let embedding_length = non_zero(shape.embedding_length, "embedding_length")?;
+    let head_count = non_zero(shape.head_count, "head_count")?;
+    let head_count_kv = non_zero(shape.head_count_kv, "head_count_kv")?;
+    let context = non_zero(context, "context")?;
+    let head_size = head_size(embedding_length, head_count);
+    let k = row(shape.key_length, "key_length", head_size)?;
+    let v = row(shape.value_length, "value_length", head_size)?;
+    let rows = k.checked_add(v).ok_or(ModelUnfit::Overflow)?;
+    let cache = [
+        u64::from(block_count.get()),
+        u64::from(context.get()),
+        u64::from(head_count_kv.get()),
+        u64::from(rows),
         ELEMENT_BYTES,
     ]
     .into_iter()
     .try_fold(1_u64, u64::checked_mul)
     .ok_or(ModelUnfit::Overflow)?;
-    let estimate = shape
-        .file_size
-        .checked_add(kv)
+    let estimate = file_size
+        .get()
+        .checked_add(cache)
         .and_then(|s| s.checked_add(MARGIN_BYTES))
         .ok_or(ModelUnfit::Overflow)?;
     if estimate > bound {
         return Err(ModelUnfit::AboveBound { estimate, bound });
     }
     Ok(estimate)
+}
+
+/// `value`, refused as a zero naming `name` when it is 0.
+fn non_zero(value: u32, name: &'static str) -> Result<NonZeroU32, ModelUnfit> {
+    NonZeroU32::new(value).ok_or(ModelUnfit::Zero(name))
+}
+
+/// `embedding_length / head_count`, rounded up: at least 1, since both are.
+fn head_size(embedding_length: NonZeroU32, head_count: NonZeroU32) -> u32 {
+    let e = embedding_length.get();
+    e / head_count + u32::from(e % head_count != 0)
+}
+
+/// A head's row: the larger of the stated length and the head size, or the head size when the
+/// file states none. A stated 0 is refused as a zero naming `name`.
+fn row(stated: Option<u32>, name: &'static str, head_size: u32) -> Result<u32, ModelUnfit> {
+    match stated {
+        None => Ok(head_size),
+        Some(l) => Ok(non_zero(l, name)?.get().max(head_size)),
+    }
+}
+
+/// The estimate's inputs from a parsed GGUF header: `file_size` is the file's length;
+/// `<arch>.block_count`, `.embedding_length` and `.attention.head_count` must be u32 values;
+/// `.attention.head_count_kv` is `head_count` when missing; `.attention.key_length` and
+/// `.value_length` are `None` when missing. `<arch>` is `general.architecture`'s string.
+///
+/// # Errors
+/// [`ModelUnfit::Key`] naming the key: a required key is missing, any key read is an array (a
+/// value per layer: refused, never read as its first element, #412) or has another type.
+pub fn shape_of(header: &GgufHeader) -> Result<ModelShape, ModelUnfit> {
+    let find = |key: &str| {
+        header
+            .metadata()
+            .iter()
+            .find(|m| m.key().as_str() == key)
+            .map(Metadata::value)
+    };
+    let arch = match find(ARCH_KEY) {
+        Some(Value::String(a)) => a.as_str(),
+        found => return Err(key_error(ARCH_KEY.to_owned(), found, "string")),
+    };
+    let u32_of = |suffix: &str| {
+        let key = format!("{arch}.{suffix}");
+        match find(&key) {
+            None => Ok(None),
+            Some(Value::U32(v)) => Ok(Some(*v)),
+            found => Err(key_error(key, found, "u32")),
+        }
+    };
+    let required = |suffix: &str| {
+        u32_of(suffix)?.ok_or_else(|| ModelUnfit::Key {
+            key: format!("{arch}.{suffix}"),
+            problem: KeyProblem::Missing,
+        })
+    };
+    let head_count = required("attention.head_count")?;
+    Ok(ModelShape {
+        file_size: header.file_len(),
+        block_count: required("block_count")?,
+        embedding_length: required("embedding_length")?,
+        head_count,
+        head_count_kv: u32_of("attention.head_count_kv")?.unwrap_or(head_count),
+        key_length: u32_of("attention.key_length")?,
+        value_length: u32_of("attention.value_length")?,
+    })
+}
+
+/// The refusal for `key` found as `found` where a `wanted` value was needed.
+fn key_error(key: String, found: Option<&Value>, wanted: &'static str) -> ModelUnfit {
+    let problem = match found {
+        None => KeyProblem::Missing,
+        Some(Value::Array(..)) => KeyProblem::Array,
+        Some(_) => KeyProblem::Type(wanted),
+    };
+    ModelUnfit::Key { key, problem }
 }
 
 #[cfg(test)]

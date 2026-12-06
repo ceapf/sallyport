@@ -3,22 +3,31 @@
 use proptest::prelude::*;
 
 use super::*;
+use crate::model::gguf::build::{ARRAY, Gguf, U32, array};
 
-/// A model of 8B parameters' shape: 32 layers, 4 096 wide, 32 heads, 8 key-value heads.
+/// A model of 8B parameters' shape: 32 layers, 4 096 wide, 32 heads, 8 key-value heads, no
+/// stated row lengths (a head size of 128).
 const EIGHT_B: ModelShape = ModelShape {
     file_size: 4_920_000_000,
     block_count: 32,
     embedding_length: 4_096,
     head_count: 32,
     head_count_kv: 8,
+    key_length: None,
+    value_length: None,
 };
 
 /// 64 GiB.
 const BOUND: u64 = 68_719_476_736;
 
+/// The estimate's cache term for `shape` at `context` tokens, with no bound.
+fn cache(shape: &ModelShape, context: u32) -> u64 {
+    engine_memory(shape, context, u64::MAX).unwrap() - shape.file_size - MARGIN_BYTES
+}
+
 #[test]
 fn the_estimate_is_the_file_plus_the_cache_plus_the_margin() {
-    // The cache at 8 192 tokens: 2 * 32 * 8 192 * 8 * (4 096 / 32) * 2 bytes = 1 GiB.
+    // The cache at 8 192 tokens: 32 * 8 192 * 8 * (128 + 128) * 2 bytes = 1 GiB.
     assert_eq!(
         engine_memory(&EIGHT_B, 8_192, BOUND),
         Ok(4_920_000_000 + 1_073_741_824 + 1_073_741_824)
@@ -29,8 +38,8 @@ fn the_estimate_is_the_file_plus_the_cache_plus_the_margin() {
 #[test]
 fn the_cache_grows_with_each_factor() {
     let base = engine_memory(&EIGHT_B, 4_096, BOUND).unwrap();
-    let cache = base - EIGHT_B.file_size - MARGIN_BYTES;
-    assert_eq!(cache, 536_870_912);
+    let half_gib = cache(&EIGHT_B, 4_096);
+    assert_eq!(half_gib, 536_870_912);
     let doubled = [
         ModelShape {
             block_count: 64,
@@ -48,21 +57,88 @@ fn the_cache_grows_with_each_factor() {
     for shape in doubled {
         assert_eq!(
             engine_memory(&shape, 4_096, BOUND),
-            Ok(base + cache),
+            Ok(base + half_gib),
             "{shape:?}"
         );
     }
-    assert_eq!(engine_memory(&EIGHT_B, 8_192, BOUND), Ok(base + cache));
+    assert_eq!(engine_memory(&EIGHT_B, 8_192, BOUND), Ok(base + half_gib));
     let halved = ModelShape {
         head_count: 64,
         ..EIGHT_B
     };
-    assert_eq!(engine_memory(&halved, 4_096, BOUND), Ok(base - cache / 2));
+    assert_eq!(
+        engine_memory(&halved, 4_096, BOUND),
+        Ok(base - half_gib / 2)
+    );
     let bigger_file = ModelShape {
         file_size: EIGHT_B.file_size + 1,
         ..EIGHT_B
     };
     assert_eq!(engine_memory(&bigger_file, 4_096, BOUND), Ok(base + 1));
+}
+
+#[test]
+fn stated_rows_longer_than_the_head_size_are_used() {
+    // A 30B-A3B shape: 2 048 wide over 32 heads gives 64, but its rows are 128.
+    let shape = ModelShape {
+        file_size: 1,
+        block_count: 48,
+        embedding_length: 2_048,
+        head_count: 32,
+        head_count_kv: 4,
+        key_length: Some(128),
+        value_length: Some(128),
+    };
+    // 48 * 32 768 * 4 * (128 + 128) * 2 bytes = 3 GiB, where the head size alone gives 1.5.
+    assert_eq!(cache(&shape, 32_768), 3_221_225_472);
+    let unstated = ModelShape {
+        key_length: None,
+        value_length: None,
+        ..shape
+    };
+    assert_eq!(cache(&unstated, 32_768), 1_610_612_736);
+    // Keys and values of different lengths: 192 + 128 rows in place of 128 + 128.
+    let uneven = ModelShape {
+        key_length: Some(192),
+        value_length: Some(128),
+        ..EIGHT_B
+    };
+    assert_eq!(cache(&uneven, 8_192), 1_342_177_280);
+    let uneven = ModelShape {
+        key_length: Some(128),
+        value_length: Some(192),
+        ..EIGHT_B
+    };
+    assert_eq!(cache(&uneven, 8_192), 1_342_177_280);
+}
+
+#[test]
+fn stated_rows_shorter_than_the_head_size_never_lower_the_cache() {
+    let shorter = ModelShape {
+        key_length: Some(64),
+        value_length: Some(1),
+        ..EIGHT_B
+    };
+    assert_eq!(
+        engine_memory(&shorter, 8_192, BOUND),
+        engine_memory(&EIGHT_B, 8_192, BOUND)
+    );
+}
+
+#[test]
+fn the_head_size_rounds_up() {
+    // 31 / 32 rounds up to 1: 32 * 8 192 * 8 * (1 + 1) * 2 bytes.
+    let narrow = ModelShape {
+        embedding_length: 31,
+        ..EIGHT_B
+    };
+    assert_eq!(cache(&narrow, 8_192), 8_388_608);
+    // 4 100 / 32 = 128.125 rounds up to 129: 32 * 8 192 * 8 * (129 + 129) * 2 bytes.
+    let uneven = ModelShape {
+        embedding_length: 4_100,
+        ..EIGHT_B
+    };
+    assert_eq!(cache(&uneven, 8_192), 1_082_130_432);
 }
 
 #[test]
@@ -91,6 +167,19 @@ fn layers_and_width_at_the_largest_overflow_and_are_refused() {
 }
 
 #[test]
+fn rows_whose_sum_overflows_are_refused() {
+    let shape = ModelShape {
+        key_length: Some(u32::MAX),
+        value_length: Some(1),
+        ..EIGHT_B
+    };
+    assert_eq!(
+        engine_memory(&shape, 1, u64::MAX),
+        Err(ModelUnfit::Overflow)
+    );
+}
+
+#[test]
 fn a_context_of_a_million_tokens_is_above_the_bound() {
     // The cache at 2^20 tokens: 128 GiB.
     assert_eq!(
@@ -104,48 +193,20 @@ fn a_context_of_a_million_tokens_is_above_the_bound() {
 
 #[test]
 fn every_zero_input_is_refused() {
+    let zero = |f: fn(&mut ModelShape)| {
+        let mut s = EIGHT_B;
+        f(&mut s);
+        s
+    };
     let cases = [
-        (
-            "file_size",
-            ModelShape {
-                file_size: 0,
-                ..EIGHT_B
-            },
-            8_192,
-        ),
-        (
-            "block_count",
-            ModelShape {
-                block_count: 0,
-                ..EIGHT_B
-            },
-            8_192,
-        ),
-        (
-            "embedding_length",
-            ModelShape {
-                embedding_length: 0,
-                ..EIGHT_B
-            },
-            8_192,
-        ),
-        (
-            "head_count_kv",
-            ModelShape {
-                head_count_kv: 0,
-                ..EIGHT_B
-            },
-            8_192,
-        ),
+        ("file_size", zero(|s| s.file_size = 0), 8_192),
+        ("block_count", zero(|s| s.block_count = 0), 8_192),
+        ("embedding_length", zero(|s| s.embedding_length = 0), 8_192),
+        ("head_count", zero(|s| s.head_count = 0), 8_192),
+        ("head_count_kv", zero(|s| s.head_count_kv = 0), 8_192),
+        ("key_length", zero(|s| s.key_length = Some(0)), 8_192),
+        ("value_length", zero(|s| s.value_length = Some(0)), 8_192),
         ("context", EIGHT_B, 0),
-        (
-            "embedding_length / head_count",
-            ModelShape {
-                embedding_length: 31,
-                ..EIGHT_B
-            },
-            8_192,
-        ),
     ];
     for (what, shape, context) in cases {
         assert_eq!(
@@ -158,8 +219,9 @@ fn every_zero_input_is_refused() {
 
 #[test]
 fn the_sum_past_the_cache_overflowing_is_refused() {
+    // The cache at one token: 32 * 1 * 8 * (128 + 128) * 2 bytes = 131 072.
     let at_the_top = ModelShape {
-        file_size: u64::MAX - MARGIN_BYTES,
+        file_size: u64::MAX - MARGIN_BYTES - 131_071,
         ..EIGHT_B
     };
     assert_eq!(
@@ -170,8 +232,15 @@ fn the_sum_past_the_cache_overflowing_is_refused() {
         file_size: u64::MAX - MARGIN_BYTES - 131_072,
         ..EIGHT_B
     };
-    // The cache at one token: 2 * 32 * 1 * 8 * 128 * 2 bytes = 131 072.
     assert_eq!(engine_memory(&fits, 1, u64::MAX), Ok(u64::MAX));
+    let file_alone = ModelShape {
+        file_size: u64::MAX,
+        ..EIGHT_B
+    };
+    assert_eq!(
+        engine_memory(&file_alone, 1, u64::MAX),
+        Err(ModelUnfit::Overflow)
+    );
 }
 
 #[test]
@@ -190,67 +259,206 @@ fn the_bound_is_inclusive() {
 #[test]
 fn the_refusal_is_model_unfit() {
     assert_eq!(ModelUnfit::CODE, "model-unfit");
-    for e in [
-        ModelUnfit::Zero("head_count"),
-        ModelUnfit::Overflow,
-        ModelUnfit::AboveBound {
-            estimate: 2,
-            bound: 1,
-        },
-    ] {
-        assert!(e.to_string().starts_with("model-unfit: "), "{e}");
+    let key = |problem| ModelUnfit::Key {
+        key: "llama.block_count".to_owned(),
+        problem,
+    };
+    let cases = [
+        (ModelUnfit::Zero("head_count"), "head_count is zero"),
+        (ModelUnfit::Overflow, "the memory estimate overflows"),
+        (
+            ModelUnfit::AboveBound {
+                estimate: 2,
+                bound: 1,
+            },
+            "the engine needs 2 bytes, above the bound of 1",
+        ),
+        (key(KeyProblem::Missing), "llama.block_count is missing"),
+        (key(KeyProblem::Array), "llama.block_count is an array"),
+        (
+            key(KeyProblem::Type("u32")),
+            "llama.block_count is not a u32",
+        ),
+    ];
+    for (e, text) in cases {
+        assert_eq!(e.to_string(), format!("model-unfit: {text}"));
     }
+}
+
+/// A GGUF file with the llama keys of [`EIGHT_B`], `head_count_kv` left out.
+fn llama() -> Gguf {
+    Gguf::valid()
+        .kv_u32("llama.block_count", 32)
+        .kv_u32("llama.embedding_length", 4_096)
+        .kv_u32("llama.attention.head_count", 32)
+}
+
+#[test]
+fn the_shape_is_read_from_the_header() {
+    let file = llama()
+        .kv_u32("llama.attention.head_count_kv", 8)
+        .kv_u32("llama.attention.key_length", 192)
+        .kv_u32("llama.attention.value_length", 128);
+    let header = file.parse().unwrap();
     assert_eq!(
-        ModelUnfit::AboveBound {
-            estimate: 2,
-            bound: 1
-        }
-        .to_string(),
-        "model-unfit: the engine needs 2 bytes, above the bound of 1"
+        shape_of(&header),
+        Ok(ModelShape {
+            file_size: file.bytes().len() as u64,
+            key_length: Some(192),
+            value_length: Some(128),
+            ..EIGHT_B
+        })
+    );
+    assert_eq!(header.file_len(), file.bytes().len() as u64);
+}
+
+#[test]
+fn missing_optional_keys_take_their_defaults() {
+    let file = llama();
+    assert_eq!(
+        shape_of(&file.parse().unwrap()),
+        Ok(ModelShape {
+            file_size: file.bytes().len() as u64,
+            head_count_kv: 32,
+            ..EIGHT_B
+        })
     );
 }
 
+#[test]
+fn a_key_missing_an_array_or_of_another_type_is_refused_by_name() {
+    let refused = |file: Gguf, key: &str, problem| {
+        assert_eq!(
+            shape_of(&file.parse().unwrap()),
+            Err(ModelUnfit::Key {
+                key: key.to_owned(),
+                problem
+            }),
+            "{key}"
+        );
+    };
+    let two = array(U32, 2, &[8, 0, 0, 0, 4, 0, 0, 0]);
+    for key in [
+        "llama.block_count",
+        "llama.embedding_length",
+        "llama.attention.head_count",
+    ] {
+        let without = [
+            "llama.block_count",
+            "llama.embedding_length",
+            "llama.attention.head_count",
+        ]
+        .into_iter()
+        .filter(|k| *k != key)
+        .fold(Gguf::valid(), |g, k| g.kv_u32(k, 32));
+        refused(without.clone(), key, KeyProblem::Missing);
+        refused(
+            without.clone().kv_str(key, b"32"),
+            key,
+            KeyProblem::Type("u32"),
+        );
+        refused(
+            without.kv(key.as_bytes(), ARRAY, &two),
+            key,
+            KeyProblem::Array,
+        );
+    }
+    for key in [
+        "llama.attention.head_count_kv",
+        "llama.attention.key_length",
+        "llama.attention.value_length",
+    ] {
+        refused(
+            llama().kv(key.as_bytes(), ARRAY, &two),
+            key,
+            KeyProblem::Array,
+        );
+        refused(llama().kv_str(key, b"8"), key, KeyProblem::Type("u32"));
+    }
+}
+
+#[test]
+fn the_architecture_must_be_a_string() {
+    let without = Gguf::empty()
+        .kv_u32("llama.block_count", 32)
+        .tensor(crate::model::gguf::build::Tensor::of("w", 0, &[8]));
+    assert_eq!(
+        shape_of(&without.clone().parse().unwrap()),
+        Err(ModelUnfit::Key {
+            key: "general.architecture".to_owned(),
+            problem: KeyProblem::Missing
+        })
+    );
+    assert_eq!(
+        shape_of(&without.kv_u32("general.architecture", 1).parse().unwrap()),
+        Err(ModelUnfit::Key {
+            key: "general.architecture".to_owned(),
+            problem: KeyProblem::Type("string")
+        })
+    );
+}
+
+/// A u32 that is small often enough for an estimate to fit, and any value otherwise.
+fn mostly_small() -> impl Strategy<Value = u32> {
+    prop_oneof![3 => 1..=512_u32, 1 => any::<u32>()]
+}
+
+/// An optional row length, small or any.
+fn stated_row() -> impl Strategy<Value = Option<u32>> {
+    proptest::option::of(prop_oneof![3 => 0..=512_u32, 1 => any::<u32>()])
+}
+
 proptest! {
-    /// Any inputs: no panic, and an answer is never less than the file nor more than the bound.
+    /// Any inputs: no panic; an answer is at least the file plus the margin and at most the
+    /// bound, and never below the same shape with no stated rows.
     #[test]
     fn any_inputs_never_panic_and_an_answer_holds_the_file(
-        file_size in any::<u64>(),
-        block_count in any::<u32>(),
-        embedding_length in any::<u32>(),
-        head_count in any::<u32>(),
-        head_count_kv in any::<u32>(),
-        context in any::<u32>(),
-        bound in any::<u64>(),
+        file_size in prop_oneof![3 => 1..=1_u64 << 40, 1 => any::<u64>()],
+        block_count in mostly_small(),
+        embedding_length in prop_oneof![3 => 1..=16_384_u32, 1 => any::<u32>()],
+        head_count in mostly_small(),
+        head_count_kv in mostly_small(),
+        key_length in stated_row(),
+        value_length in stated_row(),
+        context in prop_oneof![3 => 1..=65_536_u32, 1 => any::<u32>()],
+        bound in prop_oneof![3 => Just(u64::MAX), 1 => any::<u64>()],
     ) {
-        let shape = ModelShape { file_size, block_count, embedding_length, head_count, head_count_kv };
+        let shape = ModelShape {
+            file_size, block_count, embedding_length, head_count, head_count_kv, key_length,
+            value_length,
+        };
         if let Ok(estimate) = engine_memory(&shape, context, bound) {
             prop_assert!(estimate >= file_size.saturating_add(MARGIN_BYTES));
             prop_assert!(estimate <= bound);
+            let plain = ModelShape { key_length: None, value_length: None, ..shape };
+            prop_assert!(engine_memory(&plain, context, bound).is_ok_and(|p| p <= estimate));
         }
     }
 
-    /// Small, real-looking inputs: the answer is the formula, or above the bound.
+    /// Small, real-looking inputs: the answer is the formula, computed here on its own.
     #[test]
     fn small_inputs_answer_the_formula(
         file_size in 1..=1_u64 << 40,
         block_count in 1..=256_u32,
         head_count in 1..=128_u32,
-        head_size in 1..=256_u32,
+        embedding_length in 1..=32_768_u32,
         head_count_kv in 1..=128_u32,
+        key_length in proptest::option::of(1..=1_024_u32),
+        value_length in proptest::option::of(1..=1_024_u32),
         context in 1..=1_u32 << 20,
     ) {
         let shape = ModelShape {
-            file_size,
-            block_count,
-            embedding_length: head_count * head_size,
-            head_count,
-            head_count_kv,
+            file_size, block_count, embedding_length, head_count, head_count_kv, key_length,
+            value_length,
         };
-        let kv = 4 * u64::from(block_count) * u64::from(context) * u64::from(head_count_kv)
-            * u64::from(head_size);
+        let head = embedding_length.div_ceil(head_count);
+        let k = key_length.map_or(head, |l| l.max(head));
+        let v = value_length.map_or(head, |l| l.max(head));
+        let cache = u64::from(block_count) * u64::from(context) * u64::from(head_count_kv)
+            * u64::from(k + v) * 2;
         prop_assert_eq!(
             engine_memory(&shape, context, u64::MAX),
-            Ok(file_size + kv + MARGIN_BYTES)
+            Ok(file_size + cache + MARGIN_BYTES)
         );
     }
 }
