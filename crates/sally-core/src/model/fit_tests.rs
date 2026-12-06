@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used)]
 
 use proptest::prelude::*;
 
@@ -511,6 +511,7 @@ fn architectures_whose_memory_is_not_the_plain_cache_are_refused_by_name() {
         "graniteswitch",
     ];
     assert_eq!(unmodelled.len(), 40);
+    assert_eq!(UNMODELLED, unmodelled);
     for arch in unmodelled {
         assert_eq!(
             shape_of(&of_arch(arch).parse().unwrap()),

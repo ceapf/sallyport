@@ -248,11 +248,14 @@ fn row(stated: Option<u32>, name: &'static str, head_size: u32) -> Result<u32, M
 /// The estimate's inputs from a parsed GGUF header: `file_size` is the file's length;
 /// `<arch>.block_count`, `.embedding_length` and `.attention.head_count` must be u32 values;
 /// `.attention.head_count_kv` is `head_count` when missing; `.attention.key_length` and
-/// `.value_length` are `None` when missing. `<arch>` is `general.architecture`'s string.
+/// `.value_length`, and their `_swa` forms, are `None` when missing. `<arch>` is
+/// `general.architecture`'s string.
 ///
 /// # Errors
-/// [`ModelUnfit::Key`] naming the key: a required key is missing, any key read is an array (a
-/// value per layer: refused, never read as its first element, #412) or has another type.
+/// [`ModelUnfit::Architecture`]: the architecture's engine memory is not what the formula covers
+/// (#413), refused before any other key is read. [`ModelUnfit::Key`] naming the key: a required
+/// key is missing, any key read is an array (a value per layer: refused, never read as its first
+/// element, #412) or has another type.
 pub fn shape_of(header: &GgufHeader) -> Result<ModelShape, ModelUnfit> {
     let find = |key: &str| {
         header
