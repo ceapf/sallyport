@@ -8,7 +8,8 @@
 //! an f16 cache, the engine's default (src/llama-context.cpp 4442-4443).
 //!
 //! It covers only architectures whose engine memory is the plain key-value cache or the plain
-//! sliding-window pair; [`shape_of`] refuses the others by name (#413).
+//! sliding-window pair over `block_count` layers; [`shape_of`] refuses the others by name
+//! (#413).
 //!
 //! - The cache term is ARCHITECTURE §7's key-value cache, extended by the row lengths the model
 //!   file may state. §7 takes each head's key and value rows as `embedding_length / head_count`;
@@ -50,10 +51,12 @@ const CELL_PAD: u64 = 256;
 /// The architectures whose engine memory is not the plain key-value cache or the plain
 /// sliding-window pair, which [`shape_of`] refuses: read at llama.cpp
 /// a49db739fba21964e5a05c4d8c35e352b293242e in `llm_arch_is_recurrent` and
-/// `llm_arch_is_hybrid` (src/llama-arch.cpp 1381-1426) and the own cases of `create_memory`
-/// (src/llama-model.cpp 2975-3282). Re-read on every engine bump.
+/// `llm_arch_is_hybrid` (src/llama-arch.cpp 1381-1426), the own cases of `create_memory`
+/// (src/llama-model.cpp 2975-3282), and the `load_arch_hparams` bodies that raise the cache's
+/// layer count above `block_count` (src/models/nanbeige.cpp 19-32,
+/// src/models/granite-switch.cpp 61-71). Re-read on every engine bump.
 // TODO(#413): model their memory.
-const UNMODELLED: [&str; 38] = [
+const UNMODELLED: [&str; 40] = [
     "mamba",
     "mamba2",
     "rwkv6",
@@ -92,6 +95,8 @@ const UNMODELLED: [&str; 38] = [
     "hy_v4",
     "dots3note",
     "dflash",
+    "nanbeige",
+    "graniteswitch",
 ];
 
 /// The key that names the architecture, the prefix of every other key read.

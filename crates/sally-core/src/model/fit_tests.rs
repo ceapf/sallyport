@@ -507,7 +507,10 @@ fn architectures_whose_memory_is_not_the_plain_cache_are_refused_by_name() {
         "hy_v4",
         "dots3note",
         "dflash",
+        "nanbeige",
+        "graniteswitch",
     ];
+    assert_eq!(unmodelled.len(), 40);
     for arch in unmodelled {
         assert_eq!(
             shape_of(&of_arch(arch).parse().unwrap()),
@@ -516,13 +519,29 @@ fn architectures_whose_memory_is_not_the_plain_cache_are_refused_by_name() {
         );
     }
     // Refused before any key is read: a listed name with no head count says so.
-    let bare = Gguf::empty()
-        .kv_str("general.architecture", b"mamba")
-        .tensor(crate::model::gguf::build::Tensor::of("w", 0, &[8]));
-    assert_eq!(
-        shape_of(&bare.parse().unwrap()),
-        Err(ModelUnfit::Architecture("mamba".to_owned()))
-    );
+    for arch in ["mamba", "graniteswitch"] {
+        let bare = Gguf::empty()
+            .kv_str("general.architecture", arch.as_bytes())
+            .tensor(crate::model::gguf::build::Tensor::of("w", 0, &[8]));
+        assert_eq!(
+            shape_of(&bare.parse().unwrap()),
+            Err(ModelUnfit::Architecture(arch.to_owned())),
+            "{arch}"
+        );
+    }
+    // A looped model is refused by name, whatever its loop count says.
+    for loops in [None, Some(1)] {
+        let file = of_arch("nanbeige");
+        let file = match loops {
+            Some(n) => file.kv_u32("nanbeige.num_loops", n),
+            None => file,
+        };
+        assert_eq!(
+            shape_of(&file.parse().unwrap()),
+            Err(ModelUnfit::Architecture("nanbeige".to_owned())),
+            "{loops:?}"
+        );
+    }
     assert_eq!(
         ModelUnfit::Architecture("mamba".to_owned()).to_string(),
         "model-unfit: the architecture mamba is not modelled"
@@ -543,7 +562,15 @@ fn near_misses_of_a_refused_name_are_read() {
             problem: KeyProblem::Missing
         })
     );
-    for arch in ["llama", "QWEN35", "falcon_h1", "mamba3"] {
+    for arch in [
+        "llama",
+        "QWEN35",
+        "falcon_h1",
+        "mamba3",
+        "Nanbeige",
+        "granite-switch",
+        "granite_switch",
+    ] {
         let file = of_arch(arch);
         assert_eq!(
             shape_of(&file.parse().unwrap()),
