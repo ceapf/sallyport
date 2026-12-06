@@ -31,6 +31,62 @@ fn frames_are_read_up_to_the_cap_and_never_past_it() {
     assert!(matches!(read_frame(&mut cut, 4), Err(Error::Closed)));
 }
 
+/// `sallyd` ending the connection while a request of ours is still unread in its socket (stdin
+/// sent during an attach the daemon gives up on) is a close like any other: Linux reports that
+/// end to the reader as a reset (`ECONNRESET`), after every byte the daemon sent. Control,
+/// in-test: the same end, read raw, is a reset.
+#[test]
+fn a_close_with_our_request_unread_is_said_to_be_a_close() {
+    let ended = || {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        (&ours).write_all(b"{\"unread\":true}\n").unwrap();
+        (&theirs).write_all(b"{\"id\":1,\"result\":{}}\n").unwrap();
+        drop(theirs);
+        ours
+    };
+    let mut raw = ended();
+    let mut sent = [0; 64];
+    let n = raw.read(&mut sent).unwrap();
+    assert_eq!(sent.get(..n), Some(&b"{\"id\":1,\"result\":{}}\n"[..]));
+    let e = raw.read(&mut sent).unwrap_err();
+    assert_eq!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionReset,
+        "control: {e}"
+    );
+
+    let mut r = BufReader::new(ended());
+    assert_eq!(
+        read_frame(&mut r, MAX_FRAME).unwrap(),
+        Some(b"{\"id\":1,\"result\":{}}".to_vec())
+    );
+    let end = read_frame(&mut r, MAX_FRAME);
+    assert!(matches!(end, Err(Error::Closed)), "{end:?}");
+}
+
+/// A reader whose every read fails with one error kind.
+struct Failing(std::io::ErrorKind);
+
+impl std::io::Read for Failing {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(self.0.into())
+    }
+}
+
+/// Only a reset is a close: any other read error is reported as it was.
+#[test]
+fn a_read_error_other_than_a_reset_is_not_a_close() {
+    let mut r = BufReader::new(Failing(std::io::ErrorKind::PermissionDenied));
+    let end = read_frame(&mut r, MAX_FRAME);
+    assert!(
+        matches!(&end, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{end:?}"
+    );
+    let mut r = BufReader::new(Failing(std::io::ErrorKind::ConnectionReset));
+    let end = read_frame(&mut r, MAX_FRAME);
+    assert!(matches!(end, Err(Error::Closed)), "control: {end:?}");
+}
+
 #[test]
 fn a_frame_is_a_reply_or_a_note_and_nothing_else() {
     let Decoded::Reply { id, result } = decode(json!({"id": 1, "result": {"a": 1}})).unwrap()

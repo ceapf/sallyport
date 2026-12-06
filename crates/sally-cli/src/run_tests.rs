@@ -468,6 +468,9 @@ fn a_reply_to_no_request_fails_the_run() {
 }
 
 /// A connection that ends during the attach is said to have closed, never blamed on stdin.
+/// The end of stdin is sent at once, so the fake may close with it unread or read; the first
+/// reaches the client as a reset, which is a close too (`client_tests.rs`,
+/// `a_close_with_our_request_unread_is_said_to_be_a_close`).
 #[test]
 fn a_connection_closed_during_the_attach_is_said_so() {
     let d = daemon(

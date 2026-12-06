@@ -375,11 +375,19 @@ fn read_frames<R: BufRead>(mut r: R, tx: &SyncSender<Frame>) {
 /// stream. Bytes past the cap are never buffered.
 ///
 /// # Errors
-/// [`Error::TooLarge`], or the read error.
+/// [`Error::TooLarge`]; [`Error::Closed`] for a reset, which on a Unix socket is the peer's
+/// close with bytes of ours still unread, reported after every byte it sent; or the read
+/// error.
 pub fn read_frame<R: BufRead>(r: &mut R, max: usize) -> Result<Option<Vec<u8>>, Error> {
     let mut line = Vec::new();
     loop {
-        let available = r.fill_buf()?;
+        let available = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                return Err(Error::Closed);
+            }
+            Err(e) => return Err(e.into()),
+        };
         if available.is_empty() {
             return if line.is_empty() {
                 Ok(None)
