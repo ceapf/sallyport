@@ -268,6 +268,14 @@ pub fn shape_of(header: &GgufHeader) -> Result<ModelShape, ModelUnfit> {
         Some(Value::String(a)) => a.as_str(),
         found => return Err(key_error(ARCH_KEY.to_owned(), found, "string")),
     };
+    // A key holds only printable ASCII without spaces, so no other name can have keys; refused
+    // here so the untrusted name never reaches a message.
+    if !arch.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ModelUnfit::Key {
+            key: ARCH_KEY.to_owned(),
+            problem: KeyProblem::Type("printable name"),
+        });
+    }
     if UNMODELLED.contains(&arch) {
         return Err(ModelUnfit::Architecture(arch.to_owned()));
     }

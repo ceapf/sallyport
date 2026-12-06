@@ -551,18 +551,26 @@ fn architectures_whose_memory_is_not_the_plain_cache_are_refused_by_name() {
 
 #[test]
 fn near_misses_of_a_refused_name_are_read() {
-    // A key cannot hold a space, so this one is read up to its first missing key, not refused
-    // by name.
-    let spaced = Gguf::empty()
-        .kv_str("general.architecture", b"qwen35 ")
-        .tensor(crate::model::gguf::build::Tensor::of("w", 0, &[8]));
-    assert_eq!(
-        shape_of(&spaced.parse().unwrap()),
-        Err(ModelUnfit::Key {
-            key: "qwen35 .attention.head_count".to_owned(),
-            problem: KeyProblem::Missing
-        })
-    );
+    // A key cannot hold a space or a control character, so such a name is refused as a name,
+    // and never shown; a NUL makes the parser keep only its length, so it is not a string.
+    for (name, problem) in [
+        (&b"qwen35 "[..], KeyProblem::Type("printable name")),
+        (b"\x1b]0;x\x07", KeyProblem::Type("printable name")),
+        (b"mamba\nx", KeyProblem::Type("printable name")),
+        (b"mamba\0x", KeyProblem::Type("string")),
+    ] {
+        let file = Gguf::empty()
+            .kv_str("general.architecture", name)
+            .tensor(crate::model::gguf::build::Tensor::of("w", 0, &[8]));
+        assert_eq!(
+            shape_of(&file.parse().unwrap()),
+            Err(ModelUnfit::Key {
+                key: "general.architecture".to_owned(),
+                problem
+            }),
+            "{name:?}"
+        );
+    }
     for arch in [
         "llama",
         "QWEN35",
