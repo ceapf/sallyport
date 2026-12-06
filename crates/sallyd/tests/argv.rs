@@ -1190,6 +1190,20 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
             );
             assert_forbidden(&swapped, &policy, &format!("{role:?} {old} -> {new:?}"));
         }
+        // The image by tag, beside its by-digest twin (the control above passed with it).
+        let tagged: Vec<String> = a
+            .iter()
+            .map(|t| match t.split_once("@sha256:") {
+                Some((repo, _)) => format!("{repo}:latest"),
+                None => t.clone(),
+            })
+            .collect();
+        assert_eq!(
+            a.iter().zip(&tagged).filter(|(x, y)| x != y).count(),
+            1,
+            "control: one image reference in {role:?}: {a:?}"
+        );
+        assert_forbidden(&tagged, &policy, &format!("{role:?} image by tag"));
     }
 }
 
