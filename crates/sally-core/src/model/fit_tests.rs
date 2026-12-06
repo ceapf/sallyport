@@ -15,6 +15,8 @@ const EIGHT_B: ModelShape = ModelShape {
     head_count_kv: 8,
     key_length: None,
     value_length: None,
+    key_length_swa: None,
+    value_length_swa: None,
 };
 
 /// 64 GiB.
@@ -88,6 +90,7 @@ fn stated_rows_longer_than_the_head_size_are_used() {
         head_count_kv: 4,
         key_length: Some(128),
         value_length: Some(128),
+        ..EIGHT_B
     };
     // 48 * 32 768 * 4 * (128 + 128) * 2 bytes = 3 GiB, where the head size alone gives 1.5.
     assert_eq!(cache(&shape, 32_768), 3_221_225_472);
@@ -123,6 +126,48 @@ fn stated_rows_shorter_than_the_head_size_never_lower_the_cache() {
         engine_memory(&shorter, 8_192, BOUND),
         engine_memory(&EIGHT_B, 8_192, BOUND)
     );
+}
+
+#[test]
+fn sliding_window_rows_count_where_they_are_longest() {
+    // At 8 192 tokens each row unit of 128 + 128 is 1 GiB: 4 MiB per row element.
+    let per_element = 4_194_304;
+    let base = cache(&EIGHT_B, 8_192);
+    let longer_k = ModelShape {
+        key_length: Some(128),
+        key_length_swa: Some(256),
+        ..EIGHT_B
+    };
+    assert_eq!(cache(&longer_k, 8_192), base + 128 * per_element);
+    let longer_v = ModelShape {
+        value_length: Some(128),
+        value_length_swa: Some(192),
+        ..EIGHT_B
+    };
+    assert_eq!(cache(&longer_v, 8_192), base + 64 * per_element);
+    // The full rows longer than the sliding-window ones: the full rows count.
+    let full_longer = ModelShape {
+        key_length: Some(256),
+        key_length_swa: Some(160),
+        value_length: Some(192),
+        value_length_swa: Some(160),
+        ..EIGHT_B
+    };
+    assert_eq!(cache(&full_longer, 8_192), base + 192 * per_element);
+    // Shorter sliding-window rows change nothing.
+    let shorter = ModelShape {
+        key_length_swa: Some(64),
+        value_length_swa: Some(1),
+        ..EIGHT_B
+    };
+    assert_eq!(cache(&shorter, 8_192), base);
+    // Sliding-window rows stated alone: the larger of them and the head size.
+    let alone = ModelShape {
+        key_length_swa: Some(160),
+        value_length_swa: Some(144),
+        ..EIGHT_B
+    };
+    assert_eq!(cache(&alone, 8_192), base + 48 * per_element);
 }
 
 #[test]
@@ -206,6 +251,16 @@ fn every_zero_input_is_refused() {
         ("head_count_kv", zero(|s| s.head_count_kv = 0), 8_192),
         ("key_length", zero(|s| s.key_length = Some(0)), 8_192),
         ("value_length", zero(|s| s.value_length = Some(0)), 8_192),
+        (
+            "key_length_swa",
+            zero(|s| s.key_length_swa = Some(0)),
+            8_192,
+        ),
+        (
+            "value_length_swa",
+            zero(|s| s.value_length_swa = Some(0)),
+            8_192,
+        ),
         ("context", EIGHT_B, 0),
     ];
     for (what, shape, context) in cases {
@@ -298,7 +353,9 @@ fn the_shape_is_read_from_the_header() {
     let file = llama()
         .kv_u32("llama.attention.head_count_kv", 8)
         .kv_u32("llama.attention.key_length", 192)
-        .kv_u32("llama.attention.value_length", 128);
+        .kv_u32("llama.attention.value_length", 128)
+        .kv_u32("llama.attention.key_length_swa", 256)
+        .kv_u32("llama.attention.value_length_swa", 64);
     let header = file.parse().unwrap();
     assert_eq!(
         shape_of(&header),
@@ -306,6 +363,8 @@ fn the_shape_is_read_from_the_header() {
             file_size: file.bytes().len() as u64,
             key_length: Some(192),
             value_length: Some(128),
+            key_length_swa: Some(256),
+            value_length_swa: Some(64),
             ..EIGHT_B
         })
     );
@@ -367,6 +426,8 @@ fn a_key_missing_an_array_or_of_another_type_is_refused_by_name() {
         "llama.attention.head_count_kv",
         "llama.attention.key_length",
         "llama.attention.value_length",
+        "llama.attention.key_length_swa",
+        "llama.attention.value_length_swa",
     ] {
         refused(
             llama().kv(key.as_bytes(), ARRAY, &two),
@@ -420,18 +481,23 @@ proptest! {
         head_count_kv in mostly_small(),
         key_length in stated_row(),
         value_length in stated_row(),
+        key_length_swa in stated_row(),
+        value_length_swa in stated_row(),
         context in prop_oneof![3 => 1..=65_536_u32, 1 => any::<u32>()],
         bound in prop_oneof![3 => Just(u64::MAX), 1 => any::<u64>()],
     ) {
         let shape = ModelShape {
             file_size, block_count, embedding_length, head_count, head_count_kv, key_length,
-            value_length,
+            value_length, key_length_swa, value_length_swa,
         };
         if let Ok(estimate) = engine_memory(&shape, context, bound) {
             prop_assert!(estimate >= file_size.saturating_add(MARGIN_BYTES));
             prop_assert!(estimate <= bound);
-            let plain = ModelShape { key_length: None, value_length: None, ..shape };
-            prop_assert!(engine_memory(&plain, context, bound).is_ok_and(|p| p <= estimate));
+            let no_swa = ModelShape { key_length_swa: None, value_length_swa: None, ..shape };
+            let plain = ModelShape { key_length: None, value_length: None, ..no_swa };
+            for fewer in [no_swa, plain] {
+                prop_assert!(engine_memory(&fewer, context, bound).is_ok_and(|p| p <= estimate));
+            }
         }
     }
 
@@ -445,15 +511,20 @@ proptest! {
         head_count_kv in 1..=128_u32,
         key_length in proptest::option::of(1..=1_024_u32),
         value_length in proptest::option::of(1..=1_024_u32),
+        key_length_swa in proptest::option::of(1..=1_024_u32),
+        value_length_swa in proptest::option::of(1..=1_024_u32),
         context in 1..=1_u32 << 20,
     ) {
         let shape = ModelShape {
             file_size, block_count, embedding_length, head_count, head_count_kv, key_length,
-            value_length,
+            value_length, key_length_swa, value_length_swa,
         };
         let head = embedding_length.div_ceil(head_count);
-        let k = key_length.map_or(head, |l| l.max(head));
-        let v = value_length.map_or(head, |l| l.max(head));
+        let largest = |a: Option<u32>, b: Option<u32>| {
+            head.max(a.unwrap_or(0)).max(b.unwrap_or(0))
+        };
+        let k = largest(key_length, key_length_swa);
+        let v = largest(value_length, value_length_swa);
         let cache = u64::from(block_count) * u64::from(context) * u64::from(head_count_kv)
             * u64::from(k + v) * 2;
         prop_assert_eq!(

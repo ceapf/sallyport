@@ -9,9 +9,13 @@
 //!   the engine takes `<arch>.attention.key_length` and `.value_length` instead when the file
 //!   states them (llama.cpp a49db739fba21964e5a05c4d8c35e352b293242e, src/llama-model.cpp
 //!   1626-1630, with the per-layer rows of src/llama-hparams.cpp 156-166 that
-//!   src/llama-kv-cache.cpp 209-234 allocates). Here `k` and `v` are each the larger of the
-//!   stated length and the head size, so the cache is never below §7's, and equals it when the
-//!   file states neither.
+//!   src/llama-kv-cache.cpp 209-234 allocates). Sliding-window layers take their own rows,
+//!   `<arch>.attention.key_length_swa` and `.value_length_swa` (src/llama-hparams.cpp 140-154,
+//!   src/llama-model.cpp 1650-1653, the keys at src/llama-arch.cpp 295-296 and 325-326). Here
+//!   `k` and `v` are each the largest of the stated length, the stated sliding-window length
+//!   and the head size, charged on every layer for the whole context (a sliding-window layer's
+//!   cache is never larger: src/llama-kv-cache-iswa.cpp 69-80), so the cache is never below §7's
+//!   and equals it when the file states none of them.
 //! - Our own, not §7's: the head size is rounded up (`embedding_length / head_count`, rounded
 //!   up), the fixed margin is [`MARGIN_BYTES`], and every refusal is `model-unfit`.
 //!
@@ -53,6 +57,12 @@ pub struct ModelShape {
     pub key_length: Option<u32>,
     /// Each head's value row, when the file states it (`<arch>.attention.value_length`).
     pub value_length: Option<u32>,
+    /// Each head's key row on sliding-window layers, when the file states it
+    /// (`<arch>.attention.key_length_swa`).
+    pub key_length_swa: Option<u32>,
+    /// Each head's value row on sliding-window layers, when the file states it
+    /// (`<arch>.attention.value_length_swa`).
+    pub value_length_swa: Option<u32>,
 }
 
 /// Why a model does not fit: the refusal `model-unfit`.
@@ -116,8 +126,16 @@ pub fn engine_memory(shape: &ModelShape, context: u32, bound: u64) -> Result<u64
     let head_count_kv = non_zero(shape.head_count_kv, "head_count_kv")?;
     let context = non_zero(context, "context")?;
     let head_size = head_size(embedding_length, head_count);
-    let k = row(shape.key_length, "key_length", head_size)?;
-    let v = row(shape.value_length, "value_length", head_size)?;
+    let k = row(shape.key_length, "key_length", head_size)?.max(row(
+        shape.key_length_swa,
+        "key_length_swa",
+        head_size,
+    )?);
+    let v = row(shape.value_length, "value_length", head_size)?.max(row(
+        shape.value_length_swa,
+        "value_length_swa",
+        head_size,
+    )?);
     let rows = k.checked_add(v).ok_or(ModelUnfit::Overflow)?;
     let cache = [
         u64::from(block_count.get()),
@@ -203,6 +221,8 @@ pub fn shape_of(header: &GgufHeader) -> Result<ModelShape, ModelUnfit> {
         head_count_kv: u32_of("attention.head_count_kv")?.unwrap_or(head_count),
         key_length: u32_of("attention.key_length")?,
         value_length: u32_of("attention.value_length")?,
+        key_length_swa: u32_of("attention.key_length_swa")?,
+        value_length_swa: u32_of("attention.value_length_swa")?,
     })
 }
 
