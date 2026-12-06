@@ -428,11 +428,42 @@ fn a_failed_starts_workspace_not_confirmed_gone_stays_listed_and_is_retried() {
     });
 }
 
-/// With no bundled image, a manifest without `runtime.image` fails at the
-/// launcher: no `session.start`, no socket, nothing listed.
+/// RT-AUD-03, a launch the launcher refused writes no session entry: with no bundled image, a
+/// manifest without `runtime.image` fails at the launcher: no `session.start`, no socket,
+/// nothing listed.
+///
+/// Control: in-test, first. The same manifest on a registry with a default image: the same
+/// probes, the session-level entries, the agent sockets and the listing, see it started.
 #[test]
-fn no_default_image_starts_nothing() {
+fn rt_aud_03_no_default_image_starts_nothing() {
     rt().block_on(async {
+        let c = registry();
+        let info = c
+            .reg
+            .start(Arc::new(c.x.f.validated("")))
+            .await
+            .expect("control: the session starts");
+        assert!(
+            session_events(&c.x).iter().any(|e| e == "session.start"),
+            "control: the probe misses session.start: {:?}",
+            session_events(&c.x)
+        );
+        assert_eq!(
+            agent_socks(&c.sink.sockets).len(),
+            1,
+            "control: the probe misses the agent socket"
+        );
+        assert_eq!(
+            c.reg.list().len(),
+            1,
+            "control: the probe misses the session"
+        );
+        assert_eq!(
+            c.reg.stop(&info.id, StopReason::Request).await,
+            Some(StopOutcome::Stopped),
+            "control: the stop"
+        );
+
         let r = registry_with(None);
         let v = Arc::new(r.x.f.validated(""));
         let e = r.reg.start(v).await.unwrap_err();

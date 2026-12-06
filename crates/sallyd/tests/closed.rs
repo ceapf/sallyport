@@ -118,15 +118,84 @@ fn assert_closed_last_from(x: &Lx, from: usize, id: &str, reason: &str) {
     );
 }
 
+/// RT-AUD-03's order clause over the entries `all` of one session stopped by request with a
+/// tunnel open: `session.stop`, the teardown's `sandbox.stop` and the tunnel's `egress.close`
+/// (`session-stopped`) once each, `session.stop` before `sandbox.stop`, and `session.closed
+/// {reason: request}` once, after both, as the last entry, with nothing ([`after_closed`]) after it.
+fn assert_stopped_in_order(all: &[(String, Value)]) {
+    let stop = at(all, "session.stop");
+    let sandbox_stop = at(all, "sandbox.stop");
+    let egress_close = at(all, "egress.close");
+    let closed = at(all, "session.closed");
+    assert_eq!(stop.len(), 1, "{all:#?}");
+    assert_eq!(sandbox_stop.len(), 1, "{all:#?}");
+    assert_eq!(egress_close.len(), 1, "{all:#?}");
+    assert_eq!(all[egress_close[0]].1["end"], "session-stopped", "{all:#?}");
+    assert_eq!(
+        closed,
+        [all.len() - 1],
+        "session.closed once, last: {all:#?}"
+    );
+    assert_eq!(all[closed[0]].1, json!({"reason": "request"}), "{all:#?}");
+    assert!(stop[0] < sandbox_stop[0], "{all:#?}");
+    assert!(
+        sandbox_stop[0] < closed[0] && egress_close[0] < closed[0],
+        "{all:#?}"
+    );
+    assert!(
+        after_closed(all).is_empty(),
+        "an entry followed session.closed: {all:#?}"
+    );
+}
+
+/// The order check's control, in-test (before it runs on the real log):
+/// [`assert_stopped_in_order`] over copies of the same entries, each put out of order, fails:
+/// `session.closed` moved in front of `sandbox.stop`, moved in front of `egress.close`, and one
+/// entry added after it.
+fn the_order_check_fails_on_each_wrong_order(all: &[(String, Value)]) {
+    let closed = at(all, "session.closed")
+        .first()
+        .copied()
+        .unwrap_or_else(|| panic!("control: no session.closed to move: {all:#?}"));
+    let moved_in_front_of = |event: &str| {
+        let mut copy = all.to_vec();
+        let entry = copy.remove(closed);
+        let to = at(&copy, event)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("control: no {event} to move session.closed in front of"));
+        copy.insert(to, entry);
+        copy
+    };
+    let mut entry_after = all.to_vec();
+    entry_after.push(("egress.response".to_owned(), json!({})));
+    for (what, copy) in [
+        (
+            "session.closed in front of sandbox.stop",
+            moved_in_front_of("sandbox.stop"),
+        ),
+        (
+            "session.closed in front of egress.close",
+            moved_in_front_of("egress.close"),
+        ),
+        ("an entry after session.closed", entry_after),
+    ] {
+        assert_ne!(copy, all, "control: {what} changed nothing");
+        let r = std::panic::catch_unwind(|| assert_stopped_in_order(&copy));
+        assert!(r.is_err(), "control: the check passes with {what}");
+    }
+}
+
 /// RT-AUD-03 (#94): nothing of a session follows its `session.closed`. A session
 /// stopped with a tunnel still open writes `session.stop`, the teardown's `sandbox.stop` and the
 /// tunnel's `egress.close` (`session-stopped`) first; `session.closed {reason}` comes last,
-/// exactly once, and nothing is written after it.
+/// exactly once, and nothing is written after it ([`assert_stopped_in_order`]).
 ///
 /// Control: in-test, first. The same tunnel in an earlier session, its `egress.close` append held
 /// past the egress stop's grace (`STOP_GRACE`), so the defence's wait for it ends unmet (the
 /// residual below): the same probes, [`after_closed`] and the later count, find that
-/// `egress.close` after the session's `session.closed`.
+/// `egress.close` after the session's `session.closed`. Then the order check itself fails on
+/// copies of the test's own entries put out of order ([`the_order_check_fails_on_each_wrong_order`]).
 /// Residual (#156): entries of the egress and watchdog writers still outstanding at
 /// teardown may land after it: an append whose task was aborted while it waited for or ran its
 /// blocking write, and an `egress.response` started from a body's drop on a detached task (#72).
@@ -184,27 +253,17 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
         );
         drop(tunnel);
         let all = x.events.all().split_off(from);
-        let stop = at(&all, "session.stop");
-        let sandbox_stop = at(&all, "sandbox.stop");
-        let egress_close: Vec<usize> = at(&all, "egress.close");
-        assert_eq!(stop.len(), 1, "{all:#?}");
-        assert_eq!(sandbox_stop.len(), 1, "{all:#?}");
-        assert_eq!(egress_close.len(), 1, "{all:#?}");
-        assert_eq!(all[egress_close[0]].1["end"], "session-stopped", "{all:#?}");
-        assert_closed_last_from(&x, from, &s.id, "request");
-        let closed = all.len() - 1;
-        assert!(stop[0] < sandbox_stop[0], "{all:#?}");
-        assert!(
-            sandbox_stop[0] < closed && egress_close[0] < closed,
-            "{all:#?}"
+        the_order_check_fails_on_each_wrong_order(&all);
+        assert_stopped_in_order(&all);
+        assert_eq!(
+            x.events.debug().last().unwrap(),
+            &closed_shape(&s.id),
+            "the entry's shape"
         );
         // Nothing lands later either: the egress grace has passed with the stop.
         tokio::time::sleep(Duration::from_secs(1)).await;
         let later = x.events.all().split_off(from);
-        assert!(
-            after_closed(&later).is_empty(),
-            "an entry followed session.closed: {later:#?}"
-        );
+        assert_stopped_in_order(&later);
         assert_eq!(later.len(), all.len(), "an entry followed session.closed");
     });
 }
@@ -212,7 +271,7 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
 /// RT-AUD-03, failed start: a workspace whose session never started (`session.start`
 /// and its best-effort `session.stop` both refused by the sink) ends `sandbox.launch`,
 /// `sandbox.stop`, `session.closed {reason: start-failed}`; a launch the launcher refused
-/// (`no_default_image_starts_nothing` in `tests/session.rs`) writes none.
+/// (`rt_aud_03_no_default_image_starts_nothing` in `tests/session.rs`) writes none.
 #[test]
 fn rt_aud_03_a_failed_start_ends_with_session_closed() {
     rt().block_on(async {
@@ -245,7 +304,7 @@ fn rt_aud_03_a_failed_start_ends_with_session_closed() {
 /// released before the same wait: the same probes, the stop's `is_finished` after that wait and
 /// the listing, see the stop answered and the session unlisted.
 #[test]
-fn a_session_stays_listed_until_its_session_closed_is_written() {
+fn rt_aud_03_a_session_stays_listed_until_its_session_closed_is_written() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
@@ -697,7 +756,7 @@ fn rt_aud_03_a_failed_stop_is_audited_only_while_the_container_may_be_there() {
 /// in a later round whose probe answers neither way, counts the discard's tries too. Each is
 /// listed stop-failed and stops at a request once podman works.
 #[test]
-fn a_failed_starts_failed_stop_is_audited_once_while_the_container_is_there() {
+fn rt_aud_03_a_failed_starts_failed_stop_is_audited_once_while_the_container_is_there() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("closed-discard-probe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
