@@ -7,7 +7,9 @@
 //! - a cleared environment plus a short allowlist ([`Podman::env`]);
 //! - `CONTAINERS_CONF` pointing at a file `sallyd` generates in its 0700 state directory, which
 //!   replaces (does not merge with) every system and user file on Podman 4.9.3 (probed in
-//!   Task 6b); `CONTAINERS_CONF_OVERRIDE` is never passed;
+//!   Task 6b); `CONTAINERS_CONF_OVERRIDE` is never passed. It names the network backend, so
+//!   podman on a store it has never used writes nothing into the private directories below
+//!   while it chooses one ([`containers_conf`]);
 //! - `XDG_CONFIG_HOME` pointing at an empty directory of that state directory, so the user's
 //!   `~/.config/containers/{storage,registries}.conf` are not read either;
 //! - `HOME` pointing at another empty directory of it (`home/`), with `XDG_DATA_HOME` always set
@@ -158,10 +160,16 @@ pub struct ConfBinaries {
 
 /// The generated `containers.conf`: no default volumes, devices, capabilities, environment,
 /// sysctls, ulimits, annotations or hooks; private namespaces; the pinned runtime and helpers;
-/// events and logs off; never remote.
+/// events and logs off; never remote; the network backend named. Podman 4.9.3 on a store it has
+/// never used probes the CNI configuration directory while it chooses a backend, leaving
+/// `cni/net.d/cni.lock` in the private `config/` that every start and launch requires empty
+/// (#377); naming netavark skips the probe. A host whose podman cannot find netavark stops
+/// at start with podman's own message; with the CNI backend it was refused by the empty-directory
+/// check already.
 ///
 /// # Errors
 /// [`PodmanError::Dir`] if a path cannot be written as a TOML string.
+// TODO(#418): `sally doctor` checks that podman finds netavark.
 pub fn containers_conf(hooks_dir: &Path, b: &ConfBinaries) -> Result<String, PodmanError> {
     let hooks = toml_path(hooks_dir)?;
     let runtime = toml_path(&b.runtime)?;
@@ -206,6 +214,9 @@ runtime = "crun"
 
 [engine.runtimes]
 crun = [{runtime}]
+
+[network]
+network_backend = "netavark"
 "#
     ))
 }
@@ -503,6 +514,29 @@ mod tests {
         // It parses as TOML, so podman reads every key rather than stopping at a syntax error.
         let parsed: toml::Table = toml::from_str(&c).unwrap();
         assert!(parsed.contains_key("containers") && parsed.contains_key("engine"));
+    }
+
+    /// The network backend is named, so podman on an empty store does not probe the CNI
+    /// configuration directory (which it does under `XDG_CONFIG_HOME`, the private `config/`,
+    /// while choosing a backend). Parsed, not matched by line: the same line under
+    /// `[engine.runtimes]` would name a runtime instead.
+    #[test]
+    fn the_generated_conf_names_the_network_backend_and_nothing_else_under_network() {
+        let c = containers_conf(Path::new("/s/hooks"), &bins()).unwrap();
+        let parsed: toml::Table = toml::from_str(&c).unwrap();
+        let mut want = toml::Table::new();
+        want.insert("network_backend".into(), "netavark".into());
+        assert_eq!(
+            parsed.get("network"),
+            Some(&toml::Value::Table(want)),
+            "{c}"
+        );
+        let runtimes = parsed
+            .get("engine")
+            .and_then(|e| e.get("runtimes"))
+            .and_then(toml::Value::as_table)
+            .unwrap();
+        assert_eq!(runtimes.keys().collect::<Vec<_>>(), ["crun"], "{c}");
     }
 
     #[test]

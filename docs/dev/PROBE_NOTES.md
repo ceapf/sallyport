@@ -180,6 +180,18 @@ line per fact, with where it was found. Check a note again before relying on it 
   inside exited 0 and the host reader got the bytes; the container's mount table showed `/m`
   `ro`. Opening a FIFO writes no file, so `ro` does not refuse it, as for `connect` on a socket.
   (Podman 4.9.3, kernel 6.18 WSL2, ext4; scratch probe for the threat model's FIFO row)
+- Network backend on a store podman has never used (#377; 2026-12-06, host backend netavark):
+  `sallyd` started twice on a fresh `XDG_DATA_HOME`; its first podman call, the storage read
+  (`ps -a -q --filter id=none`), left `config/cni/net.d/cni.lock` (empty, 0644) in the private
+  `XDG_CONFIG_HOME`, and the second start stopped (`must be empty`). By hand, the same cleared
+  environment as `Podman::env`, a fresh data home each run: the generated `containers.conf`
+  verbatim leaves that entry; the same file plus `[network] network_backend = "netavark"` leaves
+  `config/` and `home/` empty, `podman info` reports netavark and the graph root inside the data
+  home (the read wrote `db.sql`, `libpod`, `overlay*` and the lock files there, nothing else).
+  `network_backend = "cni"`: the same `cni.lock` entry, so a CNI host was already refused by the
+  empty-directory check. Netavark not findable (`helper_binaries_dir` naming an empty directory):
+  exit 125, `Error: could not find "netavark" in one of {[<dir>] {<nil>}}`, nothing written to
+  `config/`. The generated file now names netavark.
 - `podman build` keeps intermediate layer images (`<none>` in `images -a`) unless
   `--layers=false`. `ps --filter name=` is an unanchored regex: match names with `grep -E '^…'`.
   (8-prC)
