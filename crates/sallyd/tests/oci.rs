@@ -171,14 +171,17 @@ fn wrapper(at: &Path, real: &Path, after: &str) -> PathBuf {
     })
 }
 
-/// The verb of one `argv` line [`wrapper`] logged.
+/// The verb of one `argv` line [`wrapper`] logged: the first word that is neither a global flag
+/// nor a flag's value (`--flag value` is two words, `--flag=value` one).
 fn verb_of(line: &str) -> &str {
     let mut words = line.split(' ');
     while let Some(w) = words.next() {
         if !w.starts_with("--") {
             return w;
         }
-        words.next();
+        if !w.contains('=') {
+            words.next();
+        }
     }
     ""
 }
@@ -691,22 +694,34 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
     });
 }
 
-/// A podman wrapper at `at` that moves hermetic podman's graph root to `<at>/store`, outside
-/// its data home, and records each call's arguments, one line each, in `<at>/calls`. The run
-/// root stays (its outside case is held by the unit tests of `sandbox::storage`).
-fn moved_store_podman(at: &Path, real: &Path) -> PathBuf {
+/// A podman wrapper at `at` that records each call's arguments, one line each, in `<at>/calls`.
+/// With `moved`, it also moves hermetic podman's graph root to `<at>/store`, outside its data
+/// home; without, the store stays where hermetic podman keeps it. The run root stays (its
+/// outside case is held by the unit tests of `sandbox::storage`).
+fn store_podman(at: &Path, real: &Path, moved: bool) -> PathBuf {
+    let root = if moved {
+        format!(" --root '{}/store'", at.display())
+    } else {
+        String::new()
+    };
     wrap_podman(at, real, |dir, real| {
-        format!(
-            "#!/bin/sh\necho \"$*\" >>'{dir}/calls'\n\
-             exec '{real}' --root '{dir}/store' \"$@\"\n"
-        )
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{dir}/calls'\nexec '{real}'{root} \"$@\"\n")
     })
 }
 
-/// RT-SUP-06's fixture: a launcher over [`moved_store_podman`] in `dir`. Control, first:
+/// Whether the `calls` log [`store_podman`] keeps in `dir` holds a `create`, its verb read as
+/// [`verb_of`] reads it (a create argv starts with its global flags, `--runtime` first). The log
+/// must exist and hold a call: a missing or empty log fails, never reads as "none".
+fn created(dir: &Path) -> bool {
+    let calls = std::fs::read_to_string(dir.join("calls")).expect("the wrapper logs each call");
+    assert!(!calls.trim().is_empty(), "the wrapper logged no call");
+    calls.lines().any(|l| verb_of(l) == "create")
+}
+
+/// RT-SUP-06's fixture: a launcher over [`store_podman`] in `dir`, store moved. Control, first:
 /// hermetic podman through the wrapper reports the moved graph root.
 async fn moved_store(dir: &Path) -> Lx {
-    let x = Lx::with_podman(|real| moved_store_podman(dir, real));
+    let x = Lx::with_podman(|real| store_podman(dir, real, true));
     let graph = x
         .hermetic(&[
             "info".into(),
@@ -736,29 +751,29 @@ fn assert_storage_refused(x: &Lx, dir: &Path, e: &LaunchError) {
         detail.contains(&dir.join("store").display().to_string()),
         "{a}"
     );
-    let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
-    assert!(
-        !calls
-            .lines()
-            .any(|l| l.split_whitespace().next() == Some("create")),
-        "{calls}"
-    );
+    assert!(!created(dir), "a create ran");
 }
 
 /// RT-SUP-06: with hermetic podman's storage moved outside its data home, a workspace launch is
 /// refused `storage-root` before anything is created. Control, in-test: the same manifest
-/// launches on the unmoved fixture.
+/// launches through the same logging wrapper with the store left in place, and [`created`]
+/// finds its create in that log.
 #[test]
 fn rt_sup_06_a_workspace_launch_is_refused_with_the_storage_moved() {
     let (dir, _cleanup) = scratch("store-ws");
+    let (ctl, _ctl_cleanup) = scratch("store-ok");
     rt().block_on(async {
-        let ok = Lx::new();
+        let ok = Lx::with_podman(|real| store_podman(&ctl, real, false));
         let v = ok.f.load("");
         let r = ok
             .launch(&v, "store-ok")
             .await
             .expect("control: it launches");
         ok.stop(r).await;
+        assert!(
+            created(&ctl),
+            "control: the log of a launch holds its create"
+        );
         let x = moved_store(&dir).await;
         let v = x.f.load("");
         let e = x.launch(&v, "store-ws").await.unwrap_err();
