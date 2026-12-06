@@ -187,6 +187,28 @@ fn a_socket_of_another_uid_is_refused_before_a_byte_is_sent() {
     assert!(line.contains("\"method\":\"m\""), "{line}");
 }
 
+/// A request written after `sallyd` closed the connection is said to be a close, by the client
+/// and by its writer, not a broken pipe. Control, in-test: the same write, raw, is a broken
+/// pipe.
+#[test]
+fn a_request_after_the_daemon_closed_is_said_to_be_a_close() {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    drop(theirs);
+    let e = (&ours).write_all(b"x\n").unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "control: {e}");
+
+    let (listener, path) = listen("closed-write");
+    let mut c = Client::connect(&path).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let _ = std::fs::remove_file(&path);
+    drop(server);
+    let mut w = c.writer(1 << 40).unwrap();
+    let sent = c.send("m", json!({}));
+    assert!(matches!(sent, Err(Error::Closed)), "{sent:?}");
+    let sent = w.send("m", json!({}));
+    assert!(matches!(sent, Err(Error::Closed)), "{sent:?}");
+}
+
 #[test]
 fn dropping_a_client_closes_its_connection() {
     let (listener, path) = listen("drop");

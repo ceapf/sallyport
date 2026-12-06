@@ -186,7 +186,7 @@ impl Client {
     /// Sends `method` without waiting for its reply; the request's id.
     ///
     /// # Errors
-    /// [`Error::RequestTooLarge`] (nothing sent), [`Error::Io`].
+    /// [`Error::RequestTooLarge`] (nothing sent), [`Error::Closed`], [`Error::Io`].
     pub fn send(&mut self, method: &str, params: Value) -> Result<i64, Error> {
         let id = self.next;
         self.next = self.next.wrapping_add(1);
@@ -275,10 +275,14 @@ fn request(id: i64, method: &str, params: Value) -> Result<Vec<u8>, Error> {
     Ok(line)
 }
 
-/// Writes `frame` whole on `w`, holding `writing` (a poisoned lock still serializes).
-fn write_whole(w: &mut UnixStream, writing: &Mutex<()>, frame: &[u8]) -> std::io::Result<()> {
+/// Writes `frame` whole on `w`, holding `writing` (a poisoned lock still serializes). A broken
+/// pipe or a reset is [`Error::Closed`]: on a Unix socket either is the peer's close.
+fn write_whole(w: &mut UnixStream, writing: &Mutex<()>, frame: &[u8]) -> Result<(), Error> {
     let _held = writing.lock().unwrap_or_else(PoisonError::into_inner);
-    w.write_all(frame)
+    w.write_all(frame).map_err(|e| match e.kind() {
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => Error::Closed,
+        _ => e.into(),
+    })
 }
 
 /// A writer of requests on a [`Client`]'s connection, for another thread; the client's reader
@@ -294,7 +298,7 @@ impl Writer {
     /// Sends `method`; the request's id.
     ///
     /// # Errors
-    /// [`Error::RequestTooLarge`] (nothing sent), [`Error::Io`].
+    /// [`Error::RequestTooLarge`] (nothing sent), [`Error::Closed`], [`Error::Io`].
     pub fn send(&mut self, method: &str, params: Value) -> Result<i64, Error> {
         let id = self.next;
         self.next = self.next.wrapping_add(1);
