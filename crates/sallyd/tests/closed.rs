@@ -111,6 +111,11 @@ fn assert_closed_last_from(x: &Lx, from: usize, id: &str, reason: &str) {
         "session.closed once, last: {all:#?}"
     );
     assert_eq!(all[closed[0]].1, json!({"reason": reason}), "{all:#?}");
+    assert_closed_shape(x, id);
+}
+
+/// Asserts that the last entry written has the exact shape of [`closed_shape`].
+fn assert_closed_shape(x: &Lx, id: &str) {
     assert_eq!(
         x.events.debug().last().unwrap(),
         &closed_shape(id),
@@ -123,66 +128,112 @@ fn assert_closed_last_from(x: &Lx, from: usize, id: &str, reason: &str) {
 /// (`session-stopped`) once each, `session.stop` before `sandbox.stop`, and `session.closed
 /// {reason: request}` once, after both, as the last entry, with nothing ([`after_closed`]) after it.
 fn assert_stopped_in_order(all: &[(String, Value)]) {
-    let stop = at(all, "session.stop");
-    let sandbox_stop = at(all, "sandbox.stop");
-    let egress_close = at(all, "egress.close");
-    let closed = at(all, "session.closed");
-    assert_eq!(stop.len(), 1, "{all:#?}");
-    assert_eq!(sandbox_stop.len(), 1, "{all:#?}");
-    assert_eq!(egress_close.len(), 1, "{all:#?}");
-    assert_eq!(all[egress_close[0]].1["end"], "session-stopped", "{all:#?}");
-    assert_eq!(
-        closed,
-        [all.len() - 1],
-        "session.closed once, last: {all:#?}"
-    );
-    assert_eq!(all[closed[0]].1, json!({"reason": "request"}), "{all:#?}");
-    assert!(stop[0] < sandbox_stop[0], "{all:#?}");
-    assert!(
-        sandbox_stop[0] < closed[0] && egress_close[0] < closed[0],
-        "{all:#?}"
-    );
-    assert!(
-        after_closed(all).is_empty(),
-        "an entry followed session.closed: {all:#?}"
-    );
+    let faults = order_faults(all);
+    assert!(faults.is_empty(), "{faults:?}: {all:#?}");
 }
 
-/// The order check's control, in-test (before it runs on the real log):
-/// [`assert_stopped_in_order`] over copies of the same entries, each put out of order, fails:
-/// `session.closed` moved in front of `sandbox.stop`, moved in front of `egress.close`, and one
-/// entry added after it.
+/// The order clauses of [`order_faults`], by the names it gives a log that breaks them.
+const STOP_AFTER_SANDBOX: &str = "session.stop after sandbox.stop";
+const CLOSED_BEFORE_SANDBOX: &str = "session.closed in front of sandbox.stop";
+const CLOSED_BEFORE_EGRESS: &str = "session.closed in front of egress.close";
+const ENTRY_AFTER_CLOSED: &str = "an entry after session.closed";
+
+/// Every clause of [`assert_stopped_in_order`] that `all` breaks, by name (none when it holds):
+/// one function over the recorded entries, so its control can show each clause failing.
+fn order_faults(all: &[(String, Value)]) -> Vec<String> {
+    let once = |event: &str| match at(all, event).as_slice() {
+        [i] => Some(*i),
+        _ => None,
+    };
+    let stop = once("session.stop");
+    let sandbox = once("sandbox.stop");
+    let egress = once("egress.close");
+    let closed = once("session.closed");
+    let mut faults: Vec<String> = [
+        ("session.stop", stop),
+        ("sandbox.stop", sandbox),
+        ("egress.close", egress),
+        ("session.closed", closed),
+    ]
+    .into_iter()
+    .filter(|(_, i)| i.is_none())
+    .map(|(event, _)| format!("{event} not once"))
+    .collect();
+    let mut fault = |broken: bool, what: &str| {
+        if broken {
+            faults.push(what.to_owned());
+        }
+    };
+    fault(
+        egress.is_some_and(|i| all[i].1["end"] != "session-stopped"),
+        "egress.close not session-stopped",
+    );
+    fault(
+        closed.is_some_and(|i| all[i].1 != json!({"reason": "request"})),
+        "session.closed not {reason: request}",
+    );
+    fault(
+        matches!((stop, sandbox), (Some(s), Some(b)) if s > b),
+        STOP_AFTER_SANDBOX,
+    );
+    fault(
+        matches!((sandbox, closed), (Some(b), Some(c)) if b > c),
+        CLOSED_BEFORE_SANDBOX,
+    );
+    fault(
+        matches!((egress, closed), (Some(e), Some(c)) if e > c),
+        CLOSED_BEFORE_EGRESS,
+    );
+    fault(
+        closed.is_some_and(|c| c + 1 != all.len()) || !after_closed(all).is_empty(),
+        ENTRY_AFTER_CLOSED,
+    );
+    faults
+}
+
+/// The order check's control, in-test (before it runs on the real log): [`order_faults`] over
+/// copies of the same entries, each put out of order, names the clause each breaks:
+/// `session.closed` moved in front of `sandbox.stop`, moved in front of `egress.close`, one entry
+/// added after it, and `session.stop` moved after `sandbox.stop`.
 fn the_order_check_fails_on_each_wrong_order(all: &[(String, Value)]) {
-    let closed = at(all, "session.closed")
-        .first()
-        .copied()
-        .unwrap_or_else(|| panic!("control: no session.closed to move: {all:#?}"));
-    let moved_in_front_of = |event: &str| {
+    let moved = |event: &str, to: &str, after: bool| {
         let mut copy = all.to_vec();
-        let entry = copy.remove(closed);
-        let to = at(&copy, event)
-            .first()
-            .copied()
-            .unwrap_or_else(|| panic!("control: no {event} to move session.closed in front of"));
-        copy.insert(to, entry);
+        let Some(&from) = at(&copy, event).first() else {
+            panic!("the log has no {event}: {all:#?}");
+        };
+        let entry = copy.remove(from);
+        let Some(&at_to) = at(&copy, to).first() else {
+            panic!("the log has no {to}: {all:#?}");
+        };
+        copy.insert(at_to + usize::from(after), entry);
         copy
     };
     let mut entry_after = all.to_vec();
     entry_after.push(("egress.response".to_owned(), json!({})));
     for (what, copy) in [
         (
-            "session.closed in front of sandbox.stop",
-            moved_in_front_of("sandbox.stop"),
+            CLOSED_BEFORE_SANDBOX,
+            moved("session.closed", "sandbox.stop", false),
         ),
         (
-            "session.closed in front of egress.close",
-            moved_in_front_of("egress.close"),
+            CLOSED_BEFORE_EGRESS,
+            moved("session.closed", "egress.close", false),
         ),
-        ("an entry after session.closed", entry_after),
+        (ENTRY_AFTER_CLOSED, entry_after),
+        (
+            STOP_AFTER_SANDBOX,
+            moved("session.stop", "sandbox.stop", true),
+        ),
     ] {
-        assert_ne!(copy, all, "control: {what} changed nothing");
-        let r = std::panic::catch_unwind(|| assert_stopped_in_order(&copy));
-        assert!(r.is_err(), "control: the check passes with {what}");
+        assert_ne!(
+            copy, all,
+            "control: {what} changed nothing (does the log break it already?)"
+        );
+        let faults = order_faults(&copy);
+        assert!(
+            faults.iter().any(|f| f == what),
+            "control: the check misses {what}: {faults:?}"
+        );
     }
 }
 
@@ -255,16 +306,12 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
         let all = x.events.all().split_off(from);
         the_order_check_fails_on_each_wrong_order(&all);
         assert_stopped_in_order(&all);
-        assert_eq!(
-            x.events.debug().last().unwrap(),
-            &closed_shape(&s.id),
-            "the entry's shape"
-        );
+        assert_closed_shape(&x, &s.id);
         // Nothing lands later either: the egress grace has passed with the stop.
         tokio::time::sleep(Duration::from_secs(1)).await;
         let later = x.events.all().split_off(from);
-        assert_stopped_in_order(&later);
         assert_eq!(later.len(), all.len(), "an entry followed session.closed");
+        assert_stopped_in_order(&later);
     });
 }
 
@@ -755,6 +802,9 @@ fn rt_aud_03_a_failed_stop_is_audited_only_while_the_container_may_be_there() {
 /// none), and none when the container went before the failure; that one's first entry, written
 /// in a later round whose probe answers neither way, counts the discard's tries too. Each is
 /// listed stop-failed and stops at a request once podman works.
+///
+/// Control: in-test, first. The present leg: the same count sees the one entry written while
+/// the container is there, before the gone leg asserts that none is written.
 #[test]
 fn rt_aud_03_a_failed_starts_failed_stop_is_audited_once_while_the_container_is_there() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
