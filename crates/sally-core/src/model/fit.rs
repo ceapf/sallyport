@@ -11,12 +11,14 @@
 //! sliding-window pair over `block_count` layers; [`shape_of`] refuses the others by name
 //! (#413).
 //!
+//! Every llama.cpp line reference here, and the list of refused architectures, was read at
+//! [`ENGINE_COMMIT`](super::ENGINE_COMMIT).
+//!
 //! - The cache term is ARCHITECTURE §7's key-value cache, extended by the row lengths the model
 //!   file may state. §7 takes each head's key and value rows as `embedding_length / head_count`;
 //!   the engine takes `<arch>.attention.key_length` and `.value_length` instead when the file
-//!   states them (llama.cpp a49db739fba21964e5a05c4d8c35e352b293242e, src/llama-model.cpp
-//!   1626-1630, with the per-layer rows of src/llama-hparams.cpp 156-166 that
-//!   src/llama-kv-cache.cpp 209-234 allocates). Sliding-window layers take their own rows,
+//!   states them (src/llama-model.cpp 1626-1630, with the per-layer rows of
+//!   src/llama-hparams.cpp 156-166 that src/llama-kv-cache.cpp 209-234 allocates). Sliding-window layers take their own rows,
 //!   `<arch>.attention.key_length_swa` and `.value_length_swa` (src/llama-hparams.cpp 140-154,
 //!   src/llama-model.cpp 1650-1653, the keys at src/llama-arch.cpp 295-296 and 325-326). Here
 //!   `k` and `v` are each the largest of the stated length, the stated sliding-window length
@@ -49,9 +51,8 @@ const ELEMENT_BYTES: u64 = 2;
 const CELL_PAD: u64 = 256;
 
 /// The architectures whose engine memory is not the plain key-value cache or the plain
-/// sliding-window pair, which [`shape_of`] refuses: read at llama.cpp
-/// a49db739fba21964e5a05c4d8c35e352b293242e in `llm_arch_is_recurrent` and
-/// `llm_arch_is_hybrid` (src/llama-arch.cpp 1381-1426), the own cases of `create_memory`
+/// sliding-window pair, which [`shape_of`] refuses: read at
+/// [`ENGINE_COMMIT`](super::ENGINE_COMMIT) in `llm_arch_is_recurrent` and `llm_arch_is_hybrid` (src/llama-arch.cpp 1381-1426), the own cases of `create_memory`
 /// (src/llama-model.cpp 2975-3282), and the `load_arch_hparams` bodies that raise the cache's
 /// layer count above `block_count` (src/models/nanbeige.cpp 19-32,
 /// src/models/granite-switch.cpp 61-71). Re-read on every engine bump.

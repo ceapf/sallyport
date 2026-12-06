@@ -637,8 +637,11 @@ Read at the same commit a49db739 (2026-12-06) for `sally_core::model::fit`.
   gemma4-assistant.cpp 17-18 (the sliding-window row keys, read); nanbeige.cpp 19-32
   (`n_layer_all = block_count * num_loops`) and granite-switch.cpp 61-71 (one extra layer at one
   key-value head), both refused. gemma3n.cpp and gemma4.cpp only remove cache layers.
-- On every engine bump: re-read `create_memory`, the two predicates, and the `src/models/` grep
-  above, and update `UNMODELLED` in `fit.rs` (#413).
+- On every engine bump: re-read the row lengths, the cell padding, `create_memory`, the two
+  predicates and the `src/models/` grep above, update `UNMODELLED` in `fit.rs` (#413) and the
+  module doc's line references, then move `sally_core::model::ENGINE_COMMIT` and each table's
+  test literal (`READ_AT` in `fit_tests.rs` and `gguf/types_tests.rs`). The dated readings in
+  this file keep the commit they were read at.
 
 ## Hugging Face Hub API shapes (for the HF client)
 

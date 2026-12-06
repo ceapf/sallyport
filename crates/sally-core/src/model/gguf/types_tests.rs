@@ -46,6 +46,19 @@ const UPSTREAM: &[(u32, &str, u64, u64)] = &[
     (43, "F8_E4M3", 1, 1),
 ];
 
+/// The llama.cpp commit `UPSTREAM` was read at.
+const READ_AT: &str = "a49db739fba21964e5a05c4d8c35e352b293242e";
+
+#[test]
+fn the_type_table_was_read_at_the_engine_commit() {
+    assert_eq!(
+        crate::model::ENGINE_COMMIT,
+        READ_AT,
+        "the engine commit moved: re-read type_traits (ggml/src/ggml.c) and the block structs \
+         (ggml/src/ggml-common.h) at the new commit, update TYPES and UPSTREAM, then move READ_AT"
+    );
+}
+
 #[test]
 fn every_row_matches_the_upstream_struct_sums() {
     assert_eq!(TYPES.len(), UPSTREAM.len());

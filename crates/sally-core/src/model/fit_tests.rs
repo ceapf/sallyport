@@ -466,6 +466,22 @@ fn of_arch(arch: &str) -> Gguf {
         .tensor(crate::model::gguf::build::Tensor::of("w", 0, &[8]))
 }
 
+/// The llama.cpp commit the list below (and every line reference in the module doc) was read
+/// at.
+const READ_AT: &str = "a49db739fba21964e5a05c4d8c35e352b293242e";
+
+#[test]
+fn the_unmodelled_list_was_read_at_the_engine_commit() {
+    assert_eq!(
+        crate::model::ENGINE_COMMIT,
+        READ_AT,
+        "the engine commit moved: re-read create_memory, llm_arch_is_recurrent, \
+         llm_arch_is_hybrid, the src/models/ grep, the row-length and padding lines at the new \
+         commit (docs/dev/PROBE_NOTES.md, llama.cpp memory dispatch), update UNMODELLED, the \
+         list below and the module doc's line references, then move READ_AT"
+    );
+}
+
 #[test]
 fn architectures_whose_memory_is_not_the_plain_cache_are_refused_by_name() {
     let unmodelled = [
