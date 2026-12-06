@@ -254,9 +254,10 @@ pub struct CommonArgs {
     ///
     /// TODO(#10): check its ownership like [`CheckedRuntime`] (AMENDMENTS-02 B5).
     pub profiles: PathBuf,
-    /// Sallyport's empty OCI hooks directory, passed as `--hooks-dir` on `create` (#11); what
-    /// keeps host hooks out of `init` and `start` is `hooks_dir` of the generated
-    /// `containers.conf` (`podman.rs`).
+    /// Sallyport's empty OCI hooks directory, passed as `--hooks-dir` on `create` (#11). Hooks
+    /// are resolved at `init`, so what keeps a user's hook out of `init` and `start` is their
+    /// configuration: the generated `containers.conf` and the private `HOME` and
+    /// `XDG_CONFIG_HOME` (`podman.rs`).
     pub hooks_dir: PathBuf,
     /// Sallyport's empty mounts file, passed as `--default-mounts-file` so no system
     /// `mounts.conf` adds a mount (6b security review M4).

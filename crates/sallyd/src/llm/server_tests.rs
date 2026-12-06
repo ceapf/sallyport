@@ -272,18 +272,30 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
     // 100k tokens, about 1.2 MB: under the body cap, so it is refused for the member itself.
     let bias: serde_json::Map<String, Value> =
         (0..100_000).map(|t| (t.to_string(), json!(100))).collect();
-    for (extra, code) in [
-        (json!({"logit_bias": bias}), "unknown-field"),
-        (json!({"logprobs": true}), "unknown-field"),
-        (json!({"max_tokens": 1_000_000_000u64}), "token-limit"),
-        (json!({"max_tokens": CONTEXT + 1}), "token-limit"),
-        (json!({"n": 100}), "n-must-be-1"),
+    for (case, extra, code) in [
+        (
+            "logit_bias 100k",
+            json!({"logit_bias": bias}),
+            "unknown-field",
+        ),
+        ("logprobs", json!({"logprobs": true}), "unknown-field"),
+        (
+            "max_tokens 1e9",
+            json!({"max_tokens": 1_000_000_000u64}),
+            "token-limit",
+        ),
+        (
+            "max_tokens context+1",
+            json!({"max_tokens": CONTEXT + 1}),
+            "token-limit",
+        ),
+        ("n 100", json!({"n": 100}), "n-must-be-1"),
     ] {
-        let r = exchange(&llm, &post(&chat(extra.clone()))).await;
+        let r = exchange(&llm, &post(&chat(extra))).await;
         assert_eq!(
             (status(&r), body(&r)["error"]["code"].clone()),
             (400, json!(code)),
-            "{extra}"
+            "{case}"
         );
     }
     // 10 MiB: refused from its Content-Length, before a byte of it is read.

@@ -993,6 +993,8 @@ struct Hostile {
     home: PathBuf,
     /// A host file a hook would create.
     hook_canary: PathBuf,
+    /// What was planted: the control runs only on [`Plant::Analogue`].
+    plant: Plant,
     _cleanup: RemoveOnDrop,
 }
 
@@ -1000,9 +1002,9 @@ struct Hostile {
 static HOMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// What a hostile `HOME` holds.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Plant {
-    /// Every file and field below.
+    /// Every file and field `hostile_home` writes.
     Full,
     /// Only what the control may run (RT-SUP-04, "Control (analogue)"): `containers.conf`
     /// holds the volume, the variable and the hooks directory, beside the drop-in, `mounts.conf`
@@ -1092,6 +1094,7 @@ fn hostile_home(plant: Plant) -> Hostile {
         _cleanup: RemoveOnDrop(home.clone()),
         home,
         hook_canary,
+        plant,
     }
 }
 
@@ -1123,7 +1126,7 @@ fn rt_sup_04_hostile_podman_configuration_never_reaches_a_container() {
     let c = hostile_home(Plant::Analogue);
     rt().block_on(async {
         let x = Lx::new();
-        let out = unguarded_case(&x, "hostile-control", &c.home).await;
+        let out = unguarded_case(&x, "hostile-control", &c).await;
         for line in [
             "LEAK /hostile",
             "LEAK /hostile2",
@@ -1141,6 +1144,8 @@ fn rt_sup_04_hostile_podman_configuration_never_reaches_a_container() {
         c.hook_canary.exists(),
         "control: the hostile hook runs with the defences off"
     );
+    // The two legs share nothing.
+    drop(c);
     let h = hostile_home(Plant::Full);
     let (dir, _cleanup) = scratch("hostile");
     rt().block_on(async {
@@ -1202,45 +1207,26 @@ fn assert_probe_clean(out: &str) {
 }
 
 /// The control of the hostile-configuration test: the product-built harness argv with its
-/// `--hooks-dir <empty dir>` taken out, then plain `init` and `start`, all by raw podman with
-/// the product's environment less `CONTAINERS_CONF` and `XDG_CONFIG_HOME`, and `home` as
-/// `HOME`. The probe's output.
-async fn unguarded_case(x: &Lx, tag: &str, home: &Path) -> String {
+/// `--hooks-dir <empty dir>` taken out, then `init` and `start` with no mounts file or hooks
+/// directory, all by raw podman with the product's environment less `CONTAINERS_CONF` and
+/// `XDG_CONFIG_HOME`, and `h`'s home as `HOME`. Every call names the checked runtime, as the
+/// product's `create` does, so the control differs from the product only in the defences it
+/// takes out. The probe's output.
+async fn unguarded_case(x: &Lx, tag: &str, h: &Hostile) -> String {
+    assert_eq!(h.plant, Plant::Analogue, "control: only the analogue plant");
     let v = x.f.load("");
     let paths = x.paths(tag);
     let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
     let built = harness_build(&x.common_args(&dirs), &paths, &v, &test_image()).unwrap();
-    let hooks = x.podman.hooks_dir().display().to_string();
-    let at = built
-        .argv
-        .windows(2)
-        .position(|w| w == ["--hooks-dir", hooks.as_str()])
-        .unwrap_or_else(|| panic!("control: the argv names the empty hooks directory"));
-    let argv: Vec<&String> = built
-        .argv
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != at && *i != at + 1)
-        .map(|(_, a)| a)
-        .collect();
-    let dropped = ["CONTAINERS_CONF", "XDG_CONFIG_HOME", "HOME"];
-    let env: Vec<_> = x
-        .podman
-        .environment()
-        .iter()
-        .filter(|(k, _)| !dropped.iter().any(|d| k == d))
-        .collect();
-    assert_eq!(
-        env.len() + dropped.len(),
-        x.podman.environment().len(),
-        "control: the product environment holds each variable taken out"
-    );
-    let run = |args: Vec<&str>| {
+    let argv = without_hooks_dir(&built.argv, &x.podman.hooks_dir());
+    let env = without_private_config(x.podman.environment());
+    let runtime = x.runtime.path().display().to_string();
+    let run = |args: &[&str]| {
         let mut c = tokio::process::Command::new(x.podman.bin());
         c.args(args)
             .env_clear()
             .envs(env.iter().map(|(k, v)| (k, v)))
-            .env("HOME", home)
+            .env("HOME", &h.home)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
         async move {
@@ -1256,11 +1242,48 @@ async fn unguarded_case(x: &Lx, tag: &str, home: &Path) -> String {
             String::from_utf8_lossy(&out.stdout).into_owned()
         }
     };
-    let created = run(argv.iter().map(|a| a.as_str()).collect()).await;
-    let id = created.lines().last().unwrap().to_owned();
-    run(vec!["init", &id]).await;
-    run(vec!["start", &id]).await;
+    let created = run(&argv).await;
+    let id = created
+        .lines()
+        .last()
+        .unwrap_or_else(|| panic!("control: create printed no id: {created:?}"))
+        .to_owned();
+    for verb in ["init", "start"] {
+        run(&["--runtime", &runtime, verb, &id]).await;
+    }
     exec_in(&id, &["sh", "-c", PROBE]).1
+}
+
+/// `argv` without its `--hooks-dir <hooks>` pair (which must be there).
+fn without_hooks_dir<'a>(argv: &'a [String], hooks: &Path) -> Vec<&'a str> {
+    let hooks = hooks.display().to_string();
+    let at = argv
+        .windows(2)
+        .position(|w| w == ["--hooks-dir", hooks.as_str()])
+        .unwrap_or_else(|| panic!("control: the argv names the hooks directory {hooks}: {argv:?}"));
+    argv.iter()
+        .enumerate()
+        .filter(|(i, _)| *i != at && *i != at + 1)
+        .map(|(_, a)| a.as_str())
+        .collect()
+}
+
+/// The product environment less `CONTAINERS_CONF`, `XDG_CONFIG_HOME` and `HOME`, each of
+/// which it must hold.
+fn without_private_config(
+    all: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let dropped = ["CONTAINERS_CONF", "XDG_CONFIG_HOME", "HOME"];
+    for d in dropped {
+        assert!(
+            all.iter().any(|(k, _)| k == d),
+            "control: the product environment holds {d}"
+        );
+    }
+    all.iter()
+        .filter(|(k, _)| !dropped.iter().any(|d| k == d))
+        .cloned()
+        .collect()
 }
 
 /// One raw case: the product-built harness argv created by hermetic podman,

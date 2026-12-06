@@ -280,8 +280,11 @@ line per fact, with where it was found. Check a note again before relying on it 
     subscriptions above. `--hooks-dir <empty>` on `create` alone did not stop a hook named by the
     user's `[engine] hooks_dir`: the hook (stages `prestart`, `createRuntime`, `poststart`) had
     touched its host file once `init` returned, before `start` and before Sallyport's config
-    verifier would run. The same flag on `init` and `start` stopped it. Sallyport's `init` and
-    `start` keep hooks out through `CONTAINERS_CONF`, whose `hooks_dir` is the empty directory.
+    verifier would run. The same flag on `init` and `start` stopped it. So Sallyport's `init` and
+    `start` keep a user's hook out through their configuration: the generated `CONTAINERS_CONF`
+    with the private `HOME` and `XDG_CONFIG_HOME` (RT-SUP-04 holds them together, not each). The
+    generated file's empty `hooks_dir` in place of podman's default system hook directories was
+    not probed.
   - A drop-in's array replaces the file's: `volumes` and `env` in
     `~/.config/containers/containers.conf.d/*.conf` left only the drop-in's entries in the
     container. With `{append=true}` as the array's last item (containers.conf(5), "Appending to

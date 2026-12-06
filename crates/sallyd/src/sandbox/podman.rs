@@ -22,10 +22,13 @@
 //!   copied into `/run/secrets` of every container (found by the OCI config verifier; the
 //!   Task 6b probe that said otherwise was wrong);
 //! - an empty Sallyport-owned hooks directory, named by `hooks_dir` in the generated
-//!   `containers.conf` and by `--hooks-dir` in the checked `create` argv. The generated file is
-//!   what keeps host hooks out (RT-SUP-04): on Podman 4.9.3 hooks are resolved at `init` from
-//!   that call's configuration, and the `create` flag alone did not stop one (probed,
-//!   `docs/dev/PROBE_NOTES.md`);
+//!   `containers.conf` and by `--hooks-dir` in the checked `create` argv. On Podman 4.9.3 hooks
+//!   are resolved at `init` from that call's configuration, and the `create` flag alone did not
+//!   stop one (probed, `docs/dev/PROBE_NOTES.md`). So what keeps a user's hook out of `init`
+//!   and `start` is their configuration: the generated file in place of the user's
+//!   `containers.conf`, with `HOME` and `XDG_CONFIG_HOME` private (RT-SUP-04 holds them
+//!   together, not each). The empty `hooks_dir` stands in for podman's default system hook
+//!   directories by design (not probed);
 //! - the OCI config verifier (`sandbox::oci`), which refuses a container whose generated config
 //!   holds anything the argv did not ask for, whatever podman read;
 //! - a podman binary resolved once to an absolute path: `sandbox.podman_path` with the runtime's
