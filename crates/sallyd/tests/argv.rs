@@ -1156,8 +1156,9 @@ fn sup01_inference(f: &Fx, gpu: bool, wa: &Allowed) -> (Vec<String>, Allowed) {
 /// tokens (`--privileged`, `--cap-add`, `--network=host|bridge|pasta|slirp4netns`,
 /// `seccomp=unconfined`, `--userns=host`, a non-GPU `--device`), the workspace's with every
 /// mount mode too, and `check_argv` refuses each token spliced into each role's argv. It also
-/// refuses, by the value rule's own reason, the builder's `--network`, `--userns` and seccomp
-/// values replaced in place (so the once-only rule cannot be what refuses them), and the
+/// refuses, by the value rule's own reason (the two-token `--network bridge` by the form
+/// rule's), the builder's `--network`, `--userns` and seccomp values replaced in place (so the
+/// once-only rule cannot be what refuses them), and the
 /// image by tag in place of its digest. Controls, in-test: each argv passes `check_argv` under
 /// its role's policy before the splice, and the same scan finds each token once it is spliced
 /// in.

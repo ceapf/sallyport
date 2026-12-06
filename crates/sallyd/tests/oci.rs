@@ -1209,9 +1209,10 @@ fn assert_probe_clean(out: &str) {
 /// The control of the hostile-configuration test: the product-built harness argv with its
 /// `--hooks-dir <empty dir>` taken out, then `init` and `start` with no mounts file or hooks
 /// directory, all by raw podman with the product's environment less `CONTAINERS_CONF` and
-/// `XDG_CONFIG_HOME`, and `h`'s home as `HOME`. Every call names the checked runtime, as the
-/// product's `create` does, so the control differs from the product only in the defences it
-/// takes out. The probe's output.
+/// `XDG_CONFIG_HOME`, and `h`'s home as `HOME`. Every call names the checked runtime: the
+/// product's `create` names it in its argv, and its `init` and `start` get it from the
+/// generated `containers.conf`, which this control drops; so the control differs from the
+/// product only in the defences it takes out. The probe's output.
 async fn unguarded_case(x: &Lx, tag: &str, h: &Hostile) -> String {
     assert_eq!(h.plant, Plant::Analogue, "control: only the analogue plant");
     let v = x.f.load("");
