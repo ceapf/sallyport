@@ -92,6 +92,7 @@ expect 1 "RUN asking for the host network" "${from}RUN --network=host true
 "
 expect 1 "RUN flag in lower case, after spaces" "${from}run    --network=host true
 "
+# Refused as a continuation; its second line alone is no instruction either.
 expect 1 "RUN flag after a continuation" "${from}RUN \\
   --mount=type=bind,target=/x true
 "
@@ -137,9 +138,12 @@ expect 1 "a continuation at the end" "${from}RUN true \\"
 
 # Continuation lines are refused, not joined: buildah joins them with no space, so a parser here
 # would have to match its joining byte for byte.
+# The next line is an allowed instruction, so only the continuation rule refuses these.
 expect 1 "continuation lines" "${from}RUN echo a \\
-    && echo b
+ENV b=c
 "
+# Buildah reads these two lines as RUN --network=host; the second line alone is no instruction,
+# so this leg shows the form, not the rule.
 expect 1 "a flag split across a continuation" "${from}RUN -\\
 -network=host true
 "

@@ -343,8 +343,8 @@ fn every_other_argument_before_the_verb_is_refused() {
             vec!["--default-mounts-file", "/s//podman/mounts.conf", "build"],
             ("/s//podman/mounts.conf", file),
         ),
-        (vec!["--default-mounts-file"], ("", file)),
-        (vec!["--default-mounts-file", mf], ("", verb)),
+        (vec!["--default-mounts-file"], ("(none)", file)),
+        (vec!["--default-mounts-file", mf], ("(none)", verb)),
         (
             vec!["--default-mounts-file", mf, "--root", "/x", "build"],
             ("--root", verb),

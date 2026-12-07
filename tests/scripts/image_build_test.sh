@@ -157,7 +157,7 @@ cfg refuse "one byte over the bound" "{\"a\":\"${pad}x\"}"
 base() {
   local want="$1" label="$2" rc=0
   rm -f "$tmp/helper-ran"
-  check_base "$tmp/helper" "$tmp/bout" b "registry.example/b@sha256:x" 2>/dev/null || rc=$?
+  base_err="$(check_base "$tmp/helper" "$tmp/bout" b "registry.example/b@sha256:x" 2>&1)" || rc=$?
   if [ "$want" = pass ]; then
     check "base check passes: $label" '[ "$rc" -eq 0 ]'
   else
@@ -174,11 +174,17 @@ set_base "{\"config\":{\"OnBuild\":$trigger}}"
 base refuse "a base with a trigger"
 set_base "$clean_config" "$(printf 'd%.0s' {1..64})"
 base refuse "a config that does not hash to the ID"
-set_base "$clean_config" "not-an-id"
+# The ID names files: one that is not 64 hex writes nothing, inside base-config or outside it.
+set_base "$clean_config"
+printf '/../escaped\n' >"$tmp/base-id"
 base refuse "an ID that is not 64 hex"
+check "an ID that is not 64 hex writes nothing" \
+  '[ -z "$(find "$tmp/bout" -name "*escaped*")" ] && [[ "$base_err" == *"image ID"* ]]'
 set_base "$clean_config"
 printf 'not a tar' >"$tmp/base.tar"
 base refuse "a save that holds no config"
+check "a save that holds no config says so" \
+  '[[ "$base_err" == *"could not be read from save"* ]]'
 
 # The base check runs for every pinned base before anything is assembled.
 set_base "{\"config\":{\"OnBuild\":$trigger}}"

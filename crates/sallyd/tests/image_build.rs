@@ -364,8 +364,8 @@ fn a_file_capability_fails_the_check_from_outside() {
     assert_eq!(b.lock(), None);
 }
 
-/// An entry that is not executable, and an entry that is a link, each fail the check from
-/// outside, and no lock is written.
+/// An entry that is not executable, an entry that is a link, and an entry under a directory
+/// that is a link each fail the check from outside, and no lock is written.
 #[test]
 fn an_entry_that_is_not_an_executable_file_fails_the_check() {
     for (tag, step) in [
@@ -375,6 +375,12 @@ fn an_entry_that_is_not_an_executable_file_fails_the_check() {
             // An absolute target that exists on the host too: followed from outside, it would
             // name the host's file, executable there.
             "RUN rm /opt/sallyport/entry && ln -s /bin/sh /opt/sallyport/entry\n",
+        ),
+        (
+            "entry-dir-link",
+            // A link on a directory of the path. Relative, so the entry under it is found in
+            // the image and is executable: only the per-component link check refuses it.
+            "RUN mv /opt/sallyport /opt/real && ln -s real /opt/sallyport\n",
         ),
     ] {
         let b = Build::new(tag, BASE, "", step);
@@ -402,22 +408,45 @@ impl Mounted {
 
 impl Drop for Mounted {
     fn drop(&mut self) {
-        let _ = podman(&["unshare", "podman", "image", "umount", &self.0]);
+        // A mount left in the pause namespace fails every later walk of its layer: say so.
+        let out = podman(&["unshare", "podman", "image", "umount", &self.0]);
+        if !out.status.success() {
+            eprintln!("unmounting {}: {}", self.0, text(&out));
+        }
     }
 }
 
 /// The walk's last check looks for its own image's mount point only: a mount of another image
 /// (a parallel build's walk) does not fail it, while a mount of the walked image that remains
-/// does. The walked image is this test's own, so no parallel test walks it; the other is the
-/// test base, which no test walks (its config fails first) and whose layers differ (a mount
-/// point is the top layer's).
+/// does. A mount point is the image's top layer's, so the walked image gets a layer of its own
+/// (a file naming this process), which no parallel test's image shares; the other is the test
+/// base, which no test walks (its config fails first) and whose layers differ.
 #[test]
 fn only_a_mount_of_the_walked_image_left_behind_fails_the_walk() {
     let b = Build::new("mount", BASE, "", "");
     let walked = docker_image_with(&format!(
-        "USER 65534:65534\nLABEL sallyport.test-leg=walked-{}\n",
+        "RUN echo walked-{} > /opt/test-leg\nUSER 65534:65534\n",
         std::process::id()
     ));
+    let good = docker_image_with("USER 65534:65534\n");
+    // The top layer's diff ID: the last of the image's layers.
+    let layer = |image: &str| {
+        let out = podman(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{json .RootFS.Layers}}",
+            image,
+        ]);
+        assert!(out.status.success(), "{}", text(&out));
+        let layers: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+        layers.last().unwrap().clone()
+    };
+    assert_ne!(
+        layer(walked.as_str()),
+        layer(good.as_str()),
+        "a layer of its own"
+    );
     let held = Mounted::of(BASE);
     let out = b.check(walked.as_str());
     drop(held);

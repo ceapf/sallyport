@@ -262,8 +262,17 @@ check_image() (
     m="$(podman image mount "$1")"
     trap "podman image umount \"$1\" >/dev/null" EXIT
     printf "%s\n" "$m"
-    [ ! -L "$m$2" ] && [ -f "$m$2" ] && [ -x "$m$2" ] ||
-      { echo "no executable entry at $2" >&2; exit 1; }
+    # No link on any component of the entry path: from outside, an absolute link would be
+    # followed onto the host. Then an executable regular file.
+    p="$m"
+    rest="${2#/}"
+    while [ -n "$rest" ]; do
+      c="${rest%%/*}"
+      p="$p/$c"
+      if [ "$rest" = "$c" ]; then rest=""; else rest="${rest#*/}"; fi
+      [ ! -L "$p" ] || { echo "no executable entry at $2: a link at ${p#"$m"}" >&2; exit 1; }
+    done
+    [ -f "$m$2" ] && [ -x "$m$2" ] || { echo "no executable entry at $2" >&2; exit 1; }
     s="$(/usr/bin/find "$m" -xdev -perm /6000 -printf "%M /%P\n")"
     [ -z "$s" ] || { echo "set-id entries: $s" >&2; exit 1; }
     # `getcap -r` skips a directory it cannot read and exits 0; find fails on one, and getcap

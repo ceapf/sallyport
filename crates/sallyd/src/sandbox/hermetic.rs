@@ -63,7 +63,7 @@ pub enum CallError {
     /// An argument before podman's verb that the helper does not let through.
     #[error("podman argument {arg:?} before the verb: {msg}")]
     Global {
-        /// The argument refused (empty when the one wanted is missing).
+        /// The argument refused (`(none)` when the one wanted is missing).
         arg: String,
         /// Why it is refused.
         msg: &'static str,
@@ -173,9 +173,7 @@ fn resolved_self_or_parent(path: &Path) -> Option<PathBuf> {
 pub fn check_global_args(args: &[OsString], mounts_file: &Path) -> Result<(), CallError> {
     let refuse = |arg: Option<&OsString>, msg| {
         Err(CallError::Global {
-            arg: arg
-                .map(|a| a.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            arg: arg.map_or_else(|| "(none)".to_owned(), |a| a.to_string_lossy().into_owned()),
             msg,
         })
     };
