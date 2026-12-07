@@ -328,7 +328,8 @@ context_at_use() (
 )
 
 # assemble <pins> <src> <image> <shim> <inputs> <out>: prints "<context> <key>". Each fetched
-# input is re-checked (_input_ok) and hashed against the pins here, at use. The key covers each
+# input is re-checked (_input_ok) and hashed against the pins here, at use (RT-SUP-07: the key
+# names the pinned hash, so an existing context would hide a changed input). The key covers each
 # input's name, mode and bytes, the pins file, <src>/contract and build_context's text. A new
 # context is made in a temporary directory and renamed into place; an existing one is left as it
 # is (context_at_use judges it).
@@ -518,7 +519,7 @@ check_image() (
 )
 
 # build_context <helper> <mounts file> <context> <tag> <contract>: the one podman build of the
-# chain, confined by its own flags, never by the build tool's defaults, besides the helper's
+# chain, confined by its own flags (RT-SUP-07), never by the build tool's defaults, besides the helper's
 # private environment (no user configuration, no hooks directory, the configured runtime, a
 # cleared process environment) and its empty mounts file, given as the global
 # --default-mounts-file. --network=none: no step reaches a network; --pull=never: a FROM not in
