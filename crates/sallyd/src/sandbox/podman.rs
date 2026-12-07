@@ -549,6 +549,16 @@ pub(crate) mod tests {
             .and_then(toml::Value::as_table)
             .unwrap();
         assert_eq!(runtimes.keys().collect::<Vec<_>>(), ["crun"], "{c}");
+        // The engine runs that entry: without the name, a podman whose own default is another
+        // runtime would ignore the checked path.
+        assert_eq!(
+            parsed
+                .get("engine")
+                .and_then(|e| e.get("runtime"))
+                .and_then(toml::Value::as_str),
+            Some("crun"),
+            "{c}"
+        );
     }
 
     #[test]
