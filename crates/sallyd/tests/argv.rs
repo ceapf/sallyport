@@ -2104,6 +2104,15 @@ fn checker_requires_each_roles_fixed_command_and_a_pinned_image() {
     };
     check_argv(&inf, &ia).unwrap();
     let cmd_at = inf.iter().position(|x| x == "llama-server").unwrap();
+    // The checker decides by role first: the inference command, accepted just above for
+    // inference, is refused behind the workspace's image under the workspace's policy.
+    let mut ws_llama = vec![a[image_at].as_str()];
+    ws_llama.extend(inf[cmd_at..].iter().map(String::as_str));
+    assert_forbidden(
+        &with_tail(&ws_llama),
+        &allowed,
+        "the inference command for the workspace",
+    );
     let mutated: Vec<Vec<String>> = vec![
         [inf.clone(), vec!["--path".into(), "/".into()]].concat(),
         [inf.clone(), vec!["--lora".into(), "/x".into()]].concat(),

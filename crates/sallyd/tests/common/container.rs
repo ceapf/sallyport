@@ -177,12 +177,9 @@ fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (S
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/redteam/probe/probe.c");
     let shim = shim_binary();
     let mut h = std::hash::DefaultHasher::new();
-    (BASE, entry, STAND_IN, std::fs::read(&src).unwrap(), shim).hash(&mut h);
-    // The paths the Containerfile puts things at, so a moved path builds a new image.
-    (SHIM, ENTRY_PATH, HARNESS_PATH, PROBE).hash(&mut h);
-    if !extra.is_empty() {
-        extra.hash(&mut h);
-    }
+    (entry, STAND_IN, std::fs::read(&src).unwrap(), shim).hash(&mut h);
+    // The whole Containerfile, `extra` included, so any change to it builds a new image.
+    containerfile(extra).hash(&mut h);
     // After `extra`, and tagged by `Option`, so no `extra` reads as a format.
     format.hash(&mut h);
     let tag = format!("localhost/{name}:{}-{:016x}", image_run(), h.finish());
@@ -203,6 +200,16 @@ fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (S
     (tag, pinned)
 }
 
+/// The test images' Containerfile, with `extra` appended: the one text both the build and the
+/// image's input key read.
+fn containerfile(extra: &str) -> String {
+    format!(
+        "FROM {BASE}\nCOPY sally-shim {SHIM}\nCOPY entry {ENTRY_PATH}\nCOPY harness \
+         {HARNESS_PATH}\nCOPY llama-server /usr/local/bin/llama-server\nCOPY probe {PROBE}\n\
+         {extra}"
+    )
+}
+
 /// The `llama-server` stand-in: it idles.
 const STAND_IN: &str = "#!/bin/sh\nexec sleep 2147483647\n";
 
@@ -214,12 +221,7 @@ fn build_image(tag: &str, entry: Entry, shim: &[u8], extra: &str, format: Option
         .join(format!("test-image-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut file = format!(
-        "FROM {BASE}\nCOPY sally-shim {SHIM}\nCOPY entry {ENTRY_PATH}\nCOPY harness \
-         {HARNESS_PATH}\nCOPY llama-server /usr/local/bin/llama-server\nCOPY probe {PROBE}\n"
-    );
-    file.push_str(extra);
-    std::fs::write(dir.join("Containerfile"), file).unwrap();
+    std::fs::write(dir.join("Containerfile"), containerfile(extra)).unwrap();
     executable(&dir.join("sally-shim"), shim);
     let entry_bytes = match entry {
         Entry::Relay => shim,

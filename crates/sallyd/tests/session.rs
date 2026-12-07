@@ -566,15 +566,14 @@ fn rt_net_10_a_killed_relay_ends_the_session_relay_lost() {
             .await;
         let pids: Vec<&str> = found.split_whitespace().collect();
         assert_eq!(pids.len(), 1, "control: exactly one live relay: {found}");
-        r.x.hermetic(&[
-            "exec".to_owned(),
-            "-d".to_owned(),
-            info.container.clone(),
-            "kill".to_owned(),
-            "-9".to_owned(),
-            pids[0].to_owned(),
-        ])
-        .await;
+        // Its status is not asserted: the container may be gone before podman has recorded the
+        // exec. The wait below, and the stop's reason, give the verdict.
+        let _ =
+            r.x.podman
+                .command()
+                .args(["exec", "-d", &info.container, "kill", "-9", pids[0]])
+                .output()
+                .await;
         until("the session to end", RELAY_LOST_BOUND, || {
             r.reg.list().is_empty()
         })
