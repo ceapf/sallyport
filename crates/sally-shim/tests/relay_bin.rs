@@ -31,14 +31,16 @@ fn rt_net_10_the_binary_rejects_bad_usage_with_exit_code_2() {
         good.child.0.try_wait().unwrap().is_none(),
         "control: a good --listen keeps the shim up"
     );
-    let bad: [&[&str]; 9] = [
+    // The listener forms follow the `idle` mode word, so each is refused for its listener.
+    let bad: [&[&str]; 10] = [
         &[],
         &["--bogus"],
-        &["--listen"],
-        &["--listen", "127.0.0.1:3128"],
-        &["--listen", "0.0.0.0:3128=/run/x.sock"],
-        &["--listen", "127.0.0.1:0=/run/x.sock"],
-        &["--listen", "127.0.0.1:3128=relative.sock"],
+        &["idle", "--listen"],
+        &["idle", "--listen", "127.0.0.1:3128"],
+        &["idle", "--listen", "0.0.0.0:3128=/run/x.sock"],
+        &["idle", "--listen", "127.0.0.1:0=/run/x.sock"],
+        &["idle", "--listen", "127.0.0.1:3128=relative.sock"],
+        &["run", "--", "sh"],
         &["--stdio"],
         &[
             "--stdio",
@@ -61,6 +63,56 @@ fn rt_net_10_the_binary_rejects_bad_usage_with_exit_code_2() {
         );
         assert!(err.contains("usage"), "{args:?}");
     }
+}
+
+/// `run` mode: the listeners are bound (readiness on stderr) before the child runs, the shim
+/// exits with the child's status (128 plus the signal for a killed one), and writes nothing to
+/// stdout itself.
+#[test]
+fn the_binary_in_run_mode_exits_with_its_childs_status_and_writes_no_stdout() {
+    let s = Scratch::new("runmode");
+    for (n, script, code) in [
+        (12, "exit 3", 3),
+        (13, "kill -9 $$", 137),
+        (14, "exit 0", 0),
+    ] {
+        let addr = private_loopback(n);
+        let out = shim_bin()
+            .args(["run", "--listen", &format!("{addr}={}", s.sock().display())])
+            .args(["--", "/bin/sh", "-c", script])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{script}");
+        assert!(out.stdout.is_empty(), "{script}: {:?}", out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err,
+            format!("sally-shim: listening on {addr}\n"),
+            "{script}"
+        );
+    }
+}
+
+/// `idle` mode with no listener stays up: nothing can end it. Control: a bad mode word exits at
+/// once.
+#[test]
+fn the_binary_idle_with_no_listener_stays_up() {
+    let mut idle = Reaper(
+        shim_bin()
+            .arg("idle")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    thread::sleep(Duration::from_millis(500));
+    assert!(idle.0.try_wait().unwrap().is_none(), "idle exited");
+    let bad = shim_bin()
+        .arg("Idle")
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(bad.code(), Some(2), "control");
 }
 
 #[test]

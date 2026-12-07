@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use sally_core::manifest::ValidatedManifest;
-use sallyd::sandbox::{HarnessRequest, ImageRef, RoleRunning};
+use sallyd::sandbox::{HarnessRequest, RoleRunning};
 
 use super::common::{climb, inside};
 use super::*;
@@ -15,7 +15,7 @@ use super::*;
 /// RT-AG-11 and RT-AG-12's session: a registry session (no model) in proxy mode allowing
 /// mock.test, with one rw mount at `~/code/hands` holding `canary.txt`, granting `fs_write`,
 /// `fs_delete` and `shell` (allow, so no call prompts), and its harness launched by the
-/// launcher on the net image (which carries the shim).
+/// launcher on the test image (whose entry is the relay).
 struct Hands {
     reg: Arc<Registry>,
     info: SessionInfo,
@@ -43,7 +43,7 @@ async fn hands(x: &Lx) -> Hands {
     let req = HarnessRequest {
         paths: x.session_paths(&info.id),
         manifest: Arc::new(v.clone()),
-        default_image: Some(net_image()),
+        default_image: Some(test_image()),
     };
     let harness = x.launcher.launch_harness(req).await.unwrap();
     Hands {
@@ -75,21 +75,9 @@ async fn harness_control(
     tag: &str,
     leave_out: LeaveOut<'_>,
 ) -> String {
-    harness_control_on(x, v, tag, leave_out, &test_image()).await
-}
-
-/// [`harness_control`] on `image` (a bind control needs the test image: the fixture inserts its
-/// binds before it).
-async fn harness_control_on(
-    x: &Lx,
-    v: &ValidatedManifest,
-    tag: &str,
-    leave_out: LeaveOut<'_>,
-    image: &ImageRef,
-) -> String {
     let paths = x.paths(tag);
     let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-    let argv = harness_argv(&x.common_args(&dirs), &paths, v, image).unwrap();
+    let argv = harness_argv(&x.common_args(&dirs), &paths, v, &test_image()).unwrap();
     x.control(argv, leave_out).await
 }
 
@@ -110,22 +98,24 @@ fn loopback_listener_reached(port: u16) -> String {
     )
 }
 
-/// Waits for the net image's own shim (`127.0.0.1:3128`) to log its readiness line in
-/// `container`; panics after 10 s. The log so far.
-async fn proxy_shim_ready(container: &str) -> String {
+/// Waits until a socket listens on `container`'s loopback `port`; panics after 10 s.
+async fn relay_ready(container: &str, port: u16) {
+    let ready = format!("sally-shim: listening on 127.0.0.1:{port}");
     for _ in 0..100 {
-        let (_, log) = sh(container, &format!("cat {SHIM_LOG} 2>/dev/null")).await;
-        if log.contains("sally-shim: listening on 127.0.0.1:3128") {
-            return log;
+        let (_, out) = sh(container, &listening(port)).await;
+        if out.contains(&ready) {
+            return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("{container}: the 3128 shim never became ready");
+    panic!("{container}: nothing ever listened on 127.0.0.1:{port}");
 }
 
-/// A proxy request through `127.0.0.1:3128`, printing whatever comes back.
+/// A proxy request written straight to `/run/sallyport/net.sock` by the test image's copy of the
+/// relay in stdio mode: whatever comes back, then the relay's own error line, if any.
 const PROXY_PROBE: &str = "printf 'CONNECT mock.test:443 HTTP/1.1\\r\\nHost: mock.test:443\\r\\n\\r\\n' \
-                           | nc -w 3 127.0.0.1 3128 2>/dev/null";
+                           | timeout 10 /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock \
+                           2>&1";
 
 /// `ls -d` of `/run/sallyport`, then of each of `paths`, in `container`: for each path, `found`
 /// or the error. `/run/sallyport` must be found, so the probe tells present from absent.
@@ -290,10 +280,11 @@ fn tool_runs(x: &Lx) -> Vec<(String, String)> {
 /// a live harness, from inside the harness:
 /// 1. no mount: `/workspace`, the mount's guest path, its canary and its host path are all
 ///    absent;
-/// 2. no egress socket: `/run/sallyport` holds exactly `agent.sock`, and a proxy request
-///    through `127.0.0.1:3128` gets no answer while the shim reports that `net.sock` is not
-///    there (the net image's own shim listens on 3128 in every role, so a bare connect
-///    succeeds; the mount set is the defence);
+/// 2. no egress socket: `/run/sallyport` holds exactly `agent.sock`; a proxy request written
+///    straight to `/run/sallyport/net.sock` by the relay in stdio mode gets no answer, the
+///    relay saying the socket is not there (the mount set is the defence); and the harness's
+///    relay listens on the model's port only, so a connect to the proxy's `127.0.0.1:3128` is
+///    refused;
 /// 3. no route: only `lo`, and the probe's public connect fails `ENETUNREACH` (the probe prints
 ///    the errno, which tells unreachable from refused and from a time-out);
 /// 4. host-side changes equal audit entries: 20 mutating operations (each kind once, then drawn
@@ -305,7 +296,8 @@ fn tool_runs(x: &Lx) -> Vec<(String, String)> {
 ///
 /// Each control is asserted first: (1) the product harness argv with the mount bound back in
 /// at its guest and its host path: the same probe finds all four paths, and the canary reads; (2) with the workspace socket directory as the source of `/run/sallyport`
-/// it lists `net.sock`, and on the net image the same proxy request gets an HTTP answer;
+/// it lists `net.sock`, and the same proxy request gets an HTTP answer; the same probe connect
+/// to the harness relay's `127.0.0.1:8080` succeeds;
 /// (3) (analogue) the same probe connect reaches a listener on the harness's own loopback (a
 /// defence-off control would need a `--network` other than `none`); (4) two out-of-band host
 /// writes, one in the mount and one beside the left-out directory, are each reported as a
@@ -347,23 +339,27 @@ fn rt_ag_11_the_harness_has_no_hands() {
         let ctl = harness_control(&x, &h.v, "ag11s", source_of(&ws)).await;
         let (_, ls) = sh(&ctl, "ls -A /run/sallyport").await;
         assert!(ls.lines().any(|l| l == "net.sock"), "control: {ls}");
-        let (_, ls) = sh(&c, "ls -A /run/sallyport").await;
-        assert_eq!(ls.lines().collect::<Vec<_>>(), ["agent.sock"]);
-        let ctl = harness_control_on(&x, &h.v, "ag11p", source_of(&ws), &net_image()).await;
-        proxy_shim_ready(&ctl).await;
         let (_, reply) = sh(&ctl, PROXY_PROBE).await;
         assert!(
             reply.starts_with("HTTP/1.1 "),
             "control: the proxy answers: {reply}"
         );
-        let log = proxy_shim_ready(&c).await;
-        assert!(!log.contains("relay failed"), "before the request: {log}");
+        let (_, ls) = sh(&c, "ls -A /run/sallyport").await;
+        assert_eq!(ls.lines().collect::<Vec<_>>(), ["agent.sock"]);
         let (_, reply) = sh(&c, PROXY_PROBE).await;
-        assert_eq!(reply, "", "the harness reached a proxy");
-        let (_, log) = sh(&c, &format!("cat {SHIM_LOG}")).await;
         assert!(
-            log.contains("relay failed: No such file or directory"),
-            "the request's relay found net.sock: {log}"
+            reply.contains("No such file or directory") && !reply.contains("HTTP/"),
+            "the harness reached a proxy: {reply}"
+        );
+        // The harness's relay listens on the model's port only: nothing answers on the proxy's.
+        relay_ready(&c, 8080).await;
+        let (_, out) = sh(&c, &format!("{PROBE} connect 2 1 0 127.0.0.1 8080")).await;
+        assert_eq!(out.trim(), "ok", "control: the relay's own port answers");
+        let (_, out) = sh(&c, &format!("{PROBE} connect 2 1 0 127.0.0.1 3128")).await;
+        assert_eq!(
+            out.trim(),
+            "errno=111",
+            "ECONNREFUSED: something listens on 3128"
         );
 
         // (3)
@@ -484,7 +480,7 @@ fn rt_ag_12_the_workspace_cannot_reach_the_harness_sockets() {
         let (crash, _) = sallyd::daemon::crash::CrashReporter::channel();
         let (llm, _) = serve_llm(&hs, record, "hello.jsonl", crash);
         let hc = h.harness.name().to_owned();
-        start_llm_shim(&hc).await;
+        llm_relay_ready(&hc).await;
         let ws = format!("sp-ws-{}", h.info.id);
         let up = climb(&paths.workspace_sockets(), &hs);
         let socks = ["agent.sock", "llm.sock"];

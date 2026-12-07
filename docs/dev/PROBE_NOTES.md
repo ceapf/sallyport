@@ -670,6 +670,26 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
   The shim's tests therefore time a mute client's cut from the server's failed write, which
   happens when the shim's write fails, never in multiples of the linger.
 
+## The relay as the container's entry (`--init`, `--rm`)
+
+Probed 2026-12-07, podman 4.9.3 rootless, the tests' alpine base by digest; not on the CI
+kernel (the first CI run shows it), not under load.
+- SIGKILL of the main process under `--init` ends the container and every other process in it;
+  a killed child of the main process does not. So a killed relay, being the entry, ends the
+  container, and an `exec` still running inside dies with it (the kill test schedules its kill
+  to land after its own `exec` has returned).
+- A missing entry binary: `create`, `init` and `start` all exit 0 (catatonit is what podman
+  starts; its exec of the missing path fails inside). 8 of 8 runs, an inspect 250 ms after
+  `start` (the launcher's start grace) found the container already removed by `--rm`, so the
+  start is refused. On a loaded host the removal may land after the grace; the session's exit
+  watch then ends it.
+- The exit status under `--rm`, with no `podman wait` started before the exit: in 4 of 5 runs
+  the first inspect after a kill found nothing; 1 of 5 saw `stopped`/137 once. It cannot be read
+  reliably, so the session's end reason (`relay-lost`) uses no status.
+- Readiness: the relay's stderr goes to conmon, not to a file in the container, so the tests
+  wait for `127.0.0.1:<port>` in LISTEN state in `/proc/net/tcp` (local address
+  `0100007F:<port in hex>`, state `0A`); the relay binds IPv4 loopback only.
+
 ## Test writing
 
 - `dd of=<name>` while a renamer cycles names loses data when `mv` replaces a re-created name;

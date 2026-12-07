@@ -508,8 +508,8 @@ fn a_bind_failure_ends_the_session_start_failed() {
     });
 }
 
-/// A container that ends on its own ends its session `exited`, and the dead session gives back
-/// its claims: the same writable mount launches again.
+/// A container that ends on its own ends its session `relay-lost` (its entry is the relay), and
+/// the dead session gives back its claims: the same writable mount launches again.
 #[test]
 fn a_container_that_exits_ends_its_session_and_frees_its_mounts() {
     rt().block_on(async {
@@ -526,15 +526,65 @@ fn a_container_that_exits_ends_its_session_and_frees_its_mounts() {
             r.reg.list().is_empty()
         })
         .await;
-        assert_eq!(stops(&r.x), ["exited"]);
+        assert_eq!(stops(&r.x), ["relay-lost"]);
         let again = r.reg.start(v).await.unwrap();
         assert_eq!(
             r.reg.stop(&again.id, StopReason::Request).await,
             Some(StopOutcome::Stopped)
         );
-        assert_eq!(stops(&r.x), ["exited", "request"]);
+        assert_eq!(stops(&r.x), ["relay-lost", "request"]);
     });
 }
+
+/// RT-NET-10 (kill leg): the relay is the workspace's entry, so killing it inside a proxy-mode
+/// session ends the container, and the session ends `relay-lost` within the bound. Control: the
+/// relay was there to kill (one live `sally-shim` before the kill).
+#[test]
+fn rt_net_10_a_killed_relay_ends_the_session_relay_lost() {
+    rt().block_on(async {
+        let r = registry_with(Some(net_image()));
+        r.x.egress
+            .resolver
+            .set("mock.test", vec![vec![tls_upstream()]]);
+        let body = "network:\n  mode: proxy\n  allow:\n    - host: mock.test\n";
+        let info = r.reg.start(Arc::new(r.x.f.validated(body))).await.unwrap();
+        // By /proc/<pid>/comm: busybox `pgrep -x` compares the full argv[0] (PROBE_NOTES). One
+        // exec finds the relay, and a detached one kills it: the relay is the container's
+        // entry, so its death ends the container, and with it an exec still running inside. It
+        // is killable from inside because `--init` makes catatonit, not the relay, PID 1.
+        let found =
+            r.x.hermetic(&[
+                "exec".to_owned(),
+                info.container.clone(),
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "for p in /proc/[0-9]*; do grep -qs '^State:.*Z' $p/status && continue; \
+                 [ \"$(cat $p/comm 2>/dev/null)\" = sally-shim ] && echo ${p#/proc/}; done; \
+                 exit 0"
+                    .to_owned(),
+            ])
+            .await;
+        let pids: Vec<&str> = found.split_whitespace().collect();
+        assert_eq!(pids.len(), 1, "control: exactly one live relay: {found}");
+        // Its status is not asserted: the container may be gone before podman has recorded the
+        // exec. The wait below, and the stop's reason, give the verdict.
+        let _ =
+            r.x.podman
+                .command()
+                .args(["exec", "-d", &info.container, "kill", "-9", pids[0]])
+                .output()
+                .await;
+        until("the session to end", RELAY_LOST_BOUND, || {
+            r.reg.list().is_empty()
+        })
+        .await;
+        assert_eq!(stops(&r.x), ["relay-lost"]);
+    });
+}
+
+/// How long a session may outlive its killed relay: the exit watch polls every 250 ms, and the
+/// container's removal under `--rm` took under 1.5 s when probed (PROBE_NOTES).
+const RELAY_LOST_BOUND: Duration = Duration::from_secs(10);
 
 /// A panicking session task ends that session with `session.crash` then `session.stop
 /// crash`; another session stays live.

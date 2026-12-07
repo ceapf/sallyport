@@ -7,29 +7,50 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::egress::scratch::Scratch;
 
-/// The image build puts the entry where the launch runs it and checks each built image for it
-/// there: `images/build.sh` and both Containerfiles name [`ENTRY`] exactly.
+/// The image build puts the entry, the relay, where the launch runs it in both images, and the
+/// harness command where the harness's relay runs it, and checks each built image for them
+/// there: `images/build.sh` names [`SHIM`] and [`HARNESS_COMMAND`] exactly, both Containerfiles
+/// copy the relay to [`SHIM`], and only the harness's copies its command to [`HARNESS_COMMAND`].
 #[test]
 fn the_image_build_places_and_checks_the_entry_the_launch_runs() {
-    assert_eq!(ENTRY, "/opt/sallyport/entry");
+    assert_eq!(SHIM, "/opt/sallyport/sally-shim");
+    assert_eq!(HARNESS_COMMAND, "/opt/sallyport/harness");
     let script = include_str!("../../../../images/build.sh");
     assert!(
-        script.lines().any(|l| l == format!("ENTRY={ENTRY}")),
+        script.lines().any(|l| l == format!("ENTRY={SHIM}")),
         "images/build.sh names another entry"
     );
-    for (name, file) in [
+    assert!(
+        script
+            .lines()
+            .any(|l| l == format!("HARNESS_COMMAND={HARNESS_COMMAND}")),
+        "images/build.sh names another harness command"
+    );
+    let harness_copy = format!("COPY harness {HARNESS_COMMAND}");
+    for (name, file, has_command) in [
         (
             "workspace",
             include_str!("../../../../images/workspace/Containerfile"),
+            false,
         ),
         (
             "harness",
             include_str!("../../../../images/harness/Containerfile"),
+            true,
         ),
     ] {
         assert!(
-            file.lines().any(|l| l == format!("COPY entry {ENTRY}")),
-            "images/{name}/Containerfile puts the entry elsewhere"
+            file.lines().any(|l| l == format!("COPY sally-shim {SHIM}")),
+            "images/{name}/Containerfile puts the relay elsewhere"
+        );
+        assert_eq!(
+            file.lines().any(|l| l == harness_copy),
+            has_command,
+            "images/{name}/Containerfile and the harness command"
+        );
+        assert!(
+            !file.contains("/opt/sallyport/entry"),
+            "images/{name}/Containerfile names the old entry"
         );
     }
 }

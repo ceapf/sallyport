@@ -1,7 +1,0 @@
-#!/bin/sh
-# /opt/sallyport/entry of the workspace image, for now: starts the relay as it is today
-# (sally-shim, forwarding the proxy port to the socket sallyd gives a proxy-mode session), then
-# idles. It is replaced when the relay becomes the entry. The launch runs it as
-# `/opt/sallyport/entry --idle`; the argument is not read yet.
-/usr/local/bin/sally-shim --listen 127.0.0.1:3128=/run/sallyport/net.sock &
-exec sleep 2147483647

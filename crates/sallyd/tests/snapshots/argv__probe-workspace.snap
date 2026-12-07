@@ -58,5 +58,5 @@ label=disable
 --hostname
 sandbox
 ghcr.io/sallyport/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111
-/opt/sallyport/entry
---idle
+/opt/sallyport/sally-shim
+idle

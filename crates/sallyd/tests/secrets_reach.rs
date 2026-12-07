@@ -19,7 +19,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::container::{Lx, SHIM_LOG, exec, exec_in, ids, net_image, rt, test_image};
+use common::container::{Lx, exec, exec_in, ids, listening, net_image, rt, test_image};
 use common::egress::canary;
 use common::forms::{basic_blob, basic_forms, forms_of};
 use common::search::{Plants, Scope, fixed_patterns, found, search_script, unreadable_script};
@@ -97,7 +97,7 @@ async fn session(lx: &Lx, tag: &str) -> Running {
     };
     let r = lx.launcher.launch_workspace(req).await.expect("launch");
     for _ in 0..100 {
-        let (_, log) = exec(&r, &format!("cat {SHIM_LOG} 2>/dev/null")).await;
+        let (_, log) = exec(&r, &listening(3128)).await;
         if log.contains("sally-shim: listening on 127.0.0.1:3128") {
             return r;
         }

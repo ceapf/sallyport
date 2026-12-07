@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::container::{Lx, SHIM_LOG, exec, net_image, rt};
+use common::container::{Lx, exec, listening, net_image, rt};
 use common::egress::tls_upstream;
 use common::forms::{
     ALPHABETS, PCTS, b64, basic_blob, basic_forms, core_range, forms_of, json_str, pct,
@@ -90,7 +90,7 @@ async fn session_of(lx: &Lx, tag: &str, manifest: &str) -> Running {
     };
     let r = lx.launcher.launch_workspace(req).await.expect("launch");
     for _ in 0..100 {
-        let (_, log) = exec(&r, &format!("cat {SHIM_LOG} 2>/dev/null")).await;
+        let (_, log) = exec(&r, &listening(3128)).await;
         if log.contains("sally-shim: listening on 127.0.0.1:3128") {
             for host in HOSTS {
                 lx.egress.resolver.set(host, vec![vec![tls_upstream()]]);

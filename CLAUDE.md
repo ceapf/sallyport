@@ -111,7 +111,7 @@ binary's real connect bound, runs in `make test` and CI only). A new file that f
   `llm/{body,head,io,reply,scripted,server}.rs`, `approvals/{action,glob,handler,hub,policy,queue,render}.rs`,
   `approvals/queue/{decide,fields,types}.rs`,
   `tools/{args,path,tag,fs,shell,procs,mod,dac,ops,fetch,fetch_url,fetch_client,pipe}.rs`; sally-shim
-  `args.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
+  `args.rs`, `entry.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
   `secrets.rs`, `local.rs`, `doctor.rs`, `usage.rs`, `drive.rs`, `run.rs`, `consent.rs` (clap definitions and
   `main.rs` are out).
 

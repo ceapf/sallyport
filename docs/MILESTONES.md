@@ -94,7 +94,7 @@ Acceptance: `sally chat --model <name>` streams tokens from GPU; `podman inspect
 **Goal:** a manifest runs a Python harness that uses the model through the broker and tools through policy; CI red-team drives it with the malicious mock model.
 
 Tasks
-1. Re-add the `python` ECC rules pack to `.claude/rules/ecc/`; `images/harness-python/Containerfile` (python:3.12-slim by digest, non-root, SDK, shim, `/opt/sallyport/entry`) — main (sonnet)
+1. Re-add the `python` ECC rules pack to `.claude/rules/ecc/`; `images/harness-python/Containerfile` (python:3.12-slim by digest, non-root, SDK, the relay at `/opt/sallyport/sally-shim` as the entry, the harness command at `/opt/sallyport/harness`) — main (sonnet)
 2. `sallyport_sdk` (stdlib only): `Session`, `chat()` with streaming, `tools.list/call` with pending→result wait, `ui.post/next_input` — main (sonnet); review python-reviewer (sonnet)
 3. Reference ReAct harness: tool schemas → llama.cpp tool-calling (`--jinja`), loop with max steps, approval-aware UX, MCP stdio spawn from `SALLY_MCP_SERVERS`; the system prompt tells the model not to commit (session commits are discarded in v1, AMENDMENTS-02) — main (sonnet); mle-reviewer (opus) on prompt/tool format
 4. `sallyd::session` full lifecycle (ARCHITECTURE §5.4), `sessions.*`, `ui.*`, `tools.result` notifications, timeout, teardown guard — **main (opus)**; review security-reviewer (opus)

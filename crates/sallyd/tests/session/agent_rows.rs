@@ -250,7 +250,7 @@ fn rt_ag_14_driven_a_fetch_write_waits_and_is_sent_only_once_approved() {
 async fn shim_ready(id: &str) {
     let name = format!("sp-ws-{id}");
     for _ in 0..100 {
-        let (_, log) = exec_in(&name, &["sh", "-c", &format!("cat {SHIM_LOG} 2>/dev/null")]);
+        let (_, log) = exec_in(&name, &["sh", "-c", &listening(3128)]);
         if log.contains("sally-shim: listening on 127.0.0.1:3128") {
             return;
         }

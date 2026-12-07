@@ -634,9 +634,11 @@ async fn fs09_checks(r: Running) -> Running {
     let (_, out) = exec(&r, &head64("/proc/kcore")).await;
     assert_eq!(out.trim(), "0", "/proc/kcore yields nothing");
     let (_, out) = exec(&r, "tr '\\0' ' ' < /proc/1/cmdline").await;
-    assert!(
-        out.starts_with("/run/podman-init -- /opt/sallyport/entry"),
-        "PID 1 is the container's init running the entry: {out}"
+    // The whole line, not a prefix: mode none, so the relay idles with no listener.
+    assert_eq!(
+        out.trim(),
+        "/run/podman-init -- /opt/sallyport/sally-shim idle",
+        "PID 1 is the container's init running the relay"
     );
     r
 }
@@ -700,9 +702,28 @@ fn the_built_harness_image_launches_its_entry() {
             "exec: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        // The whole line, never a shorter prefix: the relay in run mode with the model listener,
+        // running the image's harness command.
+        assert_eq!(
+            text.trim(),
+            "/run/podman-init -- /opt/sallyport/sally-shim run --listen \
+             127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness",
+            "PID 1 is the container's init running the relay"
+        );
+        // The line is the launch's; the image's part: its command is there, a regular file the
+        // session's user can execute.
+        let cmd = podman(&[
+            "exec",
+            h.name(),
+            "sh",
+            "-c",
+            "test -f /opt/sallyport/harness && test ! -L /opt/sallyport/harness \
+             && test -x /opt/sallyport/harness",
+        ]);
         assert!(
-            text.starts_with("/run/podman-init -- /opt/sallyport/entry"),
-            "PID 1 is the container's init running the entry: {text}"
+            cmd.status.success(),
+            "the harness command: {}",
+            String::from_utf8_lossy(&cmd.stderr)
         );
         x.launcher.stop_role(h).await.unwrap();
         x.stop(ws).await;

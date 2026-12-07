@@ -91,7 +91,7 @@ fn intent() -> Intent {
         },
     ];
     i.image = format!("localhost/ws@sha256:{}", "e".repeat(64));
-    i.command = vec!["/opt/sallyport/entry".into(), "--idle".into()];
+    i.command = vec!["/opt/sallyport/sally-shim".into(), "idle".into()];
     i
 }
 

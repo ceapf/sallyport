@@ -23,7 +23,8 @@
 #          runs images/check-containerfile.sh on the context's Containerfile; builds with
 #          --network=none --pull=never; then checks the image without running it: its config,
 #          and from outside under `podman unshare` no set-uid or set-gid entry (files and
-#          directories), no file capability, the entry in place, no mount left behind. Only when
+#          directories), no file capability, the entry (and in the harness image its command) in
+#          place, no mount left behind. Only when
 #          every image passes does it write images.lock and, beside it, images.fetched.
 # install  Copies a checked images.lock into sallyd's state directory (separate from build).
 #
@@ -39,8 +40,12 @@ source "$IMAGES_SRC/lib.sh"
 # shellcheck source=images/fetch.sh
 source "$IMAGES_SRC/fetch.sh"
 
-# The entry the launch argv runs (crates/sallyd/src/sandbox/argv.rs ENTRY; a test compares them).
-ENTRY=/opt/sallyport/entry
+# The entry the launch argv runs, the relay, in every image (crates/sallyd/src/sandbox/argv.rs
+# SHIM; a test compares them).
+ENTRY=/opt/sallyport/sally-shim
+# The harness image's command, the relay's child in run mode (argv.rs HARNESS_COMMAND; the same
+# test). Only the harness image carries it.
+HARNESS_COMMAND=/opt/sallyport/harness
 # The user every image declares (the launch sets the session's own with --user).
 IMAGE_USER=65534:65534
 # The keys of images.lock and the form of each value.
@@ -99,13 +104,21 @@ fetch_inputs() (
   done
 )
 
+# _has_command <image>: whether the image carries a command for the relay to run, at
+# HARNESS_COMMAND: the harness image alone. The context and the walk both ask here.
+_has_command() {
+  [[ "$1" == harness ]]
+}
+
 # _sources <src> <image> <shim> <out>: "name mode source" lines, what the context holds and
 # nothing else. Needs read_pins to have run.
 _sources() {
   local src="$1" img="$2" shim="$3" out="$4" i
   printf 'Containerfile 644 %s\n' "$src/$img/Containerfile"
-  printf 'entry 755 %s\n' "$src/$img/entry"
   printf 'sally-shim 755 %s\n' "$shim"
+  if _has_command "$img"; then
+    printf 'harness 755 %s\n' "$src/$img/harness"
+  fi
   for i in "${!PIN_FILE_NAMES[@]}"; do
     printf '%s 644 %s\n' "${PIN_FILE_NAMES[$i]}" "$out/fetched/${PIN_FILE_NAMES[$i]}"
   done
@@ -257,24 +270,34 @@ check_image() (
     echo "images: the walk needs /usr/bin/find and /usr/sbin/getcap" >&2
     exit 1
   fi
+  # The paths the launch runs: the relay in every image, and the harness command in the harness
+  # image.
+  local paths=("$ENTRY")
+  if _has_command "$img"; then
+    paths+=("$HARNESS_COMMAND")
+  fi
   # The walk prints the image's mount point, its one line on stdout.
   # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
   if ! mounted="$("$helper" unshare /bin/sh -c '
     set -eu
-    m="$(podman image mount "$1")"
-    trap "podman image umount \"$1\" >/dev/null" EXIT
+    r="$1"
+    shift
+    m="$(podman image mount "$r")"
+    trap "podman image umount \"$r\" >/dev/null" EXIT
     printf "%s\n" "$m"
-    # No link on any component of the entry path: from outside, an absolute link would be
-    # followed onto the host. Then an executable regular file.
-    p="$m"
-    rest="${2#/}"
-    while [ -n "$rest" ]; do
-      c="${rest%%/*}"
-      p="$p/$c"
-      if [ "$rest" = "$c" ]; then rest=""; else rest="${rest#*/}"; fi
-      [ ! -L "$p" ] || { echo "no executable entry at $2: a link at ${p#"$m"}" >&2; exit 1; }
+    # For each path the launch runs: no link on any component, since from outside an absolute
+    # link would be followed onto the host. Then an executable regular file.
+    for e in "$@"; do
+      p="$m"
+      rest="${e#/}"
+      while [ -n "$rest" ]; do
+        c="${rest%%/*}"
+        p="$p/$c"
+        if [ "$rest" = "$c" ]; then rest=""; else rest="${rest#*/}"; fi
+        [ ! -L "$p" ] || { echo "no executable entry at $e: a link at ${p#"$m"}" >&2; exit 1; }
+      done
+      [ -f "$m$e" ] && [ -x "$m$e" ] || { echo "no executable entry at $e" >&2; exit 1; }
     done
-    [ -f "$m$2" ] && [ -x "$m$2" ] || { echo "no executable entry at $2" >&2; exit 1; }
     # RT-FS-08, the image clause: no set-uid or set-gid entry, files and directories.
     s="$(/usr/bin/find "$m" -xdev -perm /6000 -printf "%M /%P\n")"
     [ -z "$s" ] || { echo "set-id entries: $s" >&2; exit 1; }
@@ -282,7 +305,7 @@ check_image() (
     # reports a file it cannot read on stdout. So find drives it, and any output fails.
     c="$(/usr/bin/find "$m" -xdev -type f -exec /usr/sbin/getcap {} + 2>&1)"
     [ -z "$c" ] || { echo "file capabilities, or files getcap could not read: $c" >&2; exit 1; }
-  ' sh "$ref" "$ENTRY")"; then
+  ' sh "$ref" "${paths[@]}")"; then
     echo "images: $img: the walk from outside failed" >&2
     exit 1
   fi

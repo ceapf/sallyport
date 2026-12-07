@@ -24,8 +24,41 @@ use super::types::{
     SessionPaths, WORKDIR, input, msgqueue_ulimit, nofile_ulimit,
 };
 
-/// The entry point baked into the workspace and harness images.
-pub(super) const ENTRY: &str = "/opt/sallyport/entry";
+/// The relay (`sally-shim`), the entry of the workspace and harness containers: every such image,
+/// bundled or named by a manifest, carries it at this path. A new path, not the old
+/// `/opt/sallyport/entry`, so that an image built for the old contract fails at start instead
+/// of running its script with the new arguments; `check_argv` refuses the old command.
+/// RT-NET-10 (`rt_net_10_a_killed_relay_ends_the_session_relay_lost`): as the container's
+/// main process, a killed relay ends the container, and the session ends `relay-lost`.
+pub(super) const SHIM: &str = "/opt/sallyport/sally-shim";
+/// The harness image's command, run by the relay as its child, with no arguments.
+pub(super) const HARNESS_COMMAND: &str = "/opt/sallyport/harness";
+/// The workspace relay's one listener in proxy mode: [`PROXY_URL`]'s port to `net.sock`.
+pub(super) const NET_LISTEN: &str = "127.0.0.1:3128=/run/sallyport/net.sock";
+/// The harness relay's one listener: [`OPENAI_BASE_URL`]'s port to `llm.sock`.
+pub(super) const LLM_LISTEN: &str = "127.0.0.1:8080=/run/sallyport/llm.sock";
+
+/// The command after the image for `role`: the relay in `idle` mode for the workspace (with its
+/// proxy listener only in proxy mode), in `run` mode for the harness with the harness command
+/// as its child; `None` for inference, whose command is checked on its own. The argv builder
+/// writes it and `check_argv` compares the argv's with it token for token.
+pub(super) fn entry_command(role: Role, network: NetworkMode) -> Option<Vec<&'static str>> {
+    match (role, network) {
+        (Role::Workspace, NetworkMode::Proxy) => Some(vec![SHIM, "idle", "--listen", NET_LISTEN]),
+        (Role::Workspace, NetworkMode::None) => Some(vec![SHIM, "idle"]),
+        // RT-AG-11 clause (2) (`rt_ag_11_the_harness_has_no_hands`): the harness relay listens
+        // on the model's port only; nothing in the harness listens on the proxy's 3128.
+        (Role::Harness, _) => Some(vec![
+            SHIM,
+            "run",
+            "--listen",
+            LLM_LISTEN,
+            "--",
+            HARNESS_COMMAND,
+        ]),
+        (Role::Inference, _) => None,
+    }
+}
 /// Where each role's socket directory appears inside its container.
 pub(super) const SOCKETS_GUEST: &str = "/run/sallyport";
 /// The shim inside the workspace listens here and forwards to `net.sock` (SI-1).
@@ -318,6 +351,7 @@ impl Argv {
 fn allowed(
     c: &CommonArgs,
     role: Role,
+    network: NetworkMode,
     sources: Vec<Source>,
     scratch: Option<&Path>,
     timeout: Option<u64>,
@@ -325,6 +359,7 @@ fn allowed(
     Allowed {
         timeout,
         role,
+        network,
         runtime: c.runtime.path().to_owned(),
         hooks_dir: c.hooks_dir.clone(),
         mounts_file: c.mounts_file.clone(),
@@ -416,10 +451,16 @@ pub fn workspace_build(
             );
         }
     };
-    a.run(&image, &[ENTRY, "--idle"]);
+    let network = m.network.mode;
+    // Never empty for the workspace; if it were, `finish`'s check would refuse the argv.
+    a.run(
+        &image,
+        &entry_command(Role::Workspace, network).unwrap_or_default(),
+    );
     a.finish(&allowed(
         c,
         Role::Workspace,
+        network,
         sources,
         Some(paths.data_root()),
         Some(backstop),
@@ -628,10 +669,16 @@ pub fn harness_build(
         Some(h) => ImageRef::parse(&h.image).map_err(|e| field_err("harness.image", e))?,
         None => default_image.clone(),
     };
-    a.run(&image, &[ENTRY]);
+    let network = v.manifest().network.mode;
+    // Never empty for the harness; if it were, `finish`'s check would refuse the argv.
+    a.run(
+        &image,
+        &entry_command(Role::Harness, network).unwrap_or_default(),
+    );
     a.finish(&allowed(
         c,
         Role::Harness,
+        network,
         vec![source(&sockets, SOCKETS_GUEST, Grant::Ro)],
         None,
         Some(backstop),
@@ -691,6 +738,7 @@ pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvE
     a.finish(&allowed(
         c,
         Role::Inference,
+        NetworkMode::None,
         vec![
             source(s.model.path(), MODEL_GUEST, Grant::Ro),
             source(&s.socket_dir, SOCKETS_GUEST, Grant::Rw),

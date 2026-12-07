@@ -31,7 +31,6 @@ src="$tmp/src"
 out="$tmp/out"
 mkdir -p "$src/img" "$out/fetched"
 printf 'FROM registry.example/b@sha256:%s\n' "$(printf 'a%.0s' {1..64})" >"$src/img/Containerfile"
-printf '#!/bin/sh\nexec sleep 1\n' >"$src/img/entry"
 printf 'shim' >"$tmp/shim"
 printf 'wheel' >"$out/fetched/w"
 pins="$tmp/pins"
@@ -85,8 +84,18 @@ fresh() {
 
 fresh
 check "the context holds the named files" \
-  '[ "$(cd "$ctx" && ls | tr "\n" " ")" = "Containerfile entry sally-shim w " ]'
-check "the entry is 0755" '[ "$(stat -c %a "$ctx/entry")" = 755 ]'
+  '[ "$(cd "$ctx" && ls | tr "\n" " ")" = "Containerfile sally-shim w " ]'
+check "the entry is 0755" '[ "$(stat -c %a "$ctx/sally-shim")" = 755 ]'
+# The harness image's context also holds its command, 0755.
+mkdir -p "$src/harness"
+cp "$src/img/Containerfile" "$src/harness/Containerfile"
+printf '#!/bin/sh\nexec sleep 1\n' >"$src/harness/harness"
+hline="$(assemble "$pins" "$src" harness "$tmp/shim" "$out")"
+hctx="${hline% *}"
+check "the harness context holds its command" \
+  'context_at_use "$pins" "$src" harness "$tmp/shim" "$out" "$hctx" &&
+   [ "$(cd "$hctx" && ls | tr "\n" " ")" = "Containerfile harness sally-shim w " ]'
+check "the harness command is 0755" '[ "$(stat -c %a "$hctx/harness")" = 755 ]'
 # The same inputs give the same directory, reused as it is.
 again="$(assemble "$pins" "$src" img "$tmp/shim" "$out")"
 check "the same inputs name the same context" '[ "${again% *}" = "$ctx" ]'
@@ -96,10 +105,10 @@ mv "$ctx" "$tmp/good"
 cp -a "$tmp/good" "$ctx" && printf 'x' >"$ctx/extra"
 refused "an extra file"
 chmod -R u+rwx "$ctx" && mv "$ctx" "$tmp/bad1"
-cp -a "$tmp/good" "$ctx" && printf 'X' >"$ctx/entry"
+cp -a "$tmp/good" "$ctx" && printf 'X' >"$ctx/sally-shim"
 refused "a changed byte"
 mv "$ctx" "$tmp/bad2"
-cp -a "$tmp/good" "$ctx" && chmod 4755 "$ctx/entry"
+cp -a "$tmp/good" "$ctx" && chmod 4755 "$ctx/sally-shim"
 refused "a changed mode"
 mv "$ctx" "$tmp/bad3"
 cp -a "$tmp/good" "$ctx" && rm "$ctx/sally-shim" && ln -s "$tmp/shim" "$ctx/sally-shim"

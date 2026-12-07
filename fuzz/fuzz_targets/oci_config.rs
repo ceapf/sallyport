@@ -39,7 +39,7 @@ fn fixture() -> (Intent, Facts) {
         },
     ];
     i.image = format!("localhost/ws@sha256:{}", "e".repeat(64));
-    i.command = vec!["/opt/sallyport/entry".into(), "--idle".into()];
+    i.command = vec!["/opt/sallyport/sally-shim".into(), "idle".into()];
     let id = "c".repeat(64);
     let g = "/h/.local/share/containers/storage";
     let s = format!("{g}/overlay-containers/{id}/userdata");
