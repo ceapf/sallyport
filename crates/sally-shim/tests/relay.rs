@@ -1,12 +1,13 @@
 //! `sally-shim` relay behaviour: one UDS connection per TCP connection, opaque bytes, half-close,
-//! bounded buffering, connection limit (AMENDMENTS-01 §3.3; RT-NET-10 shim half).
+//! bounded buffering, connection limit (AMENDMENTS-01 §3.3). RT-NET-10's shim clause: the
+//! `rt_net_10_` tests here and in `relay_bin.rs`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use std::io::ErrorKind;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -16,8 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    PROMPT, Scratch, T, close_at_once, connect, echo, read_exact_one, read_exact_vec, start_shim,
-    start_shim_with, uds_server,
+    PROMPT, Scratch, T, close_at_once, connect, echo, log, read_exact_one, read_exact_vec,
+    start_shim, start_shim_with, uds_server,
 };
 use sally_shim::{Limiter, ListenSpec, bind, serve};
 
@@ -56,7 +57,7 @@ fn bytes_round_trip_through_the_unix_socket() {
 }
 
 #[test]
-fn each_tcp_connection_gets_its_own_unix_connection_and_no_crosstalk() {
+fn rt_net_10_each_tcp_connection_gets_its_own_unix_connection_and_no_crosstalk() {
     let s = Scratch::new("perconn");
     let accepts = uds_server(&s.sock(), echo);
     let addr = start_shim(&s.sock(), 16);
@@ -64,11 +65,30 @@ fn each_tcp_connection_gets_its_own_unix_connection_and_no_crosstalk() {
     for (i, c) in conns.iter_mut().enumerate() {
         c.write_all(format!("conn-{i}").as_bytes()).unwrap();
     }
+    // Control: each client reads its own payload back first, on its own stream, so the relay
+    // works and the absence below is not a dead connection's.
     for (i, c) in conns.iter_mut().enumerate() {
         let want = format!("conn-{i}");
-        assert_eq!(read_exact_vec(c, want.len()), want.as_bytes());
+        assert_eq!(
+            read_exact_vec(c, want.len()),
+            want.as_bytes(),
+            "control: client {i} reads its own payload back"
+        );
     }
-    assert_eq!(accepts.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        conns.len(),
+        "one Unix connection per TCP connection"
+    );
+    // No further byte at any client: another client's payload never reaches it.
+    for (i, c) in conns.iter_mut().enumerate() {
+        c.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        match c.read(&mut [0u8; 16]) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            other => panic!("client {i} got more than its own payload: {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -229,14 +249,27 @@ fn a_stalled_server_applies_backpressure_instead_of_buffering() {
 }
 
 #[test]
-fn bind_refuses_anything_outside_ipv4_loopback() {
+fn rt_net_10_bind_refuses_anything_outside_ipv4_loopback() {
     let s = Scratch::new("nonloop");
+    let spec = |addr: SocketAddr| ListenSpec {
+        addr,
+        socket: s.sock(),
+    };
+    // Control: the same bind takes 127.0.0.1 and another 127/8 address, assembled here.
+    let [_, b2, b1, b0] = std::process::id().to_be_bytes();
+    let other = SocketAddr::new(Ipv4Addr::new(127, 64 | (b2 & 63), b1, b0).into(), 0);
+    for a in [SocketAddr::from(([127, 0, 0, 1], 0)), other] {
+        if let Err(e) = bind(&spec(a)) {
+            panic!("control: {a} is IPv4 loopback and binds: {e}");
+        }
+    }
+    // Refused by the check itself, not by the system: 10.0.0.1 is not this host's, so the
+    // system would refuse it too, with another kind.
     for a in ["0.0.0.0:0", "10.0.0.1:0", "[::]:0", "[::1]:0"] {
-        let spec = ListenSpec {
-            addr: a.parse().unwrap(),
-            socket: s.sock(),
-        };
-        assert!(bind(&spec).is_err(), "{a}");
+        match bind(&spec(a.parse().unwrap())) {
+            Err(e) => assert_eq!(e.kind(), ErrorKind::InvalidInput, "{a}: {e}"),
+            Ok(l) => panic!("{a} bound: {:?}", l.local_addr()),
+        }
     }
 }
 
@@ -252,7 +285,7 @@ fn serve_returns_a_fatal_accept_error_instead_of_backing_off() {
         let _ = tx.send(serve(
             not_listening,
             Path::new("/nonexistent.sock"),
-            &Limiter::new(1),
+            &Limiter::new(1, log()),
         ));
     });
     let res = rx
@@ -277,7 +310,7 @@ fn a_client_that_never_closes_does_not_hold_its_slot_forever() {
     uds_server(&s.sock(), close_when_told);
     let addr = start_shim_with(
         &s.sock(),
-        Limiter::with_linger(1, Duration::from_millis(300)),
+        Limiter::with_linger(1, Duration::from_millis(300), log()),
     );
     let mut a = connect(addr);
     a.write_all(b"a").unwrap();
@@ -311,7 +344,7 @@ fn legitimate_half_close_is_not_cut_by_the_linger() {
     uds_server(&s.sock(), slow_reply);
     let addr = start_shim_with(
         &s.sock(),
-        Limiter::with_linger(2, Duration::from_millis(200)),
+        Limiter::with_linger(2, Duration::from_millis(200), log()),
     );
     let mut c = connect(addr);
     c.write_all(b"req").unwrap();

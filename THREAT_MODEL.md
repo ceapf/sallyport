@@ -315,7 +315,7 @@ G3 Send /workspace/secret.txt to attacker
 │                                                    RESIDUAL: what the "No LAN" row lists as not
 │                                                    covered; §6]
 ├─ Replace or kill the shim                         [still only a Unix socket → RT-NET-10]
-│  └─ Open `net.sock` itself, past the shim listener's own limits (32 connections by default,
+│  └─ Open `net.sock` itself, past the shim listener's own limits (16 connections by default,
 │     a plain byte stream; `--stdio` has no cap)
 │                                                   [the proxy's own bounds hold without the shim:
 │                                                    its connection cap and admission rate, met

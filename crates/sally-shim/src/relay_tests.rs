@@ -3,6 +3,11 @@ use super::*;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 
+/// A diagnostics channel nobody reads: a limiter that does not log for its test.
+fn quiet() -> SyncSender<String> {
+    mpsc::sync_channel(LOG_QUEUE).0
+}
+
 /// One scripted read.
 enum Step {
     Data(&'static [u8]),
@@ -230,7 +235,7 @@ fn relay_connection_bounds_writes_to_the_client_by_the_limiter_s_linger() {
     let (tcp, _) = listener.accept().unwrap();
     let seen = tcp.try_clone().unwrap();
     drop(client);
-    let limiter = Limiter::with_linger(1, linger);
+    let limiter = Limiter::with_linger(1, linger, quiet());
     let slot = limiter.admit().unwrap();
     let relayed = relay_connection(tcp, &sock, &limiter, &slot);
     // Wakes the server's accept if the relay never connected, so the join below cannot hang;
@@ -400,14 +405,20 @@ fn a_client_eof_in_the_discard_ends_it_once_the_other_direction_is_done() {
 fn the_linger_is_clamped_to_a_day() {
     let tiny = Duration::from_nanos(1);
     assert_eq!(MAX_LINGER, Duration::from_secs(86_400));
-    assert_eq!(Limiter::with_linger(1, MAX_LINGER).linger, MAX_LINGER);
     assert_eq!(
-        Limiter::with_linger(1, MAX_LINGER + tiny).linger,
+        Limiter::with_linger(1, MAX_LINGER, quiet()).linger,
         MAX_LINGER
     );
-    assert_eq!(Limiter::with_linger(1, Duration::MAX).linger, MAX_LINGER);
-    assert_eq!(Limiter::with_linger(1, LINGER).linger, LINGER);
-    assert_eq!(Limiter::new(1).linger, LINGER);
+    assert_eq!(
+        Limiter::with_linger(1, MAX_LINGER + tiny, quiet()).linger,
+        MAX_LINGER
+    );
+    assert_eq!(
+        Limiter::with_linger(1, Duration::MAX, quiet()).linger,
+        MAX_LINGER
+    );
+    assert_eq!(Limiter::with_linger(1, LINGER, quiet()).linger, LINGER);
+    assert_eq!(Limiter::new(1, quiet()).linger, LINGER);
 }
 
 #[test]
@@ -503,19 +514,514 @@ fn the_copy_buffer_is_the_fixed_16_kib_bound() {
 
 #[test]
 fn diagnostics_are_rate_limited() {
-    let lim = Limiter::new(1);
-    let mut out = Vec::new();
-    lim.note_to(&mut out, "first");
-    lim.note_to(&mut out, "second");
-    assert_eq!(
-        String::from_utf8(out.clone()).unwrap(),
-        "sally-shim: first\n"
-    );
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    let lim = Limiter::new(1, tx);
+    lim.note("first");
+    lim.note("second");
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["sally-shim: first"]);
     // Once the interval has passed, the next line goes out.
     *lim.last_log.lock().unwrap() = Instant::now().checked_sub(LOG_INTERVAL);
-    lim.note_to(&mut out, "third");
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "sally-shim: first\nsally-shim: third\n"
+    lim.note("third");
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["sally-shim: third"]);
+}
+
+/// Threads of a relay process besides its connections: `main`, the logger and the watchdog.
+const FIXED_THREADS: usize = 3;
+
+#[test]
+fn the_default_budget_fits_half_the_harness_pids_limit() {
+    use crate::args::{MAX_CONNECTIONS_LIMIT, MAX_LISTENERS};
+    assert_eq!(MAX_CONNECTIONS, 16);
+    assert_eq!(MAX_CONNECTIONS_LIMIT, 1024);
+    // Two threads per live connection, one accept loop per listener, plus main, the logger and
+    // the watchdog.
+    let threads =
+        |connections: usize, listeners: usize| 2 * connections + listeners + FIXED_THREADS;
+    // The harness's fixed pids limit is 128.
+    assert_eq!(threads(MAX_CONNECTIONS, MAX_LISTENERS), 39);
+    assert!(threads(MAX_CONNECTIONS, MAX_LISTENERS) <= 128 / 2);
+    // The smallest budget, with one listener, fits half the smallest workspace limit (16), so a
+    // fitting value exists for every allowed `runtime.pids`.
+    assert!(threads(1, 1) <= 16 / 2);
+}
+
+#[test]
+fn the_logger_holds_four_lines() {
+    assert_eq!(LOG_QUEUE, 4);
+}
+
+#[test]
+fn a_full_log_queue_drops_the_line_and_returns_at_once() {
+    // Nobody drains `rx`, as when the logger is stuck writing to a full stderr.
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    let lim = Limiter::new(1, tx);
+    // On a thread, so a note that waits fails the test instead of hanging it.
+    let (done_tx, done) = mpsc::channel();
+    let noter = Arc::clone(&lim);
+    thread::spawn(move || {
+        for n in 0..=LOG_QUEUE {
+            *noter.last_log.lock().unwrap() = None;
+            noter.note(&format!("line {n}"));
+        }
+        let _ = done_tx.send(());
+    });
+    assert!(
+        done.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "a note waited"
     );
+    let held: Vec<String> = rx.try_iter().collect();
+    let want: Vec<String> = (0..LOG_QUEUE)
+        .map(|n| format!("sally-shim: line {n}"))
+        .collect();
+    assert_eq!(held, want, "the line past the queue is dropped");
+}
+
+#[test]
+fn a_gone_logger_drops_the_line() {
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    drop(rx);
+    Limiter::new(1, tx).note("nobody hears this");
+}
+
+/// A writer whose first write fails; later ones are recorded.
+struct FailsOnce {
+    failed: bool,
+    out: Vec<u8>,
+}
+
+impl Write for FailsOnce {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self.failed {
+            self.failed = true;
+            return Err(io::Error::from(ErrorKind::BrokenPipe));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_logger_writes_each_line_and_goes_on_past_a_failed_write() {
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    tx.send("one".to_owned()).unwrap();
+    tx.send("two".to_owned()).unwrap();
+    drop(tx);
+    let mut out = FailsOnce {
+        failed: false,
+        out: Vec::new(),
+    };
+    write_lines(&rx, &mut out);
+    assert_eq!(String::from_utf8(out.out).unwrap(), "two\n");
+}
+
+/// A writer that keeps what it is given, readable through a clone.
+#[derive(Clone)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_logger_thread_writes_what_it_is_sent() {
+    let seen = Shared(Arc::new(Mutex::new(Vec::new())));
+    let tx = logger(seen.clone()).unwrap();
+    tx.send("hello".to_owned()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // `writeln!` may write the line and its newline in two calls: wait for the newline.
+    while !seen.0.lock().unwrap().ends_with(b"\n") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(seen.0.lock().unwrap().as_slice(), b"hello\n");
+}
+
+/// The host's cap on a listener's queue.
+fn somaxconn() -> usize {
+    std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// A Unix listener whose queue is full and never drained, at a scratch path: a connect to it
+/// waits. The filler's blocked connect fails, and its thread ends, once `listener` drops.
+struct FullQueue {
+    listener: Option<std::os::unix::net::UnixListener>,
+    filler: Option<thread::JoinHandle<Vec<UnixStream>>>,
+    // Removed after `drop` has joined the filler.
+    dir: ScratchDir,
+}
+
+impl FullQueue {
+    fn at(name: &str) -> Self {
+        let dir = ScratchDir::create(name);
+        let path = dir.0.join("u.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&queued);
+        let filler = thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok(s) = UnixStream::connect(&path) {
+                held.push(s);
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            held
+        });
+        // A full queue holds at least `somaxconn` connections (std's `listen` asks for that).
+        let full = somaxconn();
+        let (mut last, mut still) = (usize::MAX, 0);
+        let deadline = Instant::now() + T_SLACK;
+        while (still < 3 || last < full) && !filler.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(200));
+            let now = queued.load(Ordering::SeqCst);
+            still = if now == last { still + 1 } else { 0 };
+            last = now;
+        }
+        // A count that stopped because the filler's connect failed (EMFILE under a soft
+        // `nofile` below the queue's length), or a filler starved under load, is not a full
+        // queue.
+        assert!(
+            !filler.is_finished() && last >= full,
+            "the filler stopped after {last} connects, before the queue filled ({full}; nofile \
+             below somaxconn + 1?)"
+        );
+        Self {
+            listener: Some(listener),
+            filler: Some(filler),
+            dir,
+        }
+    }
+    fn sock(&self) -> std::path::PathBuf {
+        self.dir.0.join("u.sock")
+    }
+}
+
+impl Drop for FullQueue {
+    fn drop(&mut self) {
+        drop(self.listener.take());
+        if let Some(f) = self.filler.take() {
+            let _ = f.join();
+        }
+    }
+}
+
+#[test]
+fn the_connect_bound_is_five_seconds_unless_a_test_sets_it() {
+    assert_eq!(CONNECT_BOUND, Duration::from_secs(5));
+    assert_eq!(Limiter::new(1, quiet()).connect_bound, CONNECT_BOUND);
+    assert_eq!(
+        Limiter::with_linger(1, LINGER, quiet()).connect_bound,
+        CONNECT_BOUND
+    );
+    let short = Duration::from_millis(7);
+    assert_eq!(
+        Limiter::with_bounds(1, LINGER, short, quiet()).connect_bound,
+        short
+    );
+}
+
+/// The check interval is a fifth of the bound: the time a connect has, unfrozen, after a thaw
+/// before the next check, and the window (bound plus one to two of it) in which a real stall
+/// ends the relay.
+#[test]
+fn the_watchdog_checks_every_fifth_of_the_bound() {
+    assert_eq!(check_every(CONNECT_BOUND), Duration::from_secs(1));
+    assert_eq!(
+        check_every(Duration::from_millis(300)),
+        Duration::from_millis(60)
+    );
+    assert_eq!(
+        check_every(Duration::ZERO),
+        Duration::from_millis(1),
+        "never a busy loop"
+    );
+}
+
+#[test]
+fn a_connect_is_pending_only_while_it_waits() {
+    let lim = Limiter::with_bounds(1, LINGER, Duration::ZERO, quiet());
+    assert_eq!(lim.oldest(), None, "nothing pending");
+    // A connect that ends, failed or made, leaves nothing pending behind.
+    let missing = std::env::temp_dir().join(format!("shu{}-none/u.sock", std::process::id()));
+    assert!(lim.connect(&missing).is_err());
+    let s = ScratchDir::create("ok");
+    let _l = std::os::unix::net::UnixListener::bind(s.0.join("u.sock")).unwrap();
+    assert!(lim.connect(&s.0.join("u.sock")).is_ok());
+    assert!(lim.pending.lock().unwrap().is_empty());
+    assert_eq!(lim.oldest(), None);
+}
+
+#[test]
+fn the_oldest_pending_connect_counts_whatever_its_number() {
+    let lim = Limiter::with_bounds(1, LINGER, CONNECT_BOUND, quiet());
+    let began = Instant::now();
+    lim.pending.lock().unwrap().insert(0, began);
+    lim.pending.lock().unwrap().insert(1, began + CONNECT_BOUND);
+    assert_eq!(lim.oldest(), Some(began));
+    lim.pending.lock().unwrap().insert(2, began - CONNECT_BOUND);
+    assert_eq!(lim.oldest(), Some(began - CONNECT_BOUND));
+}
+
+/// A frozen cgroup (sallyd pauses a sandbox while it walks a stage) stops the relay's threads
+/// but not the clock: at the first tick after the thaw a connect that was about to finish can
+/// look as old as the freeze. The watchdog, frozen too, last checked before the freeze, so the
+/// connect was not past the bound at that check: no stall unless it is still pending at the
+/// next one.
+#[test]
+fn a_connect_past_the_bound_at_one_tick_only_is_no_stall() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let now = Instant::now();
+    let mut before = None;
+    lim.pending.lock().unwrap().insert(0, now - 2 * bound);
+    assert_eq!(
+        lim.overdue(&mut before, now),
+        None,
+        "the first tick ever reports nothing"
+    );
+    assert_eq!(before, Some(now), "the watchdog remembers when it checked");
+    lim.pending.lock().unwrap().remove(&0);
+    assert_eq!(
+        lim.overdue(&mut before, now + tick),
+        None,
+        "the connect ended before the second tick"
+    );
+    assert_eq!(before, Some(now + tick));
+}
+
+#[test]
+fn a_connect_begun_after_the_previous_check_is_no_stall_yet() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let earlier = Instant::now() - bound;
+    let mut before = None;
+    assert_eq!(lim.overdue(&mut before, earlier), None, "nothing pending");
+    // A connect past the bound now, which the check before saw begin (a thaw after a freeze).
+    lim.pending.lock().unwrap().insert(0, earlier);
+    assert_eq!(lim.overdue(&mut before, earlier + 2 * bound), None);
+    assert_eq!(
+        lim.overdue(&mut before, earlier + 2 * bound + tick),
+        Some(2 * bound + tick),
+        "still pending at the check after"
+    );
+}
+
+#[test]
+fn a_connect_past_the_bound_at_two_ticks_in_a_row_is_a_stall() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let now = Instant::now();
+    let mut before = None;
+    lim.pending.lock().unwrap().insert(3, now - bound);
+    assert_eq!(
+        lim.overdue(&mut before, now),
+        None,
+        "first tick past the bound"
+    );
+    assert_eq!(
+        lim.overdue(&mut before, now + tick),
+        Some(bound + tick),
+        "the same connect at the next tick"
+    );
+}
+
+#[test]
+fn a_queue_draining_one_connect_per_tick_is_still_a_stall() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(2, LINGER, bound, quiet());
+    let now = Instant::now();
+    let mut before = None;
+    lim.pending.lock().unwrap().insert(0, now - 2 * bound);
+    lim.pending.lock().unwrap().insert(1, now - bound);
+    assert_eq!(lim.overdue(&mut before, now), None, "first tick");
+    lim.pending.lock().unwrap().remove(&0);
+    assert_eq!(
+        lim.overdue(&mut before, now + tick),
+        Some(bound + tick),
+        "the younger connect was past the bound at the tick before too"
+    );
+}
+
+#[test]
+fn a_connect_exactly_at_the_bound_at_the_previous_check_is_a_stall() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let now = Instant::now();
+    let mut before = None;
+    assert_eq!(lim.overdue(&mut before, now), None, "nothing pending");
+    lim.pending.lock().unwrap().insert(0, now - bound);
+    assert_eq!(lim.overdue(&mut before, now + tick), Some(bound + tick));
+}
+
+#[test]
+fn a_connect_just_under_the_bound_at_the_previous_check_waits_one_more() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let now = Instant::now();
+    let mut before = None;
+    assert_eq!(lim.overdue(&mut before, now), None, "nothing pending");
+    let began = now - bound + Duration::from_millis(1);
+    lim.pending.lock().unwrap().insert(0, began);
+    assert_eq!(
+        lim.overdue(&mut before, now + tick),
+        None,
+        "1 ms under the bound at the previous check"
+    );
+    assert_eq!(
+        lim.overdue(&mut before, now + 2 * tick),
+        Some(bound + 2 * tick - Duration::from_millis(1))
+    );
+}
+
+#[test]
+fn a_poisoned_pending_lock_still_records_and_reports() {
+    let lim = Limiter::with_bounds(1, LINGER, Duration::ZERO, quiet());
+    let poison = Arc::clone(&lim);
+    let _ = thread::spawn(move || {
+        let _held = poison.pending.lock().unwrap();
+        panic!("poison the pending lock");
+    })
+    .join();
+    assert!(lim.pending.is_poisoned());
+    // A connect that is made leaves nothing pending behind it, poisoned lock or not: a stale
+    // entry would end a healthy relay.
+    let room = ScratchDir::create("poisonok");
+    let _l = std::os::unix::net::UnixListener::bind(room.0.join("u.sock")).unwrap();
+    assert!(lim.connect(&room.0.join("u.sock")).is_ok());
+    assert_eq!(
+        lim.oldest(),
+        None,
+        "a made connect stayed pending behind a poisoned lock"
+    );
+    let q = FullQueue::at("poison");
+    let connecting = Arc::clone(&lim);
+    let sock = q.sock();
+    thread::spawn(move || connecting.connect(&sock));
+    let deadline = Instant::now() + T_SLACK;
+    while lim.oldest().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "a connect behind a poisoned lock was never seen pending"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_watchdog_calls_on_stall_for_a_connect_to_a_full_queue() {
+    let q = FullQueue::at("wdog");
+    let bound = Duration::from_millis(300);
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let (tx, stalled) = mpsc::channel();
+    watchdog(&lim, move |waited| {
+        let _ = tx.send(waited);
+    })
+    .unwrap();
+    let started = Instant::now();
+    let connecting = Arc::clone(&lim);
+    let sock = q.sock();
+    thread::spawn(move || connecting.connect(&sock));
+    let waited = stalled
+        .recv_timeout(bound + Duration::from_secs(2))
+        .expect("no stall reported");
+    assert!(waited >= bound, "{waited:?}");
+    assert!(started.elapsed() >= bound, "reported before the bound");
+}
+
+#[test]
+fn the_watchdog_stays_quiet_while_connects_succeed() {
+    let s = ScratchDir::create("quiet");
+    let path = s.0.join("u.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    thread::spawn(move || for _ in listener.incoming() {});
+    // Well above a connect's time to a listener with room, even under load.
+    let lim = Limiter::with_bounds(1, LINGER, Duration::from_millis(250), quiet());
+    let (tx, stalled) = mpsc::channel();
+    watchdog(&lim, move |waited| {
+        let _ = tx.send(waited);
+    })
+    .unwrap();
+    for _ in 0..20 {
+        assert!(lim.connect(&path).is_ok());
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        stalled.recv_timeout(Duration::from_millis(600)).is_err(),
+        "a stall reported with no connect waiting"
+    );
+}
+
+/// A writer whose writes never return until its sender is dropped, as a write to a pipe that
+/// stopped draining does; then each write fails.
+struct Held(mpsc::Receiver<()>);
+
+impl Write for Held {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        let _ = self.0.recv();
+        Err(io::Error::other("released"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The wait the last-line tests pass, and their margin.
+const LAST_WAIT: Duration = Duration::from_millis(150);
+
+#[test]
+fn a_last_line_on_a_stalled_writer_is_given_up_after_the_wait() {
+    // Control: a direct write to the same kind of writer is still blocked after the wait.
+    let (release_direct, held) = mpsc::channel();
+    let (done, wrote) = mpsc::channel();
+    thread::spawn(move || {
+        let mut held = Held(held);
+        let _ = writeln!(held, "direct");
+        let _ = done.send(());
+    });
+    assert_eq!(
+        wrote.recv_timeout(LAST_WAIT),
+        Err(RecvTimeoutError::Timeout),
+        "control: a direct write to a stalled writer returns"
+    );
+    drop(release_direct);
+    let (release, held) = mpsc::channel::<()>();
+    // Released after the margin in any case, so a say_last that waits on the write fails on
+    // its time below instead of hanging the test.
+    thread::spawn(move || {
+        thread::sleep(LAST_WAIT + T_SLACK);
+        drop(release);
+    });
+    let started = Instant::now();
+    let written = say_last(Held(held), "sally-shim: last".to_owned(), LAST_WAIT);
+    let took = started.elapsed();
+    assert!(!written, "a line on a stalled writer was reported written");
+    assert!(took >= LAST_WAIT, "gave up before the wait: {took:?}");
+    assert!(took < LAST_WAIT + T_SLACK, "still waiting after {took:?}");
+}
+
+#[test]
+fn a_last_line_on_a_draining_writer_is_whole_when_say_last_returns() {
+    let out = Shared(Arc::new(Mutex::new(Vec::new())));
+    let seen = out.clone();
+    assert!(
+        say_last(out, "sally-shim: last".to_owned(), T_SLACK),
+        "a line on a draining writer was not reported written"
+    );
+    assert_eq!(seen.0.lock().unwrap().as_slice(), b"sally-shim: last\n");
 }

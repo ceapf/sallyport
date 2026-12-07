@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 /// Most `--listen` options accepted.
 pub const MAX_LISTENERS: usize = 4;
-/// Largest `--max-connections`.
+/// Largest `--max-connections`, equal to the manifest's largest `network.max_connections`. A
+/// parse bound only: it fits no `pids` limit by itself (2 × 1024 + 6 = 2 054 threads, over half
+/// of even the largest, 4 096). Whoever starts the relay picks a value that fits its sandbox.
 pub const MAX_CONNECTIONS_LIMIT: usize = 1024;
 /// Longest accepted socket path: `sun_path` is 108 bytes including the NUL.
 pub const MAX_SOCKET_PATH: usize = 107;
@@ -52,7 +54,9 @@ impl std::error::Error for ArgError {}
 
 /// Whether the shim may listen on `ip`: IPv4 loopback (127/8) only. IPv6, including
 /// `::1` and IPv4-mapped forms, is refused: the sandbox clients use `127.0.0.1`, and one
-/// address family is one less to reason about.
+/// address family is one less to reason about. RT-NET-10 (shim clause):
+/// `rt_net_10_bind_refuses_anything_outside_ipv4_loopback` and
+/// `rt_net_10_the_binary_rejects_bad_usage_with_exit_code_2`.
 #[must_use]
 pub fn is_listen_ip(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4.is_loopback())

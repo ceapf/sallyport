@@ -1,12 +1,13 @@
 //! The relay: fixed buffers, bounded connections, no interpretation of the bytes.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,9 +17,18 @@ use crate::args::{ListenSpec, is_listen_ip};
 /// Together with the kernel socket buffers this is all the data a connection can hold: a stalled
 /// peer stops the other side rather than growing memory.
 pub const BUF_BYTES: usize = 16 * 1024;
-/// Default cap on live connections across all listeners. Each costs two threads, and the sandbox
-/// that runs the shim has a small `pids` limit, so the default stays well below it.
-pub const MAX_CONNECTIONS: usize = 32;
+/// Default cap on live connections across all listeners. Each costs two threads (its relay and
+/// its copy toward the server), and the process has one accept loop per listener, `main`, the
+/// logger and the watchdog besides: 2 × 16 + [`MAX_LISTENERS`](crate::args::MAX_LISTENERS) (4) +
+/// 3 = 39 threads, within half the harness's fixed `pids` limit of 128 (`HARNESS_PIDS` in
+/// `sallyd`'s `sandbox/argv.rs`). That is the steady state: a slot comes back just before its
+/// relay thread ends, so while finished ones exit the count can briefly reach about
+/// 3 × 16 + 4 + 3 = 55 (a slot reused quickly can add a few more, and the last line on the way
+/// out one), still within 64. A workspace's `runtime.pids` may be as
+/// low as 16, which this default does not fit: there the relay must be given a smaller
+/// `--max-connections`. TODO(#421): `sallyd` derives it from `runtime.pids` and
+/// `network.max_connections`.
+pub const MAX_CONNECTIONS: usize = 16;
 /// Default time a connection may linger, with its server side finished, waiting for the client
 /// to close. Pooled HTTP clients leave such sockets open; without a bound each would hold a slot
 /// forever. It runs from the server-to-client direction's end, or from a failed write toward a
@@ -42,6 +52,75 @@ const _: () = assert!(THREAD_STACK_BYTES >= BUF_BYTES + 64 * 1024);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// At most one diagnostic line per this interval, process-wide.
 const LOG_INTERVAL: Duration = Duration::from_secs(5);
+/// Diagnostic lines the logger thread may hold unwritten; a line due while they are all
+/// waiting (stderr stopped draining) is dropped.
+pub const LOG_QUEUE: usize = 4;
+/// How long a connect to the server's socket may stay pending before the relay ends (#313).
+/// A connect to a Unix socket waits only while the listener's queue is full. The relay's own
+/// connections cannot fill it: at most [`MAX_CONNECTIONS_LIMIT`](crate::args::MAX_CONNECTIONS_LIMIT)
+/// (1 024) live at once, against a queue as long as the host's `somaxconn` (4 096 by default),
+/// which std's `listen` asks for. So a stalled connect means `sallyd` stopped accepting, or
+/// something else in the sandbox flooded the socket; either way the relay is of no more use.
+/// Tests shorten it through [`Limiter::with_bounds`]; nothing in the environment or the argv
+/// changes it.
+///
+/// A frozen sandbox is forgiven for one check only ([`watchdog`]). A healthy relay would still
+/// end if a freeze about as long as the bound were followed by a second one that begins before
+/// the connect's thread has run and lasts past the next check. `sallyd`, the only thing in the
+/// product that freezes a sandbox, pauses again only after its unpause has returned, and normally
+/// not before the walk spacing in its `sandbox/watchdog.rs`. Such an exit is a refusal to serve.
+pub const CONNECT_BOUND: Duration = Duration::from_secs(5);
+
+/// How often the [`watchdog`] checks: a fifth of the connect bound, at least 1 ms. A connect
+/// that really waits ends the relay between the bound plus one and plus two of these; it is also
+/// the unfrozen time a connect has, after a thaw, to finish before the next check.
+fn check_every(connect_bound: Duration) -> Duration {
+    (connect_bound / 5).max(Duration::from_millis(1))
+}
+
+/// Starts the one logger thread of a process: it writes each line sent on the returned channel
+/// to `out` (see [`write_lines`]). The channel holds at most [`LOG_QUEUE`] lines.
+///
+/// # Errors
+/// The thread could not be started.
+pub fn logger<W: Write + Send + 'static>(out: W) -> io::Result<SyncSender<String>> {
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    thread::Builder::new()
+        .name("log".into())
+        .stack_size(THREAD_STACK_BYTES)
+        .spawn(move || write_lines(&rx, out))?;
+    Ok(tx)
+}
+
+/// The logger's loop: writes each line received to `out` until every sender is gone. A failed
+/// write is ignored and the loop goes on: a closed stderr must not stop the shim.
+fn write_lines<W: Write>(lines: &Receiver<String>, mut out: W) {
+    for line in lines {
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+/// Writes `line` to `out` on a thread of its own and waits at most `wait` for it: for the line
+/// written just before the process exits. `true` if the line was written in time. A line that
+/// cannot be written in time, or whose thread cannot start, is lost; the caller's exit is not.
+///
+/// No direct write stands in when the thread cannot start (at the sandbox's `pids` limit):
+/// stderr is a blocking descriptor, so any write to a pipe that stopped draining blocks for ever
+/// (in stdio mode too, where no logger runs), and in listen mode the logger may also hold
+/// stderr's lock in such a write. A direct write could keep a relay that has to exit alive
+/// (`relay_stall`'s `a_stalled_connect_ends_the_relay_while_its_stderr_is_stalled_too`).
+pub fn say_last<W: Write + Send + 'static>(mut out: W, line: String, wait: Duration) -> bool {
+    let (done, written) = mpsc::channel();
+    let writer = thread::Builder::new()
+        .name("last-line".into())
+        .stack_size(THREAD_STACK_BYTES)
+        .spawn(move || {
+            if writeln!(out, "{line}").is_ok() {
+                let _ = done.send(());
+            }
+        });
+    writer.is_ok() && written.recv_timeout(wait).is_ok()
+}
 
 /// The connection budget and diagnostics shared by every listener of one process.
 #[derive(Debug)]
@@ -50,24 +129,88 @@ pub struct Limiter {
     max: usize,
     linger: Duration,
     last_log: Mutex<Option<Instant>>,
+    log: SyncSender<String>,
+    connect_bound: Duration,
+    /// When each connect to the server's socket still pending began, by its number.
+    pending: Mutex<BTreeMap<u64, Instant>>,
+    next_connect: AtomicU64,
 }
 
 impl Limiter {
-    /// A limiter allowing `max` live connections, with the default [`LINGER`].
+    /// A limiter allowing `max` live connections, with the default [`LINGER`]; diagnostics go to
+    /// `log` (from [`logger`]).
     #[must_use]
-    pub fn new(max: usize) -> Arc<Self> {
-        Self::with_linger(max, LINGER)
+    pub fn new(max: usize, log: SyncSender<String>) -> Arc<Self> {
+        Self::with_linger(max, LINGER, log)
     }
 
-    /// A limiter with an explicit linger time, clamped to [`MAX_LINGER`].
+    /// A limiter with an explicit linger time, clamped to [`MAX_LINGER`], and the default
+    /// [`CONNECT_BOUND`].
     #[must_use]
-    pub fn with_linger(max: usize, linger: Duration) -> Arc<Self> {
+    pub fn with_linger(max: usize, linger: Duration, log: SyncSender<String>) -> Arc<Self> {
+        Self::with_bounds(max, linger, CONNECT_BOUND, log)
+    }
+
+    /// A limiter with an explicit linger, clamped to [`MAX_LINGER`], and connect bound. With a
+    /// zero bound the [`watchdog`] ends the relay at the first check that finds pending a connect
+    /// begun at or before the check before it. The bound covers the listen mode's connects only: stdio mode's one
+    /// connect is not watched.
+    #[must_use]
+    pub fn with_bounds(
+        max: usize,
+        linger: Duration,
+        connect_bound: Duration,
+        log: SyncSender<String>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             live: AtomicUsize::new(0),
             max,
             linger: linger.min(MAX_LINGER),
             last_log: Mutex::new(None),
+            log,
+            connect_bound,
+            pending: Mutex::new(BTreeMap::new()),
+            next_connect: AtomicU64::new(0),
         })
+    }
+
+    /// Connects to `socket`, recorded as pending meanwhile, so the [`watchdog`] sees a connect
+    /// that waits. A poisoned lock is used as it is: the map is whole after any panic (each
+    /// critical section is one insert or one remove), and skipping the record would hide a
+    /// stalled connect from the watchdog.
+    fn connect(&self, socket: &Path) -> io::Result<UnixStream> {
+        let id = self.next_connect.fetch_add(1, Ordering::SeqCst);
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, Instant::now());
+        let connected = UnixStream::connect(socket);
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        connected
+    }
+
+    /// When the oldest connect still pending began.
+    fn oldest(&self) -> Option<Instant> {
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.values().min().copied()
+    }
+
+    /// One watchdog tick at `now`: the wait of the oldest pending connect, once it was already
+    /// past the bound at the previous check and is still pending at this one. `before` carries
+    /// the time of the previous check; the first check reports nothing. A frozen cgroup stops the
+    /// relay's threads but not the clock, so after a thaw one check can see a connect that was
+    /// about to finish as old as the freeze; the check before, taken before the freeze, did not
+    /// see it past the bound, so a connect that has ended by the next check is no stall. Any
+    /// connect that really waits is reported by the bound plus two ticks, however many others
+    /// finish meanwhile: the oldest is the first past the bound.
+    fn overdue(&self, before: &mut Option<Instant>, now: Instant) -> Option<Duration> {
+        let previous = before.replace(now)?;
+        let began = self.oldest()?;
+        (previous.saturating_duration_since(began) >= self.connect_bound)
+            .then(|| now.saturating_duration_since(began))
     }
 
     /// Takes a slot, or `None` if the budget is spent. The slot is released on drop.
@@ -79,16 +222,12 @@ impl Limiter {
         Some(Slot(Arc::clone(self)))
     }
 
-    /// Writes a diagnostic line, at most one per [`LOG_INTERVAL`]. A closed stderr is ignored:
-    /// `eprintln!` would panic, and a client must not be able to kill the shim by provoking
-    /// diagnostics.
+    /// Hands a diagnostic line to the logger thread, at most one per [`LOG_INTERVAL`]. Never
+    /// blocks and never writes: the calling thread (an accept loop, or a connection that owns a
+    /// slot) only offers the line, and a line the full queue cannot take is dropped. So a stderr
+    /// that stops draining delays no accept and holds no slot; a client must not be able to stop
+    /// or kill the shim by provoking diagnostics.
     fn note(&self, msg: &str) {
-        self.note_to(&mut io::stderr(), msg);
-    }
-
-    /// [`Limiter::note`] with the destination given. The write happens after the lock is
-    /// released, so a stalled stderr reader can block one diagnostic, never every accept loop.
-    fn note_to(&self, out: &mut dyn Write, msg: &str) {
         let due = {
             let Ok(mut last) = self.last_log.lock() else {
                 return;
@@ -100,9 +239,40 @@ impl Limiter {
             due
         };
         if due {
-            let _ = writeln!(out, "sally-shim: {msg}");
+            let _ = self.log.try_send(format!("sally-shim: {msg}"));
         }
     }
+}
+
+/// Starts the one watchdog thread of a process (#313). Every fifth of the connect bound
+/// ([`check_every`]) it looks at the connects to the server's socket still pending; once one
+/// that was already past the bound at the previous check is still pending (so it has waited
+/// between the bound plus one and plus two fifths), it calls `on_stall` with that wait and ends.
+/// The binary's `on_stall` writes one line saying why and exits non-zero: nothing is left
+/// behind, because the process is gone.
+///
+/// # Errors
+/// The thread could not be started.
+pub fn watchdog<F: FnOnce(Duration) + Send + 'static>(
+    limiter: &Arc<Limiter>,
+    on_stall: F,
+) -> io::Result<()> {
+    let lim = Arc::clone(limiter);
+    let tick = check_every(lim.connect_bound);
+    thread::Builder::new()
+        .name("watchdog".into())
+        .stack_size(THREAD_STACK_BYTES)
+        .spawn(move || {
+            let mut before = None;
+            let waited = loop {
+                thread::sleep(tick);
+                if let Some(waited) = lim.overdue(&mut before, Instant::now()) {
+                    break waited;
+                }
+            };
+            on_stall(waited);
+        })?;
+    Ok(())
 }
 
 /// A connection slot; releasing it is the drop.
@@ -121,6 +291,7 @@ impl Drop for Slot {
 /// # Errors
 /// `InvalidInput` for an address outside 127/8; otherwise the bind error.
 pub fn bind(spec: &ListenSpec) -> io::Result<TcpListener> {
+    // RT-NET-10 (shim clause): rt_net_10_bind_refuses_anything_outside_ipv4_loopback.
     if !is_listen_ip(spec.addr.ip()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -258,7 +429,10 @@ fn relay_connection(
 ) -> io::Result<()> {
     // Before the connect, so a connection that cannot be bounded never reaches the server.
     tcp.write_wait(limiter.linger)?;
-    let uds = UnixStream::connect(socket)?;
+    // Its own Unix connection for every TCP connection. RT-NET-10 (shim clause):
+    // rt_net_10_each_tcp_connection_gets_its_own_unix_connection_and_no_crosstalk.
+    // A connect still pending past the limiter's bound ends the process (`watchdog`, #313).
+    let uds = limiter.connect(socket)?;
     let _ = tcp.set_nodelay(true);
     let (tcp, uds) = (Arc::new(tcp), Arc::new(uds));
     let (done_tx, done_rx) = mpsc::channel::<()>();

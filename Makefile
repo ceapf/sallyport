@@ -190,6 +190,9 @@ MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs command
                     secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs)
 MUTANTS_WIDE_TESTS_CORE :=
 MUTANTS_WIDE_TESTS_SALLYD := --lib --test=argv --test=scan
+# The shim's relay_stall binary is left out on purpose: its tests wait out the binary's fixed 5 s
+# connect bound (about 7 s and 9 s, past the mutation profile's 7.5 s slow period, not raised).
+# make test and CI run it; the logic it exercises has fast library tests that run per mutant.
 MUTANTS_WIDE_TESTS_SHIM := --lib --test=relay --test=relay_bin --test=relay_write_errors
 MUTANTS_WIDE_TESTS_CLI := --lib --test=cli --test=secrets_argv --test=harden
 MUTANTS_SHARD ?=
@@ -270,7 +273,7 @@ doctor:
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 320
+REDTEAM_COUNT := 323
 REDTEAM_LISTS := target/redteam-lists
 redteam:
 	@v=$$(podman info --format '{{.Host.CgroupsVersion}}'); \
