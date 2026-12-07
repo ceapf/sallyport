@@ -35,21 +35,22 @@
 #          (build_context); then checks the image without running it: its config, its labels
 #          (exactly sallyport.contract, from images/contract), its environment (exactly the list
 #          in images/env, read strictly: no proxy, certificate or verification variable), and
-#          from outside
-#          under `podman unshare` no set-uid or set-gid entry (files and directories), no file
-#          capability, the entry (and in the harness image its command) in place, no mount left
-#          behind. Only when every image passes, and every host tool's version reads as one line,
-#          does it write images.lock and, beside it, the record images.fetched: each base by its
-#          pinned reference and image ID, each pinned file, every file of each context with the
-#          sha256 taken at use, the lock's lines, and each host tool by the path that ran and its
-#          version. A developer machine's record holds host paths (its home, its user name):
+#          from outside under `podman unshare` no set-uid or set-gid entry (files and
+#          directories), no file capability, the entry (and in the harness image its command)
+#          in place, no mount left behind. Only when every image passes, and every host tool's
+#          version reads as one line, does it write images.lock and, beside it, the record
+#          images.fetched: each base by its pinned reference and image ID, each pinned file,
+#          every file of each context with the sha256 taken at use, the lock's lines, and each
+#          host tool by the path that ran and its version. A developer machine's record holds host paths (its home, its user name):
 #          never publish one unredacted. A CI runner's holds the runner's paths only.
 # install  Copies a checked images.lock into sallyd's state directory (separate from build).
 #
 # Output: target/images/. No recursive delete here; fetch and the install unlink only their own
 # temporary file. A fetch or a build that starts first moves an earlier images.lock to
-# images.lock.previous (retire_lock: a rename, never a delete), so only a completed build leaves
-# images.lock, and a failed one leaves nothing for the install to copy. Each context goes into a
+# images.lock.previous and the record images.fetched to images.fetched.previous (retire_lock:
+# renames, never a delete), so a fetch or build that fails leaves no images.lock for the install
+# to copy and no record. A run stopped before either starts (a failed shim or helper build in
+# `make images`, no build helper) moves nothing: the earlier lock stays. Each context goes into a
 # directory named by its key and is reused only when identical; a differing one is refused by
 # name. The key covers the context's inputs (bytes and modes), the pins, images/contract and
 # build_context's own text, so a changed build flag never reuses an older tag. It does not cover
@@ -83,10 +84,13 @@ INPUTS_DIR=image-inputs
 CONTRACT_LABEL=sallyport.contract
 # Parts of a variable name images/env may not hold, in any case: a proxy, certificate or
 # verification setting in an image would steer the sandbox's traffic or weaken its trust (TLS,
-# SSL and VERIFY catch the switches that turn certificate checks off, KEYLOG the one that writes
-# session keys out). The exact list in images/env is the allowlist; these parts stop such a name
-# riding in on a base bump.
-ENV_FORBIDDEN=(PROXY CERT CA_BUNDLE CAINFO CAPATH CAFILE TLS SSL VERIFY KEYLOG)
+# SSL and VERIFY catch the switches that turn certificate checks off, INSECURE and TRUSTED the
+# names that exempt a host from them, KEYLOG the one that writes session keys out). The exact
+# list in images/env is the allowlist; these parts stop such a name riding in on a base bump.
+# They catch the known switches by name and are not complete: a variable that points at a
+# configuration file or carries options (CURL_HOME, NODE_OPTIONS, GIT_CONFIG_*) is not refused
+# here and is judged by whoever reviews the edit of images/env. Values are not scanned.
+ENV_FORBIDDEN=(PROXY CERT CA_BUNDLE CAINFO CAPATH CAFILE TLS SSL VERIFY KEYLOG INSECURE TRUSTED)
 # The most bytes images/env may hold, and the most a recorded tool version line may.
 ENV_MAX_BYTES=65536
 TOOL_LINE_MAX=200
@@ -263,13 +267,18 @@ read_env() (
 )
 
 # retire_lock <out>: moves an earlier <out>/images.lock (or a link of that name) to
-# <out>/images.lock.previous, replacing an earlier one there; a rename, never a delete. The first
-# step of a fetch and of a build, so a run that fails leaves no images.lock for the install.
+# <out>/images.lock.previous, then the record <out>/images.fetched to images.fetched.previous,
+# each replacing an earlier one there; renames, never a delete. The lock moves first: a failure
+# between the two leaves a record without a lock, never a lock without its record. The first
+# step of a fetch and of a build, so a run that fails leaves no images.lock for the install and
+# no record to read as the current build's.
 retire_lock() {
-  local out="$1"
-  if [[ -e "$out/images.lock" || -L "$out/images.lock" ]]; then
-    mv -f -T -- "$out/images.lock" "$out/images.lock.previous" || return 1
-  fi
+  local out="$1" f
+  for f in images.lock images.fetched; do
+    if [[ -e "$out/$f" || -L "$out/$f" ]]; then
+      mv -f -T -- "$out/$f" "$out/$f.previous" || return 1
+    fi
+  done
 }
 
 # fetch_inputs <pins> <out> <state dir> <helper> <curl> <max bytes> <timeout s>: pulls the bases
@@ -378,7 +387,7 @@ context_at_use() (
 assemble() (
   set -euo pipefail
   local pins="$1" src="$2" img="$3" shim="$4" inputs="$5" out="$6" name mode file key=() k ctx tmp
-  local want got p c
+  local want got p c b
   read_pins "$pins" || exit 1
   _inputs_ok "$inputs" || exit 1
   while read -r name mode file; do
@@ -399,8 +408,10 @@ assemble() (
   done < <(_sources "$src" "$img" "$shim" "$inputs")
   p="$(_sha "$pins")" || exit 1
   c="$(_sha "$src/contract")" || exit 1
-  k="$(printf '%s\n' "${key[@]}" "pins $p" "contract $c" \
-    "build $(declare -f build_context | sha256sum)" | sha256sum)" || exit 1
+  b="$(declare -f build_context | sha256sum)" || exit 1
+  b="${b%% *}"
+  [[ "$b" =~ ^[0-9a-f]{64}$ ]] || exit 1
+  k="$(printf '%s\n' "${key[@]}" "pins $p" "contract $c" "build $b" | sha256sum)" || exit 1
   k="${k:0:16}"
   ctx="$out/context/$img-$k"
   if [[ ! -e "$ctx" && ! -L "$ctx" ]]; then

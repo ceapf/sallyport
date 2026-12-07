@@ -119,6 +119,21 @@ other="$(build_context() { :; } && assemble "$pins" "$src" img "$tmp/shim" "$inp
 check "another build_context names another context" '[ "${other% *}" != "$ctx" ]'
 check "the contract and build_context back as they were name the first context" \
   '[ "$(assemble "$pins" "$src" img "$tmp/shim" "$inputs" "$out")" = "$again" ]'
+# A hash of build_context's text that fails refuses the context: a key without it would stop
+# covering the build's flags. The stand-in sha256sum fails only on that text.
+sha_but_build() {
+  if [ $# -eq 0 ]; then
+    local in
+    in="$(cat; printf x)"
+    [[ "$in" != "build_context ()"* ]] || return 1
+    printf '%s' "${in%x}" | command sha256sum
+  else
+    command sha256sum "$@"
+  fi
+}
+check "a failed hash of build_context's text refuses the context" \
+  '! (sha256sum() { sha_but_build "$@"; } && assemble "$pins" "$src" img "$tmp/shim" "$inputs" \
+     "$out" >/dev/null 2>&1)'
 
 # Each change to the existing context refuses the build (the key is unchanged, so it is reused).
 mv "$ctx" "$tmp/good"
@@ -329,10 +344,16 @@ check "no completed build: the installed lock is untouched" \
 # that fails leaves no images.lock for the install.
 printf 'workspace=planted-1\n' >"$tmp/planted-1"
 cp "$tmp/planted-1" "$out/images.lock"
+printf 'record planted-1\n' >"$tmp/record-1"
+cp "$tmp/record-1" "$out/images.fetched"
 printf '01\n' >"$src/contract"
 refused "a refused build after an earlier one" "contract:"
 check "the earlier lock is kept, byte for byte" \
   'cmp -s "$tmp/planted-1" "$out/images.lock.previous"'
+# The record goes with its lock: none is left to read as the current build's.
+check "a refused build leaves no record" '[ ! -e "$out/images.fetched" ]'
+check "the earlier record is kept beside the earlier lock, byte for byte" \
+  'cmp -s "$tmp/record-1" "$out/images.fetched.previous"'
 printf 'workspace=planted-2\n' >"$tmp/planted-2"
 cp "$tmp/planted-2" "$out/images.lock"
 refused "a second refused build" "contract:"
@@ -400,7 +421,7 @@ check "env list: the entries in order, the comment out" \
   '[ "$envout" = "PATH=/bin
 LANG=C.UTF-8
 A_B=x=y" ]'
-for part in PROXY CERT CA_BUNDLE CAINFO CAPATH CAFILE TLS SSL VERIFY KEYLOG; do
+for part in PROXY CERT CA_BUNDLE CAINFO CAPATH CAFILE TLS SSL VERIFY KEYLOG INSECURE TRUSTED; do
   envlist refuse "$part in a name" "PATH=/bin\nX_${part}_Y=1\n"
   envlist refuse "${part,,} in a name" "PATH=/bin\nx_${part,,}=1\n"
 done
@@ -411,6 +432,9 @@ envlist refuse "NODE_TLS_REJECT_UNAUTHORIZED" 'NODE_TLS_REJECT_UNAUTHORIZED=0\n'
 envlist refuse "PYTHONHTTPSVERIFY" 'PYTHONHTTPSVERIFY=0\n'
 envlist refuse "GIT_SSL_NO_VERIFY" 'GIT_SSL_NO_VERIFY=1\n'
 envlist refuse "SSLKEYLOGFILE" 'SSLKEYLOGFILE=/x\n'
+envlist refuse "PIP_TRUSTED_HOST" 'PIP_TRUSTED_HOST=pypi.org\n'
+envlist refuse "UV_INSECURE_HOST" 'UV_INSECURE_HOST=pypi.org\n'
+envlist refuse "GOINSECURE" 'GOINSECURE=*\n'
 envlist pass "the python base's five" \
   'PATH=/x\nLANG=C.UTF-8\nGPG_KEY=A\nPYTHON_VERSION=3\nPYTHON_SHA256=b\n'
 envlist refuse "a name twice" 'PATH=/bin\nPATH=/bin\n'
