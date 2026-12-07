@@ -35,7 +35,8 @@
 //! in the first two cases, where it ends with the container (podman-init ends the container when
 //! its entry exits); a reap that fails after a cause (with SIGCHLD ignored the kernel reaps the
 //! child itself) still exits 70. A stop signal reaches the relay only: it is not passed on to
-//! the child, which then also ends with the container. Nothing is read from the environment.
+//! the child, which then also ends with the container (by design, #439). Nothing is read from
+//! the environment.
 //!
 //! The shim holds no policy and parses nothing. It exists because the sandbox has no network at
 //! all (SI-1): the only way out is this relay and the broker behind it. Buffers are fixed

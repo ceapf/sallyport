@@ -214,6 +214,9 @@ fn start(listeners: Listeners, ender: &Ender, wiring: &Wiring) -> io::Result<boo
 /// error before any cause: with SIGCHLD ignored the kernel reaps the child itself, so its status
 /// cannot be read (ECHILD) once it has ended; a wait on a live child only waits for its end
 /// (PROBE_NOTES "An ignored SIGCHLD"), so no child is left running.
+///
+/// No stop signal is passed on to the child: std cannot catch one, and the child ends with its
+/// container. TODO(#439): the issue records why.
 pub fn run_child(
     command: &[String],
     causes: &Receiver<Cause>,
@@ -252,7 +255,7 @@ pub fn run_child(
                 // kernel reaped it) still ends the run for it. With SIGCHLD ignored a child that
                 // already ended has freed its pid, so this kill could reach whatever reused it
                 // inside the sandbox; closing that needs a pidfd, which std alone does not give
-                // (PROBE_NOTES "An ignored SIGCHLD").
+                // (PROBE_NOTES "An ignored SIGCHLD"). TODO(#440).
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ok(RunEnd::Ended(cause));
