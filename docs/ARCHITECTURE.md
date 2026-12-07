@@ -93,7 +93,7 @@ flowchart LR
 | `sallyd::tools` | The built-in tools as the approvals `Executor` (§4.3, Task 11): `path` (guest path → mount + canonical rel), `args`, `fs` (openat2 beneath a checked root: the host pin for `brokered`/`ro`, the workspace's own view through the container init's `/proc/<pid>/root` for `rw`/`staged`), `tag` (destructive tagger), `shell` + `exec` (`podman exec` runner; finds, limits and kills the call's processes through pidfds), `procs`, and `fetch` (`fetch_url` the URL, `fetch` the checks and the reply, `fetch_client` one exchange through the session proxy's `Connector`, §7) | **yes** |
 | `sallyd::approvals` | Queue, canonicalization, rendering sanitization, single-use IDs, timeout, flood control, notifications to UI/CLI | **yes** |
 | `sallyd::egress::{server,policy,addr,net,…}` | Accept streams from `net.sock`; parse the request head (bounded, CONNECT only in v1); policy decision; host addresses → resolve → filter → pinned connect; CONNECT splice for every allowed host without a secret grant, opened only by a client hello naming the `CONNECT` host (`hello`, `splice`). A grant host's tunnel is intercepted: the proxy terminates TLS with a session-CA leaf, injects the grant's header and redacts every response (`intercept`, `rewrite`, `inject`, `redact`; Tasks 9a, 9b; §7) | **yes** |
-| `sally-shim` (separate crate, musl static, std only) | generic relay (AMENDMENTS-01 §3.3): `--listen LOOPBACK_IP:PORT=/abs/sock` (repeatable; `127.0.0.1:3128` → `net.sock`, `127.0.0.1:8080` → `llm.sock`) with one fresh UDS connection per TCP connection, opaque bidirectional copy with fixed 16 KiB buffers, half-close propagated, a read or write error ending only its own direction (after a failed write toward the server the client's bytes are discarded for at most the linger from that write, whether it then sends on, half-closes or goes silent, so a reply in flight is not cut before the linger, #76; a client read error also ends the server-to-client direction), at most `--max-connections` (default 16, shared by all listeners; each costs two threads against the sandbox's `pids` limit, so the default with every listener, `main`, the logger and the watchdog fits half the harness's fixed 128; a workspace relay's value from `runtime.pids` is #421) live connections, a watchdog that ends the relay (one line, exit 1) when the oldest connect to the server's socket still pending was already past 5 s at the previous check, a second earlier (so a stall is detected within 7 s and the relay exits within 8 s, a freeze adding its length; one check after a frozen sandbox thaws ends nothing), which happens only when that socket's queue is full (the relay's own connections cannot fill it, #313), diagnostics handed to one logger thread through a queue of 4 lines (a line due while stderr stopped draining is dropped, so no accept loop or connection waits on stderr), and a 30 s linger for a client that never closes, or still sends, after the server finished; a write call toward the client that gets no byte accepted within the linger fails, so a client that stops reading is cut some lingers later, the count being the kernel's, and one that reads again then gets the reply cut short and an EOF (a reset if it had sent bytes the relay never read), left to the relayed protocol's framing (#155); `--stdio /abs/sock` for stdio clients. Parses nothing, holds no policy, listens on IPv4 loopback (127/8) only (`::1` too is refused); `make shim-check` keeps it static and dependency-free | low (dumb, inside the sandbox) |
+| `sally-shim` (separate crate, musl static, std only) | generic relay (AMENDMENTS-01 §3.3) and the workspace and harness containers' entry (§3.3), reading no setting from the environment: `idle` serves its listeners, or none, and exits non-zero when one is lost; `run … -- /abs/CMD` starts its listeners, then CMD (absolute, never looked up in `PATH`) as its child, exits with the child's status, kills the child first when a listener is lost (exit 70, a diagnostic only: a child can exit 70 too), and writes nothing to stdout (the connect watchdog's exit 1 does not stop for the child: the container's end takes it, the relay being the container's main process); each takes `--listen LOOPBACK_IP:PORT=/abs/sock` (repeatable; `127.0.0.1:3128` → `net.sock`, `127.0.0.1:8080` → `llm.sock`) with one fresh UDS connection per TCP connection, opaque bidirectional copy with fixed 16 KiB buffers, half-close propagated, a read or write error ending only its own direction (after a failed write toward the server the client's bytes are discarded for at most the linger from that write, whether it then sends on, half-closes or goes silent, so a reply in flight is not cut before the linger, #76; a client read error also ends the server-to-client direction), at most `--max-connections` (default 16, shared by all listeners; each costs two threads against the sandbox's `pids` limit, so the default with every listener, `main`, the logger and the watchdog fits half the harness's fixed 128; a workspace relay's value from `runtime.pids` is #421) live connections, a watchdog that ends the relay (one line, exit 1) when the oldest connect to the server's socket still pending was already past 5 s at the previous check, a second earlier (so a stall is detected within 7 s and the relay exits within 8 s, a freeze adding its length; one check after a frozen sandbox thaws ends nothing), which happens only when that socket's queue is full (the relay's own connections cannot fill it, #313), diagnostics handed to one logger thread through a queue of 4 lines (a line due while stderr stopped draining is dropped, so no accept loop or connection waits on stderr), and a 30 s linger for a client that never closes, or still sends, after the server finished; a write call toward the client that gets no byte accepted within the linger fails, so a client that stops reading is cut some lingers later, the count being the kernel's, and one that reads again then gets the reply cut short and an EOF (a reset if it had sent bytes the relay never read), left to the relayed protocol's framing (#155); `--stdio /abs/sock` for stdio clients. Parses nothing, holds no policy, listens on IPv4 loopback (127/8) only (`::1` too is refused); `make shim-check` keeps it static and dependency-free | low (dumb, inside the sandbox) |
 | `sally-proto` | Shared request/response types; `ts-rs` generates TypeScript for the UI | no |
 | `sally` CLI | `doctor`, `manifest validate`, `models …`, `secrets …`, `sandbox run`, `run`, `chat`, `approvals`, `audit tail\|verify`, `sessions …` | no |
 
@@ -210,8 +210,14 @@ inert there.
   -v <host>/<rel>/.git:<guest>/<rel>/.git:ro,…                 # .git files (worktree/submodule pointers)
   -v <host>:<guest>:O,upperdir=<data>/sessions/<id>/stage/<n>/upper,workdir=…/work      # staged (B2(b))
   -v $XDG_RUNTIME_DIR/sallyport/sessions/<id>/workspace:/run/sallyport:ro,…               # net.sock + CA bundle (connect only)
-  <runtime.image or bundled workspace image>@sha256:<digest> /opt/sallyport/entry --idle
+  <runtime.image or bundled workspace image>@sha256:<digest> /opt/sallyport/sally-shim idle
+      [--listen 127.0.0.1:3128=/run/sallyport/net.sock]                                    # proxy mode
 ```
+The relay (`sally-shim`) is the entry: in `idle` mode it serves its listeners and ends the
+container if one is lost; with no listener (mode `none`) it only idles. Any exit of the workspace
+container on its own ends the session `relay-lost` (§5.4). `check_argv` compares the command token
+for token with the one the builder writes for the role and network mode; the old
+`/opt/sallyport/entry` command is refused, so an image built for it fails at start.
 **Harness** (no mounts, no egress, no GPU; fixed 1 CPU, 1 GiB, 128 pids):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 128 --cpus 1 --memory 1GiB --memory-swap 1GiB
@@ -219,8 +225,11 @@ inert there.
   --hostname sandbox
   --env OPENAI_BASE_URL=http://127.0.0.1:8080/v1 --env OPENAI_API_KEY=sallyport
   -v $XDG_RUNTIME_DIR/sallyport/sessions/<id>/harness:/run/sallyport:ro,…                 # llm.sock, agent.sock (connect only)
-  <harness.image or bundled harness image>@sha256:<digest> /opt/sallyport/entry
+  <harness.image or bundled harness image>@sha256:<digest> /opt/sallyport/sally-shim run
+      --listen 127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness
 ```
+In `run` mode the relay starts the image's harness command as its child, with no arguments,
+and exits with the child's status; a lost listener kills the child.
 **Inference** (GPU, one read-only model file):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> [--memory <m>b --memory-swap <m>b]
@@ -1184,17 +1193,21 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   only `sessions/` and `control.sock`, so `infer/<id>` under both the runtime and the data
   directory survives too: all of them stay until removed by hand (#134).
 - `start-failed`.
-- `exited`: the container ended on its own. The registry checks the init's `/proc/<pid>` fd
-  every 250 ms; a lookup through it fails once that process is gone, even if its pid is
-  reused. The backstop's grace outlasts every timed wait `sallyd` adds from `podman init` to the
-  end of a timeout stop plus one 120 s podman budget (a relation test). Untimed waits
-  are outside it: audit appends with no deadline (`session.start`, `session.timeout` or
+- `relay-lost`: the workspace container ended on its own. Its entry is the relay, so whatever
+  ended it (the relay killed or failed, a listener lost, the kernel's OOM killer, conmon's
+  backstop), the session's relay is gone; no exit status is read, since under `--rm` none can
+  be read reliably and one chosen inside the sandbox would prove nothing. The registry checks the
+  init's `/proc/<pid>` fd every 250 ms; a lookup through it fails once that process is gone,
+  even if its pid is reused. The backstop's grace outlasts every timed wait `sallyd` adds from
+  `podman init` to the end of a timeout stop plus one 120 s podman budget (a relation test).
+  Untimed waits are outside it: audit appends with no deadline (`session.start`, `session.timeout` or
   `session.crash`, the entries `Desk::stop` awaits before the drain deadline starts: its own
   `approval.withdraw` entries and, for a decision in flight, that decision's `approval.decide`
   entries and withdraws (up to twice `max_pending` for a `deny_all_session`), `sandbox.stop`,
   `session.resource_limit`), `wait_out` while operations are in flight, and a file-system call
   blocked in a stage walk or `statvfs`. A session whose launch tail or stop meets one of them,
-  or podman hanging past the budget, may instead end `exited`, by the backstop (fail closed).
+  or podman hanging past the budget, may instead end `relay-lost`, by the backstop (fail
+  closed).
 - `disconnect`: the control connection that created a session with `lifetime: "connection"`
   ended (§4.1).
 
