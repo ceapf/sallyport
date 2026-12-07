@@ -274,8 +274,9 @@ fn a_build_step_that_reaches_for_the_network_fails_and_a_fetched_input_builds() 
     );
 }
 
-/// A pinned base that is not in the store fails the build: the base check's `image inspect`
-/// finds no image (the build itself runs with `--pull=never` too), and nothing pulls.
+/// A pinned base that is not in the store fails the build, first at the base check's `image
+/// inspect`; and the build call itself, given that base's assembled context, fails under
+/// `--pull=never` with podman's own "image not known", pulling nothing.
 #[test]
 fn a_pinned_base_absent_from_the_store_fails_the_build() {
     let absent = format!("registry.example/absent@sha256:{}", "0".repeat(64));
@@ -285,6 +286,18 @@ fn a_pinned_base_absent_from_the_store_fails_the_build() {
     assert!(!out.status.success(), "{t}");
     assert!(t.contains("image not known"), "{t}");
     assert_eq!(b.lock(), None);
+    let ctx = b.assemble().display().to_string();
+    let r = |p: &str| b.root.join(p).display().to_string();
+    let tag = format!("{REPO}:{}-absent", image_run());
+    let out = b.script(
+        "build_context",
+        &[&r("bin/helper"), &r("state/mounts.conf"), &ctx, &tag],
+    );
+    let t = text(&out);
+    assert!(!out.status.success(), "{t}");
+    assert!(t.contains("image not known"), "{t}");
+    assert!(!podman(&["image", "exists", &absent]).status.success());
+    assert!(!podman(&["image", "exists", &tag]).status.success());
 }
 
 /// A base whose raw config holds an ONBUILD trigger is refused by the base check (`image

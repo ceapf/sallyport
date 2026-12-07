@@ -27,7 +27,8 @@
 #          every image passes does it write images.lock and, beside it, images.fetched.
 # install  Copies a checked images.lock into sallyd's state directory (separate from build).
 #
-# Output: target/images/. Nothing here deletes: each context goes into a directory named by its
+# Output: target/images/. No recursive delete here; fetch and the install unlink only their own
+# temporary file. Each context goes into a directory named by its
 # inputs' key (bytes and modes) and is reused only when identical; a differing one is refused by
 # name. Contexts and the helper's state accumulate under target/images; clear it by hand.
 # Tags are named by the same key and never moved or removed.
@@ -243,6 +244,7 @@ check_base() (
 check_image() (
   set -euo pipefail
   local helper="$1" img="$2" ref="$3" cfg want left mounted line
+  # RT-SUP-05's image facts: no entrypoint, no health check, no volume, the non-root user.
   cfg="$("$helper" image inspect --format \
     'entrypoint={{json .Config.Entrypoint}} health={{json .Config.Healthcheck}} volumes={{len .Config.Volumes}} user={{.Config.User}}' \
     "$ref")" || exit 1
@@ -273,6 +275,7 @@ check_image() (
       [ ! -L "$p" ] || { echo "no executable entry at $2: a link at ${p#"$m"}" >&2; exit 1; }
     done
     [ -f "$m$2" ] && [ -x "$m$2" ] || { echo "no executable entry at $2" >&2; exit 1; }
+    # RT-FS-08, the image clause: no set-uid or set-gid entry, files and directories.
     s="$(/usr/bin/find "$m" -xdev -perm /6000 -printf "%M /%P\n")"
     [ -z "$s" ] || { echo "set-id entries: $s" >&2; exit 1; }
     # `getcap -r` skips a directory it cannot read and exits 0; find fails on one, and getcap
@@ -300,6 +303,14 @@ check_image() (
   done <<<"$left"
 )
 
+# build_context <helper> <mounts file> <context> <tag>: the one podman build of the chain, with
+# the helper's empty mounts file as the global --default-mounts-file. --network=none: no step
+# reaches a network; --pull=never: a FROM not in the store fails, nothing is pulled.
+build_context() {
+  "$1" --default-mounts-file "$2" build --pull=never --network=none --no-cache --layers=false \
+    --timestamp 0 -q -f "$3/Containerfile" -t "$4" "$3" >/dev/null
+}
+
 # build_images <pins> <src> <out> <helper> <mounts file> <shim> <repo> <tag prefix> <image>...:
 # builds each image as <repo>:<tag prefix><key> (<repo> with {} replaced by the image's name),
 # with the helper's empty mounts file as the global --default-mounts-file, checks it, and only
@@ -324,9 +335,7 @@ build_images() (
     name="${repo//\{\}/$img}"
     tag="$name:$prefix$key"
     if ! "$helper" image exists "$tag"; then
-      "$helper" --default-mounts-file "$mounts" build --pull=never \
-        --network=none --no-cache --layers=false --timestamp 0 -q -f "$ctx/Containerfile" \
-        -t "$tag" "$ctx" >/dev/null || exit 1
+      build_context "$helper" "$mounts" "$ctx" "$tag" || exit 1
     fi
     # The digest first, then every check by it: the image checked is the image locked.
     digest="$("$helper" image inspect --format '{{.Digest}}' "$tag")" || exit 1
