@@ -253,10 +253,11 @@ shim:
 
 # The workspace and harness images (images/build.sh: fetch with the network, then build without
 # it, through the build helper). Writes target/images/images.lock and images.fetched; installs
-# nothing, so a running sallyd keeps what it uses. A run first moves an earlier images.lock to
-# images.lock.previous, so only a completed build leaves images.lock. Nothing deletes: build
-# contexts (one per inputs' key) and the helper's state accumulate under target/images; clear it
-# by hand.
+# nothing, so a running sallyd keeps what it uses. A fetch or build first moves an earlier
+# images.lock and images.fetched to their .previous names, so one that fails leaves no lock; a
+# run that stops before it (the shim or the helper failing to build) leaves the earlier lock.
+# Nothing deletes: build contexts (one per inputs' key) and the helper's state accumulate under
+# target/images; clear it by hand.
 images: shim
 	$(CARGO) build -q -p sallyd --example build_podman
 	bash images/build.sh all
