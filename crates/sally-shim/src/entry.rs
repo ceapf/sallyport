@@ -4,7 +4,7 @@
 
 use std::io;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -33,8 +33,8 @@ pub fn lost(end: Option<io::Result<()>>) -> io::Error {
     }
 }
 
-/// Starts `command` (`[absolute path, args...]`, never looked up in `PATH`) with this process's
-/// standard streams and environment, then waits for whichever comes first: the child's exit, or
+/// Starts `command` (`[absolute path, args...]`, never looked up in `PATH`) with an empty
+/// standard input, this process's standard output and error, and its environment, then waits for whichever comes first: the child's exit, or
 /// an accept loop's end on `ends`, which ends the child (SIGKILL) and reaps it first. With no
 /// listeners (`ends` is `None`) it waits for the child alone. `poll` is how often the child is
 /// looked at while the listeners are waited on (std alone has no way to wait on a child and a
@@ -54,12 +54,16 @@ pub fn run_child(
         return Err(io::Error::other("run's command must be an absolute path"));
     }
     // The error names the step and its kind, never the command itself.
-    let mut child = Command::new(path).args(args).spawn().map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("run's command did not start: {}", e.kind()),
-        )
-    })?;
+    let mut child = Command::new(path)
+        .args(args)
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("run's command did not start: {}", e.kind()),
+            )
+        })?;
     let Some(ends) = ends else {
         return Ok(RunEnd::Exited(child.wait()?));
     };

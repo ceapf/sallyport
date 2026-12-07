@@ -94,6 +94,38 @@ fn the_binary_in_run_mode_exits_with_its_childs_status_and_writes_no_stdout() {
     }
 }
 
+/// `run` mode gives the child an empty standard input: a child reading it sees its end at once,
+/// whatever the shim's own input holds. Control: the same child reads a line when given the
+/// shim's input directly.
+#[test]
+fn the_binary_in_run_mode_gives_its_child_an_empty_stdin() {
+    const SCRIPT: &str = "if read -r x; then echo \"read:$x\"; else echo eof; fi";
+    let feed = |mut cmd: Command| {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"secret\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let mut direct = Command::new("/bin/sh");
+    direct.args(["-c", SCRIPT]);
+    assert_eq!(
+        feed(direct),
+        (Some(0), "read:secret\n".to_owned()),
+        "control"
+    );
+    let mut run = shim_bin();
+    run.args(["run", "--", "/bin/sh", "-c", SCRIPT]);
+    assert_eq!(feed(run), (Some(0), "eof\n".to_owned()));
+}
+
 /// `idle` mode with no listener stays up: nothing can end it. Control: a bad mode word exits at
 /// once.
 #[test]
