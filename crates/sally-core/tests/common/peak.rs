@@ -23,6 +23,9 @@ pub const CHILD: &str = "SALLY_PEAK_CHILD";
 
 /// How a child prints its peak, before the value in KiB.
 const REPORT: &str = "sally-peak-kib ";
+/// How [`measure`] and [`measure_both`] say on standard error, before the batch, that this
+/// process measured a child: it ran as the parent.
+const MEASURED: &str = "sally-peak-measured ";
 /// How a child prints its peak address space, before the value in KiB.
 const REPORT_ADDRESS: &str = "sally-peak-address-kib ";
 
@@ -85,7 +88,9 @@ pub fn report() {
 /// running after [`CHILD_WAIT`] (it is killed first).
 pub fn measure(test: &str, batch: &str) -> u64 {
     let child = run(test, batch, &[], &[]);
-    reported(&child, REPORT, batch)
+    let kib = reported(&child, REPORT, batch);
+    eprintln!("{MEASURED}{batch}: {kib} KiB");
+    kib
 }
 
 /// Allocator settings a measuring child of [`measure_both`] never inherits: each would move what
@@ -115,10 +120,29 @@ pub const ALLOCATOR_ENV: &[&str] = &[
 /// none of [`ALLOCATOR_ENV`]; everything else in the environment passes through.
 pub fn measure_both(test: &str, batch: &str) -> Peaks {
     let child = run(test, batch, &[("MALLOC_ARENA_MAX", "1")], ALLOCATOR_ENV);
-    Peaks {
+    let peaks = Peaks {
         resident: reported(&child, REPORT, batch),
         address: reported(&child, REPORT_ADDRESS, batch),
-    }
+    };
+    eprintln!("{MEASURED}{batch}: {peaks:?}");
+    peaks
+}
+
+/// Runs the test `test` of this binary again with [`CHILD`] already set to `preset`, as an
+/// environment the test inherits could hold it, and asserts that the run still measured its
+/// children as the parent and never ran as a measuring child itself: an inherited value must not
+/// turn a memory test into one that asserts nothing. `preset` is a batch the test's child accepts,
+/// so a test that took the child branch would pass.
+pub fn assert_preset_child_still_measures(test: &str, preset: &str) {
+    let Child { out, err } = run(test, preset, &[], &[]);
+    assert!(
+        !out.contains(REPORT),
+        "{test} ran as a measuring child with {CHILD}={preset} preset:\n{out}\n{err}"
+    );
+    assert!(
+        err.contains(MEASURED),
+        "{test} measured no child with {CHILD}={preset} preset:\n{out}\n{err}"
+    );
 }
 
 /// What a measuring child printed.

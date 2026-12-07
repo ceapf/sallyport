@@ -522,6 +522,15 @@ fn rt_mdl_03_each_case_parses_in_bounded_memory() {
     }
 }
 
+/// Neither memory clause of this file can be silenced: with the measuring child's variable
+/// already set in its environment to a batch its child accepts, each still measures as the
+/// parent.
+#[test]
+fn the_memory_clauses_still_measure_with_the_child_variable_preset() {
+    common::peak::assert_preset_child_still_measures(MEMORY_TEST, "build");
+    common::peak::assert_preset_child_still_measures(CAP_TEST, "build");
+}
+
 /// A cap-sized header's name, its stream and its file length.
 type CapHeader = (&'static str, (Box<dyn Read>, u64));
 

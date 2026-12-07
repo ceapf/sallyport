@@ -497,6 +497,13 @@ fn rt_man_01_worst_case_batches_parse_in_bounded_memory() {
     }
 }
 
+/// The memory clause above cannot be silenced: with the measuring child's variable already set
+/// in its environment to a batch its child accepts, it still measures as the parent.
+#[test]
+fn the_memory_clause_still_measures_with_the_child_variable_preset() {
+    common::peak::assert_preset_child_still_measures(MEMORY_TEST, "empty:build");
+}
+
 #[test]
 fn rt_man_01_duplicate_keys_tags_and_documents() {
     let cases = [
