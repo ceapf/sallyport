@@ -598,7 +598,15 @@ fn head64(path: &str) -> String {
 fn rt_fs_09_proc_and_sys_are_closed() {
     rt().block_on(async {
         let x = Lx::new();
-        let r = launch_with(&x, "rw", "fs09").await;
+        let r = fs09_checks(launch_with(&x, "rw", "fs09").await).await;
+        x.stop(r).await;
+    });
+}
+
+/// RT-FS-09's assertions on a launched workspace, handed back to be stopped: the fixture image's
+/// (above), or the image build's own (below, in the image job).
+async fn fs09_checks(r: Running) -> Running {
+    {
         for (value, _) in FS09_WRITES {
             let cmd = format!("echo {value} > /tmp/w && test \"$(cat /tmp/w)\" = {value}");
             let (code, out) = exec(&r, &format!("{cmd} 2>&1")).await;
@@ -631,7 +639,66 @@ fn rt_fs_09_proc_and_sys_are_closed() {
             out.starts_with("/run/podman-init -- /opt/sallyport/entry"),
             "PID 1 is the container's init running the entry: {out}"
         );
+    }
+    r
+}
+
+/// The image the image build wrote into `target/images/images.lock` under `key`, present in the
+/// store. No lock, no entry or an image not in the store fails: never a fixture image instead.
+fn built_image(key: &str) -> sallyd::sandbox::ImageRef {
+    let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/images/images.lock");
+    let text = std::fs::read_to_string(&lock)
+        .unwrap_or_else(|e| panic!("{}: {e} (run make images first)", lock.display()));
+    let value = text
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .unwrap_or_else(|| panic!("no {key} in {}", lock.display()));
+    let out = podman(&["image", "exists", value]);
+    assert!(out.status.success(), "{value} is not in the store");
+    sallyd::sandbox::ImageRef::parse(value).unwrap()
+}
+
+/// The image job: RT-FS-09's assertions (PID 1 is the init running the entry, among them) on a
+/// workspace launched from the built workspace image through the launcher's one start path.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_workspace_image_passes_the_entry_checks() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let r = launch_image(&x, &manifest(&x, "rw"), built_image("workspace"), "bw")
+            .await
+            .unwrap();
+        let r = fs09_checks(r).await;
         x.stop(r).await;
+    });
+}
+
+/// The image job: a harness launched from the built harness image (read-only root, the
+/// session's own user, the launch's working directory) runs the entry as PID 1 under the init.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_harness_image_launches_its_entry() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let v = x.f.load("");
+        let ws = x.launch(&v, "bh").await.unwrap();
+        let mut req = x.harness(&v, "bh");
+        req.default_image = Some(built_image("harness"));
+        let h = x.launcher.launch_harness(req).await.unwrap();
+        let out = podman(&[
+            "exec",
+            h.name(),
+            "sh",
+            "-c",
+            "tr '\\0' ' ' < /proc/1/cmdline",
+        ]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.starts_with("/run/podman-init -- /opt/sallyport/entry"),
+            "PID 1 is the container's init running the entry: {text}"
+        );
+        x.launcher.stop_role(h).await.unwrap();
+        x.stop(ws).await;
     });
 }
 
