@@ -290,6 +290,57 @@ line per fact, with where it was found. Check a note again before relying on it 
     container. With `{append=true}` as the array's last item (containers.conf(5), "Appending to
     string arrays") both files' entries reached it.
 
+## Image build (podman build under the generated configuration)
+
+Podman 4.9.3 rootless, crun, netavark, dev host (WSL2), Dec 2026. Every call ran through the
+build helper (`examples/build_podman.rs`: `Podman::setup` in a state directory under `target/`,
+storage read first, state re-checked before and after each call), unless it says "plain podman".
+
+- Pull by digest with `--authfile`: a zero-byte file fails, exit 125, `reading JSON file …:
+  unexpected end of JSON input`; a file holding `{}` pulls. A pull by an index digest (alpine
+  3.20, `d9e853e8…`) stores the platform manifest beside it: `image inspect` `.Digest` is the
+  digest pulled by (the index's here), and `.RepoDigests` lists both the index's and the
+  platform manifest's (`c64c687c…`).
+- A `RUN` step under the generated configuration (`default_capabilities = []`) has every
+  capability set empty (`CapInh`/`CapPrm`/`CapEff`/`CapBnd`/`CapAmb` all zero), uid 0 mapped to
+  the user, seccomp filter on, only `lo` and no route with `--network=none`, no `/run/secrets`.
+  Root without `CAP_DAC_OVERRIDE` cannot write a directory whose mode denies its owner (alpine's
+  `/` is 0555); `/tmp`, `/root`, `/usr/local` are writable.
+- With no capability: `dpkg -i` of a local package (its `postinst` running `chown root:root` and
+  `chmod`) installs; `pip install --no-index --require-hashes -r` of a local wheel installs; a
+  file made set-uid or set-gid in a step, and the base image's own set-id files, are cleared by
+  `chmod ug-s`. `find / -xdev -perm /6000` inside the step cannot read two 0700 directories of
+  the Debian base (`/var/lib/apt/lists/partial`, `/var/cache/apt/archives/partial`) and exits 1;
+  so the step's own walk is not the check.
+- The Debian-based `python:3.12-slim` carries a set-gid directory (`/var/mail`, 2775) as well
+  as set-id files.
+- The walk from outside: `podman unshare` through the helper, `podman image mount`, the host's
+  root-owned `/usr/bin/find` over the mount (`-xdev`, set-uid or set-gid), `podman image umount`
+  in a trap. It finds a set-uid file inside a directory left mode 000 by the build, which the
+  step's own walk could not; `getcap -r` over the mount runs too. After the umount no mount of
+  the image remains in the pause namespace (`podman image mount` lists nothing).
+- `mounts.conf`: a plain-podman build with `HOME` holding `.config/containers/mounts.conf`
+  (control) shows the subscription in a `RUN` step; the same with the global
+  `--default-mounts-file <empty file>` shows nothing, so `build` honours that flag. A
+  `containers.conf` `mounts` entry and a `hooks_dir` hook (`always: true`, prestart) given by
+  `CONTAINERS_CONF` are not applied to a `RUN` step at all (plain podman; both work under
+  `podman run`, which is their control). Through the helper, with the same hostile variables in
+  its own environment: none of the three.
+- `ADD https://<host>.invalid/…` with `--network=none`: podman fetches the URL itself, on the
+  host's network (exit 125, `dial tcp: lookup probe.invalid on <resolver>:53: no such host`).
+  `--network=none` covers `RUN` steps only; the Containerfile check refuses `ADD`.
+- `--pull=never`: a `FROM` naming an image not in the store fails, exit 125, `creating build
+  container: …: image not known`; `COPY --from=<absent image>` fails, exit 125, `no stage or
+  image found with that name`. Neither reaches the network.
+- Not probed: a `RUN` step asking for the host network (`RUN --network=host …`). That form is
+  never given to podman; it is assumed honoured, and the Containerfile check (no flags on `RUN`)
+  is its only control.
+- A fresh `XDG_DATA_HOME` (a store podman has never used): `images`, `pull`, `build` and
+  `image inspect` through the helper each leave `hooks/`, `config/` and `home/` of the state
+  empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to
+  the user namespace); `podman system reset` is never used for it, as the run root is the
+  user's own.
+
 ## Kernel and namespaces
 
 - A pty in canonical mode keeps at most 4095 bytes of a line and drops the rest without an

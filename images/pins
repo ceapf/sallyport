@@ -1,0 +1,17 @@
+# Every network input of the image build (images/build.sh, `make images`), pinned by content.
+# The build fails on an input that is not named here, and on one whose bytes differ.
+#
+# base <name> <registry>/<repository>@sha256:<64 hex>
+#   A base image, pulled by digest into the user's image store through the build helper. The
+#   digest is that of the multi-platform index; podman runs its linux/amd64 manifest, and the
+#   build's record (images.fetched) lists the reference as pulled. Every FROM line must name
+#   one of these references exactly.
+# file <name> https://<url> <sha256, 64 hex> <bytes>
+#   A wheel, a distribution package from a dated snapshot at an exact version, or a tarball:
+#   downloaded by images/fetch.sh and hashed as an opaque file, never opened by the fetch.
+#
+# One entry per line, fields separated by spaces. A name appears once. Any other line fails.
+
+# python:3.12-slim (Python 3.12.16, Debian), index digest; its linux/amd64 manifest is
+# sha256:05a994d2344eb364cc186910f4fc8786a38215f39f00d0acc25bff33a08f4177.
+base python docker.io/library/python@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
