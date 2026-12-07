@@ -85,7 +85,8 @@ Orchestration that only container tests can prove (`sandbox/launch.rs`, `launch/
 `launch/start.rs`, `launch/harness.rs`, `launch/inference.rs`, `watchdog.rs`, `commands.rs`,
 `inside.rs`, `tools/exec.rs`) stays with the `rt_` tests. Per mutant only
 container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `argv` + `scan`,
-`sally-shim` `relay` + `relay_bin` + `relay_write_errors`. A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
+`sally-shim` `relay` + `relay_bin` + `relay_write_errors` (`relay_stall`, which waits out the
+binary's real connect bound, runs in `make test` and CI only). A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
 - `make mutants` (deny paths): sally-core `manifest/validate/*.rs`, `manifest/paths.rs`,
   `manifest/links.rs`, `manifest/location.rs`, `manifest/host.rs`, `manifest/mountinfo.rs`,
   `config.rs`.

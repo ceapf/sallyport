@@ -1,26 +1,23 @@
 //! The `sally-shim` binary: usage errors (RT-NET-10's shim clause), stdio mode, listen mode and
-//! readiness, descriptor exhaustion, a stderr that stops draining, the thread count.
+//! readiness, descriptor exhaustion, a stderr that stops draining, the thread count. The connect
+//! watchdog's real-time tests are in relay_stall.rs (not run per mutant: its header says why).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::Path;
+use std::net::{SocketAddr, TcpListener};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    PROMPT, Scratch, T, close_at_once, connect, echo, full_backlog, read_exact_vec, uds_server,
+    BinShim, LINE_WAIT, PROMPT, Reaper, Scratch, T, close_at_once, connect, echo, fill_pipe,
+    listen_args, private_loopback, read_exact_vec, shim_bin, uds_server,
 };
 
 // ---- the binary ---------------------------------------------------------------------------
-
-fn shim_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_sally-shim"))
-}
 
 #[test]
 fn rt_net_10_the_binary_rejects_bad_usage_with_exit_code_2() {
@@ -105,94 +102,6 @@ fn the_binary_in_stdio_mode_fails_cleanly_without_a_socket() {
     assert!(out.stdout.is_empty());
 }
 
-/// Bound on waiting for a line from the shim binary. It only guards against a hang: the test
-/// waits for the line itself, never for time to pass.
-const LINE_WAIT: Duration = Duration::from_secs(30);
-
-/// Base of the fixed ports the shim binary listens on; test `n` uses `BIN_PORT + n`.
-const BIN_PORT: u16 = 23128;
-
-/// The shim binary's listen address for test `n` of this process (issue #23). The address is
-/// unique to the process: it encodes the whole pid (`pid_max` is at most 2^22, so 22 bits fit
-/// below the second octet's high bit, which is set to stay clear of the `127.0.0.x` the other
-/// tests bind). Nothing else binds it, so the fixed port is free without a probe.
-///
-/// A probe (bind port 0, read it, close) is forbidden here: it is what #23 was. A child that a
-/// sibling test is forking holds a copy of every descriptor until its exec, so the closed probe
-/// can still be listening when the shim binds (EADDRINUSE), and the test's connect then lands in
-/// a backlog nobody accepts.
-fn private_loopback(n: u16) -> SocketAddr {
-    let [_, b2, b1, b0] = std::process::id().to_be_bytes();
-    let ip = Ipv4Addr::new(127, 128 | (b2 & 127), b1, b0);
-    SocketAddr::new(ip.into(), BIN_PORT + n)
-}
-
-/// The shim binary in listen mode, its stderr read line by line on a thread.
-struct BinShim {
-    child: Reaper,
-    lines: mpsc::Receiver<String>,
-    seen: Vec<String>,
-}
-
-impl BinShim {
-    /// Starts `cmd` (the shim binary, possibly wrapped) and waits for its readiness line for
-    /// `addr`. Panics with the shim's stderr if it exits first.
-    fn start(mut cmd: Command, addr: SocketAddr) -> Self {
-        let mut child = Reaper(
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let err = child.0.stderr.take().unwrap();
-        let (tx, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(err).lines() {
-                let Ok(line) = line else { return };
-                if tx.send(line).is_err() {
-                    return;
-                }
-            }
-        });
-        let mut shim = Self {
-            child,
-            lines,
-            seen: Vec::new(),
-        };
-        shim.expect_line(&format!("sally-shim: listening on {addr}"));
-        shim
-    }
-
-    /// Waits for `want` on stderr; panics with everything seen if stderr ends or stalls first.
-    fn expect_line(&mut self, want: &str) {
-        self.expect_line_where(want, |line| line == want);
-    }
-
-    /// Waits for a line `pred` accepts (`what` describes it); panics with everything seen if
-    /// stderr ends or stalls first.
-    fn expect_line_where(&mut self, what: &str, pred: impl Fn(&str) -> bool) {
-        let deadline = Instant::now() + LINE_WAIT;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok(line) => {
-                    let found = pred(&line);
-                    self.seen.push(line);
-                    if found {
-                        return;
-                    }
-                }
-                Err(e) => panic!("no {what} ({e:?}); stderr so far: {:?}", self.seen),
-            }
-        }
-    }
-}
-
-fn listen_args(cmd: &mut Command, addr: SocketAddr, sock: &Path) {
-    cmd.args(["--listen", &format!("{addr}={}", sock.display())]);
-}
-
 #[test]
 fn the_binary_in_listen_mode_serves_on_the_given_port() {
     let s = Scratch::new("binlisten");
@@ -249,127 +158,6 @@ fn soft_nofile(pid: u32) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// How long the relay lets a connect to the server's socket stay pending.
-const CONNECT_BOUND: Duration = Duration::from_secs(5);
-
-#[test]
-fn a_connect_still_pending_past_its_bound_ends_the_relay() {
-    // Control: with room in the queue, the same connection is relayed, and a relayed
-    // connection kept open past the bound does not end the relay.
-    let room = Scratch::new("stallctl");
-    uds_server(&room.sock(), echo);
-    let ctl_addr = private_loopback(9);
-    let mut cmd = shim_bin();
-    listen_args(&mut cmd, ctl_addr, &room.sock());
-    let mut ctl = BinShim::start(cmd, ctl_addr);
-    let mut relayed = connect(ctl_addr);
-    relayed.write_all(b"x").unwrap();
-    assert_eq!(read_exact_vec(&mut relayed, 1), b"x", "control: relayed");
-    // A socket whose queue is full and never drained.
-    let s = Scratch::new("stall");
-    let (listener, filler) = full_backlog(&s.sock());
-    let addr = private_loopback(10);
-    let mut cmd = shim_bin();
-    listen_args(&mut cmd, addr, &s.sock());
-    let mut shim = BinShim::start(cmd, addr);
-    let started = Instant::now();
-    let _waiting = connect(addr);
-    // The watchdog reports a connect seen past the bound at two ticks in a row, a tick being a
-    // fifth of the bound: at most the bound plus two ticks, then a margin for a loaded machine.
-    let deadline = started + CONNECT_BOUND + CONNECT_BOUND * 2 / 5 + T;
-    let status = loop {
-        if let Some(status) = shim.child.0.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            break None;
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
-    assert!(
-        ctl.child.0.try_wait().unwrap().is_none(),
-        "control: a relayed connection past the bound ended the relay"
-    );
-    relayed.write_all(b"y").unwrap();
-    assert_eq!(
-        read_exact_vec(&mut relayed, 1),
-        b"y",
-        "control: still relaying"
-    );
-    drop(listener);
-    filler.join().unwrap();
-    let status = status.unwrap_or_else(|| {
-        panic!(
-            "the relay still waits {:?} after its connect began",
-            started.elapsed()
-        )
-    });
-    assert!(!status.success(), "{status:?}");
-    shim.expect_line_where("the line saying why", |l| {
-        l.starts_with("sally-shim: ") && l.contains("still pending")
-    });
-}
-
-/// How long the binary waits for its last line on the way out (`LAST_LINE_WAIT` in main.rs).
-const LAST_LINE_WAIT: Duration = Duration::from_secs(1);
-
-#[test]
-fn a_stalled_connect_ends_the_relay_while_its_stderr_is_stalled_too() {
-    // The last line goes on a thread of its own, waited for at most LAST_LINE_WAIT: written
-    // directly, it would block on the full pipe for ever and the relay would never exit.
-    let s = Scratch::new("stallerr");
-    let (listener, filler) = full_backlog(&s.sock());
-    let addr = private_loopback(11);
-    let (read_end, write_end) = std::io::pipe().unwrap();
-    let mut cmd = shim_bin();
-    listen_args(&mut cmd, addr, &s.sock());
-    let mut child = Reaper(
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(write_end.try_clone().unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut r = BufReader::new(read_end);
-        let mut line = String::new();
-        let _ = r.read_line(&mut line);
-        let _ = tx.send((line, r));
-    });
-    let (line, read_end) = rx.recv_timeout(LINE_WAIT).unwrap();
-    assert_eq!(
-        line,
-        format!("sally-shim: listening on {addr}\n"),
-        "control: the shim's stderr was read before the pipe was filled"
-    );
-    // From here on nobody reads the shim's stderr, and the pipe is full.
-    let pipe_filler = fill_pipe(write_end);
-    let started = Instant::now();
-    let _waiting = connect(addr);
-    let deadline = started + CONNECT_BOUND + CONNECT_BOUND * 2 / 5 + LAST_LINE_WAIT + T;
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            break None;
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
-    drop(read_end); // the pipe filler's blocked write fails now
-    pipe_filler.join().unwrap();
-    drop(listener);
-    filler.join().unwrap();
-    let status = status.unwrap_or_else(|| {
-        panic!(
-            "the relay still runs {:?} after its connect began, its stderr stalled",
-            started.elapsed()
-        )
-    });
-    assert!(!status.success(), "{status:?}");
-}
-
 /// A diagnostic the shim writes when a descriptor could not be had. The strerror text varies by
 /// libc (glibc and musl differ), so only the prefix and the errno are fixed.
 fn is_emfile_note(line: &str) -> bool {
@@ -414,33 +202,6 @@ fn the_binary_backs_off_on_descriptor_exhaustion_and_serves_again() {
         shim.child.0.try_wait().unwrap().is_none(),
         "the shim exited"
     );
-}
-
-/// Fills the pipe behind `w` until a write blocks: one byte per write, so the last page fills
-/// too and even a short diagnostic line finds no room. Returns once at least a page is written
-/// and the count has stood still for three samples in a row (a starved filler is not a full
-/// pipe); the writing thread stays blocked until the read end goes away.
-fn fill_pipe(w: std::io::PipeWriter) -> thread::JoinHandle<()> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let written = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&written);
-    let filler = thread::spawn(move || {
-        let mut w = w;
-        while w.write_all(b"x").is_ok() {
-            count.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    let (mut last, mut still) = (usize::MAX, 0);
-    loop {
-        thread::sleep(Duration::from_millis(200));
-        let now = written.load(Ordering::SeqCst);
-        still = if now == last { still + 1 } else { 0 };
-        if still >= 3 && now >= 4096 {
-            return filler;
-        }
-        last = now;
-    }
 }
 
 /// One echo exchange on a fresh connection; `false` if the shim dropped it (at the limit) or
@@ -558,16 +319,6 @@ fn the_binary_costs_two_threads_per_connection_plus_one_per_listener_and_three()
     }
     drop(live);
     expect_threads(pid, fixed, "after the connections closed");
-}
-
-/// Kills the child when dropped, so a failing test cannot leave a shim running.
-struct Reaper(std::process::Child);
-
-impl Drop for Reaper {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 #[test]
