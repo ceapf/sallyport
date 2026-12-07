@@ -276,7 +276,9 @@ fn a_build_step_that_reaches_for_the_network_fails_and_a_fetched_input_builds() 
 
 /// A pinned base that is not in the store fails the build, first at the base check's `image
 /// inspect`; and the build call itself, given that base's assembled context, fails under
-/// `--pull=never` with podman's own "image not known", pulling nothing.
+/// `--pull=never` with podman's own "image not known", pulling nothing. That message is what
+/// shows no pull was tried (a pull from `registry.example` fails with a registry error); the
+/// `image exists` checks only confirm nothing was stored.
 #[test]
 fn a_pinned_base_absent_from_the_store_fails_the_build() {
     let absent = format!("registry.example/absent@sha256:{}", "0".repeat(64));
@@ -288,7 +290,8 @@ fn a_pinned_base_absent_from_the_store_fails_the_build() {
     assert_eq!(b.lock(), None);
     let ctx = b.assemble().display().to_string();
     let r = |p: &str| b.root.join(p).display().to_string();
-    let tag = format!("{REPO}:{}-absent", image_run());
+    // Ends in 16 hex digits, so scripts/test-run.sh would untag it if a regression made it.
+    let tag = format!("{REPO}:{}-{}", image_run(), "0".repeat(16));
     let out = b.script(
         "build_context",
         &[&r("bin/helper"), &r("state/mounts.conf"), &ctx, &tag],
