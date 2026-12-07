@@ -51,7 +51,7 @@ jobs:
       # By exact selection, ignored ones included; a selection that matches nothing fails.
       - name: the build's tests and the tests on the built images
         run: >-
-          scripts/test-run.sh cargo nextest run --locked -p sallyd --run-ignored all
+          bash scripts/test-run.sh cargo nextest run --locked -p sallyd --run-ignored all
           --no-tests=fail -E 'binary(image_build) - test(=image_helper_inner)
           | binary(build_helper)
           | test(=the_built_workspace_image_passes_the_entry_checks)
