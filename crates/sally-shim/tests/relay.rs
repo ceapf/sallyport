@@ -16,8 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    PROMPT, Scratch, T, close_at_once, connect, echo, read_exact_one, read_exact_vec, start_shim,
-    start_shim_with, uds_server,
+    PROMPT, Scratch, T, close_at_once, connect, echo, log, read_exact_one, read_exact_vec,
+    start_shim, start_shim_with, uds_server,
 };
 use sally_shim::{Limiter, ListenSpec, bind, serve};
 
@@ -252,7 +252,7 @@ fn serve_returns_a_fatal_accept_error_instead_of_backing_off() {
         let _ = tx.send(serve(
             not_listening,
             Path::new("/nonexistent.sock"),
-            &Limiter::new(1),
+            &Limiter::new(1, log()),
         ));
     });
     let res = rx
@@ -277,7 +277,7 @@ fn a_client_that_never_closes_does_not_hold_its_slot_forever() {
     uds_server(&s.sock(), close_when_told);
     let addr = start_shim_with(
         &s.sock(),
-        Limiter::with_linger(1, Duration::from_millis(300)),
+        Limiter::with_linger(1, Duration::from_millis(300), log()),
     );
     let mut a = connect(addr);
     a.write_all(b"a").unwrap();
@@ -311,7 +311,7 @@ fn legitimate_half_close_is_not_cut_by_the_linger() {
     uds_server(&s.sock(), slow_reply);
     let addr = start_shim_with(
         &s.sock(),
-        Limiter::with_linger(2, Duration::from_millis(200)),
+        Limiter::with_linger(2, Duration::from_millis(200), log()),
     );
     let mut c = connect(addr);
     c.write_all(b"req").unwrap();

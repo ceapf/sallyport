@@ -5,7 +5,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +42,31 @@ const _: () = assert!(THREAD_STACK_BYTES >= BUF_BYTES + 64 * 1024);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// At most one diagnostic line per this interval, process-wide.
 const LOG_INTERVAL: Duration = Duration::from_secs(5);
+/// Diagnostic lines the logger thread may hold unwritten; a line due while they are all
+/// waiting (stderr stopped draining) is dropped.
+pub const LOG_QUEUE: usize = 4;
+
+/// Starts the one logger thread of a process: it writes each line sent on the returned channel
+/// to `out` (see [`write_lines`]). The channel holds at most [`LOG_QUEUE`] lines.
+///
+/// # Errors
+/// The thread could not be started.
+pub fn logger<W: Write + Send + 'static>(out: W) -> io::Result<SyncSender<String>> {
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    thread::Builder::new()
+        .name("log".into())
+        .stack_size(THREAD_STACK_BYTES)
+        .spawn(move || write_lines(&rx, out))?;
+    Ok(tx)
+}
+
+/// The logger's loop: writes each line received to `out` until every sender is gone. A failed
+/// write is ignored and the loop goes on: a closed stderr must not stop the shim.
+pub fn write_lines<W: Write>(lines: &Receiver<String>, mut out: W) {
+    for line in lines {
+        let _ = writeln!(out, "{line}");
+    }
+}
 
 /// The connection budget and diagnostics shared by every listener of one process.
 #[derive(Debug)]
@@ -50,23 +75,26 @@ pub struct Limiter {
     max: usize,
     linger: Duration,
     last_log: Mutex<Option<Instant>>,
+    log: SyncSender<String>,
 }
 
 impl Limiter {
-    /// A limiter allowing `max` live connections, with the default [`LINGER`].
+    /// A limiter allowing `max` live connections, with the default [`LINGER`]; diagnostics go to
+    /// `log` (from [`logger`]).
     #[must_use]
-    pub fn new(max: usize) -> Arc<Self> {
-        Self::with_linger(max, LINGER)
+    pub fn new(max: usize, log: SyncSender<String>) -> Arc<Self> {
+        Self::with_linger(max, LINGER, log)
     }
 
     /// A limiter with an explicit linger time, clamped to [`MAX_LINGER`].
     #[must_use]
-    pub fn with_linger(max: usize, linger: Duration) -> Arc<Self> {
+    pub fn with_linger(max: usize, linger: Duration, log: SyncSender<String>) -> Arc<Self> {
         Arc::new(Self {
             live: AtomicUsize::new(0),
             max,
             linger: linger.min(MAX_LINGER),
             last_log: Mutex::new(None),
+            log,
         })
     }
 
@@ -79,16 +107,12 @@ impl Limiter {
         Some(Slot(Arc::clone(self)))
     }
 
-    /// Writes a diagnostic line, at most one per [`LOG_INTERVAL`]. A closed stderr is ignored:
-    /// `eprintln!` would panic, and a client must not be able to kill the shim by provoking
-    /// diagnostics.
+    /// Hands a diagnostic line to the logger thread, at most one per [`LOG_INTERVAL`]. Never
+    /// blocks and never writes: the calling thread (an accept loop, or a connection that owns a
+    /// slot) only offers the line, and a line the full queue cannot take is dropped. So a stderr
+    /// that stops draining delays no accept and holds no slot; a client must not be able to stop
+    /// or kill the shim by provoking diagnostics.
     fn note(&self, msg: &str) {
-        self.note_to(&mut io::stderr(), msg);
-    }
-
-    /// [`Limiter::note`] with the destination given. The write happens after the lock is
-    /// released, so a stalled stderr reader can block one diagnostic, never every accept loop.
-    fn note_to(&self, out: &mut dyn Write, msg: &str) {
         let due = {
             let Ok(mut last) = self.last_log.lock() else {
                 return;
@@ -100,7 +124,7 @@ impl Limiter {
             due
         };
         if due {
-            let _ = writeln!(out, "sally-shim: {msg}");
+            let _ = self.log.try_send(format!("sally-shim: {msg}"));
         }
     }
 }

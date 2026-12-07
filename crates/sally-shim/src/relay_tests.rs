@@ -3,6 +3,11 @@ use super::*;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 
+/// A diagnostics channel nobody reads: a limiter that does not log for its test.
+fn quiet() -> SyncSender<String> {
+    mpsc::sync_channel(LOG_QUEUE).0
+}
+
 /// One scripted read.
 enum Step {
     Data(&'static [u8]),
@@ -230,7 +235,7 @@ fn relay_connection_bounds_writes_to_the_client_by_the_limiter_s_linger() {
     let (tcp, _) = listener.accept().unwrap();
     let seen = tcp.try_clone().unwrap();
     drop(client);
-    let limiter = Limiter::with_linger(1, linger);
+    let limiter = Limiter::with_linger(1, linger, quiet());
     let slot = limiter.admit().unwrap();
     let relayed = relay_connection(tcp, &sock, &limiter, &slot);
     // Wakes the server's accept if the relay never connected, so the join below cannot hang;
@@ -400,14 +405,20 @@ fn a_client_eof_in_the_discard_ends_it_once_the_other_direction_is_done() {
 fn the_linger_is_clamped_to_a_day() {
     let tiny = Duration::from_nanos(1);
     assert_eq!(MAX_LINGER, Duration::from_secs(86_400));
-    assert_eq!(Limiter::with_linger(1, MAX_LINGER).linger, MAX_LINGER);
     assert_eq!(
-        Limiter::with_linger(1, MAX_LINGER + tiny).linger,
+        Limiter::with_linger(1, MAX_LINGER, quiet()).linger,
         MAX_LINGER
     );
-    assert_eq!(Limiter::with_linger(1, Duration::MAX).linger, MAX_LINGER);
-    assert_eq!(Limiter::with_linger(1, LINGER).linger, LINGER);
-    assert_eq!(Limiter::new(1).linger, LINGER);
+    assert_eq!(
+        Limiter::with_linger(1, MAX_LINGER + tiny, quiet()).linger,
+        MAX_LINGER
+    );
+    assert_eq!(
+        Limiter::with_linger(1, Duration::MAX, quiet()).linger,
+        MAX_LINGER
+    );
+    assert_eq!(Limiter::with_linger(1, LINGER, quiet()).linger, LINGER);
+    assert_eq!(Limiter::new(1, quiet()).linger, LINGER);
 }
 
 #[test]
@@ -503,19 +514,101 @@ fn the_copy_buffer_is_the_fixed_16_kib_bound() {
 
 #[test]
 fn diagnostics_are_rate_limited() {
-    let lim = Limiter::new(1);
-    let mut out = Vec::new();
-    lim.note_to(&mut out, "first");
-    lim.note_to(&mut out, "second");
-    assert_eq!(
-        String::from_utf8(out.clone()).unwrap(),
-        "sally-shim: first\n"
-    );
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    let lim = Limiter::new(1, tx);
+    lim.note("first");
+    lim.note("second");
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["sally-shim: first"]);
     // Once the interval has passed, the next line goes out.
     *lim.last_log.lock().unwrap() = Instant::now().checked_sub(LOG_INTERVAL);
-    lim.note_to(&mut out, "third");
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "sally-shim: first\nsally-shim: third\n"
-    );
+    lim.note("third");
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["sally-shim: third"]);
+}
+
+#[test]
+fn the_logger_holds_four_lines() {
+    assert_eq!(LOG_QUEUE, 4);
+}
+
+#[test]
+fn a_full_log_queue_drops_the_line_and_returns_at_once() {
+    // Nobody drains `rx`, as when the logger is stuck writing to a full stderr.
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    let lim = Limiter::new(1, tx);
+    let started = Instant::now();
+    for n in 0..=LOG_QUEUE {
+        *lim.last_log.lock().unwrap() = None;
+        lim.note(&format!("line {n}"));
+    }
+    assert!(started.elapsed() < Duration::from_secs(1), "a note waited");
+    let held: Vec<String> = rx.try_iter().collect();
+    let want: Vec<String> = (0..LOG_QUEUE)
+        .map(|n| format!("sally-shim: line {n}"))
+        .collect();
+    assert_eq!(held, want, "the line past the queue is dropped");
+}
+
+#[test]
+fn a_gone_logger_drops_the_line() {
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    drop(rx);
+    Limiter::new(1, tx).note("nobody hears this");
+}
+
+/// A writer whose first write fails; later ones are recorded.
+struct FailsOnce {
+    failed: bool,
+    out: Vec<u8>,
+}
+
+impl Write for FailsOnce {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self.failed {
+            self.failed = true;
+            return Err(io::Error::from(ErrorKind::BrokenPipe));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_logger_writes_each_line_and_goes_on_past_a_failed_write() {
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    tx.send("one".to_owned()).unwrap();
+    tx.send("two".to_owned()).unwrap();
+    drop(tx);
+    let mut out = FailsOnce {
+        failed: false,
+        out: Vec::new(),
+    };
+    write_lines(&rx, &mut out);
+    assert_eq!(String::from_utf8(out.out).unwrap(), "two\n");
+}
+
+#[test]
+fn the_logger_thread_writes_what_it_is_sent() {
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let seen = Shared(Arc::new(Mutex::new(Vec::new())));
+    let tx = logger(seen.clone()).unwrap();
+    tx.send("hello".to_owned()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while seen.0.lock().unwrap().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(seen.0.lock().unwrap().as_slice(), b"hello\n");
 }

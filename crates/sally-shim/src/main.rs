@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use sally_shim::args::USAGE;
-use sally_shim::{Limiter, Mode, bind, parse_args, serve, stdio};
+use sally_shim::{Limiter, Mode, bind, logger, parse_args, serve, stdio};
 
 /// Writes a line to stderr, ignoring failure: `eprintln!` panics on a closed stderr.
 fn say(msg: &str) {
@@ -51,6 +51,9 @@ fn run(mode: Mode) -> std::io::Result<()> {
             for spec in specs {
                 bound.push((bind(&spec)?, spec.socket));
             }
+            // The one logger thread, before readiness: from here on no accept loop or connection
+            // writes to stderr itself. A logger that cannot start fails the start (exit 1).
+            let log = logger(stderr())?;
             // Readiness, part of the binary's contract (crate docs): one line per listener, only
             // after every bind succeeded, giving the bound address and never the socket path.
             for (listener, _) in &bound {
@@ -59,7 +62,7 @@ fn run(mode: Mode) -> std::io::Result<()> {
                     listener.local_addr()?
                 ));
             }
-            let limiter = Limiter::new(max_connections);
+            let limiter = Limiter::new(max_connections, log);
             let (tx, rx) = mpsc::channel();
             for (listener, socket) in bound {
                 let (tx, limiter) = (tx.clone(), limiter.clone());

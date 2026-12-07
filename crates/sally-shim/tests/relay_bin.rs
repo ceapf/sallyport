@@ -283,6 +283,140 @@ fn the_binary_backs_off_on_descriptor_exhaustion_and_serves_again() {
     );
 }
 
+/// Fills the pipe behind `w` until a write blocks: one byte per write, so the last page fills
+/// too and even a short diagnostic line finds no room. Returns once the count has stood still
+/// for a while; the writing thread stays blocked until the read end goes away.
+fn fill_pipe(w: std::io::PipeWriter) -> thread::JoinHandle<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let written = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&written);
+    let filler = thread::spawn(move || {
+        let mut w = w;
+        while w.write_all(b"x").is_ok() {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let mut last = usize::MAX;
+    loop {
+        thread::sleep(Duration::from_millis(300));
+        let now = written.load(Ordering::SeqCst);
+        if now == last {
+            return filler;
+        }
+        last = now;
+    }
+}
+
+/// One echo exchange on a fresh connection; `false` if the shim dropped it (at the limit) or
+/// did not answer within `wait`.
+fn served(addr: SocketAddr, wait: Duration) -> bool {
+    let mut c = connect(addr);
+    c.set_read_timeout(Some(wait)).unwrap();
+    let mut b = [0u8; 1];
+    c.write_all(b"c").is_ok() && c.read_exact(&mut b).is_ok() && b == *b"c"
+}
+
+#[test]
+fn a_stderr_that_stops_draining_does_not_stop_the_accept_loop() {
+    let s = Scratch::new("stderrfull");
+    uds_server(&s.sock(), echo);
+    let addr = private_loopback(5);
+    let (read_end, write_end) = std::io::pipe().unwrap();
+    let mut cmd = shim_bin();
+    listen_args(&mut cmd, addr, &s.sock());
+    let _child = Reaper(
+        cmd.args(["--max-connections", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(write_end.try_clone().unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    // The readiness line, read on a thread so a shim that never gets there fails the test.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut r = BufReader::new(read_end);
+        let mut line = String::new();
+        let _ = r.read_line(&mut line);
+        let _ = tx.send((line, r));
+    });
+    let (line, read_end) = rx.recv_timeout(LINE_WAIT).unwrap();
+    assert_eq!(line, format!("sally-shim: listening on {addr}\n"));
+    // From here on nobody reads the shim's stderr, and the pipe is full.
+    let filler = fill_pipe(write_end);
+    let mut a = connect(addr);
+    a.write_all(b"a").unwrap();
+    assert_eq!(read_exact_vec(&mut a, 1), b"a", "the one slot serves");
+    // Over the limit: dropped, and a diagnostic line is due.
+    let b = connect(addr);
+    thread::sleep(Duration::from_millis(200));
+    drop((a, b));
+    let deadline = Instant::now() + PROMPT;
+    let mut ok = false;
+    while !ok && Instant::now() < deadline {
+        ok = served(addr, deadline.saturating_duration_since(Instant::now()));
+        if !ok {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    drop(read_end); // the filler's blocked write fails now
+    filler.join().unwrap();
+    assert!(
+        ok,
+        "no new connection served within {PROMPT:?} of a stalled stderr"
+    );
+}
+
+/// Threads of process `pid` now.
+fn threads(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .count()
+}
+
+/// Waits until process `pid` has `want` threads; panics with the last count after `LINE_WAIT`.
+fn expect_threads(pid: u32, want: usize, what: &str) {
+    let deadline = Instant::now() + LINE_WAIT;
+    loop {
+        let now = threads(pid);
+        if now == want {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {now} threads, want {want}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_binary_costs_two_threads_per_connection_plus_one_per_listener_and_two() {
+    let s = Scratch::new("threads");
+    uds_server(&s.sock(), echo);
+    let addrs = [private_loopback(6), private_loopback(7)];
+    let mut cmd = shim_bin();
+    for addr in addrs {
+        listen_args(&mut cmd, addr, &s.sock());
+    }
+    let mut shim = BinShim::start(cmd, addrs[0]);
+    shim.expect_line(&format!("sally-shim: listening on {}", addrs[1]));
+    let pid = shim.child.0.id();
+    // main, the logger, and one accept loop per listener.
+    expect_threads(pid, addrs.len() + 2, "idle");
+    let mut live = Vec::new();
+    for k in 1..=3 {
+        let mut c = connect(addrs[k % 2]);
+        c.write_all(b"x").unwrap();
+        assert_eq!(read_exact_vec(&mut c, 1), b"x");
+        live.push(c);
+        expect_threads(pid, 2 * k + addrs.len() + 2, "with live connections");
+    }
+    drop(live);
+    expect_threads(pid, addrs.len() + 2, "after the connections closed");
+}
+
 /// Kills the child when dropped, so a failing test cannot leave a shim running.
 struct Reaper(std::process::Child);
 

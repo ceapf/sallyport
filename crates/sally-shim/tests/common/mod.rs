@@ -8,10 +8,11 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::Duration;
 
-use sally_shim::{Limiter, ListenSpec, bind, serve};
+use sally_shim::{Limiter, ListenSpec, bind, logger, serve};
 
 pub const T: Duration = Duration::from_secs(5);
 /// A closed connection must be seen well inside this; a read timeout is a failure.
@@ -67,9 +68,14 @@ pub fn echo(mut s: UnixStream) {
     }
 }
 
+/// A logger thread writing the shim's diagnostics to this test's stderr.
+pub fn log() -> SyncSender<String> {
+    logger(std::io::stderr()).unwrap()
+}
+
 /// Starts a shim on an ephemeral loopback port forwarding to `sock`.
 pub fn start_shim(sock: &Path, max: usize) -> SocketAddr {
-    start_shim_with(sock, Limiter::new(max))
+    start_shim_with(sock, Limiter::new(max, log()))
 }
 
 pub fn start_shim_with(sock: &Path, limiter: Arc<Limiter>) -> SocketAddr {

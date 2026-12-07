@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    PROMPT, Scratch, T, connect, read_exact_one, start_shim, start_shim_with, uds_server,
+    PROMPT, Scratch, T, connect, log, read_exact_one, start_shim, start_shim_with, uds_server,
 };
 use sally_shim::Limiter;
 
@@ -92,7 +92,7 @@ fn a_failed_write_toward_the_server_still_relays_the_server_and_ends_a_linger_la
     uds_server(&s.sock(), deaf_but_chatty);
     let mut c = connect(start_shim_with(
         &s.sock(),
-        Limiter::with_linger(8, SHORT_LINGER),
+        Limiter::with_linger(8, SHORT_LINGER, log()),
     ));
     // Let the server thread stop reading first, then send what the shim cannot deliver.
     wait_for(&CHATTY_IS_DEAF);
@@ -129,7 +129,7 @@ fn answer_unread(mut s: UnixStream) {
 fn a_client_still_sending_reads_the_reply_and_its_slot_comes_back() {
     let s = Scratch::new("sendon");
     uds_server(&s.sock(), answer_unread);
-    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER));
+    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER, log()));
     let mut c = connect(addr);
     let mut sender = c.try_clone().unwrap();
     let sending = thread::spawn(move || {
@@ -205,7 +205,7 @@ fn a_client_that_half_closes_after_a_failed_send_and_never_reads_is_cut_a_linger
     // its way to the client.
     let s = Scratch::new("halfdeaf");
     uds_server(&s.sock(), deaf_flood_for_halfclose);
-    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER));
+    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER, log()));
     let mut c = connect(addr);
     wait_for(&HALFCLOSE_IS_DEAF);
     c.write_all(b"hello").unwrap();
@@ -234,7 +234,7 @@ fn a_silent_client_after_a_failed_send_is_cut_a_linger_later() {
     // deadline.
     let s = Scratch::new("silentdeaf");
     uds_server(&s.sock(), deaf_flood_for_silent);
-    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER));
+    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER, log()));
     let mut c = connect(addr);
     wait_for(&SILENT_IS_DEAF);
     c.write_all(b"hello").unwrap();
@@ -257,7 +257,7 @@ fn a_client_that_sends_but_never_reads_is_cut_a_linger_after_its_failed_send() {
     // the server's end never starts; the discard's own deadline must end it.
     let s = Scratch::new("deafdeaf");
     uds_server(&s.sock(), deaf_flood);
-    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER));
+    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER, log()));
     let mut c = connect(addr);
     let started = Instant::now();
     let chunk = vec![b'a'; 16 * 1024];
@@ -302,7 +302,7 @@ fn a_client_that_sends_on_after_a_failed_send_is_cut_while_the_server_trickles()
     // server's end is four lingers away, and nothing toward the client blocks.
     let s = Scratch::new("tricksend");
     uds_server(&s.sock(), trickle_for_sends_on);
-    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER));
+    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER, log()));
     let mut c = connect(addr);
     wait_for(&TRICKLE_SENDS_ON);
     let started = Instant::now();
@@ -329,7 +329,7 @@ fn a_client_that_half_closes_after_a_failed_send_is_cut_while_the_server_trickle
     // a linger after its failed send: the server's end is four lingers away.
     let s = Scratch::new("trickhalf");
     uds_server(&s.sock(), trickle_for_half);
-    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER));
+    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER, log()));
     let mut c = connect(addr);
     wait_for(&TRICKLE_HALF);
     c.write_all(b"hello").unwrap();
@@ -356,7 +356,7 @@ fn a_silent_client_after_a_failed_send_is_cut_while_the_server_trickles() {
     // after its failed send: the server's end is four lingers away.
     let s = Scratch::new("tricksilent");
     uds_server(&s.sock(), trickle_for_silent);
-    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER));
+    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, SHORT_LINGER, log()));
     let mut c = connect(addr);
     wait_for(&TRICKLE_SILENT);
     c.write_all(b"hello").unwrap();
@@ -471,7 +471,7 @@ fn a_client_that_neither_sends_nor_reads_is_cut_a_linger_after_its_write_fails()
     // after that direction's end then cuts the connection.
     let s = Scratch::new("mute");
     uds_server(&s.sock(), flood_for_mute);
-    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, MUTE_LINGER));
+    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, MUTE_LINGER, log()));
     let c = connect(addr);
     let failed = MUTE.wait(FAILS_WITHIN);
     // A slot back before the failure is found at once, under the floor.
@@ -497,7 +497,7 @@ fn a_client_that_half_closes_after_its_request_and_never_reads_is_cut_when_its_w
     // bound fails it, and the slot comes back then.
     let s = Scratch::new("halfmute");
     uds_server(&s.sock(), flood_for_halfmute);
-    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, MUTE_LINGER));
+    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, MUTE_LINGER, log()));
     let mut c = connect(addr);
     c.write_all(b"hello").unwrap();
     let sent = Instant::now();
@@ -527,7 +527,7 @@ fn a_client_whose_sends_block_and_that_never_reads_is_cut_a_linger_after_its_wri
     // timeout is only a backstop.
     let s = Scratch::new("blocked");
     uds_server(&s.sock(), flood_for_blocked);
-    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, MUTE_LINGER));
+    let addr = start_shim_with(&s.sock(), Limiter::with_linger(1, MUTE_LINGER, log()));
     let mut c = connect(addr);
     let chunk = vec![b'a'; 16 * 1024];
     let cut = send_until_cut(&mut c, &chunk, Duration::ZERO, T);
@@ -581,7 +581,7 @@ fn a_client_reading_a_large_reply_with_pauses_gets_every_byte() {
     uds_server(&s.sock(), steady_flow);
     let mut c = connect(start_shim_with(
         &s.sock(),
-        Limiter::with_linger(1, SHORT_LINGER),
+        Limiter::with_linger(1, SHORT_LINGER, log()),
     ));
     let started = Instant::now();
     let mut buf = vec![0u8; BURST];
