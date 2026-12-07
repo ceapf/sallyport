@@ -748,16 +748,83 @@ reconciles the type table with the pin (#182).
   the template key; without one it returns no template, except the built-in name
   `mistral-v7-tekken` for an unnamed lookup on a Tekken pre-tokenizer with 40 layers. So a
   scalar `tokenizer.chat_template` reaches the engine as template text, and an array one is
-  dropped (the engine acts as if the key were absent). Not read: how `src/llama-arch.cpp` formats
-  the template key names, the second half of `src/llama-model-loader.cpp`, and what the
-  server uses when the model has no template; nothing here is claimed about them.
+  dropped (the engine acts as if the key were absent). Not read: the second half of
+  `src/llama-model-loader.cpp` and what the server uses when the model has no template; nothing
+  here is claimed about them. (The template key names: see the next section.)
 - The strict parser is narrower on purpose: zero dims, zero tensors, bool bytes other than 0/1,
-  alignment below 8, non-printable keys, NUL in names and templates, a chat-template key whose
-  value is not a string, and `split.count` other than a u16 of 0 or 1 are refused.
+  alignment below 8, non-printable keys, a NUL in a name, a template, any string value or any
+  element of a string array, a chat-template key whose value is not a string, `split.count`
+  other than a u16 of 0 or 1, and bytes after the last tensor other than its padding to the
+  alignment are refused.
 - On every engine bump: re-read `type_traits` and the block structs, update `TYPES` in
   `gguf/types.rs` and its second writing `UPSTREAM` in `gguf/types_tests.rs`, then move that
   test's `READ_AT`. `sally_core::model::ENGINE_COMMIT` moves only once every table it lists has
   been re-read (this one and the memory dispatch's below).
+
+## llama.cpp typed metadata reads (for the key table)
+
+Read at the same commit (a49db739…), for `KEYS` in `crates/sally-core/src/model/gguf/keys.rs`.
+- The getters (`src/llama-model-loader.cpp` 134-530): `get_key<T>` takes the scalar of exactly
+  T's type and throws on any other (166-173; the pooling enums are read as `uint32_t`, 451-460).
+  `get_arr` takes an array only; an optional `get_arr` on a scalar returns not-found without a
+  word (311-316, 357-362). Into a vector it takes UINT32 or INT32 for 32-bit ints, UINT64,
+  FLOAT32 or STRING (321-325); into a fixed-size array also BOOL for ints (369-372).
+  `get_key_or_arr` into a fixed-size array takes the scalar or such an array; the scalar-only
+  `get_key_or_arr(kid, uint32_t &)` drops an array without a word when optional (521-526; no
+  call site uses it at this commit). `get_arr_n` takes any array and throws on a scalar.
+- Procedure: two scratch extractions over `src/**/*.cpp`, neither committed. The first lists
+  every call of the four getters with its key (`LLM_KV_NAMES` in `src/llama-arch.cpp`) and the
+  type of its destination, from the nearest local declaration or the `llama_hparams` field. The
+  second looks each destination up again by name across every header and the calling file. They
+  agreed on every pattern's form once the rows neither could type were read by hand (locals
+  declared with parentheses, struct members in `src/models/models.h`, the special-token loop at
+  `src/llama-vocab.cpp` 2960-2994). Counts: 1,114 call sites in 170 files (`get_key` 940,
+  `get_key_or_arr` 115, `get_arr` 49, `get_arr_n` 10), 274 distinct patterns. One of them is not
+  a key: `kid` in `qwen4exp_require_arr_len` (`src/models/qwen4exp.cpp` 17-24), a helper whose
+  three callers (128-130) add a `get_arr_n` to patterns already read as UINT64 arrays. With it
+  and `split.count` (its own refusal) out, the three direct reads in and the two literal entries
+  below, the table has 277 entries; its second writing in `keys_tests.rs` lists them per form.
+- Direct reads, in the table: `tokenizer.ggml.tokens` (array of STRING), `.scores` (array of
+  FLOAT32 or INT32, both read as written) and `.token_type` (array of INT32)
+  (`src/llama-vocab.cpp` 2822-2867), and `general.tensor_extra.prec_a4` (array of BOOL,
+  `src/llama-model.cpp` 1409-1427). The engine refuses scores or token types shorter than the
+  token list (2844-2847, 2862-2865) and ignores what lies past its end; the parser requires
+  each to be exactly as long, and refuses one without the list. Direct reads left out, since the
+  engine checks their type and throws itself: `tokenizer.ggml.merges` (2305-2323, 2423-2435),
+  `.precompiled_charsmap` (2358-2370), `.suppress_tokens` (3057-3064). Not read for other arrays
+  indexed together: the graph bodies under `src/models/`.
+- Patterns read in more than one form (architecture, call site, read, what it takes):
+  `{arch}.attention.sliding_window_pattern`: about 22 architectures through `load_swa_pattern`
+  (`src/llama-model.cpp` 4131-4137, optional array, else a `uint32_t`: a fallback chain is one
+  read) take UINT32 or an array of BOOL/UINT32/INT32; gemma4, flint, step35 and the others read
+  a required array and throw on a scalar; beam, inkling2, maion-coder and ricursive add a
+  `get_arr_n`. A real converter writes the scalar (`conversion/plamo.py` 200, a `uint32` from
+  `gguf_writer.py` 861-865, read by plamo3 through `load_swa_pattern`).
+  `.compress_ratios`: deepseek4 (48, 53) a required array; qwen4exp (62) scalar or array; dflash's
+  DSV4 path (`dspark.cpp` 24) an optional array, which drops a scalar.
+  `.indexer.types`: dots3note (40) a required array; glm-dsa, glm5-next, hy-v4, kimi-k31,
+  minimax-m3, mistral-large4 scalar or array.
+  `.rope_pattern`: dflash (82), mistral-large4 (35), ricursive (41) scalar or array; flint (14) a
+  required array; granite_swa (`granite-swa.cpp` 43) an optional array, which drops a scalar.
+  `{arch}.ple.layers`: deepseek41 (85-86, optional) and qwen4exp (90-93) both an array of
+  UINT32/INT32.
+- The combining rule: an entry takes the union over architectures of what each reads (reads on
+  one path intersect). A literal entry narrows it for one architecture only where that
+  architecture's read finds nothing, without a word, in a form the union takes: so
+  `dflash.attention.compress_ratios` and `granite_swa.attention.rope_pattern` (architecture
+  names at `src/llama-arch.cpp` 159 and 118) take an array only. Any other architecture-named
+  entry needs a design decision first. Left to the engine: for the first four patterns, a scalar
+  under an architecture whose loader requires an array passes the parser and is refused loudly
+  at load; dflash off its DSV4 path does not read `compress_ratios` at all.
+- Key names: `LLM_KV::operator()` (`src/llama-arch.cpp` 1322-1330) formats `%s` with the
+  architecture's own name and appends `.<suffix>` when given, so a named chat template is
+  `tokenizer.chat_template.<name>` (`src/llama-model.cpp` 3959-3962). Keys read through the
+  text map of `load_hparams` rather than a typed getter are not in the table, for example
+  `dflash.block_size` and `dflash.sample_from_anchor` (`src/models/dspark.cpp` 199, 205).
+- On every engine bump: run both extractions again, read by hand what they cannot type, and
+  re-derive every pattern read in more than one form, looking for an optional `get_arr` or an
+  optional scalar-only `get_key_or_arr` beside a wider read in another architecture; update
+  `KEYS`, its second writing in `keys_tests.rs` and that test's `READ_AT`.
 
 ## llama.cpp memory dispatch (for the memory estimate)
 
