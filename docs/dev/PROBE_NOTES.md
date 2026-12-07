@@ -347,7 +347,9 @@ storage read first, state re-checked before and after each call), unless it says
   line ending in `\` does not continue (`# x \` then `RUN touch /tmp/m1` runs that `RUN` as its
   own step); a blank line and a comment line inside a continuation are skipped; the lines are
   joined with nothing between them, so `RUN -\` then `-network=none touch /tmp/m5` runs as
-  `RUN --network=none touch /tmp/m5`, a flag.
+  `RUN --network=none touch /tmp/m5`, a flag. So the Containerfile check refuses any line whose
+  last non-blank character is `\` (comments too) instead of joining lines itself, and refuses
+  any byte other than printable ASCII, tab and newline before it reads a line.
 - `ONBUILD` in a base: a Docker-format base built with `ONBUILD RUN touch /onbuild-ran` makes a
   child built `FROM` it (default OCI format) run the trigger as its own step 2, before the
   Containerfile's steps. `image inspect` (`.Config`) does not show the trigger. The raw config

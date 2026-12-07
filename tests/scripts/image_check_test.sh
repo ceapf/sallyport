@@ -17,8 +17,21 @@ printf 'base img %s\n' "$ref" >"$tmp/pins"
 # expect <want exit> <label> <Containerfile text> [<pins file>]: the check's exit code matches;
 # a refusal names a line.
 expect() {
-  local want="$1" label="$2" text="$3" pins="${4:-$tmp/pins}" rc=0 err
-  printf '%s' "$text" >"$tmp/Containerfile"
+  printf '%s' "$3" >"$tmp/Containerfile"
+  expect_file "$1" "$2" "${4:-$tmp/pins}"
+}
+
+# expect_bytes <want exit> <label> <printf format>: as expect, for bytes a shell string cannot
+# hold (NUL). The format's one %s is the pinned reference.
+expect_bytes() {
+  # shellcheck disable=SC2059
+  printf "$3" "$ref" >"$tmp/Containerfile"
+  expect_file "$1" "$2" "$tmp/pins"
+}
+
+# expect_file <want exit> <label> <pins file>: checks the Containerfile already written.
+expect_file() {
+  local want="$1" label="$2" pins="$3" rc=0 err
   err="$(bash "$check" "$tmp/Containerfile" "$pins" 2>&1)" || rc=$?
   if [ "$rc" -ne "$want" ]; then
     echo "FAIL: $label: exit $rc, want $want: $err" >&2
@@ -45,8 +58,11 @@ expect 0 "instruction names in any case" "from $ref
 run echo ok
 copy a /b
 "
-expect 0 "continuation lines" "${from}RUN echo a \\
-    && echo b
+expect 0 "a command on one line" "${from}RUN echo a && echo b
+"
+expect 0 "a tab between words" "${from}RUN"$'\t'"echo ok
+"
+expect 0 "a backslash inside a line" "${from}RUN echo a\\b && echo c
 "
 expect 0 "comments and blank lines" "# a comment
 ${from}
@@ -118,6 +134,34 @@ expect 1 "no FROM" "# only a comment
 "
 expect 1 "a carriage return" "${from}RUN true"$'\r\n'
 expect 1 "a continuation at the end" "${from}RUN true \\"
+
+# Continuation lines are refused, not joined: buildah joins them with no space, so a parser here
+# would have to match its joining byte for byte.
+expect 1 "continuation lines" "${from}RUN echo a \\
+    && echo b
+"
+expect 1 "a flag split across a continuation" "${from}RUN -\\
+-network=host true
+"
+expect 1 "a backslash then a space" "${from}RUN echo \\ "$'\n'"ENV a=b
+"
+expect 1 "a backslash then a tab" "${from}RUN echo \\"$'\t\n'"ENV a=b
+"
+expect 1 "a comment ending in a backslash" "${from}# note \\
+RUN true
+"
+
+# Bytes: only printable ASCII, tab and newline.
+expect_bytes 1 "a NUL" 'FROM %s\nRUN true\0\n'
+expect 1 "a no-break space before a flag" "${from}RUN "$'\xc2\xa0'"--network=host true
+"
+expect 1 "a vertical tab" "${from}RUN echo a"$'\v'"b
+"
+expect 1 "a form feed" "${from}RUN echo a"$'\f'"b
+"
+expect 1 "a high byte in a comment" "${from}# caf"$'\xe9'"
+RUN true
+"
 for i in HEALTHCHECK VOLUME ARG SHELL EXPOSE STOPSIGNAL MAINTAINER; do
   expect 1 "$i" "${from}$i x
 "

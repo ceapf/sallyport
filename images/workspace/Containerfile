@@ -5,8 +5,7 @@ COPY entry /opt/sallyport/entry
 COPY sally-shim /usr/local/bin/sally-shim
 # Clears every set-uid and set-gid bit this step can reach, before USER. A directory this step
 # cannot read is not reached, so the build's walk from outside the image is the check.
-RUN chmod 0755 /opt/sallyport/entry /usr/local/bin/sally-shim && \
-    find / -xdev -perm /6000 -exec chmod ug-s {} + ; true
+RUN chmod 0755 /opt/sallyport/entry /usr/local/bin/sally-shim && find / -xdev -perm /6000 -exec chmod ug-s {} + ; true
 USER 65534:65534
 ENTRYPOINT []
 CMD []

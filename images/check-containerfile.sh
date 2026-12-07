@@ -5,11 +5,20 @@
 #
 # `--network=none` covers RUN steps only: podman itself fetches an `ADD <url>` on the host's
 # network, and a RUN flag could ask for another network (docs/dev/PROBE_NOTES.md, "Image
-# build"). So the file may hold only these instructions, in any case, after joining continuation
-# lines: one FROM, first, naming a reference from the pins file exactly; RUN with no flag and no
-# heredoc; COPY with no flag; ENV, LABEL, USER, WORKDIR, ENTRYPOINT, CMD. Refused besides: any
-# parser directive (escape, syntax, check), a carriage return, a continuation at the end of the
-# file. Exit 0 when the file passes; else exit 1 and one line on stderr naming the line.
+# build"). This check is the only control on RUN flags, so it reads the file the plain way and
+# refuses whatever it would otherwise have to parse as buildah does:
+# - bytes first, over the raw file: only printable ASCII (0x20-0x7E), tab and newline. A NUL, a
+#   carriage return, a vertical tab, a form feed, a no-break space or any byte above 0x7E is
+#   refused;
+# - no continuation lines: a line whose last non-blank character is a backslash is refused,
+#   comments included. Buildah joins a continuation with no space between the lines, so
+#   `RUN -\` then `-network=host` is one flag to it; there is no joining here to keep equal;
+# - no parser directive (escape, syntax, check);
+# - only these instructions, in any case: one FROM, first, naming a reference from the pins
+#   file exactly; RUN with no flag and no heredoc; COPY with no flag and no heredoc; ENV, LABEL,
+#   USER, WORKDIR, ENTRYPOINT, CMD.
+# Exit 0 when the file passes; else exit 1 and one line on stderr naming the line.
+export LC_ALL=C
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -26,9 +35,24 @@ fail() {
   exit 1
 }
 
+# The allowed bytes, as a tr set: tab, newline, space through tilde.
+allowed='\t\n\040-\176'
+
+# bytes_ok: the byte rule, over the raw file. tr and wc count every byte, NUL included.
+bytes_ok() {
+  local other
+  other="$(tr -d "$allowed" <"$file" | wc -c)"
+  [[ "$other" -eq 0 ]] && return 0
+  # The line of the first other byte: cmp against a copy with each other byte replaced names it.
+  local at
+  at="$(cmp -- "$file" <(tr -c "$allowed" '?' <"$file") 2>/dev/null |
+    sed -n 's/.*, line \([0-9][0-9]*\)$/\1/p')" || true
+  fail "${at:-1}" "a byte other than printable ASCII, tab or newline"
+}
+
 froms=0
 
-# check <line number> <logical line>
+# check <line number> <line>
 check() {
   local at="$1" text="$2" name rest first
   text="${text#"${text%%[![:space:]]*}"}"
@@ -70,24 +94,19 @@ check() {
   esac
 }
 
+bytes_ok
+
 directive='^[[:space:]]*#[[:space:]]*(escape|syntax|check)[[:space:]]*='
+continuation='\\[[:blank:]]*$'
 n=0
-start=0
-logical=""
 while IFS= read -r line || [[ -n "$line" ]]; do
   n=$((n + 1))
-  [[ "$line" != *$'\r'* ]] || fail "$n" "a carriage return"
   if [[ "${line,,}" =~ $directive ]]; then
     fail "$n" "a parser directive"
   fi
-  [[ -n "$logical" ]] || start=$n
-  if [[ "$line" == *\\ ]]; then
-    logical+="${line%\\} "
-    continue
+  if [[ "$line" =~ $continuation ]]; then
+    fail "$n" "a continuation line (a backslash at the end of a line)"
   fi
-  logical+="$line"
-  check "$start" "$logical"
-  logical=""
+  check "$n" "$line"
 done <"$file"
-[[ -z "$logical" ]] || fail "$start" "a continuation at the end of the file"
 [[ $froms -eq 1 ]] || fail "$n" "no FROM"
