@@ -960,11 +960,12 @@ fn rt_net_10_the_proxy_socket_answers_direct_clients_as_it_answers_the_relay() {
             !out.contains("direct=0"),
             "a direct connection succeeded: {out}"
         );
-        // The relay was alive throughout.
+        // A socket still listens on 3128 at the end. Nothing in this test binds that port, so it
+        // is the relay's: this reads the listening table, not the relay's own readiness line.
         let (_, log) = exec(&r, &listening(3128)).await;
         assert!(
             log.contains("sally-shim: listening on 127.0.0.1:3128"),
-            "{log}"
+            "nothing listens on 3128 any more: {log}"
         );
         lx.stop(r).await;
     });

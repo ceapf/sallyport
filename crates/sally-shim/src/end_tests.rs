@@ -134,22 +134,35 @@ fn exit_now_exits_at_once_with_no_cause() {
 /// thread the cause goes to the main thread first.
 #[test]
 fn a_panic_off_the_main_thread_goes_to_it_and_on_it_exits_at_once() {
-    let main = thread::current().id();
-    let elsewhere = thread::spawn(|| thread::current().id()).join().unwrap();
-
     let (exit, seen) = recorder();
     let (e, causes) = ender(Duration::from_secs(60), exit);
     let begun = Instant::now();
-    on_panic(&e, main, main);
+    on_panic(&e, true);
     assert!(causes.try_recv().is_err(), "no cause from the main thread");
     assert_eq!(seen.lock().unwrap().len(), 1);
     assert!(begun.elapsed() < Duration::from_secs(5), "at once");
 
     let (exit, seen) = recorder();
     let (e, causes) = ender(WAIT, exit);
-    on_panic(&e, main, elsewhere);
+    on_panic(&e, false);
     assert_eq!(causes.try_recv().unwrap(), Cause::Panic);
     assert_eq!(seen.lock().unwrap()[0].0, 70);
 
     assert!(format!("{e:?}").contains("Ender"));
+}
+
+/// The main thread is the one marked, and only it: a thread spawned from it is not. Run on
+/// threads of its own so the test harness's threads stay unmarked.
+#[test]
+fn only_the_marked_thread_is_the_main_one() {
+    let (marked, child) = thread::spawn(|| {
+        let before = on_main_thread();
+        mark_main();
+        let child = thread::spawn(on_main_thread).join().unwrap();
+        ((before, on_main_thread()), child)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(marked, (false, true), "unmarked before, marked after");
+    assert!(!child, "a thread it spawned is not the main one");
 }

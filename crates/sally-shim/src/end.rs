@@ -8,13 +8,14 @@
 //! exits by itself with the same status (the child then ends with the container, PROBE_NOTES
 //! "The relay as the container's entry"). A panic on the main thread exits at once, the same way.
 
+use std::cell::Cell;
 use std::error::Error;
 use std::fmt;
 use std::io;
 use std::panic;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, ThreadId};
+use std::thread;
 use std::time::Duration;
 
 /// The status of every end after the relay was serving, in every mode (`run` mode passes its
@@ -149,11 +150,29 @@ impl Ender {
     }
 }
 
-/// What a panic does: on the thread `main` (the one that installed the hook) the process exits
-/// at once, since nothing else would read the cause; on any other thread the cause goes to the
-/// main thread through [`Ender::end`]. It writes nothing itself.
-pub fn on_panic(ender: &Ender, main: ThreadId, here: ThreadId) {
-    if here == main {
+thread_local! {
+    /// Set on the thread that installed the panic hook ([`mark_main`]).
+    static MAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the calling thread as the main one, the thread [`on_main_thread`] answers `true` on.
+pub fn mark_main() {
+    let _ = MAIN.try_with(|main| main.set(true));
+}
+
+/// Whether the calling thread was marked by [`mark_main`]. Never panics, so a panic hook can ask
+/// it on a thread whose thread-locals are being torn down (`thread::current` may panic there):
+/// such a thread answers `false`, so its panic still ends the process, through the main thread.
+#[must_use]
+pub fn on_main_thread() -> bool {
+    MAIN.try_with(Cell::get).unwrap_or(false)
+}
+
+/// What a panic does: on the main thread (`on_main`, the one that installed the hook) the
+/// process exits at once, since nothing else would read the cause; on any other thread the cause
+/// goes to the main thread through [`Ender::end`]. It writes nothing itself.
+pub fn on_panic(ender: &Ender, on_main: bool) {
+    if on_main {
         ender.exit_now();
     } else {
         ender.end(Cause::Panic);
@@ -164,9 +183,9 @@ pub fn on_panic(ender: &Ender, main: ThreadId, here: ThreadId) {
 /// main one. A hook, because the `panic = "abort"` setting belongs to a whole build profile and
 /// cannot be set for one crate. Replaces the default hook, which would write the panic's message.
 pub fn install_panic_end(ender: Ender) {
-    let main = thread::current().id();
+    mark_main();
     panic::set_hook(Box::new(move |_| {
-        on_panic(&ender, main, thread::current().id());
+        on_panic(&ender, on_main_thread());
     }));
 }
 

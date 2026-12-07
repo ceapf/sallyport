@@ -9,6 +9,7 @@ use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::mpsc::sync_channel;
+use std::thread;
 
 use common::{Scratch, connect, echo, private_loopback, read_exact_vec, start_shim, uds_server};
 use sally_shim::end::is_no_thread;
@@ -31,6 +32,12 @@ fn serve_ends_with_no_thread_when_a_connections_thread_cannot_start() {
         .status()
         .unwrap();
     assert!(status.success(), "prlimit: {status:?}");
+    // Without this the test would wait for ever where the limit binds nothing (root, or a
+    // process with CAP_SYS_RESOURCE): fail at once there instead.
+    assert!(
+        thread::Builder::new().spawn(|| {}).is_err(),
+        "the limit binds nothing here: a thread still starts"
+    );
     // A log with no thread behind it: none can start from here on.
     let end = serve(listener, &s.sock(), &Limiter::new(1, sync_channel(4).0));
     let e = end.expect_err("serve returned without an error");

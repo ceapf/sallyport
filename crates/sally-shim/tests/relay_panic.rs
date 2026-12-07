@@ -34,6 +34,8 @@ fn panicking_serve(listener: TcpListener, _: &Path, _: &Arc<Limiter>) -> io::Res
 }
 
 /// The variant binary when run with [`VARIANT`] set (by the tests below); otherwise nothing.
+/// Passing at once in an ordinary run is deliberate: it is a test only so the test harness
+/// builds it into this binary and `--exact variant_entry` can re-run it.
 #[test]
 fn variant_entry() {
     let Some(args) = std::env::var_os(VARIANT) else {
