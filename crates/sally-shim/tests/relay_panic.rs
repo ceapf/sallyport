@@ -12,11 +12,11 @@
 mod common;
 
 use std::ffi::OsString;
-use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -118,38 +118,41 @@ fn a_panic_in_a_listener_thread_ends_the_child_first() {
 }
 
 /// As `a_panic_in_a_listener_thread_ends_the_child_first`, with the variant's standard error
-/// closed (`2>&-`): no line can be written, and the end must not wait on one. Still 70, the
-/// child still ended first, inside the ender's own bound. With stderr closed there is no
-/// readiness line, so the first connect that succeeds is the one the variant panics after.
+/// closed for writing: a pipe whose read end this test closes once the readiness line is read,
+/// so every later write to it fails (EPIPE; std ignores SIGPIPE). No line can be written, and
+/// the end must not wait on one. Still 70, the child still ended first, inside the ender's own
+/// bound. Not `2>&-`: std reopens a closed descriptor 0, 1 or 2 on /dev/null before `main`, so
+/// a shell-closed stderr is one every write succeeds on.
 #[test]
 fn a_panic_with_stderr_closed_still_ends_the_child_first_inside_the_bound() {
     let s = Scratch::new("panicclosed");
     uds_server(&s.sock(), echo);
     let addr = private_loopback(3);
     let listen = format!("{addr}={}", s.sock().display());
-    let variant = variant(&["run", "--listen", &listen, "--", "/bin/sleep", "60"]);
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(r#"exec "$0" "$@" 2>&-"#)
-        .arg(variant.get_program())
-        .args(variant.get_args())
-        .envs(variant.get_envs().filter_map(|(k, v)| Some((k, v?))))
-        .stdin(Stdio::null())
+    let mut cmd = variant(&["run", "--listen", &listen, "--", "/bin/sleep", "60"]);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut shim = Reaper(cmd.spawn().unwrap());
-    let child = only_child(shim.0.id());
-    let deadline = Instant::now() + T;
-    let (_c, triggered) = loop {
-        if let Ok(c) = TcpStream::connect(addr) {
-            break (c, Instant::now());
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the variant never listened on {addr}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    };
+    let err = shim.0.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut r = BufReader::new(err);
+        let mut line = String::new();
+        let _ = r.read_line(&mut line);
+        let _ = tx.send((line, r));
+    });
+    let (line, read_end) = rx.recv_timeout(T).unwrap();
+    assert_eq!(line, format!("sally-shim: listening on {addr}\n"));
+    let child = KillOnDrop(only_child(shim.0.id()));
+    drop(read_end);
+    let fd2 = std::fs::read_link(format!("/proc/{}/fd/2", shim.0.id())).unwrap();
+    assert!(
+        fd2.to_string_lossy().starts_with("pipe:"),
+        "control: the variant's stderr is the pipe whose read end is closed, not {fd2:?}"
+    );
+    let _c = connect(addr);
+    let triggered = Instant::now();
     let bound = triggered + END_WAIT + T;
     let status = loop {
         if let Some(status) = shim.0.try_wait().unwrap() {
@@ -162,9 +165,21 @@ fn a_panic_with_stderr_closed_still_ends_the_child_first_inside_the_bound() {
         );
         thread::sleep(Duration::from_millis(20));
     };
-    let child_gone = gone(child);
+    let child_gone = gone(child.0);
     assert!(child_gone, "the relay exited and left its child running");
     assert_eq!(status.code(), Some(70), "{status:?}");
+}
+
+/// Kills a pid when dropped, so a failing test leaves no child of the variant running.
+struct KillOnDrop(u32);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-9", &self.0.to_string()])
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// The pid of `parent`'s one child, by `/proc/<pid>/stat`'s parent field.
