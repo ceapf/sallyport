@@ -644,12 +644,21 @@ fn the_logger_thread_writes_what_it_is_sent() {
     assert_eq!(seen.0.lock().unwrap().as_slice(), b"hello\n");
 }
 
+/// The host's cap on a listener's queue.
+fn somaxconn() -> usize {
+    std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
 /// A Unix listener whose queue is full and never drained, at a scratch path: a connect to it
 /// waits. The filler's blocked connect fails, and its thread ends, once `listener` drops.
 struct FullQueue {
     listener: Option<std::os::unix::net::UnixListener>,
     filler: Option<thread::JoinHandle<Vec<UnixStream>>>,
-    // Last, so the directory goes after the filler has been joined.
+    // Removed after `drop` has joined the filler.
     dir: ScratchDir,
 }
 
@@ -668,19 +677,23 @@ impl FullQueue {
             }
             held
         });
+        // A full queue holds at least `somaxconn` connections (std's `listen` asks for that).
+        let full = somaxconn();
         let (mut last, mut still) = (usize::MAX, 0);
-        while still < 3 {
+        let deadline = Instant::now() + T_SLACK;
+        while (still < 3 || last < full) && !filler.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(200));
             let now = queued.load(Ordering::SeqCst);
             still = if now == last { still + 1 } else { 0 };
             last = now;
         }
         // A count that stopped because the filler's connect failed (EMFILE under a soft
-        // `nofile` below the queue's length) is not a full queue.
+        // `nofile` below the queue's length), or a filler starved under load, is not a full
+        // queue.
         assert!(
-            !filler.is_finished(),
-            "the filler stopped after {last} connects, before the queue filled (nofile below \
-             somaxconn + 1?)"
+            !filler.is_finished() && last >= full,
+            "the filler stopped after {last} connects, before the queue filled ({full}; nofile \
+             below somaxconn + 1?)"
         );
         Self {
             listener: Some(listener),
@@ -714,6 +727,23 @@ fn the_connect_bound_is_five_seconds_unless_a_test_sets_it() {
     assert_eq!(
         Limiter::with_bounds(1, LINGER, short, quiet()).connect_bound,
         short
+    );
+}
+
+/// The check interval is a fifth of the bound: the time a connect has, unfrozen, after a thaw
+/// before the next check, and the window (bound plus one to two of it) in which a real stall
+/// ends the relay.
+#[test]
+fn the_watchdog_checks_every_fifth_of_the_bound() {
+    assert_eq!(check_every(CONNECT_BOUND), Duration::from_secs(1));
+    assert_eq!(
+        check_every(Duration::from_millis(300)),
+        Duration::from_millis(60)
+    );
+    assert_eq!(
+        check_every(Duration::ZERO),
+        Duration::from_millis(1),
+        "never a busy loop"
     );
 }
 
@@ -869,6 +899,16 @@ fn a_poisoned_pending_lock_still_records_and_reports() {
     })
     .join();
     assert!(lim.pending.is_poisoned());
+    // A connect that is made leaves nothing pending behind it, poisoned lock or not: a stale
+    // entry would end a healthy relay.
+    let room = ScratchDir::create("poisonok");
+    let _l = std::os::unix::net::UnixListener::bind(room.0.join("u.sock")).unwrap();
+    assert!(lim.connect(&room.0.join("u.sock")).is_ok());
+    assert_eq!(
+        lim.oldest(),
+        None,
+        "a made connect stayed pending behind a poisoned lock"
+    );
     let q = FullQueue::at("poison");
     let connecting = Arc::clone(&lim);
     let sock = q.sock();
@@ -959,14 +999,20 @@ fn a_last_line_on_a_stalled_writer_is_given_up_after_the_wait() {
         Err(RecvTimeoutError::Timeout),
         "control: a direct write to a stalled writer returns"
     );
-    let (release, held) = mpsc::channel();
+    drop(release_direct);
+    let (release, held) = mpsc::channel::<()>();
+    // Released after the margin in any case, so a say_last that waits on the write fails on
+    // its time below instead of hanging the test.
+    thread::spawn(move || {
+        thread::sleep(LAST_WAIT + T_SLACK);
+        drop(release);
+    });
     let started = Instant::now();
     let written = say_last(Held(held), "sally-shim: last".to_owned(), LAST_WAIT);
     let took = started.elapsed();
     assert!(!written, "a line on a stalled writer was reported written");
     assert!(took >= LAST_WAIT, "gave up before the wait: {took:?}");
     assert!(took < LAST_WAIT + T_SLACK, "still waiting after {took:?}");
-    drop((release_direct, release));
 }
 
 #[test]

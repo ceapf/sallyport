@@ -191,7 +191,7 @@ MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs command
 MUTANTS_WIDE_TESTS_CORE :=
 MUTANTS_WIDE_TESTS_SALLYD := --lib --test=argv --test=scan
 # The shim's relay_stall binary is left out on purpose: its tests wait out the binary's fixed 5 s
-# connect bound (6-8 s each, past the mutation profile's 7.5 s slow period, which is not raised).
+# connect bound (about 7 s and 9 s, past the mutation profile's 7.5 s slow period, not raised).
 # make test and CI run it; the logic it exercises has fast library tests that run per mutant.
 MUTANTS_WIDE_TESTS_SHIM := --lib --test=relay --test=relay_bin --test=relay_write_errors
 MUTANTS_WIDE_TESTS_CLI := --lib --test=cli --test=secrets_argv --test=harden

@@ -53,7 +53,9 @@ pub(super) const FLOOR_POLL: Duration = Duration::from_millis(250);
 /// A `statfs` that takes longer fails closed (a hung network filesystem under an `rw` mount).
 const STATFS_TIMEOUT: Duration = Duration::from_secs(5);
 /// The shortest time between two walks of a session; a walk that took longer waits
-/// [`WALK_SPACING`] times its own duration. Also the kill retry interval.
+/// [`WALK_SPACING`] times its own duration. Also the kill retry interval. The shim's connect
+/// watchdog forgives one check after a thaw and relies on a sandbox not being frozen again
+/// before its threads have run.
 const MIN_GAP: Duration = Duration::from_secs(2);
 const WALK_SPACING: u32 = 4;
 /// How often the observer reads the cgroup's event counters.

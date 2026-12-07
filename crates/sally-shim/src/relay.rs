@@ -63,7 +63,20 @@ pub const LOG_QUEUE: usize = 4;
 /// something else in the sandbox flooded the socket; either way the relay is of no more use.
 /// Tests shorten it through [`Limiter::with_bounds`]; nothing in the environment or the argv
 /// changes it.
+///
+/// A frozen sandbox is forgiven for one check only ([`watchdog`]). A healthy relay would still
+/// end if a freeze about as long as the bound were followed by a second one that begins before
+/// the connect's thread has run and lasts past the next check. `sallyd`, the only thing in the
+/// product that freezes a sandbox, pauses again only after its unpause has returned, and normally
+/// not before the walk spacing in its `sandbox/watchdog.rs`. Such an exit is a refusal to serve.
 pub const CONNECT_BOUND: Duration = Duration::from_secs(5);
+
+/// How often the [`watchdog`] checks: a fifth of the connect bound, at least 1 ms. A connect
+/// that really waits ends the relay between the bound plus one and plus two of these; it is also
+/// the unfrozen time a connect has, after a thaw, to finish before the next check.
+fn check_every(connect_bound: Duration) -> Duration {
+    (connect_bound / 5).max(Duration::from_millis(1))
+}
 
 /// Starts the one logger thread of a process: it writes each line sent on the returned channel
 /// to `out` (see [`write_lines`]). The channel holds at most [`LOG_QUEUE`] lines.
@@ -139,8 +152,8 @@ impl Limiter {
     }
 
     /// A limiter with an explicit linger, clamped to [`MAX_LINGER`], and connect bound. With a
-    /// zero bound the [`watchdog`] ends the relay at the first check, after its first, that finds
-    /// a connect pending. The bound covers the listen mode's connects only: stdio mode's one
+    /// zero bound the [`watchdog`] ends the relay at the first check that finds pending a connect
+    /// begun at or before the check before it. The bound covers the listen mode's connects only: stdio mode's one
     /// connect is not watched.
     #[must_use]
     pub fn with_bounds(
@@ -231,12 +244,12 @@ impl Limiter {
     }
 }
 
-/// Starts the one watchdog thread of a process (#313). Every fifth of the connect bound it
-/// looks at the connects to the server's socket still pending; once one that was already past the
-/// bound at the previous check is still pending (so between the bound and the bound plus two
-/// fifths), it calls
-/// `on_stall` with that wait and ends. The binary's `on_stall` writes one line saying why and
-/// exits non-zero: nothing is left behind, because the process is gone.
+/// Starts the one watchdog thread of a process (#313). Every fifth of the connect bound
+/// ([`check_every`]) it looks at the connects to the server's socket still pending; once one
+/// that was already past the bound at the previous check is still pending (so it has waited
+/// between the bound plus one and plus two fifths), it calls `on_stall` with that wait and ends.
+/// The binary's `on_stall` writes one line saying why and exits non-zero: nothing is left
+/// behind, because the process is gone.
 ///
 /// # Errors
 /// The thread could not be started.
@@ -245,7 +258,7 @@ pub fn watchdog<F: FnOnce(Duration) + Send + 'static>(
     on_stall: F,
 ) -> io::Result<()> {
     let lim = Arc::clone(limiter);
-    let tick = (lim.connect_bound / 5).max(Duration::from_millis(1));
+    let tick = check_every(lim.connect_bound);
     thread::Builder::new()
         .name("watchdog".into())
         .stack_size(THREAD_STACK_BYTES)

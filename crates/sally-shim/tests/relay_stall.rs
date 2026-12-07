@@ -3,7 +3,8 @@
 //!
 //! These tests wait out the binary's real bound, which nothing in the environment or the argv
 //! changes: 5 s, a stall confirmed at two checks a fifth of the bound apart, and up to the last
-//! line's 1 s wait. Each takes 6 to 8 s, past the mutation profile's 7.5 s slow period
+//! line's 1 s wait, with the queue and pipe filled first. They take about 7 s and 9 s, past
+//! the mutation profile's 7.5 s slow period
 //! (.config/nextest.toml), whose limit is not raised. So this binary is not run per mutant
 //! (Makefile `MUTANTS_WIDE_TESTS_SHIM`); `make test` and CI run it every time. The watchdog's
 //! logic and the last-line function are under mutation through fast library tests with short

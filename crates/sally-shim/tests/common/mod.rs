@@ -57,13 +57,14 @@ pub fn uds_server(path: &Path, handler: fn(UnixStream)) -> Arc<AtomicUsize> {
 }
 
 /// A Unix listener at `path` that never accepts, its queue filled by a thread, so a later
-/// connect to it waits for room. Returns once the filler's count has stood still for three
-/// samples in a row and its thread is still waiting in a connect; the filler's own blocked
-/// connect fails when the listener is dropped, and the thread then ends.
+/// connect to it waits for room. Returns once the filler's count has reached the host's
+/// `somaxconn` (std's `listen` asks for that) and stood still for three samples in a row, with
+/// its thread still waiting in a connect; the filler's own blocked connect fails when the
+/// listener is dropped, and the thread then ends.
 ///
 /// # Panics
-/// If the filler stopped on an error (EMFILE under a soft `nofile` below the queue's length):
-/// its queue is not full.
+/// If the filler stopped on an error (EMFILE under a soft `nofile` below the queue's length),
+/// or was starved short of `somaxconn` for the whole wait: its queue is not full.
 pub fn full_backlog(path: &Path) -> (UnixListener, thread::JoinHandle<Vec<UnixStream>>) {
     let listener = UnixListener::bind(path).unwrap();
     let queued = Arc::new(AtomicUsize::new(0));
@@ -77,19 +78,30 @@ pub fn full_backlog(path: &Path) -> (UnixListener, thread::JoinHandle<Vec<UnixSt
         }
         held
     });
+    let full = somaxconn();
     let (mut last, mut still) = (usize::MAX, 0);
-    while still < 3 {
+    let deadline = Instant::now() + T + T;
+    while (still < 3 || last < full) && !filler.is_finished() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(200));
         let now = queued.load(Ordering::SeqCst);
         still = if now == last { still + 1 } else { 0 };
         last = now;
     }
     assert!(
-        !filler.is_finished(),
-        "the filler stopped after {last} connects, before the queue filled (nofile below \
-         somaxconn + 1?)"
+        !filler.is_finished() && last >= full,
+        "the filler stopped after {last} connects, before the queue filled ({full}; nofile \
+         below somaxconn + 1?)"
     );
     (listener, filler)
+}
+
+/// The host's cap on a listener's queue.
+pub fn somaxconn() -> usize {
+    std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
 }
 
 pub fn echo(mut s: UnixStream) {
