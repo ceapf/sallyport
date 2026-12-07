@@ -1,0 +1,97 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io;
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use super::*;
+
+const POLL: Duration = Duration::from_millis(20);
+
+fn cmd(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn exited(end: RunEnd) -> ExitStatus {
+    match end {
+        RunEnd::Exited(s) => s,
+        RunEnd::ListenerLost(e) => panic!("listener lost: {e}"),
+    }
+}
+
+#[test]
+fn the_childs_exit_is_the_runs_with_or_without_listeners() {
+    let three = cmd(&["/bin/sh", "-c", "exit 3"]);
+    let alone = exited(run_child(&three, None, POLL).unwrap());
+    assert_eq!(alone.code(), Some(3));
+    // A live listener (its sender held) does not end the run: the child's exit does.
+    let (tx, rx) = mpsc::channel::<io::Result<()>>();
+    let with = exited(run_child(&three, Some(&rx), POLL).unwrap());
+    assert_eq!(with.code(), Some(3));
+    drop(tx);
+}
+
+#[test]
+fn a_listener_end_ends_the_child_first() {
+    let long = cmd(&["/bin/sleep", "30"]);
+    for (end, why) in [
+        (
+            Some(Err(io::Error::other("accept failed"))),
+            "accept failed",
+        ),
+        (Some(Ok(())), "a listener stopped"),
+        (None, "listener threads vanished"),
+    ] {
+        let (tx, rx) = mpsc::channel::<io::Result<()>>();
+        let begun = Instant::now();
+        match end {
+            Some(e) => tx.send(e).unwrap(),
+            None => drop(tx),
+        }
+        let RunEnd::ListenerLost(e) = run_child(&long, Some(&rx), POLL).unwrap() else {
+            panic!("the child outlived its listener ({why})");
+        };
+        assert_eq!(e.to_string(), why);
+        // The child was killed and reaped before the return: a 30 s sleep returned at once.
+        assert!(begun.elapsed() < Duration::from_secs(10), "{why}");
+    }
+}
+
+#[test]
+fn a_command_runs_only_by_its_absolute_path() {
+    let (tx, rx) = mpsc::channel::<io::Result<()>>();
+    // A directory path is refused as the parser refuses it, before any spawn.
+    for bad in [&[][..], &["sh", "-c", "exit 0"], &["./sh"], &["/bin/"]] {
+        let e = run_child(&cmd(bad), Some(&rx), POLL).unwrap_err();
+        assert!(e.to_string().contains("run"), "{bad:?}: {e}");
+        assert_ne!(
+            e.kind(),
+            io::ErrorKind::PermissionDenied,
+            "{bad:?}: spawned: {e}"
+        );
+    }
+    // Control: the same command by its absolute path runs.
+    let ok = exited(run_child(&cmd(&["/bin/sh", "-c", "exit 0"]), Some(&rx), POLL).unwrap());
+    assert!(ok.success());
+    // A path that does not exist is the spawn's error, named by its step, never by the path.
+    let e = run_child(&cmd(&["/nonexistent/h"]), Some(&rx), POLL).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+    assert!(
+        e.to_string().starts_with("run's command did not start"),
+        "{e}"
+    );
+    assert!(!e.to_string().contains("nonexistent"), "{e}");
+    drop(tx);
+}
+
+#[test]
+fn the_status_is_the_code_or_128_plus_the_signal() {
+    // A raw wait status: an exit code sits in the second byte, a signal in the low seven bits.
+    assert_eq!(status_code(ExitStatus::from_raw(0)), 0);
+    assert_eq!(status_code(ExitStatus::from_raw(3 << 8)), 3);
+    assert_eq!(status_code(ExitStatus::from_raw(255 << 8)), 255);
+    assert_eq!(status_code(ExitStatus::from_raw(9)), 137);
+    assert_eq!(status_code(ExitStatus::from_raw(15)), 143);
+}

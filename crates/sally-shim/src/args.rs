@@ -15,7 +15,7 @@ pub const MAX_CONNECTIONS_LIMIT: usize = 1024;
 pub const MAX_SOCKET_PATH: usize = 107;
 
 /// Usage text, printed after a usage error.
-pub const USAGE: &str = "usage: sally-shim --listen LOOPBACK_IP:PORT=/abs/socket [--listen ...] [--max-connections N]\n       sally-shim --stdio /abs/socket";
+pub const USAGE: &str = "usage: sally-shim idle [--listen LOOPBACK_IP:PORT=/abs/socket]... [--max-connections N]\n       sally-shim run [--listen LOOPBACK_IP:PORT=/abs/socket]... [--max-connections N] -- /abs/command [ARG]...\n       sally-shim --stdio /abs/socket";
 
 /// One TCP listener and the Unix socket it forwards to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,15 +26,28 @@ pub struct ListenSpec {
     pub socket: PathBuf,
 }
 
+/// The loopback listeners an entry mode serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listeners {
+    /// The listeners; may be empty.
+    pub specs: Vec<ListenSpec>,
+    /// Live connections allowed across all of them.
+    pub max_connections: usize,
+}
+
 /// What the shim was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
-    /// Listen on one or more loopback ports.
-    Listen {
-        /// The listeners.
-        specs: Vec<ListenSpec>,
-        /// Live connections allowed across all of them.
-        max_connections: usize,
+    /// The entry of a container that only serves: the listeners (or none), for as long as they
+    /// live.
+    Idle(Listeners),
+    /// The entry of a container with a command: the listeners, then the command as a child; the
+    /// process exits with the child's status.
+    Run {
+        /// The listeners, bound before the child starts.
+        listeners: Listeners,
+        /// The child's argv: an absolute path, then its arguments. Never looked up in `PATH`.
+        command: Vec<String>,
     },
     /// Relay stdin/stdout to the Unix socket.
     Stdio(PathBuf),
@@ -68,15 +81,63 @@ fn err<T>(msg: &str) -> Result<T, ArgError> {
 
 /// Parses the arguments after the program name.
 ///
+/// The first word picks the mode: `idle`, `run` or `--stdio`. Nothing is read from the
+/// environment.
+///
 /// # Errors
-/// [`ArgError`] for an unknown option, a missing value, an address outside 127/8 or with
-/// port 0, a relative or over-long socket path, a duplicate listener, or mixing `--stdio` with
-/// `--listen`.
+/// [`ArgError`] for a missing or unknown mode, an unknown option, a missing value, an address
+/// outside 127/8 or with port 0, a relative or over-long socket path, a duplicate listener,
+/// `--max-connections` with no listener, anything after `--stdio`'s socket, or a `run` with no
+/// `--` or whose command is not an absolute path.
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Mode, ArgError> {
     let mut args = args.into_iter();
+    match args.next().as_deref() {
+        Some("idle") => {
+            let (listeners, command) = parse_listeners(&mut args)?;
+            match command {
+                None => Ok(Mode::Idle(listeners)),
+                Some(_) => err("idle takes no command"),
+            }
+        }
+        Some("run") => {
+            let (listeners, command) = parse_listeners(&mut args)?;
+            let Some(command) = command else {
+                return err("run needs -- and an absolute command");
+            };
+            match command.first() {
+                Some(path) if is_absolute_file(path) => Ok(Mode::Run { listeners, command }),
+                _ => err("run's command must be an absolute path"),
+            }
+        }
+        Some("--stdio") => {
+            let Some(sock) = args.next() else {
+                return err("--stdio needs a socket path");
+            };
+            let sock = check_socket(&sock)?;
+            match args.next() {
+                None => Ok(Mode::Stdio(sock)),
+                Some(_) => err("--stdio takes one socket path and nothing else"),
+            }
+        }
+        Some(_) => err("unknown mode: give idle, run or --stdio"),
+        None => err("nothing to do: give idle, run or --stdio"),
+    }
+}
+
+/// Whether `path` names a file by an absolute path: it starts with `/` and does not end in one.
+/// The parser and `run`'s own check both use it, so the two agree.
+pub(crate) fn is_absolute_file(path: &str) -> bool {
+    path.starts_with('/') && !path.ends_with('/')
+}
+
+/// The `--listen` and `--max-connections` options of `idle` and `run`, up to the end or up to
+/// `--`, whose remaining words are returned as the command (possibly empty).
+fn parse_listeners(
+    args: &mut impl Iterator<Item = String>,
+) -> Result<(Listeners, Option<Vec<String>>), ArgError> {
     let mut listens: Vec<ListenSpec> = Vec::new();
-    let mut stdio: Option<PathBuf> = None;
     let mut max: Option<usize> = None;
+    let mut command = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--listen" => {
@@ -103,29 +164,21 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Mode, ArgEr
                     _ => return err("--max-connections needs a number from 1 to 1024"),
                 }
             }
-            "--stdio" => {
-                let Some(sock) = args.next() else {
-                    return err("--stdio needs a socket path");
-                };
-                if stdio.replace(check_socket(&sock)?).is_some() {
-                    return err("--stdio given twice");
-                }
+            "--" => {
+                command = Some(args.by_ref().collect());
+                break;
             }
             _ => return err("unknown option"),
         }
     }
-    if stdio.is_some() && max.is_some() {
-        return err("--max-connections only applies to --listen");
+    if listens.is_empty() && max.is_some() {
+        return err("--max-connections needs a --listen");
     }
-    match (listens.is_empty(), stdio) {
-        (false, None) => Ok(Mode::Listen {
-            specs: listens,
-            max_connections: max.unwrap_or(crate::relay::MAX_CONNECTIONS),
-        }),
-        (true, Some(sock)) => Ok(Mode::Stdio(sock)),
-        (true, None) => err("nothing to do: give --listen or --stdio"),
-        (false, Some(_)) => err("--stdio cannot be combined with --listen"),
-    }
+    let listeners = Listeners {
+        specs: listens,
+        max_connections: max.unwrap_or(crate::relay::MAX_CONNECTIONS),
+    };
+    Ok((listeners, command))
 }
 
 fn parse_listen(spec: &str) -> Result<ListenSpec, ArgError> {
@@ -168,30 +221,80 @@ mod tests {
         parse_args(a.iter().map(|s| (*s).to_owned()))
     }
 
+    /// `a` after the `idle` mode word, so that an error is the options' and not the mode's.
+    fn idle(a: &[&str]) -> Result<Mode, ArgError> {
+        parse_args(std::iter::once("idle".to_owned()).chain(a.iter().map(|s| (*s).to_owned())))
+    }
+
+    fn listeners(m: &Mode) -> &Listeners {
+        match m {
+            Mode::Idle(l) | Mode::Run { listeners: l, .. } => l,
+            Mode::Stdio(_) => panic!("{m:?}"),
+        }
+    }
+
     #[test]
-    fn listen_and_stdio_forms_parse() {
-        let m = parse(&[
+    fn idle_run_and_stdio_forms_parse() {
+        let two = [
             "--listen",
             "127.0.0.1:3128=/run/sallyport/net.sock",
             "--listen",
             "127.0.0.1:8080=/run/l.sock",
+        ];
+        let m = idle(&two).unwrap();
+        assert!(matches!(m, Mode::Idle(_)), "{m:?}");
+        let l = listeners(&m);
+        assert_eq!(l.max_connections, crate::relay::MAX_CONNECTIONS);
+        assert_eq!(l.specs.len(), 2);
+        assert_eq!(l.specs[0].addr, "127.0.0.1:3128".parse().unwrap());
+        assert_eq!(l.specs[1].socket, PathBuf::from("/run/l.sock"));
+        assert_eq!(
+            idle(&[]).unwrap(),
+            Mode::Idle(Listeners {
+                specs: Vec::new(),
+                max_connections: crate::relay::MAX_CONNECTIONS
+            })
+        );
+        let run = parse(&[
+            "run", two[2], two[3], "--", "/opt/h", "-x", "--", "--listen",
         ])
         .unwrap();
-        let Mode::Listen {
-            specs: l,
-            max_connections,
-        } = m
-        else {
-            panic!("{m:?}")
+        let Mode::Run { listeners, command } = run else {
+            panic!("{run:?}")
         };
-        assert_eq!(max_connections, crate::relay::MAX_CONNECTIONS);
-        assert_eq!(l.len(), 2);
-        assert_eq!(l[0].addr, "127.0.0.1:3128".parse().unwrap());
-        assert_eq!(l[1].socket, PathBuf::from("/run/l.sock"));
+        assert_eq!(listeners.specs.len(), 1);
+        assert_eq!(command, ["/opt/h", "-x", "--", "--listen"]);
+        assert!(matches!(
+            parse(&["run", "--", "/opt/h"]),
+            Ok(Mode::Run { .. })
+        ));
         assert_eq!(
             parse(&["--stdio", "/run/a.sock"]).unwrap(),
             Mode::Stdio("/run/a.sock".into())
         );
+    }
+
+    /// The ruling's grammar: `run` takes an absolute command only (never a `PATH` lookup), and
+    /// the bare `--listen` form is gone.
+    #[test]
+    fn run_needs_an_absolute_command_and_listen_needs_a_mode() {
+        for bad in [
+            &["run"][..],
+            &["run", "--"],
+            &["run", "--", "sh"],
+            &["run", "--", "./h"],
+            &["run", "--", ""],
+            &["run", "--", "/opt/dir/"],
+            &["run", "--listen", "127.0.0.1:1=/a", "/opt/h"],
+            &["idle", "--", "/opt/h"],
+            &["idle", "--"],
+            &["--listen", "127.0.0.1:1=/a"],
+            &["--max-connections", "2"],
+            &["listen"],
+            &["Idle"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -205,7 +308,7 @@ mod tests {
             other_loopback.as_str(),
             top_loopback.as_str(),
         ] {
-            assert!(parse(&["--listen", &format!("{ok}=/a")]).is_ok(), "{ok}");
+            assert!(idle(&["--listen", &format!("{ok}=/a")]).is_ok(), "{ok}");
         }
         let private = format!("{}.{}.{}.{}:1", 192, 168, 1, 1);
         let next_to_loopback = format!("{}.{}.{}.{}:1", 128, 0, 0, 1);
@@ -224,7 +327,7 @@ mod tests {
             "127.0.0.1:0",
             ":1",
         ] {
-            assert!(parse(&["--listen", &format!("{bad}=/a")]).is_err(), "{bad}");
+            assert!(idle(&["--listen", &format!("{bad}=/a")]).is_err(), "{bad}");
         }
     }
 
@@ -239,39 +342,36 @@ mod tests {
 
     #[test]
     fn structure_errors() {
+        for a in [&[][..], &["--stdio"], &["--stdio", "/a", "--stdio", "/b"]] {
+            assert!(parse(a).is_err(), "{a:?}");
+        }
+        assert!(parse(&["--stdio", "/a", "--listen", "127.0.0.1:1=/b"]).is_err());
         for a in [
-            &[][..],
-            &["--listen"],
-            &["--stdio"],
+            &["--listen"][..],
+            &["--stdio", "/a"],
             &["--bogus"],
             &["127.0.0.1:1=/a"],
-            &["--stdio", "/a", "--stdio", "/b"],
-            &["--stdio", "/a", "--listen", "127.0.0.1:1=/b"],
             &["--listen", "127.0.0.1:1=/a", "--listen", "127.0.0.1:1=/b"],
             &["--listen", "127.0.0.1:1"],
         ] {
-            assert!(parse(a).is_err(), "{a:?}");
+            assert!(idle(a).is_err(), "{a:?}");
         }
     }
 
     #[test]
     fn max_connections_is_bounded_and_only_for_listen() {
         let l = ["--listen", "127.0.0.1:1=/a"];
-        let with = |n: &str| parse(&[l[0], l[1], "--max-connections", n]);
-        assert!(matches!(
-            with("5"),
-            Ok(Mode::Listen {
-                max_connections: 5,
-                ..
-            })
-        ));
+        let with = |n: &str| idle(&[l[0], l[1], "--max-connections", n]);
+        assert_eq!(listeners(&with("5").unwrap()).max_connections, 5);
+        let run = parse(&["run", l[0], l[1], "--max-connections", "7", "--", "/h"]).unwrap();
+        assert_eq!(listeners(&run).max_connections, 7);
         assert!(with("1024").is_ok());
         for bad in ["0", "1025", "-1", "x", ""] {
             assert!(with(bad).is_err(), "{bad}");
         }
-        assert!(parse(&[l[0], l[1], "--max-connections"]).is_err());
+        assert!(idle(&[l[0], l[1], "--max-connections"]).is_err());
         assert!(
-            parse(&[
+            idle(&[
                 l[0],
                 l[1],
                 "--max-connections",
@@ -281,29 +381,35 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(idle(&["--max-connections", "2"]).is_err());
+        assert!(parse(&["run", "--max-connections", "2", "--", "/h"]).is_err());
         assert!(parse(&["--stdio", "/a", "--max-connections", "2"]).is_err());
     }
 
     #[test]
     fn scoped_ipv6_and_directory_paths_are_refused() {
-        assert!(parse(&["--listen", "[::1%1]:1=/a"]).is_err());
+        assert!(idle(&["--listen", "[::1%1]:1=/a"]).is_err());
         assert!(parse(&["--stdio", "/"]).is_err());
         assert!(parse(&["--stdio", "/run/dir/"]).is_err());
     }
 
     #[test]
     fn listener_count_is_bounded() {
-        let mut a: Vec<String> = Vec::new();
-        for i in 0..=MAX_LISTENERS {
+        let mut a: Vec<String> = vec!["idle".into()];
+        for i in 0..MAX_LISTENERS {
             a.push("--listen".into());
             a.push(format!("127.0.0.1:{}=/a", 1000 + i));
         }
+        // Control: the most listeners allowed parse.
+        assert!(parse_args(a.clone()).is_ok());
+        a.push("--listen".into());
+        a.push("127.0.0.1:999=/a".into());
         assert!(parse_args(a).is_err());
     }
 
     #[test]
     fn errors_do_not_echo_the_argument_values() {
-        let e = parse(&["--listen", "0.0.0.0:3128=/run/secret-looking-path.sock"]).unwrap_err();
+        let e = idle(&["--listen", "0.0.0.0:3128=/run/secret-looking-path.sock"]).unwrap_err();
         assert!(!e.to_string().contains("secret-looking"));
     }
 }

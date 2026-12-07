@@ -255,7 +255,11 @@ impl BinShim {
     }
 }
 
+/// Adds a listener to `cmd`, after the `idle` mode word when it is the first.
 pub fn listen_args(cmd: &mut Command, addr: SocketAddr, sock: &Path) {
+    if cmd.get_args().next().is_none() {
+        cmd.arg("idle");
+    }
     cmd.args(["--listen", &format!("{addr}={}", sock.display())]);
 }
 
