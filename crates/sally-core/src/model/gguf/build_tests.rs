@@ -235,7 +235,7 @@ pub(crate) fn repeated(element: &'static [u8], count: u64) -> Box<dyn Read> {
     Box::new(Repeated {
         element,
         at: 0,
-        left: count * element.len() as u64,
+        left: count.checked_mul(element.len() as u64).unwrap(),
     })
 }
 
@@ -273,9 +273,10 @@ pub(crate) fn array_head(key: &[u8], elem: u32, len: u64) -> Box<dyn Read> {
     Box::new(io::Cursor::new(head))
 }
 
-/// The stream of a file whose header is exactly `total` bytes: two big arrays of 8-byte zero
-/// elements of type `wide` (`u64`, or `string`: empty strings), a `u8` array, then one I8 tensor
-/// of 8 elements. Returns the stream and the file length.
+/// The stream of a file whose header is exactly `total` bytes before the `tail` entries: two big
+/// arrays of 8-byte zero elements of type `wide` (`u64`, or `string`: empty strings), a `u8`
+/// array, the `tail` entries, then one I8 tensor of 8 elements. Returns the stream and the file
+/// length. `total` is at least the first array plus about 200 bytes (32 MiB and change).
 pub(crate) fn header_of(total: u64, wide: u32, tail: Vec<Box<dyn Read>>) -> (Box<dyn Read>, u64) {
     header_of_elements(total, wide, &ZERO_ELEMENT, tail)
 }
@@ -295,7 +296,13 @@ pub(crate) fn header_of_elements(
     let info = full.len() as u64 - 24;
     let tail_len = 3 * ENTRY;
     let big = MAX_ARRAY_LEN * width;
-    let rest = total - 24 - info - tail_len - big;
+    let fixed = 24 + info + tail_len + big;
+    assert!(
+        total >= fixed + 2 * width,
+        "a header of {total} bytes is below the {} this builds at least",
+        fixed + 2 * width
+    );
+    let rest = total - fixed;
     let small = rest % width + width;
     let medium = (rest - small) / width;
     assert!(medium <= MAX_ARRAY_LEN && small <= MAX_ARRAY_LEN);

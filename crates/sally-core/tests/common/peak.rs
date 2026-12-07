@@ -12,7 +12,7 @@
 //! [`measure_both`] runs the same child and returns a second meter beside the first: its peak
 //! address space (`VmPeak`), which also counts memory reserved and never written, that `VmHWM`
 //! cannot see.
-// TODO(#433): RT-MAN-01 reads `VmHWM` alone, through `measure`.
+// TODO(#433): RT-MAN-01 reads `VmHWM` alone, through `measure`, with the inherited environment.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -35,11 +35,13 @@ pub struct Peaks {
     pub address: u64,
 }
 
-/// The longest [`measure`] waits for a child: one batch is a few parses, far under a second; a
-/// child still running then is killed and the test fails (mutation runs bound every wait).
+/// The longest [`measure`] and [`measure_both`] wait for a child: a corpus batch is a few parses,
+/// far under a second; RT-MDL-03's cap-sized batches parse a 64 MiB header each, under a second
+/// in a debug build. A child still running then is killed and the test fails (mutation runs bound
+/// every wait). For those cap-sized batches this wait is the only time bound.
 pub const CHILD_WAIT: Duration = Duration::from_secs(15);
 
-/// How often [`measure`] looks whether the child has ended.
+/// How often a measure looks whether the child has ended.
 const POLL: Duration = Duration::from_millis(10);
 
 /// The batch this process runs as a measuring child, if it is one.
@@ -82,35 +84,67 @@ pub fn report() {
 /// resident memory it reported, in KiB. Fails when the child fails, reports nothing, or is still
 /// running after [`CHILD_WAIT`] (it is killed first).
 pub fn measure(test: &str, batch: &str) -> u64 {
-    let out = run(test, batch, &[]);
-    reported(&out, REPORT, batch)
+    let child = run(test, batch, &[], &[]);
+    reported(&child, REPORT, batch)
 }
+
+/// Allocator settings a measuring child of [`measure_both`] never inherits: each would move what
+/// its meters see. `MALLOC_TOP_PAD_`, `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`,
+/// `MALLOC_MMAP_MAX_` and `GLIBC_TUNABLES` change when the heap grows, shrinks or maps, so a large
+/// pad or threshold gives every child room a parse's reservations hide in (address-space meter);
+/// `MALLOC_PERTURB_` makes glibc write what it hands out, so reserved memory turns resident (both
+/// meters, and the reserved control); `LD_PRELOAD` can replace the allocator altogether;
+/// `MALLOC_CHECK_` and `MALLOC_ARENA_TEST` change its bookkeeping and arenas.
+// TODO(#433): RT-MAN-01's children take the same list when it reads both meters.
+pub const ALLOCATOR_ENV: &[&str] = &[
+    "GLIBC_TUNABLES",
+    "LD_PRELOAD",
+    "MALLOC_TOP_PAD_",
+    "MALLOC_MMAP_THRESHOLD_",
+    "MALLOC_TRIM_THRESHOLD_",
+    "MALLOC_MMAP_MAX_",
+    "MALLOC_PERTURB_",
+    "MALLOC_CHECK_",
+    "MALLOC_ARENA_TEST",
+];
 
 /// [`measure`], returning both of the child's peaks. The child runs with one malloc arena
 /// (`MALLOC_ARENA_MAX=1`): without it, glibc gives the test's thread an arena of its own, whose
 /// creation maps 128 MiB of address space and trims it to 64 MiB, and that passing peak would
-/// hide in every child's `VmPeak` up to 64 MiB of what the work under test reserves.
+/// hide in every child's `VmPeak` up to 64 MiB of what the work under test reserves. It inherits
+/// none of [`ALLOCATOR_ENV`]; everything else in the environment passes through.
 pub fn measure_both(test: &str, batch: &str) -> Peaks {
-    let out = run(test, batch, &[("MALLOC_ARENA_MAX", "1")]);
+    let child = run(test, batch, &[("MALLOC_ARENA_MAX", "1")], ALLOCATOR_ENV);
     Peaks {
-        resident: reported(&out, REPORT, batch),
-        address: reported(&out, REPORT_ADDRESS, batch),
+        resident: reported(&child, REPORT, batch),
+        address: reported(&child, REPORT_ADDRESS, batch),
     }
 }
 
+/// What a measuring child printed.
+struct Child {
+    out: String,
+    err: String,
+}
+
 /// The value the child printed after `label`, in KiB.
-fn reported(out: &str, label: &str, batch: &str) -> u64 {
+fn reported(child: &Child, label: &str, batch: &str) -> u64 {
+    let Child { out, err } = child;
     out.lines()
         .find_map(|l| l.split_once(label).map(|(_, v)| v))
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or_else(|| panic!("{batch}: the child reported no {label}:\n{out}"))
+        .unwrap_or_else(|| panic!("{batch}: the child reported no {label}:\n{out}\n{err}"))
 }
 
-/// Runs the child for `batch`, with `env` added to its environment, and returns its standard
-/// output.
-fn run(test: &str, batch: &str, env: &[(&str, &str)]) -> String {
+/// Runs the child for `batch`, with `env` added to its environment and `unset` taken out of it,
+/// and returns what it printed.
+fn run(test: &str, batch: &str, env: &[(&str, &str)], unset: &[&str]) -> Child {
     let exe = std::env::current_exe().expect("the test binary's path");
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    for name in unset {
+        command.env_remove(name);
+    }
+    let mut child = command
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(CHILD, batch)
         .envs(env.iter().copied())
@@ -150,5 +184,5 @@ fn run(test: &str, batch: &str, env: &[(&str, &str)]) -> String {
         status.success(),
         "{batch}: the child failed: {status}\n{out}\n{err}"
     );
-    out
+    Child { out, err }
 }

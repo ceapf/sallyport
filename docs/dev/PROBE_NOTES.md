@@ -713,6 +713,11 @@ kernel (the first CI run shows it), not under load.
   child; with `MALLOC_ARENA_MAX=1` (one arena) it showed 256 MiB + 4 KiB, and three identical
   children's `VmPeak` were equal to the KiB (`VmHWM` within 16 KiB). `common::peak::measure_both`
   sets it; its 256 MiB control fails without it. (RT-MDL-03)
+- An inherited `MALLOC_PERTURB_` makes glibc write what it hands out: a child reserving 256 MiB
+  with `MALLOC_PERTURB_=165` showed 266,456 KiB resident instead of 4,300. `measure_both` strips
+  it and the other allocator settings (`common::peak::ALLOCATOR_ENV`); RT-MDL-03 passes with it
+  set in the parent. The others' effects are reasoned from glibc's documentation, not measured.
+  (RT-MDL-03)
 
 ## Fuzz crate on pinned stable
 

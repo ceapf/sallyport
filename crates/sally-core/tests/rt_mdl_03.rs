@@ -36,8 +36,14 @@ use sally_core::model::gguf::{
 const PARSE_TIME: Duration = Duration::from_millis(100);
 /// How many times [`timed`] parses each file.
 const TIMED_RUNS: usize = 3;
-/// The most memory one case's parses may add, in KiB (64 MiB), on each meter.
+/// The most memory one corpus case's parses may add, in KiB (64 MiB), on each meter.
 const PARSE_PEAK_BOUND_KIB: u64 = 64 * 1024;
+/// The most memory parsing one cap-sized header may add, in KiB, on each meter: 32 MiB, half of
+/// [`MAX_HEADER_BYTES`]. A parse that holds the whole header, or adds as much as the corpus's
+/// 64 MiB, fails each meter by 32 MiB. One `u64` kept per element of one full array
+/// (2^22 x 8 bytes = 32 MiB) lands on this line, which the row's 64 MiB does not forbid.
+const CAP_PEAK_BOUND_KIB: u64 = 32 * 1024;
+const _: () = assert!(CAP_PEAK_BOUND_KIB * 1024 * 2 == MAX_HEADER_BYTES);
 /// What the `written` control child writes beyond the build, in bytes (16 MiB).
 const WRITTEN_BYTES: usize = 16 << 20;
 /// What the `reserved` control child reserves and never writes, in bytes (256 MiB).
@@ -429,13 +435,14 @@ fn kib(bytes: usize) -> u64 {
 }
 
 /// Runs `test`'s three control children (`build`, `written`, `reserved`), checks that each meter
-/// sees its control, and returns the build-only child's peaks.
+/// sees its control and that the meters differ, and returns the build-only child's peaks.
 fn controls(test: &str) -> Peaks {
     let built = measure_both(test, "build");
     let written = measure_both(test, "written");
     let reserved = measure_both(test, "reserved");
+    let written_kib = kib(WRITTEN_BYTES) - CONTROL_SLACK_KIB;
     assert!(
-        written.resident >= built.resident + kib(WRITTEN_BYTES) - CONTROL_SLACK_KIB,
+        written.resident >= built.resident + written_kib,
         "control: the resident meter sees 16 MiB written: {written:?}, build alone {built:?}"
     );
     assert!(
@@ -443,19 +450,27 @@ fn controls(test: &str) -> Peaks {
         "control: the address-space meter sees 256 MiB reserved and never written: \
          {reserved:?}, build alone {built:?}"
     );
+    // Coarse on purpose: 256 MiB reserved shows less on the resident meter than 16 MiB written
+    // must, so the two meters are not the same meter; a finer line would fail where the kernel
+    // backs a touched page of a large mapping with a huge page.
+    assert!(
+        reserved.resident < built.resident + written_kib,
+        "control: the resident meter does not see 256 MiB reserved and never written: \
+         {reserved:?}, build alone {built:?}"
+    );
     built
 }
 
-/// Asserts that `parsed` adds less than [`PARSE_PEAK_BOUND_KIB`] over `built` on each meter.
-fn within_bound(name: &str, built: Peaks, parsed: Peaks) {
+/// Asserts that `parsed` adds less than `bound` KiB over `built` on each meter.
+fn within_bound(name: &str, built: Peaks, parsed: Peaks, bound: u64) {
     let resident = parsed.resident.saturating_sub(built.resident);
     assert!(
-        resident < PARSE_PEAK_BOUND_KIB,
+        resident < bound,
         "{name}: parsing added {resident} KiB resident (built {built:?}, parsed {parsed:?})"
     );
     let address = parsed.address.saturating_sub(built.address);
     assert!(
-        address < PARSE_PEAK_BOUND_KIB,
+        address < bound,
         "{name}: parsing added {address} KiB of address space (built {built:?}, parsed \
          {parsed:?})"
     );
@@ -463,7 +478,8 @@ fn within_bound(name: &str, built: Peaks, parsed: Peaks) {
 
 /// A measuring child of [`rt_mdl_03_each_case_parses_in_bounded_memory`]: `build` builds the
 /// corpus and parses nothing, `written` and `reserved` also hold their [`control_extra`],
-/// `<index>` builds it and parses that case's two files.
+/// `<index>` builds it and parses that case's two files, asserting each one's code before it
+/// reports, so the figure describes the path the case names.
 fn memory_child(spec: &str) {
     let extra = control_extra(spec);
     let cases = cases();
@@ -473,11 +489,16 @@ fn memory_child(spec: &str) {
         }
         index => {
             let c = &cases[index.parse::<usize>().unwrap()];
-            for bytes in [&c.twin, &c.other] {
-                let _ = std::hint::black_box(parse(
+            for (bytes, code) in [(&c.twin, "accepted"), (&c.other, c.code)] {
+                let result = std::hint::black_box(parse(
                     std::hint::black_box(&bytes[..]),
                     bytes.len() as u64,
                 ));
+                let got = match &result {
+                    Ok(_) => "accepted",
+                    Err(e) => e.code(),
+                };
+                assert_eq!(got, code, "{}", c.name);
             }
         }
     }
@@ -488,7 +509,7 @@ fn memory_child(spec: &str) {
 /// (resident memory, address space) compared with a child that builds the same corpus and parses
 /// nothing; each difference stays under [`PARSE_PEAK_BOUND_KIB`]. Controls of the meters, first:
 /// a child writing 16 MiB more shows it on the resident meter, a child reserving 256 MiB more and
-/// writing none of it shows it on the address-space meter.
+/// writing none of it shows it on the address-space meter and not on the resident meter.
 #[test]
 fn rt_mdl_03_each_case_parses_in_bounded_memory() {
     if let Some(spec) = common::peak::batch() {
@@ -496,47 +517,51 @@ fn rt_mdl_03_each_case_parses_in_bounded_memory() {
     }
     let built = controls(MEMORY_TEST);
     for (i, c) in cases().iter().enumerate() {
-        within_bound(c.name, built, measure_both(MEMORY_TEST, &i.to_string()));
+        let parsed = measure_both(MEMORY_TEST, &i.to_string());
+        within_bound(c.name, built, parsed, PARSE_PEAK_BOUND_KIB);
     }
 }
 
 /// A cap-sized header's name, its stream and its file length.
 type CapHeader = (&'static str, (Box<dyn Read>, u64));
 
-/// The two accepted headers of exactly [`MAX_HEADER_BYTES`], as streams never held: about 8.4
-/// million empty strings, and about 7.4 million one-byte strings, each with its file length. The
-/// first array of each holds [`MAX_ARRAY_LEN`] strings.
-fn cap_headers() -> [CapHeader; 2] {
+/// The two headers of exactly `total` bytes, as streams never held: about 8.4 million empty
+/// strings, and about 7.4 million one-byte strings, each with its file length. The first array of
+/// each holds [`MAX_ARRAY_LEN`] strings. At [`MAX_HEADER_BYTES`] both are accepted.
+fn cap_headers(total: u64) -> [CapHeader; 2] {
     [
-        (
-            "empty strings",
-            header_of(MAX_HEADER_BYTES, STRING, Vec::new()),
-        ),
+        ("empty strings", header_of(total, STRING, Vec::new())),
         (
             "one-byte strings",
-            header_of_elements(MAX_HEADER_BYTES, STRING, &ONE_BYTE_STRING, Vec::new()),
+            header_of_elements(total, STRING, &ONE_BYTE_STRING, Vec::new()),
         ),
     ]
 }
 
 /// A measuring child of [`rt_mdl_03_cap_sized_string_headers_parse_in_bounded_memory`]: `build`
-/// builds both streams and parses nothing, `written` and `reserved` also hold their
-/// [`control_extra`], `<index>` builds them and parses that one, asserting it is accepted with
-/// its first array whole before it reports.
+/// builds both cap-sized streams and parses nothing, `written` and `reserved` also hold their
+/// [`control_extra`], `<index>` builds them and parses that one, asserting it is accepted at the
+/// cap with its first array whole before it reports (the over-cap leg's control).
 fn cap_child(spec: &str) {
     let extra = control_extra(spec);
-    let mut headers = Vec::from(cap_headers());
+    let mut headers = Vec::from(cap_headers(MAX_HEADER_BYTES));
     match spec {
         "build" | "written" | "reserved" => {
             std::hint::black_box((&headers, &extra));
         }
         index => {
             let (name, (stream, file_len)) = headers.remove(index.parse::<usize>().unwrap());
-            let header = parse(stream, file_len).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let header = parse(stream, file_len)
+                .unwrap_or_else(|e| panic!("control: {name}: the cap-sized header: {e:?}"));
+            assert_eq!(
+                header.data_start(),
+                MAX_HEADER_BYTES.next_multiple_of(32),
+                "control: {name}: the header ends at the cap"
+            );
             assert_eq!(
                 header.metadata()[0].value(),
                 &Value::Array(ValueType::String, MAX_ARRAY_LEN),
-                "{name}"
+                "control: {name}: the first array whole"
             );
             std::hint::black_box((&header, &headers));
         }
@@ -544,19 +569,30 @@ fn cap_child(spec: &str) {
     common::peak::report();
 }
 
-/// RT-MDL-03's memory clause at the header cap: each cap-sized header of strings is parsed,
-/// streamed, in a child of its own, accepted with its first array whole, and its two peaks held
-/// to [`PARSE_PEAK_BOUND_KIB`] over a child that builds the streams and parses nothing; the same
-/// two controls first. Its time is bounded only by the child's wait (`common::peak::CHILD_WAIT`):
-/// the release figure is measured with each change to the string paths (#434).
+/// RT-MDL-03 at the header cap: each cap-sized header of strings is parsed, streamed, in a child
+/// of its own, accepted with its first array whole, and its two peaks held to
+/// [`CAP_PEAK_BOUND_KIB`] over a child that builds the streams and parses nothing; the same two
+/// controls first. Then each of the two, one byte over the cap and streamed, is refused
+/// `header_too_large`, its accepted twin being the child's header. No time is asserted: the only
+/// bound is the child's wait (`common::peak::CHILD_WAIT`), and the release figure is measured
+/// with each change to the string paths.
+// TODO(#434): a time bound at the header cap, and a control that trips the corpus's 100 ms.
 #[test]
 fn rt_mdl_03_cap_sized_string_headers_parse_in_bounded_memory() {
     if let Some(spec) = common::peak::batch() {
         return cap_child(&spec);
     }
     let built = controls(CAP_TEST);
-    for (i, (name, _)) in cap_headers().iter().enumerate() {
-        within_bound(name, built, measure_both(CAP_TEST, &i.to_string()));
+    for (i, (name, _)) in cap_headers(MAX_HEADER_BYTES).iter().enumerate() {
+        let parsed = measure_both(CAP_TEST, &i.to_string());
+        within_bound(name, built, parsed, CAP_PEAK_BOUND_KIB);
+    }
+    for (name, (stream, file_len)) in cap_headers(MAX_HEADER_BYTES + 1) {
+        let code = match parse(stream, file_len) {
+            Ok(_) => "accepted",
+            Err(e) => e.code(),
+        };
+        assert_eq!(code, "header_too_large", "{name}, one byte over the cap");
     }
 }
 

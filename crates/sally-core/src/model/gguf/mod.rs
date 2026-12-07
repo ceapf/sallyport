@@ -24,6 +24,10 @@
 //! long as the token list, and come only with one.
 //! Every string it keeps was chosen by the file's author: show it only through
 //! [`crate::text`]'s escapes.
+//!
+//! Red-team: RT-MDL-03 (`crates/sally-core/tests/rt_mdl_03.rs`) holds each refusal beside its
+//! accepted twin, the header cap from both sides, and the time and memory a parse may take;
+//! RT-MDL-10 the chat templates.
 #![deny(clippy::indexing_slicing)]
 
 pub(crate) mod error;
