@@ -586,6 +586,48 @@ fn rt_net_10_a_killed_relay_ends_the_session_relay_lost() {
 /// container's removal under `--rm` took under 1.5 s when probed (PROBE_NOTES).
 const RELAY_LOST_BOUND: Duration = Duration::from_secs(10);
 
+/// How long a listener survives accept failures in a row: 100 of them, 50 ms apart (the relay's
+/// `ACCEPT_RETRIES` and `ACCEPT_BACKOFF`).
+const ACCEPT_BOUND: Duration = Duration::from_secs(5);
+
+/// The real relay, under the workspace's own command, stays up and serving; with its descriptors
+/// starved from the host and connections waiting, its accept fails past the bound, the relay
+/// exits with the reserved status (70, read by a `podman wait` started before: a test
+/// observation, the product reads no status), the container ends, and the session ends
+/// `relay-lost`. Control: the relay was listening, and still was after the starving began.
+#[test]
+fn accept_errors_past_the_bound_end_the_workspace_relay_lost() {
+    rt().block_on(async {
+        let r = registry_with(Some(net_image()));
+        let body = "network:\n  mode: proxy\n  allow:\n    - host: mock.test\n";
+        let info = r.reg.start(Arc::new(r.x.f.validated(body))).await.unwrap();
+        let wait = {
+            let mut cmd = r.x.podman.command();
+            cmd.args(["wait", &info.container]);
+            tokio::spawn(async move { cmd.output().await.unwrap() })
+        };
+        until_listening(&r.x, &info.container, 3128).await;
+        let relay = relay_host_pid(&r.x, &info.container).await;
+        starve_descriptors(relay);
+        // Control: starving alone ends nothing; only the waiting connections make accept fail.
+        until_listening(&r.x, &info.container, 3128).await;
+        hold_connections(&r.x, &info.container, 3128, 2).await;
+        until(
+            "the session to end",
+            ACCEPT_BOUND + RELAY_LOST_BOUND,
+            || r.reg.list().is_empty(),
+        )
+        .await;
+        assert_eq!(stops(&r.x), ["relay-lost"]);
+        let waited = wait.await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&waited.stdout).trim(),
+            "70",
+            "{waited:?}"
+        );
+    });
+}
+
 /// A panicking session task ends that session with `session.crash` then `session.stop
 /// crash`; another session stays live.
 #[test]

@@ -1398,6 +1398,118 @@ pub async fn exec(r: &Running, script: &str) -> (i32, String) {
         .unwrap()
 }
 
+/// The pid of `parent`'s one child, by `/proc/<pid>/stat`'s parent field; panics after 10 s
+/// without exactly one.
+#[allow(dead_code)] // Only the relay's container legs look for it.
+pub fn only_child(parent: u32) -> u32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let kids: Vec<u32> = std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+                    s.rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.split(' ').nth(1))
+                        == Some(parent.to_string().as_str())
+                })
+            })
+            .collect();
+        if let [kid] = kids[..] {
+            return kid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "children of {parent}: {kids:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The host pid of `container`'s entry, the relay: the one child of its init (`--init`).
+#[allow(dead_code)] // Only the relay's container legs look for it.
+pub async fn relay_host_pid(x: &Lx, container: &str) -> u32 {
+    let init = x
+        .hermetic(&[
+            "inspect".to_owned(),
+            "--format".to_owned(),
+            "{{.State.Pid}}".to_owned(),
+            container.to_owned(),
+        ])
+        .await;
+    only_child(init.parse().unwrap())
+}
+
+/// Lowers the soft descriptor limit of host process `pid` to its lowest free descriptor number,
+/// from the host (the launch runs the relay as the host user, `--userns=keep-id`), so every
+/// new descriptor it asks for fails with EMFILE.
+#[allow(dead_code)] // Only the relay's container legs starve it.
+pub fn starve_descriptors(pid: u32) {
+    let listed: Vec<usize> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap())
+        .collect();
+    let lowest_free = (0..).find(|n| !listed.contains(n)).unwrap();
+    let status = std::process::Command::new("prlimit")
+        .args([
+            "--pid",
+            &pid.to_string(),
+            &format!("--nofile={lowest_free}:"),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "prlimit: {status:?}");
+}
+
+/// `sh -c <script>` in `container` through hermetic podman; its status and stdout.
+#[allow(dead_code)] // Only the relay's container legs run it.
+pub async fn exec_in_container(x: &Lx, container: &str, script: &str) -> (i32, String) {
+    let out = x
+        .podman
+        .command()
+        .args(["exec", container, "sh", "-c", script])
+        .output()
+        .await
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+/// Waits until the relay in `container` listens on `port`; panics after 10 s.
+#[allow(dead_code)] // Only the relay's container legs wait for it.
+pub async fn until_listening(x: &Lx, container: &str, port: u16) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (_, out) = exec_in_container(x, container, &listening(port)).await;
+        if out.contains("listening") {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the relay never listened on {port}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Holds `n` connections to `127.0.0.1:<port>` open from inside `container`, detached.
+#[allow(dead_code)] // Only the relay's container legs hold them.
+pub async fn hold_connections(x: &Lx, container: &str, port: u16, n: usize) {
+    for _ in 0..n {
+        x.hermetic(&[
+            "exec".to_owned(),
+            "-d".to_owned(),
+            container.to_owned(),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("sleep 60 | nc 127.0.0.1 {port}"),
+        ])
+        .await;
+    }
+}
+
 /// Whether `container` exists. `podman container exists` exits 0 when it does and 1 when it does
 /// not; any other status is podman failing, which panics rather than reading as gone.
 pub fn exists(container: &str) -> bool {

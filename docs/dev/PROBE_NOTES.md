@@ -689,6 +689,20 @@ kernel (the first CI run shows it), not under load.
 - Readiness: the relay's stderr goes to conmon, not to a file in the container, so the tests
   wait for `127.0.0.1:<port>` in LISTEN state in `/proc/net/tcp` (local address
   `0100007F:<port in hex>`, state `0A`); the relay binds IPv4 loopback only.
+- A stop signal reaches the entry alone (probed 2026-12-07, same setup): `podman stop -t 3` on
+  a container whose entry (PID 2, the leader of its own process group) has a child in that
+  group, both trapping TERM: only the entry's trap ran; the child got no signal and was killed
+  when the container ended (`SIGKILL` after 3 s, exit 137). podman-init forwards the signal to
+  the entry's PID, not to its process group, so an entry's child gets a stop signal only if the
+  entry passes it on.
+- A failing listener ends the container (probed 2026-12-07, 5 of 5 per role, through the
+  launcher, same setup): the launch runs the relay as the host user (`--userns=keep-id`), so the
+  host can read `/proc/<pid>/fd` of the relay (the one child of `podman inspect`'s
+  `{{.State.Pid}}`, podman-init) and lower its soft descriptor limit with `prlimit`. With it at
+  the lowest free descriptor number and two connections held from inside (`podman exec -d`),
+  every accept fails with EMFILE; after the bound (5 s) the relay exits 70 and the container
+  ends: the workspace session `relay-lost` in 9.6 to 9.8 s, the harness container gone in 10.5
+  to 11.2 s. A `podman wait` started before the exit printed 70 every time, under `--rm`.
 
 ## Test writing
 
