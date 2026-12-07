@@ -56,10 +56,11 @@ fn image_helper_inner() {
     std::process::exit(code.into());
 }
 
-/// One build's scratch: a source tree with one image `img`, the pins, the output directory,
-/// the helper wrapper (re-executing this binary) and a stand-in curl.
+/// One build's scratch: a source tree with one image (`img`, or `harness`), the pins, the output
+/// directory, the helper wrapper (re-executing this binary) and a stand-in curl.
 struct Build {
     root: PathBuf,
+    img: &'static str,
 }
 
 impl Drop for Build {
@@ -75,10 +76,21 @@ impl Build {
     /// `pins` (lines after the base), and the image's Containerfile: the base, the relay at the
     /// entry path, then `steps`, then the user every image declares.
     fn new(tag: &str, base: &str, pins: &str, steps: &str) -> Self {
+        Self::image(tag, "img", base, pins, steps)
+    }
+
+    /// As [`Build::new`], for the image named `img`. The harness image's Containerfile also
+    /// copies its command, an idle script, to `/opt/sallyport/harness`, before `steps`.
+    fn image(tag: &str, img: &'static str, base: &str, pins: &str, steps: &str) -> Self {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("ib-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for d in ["src/img", "out/fetched", "config/sallyport", "bin"] {
+        for d in [
+            &format!("src/{img}"),
+            "out/fetched",
+            "config/sallyport",
+            "bin",
+        ] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         let root = std::fs::canonicalize(&root).unwrap();
@@ -91,10 +103,19 @@ impl Build {
         )
         .unwrap();
         std::fs::write(root.join("pins"), format!("base base {base}\n{pins}")).unwrap();
+        let command = if img == "harness" {
+            executable(
+                &root.join("src/harness/harness"),
+                b"#!/bin/sh\nexec sleep 1\n",
+            );
+            "COPY harness /opt/sallyport/harness\n"
+        } else {
+            ""
+        };
         std::fs::write(
-            root.join("src/img/Containerfile"),
+            root.join(format!("src/{img}/Containerfile")),
             format!(
-                "FROM {base}\nCOPY sally-shim /opt/sallyport/sally-shim\n{steps}USER \
+                "FROM {base}\nCOPY sally-shim /opt/sallyport/sally-shim\n{command}{steps}USER \
                  65534:65534\n"
             ),
         )
@@ -115,7 +136,7 @@ impl Build {
             )
             .as_bytes(),
         );
-        Self { root }
+        Self { root, img }
     }
 
     /// `bash -c` over `images/build.sh` sourced, running `call` with this build's arguments.
@@ -144,7 +165,7 @@ impl Build {
                 &r("bin/shim"),
                 REPO,
                 &prefix,
-                "img",
+                self.img,
             ],
         )
     }
@@ -154,7 +175,7 @@ impl Build {
         let r = |p: &str| self.root.join(p).display().to_string();
         let out = self.script(
             "assemble",
-            &[&r("pins"), &r("src"), "img", &r("bin/shim"), &r("out")],
+            &[&r("pins"), &r("src"), self.img, &r("bin/shim"), &r("out")],
         );
         assert!(out.status.success(), "{}", text(&out));
         let line = String::from_utf8(out.stdout).unwrap();
@@ -164,7 +185,7 @@ impl Build {
     /// `check_image` on `reference` with this build's helper.
     fn check(&self, reference: &str) -> std::process::Output {
         let helper = self.root.join("bin/helper").display().to_string();
-        self.script("check_image", &[&helper, "img", reference])
+        self.script("check_image", &[&helper, self.img, reference])
     }
 
     /// `check_base` on `reference` with this build's helper and output directory.
@@ -404,6 +425,36 @@ fn an_entry_that_is_not_an_executable_file_fails_the_check() {
         assert!(!out.status.success(), "{tag}: {t}");
         assert!(
             t.contains("no executable entry at /opt/sallyport/sally-shim"),
+            "{tag}: {t}"
+        );
+        assert_eq!(b.lock(), None, "{tag}");
+    }
+}
+
+/// The harness image's command is checked from outside as the relay is: a command that is
+/// missing, not executable or a link each fails the check, and no lock is written. Control: the
+/// same harness image with its command in place builds and writes the lock.
+#[test]
+fn a_harness_command_that_is_not_an_executable_file_fails_the_check() {
+    let good = Build::image("cmd-ok", "harness", BASE, "", "");
+    let out = good.build();
+    assert!(out.status.success(), "control: {}", text(&out));
+    let lock = good.lock().unwrap_or_default();
+    assert!(lock.starts_with("harness="), "control: {lock}");
+    for (tag, step) in [
+        ("cmd-missing", "RUN rm /opt/sallyport/harness\n"),
+        ("cmd-mode", "RUN chmod -x /opt/sallyport/harness\n"),
+        (
+            "cmd-link",
+            "RUN rm /opt/sallyport/harness && ln -s /bin/sh /opt/sallyport/harness\n",
+        ),
+    ] {
+        let b = Build::image(tag, "harness", BASE, "", step);
+        let out = b.build();
+        let t = text(&out);
+        assert!(!out.status.success(), "{tag}: {t}");
+        assert!(
+            t.contains("no executable entry at /opt/sallyport/harness"),
             "{tag}: {t}"
         );
         assert_eq!(b.lock(), None, "{tag}");

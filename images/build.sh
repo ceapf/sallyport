@@ -104,14 +104,19 @@ fetch_inputs() (
   done
 )
 
+# _has_command <image>: whether the image carries a command for the relay to run, at
+# HARNESS_COMMAND: the harness image alone. The context and the walk both ask here.
+_has_command() {
+  [[ "$1" == harness ]]
+}
+
 # _sources <src> <image> <shim> <out>: "name mode source" lines, what the context holds and
 # nothing else. Needs read_pins to have run.
 _sources() {
   local src="$1" img="$2" shim="$3" out="$4" i
   printf 'Containerfile 644 %s\n' "$src/$img/Containerfile"
   printf 'sally-shim 755 %s\n' "$shim"
-  # The harness image alone carries a command for the relay to run.
-  if [[ "$img" == harness ]]; then
+  if _has_command "$img"; then
     printf 'harness 755 %s\n' "$src/$img/harness"
   fi
   for i in "${!PIN_FILE_NAMES[@]}"; do
@@ -268,7 +273,7 @@ check_image() (
   # The paths the launch runs: the relay in every image, and the harness command in the harness
   # image.
   local paths=("$ENTRY")
-  if [[ "$img" == harness ]]; then
+  if _has_command "$img"; then
     paths+=("$HARNESS_COMMAND")
   fi
   # The walk prints the image's mount point, its one line on stdout.

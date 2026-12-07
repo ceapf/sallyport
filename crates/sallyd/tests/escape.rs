@@ -710,6 +710,21 @@ fn the_built_harness_image_launches_its_entry() {
              127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness",
             "PID 1 is the container's init running the relay"
         );
+        // The line is the launch's; the image's part: its command is there, a regular file the
+        // session's user can execute.
+        let cmd = podman(&[
+            "exec",
+            h.name(),
+            "sh",
+            "-c",
+            "test -f /opt/sallyport/harness && test ! -L /opt/sallyport/harness \
+             && test -x /opt/sallyport/harness",
+        ]);
+        assert!(
+            cmd.status.success(),
+            "the harness command: {}",
+            String::from_utf8_lossy(&cmd.stderr)
+        );
         x.launcher.stop_role(h).await.unwrap();
         x.stop(ws).await;
     });
