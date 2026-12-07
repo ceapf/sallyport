@@ -901,6 +901,24 @@ fn rt_net_10_the_proxy_socket_answers_direct_clients_as_it_answers_the_relay() {
                  /run/sallyport/net.sock"
             )
         };
+        // In-test control first: an allowed CONNECT with a client hello naming its host gets the
+        // 200 and the hello's echo, byte for byte, on both paths.
+        let (req, hello) = connect_hello("a.mock.test:443", "a.mock.test");
+        let allowed = exec(
+            &r,
+            &format!(
+                "(printf '{req}'; sleep 1) | timeout 10 /usr/local/bin/sally-shim --stdio \
+                 /run/sallyport/net.sock | od -An -v -tx1 | tr -d ' \\n'"
+            ),
+        )
+        .await
+        .1;
+        assert_eq!(allowed, echoed(&hello), "control: direct");
+        assert_eq!(
+            tunnel_hex(&r, &req).await,
+            allowed,
+            "control: through the relay"
+        );
         let garbage_req = "\\026\\003\\001garbage\\r\\n\\r\\n";
         let (closed, garbage) = exec(&r, &direct(garbage_req)).await;
         assert_eq!(status(&garbage), "400", "{garbage:?}");
@@ -924,36 +942,24 @@ fn rt_net_10_the_proxy_socket_answers_direct_clients_as_it_answers_the_relay() {
             denied,
             "relay and direct differ"
         );
-        let (req, hello) = connect_hello("a.mock.test:443", "a.mock.test");
-        let allowed = exec(
-            &r,
-            &format!(
-                "(printf '{req}'; sleep 1) | timeout 10 /usr/local/bin/sally-shim --stdio \
-                 /run/sallyport/net.sock | od -An -v -tx1 | tr -d ' \\n'"
-            ),
-        )
-        .await
-        .1;
-        assert_eq!(allowed, echoed(&hello));
-        assert_eq!(
-            tunnel_hex(&r, &req).await,
-            allowed,
-            "relay and direct differ"
-        );
-        // No route out but the proxy. Control (analogue, #122): the same `nc` form reaches the
-        // relay on the sandbox's own loopback; leaving `--network=none` out is forbidden by a
-        // hard rule.
+        // Direct connects fail: no route out but the proxy. Control (analogue, #122): the same
+        // `nc` form reaches the sandbox's own listener on a free loopback port; leaving
+        // `--network=none` out is forbidden by a hard rule.
         let (_, out) = exec(
             &r,
-            "timeout 5 nc -w 2 127.0.0.1 3128 < /dev/null; echo loop=$?; \
-             timeout 5 nc -w 2 1.1.1.1 443 < /dev/null; echo out=$?",
+            "(nc -l -p 4444 > /dev/null &); sleep 0.5; \
+             timeout 5 nc -w 2 127.0.0.1 4444 < /dev/null; echo loop=$?; \
+             timeout 5 nc -w 2 1.1.1.1 443 < /dev/null; echo direct=$?",
         )
         .await;
         assert!(
             out.contains("loop=0"),
-            "control: nc reaches the relay: {out}"
+            "control: nc reaches its own listener: {out}"
         );
-        assert!(!out.contains("out=0"), "a connection out succeeded: {out}");
+        assert!(
+            !out.contains("direct=0"),
+            "a direct connection succeeded: {out}"
+        );
         // The relay was alive throughout.
         let (_, log) = exec(&r, &listening(3128)).await;
         assert!(

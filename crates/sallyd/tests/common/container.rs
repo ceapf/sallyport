@@ -155,14 +155,14 @@ fn build(name: &str, entry: Entry) -> (String, String) {
     build_with(name, entry, "", None)
 }
 
-/// What an image carries at the relay's entry path, [`ENTRY_PATH`].
+/// What an image carries at the relay's entry path, [`ENTRY_PATH`]. Never a script: a test
+/// image's entry is the real relay binary, or nothing.
 #[derive(Clone, Copy, Hash)]
 enum Entry {
     /// The real relay, as every shipped image does.
     Relay,
-    /// A script instead: an image built for another contract, or one that runs the relay as a
-    /// child so that a test can kill it and carry on.
-    Script(&'static str),
+    /// No file at all: the entry's `execve` fails as soon as the container starts.
+    Absent,
 }
 
 /// The entry path of the workspace and harness containers (sallyd's argv builder names it).
@@ -179,7 +179,7 @@ fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (S
     let mut h = std::hash::DefaultHasher::new();
     (entry, STAND_IN, std::fs::read(&src).unwrap(), shim).hash(&mut h);
     // The whole Containerfile, `extra` included, so any change to it builds a new image.
-    containerfile(extra).hash(&mut h);
+    containerfile(entry, extra).hash(&mut h);
     // After `extra`, and tagged by `Option`, so no `extra` reads as a format.
     format.hash(&mut h);
     let tag = format!("localhost/{name}:{}-{:016x}", image_run(), h.finish());
@@ -202,11 +202,14 @@ fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (S
 
 /// The test images' Containerfile, with `extra` appended: the one text both the build and the
 /// image's input key read.
-fn containerfile(extra: &str) -> String {
+fn containerfile(entry: Entry, extra: &str) -> String {
+    let entry = match entry {
+        Entry::Relay => format!("COPY entry {ENTRY_PATH}\n"),
+        Entry::Absent => String::new(),
+    };
     format!(
-        "FROM {BASE}\nCOPY sally-shim {SHIM}\nCOPY entry {ENTRY_PATH}\nCOPY harness \
-         {HARNESS_PATH}\nCOPY llama-server /usr/local/bin/llama-server\nCOPY probe {PROBE}\n\
-         {extra}"
+        "FROM {BASE}\nCOPY sally-shim {SHIM}\n{entry}COPY harness {HARNESS_PATH}\nCOPY \
+         llama-server /usr/local/bin/llama-server\nCOPY probe {PROBE}\n{extra}"
     )
 }
 
@@ -221,13 +224,11 @@ fn build_image(tag: &str, entry: Entry, shim: &[u8], extra: &str, format: Option
         .join(format!("test-image-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("Containerfile"), containerfile(extra)).unwrap();
+    std::fs::write(dir.join("Containerfile"), containerfile(entry, extra)).unwrap();
     executable(&dir.join("sally-shim"), shim);
-    let entry_bytes = match entry {
-        Entry::Relay => shim,
-        Entry::Script(s) => s.as_bytes(),
-    };
-    executable(&dir.join("entry"), entry_bytes);
+    if let Entry::Relay = entry {
+        executable(&dir.join("entry"), shim);
+    }
     executable(&dir.join("harness"), STAND_IN.as_bytes());
     executable(&dir.join("llama-server"), STAND_IN.as_bytes());
     probe_binary(&dir.join("probe"));
@@ -332,18 +333,12 @@ pub fn net_image() -> ImageRef {
     test_image()
 }
 
-/// As [`test_image`], but the entry cannot be executed: its interpreter does not exist, so
-/// `execve` fails as soon as the container starts, with no shell start-up to race the launcher's
-/// grace period (6c-1 Rust review M4).
+/// As [`test_image`], but with no file at the entry path, so `execve` fails as soon as the
+/// container starts, with no start-up to race the launcher's grace period (6c-1 Rust review M4;
+/// PROBE_NOTES, "The relay as the container's entry").
 pub fn exiting_image() -> ImageRef {
     static IMAGE: OnceLock<String> = OnceLock::new();
-    let r = IMAGE.get_or_init(|| {
-        build(
-            "sallyport-test-exit",
-            Entry::Script("#!/nonexistent/sh\nexit 3\n"),
-        )
-        .1
-    });
+    let r = IMAGE.get_or_init(|| build("sallyport-test-exit", Entry::Absent).1);
     ImageRef::parse(r).unwrap()
 }
 

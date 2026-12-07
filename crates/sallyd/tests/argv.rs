@@ -2011,7 +2011,7 @@ fn checker_compares_the_relays_command_token_for_token() {
         ..ha.clone()
     };
     check_argv(&h, &hp).unwrap();
-    let harness_tails: [&[&str]; 11] = [
+    let harness_tails: [&[&str]; 12] = [
         &["/opt/sallyport/entry"],
         &[SHIM, "run", "--listen", LLM, "--", HARNESS, "x"],
         &[SHIM, "run", "--listen", LLM, "--listen", NET, "--", HARNESS],
@@ -2036,7 +2036,15 @@ fn checker_compares_the_relays_command_token_for_token() {
             "--",
             HARNESS,
         ],
-        // Another socket name behind the model's port.
+        // Another socket name behind the model's port: the proxy's, and the agent's.
+        &[
+            SHIM,
+            "run",
+            "--listen",
+            "127.0.0.1:8080=/run/sallyport/net.sock",
+            "--",
+            HARNESS,
+        ],
         &[
             SHIM,
             "run",
