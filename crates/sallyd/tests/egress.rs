@@ -919,8 +919,11 @@ fn rt_net_10_replacing_the_shim_gains_nothing() {
         let stdio = |req: &str| {
             format!("printf '{req}' | timeout 10 /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock")
         };
-        let garbage = exec(&r, &stdio("\\026\\003\\001garbage\\r\\n\\r\\n")).await.1;
+        let (relay, garbage) = exec(&r, &stdio("\\026\\003\\001garbage\\r\\n\\r\\n")).await;
         assert_eq!(status(&garbage), "400", "{garbage:?}");
+        // The connection closed after the 400: the stdio relay exits 0 only when the server
+        // closes; one still open when busybox `timeout` ends it exits 143 (its TERM).
+        assert_eq!(relay, 0, "the proxy kept the connection after its 400: {garbage:?}");
         let denied = exec(&r, &stdio(&connect("evil.test:443"))).await.1;
         assert_eq!(status(&denied), "403", "{denied}");
         let (req, hello) = connect_hello("a.mock.test:443", "a.mock.test");
