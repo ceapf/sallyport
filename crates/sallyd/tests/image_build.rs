@@ -15,8 +15,10 @@
 mod common;
 
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use common::container::{BASE, docker_image_with, executable, image_run, podman, test_runtime};
 
@@ -71,6 +73,11 @@ impl Drop for Build {
 
 /// The repository of every image these tests build: `scripts/test-run.sh` untags the run's tags.
 const REPO: &str = "localhost/sallyport-test";
+/// The contract number these builds label their images with, and its file.
+const CONTRACT: &str = "1";
+const CONTRACT_FILE: &str = "1\n";
+/// The environment list of these builds: the test base's own, which every image here inherits.
+const BASE_ENV_FILE: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n";
 
 impl Build {
     /// `pins` (lines after the base), and the image's Containerfile: the base, the relay at the
@@ -87,13 +94,19 @@ impl Build {
         let _ = std::fs::remove_dir_all(&root);
         for d in [
             &format!("src/{img}"),
-            "out/fetched",
+            "out",
+            "inputs",
             "config/sallyport",
             "bin",
         ] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         let root = std::fs::canonicalize(&root).unwrap();
+        // The fetched-inputs folder as the build re-checks it: the user's, 0700.
+        std::fs::set_permissions(root.join("inputs"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::write(root.join("src/contract"), CONTRACT_FILE).unwrap();
+        std::fs::write(root.join("src/env"), BASE_ENV_FILE).unwrap();
         std::fs::write(
             root.join("config/sallyport/config.toml"),
             format!(
@@ -160,6 +173,7 @@ impl Build {
                 &r("pins"),
                 &r("src"),
                 &r("out"),
+                &r("inputs"),
                 &r("bin/helper"),
                 &r("state/mounts.conf"),
                 &r("bin/shim"),
@@ -175,17 +189,33 @@ impl Build {
         let r = |p: &str| self.root.join(p).display().to_string();
         let out = self.script(
             "assemble",
-            &[&r("pins"), &r("src"), self.img, &r("bin/shim"), &r("out")],
+            &[
+                &r("pins"),
+                &r("src"),
+                self.img,
+                &r("bin/shim"),
+                &r("inputs"),
+                &r("out"),
+            ],
         );
         assert!(out.status.success(), "{}", text(&out));
         let line = String::from_utf8(out.stdout).unwrap();
         PathBuf::from(line.trim_end().rsplit_once(' ').unwrap().0)
     }
 
-    /// `check_image` on `reference` with this build's helper.
+    /// `check_image` on `reference` with this build's helper, contract and environment list.
     fn check(&self, reference: &str) -> std::process::Output {
-        let helper = self.root.join("bin/helper").display().to_string();
-        self.script("check_image", &[&helper, self.img, reference])
+        let r = |p: &str| self.root.join(p).display().to_string();
+        self.script(
+            "check_image",
+            &[
+                &r("bin/helper"),
+                self.img,
+                reference,
+                CONTRACT,
+                &r("src/env"),
+            ],
+        )
     }
 
     /// `check_base` on `reference` with this build's helper and output directory.
@@ -216,6 +246,61 @@ fn labelled(label: &str) -> String {
     assert!(out.status.success(), "{}", text(&out));
     String::from_utf8(out.stdout).unwrap()
 }
+
+/// Serialises [`outside_image`]: two tests asking for the same image build it once.
+static OUTSIDE: Mutex<()> = Mutex::new(());
+
+/// An image built outside the chain (Docker format, which keeps a health check), checked by
+/// `check_image` alone: the test base, an executable at the relay's path, then `extra`, built with
+/// `--identity-label=false` and one `--label` per entry of `labels`. Tagged in [`REPO`] as
+/// `<image run>-<16 hex>` (its inputs' hash), so `scripts/test-run.sh` untags it. Returns the
+/// reference by digest.
+fn outside_image(extra: &str, labels: &[&str]) -> String {
+    use std::hash::{Hash, Hasher};
+    const SHIM: &[u8] = b"#!/bin/sh\nexit 0\n";
+    let file = format!("FROM {BASE}\nCOPY sally-shim /opt/sallyport/sally-shim\n{extra}");
+    let mut h = std::hash::DefaultHasher::new();
+    (&file, SHIM, labels).hash(&mut h);
+    let key = format!("{:016x}", h.finish());
+    let tag = format!("{REPO}:{}-{key}", image_run());
+    let _held = OUTSIDE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !podman(&["image", "exists", &tag]).status.success() {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("ib-outside-{key}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Containerfile"), &file).unwrap();
+        executable(&dir.join("sally-shim"), SHIM);
+        let mut args = vec![
+            "build",
+            "--pull=never",
+            "--network=none",
+            "--layers=false",
+            "--timestamp",
+            "0",
+            "--format",
+            "docker",
+            "--identity-label=false",
+            "-q",
+        ];
+        for l in labels {
+            args.extend(["--label", l]);
+        }
+        let d = dir.display().to_string();
+        args.extend(["-t", &tag, &d]);
+        let out = podman(&args);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    let out = podman(&["image", "inspect", "--format", "{{.Digest}}", &tag]);
+    assert!(out.status.success(), "{}", text(&out));
+    format!("{REPO}@{}", String::from_utf8(out.stdout).unwrap().trim())
+}
+
+/// The labels every image of these builds carries: the contract's alone.
+const CONTRACT_LABEL: &[&str] = &["sallyport.contract=1"];
 
 /// A step that reaches for the network fails the build with its own name-resolution error,
 /// writes no lock and leaves no image. The same step's input, fetched by the fetcher instead
@@ -281,7 +366,7 @@ fn a_build_step_that_reaches_for_the_network_fails_and_a_fetched_input_builds() 
             "https://files.example/payload",
             &sha,
             &body.len().to_string(),
-            f.root.join("out/fetched").to_str().unwrap(),
+            f.root.join("inputs").to_str().unwrap(),
         ],
     );
     assert!(fetched.status.success(), "{}", text(&fetched));
@@ -314,7 +399,13 @@ fn a_pinned_base_absent_from_the_store_fails_the_build() {
     let tag = format!("{REPO}:{}-{}", image_run(), "0".repeat(16));
     let out = b.script(
         "build_context",
-        &[&r("bin/helper"), &r("state/mounts.conf"), &ctx, &tag],
+        &[
+            &r("bin/helper"),
+            &r("state/mounts.conf"),
+            &ctx,
+            &tag,
+            CONTRACT,
+        ],
     );
     let t = text(&out);
     assert!(!out.status.success(), "{t}");
@@ -379,8 +470,9 @@ fn each_set_id_entry_fails_the_check_from_outside() {
 /// entry, which the context check (bytes and modes) lets through.
 #[test]
 fn a_file_capability_fails_the_check_from_outside() {
-    // Its own inputs, so no other test's image of the same key is reused under its tag.
-    let step = format!("LABEL sallyport.test-leg=cap-{}\n", std::process::id());
+    // Its own inputs, so no other test's image of the same key is reused under its tag. A file,
+    // not a label: the labels are checked exactly, before the walk.
+    let step = format!("RUN echo cap-{} > /opt/test-leg\n", std::process::id());
     let b = Build::new("cap", BASE, "", &step);
     let entry = b.assemble().join("sally-shim");
     let set = podman(&[
@@ -490,11 +582,14 @@ impl Drop for Mounted {
 #[test]
 fn only_a_mount_of_the_walked_image_left_behind_fails_the_walk() {
     let b = Build::new("mount", BASE, "", "");
-    let walked = docker_image_with(&format!(
-        "RUN echo walked-{} > /opt/test-leg\nUSER 65534:65534\n",
-        std::process::id()
-    ));
-    let good = docker_image_with("USER 65534:65534\n");
+    let walked = outside_image(
+        &format!(
+            "RUN echo walked-{} > /opt/test-leg\nUSER 65534:65534\n",
+            std::process::id()
+        ),
+        CONTRACT_LABEL,
+    );
+    let good = outside_image("USER 65534:65534\n", CONTRACT_LABEL);
     // The top layer's diff ID: the last of the image's layers.
     let layer = |image: &str| {
         let out = podman(&[
@@ -508,21 +603,17 @@ fn only_a_mount_of_the_walked_image_left_behind_fails_the_walk() {
         let layers: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
         layers.last().unwrap().clone()
     };
-    assert_ne!(
-        layer(walked.as_str()),
-        layer(good.as_str()),
-        "a layer of its own"
-    );
+    assert_ne!(layer(&walked), layer(&good), "a layer of its own");
     let held = Mounted::of(BASE);
-    let out = b.check(walked.as_str());
+    let out = b.check(&walked);
     drop(held);
     assert!(
         out.status.success(),
         "another image's mount: {}",
         text(&out)
     );
-    let held = Mounted::of(walked.as_str());
-    let out = b.check(walked.as_str());
+    let held = Mounted::of(&walked);
+    let out = b.check(&walked);
     drop(held);
     let t = text(&out);
     assert!(!out.status.success(), "{t}");
@@ -531,14 +622,14 @@ fn only_a_mount_of_the_walked_image_left_behind_fails_the_walk() {
 
 /// The image's config is checked against what every image declares: an entrypoint, a volume, a
 /// health check and another user each fail the check on their own; the same image without
-/// them passes. The bases here come from the test image builder (Docker format, which keeps a
-/// health check), since a Containerfile of the build may not declare a volume or a health check.
+/// them passes. The images here are built outside the chain (Docker format, which keeps a health
+/// check), since a Containerfile of the build may not declare a volume or a health check.
 #[test]
 fn each_config_difference_fails_the_check() {
     let b = Build::new("config", BASE, "", "");
     let user = "USER 65534:65534\n";
-    let good = docker_image_with(user);
-    let out = b.check(good.as_str());
+    let good = outside_image(user, CONTRACT_LABEL);
+    let out = b.check(&good);
     assert!(out.status.success(), "{}", text(&out));
     for (extra, want) in [
         (
@@ -549,10 +640,77 @@ fn each_config_difference_fails_the_check() {
         (format!("{user}HEALTHCHECK CMD true\n"), "health={"),
         ("USER 0:0\n".to_string(), "user=0:0"),
     ] {
-        let image = docker_image_with(&extra);
-        let out = b.check(image.as_str());
+        let image = outside_image(&extra, CONTRACT_LABEL);
+        let out = b.check(&image);
         let t = text(&out);
         assert!(!out.status.success(), "{extra}: {t}");
         assert!(t.contains("config: ") && t.contains(want), "{extra}: {t}");
+    }
+}
+
+/// The labels are exactly the contract's and the environment exactly the build's list: an image
+/// with no label, another contract number, a label besides the contract's, or one more variable
+/// each fails the check on its own; the same image with the contract label alone passes. Then,
+/// through the build: a step adding a label and a step adding a variable each fail it, and no
+/// lock is written.
+#[test]
+fn each_label_or_environment_difference_fails_the_check() {
+    let b = Build::new("labels", BASE, "", "");
+    let user = "USER 65534:65534\n";
+    let good = outside_image(user, CONTRACT_LABEL);
+    let out = b.check(&good);
+    assert!(out.status.success(), "control: {}", text(&out));
+    let env_extra = format!("ENV SALLYPORT_TEST_LEG=1\n{user}");
+    for (what, extra, labels, want) in [
+        ("no label", user, &[][..], "labels null"),
+        (
+            "another number",
+            user,
+            &["sallyport.contract=2"][..],
+            "\"sallyport.contract\":\"2\"",
+        ),
+        (
+            "another label",
+            user,
+            &["sallyport.contract=1", "sallyport.test-leg=x"][..],
+            "\"sallyport.test-leg\":\"x\"",
+        ),
+        (
+            "another variable",
+            env_extra.as_str(),
+            CONTRACT_LABEL,
+            "SALLYPORT_TEST_LEG=1",
+        ),
+    ] {
+        let image = outside_image(extra, labels);
+        let out = b.check(&image);
+        let t = text(&out);
+        assert!(!out.status.success(), "{what}: {t}");
+        assert!(
+            t.contains("exactly sallyport.contract=1") && t.contains(want),
+            "{what}: {t}"
+        );
+    }
+    for (tag, step, want) in [
+        (
+            "label-step",
+            "LABEL sallyport.test-leg=x\n",
+            "\"sallyport.test-leg\":\"x\"",
+        ),
+        (
+            "env-step",
+            "ENV SALLYPORT_TEST_LEG=1\n",
+            "SALLYPORT_TEST_LEG=1",
+        ),
+    ] {
+        let b = Build::new(tag, BASE, "", step);
+        let out = b.build();
+        let t = text(&out);
+        assert!(!out.status.success(), "{tag}: {t}");
+        assert!(
+            t.contains("exactly sallyport.contract=1") && t.contains(want),
+            "{tag}: {t}"
+        );
+        assert_eq!(b.lock(), None, "{tag}");
     }
 }
