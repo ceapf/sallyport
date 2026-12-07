@@ -239,21 +239,34 @@ pub fn run_child(
     loop {
         match causes.recv_timeout(poll) {
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(status) = child.try_wait()? {
+                if let Some(status) = child.try_wait().map_err(unread)? {
                     return Ok(RunEnd::Exited(status));
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => return Ok(RunEnd::Exited(child.wait()?)),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Ok(RunEnd::Exited(child.wait().map_err(unread)?));
+            }
             Ok(cause) => {
                 // An already-exited child makes kill fail; the wait then reaps it all the same.
                 // The cause decides the end: a reap that fails (ECHILD, with SIGCHLD ignored the
-                // kernel reaped it) still ends the run for it.
+                // kernel reaped it) still ends the run for it. With SIGCHLD ignored a child that
+                // already ended has freed its pid, so this kill could reach whatever reused it
+                // inside the sandbox; closing that needs a pidfd, which std alone does not give
+                // (PROBE_NOTES "An ignored SIGCHLD").
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ok(RunEnd::Ended(cause));
             }
         }
     }
+}
+
+/// The wait's error, naming its step (never the command): with SIGCHLD ignored, ECHILD.
+fn unread(e: io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!("run's command's status could not be read: {e}"),
+    )
 }
 
 /// The shim's exit status for its child's: the child's exit code, or 128 plus the signal that

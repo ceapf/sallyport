@@ -164,7 +164,9 @@ pub fn mark_main() {
 
 /// Whether the calling thread was marked by [`mark_main`]. Never panics, so a panic hook can ask
 /// it on a thread whose thread-locals are being torn down (`thread::current` may panic there):
-/// such a thread answers `false`, so its panic still ends the process, through the main thread.
+/// the mark has no destructor, so it stays readable, and an unmarked thread answers `false`, so
+/// its panic still ends the process, through the main thread. A failed read would answer `false`
+/// too.
 #[must_use]
 pub fn on_main_thread() -> bool {
     MAIN.try_with(Cell::get).unwrap_or(false)

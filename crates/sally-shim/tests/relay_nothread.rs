@@ -33,7 +33,7 @@ fn serve_ends_with_no_thread_when_a_connections_thread_cannot_start() {
         .unwrap();
     assert!(status.success(), "prlimit: {status:?}");
     // Without this the test would wait for ever where the limit binds nothing (root, or a
-    // process with CAP_SYS_RESOURCE): fail at once there instead.
+    // process with CAP_SYS_RESOURCE or CAP_SYS_ADMIN): fail at once there instead.
     assert!(
         thread::Builder::new().spawn(|| {}).is_err(),
         "the limit binds nothing here: a thread still starts"

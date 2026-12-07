@@ -14,7 +14,7 @@ fn main() {
         last_line_wait: LAST_LINE_WAIT,
         poll: CHILD_POLL,
     };
-    // The same exit as the ender's, never a return from main: an ender thread may be exiting at
-    // the same moment, and std serialises only calls to its own exit.
+    // The same exit path as the ender's, never a return from main: an ender thread may be
+    // exiting at the same moment, and one path keeps the two exits alike.
     std::process::exit(i32::from(entry::main(std::env::args_os().skip(1), &wiring)));
 }

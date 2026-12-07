@@ -91,7 +91,13 @@ fn under_ignored_sigchld(leg: &str) {
     assert!(said.contains("test result: ok. 1 passed"), "{said}");
 }
 
-/// Whether this process starts with SIGCHLD (17, bit 16 of the mask) ignored.
+/// Linux's SIGCHLD number; signal `n` is bit `n - 1` of a `/proc` signal mask.
+const SIGCHLD: u32 = 17;
+
+/// Linux's "no child processes" error number.
+const ECHILD: i32 = 10;
+
+/// Whether this process starts with SIGCHLD ignored.
 fn sigchld_ignored() -> bool {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let mask = status
@@ -99,12 +105,12 @@ fn sigchld_ignored() -> bool {
         .find_map(|l| l.strip_prefix("SigIgn:"))
         .unwrap()
         .trim();
-    u64::from_str_radix(mask, 16).unwrap() & (1 << 16) != 0
+    u64::from_str_radix(mask, 16).unwrap() & (1 << (SIGCHLD - 1)) != 0
 }
 
 /// With SIGCHLD ignored the kernel reaps the child itself, so reaping it after a cause fails
-/// (ECHILD). The cause still decides the end: the run ends for it, and the relay exits 70 with
-/// its line, as for every lost listener. Control: the copy runs with SIGCHLD ignored.
+/// (ECHILD). The cause still decides the end: the run ends for that cause (so the relay exits
+/// 70, as for every lost listener). Control: the copy runs with SIGCHLD ignored.
 #[test]
 fn a_cause_ends_the_run_even_when_its_child_cannot_be_reaped() {
     if std::env::var_os(IGNORED_CHLD).is_none() {
@@ -141,13 +147,32 @@ fn a_child_whose_status_cannot_be_read_is_the_runs_error() {
     );
     let three = cmd(&["/bin/sh", "-c", "exit 3"]);
     let (tx, rx) = mpsc::channel::<Cause>();
+    // A command that does not exist is still the spawn's error, not a panic or a wait error.
+    let missing = run_child(&cmd(&["/nonexistent/h"]), &rx, POLL).unwrap_err();
+    assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing}");
+    assert!(
+        missing
+            .to_string()
+            .starts_with("run's command did not start"),
+        "{missing}"
+    );
     // A live sender: the child is looked at between polls.
     let polled = run_child(&three, &rx, POLL).unwrap_err();
-    assert_eq!(polled.raw_os_error(), Some(10), "ECHILD: {polled}");
+    assert_unread(&polled);
     drop(tx);
     // Every sender gone: the child alone is waited for.
     let waited = run_child(&three, &rx, POLL).unwrap_err();
-    assert_eq!(waited.raw_os_error(), Some(10), "ECHILD: {waited}");
+    assert_unread(&waited);
+}
+
+/// The wait's ECHILD, named by its step.
+fn assert_unread(e: &io::Error) {
+    let said = e.to_string();
+    assert!(
+        said.starts_with("run's command's status could not be read: "),
+        "{said}"
+    );
+    assert!(said.ends_with(&format!("(os error {ECHILD})")), "{said}");
 }
 
 #[test]

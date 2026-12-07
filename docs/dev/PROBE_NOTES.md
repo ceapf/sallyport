@@ -715,6 +715,10 @@ Probed 2026-12-07 on the host (WSL2 kernel 6.18), not in a container.
   `run` mode reads its child's status this way: before any cause the failure is the run's error
   (exit 1); after a cause, the cause decides the end (exit 70). The shim's unit tests re-run
   themselves under that `bash` form (`entry_tests.rs`).
+- Not closed: with SIGCHLD ignored a child that already ended has freed its pid, so `run`
+  mode's kill after a cause could reach a process that reused that pid inside the sandbox (only
+  after the pid counter wraps in the container's pid namespace). A pidfd would close it; std
+  alone does not give one.
 
 ## Test writing
 
