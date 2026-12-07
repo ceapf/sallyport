@@ -249,6 +249,18 @@ line per fact, with where it was found. Check a note again before relying on it 
   `RESOLVE_IN_ROOT|RESOLVE_NO_SYMLINKS`, a link at or above a destination gives `ELOOP` and an
   absent path `ENOENT`; with `O_NOFOLLOW` a link as the last component would open, so the walk
   never uses it.
+- `podman healthcheck run <c>` on Podman 4.9.3 rootless (dev host, Dec 2026; alpine by digest,
+  `--network=none`), by case:
+  - no health check, whether the image declares none or `--no-healthcheck` disables one the image
+    declares: exit 125, `Error: container <id> has no defined healthcheck`. With the flag,
+    `.Config.Healthcheck` reads `{"Test":["NONE"]}`.
+  - a check that passes (the image's own, without the flag, or `--health-cmd true`): exit 0, no
+    output. One that fails (`--health-cmd false`): exit 1, `unhealthy`.
+  - a container that does not exist: exit 125, `Error: unable to look up <name> to perform a
+    health check: no container with name or ID "<name>" found: no such container`.
+
+  So exit 125 alone does not mean "none": RT-SUP-05's health probe reads "none" only from exit 125
+  with the no-check text, and fails on any other outcome (`health_run`, `tests/oci.rs`).
 
 ## Kernel and namespaces
 

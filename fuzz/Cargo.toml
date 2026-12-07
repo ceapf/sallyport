@@ -119,6 +119,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "storage_roots"
+path = "fuzz_targets/storage_roots.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "proc_stat"
 path = "fuzz_targets/proc_stat.rs"
 test = false
