@@ -79,9 +79,14 @@ expect 1 "RUN flag in lower case, after spaces" "${from}run    --network=host tr
 expect 1 "RUN flag after a continuation" "${from}RUN \\
   --mount=type=bind,target=/x true
 "
-expect 1 "heredoc RUN" "${from}RUN <<EOF
-true
-EOF
+# The body and terminator are allowed instruction words: only the heredoc check refuses these.
+expect 1 "heredoc RUN" "${from}RUN <<CMD
+ENV a=b
+CMD
+"
+expect 1 "heredoc COPY" "${from}COPY <<CMD /x
+ENV a=b
+CMD
 "
 expect 1 "syntax directive" "# syntax=docker/dockerfile:1
 ${from}RUN true
@@ -132,6 +137,8 @@ pin "image img $ref" "an unknown kind"
 pin "file f http://x.example/f $(printf 'c%.0s' {1..64}) 10" "a file over http"
 pin "file f https://x.example/f $(printf 'c%.0s' {1..63}) 10" "a short hash"
 pin "file f https://x.example/f $(printf 'c%.0s' {1..64}) 0" "a file of 0 bytes"
+pin "file entry https://x.example/f $(printf 'c%.0s' {1..64}) 10" "the entry's name"
+pin "file sally-shim https://x.example/f $(printf 'c%.0s' {1..64}) 10" "the shim's name"
 printf 'base img %s\nfile img https://x.example/f %s 10\n' "$ref" "$(printf 'c%.0s' {1..64})" \
   >"$tmp/twice"
 expect 1 "pins: a name twice" "${from}" "$tmp/twice"

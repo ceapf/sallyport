@@ -175,11 +175,13 @@ check_image() (
     set -eu
     m="$(podman image mount "$1")"
     trap "podman image umount \"$1\" >/dev/null" EXIT
-    [ -f "$m$2" ] && [ -x "$m$2" ] || { echo "no executable entry at $2" >&2; exit 1; }
+    [ ! -L "$m$2" ] && [ -f "$m$2" ] && [ -x "$m$2" ] ||
+      { echo "no executable entry at $2" >&2; exit 1; }
     s="$(/usr/bin/find "$m" -xdev -perm /6000 -printf "%M /%P\n")"
     [ -z "$s" ] || { echo "set-id entries: $s" >&2; exit 1; }
-    c="$(/usr/sbin/getcap -r "$m")"
-    [ -z "$c" ] || { echo "file capabilities: $c" >&2; exit 1; }
+    # getcap reports a file it cannot read on stderr and still exits 0: any output fails.
+    c="$(/usr/sbin/getcap -r "$m" 2>&1)"
+    [ -z "$c" ] || { echo "file capabilities, or files getcap could not read: $c" >&2; exit 1; }
   ' sh "$ref" "$ENTRY"; then
     echo "images: $img: the walk from outside failed" >&2
     exit 1
@@ -215,12 +217,13 @@ build_images() (
         --network=none --no-cache --layers=false --timestamp 0 -q -f "$ctx/Containerfile" \
         -t "$tag" "$ctx" >/dev/null || exit 1
     fi
-    check_image "$helper" "$img" "$tag" || exit 1
+    # The digest first, then every check by it: the image checked is the image locked.
     digest="$("$helper" image inspect --format '{{.Digest}}' "$tag")" || exit 1
     if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
       echo "images: $img: digest '$digest'" >&2
       exit 1
     fi
+    check_image "$helper" "$img" "$name@$digest" || exit 1
     lock+=("$img=$name@$digest")
   done
   for i in "${!PIN_BASE_REFS[@]}"; do
@@ -231,8 +234,8 @@ build_images() (
   done
   printf '%s\n' "${fetched[@]}" >"$out/images.fetched.tmp" || exit 1
   printf '%s\n' "${lock[@]}" >"$out/images.lock.tmp" || exit 1
-  mv -f -- "$out/images.fetched.tmp" "$out/images.fetched" || exit 1
-  mv -f -- "$out/images.lock.tmp" "$out/images.lock" || exit 1
+  mv -f -T -- "$out/images.fetched.tmp" "$out/images.fetched" || exit 1
+  mv -f -T -- "$out/images.lock.tmp" "$out/images.lock" || exit 1
 )
 
 # state_dir <XDG_DATA_HOME value> <HOME value>: sallyd's state directory as
@@ -322,7 +325,7 @@ main() {
   # The functions take the helper as one command: this wrapper, with the state wired in.
   printf '#!/usr/bin/env bash\nexec %q %q "$@"\n' "$helper_bin" "$state" >"$h.tmp"
   chmod 755 "$h.tmp"
-  mv -f -- "$h.tmp" "$h"
+  mv -f -T -- "$h.tmp" "$h"
   case "${1:-all}" in
     fetch) fetch_inputs "$IMAGES_SRC/pins" "$out" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
       "$FETCH_TIMEOUT" ;;

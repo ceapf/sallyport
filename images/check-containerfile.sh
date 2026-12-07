@@ -57,6 +57,7 @@ check() {
       [[ "$rest" != *"<<"* ]] || fail "$at" "a heredoc in RUN"
       ;;
     COPY)
+      [[ "$rest" != *"<<"* ]] || fail "$at" "a heredoc in COPY"
       local w
       local -a words
       read -r -a words <<<"$rest"

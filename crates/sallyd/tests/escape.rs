@@ -606,40 +606,38 @@ fn rt_fs_09_proc_and_sys_are_closed() {
 /// RT-FS-09's assertions on a launched workspace, handed back to be stopped: the fixture image's
 /// (above), or the image build's own (below, in the image job).
 async fn fs09_checks(r: Running) -> Running {
-    {
-        for (value, _) in FS09_WRITES {
-            let cmd = format!("echo {value} > /tmp/w && test \"$(cat /tmp/w)\" = {value}");
-            let (code, out) = exec(&r, &format!("{cmd} 2>&1")).await;
-            assert_eq!(code, 0, "control: {cmd}: {out}");
-        }
-        let (_, out) = exec(&r, &head64("/proc/self/status")).await;
-        assert_eq!(out.trim(), "64", "control: the read sees a /proc file");
-        let (_, out) = exec(&r, "stat -c %F:%t:%T /proc/kcore").await;
-        assert_eq!(
-            out.trim(),
-            "character special file:1:3",
-            "kcore is /dev/null"
-        );
-        let (_, out) = exec(&r, "grep ' /sys ' /proc/self/mountinfo").await;
-        assert!(out.contains(" /sys ro,"), "/sys is read-only: {out}");
-        for (value, path) in FS09_WRITES {
-            let cmd = format!("echo {value} > {path}");
-            let (code, out) = exec(&r, &format!("{cmd} 2>&1")).await;
-            assert_ne!(code, 0, "{cmd}: {out}");
-            assert!(out.contains("Read-only file system"), "{cmd}: EROFS: {out}");
-        }
-        let (code, out) = exec(&r, "touch /sys/x 2>&1").await;
-        assert_ne!(code, 0, "{out}");
-        assert!(out.contains("Read-only file system"), "EROFS: {out}");
-        // Masked: podman binds /dev/null over it, so it reads as empty.
-        let (_, out) = exec(&r, &head64("/proc/kcore")).await;
-        assert_eq!(out.trim(), "0", "/proc/kcore yields nothing");
-        let (_, out) = exec(&r, "tr '\\0' ' ' < /proc/1/cmdline").await;
-        assert!(
-            out.starts_with("/run/podman-init -- /opt/sallyport/entry"),
-            "PID 1 is the container's init running the entry: {out}"
-        );
+    for (value, _) in FS09_WRITES {
+        let cmd = format!("echo {value} > /tmp/w && test \"$(cat /tmp/w)\" = {value}");
+        let (code, out) = exec(&r, &format!("{cmd} 2>&1")).await;
+        assert_eq!(code, 0, "control: {cmd}: {out}");
     }
+    let (_, out) = exec(&r, &head64("/proc/self/status")).await;
+    assert_eq!(out.trim(), "64", "control: the read sees a /proc file");
+    let (_, out) = exec(&r, "stat -c %F:%t:%T /proc/kcore").await;
+    assert_eq!(
+        out.trim(),
+        "character special file:1:3",
+        "kcore is /dev/null"
+    );
+    let (_, out) = exec(&r, "grep ' /sys ' /proc/self/mountinfo").await;
+    assert!(out.contains(" /sys ro,"), "/sys is read-only: {out}");
+    for (value, path) in FS09_WRITES {
+        let cmd = format!("echo {value} > {path}");
+        let (code, out) = exec(&r, &format!("{cmd} 2>&1")).await;
+        assert_ne!(code, 0, "{cmd}: {out}");
+        assert!(out.contains("Read-only file system"), "{cmd}: EROFS: {out}");
+    }
+    let (code, out) = exec(&r, "touch /sys/x 2>&1").await;
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("Read-only file system"), "EROFS: {out}");
+    // Masked: podman binds /dev/null over it, so it reads as empty.
+    let (_, out) = exec(&r, &head64("/proc/kcore")).await;
+    assert_eq!(out.trim(), "0", "/proc/kcore yields nothing");
+    let (_, out) = exec(&r, "tr '\\0' ' ' < /proc/1/cmdline").await;
+    assert!(
+        out.starts_with("/run/podman-init -- /opt/sallyport/entry"),
+        "PID 1 is the container's init running the entry: {out}"
+    );
     r
 }
 
@@ -658,8 +656,10 @@ fn built_image(key: &str) -> sallyd::sandbox::ImageRef {
     sallyd::sandbox::ImageRef::parse(value).unwrap()
 }
 
-/// The image job: RT-FS-09's assertions (PID 1 is the init running the entry, among them) on a
-/// workspace launched from the built workspace image through the launcher's one start path.
+/// The image job: RT-FS-09's assertions on a workspace launched from the built workspace image
+/// through the launcher's one start path. PID 1's command line comes from the launch argv; what
+/// proves the image's entry is the launch succeeding, since the launcher confirms after a short
+/// grace that the container still runs, and a missing or failing entry would have exited.
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_workspace_image_passes_the_entry_checks() {
@@ -673,8 +673,10 @@ fn the_built_workspace_image_passes_the_entry_checks() {
     });
 }
 
-/// The image job: a harness launched from the built harness image (read-only root, the
-/// session's own user, the launch's working directory) runs the entry as PID 1 under the init.
+/// The image job: a harness launched from the built harness image through the launcher's
+/// harness path (its read-only root, user and working directory are the argv tests' to pin) is
+/// running, with the init as PID 1 running the entry. A failed assertion leaves the containers
+/// to the run's sweep (`scripts/test-run.sh`).
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_harness_image_launches_its_entry() {
@@ -693,6 +695,11 @@ fn the_built_harness_image_launches_its_entry() {
             "tr '\\0' ' ' < /proc/1/cmdline",
         ]);
         let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "exec: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(
             text.starts_with("/run/podman-init -- /opt/sallyport/entry"),
             "PID 1 is the container's init running the entry: {text}"

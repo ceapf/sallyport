@@ -59,7 +59,7 @@ fetch_file() {
     _fetch_fail "sha256 ${got%% *}, pinned $sha"
     return 1
   fi
-  mv -f -- "$part" "$dir/$name"
+  mv -f -T -- "$part" "$dir/$name"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

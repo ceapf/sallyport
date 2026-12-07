@@ -1,13 +1,14 @@
 //! The image build's build step (`images/build.sh`, sourced) on real podman: a step that reaches
-//! for the network fails the build and leaves no lock and no image; the same step fed from an
-//! input that went through the fetcher builds and writes the lock; a pinned base absent from the
-//! store fails under `--pull=never`; an image holding a set-uid file, a set-gid file or a set-gid
-//! directory fails the check from outside, each alone. The image job runs the same functions on
-//! the real images.
+//! for the network sees loopback alone, fails the build and leaves no lock and no image; the
+//! same step fed from an input that went through the fetcher builds and writes the lock; a
+//! pinned base absent from the store fails under `--pull=never`; an image holding a set-uid
+//! file, a set-gid file, a set-gid directory or a file capability fails the check from outside,
+//! each alone, as do an entry that is not executable or is a link, and each config difference.
+//! The image job runs the same functions on the real images.
 //!
 //! The build's helper here is a wrapper that re-executes this test binary into
-//! `sallyd::daemon::helper::run` (the example's own code path, rebuilt with the tests), never a
-//! path-located example binary, which `cargo test` would not rebuild.
+//! `sallyd::daemon::helper::run` (the function the example's `main` calls, rebuilt with the
+//! tests), never a path-located example binary, which `cargo test` would not rebuild.
 #![allow(clippy::unwrap_used)]
 
 mod common;
@@ -16,7 +17,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::container::{BASE, executable, image_run, podman, test_runtime};
+use common::container::{BASE, docker_image_with, executable, image_run, podman, test_runtime};
 
 /// The re-executed helper: the file holding its NUL-separated arguments.
 const INNER: &str = "SP_IMAGE_HELPER_ARGV";
@@ -148,6 +149,24 @@ impl Build {
         )
     }
 
+    /// `assemble` with this build's arguments: the context directory it made (or reused).
+    fn assemble(&self) -> PathBuf {
+        let r = |p: &str| self.root.join(p).display().to_string();
+        let out = self.script(
+            "assemble",
+            &[&r("pins"), &r("src"), "img", &r("bin/shim"), &r("out")],
+        );
+        assert!(out.status.success(), "{}", text(&out));
+        let line = String::from_utf8(out.stdout).unwrap();
+        PathBuf::from(line.trim_end().rsplit_once(' ').unwrap().0)
+    }
+
+    /// `check_image` on `reference` with this build's helper.
+    fn check(&self, reference: &str) -> std::process::Output {
+        let helper = self.root.join("bin/helper").display().to_string();
+        self.script("check_image", &[&helper, "img", reference])
+    }
+
     fn lock(&self) -> Option<String> {
         std::fs::read_to_string(self.root.join("out/images.lock")).ok()
     }
@@ -179,11 +198,16 @@ fn a_build_step_that_reaches_for_the_network_fails_and_a_fetched_input_builds() 
         "net",
         BASE,
         "",
-        &format!("LABEL {leg}\nRUN wget -T 5 -O /tmp/x https://probe.invalid/payload\n"),
+        &format!(
+            "LABEL {leg}\nRUN printf 'interfaces:%s.\\n' \"$(ls /sys/class/net | tr '\\n' ,)\" \
+             >&2; wget -T 5 -O /tmp/x https://probe.invalid/payload\n"
+        ),
     );
     let out = b.build();
     let t = text(&out);
     assert!(!out.status.success(), "{t}");
+    // The step sees loopback alone: with a network it would list another interface.
+    assert!(t.contains("interfaces:lo,.\n"), "{t}");
     assert!(t.contains("bad address 'probe.invalid'"), "{t}");
     assert_eq!(b.lock(), None);
     assert_eq!(labelled(&leg), "", "an image of the failed build is left");
@@ -283,5 +307,84 @@ fn each_set_id_entry_fails_the_check_from_outside() {
             "{tag}: {t}"
         );
         assert_eq!(b.lock(), None, "{tag}");
+    }
+}
+
+/// A file capability fails the check from outside, and no lock is written. COPY keeps a context
+/// file's capability (docs/dev/PROBE_NOTES.md), so the leg sets one on the assembled context's
+/// entry, which the context check (bytes and modes) lets through.
+#[test]
+fn a_file_capability_fails_the_check_from_outside() {
+    // Its own inputs, so no other test's image of the same key is reused under its tag.
+    let step = format!("LABEL sallyport.test-leg=cap-{}\n", std::process::id());
+    let b = Build::new("cap", BASE, "", &step);
+    let entry = b.assemble().join("entry");
+    let set = podman(&[
+        "unshare",
+        "/usr/sbin/setcap",
+        "cap_net_raw+ep",
+        entry.to_str().unwrap(),
+    ]);
+    assert!(set.status.success(), "{}", text(&set));
+    let out = b.build();
+    let t = text(&out);
+    assert!(!out.status.success(), "{t}");
+    assert!(
+        t.contains("file capabilities") && t.contains("/opt/sallyport/entry cap_net_raw=ep"),
+        "{t}"
+    );
+    assert_eq!(b.lock(), None);
+}
+
+/// An entry that is not executable, and an entry that is a link, each fail the check from
+/// outside, and no lock is written.
+#[test]
+fn an_entry_that_is_not_an_executable_file_fails_the_check() {
+    for (tag, step) in [
+        ("entry-mode", "RUN chmod -x /opt/sallyport/entry\n"),
+        (
+            "entry-link",
+            // An absolute target that exists on the host too: followed from outside, it would
+            // name the host's file, executable there.
+            "RUN rm /opt/sallyport/entry && ln -s /bin/sh /opt/sallyport/entry\n",
+        ),
+    ] {
+        let b = Build::new(tag, BASE, "", step);
+        let out = b.build();
+        let t = text(&out);
+        assert!(!out.status.success(), "{tag}: {t}");
+        assert!(
+            t.contains("no executable entry at /opt/sallyport/entry"),
+            "{tag}: {t}"
+        );
+        assert_eq!(b.lock(), None, "{tag}");
+    }
+}
+
+/// The image's config is checked against what every image declares: an entrypoint, a volume, a
+/// health check and another user each fail the check on their own; the same image without
+/// them passes. The bases here come from the test image builder (Docker format, which keeps a
+/// health check), since a Containerfile of the build may not declare a volume or a health check.
+#[test]
+fn each_config_difference_fails_the_check() {
+    let b = Build::new("config", BASE, "", "");
+    let user = "USER 65534:65534\n";
+    let good = docker_image_with(user);
+    let out = b.check(good.as_str());
+    assert!(out.status.success(), "{}", text(&out));
+    for (extra, want) in [
+        (
+            format!("{user}ENTRYPOINT [\"/bin/sh\"]\n"),
+            "entrypoint=[\"/bin/sh\"]",
+        ),
+        (format!("{user}VOLUME /v\n"), "volumes=1"),
+        (format!("{user}HEALTHCHECK CMD true\n"), "health={"),
+        ("USER 0:0\n".to_string(), "user=0:0"),
+    ] {
+        let image = docker_image_with(&extra);
+        let out = b.check(image.as_str());
+        let t = text(&out);
+        assert!(!out.status.success(), "{extra}: {t}");
+        assert!(t.contains("config: ") && t.contains(want), "{extra}: {t}");
     }
 }

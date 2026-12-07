@@ -38,6 +38,11 @@ read_pins() {
       echo "pins: $file:$n: bad name '$name'" >&2
       return 1
     fi
+    # The build context's own files (Containerfile cannot match the name form).
+    if [[ "$name" == entry || "$name" == sally-shim ]]; then
+      echo "pins: $file:$n: '$name' is reserved" >&2
+      return 1
+    fi
     if [[ -n "${seen[$name]:-}" ]]; then
       echo "pins: $file:$n: '$name' named twice" >&2
       return 1
