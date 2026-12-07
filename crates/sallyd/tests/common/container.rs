@@ -332,24 +332,6 @@ pub fn net_image() -> ImageRef {
     test_image()
 }
 
-/// As [`test_image`], but the entry path holds a script that starts the relay as its child with
-/// sallyd's arguments and then idles: killing the relay leaves the container running, so a test
-/// can stand in for code in the sandbox that replaces it (RT-NET-10). No shipped image does
-/// this; with the relay as the entry, killing it ends the session.
-#[allow(dead_code)] // Only the egress tests build one.
-pub fn replaceable_relay_image() -> ImageRef {
-    static IMAGE: OnceLock<String> = OnceLock::new();
-    let r = IMAGE.get_or_init(|| {
-        // The net tests' own image: `scripts/test-run.sh` untags this name with the run's others.
-        build(
-            "sallyport-test-net",
-            Entry::Script("#!/bin/sh\n/usr/local/bin/sally-shim \"$@\" &\nexec sleep 2147483647\n"),
-        )
-        .1
-    });
-    ImageRef::parse(r).unwrap()
-}
-
 /// As [`test_image`], but the entry cannot be executed: its interpreter does not exist, so
 /// `execve` fails as soon as the container starts, with no shell start-up to race the launcher's
 /// grace period (6c-1 Rust review M4).
