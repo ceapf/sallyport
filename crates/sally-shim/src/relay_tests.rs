@@ -718,7 +718,7 @@ fn the_connect_bound_is_five_seconds_unless_a_test_sets_it() {
 #[test]
 fn a_connect_is_pending_only_while_it_waits() {
     let lim = Limiter::with_bounds(1, LINGER, Duration::ZERO, quiet());
-    assert_eq!(lim.stalled(Instant::now()), None, "nothing pending");
+    assert_eq!(lim.oldest(), None, "nothing pending");
     // A connect that ends, failed or made, leaves nothing pending behind.
     let missing = std::env::temp_dir().join(format!("shu{}-none/u.sock", std::process::id()));
     assert!(lim.connect(&missing).is_err());
@@ -726,28 +726,25 @@ fn a_connect_is_pending_only_while_it_waits() {
     let _l = std::os::unix::net::UnixListener::bind(s.0.join("u.sock")).unwrap();
     assert!(lim.connect(&s.0.join("u.sock")).is_ok());
     assert!(lim.pending.lock().unwrap().is_empty());
-    assert_eq!(lim.stalled(Instant::now()), None);
+    assert_eq!(lim.oldest(), None);
 }
 
 #[test]
-fn a_pending_connect_is_stalled_from_its_bound_on() {
-    let bound = Duration::from_secs(5);
-    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+fn the_oldest_pending_connect_counts_whatever_its_number() {
+    let lim = Limiter::with_bounds(1, LINGER, CONNECT_BOUND, quiet());
     let began = Instant::now();
     lim.pending.lock().unwrap().insert(0, began);
-    lim.pending.lock().unwrap().insert(1, began + bound);
-    let just_under = began + bound - Duration::from_millis(1);
-    assert_eq!(lim.stalled(just_under), None, "under the bound");
-    assert_eq!(lim.stalled(began + bound), Some((0, bound)), "at the bound");
-    // The oldest connect counts, whatever its number.
-    lim.pending.lock().unwrap().insert(2, began - bound);
-    assert_eq!(lim.stalled(began), Some((2, bound)));
+    lim.pending.lock().unwrap().insert(1, began + CONNECT_BOUND);
+    assert_eq!(lim.oldest(), Some(began));
+    lim.pending.lock().unwrap().insert(2, began - CONNECT_BOUND);
+    assert_eq!(lim.oldest(), Some(began - CONNECT_BOUND));
 }
 
 /// A frozen cgroup (sallyd pauses a sandbox while it walks a stage) stops the relay's threads
 /// but not the clock: at the first tick after the thaw a connect that was about to finish can
-/// look as old as the freeze. It is a stall only if the same connect is still pending, past the
-/// bound, at the next tick too.
+/// look as old as the freeze. The watchdog, frozen too, last checked before the freeze, so the
+/// connect was not past the bound at that check: no stall unless it is still pending at the
+/// next one.
 #[test]
 fn a_connect_past_the_bound_at_one_tick_only_is_no_stall() {
     let bound = Duration::from_secs(5);
@@ -759,20 +756,34 @@ fn a_connect_past_the_bound_at_one_tick_only_is_no_stall() {
     assert_eq!(
         lim.overdue(&mut before, now),
         None,
-        "first tick past the bound"
+        "the first tick ever reports nothing"
     );
-    assert_eq!(
-        before,
-        Some(0),
-        "the watchdog remembers which connect it saw"
-    );
+    assert_eq!(before, Some(now), "the watchdog remembers when it checked");
     lim.pending.lock().unwrap().remove(&0);
     assert_eq!(
         lim.overdue(&mut before, now + tick),
         None,
         "the connect ended before the second tick"
     );
-    assert_eq!(before, None, "nothing past the bound is remembered");
+    assert_eq!(before, Some(now + tick));
+}
+
+#[test]
+fn a_connect_begun_after_the_previous_check_is_no_stall_yet() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let earlier = Instant::now() - bound;
+    let mut before = None;
+    assert_eq!(lim.overdue(&mut before, earlier), None, "nothing pending");
+    // A connect past the bound now, which the check before saw begin (a thaw after a freeze).
+    lim.pending.lock().unwrap().insert(0, earlier);
+    assert_eq!(lim.overdue(&mut before, earlier + 2 * bound), None);
+    assert_eq!(
+        lim.overdue(&mut before, earlier + 2 * bound + tick),
+        Some(2 * bound + tick),
+        "still pending at the check after"
+    );
 }
 
 #[test]
@@ -796,25 +807,53 @@ fn a_connect_past_the_bound_at_two_ticks_in_a_row_is_a_stall() {
 }
 
 #[test]
-fn another_connect_past_the_bound_starts_its_own_two_ticks() {
+fn a_queue_draining_one_connect_per_tick_is_still_a_stall() {
     let bound = Duration::from_secs(5);
     let tick = bound / 5;
     let lim = Limiter::with_bounds(2, LINGER, bound, quiet());
     let now = Instant::now();
     let mut before = None;
-    lim.pending.lock().unwrap().insert(0, now - bound);
-    assert_eq!(lim.overdue(&mut before, now), None);
-    lim.pending.lock().unwrap().remove(&0);
+    lim.pending.lock().unwrap().insert(0, now - 2 * bound);
     lim.pending.lock().unwrap().insert(1, now - bound);
+    assert_eq!(lim.overdue(&mut before, now), None, "first tick");
+    lim.pending.lock().unwrap().remove(&0);
+    assert_eq!(
+        lim.overdue(&mut before, now + tick),
+        Some(bound + tick),
+        "the younger connect was past the bound at the tick before too"
+    );
+}
+
+#[test]
+fn a_connect_exactly_at_the_bound_at_the_previous_check_is_a_stall() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let now = Instant::now();
+    let mut before = None;
+    assert_eq!(lim.overdue(&mut before, now), None, "nothing pending");
+    lim.pending.lock().unwrap().insert(0, now - bound);
+    assert_eq!(lim.overdue(&mut before, now + tick), Some(bound + tick));
+}
+
+#[test]
+fn a_connect_just_under_the_bound_at_the_previous_check_waits_one_more() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let now = Instant::now();
+    let mut before = None;
+    assert_eq!(lim.overdue(&mut before, now), None, "nothing pending");
+    let began = now - bound + Duration::from_millis(1);
+    lim.pending.lock().unwrap().insert(0, began);
     assert_eq!(
         lim.overdue(&mut before, now + tick),
         None,
-        "a different connect at the second tick"
+        "1 ms under the bound at the previous check"
     );
-    assert_eq!(before, Some(1));
     assert_eq!(
         lim.overdue(&mut before, now + 2 * tick),
-        Some(bound + 2 * tick)
+        Some(bound + 2 * tick - Duration::from_millis(1))
     );
 }
 
@@ -833,7 +872,7 @@ fn a_poisoned_pending_lock_still_records_and_reports() {
     let sock = q.sock();
     thread::spawn(move || connecting.connect(&sock));
     let deadline = Instant::now() + T_SLACK;
-    while lim.stalled(Instant::now()).is_none() {
+    while lim.oldest().is_none() {
         assert!(
             Instant::now() < deadline,
             "a connect behind a poisoned lock was never seen pending"

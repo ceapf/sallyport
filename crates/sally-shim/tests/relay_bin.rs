@@ -310,6 +310,66 @@ fn a_connect_still_pending_past_its_bound_ends_the_relay() {
     });
 }
 
+/// How long the binary waits for its last line on the way out (`LAST_LINE_WAIT` in main.rs).
+const LAST_LINE_WAIT: Duration = Duration::from_secs(1);
+
+#[test]
+fn a_stalled_connect_ends_the_relay_while_its_stderr_is_stalled_too() {
+    // The last line goes on a thread of its own, waited for at most LAST_LINE_WAIT: written
+    // directly, it would block on the full pipe for ever and the relay would never exit.
+    let s = Scratch::new("stallerr");
+    let (listener, filler) = full_backlog(&s.sock());
+    let addr = private_loopback(11);
+    let (read_end, write_end) = std::io::pipe().unwrap();
+    let mut cmd = shim_bin();
+    listen_args(&mut cmd, addr, &s.sock());
+    let mut child = Reaper(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(write_end.try_clone().unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut r = BufReader::new(read_end);
+        let mut line = String::new();
+        let _ = r.read_line(&mut line);
+        let _ = tx.send((line, r));
+    });
+    let (line, read_end) = rx.recv_timeout(LINE_WAIT).unwrap();
+    assert_eq!(
+        line,
+        format!("sally-shim: listening on {addr}\n"),
+        "control: the shim's stderr was read before the pipe was filled"
+    );
+    // From here on nobody reads the shim's stderr, and the pipe is full.
+    let pipe_filler = fill_pipe(write_end);
+    let started = Instant::now();
+    let _waiting = connect(addr);
+    let deadline = started + CONNECT_BOUND + CONNECT_BOUND * 2 / 5 + LAST_LINE_WAIT + T;
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    drop(read_end); // the pipe filler's blocked write fails now
+    pipe_filler.join().unwrap();
+    drop(listener);
+    filler.join().unwrap();
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "the relay still runs {:?} after its connect began, its stderr stalled",
+            started.elapsed()
+        )
+    });
+    assert!(!status.success(), "{status:?}");
+}
+
 /// A diagnostic the shim writes when a descriptor could not be had. The strerror text varies by
 /// libc (glibc and musl differ), so only the prefix and the errno are fixed.
 fn is_emfile_note(line: &str) -> bool {

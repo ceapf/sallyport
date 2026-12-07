@@ -117,8 +117,8 @@ impl Limiter {
     }
 
     /// A limiter with an explicit linger, clamped to [`MAX_LINGER`], and connect bound. With a
-    /// zero bound the [`watchdog`] ends the relay at the first connect it sees pending on two
-    /// ticks in a row. The bound covers the listen mode's connects only: stdio mode's one
+    /// zero bound the [`watchdog`] ends the relay at the first check, after its first, that finds
+    /// a connect pending. The bound covers the listen mode's connects only: stdio mode's one
     /// connect is not watched.
     #[must_use]
     pub fn with_bounds(
@@ -157,25 +157,25 @@ impl Limiter {
         connected
     }
 
-    /// The oldest pending connect at `now`, by its number, with how long it has waited, once
-    /// that is at least the connect bound.
-    fn stalled(&self, now: Instant) -> Option<(u64, Duration)> {
+    /// When the oldest connect still pending began.
+    fn oldest(&self) -> Option<Instant> {
         let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        let (id, began) = pending.iter().min_by_key(|(_, began)| **began)?;
-        let waited = now.saturating_duration_since(*began);
-        (waited >= self.connect_bound).then_some((*id, waited))
+        pending.values().min().copied()
     }
 
-    /// One watchdog tick at `now`: the wait of the oldest pending connect, once the same connect
-    /// was past the bound at this tick and at the one before. `before` carries, from tick to
-    /// tick, the connect seen past the bound. A frozen cgroup stops the relay's threads but not
-    /// the clock, so after a thaw one tick can see a connect that was about to finish as old as
-    /// the freeze; a connect that has ended by the next tick is no stall.
-    fn overdue(&self, before: &mut Option<u64>, now: Instant) -> Option<Duration> {
-        let oldest = self.stalled(now);
-        let seen = std::mem::replace(before, oldest.map(|(id, _)| id));
-        let (id, waited) = oldest?;
-        (seen == Some(id)).then_some(waited)
+    /// One watchdog tick at `now`: the wait of the oldest pending connect, once it was already
+    /// past the bound at the previous check and is still pending at this one. `before` carries
+    /// the time of the previous check; the first check reports nothing. A frozen cgroup stops the
+    /// relay's threads but not the clock, so after a thaw one check can see a connect that was
+    /// about to finish as old as the freeze; the check before, taken before the freeze, did not
+    /// see it past the bound, so a connect that has ended by the next check is no stall. Any
+    /// connect that really waits is reported by the bound plus two ticks, however many others
+    /// finish meanwhile: the oldest is the first past the bound.
+    fn overdue(&self, before: &mut Option<Instant>, now: Instant) -> Option<Duration> {
+        let previous = before.replace(now)?;
+        let began = self.oldest()?;
+        (previous.saturating_duration_since(began) >= self.connect_bound)
+            .then(|| now.saturating_duration_since(began))
     }
 
     /// Takes a slot, or `None` if the budget is spent. The slot is released on drop.
@@ -210,8 +210,9 @@ impl Limiter {
 }
 
 /// Starts the one watchdog thread of a process (#313). Every fifth of the connect bound it
-/// looks at the connects to the server's socket still pending; once the same one has waited the
-/// bound at two ticks in a row (so between the bound and the bound plus two fifths), it calls
+/// looks at the connects to the server's socket still pending; once one that was already past the
+/// bound at the previous check is still pending (so between the bound and the bound plus two
+/// fifths), it calls
 /// `on_stall` with that wait and ends. The binary's `on_stall` writes one line saying why and
 /// exits non-zero: nothing is left behind, because the process is gone.
 ///
