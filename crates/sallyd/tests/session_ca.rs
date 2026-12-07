@@ -18,7 +18,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use common::container::{Lx, SHIM_LOG, exec, exec_in, ids, net_image, rt, test_image};
+use common::container::{Lx, exec, exec_in, ids, listening, net_image, rt, test_image};
 use common::egress::tls_upstream;
 use common::search::{Plants, Scope, found};
 use rcgen::{
@@ -395,7 +395,7 @@ async fn session(lx: &Lx, tag: &str) -> Running {
     };
     let r = lx.launcher.launch_workspace(req).await.expect("launch");
     for _ in 0..100 {
-        let (_, log) = exec(&r, &format!("cat {SHIM_LOG} 2>/dev/null")).await;
+        let (_, log) = exec(&r, &listening(3128)).await;
         if log.contains("sally-shim: listening on 127.0.0.1:3128") {
             lx.egress.resolver.set(GRANT, vec![vec![tls_upstream()]]);
             return r;

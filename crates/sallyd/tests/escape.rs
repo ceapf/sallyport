@@ -635,8 +635,8 @@ async fn fs09_checks(r: Running) -> Running {
     assert_eq!(out.trim(), "0", "/proc/kcore yields nothing");
     let (_, out) = exec(&r, "tr '\\0' ' ' < /proc/1/cmdline").await;
     assert!(
-        out.starts_with("/run/podman-init -- /opt/sallyport/entry"),
-        "PID 1 is the container's init running the entry: {out}"
+        out.starts_with("/run/podman-init -- /opt/sallyport/sally-shim idle"),
+        "PID 1 is the container's init running the relay: {out}"
     );
     r
 }

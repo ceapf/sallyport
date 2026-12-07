@@ -42,8 +42,6 @@ fn load_script(name: &str) -> Arc<Scripted> {
 
 /// The harness's loopback port for `llm.sock` (ARCHITECTURE §2.1, the shim row).
 const LLM_PORT: u16 = 8080;
-/// Where the llm.sock shim's stderr (its readiness line) goes.
-const LLM_SHIM_LOG: &str = "/tmp/llm-shim.log";
 
 /// The harness's one tool here: answers at once with what it was given.
 struct Echo;
@@ -99,11 +97,10 @@ async fn harness(x: &Lx, tag: &str, script: &str) -> Harness {
         .listen(bind(&sockets.join("agent.sock")).unwrap(), uid);
     let (llm, model) = serve_llm(&sockets, record, script, crash);
     let v = x.f.load("");
-    // The net image carries the static shim; its own entry's net.sock listener finds no socket
-    // in a harness and stays idle. The harness's llm.sock listener starts here.
-    let argv = harness_argv(&x.common_args(&dirs), &paths, &v, &net_image()).unwrap();
+    // The harness's entry is the relay, listening on the model's port for llm.sock.
+    let argv = harness_argv(&x.common_args(&dirs), &paths, &v, &test_image()).unwrap();
     let container = x.create_and_start(argv).await;
-    start_llm_shim(&container).await;
+    llm_relay_ready(&container).await;
     Harness {
         container,
         agent,
@@ -133,19 +130,11 @@ fn serve_llm(
     (llm, model)
 }
 
-/// Starts the harness's `llm.sock` shim on `127.0.0.1:8080` in `container` and waits for its
-/// readiness line; panics after 10 s.
-async fn start_llm_shim(container: &str) {
-    let start =
-        format!("{SHIM} --listen 127.0.0.1:{LLM_PORT}=/run/sallyport/llm.sock 2>{LLM_SHIM_LOG}");
-    let out = podman(&["exec", "-d", container, "sh", "-c", &start]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+/// Waits until the harness's entry relay listens on `127.0.0.1:8080` (for `llm.sock`) in
+/// `container`; panics after 10 s.
+async fn llm_relay_ready(container: &str) {
     for _ in 0..100 {
-        let (_, log) = sh(container, &format!("cat {LLM_SHIM_LOG} 2>/dev/null")).await;
+        let (_, log) = sh(container, &listening(LLM_PORT)).await;
         if log.contains(&format!("sally-shim: listening on 127.0.0.1:{LLM_PORT}")) {
             return;
         }
@@ -225,7 +214,7 @@ async fn registry_harness(x: &Lx) -> (Arc<Registry>, SessionInfo, String) {
         mounts_file: x.podman.mounts_file(),
         installation: x.installation.clone(),
     };
-    let argv = harness_argv(&common, &paths, &v, &net_image()).unwrap();
+    let argv = harness_argv(&common, &paths, &v, &test_image()).unwrap();
     let container = x.create_and_start(argv).await;
     (reg, info, container)
 }

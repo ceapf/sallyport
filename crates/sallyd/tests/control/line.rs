@@ -573,13 +573,14 @@ const LINE_1_HOSTS: [&str; 4] = [
     "github.com",
 ];
 
-/// What the line 1 shell checks and prints, in order, once the shim listens; then it waits on
+/// What the line 1 shell checks and prints, in order, once the shim listens (a listening socket
+/// on `127.0.0.1:3128` in `/proc/net/tcp`, as `container::listening` checks); then it waits on
 /// stdin until the host-side half is done. No secret value is in it, and none goes in on stdin.
 /// The image's busybox has no client that sends `CONNECT` (its `wget` sends absolute-form
 /// requests), so the proxy checks write one raw with `nc`.
 const LINE_1_SCRIPT: &str = "\
 i=0
-until grep -q 'listening on 127.0.0.1:3128' /tmp/shim.log 2>/dev/null; do
+until grep -qs ': 0100007F:0C38 00000000:0000 0A ' /proc/net/tcp; do
   i=$((i+1)); [ $i -lt 60 ] || break; sleep 1
 done
 echo \"dns:$(nslookup pypi.org >/dev/null 2>&1 && echo ok || echo fail)\"

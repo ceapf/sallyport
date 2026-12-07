@@ -64,4 +64,9 @@ OPENAI_API_KEY=sallyport
 -v
 $ROOT/run/sallyport/sessions/s-0001/harness:/run/sallyport:ro,nosuid,nodev,bind
 ghcr.io/sallyport/harness@sha256:0000000000000000000000000000000000000000000000000000000000000000
-/opt/sallyport/entry
+/opt/sallyport/sally-shim
+run
+--listen
+127.0.0.1:8080=/run/sallyport/llm.sock
+--
+/opt/sallyport/harness

@@ -16,9 +16,11 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use sally_core::manifest::NetworkMode;
+
 use super::argv::{
-    BACKSTOP_GRACE, CA_BUNDLE, CA_BUNDLE_VARS, ENTRY, HARNESS_API_KEY, INFER_SOCKET, MODEL_GUEST,
-    OPENAI_BASE_URL, PLACEHOLDER, PROXY_URL, PROXY_VARS, SESSION_CA,
+    BACKSTOP_GRACE, CA_BUNDLE, CA_BUNDLE_VARS, HARNESS_API_KEY, INFER_SOCKET, MODEL_GUEST,
+    OPENAI_BASE_URL, PLACEHOLDER, PROXY_URL, PROXY_VARS, SESSION_CA, entry_command,
 };
 use super::mount_probe::probe_prefix;
 use super::types::{
@@ -128,6 +130,10 @@ pub struct Source {
 pub struct Allowed {
     /// The role the argv is for.
     pub role: Role,
+    /// The validated manifest's network mode: it decides the workspace's entry command (a
+    /// proxy listener only in proxy mode). Inference's argv is built with
+    /// [`NetworkMode::None`] and its command is checked on its own.
+    pub network: NetworkMode,
     /// The checked OCI runtime (`--runtime`, AMENDMENTS-02 B5).
     pub runtime: PathBuf,
     /// Sallyport's empty OCI hooks directory (`--hooks-dir`, #11).
@@ -156,7 +162,9 @@ pub struct Allowed {
 
 impl Allowed {
     /// The policy of this argv's mount-link probe: the same, with no source, no scratch and the
-    /// probe's name rule.
+    /// probe's name rule. The probe's command is the real container's (`probe_argv` keeps the
+    /// tail from the image on), so the same role and network mode hold it to the same relay
+    /// command, token for token.
     #[must_use]
     pub fn probe(&self) -> Self {
         Self {
@@ -186,7 +194,11 @@ pub fn check_argv(args: &[String], allowed: &Allowed) -> Result<(), ArgvError> {
         check_option(flag, value.as_deref(), allowed, &mut seen)?;
     }
     require(&seen, allowed.role)?;
-    check_tail(args.get(image_at..).unwrap_or_default(), allowed.role)
+    check_tail(
+        args.get(image_at..).unwrap_or_default(),
+        allowed.role,
+        allowed.network,
+    )
 }
 
 /// Number of tokens before the first `create` option:
@@ -640,18 +652,22 @@ fn require(seen: &Seen, role: Role) -> Result<(), ArgvError> {
     Ok(())
 }
 
-/// The image (digest-pinned) and the role's fixed command (AMENDMENTS-01 §2, §6.2).
-fn check_tail(tail: &[String], role: Role) -> Result<(), ArgvError> {
+/// The image (digest-pinned) and the role's fixed command (AMENDMENTS-01 §2, §6.2): for the
+/// workspace and the harness, equal token for token to [`entry_command`] for the role and the
+/// network mode (no prefix, no pattern); for inference, [`llama_ok`].
+fn check_tail(tail: &[String], role: Role, network: NetworkMode) -> Result<(), ArgvError> {
     let Some((image, cmd)) = tail.split_first() else {
         return forbid("no image");
     };
     ImageRef::parse(image)
         .map_err(|_| ArgvError::Forbidden("image must be pinned by digest".into()))?;
     let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    // By role first: a relay role with no relay command is refused, never checked as inference.
     let ok = match role {
-        Role::Workspace => cmd == [ENTRY, "--idle"],
-        Role::Harness => cmd == [ENTRY],
         Role::Inference => llama_ok(&cmd),
+        Role::Workspace | Role::Harness => {
+            entry_command(role, network).is_some_and(|fixed| cmd == fixed)
+        }
     };
     if ok {
         Ok(())

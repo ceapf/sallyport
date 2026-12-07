@@ -14,11 +14,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::container::{Lx, SHIM_LOG, exec, net_image, rt};
+use common::container::{Lx, exec, listening, net_image, replaceable_relay_image, rt};
 use common::egress::{client_hello, printf_octal, public};
 use sallyd::egress::addr::Net;
 use sallyd::egress::server::ESTABLISHED;
-use sallyd::sandbox::{Running, WorkspaceRequest};
+use sallyd::sandbox::{ImageRef, Running, WorkspaceRequest};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -28,16 +28,21 @@ const NET: &str = "network:\n  mode: proxy\n  allow:\n    - host: \"*.mock.test\
 
 /// Launches a proxy-mode session on the net image and waits for the shim's readiness line.
 async fn session(lx: &Lx, net: &str, tag: &str) -> Running {
+    session_on(lx, net, tag, net_image()).await
+}
+
+/// As [`session`], on `image`.
+async fn session_on(lx: &Lx, net: &str, tag: &str, image: ImageRef) -> Running {
     let v = lx.f.load(net);
     let req = WorkspaceRequest {
         paths: lx.paths(tag),
         manifest: Arc::new(v),
-        default_image: Some(net_image()),
+        default_image: Some(image),
         crash: sallyd::daemon::crash::CrashReporter::channel().0,
     };
     let r = lx.launcher.launch_workspace(req).await.expect("launch");
     for _ in 0..100 {
-        let (_, log) = exec(&r, &format!("cat {SHIM_LOG} 2>/dev/null")).await;
+        let (_, log) = exec(&r, &listening(3128)).await;
         if log.contains("sally-shim: listening on 127.0.0.1:3128") {
             return r;
         }
@@ -887,7 +892,9 @@ fn rss_kib() -> u64 {
 fn rt_net_10_replacing_the_shim_gains_nothing() {
     rt().block_on(async {
         let lx = Lx::new();
-        let r = session(&lx, NET, "n10").await;
+        // The relay is the entry, so killing it ends the session (relay-lost, tests/session.rs).
+        // This image runs it as a child instead, standing in for sandbox code that replaced it.
+        let r = session_on(&lx, NET, "n10", replaceable_relay_image()).await;
         lx.egress.resolver.set("a.mock.test", vec![vec![public(1)]]);
         // Kill the shim and listen on its port: the sandbox can, but its own proxy has no way out.
         let (code, out) = exec(

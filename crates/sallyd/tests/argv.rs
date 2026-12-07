@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use proptest::prelude::*;
-use sally_core::manifest::{ByteSize, Cpus};
+use sally_core::manifest::{ByteSize, Cpus, NetworkMode};
 use sallyd::sandbox::{
     Allowed, ArgvError, Grant, ImageRef, InferenceSpec, Installation, Role, SessionId, Source,
     VerifiedModel, check_argv, harness_argv, harness_build, inference_argv, inference_build,
@@ -126,7 +126,7 @@ fn the_intent_records_exactly_what_the_argv_asks_for() {
         (i.memory, i.hostname.as_deref()),
         (Some(3 << 30), Some("sandbox"))
     );
-    assert_eq!(i.command, ["/opt/sallyport/entry", "--idle"]);
+    assert_eq!(i.command, ["/opt/sallyport/sally-shim", "idle"]);
     assert_eq!(i.image, ws_image().as_str());
     assert!(!i.gpu);
     assert_eq!(i.timeout, Some(BACKSTOP));
@@ -961,6 +961,9 @@ fn allowed(f: &Fx, role: Role, project: Grant) -> Allowed {
     };
     Allowed {
         role,
+        // The fixture's manifests leave the network out (mode none); a test of a proxy
+        // manifest sets its own.
+        network: NetworkMode::None,
         runtime: f.common.runtime.path().to_owned(),
         hooks_dir: f.common.hooks_dir.clone(),
         mounts_file: f.common.mounts_file.clone(),
@@ -1924,26 +1927,159 @@ fn checker_holds_the_backstop_to_the_manifest_timeout() {
     assert_forbidden(&with_t, &ia_some, "inference with both");
 }
 
+/// The workspace's and the harness's command after the image is the relay's, equal token for
+/// token to what the role and the manifest's network mode give (no prefix, no pattern): each
+/// command one token away is refused, and so is the old entry. Control: each builder's own argv
+/// passes under its policy.
+#[test]
+fn checker_compares_the_relays_command_token_for_token() {
+    const SHIM: &str = "/opt/sallyport/sally-shim";
+    const NET: &str = "127.0.0.1:3128=/run/sallyport/net.sock";
+    const LLM: &str = "127.0.0.1:8080=/run/sallyport/llm.sock";
+    const HARNESS: &str = "/opt/sallyport/harness";
+    let f = Fx::new();
+    let refused = |a: &[String], image: &str, allowed: &Allowed, tails: &[&[&str]], what: &str| {
+        let at = a.iter().position(|x| x == image).unwrap();
+        for tail in tails {
+            let mut b = a[..=at].to_vec();
+            b.extend(tail.iter().map(|s| (*s).to_owned()));
+            assert_forbidden(&b, allowed, &format!("{what}: {tail:?}"));
+        }
+    };
+    let ws = ws_image();
+
+    // Workspace, mode none: the relay idles with no listener.
+    let (none, na) = base(&f);
+    check_argv(&none, &na).unwrap();
+    let none_tails: [&[&str]; 7] = [
+        &["/opt/sallyport/entry", "--idle"],
+        &[SHIM, "idle", "--listen", NET],
+        &[SHIM, "idle", "--max-connections", "16"],
+        &[SHIM, "run", "--", HARNESS],
+        &[SHIM, "--stdio", "/run/sallyport/net.sock"],
+        &[SHIM],
+        &["/opt/sallyport/sally-shim/", "idle"],
+    ];
+    refused(&none, ws.as_str(), &na, &none_tails, "mode none");
+
+    // Workspace, mode proxy: the one proxy listener.
+    let v = f.load("network:\n  mode: proxy\n  allow:\n    - host: api.github.com\n");
+    let proxy = workspace_argv(&f.common, &f.paths, &v, &f.scan(&v), Some(&ws)).unwrap();
+    let pa = Allowed {
+        network: NetworkMode::Proxy,
+        ..na.clone()
+    };
+    check_argv(&proxy, &pa).unwrap();
+    assert_forbidden(&proxy, &na, "the proxy listener under mode none");
+    let proxy_tails: [&[&str]; 7] = [
+        &[SHIM, "idle"],
+        &[
+            SHIM,
+            "idle",
+            "--listen",
+            "127.0.0.1:3129=/run/sallyport/net.sock",
+        ],
+        &[
+            SHIM,
+            "idle",
+            "--listen",
+            "127.0.0.1:3128=/run/sallyport/llm.sock",
+        ],
+        &[SHIM, "idle", "--listen", NET, "--listen", LLM],
+        &[SHIM, "idle", "--listen", NET, "--max-connections", "16"],
+        &[SHIM, "--stdio", "/run/sallyport/net.sock"],
+        &["/opt/sallyport/entry", "--idle"],
+    ];
+    refused(&proxy, ws.as_str(), &pa, &proxy_tails, "mode proxy");
+
+    // Harness: the relay runs the harness command with the model listener, in either mode.
+    let hi = image("harness", D0);
+    let h = harness_argv(&f.common, &f.paths, &f.load(""), &hi).unwrap();
+    let ha = Allowed {
+        role: Role::Harness,
+        sources: vec![Source {
+            path: f.paths.harness_sockets(),
+            guest: "/run/sallyport".into(),
+            grant: Grant::Ro,
+        }],
+        scratch: None,
+        ..na.clone()
+    };
+    check_argv(&h, &ha).unwrap();
+    let hp = Allowed {
+        network: NetworkMode::Proxy,
+        ..ha.clone()
+    };
+    check_argv(&h, &hp).unwrap();
+    let harness_tails: [&[&str]; 8] = [
+        &["/opt/sallyport/entry"],
+        &[SHIM, "run", "--listen", LLM, "--", HARNESS, "x"],
+        &[SHIM, "run", "--listen", LLM, "--listen", NET, "--", HARNESS],
+        &[
+            SHIM,
+            "run",
+            "--listen",
+            LLM,
+            "--max-connections",
+            "16",
+            "--",
+            HARNESS,
+        ],
+        &[SHIM, "run", "--", HARNESS],
+        &[SHIM, "run", "--listen", LLM, "--", "/bin/sh"],
+        &[SHIM, "idle", "--listen", LLM],
+        &[
+            SHIM,
+            "run",
+            "--listen",
+            "127.0.0.1:8081=/run/sallyport/llm.sock",
+            "--",
+            HARNESS,
+        ],
+    ];
+    refused(&h, hi.as_str(), &ha, &harness_tails, "harness");
+}
+
 #[test]
 fn checker_requires_each_roles_fixed_command_and_a_pinned_image() {
     let f = Fx::new();
     let (a, allowed) = base(&f);
     let n = a.len();
     let image_at = n - 3;
-    for tail in [
-        vec!["ghcr.io/x/y:latest", "/opt/sallyport/entry", "--idle"],
-        vec![
-            "dir:/x@sha256:0000000000000000000000000000000000000000000000000000000000000000",
-            "/opt/sallyport/entry",
-            "--idle",
-        ],
-        vec![a[image_at].as_str(), "/opt/sallyport/entry"],
-        vec![a[image_at].as_str(), "/bin/sh", "-c", "x"],
-        vec![a[image_at].as_str(), "/opt/sallyport/entry", "--idle", "x"],
-    ] {
+    let with_tail = |tail: &[&str]| {
         let mut b = a[..image_at].to_vec();
         b.extend(tail.iter().map(|s| (*s).to_owned()));
-        assert_forbidden(&b, &allowed, &format!("{tail:?}"));
+        b
+    };
+    // The right command behind an unpinned or transport-prefixed image: refused for the image.
+    for tail in [
+        ["ghcr.io/x/y:latest", "/opt/sallyport/sally-shim", "idle"],
+        [
+            "dir:/x@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "/opt/sallyport/sally-shim",
+            "idle",
+        ],
+    ] {
+        let what = format!("{tail:?}");
+        assert_forbidden_by(
+            &with_tail(&tail),
+            &allowed,
+            &what,
+            "image must be pinned by digest",
+        );
+    }
+    // A pinned image with another command.
+    for tail in [
+        vec![a[image_at].as_str(), "/opt/sallyport/entry", "--idle"],
+        vec![a[image_at].as_str(), "/bin/sh", "-c", "x"],
+        vec![
+            a[image_at].as_str(),
+            "/opt/sallyport/sally-shim",
+            "idle",
+            "x",
+        ],
+    ] {
+        assert_forbidden(&with_tail(&tail), &allowed, &format!("{tail:?}"));
     }
     // Inference: exactly the llama-server command, numbers aside.
     let spec = inference(&f, true, None);

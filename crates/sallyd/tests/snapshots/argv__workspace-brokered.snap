@@ -62,5 +62,5 @@ $ROOT/home/Documents/research:/workspace/r:ro,nosuid,nodev,bind
 -v
 $ROOT/run/sallyport/sessions/s-0001/workspace:/run/sallyport:ro,nosuid,nodev,bind
 ghcr.io/sallyport/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111
-/opt/sallyport/entry
---idle
+/opt/sallyport/sally-shim
+idle

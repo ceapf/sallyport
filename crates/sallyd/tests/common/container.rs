@@ -151,23 +151,35 @@ pub use super::locks::*;
 /// `name@digest` always resolves (CI saw "image not known" when parallel builds re-tagged one
 /// name). Each run owns its tags: `scripts/test-run.sh` untags only its own afterwards, and
 /// `--layers=false` leaves no untagged intermediate images.
-fn build(name: &str, entry: &str, shim: Option<&[u8]>) -> (String, String) {
-    build_with(name, entry, shim, "", None)
+fn build(name: &str, entry: Entry) -> (String, String) {
+    build_with(name, entry, "", None)
 }
+
+/// What an image carries at the relay's entry path, [`ENTRY_PATH`].
+#[derive(Clone, Copy, Hash)]
+enum Entry {
+    /// The real relay, as every shipped image does.
+    Relay,
+    /// A script instead: an image built for another contract, or one that runs the relay as a
+    /// child so that a test can kill it and carry on.
+    Script(&'static str),
+}
+
+/// The entry path of the workspace and harness containers (sallyd's argv builder names it).
+pub const ENTRY_PATH: &str = "/opt/sallyport/sally-shim";
+/// The harness command the relay runs as its child; in the test images, an idle stand-in.
+pub const HARNESS_PATH: &str = "/opt/sallyport/harness";
 
 /// As [`build`], with `extra` appended to the Containerfile and, when `format` is set, built in
 /// that image format instead of the default OCI one (both are part of the input key).
-fn build_with(
-    name: &str,
-    entry: &str,
-    shim: Option<&[u8]>,
-    extra: &str,
-    format: Option<&str>,
-) -> (String, String) {
+fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (String, String) {
     use std::hash::{Hash, Hasher};
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/redteam/probe/probe.c");
+    let shim = shim_binary();
     let mut h = std::hash::DefaultHasher::new();
     (BASE, entry, STAND_IN, std::fs::read(&src).unwrap(), shim).hash(&mut h);
+    // The paths the Containerfile puts things at, so a moved path builds a new image.
+    (SHIM, ENTRY_PATH, HARNESS_PATH, PROBE).hash(&mut h);
     if !extra.is_empty() {
         extra.hash(&mut h);
     }
@@ -194,22 +206,27 @@ fn build_with(
 /// The `llama-server` stand-in: it idles.
 const STAND_IN: &str = "#!/bin/sh\nexec sleep 2147483647\n";
 
-fn build_image(tag: &str, entry: &str, shim: Option<&[u8]>, extra: &str, format: Option<&str>) {
+/// Every image carries the relay at [`SHIM`] (for the tests' own `--stdio` use) and, unless
+/// `entry` says otherwise, at [`ENTRY_PATH`]; the idle stand-in at [`HARNESS_PATH`] and as
+/// `llama-server`; and the probe.
+fn build_image(tag: &str, entry: Entry, shim: &[u8], extra: &str, format: Option<&str>) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("test-image-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut file = format!(
-        "FROM {BASE}\nCOPY entry /opt/sallyport/entry\nCOPY llama-server \
-         /usr/local/bin/llama-server\nCOPY probe {PROBE}\n"
+        "FROM {BASE}\nCOPY sally-shim {SHIM}\nCOPY entry {ENTRY_PATH}\nCOPY harness \
+         {HARNESS_PATH}\nCOPY llama-server /usr/local/bin/llama-server\nCOPY probe {PROBE}\n"
     );
-    if let Some(bytes) = shim {
-        executable(&dir.join("sally-shim"), bytes);
-        file.push_str(&format!("COPY sally-shim {SHIM}\n"));
-    }
     file.push_str(extra);
     std::fs::write(dir.join("Containerfile"), file).unwrap();
-    executable(&dir.join("entry"), entry.as_bytes());
+    executable(&dir.join("sally-shim"), shim);
+    let entry_bytes = match entry {
+        Entry::Relay => shim,
+        Entry::Script(s) => s.as_bytes(),
+    };
+    executable(&dir.join("entry"), entry_bytes);
+    executable(&dir.join("harness"), STAND_IN.as_bytes());
     executable(&dir.join("llama-server"), STAND_IN.as_bytes());
     probe_binary(&dir.join("probe"));
     let mut args = vec![
@@ -234,8 +251,8 @@ fn build_image(tag: &str, entry: &str, shim: Option<&[u8]>, extra: &str, format:
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `localhost/sallyport-test@sha256:…`: the base image, an entry and a `llama-server` that both
-/// idle, and the probe.
+/// `localhost/sallyport-test@sha256:…`: the base image, the relay as the entry, a harness
+/// command and a `llama-server` that both idle, and the probe.
 pub fn test_image() -> ImageRef {
     ImageRef::parse(&test_image_built().1).unwrap()
 }
@@ -247,17 +264,33 @@ pub fn test_image_tag() -> &'static str {
 
 fn test_image_built() -> &'static (String, String) {
     static IMAGE: OnceLock<(String, String)> = OnceLock::new();
-    IMAGE.get_or_init(|| build("sallyport-test", "#!/bin/sh\nexec sleep 2147483647\n", None))
+    IMAGE.get_or_init(|| build("sallyport-test", Entry::Relay))
 }
 
-/// Where the net image keeps the shim.
+/// Where every test image keeps a second copy of the relay, for a test's own `--stdio` use.
 pub const SHIM: &str = "/usr/local/bin/sally-shim";
-/// Where the net image's entry sends the shim's stderr (its readiness line).
-pub const SHIM_LOG: &str = "/tmp/shim.log";
 
-/// The static shim, built as `make shim` builds the shipped one. A missing musl target or a
-/// failed build fails the test.
-fn shim_binary() -> Vec<u8> {
+/// A shell command for inside a container that prints the relay's old readiness line,
+/// `sally-shim: listening on 127.0.0.1:<port>`, once a socket listens on that loopback port
+/// (IPv4, by `/proc/net/tcp`), and nothing before. The relay is the container's entry, so its
+/// stderr is no longer in a file a test can read; the readiness checks keep their assertion.
+/// Any listener on that port satisfies it, not only the relay: it is a readiness wait, not
+/// proof that the relay started (the shim's own binary tests hold its real readiness line).
+pub fn listening(port: u16) -> String {
+    format!(
+        "grep -qs ': 0100007F:{port:04X} 00000000:0000 0A ' /proc/net/tcp && \
+         echo 'sally-shim: listening on 127.0.0.1:{port}'"
+    )
+}
+
+/// The static shim, built once per test process as `make shim` builds the shipped one. A
+/// missing musl target or a failed build fails the test.
+fn shim_binary() -> &'static [u8] {
+    static SHIM_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    SHIM_BYTES.get_or_init(shim_build)
+}
+
+fn shim_build() -> Vec<u8> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let target = "x86_64-unknown-linux-musl";
@@ -290,18 +323,27 @@ fn shim_binary() -> Vec<u8> {
     std::fs::read(dir.join(format!("{target}/release/sally-shim"))).unwrap()
 }
 
-/// `localhost/sallyport-test-net@sha256:…`: [`test_image`] plus the static shim, whose entry
-/// starts it with the normative argv (`--listen 127.0.0.1:3128=/run/sallyport/net.sock`, its
-/// stderr in [`SHIM_LOG`]) and then idles.
+/// The image of the proxy-mode tests. Every test image's entry is the relay, which sallyd's
+/// argv starts with the normative listener (`127.0.0.1:3128=/run/sallyport/net.sock`) in proxy
+/// mode, so this is [`test_image`]; [`listening`] tells when it is ready.
 pub fn net_image() -> ImageRef {
+    test_image()
+}
+
+/// As [`test_image`], but the entry path holds a script that starts the relay as its child with
+/// sallyd's arguments and then idles: killing the relay leaves the container running, so a test
+/// can stand in for code in the sandbox that replaces it (RT-NET-10). No shipped image does
+/// this; with the relay as the entry, killing it ends the session.
+#[allow(dead_code)] // Only the egress tests build one.
+pub fn replaceable_relay_image() -> ImageRef {
     static IMAGE: OnceLock<String> = OnceLock::new();
     let r = IMAGE.get_or_init(|| {
-        let entry = format!(
-            "#!/bin/sh\n{SHIM} --listen 127.0.0.1:3128=/run/sallyport/net.sock 2>{SHIM_LOG} &\n\
-             exec sleep 2147483647\n"
-        );
-        let shim = shim_binary();
-        build("sallyport-test-net", &entry, Some(&shim)).1
+        // The net tests' own image: `scripts/test-run.sh` untags this name with the run's others.
+        build(
+            "sallyport-test-net",
+            Entry::Script("#!/bin/sh\n/usr/local/bin/sally-shim \"$@\" &\nexec sleep 2147483647\n"),
+        )
+        .1
     });
     ImageRef::parse(r).unwrap()
 }
@@ -311,8 +353,13 @@ pub fn net_image() -> ImageRef {
 /// grace period (6c-1 Rust review M4).
 pub fn exiting_image() -> ImageRef {
     static IMAGE: OnceLock<String> = OnceLock::new();
-    let r =
-        IMAGE.get_or_init(|| build("sallyport-test-exit", "#!/nonexistent/sh\nexit 3\n", None).1);
+    let r = IMAGE.get_or_init(|| {
+        build(
+            "sallyport-test-exit",
+            Entry::Script("#!/nonexistent/sh\nexit 3\n"),
+        )
+        .1
+    });
     ImageRef::parse(r).unwrap()
 }
 
@@ -320,15 +367,14 @@ pub fn exiting_image() -> ImageRef {
 /// attacker chose). Same name, its own tag (the input key differs), so `scripts/test-run.sh`
 /// untags it with the run's other test images.
 pub fn image_with(extra: &str) -> ImageRef {
-    // The entry idles, as the stand-in does.
-    let (_, pinned) = build_with("sallyport-test", STAND_IN, None, extra, None);
+    let (_, pinned) = build_with("sallyport-test", Entry::Relay, extra, None);
     ImageRef::parse(&pinned).unwrap()
 }
 
 /// As [`image_with`], built in Docker format.
 #[allow(dead_code)] // Only the image-metadata and image build tests build one.
 pub fn docker_image_with(extra: &str) -> ImageRef {
-    let (_, pinned) = build_with("sallyport-test", STAND_IN, None, extra, Some("docker"));
+    let (_, pinned) = build_with("sallyport-test", Entry::Relay, extra, Some("docker"));
     ImageRef::parse(&pinned).unwrap()
 }
 
