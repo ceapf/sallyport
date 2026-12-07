@@ -5,13 +5,32 @@ use std::io::{Write, stderr, stdin, stdout};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use sally_shim::args::USAGE;
-use sally_shim::{Limiter, Mode, bind, logger, parse_args, serve, stdio};
+use sally_shim::{Limiter, Mode, bind, logger, parse_args, serve, stdio, watchdog};
+
+/// Longest wait for a last line on the way out: a stderr that stopped draining must not keep a
+/// relay that has to exit alive.
+const LAST_LINE_WAIT: Duration = Duration::from_secs(1);
 
 /// Writes a line to stderr, ignoring failure: `eprintln!` panics on a closed stderr.
 fn say(msg: &str) {
     let _ = writeln!(stderr(), "{msg}");
+}
+
+/// [`say`] on a thread of its own, waiting at most [`LAST_LINE_WAIT`] for it: for the line
+/// written just before the process exits, once the logger may hold stderr. A line that cannot
+/// be written in time (or whose thread cannot start) is lost; the exit is not.
+fn say_last(msg: String) {
+    let (done, written) = mpsc::channel();
+    let writer = thread::Builder::new().spawn(move || {
+        say(&msg);
+        let _ = done.send(());
+    });
+    if writer.is_ok() {
+        let _ = written.recv_timeout(LAST_LINE_WAIT);
+    }
 }
 
 fn main() -> ExitCode {
@@ -34,7 +53,7 @@ fn main() -> ExitCode {
     match run(mode) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            say(&format!("sally-shim: {e}"));
+            say_last(format!("sally-shim: {e}"));
             ExitCode::from(1)
         }
     }
@@ -55,6 +74,16 @@ fn run(mode: Mode) -> std::io::Result<()> {
             // The one logger thread, before readiness: from here on no accept loop or connection
             // writes to stderr itself. A logger that cannot start fails the start (exit 1).
             let log = logger(stderr())?;
+            let limiter = Limiter::new(max_connections, log);
+            // #313: a connect to the server's socket still pending past its bound means the
+            // relay can serve no one (see `CONNECT_BOUND`): one line saying why, then exit 1.
+            watchdog(&limiter, |waited| {
+                say_last(format!(
+                    "sally-shim: a connect to the server's socket is still pending after \
+                     {waited:.1?}; exiting"
+                ));
+                std::process::exit(1);
+            })?;
             // Readiness, part of the binary's contract (crate docs): one line per listener, only
             // after every bind succeeded, giving the bound address and never the socket path.
             for (listener, _) in &bound {
@@ -63,7 +92,6 @@ fn run(mode: Mode) -> std::io::Result<()> {
                     listener.local_addr()?
                 ));
             }
-            let limiter = Limiter::new(max_connections, log);
             let (tx, rx) = mpsc::channel();
             for (listener, socket) in bound {
                 let (tx, limiter) = (tx.clone(), limiter.clone());

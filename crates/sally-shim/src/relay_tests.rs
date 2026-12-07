@@ -525,19 +525,20 @@ fn diagnostics_are_rate_limited() {
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["sally-shim: third"]);
 }
 
-/// Threads of a relay process besides its connections: `main` and the logger.
-const FIXED_THREADS: usize = 2;
+/// Threads of a relay process besides its connections: `main`, the logger and the watchdog.
+const FIXED_THREADS: usize = 3;
 
 #[test]
 fn the_default_budget_fits_half_the_harness_pids_limit() {
     use crate::args::{MAX_CONNECTIONS_LIMIT, MAX_LISTENERS};
     assert_eq!(MAX_CONNECTIONS, 16);
     assert_eq!(MAX_CONNECTIONS_LIMIT, 1024);
-    // Two threads per live connection, one accept loop per listener, plus main and the logger.
+    // Two threads per live connection, one accept loop per listener, plus main, the logger and
+    // the watchdog.
     let threads =
         |connections: usize, listeners: usize| 2 * connections + listeners + FIXED_THREADS;
     // The harness's fixed pids limit is 128.
-    assert_eq!(threads(MAX_CONNECTIONS, MAX_LISTENERS), 38);
+    assert_eq!(threads(MAX_CONNECTIONS, MAX_LISTENERS), 39);
     assert!(threads(MAX_CONNECTIONS, MAX_LISTENERS) <= 128 / 2);
     // The smallest budget, with one listener, fits half the smallest workspace limit (16), so a
     // fitting value exists for every allowed `runtime.pids`.
@@ -554,12 +555,20 @@ fn a_full_log_queue_drops_the_line_and_returns_at_once() {
     // Nobody drains `rx`, as when the logger is stuck writing to a full stderr.
     let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
     let lim = Limiter::new(1, tx);
-    let started = Instant::now();
-    for n in 0..=LOG_QUEUE {
-        *lim.last_log.lock().unwrap() = None;
-        lim.note(&format!("line {n}"));
-    }
-    assert!(started.elapsed() < Duration::from_secs(1), "a note waited");
+    // On a thread, so a note that waits fails the test instead of hanging it.
+    let (done_tx, done) = mpsc::channel();
+    let noter = Arc::clone(&lim);
+    thread::spawn(move || {
+        for n in 0..=LOG_QUEUE {
+            *noter.last_log.lock().unwrap() = None;
+            noter.note(&format!("line {n}"));
+        }
+        let _ = done_tx.send(());
+    });
+    assert!(
+        done.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "a note waited"
+    );
     let held: Vec<String> = rx.try_iter().collect();
     let want: Vec<String> = (0..LOG_QUEUE)
         .map(|n| format!("sally-shim: line {n}"))
@@ -626,8 +635,155 @@ fn the_logger_thread_writes_what_it_is_sent() {
     let tx = logger(seen.clone()).unwrap();
     tx.send("hello".to_owned()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while seen.0.lock().unwrap().is_empty() && Instant::now() < deadline {
+    // `writeln!` may write the line and its newline in two calls: wait for the newline.
+    while !seen.0.lock().unwrap().ends_with(b"\n") && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(seen.0.lock().unwrap().as_slice(), b"hello\n");
+}
+
+/// A Unix listener whose queue is full and never drained, at a scratch path: a connect to it
+/// waits. The filler's blocked connect fails, and its thread ends, once `listener` drops.
+struct FullQueue {
+    dir: std::path::PathBuf,
+    listener: Option<std::os::unix::net::UnixListener>,
+    filler: Option<thread::JoinHandle<Vec<UnixStream>>>,
+}
+
+impl FullQueue {
+    fn at(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("shu{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("u.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&queued);
+        let filler = thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok(s) = UnixStream::connect(&path) {
+                held.push(s);
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            held
+        });
+        let (mut last, mut still) = (usize::MAX, 0);
+        while still < 3 {
+            thread::sleep(Duration::from_millis(200));
+            let now = queued.load(Ordering::SeqCst);
+            still = if now == last { still + 1 } else { 0 };
+            last = now;
+        }
+        Self {
+            dir,
+            listener: Some(listener),
+            filler: Some(filler),
+        }
+    }
+    fn sock(&self) -> std::path::PathBuf {
+        self.dir.join("u.sock")
+    }
+}
+
+impl Drop for FullQueue {
+    fn drop(&mut self) {
+        drop(self.listener.take());
+        if let Some(f) = self.filler.take() {
+            let _ = f.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn the_connect_bound_is_five_seconds_unless_a_test_sets_it() {
+    assert_eq!(CONNECT_BOUND, Duration::from_secs(5));
+    assert_eq!(Limiter::new(1, quiet()).connect_bound, CONNECT_BOUND);
+    assert_eq!(
+        Limiter::with_linger(1, LINGER, quiet()).connect_bound,
+        CONNECT_BOUND
+    );
+    let short = Duration::from_millis(7);
+    assert_eq!(
+        Limiter::with_bounds(1, LINGER, short, quiet()).connect_bound,
+        short
+    );
+}
+
+#[test]
+fn a_connect_is_pending_only_while_it_waits() {
+    let lim = Limiter::with_bounds(1, LINGER, Duration::ZERO, quiet());
+    assert_eq!(lim.stalled(Instant::now()), None, "nothing pending");
+    // A connect that ends, failed or made, leaves nothing pending behind.
+    let missing = std::env::temp_dir().join(format!("shu{}-none/u.sock", std::process::id()));
+    assert!(lim.connect(&missing).is_err());
+    let s = std::env::temp_dir().join(format!("shu{}-ok", std::process::id()));
+    let _ = std::fs::remove_dir_all(&s);
+    std::fs::create_dir_all(&s).unwrap();
+    let _l = std::os::unix::net::UnixListener::bind(s.join("u.sock")).unwrap();
+    assert!(lim.connect(&s.join("u.sock")).is_ok());
+    assert!(lim.pending.lock().unwrap().is_empty());
+    assert_eq!(lim.stalled(Instant::now()), None);
+    let _ = std::fs::remove_dir_all(&s);
+}
+
+#[test]
+fn a_pending_connect_is_stalled_from_its_bound_on() {
+    let bound = Duration::from_secs(5);
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let began = Instant::now();
+    lim.pending.lock().unwrap().insert(0, began);
+    lim.pending.lock().unwrap().insert(1, began + bound);
+    let just_under = began + bound - Duration::from_millis(1);
+    assert_eq!(lim.stalled(just_under), None, "under the bound");
+    assert_eq!(lim.stalled(began + bound), Some(bound), "at the bound");
+    // The oldest connect counts, whatever its number.
+    lim.pending.lock().unwrap().insert(2, began - bound);
+    assert_eq!(lim.stalled(began), Some(bound));
+}
+
+#[test]
+fn the_watchdog_calls_on_stall_for_a_connect_to_a_full_queue() {
+    let q = FullQueue::at("wdog");
+    let bound = Duration::from_millis(300);
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let (tx, stalled) = mpsc::channel();
+    watchdog(&lim, move |waited| {
+        let _ = tx.send(waited);
+    })
+    .unwrap();
+    let started = Instant::now();
+    let connecting = Arc::clone(&lim);
+    let sock = q.sock();
+    thread::spawn(move || connecting.connect(&sock));
+    let waited = stalled
+        .recv_timeout(bound + Duration::from_secs(2))
+        .expect("no stall reported");
+    assert!(waited >= bound, "{waited:?}");
+    assert!(started.elapsed() >= bound, "reported before the bound");
+}
+
+#[test]
+fn the_watchdog_stays_quiet_while_connects_succeed() {
+    let s = std::env::temp_dir().join(format!("shu{}-quiet", std::process::id()));
+    let _ = std::fs::remove_dir_all(&s);
+    std::fs::create_dir_all(&s).unwrap();
+    let path = s.join("u.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    thread::spawn(move || for _ in listener.incoming() {});
+    let lim = Limiter::with_bounds(1, LINGER, Duration::from_millis(50), quiet());
+    let (tx, stalled) = mpsc::channel();
+    watchdog(&lim, move |waited| {
+        let _ = tx.send(waited);
+    })
+    .unwrap();
+    for _ in 0..20 {
+        assert!(lim.connect(&path).is_ok());
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        stalled.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a stall reported with no connect waiting"
+    );
+    let _ = std::fs::remove_dir_all(&s);
 }

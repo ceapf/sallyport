@@ -54,6 +54,33 @@ pub fn uds_server(path: &Path, handler: fn(UnixStream)) -> Arc<AtomicUsize> {
     accepts
 }
 
+/// A Unix listener at `path` that never accepts, its queue filled by a thread, so a later
+/// connect to it waits for room. Returns once the filler's count has stood still; the filler's
+/// own blocked connect fails when the listener is dropped, and the thread then ends.
+pub fn full_backlog(path: &Path) -> (UnixListener, thread::JoinHandle<Vec<UnixStream>>) {
+    let listener = UnixListener::bind(path).unwrap();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&queued);
+    let path = path.to_owned();
+    let filler = thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok(s) = UnixStream::connect(&path) {
+            held.push(s);
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        held
+    });
+    let mut last = usize::MAX;
+    loop {
+        thread::sleep(Duration::from_millis(300));
+        let now = queued.load(Ordering::SeqCst);
+        if now == last {
+            return (listener, filler);
+        }
+        last = now;
+    }
+}
+
 pub fn echo(mut s: UnixStream) {
     let mut buf = [0u8; 4096];
     loop {

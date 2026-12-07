@@ -1,10 +1,11 @@
 //! The relay: fixed buffers, bounded connections, no interpretation of the bytes.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,9 +18,12 @@ use crate::args::{ListenSpec, is_listen_ip};
 /// peer stops the other side rather than growing memory.
 pub const BUF_BYTES: usize = 16 * 1024;
 /// Default cap on live connections across all listeners. Each costs two threads (its relay and
-/// its copy toward the server), and the process has one accept loop per listener, `main` and the
-/// logger besides: 2 × 16 + [`MAX_LISTENERS`](crate::args::MAX_LISTENERS) (4) + 2 = 38 threads,
-/// within half the harness's fixed `pids` limit of 128. A workspace's `runtime.pids` may be as
+/// its copy toward the server), and the process has one accept loop per listener, `main`, the
+/// logger and the watchdog besides: 2 × 16 + [`MAX_LISTENERS`](crate::args::MAX_LISTENERS) (4) +
+/// 3 = 39 threads, within half the harness's fixed `pids` limit of 128 (`HARNESS_PIDS` in
+/// `sallyd`'s `sandbox/argv.rs`). That is the steady state: a slot comes back just before its
+/// relay thread ends, so while finished ones exit the count can briefly reach 3 × 16 + 4 + 3 =
+/// 55, still within 64. A workspace's `runtime.pids` may be as
 /// low as 16, which this default does not fit: there the relay must be given a smaller
 /// `--max-connections`. TODO(#421): `sallyd` derives it from `runtime.pids` and
 /// `network.max_connections`.
@@ -50,6 +54,15 @@ const LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// Diagnostic lines the logger thread may hold unwritten; a line due while they are all
 /// waiting (stderr stopped draining) is dropped.
 pub const LOG_QUEUE: usize = 4;
+/// How long a connect to the server's socket may stay pending before the relay ends (#313).
+/// A connect to a Unix socket waits only while the listener's queue is full. The relay's own
+/// connections cannot fill it: at most [`MAX_CONNECTIONS_LIMIT`](crate::args::MAX_CONNECTIONS_LIMIT)
+/// (1 024) live at once, against a queue as long as the host's `somaxconn` (4 096 by default),
+/// which std's `listen` asks for. So a stalled connect means `sallyd` stopped accepting, or
+/// something else in the sandbox flooded the socket; either way the relay is of no more use.
+/// Tests shorten it through [`Limiter::with_bounds`]; nothing in the environment or the argv
+/// changes it.
+pub const CONNECT_BOUND: Duration = Duration::from_secs(5);
 
 /// Starts the one logger thread of a process: it writes each line sent on the returned channel
 /// to `out` (see [`write_lines`]). The channel holds at most [`LOG_QUEUE`] lines.
@@ -67,7 +80,7 @@ pub fn logger<W: Write + Send + 'static>(out: W) -> io::Result<SyncSender<String
 
 /// The logger's loop: writes each line received to `out` until every sender is gone. A failed
 /// write is ignored and the loop goes on: a closed stderr must not stop the shim.
-pub fn write_lines<W: Write>(lines: &Receiver<String>, mut out: W) {
+fn write_lines<W: Write>(lines: &Receiver<String>, mut out: W) {
     for line in lines {
         let _ = writeln!(out, "{line}");
     }
@@ -81,6 +94,10 @@ pub struct Limiter {
     linger: Duration,
     last_log: Mutex<Option<Instant>>,
     log: SyncSender<String>,
+    connect_bound: Duration,
+    /// When each connect to the server's socket still pending began, by its number.
+    pending: Mutex<BTreeMap<u64, Instant>>,
+    next_connect: AtomicU64,
 }
 
 impl Limiter {
@@ -91,16 +108,54 @@ impl Limiter {
         Self::with_linger(max, LINGER, log)
     }
 
-    /// A limiter with an explicit linger time, clamped to [`MAX_LINGER`].
+    /// A limiter with an explicit linger time, clamped to [`MAX_LINGER`], and the default
+    /// [`CONNECT_BOUND`].
     #[must_use]
     pub fn with_linger(max: usize, linger: Duration, log: SyncSender<String>) -> Arc<Self> {
+        Self::with_bounds(max, linger, CONNECT_BOUND, log)
+    }
+
+    /// A limiter with an explicit linger, clamped to [`MAX_LINGER`], and connect bound.
+    #[must_use]
+    pub fn with_bounds(
+        max: usize,
+        linger: Duration,
+        connect_bound: Duration,
+        log: SyncSender<String>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             live: AtomicUsize::new(0),
             max,
             linger: linger.min(MAX_LINGER),
             last_log: Mutex::new(None),
             log,
+            connect_bound,
+            pending: Mutex::new(BTreeMap::new()),
+            next_connect: AtomicU64::new(0),
         })
+    }
+
+    /// Connects to `socket`, recorded as pending meanwhile, so the [`watchdog`] sees a connect
+    /// that waits.
+    fn connect(&self, socket: &Path) -> io::Result<UnixStream> {
+        let id = self.next_connect.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(id, Instant::now());
+        }
+        let connected = UnixStream::connect(socket);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&id);
+        }
+        connected
+    }
+
+    /// How long the oldest pending connect has waited at `now`, once that is at least the
+    /// connect bound.
+    fn stalled(&self, now: Instant) -> Option<Duration> {
+        let pending = self.pending.lock().ok()?;
+        let began = pending.values().min()?;
+        let waited = now.saturating_duration_since(*began);
+        (waited >= self.connect_bound).then_some(waited)
     }
 
     /// Takes a slot, or `None` if the budget is spent. The slot is released on drop.
@@ -132,6 +187,34 @@ impl Limiter {
             let _ = self.log.try_send(format!("sally-shim: {msg}"));
         }
     }
+}
+
+/// Starts the one watchdog thread of a process (#313). Every fifth of the connect bound it
+/// looks at the connects to the server's socket still pending; once one has waited the bound,
+/// it calls `on_stall` with that wait and ends. The binary's `on_stall` writes one line saying
+/// why and exits non-zero: nothing is left behind, because the process is gone.
+///
+/// # Errors
+/// The thread could not be started.
+pub fn watchdog<F: FnOnce(Duration) + Send + 'static>(
+    limiter: &Arc<Limiter>,
+    on_stall: F,
+) -> io::Result<()> {
+    let lim = Arc::clone(limiter);
+    let tick = (lim.connect_bound / 5).max(Duration::from_millis(1));
+    thread::Builder::new()
+        .name("watchdog".into())
+        .stack_size(THREAD_STACK_BYTES)
+        .spawn(move || {
+            let waited = loop {
+                thread::sleep(tick);
+                if let Some(waited) = lim.stalled(Instant::now()) {
+                    break waited;
+                }
+            };
+            on_stall(waited);
+        })?;
+    Ok(())
 }
 
 /// A connection slot; releasing it is the drop.
@@ -290,7 +373,8 @@ fn relay_connection(
     tcp.write_wait(limiter.linger)?;
     // Its own Unix connection for every TCP connection. RT-NET-10 (shim clause):
     // rt_net_10_each_tcp_connection_gets_its_own_unix_connection_and_no_crosstalk.
-    let uds = UnixStream::connect(socket)?;
+    // A connect still pending past the limiter's bound ends the process (`watchdog`, #313).
+    let uds = limiter.connect(socket)?;
     let _ = tcp.set_nodelay(true);
     let (tcp, uds) = (Arc::new(tcp), Arc::new(uds));
     let (done_tx, done_rx) = mpsc::channel::<()>();

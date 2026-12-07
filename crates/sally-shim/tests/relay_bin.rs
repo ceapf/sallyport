@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,7 +12,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{PROMPT, Scratch, T, close_at_once, connect, echo, read_exact_vec, uds_server};
+use common::{
+    PROMPT, Scratch, T, close_at_once, connect, echo, full_backlog, read_exact_vec, uds_server,
+};
 
 // ---- the binary ---------------------------------------------------------------------------
 
@@ -247,6 +249,65 @@ fn soft_nofile(pid: u32) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+/// How long the relay lets a connect to the server's socket stay pending.
+const CONNECT_BOUND: Duration = Duration::from_secs(5);
+
+#[test]
+fn a_connect_still_pending_past_its_bound_ends_the_relay() {
+    // Control: with room in the queue, the same connection is relayed, and a relayed
+    // connection kept open past the bound does not end the relay.
+    let room = Scratch::new("stallctl");
+    uds_server(&room.sock(), echo);
+    let ctl_addr = private_loopback(9);
+    let mut cmd = shim_bin();
+    listen_args(&mut cmd, ctl_addr, &room.sock());
+    let mut ctl = BinShim::start(cmd, ctl_addr);
+    let mut relayed = connect(ctl_addr);
+    relayed.write_all(b"x").unwrap();
+    assert_eq!(read_exact_vec(&mut relayed, 1), b"x", "control: relayed");
+    // A socket whose queue is full and never drained.
+    let s = Scratch::new("stall");
+    let (listener, filler) = full_backlog(&s.sock());
+    let addr = private_loopback(10);
+    let mut cmd = shim_bin();
+    listen_args(&mut cmd, addr, &s.sock());
+    let mut shim = BinShim::start(cmd, addr);
+    let started = Instant::now();
+    let _waiting = connect(addr);
+    let deadline = started + CONNECT_BOUND + PROMPT;
+    let status = loop {
+        if let Some(status) = shim.child.0.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        ctl.child.0.try_wait().unwrap().is_none(),
+        "control: a relayed connection past the bound ended the relay"
+    );
+    relayed.write_all(b"y").unwrap();
+    assert_eq!(
+        read_exact_vec(&mut relayed, 1),
+        b"y",
+        "control: still relaying"
+    );
+    drop(listener);
+    filler.join().unwrap();
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "the relay still waits {:?} after its connect began",
+            started.elapsed()
+        )
+    });
+    assert!(!status.success(), "{status:?}");
+    shim.expect_line_where("the line saying why", |l| {
+        l.starts_with("sally-shim: ") && l.contains("still pending")
+    });
+}
+
 /// A diagnostic the shim writes when a descriptor could not be had. The strerror text varies by
 /// libc (glibc and musl differ), so only the prefix and the errno are fixed.
 fn is_emfile_note(line: &str) -> bool {
@@ -294,8 +355,9 @@ fn the_binary_backs_off_on_descriptor_exhaustion_and_serves_again() {
 }
 
 /// Fills the pipe behind `w` until a write blocks: one byte per write, so the last page fills
-/// too and even a short diagnostic line finds no room. Returns once the count has stood still
-/// for a while; the writing thread stays blocked until the read end goes away.
+/// too and even a short diagnostic line finds no room. Returns once at least a page is written
+/// and the count has stood still for three samples in a row (a starved filler is not a full
+/// pipe); the writing thread stays blocked until the read end goes away.
 fn fill_pipe(w: std::io::PipeWriter) -> thread::JoinHandle<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -307,11 +369,12 @@ fn fill_pipe(w: std::io::PipeWriter) -> thread::JoinHandle<()> {
             count.fetch_add(1, Ordering::SeqCst);
         }
     });
-    let mut last = usize::MAX;
+    let (mut last, mut still) = (usize::MAX, 0);
     loop {
-        thread::sleep(Duration::from_millis(300));
+        thread::sleep(Duration::from_millis(200));
         let now = written.load(Ordering::SeqCst);
-        if now == last {
+        still = if now == last { still + 1 } else { 0 };
+        if still >= 3 && now >= 4096 {
             return filler;
         }
         last = now;
@@ -322,7 +385,8 @@ fn fill_pipe(w: std::io::PipeWriter) -> thread::JoinHandle<()> {
 /// did not answer within `wait`.
 fn served(addr: SocketAddr, wait: Duration) -> bool {
     let mut c = connect(addr);
-    c.set_read_timeout(Some(wait)).unwrap();
+    c.set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+        .unwrap();
     let mut b = [0u8; 1];
     c.write_all(b"c").is_ok() && c.read_exact(&mut b).is_ok() && b == *b"c"
 }
@@ -358,9 +422,15 @@ fn a_stderr_that_stops_draining_does_not_stop_the_accept_loop() {
     let mut a = connect(addr);
     a.write_all(b"a").unwrap();
     assert_eq!(read_exact_vec(&mut a, 1), b"a", "the one slot serves");
-    // Over the limit: dropped, and a diagnostic line is due.
-    let b = connect(addr);
-    thread::sleep(Duration::from_millis(200));
+    // Over the limit: a diagnostic line is due, and the connection is closed only after the
+    // accept loop has offered it. So its close, seen promptly, shows the loop got past the line.
+    let mut b = connect(addr);
+    b.set_read_timeout(Some(PROMPT)).unwrap();
+    match b.read(&mut [0u8; 1]) {
+        Ok(0) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => {}
+        other => panic!("the connection over the limit was not closed: {other:?}"),
+    }
     drop((a, b));
     let deadline = Instant::now() + PROMPT;
     let mut ok = false;
@@ -381,7 +451,7 @@ fn a_stderr_that_stops_draining_does_not_stop_the_accept_loop() {
 /// Threads of process `pid` now.
 fn threads(pid: u32) -> usize {
     std::fs::read_dir(format!("/proc/{pid}/task"))
-        .unwrap()
+        .expect("the shim exited")
         .count()
 }
 
@@ -402,7 +472,7 @@ fn expect_threads(pid: u32, want: usize, what: &str) {
 }
 
 #[test]
-fn the_binary_costs_two_threads_per_connection_plus_one_per_listener_and_two() {
+fn the_binary_costs_two_threads_per_connection_plus_one_per_listener_and_three() {
     let s = Scratch::new("threads");
     uds_server(&s.sock(), echo);
     let addrs = [private_loopback(6), private_loopback(7)];
@@ -413,18 +483,19 @@ fn the_binary_costs_two_threads_per_connection_plus_one_per_listener_and_two() {
     let mut shim = BinShim::start(cmd, addrs[0]);
     shim.expect_line(&format!("sally-shim: listening on {}", addrs[1]));
     let pid = shim.child.0.id();
-    // main, the logger, and one accept loop per listener.
-    expect_threads(pid, addrs.len() + 2, "idle");
+    // main, the logger, the watchdog, and one accept loop per listener.
+    let fixed = addrs.len() + 3;
+    expect_threads(pid, fixed, "idle");
     let mut live = Vec::new();
     for k in 1..=3 {
         let mut c = connect(addrs[k % 2]);
         c.write_all(b"x").unwrap();
         assert_eq!(read_exact_vec(&mut c, 1), b"x");
         live.push(c);
-        expect_threads(pid, 2 * k + addrs.len() + 2, "with live connections");
+        expect_threads(pid, 2 * k + fixed, "with live connections");
     }
     drop(live);
-    expect_threads(pid, addrs.len() + 2, "after the connections closed");
+    expect_threads(pid, fixed, "after the connections closed");
 }
 
 /// Kills the child when dropped, so a failing test cannot leave a shim running.
