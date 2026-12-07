@@ -822,31 +822,40 @@ fn rt_aud_03_a_failed_starts_failed_stop_is_audited_once_while_the_container_is_
             (&["fail-rm-ws"][..], 1, true),
             (&["fail-unshare"][..], 1, false),
         ] {
+            // The present leg is the control: each of its messages starts `control:`.
+            let ctl = if there { "control: " } else { "" };
             {
                 let _flags = Flags::set(&dir, flags);
                 reg.start(Arc::new(x.f.validated(""))).await.unwrap_err();
             }
             let listed = reg.list();
-            assert_eq!(listed.len(), 1, "{flags:?}: {listed:?}");
+            assert_eq!(listed.len(), 1, "{ctl}{flags:?}: {listed:?}");
             let s = &listed[0];
-            assert_eq!(s.state, SessionState::StopFailed, "{flags:?}");
-            assert_eq!(exists(&s.container), there, "{flags:?}");
+            assert_eq!(s.state, SessionState::StopFailed, "{ctl}{flags:?}");
+            assert_eq!(exists(&s.container), there, "{ctl}{flags:?}");
             assert_eq!(
                 count(&x, "sandbox.stop_failed"),
                 entries,
-                "{flags:?}: {:?}",
+                "{ctl}{flags:?}: {:?}",
                 x.events.list()
             );
             let again = stop_with(&reg, &dir, &s.id, flags).await;
-            assert!(matches!(again, Some(StopOutcome::Failed(_))), "{again:?}");
+            assert!(
+                matches!(again, Some(StopOutcome::Failed(_))),
+                "{ctl}{flags:?}: {again:?}"
+            );
             assert_eq!(
                 count(&x, "sandbox.stop_failed"),
                 entries,
-                "{flags:?}: a later failed round writes none: {:?}",
+                "{ctl}{flags:?}: a later failed round writes none: {:?}",
                 x.events.list()
             );
             // The discard's round made attempts 1-3; the supervisor's count goes on from there.
-            assert_eq!(logged_attempts(&x, &s.id), [1, 2, 3, 4, 5, 6], "{flags:?}");
+            assert_eq!(
+                logged_attempts(&x, &s.id),
+                [1, 2, 3, 4, 5, 6],
+                "{ctl}{flags:?}"
+            );
             if !there {
                 // A third round whose probe answers neither way writes the stop's first entry,
                 // counting the discard's round and the supervisor's two: nine tries.
@@ -859,8 +868,11 @@ fn rt_aud_03_a_failed_starts_failed_stop_is_audited_once_while_the_container_is_
                 assert_eq!(entry["attempts"], 9, "three rounds of three tries: {entry}");
             }
             let outcome = reg.stop(&s.id, StopReason::Request).await;
-            assert!(matches!(outcome, Some(StopOutcome::Stopped)), "{outcome:?}");
-            assert!(!exists(&s.container));
+            assert!(
+                matches!(outcome, Some(StopOutcome::Stopped)),
+                "{ctl}{flags:?}: {outcome:?}"
+            );
+            assert!(!exists(&s.container), "{ctl}{flags:?}: still there");
         }
     });
 }
