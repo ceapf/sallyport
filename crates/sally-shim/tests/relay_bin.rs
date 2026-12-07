@@ -1,5 +1,5 @@
-//! The `sally-shim` binary: usage errors, stdio mode, listen mode and readiness, descriptor
-//! exhaustion.
+//! The `sally-shim` binary: usage errors (RT-NET-10's shim clause), stdio mode, listen mode and
+//! readiness, descriptor exhaustion, a stderr that stops draining, the thread count.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -21,7 +21,17 @@ fn shim_bin() -> Command {
 }
 
 #[test]
-fn the_binary_rejects_bad_usage_with_exit_code_2() {
+fn rt_net_10_the_binary_rejects_bad_usage_with_exit_code_2() {
+    // Control: the same binary with a good `--listen` prints its readiness line and stays up.
+    let s = Scratch::new("goodusage");
+    let addr = private_loopback(8);
+    let mut cmd = shim_bin();
+    listen_args(&mut cmd, addr, &s.sock());
+    let mut good = BinShim::start(cmd, addr);
+    assert!(
+        good.child.0.try_wait().unwrap().is_none(),
+        "control: a good --listen keeps the shim up"
+    );
     let bad: [&[&str]; 9] = [
         &[],
         &["--bogus"],

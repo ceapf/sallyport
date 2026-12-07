@@ -26,6 +26,7 @@ fn main() -> ExitCode {
     let mode = match parsed {
         Ok(m) => m,
         Err(e) => {
+            // RT-NET-10 (shim clause): rt_net_10_the_binary_rejects_bad_usage_with_exit_code_2.
             say(&format!("sally-shim: {e}\n{USAGE}"));
             return ExitCode::from(2);
         }

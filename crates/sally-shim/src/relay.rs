@@ -150,6 +150,7 @@ impl Drop for Slot {
 /// # Errors
 /// `InvalidInput` for an address outside 127/8; otherwise the bind error.
 pub fn bind(spec: &ListenSpec) -> io::Result<TcpListener> {
+    // RT-NET-10 (shim clause): rt_net_10_bind_refuses_anything_outside_ipv4_loopback.
     if !is_listen_ip(spec.addr.ip()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -287,6 +288,8 @@ fn relay_connection(
 ) -> io::Result<()> {
     // Before the connect, so a connection that cannot be bounded never reaches the server.
     tcp.write_wait(limiter.linger)?;
+    // Its own Unix connection for every TCP connection. RT-NET-10 (shim clause):
+    // rt_net_10_each_tcp_connection_gets_its_own_unix_connection_and_no_crosstalk.
     let uds = UnixStream::connect(socket)?;
     let _ = tcp.set_nodelay(true);
     let (tcp, uds) = (Arc::new(tcp), Arc::new(uds));

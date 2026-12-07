@@ -54,7 +54,9 @@ impl std::error::Error for ArgError {}
 
 /// Whether the shim may listen on `ip`: IPv4 loopback (127/8) only. IPv6, including
 /// `::1` and IPv4-mapped forms, is refused: the sandbox clients use `127.0.0.1`, and one
-/// address family is one less to reason about.
+/// address family is one less to reason about. RT-NET-10 (shim clause):
+/// `rt_net_10_bind_refuses_anything_outside_ipv4_loopback` and
+/// `rt_net_10_the_binary_rejects_bad_usage_with_exit_code_2`.
 #[must_use]
 pub fn is_listen_ip(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4.is_loopback())
