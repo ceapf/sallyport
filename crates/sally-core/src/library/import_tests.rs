@@ -34,14 +34,23 @@ fn a_valid_file_is_stored_by_digest_0444() {
     assert_eq!(std::fs::read(&source).unwrap(), bytes);
 }
 
+/// A valid file of more than 200,000 bytes: one F32 tensor of 50,000 elements, the file ending
+/// at it (trailing bytes are refused).
+fn big_gguf() -> Vec<u8> {
+    let bytes = Gguf::empty()
+        .kv_str("general.architecture", b"llama")
+        .tensor(Tensor::of("w", F32, &[50_000]))
+        .bytes();
+    assert!(bytes.len() > 200_000);
+    bytes
+}
+
 /// A file larger than one copy buffer arrives whole.
 #[test]
 fn a_file_over_one_buffer_is_copied_whole() {
     let root = TmpRoot::new("imp-big");
     let mut lib = Library::open(root.path(), 0).unwrap();
-    let mut g = Gguf::valid();
-    g.trailing = 200_000;
-    let bytes = g.bytes();
+    let bytes = big_gguf();
     let source = root.source("big.gguf", &bytes);
     let entry = lib.import_file(&source, None).unwrap();
     assert_eq!(entry.digest(), &sha(&bytes));
@@ -425,9 +434,7 @@ fn not_grown_refuses_a_byte_past_the_size() {
 #[test]
 fn copy_checked_stops_one_byte_past_the_size() {
     let root = TmpRoot::new("imp-bound");
-    let mut g = Gguf::valid();
-    g.trailing = 200_000;
-    let bytes = g.bytes();
+    let bytes = big_gguf();
     let len = u64::try_from(bytes.len()).unwrap();
     assert!(len > 2 * u64::try_from(COPY_BUFFER).unwrap());
     let source = root.source("m.gguf", &bytes);
@@ -464,9 +471,7 @@ fn copy_checked_stops_one_byte_past_the_size() {
 #[test]
 fn the_magic_check_reads_at_most_one_buffer() {
     let root = TmpRoot::new("imp-head");
-    let mut g = Gguf::valid();
-    g.trailing = 200_000;
-    let good = g.bytes();
+    let good = big_gguf();
     let mut bad = good.clone();
     bad[0] = b'X';
     let len = u64::try_from(good.len()).unwrap();

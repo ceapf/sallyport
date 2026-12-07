@@ -3,18 +3,22 @@
 //!
 //! The parser runs three times: with `file_len` equal to the input's length, shorter by the
 //! input's last byte, and longer by a thousand times it (a file that shrank or grew after its
-//! length was taken).
+//! length was taken). A grown file is refused unless the growth is exactly the last tensor's
+//! padding to the alignment, so the accepted-header invariants run mostly on the first two.
 //!
 //! Invariants:
 //! - never panics, on any input, for detect's name step, its magic step, or the parser;
 //! - an accepted header is within every limit: at most MAX_TENSORS tensors and MAX_KV entries,
 //!   at most MAX_RETAINED_TEXT_BYTES of kept file text, every tensor's data and the data end
-//!   within `file_len`;
+//!   within `file_len`, and `file_len` either the data end or that end rounded up to the
+//!   alignment (the two ends a file may have);
 //! - an accepted header's layout is llama.cpp's: the data section starts aligned (where the
 //!   header ends is not exposed, so that half is the unit tests'), the first tensor at offset 0,
 //!   each next at the previous end rounded up to the alignment;
 //! - no kept key, string or tensor name holds a NUL, and `split.count`, when present, is a u16
 //!   of 0 or 1;
+//! - `tokenizer.ggml.scores` and `tokenizer.ggml.token_type`, when present, are arrays exactly
+//!   as long as the `tokenizer.ggml.tokens` array;
 //! - every chat-template key (`tokenizer.chat_template` or `tokenizer.chat_template.<name>`)
 //!   holds a string, and there are at most 16 of them (a backstop: changing a template's type
 //!   id shifts every later field, so a one-byte edit of a seed rarely stays accepted; the unit
@@ -75,6 +79,15 @@ fn check_accepted(header: &GgufHeader, file_len: u64) {
     assert!(header.retained_text_bytes() <= MAX_RETAINED_TEXT_BYTES);
     assert_eq!(header.file_len(), file_len);
     assert!(header.data_end() <= file_len);
+    let padded_end = header
+        .data_end()
+        .checked_sub(header.data_start())
+        .and_then(|end| end.checked_next_multiple_of(u64::from(header.alignment())))
+        .and_then(|end| header.data_start().checked_add(end));
+    assert!(
+        file_len == header.data_end() || Some(file_len) == padded_end,
+        "the file ends at neither end of the last tensor"
+    );
     let mut templates = 0;
     for m in header.metadata() {
         let key = m.key().as_str();
@@ -101,6 +114,25 @@ fn check_accepted(header: &GgufHeader, file_len: u64) {
     }
     for t in header.tensors() {
         assert!(!t.name().as_str().contains('\0'));
+    }
+    let array_len = |key: &str| {
+        header
+            .metadata()
+            .iter()
+            .find(|m| m.key().as_str() == key)
+            .map(|m| match m.value() {
+                gguf::Value::Array(_, len) => Some(*len),
+                _ => None,
+            })
+    };
+    let tokens = array_len("tokenizer.ggml.tokens");
+    for key in ["tokenizer.ggml.scores", "tokenizer.ggml.token_type"] {
+        if let Some(len) = array_len(key) {
+            assert!(
+                len.is_some() && Some(len) == tokens,
+                "{key} not as long as the token list"
+            );
+        }
     }
     let align = u64::from(header.alignment());
     assert!(align.is_power_of_two() && align >= 8);

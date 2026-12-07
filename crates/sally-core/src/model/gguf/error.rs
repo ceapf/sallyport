@@ -75,9 +75,23 @@ pub enum GgufError {
     /// A chat template holding a NUL byte (the engine would read only the text before it).
     #[error("kv[{0}]: the chat template holds a NUL byte")]
     TemplateHasNul(u64),
+    /// A string value other than a chat template, or an element of a string array, holding a
+    /// NUL byte: the engine reads its strings as C strings, so it would see only the text
+    /// before the NUL.
+    #[error("kv[{0}]: a string holds a NUL byte")]
+    StringHasNul(u64),
     /// `split.count` other than a `u16` of 0 or 1: one shard of a multi-file model.
     #[error("kv[{0}]: split.count says this is part of a multi-file model; those are refused")]
     SplitFile(u64),
+    /// A key the engine reads with a typed getter, holding another type than that getter takes:
+    /// the engine would refuse it, or read a default in its place without a word.
+    #[error("kv[{0}]: \"{1}\" holds a type the engine does not read it as")]
+    WrongKeyType(u64, String),
+    /// `tokenizer.ggml.scores` or `tokenizer.ggml.token_type` not exactly as long as
+    /// `tokenizer.ggml.tokens`, or present without it: the engine indexes them together by
+    /// token id.
+    #[error("kv[{0}]: a token array is not as long as the token list")]
+    TokenArrayLength(u64),
     /// A chat-template key whose value is not a string: the engine would turn a scalar into
     /// template text and drop an array, so neither is the text checked here.
     #[error("kv[{0}]: the chat template is not a string")]
@@ -122,6 +136,10 @@ pub enum GgufError {
     /// The header is longer than [`super::MAX_HEADER_BYTES`].
     #[error("the GGUF header is over the size limit")]
     HeaderTooLarge,
+    /// Bytes after the last tensor's data, other than that end's padding to the alignment: the
+    /// file ends neither where the last tensor ends nor at that end rounded up.
+    #[error("the file holds {0} bytes past the end of the last tensor")]
+    TrailingBytes(u64),
     /// Reading the file failed.
     #[error("reading the file failed: {0}")]
     Io(io::ErrorKind),
@@ -149,7 +167,10 @@ impl GgufError {
             Self::TemplateCountLimit(_) => "template_count_limit",
             Self::BadAlignment(_) => "bad_alignment",
             Self::TemplateHasNul(_) => "template_has_nul",
+            Self::StringHasNul(_) => "string_has_nul",
             Self::SplitFile(_) => "split_file",
+            Self::WrongKeyType(..) => "wrong_key_type",
+            Self::TokenArrayLength(_) => "token_array_length",
             Self::TemplateNotString(_) => "template_not_string",
             Self::TensorNameTooLong(..) => "tensor_name_too_long",
             Self::BadTensorName(_) => "bad_tensor_name",
@@ -162,6 +183,7 @@ impl GgufError {
             Self::InvalidTensorType(..) => "invalid_tensor_type",
             Self::TensorOutOfBounds(_) => "tensor_out_of_bounds",
             Self::TensorNotContiguous(..) => "tensor_not_contiguous",
+            Self::TrailingBytes(_) => "trailing_bytes",
             Self::Truncated => "truncated",
             Self::HeaderTooLarge => "header_too_large",
             Self::Io(_) => "io_error",

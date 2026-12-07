@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use proptest::prelude::*;
 
 use super::build::{
-    ARRAY, F32, Gguf, I8, OneByte, Q4_0, STRING, Tensor, U8, U64, array, code, parse_bytes, s,
+    ARRAY, F32, Gguf, I8, ONE_BYTE_STRING, OneByte, Q4_0, STRING, Tensor, U8, U64, array,
+    array_head, chain, code, header_of, header_of_elements, parse_bytes, s, zeros,
 };
 use super::*;
 
@@ -195,56 +196,6 @@ fn tensor_count_is_reported_before_kv_count() {
     assert_eq!(code(file.parse()), "tensor_count_limit");
 }
 
-/// A stream of `parts`, one after another.
-fn chain(parts: Vec<Box<dyn Read>>) -> Box<dyn Read> {
-    parts
-        .into_iter()
-        .fold(Box::new(io::empty()), |acc, part| Box::new(acc.chain(part)))
-}
-
-/// Zeros, `len` of them, without holding them.
-fn zeros(len: u64) -> Box<dyn Read> {
-    Box::new(io::repeat(0).take(len))
-}
-
-/// The entry head of an array `key` of `len` elements of type `elem`; the elements follow.
-fn array_head(key: &[u8], elem: u32, len: u64) -> Box<dyn Read> {
-    let mut head = s(key);
-    head.extend_from_slice(&ARRAY.to_le_bytes());
-    head.extend_from_slice(&array(elem, len, &[]));
-    Box::new(io::Cursor::new(head))
-}
-
-/// The stream of a file whose header is exactly `total` bytes: two big arrays of 8-byte zero
-/// elements of type `wide` (`u64`, or `string`: empty strings), a `u8` array, then one I8 tensor
-/// of 8 elements. Returns the stream and the file length.
-fn header_of(total: u64, wide: u32, tail: Vec<Box<dyn Read>>) -> (Box<dyn Read>, u64) {
-    const ENTRY: u64 = 8 + 2 + 4 + 4 + 8;
-    let tensor = Gguf::empty().tensor(Tensor::of("w", I8, &[8]));
-    let full = tensor.header();
-    let info = full.len() as u64 - 24;
-    let tail_len = 3 * ENTRY;
-    let big = MAX_ARRAY_LEN * 8;
-    let rest = total - 24 - info - tail_len - big;
-    let small = rest % 8 + 8;
-    let medium = (rest - small) / 8;
-    assert!(medium <= MAX_ARRAY_LEN && small <= MAX_ARRAY_LEN);
-    let mut prefix = full[..16].to_vec();
-    prefix.extend_from_slice(&(3 + tail.len() as u64).to_le_bytes());
-    let mut parts: Vec<Box<dyn Read>> = vec![
-        Box::new(io::Cursor::new(prefix)),
-        array_head(b"a0", wide, MAX_ARRAY_LEN),
-        zeros(big),
-        array_head(b"a1", wide, medium),
-        zeros(medium * 8),
-        array_head(b"a2", U8, small),
-        zeros(small),
-    ];
-    parts.extend(tail);
-    parts.push(Box::new(io::Cursor::new(full[24..].to_vec())));
-    (chain(parts), total.next_multiple_of(32) + 8)
-}
-
 #[test]
 fn a_header_of_exactly_the_cap_is_accepted() {
     let (stream, file_len) = header_of(MAX_HEADER_BYTES, U64, Vec::new());
@@ -267,11 +218,45 @@ fn a_cap_sized_header_of_empty_strings_is_accepted() {
     );
 }
 
+/// About 7.4 million one-byte strings, each scanned for a NUL, within the cap.
+#[test]
+fn a_cap_sized_header_of_one_byte_strings_is_accepted() {
+    let (stream, file_len) =
+        header_of_elements(MAX_HEADER_BYTES, STRING, &ONE_BYTE_STRING, Vec::new());
+    let header = parse(stream, file_len).unwrap();
+    assert_eq!(header.data_start(), MAX_HEADER_BYTES.next_multiple_of(32));
+    assert_eq!(
+        header.metadata()[0].value(),
+        &Value::Array(ValueType::String, MAX_ARRAY_LEN)
+    );
+}
+
 #[test]
 fn a_header_one_byte_over_the_cap_is_too_large() {
     for wide in [U64, STRING] {
         let (stream, file_len) = header_of(MAX_HEADER_BYTES + 1, wide, Vec::new());
         assert_eq!(parse(stream, file_len), Err(GgufError::HeaderTooLarge));
+    }
+    let (stream, file_len) =
+        header_of_elements(MAX_HEADER_BYTES + 1, STRING, &ONE_BYTE_STRING, Vec::new());
+    assert_eq!(parse(stream, file_len), Err(GgufError::HeaderTooLarge));
+}
+
+#[test]
+fn repeated_elements_are_the_same_bytes_however_reads_are_cut() {
+    let whole: Vec<u8> = ONE_BYTE_STRING.repeat(5);
+    for cut in [1, 4, 9, 10, 64] {
+        let mut stream = super::build::repeated(&ONE_BYTE_STRING, 5);
+        let mut got = Vec::new();
+        let mut buf = vec![0; cut];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, whole, "reads of {cut}");
     }
 }
 

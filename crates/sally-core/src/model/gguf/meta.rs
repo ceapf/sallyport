@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::io::Read;
 
 use super::error::quote;
+use super::keys;
 use super::read::Reader;
 use super::{
     DEFAULT_ALIGNMENT, F32Bits, F64Bits, FileText, GgufError, KEPT_STRING_BYTES, MAX_ALIGNMENT,
@@ -54,6 +55,8 @@ pub(super) fn read<R: Read>(r: &mut Reader<R>, count: u64) -> Result<Meta, GgufE
             value,
         });
     }
+    // After every entry: a key may come before the architecture that names it.
+    keys::check(&entries)?;
     Ok(Meta { entries, alignment })
 }
 
@@ -155,12 +158,19 @@ fn read_string<R: Read>(r: &mut Reader<R>, i: u64, template: bool) -> Result<Val
         return Ok(Value::String(FileText(text)));
     }
     if len > KEPT_STRING_BYTES {
-        r.skip(len)?;
+        if r.scan_nul(len)? {
+            return Err(GgufError::StringHasNul(i));
+        }
         return Ok(Value::StringSummary(len));
     }
-    Ok(match String::from_utf8(r.bytes(len)?) {
-        Ok(text) if !text.contains('\0') => Value::String(FileText(text)),
-        _ => Value::StringSummary(len),
+    let bytes = r.bytes(len)?;
+    // On the raw bytes, before the UTF-8 decision: a NUL refuses whatever else the bytes are.
+    if bytes.contains(&0) {
+        return Err(GgufError::StringHasNul(i));
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => Value::String(FileText(text)),
+        Err(_) => Value::StringSummary(len),
     })
 }
 
@@ -176,7 +186,7 @@ const fn element_bytes(t: ValueType) -> Option<u64> {
 }
 
 /// An array: its type and length are kept; fixed-size elements are skipped unread, strings by
-/// their checked lengths.
+/// their checked lengths, each scanned in place for a NUL.
 fn read_array<R: Read>(r: &mut Reader<R>, i: u64) -> Result<Value, GgufError> {
     let elem = value_type(i, r.u32()?)?;
     let len = r.u64()?;
@@ -191,7 +201,9 @@ fn read_array<R: Read>(r: &mut Reader<R>, i: u64) -> Result<Value, GgufError> {
         None => {
             for _ in 0..len {
                 let n = string_len(r, i)?;
-                r.skip(n)?;
+                if r.scan_nul(n)? {
+                    return Err(GgufError::StringHasNul(i));
+                }
             }
         }
     }

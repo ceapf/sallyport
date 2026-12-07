@@ -7,18 +7,31 @@
 //! then against [`MAX_HEADER_BYTES`], then against the bytes the file has left, before anything
 //! is read or allocated for it. It then checks that every tensor's data lies inside the file and
 //! that the tensors are laid out back to back from the start of the data section, each at the
-//! previous one's end rounded up to the alignment (the layout llama.cpp requires).
+//! previous one's end rounded up to the alignment (the layout llama.cpp requires), and that the
+//! file ends where the last tensor ends or at that end rounded up to the alignment. The padding
+//! (before the data section, between tensors and after the last) is never read.
 //!
-//! What it keeps: every scalar; strings up to [`KEPT_STRING_BYTES`] that are UTF-8 without NUL;
+//! What it keeps: every scalar; strings up to [`KEPT_STRING_BYTES`] that are UTF-8;
 //! the chat templates whole (a string, UTF-8, no NUL, else refused: the engine reads them as C
 //! strings, turns a scalar into template text and drops an array);
-//! for longer strings and every array only the type and length. A `split.count` other than a
-//! `u16` of 0 or 1 is refused: it makes the engine open sibling files these checks never saw.
+//! for longer strings and every array only the type and length. No string may hold a NUL: the
+//! engine reads every string as a C string, so it would see only the text before it. Strings
+//! it does not keep, and every element of a string array, are scanned for one in place. A
+//! `split.count` other than a `u16` of 0 or 1 is refused: it makes the engine open sibling files
+//! these checks never saw.
+//! A key the engine reads with a typed getter must hold the type that getter takes (the table in
+//! `keys.rs`); keys it does not know pass. The token scores and token types must be exactly as
+//! long as the token list, and come only with one.
 //! Every string it keeps was chosen by the file's author: show it only through
 //! [`crate::text`]'s escapes.
+//!
+//! Red-team: RT-MDL-03 (`crates/sally-core/tests/rt_mdl_03.rs`) holds each refusal beside its
+//! accepted twin, the header cap from both sides, and the time and memory a parse may take;
+//! RT-MDL-10 the chat templates.
 #![deny(clippy::indexing_slicing)]
 
 pub(crate) mod error;
+mod keys;
 mod meta;
 mod read;
 mod tensors;
@@ -183,11 +196,11 @@ pub enum Value {
     F64(F64Bits),
     /// A kept string: UTF-8 without NUL.
     String(FileText),
-    /// A string not kept (longer than [`KEPT_STRING_BYTES`], not UTF-8, or holding a NUL): its
-    /// length only.
+    /// A string not kept (longer than [`KEPT_STRING_BYTES`], or not UTF-8): its length only. It
+    /// holds no NUL; one with a NUL is refused.
     StringSummary(u64),
     /// An array: its element type and length only; no element was kept or inspected beyond
-    /// the length of each string.
+    /// the length of each string and that no string holds a NUL.
     Array(ValueType, u64),
 }
 
@@ -297,8 +310,8 @@ impl GgufHeader {
         self.data_start
     }
 
-    /// Where the last tensor's data ends in the file.
-    // TODO(#183): decide whether bytes between here and file_len are refused.
+    /// Where the last tensor's data ends in the file. The file ends here or at this end rounded
+    /// up to the alignment; any other length was refused.
     #[must_use]
     pub const fn data_end(&self) -> u64 {
         self.data_end
@@ -341,8 +354,11 @@ impl GgufHeader {
 /// sought, and bytes the buffer read ahead past the header are never looked at.
 ///
 /// # Errors
-/// A [`GgufError`] naming the first check that failed, in file order, except that the layout
-/// checks the bounds of every tensor first and their contiguity second.
+/// A [`GgufError`] naming the first check that failed, in file order, with two exceptions. The
+/// value types of known keys, then the lengths of the token arrays, are checked in one pass after
+/// the last metadata entry is read and before the first tensor info, so any error reading the
+/// metadata comes first. The layout checks
+/// the bounds of every tensor first and their contiguity second.
 pub fn parse<R: Read>(reader: R, file_len: u64) -> Result<GgufHeader, GgufError> {
     let buffered = BufReader::with_capacity(READ_BUFFER, reader.take(MAX_HEADER_BYTES));
     let mut r = Reader::new(buffered, MAX_HEADER_BYTES, file_len);

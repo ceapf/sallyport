@@ -24,7 +24,13 @@ pub(crate) fn every_variant() -> Vec<(GgufError, &'static str)> {
         (GgufError::TemplateCountLimit(16), "template_count_limit"),
         (GgufError::BadAlignment(0), "bad_alignment"),
         (GgufError::TemplateHasNul(0), "template_has_nul"),
+        (GgufError::StringHasNul(0), "string_has_nul"),
         (GgufError::SplitFile(0), "split_file"),
+        (
+            GgufError::WrongKeyType(1, quote(b"llama.block_count")),
+            "wrong_key_type",
+        ),
+        (GgufError::TokenArrayLength(2), "token_array_length"),
         (GgufError::TemplateNotString(0), "template_not_string"),
         (GgufError::TensorNameTooLong(0, 64), "tensor_name_too_long"),
         (GgufError::BadTensorName(0), "bad_tensor_name"),
@@ -43,6 +49,7 @@ pub(crate) fn every_variant() -> Vec<(GgufError, &'static str)> {
             GgufError::TensorNotContiguous(1, 7),
             "tensor_not_contiguous",
         ),
+        (GgufError::TrailingBytes(1), "trailing_bytes"),
         (GgufError::Truncated, "truncated"),
         (GgufError::HeaderTooLarge, "header_too_large"),
         (GgufError::Io(std::io::ErrorKind::Other), "io_error"),
@@ -66,7 +73,7 @@ fn every_code_is_pinned_distinct_and_snake_case() {
             "{code}"
         );
     }
-    assert_eq!(seen.len(), 33);
+    assert_eq!(seen.len(), 37);
 }
 
 #[test]
