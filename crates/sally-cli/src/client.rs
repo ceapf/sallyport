@@ -186,7 +186,7 @@ impl Client {
     /// Sends `method` without waiting for its reply; the request's id.
     ///
     /// # Errors
-    /// [`Error::RequestTooLarge`] (nothing sent), [`Error::Io`].
+    /// [`Error::RequestTooLarge`] (nothing sent), [`Error::Closed`], [`Error::Io`].
     pub fn send(&mut self, method: &str, params: Value) -> Result<i64, Error> {
         let id = self.next;
         self.next = self.next.wrapping_add(1);
@@ -275,10 +275,14 @@ fn request(id: i64, method: &str, params: Value) -> Result<Vec<u8>, Error> {
     Ok(line)
 }
 
-/// Writes `frame` whole on `w`, holding `writing` (a poisoned lock still serializes).
-fn write_whole(w: &mut UnixStream, writing: &Mutex<()>, frame: &[u8]) -> std::io::Result<()> {
+/// Writes `frame` whole on `w`, holding `writing` (a poisoned lock still serializes). A broken
+/// pipe or a reset is [`Error::Closed`]: on a Unix socket either is the peer's close.
+fn write_whole(w: &mut UnixStream, writing: &Mutex<()>, frame: &[u8]) -> Result<(), Error> {
     let _held = writing.lock().unwrap_or_else(PoisonError::into_inner);
-    w.write_all(frame)
+    w.write_all(frame).map_err(|e| match e.kind() {
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => Error::Closed,
+        _ => e.into(),
+    })
 }
 
 /// A writer of requests on a [`Client`]'s connection, for another thread; the client's reader
@@ -294,7 +298,7 @@ impl Writer {
     /// Sends `method`; the request's id.
     ///
     /// # Errors
-    /// [`Error::RequestTooLarge`] (nothing sent), [`Error::Io`].
+    /// [`Error::RequestTooLarge`] (nothing sent), [`Error::Closed`], [`Error::Io`].
     pub fn send(&mut self, method: &str, params: Value) -> Result<i64, Error> {
         let id = self.next;
         self.next = self.next.wrapping_add(1);
@@ -375,11 +379,19 @@ fn read_frames<R: BufRead>(mut r: R, tx: &SyncSender<Frame>) {
 /// stream. Bytes past the cap are never buffered.
 ///
 /// # Errors
-/// [`Error::TooLarge`], or the read error.
+/// [`Error::TooLarge`]; [`Error::Closed`] for a reset, which on a Unix socket is the peer's
+/// close with bytes of ours still unread, reported after every byte it sent; or the read
+/// error.
 pub fn read_frame<R: BufRead>(r: &mut R, max: usize) -> Result<Option<Vec<u8>>, Error> {
     let mut line = Vec::new();
     loop {
-        let available = r.fill_buf()?;
+        let available = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                return Err(Error::Closed);
+            }
+            Err(e) => return Err(e.into()),
+        };
         if available.is_empty() {
             return if line.is_empty() {
                 Ok(None)
