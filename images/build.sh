@@ -2,7 +2,12 @@
 # images/build.sh [all|fetch|build|install]: the image build behind `make images` (all) and
 # `make images-install` (install). Run as a script, or sourced for its functions (the tests); every
 # seam is a function argument that main wires once, never a variable read from the environment
-# (env_state_dir, which main calls, is its one read of XDG_DATA_HOME and HOME).
+# (env_state_dir, which main calls, is its one read of XDG_DATA_HOME and HOME). The tools the
+# script runs itself (sha256sum, tar, stat, cp, mv, the context check's find, ...) are found on
+# the invoking shell's PATH, as make finds cargo, and the record names sha256sum and tar by the
+# path this shell found; the walk's find and getcap (inside `podman unshare`, under the helper's
+# environment) and the base check's python3 (under `env -i`) are absolute paths, since no shell
+# PATH reaches them.
 #
 # Every podman call runs through the build helper (crates/sallyd/examples/build_podman.rs):
 # sallyd's own hermetic podman setup, in a state directory of this checkout (never sallyd's),
@@ -29,22 +34,30 @@
 #          images/check-containerfile.sh on the context's Containerfile; builds it confined
 #          (build_context); then checks the image without running it: its config, its labels
 #          (exactly sallyport.contract, from images/contract), its environment (exactly the list
-#          in images/env, read strictly: no proxy and no certificate variable), and from outside
+#          in images/env, read strictly: no proxy, certificate or verification variable), and
+#          from outside
 #          under `podman unshare` no set-uid or set-gid entry (files and directories), no file
 #          capability, the entry (and in the harness image its command) in place, no mount left
 #          behind. Only when every image passes, and every host tool's version reads as one line,
 #          does it write images.lock and, beside it, the record images.fetched: each base by its
 #          pinned reference and image ID, each pinned file, every file of each context with the
 #          sha256 taken at use, the lock's lines, and each host tool by the path that ran and its
-#          version. The record holds host paths: never publish it unredacted.
+#          version. A developer machine's record holds host paths (its home, its user name):
+#          never publish one unredacted. A CI runner's holds the runner's paths only.
 # install  Copies a checked images.lock into sallyd's state directory (separate from build).
 #
 # Output: target/images/. No recursive delete here; fetch and the install unlink only their own
-# temporary file. Each context goes into a directory named by its key (its inputs' bytes and
-# modes, the pins, images/contract and build_context's own text, so a changed build flag never
-# reuses an older tag) and is reused only when identical; a differing one is refused by name.
-# Contexts and the helper's state accumulate under target/images; clear it by hand. Tags are
-# named by the same key and never moved or removed.
+# temporary file. A fetch or a build that starts first moves an earlier images.lock to
+# images.lock.previous (retire_lock: a rename, never a delete), so only a completed build leaves
+# images.lock, and a failed one leaves nothing for the install to copy. Each context goes into a
+# directory named by its key and is reused only when identical; a differing one is refused by
+# name. The key covers the context's inputs (bytes and modes), the pins, images/contract and
+# build_context's own text, so a changed build flag never reuses an older tag. It does not cover
+# the helper's generated containers.conf, its environment allowlist, podman or the runtime: a
+# tag of the same key is reused whatever those were when it was built, and the record's tool
+# lines name this run's tools even for a reused tag (#437). Contexts and the helper's state
+# accumulate under target/images; clear it by hand. Tags are named by the same key and never
+# moved or removed.
 
 IMAGES_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=images/lib.sh
@@ -68,9 +81,12 @@ INPUTS_DIR=image-inputs
 # The label each workspace and harness image carries, its value images/contract's number
 # (sally_core::image_contract::IMAGE_CONTRACT reads the same file).
 CONTRACT_LABEL=sallyport.contract
-# Parts of a variable name images/env may not hold, in any case: a proxy or certificate setting
-# in an image would steer the sandbox's traffic or its trust.
-ENV_FORBIDDEN=(PROXY CERT CA_BUNDLE CAINFO CAPATH CAFILE)
+# Parts of a variable name images/env may not hold, in any case: a proxy, certificate or
+# verification setting in an image would steer the sandbox's traffic or weaken its trust (TLS,
+# SSL and VERIFY catch the switches that turn certificate checks off, KEYLOG the one that writes
+# session keys out). The exact list in images/env is the allowlist; these parts stop such a name
+# riding in on a base bump.
+ENV_FORBIDDEN=(PROXY CERT CA_BUNDLE CAINFO CAPATH CAFILE TLS SSL VERIFY KEYLOG)
 # The most bytes images/env may hold, and the most a recorded tool version line may.
 ENV_MAX_BYTES=65536
 TOOL_LINE_MAX=200
@@ -124,11 +140,15 @@ if labels != {"sallyport.contract": sys.argv[4]}:
 print("equal")
 '
 
-# sha256 of one file, hex only.
+# sha256 of one file, hex only; fails, printing nothing, unless sha256sum gave 64 hex digits. Every
+# caller takes the hash into a variable and checks the status: two failed substitutions would
+# compare equal.
 _sha() {
   local s
   s="$(sha256sum -- "$1")" || return 1
-  printf '%s' "${s%% *}"
+  s="${s%% *}"
+  [[ "$s" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$s"
 }
 
 # _private_dir <dir>: a directory of this user, mode 0700, not a link.
@@ -218,7 +238,7 @@ read_env() (
     fi
     for f in "${ENV_FORBIDDEN[@]}"; do
       if [[ "${name^^}" == *"$f"* ]]; then
-        echo "images: env: $file:$n: '$name' is a proxy or certificate setting" >&2
+        echo "images: env: $file:$n: '$name' is a proxy, certificate or verification setting" >&2
         exit 1
       fi
     done
@@ -235,6 +255,16 @@ read_env() (
   fi
 )
 
+# retire_lock <out>: moves an earlier <out>/images.lock (or a link of that name) to
+# <out>/images.lock.previous, replacing an earlier one there; a rename, never a delete. The first
+# step of a fetch and of a build, so a run that fails leaves no images.lock for the install.
+retire_lock() {
+  local out="$1"
+  if [[ -e "$out/images.lock" || -L "$out/images.lock" ]]; then
+    mv -f -T -- "$out/images.lock" "$out/images.lock.previous" || return 1
+  fi
+}
+
 # fetch_inputs <pins> <out> <state dir> <helper> <curl> <max bytes> <timeout s>: pulls the bases
 # and downloads each pinned file into <state dir>/INPUTS_DIR, which it creates (0700, one level)
 # when absent; the state directory itself must exist.
@@ -242,6 +272,7 @@ fetch_inputs() (
   set -euo pipefail
   local pins="$1" out="$2" state="$3" helper="$4" curl="$5" max="$6" timeout="$7" i ref got
   local inputs="$state/$INPUTS_DIR"
+  retire_lock "$out" || exit 1
   read_pins "$pins" || exit 1
   _state_dir_ok "$state" || exit 1
   if [[ ! -e "$inputs" && ! -L "$inputs" ]]; then
@@ -320,7 +351,11 @@ context_at_use() (
     exit 1
   fi
   while read -r name mode file; do
-    if [[ "$(_sha "$ctx/$name")" != "$(_want_sha "$name" "$file")" ]]; then
+    got="$(_sha "$ctx/$name")" || exit 1
+    want="$(_want_sha "$name" "$file")" || exit 1
+    # A fetched file's copy is compared with its pin, never with its source: this is what catches
+    # an input swapped between assemble's hash and its copy.
+    if [[ "$got" != "$want" ]]; then
       echo "images: $img: $name in $ctx differs from its source or pin" >&2
       exit 1
     fi
@@ -336,22 +371,28 @@ context_at_use() (
 assemble() (
   set -euo pipefail
   local pins="$1" src="$2" img="$3" shim="$4" inputs="$5" out="$6" name mode file key=() k ctx tmp
+  local want got p c
   read_pins "$pins" || exit 1
   _inputs_ok "$inputs" || exit 1
   while read -r name mode file; do
-    if _pinned_sha "$name" >/dev/null; then
+    if want="$(_pinned_sha "$name")"; then
       _input_ok "$name" "$file" || exit 1
+      got="$(_sha "$file")" || exit 1
+      if [[ "$got" != "$want" ]]; then
+        echo "images: $img: $name differs from images/pins" >&2
+        exit 1
+      fi
     elif [[ ! -f "$file" || -L "$file" ]]; then
       echo "images: $img: $name: not a regular file ($file)" >&2
       exit 1
+    else
+      want="$(_sha "$file")" || exit 1
     fi
-    if [[ "$(_sha "$file")" != "$(_want_sha "$name" "$file")" ]]; then
-      echo "images: $img: $name differs from images/pins" >&2
-      exit 1
-    fi
-    key+=("$name $mode $(_want_sha "$name" "$file")") || exit 1
+    key+=("$name $mode $want")
   done < <(_sources "$src" "$img" "$shim" "$inputs")
-  k="$(printf '%s\n' "${key[@]}" "pins $(_sha "$pins")" "contract $(_sha "$src/contract")" \
+  p="$(_sha "$pins")" || exit 1
+  c="$(_sha "$src/contract")" || exit 1
+  k="$(printf '%s\n' "${key[@]}" "pins $p" "contract $c" \
     "build $(declare -f build_context | sha256sum)" | sha256sum)" || exit 1
   k="${k:0:16}"
   ctx="$out/context/$img-$k"
@@ -372,7 +413,7 @@ assemble() (
 # the ID, and BASE_CONFIG_PY prints `clean` for it (/usr/bin/python3 -I, cleared environment).
 base_config_ok() (
   set -euo pipefail
-  local file="$1" id="$2" size verdict
+  local file="$1" id="$2" size verdict got
   if [[ ! -f "$file" || -L "$file" ]]; then
     echo "images: base config $file: not a regular file" >&2
     exit 1
@@ -382,7 +423,8 @@ base_config_ok() (
     echo "images: base config $file: over $BASE_CONFIG_MAX_BYTES bytes" >&2
     exit 1
   fi
-  if [[ "$(_sha "$file")" != "$id" ]]; then
+  got="$(_sha "$file")" || exit 1
+  if [[ "$got" != "$id" ]]; then
     echo "images: base config $file: does not hash to its image ID $id" >&2
     exit 1
   fi
@@ -601,8 +643,9 @@ build_images() (
   local pins="$1" src="$2" out="$3" inputs="$4" helper="$5" mounts="$6" shim="$7" repo="$8"
   local prefix="$9"
   shift 9
-  local img line ctx key name tag digest lock=() rec=() i id contract mode file t
+  local img line ctx key name tag digest lock=() rec=() i id contract mode file t sha
   # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
+  retire_lock "$out" || exit 1
   read_pins "$pins" || exit 1
   contract="$(read_contract "$src/contract")" || exit 1
   read_env "$src/env" >/dev/null || exit 1
@@ -619,11 +662,14 @@ build_images() (
     read -r ctx key <<<"$line"
     context_at_use "$pins" "$src" "$img" "$shim" "$inputs" "$ctx" || exit 1
     while read -r name mode file; do
-      rec+=("context $img $name $(_sha "$ctx/$name")") || exit 1
+      sha="$(_sha "$ctx/$name")" || exit 1
+      rec+=("context $img $name $sha")
     done < <(_sources "$src" "$img" "$shim" "$inputs")
     bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" || exit 1
     name="${repo//\{\}/$img}"
     tag="$name:$prefix$key"
+    # TODO(#437): the key does not cover the helper's configuration, so a tag built under an
+    # older one is reused here.
     if ! "$helper" image exists "$tag"; then
       build_context "$helper" "$mounts" "$ctx" "$tag" "$contract" || exit 1
     fi
@@ -681,6 +727,10 @@ env_state_dir() {
 install_lock() (
   set -euo pipefail
   local lock="$1" dir="$2" line key seen=() tmp
+  if [[ ! -e "$lock" && ! -L "$lock" ]]; then
+    echo "images: no build has completed: $lock does not exist (run make images)" >&2
+    exit 1
+  fi
   if [[ ! -f "$lock" || -L "$lock" ]]; then
     echo "images: $lock: not a regular file" >&2
     exit 1

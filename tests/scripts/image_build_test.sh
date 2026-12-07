@@ -134,6 +134,21 @@ mv "$ctx" "$tmp/bad3"
 cp -a "$tmp/good" "$ctx" && rm "$ctx/sally-shim" && ln -s "$tmp/shim" "$ctx/sally-shim"
 refused "a link"
 mv "$ctx" "$tmp/bad4"
+# A fetched file changed inside the reused context only (its source still matches the pin).
+cp -a "$tmp/good" "$ctx" && printf 'wheeL' >"$ctx/w"
+refused "a fetched file changed in the reused context" "w in $ctx differs from its source or pin"
+mv "$ctx" "$tmp/bad5"
+# The input and its copy changed to the same bytes, as a swap between assemble's hash and its
+# copy would leave them: the copy is compared with its pin, not its source, so the context check
+# still refuses, naming the file.
+cp -a "$tmp/good" "$ctx" && printf 'wheeL' >"$ctx/w"
+printf 'wheeL' >"$inputs/w"
+rc=0
+err="$(context_at_use "$pins" "$src" img "$tmp/shim" "$inputs" "$ctx" 2>&1)" || rc=$?
+check "an input and its copy changed alike: refused ($err)" \
+  '[ "$rc" -ne 0 ] && [[ "$err" == *"w in $ctx differs from its source or pin"* ]]'
+printf 'wheel' >"$inputs/w"
+mv "$ctx" "$tmp/bad6"
 cp -a "$tmp/good" "$ctx"
 # Hash at use: one byte of a fetched file changed after the fetch: the build refuses, names the
 # input, and writes no lock.
@@ -163,7 +178,7 @@ printf '01\n' >"$src/contract"
 refused "a bad contract" "contract:"
 printf '1\n' >"$src/contract"
 printf 'HTTPS_PROXY=x\n' >"$src/env"
-refused "a proxy variable in the list" "proxy or certificate"
+refused "a proxy variable in the list" "proxy, certificate or verification"
 printf 'PATH=/bin\n' >"$src/env"
 
 # base_config_ok over config files, each named by its own hash unless a leg says otherwise.
@@ -299,6 +314,36 @@ ln -s "$d" "$tmp/link"
 check "a link to the state directory is refused" '! install_lock "$lock" "$tmp/link" 2>/dev/null'
 check "a missing state directory is refused and not made" \
   '! install_lock "$lock" "$tmp/none" 2>/dev/null && [ ! -e "$tmp/none" ]'
+rm "$lock"
+rc=0
+err="$(install_lock "$lock" "$d" 2>&1)" || rc=$?
+check "no completed build: the install refuses ($err)" \
+  '[ "$rc" -ne 0 ] && [[ "$err" == *"no build has completed"* ]]'
+check "no completed build: the installed lock is untouched" \
+  '[ "$(cat "$d/images.lock")" = "$good" ]'
+
+# A fetch or a build that starts first moves an earlier lock to images.lock.previous, so a run
+# that fails leaves no images.lock for the install.
+printf 'workspace=planted-1\n' >"$tmp/planted-1"
+cp "$tmp/planted-1" "$out/images.lock"
+printf '01\n' >"$src/contract"
+refused "a refused build after an earlier one" "contract:"
+check "the earlier lock is kept, byte for byte" \
+  'cmp -s "$tmp/planted-1" "$out/images.lock.previous"'
+printf 'workspace=planted-2\n' >"$tmp/planted-2"
+cp "$tmp/planted-2" "$out/images.lock"
+refused "a second refused build" "contract:"
+check "a second retire replaces images.lock.previous" \
+  'cmp -s "$tmp/planted-2" "$out/images.lock.previous"'
+printf '1\n' >"$src/contract"
+printf 'workspace=planted-3\n' >"$tmp/planted-3"
+cp "$tmp/planted-3" "$out/images.lock"
+rc=0
+err="$(fetch_inputs "$pins" "$out" "$tmp/no-state" "$tmp/helper" /bin/false 10 1 2>&1)" || rc=$?
+check "a refused fetch ($err)" '[ "$rc" -ne 0 ] && [[ "$err" == *"$tmp/no-state"* ]]'
+check "a refused fetch leaves no lock" '[ ! -e "$out/images.lock" ]'
+check "a refused fetch keeps the earlier lock, byte for byte" \
+  'cmp -s "$tmp/planted-3" "$out/images.lock.previous"'
 
 # read_contract: one decimal from 1 to 4294967295 without a leading zero, one newline, nothing
 # else (sally-core's image_contract::parse holds the same form).
@@ -352,13 +397,19 @@ check "env list: the entries in order, the comment out" \
   '[ "$envout" = "PATH=/bin
 LANG=C.UTF-8
 A_B=x=y" ]'
-for part in PROXY CERT CA_BUNDLE CAINFO CAPATH CAFILE; do
+for part in PROXY CERT CA_BUNDLE CAINFO CAPATH CAFILE TLS SSL VERIFY KEYLOG; do
   envlist refuse "$part in a name" "PATH=/bin\nX_${part}_Y=1\n"
   envlist refuse "${part,,} in a name" "PATH=/bin\nx_${part,,}=1\n"
 done
 envlist refuse "no_proxy" 'no_proxy=*\n'
 envlist refuse "SSL_CERT_FILE" 'SSL_CERT_FILE=/x\n'
 envlist refuse "REQUESTS_CA_BUNDLE" 'REQUESTS_CA_BUNDLE=/x\n'
+envlist refuse "NODE_TLS_REJECT_UNAUTHORIZED" 'NODE_TLS_REJECT_UNAUTHORIZED=0\n'
+envlist refuse "PYTHONHTTPSVERIFY" 'PYTHONHTTPSVERIFY=0\n'
+envlist refuse "GIT_SSL_NO_VERIFY" 'GIT_SSL_NO_VERIFY=1\n'
+envlist refuse "SSLKEYLOGFILE" 'SSLKEYLOGFILE=/x\n'
+envlist pass "the python base's five" \
+  'PATH=/x\nLANG=C.UTF-8\nGPG_KEY=A\nPYTHON_VERSION=3\nPYTHON_SHA256=b\n'
 envlist refuse "a name twice" 'PATH=/bin\nPATH=/bin\n'
 envlist refuse "no equals" 'PATH\n'
 envlist refuse "an empty name" '=x\n'

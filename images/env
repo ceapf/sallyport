@@ -1,6 +1,7 @@
 # The environment the workspace and harness images each declare, exactly, in this order
-# (images/build.sh read_env and check_image). No proxy and no certificate variable: the reader
-# refuses a name holding PROXY, CERT, CA_BUNDLE, CAINFO, CAPATH or CAFILE in any case. Today these
+# (images/build.sh read_env and check_image). No proxy, certificate or verification variable: the
+# reader refuses a name holding PROXY, CERT, CA_BUNDLE, CAINFO, CAPATH, CAFILE, TLS, SSL, VERIFY
+# or KEYLOG in any case. Today these
 # are the pinned python base's five, unchanged; a changed base that declares others fails the
 # build until this list names them.
 PATH=/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
