@@ -281,7 +281,7 @@ fn rt_net_05_only_the_request_target_decides_and_ip_literals_are_refused() {
     rt().block_on(async {
         let lx = Lx::new();
         let r = session(&lx, NET, "n05").await;
-        seams_see_an_allowed_connect(&lx, &r).await;
+        let first = seams_see_an_allowed_connect(&lx, &r).await;
         let one = Ipv4Addr::new(1, 1, 1, 1);
         let cases: Vec<(String, &str, &str)> = vec![
             (
@@ -310,13 +310,17 @@ fn rt_net_05_only_the_request_target_decides_and_ip_literals_are_refused() {
             assert_eq!(status(&got), *want, "{req}: {got}");
             assert!(!got.contains("evil"), "the reply echoes the target: {got}");
         }
+        // No lookup and no dial for any of them: the seams still hold only the first control's.
+        assert_eq!(lx.egress.resolver.lookups(), first.0, "authority confusion");
+        assert_eq!(lx.egress.dialer.dials(), first.1, "authority confusion");
         lx.stop(r).await;
         // The literals under `*`: nothing but the IP-literal check can refuse them here.
         let any = "network:\n  mode: proxy\n  acknowledge_unrestricted_egress: true\n  allow:\n    \
                    - host: \"*\"\n";
         let r = session(&lx, any, "n05any").await;
         // The control's own entries are `egress.allow`, never `egress.deny`, so the deny list
-        // below is the attacks' alone; the seams' totals are the two controls'.
+        // below is the attacks' alone; the seams' totals are the two controls' (the first
+        // session's held above, this control's own asserted inside the helper).
         let seen = seams_see_an_allowed_connect(&lx, &r).await;
         let literals = [
             format!("{one}:443"),
