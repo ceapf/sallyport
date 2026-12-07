@@ -344,8 +344,10 @@ fn rt_man_01_deep_nesting_is_refused() {
 
 // ---- RT-MAN-01: bounded memory -----------------------------------------------------------------
 
-/// This test's name, for its measuring children.
+/// The memory test's name, which its guard runs again.
 const MEMORY_TEST: &str = "rt_man_01_worst_case_batches_parse_in_bounded_memory";
+/// The memory test's child entry, which its measuring children run.
+const MEMORY_CHILD: &str = "peak_child_of_rt_man_01_memory";
 
 /// The most that parsing one batch may add to the peak resident memory of a child that built the
 /// same inputs and parsed nothing, in KiB: 16 MiB. Parsing any batch the parser reads adds 3 to
@@ -467,6 +469,20 @@ fn memory_child(spec: &str) {
     common::peak::report();
 }
 
+/// The measuring child of [`rt_man_01_worst_case_batches_parse_in_bounded_memory`], run with
+/// [`common::peak::CHILD`] set to its batch; otherwise nothing.
+///
+/// This is the child's entry point, not a test of anything: it passes at once in an ordinary
+/// run, and counts as no coverage. It is a `#[test]` only so the test harness builds it into this
+/// binary and `--exact` can select it. The test that spawns it is the one that asserts:
+/// `rt_man_01_worst_case_batches_parse_in_bounded_memory`.
+#[test]
+fn peak_child_of_rt_man_01_memory() {
+    if let Some(spec) = common::peak::batch() {
+        memory_child(&spec);
+    }
+}
+
 /// RT-MAN-01's memory clause: each worst-case batch is parsed in a child of its own, and its
 /// peak resident memory is compared with a control child that builds the same inputs and parses
 /// nothing; the difference stays under [`PARSE_PEAK_BOUND_KIB`]. Control of the measure, first:
@@ -474,19 +490,16 @@ fn memory_child(spec: &str) {
 /// nothing, so the measure sees what a child holds.
 #[test]
 fn rt_man_01_worst_case_batches_parse_in_bounded_memory() {
-    if let Some(spec) = common::peak::batch() {
-        return memory_child(&spec);
-    }
-    let empty = common::peak::measure(MEMORY_TEST, "empty:build");
-    let big = common::peak::measure(MEMORY_TEST, "oversized:build");
+    let empty = common::peak::measure(MEMORY_CHILD, "empty:build");
+    let big = common::peak::measure(MEMORY_CHILD, "oversized:build");
     let input_kib = u64::try_from(OVERSIZED / 1024).unwrap();
     assert!(
         big >= empty + input_kib,
         "control: the measure sees a 10 MiB input: {big} KiB, empty {empty} KiB"
     );
     for name in MEMORY_BATCHES {
-        let built = common::peak::measure(MEMORY_TEST, &format!("{name}:build"));
-        let parsed = common::peak::measure(MEMORY_TEST, &format!("{name}:parse"));
+        let built = common::peak::measure(MEMORY_CHILD, &format!("{name}:build"));
+        let parsed = common::peak::measure(MEMORY_CHILD, &format!("{name}:parse"));
         let added = parsed.saturating_sub(built);
         eprintln!("{name}: built {built} KiB, parsed {parsed} KiB, added {added} KiB");
         assert!(
@@ -502,6 +515,14 @@ fn rt_man_01_worst_case_batches_parse_in_bounded_memory() {
 #[test]
 fn the_memory_clause_still_measures_with_the_child_variable_preset() {
     common::peak::assert_preset_child_still_measures(MEMORY_TEST, "empty:build");
+}
+
+/// No `rt_` test can be made its own measuring child: the measure refuses the name before it
+/// starts anything.
+#[test]
+#[should_panic(expected = "never an rt_ test")]
+fn a_measuring_child_is_never_an_rt_test() {
+    common::peak::measure(MEMORY_TEST, "empty:build");
 }
 
 #[test]

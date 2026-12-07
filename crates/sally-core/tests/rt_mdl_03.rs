@@ -51,10 +51,14 @@ const RESERVED_BYTES: usize = 256 << 20;
 /// How far below its size a control may show, in KiB: two children's baselines differ by up to a
 /// few hundred KiB (the harness's own threads and buffers).
 const CONTROL_SLACK_KIB: u64 = 1024;
-/// This file's memory test over the corpus, which its children run again.
+/// This file's memory test over the corpus, which its guard runs again.
 const MEMORY_TEST: &str = "rt_mdl_03_each_case_parses_in_bounded_memory";
-/// This file's memory test over the cap-sized headers, which its children run again.
+/// Its child entry, which its measuring children run.
+const MEMORY_CHILD: &str = "peak_child_of_rt_mdl_03_corpus";
+/// This file's memory test over the cap-sized headers, which its guard runs again.
 const CAP_TEST: &str = "rt_mdl_03_cap_sized_string_headers_parse_in_bounded_memory";
+/// Its child entry, which its measuring children run.
+const CAP_CHILD: &str = "peak_child_of_rt_mdl_03_cap";
 
 /// Value type ids the writer has no name for.
 const U16_ID: u32 = 2;
@@ -505,6 +509,20 @@ fn memory_child(spec: &str) {
     common::peak::report();
 }
 
+/// The measuring child of [`rt_mdl_03_each_case_parses_in_bounded_memory`], run with
+/// [`common::peak::CHILD`] set to its batch; otherwise nothing.
+///
+/// This is the child's entry point, not a test of anything: it passes at once in an ordinary
+/// run, and counts as no coverage. It is a `#[test]` only so the test harness builds it into this
+/// binary and `--exact` can select it. The test that spawns it is the one that asserts:
+/// `rt_mdl_03_each_case_parses_in_bounded_memory`.
+#[test]
+fn peak_child_of_rt_mdl_03_corpus() {
+    if let Some(spec) = common::peak::batch() {
+        memory_child(&spec);
+    }
+}
+
 /// RT-MDL-03's memory clause: each case is parsed in a child of its own and its two peaks
 /// (resident memory, address space) compared with a child that builds the same corpus and parses
 /// nothing; each difference stays under [`PARSE_PEAK_BOUND_KIB`]. Controls of the meters, first:
@@ -512,12 +530,9 @@ fn memory_child(spec: &str) {
 /// writing none of it shows it on the address-space meter and not on the resident meter.
 #[test]
 fn rt_mdl_03_each_case_parses_in_bounded_memory() {
-    if let Some(spec) = common::peak::batch() {
-        return memory_child(&spec);
-    }
-    let built = controls(MEMORY_TEST);
+    let built = controls(MEMORY_CHILD);
     for (i, c) in cases().iter().enumerate() {
-        let parsed = measure_both(MEMORY_TEST, &i.to_string());
+        let parsed = measure_both(MEMORY_CHILD, &i.to_string());
         within_bound(c.name, built, parsed, PARSE_PEAK_BOUND_KIB);
     }
 }
@@ -578,6 +593,20 @@ fn cap_child(spec: &str) {
     common::peak::report();
 }
 
+/// The measuring child of [`rt_mdl_03_cap_sized_string_headers_parse_in_bounded_memory`], run
+/// with [`common::peak::CHILD`] set to its batch; otherwise nothing.
+///
+/// This is the child's entry point, not a test of anything: it passes at once in an ordinary
+/// run, and counts as no coverage. It is a `#[test]` only so the test harness builds it into this
+/// binary and `--exact` can select it. The test that spawns it is the one that asserts:
+/// `rt_mdl_03_cap_sized_string_headers_parse_in_bounded_memory`.
+#[test]
+fn peak_child_of_rt_mdl_03_cap() {
+    if let Some(spec) = common::peak::batch() {
+        cap_child(&spec);
+    }
+}
+
 /// RT-MDL-03 at the header cap: each cap-sized header of strings is parsed, streamed, in a child
 /// of its own, accepted with its first array whole, and its two peaks held to
 /// [`CAP_PEAK_BOUND_KIB`] over a child that builds the streams and parses nothing; the same two
@@ -588,12 +617,9 @@ fn cap_child(spec: &str) {
 // TODO(#434): a time bound at the header cap, and a control that trips the corpus's 100 ms.
 #[test]
 fn rt_mdl_03_cap_sized_string_headers_parse_in_bounded_memory() {
-    if let Some(spec) = common::peak::batch() {
-        return cap_child(&spec);
-    }
-    let built = controls(CAP_TEST);
+    let built = controls(CAP_CHILD);
     for (i, (name, _)) in cap_headers(MAX_HEADER_BYTES).iter().enumerate() {
-        let parsed = measure_both(CAP_TEST, &i.to_string());
+        let parsed = measure_both(CAP_CHILD, &i.to_string());
         within_bound(name, built, parsed, CAP_PEAK_BOUND_KIB);
     }
     for (name, (stream, file_len)) in cap_headers(MAX_HEADER_BYTES + 1) {

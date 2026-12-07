@@ -1,13 +1,16 @@
 //! Peak resident memory of work run in a child copy of the test binary: RT-MAN-01's and
 //! RT-MDL-03's memory clauses. No allocator, no dependency.
 //!
-//! A test calls [`measure`] with its own name and a batch name: the test binary runs again with
-//! only that test selected and [`CHILD`] set to the batch. In the child, [`batch`] returns the
-//! batch; the test does that batch's work and calls [`report`], which prints the child's peak
-//! resident memory (`VmHWM` in `/proc/self/status`), and [`measure`] returns it. Each batch gets a
-//! fresh process, so one batch's peak never hides another's. The peak includes the process's
-//! own baseline: compare it with a control child that does the same setup and leaves out only
-//! the work under test.
+//! A test calls [`measure`] with the name of its child entry and a batch name: the test binary
+//! runs again with only that entry selected and [`CHILD`] set to the batch. The entry is a
+//! `#[test]` of its own, never the `rt_` test that measures: in the child, [`batch`] returns the
+//! batch; the entry does that batch's work and calls [`report`], which prints the child's peak
+//! resident memory (`VmHWM` in `/proc/self/status`), and [`measure`] returns it. Without
+//! [`CHILD`] the entry returns at once. The `rt_` test never reads [`CHILD`], so a value its
+//! environment already holds cannot turn it into a child that asserts nothing; [`measure`]
+//! refuses an `rt_` name as the entry. Each batch gets a fresh process, so one batch's peak never
+//! hides another's. The peak includes the process's own baseline: compare it with a control child
+//! that does the same setup and leaves out only the work under test.
 //!
 //! [`measure_both`] runs the same child and returns a second meter beside the first: its peak
 //! address space (`VmPeak`), which also counts memory reserved and never written, that `VmHWM`
@@ -43,6 +46,12 @@ pub struct Peaks {
 /// in a debug build. A child still running then is killed and the test fails (mutation runs bound
 /// every wait). For those cap-sized batches this wait is the only time bound.
 pub const CHILD_WAIT: Duration = Duration::from_secs(15);
+
+/// The longest [`assert_preset_child_still_measures`] waits for a whole memory test, which runs
+/// one child per batch, each under [`CHILD_WAIT`]. Measured in a debug test build: RT-MAN-01's
+/// memory test about 0.3 s, RT-MDL-03's two about 3 s together, so this leaves room for a loaded
+/// or instrumented run. A guard that times out is looked into, not given a larger bound.
+pub const PARENT_WAIT: Duration = Duration::from_secs(60);
 
 /// How often a measure looks whether the child has ended.
 const POLL: Duration = Duration::from_millis(10);
@@ -83,11 +92,11 @@ pub fn report() {
     );
 }
 
-/// Runs the test `test` of this binary again as a child for `batch`, and returns the peak
-/// resident memory it reported, in KiB. Fails when the child fails, reports nothing, or is still
-/// running after [`CHILD_WAIT`] (it is killed first).
-pub fn measure(test: &str, batch: &str) -> u64 {
-    let child = run(test, batch, &[], &[]);
+/// Runs the child entry `entry` of this binary as a child for `batch`, and returns the peak
+/// resident memory it reported, in KiB. Fails when `entry` is an `rt_` test, or when the child
+/// fails, reports nothing, or is still running after [`CHILD_WAIT`] (it is killed first).
+pub fn measure(entry: &str, batch: &str) -> u64 {
+    let child = run(child_entry(entry), batch, &[], &[], CHILD_WAIT);
     let kib = reported(&child, REPORT, batch);
     eprintln!("{MEASURED}{batch}: {kib} KiB");
     kib
@@ -118,8 +127,14 @@ pub const ALLOCATOR_ENV: &[&str] = &[
 /// creation maps 128 MiB of address space and trims it to 64 MiB, and that passing peak would
 /// hide in every child's `VmPeak` up to 64 MiB of what the work under test reserves. It inherits
 /// none of [`ALLOCATOR_ENV`]; everything else in the environment passes through.
-pub fn measure_both(test: &str, batch: &str) -> Peaks {
-    let child = run(test, batch, &[("MALLOC_ARENA_MAX", "1")], ALLOCATOR_ENV);
+pub fn measure_both(entry: &str, batch: &str) -> Peaks {
+    let child = run(
+        child_entry(entry),
+        batch,
+        &[("MALLOC_ARENA_MAX", "1")],
+        ALLOCATOR_ENV,
+        CHILD_WAIT,
+    );
     let peaks = Peaks {
         resident: reported(&child, REPORT, batch),
         address: reported(&child, REPORT_ADDRESS, batch),
@@ -134,7 +149,7 @@ pub fn measure_both(test: &str, batch: &str) -> Peaks {
 /// turn a memory test into one that asserts nothing. `preset` is a batch the test's child accepts,
 /// so a test that took the child branch would pass.
 pub fn assert_preset_child_still_measures(test: &str, preset: &str) {
-    let Child { out, err } = run(test, preset, &[], &[]);
+    let Child { out, err } = run(test, preset, &[], &[], PARENT_WAIT);
     assert!(
         !out.contains(REPORT),
         "{test} ran as a measuring child with {CHILD}={preset} preset:\n{out}\n{err}"
@@ -143,6 +158,16 @@ pub fn assert_preset_child_still_measures(test: &str, preset: &str) {
         err.contains(MEASURED),
         "{test} measured no child with {CHILD}={preset} preset:\n{out}\n{err}"
     );
+}
+
+/// `entry`, when it may be measured as a child: never an `rt_` test, whose assertions must not
+/// depend on [`CHILD`].
+fn child_entry(entry: &str) -> &str {
+    assert!(
+        !entry.starts_with("rt_"),
+        "{entry}: a measuring child is an entry of its own, never an rt_ test"
+    );
+    entry
 }
 
 /// What a measuring child printed.
@@ -160,9 +185,9 @@ fn reported(child: &Child, label: &str, batch: &str) -> u64 {
         .unwrap_or_else(|| panic!("{batch}: the child reported no {label}:\n{out}\n{err}"))
 }
 
-/// Runs the child for `batch`, with `env` added to its environment and `unset` taken out of it,
-/// and returns what it printed.
-fn run(test: &str, batch: &str, env: &[(&str, &str)], unset: &[&str]) -> Child {
+/// Runs the test `test` of this binary with [`CHILD`] set to `batch`, `env` added to its
+/// environment and `unset` taken out of it, kills it after `wait`, and returns what it printed.
+fn run(test: &str, batch: &str, env: &[(&str, &str)], unset: &[&str], wait: Duration) -> Child {
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut command = Command::new(exe);
     for name in unset {
@@ -190,7 +215,7 @@ fn run(test: &str, batch: &str, env: &[(&str, &str)], unset: &[&str]) -> Child {
         let _ = stderr.read_to_string(&mut s);
         s
     });
-    let deadline = Instant::now() + CHILD_WAIT;
+    let deadline = Instant::now() + wait;
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait for the measuring child") {
             break status;
@@ -198,7 +223,7 @@ fn run(test: &str, batch: &str, env: &[(&str, &str)], unset: &[&str]) -> Child {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("{batch}: the measuring child ran past {CHILD_WAIT:?}");
+            panic!("{batch}: {test} ran past {wait:?}");
         }
         std::thread::sleep(POLL);
     };
