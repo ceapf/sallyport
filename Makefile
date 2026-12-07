@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts nextest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check fuzz redteam loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts nextest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images images-install fuzz redteam loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy fuzz-check forbid-unsafe deny mutants-paths
 
@@ -51,7 +51,8 @@ test: test-scripts shim-check
 
 # Shell-script tests (doctor's --redact filter, the commit trailer check, the mutation and
 # coverage gates, the mutation lists' path check, the nightly's shard matrix, the test-run sweep,
-# the CI disk check, the loaded repeat's verdicts).
+# the CI disk check, the loaded repeat's verdicts, the image build's Containerfile check and pins
+# reader, its fetcher, and its context checks and lock install).
 test-scripts:
 	bash tests/scripts/redact_test.sh
 	bash tests/scripts/check_trailers_test.sh
@@ -64,6 +65,9 @@ test-scripts:
 	bash tests/scripts/disk_check_test.sh
 	bash tests/scripts/redteam_guard_test.sh
 	bash tests/scripts/loaded_repeat_test.sh
+	bash tests/scripts/image_check_test.sh
+	bash tests/scripts/image_fetch_test.sh
+	bash tests/scripts/image_build_test.sh
 
 # CI runner (AMENDMENTS-01 §15). nextest skips doctests, so they run separately.
 nextest:
@@ -162,7 +166,7 @@ MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manife
                      hf/mod.rs hf/error.rs hf/names.rs hf/list.rs hf/plan.rs hf/head.rs)
 MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs types.rs profiles.rs \
                        overlap.rs scan.rs images.rs changes.rs cgroup.rs dirs.rs podman.rs binaries.rs \
-                       disk.rs stage.rs mount_probe.rs entries.rs storage.rs \
+                       disk.rs stage.rs mount_probe.rs entries.rs storage.rs hermetic.rs \
                        launch/error.rs launch/parts.rs budget.rs orphans.rs oci/mod.rs oci/config.rs oci/facts.rs \
                        oci/intent.rs oci/linux.rs oci/mounts.rs oci/process.rs oci/seccomp.rs) \
                        $(addprefix crates/sallyd/src/daemon/,mod.rs crash.rs startup.rs stale.rs install.rs) \
@@ -241,9 +245,24 @@ fuzz:
 	  cargo $(CARGO_FUZZ_TOOLCHAIN) fuzz run --fuzz-dir fuzz $$t fuzz/corpus/$$t -- -max_total_time=$(FUZZ_SECS) || exit 1; \
 	done
 
-# Static shim for the sandbox image (copied into images/sandbox-base by images/build.sh).
+# Static shim for the workspace and harness images (images/build.sh copies it into each build
+# context).
 shim:
 	$(CARGO) build --release -p sally-shim --target $(MUSL)
+
+# The workspace and harness images (images/build.sh: fetch with the network, then build without
+# it, through the build helper). Writes target/images/images.lock and images.fetched; installs
+# nothing, so a running sallyd keeps what it uses. Nothing deletes: build contexts (one per
+# inputs' key) and the helper's state accumulate under target/images; clear it by hand.
+images: shim
+	$(CARGO) build -q -p sallyd --example build_podman
+	bash images/build.sh all
+
+# Copies target/images/images.lock, re-checked, into sallyd's state directory (the data home's
+# sallyport/, which must already exist: start sallyd once), 0600, by rename. sallyd reads it at
+# its next start. Never run by `make images`.
+images-install:
+	bash images/build.sh install
 
 # The shim runs inside a sandbox with nothing to rely on: it must stay a static binary with no
 # dependencies beyond std (it is part of what the sandbox trusts, so it stays small and dumb).

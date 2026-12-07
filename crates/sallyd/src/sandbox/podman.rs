@@ -49,6 +49,9 @@ use super::types::CheckedRuntime;
 /// every supported host; never the user's `PATH`. Podman's own `PATH`, and the list (in this
 /// order) the system search looks for `podman` in when `sandbox.podman_path` is unset.
 pub const PODMAN_PATH_VAR: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+/// Podman's global flag naming the mounts file ([`Podman::spec_args`], and the one global
+/// option the image build's helper lets through, `sandbox::hermetic`).
+pub const DEFAULT_MOUNTS_FILE_FLAG: &str = "--default-mounts-file";
 /// Where `catatonit` (`--init`) lives on supported distributions, in podman's search order.
 const INIT_CANDIDATES: [&str; 4] = [
     "/usr/libexec/podman/catatonit",
@@ -335,7 +338,7 @@ impl Podman {
         self.state.join("hooks")
     }
 
-    /// The empty mounts file, for `--default-mounts-file`.
+    /// The empty mounts file, for [`DEFAULT_MOUNTS_FILE_FLAG`].
     #[must_use]
     pub fn mounts_file(&self) -> PathBuf {
         self.state.join("mounts.conf")
@@ -351,7 +354,7 @@ impl Podman {
     #[must_use]
     pub fn spec_args(&self, verb: &str, id: &str) -> [OsString; 4] {
         [
-            "--default-mounts-file".into(),
+            DEFAULT_MOUNTS_FILE_FLAG.into(),
             self.mounts_file().into_os_string(),
             verb.into(),
             id.into(),
@@ -481,7 +484,7 @@ fn write_new_0600(path: &Path, bytes: &[u8]) -> Result<(), PodmanError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
@@ -644,6 +647,17 @@ mod tests {
 
     /// The state `Podman::setup` leaves, without the host's catatonit and conmon.
     fn podman_at(state: &Path) -> Podman {
+        let host = PodmanHost {
+            home: "/home/u".into(),
+            xdg_runtime_dir: "/run/user/1000".into(),
+            xdg_data_home: None,
+        };
+        podman_running(state, Path::new("/bin/sh"), &host)
+    }
+
+    /// The state `Podman::setup` leaves for `host`, running `bin` as a configured podman,
+    /// without the host's catatonit and conmon: the fixture the hermetic call's tests share.
+    pub(crate) fn podman_running(state: &Path, bin: &Path, host: &PodmanHost) -> Podman {
         private_dir(state).unwrap();
         for d in EMPTY_DIRS {
             private_dir(&state.join(d)).unwrap();
@@ -651,15 +665,10 @@ mod tests {
         let text = containers_conf(&state.join("hooks"), &bins()).unwrap();
         replace_0600(state, "containers.conf", text.as_bytes()).unwrap();
         replace_0600(state, "mounts.conf", b"").unwrap();
-        let host = PodmanHost {
-            home: "/home/u".into(),
-            xdg_runtime_dir: "/run/user/1000".into(),
-            xdg_data_home: None,
-        };
         Podman {
-            bin: "/bin/sh".into(),
+            bin: bin.to_owned(),
             source: PodmanSource::Configured,
-            env: Podman::env(&host, state),
+            env: Podman::env(host, state),
             state: state.to_owned(),
             conf_text: text,
             init: bins().init,

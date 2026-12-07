@@ -167,7 +167,7 @@ jobs:
           fetch-depth: 0
       # Every script and every script test, so a new one cannot be left out of CI.
       - name: bash -n over every script
-        run: for f in scripts/*.sh tests/scripts/*.sh; do bash -n "$f" || exit 1; done
+        run: for f in scripts/*.sh tests/scripts/*.sh images/*.sh; do bash -n "$f" || exit 1; done
       - run: make test-scripts
       - name: every script test runs under make test-scripts
         run: |

@@ -97,7 +97,8 @@ binary's real connect bound, runs in `make test` and CI only). A new file that f
   `library/{mod,error,dirs,index,quarantine,import,blob,name,download}.rs`,
   `hf/{mod,error,names,list,plan,head}.rs`; sallyd
   `sandbox/{argv,check,types,profiles,overlap,scan,images,
-  changes,cgroup,dirs,podman,binaries,disk,stage,budget,orphans,mount_probe,entries,storage}.rs`,
+  changes,cgroup,dirs,podman,binaries,disk,stage,budget,orphans,mount_probe,entries,storage,
+  hermetic}.rs`,
   `sandbox/launch/{error,parts}.rs`,
   `sandbox/oci/{mod,config,facts,intent,linux,mounts,process,seccomp}.rs`,
   `daemon/{mod,crash,startup,stale,install}.rs`,

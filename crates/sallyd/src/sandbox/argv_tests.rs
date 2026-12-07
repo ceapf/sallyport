@@ -7,6 +7,33 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::egress::scratch::Scratch;
 
+/// The image build puts the entry where the launch runs it and checks each built image for it
+/// there: `images/build.sh` and both Containerfiles name [`ENTRY`] exactly.
+#[test]
+fn the_image_build_places_and_checks_the_entry_the_launch_runs() {
+    assert_eq!(ENTRY, "/opt/sallyport/entry");
+    let script = include_str!("../../../../images/build.sh");
+    assert!(
+        script.lines().any(|l| l == format!("ENTRY={ENTRY}")),
+        "images/build.sh names another entry"
+    );
+    for (name, file) in [
+        (
+            "workspace",
+            include_str!("../../../../images/workspace/Containerfile"),
+        ),
+        (
+            "harness",
+            include_str!("../../../../images/harness/Containerfile"),
+        ),
+    ] {
+        assert!(
+            file.lines().any(|l| l == format!("COPY entry {ENTRY}")),
+            "images/{name}/Containerfile puts the entry elsewhere"
+        );
+    }
+}
+
 /// RT-AG-16 (#92): the grace is pinned as a literal, and the backstop is
 /// `runtime.timeout` + grace, with overflow refused.
 #[test]

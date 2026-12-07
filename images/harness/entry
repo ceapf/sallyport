@@ -1,0 +1,5 @@
+#!/bin/sh
+# /opt/sallyport/entry of the harness image, for now: it only idles. The harness has no egress and
+# no net.sock, so nothing in it listens at start; the image still carries the shim binary. It is
+# replaced when the relay becomes the entry.
+exec sleep 2147483647

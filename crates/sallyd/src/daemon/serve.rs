@@ -28,6 +28,7 @@
 //! container, its probe and `infer/<id>` (under both the runtime and the data directory) stay
 //! until removed by hand (TODO(#134)).
 
+use std::ffi::OsString;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -200,16 +201,24 @@ impl Dirs {
     /// # Errors
     /// [`DaemonError::Env`] when `$HOME` or `$XDG_RUNTIME_DIR` is missing or relative.
     pub fn from_env() -> Result<Self, DaemonError> {
+        Self::from_lookup(|name| std::env::var_os(name))
+    }
+
+    /// The directories named by `var` (an environment lookup), as [`Dirs::from_env`] reads them.
+    ///
+    /// # Errors
+    /// As [`Dirs::from_env`].
+    pub fn from_lookup(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, DaemonError> {
         let env = |e| match e {
             PathsError::Home => DaemonError::Env("HOME"),
             PathsError::Runtime => DaemonError::Env("XDG_RUNTIME_DIR"),
         };
-        let paths = Paths::from_env().map_err(env)?;
+        let paths = Paths::from_lookup(&var).map_err(env)?;
         let runtime = paths.runtime().map_err(env)?.to_owned();
         Ok(Self {
             home: paths.home().to_owned(),
             runtime,
-            data_home_var: std::env::var_os("XDG_DATA_HOME")
+            data_home_var: var("XDG_DATA_HOME")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute()),
             data_home: paths.data_home().to_owned(),
@@ -218,7 +227,9 @@ impl Dirs {
         })
     }
 
-    fn state(&self) -> PathBuf {
+    /// `sallyd`'s state directory (`<data home>/sallyport`).
+    #[must_use]
+    pub fn state(&self) -> PathBuf {
         self.paths.state()
     }
 }
@@ -291,7 +302,7 @@ fn panic_hook(log: Oplog) {
 /// `config.toml`, or the defaults when it does not exist, through the reader the CLI shares
 /// (`sally_core::config::read_config`: no symlink, no FIFO, one bounded read; security review
 /// L2).
-fn read_config(path: &Path) -> Result<Config, DaemonError> {
+pub(super) fn read_config(path: &Path) -> Result<Config, DaemonError> {
     sally_core::config::read_config(path).map_err(|e| DaemonError::Config {
         path: e.path,
         msg: e.msg,
@@ -556,7 +567,8 @@ async fn podman(
     dirs: &Dirs,
     config: &Config,
 ) -> Result<(Podman, CheckedRuntime, StorageCheck), DaemonError> {
-    let (podman, runtime, outside) = checked_podman(dirs, config).await?;
+    let (podman, runtime, outside) =
+        checked_podman(dirs, config, dirs.state().join("podman")).await?;
     let failed = |field, path: &Path| {
         let path = path.to_owned();
         move |e: ProbeError| PodmanError::Binary(version_error(field, &path, &e))
@@ -615,11 +627,14 @@ fn runtime_path(dirs: &Dirs, config: &Config) -> PathBuf {
         .unwrap_or_else(|| default_runtime_path(&dirs.data_home))
 }
 
-/// The blocking half of [`podman`]: the runtime and podman checked, hermetic podman set up, and
-/// why a configured podman is outside the system rule, if it is.
-async fn checked_podman(
+/// The blocking half of [`podman`]: the runtime and podman checked, hermetic podman set up in
+/// `state`, and why a configured podman is outside the system rule, if it is. The one setup the
+/// daemon (its own `podman/` state) and the image build's helper (a state of its own,
+/// `super::helper`) share.
+pub(super) async fn checked_podman(
     dirs: &Dirs,
     config: &Config,
+    state: PathBuf,
 ) -> Result<(Podman, CheckedRuntime, Option<&'static str>), DaemonError> {
     let runtime_path = runtime_path(dirs, config);
     let configured = config.sandbox.podman_path.clone();
@@ -628,7 +643,6 @@ async fn checked_podman(
         xdg_runtime_dir: dirs.runtime.clone(),
         xdg_data_home: dirs.data_home_var.clone(),
     };
-    let state = dirs.state().join("podman");
     tokio::task::spawn_blocking(move || {
         let runtime = CheckedRuntime::check(&runtime_path).map_err(PodmanError::Binary)?;
         let resolved = resolve_podman(configured.as_deref())?;

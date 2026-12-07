@@ -290,6 +290,89 @@ line per fact, with where it was found. Check a note again before relying on it 
     container. With `{append=true}` as the array's last item (containers.conf(5), "Appending to
     string arrays") both files' entries reached it.
 
+## Image build (podman build under the generated configuration)
+
+Podman 4.9.3 rootless, crun, netavark, dev host (WSL2), Dec 2026. Every call ran through the
+build helper (`examples/build_podman.rs`: `Podman::setup` in a state directory under `target/`,
+storage read first, state re-checked before and after each call), unless it says "plain podman".
+
+- Pull by digest with `--authfile`: a zero-byte file fails, exit 125, `reading JSON file …:
+  unexpected end of JSON input`; a file holding `{}` pulls. A pull by an index digest (alpine
+  3.20, `d9e853e8…`) stores the platform manifest beside it: `image inspect` `.Digest` is the
+  digest pulled by (the index's here), and `.RepoDigests` lists both the index's and the
+  platform manifest's (`c64c687c…`).
+- A `RUN` step under the generated configuration (`default_capabilities = []`) has every
+  capability set empty (`CapInh`/`CapPrm`/`CapEff`/`CapBnd`/`CapAmb` all zero), uid 0 mapped to
+  the user, seccomp filter on, only `lo` and no route with `--network=none`, no `/run/secrets`.
+  Root without `CAP_DAC_OVERRIDE` cannot write a directory whose mode denies its owner (alpine's
+  `/` is 0555); `/tmp`, `/root`, `/usr/local` are writable.
+- With no capability: `dpkg -i` of a local package (its `postinst` running `chown root:root` and
+  `chmod`) installs; `pip install --no-index --require-hashes -r` of a local wheel installs; a
+  file made set-uid or set-gid in a step, and the base image's own set-id files, are cleared by
+  `chmod ug-s`. `find / -xdev -perm /6000` inside the step cannot read two 0700 directories of
+  the Debian base (`/var/lib/apt/lists/partial`, `/var/cache/apt/archives/partial`) and exits 1;
+  so the step's own walk is not the check.
+- The Debian-based `python:3.12-slim` carries a set-gid directory (`/var/mail`, 2775) as well
+  as set-id files.
+- The walk from outside: `podman unshare` through the helper, `podman image mount`, the host's
+  root-owned `/usr/bin/find` over the mount (`-xdev`, set-uid or set-gid), `podman image umount`
+  in a trap. It finds a set-uid file inside a directory left mode 000 by the build, which the
+  step's own walk could not; `getcap -r` over the mount runs too. After the umount no mount of
+  the image remains in the pause namespace (`podman image mount` lists nothing).
+- `mounts.conf`: a plain-podman build with `HOME` holding `.config/containers/mounts.conf`
+  (control) shows the subscription in a `RUN` step; the same with the global
+  `--default-mounts-file <empty file>` shows nothing, so `build` honours that flag. A
+  `containers.conf` `mounts` entry and a `hooks_dir` hook (`always: true`, prestart) given by
+  `CONTAINERS_CONF` are not applied to a `RUN` step at all (plain podman; both work under
+  `podman run`, which is their control). Through the helper, with the same hostile variables in
+  its own environment: none of the three.
+- `ADD https://<host>.invalid/…` with `--network=none`: podman fetches the URL itself, on the
+  host's network (exit 125, `dial tcp: lookup probe.invalid on <resolver>:53: no such host`).
+  `--network=none` covers `RUN` steps only; the Containerfile check refuses `ADD`.
+- `--pull=never`: a `FROM` naming an image not in the store fails, exit 125, `creating build
+  container: …: image not known`; `COPY --from=<absent image>` fails, exit 125, `no stage or
+  image found with that name`. Neither reaches the network.
+- The fetcher's curl (8.5.0, `-q --proto =https`, cleared environment) refuses an `http://` and
+  a `file://` URL before connecting: exit 1, `curl: (1) Protocol "http" not supported or
+  disabled in libcurl` (the same with `"file"`). `tests/scripts/image_fetch_test.sh` runs both.
+- Not probed: a `RUN` step asking for the host network (`RUN --network=host …`). That form is
+  never given to podman; it is assumed honoured, and the Containerfile check (no flags on `RUN`)
+  is its only control.
+- Global options after the verb (Podman 4.9.3, through the helper): `images --log-level=debug`
+  logs at debug level, and `images --root=/nonexistent-x` fails with `creating runtime static
+  files directory "/nonexistent-x/libpod"`, so a global option is honoured after the verb as
+  well as before it. The helper refuses every global option before the verb but the exact
+  `--default-mounts-file <its own empty file>`; what follows the verb is the build scripts'
+  own, trusted code of the checkout (the helper is not a policy boundary).
+- A fresh `XDG_DATA_HOME` (a store podman has never used): `images`, `pull`, `build` and
+  `image inspect` through the helper each leave `hooks/`, `config/` and `home/` of the state
+  empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to
+  the user namespace); `podman system reset` is never used for it, as the run root is the
+  user's own.
+- Continuation lines (buildah 1.33.7, on the pinned python base, `--network=none`): a comment
+  line ending in `\` does not continue (`# x \` then `RUN touch /tmp/m1` runs that `RUN` as its
+  own step); a blank line and a comment line inside a continuation are skipped; the lines are
+  joined with nothing between them, so `RUN -\` then `-network=none touch /tmp/m5` runs as
+  `RUN --network=none touch /tmp/m5`, a flag. So the Containerfile check refuses any line whose
+  last non-blank character is `\` (comments too) instead of joining lines itself, and refuses
+  any byte other than printable ASCII, tab and newline before it reads a line.
+- `ONBUILD` in a base: a Docker-format base built with `ONBUILD RUN touch /onbuild-ran` makes a
+  child built `FROM` it (default OCI format) run the trigger as its own step 2, before the
+  Containerfile's steps. `image inspect` (`.Config`) does not show the trigger. The raw config
+  does: `save --format docker-archive <ref> | tar -xOf - <image id>.json` gives the config blob
+  (its sha256 is the image ID; 0.7 s for the python base), holding `"OnBuild":["RUN touch
+  /onbuild-ran"]`. The pinned python base's config has no `OnBuild` key and holds `&` and
+  `>` escapes, so a byte search for the key is no check (Go decodes keys case-blind and
+  through escapes). jq keeps only the last of two equal keys, so the build's base check parses
+  the blob with `/usr/bin/python3 -I` (`json.loads` with an `object_pairs_hook`, which sees every
+  key as decoded, duplicates included) and refuses any key whose lower case is `onbuild`.
+- File capabilities: `podman unshare setcap cap_net_raw+ep <file>` on a file of the user sets
+  it; a `COPY` of that file keeps it in the image, where `getcap -r` over the mount reports
+  `cap_net_raw=ep`. `getcap -r` (libcap 2.66) skips a directory it cannot read with no output
+  and exit 0; `getcap <file>` on a file it cannot reach prints `<file> (Permission denied)` on
+  stdout and exits 0; GNU find over the same tree reports the directory on stderr and exits 1.
+  So the walk runs `find -xdev -type f -exec getcap {} +` and fails on any output.
+
 ## Kernel and namespaces
 
 - A pty in canonical mode keeps at most 4095 bytes of a line and drops the rest without an

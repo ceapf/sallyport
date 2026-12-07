@@ -326,7 +326,7 @@ pub fn image_with(extra: &str) -> ImageRef {
 }
 
 /// As [`image_with`], built in Docker format.
-#[allow(dead_code)] // Only the image-metadata tests build one.
+#[allow(dead_code)] // Only the image-metadata and image build tests build one.
 pub fn docker_image_with(extra: &str) -> ImageRef {
     let (_, pinned) = build_with("sallyport-test", STAND_IN, None, extra, Some("docker"));
     ImageRef::parse(&pinned).unwrap()
