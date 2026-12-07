@@ -563,7 +563,11 @@ call it reads the first existing file of `$HOME/.config/containers/mounts.conf`,
 the OCI config verifier found it. It also gets:
 - `CONTAINERS_CONF=<data>/podman/containers.conf`, generated at startup. On Podman 4.9.3 it
   replaces the system file, the user file and their drop-ins; probed in Task 6b.
-  `CONTAINERS_CONF_OVERRIDE` would still be read, and it is never passed.
+  `CONTAINERS_CONF_OVERRIDE` would still be read, and it is never passed. It names the network
+  backend (`network_backend = "netavark"`): on a store it has never used, podman otherwise
+  probes the CNI directory under `XDG_CONFIG_HOME` and leaves an entry in the empty `config/`
+  (#377). A host whose podman cannot find netavark therefore stops at start (a doctor check is
+  #418).
 - `XDG_CONFIG_HOME=<data>/podman/config` (empty), so the user's `storage.conf` and
   `registries.conf` are not read either.
 - `--hooks-dir` naming the empty hooks directory and `--default-mounts-file` naming the empty

@@ -450,6 +450,75 @@ fn only_unix_and_loopback_lines_pass_the_trace_filter() {
     }
 }
 
+/// The entries of `dir`, by name.
+fn entries(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// On a data home podman has never used, `sallyd` starts, stops and starts again, and podman
+/// leaves its private `hooks/`, `config/` and `home/` empty after each start (#377). Nothing
+/// runs podman on that data home before the first start, which would set up the store and hide
+/// the fault. Control: podman with exactly the daemon's environment and its generated
+/// `containers.conf` without the `[network]` table, on a second data home it has never used,
+/// leaves `config/cni/net.d/cni.lock` from the same storage read: podman probes the CNI
+/// directory while it chooses a backend unless the backend is named.
+#[test]
+fn a_first_start_on_a_new_data_home_leaves_the_private_podman_dirs_empty() {
+    let env = Env::new();
+    let podman_state = env.root.join("data/sallyport/podman");
+    for round in 1..=2 {
+        let mut d = env.start();
+        for dir in ["hooks", "config", "home"] {
+            let left = entries(&podman_state.join(dir));
+            assert!(left.is_empty(), "start {round}: {dir}/ holds {left:?}");
+        }
+        terminate(&mut d);
+        let out = d.finish();
+        assert!(
+            out.status.success(),
+            "start {round}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let generated = std::fs::read_to_string(podman_state.join("containers.conf")).unwrap();
+    let (without, table) = generated.split_once("\n[network]\n").unwrap();
+    assert_eq!(table, "network_backend = \"netavark\"\n", "{generated}");
+
+    let ctl = Env::new();
+    let state = ctl.root.join("podman");
+    for d in ["", "home", "config", "hooks"] {
+        std::fs::create_dir_all(state.join(d)).unwrap();
+        std::fs::set_permissions(state.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(state.join("containers.conf"), without).unwrap();
+    let host = sallyd::sandbox::PodmanHost {
+        home: ctl.root.join("home"),
+        xdg_runtime_dir: ctl.root.join("run"),
+        xdg_data_home: Some(ctl.root.join("data")),
+    };
+    let read = Command::new(trusted_podman())
+        .env_clear()
+        .envs(sallyd::sandbox::Podman::env(&host, &state))
+        .current_dir(&state)
+        .args(sallyd::sandbox::storage::READ_ARGS)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert!(
+        state.join("config/cni/net.d/cni.lock").exists(),
+        "control: config/ holds {:?}",
+        entries(&state.join("config"))
+    );
+}
+
 /// Traced processes run setuid helpers without their privilege, so podman could not create its
 /// user namespace (`newuidmap`); an untraced podman creates the pause process first, and the
 /// traced ones join it.
