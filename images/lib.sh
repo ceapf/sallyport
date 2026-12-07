@@ -39,7 +39,7 @@ read_pins() {
       return 1
     fi
     # The build context's own files (Containerfile cannot match the name form).
-    if [[ "$name" == entry || "$name" == sally-shim ]]; then
+    if [[ "$name" == harness || "$name" == sally-shim ]]; then
       echo "pins: $file:$n: '$name' is reserved" >&2
       return 1
     fi

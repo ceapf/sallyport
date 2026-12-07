@@ -702,9 +702,13 @@ fn the_built_harness_image_launches_its_entry() {
             "exec: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(
-            text.starts_with("/run/podman-init -- /opt/sallyport/entry"),
-            "PID 1 is the container's init running the entry: {text}"
+        // The whole line, never a shorter prefix: the relay in run mode with the model listener,
+        // running the image's harness command.
+        assert_eq!(
+            text.trim(),
+            "/run/podman-init -- /opt/sallyport/sally-shim run --listen \
+             127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness",
+            "PID 1 is the container's init running the relay"
         );
         x.launcher.stop_role(h).await.unwrap();
         x.stop(ws).await;

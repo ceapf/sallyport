@@ -46,7 +46,7 @@ from="FROM $ref"$'\n'
 
 # Passing forms.
 expect 0 "plain file" "${from}RUN echo ok
-COPY entry /opt/sallyport/entry
+COPY sally-shim /opt/sallyport/sally-shim
 ENV A=1
 LABEL a=b
 USER 65534:65534
@@ -185,7 +185,7 @@ pin "image img $ref" "an unknown kind"
 pin "file f http://x.example/f $(printf 'c%.0s' {1..64}) 10" "a file over http"
 pin "file f https://x.example/f $(printf 'c%.0s' {1..63}) 10" "a short hash"
 pin "file f https://x.example/f $(printf 'c%.0s' {1..64}) 0" "a file of 0 bytes"
-pin "file entry https://x.example/f $(printf 'c%.0s' {1..64}) 10" "the entry's name"
+pin "file harness https://x.example/f $(printf 'c%.0s' {1..64}) 10" "the harness command's name"
 pin "file sally-shim https://x.example/f $(printf 'c%.0s' {1..64}) 10" "the shim's name"
 printf 'base img %s\nfile img https://x.example/f %s 10\n' "$ref" "$(printf 'c%.0s' {1..64})" \
   >"$tmp/twice"

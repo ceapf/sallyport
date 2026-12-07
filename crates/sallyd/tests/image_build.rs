@@ -72,8 +72,8 @@ impl Drop for Build {
 const REPO: &str = "localhost/sallyport-test";
 
 impl Build {
-    /// `pins` (lines after the base), and the image's Containerfile: the base, the entry, the
-    /// shim, then `steps`, then the user every image declares.
+    /// `pins` (lines after the base), and the image's Containerfile: the base, the relay at the
+    /// entry path, then `steps`, then the user every image declares.
     fn new(tag: &str, base: &str, pins: &str, steps: &str) -> Self {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("ib-{tag}-{}", std::process::id()));
@@ -94,12 +94,11 @@ impl Build {
         std::fs::write(
             root.join("src/img/Containerfile"),
             format!(
-                "FROM {base}\nCOPY entry /opt/sallyport/entry\nCOPY sally-shim \
-                 /usr/local/bin/sally-shim\n{steps}USER 65534:65534\n"
+                "FROM {base}\nCOPY sally-shim /opt/sallyport/sally-shim\n{steps}USER \
+                 65534:65534\n"
             ),
         )
         .unwrap();
-        executable(&root.join("src/img/entry"), b"#!/bin/sh\nexec sleep 1\n");
         executable(&root.join("bin/shim"), b"#!/bin/sh\nexit 0\n");
         let text = root.display().to_string();
         assert!(!text.contains('\''), "single-quoted in the wrapper");
@@ -362,7 +361,7 @@ fn a_file_capability_fails_the_check_from_outside() {
     // Its own inputs, so no other test's image of the same key is reused under its tag.
     let step = format!("LABEL sallyport.test-leg=cap-{}\n", std::process::id());
     let b = Build::new("cap", BASE, "", &step);
-    let entry = b.assemble().join("entry");
+    let entry = b.assemble().join("sally-shim");
     let set = podman(&[
         "unshare",
         "/usr/sbin/setcap",
@@ -374,7 +373,7 @@ fn a_file_capability_fails_the_check_from_outside() {
     let t = text(&out);
     assert!(!out.status.success(), "{t}");
     assert!(
-        t.contains("file capabilities") && t.contains("/opt/sallyport/entry cap_net_raw=ep"),
+        t.contains("file capabilities") && t.contains("/opt/sallyport/sally-shim cap_net_raw=ep"),
         "{t}"
     );
     assert_eq!(b.lock(), None);
@@ -385,12 +384,12 @@ fn a_file_capability_fails_the_check_from_outside() {
 #[test]
 fn an_entry_that_is_not_an_executable_file_fails_the_check() {
     for (tag, step) in [
-        ("entry-mode", "RUN chmod -x /opt/sallyport/entry\n"),
+        ("entry-mode", "RUN chmod -x /opt/sallyport/sally-shim\n"),
         (
             "entry-link",
             // An absolute target that exists on the host too: followed from outside, it would
             // name the host's file, executable there.
-            "RUN rm /opt/sallyport/entry && ln -s /bin/sh /opt/sallyport/entry\n",
+            "RUN rm /opt/sallyport/sally-shim && ln -s /bin/sh /opt/sallyport/sally-shim\n",
         ),
         (
             "entry-dir-link",
@@ -404,7 +403,7 @@ fn an_entry_that_is_not_an_executable_file_fails_the_check() {
         let t = text(&out);
         assert!(!out.status.success(), "{tag}: {t}");
         assert!(
-            t.contains("no executable entry at /opt/sallyport/entry"),
+            t.contains("no executable entry at /opt/sallyport/sally-shim"),
             "{tag}: {t}"
         );
         assert_eq!(b.lock(), None, "{tag}");
