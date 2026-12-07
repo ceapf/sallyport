@@ -105,6 +105,7 @@ fn start(listeners: Listeners) -> io::Result<Option<Receiver<io::Result<()>>>> {
     // #313: a connect to the server's socket still pending past its bound means the relay can
     // serve no one (see `CONNECT_BOUND`): one line saying why, then exit 1. In `run` mode the
     // child goes with the container: the relay is its main process (PROBE_NOTES).
+    // TODO(#426): this exit takes its reserved status, and `run` mode ends the child first.
     watchdog(&limiter, |waited| {
         say_last(format!(
             "sally-shim: a connect to the server's socket is still pending after \
