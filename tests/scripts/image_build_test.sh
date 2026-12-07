@@ -164,6 +164,9 @@ ln -s "$tmp/inputs-real" "$inputs"
 refused "an inputs folder that is a link" "$inputs: the fetched inputs"
 rm "$inputs"
 refused "a missing inputs folder" "$inputs: the fetched inputs"
+# make images never creates sallyd's state directory: a build without it says to start sallyd.
+check "a missing inputs folder: the error says to start sallyd once ($err)" \
+  '[[ "$err" == *"start sallyd once"* ]]'
 mv "$tmp/inputs-real" "$inputs"
 chmod 644 "$inputs/w"
 refused "an input readable by others" "w: $inputs/w must be"
@@ -454,6 +457,8 @@ imgcfg refuse "the label twice" '["PATH=/bin","LANG=C.UTF-8"]' \
   '{"sallyport.contract":"8","sallyport.contract":"7"}'
 
 # build_context's argv, through a stand-in helper that records it: confined by its own flags.
+# RT-SUP-07's network leg: no build ever runs without --network=none (the hard rule on podman
+# networks), so this equality check is what fails when the flag leaves the builder.
 cat >"$tmp/argv-helper" <<EOF
 #!/bin/sh
 printf '%s\n' "\$@" >'$tmp/build-argv'
@@ -572,6 +577,9 @@ fetch() {
 st="$tmp/fstate"
 check "fetch: a missing state directory is refused, not made, nothing fetched" \
   '! fetch "$st" && [ ! -e "$st" ] && [ ! -e "$tmp/curl-ran" ]'
+err="$(fetch_inputs "$fpins" "$tmp/fout" "$st" "$tmp/helper" "$tmp/fcurl" 100 5 2>&1)" || true
+check "fetch: a missing state directory: the error says to start sallyd once ($err)" \
+  '[[ "$err" == *"start sallyd once"* ]]'
 mkdir -m 750 "$st"
 check "fetch: a state directory with group access is refused, nothing fetched" \
   '! fetch "$st" && [ ! -e "$st/$INPUTS_DIR" ] && [ ! -e "$tmp/curl-ran" ]'

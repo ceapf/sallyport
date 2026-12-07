@@ -167,6 +167,13 @@ _state_dir_ok() {
 
 # _inputs_ok <inputs>: the fetched-inputs folder, re-checked at every use.
 _inputs_ok() {
+  if [[ ! -e "$1" && ! -L "$1" ]]; then
+    # make images never creates sallyd's state directory: fetch needs it to exist.
+    echo "images: $1: the fetched inputs must be in a directory of yours, mode 0700, not a" \
+      "link; there is none: fetch first (make images), and start sallyd once to create its" \
+      "state directory" >&2
+    return 1
+  fi
   if ! _private_dir "$1"; then
     echo "images: $1: the fetched inputs must be in a directory of yours, mode 0700, not a link" >&2
     return 1
