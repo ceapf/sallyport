@@ -1,4 +1,5 @@
-//! Noticing that a session's container ended on its own (reason `exited`).
+//! Noticing that a session's container ended on its own (reason `relay-lost`: the workspace's
+//! entry is the relay).
 //!
 //! The launcher opens the container init's `/proc/<pid>` directory right after the mount check
 //! on that pid; a lookup through that fd fails once the process is gone, even if the pid is

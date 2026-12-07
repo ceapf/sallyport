@@ -401,9 +401,9 @@ fn chain(cg: &std::path::Path) -> String {
 /// there first, #372), `pids.peak` stays within 64 and `memory.peak` within 64 MiB in both, all
 /// read from the host while the cgroup exists, else as last read before it went. The host still
 /// forks. The kernel may then kill inside the container, init included, so either the session
-/// is still listed and a stop stops it, or it ended on its own (`session.stop` `exited`); either
-/// way its container is gone. The `session.resource_limit` entries are not checked: those of the
-/// last second may go unwritten.
+/// is still listed and a stop stops it, or it ended on its own (`session.stop` `relay-lost`);
+/// either way its container is gone. The `session.resource_limit` entries are not checked: those
+/// of the last second may go unwritten.
 #[test]
 fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
     rt().block_on(async {
@@ -522,11 +522,11 @@ fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
             Some(StopOutcome::Stopped) => {
                 let reasons = stops();
                 assert!(
-                    reasons == ["request"] || reasons == ["exited"],
+                    reasons == ["request"] || reasons == ["relay-lost"],
                     "{reasons:?}"
                 );
             }
-            None => assert_eq!(stops(), ["exited"], "{line}"),
+            None => assert_eq!(stops(), ["relay-lost"], "{line}"),
             Some(StopOutcome::Failed(why)) => panic!("the stop failed: {why}; {line}"),
         }
         // Which way the session ended (print-only; read from the run logs, not by the loaded

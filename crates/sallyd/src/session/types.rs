@@ -21,8 +21,10 @@ pub enum StopReason {
     Shutdown,
     /// Something after `session.start` failed (the socket bind, the listener).
     StartFailed,
-    /// The container ended on its own.
-    Exited,
+    /// The workspace container ended on its own. Its entry is the relay, so its exit is the
+    /// relay's, in every network mode; no exit status is read as evidence (under `--rm` it
+    /// cannot be read without a second wait, and a status chosen in the sandbox is no proof).
+    RelayLost,
     /// The control connection the session was bound to closed (`lifetime: "connection"`).
     Disconnect,
 }
@@ -37,7 +39,7 @@ impl StopReason {
             Self::Crash => "crash",
             Self::Shutdown => "shutdown",
             Self::StartFailed => "start-failed",
-            Self::Exited => "exited",
+            Self::RelayLost => "relay-lost",
             Self::Disconnect => "disconnect",
         }
     }
@@ -91,7 +93,7 @@ mod tests {
             (StopReason::Crash, "crash"),
             (StopReason::Shutdown, "shutdown"),
             (StopReason::StartFailed, "start-failed"),
-            (StopReason::Exited, "exited"),
+            (StopReason::RelayLost, "relay-lost"),
             (StopReason::Disconnect, "disconnect"),
         ];
         for (r, s) in all {
