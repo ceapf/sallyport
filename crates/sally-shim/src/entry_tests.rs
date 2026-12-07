@@ -63,6 +63,93 @@ fn any_cause_ends_the_child_first() {
     }
 }
 
+/// Set only by [`under_ignored_sigchld`], in the copy of this test binary it starts.
+const IGNORED_CHLD: &str = "SALLY_SHIM_TEST_IGNORED_CHLD";
+
+/// Runs the test `leg` again in a fresh copy of this test binary, started by a shell that set
+/// SIGCHLD to ignored before its exec: an ignored signal passes an exec, so the copy starts with
+/// it ignored, as a relay started that way would (bash passes it on; PROBE_NOTES "An ignored
+/// SIGCHLD"). Asserts the copy ran that one test and it passed.
+fn under_ignored_sigchld(leg: &str) {
+    let out = std::process::Command::new("/bin/bash")
+        .args([
+            "-c",
+            r#"trap '' CHLD; exec "$0" --exact "$1" --nocapture --test-threads=1"#,
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .arg(format!("entry::tests::{leg}"))
+        .env(IGNORED_CHLD, "1")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    // Control: the copy ran the leg, rather than finding no test of that name.
+    assert!(said.contains("test result: ok. 1 passed"), "{said}");
+}
+
+/// Whether this process starts with SIGCHLD (17, bit 16 of the mask) ignored.
+fn sigchld_ignored() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mask = status
+        .lines()
+        .find_map(|l| l.strip_prefix("SigIgn:"))
+        .unwrap()
+        .trim();
+    u64::from_str_radix(mask, 16).unwrap() & (1 << 16) != 0
+}
+
+/// With SIGCHLD ignored the kernel reaps the child itself, so reaping it after a cause fails
+/// (ECHILD). The cause still decides the end: the run ends for it, and the relay exits 70 with
+/// its line, as for every lost listener. Control: the copy runs with SIGCHLD ignored.
+#[test]
+fn a_cause_ends_the_run_even_when_its_child_cannot_be_reaped() {
+    if std::env::var_os(IGNORED_CHLD).is_none() {
+        under_ignored_sigchld("a_cause_ends_the_run_even_when_its_child_cannot_be_reaped");
+        return;
+    }
+    assert!(
+        sigchld_ignored(),
+        "the copy did not start with SIGCHLD ignored"
+    );
+    let (tx, rx) = mpsc::channel::<Cause>();
+    tx.send(Cause::ListenerReturned).unwrap();
+    let begun = Instant::now();
+    let end = run_child(&cmd(&["/bin/sleep", "30"]), &rx, POLL);
+    assert!(
+        matches!(end, Ok(RunEnd::Ended(Cause::ListenerReturned))),
+        "{end:?}"
+    );
+    assert!(begun.elapsed() < Duration::from_secs(10), "killed at once");
+}
+
+/// With SIGCHLD ignored and no cause, a child that exits leaves no status to read: the run's
+/// error (the relay then exits 1, as for a command whose status could not be read). Waiting on
+/// a live child that way only waits for it to end, so no child is left running.
+#[test]
+fn a_child_whose_status_cannot_be_read_is_the_runs_error() {
+    if std::env::var_os(IGNORED_CHLD).is_none() {
+        under_ignored_sigchld("a_child_whose_status_cannot_be_read_is_the_runs_error");
+        return;
+    }
+    assert!(
+        sigchld_ignored(),
+        "the copy did not start with SIGCHLD ignored"
+    );
+    let three = cmd(&["/bin/sh", "-c", "exit 3"]);
+    let (tx, rx) = mpsc::channel::<Cause>();
+    // A live sender: the child is looked at between polls.
+    let polled = run_child(&three, &rx, POLL).unwrap_err();
+    assert_eq!(polled.raw_os_error(), Some(10), "ECHILD: {polled}");
+    drop(tx);
+    // Every sender gone: the child alone is waited for.
+    let waited = run_child(&three, &rx, POLL).unwrap_err();
+    assert_eq!(waited.raw_os_error(), Some(10), "ECHILD: {waited}");
+}
+
 #[test]
 fn a_command_runs_only_by_its_absolute_path() {
     let (tx, rx) = mpsc::channel::<Cause>();

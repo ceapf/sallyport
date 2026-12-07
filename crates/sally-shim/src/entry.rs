@@ -1,7 +1,7 @@
 //! The entry: the binary's arguments, its three modes (idle, run, stdio) and how each ends.
 //!
-//! [`main`] is all the binary does, with what [`Wiring`] gives it. Every end after the relay was
-//! serving goes through one [`Ender`](crate::end::Ender) and exits with
+//! [`main`] is all the binary does, with what [`Wiring`] gives it. Each of the relay's own ends
+//! (the crate docs' closed list) goes through one [`Ender`](crate::end::Ender) and exits with
 //! [`RESERVED`](crate::end::RESERVED); in `run` mode every end the main thread receives kills
 //! the child and reaps it first (the ender's own exit, and a panic on the main thread, leave it
 //! to the container's end: crate docs).
@@ -22,7 +22,9 @@ use crate::end::{self, Cause, Ender, Exit, RESERVED};
 use crate::relay::{self, Limiter};
 
 /// The status of a relay that never came up (a bind, the logger, the watchdog or an accept loop
-/// that could not start, or `run`'s command that did not start), and of stdio mode's errors.
+/// that could not start, or `run`'s command that did not start: it comes up once its start has
+/// finished), of `run`'s command whose status could not be read, and of stdio mode's errors
+/// (its stdin thread that cannot start among them).
 pub const NOT_UP: u8 = 1;
 
 /// The status of a usage error.
@@ -55,14 +57,15 @@ pub enum RunEnd {
     /// The child exited first, with this status.
     Exited(ExitStatus),
     /// The relay was ended first, for this cause; the child was ended and reaped before this
-    /// was returned.
+    /// was returned (or, with SIGCHLD ignored, reaped by the kernel: the reap's error is not the
+    /// run's, the cause decides the end).
     Ended(Cause),
 }
 
 /// The binary: parses `args` (without the program name), then runs the mode they name. Returns
 /// the process's status: [`USAGE_ERROR`] for bad usage, [`NOT_UP`] for a relay that never came
-/// up, [`RESERVED`] for every end after it was serving, the child's status in `run` mode, 0 for
-/// a stdio relay whose server closed.
+/// up (and the other ends the crate docs' table gives it), [`RESERVED`] for each of the relay's
+/// own ends, the child's status in `run` mode, 0 for a stdio relay whose server closed.
 #[must_use]
 pub fn main(args: impl Iterator<Item = OsString>, wiring: &Wiring) -> u8 {
     // Non-UTF-8 arguments are a usage error, not a panic.
@@ -207,7 +210,10 @@ fn start(listeners: Listeners, ender: &Ender, wiring: &Wiring) -> io::Result<boo
 /// channel at once: a pidfd would need libc).
 ///
 /// # Errors
-/// An empty command, a command that is not an absolute path, or the spawn's or the wait's error.
+/// An empty command, a command that is not an absolute path, the spawn's error, or the wait's
+/// error before any cause: with SIGCHLD ignored the kernel reaps the child itself, so its status
+/// cannot be read (ECHILD) once it has ended; a wait on a live child only waits for its end
+/// (PROBE_NOTES "An ignored SIGCHLD"), so no child is left running.
 pub fn run_child(
     command: &[String],
     causes: &Receiver<Cause>,
@@ -240,8 +246,10 @@ pub fn run_child(
             Err(RecvTimeoutError::Disconnected) => return Ok(RunEnd::Exited(child.wait()?)),
             Ok(cause) => {
                 // An already-exited child makes kill fail; the wait then reaps it all the same.
+                // The cause decides the end: a reap that fails (ECHILD, with SIGCHLD ignored the
+                // kernel reaped it) still ends the run for it.
                 let _ = child.kill();
-                child.wait()?;
+                let _ = child.wait();
                 return Ok(RunEnd::Ended(cause));
             }
         }

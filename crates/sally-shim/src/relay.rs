@@ -119,7 +119,8 @@ fn write_lines<W: Write>(lines: &Receiver<String>, mut out: W) {
 /// stderr is a blocking descriptor, so any write to a pipe that stopped draining blocks for ever
 /// (in stdio mode too, where no logger runs), and in listen mode the logger may also hold
 /// stderr's lock in such a write. A direct write could keep a relay that has to exit alive
-/// (`relay_stall`'s `a_stalled_connect_ends_the_relay_while_its_stderr_is_stalled_too`).
+/// (`relay_stall`'s `a_stalled_connect_ends_the_relay_while_its_stderr_is_stalled_too`). So an
+/// end at which no further thread can start writes no line (the crate docs' third exception).
 pub fn say_last<W: Write + Send + 'static>(mut out: W, line: String, wait: Duration) -> bool {
     let (done, written) = mpsc::channel();
     let writer = thread::Builder::new()

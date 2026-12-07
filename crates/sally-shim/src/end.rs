@@ -1,7 +1,8 @@
-//! How a serving relay ends: whatever ends it, one reserved status ([`RESERVED`]) and one path.
+//! How a serving relay ends: whatever of its own ends it, one reserved status ([`RESERVED`]) and
+//! one path.
 //!
-//! Every end after the entry was serving goes through an [`Ender`]: a lost listener, accept
-//! errors past their bound, a connect to the server's socket stalled past its bound, a thread a
+//! The relay's own ends, a closed list, go through an [`Ender`]: a lost listener, accept errors
+//! past their bound, a connect to the server's socket stalled past its bound, a thread a
 //! connection needs that cannot start, a panic in any thread. [`Ender::end`] hands the
 //! [`Cause`] to the main thread, which in `run` mode ends the child first, writes one line and
 //! exits with [`RESERVED`]. Should the main thread not do so within the ender's wait, the ender
@@ -18,9 +19,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-/// The status of every end after the relay was serving, in every mode (`run` mode passes its
+/// The status of each of the relay's own ends ([`Cause`]), in every mode (`run` mode passes its
 /// child's own status through, so it is a diagnostic, never evidence). A relay that never came
-/// up exits 1; a usage error exits 2.
+/// up exits 1, and so does `run` mode whose command's status could not be read, and stdio mode
+/// for its other errors; a usage error exits 2 (the crate docs' table).
 pub const RESERVED: u8 = 70;
 
 /// Longest wait for a last line on the way out ([`crate::say_last`]): a stderr that stopped

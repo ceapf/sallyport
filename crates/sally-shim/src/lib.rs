@@ -21,17 +21,20 @@
 //! | Status | When |
 //! |---|---|
 //! | 0 | stdio mode: the server closed |
-//! | 1 | never came up: a bind, the logger, the watchdog or an accept loop could not start, or `run`'s command did not; stdio mode's errors |
+//! | 1 | never came up (it comes up once its start has finished: its readiness lines written and, in `run` mode, its command started): a bind, the logger, the watchdog or an accept loop could not start, or `run`'s command did not; `run`'s command whose status could not be read; stdio mode's errors, its stdin thread that cannot start among them |
 //! | 2 | usage |
-//! | 70 ([`RESERVED`]) | every end after the relay was serving, in every mode: a listener lost (an accept error that cannot pass, or transient ones past their bound in a row), a connect to the server's socket still pending past its bound (stdio mode's too), a thread a connection needs that cannot start, a panic in any thread |
+//! | 70 ([`RESERVED`]) | the relay's own ends, in every mode: a listener lost (an accept error that cannot pass, or transient ones past their bound in a row), a connect to the server's socket still pending past its bound (stdio mode's too), a thread a connection needs that cannot start (`idle` and `run`), a panic in any thread |
 //! | the child's | `run` mode, when the child exits first (128 plus the signal for a killed one) |
 //!
 //! 70 is a diagnostic only: `run` mode passes its child's own status through, which may be 70 as
 //! well. Every 70 comes with one line on stderr saying why ([`end::line`]) when stderr drains,
 //! except an end whose main thread did not act within [`END_WAIT`] and a panic on the main
-//! thread, which exit at once. In `run` mode the child is ended and reaped before the relay
-//! exits, except in those two cases, where it ends with the container (podman-init ends the
-//! container when its entry exits). A stop signal reaches the relay only: it is not passed on to
+//! thread, which exit at once, and an end at which no further thread can start: the last line
+//! needs a thread of its own ([`relay::say_last`] says why), so there neither a 70 nor a 1
+//! writes its line. In `run` mode the child is ended and reaped before the relay exits, except
+//! in the first two cases, where it ends with the container (podman-init ends the container when
+//! its entry exits); a reap that fails after a cause (with SIGCHLD ignored the kernel reaps the
+//! child itself) still exits 70. A stop signal reaches the relay only: it is not passed on to
 //! the child, which then also ends with the container. Nothing is read from the environment.
 //!
 //! The shim holds no policy and parses nothing. It exists because the sandbox has no network at

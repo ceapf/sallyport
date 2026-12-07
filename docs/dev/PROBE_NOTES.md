@@ -704,6 +704,18 @@ kernel (the first CI run shows it), not under load.
   ends: the workspace session `relay-lost` in 9.6 to 9.8 s, the harness container gone in 10.5
   to 11.2 s. A `podman wait` started before the exit printed 70 every time, under `--rm`.
 
+## An ignored SIGCHLD
+
+Probed 2026-12-07 on the host (WSL2 kernel 6.18), not in a container.
+- `bash -c "trap '' CHLD; exec …"` hands an ignored SIGCHLD to the program it execs (`SigIgn`
+  in `/proc/self/status` shows bit 16); `sh -c` (dash) with the same trap does not (`SigIgn` 0).
+- With SIGCHLD ignored the kernel reaps a child itself. A non-blocking wait on a live child
+  says it is still running; a blocking wait waits until the child ends, then fails with ECHILD;
+  any wait after it ended fails with ECHILD. So a failed wait never leaves a child running.
+  `run` mode reads its child's status this way: before any cause the failure is the run's error
+  (exit 1); after a cause, the cause decides the end (exit 70). The shim's unit tests re-run
+  themselves under that `bash` form (`entry_tests.rs`).
+
 ## Test writing
 
 - `dd of=<name>` while a renamer cycles names loses data when `mv` replaces a re-created name;
