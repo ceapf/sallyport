@@ -18,9 +18,9 @@ use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 
 use common::container::{BASE, docker_image_with, executable, image_run, podman, test_runtime};
+use common::locks::lock;
 use common::plant::{Hostile, Plant, assert_plain, hostile_home};
 
 /// The re-executed helper: the file holding its NUL-separated arguments.
@@ -82,7 +82,9 @@ const BASE_ENV_FILE: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/
 
 impl Build {
     /// `pins` (lines after the base), and the image's Containerfile: the base, the relay at the
-    /// entry path, then `steps`, then the user every image declares.
+    /// entry path, a step writing `tag` and this process's id (so each image's top layer is its
+    /// own: the walk from outside fails while another walk holds a mount of the same layer, from
+    /// another test, test process or worktree), then `steps`, then the user every image declares.
     fn new(tag: &str, base: &str, pins: &str, steps: &str) -> Self {
         Self::image(tag, "img", base, pins, steps)
     }
@@ -129,8 +131,9 @@ impl Build {
         std::fs::write(
             root.join(format!("src/{img}/Containerfile")),
             format!(
-                "FROM {base}\nCOPY sally-shim /opt/sallyport/sally-shim\n{command}{steps}USER \
-                 65534:65534\n"
+                "FROM {base}\nCOPY sally-shim /opt/sallyport/sally-shim\n{command}RUN echo \
+                 {tag}-{} > /opt/test-leg\n{steps}USER 65534:65534\n",
+                std::process::id()
             ),
         )
         .unwrap();
@@ -320,25 +323,27 @@ fn payload_pin(body: &[u8]) -> (String, String) {
     (sha, line)
 }
 
-/// Serialises [`outside_image`]: two tests asking for the same image build it once.
-static OUTSIDE: Mutex<()> = Mutex::new(());
-
 /// An image built outside the chain (Docker format, which keeps a health check), checked by
-/// `check_image` alone: the test base, an executable at the relay's path, then `extra`, built with
-/// `--identity-label=false` and one `--label` per entry of `labels`. Tagged in [`REPO`] as
-/// `<image run>-<16 hex>` (its inputs' hash), so `scripts/test-run.sh` untags it. Returns the
-/// reference by digest.
-fn outside_image(extra: &str, labels: &[&str]) -> String {
+/// `check_image` alone: the test base, an executable at the relay's path, a step writing `leg`
+/// and this process's id (so a walked image's top layer is its own: the walk fails while another
+/// walk holds a mount of the same layer, in this process, another test process or another
+/// worktree's run), then `extra`, built with `--identity-label=false` and one `--label` per entry
+/// of `labels`. Tagged in [`REPO`] as `<image run>-<16 hex>` (its inputs' hash), so
+/// `scripts/test-run.sh` untags it. Built under the per-user test-image lock, which serialises
+/// every test process. Returns the reference by digest.
+fn outside_image(leg: &str, extra: &str, labels: &[&str]) -> String {
     use std::hash::{Hash, Hasher};
     const SHIM: &[u8] = b"#!/bin/sh\nexit 0\n";
-    let file = format!("FROM {BASE}\nCOPY sally-shim /opt/sallyport/sally-shim\n{extra}");
+    let file = format!(
+        "FROM {BASE}\nCOPY sally-shim /opt/sallyport/sally-shim\nRUN echo {leg}-{} > \
+         /opt/test-leg\n{extra}",
+        std::process::id()
+    );
     let mut h = std::hash::DefaultHasher::new();
     (&file, SHIM, labels).hash(&mut h);
     let key = format!("{:016x}", h.finish());
     let tag = format!("{REPO}:{}-{key}", image_run());
-    let _held = OUTSIDE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _held = lock("test-image", true);
     if !podman(&["image", "exists", &tag]).status.success() {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("ib-outside-{key}-{}", std::process::id()));
@@ -620,14 +625,8 @@ impl Drop for Mounted {
 #[test]
 fn only_a_mount_of_the_walked_image_left_behind_fails_the_walk() {
     let b = Build::new("mount", BASE, "", "");
-    let walked = outside_image(
-        &format!(
-            "RUN echo walked-{} > /opt/test-leg\nUSER 65534:65534\n",
-            std::process::id()
-        ),
-        CONTRACT_LABEL,
-    );
-    let good = outside_image("USER 65534:65534\n", CONTRACT_LABEL);
+    let walked = outside_image("walked", "USER 65534:65534\n", CONTRACT_LABEL);
+    let good = outside_image("mount-other", "USER 65534:65534\n", CONTRACT_LABEL);
     // The top layer's diff ID: the last of the image's layers.
     let layer = |image: &str| {
         let out = podman(&[
@@ -666,7 +665,7 @@ fn only_a_mount_of_the_walked_image_left_behind_fails_the_walk() {
 fn each_config_difference_fails_the_check() {
     let b = Build::new("config", BASE, "", "");
     let user = "USER 65534:65534\n";
-    let good = outside_image(user, CONTRACT_LABEL);
+    let good = outside_image("config", user, CONTRACT_LABEL);
     let out = b.check(&good);
     assert!(out.status.success(), "{}", text(&out));
     for (extra, want) in [
@@ -678,7 +677,7 @@ fn each_config_difference_fails_the_check() {
         (format!("{user}HEALTHCHECK CMD true\n"), "health={"),
         ("USER 0:0\n".to_string(), "user=0:0"),
     ] {
-        let image = outside_image(&extra, CONTRACT_LABEL);
+        let image = outside_image("config", &extra, CONTRACT_LABEL);
         let out = b.check(&image);
         let t = text(&out);
         assert!(!out.status.success(), "{extra}: {t}");
@@ -695,7 +694,7 @@ fn each_config_difference_fails_the_check() {
 fn each_label_or_environment_difference_fails_the_check() {
     let b = Build::new("labels", BASE, "", "");
     let user = "USER 65534:65534\n";
-    let good = outside_image(user, CONTRACT_LABEL);
+    let good = outside_image("labels", user, CONTRACT_LABEL);
     let out = b.check(&good);
     assert!(out.status.success(), "control: {}", text(&out));
     let env_extra = format!("ENV SALLYPORT_TEST_LEG=1\n{user}");
@@ -720,7 +719,7 @@ fn each_label_or_environment_difference_fails_the_check() {
             "SALLYPORT_TEST_LEG=1",
         ),
     ] {
-        let image = outside_image(extra, labels);
+        let image = outside_image("labels", extra, labels);
         let out = b.check(&image);
         let t = text(&out);
         assert!(!out.status.success(), "{what}: {t}");
@@ -769,7 +768,7 @@ fn report_step() -> String {
 }
 
 /// What one build step wrote ([`report_step`]), read from outside the image.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Report {
     route: String,
     dev: String,
@@ -961,8 +960,11 @@ fn caps_zero(r: &Report) -> Result<(), String> {
     }
 }
 
-/// No variable of the step names a proxy.
+/// No variable of the step names a proxy; the environment was read (it holds `PATH`).
 fn no_proxy(r: &Report) -> Result<(), String> {
+    if !r.env.lines().any(|l| l.starts_with("PATH=")) {
+        return Err(format!("no environment read: {:?}", r.env));
+    }
     let found: Vec<&str> = r
         .env
         .lines()
@@ -1146,6 +1148,39 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
     mounts_exact(&confined, &data).unwrap();
     caps_zero(&confined).unwrap();
     no_proxy(&confined).unwrap();
+    // The record names the seven host tools by absolute path: podman, the runtime the step ran
+    // under (the configured one, from podman's own report), the walk's find and getcap, the base
+    // check's python3, and sha256sum and tar as the shell found them.
+    let record = std::fs::read_to_string(b.root.join("out/images.fetched")).unwrap();
+    let tools: Vec<&str> = record
+        .lines()
+        .filter_map(|l| l.strip_prefix("tool "))
+        .filter_map(|l| l.split(' ').next())
+        .collect();
+    assert_eq!(tools.len(), 7, "{record}");
+    assert!(tools.iter().all(|p| p.starts_with('/')), "{record}");
+    assert!(
+        tools.first().is_some_and(|p| p.ends_with("/podman")),
+        "{record}"
+    );
+    let runtime = test_runtime().display().to_string();
+    assert_eq!(
+        tools.get(1..5),
+        Some(
+            &[
+                runtime.as_str(),
+                "/usr/bin/find",
+                "/usr/sbin/getcap",
+                "/usr/bin/python3"
+            ][..]
+        ),
+        "{record}"
+    );
+    assert!(
+        tools.get(5).is_some_and(|p| p.ends_with("/sha256sum"))
+            && tools.get(6).is_some_and(|p| p.ends_with("/tar")),
+        "{record}"
+    );
     // The one build call, exactly the confined argv.
     let key = ctx
         .file_name()
