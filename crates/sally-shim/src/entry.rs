@@ -1,50 +1,216 @@
-//! The entry modes' endings: why a relay whose listener stopped exits, and the `run` mode's
-//! child, started by its absolute path, waited for alongside the listeners and ended first when
-//! a listener stops.
+//! The entry: the binary's arguments, its three modes (idle, run, stdio) and how each ends.
+//!
+//! [`main`] is all the binary does, with what [`Wiring`] gives it. Every end after the relay was
+//! serving goes through one [`Ender`](crate::end::Ender) and exits with
+//! [`RESERVED`](crate::end::RESERVED); in `run` mode every end the main thread receives kills
+//! the child and reaps it first (the ender's own exit, and a panic on the main thread, leave it
+//! to the container's end: crate docs).
 
-use std::io;
+use std::ffi::OsString;
+use std::io::{self, Write, stderr, stdin, stdout};
+use std::net::TcpListener;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::Duration;
 
-use crate::args::is_absolute_file;
+use crate::args::{ArgError, Listeners, Mode, USAGE, is_absolute_file, parse_args};
+use crate::end::{self, Cause, Ender, Exit, RESERVED};
+use crate::relay::{self, Limiter};
+
+/// The status of a relay that never came up (a bind, the logger, the watchdog or an accept loop
+/// that could not start, or `run`'s command that did not start), and of stdio mode's errors.
+pub const NOT_UP: u8 = 1;
+
+/// The status of a usage error.
+pub const USAGE_ERROR: u8 = 2;
+
+/// How often `run` mode looks at its child while it waits on the relay's ends.
+pub const CHILD_POLL: Duration = Duration::from_millis(50);
+
+/// An accept loop: [`relay::serve`] in the binary.
+pub type Serve = fn(TcpListener, &Path, &Arc<Limiter>) -> io::Result<()>;
+
+/// What the binary wires into [`main`], so a test binary can differ from it in one argument.
+#[derive(Clone)]
+pub struct Wiring {
+    /// Each listener's accept loop.
+    pub serve: Serve,
+    /// How the process exits: `std::process::exit` in the binary.
+    pub exit: Exit,
+    /// [`end::END_WAIT`] in the binary.
+    pub end_wait: Duration,
+    /// [`end::LAST_LINE_WAIT`] in the binary.
+    pub last_line_wait: Duration,
+    /// [`CHILD_POLL`] in the binary.
+    pub poll: Duration,
+}
 
 /// How `run` mode ended.
 #[derive(Debug)]
 pub enum RunEnd {
     /// The child exited first, with this status.
     Exited(ExitStatus),
-    /// A listener stopped first, for this reason; the child was ended and reaped before this
+    /// The relay was ended first, for this cause; the child was ended and reaped before this
     /// was returned.
-    ListenerLost(io::Error),
+    Ended(Cause),
 }
 
-/// Why the relay ends when an accept loop has: `end` is what the loop returned, `None` when
-/// every loop's sender is gone. Any listener ending takes the whole process down, because half
-/// a service is worse than a visible failure the broker can see; a loop that returned without
-/// an error has stopped all the same.
+/// The binary: parses `args` (without the program name), then runs the mode they name. Returns
+/// the process's status: [`USAGE_ERROR`] for bad usage, [`NOT_UP`] for a relay that never came
+/// up, [`RESERVED`] for every end after it was serving, the child's status in `run` mode, 0 for
+/// a stdio relay whose server closed.
 #[must_use]
-pub fn lost(end: Option<io::Result<()>>) -> io::Error {
-    match end {
-        Some(Err(e)) => e,
-        Some(Ok(())) => io::Error::other("a listener stopped"),
-        None => io::Error::other("listener threads vanished"),
+pub fn main(args: impl Iterator<Item = OsString>, wiring: &Wiring) -> u8 {
+    // Non-UTF-8 arguments are a usage error, not a panic.
+    let args: Option<Vec<String>> = args.map(|a| a.into_string().ok()).collect();
+    let parsed = args
+        .ok_or_else(|| ArgError("argument is not valid UTF-8".to_owned()))
+        .and_then(parse_args);
+    match parsed {
+        Ok(mode) => entry(mode, wiring),
+        Err(e) => {
+            // RT-NET-10 (shim clause): rt_net_10_the_binary_rejects_bad_usage_with_exit_code_2.
+            say(&format!("sally-shim: {e}\n{USAGE}"));
+            USAGE_ERROR
+        }
     }
 }
 
+/// Runs `mode` with a panic in any thread ending the process ([`end::install_panic_end`]).
+fn entry(mode: Mode, wiring: &Wiring) -> u8 {
+    let (ender, causes) = end::ender(wiring.end_wait, Arc::clone(&wiring.exit));
+    end::install_panic_end(ender.clone());
+    let ended = match mode {
+        Mode::Stdio(socket) => stdio_mode(&socket, &ender, wiring),
+        Mode::Idle(listeners) => idle(listeners, &ender, &causes, wiring),
+        Mode::Run { listeners, command } => run(listeners, &command, &ender, &causes, wiring),
+    };
+    ended.unwrap_or_else(|e| {
+        say_last(wiring, format!("sally-shim: {e}"));
+        NOT_UP
+    })
+}
+
+/// `idle`: serves the listeners until something ends the relay; with none, waits for ever.
+fn idle(
+    listeners: Listeners,
+    ender: &Ender,
+    causes: &Receiver<Cause>,
+    wiring: &Wiring,
+) -> io::Result<u8> {
+    if !start(listeners, ender, wiring)? {
+        // No listener: nothing can end it (a park may wake by itself).
+        loop {
+            thread::park();
+        }
+    }
+    // The ender holds a sender, so the channel stays open.
+    let cause = causes.recv().unwrap_or(Cause::ListenerReturned);
+    say_last(wiring, end::line(cause, false));
+    Ok(RESERVED)
+}
+
+/// `run`: the listeners, then the command; its status is the relay's unless the relay is ended
+/// first, which ends the command first ([`run_child`]).
+fn run(
+    listeners: Listeners,
+    command: &[String],
+    ender: &Ender,
+    causes: &Receiver<Cause>,
+    wiring: &Wiring,
+) -> io::Result<u8> {
+    start(listeners, ender, wiring)?;
+    match run_child(command, causes, wiring.poll)? {
+        RunEnd::Exited(status) => Ok(status_code(status)),
+        RunEnd::Ended(cause) => {
+            say_last(wiring, end::line(cause, true));
+            Ok(RESERVED)
+        }
+    }
+}
+
+/// `--stdio`: one connect, through a limiter the watchdog bounds, then the bytes both ways. A
+/// stalled connect writes its line and exits [`RESERVED`]: nothing else would read the cause.
+fn stdio_mode(socket: &Path, ender: &Ender, wiring: &Wiring) -> io::Result<u8> {
+    // No logger thread: stdio mode writes no diagnostics, so its log has no reader.
+    let limiter = Limiter::new(1, mpsc::sync_channel(0).0);
+    let (on_stall, wait) = (ender.clone(), wiring.last_line_wait);
+    relay::watchdog(&limiter, move |waited| {
+        let line = end::line(Cause::StalledConnect(waited), false);
+        let _ = relay::say_last(stderr(), line, wait);
+        on_stall.exit_now();
+    })?;
+    relay::stdio(&limiter, socket, stdin(), stdout().lock())?;
+    Ok(0)
+}
+
+/// Binds every listener, starts the logger, the connect watchdog and one accept loop per
+/// listener, then writes the readiness lines: only once everything has started. `false` when
+/// there are no listeners (nothing then starts).
+fn start(listeners: Listeners, ender: &Ender, wiring: &Wiring) -> io::Result<bool> {
+    let Listeners {
+        specs,
+        max_connections,
+    } = listeners;
+    if specs.is_empty() {
+        return Ok(false);
+    }
+    // Bind everything first so a bad port fails the whole start, not one listener.
+    let mut bound = Vec::new();
+    for spec in specs {
+        bound.push((relay::bind(&spec)?, spec.socket));
+    }
+    let addrs = bound
+        .iter()
+        .map(|(listener, _)| listener.local_addr())
+        .collect::<io::Result<Vec<_>>>()?;
+    // The one logger thread, before the accept loops: from here on no accept loop or
+    // connection writes to stderr itself.
+    let log = relay::logger(stderr())?;
+    let limiter = Limiter::new(max_connections, log);
+    limiter.end_with(ender.clone());
+    // #313: a connect to the server's socket still pending past its bound means the relay can
+    // serve no one (`relay::CONNECT_BOUND`).
+    let on_stall = ender.clone();
+    relay::watchdog(&limiter, move |waited| {
+        on_stall.end(Cause::StalledConnect(waited));
+    })?;
+    for (listener, socket) in bound {
+        let (limiter, ender, serve) = (Arc::clone(&limiter), ender.clone(), wiring.serve);
+        // Any listener ending ends the relay: half a service is worse than a visible failure
+        // the broker can see.
+        thread::Builder::new()
+            .name("accept".into())
+            .spawn(move || {
+                let end = serve(listener, &socket, &limiter);
+                ender.end(Cause::of_listener(&end));
+            })?;
+    }
+    // Readiness, part of the binary's contract (crate docs): one line per listener, only after
+    // everything started, giving the bound address and never the socket path. On stderr in
+    // every mode: `run` mode writes nothing to stdout.
+    for addr in addrs {
+        say(&format!("sally-shim: listening on {addr}"));
+    }
+    Ok(true)
+}
+
 /// Starts `command` (`[absolute path, args...]`, never looked up in `PATH`) with an empty
-/// standard input, this process's standard output and error, and its environment, then waits for whichever comes first: the child's exit, or
-/// an accept loop's end on `ends`, which ends the child (SIGKILL) and reaps it first. With no
-/// listeners (`ends` is `None`) it waits for the child alone. `poll` is how often the child is
-/// looked at while the listeners are waited on (std alone has no way to wait on a child and a
+/// standard input, this process's standard output and error, and its environment, then waits
+/// for whichever comes first: the child's exit, or a cause on `causes`, which ends the child
+/// (SIGKILL) and reaps it first. With every sender gone it waits for the child alone. `poll` is
+/// how often the child is looked at meanwhile (std alone has no way to wait on a child and a
 /// channel at once: a pidfd would need libc).
 ///
 /// # Errors
 /// An empty command, a command that is not an absolute path, or the spawn's or the wait's error.
 pub fn run_child(
     command: &[String],
-    ends: Option<&Receiver<io::Result<()>>>,
+    causes: &Receiver<Cause>,
     poll: Duration,
 ) -> io::Result<RunEnd> {
     let Some((path, args)) = command.split_first() else {
@@ -64,24 +230,21 @@ pub fn run_child(
                 format!("run's command did not start: {}", e.kind()),
             )
         })?;
-    let Some(ends) = ends else {
-        return Ok(RunEnd::Exited(child.wait()?));
-    };
     loop {
-        let end = match ends.recv_timeout(poll) {
+        match causes.recv_timeout(poll) {
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(status) = child.try_wait()? {
                     return Ok(RunEnd::Exited(status));
                 }
-                continue;
             }
-            Ok(end) => Some(end),
-            Err(RecvTimeoutError::Disconnected) => None,
-        };
-        // An already-exited child makes kill fail; the wait then reaps it all the same.
-        let _ = child.kill();
-        child.wait()?;
-        return Ok(RunEnd::ListenerLost(lost(end)));
+            Err(RecvTimeoutError::Disconnected) => return Ok(RunEnd::Exited(child.wait()?)),
+            Ok(cause) => {
+                // An already-exited child makes kill fail; the wait then reaps it all the same.
+                let _ = child.kill();
+                child.wait()?;
+                return Ok(RunEnd::Ended(cause));
+            }
+        }
     }
 }
 
@@ -94,6 +257,17 @@ pub fn status_code(status: ExitStatus) -> u8 {
         .or_else(|| status.signal().map(|s| 128 + s))
         .and_then(|c| u8::try_from(c).ok())
         .unwrap_or(1)
+}
+
+/// Writes a line to stderr, ignoring failure: `eprintln!` panics on a closed stderr.
+fn say(msg: &str) {
+    let _ = writeln!(stderr(), "{msg}");
+}
+
+/// The line written just before the process exits, once the logger may hold stderr: on a thread
+/// of its own, waited for at most the wiring's last-line wait ([`relay::say_last`] says why).
+fn say_last(wiring: &Wiring, line: String) {
+    let _ = relay::say_last(stderr(), line, wiring.last_line_wait);
 }
 
 #[cfg(test)]

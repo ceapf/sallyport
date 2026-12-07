@@ -186,7 +186,7 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs t
                        policy.rs queue.rs queue/decide.rs queue/fields.rs queue/types.rs render.rs) \
                        $(addprefix crates/sallyd/src/tools/,args.rs path.rs tag.rs fs.rs shell.rs procs.rs \
                        mod.rs dac.rs ops.rs fetch.rs fetch_url.rs fetch_client.rs pipe.rs)
-MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs entry.rs relay.rs)
+MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs end.rs entry.rs relay.rs)
 # The CLI's mutation scope: the clean-check, the frame client, the commands' output
 # the approve loop, and the local commands (secrets, manifest/audit, doctor's decisions); its clap
 # definitions and main.rs are out. Its tests start no container (a fake daemon on a Unix socket).
@@ -195,9 +195,11 @@ MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs command
 MUTANTS_WIDE_TESTS_CORE :=
 MUTANTS_WIDE_TESTS_SALLYD := --lib --test=argv --test=scan
 # The shim's relay_stall binary is left out on purpose: its tests wait out the binary's fixed 5 s
-# connect bound (about 7 s and 9 s, past the mutation profile's 7.5 s slow period, not raised).
-# make test and CI run it; the logic it exercises has fast library tests that run per mutant.
-MUTANTS_WIDE_TESTS_SHIM := --lib --test=relay --test=relay_bin --test=relay_write_errors
+# connect and accept bounds (about 5 s to 8 s, around the mutation profile's 7.5 s slow period,
+# not raised). make test and CI run it; the logic it exercises has fast library tests that run
+# per mutant.
+MUTANTS_WIDE_TESTS_SHIM := --lib --test=relay --test=relay_bin --test=relay_write_errors \
+                           --test=relay_nothread --test=relay_panic
 MUTANTS_WIDE_TESTS_CLI := --lib --test=cli --test=secrets_argv --test=harden
 MUTANTS_SHARD ?=
 MUTANTS_OUT ?=

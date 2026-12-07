@@ -251,8 +251,9 @@ fn is_emfile_note(line: &str) -> bool {
 
 #[test]
 fn the_binary_backs_off_on_descriptor_exhaustion_and_serves_again() {
-    // EMFILE from accept() is transient: the shim must back off and serve again once descriptors
-    // are available, never exit.
+    // EMFILE from accept() is transient: within the bound on failures in a row (relay_stall.rs
+    // has the run past it), the shim must back off and serve again once descriptors are
+    // available, not exit.
     let s = Scratch::new("emfile");
     uds_server(&s.sock(), echo);
     let addr = private_loopback(2);
@@ -286,6 +287,43 @@ fn the_binary_backs_off_on_descriptor_exhaustion_and_serves_again() {
         shim.child.0.try_wait().unwrap().is_none(),
         "the shim exited"
     );
+}
+
+/// A connection whose thread cannot start ends the relay with the reserved status (70): a
+/// thread that cannot be spawned is fatal, never a dropped connection. The process limit is
+/// lowered from outside to one (this user runs more), so no new thread starts. Control: with
+/// threads available the same connection is relayed.
+#[test]
+fn a_connection_whose_thread_cannot_start_ends_the_relay() {
+    let s = Scratch::new("nothread");
+    uds_server(&s.sock(), echo);
+    let addr = private_loopback(3);
+    let mut cmd = shim_bin();
+    listen_args(&mut cmd, addr, &s.sock());
+    let mut shim = BinShim::start(cmd, addr);
+    let mut relayed = connect(addr);
+    relayed.write_all(b"x").unwrap();
+    assert_eq!(read_exact_vec(&mut relayed, 1), b"x", "control: relayed");
+    drop(relayed);
+    let pid = shim.child.0.id();
+    let status = Command::new("prlimit")
+        .args(["--pid", &pid.to_string(), "--nproc=1:"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "prlimit: {status:?}");
+    let _c = connect(addr);
+    let deadline = Instant::now() + T;
+    let status = loop {
+        if let Some(status) = shim.child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the relay dropped the connection and lives on"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(70), "{status:?}");
 }
 
 /// One echo exchange on a fresh connection; `false` if the shim dropped it (at the limit) or
@@ -403,6 +441,31 @@ fn the_binary_costs_two_threads_per_connection_plus_one_per_listener_and_three()
     }
     drop(live);
     expect_threads(pid, fixed, "after the connections closed");
+}
+
+/// A stdio relay runs three threads while connected: main (copying the socket to stdout), the
+/// stdin feeder and the connect watchdog. Control: the relay carries a byte both ways first.
+#[test]
+fn a_stdio_relay_costs_three_threads() {
+    let s = Scratch::new("stdiothreads");
+    uds_server(&s.sock(), echo);
+    let mut child = Reaper(
+        shim_bin()
+            .args(["--stdio"])
+            .arg(s.sock())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = child.0.stdin.take().unwrap();
+    let mut output = child.0.stdout.take().unwrap();
+    input.write_all(b"x").unwrap();
+    let mut got = [0u8; 1];
+    output.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"x", "control: relayed");
+    expect_threads(child.0.id(), 3, "a stdio relay");
 }
 
 #[test]
