@@ -154,7 +154,8 @@ MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manife
                      manifest/parse.rs manifest/summary.rs manifest/types.rs manifest/units.rs \
                      manifest/diag.rs secrets/store.rs secrets/secret.rs secrets/names.rs audit/entry.rs \
                      audit/redact.rs audit/verify.rs audit/writer.rs audit/declared.rs audit/layout.rs \
-                     audit/tail.rs audit/fit.rs fsutil.rs fd.rs text.rs paths.rs model/mod.rs \
+                     audit/tail.rs audit/fit.rs fsutil.rs fd.rs text.rs paths.rs image_contract.rs \
+                     model/mod.rs \
                      model/detect.rs \
                      model/fit.rs \
                      model/hash.rs \
