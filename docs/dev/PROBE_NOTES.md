@@ -706,6 +706,13 @@ kernel (the first CI run shows it), not under load.
 - `accept()` reserves its descriptor number before blocking; `/proc/<pid>/fd` does not list it.
   To force EMFILE, set the soft limit to the lowest free number (`prlimit --pid P --nofile=N:`
   keeps the hard limit, so it can be raised again). (#36 shim)
+- `VmPeak` of a test child is blind to up to 64 MiB under glibc: libtest runs the test on a
+  thread of its own, and that thread's first `malloc` creates an arena by mapping 128 MiB and
+  trimming it to 64 MiB, so every child's peak address space carries a passing 64 MiB. Measured
+  on a debug test binary: a child reserving 256 MiB showed 192 MiB more than the build-only
+  child; with `MALLOC_ARENA_MAX=1` (one arena) it showed 256 MiB + 4 KiB, and three identical
+  children's `VmPeak` were equal to the KiB (`VmHWM` within 16 KiB). `common::peak::measure_both`
+  sets it; its 256 MiB control fails without it. (RT-MDL-03)
 
 ## Fuzz crate on pinned stable
 

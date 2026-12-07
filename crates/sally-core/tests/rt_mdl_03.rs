@@ -1,10 +1,12 @@
 //! RT-MDL-03 (malformed GGUF corpus) and RT-MDL-10's parser half (hostile chat templates).
 //!
 //! Every refused file sits beside an accepted twin that differs in one field, parsed by the same
-//! call, twin first. Each parse is timed alone and bounded by [`PARSE_TIME`]; the memory a parse
-//! adds is measured in a child process of its own (`common::peak`) and bounded by
-//! [`PARSE_PEAK_BOUND_KIB`]. The files come from the parser's own test writer, included below, so
-//! the corpus and the unit tests cannot drift apart.
+//! call, twin first. Each file is parsed three times and the fastest parse, the call alone, is
+//! bounded by [`PARSE_TIME`]; the memory a parse adds is measured in a child process of its own
+//! (`common::peak`) by two meters, resident memory and address space, each bounded by
+//! [`PARSE_PEAK_BOUND_KIB`]. Two accepted headers of exactly the header cap, streamed and never
+//! held, are held to the same memory bound. The files come from the parser's own test writer,
+//! included below, so the corpus and the unit tests cannot drift apart.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod common;
@@ -15,22 +17,38 @@ mod common;
 #[path = "../src/model/gguf/build_tests.rs"]
 mod build;
 
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use build::{ARRAY, F32, Gguf, STRING, Tensor, U8, U32, array, s};
+use build::{
+    ARRAY, F32, Gguf, ONE_BYTE_STRING, STRING, Tensor, U8, U32, array, header_of,
+    header_of_elements, s,
+};
+use common::peak::{Peaks, measure_both};
 use sally_core::library::Library;
-use sally_core::model::gguf::{GgmlType, GgufError, GgufHeader, Value, parse};
+use sally_core::model::gguf::{
+    GgmlType, GgufError, GgufHeader, MAX_ARRAY_LEN, MAX_HEADER_BYTES, Value, ValueType, parse,
+};
 
-/// The longest one parse may take, in every build profile.
+/// The longest the fastest of a file's [`TIMED_RUNS`] parses may take, in every build profile.
 const PARSE_TIME: Duration = Duration::from_millis(100);
-/// The most resident memory one case's parses may add, in KiB (64 MiB).
+/// How many times [`timed`] parses each file.
+const TIMED_RUNS: usize = 3;
+/// The most memory one case's parses may add, in KiB (64 MiB), on each meter.
 const PARSE_PEAK_BOUND_KIB: u64 = 64 * 1024;
-/// What the control child holds beyond the corpus, in bytes (16 MiB).
-const CONTROL_BYTES: usize = 16 << 20;
-/// This file's memory test, which its children run again.
+/// What the `written` control child writes beyond the build, in bytes (16 MiB).
+const WRITTEN_BYTES: usize = 16 << 20;
+/// What the `reserved` control child reserves and never writes, in bytes (256 MiB).
+const RESERVED_BYTES: usize = 256 << 20;
+/// How far below its size a control may show, in KiB: two children's baselines differ by up to a
+/// few hundred KiB (the harness's own threads and buffers).
+const CONTROL_SLACK_KIB: u64 = 1024;
+/// This file's memory test over the corpus, which its children run again.
 const MEMORY_TEST: &str = "rt_mdl_03_each_case_parses_in_bounded_memory";
+/// This file's memory test over the cap-sized headers, which its children run again.
+const CAP_TEST: &str = "rt_mdl_03_cap_sized_string_headers_parse_in_bounded_memory";
 
 /// Value type ids the writer has no name for.
 const U16_ID: u32 = 2;
@@ -358,48 +376,99 @@ fn cases() -> Vec<Case> {
     cases
 }
 
-/// The parse of a whole file in memory, and how long the call took.
-fn timed(bytes: &[u8]) -> (&'static str, Duration) {
-    let start = Instant::now();
-    let result = parse(bytes, bytes.len() as u64);
-    let took = start.elapsed();
-    let code = match result {
-        Ok(_) => "accepted",
-        Err(e) => e.code(),
-    };
-    (code, took)
+/// Parses a whole file in memory [`TIMED_RUNS`] times through the same call, asserts that each
+/// run gives `code` (`what` names the file in the message), and returns the fastest run's time,
+/// the call alone. The bound defends against what a file costs, which every run repeats, so the
+/// fastest run leaves out only the host's scheduling.
+fn timed(bytes: &[u8], code: &str, what: &str) -> Duration {
+    let mut fastest = Duration::MAX;
+    for run in 1..=TIMED_RUNS {
+        let start = Instant::now();
+        let result = parse(bytes, bytes.len() as u64);
+        let took = start.elapsed();
+        let got = match result {
+            Ok(_) => "accepted",
+            Err(e) => e.code(),
+        };
+        assert_eq!(got, code, "{what} (parse {run})");
+        fastest = fastest.min(took);
+    }
+    fastest
 }
 
-/// RT-MDL-03: each case's twin is accepted and the other file gets its own code, each parse in
-/// under [`PARSE_TIME`]. Removing any of the parser's checks makes its case's file accepted here.
+/// RT-MDL-03: each case's twin is accepted and the other file gets its own code, the fastest of
+/// three parses of each in under [`PARSE_TIME`]. Removing any of the parser's checks makes its
+/// case's file accepted here.
 #[test]
 fn rt_mdl_03_each_case_is_refused_by_name_beside_its_twin_in_time() {
     let cases = cases();
     assert_eq!(cases.len(), 31);
     for c in &cases {
-        let (twin, took) = timed(&c.twin);
-        assert_eq!(
-            twin, "accepted",
-            "control: {}: the twin is accepted",
-            c.name
-        );
+        let what = format!("control: {}: the twin is accepted", c.name);
+        let took = timed(&c.twin, "accepted", &what);
         assert!(took < PARSE_TIME, "{}: the twin took {took:?}", c.name);
-        let (code, took) = timed(&c.other);
-        assert_eq!(code, c.code, "{}", c.name);
+        let took = timed(&c.other, c.code, c.name);
         assert!(took < PARSE_TIME, "{}: took {took:?}", c.name);
     }
 }
 
+/// What a control child holds beyond its build: `written` writes [`WRITTEN_BYTES`], `reserved`
+/// reserves [`RESERVED_BYTES`] and writes none of it; any other child holds nothing more. Made
+/// before the build, so the build's transient buffers cannot be reused for it and hide part of it.
+fn control_extra(spec: &str) -> Option<Vec<u8>> {
+    match spec {
+        "written" => Some(vec![1u8; WRITTEN_BYTES]),
+        "reserved" => Some(Vec::with_capacity(RESERVED_BYTES)),
+        _ => None,
+    }
+}
+
+/// `bytes` in KiB.
+fn kib(bytes: usize) -> u64 {
+    u64::try_from(bytes / 1024).unwrap()
+}
+
+/// Runs `test`'s three control children (`build`, `written`, `reserved`), checks that each meter
+/// sees its control, and returns the build-only child's peaks.
+fn controls(test: &str) -> Peaks {
+    let built = measure_both(test, "build");
+    let written = measure_both(test, "written");
+    let reserved = measure_both(test, "reserved");
+    assert!(
+        written.resident >= built.resident + kib(WRITTEN_BYTES) - CONTROL_SLACK_KIB,
+        "control: the resident meter sees 16 MiB written: {written:?}, build alone {built:?}"
+    );
+    assert!(
+        reserved.address >= built.address + kib(RESERVED_BYTES) - CONTROL_SLACK_KIB,
+        "control: the address-space meter sees 256 MiB reserved and never written: \
+         {reserved:?}, build alone {built:?}"
+    );
+    built
+}
+
+/// Asserts that `parsed` adds less than [`PARSE_PEAK_BOUND_KIB`] over `built` on each meter.
+fn within_bound(name: &str, built: Peaks, parsed: Peaks) {
+    let resident = parsed.resident.saturating_sub(built.resident);
+    assert!(
+        resident < PARSE_PEAK_BOUND_KIB,
+        "{name}: parsing added {resident} KiB resident (built {built:?}, parsed {parsed:?})"
+    );
+    let address = parsed.address.saturating_sub(built.address);
+    assert!(
+        address < PARSE_PEAK_BOUND_KIB,
+        "{name}: parsing added {address} KiB of address space (built {built:?}, parsed \
+         {parsed:?})"
+    );
+}
+
 /// A measuring child of [`rt_mdl_03_each_case_parses_in_bounded_memory`]: `build` builds the
-/// corpus and parses nothing, `control` also holds [`CONTROL_BYTES`] more, `<index>` builds it
-/// and parses that case's two files.
+/// corpus and parses nothing, `written` and `reserved` also hold their [`control_extra`],
+/// `<index>` builds it and parses that case's two files.
 fn memory_child(spec: &str) {
-    // The control's bytes come first, so the corpus's transient build buffers cannot be reused
-    // for them and hide part of them.
-    let extra = (spec == "control").then(|| vec![1u8; CONTROL_BYTES]);
+    let extra = control_extra(spec);
     let cases = cases();
     match spec {
-        "build" | "control" => {
+        "build" | "written" | "reserved" => {
             std::hint::black_box((&cases, &extra));
         }
         index => {
@@ -415,32 +484,79 @@ fn memory_child(spec: &str) {
     common::peak::report();
 }
 
-/// RT-MDL-03's memory clause: each case is parsed in a child of its own and its peak resident
-/// memory compared with a child that builds the same corpus and parses nothing; the difference
-/// stays under [`PARSE_PEAK_BOUND_KIB`]. Control of the measure, first: a child holding 16 MiB
-/// more shows it.
+/// RT-MDL-03's memory clause: each case is parsed in a child of its own and its two peaks
+/// (resident memory, address space) compared with a child that builds the same corpus and parses
+/// nothing; each difference stays under [`PARSE_PEAK_BOUND_KIB`]. Controls of the meters, first:
+/// a child writing 16 MiB more shows it on the resident meter, a child reserving 256 MiB more and
+/// writing none of it shows it on the address-space meter.
 #[test]
 fn rt_mdl_03_each_case_parses_in_bounded_memory() {
     if let Some(spec) = common::peak::batch() {
         return memory_child(&spec);
     }
-    let built = common::peak::measure(MEMORY_TEST, "build");
-    let control = common::peak::measure(MEMORY_TEST, "control");
-    // Two children's baselines differ by up to a few hundred KiB (the harness's own threads and
-    // buffers), so the control is held to its size less 1 MiB.
-    let control_kib = u64::try_from(CONTROL_BYTES / 1024).unwrap() - 1024;
-    assert!(
-        control >= built + control_kib,
-        "control: the measure sees 16 MiB more: {control} KiB, corpus alone {built} KiB"
-    );
+    let built = controls(MEMORY_TEST);
     for (i, c) in cases().iter().enumerate() {
-        let parsed = common::peak::measure(MEMORY_TEST, &i.to_string());
-        let added = parsed.saturating_sub(built);
-        assert!(
-            added < PARSE_PEAK_BOUND_KIB,
-            "{}: parsing added {added} KiB (built {built}, parsed {parsed})",
-            c.name
-        );
+        within_bound(c.name, built, measure_both(MEMORY_TEST, &i.to_string()));
+    }
+}
+
+/// A cap-sized header's name, its stream and its file length.
+type CapHeader = (&'static str, (Box<dyn Read>, u64));
+
+/// The two accepted headers of exactly [`MAX_HEADER_BYTES`], as streams never held: about 8.4
+/// million empty strings, and about 7.4 million one-byte strings, each with its file length. The
+/// first array of each holds [`MAX_ARRAY_LEN`] strings.
+fn cap_headers() -> [CapHeader; 2] {
+    [
+        (
+            "empty strings",
+            header_of(MAX_HEADER_BYTES, STRING, Vec::new()),
+        ),
+        (
+            "one-byte strings",
+            header_of_elements(MAX_HEADER_BYTES, STRING, &ONE_BYTE_STRING, Vec::new()),
+        ),
+    ]
+}
+
+/// A measuring child of [`rt_mdl_03_cap_sized_string_headers_parse_in_bounded_memory`]: `build`
+/// builds both streams and parses nothing, `written` and `reserved` also hold their
+/// [`control_extra`], `<index>` builds them and parses that one, asserting it is accepted with
+/// its first array whole before it reports.
+fn cap_child(spec: &str) {
+    let extra = control_extra(spec);
+    let mut headers = Vec::from(cap_headers());
+    match spec {
+        "build" | "written" | "reserved" => {
+            std::hint::black_box((&headers, &extra));
+        }
+        index => {
+            let (name, (stream, file_len)) = headers.remove(index.parse::<usize>().unwrap());
+            let header = parse(stream, file_len).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(
+                header.metadata()[0].value(),
+                &Value::Array(ValueType::String, MAX_ARRAY_LEN),
+                "{name}"
+            );
+            std::hint::black_box((&header, &headers));
+        }
+    }
+    common::peak::report();
+}
+
+/// RT-MDL-03's memory clause at the header cap: each cap-sized header of strings is parsed,
+/// streamed, in a child of its own, accepted with its first array whole, and its two peaks held
+/// to [`PARSE_PEAK_BOUND_KIB`] over a child that builds the streams and parses nothing; the same
+/// two controls first. Its time is bounded only by the child's wait (`common::peak::CHILD_WAIT`):
+/// the release figure is measured with each change to the string paths (#434).
+#[test]
+fn rt_mdl_03_cap_sized_string_headers_parse_in_bounded_memory() {
+    if let Some(spec) = common::peak::batch() {
+        return cap_child(&spec);
+    }
+    let built = controls(CAP_TEST);
+    for (i, (name, _)) in cap_headers().iter().enumerate() {
+        within_bound(name, built, measure_both(CAP_TEST, &i.to_string()));
     }
 }
 
@@ -497,8 +613,12 @@ fn rt_mdl_10_hostile_templates_are_refused_or_shown_whole() {
     for key in [TEMPLATE, named.as_str()] {
         let at_limit = vec![b'a'; 65_536];
         let twin = Gguf::valid().kv_str(key, &at_limit).bytes();
-        let (code, _) = timed(&twin);
-        assert_eq!(code, "accepted", "control: {key}: a 64 KiB template");
+        let took = timed(
+            &twin,
+            "accepted",
+            &format!("control: {key}: a 64 KiB template"),
+        );
+        assert!(took < PARSE_TIME, "{key}: the twin took {took:?}");
         let header = parse(&twin[..], twin.len() as u64).unwrap();
         assert_eq!(
             template(&header, key),
@@ -506,8 +626,7 @@ fn rt_mdl_10_hostile_templates_are_refused_or_shown_whole() {
             "control: {key}: kept whole"
         );
         let big = Gguf::valid().kv_str(key, &vec![b'a'; 1 << 20]);
-        let (code, took) = timed(&big.bytes());
-        assert_eq!(code, "string_too_long", "{key}");
+        let took = timed(&big.bytes(), "string_too_long", key);
         assert!(took < PARSE_TIME, "{key}: took {took:?}");
 
         let file = Gguf::valid().kv_str(key, injecting).bytes();
