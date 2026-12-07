@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts nextest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check fuzz redteam loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts nextest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images fuzz redteam loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy fuzz-check forbid-unsafe deny mutants-paths
 
@@ -244,9 +244,16 @@ fuzz:
 	  cargo $(CARGO_FUZZ_TOOLCHAIN) fuzz run --fuzz-dir fuzz $$t fuzz/corpus/$$t -- -max_total_time=$(FUZZ_SECS) || exit 1; \
 	done
 
-# Static shim for the sandbox image (copied into images/sandbox-base by images/build.sh).
+# Static shim for the workspace and harness images (images/build.sh copies it into each build
+# context).
 shim:
 	$(CARGO) build --release -p sally-shim --target $(MUSL)
+
+# The workspace and harness images (images/build.sh: fetch with the network, then build without
+# it, through the build helper). Writes target/images/images.lock; installs nothing.
+images: shim
+	$(CARGO) build -q -p sallyd --example build_podman
+	bash images/build.sh all
 
 # The shim runs inside a sandbox with nothing to rely on: it must stay a static binary with no
 # dependencies beyond std (it is part of what the sandbox trusts, so it stays small and dumb).

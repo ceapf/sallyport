@@ -1,0 +1,12 @@
+# The workspace image, built by images/build.sh from an assembled context (this file, entry,
+# sally-shim). images/check-containerfile.sh runs on it first.
+FROM docker.io/library/python@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+COPY entry /opt/sallyport/entry
+COPY sally-shim /usr/local/bin/sally-shim
+# Clears every set-uid and set-gid bit this step can reach, before USER. A directory this step
+# cannot read is not reached, so the build's walk from outside the image is the check.
+RUN chmod 0755 /opt/sallyport/entry /usr/local/bin/sally-shim && \
+    find / -xdev -perm /6000 -exec chmod ug-s {} + ; true
+USER 65534:65534
+ENTRYPOINT []
+CMD []
