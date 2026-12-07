@@ -645,17 +645,16 @@ fn the_logger_thread_writes_what_it_is_sent() {
 /// A Unix listener whose queue is full and never drained, at a scratch path: a connect to it
 /// waits. The filler's blocked connect fails, and its thread ends, once `listener` drops.
 struct FullQueue {
-    dir: std::path::PathBuf,
     listener: Option<std::os::unix::net::UnixListener>,
     filler: Option<thread::JoinHandle<Vec<UnixStream>>>,
+    // Last, so the directory goes after the filler has been joined.
+    dir: ScratchDir,
 }
 
 impl FullQueue {
     fn at(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("shu{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("u.sock");
+        let dir = ScratchDir::create(name);
+        let path = dir.0.join("u.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let queued = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&queued);
@@ -674,14 +673,21 @@ impl FullQueue {
             still = if now == last { still + 1 } else { 0 };
             last = now;
         }
+        // A count that stopped because the filler's connect failed (EMFILE under a soft
+        // `nofile` below the queue's length) is not a full queue.
+        assert!(
+            !filler.is_finished(),
+            "the filler stopped after {last} connects, before the queue filled (nofile below \
+             somaxconn + 1?)"
+        );
         Self {
-            dir,
             listener: Some(listener),
             filler: Some(filler),
+            dir,
         }
     }
     fn sock(&self) -> std::path::PathBuf {
-        self.dir.join("u.sock")
+        self.dir.0.join("u.sock")
     }
 }
 
@@ -691,7 +697,6 @@ impl Drop for FullQueue {
         if let Some(f) = self.filler.take() {
             let _ = f.join();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -717,14 +722,11 @@ fn a_connect_is_pending_only_while_it_waits() {
     // A connect that ends, failed or made, leaves nothing pending behind.
     let missing = std::env::temp_dir().join(format!("shu{}-none/u.sock", std::process::id()));
     assert!(lim.connect(&missing).is_err());
-    let s = std::env::temp_dir().join(format!("shu{}-ok", std::process::id()));
-    let _ = std::fs::remove_dir_all(&s);
-    std::fs::create_dir_all(&s).unwrap();
-    let _l = std::os::unix::net::UnixListener::bind(s.join("u.sock")).unwrap();
-    assert!(lim.connect(&s.join("u.sock")).is_ok());
+    let s = ScratchDir::create("ok");
+    let _l = std::os::unix::net::UnixListener::bind(s.0.join("u.sock")).unwrap();
+    assert!(lim.connect(&s.0.join("u.sock")).is_ok());
     assert!(lim.pending.lock().unwrap().is_empty());
     assert_eq!(lim.stalled(Instant::now()), None);
-    let _ = std::fs::remove_dir_all(&s);
 }
 
 #[test]
@@ -736,10 +738,108 @@ fn a_pending_connect_is_stalled_from_its_bound_on() {
     lim.pending.lock().unwrap().insert(1, began + bound);
     let just_under = began + bound - Duration::from_millis(1);
     assert_eq!(lim.stalled(just_under), None, "under the bound");
-    assert_eq!(lim.stalled(began + bound), Some(bound), "at the bound");
+    assert_eq!(lim.stalled(began + bound), Some((0, bound)), "at the bound");
     // The oldest connect counts, whatever its number.
     lim.pending.lock().unwrap().insert(2, began - bound);
-    assert_eq!(lim.stalled(began), Some(bound));
+    assert_eq!(lim.stalled(began), Some((2, bound)));
+}
+
+/// A frozen cgroup (sallyd pauses a sandbox while it walks a stage) stops the relay's threads
+/// but not the clock: at the first tick after the thaw a connect that was about to finish can
+/// look as old as the freeze. It is a stall only if the same connect is still pending, past the
+/// bound, at the next tick too.
+#[test]
+fn a_connect_past_the_bound_at_one_tick_only_is_no_stall() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let now = Instant::now();
+    let mut before = None;
+    lim.pending.lock().unwrap().insert(0, now - 2 * bound);
+    assert_eq!(
+        lim.overdue(&mut before, now),
+        None,
+        "first tick past the bound"
+    );
+    assert_eq!(
+        before,
+        Some(0),
+        "the watchdog remembers which connect it saw"
+    );
+    lim.pending.lock().unwrap().remove(&0);
+    assert_eq!(
+        lim.overdue(&mut before, now + tick),
+        None,
+        "the connect ended before the second tick"
+    );
+    assert_eq!(before, None, "nothing past the bound is remembered");
+}
+
+#[test]
+fn a_connect_past_the_bound_at_two_ticks_in_a_row_is_a_stall() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
+    let now = Instant::now();
+    let mut before = None;
+    lim.pending.lock().unwrap().insert(3, now - bound);
+    assert_eq!(
+        lim.overdue(&mut before, now),
+        None,
+        "first tick past the bound"
+    );
+    assert_eq!(
+        lim.overdue(&mut before, now + tick),
+        Some(bound + tick),
+        "the same connect at the next tick"
+    );
+}
+
+#[test]
+fn another_connect_past_the_bound_starts_its_own_two_ticks() {
+    let bound = Duration::from_secs(5);
+    let tick = bound / 5;
+    let lim = Limiter::with_bounds(2, LINGER, bound, quiet());
+    let now = Instant::now();
+    let mut before = None;
+    lim.pending.lock().unwrap().insert(0, now - bound);
+    assert_eq!(lim.overdue(&mut before, now), None);
+    lim.pending.lock().unwrap().remove(&0);
+    lim.pending.lock().unwrap().insert(1, now - bound);
+    assert_eq!(
+        lim.overdue(&mut before, now + tick),
+        None,
+        "a different connect at the second tick"
+    );
+    assert_eq!(before, Some(1));
+    assert_eq!(
+        lim.overdue(&mut before, now + 2 * tick),
+        Some(bound + 2 * tick)
+    );
+}
+
+#[test]
+fn a_poisoned_pending_lock_still_records_and_reports() {
+    let lim = Limiter::with_bounds(1, LINGER, Duration::ZERO, quiet());
+    let poison = Arc::clone(&lim);
+    let _ = thread::spawn(move || {
+        let _held = poison.pending.lock().unwrap();
+        panic!("poison the pending lock");
+    })
+    .join();
+    assert!(lim.pending.is_poisoned());
+    let q = FullQueue::at("poison");
+    let connecting = Arc::clone(&lim);
+    let sock = q.sock();
+    thread::spawn(move || connecting.connect(&sock));
+    let deadline = Instant::now() + T_SLACK;
+    while lim.stalled(Instant::now()).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "a connect behind a poisoned lock was never seen pending"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -765,13 +865,12 @@ fn the_watchdog_calls_on_stall_for_a_connect_to_a_full_queue() {
 
 #[test]
 fn the_watchdog_stays_quiet_while_connects_succeed() {
-    let s = std::env::temp_dir().join(format!("shu{}-quiet", std::process::id()));
-    let _ = std::fs::remove_dir_all(&s);
-    std::fs::create_dir_all(&s).unwrap();
-    let path = s.join("u.sock");
+    let s = ScratchDir::create("quiet");
+    let path = s.0.join("u.sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
     thread::spawn(move || for _ in listener.incoming() {});
-    let lim = Limiter::with_bounds(1, LINGER, Duration::from_millis(50), quiet());
+    // Well above a connect's time to a listener with room, even under load.
+    let lim = Limiter::with_bounds(1, LINGER, Duration::from_millis(250), quiet());
     let (tx, stalled) = mpsc::channel();
     watchdog(&lim, move |waited| {
         let _ = tx.send(waited);
@@ -782,8 +881,7 @@ fn the_watchdog_stays_quiet_while_connects_succeed() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        stalled.recv_timeout(Duration::from_millis(300)).is_err(),
+        stalled.recv_timeout(Duration::from_millis(600)).is_err(),
         "a stall reported with no connect waiting"
     );
-    let _ = std::fs::remove_dir_all(&s);
 }

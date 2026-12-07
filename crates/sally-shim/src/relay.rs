@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,9 @@ pub const BUF_BYTES: usize = 16 * 1024;
 /// logger and the watchdog besides: 2 × 16 + [`MAX_LISTENERS`](crate::args::MAX_LISTENERS) (4) +
 /// 3 = 39 threads, within half the harness's fixed `pids` limit of 128 (`HARNESS_PIDS` in
 /// `sallyd`'s `sandbox/argv.rs`). That is the steady state: a slot comes back just before its
-/// relay thread ends, so while finished ones exit the count can briefly reach 3 × 16 + 4 + 3 =
-/// 55, still within 64. A workspace's `runtime.pids` may be as
+/// relay thread ends, so while finished ones exit the count can briefly reach about
+/// 3 × 16 + 4 + 3 = 55 (a slot reused quickly can add a few more, and the last line on the way
+/// out one), still within 64. A workspace's `runtime.pids` may be as
 /// low as 16, which this default does not fit: there the relay must be given a smaller
 /// `--max-connections`. TODO(#421): `sallyd` derives it from `runtime.pids` and
 /// `network.max_connections`.
@@ -115,7 +116,10 @@ impl Limiter {
         Self::with_bounds(max, linger, CONNECT_BOUND, log)
     }
 
-    /// A limiter with an explicit linger, clamped to [`MAX_LINGER`], and connect bound.
+    /// A limiter with an explicit linger, clamped to [`MAX_LINGER`], and connect bound. With a
+    /// zero bound the [`watchdog`] ends the relay at the first connect it sees pending on two
+    /// ticks in a row. The bound covers the listen mode's connects only: stdio mode's one
+    /// connect is not watched.
     #[must_use]
     pub fn with_bounds(
         max: usize,
@@ -136,26 +140,42 @@ impl Limiter {
     }
 
     /// Connects to `socket`, recorded as pending meanwhile, so the [`watchdog`] sees a connect
-    /// that waits.
+    /// that waits. A poisoned lock is used as it is: the map is whole after any panic (each
+    /// critical section is one insert or one remove), and skipping the record would hide a
+    /// stalled connect from the watchdog.
     fn connect(&self, socket: &Path) -> io::Result<UnixStream> {
         let id = self.next_connect.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.insert(id, Instant::now());
-        }
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, Instant::now());
         let connected = UnixStream::connect(socket);
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.remove(&id);
-        }
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
         connected
     }
 
-    /// How long the oldest pending connect has waited at `now`, once that is at least the
-    /// connect bound.
-    fn stalled(&self, now: Instant) -> Option<Duration> {
-        let pending = self.pending.lock().ok()?;
-        let began = pending.values().min()?;
+    /// The oldest pending connect at `now`, by its number, with how long it has waited, once
+    /// that is at least the connect bound.
+    fn stalled(&self, now: Instant) -> Option<(u64, Duration)> {
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let (id, began) = pending.iter().min_by_key(|(_, began)| **began)?;
         let waited = now.saturating_duration_since(*began);
-        (waited >= self.connect_bound).then_some(waited)
+        (waited >= self.connect_bound).then_some((*id, waited))
+    }
+
+    /// One watchdog tick at `now`: the wait of the oldest pending connect, once the same connect
+    /// was past the bound at this tick and at the one before. `before` carries, from tick to
+    /// tick, the connect seen past the bound. A frozen cgroup stops the relay's threads but not
+    /// the clock, so after a thaw one tick can see a connect that was about to finish as old as
+    /// the freeze; a connect that has ended by the next tick is no stall.
+    fn overdue(&self, before: &mut Option<u64>, now: Instant) -> Option<Duration> {
+        let oldest = self.stalled(now);
+        let seen = std::mem::replace(before, oldest.map(|(id, _)| id));
+        let (id, waited) = oldest?;
+        (seen == Some(id)).then_some(waited)
     }
 
     /// Takes a slot, or `None` if the budget is spent. The slot is released on drop.
@@ -190,9 +210,10 @@ impl Limiter {
 }
 
 /// Starts the one watchdog thread of a process (#313). Every fifth of the connect bound it
-/// looks at the connects to the server's socket still pending; once one has waited the bound,
-/// it calls `on_stall` with that wait and ends. The binary's `on_stall` writes one line saying
-/// why and exits non-zero: nothing is left behind, because the process is gone.
+/// looks at the connects to the server's socket still pending; once the same one has waited the
+/// bound at two ticks in a row (so between the bound and the bound plus two fifths), it calls
+/// `on_stall` with that wait and ends. The binary's `on_stall` writes one line saying why and
+/// exits non-zero: nothing is left behind, because the process is gone.
 ///
 /// # Errors
 /// The thread could not be started.
@@ -206,9 +227,10 @@ pub fn watchdog<F: FnOnce(Duration) + Send + 'static>(
         .name("watchdog".into())
         .stack_size(THREAD_STACK_BYTES)
         .spawn(move || {
+            let mut before = None;
             let waited = loop {
                 thread::sleep(tick);
-                if let Some(waited) = lim.stalled(Instant::now()) {
+                if let Some(waited) = lim.overdue(&mut before, Instant::now()) {
                     break waited;
                 }
             };

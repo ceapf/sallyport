@@ -274,7 +274,9 @@ fn a_connect_still_pending_past_its_bound_ends_the_relay() {
     let mut shim = BinShim::start(cmd, addr);
     let started = Instant::now();
     let _waiting = connect(addr);
-    let deadline = started + CONNECT_BOUND + PROMPT;
+    // The watchdog reports a connect seen past the bound at two ticks in a row, a tick being a
+    // fifth of the bound: at most the bound plus two ticks, then a margin for a loaded machine.
+    let deadline = started + CONNECT_BOUND + CONNECT_BOUND * 2 / 5 + T;
     let status = loop {
         if let Some(status) = shim.child.0.try_wait().unwrap() {
             break Some(status);
