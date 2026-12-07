@@ -569,12 +569,19 @@ fn architectures_whose_memory_is_not_the_plain_cache_are_refused_by_name() {
 #[test]
 fn near_misses_of_a_refused_name_are_read() {
     // A key cannot hold a space or a control character, so such a name is refused as a name,
-    // and never shown; a NUL makes the parser keep only its length, so it is not a string.
+    // and never shown. A NUL never reaches here: the parser refuses the file.
+    assert_eq!(
+        Gguf::empty()
+            .kv_str("general.architecture", b"mamba\0x")
+            .tensor(crate::model::gguf::build::Tensor::of("w", 0, &[8]))
+            .parse()
+            .map(|_| ()),
+        Err(crate::model::gguf::GgufError::StringHasNul(0))
+    );
     for (name, problem) in [
         (&b"qwen35 "[..], KeyProblem::Type("printable name")),
         (b"\x1b]0;x\x07", KeyProblem::Type("printable name")),
         (b"mamba\nx", KeyProblem::Type("printable name")),
-        (b"mamba\0x", KeyProblem::Type("string")),
     ] {
         let file = Gguf::empty()
             .kv_str("general.architecture", name)

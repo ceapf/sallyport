@@ -139,6 +139,32 @@ impl<R: Read> Reader<R> {
     }
 }
 
+/// Bytes [`Reader::scan_nul`] reads at a time.
+pub const SCAN_CHUNK: u64 = 4_096;
+
+impl<R: Read> Reader<R> {
+    /// Consumes the next `len` bytes without keeping them and says whether one is NUL. The
+    /// budget and the file length are checked first; the bytes then pass through one buffer of
+    /// [`SCAN_CHUNK`] bytes, never sized from `len`. It returns at the first NUL with the rest
+    /// unread: the caller refuses the file.
+    pub fn scan_nul(&mut self, len: u64) -> Result<bool, ReadError> {
+        self.claim(len)?;
+        let mut buf = [0u8; SCAN_CHUNK as usize];
+        let mut left = len;
+        while left > 0 {
+            let step = left.min(SCAN_CHUNK);
+            let n = usize::try_from(step).map_err(|_| ReadError::OverBudget)?;
+            let (chunk, _) = buf.split_at_mut(n);
+            self.inner.read_exact(chunk)?;
+            if chunk.contains(&0) {
+                return Ok(true);
+            }
+            left -= step;
+        }
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 #[path = "read_tests.rs"]
 mod tests;

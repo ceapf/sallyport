@@ -415,15 +415,81 @@ fn a_chat_template_holding_a_nul_is_refused() {
     );
 }
 
+/// `len` bytes of `x` with a NUL at `at`.
+fn nul_at(len: usize, at: usize) -> Vec<u8> {
+    let mut v = vec![b'x'; len];
+    v[at] = 0;
+    v
+}
+
 #[test]
-fn an_ordinary_string_holding_a_nul_is_summarized() {
+fn an_ordinary_string_holding_a_nul_is_refused_at_any_length() {
+    // Kept size, past it (scanned, never kept), and at the string limit; first, middle, last.
+    for len in [1, 3, 100, 1_024, 1_025, 2_048, 65_536] {
+        for at in [0, len / 2, len - 1] {
+            assert_eq!(
+                one(b"k", STRING, &s(&nul_at(len, at))).parse(),
+                Err(GgufError::StringHasNul(1)),
+                "len {len}, NUL at {at}"
+            );
+        }
+        // Control: the same string without the NUL is accepted.
+        assert_eq!(
+            code(one(b"k", STRING, &s(&vec![b'x'; len])).parse()),
+            "accepted",
+            "control: len {len}"
+        );
+    }
+    // Not a template key: refused as an ordinary string.
     assert_eq!(
-        only_value(one(b"k", STRING, &s(b"a\0b"))),
-        Value::StringSummary(3)
+        Gguf::valid()
+            .kv_str("tokenizer.chat_templates", b"a\0")
+            .parse(),
+        Err(GgufError::StringHasNul(1))
     );
-    // Not a template key: summarized, not refused.
-    let other = Gguf::valid().kv_str("tokenizer.chat_templates", b"a\0");
-    assert_eq!(only_value(other), Value::StringSummary(2));
+}
+
+#[test]
+fn the_nul_scan_runs_on_raw_bytes_before_the_utf8_decision() {
+    // Not UTF-8 and holding a NUL: refused, at kept size and past it.
+    assert_eq!(
+        one(b"k", STRING, &s(b"\xff\0")).parse(),
+        Err(GgufError::StringHasNul(1))
+    );
+    let mut long = nul_at(2_048, 2_047);
+    long[0] = 0xff;
+    assert_eq!(
+        one(b"k", STRING, &s(&long)).parse(),
+        Err(GgufError::StringHasNul(1))
+    );
+    // Not UTF-8 without a NUL: still summarised.
+    assert_eq!(
+        only_value(one(b"k", STRING, &s(b"\xff\xfe"))),
+        Value::StringSummary(2)
+    );
+}
+
+#[test]
+fn every_string_in_an_array_is_scanned_for_a_nul() {
+    for (len, at) in [(1, 0), (100, 50), (2_048, 2_047), (65_536, 0)] {
+        let mut elements = s(b"ok");
+        elements.extend(s(&nul_at(len, at)));
+        elements.extend(s(b"after"));
+        assert_eq!(
+            one(b"k", ARRAY, &array(STRING, 3, &elements)).parse(),
+            Err(GgufError::StringHasNul(1)),
+            "element of {len} bytes, NUL at {at}"
+        );
+        // Control: the same array without the NUL is accepted.
+        let mut clean = s(b"ok");
+        clean.extend(s(&vec![b'x'; len]));
+        clean.extend(s(b"after"));
+        assert_eq!(
+            only_value(one(b"k", ARRAY, &array(STRING, 3, &clean))),
+            Value::Array(ValueType::String, 3),
+            "control: element of {len} bytes"
+        );
+    }
 }
 
 const U16: u32 = 2;

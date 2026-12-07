@@ -75,6 +75,11 @@ pub enum GgufError {
     /// A chat template holding a NUL byte (the engine would read only the text before it).
     #[error("kv[{0}]: the chat template holds a NUL byte")]
     TemplateHasNul(u64),
+    /// A string value other than a chat template, or an element of a string array, holding a
+    /// NUL byte: the engine reads its strings as C strings, so it would see only the text
+    /// before the NUL.
+    #[error("kv[{0}]: a string holds a NUL byte")]
+    StringHasNul(u64),
     /// `split.count` other than a `u16` of 0 or 1: one shard of a multi-file model.
     #[error("kv[{0}]: split.count says this is part of a multi-file model; those are refused")]
     SplitFile(u64),
@@ -149,6 +154,7 @@ impl GgufError {
             Self::TemplateCountLimit(_) => "template_count_limit",
             Self::BadAlignment(_) => "bad_alignment",
             Self::TemplateHasNul(_) => "template_has_nul",
+            Self::StringHasNul(_) => "string_has_nul",
             Self::SplitFile(_) => "split_file",
             Self::TemplateNotString(_) => "template_not_string",
             Self::TensorNameTooLong(..) => "tensor_name_too_long",

@@ -155,12 +155,19 @@ fn read_string<R: Read>(r: &mut Reader<R>, i: u64, template: bool) -> Result<Val
         return Ok(Value::String(FileText(text)));
     }
     if len > KEPT_STRING_BYTES {
-        r.skip(len)?;
+        if r.scan_nul(len)? {
+            return Err(GgufError::StringHasNul(i));
+        }
         return Ok(Value::StringSummary(len));
     }
-    Ok(match String::from_utf8(r.bytes(len)?) {
-        Ok(text) if !text.contains('\0') => Value::String(FileText(text)),
-        _ => Value::StringSummary(len),
+    let bytes = r.bytes(len)?;
+    // On the raw bytes, before the UTF-8 decision: a NUL refuses whatever else the bytes are.
+    if bytes.contains(&0) {
+        return Err(GgufError::StringHasNul(i));
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => Value::String(FileText(text)),
+        Err(_) => Value::StringSummary(len),
     })
 }
 
@@ -191,7 +198,9 @@ fn read_array<R: Read>(r: &mut Reader<R>, i: u64) -> Result<Value, GgufError> {
         None => {
             for _ in 0..len {
                 let n = string_len(r, i)?;
-                r.skip(n)?;
+                if r.scan_nul(n)? {
+                    return Err(GgufError::StringHasNul(i));
+                }
             }
         }
     }

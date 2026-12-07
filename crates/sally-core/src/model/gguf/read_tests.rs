@@ -142,4 +142,69 @@ fn interrupted_reads_are_retried() {
     assert_eq!(r.bytes(2).unwrap(), b"xy");
     let mut r = Reader::new(Interrupting(true, b"xy"), 64, 2);
     r.skip(2).unwrap();
+    let mut r = Reader::new(Interrupting(true, b"xy"), 64, 2);
+    assert_eq!(r.scan_nul(2), Ok(false));
+}
+
+/// `len` bytes of `x` with a NUL at each of `at`.
+fn with_nul(len: usize, at: &[usize]) -> Vec<u8> {
+    let mut v = vec![b'x'; len];
+    for &i in at {
+        v[i] = 0;
+    }
+    v
+}
+
+#[test]
+fn scan_nul_reads_every_byte_across_chunks_and_finds_none() {
+    let chunk = usize::try_from(SCAN_CHUNK).unwrap();
+    for len in [0, 1, 100, chunk - 1, chunk, chunk + 1, 3 * chunk + 7] {
+        let bytes = with_nul(len, &[]);
+        let mut tail = bytes.clone();
+        tail.push(9);
+        let mut r = reader(&tail, 1 << 20);
+        assert_eq!(r.scan_nul(len as u64), Ok(false), "{len}");
+        assert_eq!(r.position(), len as u64, "{len}");
+        // The next read starts right after the scanned bytes.
+        assert_eq!(r.u8(), Ok(9), "{len}");
+    }
+}
+
+#[test]
+fn scan_nul_finds_a_nul_anywhere() {
+    let chunk = usize::try_from(SCAN_CHUNK).unwrap();
+    let len = 3 * chunk + 7;
+    for at in [
+        0,
+        1,
+        50,
+        chunk - 1,
+        chunk,
+        chunk + 1,
+        2 * chunk - 1,
+        2 * chunk,
+        len - 1,
+    ] {
+        let bytes = with_nul(len, &[at]);
+        let mut r = reader(&bytes, 1 << 20);
+        assert_eq!(r.scan_nul(len as u64), Ok(true), "NUL at {at}");
+    }
+    let bytes = with_nul(100, &[0, 99]);
+    assert_eq!(reader(&bytes, 1 << 20).scan_nul(100), Ok(true));
+}
+
+#[test]
+fn scan_nul_claims_before_it_reads() {
+    // Past the budget: refused before any byte is read, nothing consumed.
+    let bytes = with_nul(64, &[0]);
+    let mut r = reader(&bytes, 10);
+    assert_eq!(r.scan_nul(11), Err(ReadError::OverBudget));
+    assert_eq!(r.position(), 0);
+    // Past the file's length: truncated, before reading the NUL that is there.
+    let mut r = Reader::new(&bytes[..], 1 << 20, 8);
+    assert_eq!(r.scan_nul(9), Err(ReadError::Truncated));
+    assert_eq!(r.position(), 0);
+    // The source ends first.
+    let mut r = Reader::new(&b"xxxx"[..], 1 << 20, 64);
+    assert_eq!(r.scan_nul(8), Err(ReadError::Truncated));
 }

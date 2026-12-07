@@ -9,10 +9,12 @@
 //! that the tensors are laid out back to back from the start of the data section, each at the
 //! previous one's end rounded up to the alignment (the layout llama.cpp requires).
 //!
-//! What it keeps: every scalar; strings up to [`KEPT_STRING_BYTES`] that are UTF-8 without NUL;
+//! What it keeps: every scalar; strings up to [`KEPT_STRING_BYTES`] that are UTF-8;
 //! the chat templates whole (a string, UTF-8, no NUL, else refused: the engine reads them as C
 //! strings, turns a scalar into template text and drops an array);
-//! for longer strings and every array only the type and length. A `split.count` other than a
+//! for longer strings and every array only the type and length. No string may hold a NUL: the
+//! engine reads every string as a C string, so it would see only the text before it. Strings
+//! it does not keep, and every element of a string array, are scanned for one in place. A `split.count` other than a
 //! `u16` of 0 or 1 is refused: it makes the engine open sibling files these checks never saw.
 //! Every string it keeps was chosen by the file's author: show it only through
 //! [`crate::text`]'s escapes.
@@ -183,11 +185,11 @@ pub enum Value {
     F64(F64Bits),
     /// A kept string: UTF-8 without NUL.
     String(FileText),
-    /// A string not kept (longer than [`KEPT_STRING_BYTES`], not UTF-8, or holding a NUL): its
-    /// length only.
+    /// A string not kept (longer than [`KEPT_STRING_BYTES`], or not UTF-8): its length only. It
+    /// holds no NUL; one with a NUL is refused.
     StringSummary(u64),
     /// An array: its element type and length only; no element was kept or inspected beyond
-    /// the length of each string.
+    /// the length of each string and that no string holds a NUL.
     Array(ValueType, u64),
 }
 
