@@ -1,8 +1,10 @@
 //! The image contract number: what the workspace and harness images promise the launch (the
 //! entry's commands, the image layout, the pinned client set). It is kept once, in
 //! `images/contract`, bumped by hand when one of those changes. The image build reads that file
-//! and labels each image `sallyport.contract=<n>`; this crate reads the same file at compile time,
-//! so the launch's check compares the label with [`IMAGE_CONTRACT`] and no second literal exists.
+//! and labels each image `sallyport.contract=<n>`; this crate reads the same file at compile time
+//! as [`IMAGE_CONTRACT`], so no second literal exists. Nothing compares the two yet: the launch's
+//! check of the label against this constant is not in the tree (TODO(#436)), and until it lands
+//! the label protects nothing at launch.
 //!
 //! The form is strict on both sides: one decimal without a leading zero, `1` to `4294967295`,
 //! then one newline and nothing else.
