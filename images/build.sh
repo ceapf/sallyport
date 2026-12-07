@@ -1,204 +1,342 @@
 #!/usr/bin/env bash
-# images/build.sh [all|fetch|build]: the image build behind `make images` (default: all).
+# images/build.sh [all|fetch|build|install]: the image build behind `make images` (all) and
+# `make images-install` (install). Run as a script, or sourced for its functions (the tests); every
+# seam is a function argument that main wires once, never a variable read from the environment.
 #
 # Every podman call runs through the build helper (crates/sallyd/examples/build_podman.rs):
 # sallyd's own hermetic podman setup, in a state directory of this checkout (never sallyd's),
 # with the storage roots read and judged first and the private state re-checked around each call.
 # Built images go to the user's image store, the one sallyd's launches read.
 #
-# fetch  Has the network. Pulls each base image of images/pins by digest (with an auth file of
-#        its own holding no credential) and compares the digest the store reports; downloads each
-#        pinned file with images/fetch.sh. Runs nothing it fetched.
-# build  No network. For each image: assembles a build context from images/ files, the static
-#        shim and the fetched files only; refuses a file it did not name; hashes every input at
-#        use; runs images/check-containerfile.sh on the context's Containerfile; builds with
-#        --network=none --pull=never; then checks the image from outside (its config, no
-#        set-uid or set-gid entry, no file capability, the entry in place) without running it.
-#        Only when every image passes does it write images.lock and, beside it, images.fetched.
+# fetch    Has the network. Pulls each base image of images/pins by digest (with an auth file of
+#          its own holding no credential) and compares the digest the store reports; downloads
+#          each pinned file with images/fetch.sh. Runs nothing it fetched.
+# build    No network. For each image: assembles a build context from its images/<image> files,
+#          the static shim and the fetched files only; checks the whole context at use (exactly
+#          the named regular files, each mode and each byte, fetched files against the pins);
+#          runs images/check-containerfile.sh on the context's Containerfile; builds with
+#          --network=none --pull=never; then checks the image without running it: its config,
+#          and from outside under `podman unshare` no set-uid or set-gid entry (files and
+#          directories), no file capability, the entry in place, no mount left behind. Only when
+#          every image passes does it write images.lock and, beside it, images.fetched.
+# install  Copies a checked images.lock into sallyd's state directory (separate from build).
 #
-# Output: target/images/ (IMAGES_OUT). `make images` never changes what a running sallyd uses:
-# installing the lock is a separate step.
-set -euo pipefail
+# Output: target/images/. Nothing here deletes: each context goes into a directory named by its
+# inputs' key (bytes and modes) and is reused only when identical; a differing one is refused by
+# name. Contexts and the helper's state accumulate under target/images; clear it by hand.
+# Tags are named by the same key and never moved or removed.
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
-out="${IMAGES_OUT:-$root/target/images}"
-state="$out/podman"
-helper="${BUILD_PODMAN:-$root/target/debug/examples/build_podman}"
-shim="${SHIM:-$root/target/x86_64-unknown-linux-musl/release/sally-shim}"
-pins="$root/images/pins"
+IMAGES_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=images/lib.sh
+source "$IMAGES_SRC/lib.sh"
+# shellcheck source=images/fetch.sh
+source "$IMAGES_SRC/fetch.sh"
+
 # The entry the launch argv runs (crates/sallyd/src/sandbox/argv.rs ENTRY; a test compares them).
 ENTRY=/opt/sallyport/entry
 # The user every image declares (the launch sets the session's own with --user).
 IMAGE_USER=65534:65534
-IMAGES=(workspace harness)
+# The keys of images.lock and the form of each value.
+LOCK_DIGEST_RE='^(workspace|harness|inference)=localhost/sallyport-(workspace|harness|inference)@sha256:[0-9a-f]{64}$'
+LOCK_COMMIT_RE='^engine_commit=[0-9a-f]{40}$'
 
-# shellcheck source=images/lib.sh
-source "$root/images/lib.sh"
-
-die() {
-  echo "images: $*" >&2
-  exit 1
-}
-
-# One podman call through the helper.
-hp() {
-  "$helper" "$state" "$@"
-}
-
-sha() {
+# sha256 of one file, hex only.
+_sha() {
   local s
-  s="$(sha256sum -- "$1")"
+  s="$(sha256sum -- "$1")" || return 1
   printf '%s' "${s%% *}"
 }
 
-fetch() {
-  mkdir -p "$out/fetched"
-  printf '{}\n' >"$out/auth.json"
-  chmod 600 "$out/auth.json"
-  local i ref got
+# fetch_inputs <pins> <out> <helper> <curl> <max bytes> <timeout s>
+fetch_inputs() (
+  set -euo pipefail
+  local pins="$1" out="$2" helper="$3" curl="$4" max="$5" timeout="$6" i ref got
+  read_pins "$pins" || exit 1
+  mkdir -p "$out/fetched" || exit 1
+  printf '{}\n' >"$out/auth.json" || exit 1
+  chmod 600 "$out/auth.json" || exit 1
   for i in "${!PIN_BASE_REFS[@]}"; do
     ref="${PIN_BASE_REFS[$i]}"
-    hp pull -q --authfile "$out/auth.json" "$ref" >/dev/null
-    got="$(hp image inspect --format '{{.Digest}}' "$ref")"
-    [[ "$got" == "${ref##*@}" ]] || die "${PIN_BASE_NAMES[$i]}: the store reports $got for $ref"
+    "$helper" pull -q --authfile "$out/auth.json" "$ref" >/dev/null || exit 1
+    got="$("$helper" image inspect --format '{{.Digest}}' "$ref")" || exit 1
+    if [[ "$got" != "${ref##*@}" ]]; then
+      echo "images: ${PIN_BASE_NAMES[$i]}: the store reports $got for $ref" >&2
+      exit 1
+    fi
   done
   for i in "${!PIN_FILE_NAMES[@]}"; do
-    bash "$root/images/fetch.sh" "${PIN_FILE_NAMES[$i]}" "${PIN_FILE_URLS[$i]}" \
-      "${PIN_FILE_SHAS[$i]}" "${PIN_FILE_BYTES[$i]}" "$out/fetched"
+    fetch_file "$curl" "$max" "$timeout" "${PIN_FILE_NAMES[$i]}" "${PIN_FILE_URLS[$i]}" \
+      "${PIN_FILE_SHAS[$i]}" "${PIN_FILE_BYTES[$i]}" "$out/fetched" || exit 1
+  done
+)
+
+# _sources <src> <image> <shim> <out>: "name mode source" lines, what the context holds and
+# nothing else. Needs read_pins to have run.
+_sources() {
+  local src="$1" img="$2" shim="$3" out="$4" i
+  printf 'Containerfile 644 %s\n' "$src/$img/Containerfile"
+  printf 'entry 755 %s\n' "$src/$img/entry"
+  printf 'sally-shim 755 %s\n' "$shim"
+  for i in "${!PIN_FILE_NAMES[@]}"; do
+    printf '%s 644 %s\n' "${PIN_FILE_NAMES[$i]}" "$out/fetched/${PIN_FILE_NAMES[$i]}"
   done
 }
 
-# The context's files, as "name source" lines: what the build copies, and nothing else.
-sources() {
-  local img="$1" i
-  printf 'Containerfile %s\n' "$root/images/$img/Containerfile"
-  printf 'entry %s\n' "$root/images/entry"
-  printf 'sally-shim %s\n' "$shim"
-  for i in "${!PIN_FILE_NAMES[@]}"; do
-    printf '%s %s\n' "${PIN_FILE_NAMES[$i]}" "$out/fetched/${PIN_FILE_NAMES[$i]}"
-  done
-}
-
-# The pinned SHA-256 of a fetched file, or nothing for a file from this checkout.
-pinned_sha() {
+# _want_sha <name> <source>: the bytes a context file must hold: the pinned hash for a fetched
+# file, else its source's.
+_want_sha() {
   local i
   for i in "${!PIN_FILE_NAMES[@]}"; do
     if [[ "${PIN_FILE_NAMES[$i]}" == "$1" ]]; then
       printf '%s' "${PIN_FILE_SHAS[$i]}"
+      return 0
     fi
   done
+  _sha "$2"
 }
 
-# assemble <image>: prints the context directory, named by the inputs' key. A directory already
-# there must hold exactly these bytes; it is reused, never cleaned.
-assemble() {
-  local img="$1" name src want key=() k ctx
-  while read -r name src; do
-    [[ -f "$src" ]] || die "$img: $name: missing ($src)"
-    want="$(pinned_sha "$name")"
-    if [[ -n "$want" && "$(sha "$src")" != "$want" ]]; then
-      die "$img: $name: differs from images/pins"
+# context_at_use <pins> <src> <image> <shim> <out> <context>: the context holds exactly the
+# named entries, each a regular file with its mode and bytes. Checked just before the build.
+context_at_use() (
+  set -euo pipefail
+  local pins="$1" src="$2" img="$3" shim="$4" out="$5" ctx="$6" name mode file want got
+  read_pins "$pins" || exit 1
+  want="$(_sources "$src" "$img" "$shim" "$out" | while read -r name mode file; do
+    printf '%s f %s\n' "$name" "$mode"
+  done | LC_ALL=C sort)" || exit 1
+  got="$(find "$ctx" -mindepth 1 -printf '%P %y %m\n' | LC_ALL=C sort)" || exit 1
+  if [[ "$got" != "$want" ]]; then
+    echo "images: $img: $ctx does not hold exactly its named files:" >&2
+    diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true
+    exit 1
+  fi
+  while read -r name mode file; do
+    if [[ "$(_sha "$ctx/$name")" != "$(_want_sha "$name" "$file")" ]]; then
+      echo "images: $img: $name in $ctx differs from its source or pin" >&2
+      exit 1
     fi
-    key+=("$name $(sha "$src")")
-  done < <(sources "$img")
-  k="$(printf '%s\n' "${key[@]}" "$(sha "$pins")" | sha256sum)"
+  done < <(_sources "$src" "$img" "$shim" "$out")
+)
+
+# assemble <pins> <src> <image> <shim> <out>: prints "<context> <key>". The key covers each
+# input's name, mode and bytes and the pins file. A new context is made in a temporary directory
+# and renamed into place; an existing one is left as it is (context_at_use judges it).
+assemble() (
+  set -euo pipefail
+  local pins="$1" src="$2" img="$3" shim="$4" out="$5" name mode file key=() k ctx tmp
+  read_pins "$pins" || exit 1
+  while read -r name mode file; do
+    if [[ ! -f "$file" || -L "$file" ]]; then
+      echo "images: $img: $name: not a regular file ($file)" >&2
+      exit 1
+    fi
+    if [[ "$(_sha "$file")" != "$(_want_sha "$name" "$file")" ]]; then
+      echo "images: $img: $name differs from images/pins" >&2
+      exit 1
+    fi
+    key+=("$name $mode $(_want_sha "$name" "$file")") || exit 1
+  done < <(_sources "$src" "$img" "$shim" "$out")
+  k="$(printf '%s\n' "${key[@]}" "$(_sha "$pins")" | sha256sum)" || exit 1
   k="${k:0:16}"
   ctx="$out/context/$img-$k"
-  if [[ ! -d "$ctx" ]]; then
-    mkdir -p "$ctx.new"
-    while read -r name src; do
-      cp -- "$src" "$ctx.new/$name"
-      chmod 0644 "$ctx.new/$name"
-    done < <(sources "$img")
-    chmod 0755 "$ctx.new/entry" "$ctx.new/sally-shim"
-    mv -T -- "$ctx.new" "$ctx"
+  if [[ ! -e "$ctx" && ! -L "$ctx" ]]; then
+    mkdir -p "$out/context" || exit 1
+    tmp="$(mktemp -d "$out/context/.$img-$k.XXXXXX")" || exit 1
+    while read -r name mode file; do
+      cp -- "$file" "$tmp/$name" || exit 1
+      chmod "$mode" "$tmp/$name" || exit 1
+    done < <(_sources "$src" "$img" "$shim" "$out")
+    chmod 755 "$tmp" || exit 1
+    mv -T -- "$tmp" "$ctx" || exit 1
   fi
   printf '%s %s\n' "$ctx" "$k"
-}
+)
 
-# at_use <image> <context>: the context holds exactly the named files, each with the bytes of
-# its source, and each fetched file the bytes images/pins names. Checked just before the build.
-at_use() {
-  local img="$1" ctx="$2" name src want names=() got
-  while read -r name src; do
-    names+=("$name")
-    want="$(pinned_sha "$name")"
-    [[ -n "$want" ]] || want="$(sha "$src")"
-    [[ "$(sha "$ctx/$name")" == "$want" ]] || die "$img: $name changed before the build"
-  done < <(sources "$img")
-  got="$(cd "$ctx" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)"
-  [[ "$got" == "$(printf '%s\n' "${names[@]}" | LC_ALL=C sort)" ]] ||
-    die "$img: the context holds a file it did not name: $(tr '\n' ' ' <<<"$got")"
-}
-
-# check_image <image> <tag>: the image's config, then its files from outside, running nothing
-# from it. The walk mounts the image under `podman unshare`, unmounts it on exit, and then
-# confirms no mount of it remains.
-check_image() {
-  local img="$1" tag="$2" cfg want left
-  cfg="$(hp image inspect --format \
+# check_image <helper> <image> <ref>: the image's config, then its files from outside, running
+# nothing from it. The walk mounts the image under `podman unshare`, unmounts it on exit, and
+# then confirms no image mount remains.
+check_image() (
+  set -euo pipefail
+  local helper="$1" img="$2" ref="$3" cfg want left
+  cfg="$("$helper" image inspect --format \
     'entrypoint={{json .Config.Entrypoint}} health={{json .Config.Healthcheck}} volumes={{len .Config.Volumes}} user={{.Config.User}}' \
-    "$tag")"
+    "$ref")" || exit 1
   want="entrypoint=null health=null volumes=0 user=$IMAGE_USER"
-  [[ "$cfg" == "$want" ]] || die "$img: config: $cfg (want $want)"
-  [[ -x /usr/bin/find && -x /usr/sbin/getcap ]] || die "the walk needs /usr/bin/find and /usr/sbin/getcap"
+  if [[ "$cfg" != "$want" ]]; then
+    echo "images: $img: config: $cfg (want $want)" >&2
+    exit 1
+  fi
+  if [[ ! -x /usr/bin/find || ! -x /usr/sbin/getcap ]]; then
+    echo "images: the walk needs /usr/bin/find and /usr/sbin/getcap" >&2
+    exit 1
+  fi
   # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
-  hp unshare /bin/sh -c '
+  if ! "$helper" unshare /bin/sh -c '
     set -eu
     m="$(podman image mount "$1")"
     trap "podman image umount \"$1\" >/dev/null" EXIT
     [ -f "$m$2" ] && [ -x "$m$2" ] || { echo "no executable entry at $2" >&2; exit 1; }
-    s="$(/usr/bin/find "$m" -xdev -perm /6000 -printf "%m /%P\n")"
+    s="$(/usr/bin/find "$m" -xdev -perm /6000 -printf "%M /%P\n")"
     [ -z "$s" ] || { echo "set-id entries: $s" >&2; exit 1; }
     c="$(/usr/sbin/getcap -r "$m")"
     [ -z "$c" ] || { echo "file capabilities: $c" >&2; exit 1; }
-  ' sh "$tag" "$ENTRY" || die "$img: the walk from outside failed"
-  left="$(hp unshare podman image mount)"
-  [[ -z "$left" ]] || die "$img: an image mount remains: $left"
-}
+  ' sh "$ref" "$ENTRY"; then
+    echo "images: $img: the walk from outside failed" >&2
+    exit 1
+  fi
+  left="$("$helper" unshare podman image mount)" || exit 1
+  if [[ -n "$left" ]]; then
+    echo "images: $img: an image mount remains: $left" >&2
+    exit 1
+  fi
+)
 
-build() {
-  local img ctx key tag lock=() digest line
-  for img in "${IMAGES[@]}"; do
-    line="$(assemble "$img")"
+# build_images <pins> <src> <out> <helper> <mounts file> <shim> <repo> <tag prefix> <image>...:
+# builds each image as <repo>:<tag prefix><key> (<repo> with {} replaced by the image's name),
+# with the helper's empty mounts file as the global --default-mounts-file, checks it, and only
+# when every image passes writes <out>/images.lock (one <image>=<repo>@<digest> line each) and
+# <out>/images.fetched.
+build_images() (
+  set -euo pipefail
+  local pins="$1" src="$2" out="$3" helper="$4" mounts="$5" shim="$6" repo="$7" prefix="$8"
+  shift 8
+  local img line ctx key name tag digest lock=() fetched=() i
+  # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
+  read_pins "$pins" || exit 1
+  for img in "$@"; do
+    line="$(assemble "$pins" "$src" "$img" "$shim" "$out")" || exit 1
     read -r ctx key <<<"$line"
-    at_use "$img" "$ctx"
-    bash "$root/images/check-containerfile.sh" "$ctx/Containerfile" "$pins"
-    tag="localhost/sallyport-$img:$key"
-    if ! hp image exists "$tag"; then
-      hp --default-mounts-file "$state/mounts.conf" build --pull=never --network=none \
-        --no-cache --timestamp 0 -q -f "$ctx/Containerfile" -t "$tag" "$ctx" >/dev/null
+    context_at_use "$pins" "$src" "$img" "$shim" "$out" "$ctx" || exit 1
+    bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" || exit 1
+    name="${repo//\{\}/$img}"
+    tag="$name:$prefix$key"
+    if ! "$helper" image exists "$tag"; then
+      "$helper" --default-mounts-file "$mounts" build --pull=never \
+        --network=none --no-cache --layers=false --timestamp 0 -q -f "$ctx/Containerfile" \
+        -t "$tag" "$ctx" >/dev/null || exit 1
     fi
-    check_image "$img" "$tag"
-    digest="$(hp image inspect --format '{{.Digest}}' "$tag")"
-    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "$img: digest '$digest'"
-    lock+=("$img=localhost/sallyport-$img@$digest")
+    check_image "$helper" "$img" "$tag" || exit 1
+    digest="$("$helper" image inspect --format '{{.Digest}}' "$tag")" || exit 1
+    if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      echo "images: $img: digest '$digest'" >&2
+      exit 1
+    fi
+    lock+=("$img=$name@$digest")
   done
-  local i fetched=()
   for i in "${!PIN_BASE_REFS[@]}"; do
     fetched+=("base ${PIN_BASE_NAMES[$i]} ${PIN_BASE_REFS[$i]}")
   done
   for i in "${!PIN_FILE_NAMES[@]}"; do
     fetched+=("file ${PIN_FILE_NAMES[$i]} ${PIN_FILE_SHAS[$i]} ${PIN_FILE_URLS[$i]}")
   done
-  printf '%s\n' "${fetched[@]}" >"$out/images.fetched.tmp"
-  printf '%s\n' "${lock[@]}" >"$out/images.lock.tmp"
-  mv -f -- "$out/images.fetched.tmp" "$out/images.fetched"
-  mv -f -- "$out/images.lock.tmp" "$out/images.lock"
-  echo "images: wrote $out/images.lock"
+  printf '%s\n' "${fetched[@]}" >"$out/images.fetched.tmp" || exit 1
+  printf '%s\n' "${lock[@]}" >"$out/images.lock.tmp" || exit 1
+  mv -f -- "$out/images.fetched.tmp" "$out/images.fetched" || exit 1
+  mv -f -- "$out/images.lock.tmp" "$out/images.lock" || exit 1
+)
+
+# state_dir <XDG_DATA_HOME value> <HOME value>: sallyd's state directory as
+# sally_core::paths::Paths::state() derives it (a test compares them): the data home (an absolute
+# XDG_DATA_HOME, else HOME/.local/share) joined with sallyport. HOME not absolute refuses.
+state_dir() {
+  local data="$1" home="$2"
+  if [[ "$home" != /* ]]; then
+    echo "images: HOME is not an absolute path" >&2
+    return 1
+  fi
+  if [[ "$data" != /* ]]; then
+    data="$home/.local/share"
+  fi
+  printf '%s/sallyport' "$data"
 }
 
+# install_lock <lock> <state dir>: re-parses the lock strictly (the agreed keys and value forms,
+# each key once), requires the state directory to exist as a directory of the user, mode 0700,
+# not a link, and replaces <state dir>/images.lock by a 0600 temporary file renamed over it.
+install_lock() (
+  set -euo pipefail
+  local lock="$1" dir="$2" line key seen=() tmp
+  if [[ ! -f "$lock" || -L "$lock" ]]; then
+    echo "images: $lock: not a regular file" >&2
+    exit 1
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ ! "$line" =~ $LOCK_DIGEST_RE && ! "$line" =~ $LOCK_COMMIT_RE ]]; then
+      echo "images: $lock: not a lock line: $line" >&2
+      exit 1
+    fi
+    key="${line%%=*}"
+    if [[ " ${seen[*]} " == *" $key "* ]]; then
+      echo "images: $lock: $key twice" >&2
+      exit 1
+    fi
+    if [[ "$key" != engine_commit && "$line" != "$key=localhost/sallyport-$key@"* ]]; then
+      echo "images: $lock: $key names another image" >&2
+      exit 1
+    fi
+    seen+=("$key")
+  done <"$lock"
+  if [[ ${#seen[@]} -eq 0 ]]; then
+    echo "images: $lock: empty" >&2
+    exit 1
+  fi
+  if [[ -L "$dir" || ! -d "$dir" || "$(stat -c '%u %a' -- "$dir")" != "$(id -u) 700" ]]; then
+    echo "images: $dir must be sallyd's state directory (yours, mode 0700, not a link); start" \
+      "sallyd once to create it" >&2
+    exit 1
+  fi
+  tmp="$(mktemp "$dir/.images.lock.XXXXXX")" || exit 1
+  if ! { chmod 600 "$tmp" && cat -- "$lock" >"$tmp" && mv -f -T -- "$tmp" "$dir/images.lock"; }; then
+    rm -f -- "$tmp"
+    exit 1
+  fi
+  echo "images: installed $dir/images.lock; sallyd reads it at its next start"
+)
+
+# main [all|fetch|build|install]: the checkout's paths, wired once.
 main() {
-  local step="${1:-all}"
-  [[ -x "$helper" ]] || die "no build helper at $helper (cargo build -p sallyd --example build_podman)"
-  read_pins "$pins"
+  set -euo pipefail
+  local root out helper_bin state shim h
+  root="$(cd "$IMAGES_SRC/.." && pwd)"
+  out="$root/target/images"
+  helper_bin="$root/target/debug/examples/build_podman"
+  state="$out/podman"
+  shim="$root/target/x86_64-unknown-linux-musl/release/sally-shim"
+  h="$out/helper"
+  case "${1:-all}" in
+    install)
+      install_lock "$out/images.lock" "$(state_dir "${XDG_DATA_HOME:-}" "${HOME:-}")"
+      return
+      ;;
+    fetch | build | all) ;;
+    *)
+      echo "usage: build.sh [all|fetch|build|install]" >&2
+      exit 2
+      ;;
+  esac
+  if [[ ! -x "$helper_bin" ]]; then
+    echo "images: no build helper (cargo build -p sallyd --example build_podman)" >&2
+    exit 1
+  fi
   mkdir -p "$out"
-  case "$step" in
-    fetch) fetch ;;
-    build) build ;;
-    all) fetch && build ;;
-    *) die "usage: build.sh [all|fetch|build]" ;;
+  # The functions take the helper as one command: this wrapper, with the state wired in.
+  printf '#!/usr/bin/env bash\nexec %q %q "$@"\n' "$helper_bin" "$state" >"$h.tmp"
+  chmod 755 "$h.tmp"
+  mv -f -- "$h.tmp" "$h"
+  case "${1:-all}" in
+    fetch) fetch_inputs "$IMAGES_SRC/pins" "$out" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
+      "$FETCH_TIMEOUT" ;;
+    build) build_images "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$h" "$state/mounts.conf" \
+      "$shim" 'localhost/sallyport-{}' '' workspace harness ;;
+    all)
+      fetch_inputs "$IMAGES_SRC/pins" "$out" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
+        "$FETCH_TIMEOUT"
+      build_images "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$h" "$state/mounts.conf" \
+        "$shim" 'localhost/sallyport-{}' '' workspace harness
+      ;;
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

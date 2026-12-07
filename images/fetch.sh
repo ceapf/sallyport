@@ -1,53 +1,72 @@
 #!/usr/bin/env bash
 # images/fetch.sh <name> <https url> <sha256> <bytes> <dir>: the image build's one fetcher, for
-# every file entry of images/pins (wheels, distribution packages, tarballs). It downloads the
-# file as opaque bytes (it never opens or runs it) with curl under a cleared environment (no
-# proxy variable, no curlrc), https only, redirects included, within a size bound and a time
-# limit; then checks the size and the SHA-256 and only then renames the download to <dir>/<name>.
-# On any failure it leaves no new file and names the input. The build hashes the file again at
-# use, against the pins file, not against anything this wrote.
+# every file entry of images/pins (wheels, distribution packages, tarballs). Run as a script, or
+# sourced for fetch_file (images/build.sh, the tests).
 #
-# Settings (environment, with defaults; tests shorten them):
-#   FETCH_TIMEOUT    seconds for one download (600)
-#   FETCH_MAX_BYTES  the largest pinned size accepted (2147483648)
-#   CURL             the curl binary (/usr/bin/curl)
-set -euo pipefail
+# fetch_file downloads the file as opaque bytes (it never opens or runs it) with curl under a
+# cleared environment (no proxy variable, no curlrc), https only, following no redirect (a
+# redirect fails the size or hash check), within a size bound and a time limit; then checks the
+# size and the SHA-256 and only then renames the download to <dir>/<name>. On any failure it
+# leaves no new file and names the input. The build hashes the file again at use, against the
+# pins file, not against anything this wrote.
 
-if [[ $# -ne 5 ]]; then
-  echo "usage: fetch.sh <name> <https url> <sha256> <bytes> <dir>" >&2
-  exit 2
-fi
-name="$1" url="$2" sha="$3" bytes="$4" dir="$5"
-timeout="${FETCH_TIMEOUT:-600}"
-max="${FETCH_MAX_BYTES:-2147483648}"
-curl="${CURL:-/usr/bin/curl}"
+# Defaults main wires; callers and tests pass their own.
+FETCH_CURL=/usr/bin/curl
+FETCH_MAX_BYTES=2147483648
+FETCH_TIMEOUT=600
+
 # shellcheck source=images/lib.sh
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-fail() {
-  echo "fetch: $name: $*" >&2
-  exit 1
+# fetch_curl <curl> <bytes> <timeout s> <output> <url>: the one download, as fetch_file runs it.
+fetch_curl() {
+  env -i PATH=/usr/bin:/bin HOME=/nonexistent "$1" -q --proto =https --tlsv1.2 --fail \
+    --silent --show-error --max-filesize "$2" --max-time "$3" --output "$4" -- "$5"
 }
 
-[[ "$name" =~ $PIN_NAME_RE ]] || fail "bad name"
-[[ "$url" =~ $PIN_URL_RE ]] || fail "not an https URL: $url"
-[[ "$sha" =~ $PIN_SHA_RE ]] || fail "bad sha256"
-[[ "$bytes" =~ $PIN_BYTES_RE ]] || fail "bad size"
-[[ "$timeout" =~ ^[1-9][0-9]{0,5}$ ]] || fail "bad FETCH_TIMEOUT"
-[[ "$max" =~ $PIN_BYTES_RE ]] || fail "bad FETCH_MAX_BYTES"
-((bytes <= max)) || fail "$bytes bytes is over the bound of $max"
-[[ -d "$dir" ]] || fail "$dir is not a directory"
+# fetch_file <curl> <max bytes> <timeout s> <name> <https url> <sha256> <bytes> <dir>
+fetch_file() {
+  local curl="$1" max="$2" timeout="$3" name="$4" url="$5" sha="$6" bytes="$7" dir="$8"
+  local part rc=0 got
+  _fetch_fail() {
+    echo "fetch: $name: $*" >&2
+    return 1
+  }
+  [[ "$name" =~ $PIN_NAME_RE ]] || { _fetch_fail "bad name"; return 1; }
+  [[ "$url" =~ $PIN_URL_RE ]] || { _fetch_fail "not an https URL: $url"; return 1; }
+  [[ "$sha" =~ $PIN_SHA_RE ]] || { _fetch_fail "bad sha256"; return 1; }
+  [[ "$bytes" =~ $PIN_BYTES_RE ]] || { _fetch_fail "bad size"; return 1; }
+  [[ "$timeout" =~ ^[1-9][0-9]{0,5}$ ]] || { _fetch_fail "bad time limit"; return 1; }
+  [[ "$max" =~ $PIN_BYTES_RE ]] || { _fetch_fail "bad size bound"; return 1; }
+  ((bytes <= max)) || { _fetch_fail "$bytes bytes is over the bound of $max"; return 1; }
+  [[ -d "$dir" ]] || { _fetch_fail "$dir is not a directory"; return 1; }
+  part="$(mktemp "$dir/.$name.part.XXXXXX")" || { _fetch_fail "no temporary file"; return 1; }
+  fetch_curl "$curl" "$bytes" "$timeout" "$part" "$url" || rc=$?
+  if ((rc != 0)); then
+    rm -f -- "$part"
+    _fetch_fail "download failed (curl exit $rc)"
+    return 1
+  fi
+  got="$(stat -c %s -- "$part")"
+  if [[ "$got" != "$bytes" ]]; then
+    rm -f -- "$part"
+    _fetch_fail "$got bytes, pinned $bytes"
+    return 1
+  fi
+  got="$(sha256sum -- "$part")"
+  if [[ "${got%% *}" != "$sha" ]]; then
+    rm -f -- "$part"
+    _fetch_fail "sha256 ${got%% *}, pinned $sha"
+    return 1
+  fi
+  mv -f -- "$part" "$dir/$name"
+}
 
-part="$(mktemp "$dir/.$name.part.XXXXXX")"
-trap 'rm -f "$part"' EXIT
-rc=0
-env -i PATH=/usr/bin:/bin HOME=/nonexistent "$curl" -q --proto =https --proto-redir =https \
-  --tlsv1.2 --location --fail --silent --show-error --max-filesize "$bytes" \
-  --max-time "$timeout" --output "$part" -- "$url" || rc=$?
-((rc == 0)) || fail "download failed (curl exit $rc)"
-got="$(stat -c %s -- "$part")"
-[[ "$got" == "$bytes" ]] || fail "$got bytes, pinned $bytes"
-got="$(sha256sum -- "$part")"
-[[ "${got%% *}" == "$sha" ]] || fail "sha256 ${got%% *}, pinned $sha"
-mv -f -- "$part" "$dir/$name"
-trap - EXIT
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  if [[ $# -ne 5 ]]; then
+    echo "usage: fetch.sh <name> <https url> <sha256> <bytes> <dir>" >&2
+    exit 2
+  fi
+  fetch_file "$FETCH_CURL" "$FETCH_MAX_BYTES" "$FETCH_TIMEOUT" "$@"
+fi

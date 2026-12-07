@@ -163,6 +163,50 @@ fn the_helper_sets_podman_up_by_the_daemons_steps_and_runs_the_call() {
     assert_eq!(conf.permissions().mode() & 0o777, 0o600);
 }
 
+/// `make images-install` puts the lock where sallyd looks: `images/build.sh`'s `state_dir` gives
+/// `Paths::state()` for `XDG_DATA_HOME` absolute, unset and relative, and refuses a relative
+/// `HOME` as `Paths` does.
+#[test]
+fn the_image_lock_install_targets_the_daemons_state_directory() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images/build.sh");
+    let state_dir = |data: &str, home: &str| {
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg("source \"$1\" && state_dir \"$2\" \"$3\"")
+            .args([
+                "sh".as_ref(),
+                script.as_os_str(),
+                data.as_ref(),
+                home.as_ref(),
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).unwrap())
+    };
+    for (data, home) in [
+        ("/d", "/h"),
+        ("", "/h"),
+        ("rel", "/h"),
+        ("/d", ""),
+        ("/d", "rel"),
+    ] {
+        let paths = sally_core::paths::Paths::from_lookup(|name| match name {
+            "XDG_DATA_HOME" if !data.is_empty() => Some(data.into()),
+            "HOME" if !home.is_empty() => Some(home.into()),
+            _ => None,
+        });
+        assert_eq!(
+            state_dir(data, home),
+            paths.ok().map(|p| p.state().to_str().unwrap().to_owned()),
+            "XDG_DATA_HOME={data:?} HOME={home:?}"
+        );
+    }
+}
+
 /// The daemon's state directory, a directory inside it and a link into it are refused before
 /// any podman runs or the state is created; with no podman arguments, nothing runs either.
 #[test]

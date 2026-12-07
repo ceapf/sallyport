@@ -332,6 +332,9 @@ storage read first, state re-checked before and after each call), unless it says
 - `--pull=never`: a `FROM` naming an image not in the store fails, exit 125, `creating build
   container: …: image not known`; `COPY --from=<absent image>` fails, exit 125, `no stage or
   image found with that name`. Neither reaches the network.
+- The fetcher's curl (8.5.0, `-q --proto =https`, cleared environment) refuses an `http://` and
+  a `file://` URL before connecting: exit 1, `curl: (1) Protocol "http" not supported or
+  disabled in libcurl` (the same with `"file"`). `tests/scripts/image_fetch_test.sh` runs both.
 - Not probed: a `RUN` step asking for the host network (`RUN --network=host …`). That form is
   never given to podman; it is assumed honoured, and the Containerfile check (no flags on `RUN`)
   is its only control.

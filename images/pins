@@ -11,6 +11,10 @@
 #   downloaded by images/fetch.sh and hashed as an opaque file, never opened by the fetch.
 #
 # One entry per line, fields separated by spaces. A name appears once. Any other line fails.
+#
+# No file entries yet: neither image needs a wheel or a package today, and an input with no
+# purpose is still a supply-chain input. The first pull request that adds one runs the image job
+# on the wire, the fetcher's first real download.
 
 # python:3.12-slim (Python 3.12.16, Debian), index digest; its linux/amd64 manifest is
 # sha256:05a994d2344eb364cc186910f4fc8786a38215f39f00d0acc25bff33a08f4177.
