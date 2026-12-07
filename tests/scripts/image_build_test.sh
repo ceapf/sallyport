@@ -200,6 +200,11 @@ check "state_dir with XDG_DATA_HOME" '[ "$(state_dir /d /h)" = /d/sallyport ]'
 check "state_dir with XDG_DATA_HOME unset" '[ "$(state_dir "" /h)" = /h/.local/share/sallyport ]'
 check "state_dir with XDG_DATA_HOME relative" '[ "$(state_dir rel /h)" = /h/.local/share/sallyport ]'
 check "state_dir with HOME relative" '! state_dir "" rel 2>/dev/null'
+# env_state_dir reads XDG_DATA_HOME, then HOME, in that order.
+check "env_state_dir with XDG_DATA_HOME" \
+  '[ "$(XDG_DATA_HOME=/d HOME=/h env_state_dir)" = /d/sallyport ]'
+check "env_state_dir without XDG_DATA_HOME" \
+  '[ "$(unset XDG_DATA_HOME; HOME=/h env_state_dir)" = /h/.local/share/sallyport ]'
 
 # install_lock.
 d="$tmp/state"

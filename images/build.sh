@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # images/build.sh [all|fetch|build|install]: the image build behind `make images` (all) and
 # `make images-install` (install). Run as a script, or sourced for its functions (the tests); every
-# seam is a function argument that main wires once, never a variable read from the environment.
+# seam is a function argument that main wires once, never a variable read from the environment
+# (env_state_dir, which main calls, is its one read of XDG_DATA_HOME and HOME).
 #
 # Every podman call runs through the build helper (crates/sallyd/examples/build_podman.rs):
 # sallyd's own hermetic podman setup, in a state directory of this checkout (never sallyd's),
 # with the storage roots read and judged first and the private state re-checked around each call.
-# Built images go to the user's image store, the one sallyd's launches read.
+# Built images go to the user's image store, the one sallyd's launches read: the store of this
+# shell's XDG_DATA_HOME (else HOME/.local/share), as sallyd derives its own. A sallyd started
+# with another XDG_DATA_HOME (a service unit, say) reads another store and another images.lock:
+# run the build and the install with the same environment as sallyd.
 #
 # fetch    Has the network. Pulls each base image of images/pins by digest (with an auth file of
 #          its own holding no credential) and compares the digest the store reports; downloads
@@ -339,6 +343,12 @@ state_dir() {
   printf '%s/sallyport' "$data"
 }
 
+# env_state_dir: state_dir over this process's XDG_DATA_HOME and HOME. main's one read of the
+# environment, wired here so a test can hold its order.
+env_state_dir() {
+  state_dir "${XDG_DATA_HOME:-}" "${HOME:-}"
+}
+
 # install_lock <lock> <state dir>: re-parses the lock strictly (the agreed keys and value forms,
 # each key once), requires the state directory to exist as a directory of the user, mode 0700,
 # not a link, and replaces <state dir>/images.lock by a 0600 temporary file renamed over it.
@@ -379,7 +389,8 @@ install_lock() (
     rm -f -- "$tmp"
     exit 1
   fi
-  echo "images: installed $dir/images.lock; sallyd reads it at its next start"
+  echo "images: installed $dir/images.lock; a sallyd with this XDG_DATA_HOME and HOME reads it" \
+    "at its next start"
 )
 
 # main [all|fetch|build|install]: the checkout's paths, wired once.
@@ -394,7 +405,7 @@ main() {
   h="$out/helper"
   case "${1:-all}" in
     install)
-      install_lock "$out/images.lock" "$(state_dir "${XDG_DATA_HOME:-}" "${HOME:-}")"
+      install_lock "$out/images.lock" "$(env_state_dir)"
       return
       ;;
     fetch | build | all) ;;
