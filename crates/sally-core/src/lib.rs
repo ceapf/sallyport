@@ -10,6 +10,7 @@ pub mod config;
 pub mod fd;
 mod fsutil;
 pub mod hf;
+pub mod image_contract;
 pub mod library;
 pub mod manifest;
 pub mod model;
