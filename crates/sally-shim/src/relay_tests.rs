@@ -525,6 +525,25 @@ fn diagnostics_are_rate_limited() {
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["sally-shim: third"]);
 }
 
+/// Threads of a relay process besides its connections: `main` and the logger.
+const FIXED_THREADS: usize = 2;
+
+#[test]
+fn the_default_budget_fits_half_the_harness_pids_limit() {
+    use crate::args::{MAX_CONNECTIONS_LIMIT, MAX_LISTENERS};
+    assert_eq!(MAX_CONNECTIONS, 16);
+    assert_eq!(MAX_CONNECTIONS_LIMIT, 1024);
+    // Two threads per live connection, one accept loop per listener, plus main and the logger.
+    let threads =
+        |connections: usize, listeners: usize| 2 * connections + listeners + FIXED_THREADS;
+    // The harness's fixed pids limit is 128.
+    assert_eq!(threads(MAX_CONNECTIONS, MAX_LISTENERS), 38);
+    assert!(threads(MAX_CONNECTIONS, MAX_LISTENERS) <= 128 / 2);
+    // The smallest budget, with one listener, fits half the smallest workspace limit (16), so a
+    // fitting value exists for every allowed `runtime.pids`.
+    assert!(threads(1, 1) <= 16 / 2);
+}
+
 #[test]
 fn the_logger_holds_four_lines() {
     assert_eq!(LOG_QUEUE, 4);

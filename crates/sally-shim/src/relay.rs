@@ -16,9 +16,14 @@ use crate::args::{ListenSpec, is_listen_ip};
 /// Together with the kernel socket buffers this is all the data a connection can hold: a stalled
 /// peer stops the other side rather than growing memory.
 pub const BUF_BYTES: usize = 16 * 1024;
-/// Default cap on live connections across all listeners. Each costs two threads, and the sandbox
-/// that runs the shim has a small `pids` limit, so the default stays well below it.
-pub const MAX_CONNECTIONS: usize = 32;
+/// Default cap on live connections across all listeners. Each costs two threads (its relay and
+/// its copy toward the server), and the process has one accept loop per listener, `main` and the
+/// logger besides: 2 × 16 + [`MAX_LISTENERS`](crate::args::MAX_LISTENERS) (4) + 2 = 38 threads,
+/// within half the harness's fixed `pids` limit of 128. A workspace's `runtime.pids` may be as
+/// low as 16, which this default does not fit: there the relay must be given a smaller
+/// `--max-connections`. TODO(#421): `sallyd` derives it from `runtime.pids` and
+/// `network.max_connections`.
+pub const MAX_CONNECTIONS: usize = 16;
 /// Default time a connection may linger, with its server side finished, waiting for the client
 /// to close. Pooled HTTP clients leave such sockets open; without a bound each would hold a slot
 /// forever. It runs from the server-to-client direction's end, or from a failed write toward a

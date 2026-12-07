@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 /// Most `--listen` options accepted.
 pub const MAX_LISTENERS: usize = 4;
-/// Largest `--max-connections`.
+/// Largest `--max-connections`, equal to the manifest's largest `network.max_connections`. A
+/// parse bound only: it fits no `pids` limit by itself (2 × 1024 + 6 = 2 054 threads, over half
+/// of even the largest, 4 096). Whoever starts the relay picks a value that fits its sandbox.
 pub const MAX_CONNECTIONS_LIMIT: usize = 1024;
 /// Longest accepted socket path: `sun_path` is 108 bytes including the NUL.
 pub const MAX_SOCKET_PATH: usize = 107;
