@@ -25,6 +25,16 @@ use common::plant::{Hostile, Plant, assert_plain, hostile_home};
 
 /// The re-executed helper: the file holding its NUL-separated arguments.
 const INNER: &str = "SP_IMAGE_HELPER_ARGV";
+/// The exit status of a test wrapper that refused a podman `build`, `run` or `create` call
+/// lacking `--network=none` (distinct from the control's 97).
+const NO_NETWORK_FLAG: i32 = 96;
+/// The wrappers' first lines: a `build`, `run` or `create` argument with no `--network=none`
+/// argument exits [`NO_NETWORK_FLAG`] before anything runs.
+const NETWORK_GUARD: &str = "verb=; net=\nfor a in \"$@\"; do\n  case \"$a\" in\n    \
+     build|run|create) verb=1 ;;\n    --network=none) net=1 ;;\n  esac\ndone\n\
+     if [ -n \"$verb\" ] && [ -z \"$net\" ]; then\n  \
+     echo 'test wrapper: a podman build, run or create without --network=none is never run' >&2\n  \
+     exit 96\nfi\n";
 /// The line the inner process prints before running the helper; the wrapper drops stdout up to
 /// it (the test harness's own header).
 const MARK: &str = "SP-IMAGE-HELPER-STDOUT";
@@ -146,6 +156,10 @@ impl Build {
     /// (Re)writes the helper wrapper, which starts the helper with `env` (shell assignments,
     /// written unescaped) after its own `XDG_CONFIG_HOME`, so `env` may replace it. Each call's
     /// arguments stay in a file `argv.*` of the build's root (NUL-separated, the state first).
+    /// A `build`, `run` or `create` call without `--network=none` is refused before anything
+    /// runs (exit [`NO_NETWORK_FLAG`]): the hard rule on podman networks holds in tests too, so a
+    /// build flag dropped by mistake fails here rather than build on the default network. A
+    /// guard only; the flag's holder is the exact-argv check.
     fn helper_env(&self, env: &str) {
         let text = self.root.display().to_string();
         assert!(!text.contains('\''), "single-quoted in the wrapper");
@@ -153,7 +167,8 @@ impl Build {
         executable(
             &self.root.join("bin/helper"),
             format!(
-                "#!/usr/bin/env bash\nset -o pipefail\nf=\"$(mktemp '{text}/argv.XXXXXX')\"\n\
+                "#!/usr/bin/env bash\nset -o pipefail\n{NETWORK_GUARD}\
+                 f=\"$(mktemp '{text}/argv.XXXXXX')\"\n\
                  printf '%s\\0' '{text}/state' \"$@\" > \"$f\"\n\
                  {INNER}=\"$f\" XDG_CONFIG_HOME='{text}/config' {env} '{}' --ignored --exact \
                  image_helper_inner -q --nocapture --test-threads=1 \
@@ -324,8 +339,9 @@ fn payload_pin(body: &[u8]) -> (String, String) {
 }
 
 /// An image built outside the chain (Docker format, which keeps a health check), checked by
-/// `check_image` alone: the test base, an executable at the relay's path, a step writing `leg`
-/// and this process's id (so a walked image's top layer is its own: the walk fails while another
+/// `check_image` alone: the test base, an executable at the relay's path, a step writing
+/// `outside-`, `leg` and this process's id (the prefix keeps it apart from every [`Build`]
+/// image's marker, its tag; so a walked image's top layer is its own: the walk fails while another
 /// walk holds a mount of the same layer, in this process, another test process or another
 /// worktree's run), then `extra`, built with `--identity-label=false` and one `--label` per entry
 /// of `labels`. Tagged in [`REPO`] as `<image run>-<16 hex>` (its inputs' hash), so
@@ -335,7 +351,7 @@ fn outside_image(leg: &str, extra: &str, labels: &[&str]) -> String {
     use std::hash::{Hash, Hasher};
     const SHIM: &[u8] = b"#!/bin/sh\nexit 0\n";
     let file = format!(
-        "FROM {BASE}\nCOPY sally-shim /opt/sallyport/sally-shim\nRUN echo {leg}-{} > \
+        "FROM {BASE}\nCOPY sally-shim /opt/sallyport/sally-shim\nRUN echo outside-{leg}-{} > \
          /opt/test-leg\n{extra}",
         std::process::id()
     );
@@ -420,6 +436,36 @@ fn a_build_step_that_reaches_for_the_network_fails_and_a_fetched_input_builds() 
         lock.starts_with(&format!("img={REPO}@sha256:")) && lock.lines().count() == 1,
         "{lock}"
     );
+}
+
+/// The tests' helper wrapper refuses a podman `build`, `run` or `create` call that lacks
+/// `--network=none` before anything runs, so a flag dropped from the builder never puts a test
+/// build on the default network. Nothing is started here: each call is refused by the wrapper.
+#[test]
+fn a_test_wrapper_refuses_a_podman_build_without_the_network_flag() {
+    let b = Build::new("noflag", BASE, "", "");
+    assert!(
+        NETWORK_GUARD.contains(&format!("exit {NO_NETWORK_FLAG}\n")),
+        "the guard's status"
+    );
+    for verb in ["build", "run", "create"] {
+        let out = Command::new(b.root.join("bin/helper"))
+            .args(["--default-mounts-file", "/m", verb, "-t", "x", "/ctx"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(NO_NETWORK_FLAG),
+            "{verb}: {}",
+            text(&out)
+        );
+        assert!(
+            text(&out).contains("without --network=none"),
+            "{verb}: {}",
+            text(&out)
+        );
+    }
+    assert!(b.helper_calls().is_empty(), "no call reached the helper");
 }
 
 /// A pinned base that is not in the store fails the build, first at the base check's `image
@@ -999,7 +1045,8 @@ fn data_home() -> PathBuf {
 /// takes the global `--default-mounts-file <file>`, `--cap-drop=all` and `--http-proxy=false`
 /// out of the product's argv (each must be there, in that order) and names the test runtime on
 /// the build (the product names it in the generated `containers.conf`, dropped here). Everything
-/// else of the argv, `--network=none` and `--pull=never` included, is the product's.
+/// else of the argv, `--network=none` and `--pull=never` included, is the product's; a build
+/// without `--network=none` is refused before podman runs ([`NETWORK_GUARD`]).
 fn control_helper(b: &Build, plant: &Hostile) -> PathBuf {
     assert_eq!(
         plant.plant,
@@ -1036,7 +1083,8 @@ fn control_helper(b: &Build, plant: &Hostile) -> PathBuf {
     executable(
         &path,
         format!(
-            "#!/usr/bin/env bash\nset -u\nargs=()\nseen=\nwhile (($#)); do\n  case \"$1\" in\n    \
+            "#!/usr/bin/env bash\nset -u\n{NETWORK_GUARD}args=()\nseen=\nwhile (($#)); do\n  \
+             case \"$1\" in\n    \
              --default-mounts-file) seen+=m; shift 2 ;;\n    --cap-drop=all) seen+=c; shift ;;\n    \
              --http-proxy=false) seen+=p; shift ;;\n    build) args+=(build --runtime '{runtime}'); \
              shift ;;\n    *) args+=(\"$1\"); shift ;;\n  esac\ndone\n\
@@ -1109,7 +1157,12 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
     }
     assert!(mounts_exact(&control, &data).is_err(), "control: mounts");
     assert!(caps_zero(&control).is_err(), "control: capabilities");
-    assert!(no_proxy(&control).is_err(), "control: proxy");
+    // The clause sees the proxy itself, not a missing environment read.
+    let proxy = no_proxy(&control).unwrap_err();
+    assert!(
+        proxy.starts_with("proxy variables:"),
+        "control: proxy: {proxy}"
+    );
     let canned = Report {
         route: CANNED_ROUTE.to_owned(),
         dev: CANNED_DEV.to_owned(),
@@ -1123,12 +1176,16 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
     let config = hostile_home(Plant::Full);
     let config_home = config.home.join(".config");
     std::fs::create_dir_all(config_home.join("sallyport")).unwrap();
+    // The configured runtime: a regular-file copy of the test runtime at a path podman would
+    // never choose by itself (a link would resolve back to the default path), so the record's
+    // runtime line holds only while the generated containers.conf names it.
+    let configured = b.root.join("bin/crun");
+    std::fs::copy(test_runtime(), &configured).unwrap();
+    std::fs::set_permissions(&configured, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_plain(&configured.display().to_string());
     std::fs::write(
         config_home.join("sallyport/config.toml"),
-        format!(
-            "[sandbox]\nruntime_path = \"{}\"\n",
-            test_runtime().display()
-        ),
+        format!("[sandbox]\nruntime_path = \"{}\"\n", configured.display()),
     )
     .unwrap();
     assert_plain(&data.display().to_string());
@@ -1149,7 +1206,8 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
     caps_zero(&confined).unwrap();
     no_proxy(&confined).unwrap();
     // The record names the seven host tools by absolute path: podman, the runtime the step ran
-    // under (the configured one, from podman's own report), the walk's find and getcap, the base
+    // under (the configured copy, from podman's own report: it fails when the generated
+    // containers.conf stops naming the configured runtime), the walk's find and getcap, the base
     // check's python3, and sha256sum and tar as the shell found them.
     let record = std::fs::read_to_string(b.root.join("out/images.fetched")).unwrap();
     let tools: Vec<&str> = record
@@ -1163,7 +1221,12 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
         tools.first().is_some_and(|p| p.ends_with("/podman")),
         "{record}"
     );
-    let runtime = test_runtime().display().to_string();
+    let runtime = configured.display().to_string();
+    assert_ne!(
+        configured,
+        test_runtime(),
+        "the configured runtime is not podman's default"
+    );
     assert_eq!(
         tools.get(1..5),
         Some(
