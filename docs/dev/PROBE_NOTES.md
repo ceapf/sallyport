@@ -820,7 +820,9 @@ Read at the same commit (a49db739…), for `KEYS` in `crates/sally-core/src/mode
   architecture's own name and appends `.<suffix>` when given, so a named chat template is
   `tokenizer.chat_template.<name>` (`src/llama-model.cpp` 3959-3962). Keys read through the
   text map of `load_hparams` rather than a typed getter are not in the table, for example
-  `dflash.block_size` and `dflash.sample_from_anchor` (`src/models/dspark.cpp` 199, 205).
+  `dflash.sample_from_anchor` (`src/models/dspark.cpp` 205). `dflash.block_size`, read there
+  through the text map too (199-201), is also read with a typed getter (`src/models/dflash.cpp`
+  33), so `{arch}.block_size` covers it.
 - On every engine bump: run both extractions again, read by hand what they cannot type, and
   re-derive every pattern read in more than one form, looking for an optional `get_arr` or an
   optional scalar-only `get_key_or_arr` beside a wider read in another architecture; update

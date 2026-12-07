@@ -16,8 +16,9 @@
 //! strings, turns a scalar into template text and drops an array);
 //! for longer strings and every array only the type and length. No string may hold a NUL: the
 //! engine reads every string as a C string, so it would see only the text before it. Strings
-//! it does not keep, and every element of a string array, are scanned for one in place. A `split.count` other than a
-//! `u16` of 0 or 1 is refused: it makes the engine open sibling files these checks never saw.
+//! it does not keep, and every element of a string array, are scanned for one in place. A
+//! `split.count` other than a `u16` of 0 or 1 is refused: it makes the engine open sibling files
+//! these checks never saw.
 //! A key the engine reads with a typed getter must hold the type that getter takes (the table in
 //! `keys.rs`); keys it does not know pass. The token scores and token types must be exactly as
 //! long as the token list, and come only with one.

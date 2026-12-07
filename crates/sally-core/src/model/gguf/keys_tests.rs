@@ -493,7 +493,11 @@ fn the_table_equals_the_second_writing_both_ways() {
         for key in list {
             assert!(test_side.insert(*key), "{key} is written twice");
             let entry = KEYS.iter().find(|(k, _)| k == key);
-            assert_eq!(entry.map(|(_, s)| *s), Some(shape(form)), "{key}");
+            assert_eq!(
+                entry.map(|(_, s)| takes(*s)),
+                Some(takes(shape(form))),
+                "{key}"
+            );
         }
     }
     let mut table_side = HashSet::new();
@@ -609,10 +613,75 @@ fn an_arch_key_needs_the_files_own_architecture_whole() {
     );
 }
 
+/// What a shape takes, whatever order its element types were written in: the scalar, and the
+/// array's element types sorted by name.
+fn takes(shape: Shape) -> (Option<ValueType>, Option<Vec<String>>) {
+    let set = |e: &[ValueType]| {
+        let mut names: Vec<String> = e.iter().map(|t| format!("{t:?}")).collect();
+        names.sort();
+        names
+    };
+    match shape {
+        Shape::Scalar(t) => (Some(t), None),
+        Shape::Array(e) => (None, Some(set(e))),
+        Shape::ScalarOrArray(t, e) => (Some(t), Some(set(e))),
+    }
+}
+
 #[test]
 fn the_loop_architecture_prefixes_no_literal_key() {
     let prefix = format!("{ARCH}.");
     assert!(KEYS.iter().all(|(k, _)| !k.starts_with(&prefix)));
+}
+
+/// A literal key that an `{arch}` entry also names, under the architecture its prefix gives,
+/// must take what that entry takes, so the two never leave a key refused in every form. The two
+/// narrowing literals are the exception: each takes only the arrays, which the entry takes too.
+#[test]
+fn a_literal_key_agrees_with_the_arch_entry_that_also_names_it() {
+    let narrowing = [
+        "dflash.attention.compress_ratios",
+        "granite_swa.attention.rope_pattern",
+    ];
+    let mut overlaps = Vec::new();
+    for (literal, literal_shape) in KEYS.iter().filter(|(k, _)| !k.starts_with("{arch}.")) {
+        for (pattern, shape) in KEYS {
+            let Some(suffix) = pattern.strip_prefix("{arch}.") else {
+                continue;
+            };
+            let names = literal
+                .strip_suffix(suffix)
+                .and_then(|p| p.strip_suffix('.'))
+                .is_some_and(|arch| !arch.is_empty());
+            if !names {
+                continue;
+            }
+            overlaps.push(*literal);
+            if narrowing.contains(literal) {
+                let (_, arrays) = takes(*literal_shape);
+                let (_, wider) = takes(*shape);
+                let (arrays, wider) = (arrays.unwrap(), wider.unwrap());
+                assert!(arrays.iter().all(|t| wider.contains(t)), "{literal}");
+                assert_eq!(takes(*literal_shape).0, None, "{literal} takes no scalar");
+            } else {
+                assert_eq!(
+                    takes(*literal_shape),
+                    takes(*shape),
+                    "{literal} and {pattern}"
+                );
+            }
+        }
+    }
+    overlaps.sort_unstable();
+    assert_eq!(
+        overlaps,
+        [
+            "dflash.attention.compress_ratios",
+            "granite_swa.attention.rope_pattern",
+            "lilicorr.logit_scale",
+            "prism.hadamard.block_size",
+        ]
+    );
 }
 
 #[test]

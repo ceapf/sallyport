@@ -156,15 +156,15 @@ impl<R: Read> Reader<R> {
     pub fn scan_nul(&mut self, len: u64) -> Result<bool, ReadError> {
         self.claim(len)?;
         let mut left = len;
-        while left > 0 {
+        while left != 0 {
             let step = left.min(SCAN_CHUNK);
             let n = usize::try_from(step).map_err(|_| ReadError::OverBudget)?;
-            let (chunk, _) = self.scan.split_at_mut(n);
+            let chunk = self.scan.get_mut(..n).ok_or(ReadError::OverBudget)?;
             self.inner.read_exact(chunk)?;
             if chunk.contains(&0) {
                 return Ok(true);
             }
-            left -= step;
+            left = left.checked_sub(step).ok_or(ReadError::OverBudget)?;
         }
         Ok(false)
     }

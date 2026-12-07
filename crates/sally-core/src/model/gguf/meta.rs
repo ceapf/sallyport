@@ -186,7 +186,7 @@ const fn element_bytes(t: ValueType) -> Option<u64> {
 }
 
 /// An array: its type and length are kept; fixed-size elements are skipped unread, strings by
-/// their checked lengths.
+/// their checked lengths, each scanned in place for a NUL.
 fn read_array<R: Read>(r: &mut Reader<R>, i: u64) -> Result<Value, GgufError> {
     let elem = value_type(i, r.u32()?)?;
     let len = r.u64()?;
