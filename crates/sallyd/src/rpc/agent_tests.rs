@@ -826,6 +826,8 @@ async fn a_failed_append_means_no_dispatch_and_no_reply() {
 /// session grows by at most that, and every refusal still has its entry before its reply.
 #[tokio::test(start_paused = true)]
 async fn rt_aud_02_a_request_flood_is_read_at_the_session_rate() {
+    // The bounds below come from RATE and BURST, so they hold for any rate: pin the row's numbers.
+    assert_eq!((RATE, BURST), (20, 40), "the RT-AUD-02 row: 20/s, burst 40");
     let (agent, _, sink) = setup();
     let mut c = start(&agent);
     let started = tokio::time::Instant::now();

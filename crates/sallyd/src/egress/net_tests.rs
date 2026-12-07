@@ -380,6 +380,13 @@ async fn past_the_in_flight_bound_nothing_more_is_accepted_until_one_ends() {
 #[tokio::test(start_paused = true)]
 async fn rt_aud_02_a_connection_flood_on_net_sock_is_closed_and_counted() {
     use super::super::server::{ADMISSION_BURST, ADMISSION_RATE};
+    // The flood runs at a stopped clock and its bound comes from the constants, so it holds for
+    // any rate: pin the row's numbers.
+    assert_eq!(
+        (ADMISSION_RATE, ADMISSION_BURST),
+        (20, 40),
+        "the RT-AUD-02 row: 20/s, burst 40"
+    );
     let dir = scratch("flood");
     let sock = dir.join("net.sock");
     let audit = Arc::new(Ends::default());

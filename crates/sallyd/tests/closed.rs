@@ -111,6 +111,11 @@ fn assert_closed_last_from(x: &Lx, from: usize, id: &str, reason: &str) {
         "session.closed once, last: {all:#?}"
     );
     assert_eq!(all[closed[0]].1, json!({"reason": reason}), "{all:#?}");
+    assert_closed_shape(x, id);
+}
+
+/// Asserts that the last entry written has the exact shape of [`closed_shape`].
+fn assert_closed_shape(x: &Lx, id: &str) {
     assert_eq!(
         x.events.debug().last().unwrap(),
         &closed_shape(id),
@@ -118,15 +123,130 @@ fn assert_closed_last_from(x: &Lx, from: usize, id: &str, reason: &str) {
     );
 }
 
+/// RT-AUD-03's order clause over the entries `all` of one session stopped by request with a
+/// tunnel open: `session.stop`, the teardown's `sandbox.stop` and the tunnel's `egress.close`
+/// (`session-stopped`) once each, `session.stop` before `sandbox.stop`, and `session.closed
+/// {reason: request}` once, after both, as the last entry, with nothing ([`after_closed`]) after it.
+fn assert_stopped_in_order(all: &[(String, Value)]) {
+    let faults = order_faults(all);
+    assert!(faults.is_empty(), "{faults:?}: {all:#?}");
+}
+
+/// The order clauses of [`order_faults`], by the names it gives a log that breaks them.
+const STOP_AFTER_SANDBOX: &str = "session.stop after sandbox.stop";
+const CLOSED_BEFORE_SANDBOX: &str = "session.closed in front of sandbox.stop";
+const CLOSED_BEFORE_EGRESS: &str = "session.closed in front of egress.close";
+const ENTRY_AFTER_CLOSED: &str = "an entry after session.closed";
+
+/// Every clause of [`assert_stopped_in_order`] that `all` breaks, by name (none when it holds):
+/// one function over the recorded entries, so its control can show each clause failing.
+fn order_faults(all: &[(String, Value)]) -> Vec<String> {
+    let once = |event: &str| match at(all, event).as_slice() {
+        [i] => Some(*i),
+        _ => None,
+    };
+    let stop = once("session.stop");
+    let sandbox = once("sandbox.stop");
+    let egress = once("egress.close");
+    let closed = once("session.closed");
+    let mut faults: Vec<String> = [
+        ("session.stop", stop),
+        ("sandbox.stop", sandbox),
+        ("egress.close", egress),
+        ("session.closed", closed),
+    ]
+    .into_iter()
+    .filter(|(_, i)| i.is_none())
+    .map(|(event, _)| format!("{event} not once"))
+    .collect();
+    let mut fault = |broken: bool, what: &str| {
+        if broken {
+            faults.push(what.to_owned());
+        }
+    };
+    fault(
+        egress.is_some_and(|i| all[i].1["end"] != "session-stopped"),
+        "egress.close not session-stopped",
+    );
+    fault(
+        closed.is_some_and(|i| all[i].1 != json!({"reason": "request"})),
+        "session.closed not {reason: request}",
+    );
+    fault(
+        matches!((stop, sandbox), (Some(s), Some(b)) if s > b),
+        STOP_AFTER_SANDBOX,
+    );
+    fault(
+        matches!((sandbox, closed), (Some(b), Some(c)) if b > c),
+        CLOSED_BEFORE_SANDBOX,
+    );
+    fault(
+        matches!((egress, closed), (Some(e), Some(c)) if e > c),
+        CLOSED_BEFORE_EGRESS,
+    );
+    fault(
+        closed.is_some_and(|c| c + 1 != all.len()) || !after_closed(all).is_empty(),
+        ENTRY_AFTER_CLOSED,
+    );
+    faults
+}
+
+/// The order check's control, in-test (before it runs on the real log): [`order_faults`] over
+/// copies of the same entries, each put out of order, names the clause each breaks:
+/// `session.closed` moved in front of `sandbox.stop`, moved in front of `egress.close`, one entry
+/// added after it, and `session.stop` moved after `sandbox.stop`.
+fn the_order_check_fails_on_each_wrong_order(all: &[(String, Value)]) {
+    let moved = |event: &str, to: &str, after: bool| {
+        let mut copy = all.to_vec();
+        let Some(&from) = at(&copy, event).first() else {
+            panic!("the log has no {event}: {all:#?}");
+        };
+        let entry = copy.remove(from);
+        let Some(&at_to) = at(&copy, to).first() else {
+            panic!("the log has no {to}: {all:#?}");
+        };
+        copy.insert(at_to + usize::from(after), entry);
+        copy
+    };
+    let mut entry_after = all.to_vec();
+    entry_after.push(("egress.response".to_owned(), json!({})));
+    for (what, copy) in [
+        (
+            CLOSED_BEFORE_SANDBOX,
+            moved("session.closed", "sandbox.stop", false),
+        ),
+        (
+            CLOSED_BEFORE_EGRESS,
+            moved("session.closed", "egress.close", false),
+        ),
+        (ENTRY_AFTER_CLOSED, entry_after),
+        (
+            STOP_AFTER_SANDBOX,
+            moved("session.stop", "sandbox.stop", true),
+        ),
+    ] {
+        assert_ne!(
+            copy, all,
+            "control: {what} changed nothing (does the log break it already?)"
+        );
+        let faults = order_faults(&copy);
+        assert!(
+            faults.iter().any(|f| f == what),
+            "control: the check misses {what}: {faults:?}"
+        );
+    }
+}
+
 /// RT-AUD-03 (#94): nothing of a session follows its `session.closed`. A session
 /// stopped with a tunnel still open writes `session.stop`, the teardown's `sandbox.stop` and the
 /// tunnel's `egress.close` (`session-stopped`) first; `session.closed {reason}` comes last,
-/// exactly once, and nothing is written after it.
+/// exactly once, and nothing is written after it ([`assert_stopped_in_order`]).
 ///
 /// Control: in-test, first. The same tunnel in an earlier session, its `egress.close` append held
 /// past the egress stop's grace (`STOP_GRACE`), so the defence's wait for it ends unmet (the
 /// residual below): the same probes, [`after_closed`] and the later count, find that
-/// `egress.close` after the session's `session.closed`.
+/// `egress.close` after the session's `session.closed`. Then the order check itself fails on
+/// copies of the test's own entries put out of order ([`the_order_check_fails_on_each_wrong_order`]).
 /// Residual (#156): entries of the egress and watchdog writers still outstanding at
 /// teardown may land after it: an append whose task was aborted while it waited for or ran its
 /// blocking write, and an `egress.response` started from a body's drop on a detached task (#72).
@@ -184,35 +304,21 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
         );
         drop(tunnel);
         let all = x.events.all().split_off(from);
-        let stop = at(&all, "session.stop");
-        let sandbox_stop = at(&all, "sandbox.stop");
-        let egress_close: Vec<usize> = at(&all, "egress.close");
-        assert_eq!(stop.len(), 1, "{all:#?}");
-        assert_eq!(sandbox_stop.len(), 1, "{all:#?}");
-        assert_eq!(egress_close.len(), 1, "{all:#?}");
-        assert_eq!(all[egress_close[0]].1["end"], "session-stopped", "{all:#?}");
-        assert_closed_last_from(&x, from, &s.id, "request");
-        let closed = all.len() - 1;
-        assert!(stop[0] < sandbox_stop[0], "{all:#?}");
-        assert!(
-            sandbox_stop[0] < closed && egress_close[0] < closed,
-            "{all:#?}"
-        );
+        the_order_check_fails_on_each_wrong_order(&all);
+        assert_stopped_in_order(&all);
+        assert_closed_shape(&x, &s.id);
         // Nothing lands later either: the egress grace has passed with the stop.
         tokio::time::sleep(Duration::from_secs(1)).await;
         let later = x.events.all().split_off(from);
-        assert!(
-            after_closed(&later).is_empty(),
-            "an entry followed session.closed: {later:#?}"
-        );
         assert_eq!(later.len(), all.len(), "an entry followed session.closed");
+        assert_stopped_in_order(&later);
     });
 }
 
 /// RT-AUD-03, failed start: a workspace whose session never started (`session.start`
 /// and its best-effort `session.stop` both refused by the sink) ends `sandbox.launch`,
 /// `sandbox.stop`, `session.closed {reason: start-failed}`; a launch the launcher refused
-/// (`no_default_image_starts_nothing` in `tests/session.rs`) writes none.
+/// (`rt_aud_03_no_default_image_starts_nothing` in `tests/session.rs`) writes none.
 #[test]
 fn rt_aud_03_a_failed_start_ends_with_session_closed() {
     rt().block_on(async {
@@ -245,7 +351,7 @@ fn rt_aud_03_a_failed_start_ends_with_session_closed() {
 /// released before the same wait: the same probes, the stop's `is_finished` after that wait and
 /// the listing, see the stop answered and the session unlisted.
 #[test]
-fn a_session_stays_listed_until_its_session_closed_is_written() {
+fn rt_aud_03_a_session_stays_listed_until_its_session_closed_is_written() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
@@ -696,8 +802,11 @@ fn rt_aud_03_a_failed_stop_is_audited_only_while_the_container_may_be_there() {
 /// none), and none when the container went before the failure; that one's first entry, written
 /// in a later round whose probe answers neither way, counts the discard's tries too. Each is
 /// listed stop-failed and stops at a request once podman works.
+///
+/// Control: in-test, first. The present leg: the same count sees the one entry written while
+/// the container is there, before the gone leg asserts that none is written.
 #[test]
-fn a_failed_starts_failed_stop_is_audited_once_while_the_container_is_there() {
+fn rt_aud_03_a_failed_starts_failed_stop_is_audited_once_while_the_container_is_there() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("closed-discard-probe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -713,31 +822,40 @@ fn a_failed_starts_failed_stop_is_audited_once_while_the_container_is_there() {
             (&["fail-rm-ws"][..], 1, true),
             (&["fail-unshare"][..], 1, false),
         ] {
+            // The present leg is the control: each of its messages starts `control:`.
+            let ctl = if there { "control: " } else { "" };
             {
                 let _flags = Flags::set(&dir, flags);
                 reg.start(Arc::new(x.f.validated(""))).await.unwrap_err();
             }
             let listed = reg.list();
-            assert_eq!(listed.len(), 1, "{flags:?}: {listed:?}");
+            assert_eq!(listed.len(), 1, "{ctl}{flags:?}: {listed:?}");
             let s = &listed[0];
-            assert_eq!(s.state, SessionState::StopFailed, "{flags:?}");
-            assert_eq!(exists(&s.container), there, "{flags:?}");
+            assert_eq!(s.state, SessionState::StopFailed, "{ctl}{flags:?}");
+            assert_eq!(exists(&s.container), there, "{ctl}{flags:?}");
             assert_eq!(
                 count(&x, "sandbox.stop_failed"),
                 entries,
-                "{flags:?}: {:?}",
+                "{ctl}{flags:?}: {:?}",
                 x.events.list()
             );
             let again = stop_with(&reg, &dir, &s.id, flags).await;
-            assert!(matches!(again, Some(StopOutcome::Failed(_))), "{again:?}");
+            assert!(
+                matches!(again, Some(StopOutcome::Failed(_))),
+                "{ctl}{flags:?}: {again:?}"
+            );
             assert_eq!(
                 count(&x, "sandbox.stop_failed"),
                 entries,
-                "{flags:?}: a later failed round writes none: {:?}",
+                "{ctl}{flags:?}: a later failed round writes none: {:?}",
                 x.events.list()
             );
             // The discard's round made attempts 1-3; the supervisor's count goes on from there.
-            assert_eq!(logged_attempts(&x, &s.id), [1, 2, 3, 4, 5, 6], "{flags:?}");
+            assert_eq!(
+                logged_attempts(&x, &s.id),
+                [1, 2, 3, 4, 5, 6],
+                "{ctl}{flags:?}"
+            );
             if !there {
                 // A third round whose probe answers neither way writes the stop's first entry,
                 // counting the discard's round and the supervisor's two: nine tries.
@@ -750,8 +868,11 @@ fn a_failed_starts_failed_stop_is_audited_once_while_the_container_is_there() {
                 assert_eq!(entry["attempts"], 9, "three rounds of three tries: {entry}");
             }
             let outcome = reg.stop(&s.id, StopReason::Request).await;
-            assert!(matches!(outcome, Some(StopOutcome::Stopped)), "{outcome:?}");
-            assert!(!exists(&s.container));
+            assert!(
+                matches!(outcome, Some(StopOutcome::Stopped)),
+                "{ctl}{flags:?}: {outcome:?}"
+            );
+            assert!(!exists(&s.container), "{ctl}{flags:?}: still there");
         }
     });
 }
