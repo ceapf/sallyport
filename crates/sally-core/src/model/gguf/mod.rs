@@ -19,7 +19,8 @@
 //! it does not keep, and every element of a string array, are scanned for one in place. A `split.count` other than a
 //! `u16` of 0 or 1 is refused: it makes the engine open sibling files these checks never saw.
 //! A key the engine reads with a typed getter must hold the type that getter takes (the table in
-//! `keys.rs`); keys it does not know pass.
+//! `keys.rs`); keys it does not know pass. The token scores and token types must be exactly as
+//! long as the token list, and come only with one.
 //! Every string it keeps was chosen by the file's author: show it only through
 //! [`crate::text`]'s escapes.
 #![deny(clippy::indexing_slicing)]
@@ -349,8 +350,9 @@ impl GgufHeader {
 ///
 /// # Errors
 /// A [`GgufError`] naming the first check that failed, in file order, with two exceptions. The
-/// value types of known keys are checked in one pass after the last metadata entry is read and
-/// before the first tensor info, so any error reading the metadata comes first. The layout checks
+/// value types of known keys, then the lengths of the token arrays, are checked in one pass after
+/// the last metadata entry is read and before the first tensor info, so any error reading the
+/// metadata comes first. The layout checks
 /// the bounds of every tensor first and their contiguity second.
 pub fn parse<R: Read>(reader: R, file_len: u64) -> Result<GgufHeader, GgufError> {
     let buffered = BufReader::with_capacity(READ_BUFFER, reader.take(MAX_HEADER_BYTES));

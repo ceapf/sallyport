@@ -353,16 +353,21 @@ pub(super) const KEYS: &[(&str, Shape)] = &[
     ("{arch}.wkv.head_size", U32),
 ];
 
-/// The first entry, in file order, that holds a type the engine does not read its key as. A
-/// pass over the whole metadata, so a key may come before the architecture that names it.
+/// The token list.
+const TOKENS: &str = "tokenizer.ggml.tokens";
+/// The arrays the vocabulary indexes by token id beside the token list. The engine refuses one
+/// shorter than the list and ignores what lies past its end (llama-vocab.cpp:2844-2847,
+/// 2862-2865); here each must be exactly as long, and none may come without the list.
+const PAIRED: [&str; 2] = ["tokenizer.ggml.scores", "tokenizer.ggml.token_type"];
+
+/// Checks the whole metadata after it was read, so a key may come before the architecture that
+/// names it: first the type of every known key, in file order, then the lengths of the token
+/// arrays.
 pub(super) fn check(entries: &[Metadata]) -> Result<(), GgufError> {
-    let arch = entries
-        .iter()
-        .find(|m| m.key.as_str() == ARCH_KEY)
-        .and_then(|m| match &m.value {
-            Value::String(name) => Some(name.as_str()),
-            _ => None,
-        });
+    let arch = find(entries, ARCH_KEY).and_then(|(_, value)| match value {
+        Value::String(name) => Some(name.as_str()),
+        _ => None,
+    });
     for (i, m) in (0u64..).zip(entries) {
         let key = m.key.as_str();
         let wrong = KEYS
@@ -372,7 +377,32 @@ pub(super) fn check(entries: &[Metadata]) -> Result<(), GgufError> {
             return Err(GgufError::WrongKeyType(i, quote(key.as_bytes())));
         }
     }
+    let tokens = find(entries, TOKENS).and_then(|(_, value)| array_len(value));
+    for key in PAIRED {
+        if let Some((i, value)) = find(entries, key) {
+            match (tokens, array_len(value)) {
+                (Some(want), Some(len)) if len == want => {}
+                _ => return Err(GgufError::TokenArrayLength(i)),
+            }
+        }
+    }
     Ok(())
+}
+
+/// The entry with this key and its index; keys are unique.
+fn find<'a>(entries: &'a [Metadata], key: &str) -> Option<(u64, &'a Value)> {
+    (0u64..)
+        .zip(entries)
+        .find(|(_, m)| m.key.as_str() == key)
+        .map(|(i, m)| (i, &m.value))
+}
+
+/// An array's length; `None` for a scalar.
+const fn array_len(value: &Value) -> Option<u64> {
+    match value {
+        Value::Array(_, len) => Some(*len),
+        _ => None,
+    }
 }
 
 /// Whether `pattern` names `key` in a file of architecture `arch`.

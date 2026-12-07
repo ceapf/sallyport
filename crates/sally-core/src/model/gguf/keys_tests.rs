@@ -534,11 +534,13 @@ fn every_key_takes_exactly_its_forms_and_refuses_the_rest() {
                     } else {
                         "wrong_key_type"
                     };
-                    assert_eq!(
-                        verdict(ARCH, &key, value.clone()),
-                        want,
-                        "{key} = {value:?}"
-                    );
+                    // The arrays paired with the token list come with one as long as themselves.
+                    let mut entries = vec![arch_entry(ARCH), entry(&key, value.clone())];
+                    if PAIRED.iter().any(|(k, _)| *k == key) {
+                        entries.push(entry(TOKENS, Value::Array(ValueType::String, 3)));
+                    }
+                    let got = check(&entries).map_or_else(|e| e.code(), |()| "accepted");
+                    assert_eq!(got, want, "{key} = {value:?}");
                     tried += 1;
                 }
             }
@@ -759,4 +761,138 @@ fn the_type_check_runs_after_every_entry_is_read() {
         .kv_str("general.architecture", b"llama");
     late_arch.tensors = Gguf::valid().tensors;
     assert_eq!(code(late_arch.parse()), "wrong_key_type");
+}
+
+const TOKENS: &str = "tokenizer.ggml.tokens";
+/// The arrays the vocabulary indexes by token id, each with the element types it reads.
+const PAIRED: [(&str, &[ValueType]); 2] = [
+    ("tokenizer.ggml.scores", &[ValueType::F32, ValueType::I32]),
+    ("tokenizer.ggml.token_type", &[ValueType::I32]),
+];
+
+/// `check`'s code over these entries.
+fn lengths(entries: &[Metadata]) -> &'static str {
+    match check(entries) {
+        Ok(()) => "accepted",
+        Err(e) => e.code(),
+    }
+}
+
+#[test]
+fn a_score_or_type_array_must_be_as_long_as_the_token_list() {
+    let tokens = entry(TOKENS, Value::Array(ValueType::String, 5));
+    for (key, types) in PAIRED {
+        for t in types {
+            let equal = entry(key, Value::Array(*t, 5));
+            assert_eq!(
+                lengths(&[tokens.clone(), equal.clone()]),
+                "accepted",
+                "control: {key} {t:?} as long as the tokens"
+            );
+            assert_eq!(lengths(&[equal, tokens.clone()]), "accepted", "{key} first");
+            for n in [0, 4, 6] {
+                let other = entry(key, Value::Array(*t, n));
+                assert_eq!(
+                    check(&[tokens.clone(), other.clone()]),
+                    Err(GgufError::TokenArrayLength(1)),
+                    "{key} {t:?} of {n}"
+                );
+                assert_eq!(
+                    check(&[other, tokens.clone()]),
+                    Err(GgufError::TokenArrayLength(0)),
+                    "{key} {t:?} of {n}, first"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_score_or_type_array_without_a_token_list_is_refused() {
+    assert_eq!(lengths(&[]), "accepted");
+    assert_eq!(
+        lengths(&[entry(TOKENS, Value::Array(ValueType::String, 3))]),
+        "accepted",
+        "a token list alone"
+    );
+    for (key, types) in PAIRED {
+        for t in types {
+            assert_eq!(
+                check(&[arch_entry(ARCH), entry(key, Value::Array(*t, 3))]),
+                Err(GgufError::TokenArrayLength(1)),
+                "{key}"
+            );
+        }
+    }
+    // Both present, both as long as the tokens; the second checked too.
+    let tokens = entry(TOKENS, Value::Array(ValueType::String, 3));
+    let scores = entry("tokenizer.ggml.scores", Value::Array(ValueType::F32, 3));
+    let short = entry("tokenizer.ggml.token_type", Value::Array(ValueType::I32, 2));
+    let types = entry("tokenizer.ggml.token_type", Value::Array(ValueType::I32, 3));
+    assert_eq!(
+        lengths(&[tokens.clone(), scores.clone(), types]),
+        "accepted"
+    );
+    assert_eq!(
+        check(&[tokens, scores, short]),
+        Err(GgufError::TokenArrayLength(2))
+    );
+}
+
+#[test]
+fn the_type_check_comes_before_the_length_check() {
+    let tokens = entry(TOKENS, Value::Array(ValueType::String, 5));
+    let scores = entry("tokenizer.ggml.scores", Value::Array(ValueType::U32, 4));
+    assert_eq!(lengths(&[tokens.clone(), scores]), "wrong_key_type");
+    // A token list of another type: its pairs are not measured against it.
+    let bad_tokens = entry(TOKENS, Value::Array(ValueType::U32, 5));
+    let scores = entry("tokenizer.ggml.scores", Value::Array(ValueType::F32, 4));
+    assert_eq!(lengths(&[bad_tokens, scores]), "wrong_key_type");
+}
+
+/// Value type ids the writer has no name for.
+const I32_ID: u32 = 5;
+const F32_ID: u32 = 6;
+
+/// A file with `n` tokens and a scores array of `scores` FLOAT32 elements.
+fn with_scores(n: u64, scores: u64) -> Gguf {
+    let tokens: Vec<u8> = (0..n).flat_map(|_| s(b"t")).collect();
+    let floats = vec![0u8; usize::try_from(scores * 4).unwrap()];
+    Gguf::valid()
+        .kv(TOKENS.as_bytes(), ARRAY, &array(STRING, n, &tokens))
+        .kv(
+            b"tokenizer.ggml.scores",
+            ARRAY,
+            &array(F32_ID, scores, &floats),
+        )
+}
+
+#[test]
+fn parse_refuses_unequal_token_arrays_beside_their_twin() {
+    assert_eq!(
+        code(with_scores(3, 3).parse()),
+        "accepted",
+        "control: three tokens, three scores"
+    );
+    assert_eq!(
+        with_scores(3, 2).parse().unwrap_err(),
+        GgufError::TokenArrayLength(2)
+    );
+    assert_eq!(code(with_scores(3, 4).parse()), "token_array_length");
+    let types = Gguf::valid()
+        .kv(TOKENS.as_bytes(), ARRAY, &array(STRING, 1, &s(b"t")))
+        .kv(
+            b"tokenizer.ggml.token_type",
+            ARRAY,
+            &array(I32_ID, 2, &[0; 8]),
+        );
+    assert_eq!(code(types.parse()), "token_array_length");
+    // A metadata read error after it still comes first; a tensor error does not.
+    let duplicate = with_scores(3, 2)
+        .kv_u32("general.file_type", 1)
+        .kv_u32("general.file_type", 1);
+    assert_eq!(code(duplicate.parse()), "duplicate_key");
+    let mut bad_tensor = with_scores(3, 2);
+    bad_tensor.tensors[0].ty = 4_000;
+    assert_eq!(code(bad_tensor.parse()), "token_array_length");
 }
