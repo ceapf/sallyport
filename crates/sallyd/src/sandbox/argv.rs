@@ -28,6 +28,8 @@ use super::types::{
 /// bundled or named by a manifest, carries it at this path. A new path, not the old
 /// `/opt/sallyport/entry`, so that an image built for the old contract fails at start instead
 /// of running its script with the new arguments; `check_argv` refuses the old command.
+/// RT-NET-10 (`rt_net_10_a_killed_relay_ends_the_session_relay_lost`): as the container's
+/// main process, a killed relay ends the container, and the session ends `relay-lost`.
 pub(super) const SHIM: &str = "/opt/sallyport/sally-shim";
 /// The harness image's command, run by the relay as its child, with no arguments.
 pub(super) const HARNESS_COMMAND: &str = "/opt/sallyport/harness";
@@ -44,6 +46,8 @@ pub(super) fn entry_command(role: Role, network: NetworkMode) -> Option<Vec<&'st
     match (role, network) {
         (Role::Workspace, NetworkMode::Proxy) => Some(vec![SHIM, "idle", "--listen", NET_LISTEN]),
         (Role::Workspace, NetworkMode::None) => Some(vec![SHIM, "idle"]),
+        // RT-AG-11 clause (2) (`rt_ag_11_the_harness_has_no_hands`): the harness relay listens
+        // on the model's port only; nothing in the harness listens on the proxy's 3128.
         (Role::Harness, _) => Some(vec![
             SHIM,
             "run",

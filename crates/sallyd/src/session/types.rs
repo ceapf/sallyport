@@ -24,6 +24,7 @@ pub enum StopReason {
     /// The workspace container ended on its own. Its entry is the relay, so its exit is the
     /// relay's, in every network mode; no exit status is read as evidence (under `--rm` it
     /// cannot be read without a second wait, and a status chosen in the sandbox is no proof).
+    /// RT-NET-10 (`rt_net_10_a_killed_relay_ends_the_session_relay_lost`).
     RelayLost,
     /// The control connection the session was bound to closed (`lifetime: "connection"`).
     Disconnect,
