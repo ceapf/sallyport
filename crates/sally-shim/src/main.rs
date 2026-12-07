@@ -21,7 +21,10 @@ fn say(msg: &str) {
 
 /// [`say`] on a thread of its own, waiting at most [`LAST_LINE_WAIT`] for it: for the line
 /// written just before the process exits, once the logger may hold stderr. A line that cannot
-/// be written in time (or whose thread cannot start) is lost; the exit is not.
+/// be written in time (or whose thread cannot start) is lost; the exit is not. No direct write
+/// stands in when the thread cannot start (at the sandbox's `pids` limit): the logger holds
+/// stderr's lock while it writes, and on a stderr that stopped draining that write never ends,
+/// so a direct write could keep a relay that has to exit alive.
 fn say_last(msg: String) {
     let (done, written) = mpsc::channel();
     let writer = thread::Builder::new().spawn(move || {

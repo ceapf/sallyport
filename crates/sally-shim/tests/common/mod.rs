@@ -55,8 +55,13 @@ pub fn uds_server(path: &Path, handler: fn(UnixStream)) -> Arc<AtomicUsize> {
 }
 
 /// A Unix listener at `path` that never accepts, its queue filled by a thread, so a later
-/// connect to it waits for room. Returns once the filler's count has stood still; the filler's
-/// own blocked connect fails when the listener is dropped, and the thread then ends.
+/// connect to it waits for room. Returns once the filler's count has stood still for three
+/// samples in a row and its thread is still waiting in a connect; the filler's own blocked
+/// connect fails when the listener is dropped, and the thread then ends.
+///
+/// # Panics
+/// If the filler stopped on an error (EMFILE under a soft `nofile` below the queue's length):
+/// its queue is not full.
 pub fn full_backlog(path: &Path) -> (UnixListener, thread::JoinHandle<Vec<UnixStream>>) {
     let listener = UnixListener::bind(path).unwrap();
     let queued = Arc::new(AtomicUsize::new(0));
@@ -70,15 +75,19 @@ pub fn full_backlog(path: &Path) -> (UnixListener, thread::JoinHandle<Vec<UnixSt
         }
         held
     });
-    let mut last = usize::MAX;
-    loop {
-        thread::sleep(Duration::from_millis(300));
+    let (mut last, mut still) = (usize::MAX, 0);
+    while still < 3 {
+        thread::sleep(Duration::from_millis(200));
         let now = queued.load(Ordering::SeqCst);
-        if now == last {
-            return (listener, filler);
-        }
+        still = if now == last { still + 1 } else { 0 };
         last = now;
     }
+    assert!(
+        !filler.is_finished(),
+        "the filler stopped after {last} connects, before the queue filled (nofile below \
+         somaxconn + 1?)"
+    );
+    (listener, filler)
 }
 
 pub fn echo(mut s: UnixStream) {
