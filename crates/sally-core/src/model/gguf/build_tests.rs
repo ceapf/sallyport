@@ -4,7 +4,7 @@
 
 use std::io::{self, Read};
 
-use super::{GgmlType, GgufError, GgufHeader};
+use super::{GgmlType, GgufError, GgufHeader, MAX_ARRAY_LEN};
 
 /// Value type ids.
 pub(crate) const U8: u32 = 0;
@@ -210,4 +210,107 @@ impl<R: Read> Read for OneByte<R> {
             None => Ok(0),
         }
     }
+}
+
+/// An 8-byte zero element: a `u64` zero, or an empty string's length.
+pub(crate) const ZERO_ELEMENT: [u8; 8] = [0; 8];
+
+/// A one-byte string (`a`) as an array of strings holds it: its length, then the byte.
+pub(crate) const ONE_BYTE_STRING: [u8; 9] = [1, 0, 0, 0, 0, 0, 0, 0, b'a'];
+
+/// A stream of `parts`, one after another.
+pub(crate) fn chain(parts: Vec<Box<dyn Read>>) -> Box<dyn Read> {
+    parts
+        .into_iter()
+        .fold(Box::new(io::empty()), |acc, part| Box::new(acc.chain(part)))
+}
+
+/// Zeros, `len` of them, without holding them.
+pub(crate) fn zeros(len: u64) -> Box<dyn Read> {
+    Box::new(io::repeat(0).take(len))
+}
+
+/// `count` copies of `element`, one after another, without holding them.
+pub(crate) fn repeated(element: &'static [u8], count: u64) -> Box<dyn Read> {
+    Box::new(Repeated {
+        element,
+        at: 0,
+        left: count * element.len() as u64,
+    })
+}
+
+/// The reader behind [`repeated`]: `left` bytes still to give, the next one `element[at]`.
+struct Repeated {
+    element: &'static [u8],
+    at: usize,
+    left: u64,
+}
+
+impl Read for Repeated {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut given = 0;
+        while given < buf.len() && self.left > 0 {
+            let part = &self.element[self.at..];
+            let room = buf.len() - given;
+            let take = part
+                .len()
+                .min(room)
+                .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+            buf[given..given + take].copy_from_slice(&part[..take]);
+            given += take;
+            self.at = (self.at + take) % self.element.len();
+            self.left -= take as u64;
+        }
+        Ok(given)
+    }
+}
+
+/// The entry head of an array `key` of `len` elements of type `elem`; the elements follow.
+pub(crate) fn array_head(key: &[u8], elem: u32, len: u64) -> Box<dyn Read> {
+    let mut head = s(key);
+    head.extend_from_slice(&ARRAY.to_le_bytes());
+    head.extend_from_slice(&array(elem, len, &[]));
+    Box::new(io::Cursor::new(head))
+}
+
+/// The stream of a file whose header is exactly `total` bytes: two big arrays of 8-byte zero
+/// elements of type `wide` (`u64`, or `string`: empty strings), a `u8` array, then one I8 tensor
+/// of 8 elements. Returns the stream and the file length.
+pub(crate) fn header_of(total: u64, wide: u32, tail: Vec<Box<dyn Read>>) -> (Box<dyn Read>, u64) {
+    header_of_elements(total, wide, &ZERO_ELEMENT, tail)
+}
+
+/// [`header_of`] with each element of the two big arrays written as `element`: the first array
+/// holds [`MAX_ARRAY_LEN`] of them, the second as many as fit, and the `u8` array the rest.
+pub(crate) fn header_of_elements(
+    total: u64,
+    wide: u32,
+    element: &'static [u8],
+    tail: Vec<Box<dyn Read>>,
+) -> (Box<dyn Read>, u64) {
+    const ENTRY: u64 = 8 + 2 + 4 + 4 + 8;
+    let width = element.len() as u64;
+    let tensor = Gguf::empty().tensor(Tensor::of("w", I8, &[8]));
+    let full = tensor.header();
+    let info = full.len() as u64 - 24;
+    let tail_len = 3 * ENTRY;
+    let big = MAX_ARRAY_LEN * width;
+    let rest = total - 24 - info - tail_len - big;
+    let small = rest % width + width;
+    let medium = (rest - small) / width;
+    assert!(medium <= MAX_ARRAY_LEN && small <= MAX_ARRAY_LEN);
+    let mut prefix = full[..16].to_vec();
+    prefix.extend_from_slice(&(3 + tail.len() as u64).to_le_bytes());
+    let mut parts: Vec<Box<dyn Read>> = vec![
+        Box::new(io::Cursor::new(prefix)),
+        array_head(b"a0", wide, MAX_ARRAY_LEN),
+        repeated(element, MAX_ARRAY_LEN),
+        array_head(b"a1", wide, medium),
+        repeated(element, medium),
+        array_head(b"a2", U8, small),
+        zeros(small),
+    ];
+    parts.extend(tail);
+    parts.push(Box::new(io::Cursor::new(full[24..].to_vec())));
+    (chain(parts), total.next_multiple_of(32) + 8)
 }
