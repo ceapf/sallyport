@@ -617,20 +617,22 @@ fn the_logger_writes_each_line_and_goes_on_past_a_failed_write() {
     assert_eq!(String::from_utf8(out.out).unwrap(), "two\n");
 }
 
+/// A writer that keeps what it is given, readable through a clone.
+#[derive(Clone)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn the_logger_thread_writes_what_it_is_sent() {
-    use std::sync::{Arc, Mutex};
-    #[derive(Clone)]
-    struct Shared(Arc<Mutex<Vec<u8>>>);
-    impl Write for Shared {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     let seen = Shared(Arc::new(Mutex::new(Vec::new())));
     let tx = logger(seen.clone()).unwrap();
     tx.send("hello".to_owned()).unwrap();
@@ -923,4 +925,57 @@ fn the_watchdog_stays_quiet_while_connects_succeed() {
         stalled.recv_timeout(Duration::from_millis(600)).is_err(),
         "a stall reported with no connect waiting"
     );
+}
+
+/// A writer whose writes never return until its sender is dropped, as a write to a pipe that
+/// stopped draining does; then each write fails.
+struct Held(mpsc::Receiver<()>);
+
+impl Write for Held {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        let _ = self.0.recv();
+        Err(io::Error::other("released"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The wait the last-line tests pass, and their margin.
+const LAST_WAIT: Duration = Duration::from_millis(150);
+
+#[test]
+fn a_last_line_on_a_stalled_writer_is_given_up_after_the_wait() {
+    // Control: a direct write to the same kind of writer is still blocked after the wait.
+    let (release_direct, held) = mpsc::channel();
+    let (done, wrote) = mpsc::channel();
+    thread::spawn(move || {
+        let mut held = Held(held);
+        let _ = writeln!(held, "direct");
+        let _ = done.send(());
+    });
+    assert_eq!(
+        wrote.recv_timeout(LAST_WAIT),
+        Err(RecvTimeoutError::Timeout),
+        "control: a direct write to a stalled writer returns"
+    );
+    let (release, held) = mpsc::channel();
+    let started = Instant::now();
+    let written = say_last(Held(held), "sally-shim: last".to_owned(), LAST_WAIT);
+    let took = started.elapsed();
+    assert!(!written, "a line on a stalled writer was reported written");
+    assert!(took >= LAST_WAIT, "gave up before the wait: {took:?}");
+    assert!(took < LAST_WAIT + T_SLACK, "still waiting after {took:?}");
+    drop((release_direct, release));
+}
+
+#[test]
+fn a_last_line_on_a_draining_writer_is_whole_when_say_last_returns() {
+    let out = Shared(Arc::new(Mutex::new(Vec::new())));
+    let seen = out.clone();
+    assert!(
+        say_last(out, "sally-shim: last".to_owned(), T_SLACK),
+        "a line on a draining writer was not reported written"
+    );
+    assert_eq!(seen.0.lock().unwrap().as_slice(), b"sally-shim: last\n");
 }

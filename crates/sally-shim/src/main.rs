@@ -19,23 +19,10 @@ fn say(msg: &str) {
     let _ = writeln!(stderr(), "{msg}");
 }
 
-/// [`say`] on a thread of its own, waiting at most [`LAST_LINE_WAIT`] for it: for the line
-/// written just before the process exits, once the logger may hold stderr. A line that cannot
-/// be written in time (or whose thread cannot start) is lost; the exit is not. No direct write
-/// stands in when the thread cannot start (at the sandbox's `pids` limit): stderr is a blocking
-/// descriptor, so any write to a pipe that stopped draining blocks for ever (in stdio mode too,
-/// where no logger runs), and in listen mode the logger may also hold stderr's lock in such a
-/// write. A direct write could keep a relay that has to exit alive
-/// (`a_stalled_connect_ends_the_relay_while_its_stderr_is_stalled_too`).
+/// The line written just before the process exits, once the logger may hold stderr: on a thread
+/// of its own, waited for at most [`LAST_LINE_WAIT`] ([`sally_shim::say_last`] says why).
 fn say_last(msg: String) {
-    let (done, written) = mpsc::channel();
-    let writer = thread::Builder::new().spawn(move || {
-        say(&msg);
-        let _ = done.send(());
-    });
-    if writer.is_ok() {
-        let _ = written.recv_timeout(LAST_LINE_WAIT);
-    }
+    let _ = sally_shim::say_last(stderr(), msg, LAST_LINE_WAIT);
 }
 
 fn main() -> ExitCode {

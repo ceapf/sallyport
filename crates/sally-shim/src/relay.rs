@@ -87,6 +87,28 @@ fn write_lines<W: Write>(lines: &Receiver<String>, mut out: W) {
     }
 }
 
+/// Writes `line` to `out` on a thread of its own and waits at most `wait` for it: for the line
+/// written just before the process exits. `true` if the line was written in time. A line that
+/// cannot be written in time, or whose thread cannot start, is lost; the caller's exit is not.
+///
+/// No direct write stands in when the thread cannot start (at the sandbox's `pids` limit):
+/// stderr is a blocking descriptor, so any write to a pipe that stopped draining blocks for ever
+/// (in stdio mode too, where no logger runs), and in listen mode the logger may also hold
+/// stderr's lock in such a write. A direct write could keep a relay that has to exit alive
+/// (`relay_stall`'s `a_stalled_connect_ends_the_relay_while_its_stderr_is_stalled_too`).
+pub fn say_last<W: Write + Send + 'static>(mut out: W, line: String, wait: Duration) -> bool {
+    let (done, written) = mpsc::channel();
+    let writer = thread::Builder::new()
+        .name("last-line".into())
+        .stack_size(THREAD_STACK_BYTES)
+        .spawn(move || {
+            if writeln!(out, "{line}").is_ok() {
+                let _ = done.send(());
+            }
+        });
+    writer.is_ok() && written.recv_timeout(wait).is_ok()
+}
+
 /// The connection budget and diagnostics shared by every listener of one process.
 #[derive(Debug)]
 pub struct Limiter {
