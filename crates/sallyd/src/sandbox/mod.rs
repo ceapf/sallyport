@@ -16,6 +16,7 @@ mod commands;
 mod dirs;
 pub(crate) mod disk;
 mod entries;
+pub mod hermetic;
 mod images;
 mod inside;
 mod launch;

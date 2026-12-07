@@ -481,7 +481,7 @@ fn write_new_0600(path: &Path, bytes: &[u8]) -> Result<(), PodmanError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
@@ -644,6 +644,17 @@ mod tests {
 
     /// The state `Podman::setup` leaves, without the host's catatonit and conmon.
     fn podman_at(state: &Path) -> Podman {
+        let host = PodmanHost {
+            home: "/home/u".into(),
+            xdg_runtime_dir: "/run/user/1000".into(),
+            xdg_data_home: None,
+        };
+        podman_running(state, Path::new("/bin/sh"), &host)
+    }
+
+    /// The state `Podman::setup` leaves for `host`, running `bin` as a configured podman,
+    /// without the host's catatonit and conmon: the fixture the hermetic call's tests share.
+    pub(crate) fn podman_running(state: &Path, bin: &Path, host: &PodmanHost) -> Podman {
         private_dir(state).unwrap();
         for d in EMPTY_DIRS {
             private_dir(&state.join(d)).unwrap();
@@ -651,15 +662,10 @@ mod tests {
         let text = containers_conf(&state.join("hooks"), &bins()).unwrap();
         replace_0600(state, "containers.conf", text.as_bytes()).unwrap();
         replace_0600(state, "mounts.conf", b"").unwrap();
-        let host = PodmanHost {
-            home: "/home/u".into(),
-            xdg_runtime_dir: "/run/user/1000".into(),
-            xdg_data_home: None,
-        };
         Podman {
-            bin: "/bin/sh".into(),
+            bin: bin.to_owned(),
             source: PodmanSource::Configured,
-            env: Podman::env(&host, state),
+            env: Podman::env(host, state),
             state: state.to_owned(),
             conf_text: text,
             init: bins().init,
