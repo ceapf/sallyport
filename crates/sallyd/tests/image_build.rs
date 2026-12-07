@@ -1,0 +1,287 @@
+//! The image build's build step (`images/build.sh`, sourced) on real podman: a step that reaches
+//! for the network fails the build and leaves no lock and no image; the same step fed from an
+//! input that went through the fetcher builds and writes the lock; a pinned base absent from the
+//! store fails under `--pull=never`; an image holding a set-uid file, a set-gid file or a set-gid
+//! directory fails the check from outside, each alone. The image job runs the same functions on
+//! the real images.
+//!
+//! The build's helper here is a wrapper that re-executes this test binary into
+//! `sallyd::daemon::helper::run` (the example's own code path, rebuilt with the tests), never a
+//! path-located example binary, which `cargo test` would not rebuild.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::container::{BASE, executable, image_run, podman, test_runtime};
+
+/// The re-executed helper: the file holding its NUL-separated arguments.
+const INNER: &str = "SP_IMAGE_HELPER_ARGV";
+/// The line the inner process prints before running the helper; the wrapper drops stdout up to
+/// it (the test harness's own header).
+const MARK: &str = "SP-IMAGE-HELPER-STDOUT";
+const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+/// The helper, when re-executed by the wrapper; listed as ignored otherwise.
+#[test]
+#[ignore = "re-executed by this file's tests as the image build's helper"]
+fn image_helper_inner() {
+    let Some(file) = std::env::var_os(INNER) else {
+        return;
+    };
+    let raw = std::fs::read(file).unwrap();
+    // `printf '%s\0'` ends every argument, the last included, with a NUL.
+    let args: Vec<std::ffi::OsString> = match raw.strip_suffix(&[0]) {
+        Some(body) => body
+            .split(|b| *b == 0)
+            .map(|a| std::os::unix::ffi::OsStringExt::from_vec(a.to_vec()))
+            .collect(),
+        None => Vec::new(),
+    };
+    println!("{MARK}");
+    std::io::stdout().flush().unwrap();
+    let dirs = sallyd::daemon::serve::Dirs::from_env().unwrap();
+    let code = match sallyd::daemon::helper::run(&dirs, args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("build_podman: {e}");
+            1
+        }
+    };
+    std::process::exit(code.into());
+}
+
+/// One build's scratch: a source tree with one image `img`, the pins, the output directory,
+/// the helper wrapper (re-executing this binary) and a stand-in curl.
+struct Build {
+    root: PathBuf,
+}
+
+impl Drop for Build {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The repository of every image these tests build: `scripts/test-run.sh` untags the run's tags.
+const REPO: &str = "localhost/sallyport-test";
+
+impl Build {
+    /// `pins` (lines after the base), and the image's Containerfile: the base, the entry, the
+    /// shim, then `steps`, then the user every image declares.
+    fn new(tag: &str, base: &str, pins: &str, steps: &str) -> Self {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("ib-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["src/img", "out/fetched", "config/sallyport", "bin"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::fs::write(
+            root.join("config/sallyport/config.toml"),
+            format!(
+                "[sandbox]\nruntime_path = \"{}\"\n",
+                test_runtime().display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("pins"), format!("base base {base}\n{pins}")).unwrap();
+        std::fs::write(
+            root.join("src/img/Containerfile"),
+            format!(
+                "FROM {base}\nCOPY entry /opt/sallyport/entry\nCOPY sally-shim \
+                 /usr/local/bin/sally-shim\n{steps}USER 65534:65534\n"
+            ),
+        )
+        .unwrap();
+        executable(&root.join("src/img/entry"), b"#!/bin/sh\nexec sleep 1\n");
+        executable(&root.join("bin/shim"), b"#!/bin/sh\nexit 0\n");
+        let text = root.display().to_string();
+        assert!(!text.contains('\''), "single-quoted in the wrapper");
+        let exe = std::env::current_exe().unwrap();
+        executable(
+            &root.join("bin/helper"),
+            format!(
+                "#!/usr/bin/env bash\nset -o pipefail\nf=\"$(mktemp '{text}/argv.XXXXXX')\"\n\
+                 printf '%s\\0' '{text}/state' \"$@\" > \"$f\"\n\
+                 {INNER}=\"$f\" XDG_CONFIG_HOME='{text}/config' '{}' --ignored --exact \
+                 image_helper_inner -q --nocapture --test-threads=1 \
+                 | sed -u '1,/^{MARK}$/d'\n",
+                exe.display()
+            )
+            .as_bytes(),
+        );
+        Self { root }
+    }
+
+    /// `bash -c` over `images/build.sh` sourced, running `call` with this build's arguments.
+    fn script(&self, call: &str, args: &[&str]) -> std::process::Output {
+        Command::new("bash")
+            .arg("-c")
+            .arg(format!("source \"$1\" && shift && {call} \"$@\""))
+            .arg("sh")
+            .arg(Path::new(ROOT).join("../../images/build.sh"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn build(&self) -> std::process::Output {
+        let r = |p: &str| self.root.join(p).display().to_string();
+        let prefix = format!("{}-", image_run());
+        self.script(
+            "build_images",
+            &[
+                &r("pins"),
+                &r("src"),
+                &r("out"),
+                &r("bin/helper"),
+                &r("state/mounts.conf"),
+                &r("bin/shim"),
+                REPO,
+                &prefix,
+                "img",
+            ],
+        )
+    }
+
+    fn lock(&self) -> Option<String> {
+        std::fs::read_to_string(self.root.join("out/images.lock")).ok()
+    }
+}
+
+fn text(out: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// Images of the store carrying `label=value`.
+fn labelled(label: &str) -> String {
+    let out = podman(&["images", "-a", "-q", "--filter", &format!("label={label}")]);
+    assert!(out.status.success(), "{}", text(&out));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A step that reaches for the network fails the build with its own name-resolution error,
+/// writes no lock and leaves no image. The same step's input, fetched by the fetcher instead
+/// (a `file` pin, a stand-in downloader), builds and writes the lock; that image passes the check
+/// from outside, the control of the set-id legs below.
+#[test]
+fn a_build_step_that_reaches_for_the_network_fails_and_a_fetched_input_builds() {
+    let leg = format!("sallyport.test-leg=net-{}", std::process::id());
+    let b = Build::new(
+        "net",
+        BASE,
+        "",
+        &format!("LABEL {leg}\nRUN wget -T 5 -O /tmp/x https://probe.invalid/payload\n"),
+    );
+    let out = b.build();
+    let t = text(&out);
+    assert!(!out.status.success(), "{t}");
+    assert!(t.contains("bad address 'probe.invalid'"), "{t}");
+    assert_eq!(b.lock(), None);
+    assert_eq!(labelled(&leg), "", "an image of the failed build is left");
+
+    let body = b"the payload, fetched";
+    let sha = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(body)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<String>()
+    };
+    let pin = format!(
+        "file payload https://files.example/payload {sha} {}\n",
+        body.len()
+    );
+    let f = Build::new(
+        "fetched",
+        BASE,
+        &pin,
+        "COPY payload /payload\nRUN cat /payload\n",
+    );
+    std::fs::write(f.root.join("body"), body).unwrap();
+    let curl = f.root.join("bin/curl");
+    executable(
+        &curl,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$p\" = --output ] && o=\"$a\"; p=\"$a\"; done\n\
+             cat '{}' > \"$o\"\n",
+            f.root.join("body").display()
+        )
+        .as_bytes(),
+    );
+    let fetched = f.script(
+        "fetch_file",
+        &[
+            curl.to_str().unwrap(),
+            "1000",
+            "7",
+            "payload",
+            "https://files.example/payload",
+            &sha,
+            &body.len().to_string(),
+            f.root.join("out/fetched").to_str().unwrap(),
+        ],
+    );
+    assert!(fetched.status.success(), "{}", text(&fetched));
+    let out = f.build();
+    assert!(out.status.success(), "{}", text(&out));
+    let lock = f.lock().unwrap();
+    assert!(
+        lock.starts_with(&format!("img={REPO}@sha256:")) && lock.lines().count() == 1,
+        "{lock}"
+    );
+}
+
+/// A pinned base that is not in the store fails the build under `--pull=never`: nothing pulls.
+#[test]
+fn a_pinned_base_absent_from_the_store_fails_the_build() {
+    let absent = format!("registry.example/absent@sha256:{}", "0".repeat(64));
+    let b = Build::new("absent", &absent, "", "");
+    let out = b.build();
+    let t = text(&out);
+    assert!(!out.status.success(), "{t}");
+    assert!(t.contains("image not known"), "{t}");
+    assert_eq!(b.lock(), None);
+}
+
+/// A set-uid file, a set-gid file and a set-gid directory each fail the check from outside on
+/// their own, and no lock is written. The image without them passes (the fetched-input leg
+/// above).
+#[test]
+fn each_set_id_entry_fails_the_check_from_outside() {
+    for (tag, step, path) in [
+        (
+            "suid",
+            "RUN cp /bin/busybox /usr/local/bin/s && chmod u+s /usr/local/bin/s\n",
+            "/usr/local/bin/s",
+        ),
+        (
+            "sgid",
+            "RUN cp /bin/busybox /usr/local/bin/g && chmod g+s /usr/local/bin/g\n",
+            "/usr/local/bin/g",
+        ),
+        (
+            "sgid-dir",
+            "RUN mkdir /usr/local/d && chmod g+s /usr/local/d\n",
+            "/usr/local/d",
+        ),
+    ] {
+        let b = Build::new(tag, BASE, "", step);
+        let out = b.build();
+        let t = text(&out);
+        assert!(!out.status.success(), "{tag}: {t}");
+        assert!(
+            t.contains("set-id entries") && t.contains(path),
+            "{tag}: {t}"
+        );
+        assert_eq!(b.lock(), None, "{tag}");
+    }
+}
