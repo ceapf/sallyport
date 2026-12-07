@@ -1,19 +1,18 @@
 //! The image build's podman helper (`examples/build_podman.rs`): one podman call under the
 //! daemon's hermetic podman, set up by the daemon's own steps (its config reader, its podman
 //! resolver and `Podman::setup`, through `serve::checked_podman`) in a state directory the
-//! caller names, never the daemon's. Glue only: the decisions around the call are in
-//! `sandbox::hermetic`, and nothing here names a podman verb, flag or image.
+//! caller names, never the daemon's. Glue only: every decision about the arguments, the state
+//! directory and the call is in `sandbox::hermetic`, and nothing here names a podman verb, flag
+//! or image.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use super::process;
 use super::serve::{DaemonError, Dirs, checked_podman, read_config};
-use crate::sandbox::hermetic::{CallError, FAILED, call, check_state};
+use crate::sandbox::hermetic::{CallError, FAILED, call, helper_args};
 
-/// The helper's arguments.
-pub const USAGE: &str = "usage: build_podman <state directory> <podman argument>...";
+pub use crate::sandbox::hermetic::USAGE;
 
 /// Why the helper did not run its call, or the call failed a check.
 #[derive(Debug, thiserror::Error)]
@@ -26,7 +25,16 @@ pub enum HelperError {
     Daemon(#[from] DaemonError),
     /// The state directory or the call was refused.
     #[error(transparent)]
-    Call(#[from] CallError),
+    Call(CallError),
+}
+
+impl From<CallError> for HelperError {
+    fn from(e: CallError) -> Self {
+        match e {
+            CallError::Usage => Self::Usage,
+            e => Self::Call(e),
+        }
+    }
 }
 
 /// The example's `main`: the arguments and directories of this process, one call, and its exit
@@ -51,17 +59,12 @@ pub fn main_from_env() -> ExitCode {
 ///
 /// # Errors
 /// [`HelperError`]: usage, a shared step that failed, or a refused call.
+///
+/// # Panics
+/// When called from inside a tokio runtime (it blocks on its own).
 pub fn run(dirs: &Dirs, args: Vec<OsString>) -> Result<u8, HelperError> {
-    let mut args = args.into_iter();
-    let state = PathBuf::from(args.next().ok_or(HelperError::Usage)?);
-    let rest: Vec<OsString> = args.collect();
-    if rest.is_empty() {
-        return Err(HelperError::Usage);
-    }
+    let (state, rest) = helper_args(args, &dirs.state())?;
     process::check_own_ids().map_err(DaemonError::from)?;
-    let daemon = dirs.state();
-    check_state(&state, &daemon)?;
-    check_state(&resolved(&state), &resolved(&daemon))?;
     let config = read_config(&dirs.paths.config_file())?;
     let rt = super::runtime().map_err(|source| DaemonError::Io {
         what: "tokio runtime",
@@ -74,17 +77,4 @@ pub fn run(dirs: &Dirs, args: Vec<OsString>) -> Result<u8, HelperError> {
         }
         Ok(call(&podman, rest).await?)
     })
-}
-
-/// `path` resolved; if it does not exist yet, its parent resolved; else as given.
-fn resolved(path: &Path) -> PathBuf {
-    if let Ok(real) = std::fs::canonicalize(path) {
-        return real;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
-            .map(|p| p.join(name))
-            .unwrap_or_else(|_| path.to_owned()),
-        _ => path.to_owned(),
-    }
 }

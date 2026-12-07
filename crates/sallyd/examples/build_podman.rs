@@ -4,11 +4,12 @@
 //! storage roots first, and exits with the call's status:
 //!
 //! ```sh
-//! cargo run -q -p sallyd --example build_podman -- <state directory> <podman argument>...
+//! cargo run -q -p sallyd --example build_podman -- <state directory> \
+//!     [--default-mounts-file <state directory>/mounts.conf] <podman verb> <podman argument>...
 //! ```
 //!
-//! It runs only in the image build and its tests; the logic is `sallyd::daemon::helper` and
-//! `sallyd::sandbox::hermetic`.
+//! No other global option may precede the verb. It runs only in the image build and its tests;
+//! the decisions are `sallyd::sandbox::hermetic`, wired by `sallyd::daemon::helper`.
 #![forbid(unsafe_code)]
 
 fn main() -> std::process::ExitCode {

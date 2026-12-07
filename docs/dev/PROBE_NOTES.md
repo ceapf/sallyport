@@ -338,6 +338,12 @@ storage read first, state re-checked before and after each call), unless it says
 - Not probed: a `RUN` step asking for the host network (`RUN --network=host …`). That form is
   never given to podman; it is assumed honoured, and the Containerfile check (no flags on `RUN`)
   is its only control.
+- Global options after the verb (Podman 4.9.3, through the helper): `images --log-level=debug`
+  logs at debug level, and `images --root=/nonexistent-x` fails with `creating runtime static
+  files directory "/nonexistent-x/libpod"`, so a global option is honoured after the verb as
+  well as before it. The helper refuses every global option before the verb but the exact
+  `--default-mounts-file <its own empty file>`; what follows the verb is the build scripts'
+  own, trusted code of the checkout (the helper is not a policy boundary).
 - A fresh `XDG_DATA_HOME` (a store podman has never used): `images`, `pull`, `build` and
   `image inspect` through the helper each leave `hooks/`, `config/` and `home/` of the state
   empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to

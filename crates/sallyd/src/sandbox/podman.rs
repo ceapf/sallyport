@@ -49,6 +49,9 @@ use super::types::CheckedRuntime;
 /// every supported host; never the user's `PATH`. Podman's own `PATH`, and the list (in this
 /// order) the system search looks for `podman` in when `sandbox.podman_path` is unset.
 pub const PODMAN_PATH_VAR: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+/// Podman's global flag naming the mounts file ([`Podman::spec_args`], and the one global
+/// option the image build's helper lets through, `sandbox::hermetic`).
+pub const DEFAULT_MOUNTS_FILE_FLAG: &str = "--default-mounts-file";
 /// Where `catatonit` (`--init`) lives on supported distributions, in podman's search order.
 const INIT_CANDIDATES: [&str; 4] = [
     "/usr/libexec/podman/catatonit",
@@ -335,7 +338,7 @@ impl Podman {
         self.state.join("hooks")
     }
 
-    /// The empty mounts file, for `--default-mounts-file`.
+    /// The empty mounts file, for [`DEFAULT_MOUNTS_FILE_FLAG`].
     #[must_use]
     pub fn mounts_file(&self) -> PathBuf {
         self.state.join("mounts.conf")
@@ -351,7 +354,7 @@ impl Podman {
     #[must_use]
     pub fn spec_args(&self, verb: &str, id: &str) -> [OsString; 4] {
         [
-            "--default-mounts-file".into(),
+            DEFAULT_MOUNTS_FILE_FLAG.into(),
             self.mounts_file().into_os_string(),
             verb.into(),
             id.into(),

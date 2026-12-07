@@ -294,6 +294,208 @@ fn the_daemon_s_state_directory_is_never_the_helper_s() {
     }
 }
 
+fn os(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+/// The `Global` refusal's argument and reason, or a panic naming what came instead.
+fn global(r: Result<(), CallError>) -> (String, &'static str) {
+    match r {
+        Err(CallError::Global { arg, msg }) => (arg, msg),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Allow: a first argument that is not an option (the verb), and exactly
+/// `--default-mounts-file <this state's mounts file> <verb>`.
+#[test]
+fn the_verb_first_or_exactly_the_mounts_file_flag_passes() {
+    let mf = "/s/podman/mounts.conf";
+    for args in [
+        vec!["build"],
+        vec!["build", "--root", "/x"],
+        vec!["--default-mounts-file", mf, "build"],
+        vec!["--default-mounts-file", mf, "build", "--log-level=debug"],
+    ] {
+        check_global_args(&os(&args), Path::new(mf)).unwrap();
+    }
+}
+
+/// Deny: each other form before the verb, naming the argument refused.
+#[test]
+fn every_other_argument_before_the_verb_is_refused() {
+    let mf = "/s/podman/mounts.conf";
+    let only = "only --default-mounts-file may precede the verb";
+    let file = "--default-mounts-file must name this state's mounts file";
+    let verb = "the verb must follow --default-mounts-file <file>";
+    for (args, want) in [
+        (vec!["--root", "/x", "build"], ("--root", only)),
+        (vec!["-", "build"], ("-", only)),
+        (
+            vec!["--default-mounts-file=/s/podman/mounts.conf", "build"],
+            ("--default-mounts-file=/s/podman/mounts.conf", only),
+        ),
+        (
+            vec!["--default-mounts-file", "/s/other.conf", "build"],
+            ("/s/other.conf", file),
+        ),
+        (
+            vec!["--default-mounts-file", "/s//podman/mounts.conf", "build"],
+            ("/s//podman/mounts.conf", file),
+        ),
+        (vec!["--default-mounts-file"], ("", file)),
+        (vec!["--default-mounts-file", mf], ("", verb)),
+        (
+            vec!["--default-mounts-file", mf, "--root", "/x", "build"],
+            ("--root", verb),
+        ),
+    ] {
+        let got = global(check_global_args(&os(&args), Path::new(mf)));
+        assert_eq!((got.0.as_str(), got.1), want, "{args:?}");
+    }
+    let e = check_global_args(&[], Path::new(mf)).unwrap_err();
+    assert!(matches!(e, CallError::Usage), "{e}");
+}
+
+/// Deny: a refused global option runs nothing, not even the storage read; the same call with
+/// this state's mounts file runs, its arguments unchanged (the control).
+#[test]
+fn a_refused_global_option_runs_nothing() {
+    let (_s, f) = fresh("global");
+    let e = f.run(&["--root", "/x", "images"]).unwrap_err();
+    assert!(matches!(e, CallError::Global { .. }), "{e}");
+    assert!(f.calls().is_empty());
+    let mf = f.podman.mounts_file().display().to_string();
+    let args = ["--default-mounts-file", mf.as_str(), "images"];
+    assert_eq!(f.run(&args).unwrap(), 0);
+    let calls = f.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[1].argv, strings(&args));
+}
+
+/// `helper_args` over `state` then one podman argument, for the daemon state `daemon`.
+fn split(state: &Path, daemon: &Path) -> Result<(PathBuf, Vec<OsString>), CallError> {
+    helper_args(vec![state.into(), "images".into()], daemon)
+}
+
+/// The `State` refusal's path text and reason.
+fn refused(r: Result<(PathBuf, Vec<OsString>), CallError>) -> (String, &'static str) {
+    match r {
+        Err(CallError::State { path, msg }) => (path, msg),
+        other => panic!("{other:?}"),
+    }
+}
+
+const INSIDE: &str = "is the daemon's state directory or inside it";
+
+/// Usage: no state, or a state and no podman argument; otherwise the state comes back as given
+/// with podman's arguments.
+#[test]
+fn the_helper_s_arguments_are_a_state_then_podman_s() {
+    let s = scratch("hermetic", "args");
+    let root = std::fs::canonicalize(&s).unwrap();
+    let daemon = root.join("daemon");
+    for args in [vec![], vec![root.join("b").into_os_string()]] {
+        let e = helper_args(args, &daemon).unwrap_err();
+        assert!(matches!(e, CallError::Usage), "{e}");
+    }
+    let state = root.join("b");
+    let got = helper_args(
+        vec![state.clone().into(), "build".into(), "-q".into()],
+        &daemon,
+    )
+    .unwrap();
+    assert_eq!(got, (state, os(&["build", "-q"])));
+}
+
+/// Deny: a `..` component, in the middle or at the end, though the path it names is allowed.
+#[test]
+fn a_dot_dot_component_is_refused() {
+    let s = scratch("hermetic", "dotdot");
+    let root = std::fs::canonicalize(&s).unwrap();
+    std::fs::create_dir(root.join("a")).unwrap();
+    let daemon = root.join("daemon");
+    for state in [root.join("a/../b"), root.join("a/..")] {
+        let got = refused(split(&state, &daemon));
+        assert_eq!(
+            got,
+            (state.display().to_string(), "has a .. component"),
+            "{state:?}"
+        );
+    }
+    split(&root.join("b"), &daemon).unwrap();
+}
+
+/// Deny: a link into the daemon's state directory, resolved itself (it exists) and through its
+/// parent (it does not); the refusal names both paths. The daemon's own directory as given is
+/// refused as given, before anything resolves.
+#[test]
+fn a_state_that_resolves_into_the_daemon_s_is_refused() {
+    let s = scratch("hermetic", "link");
+    let root = std::fs::canonicalize(&s).unwrap();
+    let daemon = root.join("daemon");
+    std::fs::create_dir(&daemon).unwrap();
+    std::os::unix::fs::symlink(&daemon, root.join("link")).unwrap();
+    for (state, real) in [
+        (root.join("link"), daemon.clone()),
+        (root.join("link/build"), daemon.join("build")),
+    ] {
+        let want = format!("{} (resolves to {})", state.display(), real.display());
+        assert_eq!(refused(split(&state, &daemon)), (want, INSIDE));
+    }
+    let state = daemon.join("build");
+    assert_eq!(
+        refused(split(&state, &daemon)),
+        (state.display().to_string(), INSIDE)
+    );
+}
+
+/// Deny: a state whose parent does not resolve either. Allow: a missing state under an existing
+/// parent, and a sibling of the daemon's directory that shares its prefix.
+#[test]
+fn a_state_must_resolve_or_have_a_parent_that_does() {
+    let s = scratch("hermetic", "resolve");
+    let root = std::fs::canonicalize(&s).unwrap();
+    let daemon = root.join("daemon");
+    std::fs::create_dir(&daemon).unwrap();
+    let state = root.join("none/state");
+    assert_eq!(
+        refused(split(&state, &daemon)),
+        (
+            state.display().to_string(),
+            "neither it nor its parent resolves"
+        )
+    );
+    split(&root.join("new"), &daemon).unwrap();
+    split(&root.join("daemon-build"), &daemon).unwrap();
+}
+
+/// The daemon's directory is resolved itself when it exists (a link to another directory),
+/// else through its parent (absent, under a linked parent), else taken as given (it and its
+/// parent absent: allowed). Each case fails without its branch.
+#[test]
+fn the_daemon_s_directory_is_resolved_itself_else_its_parent_else_as_given() {
+    let s = scratch("hermetic", "daemon");
+    let root = std::fs::canonicalize(&s).unwrap();
+    for d in ["real", "realdaemon"] {
+        std::fs::create_dir(root.join(d)).unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("realdaemon"), root.join("dl")).unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("plink")).unwrap();
+    // Itself: the daemon's directory is a link; the state lies in its target.
+    let state = root.join("realdaemon/x");
+    let (path, msg) = refused(split(&state, &root.join("dl")));
+    assert_eq!(msg, INSIDE);
+    assert!(path.contains(" (resolves to "), "{path}");
+    // Its parent: the daemon's directory does not exist yet, under a linked parent.
+    let state = root.join("real/sallyport");
+    let (path, msg) = refused(split(&state, &root.join("plink/sallyport")));
+    assert_eq!(msg, INSIDE);
+    assert!(path.contains(" (resolves to "), "{path}");
+    // As given: neither it nor its parent exists.
+    split(&root.join("s"), &root.join("no1/no2")).unwrap();
+}
+
 /// The re-executed leg's marker: the scratch root it works in.
 const INNER: &str = "SP_HERMETIC_INNER";
 const NAME: &str = "sandbox::hermetic::tests::hostile_variables_of_the_helper_never_reach_podman";
