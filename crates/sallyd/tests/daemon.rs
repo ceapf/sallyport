@@ -1249,11 +1249,11 @@ fn the_daemon_records_the_system_podman_and_the_runtime_at_start() {
     assert!(!log.contains("podman runs only because"), "{log}");
 }
 
-/// A podman the user owns runs only when `sandbox.podman_path` names
+/// RT-SUP-04: a podman the user owns runs only when `sandbox.podman_path` names
 /// it, and the daemon says so: the start line names the setting as the source, and a warning
 /// says why the system search would not have accepted it.
 #[test]
-fn a_configured_user_owned_podman_runs_and_the_daemon_says_so() {
+fn rt_sup_04_a_configured_user_owned_podman_runs_and_the_daemon_says_so() {
     let env = Env::new();
     let (bin, canary) = user_podman(&env);
     let configured = std::fs::canonicalize(bin.join("podman")).unwrap();

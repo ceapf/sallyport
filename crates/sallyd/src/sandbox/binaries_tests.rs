@@ -66,11 +66,11 @@ fn the_system_candidates_are_the_podman_path_directories_in_order() {
     );
 }
 
-/// The system search checks its first existing candidate as root-owned; one
+/// RT-SUP-04: the system search checks its first existing candidate as root-owned; one
 /// the user owns is refused naming the check and the setting, and the root-owned one after it
 /// is never tried.
 #[test]
-fn the_system_search_refuses_a_user_owned_first_candidate_without_fall_through() {
+fn rt_sup_04_the_system_search_refuses_a_user_owned_first_candidate_without_fall_through() {
     let s = Scratch::new("sys-mine");
     let e = resolve_in(None, &[s.mine("podman"), PathBuf::from("/bin/sh")]).unwrap_err();
     assert!(matches!(e, PodmanError::System(_)), "{e}");
@@ -80,10 +80,10 @@ fn the_system_search_refuses_a_user_owned_first_candidate_without_fall_through()
     assert!(msg.ends_with(HINT), "{msg}");
 }
 
-/// A dangling link exists for the search (lstat): it is checked and refused,
+/// RT-SUP-04: a dangling link exists for the search (lstat): it is checked and refused,
 /// not skipped.
 #[test]
-fn the_system_search_checks_a_dangling_link_and_does_not_skip_it() {
+fn rt_sup_04_the_system_search_checks_a_dangling_link_and_does_not_skip_it() {
     let s = Scratch::new("sys-dangling");
     let e = resolve_in(None, &[s.dangling("podman"), PathBuf::from("/bin/sh")]).unwrap_err();
     assert!(matches!(e, PodmanError::System(_)), "{e}");
@@ -127,9 +127,10 @@ fn a_stat_error_other_than_absence_stops_the_search() {
     }
 }
 
-/// A helper search (conmon, catatonit) is root-only and never falls through either.
+/// RT-SUP-04: a helper search (conmon, catatonit; `Podman::setup` runs it for both) is
+/// root-only and never falls through either.
 #[test]
-fn a_helper_search_is_root_only_without_fall_through() {
+fn rt_sup_04_a_helper_search_is_root_only_without_fall_through() {
     let s = Scratch::new("helper");
     let e = first_root_owned("t", &[s.mine("conmon"), PathBuf::from("/bin/sh")]).unwrap_err();
     assert!(matches!(e, PodmanError::Binary(_)), "{e}");

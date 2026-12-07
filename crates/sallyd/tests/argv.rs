@@ -667,10 +667,10 @@ fn the_verifier_step_does_not_accept_the_image_working_directory() {
     );
 }
 
-/// The checker requires image-declared volumes to be ignored, as one token: a missing flag,
-/// another mode, the two-token spelling and a second copy are refused.
+/// RT-SUP-05: the checker requires image-declared volumes to be ignored, as one token: a missing
+/// flag, another mode, the two-token spelling and a second copy are refused.
 #[test]
-fn checker_requires_image_volumes_ignored() {
+fn rt_sup_05_the_checker_requires_image_volumes_ignored() {
     let f = Fx::new();
     let (a, allowed) = base(&f);
     check_argv(&a, &allowed).unwrap();
@@ -691,10 +691,10 @@ fn checker_requires_image_volumes_ignored() {
     );
 }
 
-/// Security review: the checker requires image health checks to be switched off, as the bare
-/// flag: a missing flag, a second copy, a value, and any health-check option are refused.
+/// RT-SUP-05: the checker requires image health checks to be switched off, as the bare flag: a
+/// missing flag, a second copy, a value, and any health-check option are refused.
 #[test]
-fn checker_requires_image_health_checks_off() {
+fn rt_sup_05_the_checker_requires_image_health_checks_off() {
     let f = Fx::new();
     let (a, allowed) = base(&f);
     check_argv(&a, &allowed).unwrap();
@@ -994,7 +994,7 @@ fn replacing(a: &[String], old: &str, new: &[&str]) -> Vec<String> {
     let i = a
         .iter()
         .position(|x| x == old)
-        .unwrap_or_else(|| panic!("{old} in {a:?}"));
+        .unwrap_or_else(|| panic!("{old} not in the argv: {a:?}"));
     let separate = !old.contains('=') && a.get(i + 1).is_some_and(|v| !v.starts_with('-'));
     let end = if separate { i + 2 } else { i + 1 };
     let mut out = a[..i].to_vec();
@@ -1006,6 +1006,15 @@ fn replacing(a: &[String], old: &str, new: &[&str]) -> Vec<String> {
 fn assert_forbidden(a: &[String], allowed: &Allowed, what: &str) {
     let r = check_argv(a, allowed);
     assert!(matches!(r, Err(ArgvError::Forbidden(_))), "{what}: {r:?}");
+}
+
+/// [`assert_forbidden`], by the rule whose reason is `why` (not an earlier one).
+fn assert_forbidden_by(a: &[String], allowed: &Allowed, what: &str, why: &str) {
+    let r = check_argv(a, allowed);
+    assert!(
+        matches!(&r, Err(ArgvError::Forbidden(m)) if m == why),
+        "{what}: {r:?}"
+    );
 }
 
 #[test]
@@ -1097,7 +1106,7 @@ fn carries_a_sup01_token(a: &[String]) -> bool {
 }
 
 /// Each role's product builder output with the policy its launch checks it under: a workspace
-/// with an `ro` mount, the harness, and inference with the GPU.
+/// with an `ro` mount, the harness, and inference with and without the GPU.
 fn sup01_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
     let (ws, wa) = base(f);
     let h = harness_argv(&f.common, &f.paths, &f.load(""), &image("harness", D0)).unwrap();
@@ -1111,7 +1120,16 @@ fn sup01_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
         scratch: None,
         ..wa.clone()
     };
-    let spec = inference(f, true, None);
+    let mut out = vec![(ws, wa.clone()), (h, ha)];
+    for gpu in [true, false] {
+        out.push(sup01_inference(f, gpu, &wa));
+    }
+    out
+}
+
+/// The inference argv (with or without the GPU) and the policy its launch checks it under.
+fn sup01_inference(f: &Fx, gpu: bool, wa: &Allowed) -> (Vec<String>, Allowed) {
+    let spec = inference(f, gpu, None);
     let i = inference_argv(&f.common, &spec).unwrap();
     let ia = Allowed {
         role: Role::Inference,
@@ -1131,21 +1149,27 @@ fn sup01_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
         timeout: None,
         ..wa.clone()
     };
-    vec![(ws, wa), (h, ha), (i, ia)]
+    (i, ia)
 }
 
 /// RT-SUP-01, the argv clause: the argv each product builder gives carries none of the row's
 /// tokens (`--privileged`, `--cap-add`, `--network=host|bridge|pasta|slirp4netns`,
 /// `seccomp=unconfined`, `--userns=host`, a non-GPU `--device`), the workspace's with every
-/// mount mode too, and `check_argv` refuses each token spliced into each role's argv. Controls,
-/// in-test: each argv passes `check_argv` under its role's policy before the splice, and the
-/// same scan finds each token once it is spliced in.
+/// mount mode too, and `check_argv` refuses each token spliced into each role's argv. It also
+/// refuses, by the value rule's own reason (the two-token `--network bridge` by the form
+/// rule's), the builder's `--network`, `--userns` and seccomp values replaced in place (so the
+/// once-only rule cannot be what refuses them) and a `--device /dev/kvm` spliced into the CPU
+/// inference argv, which carries none; and the image by tag in place of its digest. Controls,
+/// in-test: each argv passes `check_argv` under
+/// its role's policy before the splice, and the same scan finds each token once it is spliced
+/// in.
 #[test]
 fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
     let f = Fx::new();
     for a in every_argv(&f) {
         assert!(!carries_a_sup01_token(&a), "{a:?}");
     }
+    let mut cpu_inference = 0;
     for (a, policy) in sup01_argvs(&f) {
         let role = policy.role;
         check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {role:?}: {e}: {a:?}"));
@@ -1158,7 +1182,80 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
             );
             assert_forbidden(&spliced, &policy, &format!("{role:?} {extra:?}"));
         }
+        // The CPU inference argv carries no `--device` of its own, so only the device value
+        // rule can refuse one spliced in, never the once-only rule.
+        if role == Role::Inference && !a.iter().any(|t| t == "--device") {
+            cpu_inference += 1;
+            assert_forbidden_by(
+                &with(&a, &["--device", "/dev/kvm"]),
+                &policy,
+                "CPU inference --device /dev/kvm",
+                "--device must be nvidia.com/gpu=all",
+            );
+        }
+        // The builder's own value replaced, not joined by a second flag: only the value rule
+        // can refuse these, never the once-only rule. The two-token form is refused by the form
+        // rule before any value is read.
+        let seccomp = a
+            .iter()
+            .map(String::as_str)
+            .find(|t| t.starts_with("seccomp="))
+            .unwrap_or_else(|| panic!("{role:?}: no seccomp value: {a:?}"));
+        let network = "--network must be none";
+        let swaps: [(&str, &[&str], &str); 7] = [
+            ("--network=none", &["--network=host"], network),
+            ("--network=none", &["--network=bridge"], network),
+            (
+                "--network=none",
+                &["--network", "bridge"],
+                "--network must be written as --network=<value>",
+            ),
+            ("--network=none", &["--network=pasta"], network),
+            ("--network=none", &["--network=slirp4netns"], network),
+            (
+                "--userns=keep-id",
+                &["--userns=host"],
+                "--userns must be keep-id",
+            ),
+            (
+                seccomp,
+                &["seccomp=unconfined"],
+                "--security-opt seccomp=unconfined is not allowed",
+            ),
+        ];
+        for (old, new, why) in swaps {
+            let swapped = replacing(&a, old, new);
+            assert!(
+                carries_a_sup01_token(&swapped),
+                "control: the scan misses {new:?}"
+            );
+            let what = format!("{role:?} {old} -> {new:?}");
+            assert_forbidden_by(&swapped, &policy, &what, why);
+        }
+        // The image by tag, beside its by-digest twin (the control above passed with it).
+        let tagged: Vec<String> = a
+            .iter()
+            .map(|t| match t.split_once("@sha256:") {
+                Some((repo, _)) => format!("{repo}:latest"),
+                None => t.clone(),
+            })
+            .collect();
+        assert_eq!(
+            a.iter().zip(&tagged).filter(|(x, y)| x != y).count(),
+            1,
+            "control: one image reference in {role:?}: {a:?}"
+        );
+        assert_forbidden_by(
+            &tagged,
+            &policy,
+            &format!("{role:?} image by tag"),
+            "image must be pinned by digest",
+        );
     }
+    assert_eq!(
+        cpu_inference, 1,
+        "control: one CPU inference argv was checked"
+    );
 }
 
 /// No swap in any role: `--memory-swap` must equal `--memory`, and appears exactly when it
