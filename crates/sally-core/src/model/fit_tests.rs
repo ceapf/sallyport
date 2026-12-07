@@ -414,6 +414,13 @@ fn a_key_missing_an_array_or_of_another_type_is_refused_by_name() {
             "{key}"
         );
     };
+    // A key of another type than the engine reads it as never reaches here: the parser's key
+    // table refuses the file first. What is left here is a key that is missing, and an array
+    // where the engine reads either a u32 or a value per layer.
+    let parser_refuses = |file: Gguf, key: &str| match file.parse() {
+        Err(crate::model::gguf::GgufError::WrongKeyType(_, named)) => assert_eq!(named, key),
+        other => panic!("{key}: {other:?}"),
+    };
     let two = array(U32, 2, &[8, 0, 0, 0, 4, 0, 0, 0]);
     for key in [
         "llama.block_count",
@@ -429,17 +436,20 @@ fn a_key_missing_an_array_or_of_another_type_is_refused_by_name() {
         .filter(|k| *k != key)
         .fold(Gguf::valid(), |g, k| g.kv_u32(k, 32));
         refused(without.clone(), key, KeyProblem::Missing);
-        refused(
-            without.clone().kv_str(key, b"32"),
-            key,
-            KeyProblem::Type("u32"),
-        );
-        refused(
-            without.kv(key.as_bytes(), ARRAY, &two),
-            key,
-            KeyProblem::Array,
-        );
+        parser_refuses(without.clone().kv_str(key, b"32"), key);
+        let array = without.kv(key.as_bytes(), ARRAY, &two);
+        if key == "llama.attention.head_count" {
+            // The engine reads a head count per layer; this estimate does not.
+            refused(array, key, KeyProblem::Array);
+        } else {
+            parser_refuses(array, key);
+        }
     }
+    refused(
+        llama().kv(b"llama.attention.head_count_kv", ARRAY, &two),
+        "llama.attention.head_count_kv",
+        KeyProblem::Array,
+    );
     for key in [
         "llama.attention.head_count_kv",
         "llama.attention.key_length",
@@ -447,12 +457,10 @@ fn a_key_missing_an_array_or_of_another_type_is_refused_by_name() {
         "llama.attention.key_length_swa",
         "llama.attention.value_length_swa",
     ] {
-        refused(
-            llama().kv(key.as_bytes(), ARRAY, &two),
-            key,
-            KeyProblem::Array,
-        );
-        refused(llama().kv_str(key, b"8"), key, KeyProblem::Type("u32"));
+        if key != "llama.attention.head_count_kv" {
+            parser_refuses(llama().kv(key.as_bytes(), ARRAY, &two), key);
+        }
+        parser_refuses(llama().kv_str(key, b"8"), key);
     }
 }
 
@@ -629,8 +637,26 @@ fn the_architecture_must_be_a_string() {
             problem: KeyProblem::Missing
         })
     );
+    // A scalar of another type: the parser's key table refuses the file first.
     assert_eq!(
-        shape_of(&without.kv_u32("general.architecture", 1).parse().unwrap()),
+        without
+            .clone()
+            .kv_u32("general.architecture", 1)
+            .parse()
+            .map(|_| ()),
+        Err(crate::model::gguf::GgufError::WrongKeyType(
+            1,
+            "general.architecture".to_owned()
+        ))
+    );
+    // A string the parser does not keep (not UTF-8) is a string to it, and no name here.
+    assert_eq!(
+        shape_of(
+            &without
+                .kv_str("general.architecture", b"ll\xffma")
+                .parse()
+                .unwrap()
+        ),
         Err(ModelUnfit::Key {
             key: "general.architecture".to_owned(),
             problem: KeyProblem::Type("string")

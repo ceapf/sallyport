@@ -18,11 +18,14 @@
 //! engine reads every string as a C string, so it would see only the text before it. Strings
 //! it does not keep, and every element of a string array, are scanned for one in place. A `split.count` other than a
 //! `u16` of 0 or 1 is refused: it makes the engine open sibling files these checks never saw.
+//! A key the engine reads with a typed getter must hold the type that getter takes (the table in
+//! `keys.rs`); keys it does not know pass.
 //! Every string it keeps was chosen by the file's author: show it only through
 //! [`crate::text`]'s escapes.
 #![deny(clippy::indexing_slicing)]
 
 pub(crate) mod error;
+mod keys;
 mod meta;
 mod read;
 mod tensors;
@@ -345,8 +348,10 @@ impl GgufHeader {
 /// sought, and bytes the buffer read ahead past the header are never looked at.
 ///
 /// # Errors
-/// A [`GgufError`] naming the first check that failed, in file order, except that the layout
-/// checks the bounds of every tensor first and their contiguity second.
+/// A [`GgufError`] naming the first check that failed, in file order, with two exceptions. The
+/// value types of known keys are checked in one pass after the last metadata entry is read and
+/// before the first tensor info, so any error reading the metadata comes first. The layout checks
+/// the bounds of every tensor first and their contiguity second.
 pub fn parse<R: Read>(reader: R, file_len: u64) -> Result<GgufHeader, GgufError> {
     let buffered = BufReader::with_capacity(READ_BUFFER, reader.take(MAX_HEADER_BYTES));
     let mut r = Reader::new(buffered, MAX_HEADER_BYTES, file_len);

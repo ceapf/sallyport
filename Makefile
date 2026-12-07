@@ -159,7 +159,7 @@ MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manife
                      model/fit.rs \
                      model/hash.rs \
                      model/gguf/mod.rs model/gguf/error.rs model/gguf/read.rs model/gguf/types.rs \
-                     model/gguf/meta.rs model/gguf/tensors.rs \
+                     model/gguf/meta.rs model/gguf/tensors.rs model/gguf/keys.rs \
                      library/mod.rs library/error.rs library/dirs.rs library/index.rs \
                      library/quarantine.rs library/import.rs library/blob.rs library/name.rs \
                      library/download.rs \

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::io::Read;
 
 use super::error::quote;
+use super::keys;
 use super::read::Reader;
 use super::{
     DEFAULT_ALIGNMENT, F32Bits, F64Bits, FileText, GgufError, KEPT_STRING_BYTES, MAX_ALIGNMENT,
@@ -54,6 +55,8 @@ pub(super) fn read<R: Read>(r: &mut Reader<R>, count: u64) -> Result<Meta, GgufE
             value,
         });
     }
+    // After every entry: a key may come before the architecture that names it.
+    keys::check(&entries)?;
     Ok(Meta { entries, alignment })
 }
 

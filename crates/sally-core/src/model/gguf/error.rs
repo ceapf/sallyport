@@ -83,6 +83,10 @@ pub enum GgufError {
     /// `split.count` other than a `u16` of 0 or 1: one shard of a multi-file model.
     #[error("kv[{0}]: split.count says this is part of a multi-file model; those are refused")]
     SplitFile(u64),
+    /// A key the engine reads with a typed getter, holding another type than that getter takes:
+    /// the engine would refuse it, or read a default in its place without a word.
+    #[error("kv[{0}]: \"{1}\" holds a type the engine does not read it as")]
+    WrongKeyType(u64, String),
     /// A chat-template key whose value is not a string: the engine would turn a scalar into
     /// template text and drop an array, so neither is the text checked here.
     #[error("kv[{0}]: the chat template is not a string")]
@@ -160,6 +164,7 @@ impl GgufError {
             Self::TemplateHasNul(_) => "template_has_nul",
             Self::StringHasNul(_) => "string_has_nul",
             Self::SplitFile(_) => "split_file",
+            Self::WrongKeyType(..) => "wrong_key_type",
             Self::TemplateNotString(_) => "template_not_string",
             Self::TensorNameTooLong(..) => "tensor_name_too_long",
             Self::BadTensorName(_) => "bad_tensor_name",

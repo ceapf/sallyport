@@ -26,6 +26,10 @@ pub(crate) fn every_variant() -> Vec<(GgufError, &'static str)> {
         (GgufError::TemplateHasNul(0), "template_has_nul"),
         (GgufError::StringHasNul(0), "string_has_nul"),
         (GgufError::SplitFile(0), "split_file"),
+        (
+            GgufError::WrongKeyType(1, quote(b"llama.block_count")),
+            "wrong_key_type",
+        ),
         (GgufError::TemplateNotString(0), "template_not_string"),
         (GgufError::TensorNameTooLong(0, 64), "tensor_name_too_long"),
         (GgufError::BadTensorName(0), "bad_tensor_name"),
@@ -68,7 +72,7 @@ fn every_code_is_pinned_distinct_and_snake_case() {
             "{code}"
         );
     }
-    assert_eq!(seen.len(), 35);
+    assert_eq!(seen.len(), 36);
 }
 
 #[test]

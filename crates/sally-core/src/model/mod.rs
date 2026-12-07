@@ -8,8 +8,9 @@
 /// pinned yet; the pin will live in the inference image build (#182).
 ///
 /// The tables that carry it: `UNMODELLED` in `model/fit.rs` (the architectures [`fit`] does not
-/// size) and `TYPES` in `model/gguf/types.rs` (the tensor types); each later table adds itself
-/// here. Each table's test holds its own copy of the commit it was read at (`READ_AT`) and fails
+/// size), `TYPES` in `model/gguf/types.rs` (the tensor types) and `KEYS` in
+/// `model/gguf/keys.rs` (the value type the engine reads each known metadata key as); each later
+/// table adds itself here. Each table's test holds its own copy of the commit it was read at (`READ_AT`) and fails
 /// while this constant differs. Changing it claims every listed table was re-read at the new
 /// commit by the bump steps in docs/dev/PROBE_NOTES.md.
 // TODO(#182): the inference image build will compare its pinned commit with this constant and
