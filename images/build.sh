@@ -239,10 +239,10 @@ check_base() (
 
 # check_image <helper> <image> <ref>: the image's config, then its files from outside, running
 # nothing from it. The walk mounts the image under `podman unshare`, unmounts it on exit, and
-# then confirms no image mount remains.
+# then confirms its mount point is no longer listed (another image's mount is not its own).
 check_image() (
   set -euo pipefail
-  local helper="$1" img="$2" ref="$3" cfg want left
+  local helper="$1" img="$2" ref="$3" cfg want left mounted line
   cfg="$("$helper" image inspect --format \
     'entrypoint={{json .Config.Entrypoint}} health={{json .Config.Healthcheck}} volumes={{len .Config.Volumes}} user={{.Config.User}}' \
     "$ref")" || exit 1
@@ -255,11 +255,13 @@ check_image() (
     echo "images: the walk needs /usr/bin/find and /usr/sbin/getcap" >&2
     exit 1
   fi
+  # The walk prints the image's mount point, its one line on stdout.
   # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
-  if ! "$helper" unshare /bin/sh -c '
+  if ! mounted="$("$helper" unshare /bin/sh -c '
     set -eu
     m="$(podman image mount "$1")"
     trap "podman image umount \"$1\" >/dev/null" EXIT
+    printf "%s\n" "$m"
     [ ! -L "$m$2" ] && [ -f "$m$2" ] && [ -x "$m$2" ] ||
       { echo "no executable entry at $2" >&2; exit 1; }
     s="$(/usr/bin/find "$m" -xdev -perm /6000 -printf "%M /%P\n")"
@@ -268,15 +270,25 @@ check_image() (
     # reports a file it cannot read on stdout. So find drives it, and any output fails.
     c="$(/usr/bin/find "$m" -xdev -type f -exec /usr/sbin/getcap {} + 2>&1)"
     [ -z "$c" ] || { echo "file capabilities, or files getcap could not read: $c" >&2; exit 1; }
-  ' sh "$ref" "$ENTRY"; then
+  ' sh "$ref" "$ENTRY")"; then
     echo "images: $img: the walk from outside failed" >&2
     exit 1
   fi
-  left="$("$helper" unshare podman image mount)" || exit 1
-  if [[ -n "$left" ]]; then
-    echo "images: $img: an image mount remains: $left" >&2
+  if [[ "$mounted" != /* || "$mounted" == *$'\n'* ]]; then
+    echo "images: $img: the walk named no mount point: $mounted" >&2
     exit 1
   fi
+  # Only this image's mount point counts: another image's (a parallel build's walk) is not ours.
+  # A mount point is the image's top layer's, so a parallel walk of an image sharing that layer
+  # still fails this check (fail-closed). Each listed line ends with a space and its mount
+  # point; matched literally.
+  left="$("$helper" unshare podman image mount)" || exit 1
+  while IFS= read -r line; do
+    if [[ "$line" == *" $mounted" ]]; then
+      echo "images: $img: an image mount remains: $mounted" >&2
+      exit 1
+    fi
+  done <<<"$left"
 )
 
 # build_images <pins> <src> <out> <helper> <mounts file> <shim> <repo> <tag prefix> <image>...:

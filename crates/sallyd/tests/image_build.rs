@@ -1,10 +1,11 @@
 //! The image build's build step (`images/build.sh`, sourced) on real podman: a step that reaches
 //! for the network sees loopback alone, fails the build and leaves no lock and no image; the
 //! same step fed from an input that went through the fetcher builds and writes the lock; a
-//! pinned base absent from the store fails under `--pull=never`; an image holding a set-uid
-//! file, a set-gid file, a set-gid directory or a file capability fails the check from outside,
-//! each alone, as do an entry that is not executable or is a link, and each config difference.
-//! The image job runs the same functions on the real images.
+//! pinned base absent from the store fails, pulling nothing; a base with an `ONBUILD` trigger is
+//! refused; an image holding a set-uid file, a set-gid file, a set-gid directory or a file
+//! capability fails the check from outside, each alone, as do an entry that is not executable
+//! or is a link, each config difference, and a mount of the walked image left behind (another
+//! image's mount does not). The image job runs the same functions on the real images.
 //!
 //! The build's helper here is a wrapper that re-executes this test binary into
 //! `sallyd::daemon::helper::run` (the function the example's `main` calls, rebuilt with the
@@ -386,6 +387,51 @@ fn an_entry_that_is_not_an_executable_file_fails_the_check() {
         );
         assert_eq!(b.lock(), None, "{tag}");
     }
+}
+
+/// A mount of `image` in the pause namespace, held until drop.
+struct Mounted(String);
+
+impl Mounted {
+    fn of(image: &str) -> Self {
+        let out = podman(&["unshare", "podman", "image", "mount", image]);
+        assert!(out.status.success(), "{}", text(&out));
+        Self(image.to_owned())
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let _ = podman(&["unshare", "podman", "image", "umount", &self.0]);
+    }
+}
+
+/// The walk's last check looks for its own image's mount point only: a mount of another image
+/// (a parallel build's walk) does not fail it, while a mount of the walked image that remains
+/// does. The walked image is this test's own, so no parallel test walks it; the other is the
+/// test base, which no test walks (its config fails first) and whose layers differ (a mount
+/// point is the top layer's).
+#[test]
+fn only_a_mount_of_the_walked_image_left_behind_fails_the_walk() {
+    let b = Build::new("mount", BASE, "", "");
+    let walked = docker_image_with(&format!(
+        "USER 65534:65534\nLABEL sallyport.test-leg=walked-{}\n",
+        std::process::id()
+    ));
+    let held = Mounted::of(BASE);
+    let out = b.check(walked.as_str());
+    drop(held);
+    assert!(
+        out.status.success(),
+        "another image's mount: {}",
+        text(&out)
+    );
+    let held = Mounted::of(walked.as_str());
+    let out = b.check(walked.as_str());
+    drop(held);
+    let t = text(&out);
+    assert!(!out.status.success(), "{t}");
+    assert!(t.contains("an image mount remains"), "{t}");
 }
 
 /// The image's config is checked against what every image declares: an entrypoint, a volume, a
