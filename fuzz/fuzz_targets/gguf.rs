@@ -9,7 +9,8 @@
 //! - never panics, on any input, for detect's name step, its magic step, or the parser;
 //! - an accepted header is within every limit: at most MAX_TENSORS tensors and MAX_KV entries,
 //!   at most MAX_RETAINED_TEXT_BYTES of kept file text, every tensor's data and the data end
-//!   within `file_len`;
+//!   within `file_len`, and `file_len` either the data end or that end rounded up to the
+//!   alignment (the two ends a file may have);
 //! - an accepted header's layout is llama.cpp's: the data section starts aligned (where the
 //!   header ends is not exposed, so that half is the unit tests'), the first tensor at offset 0,
 //!   each next at the previous end rounded up to the alignment;
@@ -75,6 +76,15 @@ fn check_accepted(header: &GgufHeader, file_len: u64) {
     assert!(header.retained_text_bytes() <= MAX_RETAINED_TEXT_BYTES);
     assert_eq!(header.file_len(), file_len);
     assert!(header.data_end() <= file_len);
+    let padded_end = header
+        .data_end()
+        .checked_sub(header.data_start())
+        .and_then(|end| end.checked_next_multiple_of(u64::from(header.alignment())))
+        .and_then(|end| header.data_start().checked_add(end));
+    assert!(
+        file_len == header.data_end() || Some(file_len) == padded_end,
+        "the file ends at neither end of the last tensor"
+    );
     let mut templates = 0;
     for m in header.metadata() {
         let key = m.key().as_str();

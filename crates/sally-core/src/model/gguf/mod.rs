@@ -7,7 +7,9 @@
 //! then against [`MAX_HEADER_BYTES`], then against the bytes the file has left, before anything
 //! is read or allocated for it. It then checks that every tensor's data lies inside the file and
 //! that the tensors are laid out back to back from the start of the data section, each at the
-//! previous one's end rounded up to the alignment (the layout llama.cpp requires).
+//! previous one's end rounded up to the alignment (the layout llama.cpp requires), and that the
+//! file ends where the last tensor ends or at that end rounded up to the alignment. The padding
+//! (before the data section, between tensors and after the last) is never read.
 //!
 //! What it keeps: every scalar; strings up to [`KEPT_STRING_BYTES`] that are UTF-8;
 //! the chat templates whole (a string, UTF-8, no NUL, else refused: the engine reads them as C
@@ -299,8 +301,8 @@ impl GgufHeader {
         self.data_start
     }
 
-    /// Where the last tensor's data ends in the file.
-    // TODO(#183): decide whether bytes between here and file_len are refused.
+    /// Where the last tensor's data ends in the file. The file ends here or at this end rounded
+    /// up to the alignment; any other length was refused.
     #[must_use]
     pub const fn data_end(&self) -> u64 {
         self.data_end

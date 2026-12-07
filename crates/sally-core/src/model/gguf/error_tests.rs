@@ -44,6 +44,7 @@ pub(crate) fn every_variant() -> Vec<(GgufError, &'static str)> {
             GgufError::TensorNotContiguous(1, 7),
             "tensor_not_contiguous",
         ),
+        (GgufError::TrailingBytes(1), "trailing_bytes"),
         (GgufError::Truncated, "truncated"),
         (GgufError::HeaderTooLarge, "header_too_large"),
         (GgufError::Io(std::io::ErrorKind::Other), "io_error"),
@@ -67,7 +68,7 @@ fn every_code_is_pinned_distinct_and_snake_case() {
             "{code}"
         );
     }
-    assert_eq!(seen.len(), 34);
+    assert_eq!(seen.len(), 35);
 }
 
 #[test]

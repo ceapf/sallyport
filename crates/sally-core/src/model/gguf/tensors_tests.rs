@@ -217,15 +217,86 @@ fn data_ending_exactly_at_the_file_end_is_accepted() {
     assert_eq!(short.parse(), Err(GgufError::TensorOutOfBounds(0)));
 }
 
+/// One F32 tensor of 3 elements: 12 bytes, padded to 32 by the default alignment.
+fn twelve_bytes() -> Gguf {
+    Gguf::empty()
+        .kv_str("general.architecture", b"llama")
+        .tensor(Tensor::of("w", F32, &[3]))
+}
+
 #[test]
-fn trailing_bytes_are_accepted_for_now() {
-    // TODO(#183): the rule for bytes after the last tensor.
-    let file = Gguf {
-        trailing: 100,
-        ..Gguf::valid()
+fn the_file_ends_at_the_last_tensor_or_at_that_end_padded() {
+    // The padded end (the writer's default) and the exact end are both accepted.
+    let padded = twelve_bytes().parse().unwrap();
+    assert_eq!(padded.file_len() - padded.data_start(), 32);
+    assert_eq!(padded.data_end() - padded.data_start(), 12);
+    let exact = Gguf {
+        data: Some(12),
+        ..twelve_bytes()
     };
-    let header = file.parse().unwrap();
-    assert_eq!(header.file_len() - header.data_end(), 100);
+    assert_eq!(code(exact.parse()), "accepted");
+    // Anything else is refused, naming the bytes past the last tensor's end.
+    for (data, trailing, extra) in [(13, 0, 1), (31, 0, 19), (32, 1, 21), (32, 100, 120)] {
+        let file = Gguf {
+            data: Some(data),
+            trailing,
+            ..twelve_bytes()
+        };
+        assert_eq!(
+            file.parse().map(|_| ()),
+            Err(GgufError::TrailingBytes(extra)),
+            "data {data} + trailing {trailing}"
+        );
+    }
+}
+
+#[test]
+fn a_last_tensor_already_aligned_has_one_end() {
+    // 32 bytes at alignment 32: the exact end is the padded end.
+    assert_eq!(code(Gguf::valid().parse()), "accepted");
+    for trailing in [1, 31, 32, 100] {
+        let file = Gguf {
+            trailing,
+            ..Gguf::valid()
+        };
+        assert_eq!(
+            file.parse().map(|_| ()),
+            Err(GgufError::TrailingBytes(trailing)),
+            "trailing {trailing}"
+        );
+    }
+}
+
+#[test]
+fn trailing_bytes_are_judged_after_the_layout() {
+    // Two tensors: padding between them is the layout's, and only the end is judged here.
+    let two = twelve_bytes().tensor(Tensor::of("v", F32, &[3]));
+    assert_eq!(code(two.parse()), "accepted");
+    let exact = Gguf {
+        data: Some(32 + 12),
+        ..two.clone()
+    };
+    assert_eq!(code(exact.parse()), "accepted");
+    // Not contiguous is reported before trailing bytes.
+    let mut moved = two.clone();
+    moved.tensors[1].offset = Some(64);
+    let moved = Gguf {
+        data: Some(64 + 12 + 50),
+        ..moved
+    };
+    assert_eq!(
+        moved.parse().map(|_| ()),
+        Err(GgufError::TensorNotContiguous(1, 64))
+    );
+    // Out of bounds is reported before either.
+    let short = Gguf {
+        data: Some(40),
+        ..two
+    };
+    assert_eq!(
+        short.parse().map(|_| ()),
+        Err(GgufError::TensorOutOfBounds(1))
+    );
 }
 
 #[test]

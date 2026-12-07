@@ -127,6 +127,10 @@ pub enum GgufError {
     /// The header is longer than [`super::MAX_HEADER_BYTES`].
     #[error("the GGUF header is over the size limit")]
     HeaderTooLarge,
+    /// Bytes after the last tensor's data, other than that end's padding to the alignment: the
+    /// file ends neither where the last tensor ends nor at that end rounded up.
+    #[error("the file holds {0} bytes past the end of the last tensor")]
+    TrailingBytes(u64),
     /// Reading the file failed.
     #[error("reading the file failed: {0}")]
     Io(io::ErrorKind),
@@ -168,6 +172,7 @@ impl GgufError {
             Self::InvalidTensorType(..) => "invalid_tensor_type",
             Self::TensorOutOfBounds(_) => "tensor_out_of_bounds",
             Self::TensorNotContiguous(..) => "tensor_not_contiguous",
+            Self::TrailingBytes(_) => "trailing_bytes",
             Self::Truncated => "truncated",
             Self::HeaderTooLarge => "header_too_large",
             Self::Io(_) => "io_error",

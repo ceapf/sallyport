@@ -79,7 +79,8 @@ fn read_dims<R: Read>(r: &mut Reader<R>, t: u64) -> Result<Vec<u64>, GgufError> 
 
 /// Checks the layout and returns where the data section starts and where the last tensor ends.
 /// First every tensor must end inside the file, then each must start where the previous one's
-/// data ends, rounded up to `alignment` (the first at 0).
+/// data ends, rounded up to `alignment` (the first at 0), then the file must end where the last
+/// tensor ends or at that end rounded up to `alignment`.
 pub(super) fn place(
     tensors: &[TensorInfo],
     header_end: u64,
@@ -111,6 +112,13 @@ pub(super) fn place(
             .checked_add(info.bytes)
             .and_then(|end| end.checked_next_multiple_of(align))
             .ok_or(GgufError::TensorOutOfBounds(t))?;
+    }
+    // The file ends where the last tensor ends, or at that end rounded up to the alignment
+    // (`expected` now holds it, counted from the data section); anything else is refused. The
+    // bounds loop proved data_end <= file_len.
+    let padded_end = data_start.checked_add(expected);
+    if file_len != data_end && padded_end != Some(file_len) {
+        return Err(GgufError::TrailingBytes(file_len.saturating_sub(data_end)));
     }
     Ok((data_start, data_end))
 }
