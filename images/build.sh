@@ -179,8 +179,9 @@ check_image() (
       { echo "no executable entry at $2" >&2; exit 1; }
     s="$(/usr/bin/find "$m" -xdev -perm /6000 -printf "%M /%P\n")"
     [ -z "$s" ] || { echo "set-id entries: $s" >&2; exit 1; }
-    # getcap reports a file it cannot read on stderr and still exits 0: any output fails.
-    c="$(/usr/sbin/getcap -r "$m" 2>&1)"
+    # `getcap -r` skips a directory it cannot read and exits 0; find fails on one, and getcap
+    # reports a file it cannot read on stdout. So find drives it, and any output fails.
+    c="$(/usr/bin/find "$m" -xdev -type f -exec /usr/sbin/getcap {} + 2>&1)"
     [ -z "$c" ] || { echo "file capabilities, or files getcap could not read: $c" >&2; exit 1; }
   ' sh "$ref" "$ENTRY"; then
     echo "images: $img: the walk from outside failed" >&2

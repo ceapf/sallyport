@@ -52,8 +52,13 @@ pub enum CallError {
     #[error("{0}")]
     Outside(Outside),
     /// Podman could not be started or waited for.
-    #[error("running podman: {0}")]
-    Run(std::io::Error),
+    #[error("running {bin}: {source}")]
+    Run {
+        /// The podman binary run.
+        bin: String,
+        /// Why it could not be run.
+        source: std::io::Error,
+    },
     /// The state changed during the call.
     #[error("after the call: {0}")]
     After(PodmanError),
@@ -89,11 +94,14 @@ pub fn exit_byte(code: Option<i32>) -> u8 {
 /// [`Podman::recheck`] off the runtime (it performs blocking I/O).
 async fn recheck(podman: &Podman) -> Result<(), PodmanError> {
     let p = podman.clone();
+    // The private state directory: the parent of its hooks directory.
+    let hooks = podman.hooks_dir();
+    let state = hooks.parent().unwrap_or(&hooks).display().to_string();
     tokio::task::spawn_blocking(move || p.recheck())
         .await
         .map_err(|e| PodmanError::Io {
-            path: "the state re-check".into(),
-            source: std::io::Error::other(e.to_string()),
+            path: state,
+            source: std::io::Error::other(format!("the state re-check did not finish: {e}")),
         })?
 }
 
@@ -110,7 +118,11 @@ pub async fn call(podman: &Podman, args: Vec<OsString>) -> Result<u8, CallError>
     storage.verdict.map_err(CallError::Outside)?;
     let status = podman.command().args(args).status().await;
     let after = recheck(podman).await;
-    let code = exit_byte(status.map_err(CallError::Run)?.code());
+    let status = status.map_err(|source| CallError::Run {
+        bin: podman.bin().display().to_string(),
+        source,
+    })?;
+    let code = exit_byte(status.code());
     after.map_err(CallError::After)?;
     Ok(code)
 }

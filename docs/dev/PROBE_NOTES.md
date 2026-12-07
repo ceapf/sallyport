@@ -343,6 +343,25 @@ storage read first, state re-checked before and after each call), unless it says
   empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to
   the user namespace); `podman system reset` is never used for it, as the run root is the
   user's own.
+- Continuation lines (buildah 1.33.7, on the pinned python base, `--network=none`): a comment
+  line ending in `\` does not continue (`# x \` then `RUN touch /tmp/m1` runs that `RUN` as its
+  own step); a blank line and a comment line inside a continuation are skipped; the lines are
+  joined with nothing between them, so `RUN -\` then `-network=none touch /tmp/m5` runs as
+  `RUN --network=none touch /tmp/m5`, a flag.
+- `ONBUILD` in a base: a Docker-format base built with `ONBUILD RUN touch /onbuild-ran` makes a
+  child built `FROM` it (default OCI format) run the trigger as its own step 2, before the
+  Containerfile's steps. `image inspect` (`.Config`) does not show the trigger. The raw config
+  does: `save --format docker-archive <ref> | tar -xOf - <image id>.json` gives the config blob
+  (its sha256 is the image ID; 0.7 s for the python base), holding `"OnBuild":["RUN touch
+  /onbuild-ran"]`. The pinned python base's config has no `OnBuild` key and holds `&` and
+  `>` escapes, so a byte search for the key is no check (Go decodes keys case-blind and
+  through escapes).
+- File capabilities: `podman unshare setcap cap_net_raw+ep <file>` on a file of the user sets
+  it; a `COPY` of that file keeps it in the image, where `getcap -r` over the mount reports
+  `cap_net_raw=ep`. `getcap -r` (libcap 2.66) skips a directory it cannot read with no output
+  and exit 0; `getcap <file>` on a file it cannot reach prints `<file> (Permission denied)` on
+  stdout and exits 0; GNU find over the same tree reports the directory on stderr and exits 1.
+  So the walk runs `find -xdev -type f -exec getcap {} +` and fails on any output.
 
 ## Kernel and namespaces
 
