@@ -1,6 +1,7 @@
 #!/bin/sh
-# /opt/sallyport/harness of the harness image, for now: the command the relay runs as its child
-# in run mode (`sally-shim run --listen 127.0.0.1:8080=/run/sallyport/llm.sock --
-# /opt/sallyport/harness`). It only idles and starts no listener: the 8080 listener is the
-# relay's, and nothing in the harness listens on 3128. The agent harness replaces it.
+# /opt/sallyport/harness of the harness image (crates/sallyd/src/sandbox/argv.rs HARNESS_COMMAND,
+# run by the relay at SHIM), for now: the command the relay runs as its child in run mode
+# (`sally-shim run --listen 127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness`).
+# It only idles and starts no listener: the 8080 listener is the relay's, and nothing in the
+# harness listens on 3128. The agent harness replaces it.
 exec sleep 2147483647

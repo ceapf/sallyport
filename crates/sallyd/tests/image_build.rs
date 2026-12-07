@@ -4,8 +4,8 @@
 //! pinned base absent from the store fails, pulling nothing; a base with an `ONBUILD` trigger is
 //! refused; an image holding a set-uid file, a set-gid file, a set-gid directory or a file
 //! capability fails the check from outside, each alone, as do an entry that is not executable
-//! or is a link, each config difference, and a mount of the walked image left behind (another
-//! image's mount does not). The image job runs the same functions on the real images.
+//! or is a link, a harness command that is missing, not executable or a link, each config
+//! difference, and a mount of the walked image left behind (another image's mount does not). The image job runs the same functions on the real images.
 //!
 //! The build's helper here is a wrapper that re-executes this test binary into
 //! `sallyd::daemon::helper::run` (the function the example's `main` calls, rebuilt with the
