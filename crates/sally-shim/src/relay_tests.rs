@@ -525,6 +525,126 @@ fn diagnostics_are_rate_limited() {
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["sally-shim: third"]);
 }
 
+#[test]
+fn accept_failures_are_retried_100_times_at_50_ms() {
+    assert_eq!(ACCEPT_RETRIES, 100);
+    assert_eq!(ACCEPT_BACKOFF, Duration::from_millis(50));
+    assert_eq!(ACCEPT_BACKOFF * ACCEPT_RETRIES, Duration::from_secs(5));
+}
+
+/// `accept_next` over a scripted accept: each result in turn; the backoffs counted.
+fn accept_script(results: Vec<io::Result<u8>>, retries: u32) -> (io::Result<u8>, u32, usize) {
+    let mut left = VecDeque::from(results);
+    let mut backoffs = 0;
+    let got = accept_next(
+        || left.pop_front().expect("accept called past the script"),
+        retries,
+        || backoffs += 1,
+    );
+    (got, backoffs, left.len())
+}
+
+fn emfile() -> io::Result<u8> {
+    Err(io::Error::from_raw_os_error(24))
+}
+
+#[test]
+fn transient_accept_failures_up_to_the_bound_are_retried() {
+    let (got, backoffs, left) = accept_script(vec![emfile(), emfile(), emfile(), Ok(7)], 3);
+    assert_eq!(got.unwrap(), 7);
+    assert_eq!((backoffs, left), (3, 0));
+}
+
+#[test]
+fn one_transient_failure_past_the_bound_is_returned() {
+    let (got, backoffs, left) =
+        accept_script(vec![emfile(), emfile(), emfile(), emfile(), Ok(7)], 3);
+    assert_eq!(got.unwrap_err().raw_os_error(), Some(24));
+    assert_eq!(
+        (backoffs, left),
+        (3, 1),
+        "no fourth backoff, no fifth accept"
+    );
+}
+
+#[test]
+fn a_failure_that_cannot_pass_is_returned_at_once() {
+    let fatal = || Err(io::Error::from(ErrorKind::InvalidInput));
+    let (got, backoffs, left) = accept_script(vec![fatal(), Ok(7)], 3);
+    assert_eq!(got.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!((backoffs, left), (0, 1));
+    let (got, backoffs, _) = accept_script(vec![emfile(), fatal()], 3);
+    assert_eq!(got.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(backoffs, 1);
+}
+
+/// Each call counts its own failures: a success between them starts the count again.
+#[test]
+fn failures_count_only_in_a_row() {
+    let mut script = VecDeque::from(vec![emfile(), emfile(), Ok(1), emfile(), emfile(), Ok(2)]);
+    let mut accept = || script.pop_front().expect("script");
+    assert_eq!(accept_next(&mut accept, 2, || {}).unwrap(), 1);
+    assert_eq!(accept_next(&mut accept, 2, || {}).unwrap(), 2);
+}
+
+#[test]
+fn zero_retries_returns_the_first_failure() {
+    let (got, backoffs, _) = accept_script(vec![emfile(), Ok(7)], 0);
+    assert!(got.is_err());
+    assert_eq!(backoffs, 0);
+}
+
+/// A connection's copy thread that cannot start ends the relay through its ender; any other
+/// failure of the relay is noted and ends nothing. Without an ender it is noted.
+#[test]
+fn a_copy_thread_that_cannot_start_ends_the_relay() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let exit: crate::end::Exit = Arc::new(move |code| log.lock().unwrap().push(code));
+    let (e, causes) = crate::end::ender(Duration::ZERO, exit);
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    let lim = Limiter::new(1, tx);
+    lim.end_with(e);
+    after_relay(&lim, Err(io::Error::other("refused")));
+    after_relay(&lim, Ok(()));
+    assert!(
+        causes.try_recv().is_err(),
+        "an ordinary failure ended the relay"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        ["sally-shim: relay failed: refused"]
+    );
+    after_relay(&lim, Err(crate::end::no_thread()));
+    assert_eq!(causes.try_recv().unwrap(), crate::end::Cause::NoThread);
+    assert_eq!(*seen.lock().unwrap(), [70]);
+
+    let (tx, rx) = mpsc::sync_channel(LOG_QUEUE);
+    let alone = Limiter::new(1, tx);
+    after_relay(&alone, Err(crate::end::no_thread()));
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        ["sally-shim: cannot start a thread; dropping a connection"]
+    );
+}
+
+/// The ender is set once: a second one changes nothing.
+#[test]
+fn the_ender_is_set_once() {
+    let (first, first_causes) = crate::end::ender(Duration::ZERO, Arc::new(|_| {}));
+    let (second, second_causes) = crate::end::ender(Duration::ZERO, Arc::new(|_| {}));
+    let lim = Limiter::new(1, quiet());
+    lim.end_with(first);
+    lim.end_with(second);
+    lim.no_thread();
+    assert_eq!(
+        first_causes.try_recv().unwrap(),
+        crate::end::Cause::NoThread
+    );
+    assert!(second_causes.try_recv().is_err());
+}
+
 /// Threads of a relay process besides its connections: `main`, the logger and the watchdog.
 const FIXED_THREADS: usize = 3;
 
@@ -730,12 +850,13 @@ fn the_connect_bound_is_five_seconds_unless_a_test_sets_it() {
     );
 }
 
-/// The check interval is a fifth of the bound: the time a connect has, unfrozen, after a thaw
-/// before the next check, and the window (bound plus one to two of it) in which a real stall
-/// ends the relay.
+/// The check interval is the bound over the checks a connect may wait through, five: a real
+/// stall ends the relay between the bound and the bound plus one check.
 #[test]
 fn the_watchdog_checks_every_fifth_of_the_bound() {
+    assert_eq!(CONNECT_CHECKS, 5);
     assert_eq!(check_every(CONNECT_BOUND), Duration::from_secs(1));
+    assert_eq!(check_every(CONNECT_BOUND) * CONNECT_CHECKS, CONNECT_BOUND);
     assert_eq!(
         check_every(Duration::from_millis(300)),
         Duration::from_millis(60)
@@ -761,132 +882,132 @@ fn a_connect_is_pending_only_while_it_waits() {
     assert_eq!(lim.oldest(), None);
 }
 
+/// The oldest pending connect is the one begun under the earliest check, whatever its number
+/// (connect numbers and check numbers need not run in the same order).
 #[test]
 fn the_oldest_pending_connect_counts_whatever_its_number() {
     let lim = Limiter::with_bounds(1, LINGER, CONNECT_BOUND, quiet());
     let began = Instant::now();
-    lim.pending.lock().unwrap().insert(0, began);
-    lim.pending.lock().unwrap().insert(1, began + CONNECT_BOUND);
-    assert_eq!(lim.oldest(), Some(began));
-    lim.pending.lock().unwrap().insert(2, began - CONNECT_BOUND);
-    assert_eq!(lim.oldest(), Some(began - CONNECT_BOUND));
+    lim.pending.lock().unwrap().insert(0, (3, began));
+    lim.pending
+        .lock()
+        .unwrap()
+        .insert(1, (5, began + CONNECT_BOUND));
+    assert_eq!(lim.oldest(), Some((3, began)));
+    lim.pending
+        .lock()
+        .unwrap()
+        .insert(2, (1, began + CONNECT_BOUND));
+    assert_eq!(lim.oldest(), Some((1, began + CONNECT_BOUND)));
 }
 
-/// A frozen cgroup (sallyd pauses a sandbox while it walks a stage) stops the relay's threads
-/// but not the clock: at the first tick after the thaw a connect that was about to finish can
-/// look as old as the freeze. The watchdog, frozen too, last checked before the freeze, so the
-/// connect was not past the bound at that check: no stall unless it is still pending at the
-/// next one.
+/// Checks are counted from one, and a connect records the count it began under.
 #[test]
-fn a_connect_past_the_bound_at_one_tick_only_is_no_stall() {
-    let bound = Duration::from_secs(5);
-    let tick = bound / 5;
-    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
-    let now = Instant::now();
-    let mut before = None;
-    lim.pending.lock().unwrap().insert(0, now - 2 * bound);
+fn a_connect_records_the_check_it_began_under() {
+    let lim = Limiter::with_bounds(1, LINGER, CONNECT_BOUND, quiet());
+    assert_eq!(lim.next_check(), 1);
+    assert_eq!(lim.next_check(), 2);
+    let q = FullQueue::at("began");
+    let connecting = Arc::clone(&lim);
+    let sock = q.sock();
+    thread::spawn(move || connecting.connect(&sock));
+    let deadline = Instant::now() + T_SLACK;
+    let began = loop {
+        if let Some((check, _)) = lim.oldest() {
+            break check;
+        }
+        assert!(Instant::now() < deadline, "never seen pending");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(began, 2);
+    assert_eq!(lim.next_check(), 3);
+}
+
+#[test]
+fn nothing_pending_is_no_stall_at_any_check() {
+    let lim = Limiter::with_bounds(1, LINGER, CONNECT_BOUND, quiet());
+    for check in [1, 6, 1_000] {
+        assert_eq!(lim.overdue(check, Instant::now()), None, "{check}");
+    }
+}
+
+/// A connect ends the relay at the sixth check after the one it began under, not the fifth:
+/// begun just after check k, it has waited more than five checks (the bound) at check k + 6 and
+/// at most six. Both sides of the comparison, for a connect begun under check 0 and under 2.
+#[test]
+fn a_connect_pending_more_than_five_checks_after_its_own_is_a_stall() {
+    let tick = check_every(CONNECT_BOUND);
+    for began in [0, 2] {
+        let lim = Limiter::with_bounds(1, LINGER, CONNECT_BOUND, quiet());
+        let at = Instant::now();
+        lim.pending.lock().unwrap().insert(7, (began, at));
+        assert_eq!(
+            lim.overdue(began + 5, at + 5 * tick),
+            None,
+            "five checks after the one it began under ({began})"
+        );
+        assert_eq!(
+            lim.overdue(began + 6, at + 6 * tick),
+            Some(6 * tick),
+            "six checks after ({began}): the wait since it began"
+        );
+    }
+}
+
+/// A frozen cgroup (sallyd pauses a sandbox while it walks a stage) stops the relay's threads,
+/// the watchdog's checks with them, but not the clock: after the thaw the watchdog's sleep is
+/// over at once and it makes one check. However long the freeze, a connect is one check older,
+/// so one that finishes soon after the thaw is no stall.
+#[test]
+fn a_freeze_of_any_length_ages_a_connect_by_one_check() {
+    let tick = check_every(CONNECT_BOUND);
+    let lim = Limiter::with_bounds(1, LINGER, CONNECT_BOUND, quiet());
+    let at = Instant::now();
+    lim.pending.lock().unwrap().insert(0, (0, at));
     assert_eq!(
-        lim.overdue(&mut before, now),
+        lim.overdue(1, at + tick),
         None,
-        "the first tick ever reports nothing"
+        "the check before the freeze"
     );
-    assert_eq!(before, Some(now), "the watchdog remembers when it checked");
+    // A freeze of an hour, then the one check after the thaw.
+    let thawed = at + Duration::from_secs(3_600);
+    assert_eq!(lim.overdue(2, thawed), None, "the check after the thaw");
     lim.pending.lock().unwrap().remove(&0);
     assert_eq!(
-        lim.overdue(&mut before, now + tick),
+        lim.overdue(3, thawed + tick),
         None,
-        "the connect ended before the second tick"
-    );
-    assert_eq!(before, Some(now + tick));
-}
-
-#[test]
-fn a_connect_begun_after_the_previous_check_is_no_stall_yet() {
-    let bound = Duration::from_secs(5);
-    let tick = bound / 5;
-    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
-    let earlier = Instant::now() - bound;
-    let mut before = None;
-    assert_eq!(lim.overdue(&mut before, earlier), None, "nothing pending");
-    // A connect past the bound now, which the check before saw begin (a thaw after a freeze).
-    lim.pending.lock().unwrap().insert(0, earlier);
-    assert_eq!(lim.overdue(&mut before, earlier + 2 * bound), None);
-    assert_eq!(
-        lim.overdue(&mut before, earlier + 2 * bound + tick),
-        Some(2 * bound + tick),
-        "still pending at the check after"
+        "it finished after the thaw"
     );
 }
 
+/// A flood whose connects each finish within five checks is no stall; one that does not is,
+/// one check after the older one would have been, whatever finished before it.
 #[test]
-fn a_connect_past_the_bound_at_two_ticks_in_a_row_is_a_stall() {
-    let bound = Duration::from_secs(5);
-    let tick = bound / 5;
-    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
-    let now = Instant::now();
-    let mut before = None;
-    lim.pending.lock().unwrap().insert(3, now - bound);
-    assert_eq!(
-        lim.overdue(&mut before, now),
-        None,
-        "first tick past the bound"
-    );
-    assert_eq!(
-        lim.overdue(&mut before, now + tick),
-        Some(bound + tick),
-        "the same connect at the next tick"
-    );
-}
-
-#[test]
-fn a_queue_draining_one_connect_per_tick_is_still_a_stall() {
-    let bound = Duration::from_secs(5);
-    let tick = bound / 5;
-    let lim = Limiter::with_bounds(2, LINGER, bound, quiet());
-    let now = Instant::now();
-    let mut before = None;
-    lim.pending.lock().unwrap().insert(0, now - 2 * bound);
-    lim.pending.lock().unwrap().insert(1, now - bound);
-    assert_eq!(lim.overdue(&mut before, now), None, "first tick");
+fn a_queue_draining_one_connect_per_check_reports_the_younger_one_check_later() {
+    let tick = check_every(CONNECT_BOUND);
+    let lim = Limiter::with_bounds(2, LINGER, CONNECT_BOUND, quiet());
+    let at = Instant::now();
+    lim.pending.lock().unwrap().insert(0, (0, at));
+    lim.pending.lock().unwrap().insert(1, (1, at + tick));
     lim.pending.lock().unwrap().remove(&0);
     assert_eq!(
-        lim.overdue(&mut before, now + tick),
-        Some(bound + tick),
-        "the younger connect was past the bound at the tick before too"
-    );
-}
-
-#[test]
-fn a_connect_exactly_at_the_bound_at_the_previous_check_is_a_stall() {
-    let bound = Duration::from_secs(5);
-    let tick = bound / 5;
-    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
-    let now = Instant::now();
-    let mut before = None;
-    assert_eq!(lim.overdue(&mut before, now), None, "nothing pending");
-    lim.pending.lock().unwrap().insert(0, now - bound);
-    assert_eq!(lim.overdue(&mut before, now + tick), Some(bound + tick));
-}
-
-#[test]
-fn a_connect_just_under_the_bound_at_the_previous_check_waits_one_more() {
-    let bound = Duration::from_secs(5);
-    let tick = bound / 5;
-    let lim = Limiter::with_bounds(1, LINGER, bound, quiet());
-    let now = Instant::now();
-    let mut before = None;
-    assert_eq!(lim.overdue(&mut before, now), None, "nothing pending");
-    let began = now - bound + Duration::from_millis(1);
-    lim.pending.lock().unwrap().insert(0, began);
-    assert_eq!(
-        lim.overdue(&mut before, now + tick),
+        lim.overdue(6, at + 6 * tick),
         None,
-        "1 ms under the bound at the previous check"
+        "the older one finished"
     );
-    assert_eq!(
-        lim.overdue(&mut before, now + 2 * tick),
-        Some(bound + 2 * tick - Duration::from_millis(1))
-    );
+    assert_eq!(lim.overdue(7, at + 7 * tick), Some(6 * tick));
+}
+
+/// A zero bound still counts five checks, at the shortest interval: never a busy loop, never at
+/// the first check.
+#[test]
+fn a_zero_bound_counts_the_same_checks() {
+    let lim = Limiter::with_bounds(1, LINGER, Duration::ZERO, quiet());
+    let at = Instant::now();
+    lim.pending.lock().unwrap().insert(0, (0, at));
+    assert_eq!(lim.overdue(1, at), None);
+    assert_eq!(lim.overdue(5, at), None);
+    assert_eq!(lim.overdue(6, at), Some(Duration::ZERO));
 }
 
 #[test]

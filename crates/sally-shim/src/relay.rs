@@ -7,11 +7,12 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::args::{ListenSpec, is_listen_ip};
+use crate::end::{Cause, Ender, is_no_thread, no_thread};
 
 /// Copy buffer per direction, fixed at 16 KiB; changing it changes per-connection memory.
 /// Together with the kernel socket buffers this is all the data a connection can hold: a stalled
@@ -26,7 +27,9 @@ pub const BUF_BYTES: usize = 16 * 1024;
 /// 3 × 16 + 4 + 3 = 55 (a slot reused quickly can add a few more, and the last line on the way
 /// out one), still within 64. A workspace's `runtime.pids` may be as
 /// low as 16, which this default does not fit: there the relay must be given a smaller
-/// `--max-connections`. TODO(#421): `sallyd` derives it from `runtime.pids` and
+/// `--max-connections`. A thread a connection needs that cannot start ends the relay
+/// ([`serve`]), so until then a workspace at its `pids` limit ends on its next connection
+/// instead of losing that one. TODO(#421): `sallyd` derives it from `runtime.pids` and
 /// `network.max_connections`.
 pub const MAX_CONNECTIONS: usize = 16;
 /// Default time a connection may linger, with its server side finished, waiting for the client
@@ -49,7 +52,10 @@ pub const MAX_LINGER: Duration = Duration::from_secs(24 * 60 * 60);
 const THREAD_STACK_BYTES: usize = 128 * 1024;
 const _: () = assert!(THREAD_STACK_BYTES >= BUF_BYTES + 64 * 1024);
 /// Pause after a failed `accept` (descriptor exhaustion), so the loop does not spin.
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// Transient accept failures in a row a listener survives; one more stops it, and with it the
+/// relay ([`serve`]). With [`ACCEPT_BACKOFF`] after each, about 5 s of failing accepts.
+pub const ACCEPT_RETRIES: u32 = 100;
 /// At most one diagnostic line per this interval, process-wide.
 const LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// Diagnostic lines the logger thread may hold unwritten; a line due while they are all
@@ -64,18 +70,23 @@ pub const LOG_QUEUE: usize = 4;
 /// Tests shorten it through [`Limiter::with_bounds`]; nothing in the environment or the argv
 /// changes it.
 ///
-/// A frozen sandbox is forgiven for one check only ([`watchdog`]). A healthy relay would still
-/// end if a freeze about as long as the bound were followed by a second one that begins before
-/// the connect's thread has run and lasts past the next check. `sallyd`, the only thing in the
-/// product that freezes a sandbox, pauses again only after its unpause has returned, and normally
-/// not before the walk spacing in its `sandbox/watchdog.rs`. Such an exit is a refusal to serve.
+/// The [`watchdog`] counts checks, not time: a connect ends the relay once it is still pending
+/// more than [`CONNECT_CHECKS`] checks after the check it began under, so a real stall ends it
+/// between the bound and the bound plus one check (5 to 6 s), never before the bound. A frozen
+/// sandbox stops the checks but not the clock the checks sleep on, so each freeze, however long,
+/// adds at most one check: a healthy relay would end only if a freeze came before nearly every
+/// check of its connect's wait. `sallyd`, the only thing in the product that freezes a sandbox,
+/// pauses again only after its unpause has returned. Such an exit is a refusal to serve.
 pub const CONNECT_BOUND: Duration = Duration::from_secs(5);
 
-/// How often the [`watchdog`] checks: a fifth of the connect bound, at least 1 ms. A connect
-/// that really waits ends the relay between the bound plus one and plus two of these; it is also
-/// the unfrozen time a connect has, after a thaw, to finish before the next check.
+/// The checks a connect may stay pending through after the check it began under; at the next
+/// one the [`watchdog`] ends the relay. One check is a fifth of the bound ([`check_every`]).
+pub const CONNECT_CHECKS: u32 = 5;
+
+/// How often the [`watchdog`] checks: the connect bound over [`CONNECT_CHECKS`], at least 1 ms
+/// (a zero bound then ends a stalled connect after about 6 ms, never in a busy loop).
 fn check_every(connect_bound: Duration) -> Duration {
-    (connect_bound / 5).max(Duration::from_millis(1))
+    (connect_bound / CONNECT_CHECKS).max(Duration::from_millis(1))
 }
 
 /// Starts the one logger thread of a process: it writes each line sent on the returned channel
@@ -108,7 +119,8 @@ fn write_lines<W: Write>(lines: &Receiver<String>, mut out: W) {
 /// stderr is a blocking descriptor, so any write to a pipe that stopped draining blocks for ever
 /// (in stdio mode too, where no logger runs), and in listen mode the logger may also hold
 /// stderr's lock in such a write. A direct write could keep a relay that has to exit alive
-/// (`relay_stall`'s `a_stalled_connect_ends_the_relay_while_its_stderr_is_stalled_too`).
+/// (`relay_stall`'s `a_stalled_connect_ends_the_relay_while_its_stderr_is_stalled_too`). So an
+/// end at which no further thread can start writes no line (the crate docs' third exception).
 pub fn say_last<W: Write + Send + 'static>(mut out: W, line: String, wait: Duration) -> bool {
     let (done, written) = mpsc::channel();
     let writer = thread::Builder::new()
@@ -131,9 +143,14 @@ pub struct Limiter {
     last_log: Mutex<Option<Instant>>,
     log: SyncSender<String>,
     connect_bound: Duration,
-    /// When each connect to the server's socket still pending began, by its number.
-    pending: Mutex<BTreeMap<u64, Instant>>,
+    /// For each connect to the server's socket still pending, by its number: the [`watchdog`]
+    /// check it began under, and when.
+    pending: Mutex<BTreeMap<u64, (u64, Instant)>>,
     next_connect: AtomicU64,
+    /// The [`watchdog`] checks made so far.
+    checks: AtomicU64,
+    /// How a thread a connection needs that cannot start ends the relay ([`Limiter::end_with`]).
+    ender: OnceLock<Ender>,
 }
 
 impl Limiter {
@@ -151,10 +168,10 @@ impl Limiter {
         Self::with_bounds(max, linger, CONNECT_BOUND, log)
     }
 
-    /// A limiter with an explicit linger, clamped to [`MAX_LINGER`], and connect bound. With a
-    /// zero bound the [`watchdog`] ends the relay at the first check that finds pending a connect
-    /// begun at or before the check before it. The bound covers the listen mode's connects only: stdio mode's one
-    /// connect is not watched.
+    /// A limiter with an explicit linger, clamped to [`MAX_LINGER`], and connect bound. The bound
+    /// covers every connect made through the limiter, the listen modes' and stdio mode's alike;
+    /// the [`watchdog`] checks every fifth of it, at least every 1 ms (so a zero bound ends a
+    /// stalled connect after about 6 ms).
     #[must_use]
     pub fn with_bounds(
         max: usize,
@@ -171,19 +188,43 @@ impl Limiter {
             connect_bound,
             pending: Mutex::new(BTreeMap::new()),
             next_connect: AtomicU64::new(0),
+            checks: AtomicU64::new(0),
+            ender: OnceLock::new(),
         })
     }
 
-    /// Connects to `socket`, recorded as pending meanwhile, so the [`watchdog`] sees a connect
-    /// that waits. A poisoned lock is used as it is: the map is whole after any panic (each
-    /// critical section is one insert or one remove), and skipping the record would hide a
-    /// stalled connect from the watchdog.
-    fn connect(&self, socket: &Path) -> io::Result<UnixStream> {
+    /// Makes a thread a connection needs that cannot start end the relay through `ender`
+    /// ([`Cause::NoThread`]). Set once; a later call changes nothing. Without it (library tests)
+    /// such a connection is dropped and noted.
+    pub fn end_with(&self, ender: Ender) {
+        let _ = self.ender.set(ender);
+    }
+
+    /// A thread a connection needed could not start: the relay ends ([`Limiter::end_with`]).
+    fn no_thread(&self) {
+        match self.ender.get() {
+            Some(ender) => ender.end(Cause::NoThread),
+            None => self.note("cannot start a thread; dropping a connection"),
+        }
+    }
+
+    /// Connects to `socket`, recorded as pending meanwhile with the [`watchdog`] check it began
+    /// under, so the watchdog sees a connect that waits. A poisoned lock is used as it is: the
+    /// map is whole after any panic (each critical section is one insert or one remove), and
+    /// skipping the record would hide a stalled connect from the watchdog.
+    ///
+    /// # Errors
+    /// The connect's.
+    pub fn connect(&self, socket: &Path) -> io::Result<UnixStream> {
         let id = self.next_connect.fetch_add(1, Ordering::SeqCst);
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, Instant::now());
+        {
+            // Under the lock the checks are counted under too ([`Limiter::next_check`]), so no
+            // check falls between reading the count and the record: a connect is never aged by
+            // a check that came before it began.
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let check = self.checks.load(Ordering::SeqCst);
+            pending.insert(id, (check, Instant::now()));
+        }
         let connected = UnixStream::connect(socket);
         self.pending
             .lock()
@@ -192,25 +233,28 @@ impl Limiter {
         connected
     }
 
-    /// When the oldest connect still pending began.
-    fn oldest(&self) -> Option<Instant> {
+    /// The oldest connect still pending: the check it began under, and when.
+    fn oldest(&self) -> Option<(u64, Instant)> {
         let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.values().min().copied()
     }
 
-    /// One watchdog tick at `now`: the wait of the oldest pending connect, once it was already
-    /// past the bound at the previous check and is still pending at this one. `before` carries
-    /// the time of the previous check; the first check reports nothing. A frozen cgroup stops the
-    /// relay's threads but not the clock, so after a thaw one check can see a connect that was
-    /// about to finish as old as the freeze; the check before, taken before the freeze, did not
-    /// see it past the bound, so a connect that has ended by the next check is no stall. Any
-    /// connect that really waits is reported by the bound plus two ticks, however many others
-    /// finish meanwhile: the oldest is the first past the bound.
-    fn overdue(&self, before: &mut Option<Instant>, now: Instant) -> Option<Duration> {
-        let previous = before.replace(now)?;
-        let began = self.oldest()?;
-        (previous.saturating_duration_since(began) >= self.connect_bound)
-            .then(|| now.saturating_duration_since(began))
+    /// Check number `check` (counted from 1) at `now`: the wait of the oldest pending connect
+    /// once it is still pending more than [`CONNECT_CHECKS`] checks after the check it began
+    /// under. Counting checks rather than reading the clock, a freeze (which stops the checks
+    /// too) ages a connect by one check at most, however long it lasts. Any connect that really
+    /// waits is reported, however many others finish meanwhile: the oldest began first.
+    fn overdue(&self, check: u64, now: Instant) -> Option<Duration> {
+        let (began, at) = self.oldest()?;
+        (check.saturating_sub(began) > u64::from(CONNECT_CHECKS))
+            .then(|| now.saturating_duration_since(at))
+    }
+
+    /// Counts one more [`watchdog`] check and returns its number (from 1), under the lock
+    /// [`Limiter::connect`] records under.
+    fn next_check(&self) -> u64 {
+        let _pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        self.checks.fetch_add(1, Ordering::SeqCst).saturating_add(1)
     }
 
     /// Takes a slot, or `None` if the budget is spent. The slot is released on drop.
@@ -245,11 +289,11 @@ impl Limiter {
 }
 
 /// Starts the one watchdog thread of a process (#313). Every fifth of the connect bound
-/// ([`check_every`]) it looks at the connects to the server's socket still pending; once one
-/// that was already past the bound at the previous check is still pending (so it has waited
-/// between the bound plus one and plus two fifths), it calls `on_stall` with that wait and ends.
-/// The binary's `on_stall` writes one line saying why and exits non-zero: nothing is left
-/// behind, because the process is gone.
+/// ([`check_every`]) it counts a check and looks at the connects to the server's socket still
+/// pending; once one is still pending more than [`CONNECT_CHECKS`] checks after the check it
+/// began under (so it has waited between the bound and the bound plus one check), it calls
+/// `on_stall` with that wait and ends. The binary's `on_stall` ends the relay with the reserved
+/// status ([`crate::end`]): nothing is left behind, because the process is gone.
 ///
 /// # Errors
 /// The thread could not be started.
@@ -263,16 +307,39 @@ pub fn watchdog<F: FnOnce(Duration) + Send + 'static>(
         .name("watchdog".into())
         .stack_size(THREAD_STACK_BYTES)
         .spawn(move || {
-            let mut before = None;
             let waited = loop {
                 thread::sleep(tick);
-                if let Some(waited) = lim.overdue(&mut before, Instant::now()) {
+                if let Some(waited) = lim.overdue(lim.next_check(), Instant::now()) {
                     break waited;
                 }
             };
             on_stall(waited);
         })?;
     Ok(())
+}
+
+/// Takes the next connection from `accept`, retrying a transient failure after `backoff` (which
+/// notes and pauses) at most `retries` times in a row; the next transient failure, or any other,
+/// is returned. A success starts the count again, since each call counts its own failures.
+///
+/// # Errors
+/// The failure that stopped the retries.
+pub fn accept_next<T>(
+    mut accept: impl FnMut() -> io::Result<T>,
+    retries: u32,
+    mut backoff: impl FnMut(),
+) -> io::Result<T> {
+    let mut failed: u32 = 0;
+    loop {
+        match accept() {
+            Ok(conn) => return Ok(conn),
+            Err(e) if is_transient(&e) && failed < retries => {
+                failed = failed.saturating_add(1);
+                backoff();
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// A connection slot; releasing it is the drop.
@@ -301,43 +368,48 @@ pub fn bind(spec: &ListenSpec) -> io::Result<TcpListener> {
     TcpListener::bind(spec.addr)
 }
 
-/// Accepts connections on `listener` forever, relaying each to a fresh connection to `socket`.
-/// Connections beyond the limiter's budget are closed at once. Returns only on a fatal listener
-/// error.
+/// Accepts connections on `listener` until it fails, relaying each to a fresh connection to
+/// `socket`. Connections beyond the limiter's budget are closed at once. A transient accept
+/// failure is retried after [`ACCEPT_BACKOFF`], at most [`ACCEPT_RETRIES`] times in a row
+/// ([`accept_next`]). A connection whose thread cannot start ends the loop with
+/// [`no_thread`](crate::end::no_thread): a thread that cannot be spawned is fatal, never a
+/// dropped connection; so is one a connection's copy needs ([`Limiter::end_with`]).
 ///
 /// # Errors
-/// The (non-transient) error that ended the accept loop.
+/// The accept failure that stopped the loop, or a thread that could not start.
 pub fn serve(listener: TcpListener, socket: &Path, limiter: &Arc<Limiter>) -> io::Result<()> {
-    for incoming in listener.incoming() {
-        let tcp = match incoming {
-            Ok(tcp) => tcp,
-            Err(e) if is_transient(&e) => {
+    loop {
+        let tcp = accept_next(
+            || listener.accept().map(|(tcp, _)| tcp),
+            ACCEPT_RETRIES,
+            || {
                 limiter.note("accept failed; backing off");
                 thread::sleep(ACCEPT_BACKOFF);
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
+            },
+        )?;
         let Some(slot) = limiter.admit() else {
             limiter.note("connection limit reached; dropping a connection");
             continue; // `tcp` is dropped, closing it
         };
         let path = socket.to_owned();
         let lim = Arc::clone(limiter);
-        let spawned = thread::Builder::new()
+        thread::Builder::new()
             .name("conn".into())
             .stack_size(THREAD_STACK_BYTES)
-            .spawn(move || {
-                if let Err(e) = relay_connection(tcp, &path, &lim, &slot) {
-                    lim.note(&format!("relay failed: {e}"));
-                }
-            });
-        if spawned.is_err() {
+            .spawn(move || after_relay(&lim, relay_connection(tcp, &path, &lim, &slot)))
             // The closure (the stream and the slot with it) is gone; the slot was released.
-            limiter.note("cannot start a thread; dropping a connection");
-        }
+            .map_err(|_| no_thread())?;
     }
-    Ok(())
+}
+
+/// What a connection's thread does with its relay's end: a copy thread that could not start
+/// ends the relay ([`Limiter::end_with`]); any other failure is noted.
+fn after_relay(lim: &Limiter, end: io::Result<()>) {
+    match end {
+        Err(e) if is_no_thread(&e) => lim.no_thread(),
+        Err(e) => lim.note(&format!("relay failed: {e}")),
+        Ok(()) => {}
+    }
 }
 
 fn is_transient(e: &io::Error) -> bool {
@@ -419,8 +491,8 @@ half!(UnixStream);
 /// `sallyd` keeps its own limits.
 ///
 /// # Errors
-/// Failure to bound writes to the client, to connect to `socket`, or to start the copy thread;
-/// a panicked copy thread.
+/// Failure to bound writes to the client or to connect to `socket`; the copy thread that could
+/// not start ([`no_thread`](crate::end::no_thread)); a panicked copy thread.
 fn relay_connection(
     tcp: TcpStream,
     socket: &Path,
@@ -452,7 +524,9 @@ fn relay_connection(
                 };
                 copy_half(&*from, &*to, toward);
                 drop(done_tx);
-            })?
+            })
+            // Fatal for the relay, told apart from the connect's errors by its type ([`serve`]).
+            .map_err(|_| no_thread())?
     };
     copy_half(&*uds, &*tcp, Direction::ToClient);
     // Wakes a discard waiting on a client that half-closed (see `discard`).
@@ -601,15 +675,21 @@ fn is_wait(e: &io::Error) -> bool {
 
 /// Relays `input` → the Unix socket and the socket → `output` (flushing every chunk), until the
 /// socket closes. When `input` ends, the socket's write side is closed so the server sees EOF.
+/// The connect goes through `limiter` ([`Limiter::connect`]), the same path as the listen
+/// modes', so the process's [`watchdog`] bounds it: a stdio relay into a server that stopped
+/// accepting ends instead of waiting for ever. A stdio process runs three threads: this one,
+/// the stdin feeder and the watchdog (a fourth for the last line on the way out).
 ///
 /// # Errors
-/// Failure to connect to `socket`, or a write error on `output`.
+/// Failure to connect to `socket`, to start the stdin feeder, or a write error on `output`.
 pub fn stdio<R: Read + Send + 'static, W: Write>(
+    limiter: &Limiter,
     socket: &Path,
     input: R,
     mut output: W,
 ) -> io::Result<()> {
-    let uds = Arc::new(UnixStream::connect(socket)?);
+    // A connect still pending past the limiter's bound ends the process (`watchdog`, #313).
+    let uds = Arc::new(limiter.connect(socket)?);
     let uds_w = Arc::clone(&uds);
     // Detached on purpose: a blocked read on stdin must not keep the process alive once the
     // server has closed.

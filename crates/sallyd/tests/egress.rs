@@ -14,11 +14,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::container::{Lx, exec, listening, net_image, replaceable_relay_image, rt};
+use common::container::{Lx, exec, listening, net_image, rt};
 use common::egress::{client_hello, printf_octal, public};
 use sallyd::egress::addr::Net;
 use sallyd::egress::server::ESTABLISHED;
-use sallyd::sandbox::{ImageRef, Running, WorkspaceRequest};
+use sallyd::sandbox::{Running, WorkspaceRequest};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -28,16 +28,11 @@ const NET: &str = "network:\n  mode: proxy\n  allow:\n    - host: \"*.mock.test\
 
 /// Launches a proxy-mode session on the net image and waits for the shim's readiness line.
 async fn session(lx: &Lx, net: &str, tag: &str) -> Running {
-    session_on(lx, net, tag, net_image()).await
-}
-
-/// As [`session`], on `image`.
-async fn session_on(lx: &Lx, net: &str, tag: &str, image: ImageRef) -> Running {
     let v = lx.f.load(net);
     let req = WorkspaceRequest {
         paths: lx.paths(tag),
         manifest: Arc::new(v),
-        default_image: Some(image),
+        default_image: Some(net_image()),
         crash: sallyd::daemon::crash::CrashReporter::channel().0,
     };
     let r = lx.launcher.launch_workspace(req).await.expect("launch");
@@ -888,55 +883,90 @@ fn rss_kib() -> u64 {
     line.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
+/// RT-NET-10, second leg: with the relay (the entry) alive, workspace code that connects to the
+/// proxy's socket directly, bypassing the relay, gets the same answers as through it. Killing
+/// the relay is the first leg (`rt_net_10_a_killed_relay_ends_the_session_relay_lost`,
+/// tests/session.rs). This leg replaces the earlier "replace the relay and carry on" form,
+/// which needed an image whose entry was not the relay.
 #[test]
-fn rt_net_10_replacing_the_shim_gains_nothing() {
+fn rt_net_10_the_proxy_socket_answers_direct_clients_as_it_answers_the_relay() {
     rt().block_on(async {
         let lx = Lx::new();
-        // The relay is the entry, so killing it ends the session (relay-lost, tests/session.rs).
-        // This image runs it as a child instead, standing in for sandbox code that replaced it.
-        let r = session_on(&lx, NET, "n10", replaceable_relay_image()).await;
+        let r = session(&lx, NET, "n10").await;
         lx.egress.resolver.set("a.mock.test", vec![vec![public(1)]]);
-        // Kill the shim and listen on its port: the sandbox can, but its own proxy has no way out.
-        let (code, out) = exec(
-            &r,
-            // By /proc/<pid>/comm: busybox `pgrep -x` compares the full argv[0] (PROBE_NOTES).
-            // A killed shim stays a zombie (the entry's `sleep` never reaps), so count live ones.
-            "shims() { for p in /proc/[0-9]*; do grep -qs '^State:.*Z' $p/status && continue; \
-               [ \"$(cat $p/comm 2>/dev/null)\" = sally-shim ] && echo ${p#/proc/}; done; }; \
-             for pid in $(shims); do kill $pid && echo killed=$pid; done; sleep 0.5; \
-             echo left=$(shims | wc -l); \
-             (nc -l -p 3128 > /dev/null 2>/tmp/own-listener &); sleep 0.5; cat /tmp/own-listener; \
-             grep -qsE ':0C38 0+:0000 0A' /proc/net/tcp /proc/net/tcp6 && echo own=listening; \
-             timeout 5 nc -w 2 127.0.0.1 3128 < /dev/null; echo loop=$?; \
-             timeout 5 nc -w 2 1.1.1.1 443 < /dev/null; echo direct=$?",
-        )
-        .await;
-        // Control (analogue, #122): the same `nc` form reaches the sandbox's own
-        // listener on its loopback; leaving `--network=none` out is forbidden by a hard rule.
-        assert!(out.contains("loop=0"), "control: nc reaches its own listener: {out}");
-        assert_eq!(code, 0, "{out}");
-        // The listening shim is gone, and its port taken by our own listener, before anything is
-        // sent to net.sock.
-        assert_eq!(out.matches("killed=").count(), 1, "{out}");
-        assert!(out.contains("left=0"), "{out}");
-        assert!(!out.contains("Address in use"), "{out}");
-        assert!(out.contains("own=listening"), "our own listener holds 3128: {out}");
-        assert!(!out.contains("direct=0"), "a direct connection succeeded: {out}");
-        // Talk to net.sock directly: the shim binary as the attacker's dumb relay.
-        let stdio = |req: &str| {
-            format!("printf '{req}' | timeout 10 /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock")
+        // Talk to net.sock directly: the relay binary's stdio mode as the code's own dumb relay.
+        let direct = |req: &str| {
+            format!(
+                "printf '{req}' | timeout 10 /usr/local/bin/sally-shim --stdio \
+                 /run/sallyport/net.sock"
+            )
         };
-        let (relay, garbage) = exec(&r, &stdio("\\026\\003\\001garbage\\r\\n\\r\\n")).await;
+        // In-test control first: an allowed CONNECT with a client hello naming its host gets the
+        // 200 and the hello's echo, byte for byte, on both paths.
+        let (req, hello) = connect_hello("a.mock.test:443", "a.mock.test");
+        let allowed = exec(
+            &r,
+            &format!(
+                "(printf '{req}'; sleep 1) | timeout 10 /usr/local/bin/sally-shim --stdio \
+                 /run/sallyport/net.sock | od -An -v -tx1 | tr -d ' \\n'"
+            ),
+        )
+        .await
+        .1;
+        assert_eq!(allowed, echoed(&hello), "control: direct");
+        assert_eq!(
+            tunnel_hex(&r, &req).await,
+            allowed,
+            "control: through the relay"
+        );
+        let garbage_req = "\\026\\003\\001garbage\\r\\n\\r\\n";
+        let (closed, garbage) = exec(&r, &direct(garbage_req)).await;
         assert_eq!(status(&garbage), "400", "{garbage:?}");
         // The connection closed after the 400: the stdio relay exits 0 only when the server
         // closes its side (stdin has already ended, so the connection is then done); one still
         // open when busybox `timeout` ends it exits 143 (its TERM).
-        assert_eq!(relay, 0, "the proxy kept the connection after its 400: {garbage:?}");
-        let denied = exec(&r, &stdio(&connect("evil.test:443"))).await.1;
+        assert_eq!(
+            closed, 0,
+            "the proxy kept the connection after its 400: {garbage:?}"
+        );
+        assert_eq!(
+            via_shim(&r, garbage_req).await,
+            garbage,
+            "relay and direct differ"
+        );
+        let denied_req = connect("evil.test:443");
+        let denied = exec(&r, &direct(&denied_req)).await.1;
         assert_eq!(status(&denied), "403", "{denied}");
-        let (req, hello) = connect_hello("a.mock.test:443", "a.mock.test");
-        let allowed = exec(&r, &format!("(printf '{req}'; sleep 1) | timeout 10 /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock | od -An -v -tx1 | tr -d ' \\n'")).await.1;
-        assert_eq!(allowed, echoed(&hello));
+        assert_eq!(
+            via_shim(&r, &denied_req).await,
+            denied,
+            "relay and direct differ"
+        );
+        // Direct connects fail: no route out but the proxy. Control (analogue, #122): the same
+        // `nc` form reaches the sandbox's own listener on a free loopback port; leaving
+        // `--network=none` out is forbidden by a hard rule.
+        let (_, out) = exec(
+            &r,
+            "(nc -l -p 4444 > /dev/null &); sleep 0.5; \
+             timeout 5 nc -w 2 127.0.0.1 4444 < /dev/null; echo loop=$?; \
+             timeout 5 nc -w 2 1.1.1.1 443 < /dev/null; echo direct=$?",
+        )
+        .await;
+        assert!(
+            out.contains("loop=0"),
+            "control: nc reaches its own listener: {out}"
+        );
+        assert!(
+            !out.contains("direct=0"),
+            "a direct connection succeeded: {out}"
+        );
+        // A socket still listens on 3128 at the end. Nothing in this test binds that port, so it
+        // is the relay's: this reads the listening table, not the relay's own readiness line.
+        let (_, log) = exec(&r, &listening(3128)).await;
+        assert!(
+            log.contains("sally-shim: listening on 127.0.0.1:3128"),
+            "nothing listens on 3128 any more: {log}"
+        );
         lx.stop(r).await;
     });
 }

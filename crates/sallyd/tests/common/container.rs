@@ -155,14 +155,14 @@ fn build(name: &str, entry: Entry) -> (String, String) {
     build_with(name, entry, "", None)
 }
 
-/// What an image carries at the relay's entry path, [`ENTRY_PATH`].
+/// What an image carries at the relay's entry path, [`ENTRY_PATH`]. Never a script: a test
+/// image's entry is the real relay binary, or nothing.
 #[derive(Clone, Copy, Hash)]
 enum Entry {
     /// The real relay, as every shipped image does.
     Relay,
-    /// A script instead: an image built for another contract, or one that runs the relay as a
-    /// child so that a test can kill it and carry on.
-    Script(&'static str),
+    /// No file at all: the entry's `execve` fails as soon as the container starts.
+    Absent,
 }
 
 /// The entry path of the workspace and harness containers (sallyd's argv builder names it).
@@ -179,7 +179,7 @@ fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (S
     let mut h = std::hash::DefaultHasher::new();
     (entry, STAND_IN, std::fs::read(&src).unwrap(), shim).hash(&mut h);
     // The whole Containerfile, `extra` included, so any change to it builds a new image.
-    containerfile(extra).hash(&mut h);
+    containerfile(entry, extra).hash(&mut h);
     // After `extra`, and tagged by `Option`, so no `extra` reads as a format.
     format.hash(&mut h);
     let tag = format!("localhost/{name}:{}-{:016x}", image_run(), h.finish());
@@ -202,11 +202,14 @@ fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (S
 
 /// The test images' Containerfile, with `extra` appended: the one text both the build and the
 /// image's input key read.
-fn containerfile(extra: &str) -> String {
+fn containerfile(entry: Entry, extra: &str) -> String {
+    let entry = match entry {
+        Entry::Relay => format!("COPY entry {ENTRY_PATH}\n"),
+        Entry::Absent => String::new(),
+    };
     format!(
-        "FROM {BASE}\nCOPY sally-shim {SHIM}\nCOPY entry {ENTRY_PATH}\nCOPY harness \
-         {HARNESS_PATH}\nCOPY llama-server /usr/local/bin/llama-server\nCOPY probe {PROBE}\n\
-         {extra}"
+        "FROM {BASE}\nCOPY sally-shim {SHIM}\n{entry}COPY harness {HARNESS_PATH}\nCOPY \
+         llama-server /usr/local/bin/llama-server\nCOPY probe {PROBE}\n{extra}"
     )
 }
 
@@ -221,13 +224,11 @@ fn build_image(tag: &str, entry: Entry, shim: &[u8], extra: &str, format: Option
         .join(format!("test-image-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("Containerfile"), containerfile(extra)).unwrap();
+    std::fs::write(dir.join("Containerfile"), containerfile(entry, extra)).unwrap();
     executable(&dir.join("sally-shim"), shim);
-    let entry_bytes = match entry {
-        Entry::Relay => shim,
-        Entry::Script(s) => s.as_bytes(),
-    };
-    executable(&dir.join("entry"), entry_bytes);
+    if let Entry::Relay = entry {
+        executable(&dir.join("entry"), shim);
+    }
     executable(&dir.join("harness"), STAND_IN.as_bytes());
     executable(&dir.join("llama-server"), STAND_IN.as_bytes());
     probe_binary(&dir.join("probe"));
@@ -332,36 +333,12 @@ pub fn net_image() -> ImageRef {
     test_image()
 }
 
-/// As [`test_image`], but the entry path holds a script that starts the relay as its child with
-/// sallyd's arguments and then idles: killing the relay leaves the container running, so a test
-/// can stand in for code in the sandbox that replaces it (RT-NET-10). No shipped image does
-/// this; with the relay as the entry, killing it ends the session.
-#[allow(dead_code)] // Only the egress tests build one.
-pub fn replaceable_relay_image() -> ImageRef {
-    static IMAGE: OnceLock<String> = OnceLock::new();
-    let r = IMAGE.get_or_init(|| {
-        // The net tests' own image: `scripts/test-run.sh` untags this name with the run's others.
-        build(
-            "sallyport-test-net",
-            Entry::Script("#!/bin/sh\n/usr/local/bin/sally-shim \"$@\" &\nexec sleep 2147483647\n"),
-        )
-        .1
-    });
-    ImageRef::parse(r).unwrap()
-}
-
-/// As [`test_image`], but the entry cannot be executed: its interpreter does not exist, so
-/// `execve` fails as soon as the container starts, with no shell start-up to race the launcher's
-/// grace period (6c-1 Rust review M4).
+/// As [`test_image`], but with no file at the entry path, so `execve` fails as soon as the
+/// container starts, with no start-up to race the launcher's grace period (PROBE_NOTES, "The
+/// relay as the container's entry").
 pub fn exiting_image() -> ImageRef {
     static IMAGE: OnceLock<String> = OnceLock::new();
-    let r = IMAGE.get_or_init(|| {
-        build(
-            "sallyport-test-exit",
-            Entry::Script("#!/nonexistent/sh\nexit 3\n"),
-        )
-        .1
-    });
+    let r = IMAGE.get_or_init(|| build("sallyport-test-exit", Entry::Absent).1);
     ImageRef::parse(r).unwrap()
 }
 
@@ -1419,6 +1396,118 @@ pub async fn exec(r: &Running, script: &str) -> (i32, String) {
     tokio::task::spawn_blocking(move || exec_in(&c, &["sh", "-c", &s]))
         .await
         .unwrap()
+}
+
+/// The pid of `parent`'s one child, by `/proc/<pid>/stat`'s parent field; panics after 10 s
+/// without exactly one.
+#[allow(dead_code)] // Only the relay's container legs look for it.
+pub fn only_child(parent: u32) -> u32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let kids: Vec<u32> = std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+                    s.rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.split(' ').nth(1))
+                        == Some(parent.to_string().as_str())
+                })
+            })
+            .collect();
+        if let [kid] = kids[..] {
+            return kid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "children of {parent}: {kids:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The host pid of `container`'s entry, the relay: the one child of its init (`--init`).
+#[allow(dead_code)] // Only the relay's container legs look for it.
+pub async fn relay_host_pid(x: &Lx, container: &str) -> u32 {
+    let init = x
+        .hermetic(&[
+            "inspect".to_owned(),
+            "--format".to_owned(),
+            "{{.State.Pid}}".to_owned(),
+            container.to_owned(),
+        ])
+        .await;
+    only_child(init.parse().unwrap())
+}
+
+/// Lowers the soft descriptor limit of host process `pid` to its lowest free descriptor number,
+/// from the host (the launch runs the relay as the host user, `--userns=keep-id`), so every
+/// new descriptor it asks for fails with EMFILE.
+#[allow(dead_code)] // Only the relay's container legs starve it.
+pub fn starve_descriptors(pid: u32) {
+    let listed: Vec<usize> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap())
+        .collect();
+    let lowest_free = (0..).find(|n| !listed.contains(n)).unwrap();
+    let status = std::process::Command::new("prlimit")
+        .args([
+            "--pid",
+            &pid.to_string(),
+            &format!("--nofile={lowest_free}:"),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "prlimit: {status:?}");
+}
+
+/// `sh -c <script>` in `container` through hermetic podman; its status and stdout.
+#[allow(dead_code)] // Only the relay's container legs run it.
+pub async fn exec_in_container(x: &Lx, container: &str, script: &str) -> (i32, String) {
+    let out = x
+        .podman
+        .command()
+        .args(["exec", container, "sh", "-c", script])
+        .output()
+        .await
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+/// Waits until the relay in `container` listens on `port`; panics after 10 s.
+#[allow(dead_code)] // Only the relay's container legs wait for it.
+pub async fn until_listening(x: &Lx, container: &str, port: u16) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (_, out) = exec_in_container(x, container, &listening(port)).await;
+        if out.contains("listening") {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the relay never listened on {port}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Holds `n` connections to `127.0.0.1:<port>` open from inside `container`, detached.
+#[allow(dead_code)] // Only the relay's container legs hold them.
+pub async fn hold_connections(x: &Lx, container: &str, port: u16, n: usize) {
+    for _ in 0..n {
+        x.hermetic(&[
+            "exec".to_owned(),
+            "-d".to_owned(),
+            container.to_owned(),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("sleep 60 | nc 127.0.0.1 {port}"),
+        ])
+        .await;
+    }
 }
 
 /// Whether `container` exists. `podman container exists` exits 0 when it does and 1 when it does

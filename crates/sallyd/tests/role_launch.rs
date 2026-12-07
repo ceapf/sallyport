@@ -174,6 +174,57 @@ fn a_retried_harness_stop_never_touches_the_next_harness() {
     });
 }
 
+/// How long a listener survives accept failures in a row (the relay's `ACCEPT_RETRIES` times
+/// `ACCEPT_BACKOFF`), and a margin for the container's end.
+const ACCEPT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+const END_MARGIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The real relay, under the harness's own command (`run`, the model's port), stays up; with
+/// its descriptors starved from the host and connections waiting on that port, its accept fails
+/// past the bound and it exits with the reserved status (70, read by a `podman wait` started
+/// before: a test observation), ending the harness command first and the container with it.
+/// Control: the relay listened, and still did once starved.
+#[test]
+fn accept_errors_past_the_bound_end_the_harness_relay() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let v = x.f.load("");
+        let ws = x.launch(&v, "h-accept").await.unwrap();
+        let h = x
+            .launcher
+            .launch_harness(x.harness(&v, "h-accept"))
+            .await
+            .unwrap();
+        let container = h.container().to_owned();
+        let wait = {
+            let mut cmd = x.podman.command();
+            cmd.args(["wait", &container]);
+            tokio::spawn(async move { cmd.output().await.unwrap() })
+        };
+        until_listening(&x, &container, 8080).await;
+        let relay = relay_host_pid(&x, &container).await;
+        starve_descriptors(relay);
+        until_listening(&x, &container, 8080).await;
+        hold_connections(&x, &container, 8080, 2).await;
+        let deadline = std::time::Instant::now() + ACCEPT_BOUND + END_MARGIN;
+        while exists(&container) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the harness relay lives on"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let waited = wait.await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&waited.stdout).trim(),
+            "70",
+            "{waited:?}"
+        );
+        let _ = x.launcher.stop_role(h).await;
+        x.stop(ws).await;
+    });
+}
+
 /// RT-FS-26, the socket-directory legs (harness and inference): the socket directory swapped
 /// after `create` is caught by the host re-check (`mount-changed`), swapped after that re-check
 /// but before `init` by the in-container check (`sandbox.mount_mismatch`). Each refusal frees

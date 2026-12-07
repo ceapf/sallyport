@@ -54,8 +54,8 @@ pub(super) const FLOOR_POLL: Duration = Duration::from_millis(250);
 const STATFS_TIMEOUT: Duration = Duration::from_secs(5);
 /// The shortest time between two walks of a session; a walk that took longer waits
 /// [`WALK_SPACING`] times its own duration. Also the kill retry interval. The shim's connect
-/// watchdog forgives one check after a thaw and relies on a sandbox not being frozen again
-/// before its threads have run.
+/// watchdog counts checks, so each freeze ages a pending connect by one check at most; it would
+/// end a healthy relay only if a freeze came before nearly every check of a connect's wait.
 const MIN_GAP: Duration = Duration::from_secs(2);
 const WALK_SPACING: u32 = 4;
 /// How often the observer reads the cgroup's event counters.

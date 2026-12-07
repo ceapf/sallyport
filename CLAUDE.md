@@ -85,8 +85,8 @@ Orchestration that only container tests can prove (`sandbox/launch.rs`, `launch/
 `launch/start.rs`, `launch/harness.rs`, `launch/inference.rs`, `watchdog.rs`, `commands.rs`,
 `inside.rs`, `tools/exec.rs`) stays with the `rt_` tests. Per mutant only
 container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `argv` + `scan`,
-`sally-shim` `relay` + `relay_bin` + `relay_write_errors` (`relay_stall`, which waits out the
-binary's real connect bound, runs in `make test` and CI only). A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
+`sally-shim` `relay` + `relay_bin` + `relay_write_errors` + `relay_nothread` + `relay_panic`
+(`relay_stall`, which waits out the binary's real bounds, runs in `make test` and CI only). A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
 - `make mutants` (deny paths): sally-core `manifest/validate/*.rs`, `manifest/paths.rs`,
   `manifest/links.rs`, `manifest/location.rs`, `manifest/host.rs`, `manifest/mountinfo.rs`,
   `config.rs`.
@@ -111,7 +111,7 @@ binary's real connect bound, runs in `make test` and CI only). A new file that f
   `llm/{body,head,io,reply,scripted,server}.rs`, `approvals/{action,glob,handler,hub,policy,queue,render}.rs`,
   `approvals/queue/{decide,fields,types}.rs`,
   `tools/{args,path,tag,fs,shell,procs,mod,dac,ops,fetch,fetch_url,fetch_client,pipe}.rs`; sally-shim
-  `args.rs`, `entry.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
+  `args.rs`, `end.rs`, `entry.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
   `secrets.rs`, `local.rs`, `doctor.rs`, `usage.rs`, `drive.rs`, `run.rs`, `consent.rs` (clap definitions and
   `main.rs` are out).
 
