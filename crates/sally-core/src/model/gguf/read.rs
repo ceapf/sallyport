@@ -33,6 +33,9 @@ pub struct Reader<R> {
     position: u64,
     budget: u64,
     file_len: u64,
+    /// [`Reader::scan_nul`]'s buffer: made once per reader, since a header may hold millions of
+    /// strings to scan and a buffer made per call is zeroed per call.
+    scan: [u8; SCAN_CHUNK as usize],
 }
 
 impl<R: Read> Reader<R> {
@@ -43,6 +46,7 @@ impl<R: Read> Reader<R> {
             position: 0,
             budget,
             file_len,
+            scan: EMPTY_SCAN,
         }
     }
 
@@ -141,20 +145,21 @@ impl<R: Read> Reader<R> {
 
 /// Bytes [`Reader::scan_nul`] reads at a time.
 pub const SCAN_CHUNK: u64 = 4_096;
+/// A reader's scan buffer as made.
+const EMPTY_SCAN: [u8; SCAN_CHUNK as usize] = [0; SCAN_CHUNK as usize];
 
 impl<R: Read> Reader<R> {
     /// Consumes the next `len` bytes without keeping them and says whether one is NUL. The
-    /// budget and the file length are checked first; the bytes then pass through one buffer of
-    /// [`SCAN_CHUNK`] bytes, never sized from `len`. It returns at the first NUL with the rest
-    /// unread: the caller refuses the file.
+    /// budget and the file length are checked first; the bytes then pass through the reader's
+    /// one buffer of [`SCAN_CHUNK`] bytes, never sized from `len`. It returns at the first NUL
+    /// with the rest unread: the caller refuses the file.
     pub fn scan_nul(&mut self, len: u64) -> Result<bool, ReadError> {
         self.claim(len)?;
-        let mut buf = [0u8; SCAN_CHUNK as usize];
         let mut left = len;
         while left > 0 {
             let step = left.min(SCAN_CHUNK);
             let n = usize::try_from(step).map_err(|_| ReadError::OverBudget)?;
-            let (chunk, _) = buf.split_at_mut(n);
+            let (chunk, _) = self.scan.split_at_mut(n);
             self.inner.read_exact(chunk)?;
             if chunk.contains(&0) {
                 return Ok(true);
