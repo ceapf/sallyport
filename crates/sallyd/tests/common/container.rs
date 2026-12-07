@@ -334,8 +334,8 @@ pub fn net_image() -> ImageRef {
 }
 
 /// As [`test_image`], but with no file at the entry path, so `execve` fails as soon as the
-/// container starts, with no start-up to race the launcher's grace period (6c-1 Rust review M4;
-/// PROBE_NOTES, "The relay as the container's entry").
+/// container starts, with no start-up to race the launcher's grace period (PROBE_NOTES, "The
+/// relay as the container's entry").
 pub fn exiting_image() -> ImageRef {
     static IMAGE: OnceLock<String> = OnceLock::new();
     let r = IMAGE.get_or_init(|| build("sallyport-test-exit", Entry::Absent).1);
