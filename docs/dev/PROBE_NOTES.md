@@ -357,7 +357,9 @@ storage read first, state re-checked before and after each call), unless it says
   (its sha256 is the image ID; 0.7 s for the python base), holding `"OnBuild":["RUN touch
   /onbuild-ran"]`. The pinned python base's config has no `OnBuild` key and holds `&` and
   `>` escapes, so a byte search for the key is no check (Go decodes keys case-blind and
-  through escapes).
+  through escapes). jq keeps only the last of two equal keys, so the build's base check parses
+  the blob with `/usr/bin/python3 -I` (`json.loads` with an `object_pairs_hook`, which sees every
+  key as decoded, duplicates included) and refuses any key whose lower case is `onbuild`.
 - File capabilities: `podman unshare setcap cap_net_raw+ep <file>` on a file of the user sets
   it; a `COPY` of that file keeps it in the image, where `getcap -r` over the mount reports
   `cap_net_raw=ep`. `getcap -r` (libcap 2.66) skips a directory it cannot read with no output

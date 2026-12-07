@@ -35,12 +35,14 @@ jobs:
       - name: verify cargo-nextest version
         run: cargo nextest --version | grep -Fw "$CARGO_NEXTEST_VERSION"
       # The build helper reads sallyd's config: the runner's root-owned crun is the runtime. The
-      # walk from outside needs the host's find and getcap; the build tests use the alpine base.
+      # walk from outside needs the host's find and getcap, the base check its python3; the build
+      # tests use the alpine base.
       - name: image build prerequisites
         run: |
           podman --version
           crun --version | head -n1
           test -x /usr/bin/crun && test -x /usr/bin/find && test -x /usr/sbin/getcap
+          test -x /usr/bin/python3
           mkdir -p "$HOME/.config/sallyport"
           printf '[sandbox]\nruntime_path = "/usr/bin/crun"\n' >"$HOME/.config/sallyport/config.toml"
           podman pull docker.io/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc

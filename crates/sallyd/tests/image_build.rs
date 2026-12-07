@@ -167,6 +167,15 @@ impl Build {
         self.script("check_image", &[&helper, "img", reference])
     }
 
+    /// `check_base` on `reference` with this build's helper and output directory.
+    fn base(&self, reference: &str) -> std::process::Output {
+        let r = |p: &str| self.root.join(p).display().to_string();
+        self.script(
+            "check_base",
+            &[&r("bin/helper"), &r("out"), "base", reference],
+        )
+    }
+
     fn lock(&self) -> Option<String> {
         std::fs::read_to_string(self.root.join("out/images.lock")).ok()
     }
@@ -264,7 +273,8 @@ fn a_build_step_that_reaches_for_the_network_fails_and_a_fetched_input_builds() 
     );
 }
 
-/// A pinned base that is not in the store fails the build under `--pull=never`: nothing pulls.
+/// A pinned base that is not in the store fails the build: the base check's `image inspect`
+/// finds no image (the build itself runs with `--pull=never` too), and nothing pulls.
 #[test]
 fn a_pinned_base_absent_from_the_store_fails_the_build() {
     let absent = format!("registry.example/absent@sha256:{}", "0".repeat(64));
@@ -274,6 +284,23 @@ fn a_pinned_base_absent_from_the_store_fails_the_build() {
     assert!(!out.status.success(), "{t}");
     assert!(t.contains("image not known"), "{t}");
     assert_eq!(b.lock(), None);
+}
+
+/// A base whose raw config holds an ONBUILD trigger is refused by the base check (`image
+/// inspect` does not show the trigger; the config blob from `save` does). The pinned test base,
+/// with no trigger, passes the same check: the control. The trigger's base is a local image
+/// (Docker format, which keeps the trigger) checked by its local reference; the pins reader is
+/// not loosened for it.
+#[test]
+fn a_base_with_an_onbuild_trigger_is_refused() {
+    let b = Build::new("onbuild", BASE, "", "");
+    let out = b.base(BASE);
+    assert!(out.status.success(), "{}", text(&out));
+    let bad = docker_image_with("ONBUILD RUN touch /tmp/onbuild-ran\n");
+    let out = b.base(bad.as_str());
+    let t = text(&out);
+    assert!(!out.status.success(), "{t}");
+    assert!(t.contains("its config is refused"), "{t}");
 }
 
 /// A set-uid file, a set-gid file and a set-gid directory each fail the check from outside on

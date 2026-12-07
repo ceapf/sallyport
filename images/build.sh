@@ -11,7 +11,9 @@
 # fetch    Has the network. Pulls each base image of images/pins by digest (with an auth file of
 #          its own holding no credential) and compares the digest the store reports; downloads
 #          each pinned file with images/fetch.sh. Runs nothing it fetched.
-# build    No network. For each image: assembles a build context from its images/<image> files,
+# build    No network. First, for each pinned base: reads its raw config (the blob whose sha256
+#          is the image ID, from `save`) and refuses an ONBUILD trigger in it, which would run as
+#          a step of the build that the Containerfile check never sees. Then for each image: assembles a build context from its images/<image> files,
 #          the static shim and the fetched files only; checks the whole context at use (exactly
 #          the named regular files, each mode and each byte, fetched files against the pins);
 #          runs images/check-containerfile.sh on the context's Containerfile; builds with
@@ -39,6 +41,28 @@ IMAGE_USER=65534:65534
 # The keys of images.lock and the form of each value.
 LOCK_DIGEST_RE='^(workspace|harness|inference)=localhost/sallyport-(workspace|harness|inference)@sha256:[0-9a-f]{64}$'
 LOCK_COMMIT_RE='^engine_commit=[0-9a-f]{40}$'
+# The most bytes a base image's config may hold (the pinned python base's: about 6 KiB).
+BASE_CONFIG_MAX_BYTES=1048576
+# Reads a base image's config (argv[1]) and prints `clean` when it is one JSON object with no
+# key, at any depth, whose lower case is `onbuild`, whatever its value. Every key is judged as
+# decoded (escapes resolved) and every duplicate is seen, so a later or escaped copy cannot hide
+# a trigger. Any exception refuses: nothing is printed.
+# shellcheck disable=SC2016 # Python source
+BASE_CONFIG_PY='
+import json, sys
+
+def pairs(items):
+    for key, _ in items:
+        if key.lower() == "onbuild":
+            raise ValueError("an onbuild key: " + repr(key))
+    return dict(items)
+
+with open(sys.argv[1], "rb") as f:
+    value = json.loads(f.read(), object_pairs_hook=pairs)
+if not isinstance(value, dict):
+    raise ValueError("the config is not one object")
+print("clean")
+'
 
 # sha256 of one file, hex only.
 _sha() {
@@ -152,6 +176,63 @@ assemble() (
   printf '%s %s\n' "$ctx" "$k"
 )
 
+# base_config_ok <config file> <image ID>: the file is at most BASE_CONFIG_MAX_BYTES, hashes to
+# the ID, and BASE_CONFIG_PY prints `clean` for it (/usr/bin/python3 -I, cleared environment).
+base_config_ok() (
+  set -euo pipefail
+  local file="$1" id="$2" size verdict
+  if [[ ! -f "$file" || -L "$file" ]]; then
+    echo "images: base config $file: not a regular file" >&2
+    exit 1
+  fi
+  size="$(stat -c %s -- "$file")" || exit 1
+  if ((size > BASE_CONFIG_MAX_BYTES)); then
+    echo "images: base config $file: over $BASE_CONFIG_MAX_BYTES bytes" >&2
+    exit 1
+  fi
+  if [[ "$(_sha "$file")" != "$id" ]]; then
+    echo "images: base config $file: does not hash to its image ID $id" >&2
+    exit 1
+  fi
+  verdict="$(env -i /usr/bin/python3 -I -c "$BASE_CONFIG_PY" "$file")" || verdict=""
+  if [[ "$verdict" != clean ]]; then
+    echo "images: base config $file: refused (an ONBUILD trigger, or not one JSON object)" >&2
+    exit 1
+  fi
+)
+
+# check_base <helper> <out> <name> <ref>: the pinned base's raw config holds no ONBUILD trigger.
+# `image inspect` does not show one (docs/dev/PROBE_NOTES.md), so the config blob is taken from
+# `save` once, into <out>/base-config/<image ID>.json (a temporary file renamed into place), and
+# judged by base_config_ok.
+check_base() (
+  set -euo pipefail
+  local helper="$1" out="$2" name="$3" ref="$4" id dir tmp rc=0
+  if [[ ! -x /usr/bin/python3 ]]; then
+    echo "images: the base check needs /usr/bin/python3" >&2
+    exit 1
+  fi
+  id="$("$helper" image inspect --format '{{.Id}}' "$ref")" || exit 1
+  if [[ ! "$id" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "images: base $name: image ID '$id'" >&2
+    exit 1
+  fi
+  dir="$out/base-config"
+  mkdir -p "$dir" || exit 1
+  tmp="$(mktemp "$dir/.$id.XXXXXX")" || exit 1
+  "$helper" save --format docker-archive "$ref" | tar -xOf - "$id.json" |
+    head -c "$((BASE_CONFIG_MAX_BYTES + 1))" >"$tmp" || rc=$?
+  mv -f -T -- "$tmp" "$dir/$id.json" || exit 1
+  if [[ "$rc" -ne 0 && "$(stat -c %s -- "$dir/$id.json")" -le "$BASE_CONFIG_MAX_BYTES" ]]; then
+    echo "images: base $name: its config could not be read from save" >&2
+    exit 1
+  fi
+  if ! base_config_ok "$dir/$id.json" "$id"; then
+    echo "images: base $name ($ref): its config is refused" >&2
+    exit 1
+  fi
+)
+
 # check_image <helper> <image> <ref>: the image's config, then its files from outside, running
 # nothing from it. The walk mounts the image under `podman unshare`, unmounts it on exit, and
 # then confirms no image mount remains.
@@ -206,6 +287,10 @@ build_images() (
   local img line ctx key name tag digest lock=() fetched=() i
   # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
   read_pins "$pins" || exit 1
+  # Every pinned base, before anything is assembled, on every call.
+  for i in "${!PIN_BASE_REFS[@]}"; do
+    check_base "$helper" "$out" "${PIN_BASE_NAMES[$i]}" "${PIN_BASE_REFS[$i]}" || exit 1
+  done
   for img in "$@"; do
     line="$(assemble "$pins" "$src" "$img" "$shim" "$out")" || exit 1
     read -r ctx key <<<"$line"
