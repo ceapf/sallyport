@@ -1158,8 +1158,9 @@ fn sup01_inference(f: &Fx, gpu: bool, wa: &Allowed) -> (Vec<String>, Allowed) {
 /// mount mode too, and `check_argv` refuses each token spliced into each role's argv. It also
 /// refuses, by the value rule's own reason (the two-token `--network bridge` by the form
 /// rule's), the builder's `--network`, `--userns` and seccomp values replaced in place (so the
-/// once-only rule cannot be what refuses them), and the
-/// image by tag in place of its digest. Controls, in-test: each argv passes `check_argv` under
+/// once-only rule cannot be what refuses them) and a `--device /dev/kvm` spliced into the CPU
+/// inference argv, which carries none; and the image by tag in place of its digest. Controls,
+/// in-test: each argv passes `check_argv` under
 /// its role's policy before the splice, and the same scan finds each token once it is spliced
 /// in.
 #[test]
@@ -1168,6 +1169,7 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
     for a in every_argv(&f) {
         assert!(!carries_a_sup01_token(&a), "{a:?}");
     }
+    let mut cpu_inference = 0;
     for (a, policy) in sup01_argvs(&f) {
         let role = policy.role;
         check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {role:?}: {e}: {a:?}"));
@@ -1179,6 +1181,17 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
                 "control: the scan misses {extra:?}"
             );
             assert_forbidden(&spliced, &policy, &format!("{role:?} {extra:?}"));
+        }
+        // The CPU inference argv carries no `--device` of its own, so only the device value
+        // rule can refuse one spliced in, never the once-only rule.
+        if role == Role::Inference && !a.iter().any(|t| t == "--device") {
+            cpu_inference += 1;
+            assert_forbidden_by(
+                &with(&a, &["--device", "/dev/kvm"]),
+                &policy,
+                "CPU inference --device /dev/kvm",
+                "--device must be nvidia.com/gpu=all",
+            );
         }
         // The builder's own value replaced, not joined by a second flag: only the value rule
         // can refuse these, never the once-only rule. The two-token form is refused by the form
@@ -1239,6 +1252,10 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
             "image must be pinned by digest",
         );
     }
+    assert_eq!(
+        cpu_inference, 1,
+        "control: one CPU inference argv was checked"
+    );
 }
 
 /// No swap in any role: `--memory-swap` must equal `--memory`, and appears exactly when it
