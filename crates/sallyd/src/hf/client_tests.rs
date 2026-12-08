@@ -88,7 +88,7 @@ async fn rt_mdl_11_a_pull_follows_the_cdn_redirect_without_the_token() {
         }
     });
     let lib = TmpLib::open("redirect", 0);
-    let entry = bounded(hub.client(Some(&token())).pull(
+    let entry = bounded(hub.client(Some(&token())).pull_allowed(
         &lib.lib,
         &repo(),
         &list(&[("m.gguf", &g)]),
@@ -122,7 +122,7 @@ async fn rt_mdl_11_a_chain_that_left_the_api_host_never_carries_the_token_again(
         _ => reply("404 Not Found", &[], b""),
     });
     let lib = TmpLib::open("bounce", 0);
-    let err = bounded(hub.client(Some(&token())).pull(
+    let err = bounded(hub.client(Some(&token())).pull_allowed(
         &lib.lib,
         &repo(),
         &list(&[("m.gguf", &g)]),
@@ -165,7 +165,7 @@ async fn a_partial_is_resumed_with_a_range() {
         let range = format!("Content-Range: bytes {half}-{}/{total}", total - 1);
         reply("206 Partial Content", &[&range], &rest)
     });
-    let entry = bounded(hub.client(None).pull(
+    let entry = bounded(hub.client(None).pull_allowed(
         &lib.lib,
         &repo(),
         &list(&[("m.gguf", &g)]),
@@ -196,12 +196,12 @@ async fn a_hash_mismatch_stores_nothing() {
     let l = list(&[("good.gguf", &good), ("bad.gguf", &listed)]);
     let client = hub.client(None);
 
-    bounded(client.pull(&lib.lib, &repo(), &l, &path("good.gguf")))
+    bounded(client.pull_allowed(&lib.lib, &repo(), &l, &path("good.gguf")))
         .await
         .unwrap();
     assert_eq!(lib.names("blobs/sha256"), [sha(&good).as_hex()]);
 
-    let err = bounded(client.pull(&lib.lib, &repo(), &l, &path("bad.gguf")))
+    let err = bounded(client.pull_allowed(&lib.lib, &repo(), &l, &path("bad.gguf")))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "hash_mismatch");
@@ -221,13 +221,13 @@ async fn a_file_that_does_not_fit_sends_no_request() {
     let client = hub.client(None);
 
     let fits = TmpLib::open("disk-fits", 0);
-    bounded(client.pull(&fits.lib, &repo(), &l, &path("m.gguf")))
+    bounded(client.pull_allowed(&fits.lib, &repo(), &l, &path("m.gguf")))
         .await
         .unwrap();
     assert_eq!(hub.seen().len(), 1);
 
     let full = TmpLib::open("disk-full", u64::MAX);
-    let err = bounded(client.pull(&full.lib, &repo(), &l, &path("m.gguf")))
+    let err = bounded(client.pull_allowed(&full.lib, &repo(), &l, &path("m.gguf")))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "insufficient_disk");
@@ -333,7 +333,7 @@ async fn rt_mdl_11_a_redirect_off_the_hub_is_not_followed() {
     let hub = Hub::new(|_, _| found("https://evil.test/x"));
     let g = gguf("evil");
     let lib = TmpLib::open("evil", 0);
-    let err = bounded(hub.client(Some(&token())).pull(
+    let err = bounded(hub.client(Some(&token())).pull_allowed(
         &lib.lib,
         &repo(),
         &list(&[("m.gguf", &g)]),
@@ -399,7 +399,7 @@ async fn a_certificate_for_another_name_is_refused() {
     let hub = Hub::new(|_, _| found("https://other.hf.co/x"));
     let g = gguf("tls");
     let lib = TmpLib::open("tls", 0);
-    let err = bounded(hub.client(None).pull(
+    let err = bounded(hub.client(None).pull_allowed(
         &lib.lib,
         &repo(),
         &list(&[("m.gguf", &g)]),
@@ -429,7 +429,7 @@ async fn a_resume_answered_416_or_200() {
     let hub = Hub::new(|_, _| reply("416 Range Not Satisfiable", &[], b""));
     let err = bounded(
         hub.client(None)
-            .pull(&lib.lib, &repo(), &l, &path("m.gguf")),
+            .pull_allowed(&lib.lib, &repo(), &l, &path("m.gguf")),
     )
     .await
     .unwrap_err();
@@ -442,7 +442,7 @@ async fn a_resume_answered_416_or_200() {
     let hub = Hub::new(move |_, _| reply("200 OK", &[], &served));
     let entry = bounded(
         hub.client(None)
-            .pull(&lib.lib, &repo(), &l, &path("m.gguf")),
+            .pull_allowed(&lib.lib, &repo(), &l, &path("m.gguf")),
     )
     .await
     .unwrap();
@@ -487,13 +487,13 @@ async fn a_cut_body_is_kept_and_resumed() {
     let lib = TmpLib::open("cut", 0);
     let l = list(&[("m.gguf", &g)]);
     let client = hub.client(None);
-    let err = bounded(client.pull(&lib.lib, &repo(), &l, &path("m.gguf")))
+    let err = bounded(client.pull_allowed(&lib.lib, &repo(), &l, &path("m.gguf")))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "hf_body_failed");
     let part = lib.path(&format!("downloads/{}.part", sha(&g).as_hex()));
     assert_eq!(std::fs::read(&part).unwrap(), &g[..half]);
-    bounded(client.pull(&lib.lib, &repo(), &l, &path("m.gguf")))
+    bounded(client.pull_allowed(&lib.lib, &repo(), &l, &path("m.gguf")))
         .await
         .unwrap();
     assert!(lib.names("downloads").is_empty());
@@ -512,12 +512,12 @@ async fn a_stored_digest_sends_no_request() {
     let lib = TmpLib::open("stored", 0);
     let l = list(&[("m.gguf", &g)]);
     let client = hub.client(None);
-    let first = bounded(client.pull(&lib.lib, &repo(), &l, &path("m.gguf")))
+    let first = bounded(client.pull_allowed(&lib.lib, &repo(), &l, &path("m.gguf")))
         .await
         .unwrap();
     assert_eq!(hub.seen().len(), 1);
 
-    let again = bounded(client.pull(&lib.lib, &repo(), &l, &path("m.gguf")))
+    let again = bounded(client.pull_allowed(&lib.lib, &repo(), &l, &path("m.gguf")))
         .await
         .unwrap();
     assert_eq!(again, first);
@@ -527,13 +527,13 @@ async fn a_stored_digest_sends_no_request() {
     let blob = lib.path(&format!("blobs/sha256/{}", sha(&g).as_hex()));
     let chmod = |m| std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(m)).unwrap();
     chmod(0o644);
-    let err = bounded(client.pull(&lib.lib, &repo(), &l, &path("m.gguf")))
+    let err = bounded(client.pull_allowed(&lib.lib, &repo(), &l, &path("m.gguf")))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "blob_mismatch");
     chmod(0o444);
     std::fs::remove_file(&blob).unwrap();
-    let err = bounded(client.pull(&lib.lib, &repo(), &l, &path("m.gguf")))
+    let err = bounded(client.pull_allowed(&lib.lib, &repo(), &l, &path("m.gguf")))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "blob_mismatch");
@@ -552,7 +552,7 @@ async fn a_poisoned_library_has_its_own_code() {
     let hub = Hub::new(move |_, _| reply("200 OK", &[], &served));
     let lib = TmpLib::open("poison", 0);
     let client = hub.client(None);
-    bounded(client.pull(&lib.lib, &repo(), &list(&[("m.gguf", &g)]), &path("m.gguf")))
+    bounded(client.pull_allowed(&lib.lib, &repo(), &list(&[("m.gguf", &g)]), &path("m.gguf")))
         .await
         .unwrap();
     assert_eq!(hub.seen().len(), 1);
@@ -565,7 +565,7 @@ async fn a_poisoned_library_has_its_own_code() {
     .join();
     assert!(panicked.is_err());
     let other = gguf("poison-2");
-    let err = bounded(client.pull(
+    let err = bounded(client.pull_allowed(
         &lib.lib,
         &repo(),
         &list(&[("n.gguf", &other)]),

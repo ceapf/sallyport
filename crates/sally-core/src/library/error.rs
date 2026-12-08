@@ -53,6 +53,10 @@ pub enum LibraryError {
     /// No model with this digest is in the library.
     #[error("no model {0} in the library")]
     NotFound(Digest),
+    /// The caller's gate refused the change before it became visible (its entry could not be
+    /// recorded); nothing was changed.
+    #[error("the change to model {0} could not be recorded; nothing was changed")]
+    NotRecorded(Digest),
     /// The model's blob is missing or no longer matches its row (type, owner, write bits, size).
     #[error("the blob of model {0} is missing or does not match the library index")]
     BlobMismatch(Digest),
@@ -137,6 +141,7 @@ impl LibraryError {
             Self::SourceChanged => "source_changed",
             Self::HashMismatch { .. } => "hash_mismatch",
             Self::NotFound(_) => "not_found",
+            Self::NotRecorded(_) => "not_recorded",
             Self::BlobMismatch(_) => "blob_mismatch",
             Self::BlobChanged => "blob_changed",
             Self::QuarantineChanged => "quarantine_changed",

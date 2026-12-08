@@ -16,7 +16,11 @@ use sally_core::library::Library;
 use sally_core::model::hash::{Digest, Hasher};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
 
-use super::{HfClient, SharedLibrary};
+use sally_core::hf::list::FileList;
+use sally_core::hf::names::{RepoId, RepoPath};
+use sally_core::library::Entry;
+
+use super::{HfClient, PullError, SharedLibrary};
 use crate::egress::addr::{HostNets, Net};
 use crate::egress::hostaddrs::HostAddrsError;
 use crate::egress::roots::BundleFiles;
@@ -207,6 +211,20 @@ impl Hub {
             return;
         }
         let _ = tls.shutdown().await;
+    }
+}
+
+impl HfClient<Hub, Hub, Hub> {
+    /// [`HfClient::pull`] through a gate that lets the promote in, for tests about the pull
+    /// itself.
+    pub(super) async fn pull_allowed(
+        &self,
+        lib: &SharedLibrary,
+        repo: &RepoId,
+        list: &FileList,
+        path: &RepoPath,
+    ) -> Result<Entry, PullError> {
+        self.pull(lib, repo, list, path, |_: &Entry| true).await
     }
 }
 

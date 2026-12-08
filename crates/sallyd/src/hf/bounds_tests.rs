@@ -123,7 +123,7 @@ async fn a_rate_limited_connection_ends_before_the_wait() {
     let lib = TmpLib::open("wait-close", 0);
     let client = hub.client(None);
     let (l, r, p) = (list(&g), repo(), path());
-    let pull = client.pull(&lib.lib, &r, &l, &p);
+    let pull = client.pull_allowed(&lib.lib, &r, &l, &p);
     tokio::pin!(pull);
     let waited = tokio::select! {
         r = &mut pull => panic!("the pull did not wait: {:?}", r.map(|_| ())),
@@ -189,12 +189,12 @@ async fn a_body_past_the_size_discards_the_partial() {
     let client = hub.client(None);
 
     let ok = with_partial("long-ok", &g, &g[..half]);
-    bounded(client.pull(&ok.lib, &repo(), &list(&g), &path()))
+    bounded(client.pull_allowed(&ok.lib, &repo(), &list(&g), &path()))
         .await
         .unwrap();
 
     let bad = with_partial("long-bad", &g, &g[..half]);
-    let err = bounded(client.pull(&bad.lib, &repo(), &list(&g), &path()))
+    let err = bounded(client.pull_allowed(&bad.lib, &repo(), &list(&g), &path()))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "download_too_long");
@@ -216,12 +216,12 @@ async fn a_plain_refusal_keeps_the_partial() {
     });
     let client = hub.client(None);
     let lib = with_partial("keep", &g, b"GGUF");
-    let err = bounded(client.pull(&lib.lib, &repo(), &list(&g), &path()))
+    let err = bounded(client.pull_allowed(&lib.lib, &repo(), &list(&g), &path()))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "hf_not_found");
     assert_eq!(partial(&lib, &g), b"GGUF");
-    let err = bounded(client.pull(&lib.lib, &repo(), &list(&g), &path()))
+    let err = bounded(client.pull_allowed(&lib.lib, &repo(), &list(&g), &path()))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "hf_range_refused");
@@ -236,9 +236,12 @@ async fn a_stalled_head_times_out() {
     let hub = Hub::new(|_, _| STALL.to_vec());
     let lib = with_partial("stall-head", &g, b"GGUF");
     let started = tokio::time::Instant::now();
-    let err = bounded(hub.client(None).pull(&lib.lib, &repo(), &list(&g), &path()))
-        .await
-        .unwrap_err();
+    let err = bounded(
+        hub.client(None)
+            .pull_allowed(&lib.lib, &repo(), &list(&g), &path()),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code(), "hf_timeout");
     assert!(started.elapsed() >= HEAD_TIMEOUT);
     assert_eq!(partial(&lib, &g), b"GGUF");
@@ -261,13 +264,13 @@ async fn a_stalled_body_keeps_what_arrived() {
     });
     let client = hub.client(None);
     let ok = TmpLib::open("stall-ok", 0);
-    bounded(client.pull(&ok.lib, &repo(), &list(&g), &path()))
+    bounded(client.pull_allowed(&ok.lib, &repo(), &list(&g), &path()))
         .await
         .unwrap();
 
     let lib = TmpLib::open("stall-body", 0);
     let started = tokio::time::Instant::now();
-    let err = bounded(client.pull(&lib.lib, &repo(), &list(&g), &path()))
+    let err = bounded(client.pull_allowed(&lib.lib, &repo(), &list(&g), &path()))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "hf_body_failed");

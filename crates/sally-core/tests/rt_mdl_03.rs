@@ -27,7 +27,7 @@ use build::{
     header_of_elements, s,
 };
 use common::peak::{Peaks, measure_both};
-use sally_core::library::Library;
+use sally_core::library::{Entry, Library};
 use sally_core::model::gguf::{
     GgmlType, GgufError, GgufHeader, MAX_ARRAY_LEN, MAX_HEADER_BYTES, Value, ValueType, parse,
 };
@@ -710,7 +710,7 @@ fn rt_mdl_10_hostile_templates_are_refused_or_shown_whole() {
         let source = root.0.join("model.gguf");
         std::fs::write(&source, &file).unwrap();
         let mut lib = Library::open(&data, 0).unwrap();
-        let entry = lib.import_file(&source, None).unwrap();
+        let entry = lib.import_file(&source, None, |_: &Entry| true).unwrap();
         let shown = lib.inspect(entry.digest()).unwrap();
         assert_eq!(template(shown.header(), key), injecting, "{key}: inspect");
     }

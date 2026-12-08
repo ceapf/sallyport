@@ -4,7 +4,9 @@ use std::os::unix::fs::{MetadataExt, symlink};
 
 use super::*;
 use crate::library::Library;
-use crate::library::testkit::{TmpRoot, assert_nothing_stored, chmod, gguf, mode, names, sha};
+use crate::library::testkit::{
+    TmpRoot, allow, assert_nothing_stored, chmod, gguf, mode, names, refuse, sha,
+};
 
 /// The partial file's name for `bytes`.
 fn part(bytes: &[u8]) -> String {
@@ -35,7 +37,7 @@ fn a_whole_download_is_promoted() {
     assert_eq!(d.written(), size);
     let v = d.verify().unwrap();
     assert_eq!(v.digest(), &sha(&bytes));
-    let entry = lib.promote(v).unwrap();
+    let entry = lib.promote(v, allow).unwrap();
     assert_eq!(entry.digest(), &sha(&bytes));
     assert_eq!(entry.size(), size);
     assert_eq!(entry.source_name().as_raw_str(), "m.gguf");
@@ -63,7 +65,7 @@ fn a_stopped_download_resumes_where_it_stopped() {
     let mut d = lib.begin_download("m.gguf", &sha(&bytes), size).unwrap();
     assert_eq!(d.written(), half as u64);
     d.append(&bytes[half..]).unwrap();
-    let entry = lib.promote(d.verify().unwrap()).unwrap();
+    let entry = lib.promote(d.verify().unwrap(), allow).unwrap();
     assert_eq!(entry.digest(), &sha(&bytes));
     assert!(names(&root.downloads()).is_empty());
 }
@@ -100,7 +102,7 @@ fn a_dropped_verified_download_is_verified_again() {
     verified_then_dropped(&mut lib);
     let d = lib.begin_download("m.gguf", &sha(&bytes), size).unwrap();
     assert_eq!(d.written(), size);
-    lib.promote(d.verify().unwrap()).unwrap();
+    lib.promote(d.verify().unwrap(), allow).unwrap();
     assert_eq!(names(&root.blobs()), [sha(&bytes).as_hex()]);
 }
 
@@ -123,7 +125,7 @@ fn a_hash_mismatch_deletes_the_partial_and_stores_nothing() {
 
     let mut d = lib.begin_download("m.gguf", &sha(&good), size).unwrap();
     d.append(&good).unwrap();
-    lib.promote(d.verify().unwrap()).unwrap();
+    lib.promote(d.verify().unwrap(), allow).unwrap();
     assert_eq!(names(&root.blobs()), [sha(&good).as_hex()]);
 }
 
@@ -218,7 +220,7 @@ fn append_stops_at_the_listed_size() {
     assert_eq!(d.append(b"z").unwrap_err().code(), "download_too_long");
     let on_disk = std::fs::metadata(root.downloads().join(part(&bytes))).unwrap();
     assert_eq!(on_disk.len(), size);
-    lib.promote(d.verify().unwrap()).unwrap();
+    lib.promote(d.verify().unwrap(), allow).unwrap();
 }
 
 /// Append writes at the download's own offset, wherever the descriptor's cursor is.
@@ -234,7 +236,7 @@ fn append_writes_at_the_written_offset() {
     d.append(&bytes[5..]).unwrap();
     let path = root.downloads().join(part(&bytes));
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    lib.promote(d.verify().unwrap()).unwrap();
+    lib.promote(d.verify().unwrap(), allow).unwrap();
 }
 
 /// Every append checks the room again before writing: with no space left it is refused, the
@@ -262,7 +264,7 @@ fn append_checks_the_room_before_writing() {
     d.append_with(&bytes[5..], u64::MAX).unwrap();
     // Complete: an empty chunk needs no room.
     d.append_with(&[], 0).unwrap();
-    lib.promote(d.verify().unwrap()).unwrap();
+    lib.promote(d.verify().unwrap(), allow).unwrap();
 }
 
 /// A partial longer than the listed size is refused as too long at verify and deleted; the
@@ -276,8 +278,8 @@ fn a_partial_longer_than_its_size_is_refused_at_verify() {
         .begin_download("m.gguf", &sha(&exact), exact.len() as u64)
         .unwrap();
     std::fs::write(root.downloads().join(part(&exact)), &exact).unwrap();
-    lib.promote(d.verify().unwrap()).unwrap();
-    lib.remove(&sha(&exact)).unwrap();
+    lib.promote(d.verify().unwrap(), allow).unwrap();
+    lib.remove(&sha(&exact), allow).unwrap();
 
     let bytes = gguf("dl-grown");
     let size = bytes.len() as u64;
@@ -319,7 +321,7 @@ fn restart_empties_the_partial() {
     d.restart().unwrap();
     assert_eq!(d.written(), 0);
     d.append(&bytes).unwrap();
-    lib.promote(d.verify().unwrap()).unwrap();
+    lib.promote(d.verify().unwrap(), allow).unwrap();
 }
 
 /// Discard removes the partial.
@@ -544,13 +546,13 @@ fn a_download_of_stored_bytes_returns_the_row() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     let bytes = gguf("dl-dup");
     let first = lib
-        .import_file(&root.source("a.gguf", &bytes), None)
+        .import_file(&root.source("a.gguf", &bytes), None, allow)
         .unwrap();
     let mut d = lib
         .begin_download("b.gguf", &sha(&bytes), bytes.len() as u64)
         .unwrap();
     d.append(&bytes).unwrap();
-    assert_eq!(lib.promote(d.verify().unwrap()).unwrap(), first);
+    assert_eq!(lib.promote(d.verify().unwrap(), allow).unwrap(), first);
     assert_eq!(lib.list().unwrap(), [first]);
     assert!(names(&root.downloads()).is_empty());
 }
@@ -568,7 +570,7 @@ fn a_partial_replaced_after_verify_is_not_promoted() {
     d.append(&bytes).unwrap();
     let v = d.verify().unwrap();
     replace(&root.downloads(), &part(&bytes), b"replacement");
-    let err = lib.promote(v).unwrap_err();
+    let err = lib.promote(v, allow).unwrap_err();
     assert_eq!(err.code(), "blob_changed");
     assert!(names(&root.blobs()).is_empty());
     assert!(lib.list().unwrap().is_empty());
@@ -579,7 +581,7 @@ fn a_partial_replaced_after_verify_is_not_promoted() {
 
     let mut d = lib.begin_download("m.gguf", &sha(&bytes), size).unwrap();
     d.append(&bytes).unwrap();
-    lib.promote(d.verify().unwrap()).unwrap();
+    lib.promote(d.verify().unwrap(), allow).unwrap();
     assert_eq!(names(&root.blobs()), [sha(&bytes).as_hex()]);
 }
 
@@ -598,7 +600,7 @@ fn a_promote_whose_row_is_written_stands_whatever_a_read_back_would_say() {
     let size = bytes.len() as u64;
     let mut d = lib.begin_download("m.gguf", &sha(&bytes), size).unwrap();
     d.append(&bytes).unwrap();
-    let entry = lib.promote(d.verify().unwrap()).unwrap();
+    let entry = lib.promote(d.verify().unwrap(), allow).unwrap();
     assert_eq!(entry.digest(), &sha(&bytes));
     assert_eq!(entry.size(), size);
     assert_eq!(entry.format(), Format::Gguf);
@@ -609,6 +611,25 @@ fn a_promote_whose_row_is_written_stands_whatever_a_read_back_would_say() {
         .query_row("SELECT count(*) FROM models", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+/// A promote whose gate refuses (its entry could not be recorded) changes nothing: no blob, no
+/// row, and the partial is deleted like any refused download's. The refusal names the digest.
+#[test]
+fn a_promote_its_gate_refuses_stores_nothing() {
+    let root = TmpRoot::new("dl-gate-no");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let bytes = gguf("dl-gate-no");
+    let mut d = lib
+        .begin_download("m.gguf", &sha(&bytes), bytes.len() as u64)
+        .unwrap();
+    d.append(&bytes).unwrap();
+    let err = lib.promote(d.verify().unwrap(), refuse).unwrap_err();
+    assert!(
+        matches!(&err, LibraryError::NotRecorded(x) if *x == sha(&bytes)),
+        "{err:?}"
+    );
+    assert_nothing_stored(&root, &lib);
 }
 
 /// The library's half of the defence RT-MDL-09 names (the row's own test, a pull from a mock

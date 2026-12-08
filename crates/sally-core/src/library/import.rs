@@ -33,7 +33,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::quarantine::{BLOB, Quarantine};
-use super::{Entry, Library, LibraryError, SourceName, blob};
+use super::{Entry, Gate, Library, LibraryError, SourceName, blob};
 use crate::model::detect::{self, Candidate, DetectError, Format};
 use crate::model::gguf;
 use crate::model::hash::{Digest, Hasher};
@@ -50,6 +50,7 @@ pub(super) fn run(
     lib: &mut Library,
     source: &Path,
     expected: Option<&Digest>,
+    gate: impl Gate,
 ) -> Result<Entry, LibraryError> {
     let file_name = source.file_name().ok_or(DetectError::FormatNotAllowed)?;
     let candidate = detect::by_name(file_name)?;
@@ -84,7 +85,7 @@ pub(super) fn run(
         source_name,
         imported_at: jiff::Timestamp::now(),
     };
-    let stored = store(lib, &copy, quarantine.dir(), BLOB, entry)?;
+    let stored = store(lib, &copy, quarantine.dir(), BLOB, entry, gate)?;
     drop(quarantine);
     Ok(stored)
 }
@@ -103,7 +104,12 @@ pub(super) fn store(
     dir: &OwnedFd,
     name: &str,
     entry: Entry,
+    gate: impl Gate,
 ) -> Result<Entry, LibraryError> {
+    // The caller records the change first (SI-4): nothing below is visible until it has.
+    if !gate(&entry) {
+        return Err(LibraryError::NotRecorded(entry.digest));
+    }
     rustix::fs::fchmod(file, Mode::from_raw_mode(BLOB_MODE))
         .map_err(|e| LibraryError::io("make the file read-only", e))?;
     file.sync_all()

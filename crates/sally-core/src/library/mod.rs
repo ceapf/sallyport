@@ -72,6 +72,16 @@ const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_MAGICLINKS);
 
+/// Asked once before a change to the library becomes visible, with the entry it is about to
+/// store (before the blob is linked and the row inserted) or remove (before the row is
+/// deleted). `false` refuses the change: nothing is changed and the call answers
+/// [`LibraryError::NotRecorded`]. sallyd's gate appends the change's audit entry, so a change is
+/// recorded before it is visible and a failed append changes nothing (SI-4). Every library
+/// change takes one; there is no ungated form.
+pub trait Gate: FnOnce(&Entry) -> bool {}
+
+impl<F: FnOnce(&Entry) -> bool> Gate for F {}
+
 /// One model in the library: one row of the index. Its `Debug` shows the source name escaped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -189,14 +199,19 @@ impl Library {
     /// [`LibraryError::NotRegularFile`], [`LibraryError::InsufficientDisk`],
     /// [`LibraryError::SourceChanged`], [`LibraryError::Gguf`], [`LibraryError::HashMismatch`]
     /// when `expected` is given and differs, [`LibraryError::BlobMismatch`] when a blob already
-    /// stored under the digest fails its checks, [`LibraryError::QuarantineBusy`], or an I/O or
-    /// index error. A refusal leaves no blob, no row and no quarantine directory.
+    /// stored under the digest fails its checks, [`LibraryError::QuarantineBusy`],
+    /// [`LibraryError::NotRecorded`] when `gate` refuses, or an I/O or index error. A refusal
+    /// leaves no blob, no row and no quarantine directory.
+    ///
+    /// `gate` is asked once, with the verified entry, before the blob is linked and the row
+    /// inserted (see [`Gate`]).
     pub fn import_file(
         &mut self,
         source: &Path,
         expected: Option<&Digest>,
+        gate: impl Gate,
     ) -> Result<Entry, LibraryError> {
-        import::run(self, source, expected)
+        import::run(self, source, expected, gate)
     }
 
     /// Begins (or resumes) the download of a file the publisher lists as `file_name`, `size`
@@ -230,9 +245,13 @@ impl Library {
     /// [`LibraryError::BlobMismatch`] for a blob already stored under the digest that fails its
     /// checks, or an I/O or index error. No refusal writes a row, and a blob the tail created
     /// is removed again; that removal is best effort, and a blob it leaves has no row, so
-    /// nothing lists or resolves it.
-    pub fn promote(&mut self, verified: Verified) -> Result<Entry, LibraryError> {
-        download::promote(self, verified)
+    /// nothing lists or resolves it. [`LibraryError::NotRecorded`] when `gate` refuses (the
+    /// partial is deleted).
+    ///
+    /// `gate` is asked once, with the verified entry, before the blob is linked and the row
+    /// inserted (see [`Gate`]).
+    pub fn promote(&mut self, verified: Verified, gate: impl Gate) -> Result<Entry, LibraryError> {
+        download::promote(self, verified, gate)
     }
 
     /// The row stored under `digest`, if any, with its blob checked as inspect checks it (a
@@ -278,12 +297,22 @@ impl Library {
         Ok(Inspected { entry, header })
     }
 
-    /// Removes a model: its row first, then its blob. A blob already gone is not an error.
+    /// Removes a model: `gate` is asked with its row (see [`Gate`]), then the row goes, then the
+    /// blob. A blob already gone is not an error.
     ///
     /// # Errors
-    /// [`LibraryError::NotFound`] for a digest with no row; an I/O error if the blob could not
-    /// be unlinked (the row is already gone, so the blob is an orphan nothing lists).
-    pub fn remove(&self, digest: &Digest) -> Result<(), LibraryError> {
+    /// [`LibraryError::NotFound`] for a digest with no row; [`LibraryError::NotRecorded`] when
+    /// `gate` refuses (row and blob stay); an I/O error if the blob could not be unlinked (the
+    /// row is already gone, so the blob is an orphan nothing lists).
+    pub fn remove(&self, digest: &Digest, gate: impl Gate) -> Result<(), LibraryError> {
+        let entry = self
+            .index
+            .get(digest)?
+            .ok_or_else(|| LibraryError::NotFound(digest.clone()))?;
+        // The caller records the removal first (SI-4): nothing below is visible until it has.
+        if !gate(&entry) {
+            return Err(LibraryError::NotRecorded(entry.digest));
+        }
         if !self.index.delete(digest)? {
             return Err(LibraryError::NotFound(digest.clone()));
         }
