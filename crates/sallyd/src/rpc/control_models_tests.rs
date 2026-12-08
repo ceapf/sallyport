@@ -89,6 +89,34 @@ async fn an_import_whose_entry_fails_stores_nothing() {
     );
 }
 
+/// Importing bytes the library lists already answers the listed row and writes no entry but
+/// the request's: nothing changes, so no `model.import`, and no `model.refuse` exists for a
+/// digest that list returns.
+#[tokio::test]
+async fn a_second_import_of_listed_bytes_answers_the_row_and_refuses_nothing() {
+    let f = fx("models-import-again");
+    let bytes = gguf("again");
+    let mut w = f.connect();
+    let first = w
+        .call(
+            "models.import",
+            json!({ "path": source(&f, "one.gguf", &bytes) }),
+        )
+        .await;
+    let again = w
+        .call(
+            "models.import",
+            json!({ "path": source(&f, "two.gguf", &bytes) }),
+        )
+        .await;
+    assert_eq!(again["result"], first["result"], "{again}");
+    assert_eq!(
+        f.events(),
+        ["rpc.request", "model.import", "rpc.request"],
+        "one entry for the one change"
+    );
+}
+
 /// A refused import is `model.refuse` with the library's reason and no row: a pickle by name,
 /// a wrong expected digest (naming the digest it has). The control, a valid file through the
 /// same call, imported first.
