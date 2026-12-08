@@ -373,6 +373,10 @@ pub(super) fn promote(
         // not private until it is removed.)
         // The start sweep removes such a 0444 partial too (any free partial).
         Err(LibraryError::BlobChanged) => Err(LibraryError::BlobChanged),
+        // Nothing was wrong with the bytes, only the entry could not be recorded: the partial is
+        // kept as it was (the gate is asked before the tail makes it read-only), and the next
+        // pull resumes it at its full length and verifies it again.
+        Err(e @ LibraryError::NotRecorded(_)) => Err(e),
         Err(e) => Err(v.download.refuse(e)),
     }
 }

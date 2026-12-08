@@ -109,6 +109,14 @@ pub(super) fn store(
     // A digest listed already is answered by the row found here, read before anything changes,
     // so no read-back after the insert can turn a listed model into a refusal.
     let listed = lib.index.get(&entry.digest)?;
+    // Listed with its blob in place: nothing would change, so nothing is recorded and the gate
+    // is not asked (as a pull of a stored digest asks none). A listed digest whose blob is
+    // missing or fails its checks goes on: restoring a missing blob is a change.
+    if let Some(stored) = &listed
+        && blob::open_checked(&lib.dirs.blobs, stored).is_ok()
+    {
+        return Ok(stored.clone());
+    }
     // The caller records the change first (SI-4): nothing below is visible until it has.
     if !gate(&entry) {
         return Err(LibraryError::NotRecorded(entry.digest));
@@ -141,7 +149,8 @@ pub(super) fn store(
     // was inserted, never a read-back that can fail on its own (a refusal for a model the
     // library lists). A digest listed before answers the row found before the insert. Only a
     // row another writer inserted in between is read back (sallyd holds one library behind one
-    // lock, so only a second process could).
+    // lock, so only a second process could). That arm is defensive: no test reaches it, as no
+    // test runs a second writer between the read and the insert.
     match (inserted, listed) {
         (Some(stored), _) | (None, Some(stored)) => Ok(stored),
         (None, None) => lib

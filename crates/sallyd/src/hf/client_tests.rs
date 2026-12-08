@@ -727,6 +727,44 @@ fn every_pull_error_has_its_code() {
     }
 }
 
+/// A pull whose gate refuses is `not_recorded` and stores nothing, keeping its verified
+/// partial; the next pull through a gate that lets it in stores it; a pull of the stored digest
+/// then asks no gate and sends no request. Asked gates are counted.
+#[tokio::test]
+async fn a_pull_its_gate_refuses_stores_nothing_and_a_stored_digest_asks_none() {
+    let g = gguf("gate");
+    let served = g.clone();
+    let hub = Hub::new(move |_, _| reply("200 OK", &[], &served));
+    let lib = TmpLib::open("gate", 0);
+    let files = list(&[("m.gguf", &g)]);
+    let client = hub.client(Some(&token()));
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gate = |answer: bool| {
+        let asked = Arc::clone(&asked);
+        move |_: &Entry| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer
+        }
+    };
+    let (r, p) = (repo(), path("m.gguf"));
+    let pull = |answer| client.pull(&lib.lib, &r, &files, &p, gate(answer));
+    let err = bounded(pull(false)).await.unwrap_err();
+    assert_eq!(err.code(), "not_recorded");
+    assert!(lib.names("blobs/sha256").is_empty());
+    assert_eq!(
+        lib.names("downloads"),
+        [format!("{}.part", sha(&g).as_hex())]
+    );
+    let entry = bounded(pull(true)).await.unwrap();
+    assert_eq!(entry.digest(), &sha(&g));
+    assert!(lib.names("downloads").is_empty());
+    let requests = hub.seen().len();
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(bounded(pull(false)).await.unwrap(), entry);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(hub.seen().len(), requests);
+}
+
 /// The rig's GGUF bytes pass the strict parser, so a refusal in these tests is never the
 /// fixture's.
 #[test]

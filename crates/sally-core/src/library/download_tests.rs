@@ -613,23 +613,52 @@ fn a_promote_whose_row_is_written_stands_whatever_a_read_back_would_say() {
     assert_eq!(rows, 1);
 }
 
-/// A promote whose gate refuses (its entry could not be recorded) changes nothing: no blob, no
-/// row, and the partial is deleted like any refused download's. The refusal names the digest.
+/// A promote whose gate refuses (its entry could not be recorded) stores nothing: no blob, no
+/// row. The refusal names the digest. The verified partial is kept as it was (0600): nothing
+/// was wrong with its bytes, so the next pull resumes it at its full length and verifies it
+/// again, and its promote through a gate that lets it in is stored.
 #[test]
-fn a_promote_its_gate_refuses_stores_nothing() {
+fn a_promote_its_gate_refuses_stores_nothing_and_keeps_the_partial() {
     let root = TmpRoot::new("dl-gate-no");
     let mut lib = Library::open(root.path(), 0).unwrap();
     let bytes = gguf("dl-gate-no");
-    let mut d = lib
-        .begin_download("m.gguf", &sha(&bytes), bytes.len() as u64)
-        .unwrap();
+    let size = bytes.len() as u64;
+    let mut d = lib.begin_download("m.gguf", &sha(&bytes), size).unwrap();
     d.append(&bytes).unwrap();
     let err = lib.promote(d.verify().unwrap(), refuse).unwrap_err();
     assert!(
         matches!(&err, LibraryError::NotRecorded(x) if *x == sha(&bytes)),
         "{err:?}"
     );
-    assert_nothing_stored(&root, &lib);
+    assert!(names(&root.blobs()).is_empty());
+    assert!(lib.list().unwrap().is_empty());
+    assert_eq!(names(&root.downloads()), [part(&bytes)]);
+    assert_eq!(mode(&root.downloads().join(part(&bytes))), 0o600);
+    let d = lib.begin_download("m.gguf", &sha(&bytes), size).unwrap();
+    assert_eq!(d.written(), size);
+    let entry = lib.promote(d.verify().unwrap(), allow).unwrap();
+    assert_eq!(names(&root.blobs()), [entry.digest().as_hex()]);
+    assert!(names(&root.downloads()).is_empty());
+}
+
+/// A promote of a digest already listed, with its blob in place, changes nothing: it answers
+/// the listed row without asking its gate, and the partial goes.
+#[test]
+fn a_promote_of_a_listed_digest_does_not_ask_its_gate() {
+    let root = TmpRoot::new("dl-gate-listed");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let bytes = gguf("dl-gate-listed");
+    let first = lib
+        .import_file(&root.source("m.gguf", &bytes), None, allow)
+        .unwrap();
+    let mut d = lib
+        .begin_download("m.gguf", &sha(&bytes), bytes.len() as u64)
+        .unwrap();
+    d.append(&bytes).unwrap();
+    let unasked = |e: &Entry| panic!("asked for a listed digest: {e:?}");
+    assert_eq!(lib.promote(d.verify().unwrap(), unasked).unwrap(), first);
+    assert!(names(&root.downloads()).is_empty());
+    assert_eq!(names(&root.blobs()), [first.digest().as_hex()]);
 }
 
 /// The library's half of the defence RT-MDL-09 names (the row's own test, a pull from a mock
