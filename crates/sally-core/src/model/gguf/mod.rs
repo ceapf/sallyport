@@ -41,6 +41,7 @@ use std::fmt;
 use std::io::{BufReader, Read};
 
 pub use error::GgufError;
+pub(crate) use meta::is_template;
 pub use types::{GgmlType, SizeError};
 
 use read::Reader;

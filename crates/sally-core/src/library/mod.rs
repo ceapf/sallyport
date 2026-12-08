@@ -54,6 +54,7 @@ mod import;
 mod index;
 mod name;
 mod quarantine;
+mod templates;
 
 use std::path::Path;
 
@@ -62,6 +63,7 @@ use rustix::fs::{AtFlags, ResolveFlags};
 pub use download::{Download, Verified};
 pub use error::LibraryError;
 pub use name::SourceName;
+pub use templates::Template;
 
 use crate::model::detect::Format;
 use crate::model::gguf::{self, GgufHeader};
@@ -143,6 +145,20 @@ impl Inspected {
     #[must_use]
     pub const fn header(&self) -> &GgufHeader {
         &self.header
+    }
+
+    /// Every chat template of the model, the named ones included, in key order, each with the
+    /// SHA-256 of its text.
+    #[must_use]
+    pub fn templates(&self) -> Vec<Template<'_>> {
+        templates::of(&self.header)
+    }
+
+    /// One digest over every chat template, keys and texts (see [`Inspected::templates`]): a
+    /// file with one more named template does not have the digest of the file without it.
+    #[must_use]
+    pub fn templates_digest(&self) -> Digest {
+        templates::digest(&self.templates())
     }
 }
 
