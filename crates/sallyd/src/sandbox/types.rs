@@ -352,62 +352,24 @@ impl SessionPaths {
     }
 }
 
-/// Host directories of one inference instance: `infer/<id>` under the socket
-/// root (the socket directory, bound read-write) and under the data root (its seccomp
-/// profiles). An instance is not a session: these are never a session's directories.
-#[derive(Debug, Clone)]
-pub struct InstancePaths {
-    id: SessionId,
-    sockets: PathBuf,
-    data: PathBuf,
-}
+/// The one folder under the data root that holds inference instances' seccomp profiles,
+/// `infer/<id>` each. An instance has no other host directory: its socket directory is a
+/// tmpfs inside its container. Start-up's stale-state step removes the whole folder beneath
+/// the data root's descriptor (`daemon/stale.rs`, [`crate::daemon::stale::INSTANCES`]).
+pub const INSTANCES_DIR: &str = "infer";
 
-impl InstancePaths {
-    /// `sockets` is `$XDG_RUNTIME_DIR/sallyport`, `data` is `~/.local/share/sallyport`.
-    ///
-    /// # Errors
-    /// [`ArgvError::Input`] if a root is not absolute.
-    pub fn under(id: SessionId, sockets: &Path, data: &Path) -> Result<Self, ArgvError> {
-        if !sockets.is_absolute() || !data.is_absolute() {
-            return input("instance roots must be absolute");
-        }
-        let at = |root: &Path| root.join("infer").join(id.as_str());
-        Ok(Self {
-            sockets: at(sockets),
-            data: at(data),
-            id,
-        })
+/// Where inference instance `id` keeps its seccomp profiles: `<data>/infer/<id>`, `data` being
+/// `~/.local/share/sallyport`. Its launch makes it fresh (the launch's claim on the id); its
+/// stop or a failed launch removes it. An instance is not a session: never a session's
+/// directory.
+///
+/// # Errors
+/// [`ArgvError::Input`] if `data` is not absolute.
+pub fn instance_profiles(data: &Path, id: &SessionId) -> Result<PathBuf, ArgvError> {
+    if !data.is_absolute() {
+        return input("the instance's data root must be absolute");
     }
-
-    /// The instance id.
-    #[must_use]
-    pub fn id(&self) -> &SessionId {
-        &self.id
-    }
-
-    /// The socket directory, `$XDG_RUNTIME_DIR/sallyport/infer/<id>`.
-    #[must_use]
-    pub fn socket_dir(&self) -> &Path {
-        &self.sockets
-    }
-
-    /// The instance's data directory, `<data>/infer/<id>`.
-    #[must_use]
-    pub fn data_dir(&self) -> &Path {
-        &self.data
-    }
-
-    /// The directory holding the instance's seccomp profiles.
-    #[must_use]
-    pub fn profiles(&self) -> PathBuf {
-        self.data.join("profiles")
-    }
-
-    /// What an instance's launch creates, and its failure or its stop may remove.
-    #[must_use]
-    pub fn created_dirs(&self) -> Vec<PathBuf> {
-        vec![self.sockets.clone(), self.data.clone()]
-    }
+    Ok(data.join(INSTANCES_DIR).join(id.as_str()))
 }
 
 /// The scratch directories of one overlay mount.
@@ -536,29 +498,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_instance_lives_under_infer_in_both_roots_and_needs_absolute_roots() {
+    fn an_instance_keeps_only_its_profiles_under_infer_and_needs_an_absolute_root() {
         let id = SessionId::parse("i-1").unwrap();
-        let p = InstancePaths::under(id.clone(), Path::new("/r/sallyport"), Path::new("/d/sp"))
-            .unwrap();
-        assert_eq!(p.id().as_str(), "i-1");
-        assert_eq!(p.socket_dir(), Path::new("/r/sallyport/infer/i-1"));
-        assert_eq!(p.data_dir(), Path::new("/d/sp/infer/i-1"));
-        assert_eq!(p.profiles(), Path::new("/d/sp/infer/i-1/profiles"));
         assert_eq!(
-            p.created_dirs(),
-            [
-                Path::new("/r/sallyport/infer/i-1"),
-                Path::new("/d/sp/infer/i-1")
-            ]
+            instance_profiles(Path::new("/d/sp"), &id).unwrap(),
+            Path::new("/d/sp/infer/i-1")
         );
-        for (s, d) in [("r", "/d"), ("/r", "d"), ("r", "d")] {
-            let e = InstancePaths::under(id.clone(), Path::new(s), Path::new(d)).unwrap_err();
-            assert_eq!(
-                e.to_string(),
-                "sandbox argv input: instance roots must be absolute",
-                "{s} {d}"
-            );
-        }
+        let e = instance_profiles(Path::new("d/sp"), &id).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "sandbox argv input: the instance's data root must be absolute"
+        );
+        assert_eq!(INSTANCES_DIR, "infer");
+        assert_eq!(
+            Some(INSTANCES_DIR),
+            crate::daemon::stale::INSTANCES.to_str().ok(),
+            "the launch writes where start-up removes"
+        );
     }
 
     #[test]

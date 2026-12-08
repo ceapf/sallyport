@@ -1,8 +1,9 @@
-//! Removing what a previous `sallyd` left in the locked runtime directory (at startup, under
-//! the lock; from a security review): the session socket directories (`sessions/`) and
-//! `control.sock`.
+//! Removing what a previous `sallyd` left (at startup, under the lock; from a security
+//! review): in the locked runtime directory, the session socket directories (`sessions/`) and
+//! `control.sock`; under the data root, the inference instances' profiles directories
+//! (`infer/`), and nothing else there.
 //!
-//! Everything is reached relative to the locked directory's fd, never by path, so a rename of
+//! Everything is reached relative to the folder's fd, never by path, so a rename of
 //! a path component cannot redirect the removal; symlinks are removed, never followed. A sandbox
 //! could leave a tree in its own socket directory, so the walk is bounded: past [`MAX_ENTRIES`]
 //! entries or [`MAX_DEPTH`] levels `sallyd` refuses to start, naming what it found, rather than
@@ -17,9 +18,12 @@ use rustix::io::Errno;
 
 /// The session socket directories, under the locked directory.
 pub const SESSIONS: &CStr = c"sessions";
-/// Entries removed at most.
+/// The inference instances' profiles directories, under the data root
+/// (`crate::sandbox::INSTANCES_DIR`).
+pub const INSTANCES: &CStr = c"infer";
+/// Entries removed at most, per folder.
 pub const MAX_ENTRIES: usize = 4096;
-/// Directory levels below `sessions/` walked at most.
+/// Directory levels below the folder walked at most.
 pub const MAX_DEPTH: usize = 8;
 
 /// Removes `sessions/` and `control` (the stale socket) under `dir`; either may be missing.
@@ -28,27 +32,46 @@ pub const MAX_DEPTH: usize = 8;
 /// The first failure, or a tree past the bounds.
 pub fn remove(dir: &OwnedFd, control: &str) -> io::Result<()> {
     let mut left = MAX_ENTRIES;
-    remove_tree(dir, SESSIONS, 0, &mut left)?;
+    remove_tree(dir, SESSIONS, SESSIONS, 0, &mut left)?;
     match rustix::fs::unlinkat(dir, control, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(e.into()),
     }
 }
 
-fn too_big(what: String) -> io::Error {
+/// Removes `infer/` beneath `data`, the data root's descriptor: the profiles directory of
+/// every inference instance a previous `sallyd` left. One fixed name, never a path and never a
+/// name from a caller; `sessions/` beside it (kept `staged` changes) is never touched. It may
+/// be missing.
+///
+/// # Errors
+/// The first failure, or a tree past the bounds.
+pub fn remove_instances(data: &OwnedFd) -> io::Result<()> {
+    let mut left = MAX_ENTRIES;
+    remove_tree(data, INSTANCES, INSTANCES, 0, &mut left)
+}
+
+fn too_big(top: &CStr, what: String) -> io::Error {
     io::Error::other(format!(
         "{}/ holds {what}; remove it by hand (sallyd removes at most {MAX_ENTRIES} entries, \
          {MAX_DEPTH} levels deep)",
-        SESSIONS.to_string_lossy()
+        top.to_string_lossy()
     ))
 }
 
 /// Removes `name` in `dir`: a whole directory tree, or one entry of any other kind (a symlink
-/// is removed, not followed). Counts each entry against `left`.
-fn remove_tree(dir: &impl AsFd, name: &CStr, depth: usize, left: &mut usize) -> io::Result<()> {
+/// is removed, not followed). Counts each entry against `left`; `top` names the folder in a
+/// refusal.
+fn remove_tree(
+    dir: &impl AsFd,
+    top: &CStr,
+    name: &CStr,
+    depth: usize,
+    left: &mut usize,
+) -> io::Result<()> {
     *left = left
         .checked_sub(1)
-        .ok_or_else(|| too_big(format!("more than {MAX_ENTRIES} entries")))?;
+        .ok_or_else(|| too_big(top, format!("more than {MAX_ENTRIES} entries")))?;
     let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
         Err(Errno::NOENT) => return Ok(()),
@@ -58,7 +81,10 @@ fn remove_tree(dir: &impl AsFd, name: &CStr, depth: usize, left: &mut usize) -> 
         return Ok(rustix::fs::unlinkat(dir, name, AtFlags::empty())?);
     }
     if depth > MAX_DEPTH {
-        return Err(too_big(format!("a tree deeper than {MAX_DEPTH} levels")));
+        return Err(too_big(
+            top,
+            format!("a tree deeper than {MAX_DEPTH} levels"),
+        ));
     }
     let sub = open_dir(dir, name)?;
     let mut names: Vec<CString> = Vec::new();
@@ -68,12 +94,12 @@ fn remove_tree(dir: &impl AsFd, name: &CStr, depth: usize, left: &mut usize) -> 
             continue;
         }
         if names.len() >= *left {
-            return Err(too_big(format!("more than {MAX_ENTRIES} entries")));
+            return Err(too_big(top, format!("more than {MAX_ENTRIES} entries")));
         }
         names.push(n);
     }
     for n in &names {
-        remove_tree(&sub, n, depth.saturating_add(1), left)?;
+        remove_tree(&sub, top, n, depth.saturating_add(1), left)?;
     }
     Ok(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?)
 }
@@ -217,6 +243,35 @@ mod tests {
         assert!(e.to_string().starts_with("sessions/ holds"), "{e}");
         // Refused before anything is removed: the listing is counted first.
         assert_eq!(std::fs::read_dir(&s).unwrap().count(), MAX_ENTRIES);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The inference instances' folder under the data root: `infer/` is removed, `sessions/`
+    /// beside it (kept staged changes) is untouched, and `infer` as a link to `sessions` is
+    /// removed, not followed. Nothing there is no error.
+    #[test]
+    fn infer_goes_sessions_stays_and_a_linked_infer_is_removed_not_followed() {
+        let (d, fd) = scratch("infer");
+        std::fs::create_dir_all(d.join("infer/i-1")).unwrap();
+        std::fs::write(d.join("infer/i-1/seccomp-inference.json"), b"{}").unwrap();
+        std::fs::create_dir_all(d.join("sessions/s-1/stage/0/upper")).unwrap();
+        std::fs::write(d.join("sessions/s-1/stage/0/upper/kept"), b"k").unwrap();
+        remove_instances(&fd).unwrap();
+        assert!(std::fs::symlink_metadata(d.join("infer")).is_err());
+        assert!(d.join("sessions/s-1/stage/0/upper/kept").exists());
+        remove_instances(&fd).unwrap();
+        std::os::unix::fs::symlink(d.join("sessions"), d.join("infer")).unwrap();
+        remove_instances(&fd).unwrap();
+        assert!(std::fs::symlink_metadata(d.join("infer")).is_err());
+        assert!(d.join("sessions/s-1/stage/0/upper/kept").exists());
+        // The bounds hold here too, and the refusal names this folder.
+        std::fs::create_dir_all(d.join("infer")).unwrap();
+        for i in 0..MAX_ENTRIES {
+            std::fs::write(d.join("infer").join(i.to_string()), b"").unwrap();
+        }
+        let e = remove_instances(&fd).unwrap_err();
+        assert!(e.to_string().starts_with("infer/ holds"), "{e}");
+        assert_eq!(INSTANCES, c"infer");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

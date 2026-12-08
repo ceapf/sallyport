@@ -10,7 +10,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use sallyd::sandbox::{ImageRef, InstancePaths, LaunchError};
+use sallyd::sandbox::{ImageRef, LaunchError};
 
 mod common;
 use common::container::*;
@@ -228,16 +228,17 @@ fn accept_errors_past_the_bound_end_the_harness_relay() {
     });
 }
 
-/// RT-FS-26, the socket-directory legs (harness and inference): the socket directory swapped
+/// RT-FS-26, the harness socket-directory leg: the session's harness socket directory swapped
 /// after `create` is caught by the host re-check (`mount-changed`), swapped after that re-check
 /// but before `init` by the in-container check (`sandbox.mount_mismatch`). Each refusal frees
 /// the harness claim, and so does a directory check that fails: the harness launches
-/// afterwards. Each refused case started nothing. Controls, first: through the same podman
-/// wrapper with nothing armed, the harness launches and the inference instance launches, each
-/// started through the wrapper. The inference leg changes at the inference stage, where the
-/// socket directory's design may move.
+/// afterwards. Each refused case started nothing. Control, first: through the same podman
+/// wrapper with nothing armed, the harness launches, started through the wrapper. Inference
+/// has no socket directory on the host to swap (its `/run/sallyport` is a tmpfs inside the
+/// container): its legs are the argv checker's, in
+/// `rt_fs_26_an_inference_rw_bind_and_the_socket_tmpfs_elsewhere_are_refused` (`tests/argv.rs`).
 #[test]
-fn rt_fs_26_a_swapped_socket_directory_is_refused_for_the_harness_and_inference() {
+fn rt_fs_26_a_swapped_socket_directory_is_refused_for_the_harness() {
     let (dir, _cleanup) = scratch("swap");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
@@ -248,11 +249,6 @@ fn rt_fs_26_a_swapped_socket_directory_is_refused_for_the_harness_and_inference(
         let h = h.expect("control: the harness launch with nothing swapped succeeds");
         assert!(started(&seen), "control: through the wrapper: {seen:?}");
         x.launcher.stop_role(h).await.unwrap();
-        let ictl = x.inference(x.model(), "swap-ictl");
-        let (i, seen) = calls(&dir, x.launcher.launch_inference(ictl)).await;
-        let i = i.expect("control: the inference launch with nothing swapped succeeds");
-        assert!(started(&seen), "control: through the wrapper: {seen:?}");
-        x.launcher.stop_role(i).await.unwrap();
         let cases = [
             ("create", "sandbox.refuse", "mount-changed"),
             ("init", "sandbox.mount_mismatch", "mount-mismatch"),
@@ -282,22 +278,6 @@ fn rt_fs_26_a_swapped_socket_directory_is_refused_for_the_harness_and_inference(
             .unwrap();
         x.launcher.stop_role(h).await.unwrap();
         x.stop(ws).await;
-        for (n, (when, event, reason)) in cases.into_iter().enumerate() {
-            let tag = format!("swap-i{n}");
-            let p = x.instance_paths(&tag);
-            arm(&dir, when, p.socket_dir());
-            let req = x.inference(x.model(), &tag);
-            let (e, seen) = calls(&dir, x.launcher.launch_inference(req)).await;
-            let (got, args, _) = last(&x);
-            assert_eq!(
-                (got.as_str(), &args["reason"]),
-                (event, &reason.into()),
-                "{e:?}"
-            );
-            assert_eq!(args["role"], "inference");
-            assert!(!std::fs::exists(dir.join("when")).unwrap(), "not swapped");
-            assert_gone(&p, &seen);
-        }
     });
 }
 
@@ -344,13 +324,12 @@ fn rt_fs_26_a_workspace_mount_swapped_after_create_is_refused_by_the_host_rechec
     });
 }
 
-/// A refused inference launch started nothing, and its container and both of its directories
-/// are gone.
+/// A refused inference launch started nothing, and its container and its directory are gone.
 #[track_caller]
-fn assert_gone(p: &InstancePaths, seen: &[String]) {
+fn assert_gone(p: &Instance, seen: &[String]) {
     assert!(!started(seen), "{seen:?}");
     assert!(!exists(&format!("sp-infer-{}", p.id().as_str())));
-    assert!(!p.socket_dir().exists() && !p.data_dir().exists());
+    p.assert_gone();
 }
 
 /// A stop whose entry was written but whose removal failed hands the handle back
@@ -533,14 +512,14 @@ fn gpu_inference_is_refused_first_and_names_the_instance() {
         assert_eq!(args["instance"], instance.as_str());
         assert_eq!(args["reason"], "gpu-unsupported");
         assert!(debug.contains("session: None"), "{debug}");
-        let p = x.instance_paths("i-gpu");
-        assert!(!p.socket_dir().exists() && !p.data_dir().exists());
+        x.instance_paths("i-gpu").assert_gone();
         assert_eq!(logged(&dir), built, "no podman command ran");
     });
 }
 
 /// An inference instance's stop is audited with the instance and removes its container
-/// and both of its directories; its id is never reused.
+/// and its one host directory, its profiles; nothing of it is in the runtime directory, its
+/// socket directory being a tmpfs inside the container.
 #[test]
 fn stopping_inference_removes_its_container_and_directories() {
     rt().block_on(async {
@@ -551,7 +530,11 @@ fn stopping_inference_removes_its_container_and_directories() {
             .await
             .unwrap();
         let p = x.instance_paths("i-stop");
-        assert!(p.socket_dir().is_dir() && p.profiles().is_dir());
+        assert!(p.profiles().join("seccomp-inference.json").is_file());
+        assert!(
+            !x.xdg.join("sallyport/infer").exists(),
+            "no host socket dir"
+        );
         let (launch, args, debug) = last(&x);
         assert_eq!(launch, "sandbox.launch");
         assert_eq!(args["role"], "inference");
@@ -562,7 +545,7 @@ fn stopping_inference_removes_its_container_and_directories() {
         assert_eq!(event, "sandbox.stop");
         assert_eq!(args["instance"], p.id().as_str());
         assert!(!exists(&name));
-        assert!(!p.socket_dir().exists() && !p.data_dir().exists());
+        p.assert_gone();
     });
 }
 
@@ -641,8 +624,7 @@ fn an_unrecorded_load_makes_nothing() {
         x.events.fail(&[]);
         assert!(matches!(e, LaunchError::Audit(_)), "{e:?}");
         assert_eq!(logged(&dir), before, "no podman command ran");
-        let p = x.instance_paths("i-unrec");
-        assert!(!p.socket_dir().exists() && !p.data_dir().exists());
+        x.instance_paths("i-unrec").assert_gone();
         assert!(!x.events.all().iter().any(|(e, _)| e == "sandbox.launch"));
         let removed = lib.remove(entry.digest(), |_: &Entry| true);
         assert!(
@@ -781,8 +763,7 @@ fn an_absent_image_is_refused_for_every_role_before_anything_is_made() {
         assert!(matches!(e, LaunchError::ImageMissing(_)), "{e:?}");
         assert_eq!(last(&x).1["reason"], "digest-mismatch");
         assert_eq!(last(&x).1["role"], "inference");
-        let p = x.instance_paths("absent-i");
-        assert!(!p.socket_dir().exists() && !p.data_dir().exists());
+        x.instance_paths("absent-i").assert_gone();
         assert_eq!(creates(), before);
     });
 }

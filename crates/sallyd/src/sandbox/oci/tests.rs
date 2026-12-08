@@ -175,6 +175,22 @@ fn mounts(i: &Intent, f: &Facts) -> Vec<Value> {
             ],
         ),
     ];
+    if i.sockets_tmpfs {
+        out.push(m(
+            "/run/sallyport",
+            "tmpfs",
+            "tmpfs",
+            &[
+                "rw",
+                "noexec",
+                "nosuid",
+                "nodev",
+                "size=65536",
+                "rprivate",
+                "tmpcopyup",
+            ],
+        ));
+    }
     for w in &i.mounts {
         out.push(match w {
             Wanted::Bind { host, guest, rw } => m(
@@ -996,6 +1012,79 @@ fn mounts_are_exactly_the_intended_set() {
     refused("mounts[/workspace/p/]", |v| {
         mount_mut(v, "/workspace/p")["destination"] = json!("/workspace/p/");
     });
+}
+
+/// An inference intent as its builder makes it: the socket tmpfs, the model bound read-only,
+/// no hostname, memory or timeout; with the facts its config is checked against.
+fn inference() -> (Intent, Facts) {
+    let mut i = intent();
+    i.role = Role::Inference;
+    i.hostname = None;
+    i.memory = None;
+    i.timeout = None;
+    i.sockets_tmpfs = true;
+    i.mounts = vec![Wanted::Bind {
+        host: "/d/library/blobs/sha256/ab".into(),
+        guest: "/models/model.gguf".into(),
+        rw: false,
+    }];
+    let mut f = facts();
+    f.paths.timeout = 0;
+    (i, f)
+}
+
+/// The inference role's socket directory is its own tmpfs: the verifier wants
+/// `/run/sallyport` as that tmpfs, with exactly its options, only when the argv mounts it, and
+/// the mount-link probe walks it then. Refused: the tmpfs missing, `noexec` missing, another
+/// size, a bind in its place; and in a harness config, a tmpfs in place of its socket bind.
+/// Control: the config podman writes for the inference intent passes.
+#[test]
+fn the_socket_tmpfs_is_wanted_exactly_when_the_argv_mounts_it() {
+    let (inf, fi) = inference();
+    check(&good(&inf, &fi), &inf, &fi).unwrap();
+    let field = "mounts[/run/sallyport]";
+    refused_with(field, &inf, &fi, |v| {
+        v["mounts"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["destination"] != "/run/sallyport");
+    });
+    let e = refused_with(field, &inf, &fi, |v| {
+        mount_mut(v, "/run/sallyport")["options"] = json!([
+            "rw",
+            "nosuid",
+            "nodev",
+            "size=65536",
+            "rprivate",
+            "tmpcopyup"
+        ]);
+    });
+    assert_eq!(e.why, "option noexec missing");
+    refused_with(field, &inf, &fi, |v| {
+        mount_mut(v, "/run/sallyport")["options"][4] = json!("size=1048576");
+    });
+    refused_with(field, &inf, &fi, |v| {
+        let m = mount_mut(v, "/run/sallyport");
+        m["type"] = json!("bind");
+        m["source"] = json!("/r/infer/i");
+    });
+    let mut h = intent();
+    h.role = Role::Harness;
+    let f = facts();
+    refused_with(field, &h, &f, |v| {
+        let m = mount_mut(v, "/run/sallyport");
+        m["type"] = json!("tmpfs");
+        m["source"] = json!("tmpfs");
+    });
+    let has = |i: &Intent| {
+        super::mounts::destinations(i)
+            .iter()
+            .any(|d| d == "/run/sallyport")
+    };
+    assert!(has(&inf));
+    let mut none = inf;
+    none.sockets_tmpfs = false;
+    assert!(!has(&none));
 }
 
 /// The mount-link probe walks exactly the destinations the verifier holds the config to: podman's

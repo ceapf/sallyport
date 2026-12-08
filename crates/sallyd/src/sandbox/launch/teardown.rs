@@ -286,8 +286,8 @@ impl Launcher {
             p.container = None;
         }
         while let Some(d) = p.dirs.first() {
-            // Only what this role's launch can create (`sessions/<id>` or `infer/<id>` under
-            // either root).
+            // Only what this role's launch can create (`sessions/<id>` under either root, or
+            // `infer/<id>` under the data root).
             if !p.owned.contains(d) {
                 return Err(LaunchError::Internal(format!(
                     "refusing to remove {}",

@@ -53,9 +53,7 @@ use crate::sandbox::mount_probe::{
 use crate::sandbox::oci::intent::Built;
 use crate::sandbox::oci::mounts::destinations;
 use crate::sandbox::scan::LaunchScan;
-use crate::sandbox::types::{
-    CheckedRuntime, CommonArgs, ImageRef, InstancePaths, ModelLease, Role, SessionPaths,
-};
+use crate::sandbox::types::{CheckedRuntime, CommonArgs, ImageRef, ModelLease, Role, SessionPaths};
 use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
 
 /// What a launch pinned: re-checked on the host after `podman create`, and every bind pin
@@ -221,11 +219,11 @@ impl RoleRunning {
 }
 
 /// A launch of any role (an enum over the roles, not a trait). An inference
-/// launch carries its instance's directories, which the launcher derives.
+/// launch carries its instance's profiles directory, which the launcher derives.
 pub(super) enum Request {
     Workspace(WorkspaceRequest),
     Harness(HarnessRequest),
-    Inference(InferenceRequest, InstancePaths),
+    Inference(InferenceRequest, PathBuf),
 }
 
 /// What a role's preparation hands on to its handle.
@@ -236,7 +234,7 @@ pub(super) enum Extra {
         plan: WatchPlan,
         paths: SessionPaths,
     },
-    /// A harness (no directories of its own) or an inference instance (its two directories).
+    /// A harness (no directories of its own) or an inference instance (its profiles directory).
     Role { dirs: Vec<PathBuf> },
 }
 
@@ -289,7 +287,7 @@ impl Request {
         match self {
             Self::Workspace(r) => Subject::Session(r.paths.id().clone()),
             Self::Harness(r) => Subject::Session(r.paths.id().clone()),
-            Self::Inference(_, p) => Subject::Instance(p.id().clone()),
+            Self::Inference(r, _) => Subject::Instance(r.instance.clone()),
         }
     }
 
@@ -315,7 +313,7 @@ impl Request {
             Self::Workspace(r) => r.paths.created_dirs(),
             // The session's directories are the workspace's: never removed here.
             Self::Harness(_) => Vec::new(),
-            Self::Inference(_, p) => p.created_dirs(),
+            Self::Inference(_, p) => vec![p.clone()],
         }
     }
 }
