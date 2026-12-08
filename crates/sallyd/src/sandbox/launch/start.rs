@@ -627,10 +627,9 @@ impl Launcher {
         );
         match self.start_prepared(prepared, progress).await {
             Ok(started) => {
-                // The model's lease leaves the launch's progress only for the handle.
-                let lease = progress.lease.take();
                 let launched = finish(extra, started, name, subject, level, role, self).await?;
-                Ok(launched.holding(lease))
+                // The model's lease leaves the launch's progress only for the built handle.
+                Ok(launched.holding(progress.lease.take()))
             }
             Err(e) => {
                 extra.shut_down().await;

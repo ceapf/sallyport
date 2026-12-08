@@ -301,3 +301,37 @@ fn remove_refuses_a_model_in_use_until_its_last_hand_off_is_dropped() {
     assert!(!blob_of(&root, &a).exists());
     assert_eq!(lib.remove(b.digest(), allow).unwrap(), b);
 }
+
+/// A later hand-off of a model shares the live loan: with the later one dropped first, the
+/// earlier one still holds the model.
+#[test]
+fn a_later_hand_off_shares_the_live_loan() {
+    let root = TmpRoot::new("handoff-share");
+    let (mut lib, entry) = with(&root, &gguf("a"));
+    let earlier = lib.hand_off(entry.digest(), None).unwrap();
+    let later = lib.hand_off(entry.digest(), None).unwrap();
+    drop(later);
+    let e = lib.remove(entry.digest(), allow).unwrap_err();
+    assert!(matches!(&e, LibraryError::InUse(_)), "{e:?}");
+    drop(earlier);
+    assert_eq!(lib.remove(entry.digest(), allow).unwrap(), entry);
+}
+
+/// Loans no hand-off holds are dropped at the next begin; a live one is kept.
+#[test]
+fn dead_loans_are_dropped_at_the_next_begin() {
+    let root = TmpRoot::new("handoff-prune");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let a = lib
+        .import_file(&root.source("a.gguf", &gguf("a")), None, allow)
+        .unwrap();
+    let b = lib
+        .import_file(&root.source("b.gguf", &gguf("b")), None, allow)
+        .unwrap();
+    drop(lib.hand_off(a.digest(), None).unwrap());
+    let held = lib.hand_off(b.digest(), None).unwrap();
+    assert_eq!(lib.loans.keys().collect::<Vec<_>>(), [b.digest()]);
+    let _again = lib.hand_off(a.digest(), None).unwrap();
+    assert_eq!(lib.loans.len(), 2);
+    drop(held);
+}

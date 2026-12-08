@@ -342,6 +342,8 @@ impl Launcher {
                         .await;
                 }
                 NextTry::Abandoned => {
+                    // A container may be left with the model bound in: the model stays in use.
+                    self.keep_lease(p.lease.take());
                     return self.abandon(&held, &p, tries.attempts(), &last).await;
                 }
             };
