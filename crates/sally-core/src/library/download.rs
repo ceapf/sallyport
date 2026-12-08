@@ -52,7 +52,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 
 use rustix::fd::OwnedFd;
@@ -213,15 +213,19 @@ impl Download {
     /// Step 3 of verify, after the digest matched: magic, parse, sync. Returns the format.
     fn check_matched(&self) -> Result<Format, LibraryError> {
         // A file shorter than the magic is read whole and refused for its magic, as at import,
-        // never as a failed read.
+        // never as a failed read. The buffer is the magic's length, so the read never takes more
+        // whatever the size says.
+        let mut buf = [0_u8; MAGIC_LEN];
         let len = usize::try_from(self.size).map_or(MAGIC_LEN, |s| s.min(MAGIC_LEN));
-        let mut head = vec![0_u8; len];
+        let head = buf
+            .get_mut(..len)
+            .ok_or_else(|| LibraryError::io("read the download", ErrorKind::InvalidInput))?;
         self.file
-            .read_exact_at(&mut head, 0)
+            .read_exact_at(head, 0)
             .map_err(|e| LibraryError::io("read the download", e))?;
         // The name passed the same check when the download began; the candidate is single-use.
         let format =
-            detect::by_name(OsStr::new(self.source_name.as_raw_str()))?.check_magic(&head)?;
+            detect::by_name(OsStr::new(self.source_name.as_raw_str()))?.check_magic(head)?;
         (&self.file)
             .seek(SeekFrom::Start(0))
             .map_err(|e| LibraryError::io("rewind the download", e))?;
