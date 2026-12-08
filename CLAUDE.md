@@ -101,7 +101,7 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   hermetic}.rs`,
   `sandbox/launch/{error,parts}.rs`,
   `sandbox/oci/{mod,config,facts,intent,linux,mounts,process,seccomp}.rs`,
-  `daemon/{mod,crash,startup,stale,install,bundled}.rs`,
+  `daemon/{mod,crash,startup,stale,install,bundled,library}.rs`,
   `oplog.rs`, `hf/{mod,error,conn,wire}.rs` (tests hermetic: a mock Hub behind the dialer seam),
   `session/{lookup,types,exit,secrets,accepted}.rs`, `egress/{addr,authority,head,policy,server,
   hostaddrs,tunnel,net,ca,roots,rewrite,intercept,intercept_parts,intercept_tls,intercept_report,
