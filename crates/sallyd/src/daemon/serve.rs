@@ -479,8 +479,8 @@ async fn serve(
         .map_err(io("removing stale sockets"))?;
     // The model library: opened and swept before anything can import or pull (#211).
     let library = super::library::start(dirs.state(), disk_floor, Arc::clone(&audit), log).await?;
-    // TODO(#209): the models.* control methods take this library.
-    let _library = Arc::new(std::sync::Mutex::new(library));
+    // The models.* control methods use it.
+    let library = Arc::new(std::sync::Mutex::new(library));
     // The one approver: every session's desk tells it, control watchers hear it.
     let hub = Arc::new(Hub::default());
     let registry = Registry::new(RegistryParts {
@@ -508,6 +508,7 @@ async fn serve(
         // from the store `sally secrets` writes and the egress reads values from.
         secrets: Arc::new(dirs.paths.secrets_file()),
         crash: crash.clone(),
+        library,
     }))
     .listen(bind_control(lock)?, ids.uid, crash.clone());
     log.info(LOG, "serving", &[("socket", CONTROL_SOCK)]);

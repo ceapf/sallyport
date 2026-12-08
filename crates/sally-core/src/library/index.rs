@@ -236,9 +236,7 @@ pub(super) fn schema_ok(rows: &[SchemaRow]) -> bool {
 
 /// The format's name in the index.
 const fn format_name(format: Format) -> &'static str {
-    match format {
-        Format::Gguf => "gguf",
-    }
+    format.name()
 }
 
 fn read_row(r: &Row<'_>) -> rusqlite::Result<Raw> {

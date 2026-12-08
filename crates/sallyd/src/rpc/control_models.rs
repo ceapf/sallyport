@@ -1,0 +1,288 @@
+//! The library's control methods: `models.import`, `models.list`, `models.inspect` and
+//! `models.remove`. The library runs on a blocking thread, under its lock.
+//!
+//! Every change is its entry first (SI-4): the library asks its gate, which appends
+//! `model.import` or `model.remove`, before the blob is linked and the row inserted, or before
+//! the row is deleted. An entry that cannot be written changes nothing: no reply, the
+//! connection closes (as for any unwritten entry). Every refusal is a `model.refuse` naming its
+//! reason, and the digest when it is known. The row is the point of no return: once it is
+//! written the import stands, so no `model.refuse` follows a row.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use sally_core::audit::Actor;
+use sally_core::library::{Entry, Inspected, Library, LibraryError};
+use sally_core::model::hash::Digest;
+use sally_core::text::escape_capped;
+use sally_proto::{DigestParams, ImportParams, Inspection, Model, ModelTemplate, Models, method};
+use serde_json::{Map, Value, json};
+
+use super::control::Control;
+use super::control_methods::{DETAIL_CHARS, Done, NotAdmitted, SessionSet, refusal, value};
+use super::record::Recorder;
+use crate::approvals::Client;
+use crate::approvals::queue::who;
+use crate::hf::SharedLibrary;
+
+/// The audit event of an import, written before the blob is linked and the row inserted.
+pub const IMPORT_EVENT: &str = "model.import";
+/// The audit event of a remove, written before the row is deleted.
+pub const REMOVE_EVENT: &str = "model.remove";
+/// The audit event of every refused library call.
+pub const REFUSE_EVENT: &str = "model.refuse";
+/// The reason of a library that could not be reached (its lock poisoned by a panic, or its
+/// blocking thread lost).
+pub const UNAVAILABLE: &str = "library_unavailable";
+
+/// `models.import`, admitted: an absolute host path, only ever read, and the SHA-256 it must
+/// have when the client gave one.
+#[derive(Debug)]
+pub struct ImportCall {
+    /// The file to import.
+    pub path: PathBuf,
+    /// The digest it must have.
+    pub expected: Option<Digest>,
+}
+
+impl ImportCall {
+    /// The call for `p`.
+    ///
+    /// # Errors
+    /// [`NotAdmitted::InvalidParams`] for a relative path, or a digest that is not 64 lowercase
+    /// hex digits.
+    pub fn admit(p: ImportParams) -> Result<Self, NotAdmitted> {
+        let path = PathBuf::from(p.path);
+        if !path.is_absolute() {
+            return Err(NotAdmitted::InvalidParams);
+        }
+        let expected = match p.sha256.as_deref() {
+            Some(hex) => Some(Digest::parse(hex).map_err(|_| NotAdmitted::InvalidParams)?),
+            None => None,
+        };
+        Ok(Self { path, expected })
+    }
+
+    /// What `rpc.request` records: the path, escaped and capped, and the digest asked for.
+    pub(crate) fn request_args(&self, m: &mut Map<String, Value>) {
+        let path = escape_capped(self.path.as_os_str().as_encoded_bytes(), DETAIL_CHARS);
+        m.insert("path".into(), Value::from(path));
+        if let Some(d) = &self.expected {
+            m.insert("sha256".into(), Value::from(d.as_hex()));
+        }
+    }
+}
+
+/// The digest `p` names.
+///
+/// # Errors
+/// [`NotAdmitted::InvalidParams`] unless it is 64 lowercase hex digits.
+pub fn digest_of(p: DigestParams) -> Result<Digest, NotAdmitted> {
+    Digest::parse(&p.digest).map_err(|_| NotAdmitted::InvalidParams)
+}
+
+/// A library row as the wire carries it: the source name escaped.
+fn model(e: &Entry) -> Model {
+    Model {
+        digest: e.digest().as_hex().to_owned(),
+        size: e.size(),
+        format: e.format().name().to_owned(),
+        source_name: e.source_name().to_string(),
+        imported_at: e.imported_at().to_string(),
+    }
+}
+
+/// An inspected model as the wire carries it: every template, whole, with its digest.
+fn inspection(i: &Inspected) -> Inspection {
+    Inspection {
+        model: model(i.entry()),
+        templates: i
+            .templates()
+            .iter()
+            .map(|t| ModelTemplate {
+                key: t.key().to_owned(),
+                text: t.text().to_owned(),
+                sha256: t.digest().as_hex().to_owned(),
+            })
+            .collect(),
+        templates_sha256: i.templates_digest().as_hex().to_owned(),
+    }
+}
+
+/// A change's entry args: the row it adds or removes, and the client that asked.
+fn change_args(e: &Entry, client: Client) -> Value {
+    json!({
+        "digest": e.digest().as_hex(),
+        "size": e.size(),
+        "format": e.format().name(),
+        "source_name": e.source_name().to_string(),
+        "client": who(client),
+    })
+}
+
+/// The gate of a change: appends `event` for the entry, on the runtime `rt`, from the library's
+/// blocking thread; `false` (nothing changes) when it could not be written.
+fn gate(
+    rec: Recorder,
+    rt: tokio::runtime::Handle,
+    event: &'static str,
+    client: Client,
+) -> impl FnOnce(&Entry) -> bool {
+    move |e: &Entry| {
+        let entry = rec
+            .entry(Actor::User, event, None)
+            .args(change_args(e, client));
+        rt.block_on(rec.append(entry))
+    }
+}
+
+/// Why a library call did not answer.
+enum Failed {
+    /// The library's refusal or error.
+    Library(LibraryError),
+    /// The library could not be reached.
+    Unavailable,
+}
+
+impl Failed {
+    /// The reason a client and the entry are given.
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Library(e) => e.code(),
+            Self::Unavailable => UNAVAILABLE,
+        }
+    }
+
+    /// The digest the error names, if any.
+    fn digest(&self) -> Option<&Digest> {
+        match self {
+            Self::Library(
+                LibraryError::HashMismatch { actual: d, .. }
+                | LibraryError::NotFound(d)
+                | LibraryError::NotRecorded(d)
+                | LibraryError::BlobMismatch(d),
+            ) => Some(d),
+            Self::Library(_) | Self::Unavailable => None,
+        }
+    }
+
+    /// The detail a client is told: the error's text, escaped and capped.
+    fn detail(&self) -> String {
+        match self {
+            Self::Library(e) => escape_capped(e.to_string().as_bytes(), DETAIL_CHARS),
+            Self::Unavailable => "the model library could not be reached".to_owned(),
+        }
+    }
+}
+
+/// Runs `f` on the library, on a blocking thread, under its lock.
+async fn on_library<T: Send + 'static>(
+    lib: &SharedLibrary,
+    f: impl FnOnce(&mut Library) -> Result<T, LibraryError> + Send + 'static,
+) -> Result<T, Failed> {
+    let lib = Arc::clone(lib);
+    tokio::task::spawn_blocking(move || {
+        let mut guard = lib.lock().map_err(|_| Failed::Unavailable)?;
+        f(&mut guard).map_err(Failed::Library)
+    })
+    .await
+    .map_err(|_| Failed::Unavailable)?
+}
+
+impl<S: SessionSet> Control<S> {
+    /// `models.list`: every row, in digest order.
+    pub(crate) async fn models_list(&self, client: Client) -> Done {
+        match on_library(&self.p.library, |l| l.list()).await {
+            Ok(rows) => Done::Ok(value(&Models {
+                models: rows.iter().map(model).collect(),
+            })),
+            Err(f) => {
+                self.model_refused(method::MODELS_LIST, None, &f, client)
+                    .await
+            }
+        }
+    }
+
+    /// `models.inspect`: the row, its blob checked and parsed again, and every template.
+    pub(crate) async fn models_inspect(&self, digest: Digest, client: Client) -> Done {
+        let d = digest.clone();
+        match on_library(&self.p.library, move |l| Ok(inspection(&l.inspect(&d)?))).await {
+            Ok(i) => Done::Ok(value(&i)),
+            Err(f) => {
+                let method = method::MODELS_INSPECT;
+                self.model_refused(method, Some(&digest), &f, client).await
+            }
+        }
+    }
+
+    /// `models.import`: the file through the library's whole chain, `model.import` before the
+    /// blob and the row.
+    pub(crate) async fn models_import(&self, call: ImportCall, client: Client) -> Done {
+        let gate = gate(
+            self.p.record.clone(),
+            tokio::runtime::Handle::current(),
+            IMPORT_EVENT,
+            client,
+        );
+        let res = on_library(&self.p.library, move |l| {
+            l.import_file(&call.path, call.expected.as_ref(), gate)
+        })
+        .await;
+        match res {
+            Ok(entry) => Done::Ok(value(&model(&entry))),
+            Err(Failed::Library(LibraryError::NotRecorded(_))) => Done::Close,
+            Err(f) => {
+                let digest = f.digest().cloned();
+                let method = method::MODELS_IMPORT;
+                self.model_refused(method, digest.as_ref(), &f, client)
+                    .await
+            }
+        }
+    }
+
+    /// `models.remove`: `model.remove` before the row is deleted; the blob goes after it. The
+    /// answer is the row removed.
+    pub(crate) async fn models_remove(&self, digest: Digest, client: Client) -> Done {
+        let gate = gate(
+            self.p.record.clone(),
+            tokio::runtime::Handle::current(),
+            REMOVE_EVENT,
+            client,
+        );
+        let d = digest.clone();
+        let res = on_library(&self.p.library, move |l| {
+            let mut removed = None;
+            l.remove(&d, |e: &Entry| {
+                removed = Some(e.clone());
+                gate(e)
+            })?;
+            removed.ok_or(LibraryError::NotFound(d))
+        })
+        .await;
+        match res {
+            Ok(entry) => Done::Ok(value(&model(&entry))),
+            Err(Failed::Library(LibraryError::NotRecorded(_))) => Done::Close,
+            Err(f) => {
+                let method = method::MODELS_REMOVE;
+                self.model_refused(method, Some(&digest), &f, client).await
+            }
+        }
+    }
+
+    /// A refused library call: `model.refuse` with its reason and digest, then the refusal.
+    async fn model_refused(
+        &self,
+        method: &str,
+        digest: Option<&Digest>,
+        f: &Failed,
+        client: Client,
+    ) -> Done {
+        let reason = f.reason();
+        let args = json!({
+            "method": method, "reason": reason, "digest": digest.map(Digest::as_hex),
+            "client": who(client),
+        });
+        let data = refusal(reason, Some(f.detail()), Vec::new());
+        self.refuse(Actor::Sallyd, REFUSE_EVENT, args, data).await
+    }
+}

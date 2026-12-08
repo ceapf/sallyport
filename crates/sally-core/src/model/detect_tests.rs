@@ -33,6 +33,12 @@ fn a_gguf_name_with_the_magic_is_gguf() {
     );
 }
 
+/// The format's name is the index's and the wire's: stable.
+#[test]
+fn the_format_name_is_stable() {
+    assert_eq!(Format::Gguf.name(), "gguf");
+}
+
 #[test]
 fn every_other_name_is_refused_before_any_bytes() {
     let refused = [

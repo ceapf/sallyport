@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use sally_core::audit::{Actor, NewEntry};
 use sally_core::manifest::{Validated, load};
+use sally_core::model::hash::Digest;
 use sally_core::secrets::StoreNames;
 use sally_core::text::escape_capped;
 use sally_proto::ModelKind;
@@ -25,6 +26,8 @@ use serde_json::{Map, Value, json};
 use super::attach::{self, Asked, ConnState};
 pub use super::attach::{AttachCall, InputCall};
 use super::control::{Conn, Control};
+pub use super::control_models::ImportCall;
+use super::control_models::digest_of;
 pub use super::control_wire::REFUSAL_STYLE;
 use super::control_wire::decision;
 pub(crate) use super::control_wire::{
@@ -112,6 +115,14 @@ pub enum Call {
     Decide(DecideParams),
     /// `approvals.watch`.
     Watch,
+    /// `models.import` ([`ImportCall::admit`]).
+    ModelsImport(ImportCall),
+    /// `models.list`.
+    ModelsList,
+    /// `models.inspect`, its digest already parsed.
+    ModelsInspect(Digest),
+    /// `models.remove`, its digest already parsed.
+    ModelsRemove(Digest),
 }
 
 /// Why a request was not admitted (`rpc.deny`).
@@ -141,6 +152,10 @@ impl Call {
             method::APPROVALS_LIST => params_of::<NoParams>(params).map(|_| Self::Approvals),
             method::APPROVALS_DECIDE => Ok(Self::Decide(params_of(params)?)),
             method::APPROVALS_WATCH => params_of::<NoParams>(params).map(|_| Self::Watch),
+            method::MODELS_IMPORT => ImportCall::admit(params_of(params)?).map(Self::ModelsImport),
+            method::MODELS_LIST => params_of::<NoParams>(params).map(|_| Self::ModelsList),
+            method::MODELS_INSPECT => digest_of(params_of(params)?).map(Self::ModelsInspect),
+            method::MODELS_REMOVE => digest_of(params_of(params)?).map(Self::ModelsRemove),
             _ => Err(NotAdmitted::MethodNotFound),
         }
     }
@@ -159,6 +174,10 @@ impl Call {
             Self::Approvals => method::APPROVALS_LIST,
             Self::Decide(_) => method::APPROVALS_DECIDE,
             Self::Watch => method::APPROVALS_WATCH,
+            Self::ModelsImport(_) => method::MODELS_IMPORT,
+            Self::ModelsList => method::MODELS_LIST,
+            Self::ModelsInspect(_) => method::MODELS_INSPECT,
+            Self::ModelsRemove(_) => method::MODELS_REMOVE,
         }
     }
 
@@ -168,14 +187,20 @@ impl Call {
     /// methods are entries too, with no rate.
     pub(crate) fn rated(&self, watching: bool) -> bool {
         match self {
-            Self::List | Self::Changes(_) | Self::Approvals => true,
+            Self::List
+            | Self::Changes(_)
+            | Self::Approvals
+            | Self::ModelsList
+            | Self::ModelsInspect(_) => true,
             Self::Watch => watching,
             Self::Create(_)
             | Self::Stop(_)
             | Self::Decide(_)
             | Self::Drive(_)
             | Self::Attach(_)
-            | Self::Input(_) => false,
+            | Self::Input(_)
+            | Self::ModelsImport(_)
+            | Self::ModelsRemove(_) => false,
         }
     }
 
@@ -191,7 +216,11 @@ impl Call {
             | Self::Drive(_)
             | Self::Approvals
             | Self::Decide(_)
-            | Self::Watch => Asked::Other,
+            | Self::Watch
+            | Self::ModelsImport(_)
+            | Self::ModelsList
+            | Self::ModelsInspect(_)
+            | Self::ModelsRemove(_) => Asked::Other,
         }
     }
 
@@ -201,7 +230,15 @@ impl Call {
             Self::Stop(id) | Self::Changes(id) | Self::Drive(id) => Some(id),
             Self::Attach(a) => Some(&a.id),
             Self::Input(i) => Some(&i.id),
-            Self::Create(_) | Self::List | Self::Approvals | Self::Decide(_) | Self::Watch => None,
+            Self::Create(_)
+            | Self::List
+            | Self::Approvals
+            | Self::Decide(_)
+            | Self::Watch
+            | Self::ModelsImport(_)
+            | Self::ModelsList
+            | Self::ModelsInspect(_)
+            | Self::ModelsRemove(_) => None,
         }
     }
 
@@ -242,7 +279,12 @@ impl Call {
                 m.insert("bytes".into(), Value::from(i.data.len()));
                 m.insert("eof".into(), Value::from(i.eof));
             }
-            Self::List | Self::Approvals | Self::Decide(_) | Self::Watch => {}
+            // The path, escaped and capped, and the digest asked for.
+            Self::ModelsImport(c) => c.request_args(&mut m),
+            Self::ModelsInspect(d) | Self::ModelsRemove(d) => {
+                m.insert("digest".into(), Value::from(d.as_hex()));
+            }
+            Self::List | Self::Approvals | Self::Decide(_) | Self::Watch | Self::ModelsList => {}
         }
         m
     }
@@ -311,11 +353,21 @@ impl<S: SessionSet> Control<S> {
                 }
                 Done::Ok(value(&self.prompts()))
             }
+            Call::ModelsImport(c) => self.models_import(c, conn.client).await,
+            Call::ModelsList => self.models_list(conn.client).await,
+            Call::ModelsInspect(d) => self.models_inspect(d, conn.client).await,
+            Call::ModelsRemove(d) => self.models_remove(d, conn.client).await,
         }
     }
 
     /// Writes a refusal entry, then refuses; `Close` if the entry failed.
-    async fn refuse(&self, actor: Actor, event: &str, args: Value, data: ErrorData) -> Done {
+    pub(super) async fn refuse(
+        &self,
+        actor: Actor,
+        event: &str,
+        args: Value,
+        data: ErrorData,
+    ) -> Done {
         let entry = self.refusal(actor, event).args(args);
         self.refused(entry, data).await
     }

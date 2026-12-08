@@ -385,7 +385,7 @@ async fn with_library<T: Send + 'static>(
 
 #[cfg(test)]
 #[path = "testkit.rs"]
-mod testkit;
+pub(crate) mod testkit;
 
 #[cfg(test)]
 #[path = "client_tests.rs"]

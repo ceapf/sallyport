@@ -23,6 +23,16 @@ pub enum Format {
     Gguf,
 }
 
+impl Format {
+    /// The format's name, as the library's index stores it and a client is shown it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Gguf => "gguf",
+        }
+    }
+}
+
 /// Why a file is not an accepted model format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

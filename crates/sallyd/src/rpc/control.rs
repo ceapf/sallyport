@@ -70,6 +70,8 @@ pub struct ControlParts<S> {
     /// The daemon's crash reporter: the stop of a session whose bound connection closed runs
     /// in a task of the daemon's.
     pub crash: CrashReporter,
+    /// The model library, opened and swept at start: the `models.*` methods use it.
+    pub library: crate::hf::SharedLibrary,
 }
 
 /// The control socket's server.

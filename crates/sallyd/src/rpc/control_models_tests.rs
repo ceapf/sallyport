@@ -1,0 +1,231 @@
+//! The library's control methods: `models.import`, `models.list`, `models.inspect`,
+//! `models.remove`. Each change is its entry first (`model.import`, `model.remove`); an entry
+//! that cannot be written changes nothing and closes the connection; every refusal is a
+//! `model.refuse` with its reason, and none follows a row.
+
+use std::sync::atomic::Ordering::SeqCst;
+
+use super::*;
+use crate::hf::testkit::{gguf, sha};
+
+/// Writes `bytes` to `<scratch>/src/<name>` and returns its absolute path as text.
+fn source(f: &Fx, name: &str, bytes: &[u8]) -> String {
+    let dir = f.scratch.0.join("src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::canonicalize(path)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn blobs(f: &Fx) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(f.scratch.0.join("state/library/blobs/sha256"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    out.sort();
+    out
+}
+
+fn quarantine(f: &Fx) -> usize {
+    std::fs::read_dir(f.scratch.0.join("state/library/quarantine"))
+        .unwrap()
+        .count()
+}
+
+/// A valid file imports: the reply is its row, the log is the request then `model.import`
+/// naming the digest, and list answers the row.
+#[tokio::test]
+async fn an_import_is_its_entry_then_the_row_list_answers() {
+    let f = fx("models-import");
+    let bytes = gguf("import");
+    let path = source(&f, "m.gguf", &bytes);
+    let mut w = f.connect();
+    let r = w.call("models.import", json!({ "path": path })).await;
+    let hex = sha(&bytes).as_hex().to_owned();
+    assert_eq!(r["result"]["digest"], json!(hex), "{r}");
+    assert_eq!(r["result"]["size"], json!(bytes.len()));
+    assert_eq!(r["result"]["format"], json!("gguf"));
+    assert_eq!(r["result"]["source_name"], json!("m.gguf"));
+    assert_eq!(f.events(), ["rpc.request", "model.import"]);
+    let entry = f.sink.last("model.import");
+    assert_eq!(entry["digest"], json!(hex));
+    assert_eq!(entry["source_name"], json!("m.gguf"));
+    assert_eq!(entry["client"], client());
+    let req = f.sink.last("rpc.request");
+    assert_eq!(req["path"], json!(path));
+    let list = w.call("models.list", json!({})).await;
+    assert_eq!(list["result"]["models"], json!([r["result"]]));
+    assert_eq!(blobs(&f), [hex]);
+}
+
+/// With the audit sink refusing appends after the request entry, an import leaves no row, no
+/// blob and no quarantine entry, and the connection closes with no reply.
+#[tokio::test]
+async fn an_import_whose_entry_fails_stores_nothing() {
+    let f = fx("models-import-fail");
+    let path = source(&f, "m.gguf", &gguf("import-fail"));
+    f.sink.fail_from.store(1, SeqCst);
+    let mut w = f.connect();
+    w.send("models.import", json!({ "path": path })).await;
+    w.ended().await;
+    assert_eq!(f.events(), ["rpc.request"]);
+    assert!(blobs(&f).is_empty());
+    assert_eq!(quarantine(&f), 0);
+    assert!(
+        f.control
+            .p
+            .library
+            .lock()
+            .unwrap()
+            .list()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A refused import is `model.refuse` with the library's reason and no row: a pickle by name,
+/// a wrong expected digest (naming the digest it has). The control, a valid file through the
+/// same call, imported first.
+#[tokio::test]
+async fn a_refused_import_is_a_model_refuse_with_its_reason() {
+    let f = fx("models-import-refuse");
+    let mut w = f.connect();
+    let good = gguf("refuse-control");
+    let ok = w
+        .call(
+            "models.import",
+            json!({ "path": source(&f, "ok.gguf", &good) }),
+        )
+        .await;
+    assert!(ok.get("result").is_some(), "{ok}");
+    let pickle = source(&f, "m.bin", b"\x80\x02}q\x00.");
+    let r = w.call("models.import", json!({ "path": pickle })).await;
+    assert_eq!(reason(&r), "format_not_allowed");
+    let refuse = f.sink.last("model.refuse");
+    assert_eq!(refuse["reason"], json!("format_not_allowed"));
+    assert_eq!(refuse["method"], json!("models.import"));
+    assert_eq!(refuse["digest"], Value::Null);
+    let other = gguf("refuse-other");
+    let want = sha(b"not these bytes").as_hex().to_owned();
+    let p = source(&f, "other.gguf", &other);
+    let r = w
+        .call("models.import", json!({ "path": p, "sha256": want }))
+        .await;
+    assert_eq!(reason(&r), "hash_mismatch");
+    let refuse = f.sink.last("model.refuse");
+    assert_eq!(refuse["digest"], json!(sha(&other).as_hex()));
+    assert_eq!(blobs(&f), [sha(&good).as_hex().to_owned()]);
+    let rows = f.rows();
+    let refusals = rows.iter().filter(|r| r.event == "model.refuse").count();
+    assert_eq!(refusals, 2);
+    assert!(
+        rows.iter()
+            .filter(|r| r.event == "model.refuse")
+            .all(|r| r.decision.as_deref() == Some("refuse"))
+    );
+}
+
+/// A remove is `model.remove` then the row and the blob go; list no longer answers it.
+#[tokio::test]
+async fn a_remove_is_its_entry_then_the_row_and_blob_go() {
+    let f = fx("models-remove");
+    let bytes = gguf("remove");
+    let mut w = f.connect();
+    w.call(
+        "models.import",
+        json!({ "path": source(&f, "m.gguf", &bytes) }),
+    )
+    .await;
+    let hex = sha(&bytes).as_hex().to_owned();
+    let r = w.call("models.remove", json!({ "digest": hex })).await;
+    assert_eq!(r["result"]["digest"], json!(hex), "{r}");
+    assert_eq!(f.sink.last("model.remove")["digest"], json!(hex));
+    let list = w.call("models.list", json!({})).await;
+    assert_eq!(list["result"]["models"], json!([]));
+    assert!(blobs(&f).is_empty());
+}
+
+/// With the audit sink refusing appends after the request entry, a remove leaves the row and
+/// the blob, and the connection closes with no reply.
+#[tokio::test]
+async fn a_remove_whose_entry_fails_leaves_row_and_blob() {
+    let f = fx("models-remove-fail");
+    let bytes = gguf("remove-fail");
+    let mut w = f.connect();
+    w.call(
+        "models.import",
+        json!({ "path": source(&f, "m.gguf", &bytes) }),
+    )
+    .await;
+    let recorded = f.rows().len();
+    f.sink.fail_from.store(recorded + 1, SeqCst);
+    let hex = sha(&bytes).as_hex().to_owned();
+    w.send("models.remove", json!({ "digest": hex })).await;
+    w.ended().await;
+    assert_eq!(f.events().last().map(String::as_str), Some("rpc.request"));
+    assert_eq!(blobs(&f), [hex]);
+    assert_eq!(f.control.p.library.lock().unwrap().list().unwrap().len(), 1);
+}
+
+/// A digest the library does not list: inspect and remove are each `model.refuse`
+/// `not_found` naming it.
+#[tokio::test]
+async fn an_unknown_digest_is_refused_not_found() {
+    let f = fx("models-unknown");
+    let hex = sha(b"absent").as_hex().to_owned();
+    let mut w = f.connect();
+    for m in ["models.inspect", "models.remove"] {
+        let r = w.call(m, json!({ "digest": hex })).await;
+        assert_eq!(reason(&r), "not_found", "{m}");
+        let refuse = f.sink.last("model.refuse");
+        assert_eq!(refuse["method"], json!(m));
+        assert_eq!(refuse["digest"], json!(hex));
+    }
+    assert!(!f.events().iter().any(|e| e == "model.remove"));
+}
+
+/// Inspect answers the row, every template (none here) and their digest.
+#[tokio::test]
+async fn inspect_answers_the_row_and_its_templates() {
+    let f = fx("models-inspect");
+    let bytes = gguf("inspect");
+    let mut w = f.connect();
+    let imported = w
+        .call(
+            "models.import",
+            json!({ "path": source(&f, "m.gguf", &bytes) }),
+        )
+        .await;
+    let hex = sha(&bytes).as_hex().to_owned();
+    let r = w.call("models.inspect", json!({ "digest": hex })).await;
+    assert_eq!(r["result"]["model"], imported["result"], "{r}");
+    assert_eq!(r["result"]["templates"], json!([]));
+    assert_eq!(
+        r["result"]["templates_sha256"],
+        json!(sha(b"").as_hex()),
+        "no template: the digest of no input"
+    );
+}
+
+/// A digest that is not 64 lowercase hex digits, a relative path, or an unknown field is
+/// invalid params: the library is never asked.
+#[tokio::test]
+async fn library_params_are_checked_before_the_library() {
+    let f = fx("models-params");
+    let mut w = f.connect();
+    for (m, p) in [
+        ("models.inspect", json!({ "digest": "A".repeat(64) })),
+        ("models.remove", json!({ "digest": "ab" })),
+        ("models.import", json!({ "path": "m.gguf" })),
+        ("models.import", json!({ "path": "/m.gguf", "sha256": "x" })),
+        ("models.list", json!({ "x": 1 })),
+    ] {
+        let r = w.call(m, p).await;
+        assert_eq!(r["error"]["code"], json!(-32602), "{m}: {r}");
+    }
+    assert!(!f.events().iter().any(|e| e.starts_with("model.")));
+}
