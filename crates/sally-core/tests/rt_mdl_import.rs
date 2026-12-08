@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use build::Gguf;
 use sally_core::library::{Entry, Library, LibraryError};
 use sally_core::model::detect::DetectError;
+// unused_imports: these names are here for `build` (it names the parser's items through
+// `super`), and this file itself uses only some of them.
 #[allow(unused_imports)]
 use sally_core::model::gguf::{
     GgmlType, GgufError, GgufHeader, MAX_ARRAY_LEN, MAX_HEADER_BYTES, TEMPLATE_KEY, Value,
@@ -96,7 +98,9 @@ fn refused(root: &Scratch, name: &str, code: &str, readable: bool) -> LibraryErr
 }
 
 /// RT-MDL-01: a pickle named `.bin` or `.pt` is refused `format_not_allowed` by its name alone:
-/// the source, unreadable here, is never opened (an opened one would be refused as I/O).
+/// the source, unreadable here, is never opened (an opened one would be refused as I/O). That
+/// proof holds for a user other than root only: root opens a mode 0000 file, and the name check
+/// is then shown by the code alone.
 #[test]
 fn rt_mdl_01_a_pickle_by_name_is_refused_before_it_is_opened() {
     let root = Scratch::new("01");

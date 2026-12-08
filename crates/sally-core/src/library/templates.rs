@@ -49,6 +49,8 @@ pub(super) fn of(header: &GgufHeader) -> Vec<Template<'_>> {
                 text: text.as_str(),
                 digest: sha(text.as_str().as_bytes()),
             }),
+            // Not reached: the parser refuses a template key whose value is not a string (by its
+            // type id, before any value byte), so no header holds one.
             _ => None,
         })
         .collect();
@@ -63,6 +65,8 @@ pub(super) fn digest(templates: &[Template<'_>]) -> Digest {
     let mut h = Hasher::default();
     for t in templates {
         for part in [t.key.as_bytes(), t.text.as_bytes()] {
+            // A length always fits (the parser bounds keys and strings far below u64::MAX); the
+            // fallback only spares a cast.
             h.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
             h.update(part);
         }
