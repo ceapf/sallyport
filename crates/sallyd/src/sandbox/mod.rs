@@ -61,8 +61,8 @@ pub use profiles::profile;
 pub use scan::{GitScan, LaunchScan, Pin, PinKind, ScanError, ScanLimits, scan_mounts};
 pub use types::{
     ArgvError, CheckedRuntime, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec,
-    Installation, InstancePaths, OverlayDirs, Role, SessionId, SessionPaths, UserIds,
-    VerifiedModel,
+    Installation, InstancePaths, ModelBind, ModelLease, OverlayDirs, Role, SessionId, SessionPaths,
+    UserIds, VerifiedModel,
 };
 /// For the backstop relation test in `session/supervise.rs` (#92).
 #[cfg(test)]

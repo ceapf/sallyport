@@ -88,6 +88,12 @@ impl Launcher {
             built,
             recheck: Recheck::Pins(vec![pin]),
         };
-        Ok((prepared, Extra::Role { dirs: Vec::new() }))
+        Ok((
+            prepared,
+            Extra::Role {
+                dirs: Vec::new(),
+                lease: None,
+            },
+        ))
     }
 }

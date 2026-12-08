@@ -493,10 +493,18 @@ refusal audits the real role.
 - **CPU inference**: `gpu-unsupported` first (#116). An instance is not a session: its entries
   carry `instance` in their args and no session. The launcher derives and creates
   `$XDG_RUNTIME_DIR/sallyport/infer/<id>` (the socket directory) and `<data>/infer/<id>/profiles`,
-  fresh and 0700: an id in use is refused before anything is created. The model blob (its
-  import identity) and the socket directory are pinned, re-checked and compared like the
-  harness's. `stop_role` audits `sandbox.stop {role, instance}` and removes the container and
-  both directories. The orphan sweeps do not cover an inference container (`sp-infer-<id>`) or
+  fresh and 0700: an id in use is refused before anything is created. The model comes only
+  from the library's hand-off (`Library::hand_off`, the one constructor of `VerifiedModel`):
+  the row, the blob opened once without following a link, then on that descriptor type, owner,
+  mode, a link count of one (`blob_linked` otherwise), the SHA-256 of every byte against the
+  name, the header parsed again under today's rules and, when the caller gives it, the
+  templates digest; the pin is that descriptor's identity. A request consumes its model, so
+  every load has a hand-off of its own. The launch writes `infer.load {digest, templates, size,
+  format}` before anything else of it, then pins the blob and the socket directory, re-checks
+  and compares them like the harness's. The instance holds the model's lease until its
+  container is confirmed gone, and `models.remove` is refused `model_in_use` meanwhile.
+  `stop_role` audits `sandbox.stop {role, instance}` and removes the container and both
+  directories. The orphan sweeps do not cover an inference container (`sp-infer-<id>`) or
   its probe (`sp-probe-infer-<id>`) yet (#134).
 - The disk watchdog and the cgroup event observer stay workspace-only (#132).
 

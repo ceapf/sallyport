@@ -162,7 +162,7 @@ MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manife
                      model/gguf/meta.rs model/gguf/tensors.rs model/gguf/keys.rs \
                      library/mod.rs library/error.rs library/dirs.rs library/index.rs \
                      library/quarantine.rs library/import.rs library/blob.rs library/name.rs \
-                     library/download.rs library/templates.rs library/sweep.rs \
+                     library/download.rs library/templates.rs library/sweep.rs library/handoff.rs \
                      hf/mod.rs hf/error.rs hf/names.rs hf/list.rs hf/plan.rs hf/head.rs)
 MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs types.rs profiles.rs \
                        overlap.rs scan.rs images.rs changes.rs cgroup.rs dirs.rs podman.rs binaries.rs \

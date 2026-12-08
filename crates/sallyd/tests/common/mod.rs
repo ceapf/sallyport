@@ -13,6 +13,7 @@ pub mod egress;
 pub mod forms;
 pub mod intercept;
 pub mod locks;
+pub mod model;
 pub mod search;
 pub mod steps;
 pub mod tools;

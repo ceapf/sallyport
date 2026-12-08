@@ -6,15 +6,14 @@
 //! The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sally_core::manifest::Cpus;
 use sallyd::sandbox::oci::intent::Built;
 use sallyd::sandbox::{
-    ImageRef, InferenceSpec, LaunchError, ScanLimits, SessionDirs, SessionId, VerifiedModel,
-    harness_build, inference_build, scan_mounts, workspace_build,
+    ImageRef, InferenceSpec, LaunchError, ScanLimits, SessionDirs, SessionId, harness_build,
+    inference_build, scan_mounts, workspace_build,
 };
 
 mod common;
@@ -113,17 +112,12 @@ fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
         let (dir, _cleanup) = scratch("infer");
         let paths = x.paths("i-oci");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        let digest = "a".repeat(64);
-        let blob = dir.join("blobs/sha256").join(&digest);
-        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
-        std::fs::write(&blob, b"GGUF").unwrap();
-        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o444)).unwrap();
         let socket_dir = dir.join("sock");
         std::fs::create_dir_all(&socket_dir).unwrap();
         let spec = InferenceSpec {
             instance: SessionId::parse(&format!("{}-i", x.scope)).unwrap(),
             socket_dir,
-            model: VerifiedModel::pin(&dir.join("blobs"), &digest).unwrap(),
+            model: common::model::handed(&dir.join("data"), "oci").bind(),
             image: test_image(),
             gpu: false,
             gpu_layers: 0,
@@ -676,7 +670,7 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
         let spec = InferenceSpec {
             instance: SessionId::parse(&format!("{}-md-i-c", x.scope)).unwrap(),
             socket_dir,
-            model: x.model(),
+            model: x.model().bind(),
             image: image.clone(),
             gpu: false,
             gpu_layers: 0,
