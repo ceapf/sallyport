@@ -54,7 +54,7 @@ use crate::sandbox::oci::intent::Built;
 use crate::sandbox::oci::mounts::destinations;
 use crate::sandbox::scan::LaunchScan;
 use crate::sandbox::types::{
-    CheckedRuntime, CommonArgs, ImageRef, InstancePaths, Role, SessionPaths,
+    CheckedRuntime, CommonArgs, ImageRef, InstancePaths, ModelLease, Role, SessionPaths,
 };
 use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
 
@@ -124,6 +124,9 @@ pub struct RoleRunning {
     /// The directories the launch created and the stop removes (an inference instance's; a
     /// harness uses its session's and removes none).
     pub(super) dirs: Vec<std::path::PathBuf>,
+    /// An inference instance's model, kept in use until the container is confirmed gone: the
+    /// library refuses to remove it meanwhile. A harness has none.
+    pub(super) lease: Option<ModelLease>,
     pub(super) init_pid: u32,
     /// A stop wrote its `sandbox.stop` entry: a retry does not write another.
     pub(super) stop_audited: bool,
@@ -175,6 +178,7 @@ impl RoleRunning {
             subject: self.subject.clone(),
             level: self.level,
             dirs: std::mem::take(&mut self.dirs),
+            lease: self.lease.take(),
             init_pid: self.init_pid,
             stop_audited: self.stop_audited,
             removed: self.removed,
@@ -232,8 +236,12 @@ pub(super) enum Extra {
         plan: WatchPlan,
         paths: SessionPaths,
     },
-    /// A harness (no directories of its own) or an inference instance (its two directories).
-    Role { dirs: Vec<PathBuf> },
+    /// A harness (no directories of its own, no model) or an inference instance (its two
+    /// directories, and its model's lease).
+    Role {
+        dirs: Vec<PathBuf>,
+        lease: Option<ModelLease>,
+    },
 }
 
 /// A launched container's handle.
@@ -889,13 +897,14 @@ async fn finish(
                 "the workspace started without its cgroup events".into(),
             ))
         }
-        (Extra::Role { dirs }, _) => Ok(Launched::Role(RoleRunning {
+        (Extra::Role { dirs, lease }, _) => Ok(Launched::Role(RoleRunning {
             container,
             name,
             role,
             subject,
             level,
             dirs,
+            lease,
             init_pid,
             stop_audited: false,
             removed: false,

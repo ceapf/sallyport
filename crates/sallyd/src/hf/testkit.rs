@@ -450,13 +450,13 @@ pub(crate) fn gguf(tag: &str) -> Vec<u8> {
 }
 
 /// A private data directory with a library in it, removed on drop.
-pub(super) struct TmpLib {
+pub(crate) struct TmpLib {
     root: PathBuf,
-    pub(super) lib: SharedLibrary,
+    pub(crate) lib: SharedLibrary,
 }
 
 impl TmpLib {
-    pub(super) fn open(tag: &str, reserve: u64) -> Self {
+    pub(crate) fn open(tag: &str, reserve: u64) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
         let root = std::env::temp_dir().join(format!("sp-hf-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -489,6 +489,17 @@ impl TmpLib {
 
     pub(super) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Imports `gguf(tag)` and hands it off, as a load takes a model.
+    pub(crate) fn handed(&self, tag: &str) -> crate::sandbox::VerifiedModel {
+        let src = self.root.join(format!("{tag}.gguf"));
+        std::fs::write(&src, gguf(tag)).unwrap();
+        let mut lib = self.lib.lock().unwrap();
+        let entry = lib.import_file(&src, None, |_: &Entry| true).unwrap();
+        std::fs::remove_file(&src).unwrap();
+        let hand = lib.hand_off(entry.digest(), None).unwrap();
+        crate::sandbox::VerifiedModel::handed(hand)
     }
 }
 

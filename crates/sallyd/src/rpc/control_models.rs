@@ -160,7 +160,11 @@ impl Failed {
                 LibraryError::HashMismatch { actual: d, .. }
                 | LibraryError::NotFound(d)
                 | LibraryError::NotRecorded(d)
-                | LibraryError::BlobMismatch(d),
+                | LibraryError::BlobMismatch(d)
+                | LibraryError::BlobLinked { digest: d, .. }
+                | LibraryError::BlobHashMismatch(d)
+                | LibraryError::TemplatesMismatch(d)
+                | LibraryError::InUse(d),
             ) => Some(d),
             Self::Library(_) | Self::Unavailable => None,
         }

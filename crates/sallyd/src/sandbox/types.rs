@@ -2,6 +2,10 @@
 //! constructed, so the builder never has to trust a raw string.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use sally_core::library::{Entry, HandOff};
+use sally_core::model::hash::Digest;
 
 use sally_core::config::{ConfigError, check_runtime_binary};
 use sally_core::manifest::{ByteSize, Cpus, is_pinned_image_ref};
@@ -431,8 +435,8 @@ pub struct InferenceSpec {
     pub instance: SessionId,
     /// Host socket directory, `$XDG_RUNTIME_DIR/sallyport/infer/<id>`.
     pub socket_dir: PathBuf,
-    /// The verified model blob (SI-6), mounted read-only.
-    pub model: VerifiedModel,
+    /// The handed-off model blob (SI-6), mounted read-only.
+    pub model: ModelBind,
     /// Inference image.
     pub image: ImageRef,
     /// Pass the GPU through (`--device nvidia.com/gpu=all`).
@@ -447,65 +451,83 @@ pub struct InferenceSpec {
     pub memory: Option<ByteSize>,
 }
 
-/// A model blob in the library, pinned by identity (#10): `<blobs>/sha256/<64 lowercase hex>`, a
-/// regular file owned by the current user with no write bit (the library stores blobs 0444),
-/// opened without following a symlink. The SHA-256 itself is checked once, at import (SI-6,
-/// M2); TODO(#210): the import in `sally-core::model` becomes the only constructor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A model handed to an engine (SI-6). Its one constructor, [`VerifiedModel::handed`], takes the
+/// library's [`HandOff`] and no path: the library opened the blob once and checked it on that
+/// descriptor (one link, the SHA-256 of every byte, the header under today's rules), and the
+/// pin is that descriptor's identity. It is not `Clone`: a load consumes it, so every load runs
+/// a hand-off of its own.
+#[derive(Debug)]
 pub struct VerifiedModel {
+    hand: Arc<HandOff>,
+}
+
+impl VerifiedModel {
+    /// The model the library handed off.
+    #[must_use]
+    pub fn handed(hand: HandOff) -> Self {
+        Self {
+            hand: Arc::new(hand),
+        }
+    }
+
+    /// The model's row.
+    #[must_use]
+    pub fn entry(&self) -> &Entry {
+        self.hand.entry()
+    }
+
+    /// The digest of its chat templates, from the hand-off's own parse.
+    #[must_use]
+    pub fn templates_digest(&self) -> &Digest {
+        self.hand.templates_digest()
+    }
+
+    /// What its read-only bind needs: the blob's path and the identity the hand-off pinned.
+    #[must_use]
+    pub fn bind(&self) -> ModelBind {
+        let (dev, ino) = self.hand.identity();
+        ModelBind {
+            path: self.hand.path().to_owned(),
+            dev,
+            ino,
+        }
+    }
+
+    /// A hold on the hand-off for as long as its engine may run: the blob stays open and the
+    /// library refuses to remove the model while any lease lives.
+    #[must_use]
+    pub fn lease(&self) -> ModelLease {
+        ModelLease {
+            _hand: Arc::clone(&self.hand),
+        }
+    }
+}
+
+/// Keeps a handed-off model in use (see [`VerifiedModel::lease`]).
+#[derive(Debug, Clone)]
+pub struct ModelLease {
+    _hand: Arc<HandOff>,
+}
+
+/// The read-only bind of a handed-off model blob: its path, and the identity its hand-off pinned
+/// on the descriptor it checked. Only [`VerifiedModel::bind`] makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelBind {
     path: PathBuf,
     dev: u64,
     ino: u64,
 }
 
-impl VerifiedModel {
-    /// Pins the blob named `sha256_hex` in `blobs`. Performs blocking I/O.
-    ///
-    /// # Errors
-    /// [`ArgvError::Input`] naming the failed check.
-    pub fn pin(blobs: &Path, sha256_hex: &str) -> Result<Self, ArgvError> {
-        use rustix::fs::{Mode, OFlags, ResolveFlags};
-        if sha256_hex.len() != 64
-            || !sha256_hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return input("model: the blob name must be 64 lowercase hex digits");
-        }
-        let path = blobs.join("sha256").join(sha256_hex);
-        let fd = sally_core::fd::openat2(
-            rustix::fs::CWD,
-            &path,
-            OFlags::PATH | OFlags::NOFOLLOW,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-        )
-        .or_else(|e| input(format!("model {}: {e}", path.display())))?;
-        let st = rustix::fs::fstat(&fd).or_else(|e| input(format!("model: {e}")))?;
-        let regular =
-            rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile;
-        if !regular || st.st_uid != rustix::process::geteuid().as_raw() || st.st_mode & 0o222 != 0 {
-            return input(format!(
-                "model {}: must be a regular file owned by the current user with no write bit",
-                path.display()
-            ));
-        }
-        Ok(Self {
-            path,
-            dev: st.st_dev,
-            ino: st.st_ino,
-        })
-    }
-
+impl ModelBind {
     /// The blob's path.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// `(st_dev, st_ino)` when pinned.
+    /// `(st_dev, st_ino)` of the descriptor the hand-off checked.
     #[must_use]
-    pub fn identity(&self) -> (u64, u64) {
+    pub const fn identity(&self) -> (u64, u64) {
         (self.dev, self.ino)
     }
 }

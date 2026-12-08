@@ -7,15 +7,14 @@
 //! kept next to each other so a reviewer sees every rule of `check_argv` in one file.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use proptest::prelude::*;
 use sally_core::manifest::{ByteSize, Cpus, NetworkMode};
 use sallyd::sandbox::{
     Allowed, ArgvError, Grant, ImageRef, InferenceSpec, Installation, Role, SessionId, Source,
-    VerifiedModel, check_argv, harness_argv, harness_build, inference_argv, inference_build,
-    workspace_argv, workspace_build,
+    check_argv, harness_argv, harness_build, inference_argv, inference_build, workspace_argv,
+    workspace_build,
 };
 
 mod common;
@@ -209,20 +208,11 @@ fn snapshot_harness_default_and_custom_image() {
 }
 
 fn inference(f: &Fx, gpu: bool, memory: Option<ByteSize>) -> InferenceSpec {
-    let blob = f
-        .root
-        .join("home/.local/share/sallyport/library/blobs/sha256")
-        .join(D0);
-    if !blob.exists() {
-        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
-        std::fs::write(&blob, b"GGUF").unwrap();
-        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o444)).unwrap();
-    }
-    let blobs = blob.parent().unwrap().parent().unwrap();
+    let data = f.root.join("home/.local/share/sallyport");
     InferenceSpec {
         instance: SessionId::parse("i-0001").unwrap(),
         socket_dir: f.root.join("run/sallyport/infer/i-0001"),
-        model: VerifiedModel::pin(blobs, D0).unwrap(),
+        model: common::model::handed(&data, "argv").bind(),
         image: image("inference", D0),
         gpu,
         gpu_layers: 99,
@@ -925,13 +915,8 @@ fn identifiers_and_images_are_validated() {
 #[test]
 fn inference_refuses_a_model_or_socket_path_that_would_break_the_mount_syntax() {
     let f = Fx::new();
-    let blobs = f.root.join("bl:obs");
-    std::fs::create_dir_all(blobs.join("sha256")).unwrap();
-    let blob = blobs.join("sha256").join(D1);
-    std::fs::write(&blob, b"GGUF").unwrap();
-    std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o444)).unwrap();
     let mut spec = inference(&f, false, None);
-    spec.model = VerifiedModel::pin(&blobs, D1).unwrap();
+    spec.model = common::model::handed(&f.root.join("da:ta"), "colon").bind();
     assert!(matches!(
         inference_argv(&f.common, &spec),
         Err(ArgvError::Input(_))

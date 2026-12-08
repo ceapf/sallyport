@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use sally_core::manifest::Cpus;
 use sallyd::sandbox::{
-    InferenceSpec, Running, SessionDirs, SessionId, VerifiedModel, harness_argv, inference_argv,
+    InferenceSpec, Running, SessionDirs, SessionId, harness_argv, inference_argv,
 };
 
 mod common;
@@ -85,18 +85,14 @@ async fn start(x: &Lx, role: Role) -> Boxed {
         }
         Role::Inference => {
             let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-            let blobs = x.f.root.join("blobs");
-            let blob = blobs.join("sha256").join(D1);
-            std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
-            std::fs::write(&blob, b"GGUF").unwrap();
-            std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let model = common::model::handed(&x.f.root.join("data"), "roles");
             let socket_dir = paths.socket_root().join("infer");
             std::fs::create_dir(&socket_dir).unwrap();
             std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             let spec = InferenceSpec {
                 instance: SessionId::parse(&format!("{}-{tag}", x.scope)).unwrap(),
                 socket_dir: socket_dir.clone(),
-                model: VerifiedModel::pin(&blobs, D1).unwrap(),
+                model: model.bind(),
                 image: test_image(),
                 gpu: false,
                 gpu_layers: 0,

@@ -208,6 +208,42 @@ async fn a_remove_whose_entry_fails_leaves_row_and_blob() {
     assert_eq!(f.control.p.library.lock().unwrap().list().unwrap().len(), 1);
 }
 
+/// While an engine holds a model (a hand-off alive), remove is `model.refuse` `model_in_use`
+/// naming it, with no `model.remove`, and row and blob stay; once the hand-off is gone it
+/// removes.
+#[tokio::test]
+async fn a_model_in_use_is_refused_until_its_hand_off_is_gone() {
+    let f = fx("models-in-use");
+    let bytes = gguf("in-use");
+    let mut w = f.connect();
+    w.call(
+        "models.import",
+        json!({ "path": source(&f, "m.gguf", &bytes) }),
+    )
+    .await;
+    let digest = sha(&bytes);
+    let hex = digest.as_hex().to_owned();
+    let held = f
+        .control
+        .p
+        .library
+        .lock()
+        .unwrap()
+        .hand_off(&digest, None)
+        .unwrap();
+    let r = w.call("models.remove", json!({ "digest": hex })).await;
+    assert_eq!(reason(&r), "model_in_use", "{r}");
+    let refuse = f.sink.last("model.refuse");
+    assert_eq!(refuse["method"], json!("models.remove"));
+    assert_eq!(refuse["digest"], json!(hex));
+    assert!(!f.events().iter().any(|e| e == "model.remove"));
+    assert_eq!(blobs(&f), std::slice::from_ref(&hex));
+    drop(held);
+    let r = w.call("models.remove", json!({ "digest": hex })).await;
+    assert_eq!(r["result"]["digest"], json!(hex), "{r}");
+    assert!(blobs(&f).is_empty());
+}
+
 /// A digest the library does not list: inspect and remove are each `model.refuse`
 /// `not_found` naming it.
 #[tokio::test]

@@ -408,9 +408,9 @@ fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
         ];
         for (n, (when, event, reason)) in cases.into_iter().enumerate() {
             let tag = format!("blob-i{n}");
-            // Pinned anew each time: the previous case left the copy in place.
+            // Handed off anew each time: the previous case left the copy in place.
             let model = x.model();
-            arm(&dir, when, model.path());
+            arm(&dir, when, model.bind().path());
             let req = x.inference(model, &tag);
             let (e, seen) = calls(&dir, x.launcher.launch_inference(req)).await;
             let (got, args, _) = last(&x);
@@ -560,6 +560,45 @@ fn stopping_inference_removes_its_container_and_directories() {
         assert_eq!(args["instance"], p.id().as_str());
         assert!(!exists(&name));
         assert!(!p.socket_dir().exists() && !p.data_dir().exists());
+    });
+}
+
+/// A load is `infer.load` naming what the hand-off checked, written before `sandbox.launch`;
+/// while the instance runs, the library refuses to remove its model, and once the instance is
+/// stopped the model removes.
+#[test]
+fn a_load_is_audited_first_and_its_model_stays_in_use_until_the_stop() {
+    use sally_core::library::{Entry, Library, LibraryError};
+    rt().block_on(async {
+        let x = Lx::new();
+        let data = x.f.root.join("data-in-use");
+        drop(common::model::handed(&data, "in-use"));
+        let mut lib = Library::open(&data, 0).unwrap();
+        let entry = lib.list().unwrap().pop().unwrap();
+        let hand = lib.hand_off(entry.digest(), None).unwrap();
+        let templates = hand.templates_digest().as_hex().to_owned();
+        let model = sallyd::sandbox::VerifiedModel::handed(hand);
+        let from = x.events.all().len();
+        let i = x
+            .launcher
+            .launch_inference(x.inference(model, "i-load"))
+            .await
+            .unwrap();
+        let all = x.events.all();
+        let (load, launch) = (&all[from], &all[from + 1]);
+        assert_eq!(load.0, "infer.load");
+        assert_eq!(launch.0, "sandbox.launch");
+        let p = x.instance_paths("i-load");
+        assert_eq!(load.1["instance"], p.id().as_str());
+        assert_eq!(load.1["role"], "inference");
+        assert_eq!(load.1["digest"], entry.digest().as_hex());
+        assert_eq!(load.1["templates"], templates.as_str());
+        assert_eq!(load.1["size"], entry.size());
+        assert_eq!(load.1["format"], "gguf");
+        let e = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
+        assert!(matches!(e, LibraryError::InUse(_)), "{e:?}");
+        x.launcher.stop_role(i).await.unwrap();
+        assert_eq!(lib.remove(entry.digest(), |_: &Entry| true).unwrap(), entry);
     });
 }
 

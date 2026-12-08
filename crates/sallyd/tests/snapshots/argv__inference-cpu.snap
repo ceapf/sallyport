@@ -50,7 +50,7 @@ label=disable
 --init
 --env-host=false
 -v
-$ROOT/home/.local/share/sallyport/library/blobs/sha256/0000000000000000000000000000000000000000000000000000000000000000:/models/model.gguf:ro,nosuid,nodev,bind
+$ROOT/home/.local/share/sallyport/library/blobs/sha256/848fc4b4c06146454897134d3bd1e75869c97090f59eb2d79dae2d54b603f939:/models/model.gguf:ro,nosuid,nodev,bind
 -v
 $ROOT/run/sallyport/infer/i-0001:/run/sallyport:rw,nosuid,nodev,bind
 ghcr.io/sallyport/inference@sha256:0000000000000000000000000000000000000000000000000000000000000000

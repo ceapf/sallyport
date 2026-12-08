@@ -461,6 +461,8 @@ impl Launcher {
                 return Err(Box::new(RoleStopError { running: r, error }));
             }
             r.removed = true;
+            // The engine is gone: its model is no longer in use.
+            r.lease = None;
             match r.role {
                 Role::Harness => self.sessions.free_harness(r.subject.id().as_str()),
                 Role::Workspace | Role::Inference => {}

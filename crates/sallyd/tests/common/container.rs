@@ -1028,19 +1028,11 @@ impl Lx {
         }
     }
 
-    /// A model blob (the stand-in `llama-server` never reads it) pinned from this fixture's
-    /// library.
+    /// A model (the stand-in `llama-server` never reads it) handed off from this fixture's
+    /// library: a fresh hand-off for every call, as every load takes one.
     #[allow(dead_code)] // Only the role launch tests launch inference.
     pub fn model(&self) -> VerifiedModel {
-        let blobs = self.f.root.join("blobs");
-        let digest = "a".repeat(64);
-        let blob = blobs.join("sha256").join(&digest);
-        if !blob.exists() {
-            std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
-            std::fs::write(&blob, b"GGUF").unwrap();
-            std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o444)).unwrap();
-        }
-        VerifiedModel::pin(&blobs, &digest).unwrap()
+        super::model::handed(&self.f.root.join("data"), "container")
     }
 
     /// The instance paths of inference instance `tag`.
