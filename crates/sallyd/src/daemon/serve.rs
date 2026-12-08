@@ -117,6 +117,9 @@ pub enum DaemonError {
          state directory)"
     )]
     Orphans(#[source] LaunchError),
+    /// The model library could not be opened or swept at start.
+    #[error("opening the model library under sallyd's state directory: {0}")]
+    Library(#[source] sally_core::library::LibraryError),
     /// Hermetic podman's storage roots could not be read at start (RT-SUP-06): never guessed.
     #[error("reading podman's storage roots: {0}")]
     Storage(#[source] LaunchError),
@@ -474,6 +477,29 @@ async fn serve(
             source: std::io::Error::other(super::crash::join_text(&e)),
         })?
         .map_err(io("removing stale sockets"))?;
+    // The model library: opened and swept before anything can import or pull (#211).
+    let rec = Recorder::new(Arc::clone(&audit), String::new(), AuditLevel::default());
+    let state_dir = dirs.state();
+    let (library, swept) = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Handle::current();
+        super::library::open_and_sweep(&state_dir, disk_floor, &rec, &rt)
+    })
+    .await
+    .map_err(|e| DaemonError::Io {
+        what: "sweeping the model library",
+        source: std::io::Error::other(super::crash::join_text(&e)),
+    })?
+    .map_err(DaemonError::Library)?;
+    log.info(
+        LOG,
+        "library swept",
+        &[
+            ("removed", &swept.removed.len().to_string()),
+            ("stopped", &swept.stopped.to_string()),
+        ],
+    );
+    // TODO(#209): the models.* control methods take this library.
+    let _library = Arc::new(std::sync::Mutex::new(library));
     // The one approver: every session's desk tells it, control watchers hear it.
     let hub = Arc::new(Hub::default());
     let registry = Registry::new(RegistryParts {
