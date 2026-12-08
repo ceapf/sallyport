@@ -349,6 +349,8 @@ impl Launcher {
             let result = self.clean_failed(&mut p).await;
             let gone = containers_gone(p.probe.as_deref(), p.container.as_deref());
             if gone {
+                // No engine can hold the model any more.
+                p.lease = None;
                 self.cleanup_confirmed(held.role, who.1);
             }
             next = tries.record(gone, result.is_ok());
@@ -461,7 +463,8 @@ impl Launcher {
                 return Err(Box::new(RoleStopError { running: r, error }));
             }
             r.removed = true;
-            // The engine is gone: its model is no longer in use.
+            // The engine is gone: its model is no longer in use, even if removing the
+            // directories below fails and the handle comes back in a `RoleStopError`.
             r.lease = None;
             match r.role {
                 Role::Harness => self.sessions.free_harness(r.subject.id().as_str()),

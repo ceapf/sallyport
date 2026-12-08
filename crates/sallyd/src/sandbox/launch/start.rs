@@ -236,18 +236,28 @@ pub(super) enum Extra {
         plan: WatchPlan,
         paths: SessionPaths,
     },
-    /// A harness (no directories of its own, no model) or an inference instance (its two
-    /// directories, and its model's lease).
-    Role {
-        dirs: Vec<PathBuf>,
-        lease: Option<ModelLease>,
-    },
+    /// A harness (no directories of its own) or an inference instance (its two directories).
+    Role { dirs: Vec<PathBuf> },
 }
 
 /// A launched container's handle.
 pub(super) enum Launched {
     Workspace(Box<(Running, Watch)>),
     Role(RoleRunning),
+}
+
+impl Launched {
+    /// A role's handle given the model lease its launch held (an inference instance's; `None`
+    /// for a harness). A workspace holds no model.
+    fn holding(self, lease: Option<ModelLease>) -> Self {
+        match self {
+            Self::Role(mut r) => {
+                r.lease = lease;
+                Self::Role(r)
+            }
+            w @ Self::Workspace(_) => w,
+        }
+    }
 }
 
 /// What a failed launch holds until its cleanup ends (its claim; a workspace's forms too), and
@@ -506,6 +516,10 @@ impl Launcher {
         let cleanup = self.clean_failed(guard.made()).await;
         let p = guard.made();
         let gone = containers_gone(p.probe.as_deref(), p.container.as_deref());
+        if gone {
+            // No engine can hold the model any more.
+            p.lease = None;
+        }
         if gone && named {
             self.cleanup_confirmed(held.role, &id);
         }
@@ -612,7 +626,12 @@ impl Launcher {
             prepared.name.clone(),
         );
         match self.start_prepared(prepared, progress).await {
-            Ok(started) => finish(extra, started, name, subject, level, role, self).await,
+            Ok(started) => {
+                // The model's lease leaves the launch's progress only for the handle.
+                let lease = progress.lease.take();
+                let launched = finish(extra, started, name, subject, level, role, self).await?;
+                Ok(launched.holding(lease))
+            }
             Err(e) => {
                 extra.shut_down().await;
                 Err(e)
@@ -897,14 +916,14 @@ async fn finish(
                 "the workspace started without its cgroup events".into(),
             ))
         }
-        (Extra::Role { dirs, lease }, _) => Ok(Launched::Role(RoleRunning {
+        (Extra::Role { dirs }, _) => Ok(Launched::Role(RoleRunning {
             container,
             name,
             role,
             subject,
             level,
             dirs,
-            lease,
+            lease: None,
             init_pid,
             stop_audited: false,
             removed: false,

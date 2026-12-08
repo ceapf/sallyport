@@ -494,15 +494,19 @@ refusal audits the real role.
   carry `instance` in their args and no session. The launcher derives and creates
   `$XDG_RUNTIME_DIR/sallyport/infer/<id>` (the socket directory) and `<data>/infer/<id>/profiles`,
   fresh and 0700: an id in use is refused before anything is created. The model comes only
-  from the library's hand-off (`Library::hand_off`, the one constructor of `VerifiedModel`):
-  the row, the blob opened once without following a link, then on that descriptor type, owner,
+  from the library's hand-off (the one constructor of `VerifiedModel`): under the library's
+  lock `Library::begin_hand_off` reads the row, opens the blob once without following a link
+  and takes the model's loan; `PendingHandOff::check` then runs off the lock, on that
+  descriptor: type, owner,
   mode, a link count of one (`blob_linked` otherwise), the SHA-256 of every byte against the
   name, the header parsed again under today's rules and, when the caller gives it, the
   templates digest; the pin is that descriptor's identity. A request consumes its model, so
   every load has a hand-off of its own. The launch writes `infer.load {digest, templates, size,
   format}` before anything else of it, then pins the blob and the socket directory, re-checks
-  and compares them like the harness's. The instance holds the model's lease until its
-  container is confirmed gone, and `models.remove` is refused `model_in_use` meanwhile.
+  and compares them like the harness's. The launch, then the instance, holds the model's lease
+  until its container is confirmed gone (a failed launch's cleanup included), and
+  `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
+  value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
   `stop_role` audits `sandbox.stop {role, instance}` and removes the container and both
   directories. The orphan sweeps do not cover an inference container (`sp-infer-<id>`) or
   its probe (`sp-probe-infer-<id>`) yet (#134).

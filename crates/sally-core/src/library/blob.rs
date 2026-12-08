@@ -2,16 +2,20 @@
 //! a verified quarantine copy and never replaced; it is checked again whenever it is opened.
 
 use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::{Entry, LibraryError, RESOLVE};
-use crate::model::hash::Digest;
+use crate::model::hash::{Digest, Hasher};
 
 /// Any write bit.
 const WRITE_BITS: u32 = 0o222;
+
+/// Bytes read per hash step.
+const HASH_BUFFER: usize = 65_536;
 
 /// Links the verified file `name` in `dir` (a quarantine copy or a promoted download, both
 /// files the library created) into `blobs` as `<hex>`, never replacing a blob already there, and
@@ -77,6 +81,30 @@ pub(super) fn open_checked(blobs: &OwnedFd, entry: &Entry) -> Result<File, Libra
     } else {
         Err(mismatch())
     }
+}
+
+/// The SHA-256 of `file`'s first `size` bytes, read from byte 0, and how many bytes it read
+/// (fewer than `size` when the file ends early). `op` names the read in an I/O error.
+pub(super) fn hash_prefix(
+    file: &mut File,
+    size: u64,
+    op: &'static str,
+) -> Result<(Digest, u64), LibraryError> {
+    let read_err = |e| LibraryError::io(op, e);
+    file.seek(SeekFrom::Start(0)).map_err(read_err)?;
+    let mut reader = BufReader::with_capacity(HASH_BUFFER, (&*file).take(size));
+    let mut hasher = Hasher::default();
+    loop {
+        let chunk = reader.fill_buf().map_err(read_err)?;
+        if chunk.is_empty() {
+            break;
+        }
+        hasher.update(chunk);
+        let used = chunk.len();
+        reader.consume(used);
+    }
+    let read = hasher.bytes();
+    Ok((hasher.finish(), read))
 }
 
 /// A regular file of `euid` with no write bit, `size` bytes long where `want` were stored.

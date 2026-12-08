@@ -53,7 +53,9 @@ use super::overlap::{Sessions, claims};
 use super::podman::Podman;
 use super::scan::{LaunchScan, ScanLimits, scan_mounts};
 use super::storage::StorageCheck;
-use super::types::{CheckedRuntime, ImageRef, Installation, Role, SessionPaths, UserIds};
+use super::types::{
+    CheckedRuntime, ImageRef, Installation, ModelLease, Role, SessionPaths, UserIds,
+};
 use super::watchdog::{Target, WatchPlan, Watchdog, watch_plan};
 use crate::daemon::crash::CrashReporter;
 use crate::oplog::Oplog;
@@ -433,6 +435,9 @@ struct Progress {
     /// launch guard) never frees it a second time, which for a harness could free a newer
     /// harness's claim of the same session.
     unclaimed: bool,
+    /// An inference launch's model lease: held while this progress is, so through a failed
+    /// launch's cleanup until it ends, and moved into the handle when the launch succeeds.
+    lease: Option<ModelLease>,
 }
 
 impl Launcher {
