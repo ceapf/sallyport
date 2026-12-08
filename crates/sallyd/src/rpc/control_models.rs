@@ -241,7 +241,8 @@ impl<S: SessionSet> Control<S> {
     }
 
     /// `models.remove`: `model.remove` before the row is deleted; the blob goes after it. The
-    /// answer is the row removed.
+    /// answer is the row removed. Once the row is deleted the removal stands: no refusal
+    /// follows it.
     pub(crate) async fn models_remove(&self, digest: Digest, client: Client) -> Done {
         let gate = gate(
             self.p.record.clone(),
@@ -250,15 +251,7 @@ impl<S: SessionSet> Control<S> {
             client,
         );
         let d = digest.clone();
-        let res = on_library(&self.p.library, move |l| {
-            let mut removed = None;
-            l.remove(&d, |e: &Entry| {
-                removed = Some(e.clone());
-                gate(e)
-            })?;
-            removed.ok_or(LibraryError::NotFound(d))
-        })
-        .await;
+        let res = on_library(&self.p.library, move |l| l.remove(&d, gate)).await;
         match res {
             Ok(entry) => Done::Ok(value(&model(&entry))),
             Err(Failed::Library(LibraryError::NotRecorded(_))) => Done::Close,

@@ -49,6 +49,11 @@ pub struct Sink {
     pub fail_next: std::sync::atomic::AtomicUsize,
     /// When non-zero: every append fails once this many rows are recorded.
     pub fail_from: std::sync::atomic::AtomicUsize,
+    /// When non-zero: the append of this number (counted from 1, every attempt) fails, and only
+    /// that one.
+    pub fail_at: std::sync::atomic::AtomicUsize,
+    /// Appends attempted so far.
+    attempts: std::sync::atomic::AtomicUsize,
     /// While set, appends wait (an audit write that takes a while).
     held: Mutex<bool>,
     unheld: std::sync::Condvar,
@@ -68,7 +73,9 @@ impl AuditSink for Sink {
         drop(held);
         let from = self.fail_from.load(SeqCst);
         let full = from > 0 && self.rows.lock().unwrap().len() >= from;
-        if once || full || self.fail.load(SeqCst) {
+        let attempt = self.attempts.fetch_add(1, SeqCst) + 1;
+        let at = self.fail_at.load(SeqCst) == attempt;
+        if once || full || at || self.fail.load(SeqCst) {
             return Err(AuditError::InvalidEntry("fake failure"));
         }
         self.rows.lock().unwrap().push(Row {
