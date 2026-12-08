@@ -159,7 +159,9 @@ fn hold(dir: &OwnedFd, name: &str) -> Result<Held, LibraryError> {
     let flags = OFlags::RDONLY.union(OFlags::NONBLOCK);
     let fd = match crate::fd::openat2(dir, name, flags, Mode::empty(), RESOLVE) {
         Ok(fd) => fd,
-        Err(_) => return Ok(Held::Free(None)),
+        // A symlink or a socket in the partial's place: nothing a download can hold.
+        Err(Errno::LOOP | Errno::NXIO) => return Ok(Held::Free(None)),
+        Err(e) => return Err(LibraryError::io("open a partial", e)),
     };
     match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(Held::Free(Some(fd))),
