@@ -156,8 +156,10 @@ fn a_leftover_changed_before_its_removal_is_kept() {
     assert_eq!(names(&q).len(), 3);
 }
 
-/// A partial replaced after the listing by a symlink, a socket or nothing, or one whose mode
-/// refuses reading, is skipped as a held one is. The control, a plain partial, is held free.
+/// A partial replaced after the listing by a symlink or by nothing is skipped as a held one is
+/// (one whose mode refuses reading: `entries_it_cannot_read_are_left_as_found`). The control,
+/// a plain partial, is held free. (No socket leg: under a long temporary directory its path can
+/// pass the socket address limit.)
 #[test]
 fn a_partial_that_cannot_be_opened_as_a_file_is_not_held_free() {
     let root = TmpRoot::new("sweep-hold");
@@ -165,13 +167,12 @@ fn a_partial_that_cannot_be_opened_as_a_file_is_not_held_free() {
     let dl = root.downloads();
     let outside = root.source("target.gguf", b"x");
     std::os::unix::fs::symlink(&outside, dl.join("link.part")).unwrap();
-    let _socket = std::os::unix::net::UnixListener::bind(dl.join("sock.part")).unwrap();
     std::fs::write(dl.join("plain.part"), b"x").unwrap();
     assert!(matches!(
         hold(&lib.dirs.downloads, "plain.part"),
         Held::Free(_)
     ));
-    for name in ["link.part", "sock.part", "absent.part"] {
+    for name in ["link.part", "absent.part"] {
         assert!(
             matches!(hold(&lib.dirs.downloads, name), Held::Busy),
             "{name}"
