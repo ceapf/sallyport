@@ -52,7 +52,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 
 use rustix::fd::OwnedFd;
@@ -212,13 +212,20 @@ impl Download {
 
     /// Step 3 of verify, after the digest matched: magic, parse, sync. Returns the format.
     fn check_matched(&self) -> Result<Format, LibraryError> {
-        let mut head = [0_u8; MAGIC_LEN];
+        // A file shorter than the magic is read whole and refused for its magic, as at import,
+        // never as a failed read. The buffer is the magic's length, so the read never takes more
+        // whatever the size says.
+        let mut buf = [0_u8; MAGIC_LEN];
+        let len = usize::try_from(self.size).map_or(MAGIC_LEN, |s| s.min(MAGIC_LEN));
+        let head = buf
+            .get_mut(..len)
+            .ok_or_else(|| LibraryError::io("read the download", ErrorKind::InvalidInput))?;
         self.file
-            .read_exact_at(&mut head, 0)
+            .read_exact_at(head, 0)
             .map_err(|e| LibraryError::io("read the download", e))?;
         // The name passed the same check when the download began; the candidate is single-use.
         let format =
-            detect::by_name(OsStr::new(self.source_name.as_raw_str()))?.check_magic(&head)?;
+            detect::by_name(OsStr::new(self.source_name.as_raw_str()))?.check_magic(head)?;
         (&self.file)
             .seek(SeekFrom::Start(0))
             .map_err(|e| LibraryError::io("rewind the download", e))?;
@@ -247,17 +254,29 @@ pub(super) fn begin(
     expected: &Digest,
     size: u64,
 ) -> Result<Download, LibraryError> {
+    begin_with(lib, file_name, expected, size, free_space)
+}
+
+/// [`begin`] with the free space of the downloads directory read by `free` (the test seam for
+/// the figure, like [`Download::append_with`]'s).
+fn begin_with(
+    lib: &mut Library,
+    file_name: &str,
+    expected: &Digest,
+    size: u64,
+    free: impl Fn(&OwnedFd) -> Result<u64, LibraryError>,
+) -> Result<Download, LibraryError> {
     detect::by_name(OsStr::new(file_name))?;
     let source_name = SourceName::checked(file_name).ok_or(LibraryError::SourceNameNotAllowed)?;
     let name = format!("{}.part", expected.as_hex());
-    let fd = open_unlocked(lib, &name, size)?;
+    let fd = open_unlocked(lib, &name, size, &free)?;
     let file = File::from(lock_and_bind(fd, &lib.dirs.downloads, &name)?);
     let on_disk = length(&file)?;
     let written = start_offset(on_disk, size);
     if written != on_disk {
         empty(&file)?;
     }
-    admit(lib, size, written)?;
+    admit(lib, size, written, free(&lib.dirs.downloads)?)?;
     let dir = lib
         .dirs
         .downloads
@@ -277,11 +296,16 @@ pub(super) fn begin(
 
 /// Opens the partial `name`, creating it at 0600 (after the admission check) when there is
 /// none, and checks it on the descriptor. Not locked yet.
-fn open_unlocked(lib: &Library, name: &str, size: u64) -> Result<OwnedFd, LibraryError> {
+fn open_unlocked(
+    lib: &Library,
+    name: &str,
+    size: u64,
+    free: &impl Fn(&OwnedFd) -> Result<u64, LibraryError>,
+) -> Result<OwnedFd, LibraryError> {
     let fd = match open_part(&lib.dirs.downloads, name, OFlags::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => {
-            admit(lib, size, 0)?;
+            admit(lib, size, 0, free(&lib.dirs.downloads)?)?;
             open_part(&lib.dirs.downloads, name, OFlags::CREATE).map_err(open_err)?
         }
         Err(e) => return Err(open_err(e)),
@@ -418,9 +442,9 @@ fn free_space(dir: &OwnedFd) -> Result<u64, LibraryError> {
     Ok(vfs.f_bavail.saturating_mul(vfs.f_frsize))
 }
 
-/// Refuses a download of `size` bytes with `on_disk` already fetched that does not fit.
-fn admit(lib: &Library, size: u64, on_disk: u64) -> Result<(), LibraryError> {
-    let available = free_space(&lib.dirs.downloads)?;
+/// Refuses a download of `size` bytes with `on_disk` already fetched that does not fit in
+/// `available` bytes above the library's reserve.
+fn admit(lib: &Library, size: u64, on_disk: u64, available: u64) -> Result<(), LibraryError> {
     if admits_download(size, on_disk, available, lib.reserve) {
         Ok(())
     } else {

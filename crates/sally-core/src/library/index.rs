@@ -113,10 +113,12 @@ impl Index {
         Ok(Self { conn })
     }
 
-    /// Adds `entry` unless its digest is already listed.
-    pub(super) fn insert(&self, entry: &Entry) -> Result<(), LibraryError> {
+    /// Adds `entry` unless its digest is already listed. Returns the entry as the row holds it
+    /// (its time to the whole second), or `None` when the digest was listed already and nothing
+    /// was written.
+    pub(super) fn insert(&self, entry: &Entry) -> Result<Option<Entry>, LibraryError> {
         let size = i64::try_from(entry.size).map_err(|_| LibraryError::IndexCorrupt)?;
-        self.conn.execute(
+        let written = self.conn.execute(
             INSERT,
             params![
                 entry.digest.as_hex(),
@@ -126,7 +128,13 @@ impl Index {
                 entry.imported_at.as_second(),
             ],
         )?;
-        Ok(())
+        if written == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Entry {
+            imported_at: whole_second(entry.imported_at),
+            ..entry.clone()
+        }))
     }
 
     /// The row for `digest`, if any.
@@ -235,6 +243,11 @@ const fn format_name(format: Format) -> &'static str {
 
 fn read_row(r: &Row<'_>) -> rusqlite::Result<Raw> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+}
+
+/// `t` to the whole second, as a row stores it.
+fn whole_second(t: jiff::Timestamp) -> jiff::Timestamp {
+    jiff::Timestamp::from_second(t.as_second()).unwrap_or(t)
 }
 
 /// A stored row as an entry, refusing any value the library would not have written.

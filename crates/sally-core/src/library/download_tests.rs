@@ -148,6 +148,26 @@ fn the_hash_is_checked_before_the_magic() {
     assert_nothing_stored(&root, &lib);
 }
 
+/// A listed file shorter than the magic whose hash matches is refused for its magic, as the same
+/// bytes are at import, never as an I/O error: one to three bytes, each a prefix of the magic.
+#[test]
+fn a_matching_file_shorter_than_the_magic_is_a_magic_mismatch() {
+    let root = TmpRoot::new("dl-under-magic");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    for short in [&b"G"[..], b"GG", b"GGU"] {
+        let mut d = lib
+            .begin_download("m.gguf", &sha(short), short.len() as u64)
+            .unwrap();
+        d.append(short).unwrap();
+        assert_eq!(
+            d.verify().unwrap_err().code(),
+            "magic_mismatch",
+            "{short:?}"
+        );
+        assert_nothing_stored(&root, &lib);
+    }
+}
+
 /// Bytes with the publisher's digest that the strict parser refuses are deleted.
 #[test]
 fn a_matching_file_the_parser_refuses_is_deleted() {
@@ -346,7 +366,7 @@ fn the_lock_is_bound_to_the_name() {
     let dir = &lib.dirs.downloads;
     let name = part(b"bind");
 
-    let fd = open_unlocked(&lib, &name, 100).unwrap();
+    let fd = open_unlocked(&lib, &name, 100, &free_space).unwrap();
     replace(&root.downloads(), &name, b"replacement");
     let err = lock_and_bind(fd, dir, &name).err().unwrap();
     assert_eq!(err.code(), "download_busy");
@@ -355,7 +375,7 @@ fn the_lock_is_bound_to_the_name() {
     assert_eq!(mode(&path), 0o600);
     std::fs::remove_file(&path).unwrap();
 
-    let fd = open_unlocked(&lib, &name, 100).unwrap();
+    let fd = open_unlocked(&lib, &name, 100, &free_space).unwrap();
     std::fs::remove_file(&path).unwrap();
     let err = lock_and_bind(fd, dir, &name).err().unwrap();
     assert_eq!(err.code(), "download_busy");
@@ -364,9 +384,9 @@ fn the_lock_is_bound_to_the_name() {
     // Moved away (still one link, still 0600) and a new partial made under the name: only the
     // binding tells the two apart.
     let moved = root.downloads().join("moved");
-    let fd = open_unlocked(&lib, &name, 100).unwrap();
+    let fd = open_unlocked(&lib, &name, 100, &free_space).unwrap();
     std::fs::rename(&path, &moved).unwrap();
-    drop(open_unlocked(&lib, &name, 100).unwrap());
+    drop(open_unlocked(&lib, &name, 100, &free_space).unwrap());
     let err = lock_and_bind(fd, dir, &name).err().unwrap();
     assert_eq!(err.code(), "download_busy");
     assert_eq!(mode(&moved), 0o600);
@@ -374,7 +394,7 @@ fn the_lock_is_bound_to_the_name() {
     std::fs::remove_file(&moved).unwrap();
     std::fs::remove_file(&path).unwrap();
 
-    let fd = open_unlocked(&lib, &name, 100).unwrap();
+    let fd = open_unlocked(&lib, &name, 100, &free_space).unwrap();
     drop(lock_and_bind(fd, dir, &name).unwrap());
 }
 
@@ -389,7 +409,7 @@ fn the_partial_is_checked_again_after_the_lock() {
     let name = part(b"recheck");
     let path = root.downloads().join(&name);
 
-    let fd = open_unlocked(&lib, &name, 100).unwrap();
+    let fd = open_unlocked(&lib, &name, 100, &free_space).unwrap();
     chmod(&path, 0o644);
     let err = lock_and_bind(fd, dir, &name).err().unwrap();
     assert_eq!(err.code(), "download_not_private");
@@ -397,14 +417,14 @@ fn the_partial_is_checked_again_after_the_lock() {
     chmod(&path, 0o600);
 
     let second = root.downloads().join("second");
-    let fd = open_unlocked(&lib, &name, 100).unwrap();
+    let fd = open_unlocked(&lib, &name, 100, &free_space).unwrap();
     std::fs::hard_link(&path, &second).unwrap();
     let err = lock_and_bind(fd, dir, &name).err().unwrap();
     assert_eq!(err.code(), "download_not_private");
     assert_eq!(std::fs::metadata(&path).unwrap().nlink(), 2);
     std::fs::remove_file(&second).unwrap();
 
-    let fd = open_unlocked(&lib, &name, 100).unwrap();
+    let fd = open_unlocked(&lib, &name, 100, &free_space).unwrap();
     drop(lock_and_bind(fd, dir, &name).unwrap());
 }
 
@@ -561,6 +581,77 @@ fn a_partial_replaced_after_verify_is_not_promoted() {
     d.append(&bytes).unwrap();
     lib.promote(d.verify().unwrap()).unwrap();
     assert_eq!(names(&root.blobs()), [sha(&bytes).as_hex()]);
+}
+
+/// The promote's tail is the import's: once the row is written the model stands, and a read-back
+/// that would be refused (a trigger spoils the new row) changes nothing. The promote answers its
+/// entry, the blob and the row stay, and the partial is gone.
+#[test]
+fn a_promote_whose_row_is_written_stands_whatever_a_read_back_would_say() {
+    let root = TmpRoot::new("dl-readback");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let spoil = "CREATE TRIGGER spoil AFTER INSERT ON models BEGIN \
+                 UPDATE models SET format = 'pickle' WHERE digest = NEW.digest; END";
+    let conn = rusqlite::Connection::open(root.index()).unwrap();
+    conn.execute_batch(spoil).unwrap();
+    let bytes = gguf("dl-readback");
+    let size = bytes.len() as u64;
+    let mut d = lib.begin_download("m.gguf", &sha(&bytes), size).unwrap();
+    d.append(&bytes).unwrap();
+    let entry = lib.promote(d.verify().unwrap()).unwrap();
+    assert_eq!(entry.digest(), &sha(&bytes));
+    assert_eq!(entry.size(), size);
+    assert_eq!(entry.format(), Format::Gguf);
+    assert_eq!(entry.source_name().as_raw_str(), "m.gguf");
+    assert_eq!(names(&root.blobs()), [sha(&bytes).as_hex()]);
+    assert!(names(&root.downloads()).is_empty());
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM models", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// The library's half of the defence RT-MDL-09 names (the row's own test, a pull from a mock
+/// Hub, is still to come): with a small reserve, a listed size that alone exceeds the room is
+/// refused `insufficient_disk` before any partial exists; the control, the same size and
+/// reserve with room for it, begins. The free-space figure comes through the seam, so the
+/// listed size decides, not a reserve no disk could meet.
+#[test]
+fn a_listed_size_larger_than_the_room_is_refused_before_a_partial_exists() {
+    let root = TmpRoot::new("dl-listed-room");
+    let mut lib = Library::open(root.path(), 10).unwrap();
+    let bytes = gguf("dl-listed-room");
+    // Room 990 above the reserve of 10: 2000 bytes alone exceed it.
+    let small = |_: &OwnedFd| Ok(10 + 990);
+    let err = begin_with(&mut lib, "m.gguf", &sha(&bytes), 2_000, small).unwrap_err();
+    assert_eq!(err.code(), "insufficient_disk");
+    assert!(names(&root.downloads()).is_empty());
+    // Control: the same 2000 bytes and their twentieth (100) fit in a room of 2100.
+    let room = |_: &OwnedFd| Ok(10 + 2_100);
+    let d = begin_with(&mut lib, "m.gguf", &sha(&bytes), 2_000, room).unwrap();
+    assert_eq!(names(&root.downloads()), [part(&bytes)]);
+    drop(d);
+}
+
+/// A resume is admitted for what is left to fetch: with 500 of 900 bytes on disk, the rest
+/// (400) and the twentieth (45) need 445 above the reserve. One byte less is refused
+/// `insufficient_disk` and the partial is kept as it was; exactly 445 resumes at 500.
+#[test]
+fn a_resume_is_admitted_for_what_is_left_to_fetch() {
+    let root = TmpRoot::new("dl-resume-room");
+    let mut lib = Library::open(root.path(), 10).unwrap();
+    let bytes = gguf("dl-resume-room");
+    let mut d = begin_with(&mut lib, "m.gguf", &sha(&bytes), 900, |_| Ok(1_000)).unwrap();
+    d.append(&[0_u8; 500]).unwrap();
+    drop(d);
+    let kept = root.downloads().join(part(&bytes));
+    let short = |_: &OwnedFd| Ok(10 + 444);
+    let err = begin_with(&mut lib, "m.gguf", &sha(&bytes), 900, short).unwrap_err();
+    assert_eq!(err.code(), "insufficient_disk");
+    assert_eq!(std::fs::metadata(&kept).unwrap().len(), 500);
+    let room = |_: &OwnedFd| Ok(10 + 445);
+    let d = begin_with(&mut lib, "m.gguf", &sha(&bytes), 900, room).unwrap();
+    assert_eq!(d.written(), 500);
 }
 
 /// Admission counts what is left to fetch plus a twentieth of the size (rounded up) against

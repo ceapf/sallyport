@@ -272,6 +272,52 @@ fn a_failed_insert_unlinks_only_its_own_blob() {
     assert!(names(&root.quarantine()).is_empty());
 }
 
+/// The row is the point of no return: once it is written the import stands, and the answer comes
+/// from what was inserted, never from a read-back that can fail on its own. Here a trigger
+/// spoils the new row so that reading it back would be refused; the import still answers its
+/// entry, and the blob and the row stay, so no refusal is ever recorded for a model the library
+/// lists. Control: the entry answered is the one a clean import of the same file answers.
+#[test]
+fn an_import_whose_row_is_written_stands_whatever_a_read_back_would_say() {
+    let root = TmpRoot::new("imp-readback");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let spoil = "CREATE TRIGGER spoil AFTER INSERT ON models BEGIN \
+                 UPDATE models SET format = 'pickle' WHERE digest = NEW.digest; END";
+    Connection::open(root.index())
+        .unwrap()
+        .execute_batch(spoil)
+        .unwrap();
+    let source = root.source("m.gguf", &gguf("readback"));
+    let entry = lib.import_file(&source, None).unwrap();
+    assert_eq!(names(&root.blobs()), [entry.digest().as_hex()]);
+    assert!(names(&root.quarantine()).is_empty());
+    let rows: i64 = Connection::open(root.index())
+        .unwrap()
+        .query_row("SELECT count(*) FROM models", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    // Control: the same file in a clean library answers the same entry, but for its time.
+    let clean = TmpRoot::new("imp-readback-clean");
+    let mut other = Library::open(clean.path(), 0).unwrap();
+    let twin = other
+        .import_file(&clean.source("m.gguf", &gguf("readback")), None)
+        .unwrap();
+    assert_eq!(
+        (
+            entry.digest(),
+            entry.size(),
+            entry.format(),
+            entry.source_name()
+        ),
+        (
+            twin.digest(),
+            twin.size(),
+            twin.format(),
+            twin.source_name()
+        )
+    );
+}
+
 /// The tail links by name but checked the file by descriptor: when the name it linked is
 /// another file, the new blob is removed, no row is written and the name is left as found;
 /// the control, the same file under its own name, is stored.
