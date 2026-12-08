@@ -15,7 +15,7 @@ use sally_core::manifest::{AuditLevel, ByteSize, Cpus};
 use super::parts::{HostPin, Subject};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
-use crate::sandbox::argv::{MODEL_GUEST, SOCKETS_GUEST, inference_build};
+use crate::sandbox::argv::{MODEL_GUEST, inference_build};
 use crate::sandbox::dirs::InstanceDirs;
 use crate::sandbox::types::{
     CheckedRuntime, ImageRef, InferenceSpec, InstancePaths, SessionId, VerifiedModel,
@@ -119,13 +119,10 @@ impl Launcher {
             Err(e) => e.created.clone(),
         };
         let dirs = created?;
-        let sockets = paths.socket_dir().to_owned();
-        let socket_pin = blocking(move || Ok(HostPin::dir(&sockets, SOCKETS_GUEST)?)).await?;
         let bind = req.model.bind();
         let model_pin = HostPin::model(&bind, MODEL_GUEST);
         let spec = InferenceSpec {
             instance: req.instance.clone(),
-            socket_dir: paths.socket_dir().to_owned(),
             model: bind,
             image: image.clone(),
             // Refused at admission (TODO(#116)): no GPU before M3.
@@ -144,7 +141,7 @@ impl Launcher {
             launch_args: vec![("image", present.as_str().into())],
             image: present,
             built,
-            recheck: Recheck::Pins(vec![model_pin, socket_pin]),
+            recheck: Recheck::Pins(vec![model_pin]),
         };
         Ok((prepared, Extra::Role { dirs: made }))
     }

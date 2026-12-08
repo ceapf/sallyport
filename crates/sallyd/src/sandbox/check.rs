@@ -20,7 +20,7 @@ use sally_core::manifest::NetworkMode;
 
 use super::argv::{
     BACKSTOP_GRACE, CA_BUNDLE, CA_BUNDLE_VARS, HARNESS_API_KEY, INFER_SOCKET, MODEL_GUEST,
-    OPENAI_BASE_URL, PLACEHOLDER, PROXY_URL, PROXY_VARS, SESSION_CA, entry_command,
+    OPENAI_BASE_URL, PLACEHOLDER, PROXY_URL, PROXY_VARS, SESSION_CA, SOCKETS_TMPFS, entry_command,
 };
 use super::mount_probe::probe_prefix;
 use super::types::{
@@ -69,12 +69,14 @@ const BARE_FLAGS: [&str; 5] = [
     "--no-healthcheck",
 ];
 /// Options that may appear more than once (with distinct values). `--security-opt` and `--ulimit`
-/// repeat too, once per kind: `Seen::note` counts them before this list is read.
-const REPEATABLE: [&str; 2] = ["-v", "--env"];
+/// repeat too, once per kind: `Seen::note` counts them before this list is read. `--tmpfs`
+/// repeats once per target, and [`require`] counts it per role.
+const REPEATABLE: [&str; 3] = ["-v", "--env", "--tmpfs"];
 /// Options every role must carry exactly once (`--security-opt` and `--ulimit` are counted per
 /// kind in [`require`]). `--image-volume` and `--no-healthcheck` keep image metadata from acting
 /// on the host (RT-SUP-05).
-const REQUIRED: [&str; 21] = [
+/// `--tmpfs` is counted per role in [`require`] instead.
+const REQUIRED: [&str; 20] = [
     "--rm",
     "--workdir",
     "--image-volume",
@@ -93,7 +95,6 @@ const REQUIRED: [&str; 21] = [
     "--user",
     "--init",
     "--env-host",
-    "--tmpfs",
     "--pids-limit",
     "--cpus",
 ];
@@ -316,6 +317,8 @@ struct Seen {
     /// The `--ulimit` kinds so far (`core`, `nofile`, `msgqueue`): each at most once.
     ulimit: HashSet<String>,
     dests: HashSet<String>,
+    /// The `--tmpfs` targets so far: each at most once.
+    tmpfs: HashSet<String>,
     env: HashSet<String>,
     /// Overlay upper and work directories so far: no two may be equal or nested.
     scratch: Vec<PathBuf>,
@@ -405,7 +408,13 @@ fn check_option(
             seen.swap = Some(v.to_owned());
             Ok(())
         }
-        ("--tmpfs", Some(v)) => ok(tmpfs_ok(v)),
+        ("--tmpfs", Some(v)) => {
+            let target = v.split_once(':').map_or(v, |(t, _)| t);
+            if !seen.tmpfs.insert(target.to_owned()) {
+                return forbid(format!("--tmpfs {target} appears twice"));
+            }
+            ok(tmpfs_ok(v, a.role))
+        }
         ("--env", Some(v)) => env(v, a.role, seen),
         ("-v", Some(v)) => volume(v, a, seen),
         _ => forbid(format!("podman option {flag} is not allowed here")),
@@ -448,8 +457,12 @@ fn cpus_ok(v: &str) -> bool {
     digits(int) && digits(frac) && v.bytes().any(|b| b.is_ascii_digit() && b != b'0')
 }
 
-/// Exactly `/tmp:rw,{exec|noexec},nosuid,nodev,size=<bytes>`.
-fn tmpfs_ok(v: &str) -> bool {
+/// Exactly `/tmp:rw,{exec|noexec},nosuid,nodev,size=<bytes>`, or, in the inference role only,
+/// exactly [`SOCKETS_TMPFS`]. Each target at most once ([`Seen::tmpfs`]).
+fn tmpfs_ok(v: &str, role: Role) -> bool {
+    if v == SOCKETS_TMPFS {
+        return role == Role::Inference;
+    }
     let Some(opts) = v.strip_prefix("/tmp:") else {
         return false;
     };
@@ -535,7 +548,8 @@ fn volume(v: &str, a: &Allowed, seen: &mut Seen) -> Result<(), ArgvError> {
     }
     let kind = match opts.split(',').collect::<Vec<_>>().as_slice() {
         ["ro", "nosuid", "nodev", "bind"] => Kind::Ro,
-        ["rw", "nosuid", "nodev", "bind"] => Kind::Rw,
+        // The inference role binds nothing read-write (its socket directory is a tmpfs).
+        ["rw", "nosuid", "nodev", "bind"] if a.role != Role::Inference => Kind::Rw,
         ["O", upper, work] if overlay_dirs_ok(upper, work, a, seen) => Kind::Overlay,
         _ => {
             return forbid(format!(
@@ -637,6 +651,14 @@ fn require(seen: &Seen, role: Role) -> Result<(), ArgvError> {
         if !seen.ulimit.contains(kind) {
             return forbid(format!("--ulimit {kind} is required"));
         }
+    }
+    // `/tmp` in every role; the inference role's socket tmpfs besides it, and only there.
+    let tmpfs = if role == Role::Inference { 2 } else { 1 };
+    if seen.count("--tmpfs") != tmpfs {
+        return forbid(format!(
+            "--tmpfs must appear exactly {tmpfs} times for the {} role",
+            role.as_str()
+        ));
     }
     if role != Role::Inference {
         for flag in ["--memory", "--hostname", "--timeout"] {

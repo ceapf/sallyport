@@ -211,7 +211,6 @@ fn inference(f: &Fx, gpu: bool, memory: Option<ByteSize>) -> InferenceSpec {
     let data = f.root.join("home/.local/share/sallyport");
     InferenceSpec {
         instance: SessionId::parse("i-0001").unwrap(),
-        socket_dir: f.root.join("run/sallyport/infer/i-0001"),
         model: common::model::handed(&data, "argv").bind(),
         image: image("inference", D0),
         gpu,
@@ -745,12 +744,12 @@ fn roles_never_share_a_socket_directory() {
             .collect::<Vec<_>>()
     };
     let (ws, h, inf) = (sock_src(&all[0]), sock_src(&all[1]), sock_src(&all[2]));
-    assert_eq!((ws.len(), h.len(), inf.len()), (1, 1, 1));
+    // Inference has no host socket directory: its own is a tmpfs inside the container (a rule
+    // change: it was a read-write bind).
+    assert_eq!((ws.len(), h.len(), inf.len()), (1, 1, 0));
     assert_ne!(ws, h);
-    assert_ne!(ws, inf);
-    assert_ne!(h, inf);
     // Workspace and harness only connect, so their socket directories are read-only; inference
-    // creates its socket.
+    // creates its socket in its tmpfs.
     assert!(
         all[0]
             .iter()
@@ -761,11 +760,7 @@ fn roles_never_share_a_socket_directory() {
             .iter()
             .any(|x| x.ends_with(":/run/sallyport:ro,nosuid,nodev,bind"))
     );
-    assert!(
-        all[2]
-            .iter()
-            .any(|x| x.ends_with(":/run/sallyport:rw,nosuid,nodev,bind"))
-    );
+    assert!(all[2].iter().any(|x| x == SOCKET_TMPFS), "{:?}", all[2]);
     // The harness gets no mounts besides its sockets, and no proxy.
     assert_eq!(all[1].iter().filter(|x| *x == "-v").count(), 1);
     assert!(!all[1].iter().any(|x| x.contains("PROXY")), "{:?}", all[1]);
@@ -913,16 +908,10 @@ fn identifiers_and_images_are_validated() {
 }
 
 #[test]
-fn inference_refuses_a_model_or_socket_path_that_would_break_the_mount_syntax() {
+fn inference_refuses_a_model_path_that_would_break_the_mount_syntax() {
     let f = Fx::new();
     let mut spec = inference(&f, false, None);
     spec.model = common::model::handed(&f.root.join("da:ta"), "colon").bind();
-    assert!(matches!(
-        inference_argv(&f.common, &spec),
-        Err(ArgvError::Input(_))
-    ));
-    let mut spec = inference(&f, false, None);
-    spec.socket_dir = PathBuf::from("relative/dir");
     assert!(matches!(
         inference_argv(&f.common, &spec),
         Err(ArgvError::Input(_))
@@ -1121,23 +1110,92 @@ fn sup01_inference(f: &Fx, gpu: bool, wa: &Allowed) -> (Vec<String>, Allowed) {
     let i = inference_argv(&f.common, &spec).unwrap();
     let ia = Allowed {
         role: Role::Inference,
-        sources: vec![
-            Source {
-                path: spec.model.path().to_owned(),
-                guest: "/models/model.gguf".into(),
-                grant: Grant::Ro,
-            },
-            Source {
-                path: spec.socket_dir.clone(),
-                guest: "/run/sallyport".into(),
-                grant: Grant::Rw,
-            },
-        ],
+        sources: vec![Source {
+            path: spec.model.path().to_owned(),
+            guest: "/models/model.gguf".into(),
+            grant: Grant::Ro,
+        }],
         scratch: None,
         timeout: None,
         ..wa.clone()
     };
     (i, ia)
+}
+
+/// The inference role's socket directory is a tmpfs inside the container, with exactly these
+/// options; the role binds nothing read-write.
+const SOCKET_TMPFS: &str = "/run/sallyport:rw,noexec,nosuid,nodev,size=65536";
+
+/// The CPU and GPU inference argvs and their policies.
+fn inference_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
+    let (_, wa) = base(f);
+    [true, false]
+        .into_iter()
+        .map(|gpu| sup01_inference(f, gpu, &wa))
+        .collect()
+}
+
+/// An inference argv carries exactly two tmpfs, `/tmp` as before and the socket directory's
+/// with exactly [`SOCKET_TMPFS`]'s options, and no read-write bind. Refused: (1) without the
+/// socket tmpfs; (2) with it `exec`, without its size, with another size, or at another path.
+/// Control: the builder's argv passes.
+#[test]
+fn an_inference_argv_has_exactly_the_socket_tmpfs() {
+    let f = Fx::new();
+    for (a, policy) in inference_argvs(&f) {
+        check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {e}: {a:?}"));
+        let tmpfs: Vec<&str> = a
+            .windows(2)
+            .filter(|w| w[0] == "--tmpfs")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(tmpfs.len(), 2, "{a:?}");
+        assert!(tmpfs.contains(&SOCKET_TMPFS), "{a:?}");
+        assert!(
+            !a.windows(2).any(
+                |w| w[0] == "-v" && w[1].split(':').nth(2).is_some_and(|o| o.starts_with("rw"))
+            ),
+            "a read-write bind: {a:?}"
+        );
+        let without = without_pair(&a, "--tmpfs", SOCKET_TMPFS);
+        assert_forbidden(&without, &policy, "(1) no socket tmpfs");
+        for other in [
+            "/run/sallyport:rw,exec,nosuid,nodev,size=65536",
+            "/run/sallyport:rw,noexec,nosuid,nodev",
+            "/run/sallyport:rw,noexec,nosuid,nodev,size=65537",
+            "/run/sallyport:rw,noexec,nosuid,nodev,size=1",
+            "/run/other:rw,noexec,nosuid,nodev,size=65536",
+            "/run/sallyport/x:rw,noexec,nosuid,nodev,size=65536",
+        ] {
+            let swapped = with(&without, &["--tmpfs", other]);
+            assert_forbidden(&swapped, &policy, &format!("(2) {other}"));
+        }
+    }
+}
+
+/// RT-FS-26, the inference legs that replace its socket-directory swap: nothing of the
+/// inference role is a host directory it writes, so (3) an inference argv with any read-write
+/// bind is refused, and (4) the socket tmpfs spliced into a workspace or harness argv is
+/// refused. Controls: each argv passes before the splice.
+#[test]
+fn rt_fs_26_an_inference_rw_bind_and_the_socket_tmpfs_elsewhere_are_refused() {
+    let f = Fx::new();
+    let dir = f.root.join("rw-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rw = format!("{}:/run/x:rw,nosuid,nodev,rbind", dir.display());
+    for (a, policy) in inference_argvs(&f) {
+        check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {e}: {a:?}"));
+        assert_forbidden(&with(&a, &["-v", &rw]), &policy, "(3) a rw bind");
+    }
+    let all = sup01_argvs(&f);
+    for (a, policy) in all.iter().filter(|(_, p)| p.role != Role::Inference) {
+        check_argv(a, policy).unwrap_or_else(|e| panic!("control: {e}: {a:?}"));
+        assert_forbidden(
+            &with(a, &["--tmpfs", SOCKET_TMPFS]),
+            policy,
+            &format!("(4) {:?}", policy.role),
+        );
+    }
 }
 
 /// RT-SUP-01, the argv clause: the argv each product builder gives carries none of the row's
@@ -1300,18 +1358,11 @@ fn checker_requires_swap_equal_to_memory() {
     assert!(!inf.iter().any(|x| x.starts_with("--memory")), "{inf:?}");
     let ia = Allowed {
         role: Role::Inference,
-        sources: vec![
-            Source {
-                path: spec.model.path().to_owned(),
-                guest: "/models/model.gguf".into(),
-                grant: Grant::Ro,
-            },
-            Source {
-                path: spec.socket_dir.clone(),
-                guest: "/run/sallyport".into(),
-                grant: Grant::Rw,
-            },
-        ],
+        sources: vec![Source {
+            path: spec.model.path().to_owned(),
+            guest: "/models/model.gguf".into(),
+            grant: Grant::Ro,
+        }],
         scratch: None,
         timeout: None,
         ..allowed.clone()
@@ -1885,18 +1936,11 @@ fn checker_holds_the_backstop_to_the_manifest_timeout() {
     assert!(!inf.iter().any(|x| x.starts_with("--timeout")), "{inf:?}");
     let ia = Allowed {
         role: Role::Inference,
-        sources: vec![
-            Source {
-                path: spec.model.path().to_owned(),
-                guest: "/models/model.gguf".into(),
-                grant: Grant::Ro,
-            },
-            Source {
-                path: spec.socket_dir.clone(),
-                guest: "/run/sallyport".into(),
-                grant: Grant::Rw,
-            },
-        ],
+        sources: vec![Source {
+            path: spec.model.path().to_owned(),
+            guest: "/models/model.gguf".into(),
+            grant: Grant::Ro,
+        }],
         scratch: None,
         timeout: None,
         ..allowed.clone()
@@ -2100,18 +2144,11 @@ fn checker_requires_each_roles_fixed_command_and_a_pinned_image() {
     let inf = inference_argv(&f.common, &spec).unwrap();
     let ia = Allowed {
         role: Role::Inference,
-        sources: vec![
-            Source {
-                path: spec.model.path().to_owned(),
-                guest: "/models/model.gguf".into(),
-                grant: Grant::Ro,
-            },
-            Source {
-                path: spec.socket_dir.clone(),
-                guest: "/run/sallyport".into(),
-                grant: Grant::Rw,
-            },
-        ],
+        sources: vec![Source {
+            path: spec.model.path().to_owned(),
+            guest: "/models/model.gguf".into(),
+            grant: Grant::Ro,
+        }],
         scratch: None,
         timeout: None,
         ..allowed.clone()

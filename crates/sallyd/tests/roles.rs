@@ -91,7 +91,6 @@ async fn start(x: &Lx, role: Role) -> Boxed {
             std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             let spec = InferenceSpec {
                 instance: SessionId::parse(&format!("{}-{tag}", x.scope)).unwrap(),
-                socket_dir: socket_dir.clone(),
                 model: model.bind(),
                 image: test_image(),
                 gpu: false,

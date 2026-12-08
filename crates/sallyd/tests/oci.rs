@@ -112,11 +112,8 @@ fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
         let (dir, _cleanup) = scratch("infer");
         let paths = x.paths("i-oci");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        let socket_dir = dir.join("sock");
-        std::fs::create_dir_all(&socket_dir).unwrap();
         let spec = InferenceSpec {
             instance: SessionId::parse(&format!("{}-i", x.scope)).unwrap(),
-            socket_dir,
             model: common::model::handed(&dir.join("data"), "oci").bind(),
             image: test_image(),
             gpu: false,
@@ -659,17 +656,14 @@ fn rt_sup_05_the_harness_image_health_check_and_volume_are_off() {
 /// RT-SUP-05: as the workspace row, for CPU inference.
 #[test]
 fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
-    let (dir, _cleanup) = scratch("md-infer");
+    let (_dir, _cleanup) = scratch("md-infer");
     rt().block_on(async {
         let x = Lx::new();
         let image = metadata_image();
         let paths = x.paths("md-i-c");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        let socket_dir = dir.join("sock");
-        std::fs::create_dir_all(&socket_dir).unwrap();
         let spec = InferenceSpec {
             instance: SessionId::parse(&format!("{}-md-i-c", x.scope)).unwrap(),
-            socket_dir,
             model: x.model().bind(),
             image: image.clone(),
             gpu: false,
