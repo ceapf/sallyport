@@ -310,6 +310,21 @@ fn an_insert_answers_the_row_it_wrote_and_none_for_a_listed_digest() {
     assert_eq!(lib.index.get(&entry.digest).unwrap(), Some(stored));
 }
 
+/// delete says whether there was a row: a listed digest's is deleted (true); the same digest
+/// again, and one never listed, delete nothing (false).
+#[test]
+fn delete_says_whether_a_row_went() {
+    let root = TmpRoot::new("idx-delete");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let entry = lib
+        .import_file(&root.source("m.gguf", &gguf("delete")), None, allow)
+        .unwrap();
+    assert!(lib.index.delete(entry.digest()).unwrap());
+    assert!(!lib.index.delete(entry.digest()).unwrap());
+    assert!(!lib.index.delete(&sha(b"never listed")).unwrap());
+    assert!(lib.list().unwrap().is_empty());
+}
+
 /// A database another connection holds locked fails within the busy timeout, never hangs.
 #[test]
 fn a_locked_index_fails_bounded() {
