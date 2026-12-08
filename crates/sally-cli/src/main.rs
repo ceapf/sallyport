@@ -11,7 +11,9 @@ use clap::{Parser, Subcommand};
 use sally_cli::approve::{Tty, on_terminal, terminal_size};
 use sally_cli::client::{Client, socket_path};
 use sally_cli::commands::{self, Out, failed};
-use sally_cli::{EXIT_FAILED, EXIT_OK, clean, consent, doctor, drive, local, run, secrets, usage};
+use sally_cli::{
+    EXIT_FAILED, EXIT_OK, clean, consent, doctor, drive, local, models, run, secrets, usage,
+};
 use sally_core::paths::Paths;
 
 /// Talk to `sallyd`: start, list and stop sessions, see what they staged, answer approvals.
@@ -56,6 +58,36 @@ enum Cmd {
     Secrets {
         #[command(subcommand)]
         cmd: SecretsCmd,
+    },
+    /// The model library.
+    Models {
+        #[command(subcommand)]
+        cmd: ModelsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsCmd {
+    /// Import a model file: sallyd reads it (only reads it), checks it whole and stores a
+    /// read-only copy under its SHA-256.
+    Import {
+        /// The file (.gguf).
+        file: PathBuf,
+        /// The SHA-256 the file must have (64 lowercase hex digits).
+        #[arg(long, value_name = "SHA256")]
+        sha256: Option<String>,
+    },
+    /// List the models.
+    List,
+    /// Show a model and every chat template it carries, the named ones included.
+    Inspect {
+        /// The model's SHA-256.
+        digest: String,
+    },
+    /// Remove a model.
+    Rm {
+        /// The model's SHA-256.
+        digest: String,
     },
 }
 
@@ -183,6 +215,7 @@ enum Remote {
     Sandbox(SandboxCmd),
     Approvals,
     Approve,
+    Models(ModelsCmd),
 }
 
 fn main() -> ExitCode {
@@ -260,6 +293,7 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
         Cmd::Sandbox { cmd } => return Err(Remote::Sandbox(cmd)),
         Cmd::Approvals => return Err(Remote::Approvals),
         Cmd::Approve => return Err(Remote::Approve),
+        Cmd::Models { cmd } => return Err(Remote::Models(cmd)),
     })
 }
 
@@ -292,7 +326,7 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
                 return EXIT_FAILED;
             }
         },
-        Remote::Session(_) | Remote::Sandbox(_) | Remote::Approvals => None,
+        Remote::Session(_) | Remote::Sandbox(_) | Remote::Approvals | Remote::Models(_) => None,
     };
     // A launch's gate runs before the daemon is contacted: what it sends is the text it checked.
     let launch = match &cmd {
@@ -354,6 +388,14 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
                 .then(|| terminal_size(std::io::stdout()));
             commands::approvals(&mut client, size, &mut o)
         }
+        (Remote::Models(cmd), _) => match cmd {
+            ModelsCmd::Import { file, sha256 } => {
+                models::import(&mut client, &file, sha256.as_deref(), &mut o)
+            }
+            ModelsCmd::List => models::list(&mut client, &mut o),
+            ModelsCmd::Inspect { digest } => models::inspect(&mut client, &digest, &mut o),
+            ModelsCmd::Rm { digest } => models::rm(&mut client, &digest, &mut o),
+        },
         (Remote::Approve, Some(tty)) => on_terminal(&tty, &mut client, o.err),
         (Remote::Approve, None) => EXIT_FAILED,
     }
