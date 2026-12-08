@@ -214,6 +214,32 @@ fn remove_reports_an_unlink_failure_after_the_row() {
     assert!(lib.list().unwrap().is_empty());
 }
 
+/// inspect shows every chat template of a stored model, the named one included, and the digest
+/// over them is the one the templates give.
+#[test]
+fn inspect_shows_every_template_of_a_stored_model() {
+    use crate::model::gguf::TEMPLATE_KEY;
+    use crate::model::gguf::build::Gguf;
+    let root = TmpRoot::new("lib-templates");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let named = "tokenizer.chat_template.tool_use";
+    let bytes = Gguf::valid()
+        .kv_str(TEMPLATE_KEY, b"plain")
+        .kv_str(named, b"hidden text")
+        .bytes();
+    let entry = lib
+        .import_file(&root.source("m.gguf", &bytes), None, allow)
+        .unwrap();
+    let shown = lib.inspect(entry.digest()).unwrap();
+    let keys: Vec<&str> = shown.templates().iter().map(Template::key).collect();
+    assert_eq!(keys, [TEMPLATE_KEY, named]);
+    assert_eq!(shown.templates()[1].text(), "hidden text");
+    assert_eq!(
+        shown.templates_digest(),
+        templates::digest(&shown.templates())
+    );
+}
+
 /// The library persists: a second open lists what the first imported.
 #[test]
 fn a_reopened_library_lists_the_same_rows() {
