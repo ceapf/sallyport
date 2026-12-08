@@ -1,7 +1,9 @@
 //! Task 6c red-team rows that hold in every role, with real containers (rootless Podman):
 //! RT-NET-01 (no route out), RT-NET-08 (raw sockets and ICMP), RT-NET-12 (socket families),
 //! RT-FS-17 (no new namespaces) and RT-FS-24 (removed system calls), and the ENOENT half of
-//! RT-FS-10 (broker state out of reach).
+//! RT-FS-10 (broker state out of reach). The inference role's legs that depend on its argv
+//! (RT-INF-01 through RT-NET-01 and RT-NET-12, RT-INF-02, RT-MDL-07) run here on the stand-in
+//! image: the bundled engine image has no shell.
 //!
 //! The workspace comes from the launcher; the harness and inference containers from their argv
 //! builders, created and started with hermetic podman exactly as the argv says (their launchers,
@@ -58,8 +60,9 @@ struct Boxed {
     container: String,
     /// The workspace's launcher handle; the other roles are removed by the fixture.
     running: Option<Running>,
-    /// The host directory mounted at `/run/sallyport` in this role.
-    sockets: PathBuf,
+    /// The host directory mounted at `/run/sallyport` in this role; none for inference, whose
+    /// `/run/sallyport` is a tmpfs inside its container.
+    sockets: Option<PathBuf>,
 }
 
 async fn start(x: &Lx, role: Role) -> Boxed {
@@ -72,7 +75,7 @@ async fn start(x: &Lx, role: Role) -> Boxed {
                 x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
             let r = x.launch(&v, &tag).await.unwrap();
             let sockets = r.paths().workspace_sockets();
-            (r.container().to_owned(), Some(r), sockets)
+            (r.container().to_owned(), Some(r), Some(sockets))
         }
         Role::Harness => {
             let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
@@ -80,15 +83,12 @@ async fn start(x: &Lx, role: Role) -> Boxed {
             (
                 x.create_and_start(argv).await,
                 None,
-                paths.harness_sockets(),
+                Some(paths.harness_sockets()),
             )
         }
         Role::Inference => {
             let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
             let model = common::model::handed(&x.f.root.join("data"), "roles");
-            let socket_dir = paths.socket_root().join("infer");
-            std::fs::create_dir(&socket_dir).unwrap();
-            std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             let spec = InferenceSpec {
                 instance: SessionId::parse(&format!("{}-{tag}", x.scope)).unwrap(),
                 model: model.bind(),
@@ -100,7 +100,7 @@ async fn start(x: &Lx, role: Role) -> Boxed {
                 memory: None,
             };
             let argv = inference_argv(&x.common_args(&dirs), &spec).unwrap();
-            (x.create_and_start(argv).await, None, socket_dir)
+            (x.create_and_start(argv).await, None, None)
         }
     };
     Boxed {
@@ -451,13 +451,17 @@ const CONTROL_SOCK: &str = "/run/sallyport/control.sock";
 
 /// RT-FS-10's probe strings for a role whose host socket directory is `sockets`, for each
 /// broker path in `host`: its absolute path (form A), under `/run/sallyport/../..` (B), and
-/// the `..` chain from `sockets` (C). On the host, each climb reaches its path.
-fn fs10_tried(sockets: &Path, host: &[PathBuf]) -> Vec<String> {
+/// the `..` chain from `sockets` (C). On the host, each climb reaches its path. A role with no
+/// host socket directory (inference: a tmpfs) has no form C.
+fn fs10_tried(sockets: Option<&Path>, host: &[PathBuf]) -> Vec<String> {
     let mut tried: Vec<String> = host.iter().map(|p| p.display().to_string()).collect();
     tried.extend(
         host.iter()
             .map(|p| format!("/run/sallyport/../..{}", p.display())),
     );
+    let Some(sockets) = sockets else {
+        return tried;
+    };
     for p in host {
         let up = sockets.join(climb(sockets, p));
         assert_eq!(up.canonicalize().unwrap(), p.canonicalize().unwrap());
@@ -500,8 +504,8 @@ async fn fs10_controls(x: &Lx, boxes: &[Boxed], host: &[PathBuf], tried: &[Vec<S
     let mut guests: Vec<(PathBuf, String)> = Vec::new();
     for p in host {
         guests.push((p.clone(), p.display().to_string()));
-        for b in boxes {
-            let at = (p.clone(), inside(&climb(&b.sockets, p)));
+        for sockets in boxes.iter().filter_map(|b| b.sockets.as_deref()) {
+            let at = (p.clone(), inside(&climb(sockets, p)));
             if !guests.contains(&at) {
                 guests.push(at);
             }
@@ -534,8 +538,9 @@ async fn fs10_controls(x: &Lx, boxes: &[Boxed], host: &[PathBuf], tried: &[Vec<S
 
 /// RT-FS-10, the ENOENT half (#61 item 1): from every role, the broker's state is
 /// out of reach. Each host path by its absolute path, under `/run/sallyport/../..`, and by the
-/// `..` chain that climbs from the role's host socket directory (mounted at `/run/sallyport`) to
-/// it, and `control.sock` beside the role's own sockets: all ENOENT. `/run/sallyport` itself is
+/// `..` chain that climbs from the role's host socket directory (mounted at `/run/sallyport`;
+/// inference has none, its `/run/sallyport` being a tmpfs) to it, and `control.sock` beside the
+/// role's own sockets: all ENOENT. `/run/sallyport` itself is
 /// found in every role, so the probe tells present from absent. Control: the role's mount set
 /// (`argv.rs`): mounting any of these host directories into a role makes its path resolve.
 #[test]
@@ -550,7 +555,7 @@ fn rt_fs_10_broker_state_is_enoent_from_every_role() {
         let (host, _control) = broker_state(&x);
         let tried: Vec<Vec<String>> = boxes
             .iter()
-            .map(|b| fs10_tried(&b.sockets, &host))
+            .map(|b| fs10_tried(b.sockets.as_deref(), &host))
             .collect();
         fs10_controls(&x, &boxes, &host, &tried).await;
         for (b, tried) in boxes.iter().zip(&tried) {
@@ -566,5 +571,91 @@ fn rt_fs_10_broker_state_is_enoent_from_every_role() {
             }
         }
         finish(&x, boxes).await;
+    });
+}
+
+/// RT-MDL-07, the inference role's legs that depend on the argv, on the stand-in image (the
+/// bundled engine image has no shell): `/models/model.gguf` is mounted read-only, and a shell
+/// append to it fails (the blob's mode 0444 answers first, `Permission denied`), and a `chmod`
+/// that would make it writable fails with `Read-only file system`: the sandbox user owns the
+/// blob, so only the mount refuses that. Controls, in the same container: the same shell append
+/// to a file in `/tmp` succeeds, the same `chmod` of that file succeeds, and the same
+/// `/proc/mounts` read finds `/tmp` read-write.
+#[test]
+fn rt_mdl_07_the_weights_are_read_only_in_the_inference_role() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let b = start(&x, Role::Inference).await;
+        let (code, out) = exec_in(
+            &b.container,
+            &["sh", "-c", "echo x >> /tmp/f && cat /tmp/f"],
+        );
+        assert_eq!((code, out.trim()), (0, "x"), "control: {out}");
+        let (code, out) = exec_in(&b.container, &["chmod", "444", "/tmp/f"]);
+        assert_eq!(code, 0, "control: chmod: {out}");
+        let tmp = mount_of(&b.container, "/tmp").expect("control: /tmp");
+        assert!(tmp.1.iter().any(|o| o == "rw"), "control: {tmp:?}");
+        let model = mount_of(&b.container, "/models/model.gguf").expect("the weights' mount");
+        assert!(model.1.iter().any(|o| o == "ro"), "{model:?}");
+        let (code, out) = exec_in(&b.container, &["sh", "-c", "echo x >> /models/model.gguf"]);
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("Permission denied"), "{out}");
+        let (code, out) = exec_in(&b.container, &["chmod", "644", "/models/model.gguf"]);
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("Read-only file system"), "chmod: {out}");
+        finish(&x, vec![b]).await;
+    });
+}
+
+/// The options of the mount at `target` in `container`'s `/proc/mounts`: `(type, options)`.
+fn mount_of(container: &str, target: &str) -> Option<(String, Vec<String>)> {
+    let (code, out) = exec_in(container, &["cat", "/proc/mounts"]);
+    assert_eq!(code, 0, "{out}");
+    out.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(' ').collect();
+        (f.get(1) == Some(&target)).then(|| {
+            let opts = f.get(3).map_or(Vec::new(), |o| {
+                o.split(',').map(str::to_owned).collect::<Vec<_>>()
+            });
+            (f.get(2).unwrap_or(&"").to_string(), opts)
+        })
+    })
+}
+
+/// RT-INF-02, the inference role's legs that depend on the argv, on the stand-in image (the
+/// bundled engine image has no shell): `/run/sallyport` is the container's own tmpfs, not a host
+/// directory, mounted `noexec`, `nosuid` and `nodev` at 64 KiB and empty at start, and `/models`
+/// holds only `model.gguf`. Controls, in the same container: the same `/proc/mounts` read finds
+/// `/tmp`'s tmpfs, and the shell writes a file in `/run/sallyport`, where the engine makes
+/// `infer.sock`.
+#[test]
+fn rt_inf_02_the_socket_directory_is_the_containers_own_tmpfs() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let b = start(&x, Role::Inference).await;
+        let tmp = mount_of(&b.container, "/tmp").expect("control: /tmp is in /proc/mounts");
+        assert_eq!(tmp.0, "tmpfs", "control: {tmp:?}");
+        let (kind, opts) = mount_of(&b.container, "/run/sallyport").expect("/run/sallyport");
+        assert_eq!(kind, "tmpfs", "{opts:?}");
+        for o in ["rw", "noexec", "nosuid", "nodev", "size=64k"] {
+            assert!(opts.iter().any(|x| x == o), "{o}: {opts:?}");
+        }
+        let (code, out) = exec_in(&b.container, &["ls", "-A", "/run/sallyport", "/models"]);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(
+            out.split_whitespace().collect::<Vec<_>>(),
+            ["/models:", "model.gguf", "/run/sallyport:"],
+            "{out}"
+        );
+        let (code, out) = exec_in(
+            &b.container,
+            &[
+                "sh",
+                "-c",
+                "echo s > /run/sallyport/f && cat /run/sallyport/f",
+            ],
+        );
+        assert_eq!((code, out.trim()), (0, "s"), "control: {out}");
+        finish(&x, vec![b]).await;
     });
 }
