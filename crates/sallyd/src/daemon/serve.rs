@@ -4,9 +4,11 @@
 //! 1. umask 077, no core dumps, not dumpable; then the panic hook that writes through the
 //!    oplog. 2. Refuse root and set-id. 3. Check `$XDG_RUNTIME_DIR`, then create, check and
 //!    `flock` its `sallyport/` directory for the process's life (one `sallyd` per user).
-//! 4. Under the lock: `config.toml` (a regular file, not followed through a symlink, never
-//!    blocking on a FIFO), the audit writer, `NOFILE` raised (the launcher's fd budget is fixed
-//!    when it is built, so this comes before it), the signal handlers, hermetic podman,
+//! 4. Under the lock: `config.toml`, then `images.lock` in the state directory (each through
+//!    the reader of trusted files, `sally_core::trusted`: no link followed in the path, the
+//!    folders on the way and the file checked, never blocking on a FIFO; a refusal ends the
+//!    start; `daemon::bundled`), the audit writer, `NOFILE` raised (the launcher's fd budget is
+//!    fixed when it is built, so this comes before it), the signal handlers, hermetic podman,
 //!    `remove_orphans` (a failure refuses start), then the stale `sessions/` socket directories
 //!    and the stale `control.sock` are removed relative to the locked directory's fd, in a
 //!    bounded walk (`daemon::stale`). 5. `control.sock` is bound last, through that fd, 0600.
@@ -40,6 +42,7 @@ use sally_core::paths::{Paths, PathsError};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 
+use super::bundled::Bundled;
 use super::crash::{CrashReporter, payload};
 use super::startup::{self, STATE_DIR, StartError};
 use super::{process, stale, sweep};
@@ -88,6 +91,9 @@ pub enum DaemonError {
         /// What is wrong.
         msg: String,
     },
+    /// `images.lock` was refused.
+    #[error(transparent)]
+    ImagesLock(#[from] super::bundled::ReadLockError),
     /// The audit log could not be opened.
     #[error("audit: {0}")]
     Audit(#[from] AuditError),
@@ -246,6 +252,8 @@ pub fn run(log: &Oplog) -> Result<(), DaemonError> {
     check_runtime_dir(&dirs.runtime)?;
     let lock = startup::open_and_lock(&dirs.runtime)?;
     let config = read_config(&dirs.paths.config_file())?;
+    // The other trusted file, through the same reader: a bad lock refuses the start.
+    let bundled = super::bundled::read_lock(&dirs.state())?;
     let audit = AuditWriter::open(&dirs.paths.audit(), Box::new(SystemClock))?;
     let shared = Arc::new(SharedAudit(Mutex::new(audit)));
     // The same writer the launcher appends to, and the oplog.
@@ -259,6 +267,7 @@ pub fn run(log: &Oplog) -> Result<(), DaemonError> {
         // The config read above, never a second read: the folders of its binaries are rules.
         env: HostEnv::from_process(&config)?,
         redactors,
+        bundled,
     };
     let nofile = process::raise_nofile()?;
     log.info(
@@ -318,6 +327,8 @@ struct Prepared {
     env: HostEnv,
     /// The live sessions' secrets, swapped into the audit writer's and the oplog's redactors.
     redactors: Arc<Redactors>,
+    /// What `images.lock` names, read once at start.
+    bundled: Bundled,
 }
 
 /// The parts of the launcher that `serve` chooses itself, rather than passes through from
@@ -386,6 +397,7 @@ async fn serve(
         sessions: sessions_dir,
         env,
         redactors,
+        bundled,
     } = prepared;
     // First, so a signal during startup is not the default action (death, no cleanup): it
     // waits here and is handled once `control.sock` is bound (security review M3).
@@ -471,9 +483,9 @@ async fn serve(
         ids,
         sockets: state,
         data: dirs.state(),
-        // No bundled workspace image yet, so none; a manifest without
-        // `runtime.image` is refused `no-default-image`. TODO(#88): the bundled image.
-        default_image: None,
+        // A manifest without `runtime.image` gets the lock's workspace image; with none it is
+        // refused `no-default-image`.
+        images: bundled,
         oplog: log.clone(),
         approver: Arc::clone(&hub) as Arc<dyn Approver>,
         crash: crash.clone(),
@@ -804,7 +816,8 @@ mod tests {
             .join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        // The config is a trusted file: its path has no `..`.
+        std::fs::canonicalize(&d).unwrap()
     }
 
     /// The shared reader's verdicts reach startup unchanged (its own tests are in sally-core's

@@ -130,38 +130,27 @@ pub struct ReadConfigError {
     pub msg: String,
 }
 
-/// Reads `config.toml` at `path`, or the defaults when it does not exist. Opened without
-/// following a symlink and without blocking (a FIFO would hold the reader), then required to be
-/// a regular file; read at most one byte past [`MAX_CONFIG_BYTES`] and parsed by
-/// [`parse_config`]. `sallyd` reads
-/// it once at start; the CLI reads the same file the same way for its host facts.
+/// Reads `config.toml` at `path`, or the defaults when it (or a folder on the way) does not
+/// exist, through the reader of trusted files ([`crate::trusted::read_trusted`]: no link
+/// followed in the path, every folder on the way and the file itself checked, at most
+/// [`MAX_CONFIG_BYTES`]), then parsed by [`parse_config`]. `sallyd` reads it once at start; the
+/// CLI reads the same file the same way for its host facts.
 ///
 /// # Errors
-/// [`ReadConfigError`]: a symlink, not a regular file, an I/O error, or a [`ConfigError`].
+/// [`ReadConfigError`]: a failed check of the trusted-file reader, text that is not UTF-8, or a
+/// [`ConfigError`].
 pub fn read_config(path: &Path) -> Result<Config, ReadConfigError> {
-    use rustix::fs::{FileType, Mode, OFlags};
     let fail = |msg: String| ReadConfigError {
         path: path.display().to_string(),
         msg,
     };
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = match crate::fd::open(path, flags, Mode::empty()) {
-        Ok(f) => f,
-        Err(rustix::io::Errno::NOENT) => return Ok(Config::default()),
-        Err(rustix::io::Errno::LOOP) => return Err(fail("a symlink is not followed".into())),
-        Err(e) => return Err(fail(e.to_string())),
+    let max = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX);
+    let Some(bytes) =
+        crate::trusted::read_trusted(path, max).map_err(|e| fail(e.refusal.to_string()))?
+    else {
+        return Ok(Config::default());
     };
-    let st = rustix::fs::fstat(&fd).map_err(|e| fail(e.to_string()))?;
-    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Err(fail("not a regular file".into()));
-    }
-    let file = std::fs::File::from(fd);
-    let mut text = String::new();
-    let cap = u64::try_from(MAX_CONFIG_BYTES)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    std::io::Read::read_to_string(&mut std::io::Read::take(file, cap), &mut text)
-        .map_err(|e| fail(e.to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|_| fail("is not UTF-8 text".into()))?;
     parse_config(&text).map_err(|e| fail(e.to_string()))
 }
 

@@ -102,7 +102,7 @@ flowchart LR
 ### 3.1 Host filesystem
 ```
 ~/.config/sallyport/
-  config.toml                 # paths, podman binary, image digests; [sandbox] runtime, runtime_path
+  config.toml                 # a trusted file (below); [sandbox] runtime, runtime_path, podman_path
   secrets.toml                # 0600; name = "value"
   manifests/*.yaml            # user manifests
 ~/.local/share/sallyport/
@@ -127,6 +127,8 @@ flowchart LR
   podman/home/                #   empty; HOME of every podman call (Task 14)
   podman/hooks/               #   empty; --hooks-dir of every podman call
   podman/mounts.conf          #   empty; --default-mounts-file of create, init and start
+  images.lock                 # a trusted file (below): the bundled images by digest and the
+                              # engine commit; put here by `make images-install`, read at start
   logs/
   bin/crun -> crun-<version>  # pinned upstream OCI runtime (static, signature-verified); the
                               # default sandbox.runtime_path. Never the distro crun (AMENDMENTS-02 B5)
@@ -137,6 +139,32 @@ $XDG_RUNTIME_DIR/sallyport/   # $XDG_RUNTIME_DIR must be ours and 0700 (checked 
   sessions/<session-id>/workspace/net.sock   # created by sallyd, workspace role only (proxy mode)
   sessions/<session-id>/harness/{llm,agent}.sock   # created by sallyd, harness role only
 ```
+
+**Trusted files.** `config.toml` and `images.lock` are the user's own word, read through one
+reader (`sally_core::trusted`), `config.toml` by `sallyd` and the CLI, `images.lock` by `sallyd`,
+each once at start. The reader opens `/` and then each folder of the path in turn on descriptors,
+following no link (`RESOLVE_NO_SYMLINKS`); each folder must be owned by root or the user and not
+writable by group or others, the owner and write rules of the folders above a configured binary.
+No link is followed anywhere on the path, a root-owned one included, which is stricter than a
+configured binary's check (that judges a link by its target's folders): a host whose home or XDG
+folder is reached through a link (an image-based distribution's `/home`, a home moved to another
+disk) is refused at start naming the link, and so is a folder on the way that group or others
+can write (a `002` umask can leave one), even when the file itself is missing. The file is opened
+beneath the last folder, again following no link, and must be a regular file owned by the user,
+not writable by group or others, with one hard link, within a size bound (64 KiB and 4 KiB), read
+one byte past it. A failure refuses the start (the CLI: the command) naming the file and the
+check. A missing file (or folder on the way) is the defaults for `config.toml` and no bundled
+image for `images.lock`; a folder that fails a check is refused even when the file is missing.
+These checks stop another local user and a link the user did not plant. What keeps a sandbox
+from either file is the mount rule (RT-FS-05: the config home, the data home and their
+`sallyport` folders are subtree rules), since a sandbox runs with the user's uid.
+
+`images.lock` is strict: `KEY=value` lines, each ending in a newline, no blank line, space or
+comment, each key once. `workspace`, `harness` and `inference` are
+`localhost/sallyport-<key>@sha256:<64 lowercase hex>`; `engine_commit` is 40 lowercase hex
+digits. An unknown key, a repeated key or a bad value refuses the start, naming the line. A
+missing entry is no bundled image of that role. A bundled digest not in the local store refuses
+the launch `digest-mismatch`; nothing is pulled.
 
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,
@@ -318,9 +346,9 @@ probe or container is still not confirmed gone at the tenth try, `sandbox.cleanu
 and the claims are held until `sallyd` exits.
 
 0. **Image**. The workspace image is resolved first: the manifest's
-   `runtime.image`, else the bundled default. While no bundled image is installed (#88) the
-   default is absent, and a manifest without `runtime.image` is refused `no-default-image`
-   before anything is reserved or created.
+   `runtime.image`, else the bundled default, the `workspace` entry of `images.lock` (§3.1).
+   With no lock, or no such entry, a manifest without `runtime.image` is refused
+   `no-default-image` before anything is reserved or created.
 1. **Overlap rule** (AMENDMENTS-02 B4, RT-AG-08b). Two live sessions may mount overlapping host
    directories (the same directory, or one inside the other) only when neither mount is `rw` or
    `brokered`. Overlap is decided by path and by identity. Each claim carries the

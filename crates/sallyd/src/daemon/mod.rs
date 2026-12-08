@@ -1,6 +1,7 @@
 //! The `sallyd` process itself (Task 12): startup hardening, the single-instance
 //! lock, the crash reporter and the runtime.
 
+pub mod bundled;
 pub mod crash;
 pub mod helper;
 pub mod install;
