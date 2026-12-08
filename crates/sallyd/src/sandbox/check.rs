@@ -636,6 +636,11 @@ fn abs_clean(p: &str) -> bool {
 }
 
 /// The hardening every argv carries exactly once.
+/// `path` is `at` or below it, component by component.
+fn nested(path: &str, at: &str) -> bool {
+    Path::new(path).starts_with(at)
+}
+
 fn require(seen: &Seen, role: Role) -> Result<(), ArgvError> {
     for flag in REQUIRED {
         if seen.count(flag) != 1 {
@@ -653,12 +658,24 @@ fn require(seen: &Seen, role: Role) -> Result<(), ArgvError> {
         }
     }
     // `/tmp` in every role; the inference role's socket tmpfs besides it, and only there.
-    let tmpfs = if role == Role::Inference { 2 } else { 1 };
+    let (tmpfs, times) = if role == Role::Inference {
+        (2, "twice")
+    } else {
+        (1, "once")
+    };
     if seen.count("--tmpfs") != tmpfs {
         return forbid(format!(
-            "--tmpfs must appear exactly {tmpfs} times for the {} role",
+            "--tmpfs must appear exactly {times} for the {} role",
             role.as_str()
         ));
+    }
+    // A bind and a tmpfs never share a path: neither at nor below the other.
+    for t in &seen.tmpfs {
+        for d in &seen.dests {
+            if nested(d, t) || nested(t, d) {
+                return forbid(format!("-v destination {d} and --tmpfs {t} overlap"));
+            }
+        }
     }
     if role != Role::Inference {
         for flag in ["--memory", "--hostname", "--timeout"] {

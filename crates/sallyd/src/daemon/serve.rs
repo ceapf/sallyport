@@ -106,6 +106,9 @@ pub enum DaemonError {
     /// The sessions' data directory could not be opened.
     #[error("sessions directory: {0}")]
     SessionsDir(#[source] DirError),
+    /// Sallyport's data directory could not be opened.
+    #[error("data directory: {0}")]
+    DataDir(#[source] DirError),
     /// Podman or the runtime failed a check.
     #[error(transparent)]
     Podman(#[from] PodmanError),
@@ -478,14 +481,16 @@ async fn serve(
         })?
         .map_err(io("removing stale sockets"))?;
     // The inference instances' profiles a previous sallyd left, beneath the data root's fd.
-    let data = open_data_root(&dirs.state()).map_err(DaemonError::SessionsDir)?;
-    tokio::task::spawn_blocking(move || stale::remove_instances(&data))
-        .await
-        .map_err(|e| DaemonError::Io {
-            what: "removing stale instance profiles",
-            source: std::io::Error::other(super::crash::join_text(&e)),
-        })?
-        .map_err(io("removing stale instance profiles"))?;
+    let data = dirs.state();
+    tokio::task::spawn_blocking(move || {
+        let fd = open_data_root(&data).map_err(DaemonError::DataDir)?;
+        stale::remove_instances(&fd).map_err(io("removing stale instance profiles"))
+    })
+    .await
+    .map_err(|e| DaemonError::Io {
+        what: "removing stale instance profiles",
+        source: std::io::Error::other(super::crash::join_text(&e)),
+    })??;
     // The model library: opened and swept before anything can import or pull (#211).
     let library = super::library::start(dirs.state(), disk_floor, Arc::clone(&audit), log).await?;
     // The models.* control methods use it.

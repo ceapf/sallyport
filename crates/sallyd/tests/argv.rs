@@ -1173,6 +1173,33 @@ fn an_inference_argv_has_exactly_the_socket_tmpfs() {
     }
 }
 
+/// Every role's argv carries its own number of tmpfs: `/tmp` alone in a workspace or harness
+/// argv, `/tmp` and the socket tmpfs in an inference argv. Refused, by the count's own reason:
+/// any argv without its `/tmp` tmpfs. Control: each argv passes before.
+#[test]
+fn each_role_has_exactly_its_tmpfs_count() {
+    let f = Fx::new();
+    for (a, policy) in sup01_argvs(&f) {
+        check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {e}: {a:?}"));
+        let tmp = a
+            .windows(2)
+            .find(|w| w[0] == "--tmpfs" && w[1].starts_with("/tmp:"))
+            .map(|w| w[1].clone())
+            .unwrap();
+        let (role, times) = match policy.role {
+            Role::Inference => ("inference", "twice"),
+            Role::Workspace => ("workspace", "once"),
+            Role::Harness => ("harness", "once"),
+        };
+        assert_forbidden_by(
+            &without_pair(&a, "--tmpfs", &tmp),
+            &policy,
+            &format!("{role} without /tmp"),
+            &format!("--tmpfs must appear exactly {times} for the {role} role"),
+        );
+    }
+}
+
 /// RT-FS-26, the inference legs that replace its socket-directory swap: nothing of the
 /// inference role is a host directory it writes, so (3) an inference argv with any read-write
 /// bind is refused, and (4) the socket tmpfs spliced into a workspace or harness argv is
@@ -1212,14 +1239,70 @@ fn rt_fs_26_an_inference_rw_bind_and_the_socket_tmpfs_elsewhere_are_refused() {
             "--tmpfs /tmp appears twice",
         );
     }
+    // (4) By the role rule's own reason, spliced in beside `/tmp` and in place of it (where
+    // the count alone would pass it).
+    let not_here = format!("--tmpfs {SOCKET_TMPFS} is not allowed here");
     let all = sup01_argvs(&f);
     for (a, policy) in all.iter().filter(|(_, p)| p.role != Role::Inference) {
         check_argv(a, policy).unwrap_or_else(|e| panic!("control: {e}: {a:?}"));
-        assert_forbidden(
+        let role = format!("(4) {:?}", policy.role);
+        assert_forbidden_by(
             &with(a, &["--tmpfs", SOCKET_TMPFS]),
             policy,
-            &format!("(4) {:?}", policy.role),
+            &role,
+            &not_here,
         );
+        let tmp = a
+            .windows(2)
+            .find(|w| w[0] == "--tmpfs" && w[1].starts_with("/tmp:"))
+            .map(|w| w[1].clone())
+            .unwrap();
+        assert_forbidden_by(
+            &with(
+                &without_pair(a, "--tmpfs", &tmp),
+                &["--tmpfs", SOCKET_TMPFS],
+            ),
+            policy,
+            &format!("{role} in place of /tmp"),
+            &not_here,
+        );
+    }
+}
+
+/// A bind and a tmpfs never share a path, in either order: a granted directory bound at or
+/// below `/run/sallyport` or `/tmp` in an inference argv is refused. Control: the same directory
+/// granted at `/run/x` passes.
+#[test]
+fn a_bind_and_a_tmpfs_never_share_a_path() {
+    let f = Fx::new();
+    let dir = f.root.join("ro-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (a, policy) in inference_argvs(&f) {
+        for guest in ["/run/x", "/run/sallyport/x", "/run/sallyport", "/tmp/x"] {
+            let mut granting = policy.clone();
+            granting.sources.push(Source {
+                path: dir.clone(),
+                guest: guest.into(),
+                grant: Grant::Ro,
+            });
+            let v = format!("{}:{guest}:ro,nosuid,nodev,bind", dir.display());
+            let spliced = with(&a, &["-v", &v]);
+            if guest == "/run/x" {
+                check_argv(&spliced, &granting).unwrap_or_else(|e| panic!("control: {e}"));
+                continue;
+            }
+            let t = if guest.starts_with("/tmp") {
+                "/tmp"
+            } else {
+                "/run/sallyport"
+            };
+            assert_forbidden_by(
+                &spliced,
+                &granting,
+                guest,
+                &format!("-v destination {guest} and --tmpfs {t} overlap"),
+            );
+        }
     }
 }
 

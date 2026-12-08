@@ -55,8 +55,6 @@ fn the_image_build_places_and_checks_the_entry_the_launch_runs() {
     }
 }
 
-/// RT-AG-16 (#92): the grace is pinned as a literal, and the backstop is
-/// `runtime.timeout` + grace, with overflow refused.
 /// The socket tmpfs's spelled-out value is the socket directory with exactly these options and
 /// [`SOCKETS_TMPFS_BYTES`] as its size, and nothing in it is `exec`.
 #[test]
@@ -68,6 +66,8 @@ fn the_socket_tmpfs_is_the_socket_directory_at_its_size() {
     );
 }
 
+/// RT-AG-16 (#92): the grace is pinned as a literal, and the backstop is
+/// `runtime.timeout` + grace, with overflow refused.
 #[test]
 fn the_backstop_is_the_timeout_plus_300_s() {
     assert_eq!(BACKSTOP_GRACE, Duration::from_secs(300));

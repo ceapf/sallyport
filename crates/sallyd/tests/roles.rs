@@ -2,8 +2,8 @@
 //! RT-NET-01 (no route out), RT-NET-08 (raw sockets and ICMP), RT-NET-12 (socket families),
 //! RT-FS-17 (no new namespaces) and RT-FS-24 (removed system calls), and the ENOENT half of
 //! RT-FS-10 (broker state out of reach). The inference role's legs that depend on its argv
-//! (RT-INF-01 through RT-NET-01 and RT-NET-12, RT-INF-02, RT-MDL-07) run here on the stand-in
-//! image: the bundled engine image has no shell.
+//! run here on the stand-in image (the bundled engine image has no shell): RT-INF-01 (through
+//! the inference legs of RT-NET-01 and RT-NET-12), RT-INF-02 and RT-MDL-07.
 //!
 //! The workspace comes from the launcher; the harness and inference containers from their argv
 //! builders, created and started with hermetic podman exactly as the argv says (their launchers,
@@ -622,12 +622,26 @@ fn mount_of(container: &str, target: &str) -> Option<(String, Vec<String>)> {
     })
 }
 
+/// The root field of the mount at `target` in `container`'s `/proc/self/mountinfo`: `/` for a
+/// filesystem mounted whole (a fresh tmpfs), the subpath for a bind of part of one.
+fn mount_root(container: &str, target: &str) -> Option<String> {
+    let (code, out) = exec_in(container, &["cat", "/proc/self/mountinfo"]);
+    assert_eq!(code, 0, "{out}");
+    out.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(' ').collect();
+        (f.get(4) == Some(&target)).then(|| f.get(3).unwrap_or(&"").to_string())
+    })
+}
+
 /// RT-INF-02, the inference role's legs that depend on the argv, on the stand-in image (the
-/// bundled engine image has no shell): `/run/sallyport` is the container's own tmpfs, not a host
-/// directory, mounted `noexec`, `nosuid` and `nodev` at 64 KiB and empty at start, and `/models`
-/// holds only `model.gguf`. Controls, in the same container: the same `/proc/mounts` read finds
-/// `/tmp`'s tmpfs, and the shell writes a file in `/run/sallyport`, where the engine makes
-/// `infer.sock`.
+/// bundled engine image has no shell). From the argv: `/run/sallyport` is a tmpfs mounted whole
+/// (root `/` in mountinfo: not a bind of a host directory, which shows its subpath, even one on
+/// a tmpfs) at 64 KiB, and `/models` holds only `model.gguf`. Also checked, though podman gives
+/// every `--tmpfs` them by default: `noexec`, `nosuid`, `nodev`. Empty at start depends on the
+/// image too (podman copies the image's own `/run/sallyport` up into it): on the stand-in image
+/// it is. Controls, in the same container: the same `/proc/mounts` read finds `/tmp`'s tmpfs, the
+/// same mountinfo read finds the weights' bind by its subpath, and the shell writes a file in
+/// `/run/sallyport`, where the engine makes `infer.sock`.
 #[test]
 fn rt_inf_02_the_socket_directory_is_the_containers_own_tmpfs() {
     rt().block_on(async {
@@ -635,6 +649,13 @@ fn rt_inf_02_the_socket_directory_is_the_containers_own_tmpfs() {
         let b = start(&x, Role::Inference).await;
         let tmp = mount_of(&b.container, "/tmp").expect("control: /tmp is in /proc/mounts");
         assert_eq!(tmp.0, "tmpfs", "control: {tmp:?}");
+        let weights = mount_root(&b.container, "/models/model.gguf").expect("control: weights");
+        assert!(
+            weights.len() > 1,
+            "control: a bind shows its subpath: {weights}"
+        );
+        let root = mount_root(&b.container, "/run/sallyport").expect("/run/sallyport");
+        assert_eq!(root, "/", "mounted whole, not a bind");
         let (kind, opts) = mount_of(&b.container, "/run/sallyport").expect("/run/sallyport");
         assert_eq!(kind, "tmpfs", "{opts:?}");
         for o in ["rw", "noexec", "nosuid", "nodev", "size=64k"] {
