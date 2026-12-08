@@ -697,6 +697,43 @@ fn a_failed_launch_keeps_its_model_in_use_until_its_container_is_gone() {
     });
 }
 
+/// A failed launch whose cleanup reaches its cap with the container left keeps its model in
+/// use for the daemon's life: after `sandbox.cleanup_abandoned`, remove is still refused
+/// `model_in_use`.
+#[test]
+fn an_abandoned_cleanup_keeps_its_model_in_use() {
+    use sally_core::library::{Entry, LibraryError};
+    use std::time::{Duration, Instant};
+    let short = sallyd::sandbox::CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+    let (dir, _cleanup) = scratch("lease-abandoned");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| logging_podman(&dir, real), short);
+        let (lib, entry, model) = library_model(&x, "abandoned");
+        arm(&dir, "create", model.bind().path());
+        std::fs::write(dir.join("rmfail"), b"").unwrap();
+        let p = x.instance_paths("i-abandoned");
+        let e = x
+            .launcher
+            .launch_inference(x.inference(model, "i-abandoned"))
+            .await
+            .unwrap_err();
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while !x
+            .events
+            .list()
+            .iter()
+            .any(|e| e == "sandbox.cleanup_abandoned")
+        {
+            assert!(Instant::now() < deadline, "never abandoned: {e:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(exists(&format!("sp-infer-{}", p.id().as_str())));
+        let refused = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
+        assert!(matches!(refused, LibraryError::InUse(_)), "{refused:?}");
+        std::fs::remove_file(dir.join("rmfail")).unwrap();
+    });
+}
+
 /// Every role checks its image before it makes anything: absent, it is refused
 /// `digest-mismatch`, no directory of that launch exists and no `create` ran.
 #[test]
