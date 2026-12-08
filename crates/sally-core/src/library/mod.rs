@@ -330,13 +330,16 @@ impl Library {
     }
 
     /// Removes a model: `gate` is asked with its row (see [`Gate`]), then the row goes, then the
-    /// blob. A blob already gone is not an error.
+    /// blob. Returns the row removed.
+    ///
+    /// The row's delete is the point of no return: once it is gone the removal stands, and no
+    /// error follows it. The blob's unlink is best effort; a blob it leaves has no row, so
+    /// nothing lists or resolves it, and the start sweep removes it.
     ///
     /// # Errors
     /// [`LibraryError::NotFound`] for a digest with no row; [`LibraryError::NotRecorded`] when
-    /// `gate` refuses (row and blob stay); an I/O error if the blob could not be unlinked (the
-    /// row is already gone, so the blob is an orphan nothing lists).
-    pub fn remove(&self, digest: &Digest, gate: impl Gate) -> Result<(), LibraryError> {
+    /// `gate` refuses (row and blob stay); an index error before the row is deleted.
+    pub fn remove(&self, digest: &Digest, gate: impl Gate) -> Result<Entry, LibraryError> {
         let entry = self
             .index
             .get(digest)?
@@ -348,13 +351,10 @@ impl Library {
         if !self.index.delete(digest)? {
             return Err(LibraryError::NotFound(digest.clone()));
         }
-        match rustix::fs::unlinkat(&self.dirs.blobs, digest.as_hex(), AtFlags::empty()) {
-            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-            Err(e) => return Err(LibraryError::io("remove the blob", e)),
-        }
+        let _ = rustix::fs::unlinkat(&self.dirs.blobs, digest.as_hex(), AtFlags::empty());
         // The removal is already visible; a failed directory fsync only weakens durability.
         let _ = rustix::fs::fsync(&self.dirs.blobs);
-        Ok(())
+        Ok(entry)
     }
 }
 
