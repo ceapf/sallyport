@@ -263,7 +263,7 @@ and exits with the child's status; a lost listener kills the child.
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> [--memory <m>b --memory-swap <m>b]
   --init --env-host=false [--device nvidia.com/gpu=all]
   -v <blobs>/sha256/<hex>:/models/model.gguf:ro,…
-  -v $XDG_RUNTIME_DIR/sallyport/infer/<id>:/run/sallyport:rw,…   # llama-server creates infer.sock
+  --tmpfs /run/sallyport:rw,noexec,nosuid,nodev,size=65536   # llama-server creates infer.sock
   <inference image>@sha256:<digest>
   llama-server --host /run/sallyport/infer.sock -m /models/model.gguf
                -ngl <n> -c <ctx> --jinja --no-webui -np 1 --log-disable
@@ -272,7 +272,10 @@ and exits with the child's status; a lost listener kills the child.
 accepts exactly this command with only the `-ngl`/`-c` numbers varying, so `--models-dir`,
 `--models-preset`, `--slot-save-path`, `--webui*`, `--path`, `--lora`, `-hf` and every other flag
 are refused (AMENDMENTS-01 §6.2). Each role has its own socket directory; no role can see
-another's sockets.
+another's sockets. The inference role's is a tmpfs inside its container, not a host directory:
+`check_argv` requires exactly two `--tmpfs` there (`/tmp` and that one, with exactly those
+options), refuses that tmpfs in a workspace or harness argv, and refuses any `rw` bind in an
+inference argv, even one the policy grants.
 
 `--timeout` (#92) is the bound on a session's container whose
 `sallyd` was killed outright: conmon kills the container `runtime.timeout` + 300 s after its own
@@ -491,9 +494,14 @@ refusal audits the real role.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim; the
   session layer stops the harness before the workspace (#133).
 - **CPU inference**: `gpu-unsupported` first (#116). An instance is not a session: its entries
-  carry `instance` in their args and no session. The launcher derives and creates
-  `$XDG_RUNTIME_DIR/sallyport/infer/<id>` (the socket directory) and `<data>/infer/<id>/profiles`,
-  fresh and 0700: an id in use is refused before anything is created. The model comes only
+  carry `instance` in their args and no session. Its socket directory is a tmpfs inside its
+  container; its one host directory, `<data>/infer/<id>` (its seccomp profiles, which podman
+  reads at `create`), the launcher derives and creates fresh and 0700: an id in use is refused
+  before anything is created. Its stop or a failed launch removes it, and the next start's
+  stale-state step removes all of `<data>/infer/` beneath the data root's descriptor (one fixed
+  name; `sessions/` beside it is never touched). The profiles cannot live in a session's runtime
+  directory yet: an instance has no session until its id becomes its session's (#134), and
+  `sessions/<id>`, made fresh, is the workspace launch's claim on the id. The model comes only
   from the library's hand-off (the one constructor of `VerifiedModel`): under the library's
   lock `Library::begin_hand_off` reads the row, opens the blob once without following a link
   and takes the model's loan; `PendingHandOff::check` then runs off the lock, on that
@@ -502,13 +510,13 @@ refusal audits the real role.
   name, the header parsed again under today's rules and, when the caller gives it, the
   templates digest; the pin is that descriptor's identity. A request consumes its model, so
   every load has a hand-off of its own. The launch writes `infer.load {digest, templates, size,
-  format}` before anything else of it, then pins the blob and the socket directory, re-checks
-  and compares them like the harness's. The launch, then the instance, holds the model's lease
+  format}` before anything else of it, then pins the blob, re-checks and compares it like the
+  harness's socket directory. The launch, then the instance, holds the model's lease
   until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
   value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
-  `stop_role` audits `sandbox.stop {role, instance}` and removes the container and both
-  directories. The orphan sweeps do not cover an inference container (`sp-infer-<id>`) or
+  `stop_role` audits `sandbox.stop {role, instance}` and removes the container and its
+  directory. The orphan sweeps do not cover an inference container (`sp-infer-<id>`) or
   its probe (`sp-probe-infer-<id>`) yet (#134).
 - The disk watchdog and the cgroup event observer stay workspace-only (#132).
 
@@ -1229,9 +1237,9 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   A `sallyd` killed outright stops nothing; conmon's `--timeout` backstop (§3.3, #92) ends each
   session container `runtime.timeout` + 300 s after its `podman init`, and the next start's
   orphan sweep removes the workspace and harness containers and probes still left. An inference
-  container (no backstop) and its probe are not swept, and the start's stale-state step removes
-  only `sessions/` and `control.sock`, so `infer/<id>` under both the runtime and the data
-  directory survives too: all of them stay until removed by hand (#134).
+  container (no backstop) and its probe are not swept: they stay until removed by hand (#134).
+  The start's stale-state step removes `sessions/` and `control.sock` in the runtime directory
+  and the instances' profiles (`infer/`) under the data directory.
 - `start-failed`.
 - `relay-lost`: the workspace container ended on its own. Its entry is the relay, so whatever
   ended it (the relay killed or failed, a listener lost, the kernel's OOM killer, conmon's

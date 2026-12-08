@@ -5,9 +5,10 @@
 //! Sallyport's control decides what a sandbox may call.
 //!
 //! Neither root is reachable from a sandbox: `~/.local/share/sallyport` and `$XDG_RUNTIME_DIR`
-//! are on the built-in mount denylist (SI-7), and a sandbox sees only its own socket directory:
-//! read-only for a workspace or harness, read-write for an inference instance (whose engine
-//! creates `infer.sock` there). Blocking I/O; call from `spawn_blocking`.
+//! are on the built-in mount denylist (SI-7), and a workspace or harness sees only its own
+//! socket directory, read-only. An inference instance binds no host directory read-write: its
+//! socket directory is a tmpfs inside its container, and its only host directory holds its
+//! seccomp profiles. Blocking I/O; call from `spawn_blocking`.
 
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use sally_core::manifest::{MountMode, ValidatedManifest};
 
 use super::profiles::write_profiles;
-use super::types::{InstancePaths, OverlayDirs, SessionPaths};
+use super::types::{OverlayDirs, SessionPaths};
 
 /// The manifest indices of `v`'s `staged` mounts: the only `stage/<n>` directories a session
 /// gets. The staged-changes listing trusts that set, so this is where "only
@@ -46,6 +47,19 @@ pub fn open_sessions(data: &Path) -> Result<rustix::fd::OwnedFd, DirError> {
     private(&dir, false)?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
     sally_core::fd::open(&dir, flags, Mode::empty()).or_else(|e| fail(&dir, e.to_string()))
+}
+
+/// Opens the data root `data` itself (checked like a root, created 0700 if missing, opened
+/// without following a symlink): start-up's stale-state step removes the inference instances'
+/// folder beneath it (`daemon/stale.rs`).
+///
+/// # Errors
+/// [`DirError`] naming the path.
+pub fn open_data_root(data: &Path) -> Result<rustix::fd::OwnedFd, DirError> {
+    use rustix::fs::{Mode, OFlags};
+    root_dir(data)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    sally_core::fd::open(data, flags, Mode::empty()).or_else(|e| fail(data, e.to_string()))
 }
 
 /// Why a session directory could not be prepared.
@@ -165,57 +179,52 @@ pub(crate) fn check_harness_dirs(paths: &SessionPaths) -> Result<(), DirError> {
     Ok(())
 }
 
-/// The prepared directories of one inference instance.
+/// The one host directory of an inference instance: its seccomp profiles, which podman reads
+/// at `create` (`instance_profiles`, `<data>/infer/<id>`).
 #[derive(Debug)]
 pub(crate) struct InstanceDirs {
     profiles: PathBuf,
 }
 
 impl InstanceDirs {
-    /// Creates the instance's socket directory and data directory (fresh, 0700, under private
-    /// `infer/` directories), and `profiles/` with the embedded seccomp profiles.
-    /// A fresh directory is the instance's reservation: an id in use is refused before
-    /// anything is created, with no directory recorded as created.
+    /// Creates the instance's profiles directory (fresh, 0700, under a private `infer/`) with
+    /// the embedded seccomp profiles. A fresh directory is the instance's reservation: an id in
+    /// use is refused before anything is created, with no directory recorded as created.
     ///
     /// # Errors
     /// [`DirError`]; its `created` lists what this call made.
-    pub(crate) fn create(paths: &InstancePaths, xdg_runtime_dir: &Path) -> Result<Self, DirError> {
-        for dir in [paths.socket_dir(), paths.data_dir()] {
-            if std::fs::symlink_metadata(dir).is_ok() {
-                return Err(DirError {
-                    path: dir.display().to_string(),
-                    msg: "already exists; an instance id is never reused".into(),
-                    reused: true,
-                    created: Vec::new(),
-                });
-            }
+    pub(crate) fn create(profiles: &Path) -> Result<Self, DirError> {
+        if std::fs::symlink_metadata(profiles).is_ok() {
+            return Err(DirError {
+                path: profiles.display().to_string(),
+                msg: "already exists; an instance id is never reused".into(),
+                reused: true,
+                created: Vec::new(),
+            });
         }
-        check_runtime_dir(xdg_runtime_dir)?;
         let mut created = Vec::new();
-        Self::create_fresh(paths, &mut created).map_err(|mut e| {
+        Self::create_fresh(profiles, &mut created).map_err(|mut e| {
             e.created = created;
             e
         })
     }
 
-    fn create_fresh(paths: &InstancePaths, created: &mut Vec<PathBuf>) -> Result<Self, DirError> {
-        for dir in [paths.socket_dir(), paths.data_dir()] {
-            let Some(infer) = dir.parent() else {
-                return fail(dir, "has no parent");
-            };
-            let Some(root) = infer.parent() else {
-                return fail(infer, "has no parent");
-            };
-            root_dir(root)?;
-            private(infer, false)?;
-            private(dir, true)?;
-            created.push(dir.to_owned());
-        }
-        let profiles = paths.profiles();
-        private(&profiles, true)?;
-        let fd = std::fs::File::open(&profiles).or_else(|e| fail(&profiles, e.to_string()))?;
-        write_profiles(&fd).or_else(|e| fail(&profiles, e.to_string()))?;
-        Ok(Self { profiles })
+    fn create_fresh(profiles: &Path, created: &mut Vec<PathBuf>) -> Result<Self, DirError> {
+        let Some(infer) = profiles.parent() else {
+            return fail(profiles, "has no parent");
+        };
+        let Some(root) = infer.parent() else {
+            return fail(infer, "has no parent");
+        };
+        root_dir(root)?;
+        private(infer, false)?;
+        private(profiles, true)?;
+        created.push(profiles.to_owned());
+        let fd = std::fs::File::open(profiles).or_else(|e| fail(profiles, e.to_string()))?;
+        write_profiles(&fd).or_else(|e| fail(profiles, e.to_string()))?;
+        Ok(Self {
+            profiles: profiles.to_owned(),
+        })
     }
 
     /// The directory holding `seccomp-inference.json`.
@@ -325,6 +334,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::sandbox::types::instance_profiles;
 
     struct Scratch(PathBuf);
 
@@ -534,53 +544,43 @@ mod tests {
         }
     }
 
-    /// An instance gets fresh private directories under `infer/` in both roots
-    /// and its profiles; an id in use is refused with nothing recorded as created.
+    /// An instance gets one fresh private directory under a private `infer/`, holding its
+    /// profiles, and nothing in the runtime directory; an id in use is refused with nothing
+    /// recorded as created.
     #[test]
-    fn an_instance_gets_fresh_private_dirs_and_its_profiles() {
+    fn an_instance_gets_one_fresh_private_dir_with_its_profiles() {
         let s = Scratch::new("instance");
-        let paths = InstancePaths::under(sid("i-1"), &s.0.join("run"), &s.0.join("data")).unwrap();
-        let dirs = InstanceDirs::create(&paths, &s.0).unwrap();
-        assert_eq!(dirs.profiles(), paths.profiles());
-        for d in [paths.socket_dir(), paths.data_dir(), &paths.profiles()] {
+        let profiles = instance_profiles(&s.0.join("data"), &sid("i-1")).unwrap();
+        let dirs = InstanceDirs::create(&profiles).unwrap();
+        assert_eq!(dirs.profiles(), profiles);
+        for d in [&s.0.join("data/infer"), &profiles] {
             let meta = std::fs::symlink_metadata(d).unwrap();
             assert!(meta.is_dir(), "{}", d.display());
             assert_eq!(meta.permissions().mode() & 0o777, 0o700, "{}", d.display());
         }
-        assert!(paths.profiles().join("seccomp-inference.json").is_file());
-        let again = InstanceDirs::create(&paths, &s.0).unwrap_err();
+        assert!(profiles.join("seccomp-inference.json").is_file());
+        let names = |d: &Path| -> Vec<_> {
+            std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect()
+        };
+        assert_eq!(names(&s.0), ["data"], "nothing beside the data root");
+        let again = InstanceDirs::create(&profiles).unwrap_err();
         assert!(again.reused && again.created.is_empty(), "{again:?}");
-        assert_eq!(again.path, paths.socket_dir().display().to_string());
-        // Only the data directory left over: still in use, still nothing created.
-        std::fs::remove_dir(paths.socket_dir()).unwrap();
-        let data = InstanceDirs::create(&paths, &s.0).unwrap_err();
-        assert!(data.reused && data.created.is_empty(), "{data:?}");
-        assert_eq!(data.path, paths.data_dir().display().to_string());
-        assert!(!paths.socket_dir().exists());
+        assert_eq!(again.path, profiles.display().to_string());
     }
 
-    /// A failure after the socket directory was made lists exactly what was made.
+    /// A failure before the instance's directory was made lists nothing as created.
     #[test]
     fn a_failed_instance_lists_what_it_created() {
         let s = Scratch::new("instance-fail");
-        let paths = InstancePaths::under(sid("i-2"), &s.0.join("run"), &s.0.join("data")).unwrap();
-        // The data root's `infer` is a file: the data side fails after the socket side.
+        let profiles = instance_profiles(&s.0.join("data"), &sid("i-2")).unwrap();
+        // The data root's `infer` is a file.
         std::fs::create_dir_all(s.0.join("data")).unwrap();
         std::fs::write(s.0.join("data/infer"), b"").unwrap();
-        let e = InstanceDirs::create(&paths, &s.0).unwrap_err();
-        assert!(!e.reused);
-        assert_eq!(e.created, [paths.socket_dir().to_owned()]);
+        let e = InstanceDirs::create(&profiles).unwrap_err();
+        assert!(!e.reused && e.created.is_empty(), "{e:?}");
         assert_eq!(e.path, s.0.join("data/infer").display().to_string());
-    }
-
-    #[test]
-    fn an_instance_needs_a_private_runtime_dir() {
-        let s = Scratch::new("instance-xdg");
-        let paths = InstancePaths::under(sid("i-3"), &s.0.join("run"), &s.0.join("data")).unwrap();
-        std::fs::set_permissions(&s.0, std::fs::Permissions::from_mode(0o750)).unwrap();
-        let e = InstanceDirs::create(&paths, &s.0).unwrap_err();
-        assert!(e.msg.contains("XDG_RUNTIME_DIR"), "{e}");
-        assert!(e.created.is_empty());
-        assert!(!paths.socket_dir().exists());
     }
 }

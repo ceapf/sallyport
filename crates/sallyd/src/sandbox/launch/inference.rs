@@ -1,9 +1,10 @@
 //! The CPU inference launch (#123): GPU inference is refused first
-//! (TODO(#116), M3). An instance is not a session: its entries carry `instance` in their args,
-//! and its two directories (the socket directory and the profiles) are made fresh by this
-//! launch, which is also its claim on the id, and removed by its stop. The model blob and the
-//! socket directory are pinned, re-checked on the host after `create` and compared inside the
-//! container after `init`.
+//! (TODO(#116), M3). An instance is not a session: its entries carry `instance` in their args.
+//! Its socket directory is a tmpfs inside its container, so it binds no host directory
+//! read-write; its one host directory holds its seccomp profiles (`<data>/infer/<id>`), made
+//! fresh by this launch, which is also its claim on the id, and removed by its stop. The model
+//! blob is pinned, re-checked on the host after `create` and compared inside the container
+//! after `init`.
 //!
 //! TODO(#134): the orphan sweeps do not cover `sp-infer-<id>` containers; that must be fixed
 //! before any RPC or daemon path reaches this launch.
@@ -18,16 +19,16 @@ use super::{LaunchError, Launcher, Progress, blocking};
 use crate::sandbox::argv::{MODEL_GUEST, inference_build};
 use crate::sandbox::dirs::InstanceDirs;
 use crate::sandbox::types::{
-    CheckedRuntime, ImageRef, InferenceSpec, InstancePaths, SessionId, VerifiedModel,
+    CheckedRuntime, ImageRef, InferenceSpec, SessionId, VerifiedModel, instance_profiles,
 };
 
 /// The audit event of a model handed to an engine, written before anything of its launch is
 /// made.
 pub const LOAD_EVENT: &str = "infer.load";
 
-/// What an inference launch needs: [`InferenceSpec`] without its socket directory, which the
-/// launcher derives from the instance id (`$XDG_RUNTIME_DIR/sallyport/infer/<id>`),
-/// and the audit level of its entries. Not `Clone`: its model is one hand-off, for one load.
+/// What an inference launch needs: [`InferenceSpec`], and the audit level of its entries. The
+/// launcher derives the instance's profiles directory from its id (`<data>/infer/<id>`).
+/// Not `Clone`: its model is one hand-off, for one load.
 #[derive(Debug)]
 pub struct InferenceRequest {
     /// Instance id; never reused.
@@ -56,18 +57,14 @@ impl Launcher {
     ///
     /// # Errors
     /// [`LaunchError`]: [`LaunchError::GpuUnsupported`] first for a GPU request; otherwise as
-    /// for the workspace, with the instance's directories removed on a failure.
+    /// for the workspace, with the instance's directory removed on a failure.
     pub async fn launch_inference(
         self: &Arc<Self>,
         req: InferenceRequest,
     ) -> Result<RoleRunning, LaunchError> {
-        let paths = InstancePaths::under(
-            req.instance.clone(),
-            &self.xdg_runtime_dir.join(crate::daemon::startup::STATE_DIR),
-            &self.data_dir,
-        );
+        let profiles = instance_profiles(&self.data_dir, &req.instance);
         // TODO(#135): refuse inside the spawned task, so a dropped caller cannot cut the entry.
-        match paths {
+        match profiles {
             Ok(p) => self.spawn_role(Request::Inference(req, p)).await,
             Err(e) => {
                 let subject = Subject::Instance(req.instance.clone());
@@ -85,14 +82,13 @@ impl Launcher {
     }
 
     /// `infer.load` for the model first (SI-4: before anything of the launch is made); then the
-    /// image found, the instance's directories made (recorded in `progress`), the socket
-    /// directory pinned and the model's bind taken from its hand-off, the argv built. The
-    /// model's lease goes with the launch, so the library refuses to remove the model until the
-    /// container is gone.
+    /// image found, the instance's profiles directory made (recorded in `progress`), the
+    /// model's bind taken from its hand-off, the argv built. The model's lease goes with the
+    /// launch, so the library refuses to remove the model until the container is gone.
     pub(super) async fn prepare_inference(
         &self,
         req: &InferenceRequest,
-        paths: &InstancePaths,
+        profiles: &std::path::Path,
         image: &ImageRef,
         runtime: CheckedRuntime,
         progress: &mut Progress,
@@ -111,9 +107,9 @@ impl Launcher {
         )
         .await?;
         let present = self.image_present(image).await?;
-        let (p, xdg) = (paths.clone(), self.xdg_runtime_dir.clone());
-        let created = blocking(move || Ok(InstanceDirs::create(&p, &xdg))).await?;
-        let made = paths.created_dirs();
+        let p = profiles.to_owned();
+        let created = blocking(move || Ok(InstanceDirs::create(&p))).await?;
+        let made = vec![profiles.to_owned()];
         progress.dirs = match &created {
             Ok(_) => made.clone(),
             Err(e) => e.created.clone(),

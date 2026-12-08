@@ -13,9 +13,9 @@ use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::{AuditLevel, ValidatedManifest};
 use sallyd::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, HarnessRequest, ImageRef,
-    InferenceRequest, Installation, InstancePaths, LaunchError, Launcher, LauncherParts, Podman,
-    PodmanHost, Running, ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions, UserIds,
-    VerifiedModel, WorkspaceRequest, resolve_podman,
+    InferenceRequest, Installation, LaunchError, Launcher, LauncherParts, Podman, PodmanHost,
+    Running, ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions, UserIds, VerifiedModel,
+    WorkspaceRequest, instance_profiles, resolve_podman,
 };
 
 use sallyd::session::{Registry, RegistryParts};
@@ -1035,15 +1035,17 @@ impl Lx {
         super::model::handed(&self.f.root.join("data"), "container")
     }
 
-    /// The instance paths of inference instance `tag`.
+    /// Inference instance `tag`: its id and its one host directory.
     #[allow(dead_code)] // Only the role launch tests launch inference.
-    pub fn instance_paths(&self, tag: &str) -> InstancePaths {
-        InstancePaths::under(
-            SessionId::parse(&format!("{}-{tag}", self.scope)).unwrap(),
-            &self.xdg.join("sallyport"),
-            &self.f.root.join("home/.local/share/sallyport"),
-        )
-        .unwrap()
+    pub fn instance_paths(&self, tag: &str) -> Instance {
+        let id = SessionId::parse(&format!("{}-{tag}", self.scope)).unwrap();
+        let profiles =
+            instance_profiles(&self.f.root.join("home/.local/share/sallyport"), &id).unwrap();
+        Instance {
+            id,
+            profiles,
+            runtime: self.xdg.join("sallyport"),
+        }
     }
 
     /// The common argv inputs for a session's directories.
@@ -1517,6 +1519,36 @@ pub fn exists(container: &str) -> bool {
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ),
+    }
+}
+
+/// One inference instance as the tests see it: its id, its one host directory (its seccomp
+/// profiles) and the runtime root where nothing of it may be.
+#[allow(dead_code)] // Only the role launch and OCI tests launch inference.
+pub struct Instance {
+    id: SessionId,
+    profiles: PathBuf,
+    runtime: PathBuf,
+}
+
+#[allow(dead_code)] // Only the role launch and OCI tests launch inference.
+impl Instance {
+    /// The instance id.
+    pub fn id(&self) -> &SessionId {
+        &self.id
+    }
+
+    /// Its profiles directory, `<data>/infer/<id>`.
+    pub fn profiles(&self) -> &Path {
+        &self.profiles
+    }
+
+    /// Nothing of the instance is on the host: no profiles directory, and nothing under the
+    /// runtime root's `infer/` (where its socket directory was before it became a tmpfs).
+    #[track_caller]
+    pub fn assert_gone(&self) {
+        assert!(!self.profiles.exists(), "{}", self.profiles.display());
+        assert!(!self.runtime.join("infer").exists());
     }
 }
 
