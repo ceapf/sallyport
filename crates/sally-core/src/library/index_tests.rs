@@ -276,6 +276,40 @@ fn a_bad_row_is_index_corrupt() {
     }
 }
 
+/// An insert answers the row it wrote, its time to the whole second as the row holds it (the
+/// same entry a read-back gives); a digest listed already writes nothing and answers `None`,
+/// leaving the first row as it was.
+#[test]
+fn an_insert_answers_the_row_it_wrote_and_none_for_a_listed_digest() {
+    let root = TmpRoot::new("idx-insert");
+    let lib = Library::open(root.path(), 0).unwrap();
+    let second = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+    let entry = Entry {
+        digest: sha(b"insert"),
+        size: 3,
+        format: Format::Gguf,
+        source_name: SourceName::checked("m.gguf").unwrap(),
+        imported_at: second
+            .checked_add(jiff::SignedDuration::from_millis(250))
+            .unwrap(),
+    };
+    let stored = lib.index.insert(&entry).unwrap().unwrap();
+    assert_eq!(
+        stored,
+        Entry {
+            imported_at: second,
+            ..entry.clone()
+        }
+    );
+    assert_eq!(lib.index.get(&entry.digest).unwrap(), Some(stored.clone()));
+    let again = Entry {
+        size: 4,
+        ..entry.clone()
+    };
+    assert_eq!(lib.index.insert(&again).unwrap(), None);
+    assert_eq!(lib.index.get(&entry.digest).unwrap(), Some(stored));
+}
+
 /// A database another connection holds locked fails within the busy timeout, never hangs.
 #[test]
 fn a_locked_index_fails_bounded() {
