@@ -50,7 +50,6 @@ exclude_re = [
   '''crates/sallyd/src/sandbox/scan\.rs:\d+:\d+: replace \| with \^ in Walk<'a>::list$''',
   '''crates/sallyd/src/sandbox/scan\.rs:\d+:\d+: replace \| with \^ in Walk<'a>::pin_parents$''',
   'crates/sallyd/src/sandbox/stage\.rs:\d+:\d+: replace \| with \^ in open_dir$',
-  'crates/sallyd/src/sandbox/types\.rs:\d+:\d+: replace \| with \^ in VerifiedModel::pin$',
   'crates/sallyd/src/sandbox/changes\.rs:\d+:\d+: replace \| with \^ in beneath$',
   'crates/sallyd/src/sandbox/dirs\.rs:\d+:\d+: replace \| with \^ in open_sessions$',
   'crates/sallyd/src/tools/fs\.rs:\d+:\d+: replace \| with \^ in beneath$',
