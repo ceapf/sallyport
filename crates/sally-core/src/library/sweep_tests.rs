@@ -12,34 +12,165 @@ fn quarantine_dir(root: &TmpRoot, name: &str) {
     std::fs::write(dir.join("blob"), b"partial copy").unwrap();
 }
 
-/// A gone process's quarantine directory goes, its copy first, recorded first; this process's
-/// and names of any other form stay.
+/// A pid that is alive and not this process's: the test runner's parent.
+fn live_other_pid() -> u32 {
+    let pid = rustix::process::getppid().map_or(1, |p| p.as_raw_nonzero().get().unsigned_abs());
+    assert!(alive(pid) && pid != std::process::id());
+    pid
+}
+
+/// A gone process's quarantine directory goes, its copy first, recorded first, and so does one
+/// carrying this process's pid (the sweep runs before this process imports anything, so such a
+/// directory is an earlier process's whose pid came round again); a live process's and names of
+/// any other form stay.
 #[test]
 fn the_sweep_removes_only_the_quarantine_of_a_gone_process() {
     let root = TmpRoot::new("sweep-q");
     let mut lib = Library::open(root.path(), 0).unwrap();
     let own = format!("{}-7", std::process::id());
+    let live = format!("{}-8", live_other_pid());
     let gone = format!("{GONE_PID}-3");
-    for name in [own.as_str(), gone.as_str(), "x-1", "01-2", "5-6-7"] {
+    for name in [&own, &live, &gone, "x-1", "01-2", "5-6-7"] {
         quarantine_dir(&root, name);
     }
     let q = root.quarantine();
     let swept = lib
         .sweep(|l| {
-            assert!(names(&q).contains(&gone), "recorded after it went: {l:?}");
+            let name = match l {
+                Leftover::Quarantine { pid, n } => crate::library::quarantine::name(*pid, *n),
+                other => panic!("not a quarantine: {other:?}"),
+            };
+            assert!(names(&q).contains(&name), "recorded after it went: {l:?}");
             true
         })
         .unwrap();
+    let mut removed = swept.removed.clone();
+    removed.sort_by_key(|l| format!("{l:?}"));
+    let mut want = vec![
+        Leftover::Quarantine {
+            pid: GONE_PID,
+            n: 3,
+        },
+        Leftover::Quarantine {
+            pid: std::process::id(),
+            n: 7,
+        },
+    ];
+    want.sort_by_key(|l| format!("{l:?}"));
+    assert_eq!(removed, want);
+    assert!(swept.kept.is_empty());
+    let mut kept = vec![
+        "01-2".to_owned(),
+        "5-6-7".to_owned(),
+        live,
+        "x-1".to_owned(),
+    ];
+    kept.sort();
+    assert_eq!(names(&root.quarantine()), kept);
+}
+
+/// An entry of a leftover's name but not its shape is left as found and never recorded: a
+/// directory or a symlink where a partial or a blob goes, a file or a symlink where a quarantine
+/// directory goes, and a quarantine directory holding more than its copy, or a copy that is not
+/// a file. None of them stops the sweep.
+#[test]
+fn entries_of_another_shape_are_left_as_found_and_not_recorded() {
+    let root = TmpRoot::new("sweep-shape");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let outside = root.source("target.gguf", b"not the library's");
+    let (dl, blobs, q) = (root.downloads(), root.blobs(), root.quarantine());
+    std::fs::create_dir(dl.join(format!("{}.part", sha(b"dir-part").as_hex()))).unwrap();
+    let link_part = format!("{}.part", sha(b"link-part").as_hex());
+    std::os::unix::fs::symlink(&outside, dl.join(&link_part)).unwrap();
+    std::fs::create_dir(blobs.join(sha(b"dir-blob").as_hex())).unwrap();
+    std::os::unix::fs::symlink(&outside, blobs.join(sha(b"link-blob").as_hex())).unwrap();
+    std::fs::write(q.join(format!("{GONE_PID}-1")), b"a file").unwrap();
+    std::os::unix::fs::symlink(root.path(), q.join(format!("{GONE_PID}-2"))).unwrap();
+    quarantine_dir(&root, &format!("{GONE_PID}-3"));
+    std::fs::write(q.join(format!("{GONE_PID}-3")).join("extra"), b"x").unwrap();
+    std::fs::create_dir_all(q.join(format!("{GONE_PID}-4")).join("blob")).unwrap();
+    let before = [names(&dl), names(&blobs), names(&q)];
+    let swept = lib
+        .sweep(|l| panic!("recorded a leftover of another shape: {l:?}"))
+        .unwrap();
+    assert_eq!(swept, Swept::default());
+    assert_eq!([names(&dl), names(&blobs), names(&q)], before);
+    assert_eq!(std::fs::read(&outside).unwrap(), b"not the library's");
+    assert_eq!(
+        names(&q.join(format!("{GONE_PID}-3"))),
+        ["blob".to_owned(), "extra".to_owned()]
+    );
+}
+
+/// A gone process's empty quarantine directory (killed before its copy was made) goes.
+#[test]
+fn an_empty_quarantine_of_a_gone_process_goes() {
+    let root = TmpRoot::new("sweep-q-empty");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    std::fs::create_dir(root.quarantine().join(format!("{GONE_PID}-5"))).unwrap();
+    let swept = lib.sweep(|_| true).unwrap();
     assert_eq!(
         swept.removed,
         [Leftover::Quarantine {
             pid: GONE_PID,
-            n: 3
+            n: 5
         }]
     );
-    let mut kept = vec!["01-2".to_owned(), "5-6-7".to_owned(), own, "x-1".to_owned()];
-    kept.sort();
-    assert_eq!(names(&root.quarantine()), kept);
+    assert!(names(&root.quarantine()).is_empty());
+}
+
+/// A leftover whose entry changed shape between the listing and its removal is kept, reported
+/// as kept, and is not an error; one already gone counts as removed.
+#[test]
+fn a_leftover_changed_before_its_removal_is_kept() {
+    let root = TmpRoot::new("sweep-race");
+    let lib = Library::open(root.path(), 0).unwrap();
+    let part = sha(b"raced-part");
+    std::fs::create_dir(root.downloads().join(format!("{}.part", part.as_hex()))).unwrap();
+    let blob = sha(b"raced-blob");
+    std::fs::create_dir(root.blobs().join(blob.as_hex())).unwrap();
+    let q = root.quarantine();
+    std::fs::write(q.join(format!("{GONE_PID}-1")), b"a file").unwrap();
+    quarantine_dir(&root, &format!("{GONE_PID}-2"));
+    std::fs::write(q.join(format!("{GONE_PID}-2")).join("extra"), b"x").unwrap();
+    std::fs::create_dir_all(q.join(format!("{GONE_PID}-3")).join("blob")).unwrap();
+    let quarantine = |n| Leftover::Quarantine { pid: GONE_PID, n };
+    for leftover in [
+        Leftover::Partial(part),
+        Leftover::Orphan(blob),
+        quarantine(1),
+        quarantine(2),
+        quarantine(3),
+    ] {
+        assert_eq!(
+            remove(&lib, &leftover).unwrap(),
+            Removal::Kept,
+            "{leftover:?}"
+        );
+    }
+    assert_eq!(
+        remove(&lib, &Leftover::Orphan(sha(b"never there"))).unwrap(),
+        Removal::Gone
+    );
+    assert_eq!(remove(&lib, &quarantine(9)).unwrap(), Removal::Gone);
+    assert_eq!(names(&q).len(), 3);
+}
+
+/// A partial replaced by a symlink or a socket after the listing is skipped as a held one is.
+#[test]
+fn a_partial_that_cannot_be_opened_as_a_file_is_not_held_free() {
+    let root = TmpRoot::new("sweep-hold");
+    let lib = Library::open(root.path(), 0).unwrap();
+    let outside = root.source("target.gguf", b"x");
+    std::os::unix::fs::symlink(&outside, root.downloads().join("link.part")).unwrap();
+    assert!(matches!(
+        hold(&lib.dirs.downloads, "link.part").unwrap(),
+        Held::Busy
+    ));
+    assert!(matches!(
+        hold(&lib.dirs.downloads, "absent.part").unwrap(),
+        Held::Busy
+    ));
 }
 
 /// A partial nobody holds goes (a 0444 one too); one a download holds stays, and so do names of

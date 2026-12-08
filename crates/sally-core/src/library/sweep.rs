@@ -4,18 +4,24 @@
 //! removed (SI-4); a refusal stops the sweep and leaves that leftover and the rest as found.
 //!
 //! - `quarantine/<pid>-<n>` (an import's directory) whose process is gone: its `blob`, then the
-//!   directory. A directory of a live process (this one included) is never touched.
+//!   directory. A live process's directory is never touched. One carrying this process's pid
+//!   goes too: the sweep runs before this process imports anything, so it is an earlier
+//!   process's whose pid came round again.
 //! - `downloads/<hex>.part` that no download holds: taken under the same non-blocking lock a
 //!   download takes, so a partial another process holds is skipped. Every free partial goes, a
 //!   0444 one included: a pull that was stopped or outlived ends with the sweep's entry for its
 //!   partial, and the next pull starts it again.
 //! - `blobs/sha256/<hex>` with no row: nothing lists or resolves it.
 //!
-//! Only names of exactly those forms are considered; anything else is left as found. Nothing is
-//! followed: every open resolves beneath the library's own directory descriptors.
+//! Only entries of exactly those names and shapes are considered: a partial and a blob are
+//! regular files, a quarantine directory is a directory holding nothing but a regular `blob`.
+//! Anything else is left as found and never recorded. Nothing is followed: every open resolves
+//! beneath the library's own directory descriptors. An entry that changes shape between the
+//! listing and its removal (only another process of this user can do that) is kept and reported
+//! in [`Swept::kept`]; it never stops the sweep.
 
 use rustix::fd::OwnedFd;
-use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::quarantine::BLOB;
@@ -55,6 +61,9 @@ impl Leftover {
 pub struct Swept {
     /// The leftovers removed, in the order they went.
     pub removed: Vec<Leftover>,
+    /// The leftovers recorded but kept: their entry changed shape between the listing and the
+    /// removal, and is left as it now is.
+    pub kept: Vec<Leftover>,
     /// Whether a refused record stopped the sweep (the rest is left as found).
     pub stopped: bool,
 }
@@ -71,9 +80,12 @@ pub(super) fn run(
             swept.stopped = true;
             break;
         }
-        remove(lib, &leftover)?;
+        let removal = remove(lib, &leftover)?;
         drop(hold);
-        swept.removed.push(leftover);
+        match removal {
+            Removal::Gone => swept.removed.push(leftover),
+            Removal::Kept => swept.kept.push(leftover),
+        }
     }
     Ok(swept)
 }
@@ -83,7 +95,8 @@ fn found(lib: &Library) -> Result<Vec<(Leftover, Option<OwnedFd>)>, LibraryError
     let mut out = Vec::new();
     for name in names(&lib.dirs.quarantine)? {
         if let Some((pid, n)) = quarantine_name(&name)
-            && !alive(pid)
+            && (pid == std::process::id() || !alive(pid))
+            && quarantine_shaped(&lib.dirs.quarantine, &name)?
         {
             out.push((Leftover::Quarantine { pid, n }, None));
         }
@@ -92,13 +105,17 @@ fn found(lib: &Library) -> Result<Vec<(Leftover, Option<OwnedFd>)>, LibraryError
         let Some(digest) = partial_digest(&name) else {
             continue;
         };
+        if !is_file(&lib.dirs.downloads, &name)? {
+            continue;
+        }
         match hold(&lib.dirs.downloads, &name)? {
             Held::Busy => {}
-            Held::Free(fd) => out.push((Leftover::Partial(digest), fd)),
+            Held::Free(fd) => out.push((Leftover::Partial(digest), Some(fd))),
         }
     }
     for name in names(&lib.dirs.blobs)? {
         if let Some(digest) = canonical_digest(&name)
+            && is_file(&lib.dirs.blobs, &name)?
             && lib.index.get(&digest)?.is_none()
         {
             out.push((Leftover::Orphan(digest), None));
@@ -107,39 +124,95 @@ fn found(lib: &Library) -> Result<Vec<(Leftover, Option<OwnedFd>)>, LibraryError
     Ok(out)
 }
 
-/// Removes one leftover by name beneath its directory. A name already gone is not an error.
-fn remove(lib: &Library, leftover: &Leftover) -> Result<(), LibraryError> {
-    let gone = |r: rustix::io::Result<()>, op| match r {
-        Ok(()) | Err(Errno::NOENT) => Ok(()),
+/// Whether `name` in `dir` is a regular file, not following a symlink (gone: not one).
+fn is_file(dir: &OwnedFd, name: &str) -> Result<bool, LibraryError> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => Ok(FileType::from_raw_mode(st.st_mode) == FileType::RegularFile),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(LibraryError::io("stat a library entry", e)),
+    }
+}
+
+/// Whether quarantine entry `name` is a directory holding nothing, or only a regular `blob`.
+fn quarantine_shaped(quarantine: &OwnedFd, name: &str) -> Result<bool, LibraryError> {
+    let flags = OFlags::RDONLY.union(OFlags::DIRECTORY);
+    let dir = match crate::fd::openat2(quarantine, name, flags, Mode::empty(), RESOLVE) {
+        Ok(dir) => dir,
+        Err(e) if changed(e) => return Ok(false),
+        Err(e) => return Err(LibraryError::io("open a quarantine directory", e)),
+    };
+    let inside = names(&dir)?;
+    match inside.as_slice() {
+        [] => Ok(true),
+        [only] if only == BLOB => is_file(&dir, BLOB),
+        _ => Ok(false),
+    }
+}
+
+/// What a removal did.
+#[derive(Debug, PartialEq, Eq)]
+enum Removal {
+    /// The leftover is gone (or was already).
+    Gone,
+    /// Its entry changed shape since the listing; it is left as it now is.
+    Kept,
+}
+
+/// Whether an error says the entry is not of the shape the listing found: gone, a directory
+/// where a file was or the other way round, a directory no longer empty, or a symlink.
+const fn changed(e: Errno) -> bool {
+    matches!(
+        e,
+        Errno::NOENT | Errno::ISDIR | Errno::NOTDIR | Errno::NOTEMPTY | Errno::LOOP | Errno::NXIO
+    )
+}
+
+/// Removes one leftover by name beneath its directory. A name already gone is gone; one whose
+/// entry changed shape since the listing is kept.
+fn remove(lib: &Library, leftover: &Leftover) -> Result<Removal, LibraryError> {
+    let unlink = |dir: &OwnedFd, name: &str, flags, op| match rustix::fs::unlinkat(dir, name, flags)
+    {
+        Ok(()) | Err(Errno::NOENT) => Ok(Removal::Gone),
+        Err(e) if changed(e) => Ok(Removal::Kept),
         Err(e) => Err(LibraryError::io(op, e)),
     };
     match leftover {
         Leftover::Quarantine { pid, n } => {
             let name = super::quarantine::name(*pid, *n);
             let flags = OFlags::RDONLY.union(OFlags::DIRECTORY);
-            match crate::fd::openat2(&lib.dirs.quarantine, &name, flags, Mode::empty(), RESOLVE) {
-                Ok(dir) => gone(
-                    rustix::fs::unlinkat(&dir, BLOB, AtFlags::empty()),
-                    "remove a quarantine copy",
-                )?,
-                Err(Errno::NOENT) => return Ok(()),
+            let dir = match crate::fd::openat2(
+                &lib.dirs.quarantine,
+                &name,
+                flags,
+                Mode::empty(),
+                RESOLVE,
+            ) {
+                Ok(dir) => dir,
+                Err(Errno::NOENT) => return Ok(Removal::Gone),
+                Err(e) if changed(e) => return Ok(Removal::Kept),
                 Err(e) => return Err(LibraryError::io("open a quarantine directory", e)),
+            };
+            let copy = unlink(&dir, BLOB, AtFlags::empty(), "remove a quarantine copy")?;
+            if copy == Removal::Kept {
+                return Ok(Removal::Kept);
             }
-            gone(
-                rustix::fs::unlinkat(&lib.dirs.quarantine, name.as_str(), AtFlags::REMOVEDIR),
+            unlink(
+                &lib.dirs.quarantine,
+                &name,
+                AtFlags::REMOVEDIR,
                 "remove a quarantine directory",
             )
         }
-        Leftover::Partial(digest) => gone(
-            rustix::fs::unlinkat(
-                &lib.dirs.downloads,
-                part_name(digest).as_str(),
-                AtFlags::empty(),
-            ),
+        Leftover::Partial(digest) => unlink(
+            &lib.dirs.downloads,
+            &part_name(digest),
+            AtFlags::empty(),
             "remove a partial",
         ),
-        Leftover::Orphan(digest) => gone(
-            rustix::fs::unlinkat(&lib.dirs.blobs, digest.as_hex(), AtFlags::empty()),
+        Leftover::Orphan(digest) => unlink(
+            &lib.dirs.blobs,
+            digest.as_hex(),
+            AtFlags::empty(),
             "remove an orphan blob",
         ),
     }
@@ -147,11 +220,10 @@ fn remove(lib: &Library, leftover: &Leftover) -> Result<(), LibraryError> {
 
 /// A partial's lock, as the sweep found it.
 enum Held {
-    /// Another download holds it.
+    /// Another download holds it, or its entry is no longer a file it could hold: left as is.
     Busy,
-    /// Nobody holds it: the lock, when the name could be opened at all (a name that cannot be
-    /// opened, such as a symlink in its place, is removed by name).
-    Free(Option<OwnedFd>),
+    /// Nobody holds it: its lock, held until the partial is removed.
+    Free(OwnedFd),
 }
 
 /// Takes `name`'s lock without waiting, read-only (a 0444 partial included).
@@ -159,19 +231,18 @@ fn hold(dir: &OwnedFd, name: &str) -> Result<Held, LibraryError> {
     let flags = OFlags::RDONLY.union(OFlags::NONBLOCK);
     let fd = match crate::fd::openat2(dir, name, flags, Mode::empty(), RESOLVE) {
         Ok(fd) => fd,
-        // A symlink or a socket in the partial's place: nothing a download can hold.
-        Err(Errno::LOOP | Errno::NXIO) => return Ok(Held::Free(None)),
+        Err(e) if changed(e) => return Ok(Held::Busy),
         Err(e) => return Err(LibraryError::io("open a partial", e)),
     };
     match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Held::Free(Some(fd))),
+        Ok(()) => Ok(Held::Free(fd)),
         Err(Errno::WOULDBLOCK) => Ok(Held::Busy),
         Err(e) => Err(LibraryError::io("lock a partial", e)),
     }
 }
 
-/// The names in `dir`, `.` and `..` left out; a name that is not UTF-8 is skipped (none of the
-/// library's own names is).
+/// The names in `dir`, `.` and `..` left out (a quarantine directory's shape depends on it); a
+/// name that is not UTF-8 is skipped (none of the library's own names is).
 fn names(dir: &OwnedFd) -> Result<Vec<String>, LibraryError> {
     let list = |e| LibraryError::io("list a library directory", e);
     let mut out = Vec::new();
