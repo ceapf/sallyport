@@ -275,6 +275,33 @@ fn a_second_import_of_the_same_bytes_keeps_the_first_row() {
     assert!(names(&root.quarantine()).is_empty());
 }
 
+/// A second import of a listed digest answers the row it found before the insert, never a
+/// read-back after it: a BEFORE INSERT trigger spoils the listed row during the insert (which
+/// then writes nothing), so any read-back would refuse it, and the import still answers the first
+/// row. The model stays listed, so no refusal may follow.
+#[test]
+fn a_second_import_answers_the_row_it_found_whatever_a_read_back_would_say() {
+    let root = TmpRoot::new("imp-again-readback");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let bytes = gguf("again-readback");
+    let first = lib
+        .import_file(&root.source("one.gguf", &bytes), None, allow)
+        .unwrap();
+    let spoil = "CREATE TRIGGER spoil BEFORE INSERT ON models BEGIN \
+                 UPDATE models SET format = 'pickle' WHERE digest = NEW.digest; END";
+    let conn = Connection::open(root.index()).unwrap();
+    conn.execute_batch(spoil).unwrap();
+    let second = lib
+        .import_file(&root.source("two.gguf", &bytes), None, allow)
+        .unwrap();
+    assert_eq!(second, first);
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM models", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(names(&root.blobs()), [first.digest().as_hex()]);
+}
+
 /// A blob already in place with no row (left by a crash) is kept and gains its row.
 #[test]
 fn an_orphan_blob_gains_its_row() {
