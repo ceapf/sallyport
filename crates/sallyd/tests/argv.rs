@@ -1269,16 +1269,30 @@ fn rt_fs_26_an_inference_rw_bind_and_the_socket_tmpfs_elsewhere_are_refused() {
     }
 }
 
-/// A bind and a tmpfs never share a path, in either order: a granted directory bound at or
-/// below `/run/sallyport` or `/tmp` in an inference argv is refused. Control: the same directory
-/// granted at `/run/x` passes.
+/// A bind and a tmpfs never share a path, in either order: a granted directory bound at, below
+/// or above a tmpfs target is refused (an inference argv: at or below `/run/sallyport` or
+/// `/tmp`, or at `/run`, above the socket tmpfs; a workspace or harness argv: below `/tmp`).
+/// Control: the same directory granted at `/run/x` passes.
 #[test]
 fn a_bind_and_a_tmpfs_never_share_a_path() {
     let f = Fx::new();
     let dir = f.root.join("ro-dir");
     std::fs::create_dir_all(&dir).unwrap();
-    for (a, policy) in inference_argvs(&f) {
-        for guest in ["/run/x", "/run/sallyport/x", "/run/sallyport", "/tmp/x"] {
+    let inference = [
+        "/run/x",
+        "/run/sallyport/x",
+        "/run/sallyport",
+        "/run",
+        "/tmp/x",
+    ];
+    let others = ["/run/x", "/tmp/x"];
+    for (a, policy) in sup01_argvs(&f) {
+        let guests: &[&str] = if policy.role == Role::Inference {
+            &inference
+        } else {
+            &others
+        };
+        for &guest in guests {
             let mut granting = policy.clone();
             granting.sources.push(Source {
                 path: dir.clone(),
@@ -1299,7 +1313,7 @@ fn a_bind_and_a_tmpfs_never_share_a_path() {
             assert_forbidden_by(
                 &spliced,
                 &granting,
-                guest,
+                &format!("{:?} {guest}", policy.role),
                 &format!("-v destination {guest} and --tmpfs {t} overlap"),
             );
         }

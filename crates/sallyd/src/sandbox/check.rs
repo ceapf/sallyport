@@ -635,12 +635,12 @@ fn abs_clean(p: &str) -> bool {
                 .all(|s| !s.is_empty() && s != "." && s != ".."))
 }
 
-/// The hardening every argv carries exactly once.
 /// `path` is `at` or below it, component by component.
 fn nested(path: &str, at: &str) -> bool {
     Path::new(path).starts_with(at)
 }
 
+/// The hardening every argv carries exactly once.
 fn require(seen: &Seen, role: Role) -> Result<(), ArgvError> {
     for flag in REQUIRED {
         if seen.count(flag) != 1 {

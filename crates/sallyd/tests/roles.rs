@@ -635,8 +635,9 @@ fn mount_root(container: &str, target: &str) -> Option<String> {
 
 /// RT-INF-02, the inference role's legs that depend on the argv, on the stand-in image (the
 /// bundled engine image has no shell). From the argv: `/run/sallyport` is a tmpfs mounted whole
-/// (root `/` in mountinfo: not a bind of a host directory, which shows its subpath, even one on
-/// a tmpfs) at 64 KiB, and `/models` holds only `model.gguf`. Also checked, though podman gives
+/// (root `/` in mountinfo: not a bind of a host subdirectory, which shows its subpath, even one
+/// on a tmpfs; a bound whole host mount is told apart by the 64 KiB size) at 64 KiB, and
+/// `/models` holds only `model.gguf`. Also checked, though podman gives
 /// every `--tmpfs` them by default: `noexec`, `nosuid`, `nodev`. Empty at start depends on the
 /// image too (podman copies the image's own `/run/sallyport` up into it): on the stand-in image
 /// it is. Controls, in the same container: the same `/proc/mounts` read finds `/tmp`'s tmpfs, the
