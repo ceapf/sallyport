@@ -1182,10 +1182,35 @@ fn rt_fs_26_an_inference_rw_bind_and_the_socket_tmpfs_elsewhere_are_refused() {
     let f = Fx::new();
     let dir = f.root.join("rw-dir");
     std::fs::create_dir_all(&dir).unwrap();
-    let rw = format!("{}:/run/x:rw,nosuid,nodev,rbind", dir.display());
     for (a, policy) in inference_argvs(&f) {
         check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {e}: {a:?}"));
-        assert_forbidden(&with(&a, &["-v", &rw]), &policy, "(3) a rw bind");
+        // Even a policy that grants the directory read-write: the role binds nothing so.
+        let mut granting = policy.clone();
+        granting.sources.push(Source {
+            path: dir.clone(),
+            guest: "/run/x".into(),
+            grant: Grant::Rw,
+        });
+        let ro = format!("{}:/run/x:ro,nosuid,nodev,bind", dir.display());
+        check_argv(&with(&a, &["-v", &ro]), &granting)
+            .unwrap_or_else(|e| panic!("control: the granted source read-only: {e}"));
+        let rw = format!("{}:/run/x:rw,nosuid,nodev,bind", dir.display());
+        assert_forbidden(&with(&a, &["-v", &rw]), &granting, "(3) a rw bind");
+        // The /tmp tmpfs twice is refused by its target.
+        let tmp = a
+            .windows(2)
+            .find(|w| w[0] == "--tmpfs" && w[1].starts_with("/tmp:"))
+            .map(|w| w[1].clone())
+            .unwrap();
+        assert_forbidden_by(
+            &with(
+                &without_pair(&a, "--tmpfs", SOCKET_TMPFS),
+                &["--tmpfs", &tmp],
+            ),
+            &policy,
+            "/tmp twice",
+            "--tmpfs /tmp appears twice",
+        );
     }
     let all = sup01_argvs(&f);
     for (a, policy) in all.iter().filter(|(_, p)| p.role != Role::Inference) {
