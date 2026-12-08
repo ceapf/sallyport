@@ -51,9 +51,11 @@ async fn sweep(state: &State, sink: &Arc<Sink>) -> Swept {
     .1
 }
 
-/// Each leftover is a `model.sweep` entry, written before it goes, naming its kind and digest.
+/// Each leftover removed is a `model.sweep` entry naming its kind and digest. (That the entry
+/// comes first is the library's sweep tests' to show: their record asks while it is still
+/// there.)
 #[tokio::test]
-async fn each_leftover_is_audited_before_it_goes() {
+async fn each_leftover_removed_is_a_sweep_entry_naming_it() {
     let state = State::new("audit");
     let sink = Arc::new(Sink::default());
     drop(sweep(&state, &sink).await); // creates the library
@@ -78,6 +80,28 @@ async fn a_failed_entry_removes_nothing() {
     assert!(swept.stopped);
     assert!(swept.removed.is_empty());
     assert!(state.0.join("library/blobs/sha256").join(&hex).exists());
+}
+
+/// A state directory that cannot be opened is sallyd's own I/O error, saying what it was for;
+/// nothing is written.
+#[tokio::test]
+async fn a_missing_state_directory_is_an_io_error_naming_it() {
+    let state = State::new("missing");
+    let path = state.0.join("absent");
+    let sink = Arc::new(Sink::default());
+    let rec = Recorder::new(sink.clone(), String::new(), AuditLevel::default());
+    let err = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Handle::current();
+        open_and_sweep(&path, DiskFloor::default(), &rec, &rt).map(|_| ())
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(&err, DaemonError::Io { what, .. } if what.contains("state directory")),
+        "{err:?}"
+    );
+    assert!(sink.events().is_empty());
 }
 
 /// The args name a quarantine directory by its pid and counter.
