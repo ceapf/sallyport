@@ -320,10 +320,14 @@ fn manifest_file(test: &str, body: &str) -> (std::path::PathBuf, String, Gone) {
     // folder above it that others can write is refused.
     let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/cli-unit");
     std::fs::create_dir_all(&base).unwrap();
-    let dir = std::fs::canonicalize(&base)
-        .unwrap()
-        .join(format!("sally-consent-{}-{test}", std::process::id()));
+    let base = std::fs::canonicalize(&base).unwrap();
+    let dir = base.join(format!("sally-consent-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // 0700 whatever the umask: a folder others can write is refused.
+    for d in [&base, &dir] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let path = dir.join("m.yaml");
     let text = format!("{HEAD}{body}");
     std::fs::write(&path, &text).unwrap();

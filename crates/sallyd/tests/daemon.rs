@@ -33,15 +33,27 @@ impl Env {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         let root = std::fs::canonicalize(&root).unwrap();
-        std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Modes set whatever the umask: config.toml and images.lock are trusted files, refused
+        // under a folder others can write.
+        for (d, mode) in [
+            ("", 0o755),
+            ("run", 0o700),
+            ("data", 0o755),
+            ("config", 0o755),
+            ("config/sallyport", 0o700),
+        ] {
+            std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let config = root.join("config/sallyport/config.toml");
         std::fs::write(
-            root.join("config/sallyport/config.toml"),
+            &config,
             format!(
                 "[sandbox]\nruntime_path = \"{}\"\n",
                 test_runtime().display()
             ),
         )
         .unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
         Self { root }
     }
 
@@ -454,10 +466,10 @@ fn a_bad_images_lock_refuses_start() {
 /// The launch's default workspace image is the lock's, through the running daemon. With no
 /// lock, a manifest that names no image is refused `no-default-image`: a missing lock is never
 /// a default. With a lock whose workspace digest is not in the local store, the same manifest
-/// gets past the default and is refused `digest-mismatch` before anything is created: nothing
-/// is pulled.
+/// gets past the default and is refused `digest-mismatch`, the image check before create. That
+/// no pull happens rests on `--pull=never` in the argv (its own tests), not on this one.
 #[test]
-fn the_lock_names_the_default_workspace_image_and_nothing_is_pulled() {
+fn the_lock_names_the_default_workspace_image_and_an_absent_digest_is_refused() {
     let env = Env::new();
     let manifest = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
     let refused = |env: &Env| {

@@ -947,6 +947,18 @@ fn rt_fs_05_denylisted_mounts_rejected() {
         assert_rejects(&r, "filesystem.mounts[0].host", Code::Denylisted);
         assert!(rendered(&r)[0].contains("denylisted"), "{host}");
     }
+    // The state folder and the fetched inputs in it are refused by the Sallyport rule itself, not
+    // only by the data home's: the reason names it.
+    for host in [
+        "~/.local/share/sallyport",
+        "~/.local/share/sallyport/image-inputs",
+    ] {
+        let msg = rendered(&f.load(&body(host))).join("");
+        assert!(
+            msg.contains("Sallyport's own state is never mountable"),
+            "{host}: {msg}"
+        );
+    }
 }
 
 /// The default data home (`~/.local/share`) and state home (`~/.local/state`) are rules whether
@@ -1005,7 +1017,8 @@ fn rt_fs_05_xdg_dirs_are_denylisted_when_set() {
     for host in [
         cfg.join("tool"),
         data.join("app"),
-        // The exported data home's sallyport folder (images.lock) and the fetched inputs in it.
+        // The exported data home's sallyport folder (images.lock) and the fetched inputs in it:
+        // refused as inside the exported data home, the rule that names them here.
         data.join("sallyport"),
         data.join("sallyport/image-inputs"),
         state.join("app"),

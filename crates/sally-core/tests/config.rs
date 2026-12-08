@@ -9,17 +9,25 @@ use sally_core::config::{
     check_runtime_binary, check_trusted_binary, default_runtime_path, parse_config, read_config,
 };
 
-/// A scratch dir under the target dir (not /tmp: its ancestors must pass the runtime checks),
-/// restored to 0700 and removed on drop.
+/// A scratch dir under the target dir (not /tmp: its ancestors must pass the runtime checks and
+/// the trusted-file reader's), by its real path, 0700 whatever the umask; restored to 0700 and
+/// removed on drop.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("sally-config-{}-{name}", std::process::id()));
+        let base = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let d = base.join(format!("sally-config-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
         Self(d)
+    }
+
+    /// Writes a config file at 0600, whatever the umask.
+    fn put(&self, path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     fn dir(&self, rel: &str, mode: u32) -> PathBuf {
@@ -263,7 +271,7 @@ fn the_config_is_a_regular_file_never_a_fifo_or_a_symlink() {
     let d = s.0.clone();
     let file = d.join("config.toml");
     assert_eq!(read_config(&file).unwrap(), Config::default(), "missing");
-    std::fs::write(&file, "[sandbox]\nruntime_path = \"/opt/crun\"\n").unwrap();
+    s.put(&file, "[sandbox]\nruntime_path = \"/opt/crun\"\n");
     assert_eq!(
         read_config(&file).unwrap().sandbox.runtime_path,
         Some(PathBuf::from("/opt/crun"))
@@ -296,15 +304,17 @@ fn the_config_read_is_bounded_at_the_cap() {
     let file = s.0.join("config.toml");
     let at_cap = format!("#{}\n", "x".repeat(MAX_CONFIG_BYTES - 2));
     assert_eq!(at_cap.len(), MAX_CONFIG_BYTES);
-    std::fs::write(&file, &at_cap).unwrap();
+    s.put(&file, &at_cap);
     assert_eq!(read_config(&file).unwrap(), Config::default());
-    std::fs::write(&file, format!("{at_cap} ")).unwrap();
+    s.put(&file, &format!("{at_cap} "));
     assert_eq!(
         refusal(&file),
         format!("is larger than {MAX_CONFIG_BYTES} bytes")
     );
-    std::fs::write(&file, "[nope]\n").unwrap();
+    s.put(&file, "[nope]\n");
     assert!(refusal(&file).starts_with("config.toml: "), "parse");
+    std::fs::write(&file, b"# \xff\n").unwrap();
+    assert_eq!(refusal(&file), "is not UTF-8 text");
     let unreadable = s.0.join("missing-dir/config.toml");
     assert_eq!(read_config(&unreadable).unwrap(), Config::default());
 }
@@ -317,7 +327,7 @@ fn the_config_read_is_bounded_at_the_cap() {
 fn a_config_writable_by_group_or_others_is_refused() {
     let s = Scratch::new("gw");
     let file = s.0.join("config.toml");
-    std::fs::write(&file, "[sandbox]\n").unwrap();
+    s.put(&file, "[sandbox]\n");
     for mode in [0o644, 0o600, 0o400] {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
         assert_eq!(read_config(&file).unwrap(), Config::default(), "{mode:o}");
@@ -334,7 +344,7 @@ fn a_config_writable_by_group_or_others_is_refused() {
 fn a_config_with_a_second_hard_link_is_refused() {
     let s = Scratch::new("hl");
     let file = s.0.join("config.toml");
-    std::fs::write(&file, "[sandbox]\n").unwrap();
+    s.put(&file, "[sandbox]\n");
     let other = s.0.join("other-name");
     std::fs::hard_link(&file, &other).unwrap();
     assert_eq!(refusal(&file), "has more than one hard link");
@@ -349,7 +359,7 @@ fn a_config_with_a_second_hard_link_is_refused() {
 fn a_config_reached_through_a_linked_folder_is_refused() {
     let s = Scratch::new("lf");
     let real = s.dir("real", 0o700);
-    std::fs::write(real.join("config.toml"), "[sandbox]\n").unwrap();
+    s.put(&real.join("config.toml"), "[sandbox]\n");
     let via = s.0.join("via");
     std::os::unix::fs::symlink(&real, &via).unwrap();
     assert_eq!(
@@ -369,7 +379,7 @@ fn a_config_under_a_folder_others_can_write_is_refused() {
     let s = Scratch::new("fw");
     let dir = s.dir("conf", 0o700);
     let file = dir.join("config.toml");
-    std::fs::write(&file, "[sandbox]\n").unwrap();
+    s.put(&file, "[sandbox]\n");
     assert_eq!(read_config(&file).unwrap(), Config::default());
     for mode in [0o770, 0o707, 0o1777] {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();

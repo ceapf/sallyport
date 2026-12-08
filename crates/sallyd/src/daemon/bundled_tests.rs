@@ -220,9 +220,10 @@ impl State {
     fn new(tag: &str) -> Self {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/bundled-unit");
         std::fs::create_dir_all(&base).unwrap();
-        let d = std::fs::canonicalize(&base)
-            .unwrap()
-            .join(format!("{tag}-{}", std::process::id()));
+        let base = std::fs::canonicalize(&base).unwrap();
+        // 0700 whatever the umask: a folder others can write is refused.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let d = base.join(format!("{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -286,7 +287,13 @@ fn a_lock_someone_else_could_change_is_refused() {
     let s = State::new("lf");
     let real = s.0.join("real");
     std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(real.join(IMAGES_LOCK), full()).unwrap();
+    std::fs::set_permissions(
+        real.join(IMAGES_LOCK),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     let via = s.0.join("via");
     std::os::unix::fs::symlink(&real, &via).unwrap();
     assert_eq!(

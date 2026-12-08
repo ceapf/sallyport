@@ -144,7 +144,12 @@ $XDG_RUNTIME_DIR/sallyport/   # $XDG_RUNTIME_DIR must be ours and 0700 (checked 
 reader (`sally_core::trusted`), `config.toml` by `sallyd` and the CLI, `images.lock` by `sallyd`,
 each once at start. The reader opens `/` and then each folder of the path in turn on descriptors,
 following no link (`RESOLVE_NO_SYMLINKS`); each folder must be owned by root or the user and not
-writable by group or others, as the folders above a configured binary are. The file is opened
+writable by group or others, the owner and write rules of the folders above a configured binary.
+No link is followed anywhere on the path, a root-owned one included, which is stricter than a
+configured binary's check (that judges a link by its target's folders): a host whose home or XDG
+folder is reached through a link (an image-based distribution's `/home`, a home moved to another
+disk) is refused at start naming the link, and so is a folder on the way that group or others
+can write (a `002` umask can leave one), even when the file itself is missing. The file is opened
 beneath the last folder, again following no link, and must be a regular file owned by the user,
 not writable by group or others, with one hard link, within a size bound (64 KiB and 4 KiB), read
 one byte past it. A failure refuses the start (the CLI: the command) naming the file and the

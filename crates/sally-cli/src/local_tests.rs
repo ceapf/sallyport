@@ -24,9 +24,9 @@ impl Scratch {
         // it that others can write is refused.
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/cli-unit");
         std::fs::create_dir_all(&base).unwrap();
-        let d = std::fs::canonicalize(&base)
-            .unwrap()
-            .join(format!("sc-loc-{tag}-{}", std::process::id()));
+        let base = std::fs::canonicalize(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let d = base.join(format!("sc-loc-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -36,6 +36,8 @@ impl Scratch {
     fn file(&self, name: &str, text: &str) -> PathBuf {
         let p = self.0.join(name);
         std::fs::write(&p, text).unwrap();
+        // 0600 whatever the umask: a config others can write is refused.
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         p
     }
 

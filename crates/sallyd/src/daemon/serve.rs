@@ -7,8 +7,8 @@
 //! 4. Under the lock: `config.toml`, then `images.lock` in the state directory (each through
 //!    the reader of trusted files, `sally_core::trusted`: no link followed in the path, the
 //!    folders on the way and the file checked, never blocking on a FIFO; a refusal ends the
-//!    start; `daemon::bundled`), the audit writer, `NOFILE` raised (the launcher's fd budget is fixed
-//!    when it is built, so this comes before it), the signal handlers, hermetic podman,
+//!    start; `daemon::bundled`), the audit writer, `NOFILE` raised (the launcher's fd budget is
+//!    fixed when it is built, so this comes before it), the signal handlers, hermetic podman,
 //!    `remove_orphans` (a failure refuses start), then the stale `sessions/` socket directories
 //!    and the stale `control.sock` are removed relative to the locked directory's fd, in a
 //!    bounded walk (`daemon::stale`). 5. `control.sock` is bound last, through that fd, 0600.
@@ -816,7 +816,8 @@ mod tests {
             .join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        // The config is a trusted file: its path has no `..`.
+        std::fs::canonicalize(&d).unwrap()
     }
 
     /// The shared reader's verdicts reach startup unchanged (its own tests are in sally-core's

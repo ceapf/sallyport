@@ -76,8 +76,8 @@ pub enum LaunchError {
     /// The pinned image is not in local storage (`images.rs`).
     #[error("runtime.image: {0}")]
     ImageMissing(String),
-    /// The manifest names no `runtime.image` and no bundled workspace image is installed.
-    /// TODO(#88): the bundled image and its digest source.
+    /// The manifest names no `runtime.image` and no bundled workspace image is installed: no
+    /// `images.lock`, or none with a `workspace` entry.
     #[error(
         "runtime.image: no bundled workspace image is installed; the manifest must name a \
          digest-pinned image"

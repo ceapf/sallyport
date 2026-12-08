@@ -2,12 +2,18 @@
 //! in `sallyd` the bundled images' `images.lock`). One reader for all of them.
 //!
 //! The reader works on descriptors only. It opens `/` and then each folder of the path in turn,
-//! never following a link (`RESOLVE_NO_SYMLINKS`), and checks each folder as the folders above a
-//! configured binary are checked: owned by root or the current user, not writable by group or
-//! others. The file is opened beneath the last folder, again following no link, and must be a
-//! regular file owned by the current user, not writable by group or others, with one hard link
-//! and at most the caller's bound in size; the read is bounded one byte past it. Each failure
-//! names its check, and the folder when a folder failed.
+//! never following a link (`RESOLVE_NO_SYMLINKS`), and checks each folder by the owner and write
+//! rules of the folders above a configured binary: owned by root or the current user, not
+//! writable by group or others. The file is opened beneath the last folder, again following no
+//! link, and must be a regular file owned by the current user, not writable by group or others,
+//! with exactly one link and at most the caller's bound in size; the read is bounded one byte
+//! past it. Each failure names its check, and the folder when a folder failed.
+//!
+//! No link is followed anywhere on the path, a root-owned one included. This is stricter than
+//! the check of a configured binary, which judges a link by the folders of its target: a host
+//! whose home or XDG folder is reached through a link (an image-based distribution's `/home`, a
+//! home moved to another disk) is refused, naming the link. A folder that group or others can
+//! write (under a `002` umask, say) is refused too.
 //!
 //! A missing file, or a missing folder on the way to it, is `None`: the caller decides what that
 //! means (`config.toml`: the defaults; `images.lock`: no bundled image). A folder that fails a
@@ -20,6 +26,7 @@
 //!
 //! Blocking I/O: async callers use `spawn_blocking`.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -50,6 +57,8 @@ pub enum Refusal {
     OtherOwner,
     /// The file has more than one hard link.
     HardLinks,
+    /// The file has no link left: it was removed or replaced after it was opened.
+    Unlinked,
     /// The file is larger than the bound, in bytes.
     TooLarge(u64),
     /// A folder on the way is a symbolic link.
@@ -75,6 +84,7 @@ impl fmt::Display for Refusal {
             Self::Writable => f.write_str("is writable by group or others"),
             Self::OtherOwner => f.write_str("is owned by another user"),
             Self::HardLinks => f.write_str("has more than one hard link"),
+            Self::Unlinked => f.write_str("was removed or replaced while it was read"),
             Self::TooLarge(max) => write!(f, "is larger than {max} bytes"),
             Self::FolderLink(d) => write!(f, "{}: a symlink is not followed", d.display()),
             Self::NotFolder(d) => write!(f, "{}: not a directory", d.display()),
@@ -114,12 +124,11 @@ fn read(path: &Path, max: u64) -> Result<Option<Vec<u8>>, Refusal> {
     let (folders, name) = split(path)?;
     let euid = rustix::process::geteuid().as_raw();
     let mut at = PathBuf::from("/");
-    let root = crate::fd::open("/", OFlags::PATH | OFlags::DIRECTORY, Mode::empty())
-        .map_err(|e| Refusal::Io(Some(at.clone()), e))?;
+    let root = open_root().map_err(|e| Refusal::Io(Some(at.clone()), e))?;
     let mut dir = checked_folder(root, &at, euid)?;
     for folder in folders {
         at.push(folder);
-        let next = match open_beneath(&dir, folder, OFlags::PATH | OFlags::DIRECTORY) {
+        let next = match open_folder(&dir, folder) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(None),
             Err(Errno::LOOP) => return Err(Refusal::FolderLink(at)),
@@ -128,8 +137,7 @@ fn read(path: &Path, max: u64) -> Result<Option<Vec<u8>>, Refusal> {
         };
         dir = checked_folder(next, &at, euid)?;
     }
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
-    let fd = match open_beneath(&dir, name, flags) {
+    let fd = match open_file(&dir, name) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(None),
         Err(Errno::LOOP) => return Err(Refusal::Link),
@@ -144,18 +152,38 @@ fn read(path: &Path, max: u64) -> Result<Option<Vec<u8>>, Refusal> {
         &mut bytes,
     )
     .map_err(|e| Refusal::Io(None, Errno::from_io_error(&e).unwrap_or(Errno::IO)))?;
+    // The file can grow between its `fstat` and the read (its owner writing it): the bound is
+    // checked again on what was read. No test can hold a file between the two.
     if u64::try_from(bytes.len()).map_or(true, |n| n > max) {
         return Err(Refusal::TooLarge(max));
     }
     Ok(Some(bytes))
 }
 
-/// One component beneath `dir`, following no link (a trailing one included).
-fn open_beneath(dir: &OwnedFd, name: &str, flags: OFlags) -> rustix::io::Result<OwnedFd> {
+/// `/`, as a path descriptor (always a folder).
+fn open_root() -> rustix::io::Result<OwnedFd> {
+    crate::fd::open("/", OFlags::PATH, Mode::empty())
+}
+
+/// The folder `name` beneath `dir`, as a path descriptor, following no link (a trailing one
+/// included): needs only search permission on `dir`.
+fn open_folder(dir: &OwnedFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
     crate::fd::openat2(
         dir,
         name,
-        flags,
+        OFlags::PATH | OFlags::DIRECTORY,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )
+}
+
+/// The file `name` beneath `dir`, for reading, following no link (a trailing one included: the
+/// resolve flags refuse it with `ELOOP`) and never blocking on a FIFO or taking a terminal.
+fn open_file(dir: &OwnedFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
+    crate::fd::openat2(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
     )
@@ -169,20 +197,19 @@ fn checked_folder(fd: OwnedFd, at: &Path, euid: u32) -> Result<OwnedFd, Refusal>
 }
 
 /// The path's folders below `/` and its file name. The path is absolute, with no `..`; `.`
-/// components are dropped.
-fn split(path: &Path) -> Result<(Vec<&str>, &str), Refusal> {
-    let mut parts = Vec::new();
-    for (i, c) in path.components().enumerate() {
-        match c {
-            Component::RootDir if i == 0 => {}
-            Component::Normal(s) => parts.push(s.to_str().ok_or(Refusal::NotAbsolute)?),
-            Component::CurDir => {}
-            Component::ParentDir => return Err(Refusal::ParentComponent),
-            Component::RootDir | Component::Prefix(_) => return Err(Refusal::NotAbsolute),
-        }
-    }
+/// components are dropped. Names are any bytes, as the kernel takes them.
+fn split(path: &Path) -> Result<(Vec<&OsStr>, &OsStr), Refusal> {
     if !path.has_root() {
         return Err(Refusal::NotAbsolute);
+    }
+    let mut parts = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(s) => parts.push(s),
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => return Err(Refusal::ParentComponent),
+            Component::Prefix(_) => return Err(Refusal::NotAbsolute),
+        }
     }
     let name = parts.pop().ok_or(Refusal::NoFileName)?;
     Ok((parts, name))
@@ -219,8 +246,8 @@ impl FileFacts {
     }
 }
 
-/// The file: a regular file, not writable by group or others, owned by the current user, one
-/// hard link, at most `max` bytes as `fstat` reports it.
+/// The file: a regular file, not writable by group or others, owned by the current user, exactly
+/// one link, at most `max` bytes as `fstat` reports it.
 fn file_ok(f: &FileFacts, euid: u32, max: u64) -> Result<(), Refusal> {
     if FileType::from_raw_mode(f.mode) != FileType::RegularFile {
         return Err(Refusal::NotRegular);
@@ -231,8 +258,10 @@ fn file_ok(f: &FileFacts, euid: u32, max: u64) -> Result<(), Refusal> {
     if f.uid != euid {
         return Err(Refusal::OtherOwner);
     }
-    if f.nlink != 1 {
-        return Err(Refusal::HardLinks);
+    match f.nlink {
+        1 => {}
+        0 => return Err(Refusal::Unlinked),
+        _ => return Err(Refusal::HardLinks),
     }
     if u64::try_from(f.size).map_or(true, |n| n > max) {
         return Err(Refusal::TooLarge(max));

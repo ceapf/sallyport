@@ -22,7 +22,8 @@ Every line of `sally doctor` should read `PASS`. A `FAIL` names what to fix firs
 
 ## 2. An image for the workspace
 
-`sallyd` has no bundled workspace image yet (TODO(#88)), so a manifest must name one by digest.
+`sallyd` takes its bundled workspace image from `images.lock` in its data home, which the image
+build installs (#88). Without one, a manifest must name an image by digest.
 Use the developer test image the container tests build. It is **not a product image**: it
 carries the red-team probe and an entry that idles.
 
