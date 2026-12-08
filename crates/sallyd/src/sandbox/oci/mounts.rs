@@ -11,6 +11,7 @@ use super::facts::{Facts, is_clean};
 use super::intent::{Intent, Wanted};
 use super::process::INIT_GUEST;
 use super::{Mismatch, ensure};
+use crate::sandbox::argv::{SOCKETS_GUEST, SOCKETS_TMPFS_BYTES};
 
 /// What a source must be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +97,8 @@ fn standard_wants(f: &Facts) -> [Want; 12] {
 }
 
 /// Every mount destination of a container with this intent: podman's standard set, `/tmp` when
-/// the argv mounts a tmpfs there, and every `-v` guest path. The verifier's [`wanted`] has
+/// the argv mounts a tmpfs there, `/run/sallyport` when it mounts the inference role's socket
+/// tmpfs, and every `-v` guest path. The verifier's [`wanted`] has
 /// exactly these keys (tested); the mount-link probe walks them before the real `create`.
 /// TODO(#116): GPU inference adds CDI mounts this list does not hold, and its probe carries no
 /// GPU device; both must be walked before GPU inference is enabled.
@@ -106,10 +108,29 @@ pub fn destinations(i: &Intent) -> Vec<String> {
         .iter()
         .map(|d| (*d).to_owned())
         .chain(i.tmp.map(|_| "/tmp".to_owned()))
+        .chain(i.sockets_tmpfs.then(|| SOCKETS_GUEST.to_owned()))
         .chain(i.mounts.iter().map(|m| match m {
             Wanted::Bind { guest, .. } | Wanted::Overlay { guest, .. } => guest.clone(),
         }))
         .collect()
+}
+
+/// The inference role's `--tmpfs /run/sallyport` mount.
+fn sockets_want() -> Want {
+    let size = format!("size={SOCKETS_TMPFS_BYTES}");
+    want(
+        "tmpfs",
+        "tmpfs",
+        &[
+            "rw",
+            "noexec",
+            "nosuid",
+            "nodev",
+            &size,
+            "rprivate",
+            "tmpcopyup",
+        ],
+    )
 }
 
 /// The `--tmpfs /tmp` mount.
@@ -166,6 +187,7 @@ pub(super) fn wanted(i: &Intent, f: &Facts) -> Result<BTreeMap<String, Want>, Mi
     let wants = standard_wants(f)
         .into_iter()
         .chain(i.tmp.map(|(size, exec)| tmp_want(size, exec)))
+        .chain(i.sockets_tmpfs.then(sockets_want))
         .chain(i.mounts.iter().map(mount_want));
     let mut out = BTreeMap::new();
     for (dest, w) in destinations(i).into_iter().zip(wants) {

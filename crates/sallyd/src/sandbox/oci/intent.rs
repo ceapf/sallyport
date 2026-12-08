@@ -43,6 +43,8 @@ pub struct Intent {
     pub profiles: PathBuf,
     /// `--tmpfs /tmp`: size in bytes and whether it is `exec`.
     pub tmp: Option<(u64, bool)>,
+    /// `--tmpfs /run/sallyport`: the inference role's socket directory inside the container.
+    pub sockets_tmpfs: bool,
     /// `--pids-limit`.
     pub pids: Option<u32>,
     /// `--cpus`, in thousandths of a CPU.
@@ -75,6 +77,7 @@ impl Intent {
             ids,
             profiles,
             tmp: None,
+            sockets_tmpfs: false,
             pids: None,
             cpu_millis: None,
             memory: None,

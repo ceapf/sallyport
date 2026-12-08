@@ -93,6 +93,12 @@ pub(super) const HARNESS_API_KEY: &str = "sallyport";
 pub(super) const MODEL_GUEST: &str = "/models/model.gguf";
 /// `llama-server` listens here, inside the inference socket directory.
 pub(super) const INFER_SOCKET: &str = "/run/sallyport/infer.sock";
+/// The inference role's socket directory: a tmpfs of this many bytes inside the container,
+/// never a host directory.
+pub(crate) const SOCKETS_TMPFS_BYTES: u64 = 65_536;
+/// The inference role's socket-directory tmpfs, exactly: the only `--tmpfs` besides `/tmp`, and
+/// only in that role (spelled out so the checker compares one string; see the relation test).
+pub(crate) const SOCKETS_TMPFS: &str = "/run/sallyport:rw,noexec,nosuid,nodev,size=65536";
 /// Harness resources are fixed in v1 (AMENDMENTS-01 §2).
 const HARNESS_CPU_MILLIS: u32 = 1000;
 const HARNESS_MEMORY: u64 = 1024 * 1024 * 1024;
@@ -255,6 +261,12 @@ impl Argv {
             "--tmpfs",
             &format!("/tmp:rw,{exec},nosuid,nodev,size={bytes}"),
         ]);
+    }
+
+    /// The inference role's socket directory, a tmpfs inside the container ([`SOCKETS_TMPFS`]).
+    fn sockets_tmpfs(&mut self) {
+        self.intent.sockets_tmpfs = true;
+        self.push(["--tmpfs", SOCKETS_TMPFS]);
     }
 
     fn limits(&mut self, pids: u32, cpus: Cpus, memory: Option<u64>) {
@@ -707,14 +719,13 @@ pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvE
         Role::Inference,
     )?;
     a.tmpfs(SMALL_TMP, false);
+    a.sockets_tmpfs();
     a.limits(INFERENCE_PIDS, s.cpus, s.memory.map(ByteSize::bytes));
     a.push(["--init", "--env-host=false"]);
     if s.gpu {
         a.gpu();
     }
     a.bind(&path_arg(s.model.path(), "model file")?, MODEL_GUEST, "ro");
-    let sockets = path_arg(&s.socket_dir, "inference socket directory")?;
-    a.bind(&sockets, SOCKETS_GUEST, "rw");
     let (layers, context) = (s.gpu_layers.to_string(), s.context.to_string());
     a.run(
         &s.image,
@@ -739,10 +750,7 @@ pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvE
         c,
         Role::Inference,
         NetworkMode::None,
-        vec![
-            source(s.model.path(), MODEL_GUEST, Grant::Ro),
-            source(&s.socket_dir, SOCKETS_GUEST, Grant::Rw),
-        ],
+        vec![source(s.model.path(), MODEL_GUEST, Grant::Ro)],
         None,
         None,
     ))

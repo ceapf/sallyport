@@ -433,8 +433,6 @@ impl OverlayDirs {
 pub struct InferenceSpec {
     /// Instance id.
     pub instance: SessionId,
-    /// Host socket directory, `$XDG_RUNTIME_DIR/sallyport/infer/<id>`.
-    pub socket_dir: PathBuf,
     /// The handed-off model blob (SI-6), mounted read-only.
     pub model: ModelBind,
     /// Inference image.
