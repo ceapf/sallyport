@@ -54,6 +54,7 @@ mod import;
 mod index;
 mod name;
 mod quarantine;
+mod sweep;
 mod templates;
 
 use std::path::Path;
@@ -63,6 +64,7 @@ use rustix::fs::{AtFlags, ResolveFlags};
 pub use download::{Download, Verified};
 pub use error::LibraryError;
 pub use name::SourceName;
+pub use sweep::{Leftover, Swept};
 pub use templates::Template;
 
 use crate::model::detect::Format;
@@ -311,6 +313,17 @@ impl Library {
             Format::Gguf => gguf::parse(&file, entry.size)?,
         };
         Ok(Inspected { entry, header })
+    }
+
+    /// The start sweep: removes the quarantine directories of processes that are gone, the
+    /// partials no download holds, and the blobs no row lists, each recorded through `record`
+    /// before it goes (see the module `sweep`'s rules). Run it before any import or pull; a
+    /// `false` from `record` stops the sweep and leaves that leftover and the rest as found.
+    ///
+    /// # Errors
+    /// An I/O or index error; what was removed before it stays removed.
+    pub fn sweep(&mut self, record: impl FnMut(&Leftover) -> bool) -> Result<Swept, LibraryError> {
+        sweep::run(self, record)
     }
 
     /// Removes a model: `gate` is asked with its row (see [`Gate`]), then the row goes, then the
