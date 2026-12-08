@@ -198,20 +198,19 @@ fn a_remove_asks_its_gate_with_the_row_before_it_goes() {
     assert!(!asked.get(), "the gate was asked for a digest with no row");
 }
 
-/// A blob that cannot be unlinked (a directory in its place) is an I/O error after the row is
-/// gone: the row never outlives the decision to remove.
+/// Once the row is deleted the removal stands: a blob that cannot be unlinked (a directory in
+/// its place) is left, and the remove still answers the row removed, never an error after the
+/// row is gone.
 #[test]
-fn remove_reports_an_unlink_failure_after_the_row() {
+fn a_remove_stands_once_its_row_is_gone_whatever_the_unlink_does() {
     let root = TmpRoot::new("lib-remove-dir");
     let (lib, entries) = with(&root, &["a"]);
     let blob = root.blobs().join(entries[0].digest().as_hex());
     std::fs::remove_file(&blob).unwrap();
     std::fs::create_dir(&blob).unwrap();
-    assert_eq!(
-        lib.remove(entries[0].digest(), allow).unwrap_err().code(),
-        "io_error"
-    );
+    assert_eq!(lib.remove(entries[0].digest(), allow).unwrap(), entries[0]);
     assert!(lib.list().unwrap().is_empty());
+    assert!(blob.is_dir(), "the blob's place is left as it was");
 }
 
 /// inspect shows every chat template of a stored model, the named one included, and the digest

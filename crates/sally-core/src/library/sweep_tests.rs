@@ -156,21 +156,104 @@ fn a_leftover_changed_before_its_removal_is_kept() {
     assert_eq!(names(&q).len(), 3);
 }
 
-/// A partial replaced by a symlink or a socket after the listing is skipped as a held one is.
+/// A partial replaced after the listing by a symlink, a socket or nothing, or one whose mode
+/// refuses reading, is skipped as a held one is. The control, a plain partial, is held free.
 #[test]
 fn a_partial_that_cannot_be_opened_as_a_file_is_not_held_free() {
     let root = TmpRoot::new("sweep-hold");
     let lib = Library::open(root.path(), 0).unwrap();
+    let dl = root.downloads();
     let outside = root.source("target.gguf", b"x");
-    std::os::unix::fs::symlink(&outside, root.downloads().join("link.part")).unwrap();
+    std::os::unix::fs::symlink(&outside, dl.join("link.part")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(dl.join("sock.part")).unwrap();
+    std::fs::write(dl.join("plain.part"), b"x").unwrap();
     assert!(matches!(
-        hold(&lib.dirs.downloads, "link.part").unwrap(),
-        Held::Busy
+        hold(&lib.dirs.downloads, "plain.part"),
+        Held::Free(_)
     ));
-    assert!(matches!(
-        hold(&lib.dirs.downloads, "absent.part").unwrap(),
-        Held::Busy
-    ));
+    for name in ["link.part", "sock.part", "absent.part"] {
+        assert!(
+            matches!(hold(&lib.dirs.downloads, name), Held::Busy),
+            "{name}"
+        );
+    }
+}
+
+/// The owner can read any mode, so the mode legs below need a user other than root.
+fn not_root() -> bool {
+    !rustix::process::geteuid().is_root()
+}
+
+/// Entries the sweep cannot read to tell their shape (a gone process's quarantine directory and
+/// a partial, each mode 0000) are left as found and never recorded; they do not stop the sweep,
+/// which still removes the leftover beside them.
+#[test]
+fn entries_it_cannot_read_are_left_as_found() {
+    if !not_root() {
+        return;
+    }
+    let root = TmpRoot::new("sweep-mode");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let locked_q = root.quarantine().join(format!("{GONE_PID}-1"));
+    std::fs::create_dir(&locked_q).unwrap();
+    chmod(&locked_q, 0o000);
+    let locked_part = root
+        .downloads()
+        .join(format!("{}.part", sha(b"locked").as_hex()));
+    std::fs::write(&locked_part, b"x").unwrap();
+    chmod(&locked_part, 0o000);
+    let orphan = sha(b"beside");
+    std::fs::write(root.blobs().join(orphan.as_hex()), b"o").unwrap();
+    let swept = lib.sweep(|_| true);
+    chmod(&locked_q, 0o700);
+    chmod(&locked_part, 0o600);
+    assert_eq!(swept.unwrap().removed, [Leftover::Orphan(orphan)]);
+    assert!(locked_q.is_dir() && locked_part.is_file());
+}
+
+/// A removal that fails for a reason other than a changed entry (a library directory made
+/// read-only, a quarantine directory that cannot be opened) is an error, not a kept leftover.
+#[test]
+fn a_removal_that_fails_otherwise_is_an_error() {
+    if !not_root() {
+        return;
+    }
+    let root = TmpRoot::new("sweep-rm-err");
+    let lib = Library::open(root.path(), 0).unwrap();
+    let orphan = sha(b"stuck");
+    std::fs::write(root.blobs().join(orphan.as_hex()), b"o").unwrap();
+    chmod(&root.blobs(), 0o500);
+    let blob = remove(&lib, &Leftover::Orphan(orphan));
+    chmod(&root.blobs(), 0o700);
+    assert_eq!(blob.unwrap_err().code(), "io_error");
+    let q = root.quarantine().join(format!("{GONE_PID}-1"));
+    std::fs::create_dir(&q).unwrap();
+    chmod(&q, 0o000);
+    let dir = remove(
+        &lib,
+        &Leftover::Quarantine {
+            pid: GONE_PID,
+            n: 1,
+        },
+    );
+    chmod(&q, 0o700);
+    assert_eq!(dir.unwrap_err().code(), "io_error");
+}
+
+/// A name that is not UTF-8 counts in a quarantine directory's shape: beside the copy, it makes
+/// the directory one of another shape, left as found.
+#[test]
+fn a_quarantine_holding_a_name_that_is_not_utf8_is_left_as_found() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let root = TmpRoot::new("sweep-q-bytes");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let name = format!("{GONE_PID}-4");
+    quarantine_dir(&root, &name);
+    let odd = std::ffi::OsStr::from_bytes(b"\xff\xfe");
+    std::fs::write(root.quarantine().join(&name).join(odd), b"x").unwrap();
+    let swept = lib.sweep(|l| panic!("recorded a leftover of another shape: {l:?}"));
+    assert_eq!(swept.unwrap(), Swept::default());
+    assert!(root.quarantine().join(&name).join("blob").is_file());
 }
 
 /// A partial nobody holds goes (a 0444 one too); one a download holds stays, and so do names of
