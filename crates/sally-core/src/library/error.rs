@@ -60,6 +60,28 @@ pub enum LibraryError {
     /// The model's blob is missing or no longer matches its row (type, owner, write bits, size).
     #[error("the blob of model {0} is missing or does not match the library index")]
     BlobMismatch(Digest),
+    /// The model's blob has more than one name, so something outside the library may hold a
+    /// name for it; it is not handed to an engine.
+    #[error(
+        "the blob of model {digest} has {links} names, not one; another import of the same bytes \
+         may be running: try again when it has ended"
+    )]
+    BlobLinked {
+        /// The model.
+        digest: Digest,
+        /// Its blob's link count.
+        links: u64,
+    },
+    /// The bytes of the model's blob no longer have the SHA-256 that names them: the blob was
+    /// changed after its import.
+    #[error("the blob of model {0} no longer has that SHA-256: it was changed after its import")]
+    BlobHashMismatch(Digest),
+    /// The model's chat templates are not the ones the caller showed.
+    #[error("the chat templates of model {0} are not the ones that were shown")]
+    TemplatesMismatch(Digest),
+    /// The model is handed to an engine, so it cannot be removed.
+    #[error("model {0} is in use by an engine; stop it first")]
+    InUse(Digest),
     /// The name the verified file was linked by named another file by then; the new blob was
     /// removed and no row written.
     #[error("the verified file was replaced before it was stored; nothing was stored")]
@@ -143,6 +165,10 @@ impl LibraryError {
             Self::NotFound(_) => "not_found",
             Self::NotRecorded(_) => "not_recorded",
             Self::BlobMismatch(_) => "blob_mismatch",
+            Self::BlobLinked { .. } => "blob_linked",
+            Self::BlobHashMismatch(_) => "blob_hash_mismatch",
+            Self::TemplatesMismatch(_) => "templates_mismatch",
+            Self::InUse(_) => "model_in_use",
             Self::BlobChanged => "blob_changed",
             Self::QuarantineChanged => "quarantine_changed",
             Self::QuarantineBusy => "quarantine_busy",

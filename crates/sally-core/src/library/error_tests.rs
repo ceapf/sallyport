@@ -45,6 +45,22 @@ fn every_variant_has_its_code() {
         ),
         (LibraryError::NotFound(digest()), "not_found"),
         (LibraryError::BlobMismatch(digest()), "blob_mismatch"),
+        (
+            LibraryError::BlobLinked {
+                digest: digest(),
+                links: 2,
+            },
+            "blob_linked",
+        ),
+        (
+            LibraryError::BlobHashMismatch(digest()),
+            "blob_hash_mismatch",
+        ),
+        (
+            LibraryError::TemplatesMismatch(digest()),
+            "templates_mismatch",
+        ),
+        (LibraryError::InUse(digest()), "model_in_use"),
         (LibraryError::BlobChanged, "blob_changed"),
         (LibraryError::QuarantineChanged, "quarantine_changed"),
         (LibraryError::QuarantineBusy, "quarantine_busy"),

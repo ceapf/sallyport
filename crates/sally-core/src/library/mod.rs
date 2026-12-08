@@ -32,9 +32,10 @@
 //! most a blob without a row, which nothing lists or resolves.
 //!
 //! Neither inspect nor an import that finds its blob already stored hashes the blob again: a
-//! blob rewritten in place at the same size by the owner's own uid is not detected here. The
-//! content control is the SHA-256 checked again by whatever hands a blob to an engine (SI-6;
-//! that caller does not exist yet, see `blob_ok`).
+//! blob rewritten in place at the same size by the owner's own uid is not detected there. The
+//! content control is [`Library::hand_off`], the one door from the library to an engine: on one
+//! descriptor it checks the link count, the SHA-256 of every byte and the header again, at
+//! every load (SI-6).
 //!
 //! Every open beneath the library goes through [`crate::fd::openat2`] from a pinned directory
 //! descriptor with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`; the index is
@@ -44,12 +45,13 @@
 
 // TODO(#209): the models.* RPC methods and the model.import / model.remove / model.refuse audit
 // entries land with the first sallyd caller, with the audit-before-effect ordering tested there.
-// TODO(#210): library:// name resolution, and refusing to remove a model in use.
+// TODO(#210): library:// name resolution.
 
 mod blob;
 mod dirs;
 mod download;
 mod error;
+mod handoff;
 mod import;
 mod index;
 mod name;
@@ -57,12 +59,15 @@ mod quarantine;
 mod sweep;
 mod templates;
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rustix::fs::{AtFlags, ResolveFlags};
 
 pub use download::{Download, Verified};
 pub use error::LibraryError;
+pub use handoff::HandOff;
 pub use name::SourceName;
 pub use sweep::{Leftover, Swept};
 pub use templates::Template;
@@ -179,6 +184,11 @@ pub struct Library {
     next_quarantine: u32,
     /// Bytes an import must leave free on the library's filesystem.
     reserve: u64,
+    /// `library/blobs/sha256`, for the path a hand-off names (the bind's source).
+    blobs_path: PathBuf,
+    /// One loan per model ever handed off: each [`HandOff`] holds a clone, so a count above one
+    /// means the model is in use.
+    loans: BTreeMap<Digest, Arc<()>>,
 }
 
 impl Library {
@@ -206,7 +216,42 @@ impl Library {
             index,
             next_quarantine: 0,
             reserve,
+            blobs_path: lib_path.join("blobs").join("sha256"),
+            loans: BTreeMap::new(),
         })
+    }
+
+    /// Hands the model `digest` to an engine: the one door from the library to a load (SI-6).
+    /// Its row; its blob opened once, never following a link; then, on that descriptor, a
+    /// regular file of the current user with no write bit and the row's size, exactly one link,
+    /// the SHA-256 of every byte equal to its name, and the header parsed again under the
+    /// parser's current rules. When the caller gives `templates` (the chat templates' digest it
+    /// showed the user), this parse must give the same. Every load runs it again; nothing is
+    /// cached. Performs blocking I/O and hashes the whole file.
+    ///
+    /// The model stays in use, and [`Library::remove`] refuses it, while the returned
+    /// [`HandOff`] lives.
+    ///
+    /// # Errors
+    /// [`LibraryError::NotFound`] for a digest with no row; [`LibraryError::BlobMismatch`] for a
+    /// blob that is missing, reached through a link, or fails its type, owner, mode or size;
+    /// [`LibraryError::BlobLinked`] for a blob with more than one name;
+    /// [`LibraryError::BlobHashMismatch`] for bytes that are not the name's;
+    /// [`LibraryError::Gguf`] for a header the parser refuses today;
+    /// [`LibraryError::TemplatesMismatch`]; or an I/O or index error.
+    pub fn hand_off(
+        &mut self,
+        digest: &Digest,
+        templates: Option<&Digest>,
+    ) -> Result<HandOff, LibraryError> {
+        handoff::run(self, digest, templates)
+    }
+
+    /// Whether a hand-off of `digest` is alive.
+    fn in_use(&self, digest: &Digest) -> bool {
+        self.loans
+            .get(digest)
+            .is_some_and(|loan| Arc::strong_count(loan) > 1)
     }
 
     /// Imports the model file at `source`: the whole SI-6 chain on a private copy, then the copy
@@ -337,13 +382,18 @@ impl Library {
     /// nothing lists or resolves it, and the start sweep removes it.
     ///
     /// # Errors
-    /// [`LibraryError::NotFound`] for a digest with no row; [`LibraryError::NotRecorded`] when
-    /// `gate` refuses (row and blob stay); an index error before the row is deleted.
+    /// [`LibraryError::NotFound`] for a digest with no row; [`LibraryError::InUse`] while a
+    /// [`HandOff`] of it lives (`gate` is not asked; row and blob stay);
+    /// [`LibraryError::NotRecorded`] when `gate` refuses (row and blob stay); an index error
+    /// before the row is deleted.
     pub fn remove(&self, digest: &Digest, gate: impl Gate) -> Result<Entry, LibraryError> {
         let entry = self
             .index
             .get(digest)?
             .ok_or_else(|| LibraryError::NotFound(digest.clone()))?;
+        if self.in_use(digest) {
+            return Err(LibraryError::InUse(entry.digest));
+        }
         // The caller records the removal first (SI-4): nothing below is visible until it has.
         if !gate(&entry) {
             return Err(LibraryError::NotRecorded(entry.digest));

@@ -81,10 +81,9 @@ pub(super) fn open_checked(blobs: &OwnedFd, entry: &Entry) -> Result<File, Libra
 
 /// A regular file of `euid` with no write bit, `size` bytes long where `want` were stored.
 ///
-/// The link count is not checked: a second hard link lets the owner do nothing it cannot do
-/// through `blobs/` itself, and another import of the same bytes holds a second link until its
-/// quarantine is removed. Nothing here rehashes the blob.
-// TODO(#210): the caller that hands a blob to an engine checks its SHA-256 then (SI-6).
+/// The link count is not checked here, for inspect and a pull's look-up: another import of the
+/// same bytes holds a second link until its quarantine is removed. Nothing here rehashes the
+/// blob. The hand-off to an engine (`handoff`) checks both on its own descriptor.
 pub(super) fn blob_ok(st_mode: u32, uid: u32, euid: u32, size: u64, want: u64) -> bool {
     FileType::from_raw_mode(st_mode) == FileType::RegularFile
         && uid == euid
