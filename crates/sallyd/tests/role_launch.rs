@@ -403,7 +403,7 @@ fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
             );
             assert_eq!(args["role"], "inference");
             assert!(!std::fs::exists(dir.join("when")).unwrap(), "not swapped");
-            assert_gone(&x.instance_paths(&tag), &seen);
+            assert_gone(&x.instance(&tag), &seen);
         }
     });
 }
@@ -512,7 +512,7 @@ fn gpu_inference_is_refused_first_and_names_the_instance() {
         assert_eq!(args["instance"], instance.as_str());
         assert_eq!(args["reason"], "gpu-unsupported");
         assert!(debug.contains("session: None"), "{debug}");
-        x.instance_paths("i-gpu").assert_gone();
+        x.instance("i-gpu").assert_gone();
         assert_eq!(logged(&dir), built, "no podman command ran");
     });
 }
@@ -529,7 +529,7 @@ fn stopping_inference_removes_its_container_and_directories() {
             .launch_inference(x.inference(x.model(), "i-stop"))
             .await
             .unwrap();
-        let p = x.instance_paths("i-stop");
+        let p = x.instance("i-stop");
         assert!(p.profiles().join("seccomp-inference.json").is_file());
         assert!(
             !x.xdg.join("sallyport/infer").exists(),
@@ -574,7 +574,7 @@ fn a_load_is_audited_first_and_its_model_stays_in_use_until_the_stop() {
         let (load, launch) = (&all[from], &all[from + 1]);
         assert_eq!(load.0, "infer.load");
         assert_eq!(launch.0, "sandbox.launch");
-        let p = x.instance_paths("i-load");
+        let p = x.instance("i-load");
         assert_eq!(load.1["instance"], p.id().as_str());
         assert_eq!(load.1["role"], "inference");
         assert_eq!(load.1["digest"], entry.digest().as_hex());
@@ -624,7 +624,7 @@ fn an_unrecorded_load_makes_nothing() {
         x.events.fail(&[]);
         assert!(matches!(e, LaunchError::Audit(_)), "{e:?}");
         assert_eq!(logged(&dir), before, "no podman command ran");
-        x.instance_paths("i-unrec").assert_gone();
+        x.instance("i-unrec").assert_gone();
         assert!(!x.events.all().iter().any(|(e, _)| e == "sandbox.launch"));
         let removed = lib.remove(entry.digest(), |_: &Entry| true);
         assert!(
@@ -647,7 +647,7 @@ fn a_failed_launch_keeps_its_model_in_use_until_its_container_is_gone() {
         let (lib, entry, model) = library_model(&x, "failed");
         arm(&dir, "create", model.bind().path());
         std::fs::write(dir.join("rmfail"), b"").unwrap();
-        let p = x.instance_paths("i-failed");
+        let p = x.instance("i-failed");
         let e = x
             .launcher
             .launch_inference(x.inference(model, "i-failed"))
@@ -693,7 +693,7 @@ fn an_abandoned_cleanup_keeps_its_model_in_use() {
         let (lib, entry, model) = library_model(&x, "abandoned");
         arm(&dir, "create", model.bind().path());
         std::fs::write(dir.join("rmfail"), b"").unwrap();
-        let p = x.instance_paths("i-abandoned");
+        let p = x.instance("i-abandoned");
         let e = x
             .launcher
             .launch_inference(x.inference(model, "i-abandoned"))
@@ -763,7 +763,7 @@ fn an_absent_image_is_refused_for_every_role_before_anything_is_made() {
         assert!(matches!(e, LaunchError::ImageMissing(_)), "{e:?}");
         assert_eq!(last(&x).1["reason"], "digest-mismatch");
         assert_eq!(last(&x).1["role"], "inference");
-        x.instance_paths("absent-i").assert_gone();
+        x.instance("absent-i").assert_gone();
         assert_eq!(creates(), before);
     });
 }

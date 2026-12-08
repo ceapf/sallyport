@@ -865,7 +865,7 @@ fn rt_sup_04_an_inference_config_altered_between_create_and_start_is_refused() {
             "{argv}"
         );
         assert!(!argv.lines().any(|l| verb_of(l) == "start"), "{argv}");
-        x.instance_paths("i-altered").assert_gone();
+        x.instance("i-altered").assert_gone();
     });
 }
 

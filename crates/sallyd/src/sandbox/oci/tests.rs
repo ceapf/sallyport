@@ -1076,6 +1076,21 @@ fn the_socket_tmpfs_is_wanted_exactly_when_the_argv_mounts_it() {
         m["type"] = json!("tmpfs");
         m["source"] = json!("tmpfs");
     });
+    // An intent of another role that asks for the socket tmpfs is a bug, refused as one.
+    for role in [Role::Workspace, Role::Harness] {
+        let mut other = intent();
+        other.role = role;
+        other.sockets_tmpfs = true;
+        other.mounts.retain(|m| match m {
+            Wanted::Bind { guest, .. } | Wanted::Overlay { guest, .. } => guest != "/run/sallyport",
+        });
+        let e = check(&good(&other, &f), &other, &f).unwrap_err();
+        assert_eq!(
+            (e.field.as_str(), e.why.as_str()),
+            (field, "a socket tmpfs outside the inference role"),
+            "{role:?}"
+        );
+    }
     let has = |i: &Intent| {
         super::mounts::destinations(i)
             .iter()

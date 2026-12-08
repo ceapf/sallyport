@@ -1037,7 +1037,7 @@ impl Lx {
 
     /// Inference instance `tag`: its id and its one host directory.
     #[allow(dead_code)] // Only the role launch tests launch inference.
-    pub fn instance_paths(&self, tag: &str) -> Instance {
+    pub fn instance(&self, tag: &str) -> Instance {
         let id = SessionId::parse(&format!("{}-{tag}", self.scope)).unwrap();
         let profiles =
             instance_profiles(&self.f.root.join("home/.local/share/sallyport"), &id).unwrap();

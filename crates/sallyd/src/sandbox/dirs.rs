@@ -502,6 +502,42 @@ mod tests {
         assert!(msg(open_sessions(&data)).contains("mode 0700"));
     }
 
+    /// The data root is opened only as the user's own directory, made 0700 if missing; a
+    /// symlink, a group-writable directory or a file in its place is refused, naming it.
+    #[test]
+    fn the_data_root_opens_only_as_a_real_private_directory() {
+        let s = Scratch::new("data-root");
+        let data = s.0.join("state");
+        let fd = open_data_root(&data).unwrap();
+        let st = rustix::fs::fstat(&fd).unwrap();
+        let meta = std::fs::symlink_metadata(&data).unwrap();
+        assert_eq!(
+            (st.st_ino, meta.permissions().mode() & 0o777),
+            (meta.ino(), 0o700)
+        );
+        let real = s.0.join("real");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&real)
+            .unwrap();
+        let link = s.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let e = open_data_root(&link).unwrap_err();
+        assert_eq!(
+            e.path,
+            link.display().to_string(),
+            "a symlink is never followed"
+        );
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(msg(open_data_root(&real)).contains("not writable by group"));
+        let file = s.0.join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            open_data_root(&file).unwrap_err().path,
+            file.display().to_string()
+        );
+    }
+
     fn sid(s: &str) -> super::super::types::SessionId {
         super::super::types::SessionId::parse(s).unwrap()
     }
@@ -571,9 +607,11 @@ mod tests {
         assert_eq!(again.path, profiles.display().to_string());
     }
 
-    /// A failure before the instance's directory was made lists nothing as created.
+    /// A failure before the instance's directory was made lists nothing as created. (A failure
+    /// after it, writing the embedded profiles into a fresh 0700 directory, has no fixture that
+    /// makes it fail.)
     #[test]
-    fn a_failed_instance_lists_what_it_created() {
+    fn a_failure_before_the_instance_dir_lists_nothing() {
         let s = Scratch::new("instance-fail");
         let profiles = instance_profiles(&s.0.join("data"), &sid("i-2")).unwrap();
         // The data root's `infer` is a file.

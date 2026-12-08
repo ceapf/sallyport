@@ -12,6 +12,7 @@ use super::intent::{Intent, Wanted};
 use super::process::INIT_GUEST;
 use super::{Mismatch, ensure};
 use crate::sandbox::argv::{SOCKETS_GUEST, SOCKETS_TMPFS_BYTES};
+use crate::sandbox::types::Role;
 
 /// What a source must be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +185,13 @@ fn mount_want(m: &Wanted) -> Want {
 /// Everything the config must mount, by destination: [`destinations`], each with what it must
 /// be (built in the same order).
 pub(super) fn wanted(i: &Intent, f: &Facts) -> Result<BTreeMap<String, Want>, Mismatch> {
+    if i.sockets_tmpfs && i.role != Role::Inference {
+        // Only the inference builder mounts its socket directory as a tmpfs; a bug guard.
+        return Err(Mismatch::new(
+            format!("mounts[{SOCKETS_GUEST}]"),
+            "a socket tmpfs outside the inference role",
+        ));
+    }
     let wants = standard_wants(f)
         .into_iter()
         .chain(i.tmp.map(|(size, exec)| tmp_want(size, exec)))
