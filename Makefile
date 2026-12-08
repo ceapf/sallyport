@@ -180,7 +180,7 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs t
                        local.rs hello.rs splice.rs) \
                        $(addprefix crates/sallyd/src/rpc/,agent.rs control.rs control_methods.rs frame.rs \
                        json.rs listen.rs mcp.rs message.rs rate.rs record.rs drive.rs attach.rs \
-                       line.rs control_line.rs control_wire.rs) \
+                       line.rs control_line.rs control_wire.rs control_models.rs) \
                        $(addprefix crates/sallyd/src/llm/,body.rs head.rs io.rs reply.rs scripted.rs \
                        server.rs) \
                        $(addprefix crates/sallyd/src/approvals/,action.rs glob.rs handler.rs hub.rs \
@@ -192,7 +192,7 @@ MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs end.rs entry.rs 
 # the approve loop, and the local commands (secrets, manifest/audit, doctor's decisions); its clap
 # definitions and main.rs are out. Its tests start no container (a fake daemon on a Unix socket).
 MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs commands.rs approve.rs \
-                    secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs)
+                    secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs models.rs)
 MUTANTS_WIDE_TESTS_CORE :=
 MUTANTS_WIDE_TESTS_SALLYD := --lib --test=argv --test=scan
 # The shim's relay_stall binary is left out on purpose: its tests wait out the binary's fixed 5 s
