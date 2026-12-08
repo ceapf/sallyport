@@ -148,7 +148,9 @@ fn quarantine_shaped(quarantine: &OwnedFd, name: &str) -> bool {
     };
     match inside.as_slice() {
         [] => true,
-        [only] if only.as_bytes() == BLOB.as_bytes() => is_file(&dir, BLOB),
+        // One entry: shaped when it is the regular `blob` (that the stat finds it says the one
+        // entry is it).
+        [_] => is_file(&dir, BLOB),
         _ => false,
     }
 }
