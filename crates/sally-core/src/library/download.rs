@@ -60,7 +60,7 @@ use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::import::store;
-use super::{Entry, Library, LibraryError, RESOLVE, SourceName};
+use super::{Entry, Gate, Library, LibraryError, RESOLVE, SourceName};
 use crate::model::detect::{self, Format};
 use crate::model::gguf;
 use crate::model::hash::{Digest, Hasher};
@@ -346,7 +346,11 @@ fn check_private(fd: &OwnedFd) -> Result<(), LibraryError> {
 }
 
 /// [`Library::promote`]: the tail shared with import, on the verified descriptor.
-pub(super) fn promote(lib: &mut Library, v: Verified) -> Result<Entry, LibraryError> {
+pub(super) fn promote(
+    lib: &mut Library,
+    v: Verified,
+    gate: impl Gate,
+) -> Result<Entry, LibraryError> {
     let d = &v.download;
     let entry = Entry {
         digest: d.expected.clone(),
@@ -355,7 +359,7 @@ pub(super) fn promote(lib: &mut Library, v: Verified) -> Result<Entry, LibraryEr
         source_name: d.source_name.clone(),
         imported_at: jiff::Timestamp::now(),
     };
-    match store(lib, &d.file, &d.dir, &d.name, entry) {
+    match store(lib, &d.file, &d.dir, &d.name, entry, gate) {
         Ok(entry) => {
             // The row is written and the blob holds the file. If this unlink fails, a 0444
             // second link is left under downloads/: the next begin refuses it as not private,

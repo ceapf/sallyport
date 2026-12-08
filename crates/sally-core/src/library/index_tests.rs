@@ -7,7 +7,7 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::library::Library;
-use crate::library::testkit::{TmpRoot, chmod, gguf, mode, sha};
+use crate::library::testkit::{TmpRoot, allow, chmod, gguf, mode, sha};
 
 const FILE: u32 = 0o100_000;
 const DIR: u32 = 0o040_000;
@@ -319,7 +319,7 @@ fn a_locked_index_fails_bounded() {
     let holder = raw(&root);
     holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
     let started = Instant::now();
-    let err = lib.import_file(&source, None).unwrap_err();
+    let err = lib.import_file(&source, None, allow).unwrap_err();
     assert_eq!(err.code(), "index_error");
     assert!(started.elapsed() < BUSY_TIMEOUT * 4);
     holder.execute_batch("ROLLBACK").unwrap();

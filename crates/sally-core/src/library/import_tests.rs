@@ -6,7 +6,9 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::library::Library;
-use crate::library::testkit::{TmpRoot, assert_nothing_stored, chmod, gguf, mode, names, sha};
+use crate::library::testkit::{
+    TmpRoot, allow, assert_nothing_stored, chmod, gguf, mode, names, refuse, sha,
+};
 use crate::model::gguf::build::{F32, Gguf, Tensor};
 
 /// A valid file is copied into blobs/sha256/<hex> at exactly 0444 (RT-MDL-07), named by its
@@ -17,7 +19,7 @@ fn a_valid_file_is_stored_by_digest_0444() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     let bytes = gguf("ok");
     let source = root.source("model.gguf", &bytes);
-    let entry = lib.import_file(&source, None).unwrap();
+    let entry = lib.import_file(&source, None, allow).unwrap();
     let digest = sha(&bytes);
     assert_eq!(entry.digest(), &digest);
     assert_eq!(entry.size(), bytes.len() as u64);
@@ -32,6 +34,56 @@ fn a_valid_file_is_stored_by_digest_0444() {
     assert_eq!(src.nlink(), 1, "the source was linked");
     assert_ne!(src.ino(), std::fs::metadata(&blob).unwrap().ino());
     assert_eq!(std::fs::read(&source).unwrap(), bytes);
+}
+
+/// An import whose gate refuses (its entry could not be recorded) changes nothing: no blob, no
+/// row, no quarantine directory, and the refusal names the digest. The control, the same file
+/// through a gate that lets it in, is stored.
+#[test]
+fn an_import_its_gate_refuses_stores_nothing() {
+    let root = TmpRoot::new("imp-gate-no");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let bytes = gguf("gate-no");
+    let source = root.source("m.gguf", &bytes);
+    let err = lib.import_file(&source, None, refuse).unwrap_err();
+    assert!(
+        matches!(&err, LibraryError::NotRecorded(d) if *d == sha(&bytes)),
+        "{err:?}"
+    );
+    assert_eq!(err.code(), "not_recorded");
+    assert_nothing_stored(&root, &lib);
+    assert!(names(&root.quarantine()).is_empty());
+    lib.import_file(&source, None, allow).unwrap();
+    assert_eq!(names(&root.blobs()), [sha(&bytes).as_hex()]);
+}
+
+/// The gate is asked once, with the verified entry, while there is no blob and no row yet: it is
+/// the last step before the change is visible.
+#[test]
+fn an_import_asks_its_gate_before_the_blob_and_the_row() {
+    let root = TmpRoot::new("imp-gate-order");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let bytes = gguf("gate-order");
+    let source = root.source("m.gguf", &bytes);
+    let mut seen = None;
+    let (blobs, index) = (root.blobs(), root.index());
+    let entry = lib
+        .import_file(&source, None, |e: &Entry| {
+            assert!(names(&blobs).is_empty(), "a blob before the gate");
+            let rows: i64 = Connection::open(&index)
+                .unwrap()
+                .query_row("SELECT count(*) FROM models", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "a row before the gate");
+            seen = Some(e.clone());
+            true
+        })
+        .unwrap();
+    let seen = seen.unwrap();
+    assert_eq!(seen.digest(), entry.digest());
+    assert_eq!(seen.size(), entry.size());
+    assert_eq!(seen.format(), entry.format());
+    assert_eq!(seen.source_name(), entry.source_name());
 }
 
 /// A valid file of more than 200,000 bytes: one F32 tensor of 50,000 elements, the file ending
@@ -52,7 +104,7 @@ fn a_file_over_one_buffer_is_copied_whole() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     let bytes = big_gguf();
     let source = root.source("big.gguf", &bytes);
-    let entry = lib.import_file(&source, None).unwrap();
+    let entry = lib.import_file(&source, None, allow).unwrap();
     assert_eq!(entry.digest(), &sha(&bytes));
     let blob = root.blobs().join(entry.digest().as_hex());
     assert_eq!(std::fs::read(blob).unwrap(), bytes);
@@ -66,11 +118,13 @@ fn the_expected_digest_is_enforced() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     let bytes = gguf("hash");
     let source = root.source("m.gguf", &bytes);
-    let err = lib.import_file(&source, Some(&sha(b"other"))).unwrap_err();
+    let err = lib
+        .import_file(&source, Some(&sha(b"other")), allow)
+        .unwrap_err();
     assert_eq!(err.code(), "hash_mismatch");
     assert!(err.to_string().contains(sha(&bytes).as_hex()), "{err}");
     assert_nothing_stored(&root, &lib);
-    lib.import_file(&source, Some(&sha(&bytes))).unwrap();
+    lib.import_file(&source, Some(&sha(&bytes)), allow).unwrap();
     assert_eq!(lib.list().unwrap().len(), 1);
 }
 
@@ -91,12 +145,12 @@ fn a_name_off_the_allowlist_is_refused_unopened() {
     ] {
         let source = root.source(name, &gguf("name"));
         chmod(&source, 0o000);
-        let err = lib.import_file(&source, None).unwrap_err();
+        let err = lib.import_file(&source, None, allow).unwrap_err();
         assert_eq!(err.code(), "format_not_allowed", "{name}");
         assert_nothing_stored(&root, &lib);
     }
     let err = lib
-        .import_file(std::path::Path::new("/"), None)
+        .import_file(std::path::Path::new("/"), None, allow)
         .unwrap_err();
     assert_eq!(err.code(), "format_not_allowed");
 }
@@ -108,7 +162,7 @@ fn a_wrong_magic_is_refused() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     for bytes in [&b"PK\x03\x04rest"[..], b"", b"GGU", b"\x80\x02}q"] {
         let source = root.source("m.gguf", bytes);
-        let err = lib.import_file(&source, None).unwrap_err();
+        let err = lib.import_file(&source, None, allow).unwrap_err();
         assert_eq!(err.code(), "magic_mismatch", "{bytes:?}");
         assert_nothing_stored(&root, &lib);
     }
@@ -129,7 +183,7 @@ fn a_refused_header_stores_nothing() {
         (Gguf::empty().bytes(), "no_tensors"),
     ] {
         let source = root.source("m.gguf", &bytes);
-        let err = lib.import_file(&source, None).unwrap_err();
+        let err = lib.import_file(&source, None, allow).unwrap_err();
         assert_eq!(err.code(), code);
         assert_nothing_stored(&root, &lib);
     }
@@ -143,7 +197,7 @@ fn a_symlink_source_is_refused() {
     let target = root.source("real.gguf", &gguf("link"));
     let link = root.path().join("src").join("link.gguf");
     symlink(&target, &link).unwrap();
-    let err = lib.import_file(&link, None).unwrap_err();
+    let err = lib.import_file(&link, None, allow).unwrap_err();
     assert_eq!(err.code(), "symlink_in_import");
     assert_nothing_stored(&root, &lib);
     assert_eq!(std::fs::read(&target).unwrap(), gguf("link"));
@@ -157,7 +211,7 @@ fn a_non_regular_source_is_refused() {
     let dir = root.path().join("d.gguf");
     std::fs::create_dir(&dir).unwrap();
     assert_eq!(
-        lib.import_file(&dir, None).unwrap_err().code(),
+        lib.import_file(&dir, None, allow).unwrap_err().code(),
         "not_regular_file"
     );
     let fifo = root.path().join("f.gguf");
@@ -170,7 +224,7 @@ fn a_non_regular_source_is_refused() {
     )
     .unwrap();
     assert_eq!(
-        lib.import_file(&fifo, None).unwrap_err().code(),
+        lib.import_file(&fifo, None, allow).unwrap_err().code(),
         "not_regular_file"
     );
     assert_nothing_stored(&root, &lib);
@@ -183,7 +237,7 @@ fn an_unreadable_source_is_an_io_error() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     let missing = root.path().join("missing.gguf");
     assert_eq!(
-        lib.import_file(&missing, None).unwrap_err().code(),
+        lib.import_file(&missing, None, allow).unwrap_err().code(),
         "io_error"
     );
     assert_nothing_stored(&root, &lib);
@@ -196,7 +250,7 @@ fn a_source_changed_after_import_leaves_the_blob() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     let bytes = gguf("after");
     let source = root.source("m.gguf", &bytes);
-    let entry = lib.import_file(&source, None).unwrap();
+    let entry = lib.import_file(&source, None, allow).unwrap();
     std::fs::write(&source, gguf("changed")).unwrap();
     let blob = root.blobs().join(entry.digest().as_hex());
     assert_eq!(std::fs::read(&blob).unwrap(), bytes);
@@ -210,10 +264,10 @@ fn a_second_import_of_the_same_bytes_keeps_the_first_row() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     let bytes = gguf("again");
     let first = lib
-        .import_file(&root.source("one.gguf", &bytes), None)
+        .import_file(&root.source("one.gguf", &bytes), None, allow)
         .unwrap();
     let second = lib
-        .import_file(&root.source("two.gguf", &bytes), None)
+        .import_file(&root.source("two.gguf", &bytes), None, allow)
         .unwrap();
     assert_eq!(second, first);
     assert_eq!(lib.list().unwrap(), [first]);
@@ -228,14 +282,14 @@ fn an_orphan_blob_gains_its_row() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     let bytes = gguf("orphan");
     let source = root.source("m.gguf", &bytes);
-    let entry = lib.import_file(&source, None).unwrap();
+    let entry = lib.import_file(&source, None, allow).unwrap();
     Connection::open(root.index())
         .unwrap()
         .execute("DELETE FROM models", [])
         .unwrap();
     let blob = root.blobs().join(entry.digest().as_hex());
     let ino = std::fs::metadata(&blob).unwrap().ino();
-    let again = lib.import_file(&source, None).unwrap();
+    let again = lib.import_file(&source, None, allow).unwrap();
     assert_eq!(again.digest(), entry.digest());
     assert_eq!(std::fs::metadata(&blob).unwrap().ino(), ino);
     assert_eq!(lib.list().unwrap().len(), 1);
@@ -253,7 +307,7 @@ fn a_failed_insert_unlinks_only_its_own_blob() {
         .execute_batch(refuse)
         .unwrap();
     let source = root.source("m.gguf", &gguf("insert"));
-    let err = lib.import_file(&source, None).unwrap_err();
+    let err = lib.import_file(&source, None, allow).unwrap_err();
     assert_eq!(err.code(), "index_error");
     assert!(names(&root.blobs()).is_empty());
     assert!(names(&root.quarantine()).is_empty());
@@ -261,11 +315,11 @@ fn a_failed_insert_unlinks_only_its_own_blob() {
     // A blob already there (an orphan) stays when the insert fails.
     let conn = Connection::open(root.index()).unwrap();
     conn.execute_batch("DROP TRIGGER refuse").unwrap();
-    let entry = lib.import_file(&source, None).unwrap();
+    let entry = lib.import_file(&source, None, allow).unwrap();
     conn.execute("DELETE FROM models", []).unwrap();
     conn.execute_batch(refuse).unwrap();
     assert_eq!(
-        lib.import_file(&source, None).unwrap_err().code(),
+        lib.import_file(&source, None, allow).unwrap_err().code(),
         "index_error"
     );
     assert_eq!(names(&root.blobs()), [entry.digest().as_hex()]);
@@ -288,7 +342,7 @@ fn an_import_whose_row_is_written_stands_whatever_a_read_back_would_say() {
         .execute_batch(spoil)
         .unwrap();
     let source = root.source("m.gguf", &gguf("readback"));
-    let entry = lib.import_file(&source, None).unwrap();
+    let entry = lib.import_file(&source, None, allow).unwrap();
     assert_eq!(names(&root.blobs()), [entry.digest().as_hex()]);
     assert!(names(&root.quarantine()).is_empty());
     let rows: i64 = Connection::open(root.index())
@@ -300,7 +354,7 @@ fn an_import_whose_row_is_written_stands_whatever_a_read_back_would_say() {
     let clean = TmpRoot::new("imp-readback-clean");
     let mut other = Library::open(clean.path(), 0).unwrap();
     let twin = other
-        .import_file(&clean.source("m.gguf", &gguf("readback")), None)
+        .import_file(&clean.source("m.gguf", &gguf("readback")), None, allow)
         .unwrap();
     assert_eq!(
         (
@@ -342,14 +396,14 @@ fn store_refuses_a_name_that_is_not_its_file() {
         source_name: SourceName::checked("own.gguf").unwrap(),
         imported_at: jiff::Timestamp::now(),
     };
-    let err = store(&lib, &file, &dir, "other.gguf", entry.clone()).unwrap_err();
+    let err = store(&lib, &file, &dir, "other.gguf", entry.clone(), allow).unwrap_err();
     assert_eq!(err.code(), "blob_changed");
     assert!(names(&root.blobs()).is_empty());
     assert!(lib.list().unwrap().is_empty());
     assert_eq!(std::fs::read(&other).unwrap(), b"other bytes");
     assert_eq!(std::fs::metadata(&other).unwrap().nlink(), 1);
 
-    let stored = store(&lib, &file, &dir, "own.gguf", entry).unwrap();
+    let stored = store(&lib, &file, &dir, "own.gguf", entry, allow).unwrap();
     assert_eq!(stored.digest(), &sha(&bytes));
     assert_eq!(names(&root.blobs()), [sha(&bytes).as_hex()]);
 }
@@ -384,7 +438,7 @@ fn a_found_blob_that_fails_its_checks_is_refused() {
         place(&blob);
         let before = std::fs::symlink_metadata(&blob).unwrap();
         let source = root.source("m.gguf", &bytes);
-        let err = lib.import_file(&source, None).unwrap_err();
+        let err = lib.import_file(&source, None, allow).unwrap_err();
         assert_eq!(err.code(), "blob_mismatch", "{what}");
         let after = std::fs::symlink_metadata(&blob).unwrap();
         assert_eq!(
@@ -404,7 +458,7 @@ fn imported_at_is_the_import_time() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     let before = jiff::Timestamp::now().as_second();
     let entry = lib
-        .import_file(&root.source("m.gguf", &gguf("time")), None)
+        .import_file(&root.source("m.gguf", &gguf("time")), None, allow)
         .unwrap();
     let after = jiff::Timestamp::now().as_second();
     let at = entry.imported_at().as_second();
@@ -423,12 +477,16 @@ fn a_name_with_a_control_character_is_refused_unopened() {
     for name in ["a\x1b[31m.gguf", "a\nb.gguf", "a\x7f.gguf", "a\u{85}.gguf"] {
         let source = root.source(name, &gguf("ctrl"));
         chmod(&source, 0o000);
-        let err = lib.import_file(&source, None).unwrap_err();
+        let err = lib.import_file(&source, None, allow).unwrap_err();
         assert_eq!(err.code(), "source_name_not_allowed", "{name:?}");
         assert_nothing_stored(&root, &lib);
     }
     let entry = lib
-        .import_file(&root.source("modèle\u{202e}.gguf", &gguf("ok")), None)
+        .import_file(
+            &root.source("modèle\u{202e}.gguf", &gguf("ok")),
+            None,
+            allow,
+        )
         .unwrap();
     assert_eq!(entry.source_name().as_raw_str(), "modèle\u{202e}.gguf");
     assert!(entry.source_name().to_string().is_ascii());
@@ -440,7 +498,7 @@ fn a_file_that_does_not_fit_is_refused() {
     let root = TmpRoot::new("imp-disk");
     let mut lib = Library::open(root.path(), u64::MAX).unwrap();
     let source = root.source("m.gguf", &gguf("disk"));
-    let err = lib.import_file(&source, None).unwrap_err();
+    let err = lib.import_file(&source, None, allow).unwrap_err();
     assert_eq!(err.code(), "insufficient_disk");
     assert!(
         err.to_string().contains(&gguf("disk").len().to_string()),
@@ -450,7 +508,7 @@ fn a_file_that_does_not_fit_is_refused() {
     assert_eq!(lib.next_quarantine, 0, "a quarantine name was tried");
     // A real, small reserve still admits a small file.
     let mut lib = Library::open(root.path(), 1 << 20).unwrap();
-    lib.import_file(&source, None).unwrap();
+    lib.import_file(&source, None, allow).unwrap();
     assert_eq!(lib.list().unwrap().len(), 1);
 }
 
@@ -562,7 +620,7 @@ fn refusals_do_not_echo_the_source() {
         ("secret\u{202e}.gguf", dup),
     ] {
         let source = root.source(name, &bytes);
-        let got = lib.import_file(&source, Some(&sha(b"x")));
+        let got = lib.import_file(&source, Some(&sha(b"x")), allow);
         let text = format!("{}", got.unwrap_err());
         assert!(!text.contains("secret"), "{text}");
         assert!(text.is_ascii(), "{text}");

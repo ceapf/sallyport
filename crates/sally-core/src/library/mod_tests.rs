@@ -3,7 +3,7 @@
 use std::os::unix::fs::symlink;
 
 use super::*;
-use crate::library::testkit::{TmpRoot, chmod, gguf, names, sha};
+use crate::library::testkit::{TmpRoot, allow, chmod, gguf, names, refuse, sha};
 
 fn with(root: &TmpRoot, tags: &[&str]) -> (Library, Vec<Entry>) {
     let mut lib = Library::open(root.path(), 0).unwrap();
@@ -11,7 +11,7 @@ fn with(root: &TmpRoot, tags: &[&str]) -> (Library, Vec<Entry>) {
         .iter()
         .map(|t| {
             let source = root.source(&format!("{t}.gguf"), &gguf(t));
-            lib.import_file(&source, None).unwrap()
+            lib.import_file(&source, None, allow).unwrap()
         })
         .collect();
     (lib, entries)
@@ -48,7 +48,7 @@ fn an_unknown_digest_is_not_found() {
     let err = lib.inspect(&other).unwrap_err();
     assert_eq!(err.code(), "not_found");
     assert!(err.to_string().contains(other.as_hex()));
-    assert_eq!(lib.remove(&other).unwrap_err().code(), "not_found");
+    assert_eq!(lib.remove(&other, allow).unwrap_err().code(), "not_found");
     assert_eq!(lib.list().unwrap().len(), 1);
 }
 
@@ -140,7 +140,7 @@ fn inspect_reparses_the_blob() {
 fn remove_deletes_row_then_blob() {
     let root = TmpRoot::new("lib-remove");
     let (lib, entries) = with(&root, &["a", "b"]);
-    lib.remove(entries[0].digest()).unwrap();
+    lib.remove(entries[0].digest(), allow).unwrap();
     assert_eq!(lib.list().unwrap(), [entries[1].clone()]);
     assert_eq!(names(&root.blobs()), [entries[1].digest().as_hex()]);
     assert_eq!(
@@ -148,8 +148,54 @@ fn remove_deletes_row_then_blob() {
         "not_found"
     );
     std::fs::remove_file(root.blobs().join(entries[1].digest().as_hex())).unwrap();
-    lib.remove(entries[1].digest()).unwrap();
+    lib.remove(entries[1].digest(), allow).unwrap();
     assert!(lib.list().unwrap().is_empty());
+}
+
+/// A remove whose gate refuses (its entry could not be recorded) changes nothing: the row and
+/// the blob stay, and the refusal names the digest.
+#[test]
+fn a_remove_its_gate_refuses_keeps_the_row_and_the_blob() {
+    let root = TmpRoot::new("lib-remove-gate-no");
+    let (lib, entries) = with(&root, &["a"]);
+    let err = lib.remove(entries[0].digest(), refuse).unwrap_err();
+    assert!(
+        matches!(&err, LibraryError::NotRecorded(d) if d == entries[0].digest()),
+        "{err:?}"
+    );
+    assert_eq!(lib.list().unwrap(), entries);
+    assert_eq!(names(&root.blobs()), [entries[0].digest().as_hex()]);
+}
+
+/// The gate is asked once, with the row as listed, while the row and the blob are still there;
+/// a digest with no row is `not_found` without asking it.
+#[test]
+fn a_remove_asks_its_gate_with_the_row_before_it_goes() {
+    let root = TmpRoot::new("lib-remove-gate-order");
+    let (lib, entries) = with(&root, &["a"]);
+    let blobs = root.blobs();
+    let mut seen = None;
+    lib.remove(entries[0].digest(), |e: &Entry| {
+        assert_eq!(
+            names(&blobs),
+            [e.digest().as_hex()],
+            "the blob went before the gate"
+        );
+        seen = Some(e.clone());
+        true
+    })
+    .unwrap();
+    assert_eq!(seen.as_ref(), Some(&entries[0]));
+    assert!(lib.list().unwrap().is_empty());
+    let asked = std::cell::Cell::new(false);
+    let err = lib
+        .remove(entries[0].digest(), |_: &Entry| {
+            asked.set(true);
+            true
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), "not_found");
+    assert!(!asked.get(), "the gate was asked for a digest with no row");
 }
 
 /// A blob that cannot be unlinked (a directory in its place) is an I/O error after the row is
@@ -162,7 +208,7 @@ fn remove_reports_an_unlink_failure_after_the_row() {
     std::fs::remove_file(&blob).unwrap();
     std::fs::create_dir(&blob).unwrap();
     assert_eq!(
-        lib.remove(entries[0].digest()).unwrap_err().code(),
+        lib.remove(entries[0].digest(), allow).unwrap_err().code(),
         "io_error"
     );
     assert!(lib.list().unwrap().is_empty());
@@ -185,7 +231,7 @@ fn entry_debug_escapes_the_source_name() {
     let root = TmpRoot::new("lib-debug");
     let mut lib = Library::open(root.path(), 0).unwrap();
     let source = root.source("a\u{202e}b.gguf", &gguf("debug"));
-    let entry = lib.import_file(&source, None).unwrap();
+    let entry = lib.import_file(&source, None, allow).unwrap();
     let text = format!("{entry:?}");
     assert!(text.is_ascii(), "{text}");
     assert!(text.contains("a\\u{202e}b.gguf"), "{text}");

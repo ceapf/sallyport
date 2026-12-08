@@ -35,7 +35,7 @@ use sally_core::hf::list::{FileList, Wanted, parse_list};
 use sally_core::hf::names::{Commit, RepoId, RepoPath, Revision};
 use sally_core::hf::plan::{Request, file_request, list_request, next_fetch};
 use sally_core::hf::{HfError, MAX_LIST_BYTES};
-use sally_core::library::{Download, Entry, Library, LibraryError};
+use sally_core::library::{Download, Entry, Gate, Library, LibraryError};
 use sally_core::secrets::Secret;
 
 pub use error::PullError;
@@ -143,6 +143,10 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
     /// the download is verified on a blocking thread without the library's lock, and the
     /// library promotes it.
     ///
+    /// `gate` is the library's [`Gate`] for the promote: asked with the verified entry before the
+    /// blob is linked and the row inserted. A digest already stored changes nothing and does not
+    /// ask it.
+    ///
     /// # Errors
     /// The first refusal or failure. A refusal whose bytes cannot be trusted deletes the
     /// partial; a stopped body keeps it for the next pull.
@@ -152,6 +156,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
         repo: &RepoId,
         list: &FileList,
         path: &RepoPath,
+        gate: impl Gate + Send + 'static,
     ) -> Result<Entry, PullError> {
         let wanted = list.wanted(path)?;
         let w = wanted.clone();
@@ -174,7 +179,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
         let verified = tokio::task::spawn_blocking(move || d.verify())
             .await
             .map_err(|_| PullError::Task)??;
-        with_library(lib, move |l| l.promote(verified)).await
+        with_library(lib, move |l| l.promote(verified, gate)).await
     }
 
     /// Fetches the rest of the file into `d`, following redirects and waits.

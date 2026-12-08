@@ -89,6 +89,16 @@ pub(crate) fn gguf(tag: &str) -> Vec<u8> {
     Gguf::valid().kv_str("general.name", tag.as_bytes()).bytes()
 }
 
+/// A gate that lets every change through, for tests about something else.
+pub(crate) fn allow(_: &super::Entry) -> bool {
+    true
+}
+
+/// A gate that refuses every change.
+pub(crate) fn refuse(_: &super::Entry) -> bool {
+    false
+}
+
 /// The SHA-256 of `bytes`.
 pub(crate) fn sha(bytes: &[u8]) -> Digest {
     let mut h = Hasher::default();
