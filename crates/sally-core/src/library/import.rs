@@ -106,6 +106,9 @@ pub(super) fn store(
     entry: Entry,
     gate: impl Gate,
 ) -> Result<Entry, LibraryError> {
+    // A digest listed already is answered by the row found here, read before anything changes,
+    // so no read-back after the insert can turn a listed model into a refusal.
+    let listed = lib.index.get(&entry.digest)?;
     // The caller records the change first (SI-4): nothing below is visible until it has.
     if !gate(&entry) {
         return Err(LibraryError::NotRecorded(entry.digest));
@@ -136,10 +139,12 @@ pub(super) fn store(
     };
     // The row is the point of no return: once written, the model stands and the answer is what
     // was inserted, never a read-back that can fail on its own (a refusal for a model the
-    // library lists). Only a digest listed before is read back, to answer its existing row.
-    match inserted {
-        Some(stored) => Ok(stored),
-        None => lib
+    // library lists). A digest listed before answers the row found before the insert. Only a
+    // row another writer inserted in between is read back (sallyd holds one library behind one
+    // lock, so only a second process could).
+    match (inserted, listed) {
+        (Some(stored), _) | (None, Some(stored)) => Ok(stored),
+        (None, None) => lib
             .index
             .get(&entry.digest)?
             .ok_or(LibraryError::IndexCorrupt),
