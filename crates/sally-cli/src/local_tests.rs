@@ -20,7 +20,13 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("sc-loc-{tag}-{}", std::process::id()));
+        // Under the target folder, not /tmp: the config is a trusted file, and a folder above
+        // it that others can write is refused.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/cli-unit");
+        std::fs::create_dir_all(&base).unwrap();
+        let d = std::fs::canonicalize(&base)
+            .unwrap()
+            .join(format!("sc-loc-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();

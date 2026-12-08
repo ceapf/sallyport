@@ -89,7 +89,7 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
 (`relay_stall`, which waits out the binary's real bounds, runs in `make test` and CI only). A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
 - `make mutants` (deny paths): sally-core `manifest/validate/*.rs`, `manifest/paths.rs`,
   `manifest/links.rs`, `manifest/location.rs`, `manifest/host.rs`, `manifest/mountinfo.rs`,
-  `config.rs`.
+  `config.rs`, `trusted.rs`.
 - `make mutants-wide-{core,sallyd,shim,cli}` (sharded): sally-core `manifest/{image,hostenv,parse,
   summary,types,units,diag}.rs`, `secrets/{store,secret,names}.rs`,
   `audit/{entry,redact,verify,writer,declared,layout,tail,fit}.rs`, `fsutil.rs`, `fd.rs`, `text.rs`,
@@ -101,7 +101,7 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   hermetic}.rs`,
   `sandbox/launch/{error,parts}.rs`,
   `sandbox/oci/{mod,config,facts,intent,linux,mounts,process,seccomp}.rs`,
-  `daemon/{mod,crash,startup,stale,install}.rs`,
+  `daemon/{mod,crash,startup,stale,install,bundled}.rs`,
   `oplog.rs`, `hf/{mod,error,conn,wire}.rs` (tests hermetic: a mock Hub behind the dialer seam),
   `session/{lookup,types,exit,secrets,accepted}.rs`, `egress/{addr,authority,head,policy,server,
   hostaddrs,tunnel,net,ca,roots,rewrite,intercept,intercept_parts,intercept_tls,intercept_report,

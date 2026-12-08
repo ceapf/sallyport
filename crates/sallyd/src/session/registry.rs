@@ -41,6 +41,7 @@ use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
 use crate::approvals::policy::Policy;
 use crate::approvals::queue::{self, Approver, Desk, Limits};
+use crate::daemon::bundled::Bundled;
 use crate::daemon::crash::CrashReporter;
 use crate::egress::net::bind;
 use crate::llm::scripted::Script;
@@ -50,7 +51,7 @@ use crate::rpc::drive::{CallFn, Driver};
 use crate::rpc::line::{Line, LineParts};
 use crate::rpc::record::Recorder;
 use crate::sandbox::{
-    ArgvError, AuditSink, ImageRef, LaunchError, Launcher, Podman, Running, SessionPaths, UserIds,
+    ArgvError, AuditSink, LaunchError, Launcher, Podman, Running, SessionPaths, UserIds,
     WorkspaceRequest,
 };
 use crate::tools::exec::PodmanExec;
@@ -78,9 +79,9 @@ pub struct RegistryParts {
     pub sockets: PathBuf,
     /// `~/.local/share/sallyport`.
     pub data: PathBuf,
-    /// The bundled workspace image; `None` until one is installed (TODO(#88)):
-    /// the launcher then refuses a manifest without `runtime.image`.
-    pub default_image: Option<ImageRef>,
+    /// The bundled images `images.lock` names. A manifest without `runtime.image` gets the
+    /// workspace image; with none the launcher refuses it `no-default-image`.
+    pub images: Bundled,
     /// The operational log.
     pub oplog: Oplog,
     /// Where every session's prompts go: the daemon's one [`Hub`](crate::approvals::hub::Hub).
@@ -348,7 +349,7 @@ impl Registry {
             .launch_workspace(WorkspaceRequest {
                 paths,
                 manifest: Arc::clone(&manifest),
-                default_image: self.p.default_image.clone(),
+                default_image: self.p.images.workspace.clone(),
                 crash: crash.clone(),
             })
             .await?;

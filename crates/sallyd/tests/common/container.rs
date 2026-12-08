@@ -909,7 +909,10 @@ impl Lx {
             ids: ids(),
             sockets: self.xdg.join("sallyport"),
             data: self.f.root.join("home/.local/share/sallyport"),
-            default_image,
+            images: sallyd::daemon::bundled::Bundled {
+                workspace: default_image,
+                ..Default::default()
+            },
             oplog,
             approver: hub,
             // A supervisor panic shows as a missing stop in the test; nobody reads these.

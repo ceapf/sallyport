@@ -96,7 +96,7 @@ coverage:
 MUTANTS_FILES := crates/sally-core/src/manifest/validate/*.rs crates/sally-core/src/manifest/paths.rs \
                  crates/sally-core/src/manifest/links.rs crates/sally-core/src/manifest/location.rs \
                  crates/sally-core/src/manifest/host.rs crates/sally-core/src/config.rs \
-                 crates/sally-core/src/manifest/mountinfo.rs
+                 crates/sally-core/src/manifest/mountinfo.rs crates/sally-core/src/trusted.rs
 # cargo-mutants copies the tree to $$TMPDIR; /tmp is denylisted for mounts, so the copy (and the
 # test fixtures under its target dir) must live elsewhere. Move the fixtures, not the wall.
 # Every mutation run holds the per-user `disk-free` lock shared (scripts/disk-lock.sh): its
@@ -169,7 +169,7 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs t
                        disk.rs stage.rs mount_probe.rs entries.rs storage.rs hermetic.rs \
                        launch/error.rs launch/parts.rs budget.rs orphans.rs oci/mod.rs oci/config.rs oci/facts.rs \
                        oci/intent.rs oci/linux.rs oci/mounts.rs oci/process.rs oci/seccomp.rs) \
-                       $(addprefix crates/sallyd/src/daemon/,mod.rs crash.rs startup.rs stale.rs install.rs) \
+                       $(addprefix crates/sallyd/src/daemon/,mod.rs crash.rs startup.rs stale.rs install.rs bundled.rs) \
                        crates/sallyd/src/oplog.rs \
                        $(addprefix crates/sallyd/src/hf/,mod.rs error.rs conn.rs wire.rs) \
                        $(addprefix crates/sallyd/src/session/,lookup.rs types.rs exit.rs secrets.rs accepted.rs) \

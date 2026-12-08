@@ -912,6 +912,10 @@ fn rt_fs_05_denylisted_mounts_rejected() {
         "~/.gnupg".to_owned(),
         "~/.aws".to_owned(),
         "~/.local/share/sallyport".to_owned(),
+        // The folder of images.lock, sallyd's trusted list of bundled images, is the one above;
+        // the image build's fetched inputs are a folder inside it, and ~/.local an ancestor.
+        "~/.local/share/sallyport/image-inputs".to_owned(),
+        "~/.local".to_owned(),
         "/proc".to_owned(),
         "/sys".to_owned(),
         "/dev".to_owned(),
@@ -1001,6 +1005,9 @@ fn rt_fs_05_xdg_dirs_are_denylisted_when_set() {
     for host in [
         cfg.join("tool"),
         data.join("app"),
+        // The exported data home's sallyport folder (images.lock) and the fetched inputs in it.
+        data.join("sallyport"),
+        data.join("sallyport/image-inputs"),
         state.join("app"),
         cfg,
         data,

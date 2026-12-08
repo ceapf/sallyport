@@ -316,7 +316,13 @@ fn the_consent_rule() {
 /// A manifest file of its own for `test`, holding `body` after the header: (its path, its text).
 /// The folder is removed when the guard drops, a failing test included.
 fn manifest_file(test: &str, body: &str) -> (std::path::PathBuf, String, Gone) {
-    let dir = std::env::temp_dir().join(format!("sally-consent-{}-{test}", std::process::id()));
+    // Under the target folder, not /tmp: the config beside the manifest is a trusted file, and a
+    // folder above it that others can write is refused.
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/cli-unit");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = std::fs::canonicalize(&base)
+        .unwrap()
+        .join(format!("sally-consent-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("m.yaml");
     let text = format!("{HEAD}{body}");

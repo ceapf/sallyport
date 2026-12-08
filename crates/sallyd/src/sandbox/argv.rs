@@ -390,7 +390,7 @@ fn source(path: &Path, guest: &str, grant: Grant) -> Source {
 /// bound onto itself so it cannot be renamed away from under its shield (EBUSY).
 ///
 /// `default_image` is the bundled workspace image, used when the manifest names none; `None`
-/// while no bundled image is installed.
+/// when `images.lock` names none.
 ///
 /// # Errors
 /// [`ArgvError::Input`] for a malformed input, or for no image at all; [`ArgvError::Forbidden`]

@@ -299,7 +299,10 @@ fn the_config_read_is_bounded_at_the_cap() {
     std::fs::write(&file, &at_cap).unwrap();
     assert_eq!(read_config(&file).unwrap(), Config::default());
     std::fs::write(&file, format!("{at_cap} ")).unwrap();
-    assert_eq!(refusal(&file), ConfigError::TooLarge.to_string());
+    assert_eq!(
+        refusal(&file),
+        format!("is larger than {MAX_CONFIG_BYTES} bytes")
+    );
     std::fs::write(&file, "[nope]\n").unwrap();
     assert!(refusal(&file).starts_with("config.toml: "), "parse");
     let unreadable = s.0.join("missing-dir/config.toml");
@@ -321,11 +324,7 @@ fn a_config_writable_by_group_or_others_is_refused() {
     }
     for mode in [0o620, 0o602, 0o666, 0o622] {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-        assert_eq!(
-            refusal(&file),
-            "is writable by group or others",
-            "{mode:o}"
-        );
+        assert_eq!(refusal(&file), "is writable by group or others", "{mode:o}");
     }
 }
 

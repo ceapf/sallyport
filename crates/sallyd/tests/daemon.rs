@@ -411,6 +411,88 @@ fn a_loose_state_directory_refuses_start() {
     assert!(!env.state().join("control.sock").exists());
 }
 
+/// `images.lock` is read at start through the reader of trusted files: a lock with an unknown
+/// key, and a lock group or others can write, each refuse the start with the file and the check
+/// named, and nothing is bound. Control: the same folder with a good lock (0600) starts.
+#[test]
+fn a_bad_images_lock_refuses_start() {
+    let env = Env::new();
+    let data = env.root.join("data/sallyport");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = data.join("images.lock");
+    let good = format!(
+        "workspace=localhost/sallyport-workspace@sha256:{}\n",
+        "a".repeat(64)
+    );
+    for (text, mode, why) in [
+        (format!("{good}shim=x\n"), 0o600, "line 2: unknown key"),
+        (good.clone(), 0o620, "is writable by group or others"),
+    ] {
+        std::fs::write(&lock, &text).unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(mode)).unwrap();
+        let out = env.sallyd().output().unwrap();
+        assert!(!out.status.success(), "{why}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!("{}: {why}", lock.display())),
+            "{why}: {err}"
+        );
+        assert!(!env.state().join("control.sock").exists(), "{why}");
+    }
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut daemon = env.start();
+    terminate(&mut daemon);
+    let out = daemon.finish();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The launch's default workspace image is the lock's, through the running daemon. With no
+/// lock, a manifest that names no image is refused `no-default-image`: a missing lock is never
+/// a default. With a lock whose workspace digest is not in the local store, the same manifest
+/// gets past the default and is refused `digest-mismatch` before anything is created: nothing
+/// is pulled.
+#[test]
+fn the_lock_names_the_default_workspace_image_and_nothing_is_pulled() {
+    let env = Env::new();
+    let manifest = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
+    let refused = |env: &Env| {
+        let mut d = env.start();
+        let mut c = sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
+        let r = c.call("sessions.create", serde_json::json!({"manifest": manifest}));
+        drop(c);
+        terminate(&mut d);
+        let out = d.finish();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        match r {
+            Err(sally_cli::client::Error::Refused(d)) => d.reason,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(refused(&env), "no-default-image");
+    let data = env.root.join("data/sallyport");
+    std::fs::create_dir_all(&data).unwrap();
+    let lock = data.join("images.lock");
+    std::fs::write(
+        &lock,
+        format!(
+            "workspace=localhost/sallyport-workspace@sha256:{}\n",
+            "f".repeat(64)
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(refused(&env), "digest-mismatch");
+}
+
 /// A trace line that could be (or prepare) an outbound connection: an IP socket, a connect to a
 /// non-loopback address, or a connect whose address strace could not read. A non-dumpable
 /// `sallyd` cannot have its memory read, so its addresses show as pointers: what cannot be shown

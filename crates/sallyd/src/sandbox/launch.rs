@@ -318,9 +318,9 @@ pub struct WorkspaceRequest {
     pub paths: SessionPaths,
     /// The validated manifest.
     pub manifest: Arc<ValidatedManifest>,
-    /// The bundled workspace image, used when the manifest names none. `None` while no bundled
-    /// image is installed: such a launch is refused `no-default-image` before anything is
-    /// reserved (TODO(#88)).
+    /// The bundled workspace image (the `workspace` entry of `images.lock`), used when the
+    /// manifest names none. `None` with no lock or no such entry: such a launch is refused
+    /// `no-default-image` before anything is reserved.
     pub default_image: Option<ImageRef>,
     /// The session's crash reporter: a panic in its disk watchdog is reported here.
     pub crash: CrashReporter,
