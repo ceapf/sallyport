@@ -305,3 +305,77 @@ fn the_config_read_is_bounded_at_the_cap() {
     let unreadable = s.0.join("missing-dir/config.toml");
     assert_eq!(read_config(&unreadable).unwrap(), Config::default());
 }
+
+// ---- config.toml is a trusted file: the one reader sallyd's trusted inputs share -------------
+
+/// A config another user could change is refused, whatever it says: a file writable by group
+/// or others. Control: the same file at 0644 and 0600 is read.
+#[test]
+fn a_config_writable_by_group_or_others_is_refused() {
+    let s = Scratch::new("gw");
+    let file = s.0.join("config.toml");
+    std::fs::write(&file, "[sandbox]\n").unwrap();
+    for mode in [0o644, 0o600, 0o400] {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(read_config(&file).unwrap(), Config::default(), "{mode:o}");
+    }
+    for mode in [0o620, 0o602, 0o666, 0o622] {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            refusal(&file),
+            "is writable by group or others",
+            "{mode:o}"
+        );
+    }
+}
+
+/// A config with a second hard link is refused: the other name may sit in a folder someone
+/// else controls. Control: once the second name is gone the same file is read.
+#[test]
+fn a_config_with_a_second_hard_link_is_refused() {
+    let s = Scratch::new("hl");
+    let file = s.0.join("config.toml");
+    std::fs::write(&file, "[sandbox]\n").unwrap();
+    let other = s.0.join("other-name");
+    std::fs::hard_link(&file, &other).unwrap();
+    assert_eq!(refusal(&file), "has more than one hard link");
+    std::fs::remove_file(&other).unwrap();
+    assert_eq!(read_config(&file).unwrap(), Config::default());
+}
+
+/// A config reached through a linked folder is refused, naming the folder; so is a missing
+/// config behind one, which is never the defaults. Control: the same file by its real folder
+/// is read.
+#[test]
+fn a_config_reached_through_a_linked_folder_is_refused() {
+    let s = Scratch::new("lf");
+    let real = s.dir("real", 0o700);
+    std::fs::write(real.join("config.toml"), "[sandbox]\n").unwrap();
+    let via = s.0.join("via");
+    std::os::unix::fs::symlink(&real, &via).unwrap();
+    assert_eq!(
+        read_config(&real.join("config.toml")).unwrap(),
+        Config::default()
+    );
+    let shown = format!("{}: a symlink is not followed", via.display());
+    assert_eq!(refusal(&via.join("config.toml")), shown);
+    assert_eq!(refusal(&via.join("missing.toml")), shown);
+}
+
+/// A folder above the config that group or others can write is refused, naming the folder:
+/// whoever can rename it can swap the file. A missing config under one is refused too.
+/// Control: the same folder at 0700 is read.
+#[test]
+fn a_config_under_a_folder_others_can_write_is_refused() {
+    let s = Scratch::new("fw");
+    let dir = s.dir("conf", 0o700);
+    let file = dir.join("config.toml");
+    std::fs::write(&file, "[sandbox]\n").unwrap();
+    assert_eq!(read_config(&file).unwrap(), Config::default());
+    for mode in [0o770, 0o707, 0o1777] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        let shown = format!("{}: folder is writable by group or others", dir.display());
+        assert_eq!(refusal(&file), shown, "{mode:o}");
+        assert_eq!(refusal(&dir.join("missing.toml")), shown, "{mode:o}");
+    }
+}
