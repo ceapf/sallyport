@@ -59,7 +59,7 @@ fn a_hand_off_pins_the_descriptor_it_checked() {
     assert_eq!(h.path(), blob_of(&root, &entry));
     let by_name = std::fs::symlink_metadata(h.path()).unwrap();
     assert_eq!(h.identity(), identity_of(&by_name));
-    assert_eq!(h.identity(), identity_of(&h.file().metadata().unwrap()));
+    assert_eq!(h.identity(), identity_of(&h._file.metadata().unwrap()));
     assert_eq!(
         h.templates_digest(),
         &lib.inspect(entry.digest()).unwrap().templates_digest()
@@ -165,6 +165,46 @@ fn a_blob_with_a_write_bit_or_another_size_is_refused() {
     chmod(&blob, 0o444);
     let e = lib.hand_off(entry.digest(), None).unwrap_err();
     assert!(matches!(&e, LibraryError::BlobMismatch(_)), "{e:?}");
+}
+
+/// A blob made unreadable (mode 0000) is not the blob the row lists: refused at the open.
+#[test]
+fn an_unreadable_blob_is_refused_as_a_mismatch() {
+    let root = TmpRoot::new("handoff-unreadable");
+    let (mut lib, entry) = with(&root, &gguf("a"));
+    let blob = blob_of(&root, &entry);
+    chmod(&blob, 0o000);
+    let e = lib.begin_hand_off(entry.digest()).unwrap_err();
+    assert!(
+        matches!(&e, LibraryError::BlobMismatch(d) if d == entry.digest()),
+        "{e:?}"
+    );
+    chmod(&blob, 0o444);
+}
+
+/// The loan is taken at the begin: remove refuses while the checks are still to run, the
+/// checks need no library, and a refused check gives the loan back.
+#[test]
+fn a_begun_hand_off_holds_the_model_and_its_check_needs_no_library() {
+    let root = TmpRoot::new("handoff-begun");
+    let (mut lib, entry) = with(&root, &gguf("a"));
+    let pending = lib.begin_hand_off(entry.digest()).unwrap();
+    let e = lib.remove(entry.digest(), allow).unwrap_err();
+    assert!(matches!(&e, LibraryError::InUse(_)), "{e:?}");
+    drop(lib);
+    let h = pending.check(None).unwrap();
+    assert_eq!(h.entry(), &entry);
+    drop(h);
+
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let other = sha(b"not these templates");
+    let e = lib
+        .begin_hand_off(entry.digest())
+        .unwrap()
+        .check(Some(&other))
+        .unwrap_err();
+    assert!(matches!(&e, LibraryError::TemplatesMismatch(_)), "{e:?}");
+    assert_eq!(lib.remove(entry.digest(), allow).unwrap(), entry);
 }
 
 /// A stored blob with its row that today's parser refuses is refused by the parse, after its

@@ -439,7 +439,8 @@ fn broker_state(x: &Lx) -> (Vec<PathBuf>, std::os::unix::net::UnixListener) {
     std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
     let blobs = data.join("library/blobs/sha256");
     std::fs::create_dir_all(&blobs).unwrap();
-    let paths = vec![control, audit, secrets, blobs, x.f.root.join("blobs")];
+    let model_blobs = x.f.root.join("data/library/blobs/sha256");
+    let paths = vec![control, audit, secrets, blobs, model_blobs];
     for p in &paths {
         assert!(p.exists(), "{} must exist on the host", p.display());
     }

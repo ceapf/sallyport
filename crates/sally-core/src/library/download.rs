@@ -52,7 +52,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 
 use rustix::fd::OwnedFd;
@@ -63,12 +63,10 @@ use super::import::store;
 use super::{Entry, Gate, Library, LibraryError, RESOLVE, SourceName};
 use crate::model::detect::{self, Format};
 use crate::model::gguf;
-use crate::model::hash::{Digest, Hasher};
+use crate::model::hash::Digest;
 
 /// The only mode a partial may have.
 const PART_MODE: u32 = 0o600;
-/// The hash pass's read buffer.
-const HASH_BUFFER: usize = 65_536;
 /// Bytes the magic check reads.
 const MAGIC_LEN: usize = 4;
 /// Admission adds `ceil(size / SLACK_DIVISOR)` to the bytes left to fetch.
@@ -384,26 +382,11 @@ pub(super) fn promote(
 /// The SHA-256 of the file's first `size` bytes, read from byte 0. The caller has checked the
 /// length; a file that shrank meanwhile is incomplete.
 fn hash_from_start(file: &mut File, size: u64) -> Result<Digest, LibraryError> {
-    let read_err = |e| LibraryError::io("read the download", e);
-    file.seek(SeekFrom::Start(0)).map_err(read_err)?;
-    let mut reader = BufReader::with_capacity(HASH_BUFFER, (&*file).take(size));
-    let mut hasher = Hasher::default();
-    loop {
-        let chunk = reader.fill_buf().map_err(read_err)?;
-        if chunk.is_empty() {
-            break;
-        }
-        hasher.update(chunk);
-        let used = chunk.len();
-        reader.consume(used);
+    let (digest, have) = super::blob::hash_prefix(file, size, "read the download")?;
+    if have != size {
+        return Err(LibraryError::DownloadIncomplete { have, size });
     }
-    if hasher.bytes() != size {
-        return Err(LibraryError::DownloadIncomplete {
-            have: hasher.bytes(),
-            size,
-        });
-    }
-    Ok(hasher.finish())
+    Ok(digest)
 }
 
 /// Opens the partial `name` beneath `dir`, read-write, with `extra` (`O_CREAT` at 0600, never

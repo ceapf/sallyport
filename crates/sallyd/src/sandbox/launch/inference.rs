@@ -97,6 +97,9 @@ impl Launcher {
         runtime: CheckedRuntime,
         progress: &mut Progress,
     ) -> Result<(Prepared, Extra), LaunchError> {
+        // Held by the launch's progress from here: through a failed launch's cleanup until it
+        // ends, or moved into the handle.
+        progress.lease = Some(req.model.lease());
         let subject = Subject::Instance(req.instance.clone());
         self.audit(
             subject.entry(
@@ -143,13 +146,7 @@ impl Launcher {
             built,
             recheck: Recheck::Pins(vec![model_pin, socket_pin]),
         };
-        Ok((
-            prepared,
-            Extra::Role {
-                dirs: made,
-                lease: Some(req.model.lease()),
-            },
-        ))
+        Ok((prepared, Extra::Role { dirs: made }))
     }
 }
 

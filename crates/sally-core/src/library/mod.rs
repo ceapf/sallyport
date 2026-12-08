@@ -61,13 +61,13 @@ mod templates;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::Weak;
 
 use rustix::fs::{AtFlags, ResolveFlags};
 
 pub use download::{Download, Verified};
 pub use error::LibraryError;
-pub use handoff::HandOff;
+pub use handoff::{HandOff, PendingHandOff};
 pub use name::SourceName;
 pub use sweep::{Leftover, Swept};
 pub use templates::Template;
@@ -186,9 +186,10 @@ pub struct Library {
     reserve: u64,
     /// `library/blobs/sha256`, for the path a hand-off names (the bind's source).
     blobs_path: PathBuf,
-    /// One loan per model ever handed off: each [`HandOff`] holds a clone, so a count above one
-    /// means the model is in use.
-    loans: BTreeMap<Digest, Arc<()>>,
+    /// The loan of each model with a hand-off begun: every [`PendingHandOff`] and [`HandOff`]
+    /// holds it, so a live one means the model is in use. Dead entries are dropped at the next
+    /// begin.
+    loans: BTreeMap<Digest, Weak<()>>,
 }
 
 impl Library {
@@ -221,37 +222,42 @@ impl Library {
         })
     }
 
-    /// Hands the model `digest` to an engine: the one door from the library to a load (SI-6).
-    /// Its row; its blob opened once, never following a link; then, on that descriptor, a
-    /// regular file of the current user with no write bit and the row's size, exactly one link,
-    /// the SHA-256 of every byte equal to its name, and the header parsed again under the
-    /// parser's current rules. When the caller gives `templates` (the chat templates' digest it
-    /// showed the user), this parse must give the same. Every load runs it again; nothing is
-    /// cached. Performs blocking I/O and hashes the whole file.
+    /// Begins handing the model `digest` to an engine, the one door from the library to a load
+    /// (SI-6): its row, and its blob opened once beneath `blobs/`, never following a link. The
+    /// model is in use from here on: [`Library::remove`] refuses it while the returned
+    /// [`PendingHandOff`], or the [`HandOff`] its [`PendingHandOff::check`] makes, lives. The
+    /// check hashes the whole file and needs no library, so a caller sharing the library behind
+    /// a lock releases the lock before it. Every load runs both again; nothing is cached.
     ///
-    /// The model stays in use, and [`Library::remove`] refuses it, while the returned
-    /// [`HandOff`] lives.
+    /// Loans live in this `Library` value: the in-use refusal holds for hand-offs of the same
+    /// value (sallyd opens one per daemon), not across processes or restarts.
     ///
     /// # Errors
     /// [`LibraryError::NotFound`] for a digest with no row; [`LibraryError::BlobMismatch`] for a
-    /// blob that is missing, reached through a link, or fails its type, owner, mode or size;
-    /// [`LibraryError::BlobLinked`] for a blob with more than one name;
-    /// [`LibraryError::BlobHashMismatch`] for bytes that are not the name's;
-    /// [`LibraryError::Gguf`] for a header the parser refuses today;
-    /// [`LibraryError::TemplatesMismatch`]; or an I/O or index error.
+    /// blob that is missing, reached through a link at its name, or not readable; or an I/O or
+    /// index error.
+    pub fn begin_hand_off(&mut self, digest: &Digest) -> Result<PendingHandOff, LibraryError> {
+        handoff::begin(self, digest)
+    }
+
+    /// [`Library::begin_hand_off`] then [`PendingHandOff::check`] with `templates` (the chat
+    /// templates' digest the caller showed the user, if it gives one), holding `self` throughout.
+    ///
+    /// # Errors
+    /// As [`Library::begin_hand_off`], then as [`PendingHandOff::check`].
     pub fn hand_off(
         &mut self,
         digest: &Digest,
         templates: Option<&Digest>,
     ) -> Result<HandOff, LibraryError> {
-        handoff::run(self, digest, templates)
+        self.begin_hand_off(digest)?.check(templates)
     }
 
-    /// Whether a hand-off of `digest` is alive.
+    /// Whether a hand-off of `digest`, begun or checked, is alive.
     fn in_use(&self, digest: &Digest) -> bool {
         self.loans
             .get(digest)
-            .is_some_and(|loan| Arc::strong_count(loan) > 1)
+            .is_some_and(|loan| loan.strong_count() > 0)
     }
 
     /// Imports the model file at `source`: the whole SI-6 chain on a private copy, then the copy

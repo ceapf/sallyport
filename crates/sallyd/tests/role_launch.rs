@@ -31,7 +31,8 @@ fn absent_image() -> ImageRef {
 /// a directory for a new empty one, a file for a copy of itself (same bytes, another inode).
 /// The swap happens after a successful `create`, or before `init` runs (after the host
 /// re-check), of the real container: the mount-link probe's calls (`sp-probe-` in the argv),
-/// which run first, never swap. Armed with `rm`, it fails every `rm` until disarmed instead.
+/// which run first, never swap. Armed with `rm`, it fails every `rm` until disarmed instead;
+/// while `<at>/rmfail` exists it fails every `rm` of the real container too, armed or not.
 /// The verb is the first word after the global `--flag value` pairs.
 fn logging_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
@@ -43,12 +44,14 @@ fn logging_podman(at: &Path, real: &Path) -> PathBuf {
              done\n\
              printf '%s\\n' \"$v\" >>'{at}/verbs'\n\
              when=$(cat '{at}/when' 2>/dev/null); sock=$(cat '{at}/sock' 2>/dev/null)\n\
-             case \"$*\" in *sp-probe-*) when= ;; esac\n\
+             rmfail=; [ -e '{at}/rmfail' ] && rmfail=1\n\
+             case \"$*\" in *sp-probe-*) when=; rmfail= ;; esac\n\
              swap() {{ rm -f '{at}/when'; mv \"$sock\" \"$sock.old\" && \
              if [ -d \"$sock.old\" ]; then mkdir -m 700 \"$sock\"; \
              else cp -p \"$sock.old\" \"$sock\"; fi; }}\n\
              if [ \"$v\" = init ] && [ \"$when\" = init ]; then swap; fi\n\
-             if [ \"$v\" = rm ] && [ \"$when\" = rm ]; then exit 125; fi\n\
+             if [ \"$v\" = rm ] && {{ [ \"$when\" = rm ] || [ -n \"$rmfail\" ]; }}; then \
+             exit 125; fi\n\
              '{real}' \"$@\"\nrc=$?\n\
              if [ $rc -eq 0 ] && [ \"$v\" = create ] && [ \"$when\" = create ]; then swap; fi\n\
              exit $rc\n"
@@ -599,6 +602,98 @@ fn a_load_is_audited_first_and_its_model_stays_in_use_until_the_stop() {
         assert!(matches!(e, LibraryError::InUse(_)), "{e:?}");
         x.launcher.stop_role(i).await.unwrap();
         assert_eq!(lib.remove(entry.digest(), |_: &Entry| true).unwrap(), entry);
+    });
+}
+
+/// A library of `x`'s with one model, its row, and a hand-off of it from that same library.
+fn library_model(
+    x: &Lx,
+    tag: &str,
+) -> (
+    sally_core::library::Library,
+    sally_core::library::Entry,
+    sallyd::sandbox::VerifiedModel,
+) {
+    let data = x.f.root.join(format!("data-{tag}"));
+    drop(common::model::handed(&data, tag));
+    let mut lib = sally_core::library::Library::open(&data, 0).unwrap();
+    let entry = lib.list().unwrap().pop().unwrap();
+    let hand = lib.hand_off(entry.digest(), None).unwrap();
+    (lib, entry, sallyd::sandbox::VerifiedModel::handed(hand))
+}
+
+/// `infer.load` comes before anything of the launch: with its append refused, the launch is
+/// refused, no podman command ran, no instance directory exists, and the model is free again.
+#[test]
+fn an_unrecorded_load_makes_nothing() {
+    use sally_core::library::{Entry, LibraryError};
+    let (dir, _cleanup) = scratch("load-unrecorded");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        let (lib, entry, model) = library_model(&x, "unrecorded");
+        let before = logged(&dir);
+        x.events.fail(&["infer.load"]);
+        let e = x
+            .launcher
+            .launch_inference(x.inference(model, "i-unrec"))
+            .await
+            .unwrap_err();
+        x.events.fail(&[]);
+        assert!(matches!(e, LaunchError::Audit(_)), "{e:?}");
+        assert_eq!(logged(&dir), before, "no podman command ran");
+        let p = x.instance_paths("i-unrec");
+        assert!(!p.socket_dir().exists() && !p.data_dir().exists());
+        assert!(!x.events.all().iter().any(|(e, _)| e == "sandbox.launch"));
+        let removed = lib.remove(entry.digest(), |_: &Entry| true);
+        assert!(
+            !matches!(removed, Err(LibraryError::InUse(_))),
+            "{removed:?}"
+        );
+    });
+}
+
+/// A failed launch keeps its model in use until its container is confirmed gone: the blob
+/// swapped after `create` refuses the launch, every `rm` fails meanwhile, and remove is
+/// refused `model_in_use` while the container is left; once `rm` works again the retried
+/// cleanup removes it and the model removes.
+#[test]
+fn a_failed_launch_keeps_its_model_in_use_until_its_container_is_gone() {
+    use sally_core::library::{Entry, LibraryError};
+    let (dir, _cleanup) = scratch("lease-failed");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        let (lib, entry, model) = library_model(&x, "failed");
+        arm(&dir, "create", model.bind().path());
+        std::fs::write(dir.join("rmfail"), b"").unwrap();
+        let p = x.instance_paths("i-failed");
+        let e = x
+            .launcher
+            .launch_inference(x.inference(model, "i-failed"))
+            .await
+            .unwrap_err();
+        let name = format!("sp-infer-{}", p.id().as_str());
+        assert!(exists(&name), "the container is left: {e:?}");
+        let refused = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
+        assert!(matches!(refused, LibraryError::InUse(_)), "{refused:?}");
+        std::fs::remove_file(dir.join("rmfail")).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            match lib.remove(entry.digest(), |_: &Entry| true) {
+                Ok(removed) => {
+                    assert_eq!(removed, entry);
+                    break;
+                }
+                Err(LibraryError::InUse(_)) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the cleanup never ended"
+                    );
+                }
+                Err(other) => panic!("{other:?}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(!exists(&name), "removable only once the container is gone");
     });
 }
 
