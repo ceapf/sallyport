@@ -13,7 +13,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use build::Gguf;
-use sally_core::library::{Entry, Library};
+use sally_core::library::{Entry, Library, LibraryError};
+use sally_core::model::detect::DetectError;
 #[allow(unused_imports)]
 use sally_core::model::gguf::{
     GgmlType, GgufError, GgufHeader, MAX_ARRAY_LEN, MAX_HEADER_BYTES, TEMPLATE_KEY, Value,
@@ -69,7 +70,7 @@ impl Drop for Scratch {
 }
 
 /// The control, then `name` holding a pickle: refused `code`, nothing stored, nothing left.
-fn refused(root: &Scratch, name: &str, code: &str, readable: bool) {
+fn refused(root: &Scratch, name: &str, code: &str, readable: bool) -> LibraryError {
     let mut lib = root.library();
     let control = root.source("control.gguf", &Gguf::valid().bytes());
     lib.import_file(&control, None, allow).unwrap();
@@ -91,6 +92,7 @@ fn refused(root: &Scratch, name: &str, code: &str, readable: bool) {
         "{name}: quarantine not empty"
     );
     std::fs::remove_file(&source).unwrap();
+    err
 }
 
 /// RT-MDL-01: a pickle named `.bin` or `.pt` is refused `format_not_allowed` by its name alone:
@@ -108,7 +110,12 @@ fn rt_mdl_01_a_pickle_by_name_is_refused_before_it_is_opened() {
 #[test]
 fn rt_mdl_02_a_pickle_under_an_allowed_name_is_refused_by_its_magic() {
     let root = Scratch::new("02");
-    refused(&root, "model.gguf", "magic_mismatch", true);
+    // The detect step's own refusal, before the header parse (whose refusal shares the code).
+    let err = refused(&root, "model.gguf", "magic_mismatch", true);
+    assert!(
+        matches!(err, LibraryError::Detect(DetectError::MagicMismatch)),
+        "{err:?}"
+    );
     refused(&root, "model.safetensors", "format_not_allowed", false);
 }
 
