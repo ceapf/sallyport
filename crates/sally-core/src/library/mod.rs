@@ -81,7 +81,9 @@ const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
 /// deleted). `false` refuses the change: nothing is changed and the call answers
 /// [`LibraryError::NotRecorded`]. sallyd's gate appends the change's audit entry, so a change is
 /// recorded before it is visible and a failed append changes nothing (SI-4). Every library
-/// change takes one; there is no ungated form.
+/// change takes one; there is no ungated form. An import or promote of a digest already listed,
+/// its blob in place, changes nothing and does not ask it. A closure passed as a gate names its
+/// argument's type (`|e: &Entry| ...`) so the compiler can take it for one.
 pub trait Gate: FnOnce(&Entry) -> bool {}
 
 impl<F: FnOnce(&Entry) -> bool> Gate for F {}
@@ -209,7 +211,7 @@ impl Library {
 
     /// Imports the model file at `source`: the whole SI-6 chain on a private copy, then the copy
     /// is stored read-only under its SHA-256 and listed. Importing bytes already in the library
-    /// returns their existing row.
+    /// returns their existing row (without asking `gate` when their blob is in place).
     ///
     /// # Errors
     /// The first check that failed: [`LibraryError::Detect`] (name or magic),
@@ -255,16 +257,17 @@ impl Library {
 
     /// Promotes a verified download (see [`Download::verify`]) through the tail shared with
     /// import: read-only, synced, linked under its digest, the row; then the partial's name is
-    /// removed. Bytes already in the library return their existing row.
+    /// removed. Bytes already in the library return their existing row (without asking `gate`
+    /// when their blob is in place).
     ///
     /// # Errors
     /// [`LibraryError::BlobChanged`] when the partial's name no longer names the verified file
-    /// (the name is left as found); otherwise the partial is deleted and the error is
-    /// [`LibraryError::BlobMismatch`] for a blob already stored under the digest that fails its
-    /// checks, or an I/O or index error. No refusal writes a row, and a blob the tail created
-    /// is removed again; that removal is best effort, and a blob it leaves has no row, so
-    /// nothing lists or resolves it. [`LibraryError::NotRecorded`] when `gate` refuses (the
-    /// partial is deleted).
+    /// (the name is left as found); [`LibraryError::NotRecorded`] when `gate` refuses (the
+    /// partial is kept as it was, for the next pull to verify again); otherwise the partial is
+    /// deleted and the error is [`LibraryError::BlobMismatch`] for a blob already stored under
+    /// the digest that fails its checks, or an I/O or index error. No refusal writes a row, and
+    /// a blob the tail created is removed again; that removal is best effort, and a blob it
+    /// leaves has no row, so nothing lists or resolves it.
     ///
     /// `gate` is asked once, with the verified entry, before the blob is linked and the row
     /// inserted (see [`Gate`]).

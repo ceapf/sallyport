@@ -275,10 +275,38 @@ fn a_second_import_of_the_same_bytes_keeps_the_first_row() {
     assert!(names(&root.quarantine()).is_empty());
 }
 
+/// A second import of a listed digest whose blob passes its checks changes nothing, so it is
+/// answered with the listed row without asking its gate (a pull of a stored digest asks none
+/// either). The control: with the blob gone, the same import is a change (the blob comes back)
+/// and asks its gate, which refuses here, so nothing is linked.
+#[test]
+fn a_second_import_of_a_listed_digest_does_not_ask_its_gate() {
+    let root = TmpRoot::new("imp-again-gate");
+    let mut lib = Library::open(root.path(), 0).unwrap();
+    let bytes = gguf("again-gate");
+    let first = lib
+        .import_file(&root.source("one.gguf", &bytes), None, allow)
+        .unwrap();
+    let two = root.source("two.gguf", &bytes);
+    let unasked = |e: &Entry| panic!("asked for a listed digest: {e:?}");
+    assert_eq!(lib.import_file(&two, None, unasked).unwrap(), first);
+    assert!(names(&root.quarantine()).is_empty());
+    let blob = root.blobs().join(first.digest().as_hex());
+    chmod(&blob, 0o644);
+    std::fs::remove_file(&blob).unwrap();
+    let err = lib.import_file(&two, None, refuse).unwrap_err();
+    assert_eq!(err.code(), "not_recorded");
+    assert!(names(&root.blobs()).is_empty());
+    assert!(names(&root.quarantine()).is_empty());
+    assert_eq!(lib.import_file(&two, None, allow).unwrap(), first);
+    assert_eq!(std::fs::read(&blob).unwrap(), bytes);
+}
+
 /// A second import of a listed digest answers the row it found before the insert, never a
-/// read-back after it: a BEFORE INSERT trigger spoils the listed row during the insert (which
-/// then writes nothing), so any read-back would refuse it, and the import still answers the first
-/// row. The model stays listed, so no refusal may follow.
+/// read-back after it: with its blob gone (so the import goes on to restore it and insert), a
+/// BEFORE INSERT trigger spoils the listed row during the insert (which then writes nothing),
+/// so any read-back would refuse it, and the import still answers the first row. The model
+/// stays listed, so no refusal may follow.
 #[test]
 fn a_second_import_answers_the_row_it_found_whatever_a_read_back_would_say() {
     let root = TmpRoot::new("imp-again-readback");
@@ -287,6 +315,7 @@ fn a_second_import_answers_the_row_it_found_whatever_a_read_back_would_say() {
     let first = lib
         .import_file(&root.source("one.gguf", &bytes), None, allow)
         .unwrap();
+    std::fs::remove_file(root.blobs().join(first.digest().as_hex())).unwrap();
     let spoil = "CREATE TRIGGER spoil BEFORE INSERT ON models BEGIN \
                  UPDATE models SET format = 'pickle' WHERE digest = NEW.digest; END";
     let conn = Connection::open(root.index()).unwrap();
