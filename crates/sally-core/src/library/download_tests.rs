@@ -613,21 +613,22 @@ fn a_promote_whose_row_is_written_stands_whatever_a_read_back_would_say() {
 
 /// The library's half of the defence RT-MDL-09 names (the row's own test, a pull from a mock
 /// Hub, is still to come): with a small reserve, a listed size that alone exceeds the room is
-/// refused `insufficient_disk` before any partial exists; the control, the same free space and
-/// reserve with a size that fits, begins. The free-space figure comes through the seam, so the
+/// refused `insufficient_disk` before any partial exists; the control, the same size and
+/// reserve with room for it, begins. The free-space figure comes through the seam, so the
 /// listed size decides, not a reserve no disk could meet.
 #[test]
 fn a_listed_size_larger_than_the_room_is_refused_before_a_partial_exists() {
     let root = TmpRoot::new("dl-listed-room");
     let mut lib = Library::open(root.path(), 10).unwrap();
     let bytes = gguf("dl-listed-room");
-    let free = |_: &OwnedFd| Ok(1_000);
-    // Room 990: 2000 bytes alone exceed it.
-    let err = begin_with(&mut lib, "m.gguf", &sha(&bytes), 2_000, free).unwrap_err();
+    // Room 990 above the reserve of 10: 2000 bytes alone exceed it.
+    let small = |_: &OwnedFd| Ok(10 + 990);
+    let err = begin_with(&mut lib, "m.gguf", &sha(&bytes), 2_000, small).unwrap_err();
     assert_eq!(err.code(), "insufficient_disk");
     assert!(names(&root.downloads()).is_empty());
-    // Control: 900 bytes and their twentieth (45) fit in 990.
-    let d = begin_with(&mut lib, "m.gguf", &sha(&bytes), 900, free).unwrap();
+    // Control: the same 2000 bytes and their twentieth (100) fit in a room of 2100.
+    let room = |_: &OwnedFd| Ok(10 + 2_100);
+    let d = begin_with(&mut lib, "m.gguf", &sha(&bytes), 2_000, room).unwrap();
     assert_eq!(names(&root.downloads()), [part(&bytes)]);
     drop(d);
 }
