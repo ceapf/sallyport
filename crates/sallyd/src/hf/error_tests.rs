@@ -35,21 +35,95 @@ fn code_body<'a>(src: &'a str, file: &str) -> &'a str {
     panic!("{file}: unbalanced fn code");
 }
 
-/// Every string literal in `body`: each arm of a `code()` match is one, or a delegation to a
-/// wrapped error's own `code()`, which another file of the list covers.
-fn literals(body: &str) -> Vec<&str> {
-    body.split('"').skip(1).step_by(2).collect()
+/// What a `code()` body answers: the literal of each arm, and the variant of each arm that hands
+/// off to the wrapped error's own `code()`.
+#[derive(Debug, PartialEq)]
+struct Scan {
+    codes: Vec<String>,
+    delegated: Vec<String>,
 }
 
-/// Every code of the five lists, with the file it is in.
+/// Reads `body` arm by arm. `//` comments are dropped first, so a quoted word in one is not read
+/// as a code, and every arm (`=>`) must be a literal or a `Self::Variant(e) => e.code()` hand-off,
+/// so an arm of any other shape (a constant, a helper call) fails the scan instead of hiding.
+fn scan(body: &str, file: &str) -> Scan {
+    let text = body
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let codes: Vec<String> = text
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect();
+    let delegated: Vec<String> = text
+        .lines()
+        .filter(|l| l.contains(".code()"))
+        .map(|l| {
+            l.trim()
+                .strip_prefix("Self::")
+                .and_then(|r| r.split_once('('))
+                .map(|(v, _)| v.to_owned())
+                .unwrap_or_else(|| panic!("{file}: a hand-off of another shape: {l}"))
+        })
+        .collect();
+    let arms = text.matches("=>").count();
+    assert_eq!(
+        codes.len() + delegated.len(),
+        arms,
+        "{file}: an arm is neither a literal nor a hand-off"
+    );
+    Scan { codes, delegated }
+}
+
+/// Every arm that hands off to a wrapped error's own `code()`, by file and variant, with the file
+/// of [`CODE_FILES`] that holds the wrapped error's codes. A new wrapped error fails the scan
+/// until it is listed here and its file is read.
+const DELEGATED: [(&str, &str, &str); 4] = [
+    (
+        "crates/sallyd/src/hf/error.rs",
+        "Hf",
+        "crates/sally-core/src/hf/error.rs",
+    ),
+    (
+        "crates/sallyd/src/hf/error.rs",
+        "Library",
+        "crates/sally-core/src/library/error.rs",
+    ),
+    (
+        "crates/sally-core/src/library/error.rs",
+        "Detect",
+        "crates/sally-core/src/model/detect.rs",
+    ),
+    (
+        "crates/sally-core/src/library/error.rs",
+        "Gguf",
+        "crates/sally-core/src/model/gguf/error.rs",
+    ),
+];
+
+/// Every code of the five lists, with the file it is in, after checking each hand-off against
+/// [`DELEGATED`].
 fn all_codes() -> Vec<(&'static str, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut out = Vec::new();
+    let mut handoffs = Vec::new();
     for file in CODE_FILES {
         let src = std::fs::read_to_string(root.join(file)).unwrap();
-        let codes = literals(code_body(&src, file));
+        let Scan { codes, delegated } = scan(code_body(&src, file), file);
         assert!(!codes.is_empty(), "{file}: no codes found");
-        out.extend(codes.into_iter().map(|c| (file, c.to_owned())));
+        out.extend(codes.into_iter().map(|c| (file, c)));
+        handoffs.extend(delegated.into_iter().map(|v| (file, v)));
+    }
+    let listed: Vec<(&str, String)> = DELEGATED
+        .iter()
+        .map(|(file, variant, _)| (*file, (*variant).to_owned()))
+        .collect();
+    assert_eq!(handoffs, listed, "hand-offs to a wrapped error's code()");
+    for (_, _, target) in DELEGATED {
+        assert!(CODE_FILES.contains(&target), "{target} is not read");
     }
     out
 }
@@ -79,7 +153,8 @@ const SHARED: [(&str, [&str; 2]); 2] = [
 /// Every reason code of every variant of `PullError`, `HfError`, `LibraryError`, `DetectError`
 /// and `GgufError` is distinct from every other but for [`SHARED`], exactly: a new share fails,
 /// and so does a listed one that is no longer shared. The codes are read from each `code()`
-/// itself, so a new variant is covered without a change here. Codes are lowercase letters and
+/// itself, so a new variant with its own code is covered without a change here, and a new
+/// wrapped error fails until [`DELEGATED`] lists it. Codes are lowercase letters and
 /// digits joined by `_`, and the `hf_` prefix is the pull's own.
 #[test]
 fn every_pull_reason_code_is_distinct() {
@@ -113,11 +188,24 @@ fn every_pull_reason_code_is_distinct() {
     }
 }
 
-/// Control: the scan finds a planted duplicate, and the body ends at the function's own brace.
+/// Control: the scan finds a planted duplicate and a hand-off, passes over a quoted word in a
+/// comment, and the body ends at the function's own brace.
 #[test]
 fn the_scan_finds_a_shared_code() {
-    let src = "fn other() { \"x\" }\nfn code(&self) -> &str { match self { A => \"a\", \
-               B => { \"b\" } C => \"a\" } }\nfn after() { \"z\" }";
-    let codes = literals(code_body(src, "planted"));
-    assert_eq!(codes, ["a", "b", "a"]);
+    let src = "fn other() { \"x\" }\nfn code(&self) -> &str { match self {\n\
+               A => \"a\", // not \"c\"\n\
+               B => { \"b\" }\n\
+               Self::W(e) => e.code(),\n\
+               C => \"a\" } }\nfn after() { \"z\" }";
+    let found = scan(code_body(src, "planted"), "planted");
+    assert_eq!(found.codes, ["a", "b", "a"]);
+    assert_eq!(found.delegated, ["W"]);
+}
+
+/// Control: an arm that is neither a literal nor a hand-off fails the scan.
+#[test]
+#[should_panic(expected = "an arm is neither a literal nor a hand-off")]
+fn the_scan_refuses_an_arm_of_another_shape() {
+    let src = "fn code(&self) -> &str { match self {\nA => \"a\",\nB => CODE_B,\n} }";
+    scan(code_body(src, "planted"), "planted");
 }

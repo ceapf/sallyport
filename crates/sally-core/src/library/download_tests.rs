@@ -601,6 +601,8 @@ fn a_promote_whose_row_is_written_stands_whatever_a_read_back_would_say() {
     let entry = lib.promote(d.verify().unwrap()).unwrap();
     assert_eq!(entry.digest(), &sha(&bytes));
     assert_eq!(entry.size(), size);
+    assert_eq!(entry.format(), Format::Gguf);
+    assert_eq!(entry.source_name().as_raw_str(), "m.gguf");
     assert_eq!(names(&root.blobs()), [sha(&bytes).as_hex()]);
     assert!(names(&root.downloads()).is_empty());
     let rows: i64 = conn
@@ -609,10 +611,11 @@ fn a_promote_whose_row_is_written_stands_whatever_a_read_back_would_say() {
     assert_eq!(rows, 1);
 }
 
-/// RT-MDL-09, the library's half: with a small reserve, a listed size that alone exceeds the room
-/// is refused `insufficient_disk` before any partial exists; the control, the same free space
-/// and reserve with a size that fits, begins. The free-space figure comes through the seam, so
-/// the listed size decides, not a reserve no disk could meet.
+/// The library's half of the defence RT-MDL-09 names (the row's own test, a pull from a mock
+/// Hub, is still to come): with a small reserve, a listed size that alone exceeds the room is
+/// refused `insufficient_disk` before any partial exists; the control, the same free space and
+/// reserve with a size that fits, begins. The free-space figure comes through the seam, so the
+/// listed size decides, not a reserve no disk could meet.
 #[test]
 fn a_listed_size_larger_than_the_room_is_refused_before_a_partial_exists() {
     let root = TmpRoot::new("dl-listed-room");
@@ -627,6 +630,27 @@ fn a_listed_size_larger_than_the_room_is_refused_before_a_partial_exists() {
     let d = begin_with(&mut lib, "m.gguf", &sha(&bytes), 900, free).unwrap();
     assert_eq!(names(&root.downloads()), [part(&bytes)]);
     drop(d);
+}
+
+/// A resume is admitted for what is left to fetch: with 500 of 900 bytes on disk, the rest
+/// (400) and the twentieth (45) need 445 above the reserve. One byte less is refused
+/// `insufficient_disk` and the partial is kept as it was; exactly 445 resumes at 500.
+#[test]
+fn a_resume_is_admitted_for_what_is_left_to_fetch() {
+    let root = TmpRoot::new("dl-resume-room");
+    let mut lib = Library::open(root.path(), 10).unwrap();
+    let bytes = gguf("dl-resume-room");
+    let mut d = begin_with(&mut lib, "m.gguf", &sha(&bytes), 900, |_| Ok(1_000)).unwrap();
+    d.append(&[0_u8; 500]).unwrap();
+    drop(d);
+    let kept = root.downloads().join(part(&bytes));
+    let short = |_: &OwnedFd| Ok(10 + 444);
+    let err = begin_with(&mut lib, "m.gguf", &sha(&bytes), 900, short).unwrap_err();
+    assert_eq!(err.code(), "insufficient_disk");
+    assert_eq!(std::fs::metadata(&kept).unwrap().len(), 500);
+    let room = |_: &OwnedFd| Ok(10 + 445);
+    let d = begin_with(&mut lib, "m.gguf", &sha(&bytes), 900, room).unwrap();
+    assert_eq!(d.written(), 500);
 }
 
 /// Admission counts what is left to fetch plus a twentieth of the size (rounded up) against
