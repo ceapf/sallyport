@@ -19,8 +19,9 @@
 //!    against this import's size; otherwise the import is refused and the blob left as found.
 //! 7. The row, then the quarantine directory removed.
 //!
-//! Any refusal removes the quarantine directory and leaves no blob and no row. The source is
-//! only ever read.
+//! Any refusal removes the quarantine directory and leaves no blob and no row. The row is the
+//! point of no return: once it is written the import stands and answers the entry inserted. The
+//! source is only ever read.
 #![deny(clippy::indexing_slicing)]
 
 use std::fs::File;
@@ -117,15 +118,26 @@ pub(super) fn store(
     } else {
         drop(blob::open_checked(&lib.dirs.blobs, &entry)?);
     }
-    if let Err(e) = lib.index.insert(&entry) {
-        if created {
-            let _ = rustix::fs::unlinkat(&lib.dirs.blobs, entry.digest.as_hex(), AtFlags::empty());
+    let inserted = match lib.index.insert(&entry) {
+        Ok(inserted) => inserted,
+        Err(e) => {
+            if created {
+                let _ =
+                    rustix::fs::unlinkat(&lib.dirs.blobs, entry.digest.as_hex(), AtFlags::empty());
+            }
+            return Err(e);
         }
-        return Err(e);
+    };
+    // The row is the point of no return: once written, the model stands and the answer is what
+    // was inserted, never a read-back that can fail on its own (a refusal for a model the
+    // library lists). Only a digest listed before is read back, to answer its existing row.
+    match inserted {
+        Some(stored) => Ok(stored),
+        None => lib
+            .index
+            .get(&entry.digest)?
+            .ok_or(LibraryError::IndexCorrupt),
     }
-    lib.index
-        .get(&entry.digest)?
-        .ok_or(LibraryError::IndexCorrupt)
 }
 
 /// Whether a file of `size` bytes fits in `available` bytes while leaving `reserve` free. An
