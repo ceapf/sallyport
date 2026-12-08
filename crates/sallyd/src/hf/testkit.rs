@@ -417,14 +417,14 @@ pub(super) fn list_json(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 /// The SHA-256 of `bytes`.
-pub(super) fn sha(bytes: &[u8]) -> Digest {
+pub(crate) fn sha(bytes: &[u8]) -> Digest {
     let mut h = Hasher::default();
     h.update(bytes);
     h.finish()
 }
 
 /// A small valid GGUF v3 file: two string keys (the second is `tag`), one F32 tensor of 8.
-pub(super) fn gguf(tag: &str) -> Vec<u8> {
+pub(crate) fn gguf(tag: &str) -> Vec<u8> {
     fn s(out: &mut Vec<u8>, v: &[u8]) {
         out.extend_from_slice(&(v.len() as u64).to_le_bytes());
         out.extend_from_slice(v);

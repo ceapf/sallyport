@@ -210,6 +210,7 @@ fn fx_with(tag: &str, catalog: BTreeSet<String>) -> Fx {
     let scratch = Scratch::new(tag);
     let secrets = store_of(&scratch.0, &catalog);
     let sessions_dir = crate::sandbox::open_sessions(&scratch.0.join("state")).unwrap();
+    let library = sally_core::library::Library::open(&scratch.0.join("state"), 0).unwrap();
     let (sink, record) = recorder("");
     let fake = Arc::new(Fake::default());
     let hub = Arc::new(Hub::default());
@@ -221,6 +222,7 @@ fn fx_with(tag: &str, catalog: BTreeSet<String>) -> Fx {
         env: Arc::new(env()),
         secrets: Arc::new(secrets),
         crash: crate::daemon::crash::CrashReporter::channel().0,
+        library: Arc::new(std::sync::Mutex::new(library)),
     }));
     Fx {
         control,
@@ -380,7 +382,11 @@ fn client() -> Value {
 const MANIFEST: &str = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
 
 async fn exchange(lines: &[&[u8]]) -> (Vec<Value>, Vec<Row>) {
-    let f = fx("exchange");
+    // A scratch of its own per call: tests run side by side, and each fixture's library holds
+    // its index open.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let f = fx(&format!("exchange-{n}"));
     let (client, server) = tokio::io::duplex(4 * MAX_FRAME);
     let task = tokio::spawn(Arc::clone(&f.control).serve_stream(server, PEER));
     let (r, mut w) = split(client);
@@ -400,10 +406,10 @@ async fn exchange(lines: &[&[u8]]) -> (Vec<Value>, Vec<Row>) {
     (replies, f.rows())
 }
 
-/// Exactly these ten, in this order, and the CLI's names are the
+/// Exactly these fourteen, in this order, and the CLI's names are the
 /// same ones.
 #[test]
-fn the_control_table_is_exactly_the_ten_methods() {
+fn the_control_table_is_exactly_the_fourteen_methods() {
     assert_eq!(
         CONTROL_METHODS,
         [
@@ -417,6 +423,10 @@ fn the_control_table_is_exactly_the_ten_methods() {
             "approvals.list",
             "approvals.decide",
             "approvals.watch",
+            "models.import",
+            "models.list",
+            "models.inspect",
+            "models.remove",
         ]
     );
     assert_eq!(CONTROL_METHODS, sally_proto::method::ALL);
@@ -429,9 +439,10 @@ fn frames_are_capped_at_1_mib() {
     assert_eq!(REFUSED, -32_000);
 }
 
-/// Every method parses with its own params, names itself, and only the three reads are rated.
+/// Every method parses with its own params, names itself, and only the five reads are rated.
 #[test]
 fn every_method_parses_names_itself_and_only_reads_are_rated() {
+    let digest = "a".repeat(64);
     let params = [
         json!({"manifest": MANIFEST}),
         json!({}),
@@ -443,6 +454,10 @@ fn every_method_parses_names_itself_and_only_reads_are_rated() {
         json!({}),
         json!({"id": "a", "decision": "deny", "digest": "d"}),
         json!({}),
+        json!({"path": "/m.gguf"}),
+        json!({}),
+        json!({ "digest": digest }),
+        json!({ "digest": digest }),
     ];
     assert_eq!(params.len(), CONTROL_METHODS.len());
     let mut rated = Vec::new();
@@ -460,7 +475,13 @@ fn every_method_parses_names_itself_and_only_reads_are_rated() {
     }
     assert_eq!(
         rated,
-        ["sessions.list", "sessions.changes", "approvals.list"]
+        [
+            "sessions.list",
+            "sessions.changes",
+            "approvals.list",
+            "models.list",
+            "models.inspect"
+        ]
     );
     // On a connection that already watches, a watch is a re-list.
     assert_eq!(
@@ -469,7 +490,9 @@ fn every_method_parses_names_itself_and_only_reads_are_rated() {
             "sessions.list",
             "sessions.changes",
             "approvals.list",
-            "approvals.watch"
+            "approvals.watch",
+            "models.list",
+            "models.inspect"
         ]
     );
     assert_eq!(
@@ -1744,3 +1767,6 @@ mod drive;
 
 #[path = "control_line_tests.rs"]
 mod line_mode;
+
+#[path = "control_models_tests.rs"]
+mod models;
