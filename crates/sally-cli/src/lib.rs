@@ -26,8 +26,11 @@ pub mod consent;
 pub mod doctor;
 pub mod drive;
 pub mod local;
+pub mod models;
 pub mod run;
 pub mod secrets;
+#[cfg(test)]
+pub(crate) mod testkit;
 pub mod usage;
 
 /// The command did what was asked.

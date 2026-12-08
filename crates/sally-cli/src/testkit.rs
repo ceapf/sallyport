@@ -1,0 +1,73 @@
+//! Test helpers: a fake control socket.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::UnixListener;
+use std::thread::JoinHandle;
+
+use serde_json::{Value, json};
+
+/// A control socket that answers each request with the next of `replies` (a result, or an
+/// error object), and records every request it read. A request past the replies is not
+/// answered and the connection closes.
+pub(crate) struct Fake {
+    pub(crate) path: std::path::PathBuf,
+    thread: Option<JoinHandle<Vec<Value>>>,
+}
+
+/// How long the fake waits for the client's next request before it gives up and closes the
+/// connection. A real request comes within milliseconds; a client that never sends one then fails
+/// its test well inside cargo-mutants' 20 s minimum timeout instead of hanging it.
+const FAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub(crate) fn daemon(tag: &str, replies: Vec<Result<Value, Value>>) -> Fake {
+    let path = std::env::temp_dir().join(format!("sp-cli-d-{tag}-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let thread = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(FAKE_WAIT)).unwrap();
+        let mut w = s.try_clone().unwrap();
+        let mut r = BufReader::new(s);
+        let mut seen = Vec::new();
+        for reply in replies {
+            let mut line = String::new();
+            if r.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let body = match reply {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": req["id"], "result": result}),
+                Err(error) => json!({"jsonrpc": "2.0", "id": req["id"], "error": error}),
+            };
+            seen.push(req);
+            writeln!(w, "{body}").unwrap();
+        }
+        seen
+    });
+    Fake {
+        path,
+        thread: Some(thread),
+    }
+}
+
+impl Fake {
+    pub(crate) fn requests(&mut self) -> Vec<Value> {
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for Fake {
+    /// A test that never asked for the requests still learns how its fake ended: a fake that
+    /// panicked (a read that timed out, a request that is not JSON) fails it. A test that is
+    /// already failing does not join, since its fake may still be waiting for a connection.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        if !std::thread::panicking()
+            && let Some(t) = self.thread.take()
+            && t.join().is_err()
+        {
+            panic!("the fake daemon failed (see its panic above)");
+        }
+    }
+}
