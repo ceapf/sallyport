@@ -6,7 +6,8 @@
 //! quarantine descriptor and only that descriptor is used; cleanup removes only the name this
 //! import created. The name is not secret, and it never appears in an error or in the index.
 
-// TODO(#211): a daemon killed mid-import leaves its `<pid>-<n>` directory; sweep those at start.
+// A daemon killed mid-import leaves its `<pid>-<n>` directory: the start sweep removes those whose
+// process is gone (`sweep.rs`).
 
 use std::fs::File;
 use std::path::Path;

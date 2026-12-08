@@ -47,8 +47,8 @@
 //! The file name the publisher lists passes the same allowlist and name check as an import
 //! before anything is created.
 
-// TODO(#211): a later sweep of downloads/ takes the same lock, non-blocking, and never touches a
-// partial another download holds; how long a stale partial is kept is decided there.
+// The start sweep (`sweep.rs`) takes the same lock, non-blocking, and never touches a partial
+// another download holds; every free partial goes at start, so a resume lasts one daemon run.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -364,14 +364,14 @@ pub(super) fn promote(
             // The row is written and the blob holds the file. If this unlink fails, a 0444
             // second link is left under downloads/: the next begin refuses it as not private,
             // and nothing reads it as a model.
-            // TODO(#211): the sweep removes a 0444 leftover whose digest is stored.
+            // The start sweep removes such a leftover (any free partial).
             let _ = rustix::fs::unlinkat(&d.dir, d.name.as_str(), AtFlags::empty());
             Ok(entry)
         }
         // The name is another file now: it is left as found. (If the new blob vanished instead,
         // the name can still be this file, made 0444 by the tail: a later begin refuses it as
         // not private until it is removed.)
-        // TODO(#211): the sweep also handles a 0444 partial whose digest has no row.
+        // The start sweep removes such a 0444 partial too (any free partial).
         Err(LibraryError::BlobChanged) => Err(LibraryError::BlobChanged),
         Err(e) => Err(v.download.refuse(e)),
     }
