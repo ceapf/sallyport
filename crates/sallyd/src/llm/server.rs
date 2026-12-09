@@ -55,7 +55,8 @@ pub const WRITE_STALL: Duration = Duration::from_secs(10);
 pub const RATE: u32 = 5;
 /// Requests read back to back per session at most.
 pub const BURST: u32 = 10;
-/// Bytes of one reply body at most; a longer stream is cut.
+/// Bytes of one reply body at most: a longer stream is cut, and a longer whole reply is not sent
+/// (`502 backend-error`, `llm.response` reason `over-cap`).
 pub const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 /// Events buffered between the backend and the peer.
 const STREAM_BUFFER: usize = 16;
@@ -65,7 +66,8 @@ const READ_CHUNK: usize = 4096;
 /// What answers a checked chat request: the model (M3), or the scripted model
 /// ([`super::scripted::Scripted`]) in tests.
 pub trait Backend: Send + Sync + 'static {
-    /// Completes `chat`; it must hold `chat.max_tokens`.
+    /// Completes `chat`; it must hold `chat.max_tokens`. Either reply is held to
+    /// [`MAX_RESPONSE`] by the server, whatever the backend sends.
     fn complete(&self, chat: Chat) -> impl Future<Output = Result<Reply, BackendError>> + Send;
 }
 
@@ -332,7 +334,15 @@ impl<B: Backend> Llm<B> {
                 ))
             }
             Ok(Reply::Whole(v)) => {
-                let out = serde_json::to_vec(&v).unwrap_or_default();
+                let Some(out) = serialized_within(&v, MAX_RESPONSE) else {
+                    drop(v);
+                    let summary = json!({"reason": "over-cap", "cap": MAX_RESPONSE});
+                    self.append(response(&self.record, 502, summary)).await?;
+                    return Ok(reply::json_response(
+                        502,
+                        reply::error_body("backend-error", None),
+                    ));
+                };
                 let summary = json!({"bytes": out.len(), "sha256": sha256_hex(&out)});
                 self.append(response(&self.record, 200, summary)).await?;
                 Ok(reply::json_response(200, out))
@@ -530,6 +540,38 @@ fn response(record: &Recorder, status: u16, mut summary: Value) -> NewEntry {
         .entry(Actor::Sallyd, "llm.response", None)
         .args(summary)
         .detail(Detail::Full)
+}
+
+/// `v` serialized, or `None` when that is more than `cap` bytes: the writer refuses the byte
+/// past the cap, so a reply over it is never held whole in its serialized form.
+fn serialized_within(v: &Value, cap: usize) -> Option<Vec<u8>> {
+    let mut out = Capped {
+        buf: Vec::new(),
+        cap,
+    };
+    serde_json::to_writer(&mut out, v).ok()?;
+    Some(out.buf)
+}
+
+/// A buffer that refuses a write past `cap` bytes.
+struct Capped {
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let room = self.cap.saturating_sub(self.buf.len());
+        if data.len() > room {
+            return Err(std::io::Error::other("over the cap"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn sha256_hex(data: &[u8]) -> String {
