@@ -1051,11 +1051,12 @@ the request has its entry, so anything it answers by itself is dropped and recor
 else `408`). Bounds first, on the raw bytes: the size, a depth of 64, at most 65 536 nodes
 (commas, `[` and `{` outside strings; about one per value) and at most 8 192 objects (`{`
 outside strings; an object costs far more than its node), else `400 too-many` before any tree
-is built. The parsed tree, opaque `parameters` included, then stays within 4 × 4 MiB whatever
-the body's shape (measured: `crates/sallyd/tests/llm_body_peak.rs`). A chat of 1 024 messages
-and 128 tools with ordinary schemas uses well under both counts; very large tool schemas (several
-hundred values each, on all 128 tools) can reach them. Strict nested allowlist, duplicate keys
-refused:
+is built. The parsed tree, opaque `parameters` included, then stays within 5 × 4 MiB whatever
+the body's shape (measured at most about 17 MiB, for objects of about a thousand short keys
+each: `crates/sallyd/tests/llm_body_peak.rs`). A chat of 1 024 messages and 128 tools with
+ordinary schemas uses well under both counts; parallel tool calls on most messages, or very large
+tool schemas on all 128 tools, can reach the object count (#449). Strict nested allowlist,
+duplicate keys refused:
 
 - Top level: `model` (ignored and dropped: the backend never sees it), `messages`, `tools`,
   `tool_choice`, `parallel_tool_calls`, `temperature`, `top_p`, `max_tokens` /
