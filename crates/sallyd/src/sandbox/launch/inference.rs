@@ -7,8 +7,12 @@
 //! after `init`.
 //!
 //! The orphan sweeps take `sp-infer-<id>` and `sp-probe-infer-<id>` once no live session has
-//! the id. TODO(#134): the id is still the caller's; it must be its session's, with the one
-//! model slot, before any RPC or daemon path reaches this launch.
+//! the id. TODO(#134): the id is still the caller's, and the launch claims nothing in
+//! `Sessions`. Before any RPC or daemon path reaches this launch, it must claim its session's id
+//! (atomic with that session's liveness, with the one model slot) and hold it until its
+//! container is confirmed gone, and a session's stop must end its instance before the id stops
+//! being live; until then the sweep takes an instance whose id no live session holds, even
+//! mid-launch.
 
 use std::sync::Arc;
 

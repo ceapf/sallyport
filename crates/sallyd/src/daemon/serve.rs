@@ -573,7 +573,7 @@ async fn serve(
         log.error(
             LOG,
             "containers the launcher is removing not confirmed gone",
-            // Session ids; an inference instance's id is its session's.
+            // Session ids, or an inference instance's (meant to be its session's, #134).
             &[("ids", &cleanups.join(","))],
         );
     }
