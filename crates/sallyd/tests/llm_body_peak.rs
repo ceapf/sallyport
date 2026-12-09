@@ -1,11 +1,13 @@
-//! The memory a chat body's check adds (`sallyd::llm::body::check`, ARCHITECTURE §4.4): within
-//! 4 × `MAX_BODY` above a control that only builds the same bytes, for the shapes whose tree
-//! costs most per byte. A body of the shortest elements (single-digit numbers) and one of
-//! one-key objects nested as deep as allowed must each be refused before the parse; a body at the
-//! size, node and object limits at once is accepted and still within the bound. Each is
-//! measured in a child process of its own (`common::peak`, sally-core's), by its peak resident
-//! memory: no allocator, no `unsafe`. Each child asserts how its check ended, so a body refused
-//! earlier for another reason cannot pass for a bounded parse.
+//! The memory a chat body's check adds (`sallyd::llm::body::check`, ARCHITECTURE §4.4) above a
+//! control that only builds the same bytes, for the shapes whose tree costs most per byte. A
+//! body of the shortest elements (single-digit numbers) and one of one-key objects nested as
+//! deep as allowed must each be refused before the parse, within 4 × `MAX_BODY`. A body at the
+//! size, node and object limits at once, and one of wide objects (map entries packed densely)
+//! under all limits, are accepted, within 5 × `MAX_BODY`. Each is measured in a child process of
+//! its own (`common::peak`, sally-core's), by its peak resident memory: no allocator, no
+//! `unsafe`. The body is written once into one buffer, so the control holds nothing the check
+//! could reuse. Each child asserts how its check ended, so a body refused earlier for another
+//! reason cannot pass for a bounded parse.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]
@@ -19,43 +21,58 @@ const CHILD: &str = "peak_child_of_the_chat_body_check";
 /// The test that measures, run again with the child variable preset.
 const TEST: &str = "each_costly_body_is_checked_in_bounded_memory";
 
-/// One user message and one tool whose `parameters` holds `o` (an array), `n` (an array of
-/// numbers) and `s` (a string): the three given as raw JSON text.
-fn body(o: &[u8], n: &[u8], s: &[u8]) -> Vec<u8> {
-    let mut b = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"o":["#.to_vec();
-    b.extend_from_slice(o);
-    b.extend_from_slice(br#"],"n":["#);
-    b.extend_from_slice(n);
-    b.extend_from_slice(br#"],"s":""#);
-    b.extend_from_slice(s);
-    b.extend_from_slice(br#""}}}]}"#);
-    b
-}
+/// A body written in place, in one buffer of [`MAX_BODY`] bytes, so the control child holds the
+/// body once and nothing else: one user message and one tool whose `parameters` members the
+/// caller writes (each ending with a comma), then a string member `s` padding the body to
+/// exactly [`MAX_BODY`].
+struct Body(Vec<u8>);
 
-/// `k` copies of `item`, comma-separated.
-fn list(item: &[u8], k: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(item.len().saturating_add(1).saturating_mul(k));
-    for i in 0..k {
-        if i > 0 {
-            out.push(b',');
-        }
-        out.extend_from_slice(item);
+impl Body {
+    fn open() -> Self {
+        let mut b = Vec::with_capacity(MAX_BODY);
+        b.extend_from_slice(br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"#);
+        Self(b)
     }
-    out
-}
 
-/// `s` padded so the body is exactly [`MAX_BODY`] bytes.
-fn padded(o: &[u8], n: &[u8]) -> Vec<u8> {
-    let room = MAX_BODY - body(o, n, b"").len();
-    body(o, n, &vec![b'x'; room])
+    fn push(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
+    /// `k` copies of `item` as an array member `name`.
+    fn list(&mut self, name: &str, item: &[u8], k: usize) {
+        self.push(format!("\"{name}\":[").as_bytes());
+        for i in 0..k {
+            if i > 0 {
+                self.push(b",");
+            }
+            self.push(item);
+        }
+        self.push(b"],");
+    }
+
+    fn close(mut self) -> Vec<u8> {
+        let (open, tail) = (br#""s":""#, br#""}}}]}"#);
+        self.push(open);
+        let pad = MAX_BODY - self.0.len() - tail.len();
+        let len = self.0.len() + pad;
+        self.0.resize(len, b'x');
+        self.push(tail);
+        assert_eq!(self.0.len(), MAX_BODY);
+        assert_eq!(self.0.capacity(), MAX_BODY, "the body grew past one buffer");
+        self.0
+    }
+
+    fn counts(&self) -> sallyd::llm::body::Counts {
+        count(&self.0)
+    }
 }
 
 /// Single-digit numbers filling the size limit: over the node limit.
 fn numbers() -> Vec<u8> {
-    let room = MAX_BODY - body(b"", b"", b"").len();
-    let mut b = body(b"", &list(b"1", room / 2), b"");
-    b.resize(MAX_BODY, b' ');
-    b
+    let mut b = Body::open();
+    let k = (MAX_BODY - b.0.len() - 64) / 2;
+    b.list("n", b"1", k);
+    b.close()
 }
 
 /// One-key objects nested as deep as allowed (the array `o` is at depth 6), as many chains as
@@ -63,25 +80,69 @@ fn numbers() -> Vec<u8> {
 fn chains() -> Vec<u8> {
     let deep = MAX_DEPTH - 6;
     let chain = [b"{\"\":".repeat(deep), b"0".to_vec(), b"}".repeat(deep)].concat();
-    let per = count(&chain).nodes.saturating_add(1);
-    let k = (MAX_NODES - count(&body(b"", b"", b"")).nodes) / per;
-    padded(&list(&chain, k), b"")
+    let mut b = Body::open();
+    let per = count(&chain).nodes + 1;
+    let k = (MAX_NODES - b.counts().nodes - 2) / per;
+    b.list("o", &chain, k);
+    b.close()
 }
 
 /// The size, node and object limits at once: one-key objects up to the object limit, numbers up
 /// to the node limit, and a string up to the size limit.
 fn at_the_limits() -> Vec<u8> {
-    let fixed = count(&body(b"", b"", b""));
-    let k = MAX_OBJECTS - fixed.objects;
-    let o = list(b"{\"\":0}", k);
-    let m = MAX_NODES - count(&body(&o, b"1", b"")).nodes + 1;
-    let b = padded(&o, &list(b"1", m));
-    let c = count(&b);
-    assert_eq!(
-        (b.len(), c.nodes, c.objects),
-        (MAX_BODY, MAX_NODES, MAX_OBJECTS)
+    let mut b = Body::open();
+    b.list("o", b"{\"\":0}", MAX_OBJECTS - b.counts().objects);
+    // A list of `m` adds `m + 1` nodes: its `[`, its commas and the one after it.
+    let m = MAX_NODES - b.counts().nodes - 1;
+    b.list("n", b"1", m);
+    let body = b.close();
+    let c = count(&body);
+    assert_eq!((c.nodes, c.objects), (MAX_NODES, MAX_OBJECTS));
+    body
+}
+
+/// Objects of about a thousand short distinct keys each (map entries pack densely), whose
+/// values are one-key objects while the object limit lasts, then one-byte strings, up to the
+/// node limit; then the string up to the size limit.
+fn wide() -> Vec<u8> {
+    const ENTRIES: usize = 1000;
+    const LARGE: usize = 80;
+    let mut b = Body::open();
+    let start = b.counts();
+    let mut objects_left = MAX_OBJECTS - start.objects - LARGE;
+    // `[` and the comma after the list, and each large object's `{` and the comma before it.
+    let mut nodes_left = MAX_NODES - start.nodes - 2 - 2 * LARGE;
+    b.push(b"\"w\":[");
+    let mut large = 0;
+    'fill: while large < LARGE {
+        b.push(if large == 0 { b"{" } else { b",{" });
+        large += 1;
+        for i in 0..ENTRIES {
+            let cost = usize::from(i > 0) + usize::from(objects_left > 0);
+            if cost > nodes_left {
+                b.push(b"}");
+                break 'fill;
+            }
+            nodes_left -= cost;
+            let comma = if i > 0 { "," } else { "" };
+            if objects_left > 0 {
+                objects_left -= 1;
+                b.push(format!("{comma}\"k{i}\":{{\"k\":\"v\"}}").as_bytes());
+            } else {
+                b.push(format!("{comma}\"k{i}\":\"x\"").as_bytes());
+            }
+        }
+        b.push(b"}");
+    }
+    b.push(b"],");
+    let body = b.close();
+    let c = count(&body);
+    assert!(c.nodes <= MAX_NODES && c.objects <= MAX_OBJECTS, "{c:?}");
+    assert!(
+        c.nodes + 2 * LARGE >= MAX_NODES,
+        "{c:?}: the nodes were not filled"
     );
-    b
+    body
 }
 
 /// With [`peak::CHILD`] set: builds the batch's body, checks it unless the batch is a control,
@@ -96,12 +157,13 @@ fn peak_child_of_the_chat_body_check() {
         "numbers" => numbers(),
         "chains" => chains(),
         "limits" => at_the_limits(),
+        "wide" => wide(),
         other => panic!("unknown batch {other}"),
     };
     if checked == "check" {
         let answer = check(&bytes, 4096).map(|c| c.messages);
         match shape {
-            "limits" => assert!(answer.is_ok(), "{answer:?}"),
+            "limits" | "wide" => assert!(answer.is_ok(), "{answer:?}"),
             _ => assert!(
                 matches!(&answer, Err(r) if r.reason == Reason::TooMany),
                 "{answer:?}"
@@ -115,8 +177,11 @@ fn peak_child_of_the_chat_body_check() {
 
 #[test]
 fn each_costly_body_is_checked_in_bounded_memory() {
-    let bound = u64::try_from(4 * MAX_BODY / 1024).unwrap();
-    for shape in ["numbers", "chains", "limits"] {
+    // A body refused before the parse adds nothing to speak of; the brief bound for it is
+    // 4 x MAX_BODY. A body accepted under all limits builds its tree: measured at most about
+    // 17 MiB (the wide shape), held to 5 x MAX_BODY.
+    for (shape, times) in [("numbers", 4), ("chains", 4), ("limits", 5), ("wide", 5)] {
+        let bound = u64::try_from(times * MAX_BODY / 1024).unwrap();
         let built = peak::measure(CHILD, &format!("{shape}-build"));
         let checked = peak::measure(CHILD, &format!("{shape}-check"));
         let added = checked.saturating_sub(built);

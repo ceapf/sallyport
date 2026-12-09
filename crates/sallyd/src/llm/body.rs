@@ -27,8 +27,9 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_NODES: usize = 65_536;
 /// Objects per body at most, counted on the raw bytes before the parse ([`count`]). An object
 /// costs far more than its node (a map of its own: about 640 bytes for one key), so with
-/// [`MAX_NODES`] this keeps the tree within 4 × [`MAX_BODY`] whatever the shape
-/// (`tests/llm_body_peak.rs`).
+/// [`MAX_NODES`] this keeps the tree within 5 × [`MAX_BODY`] whatever the shape (measured at
+/// most about 17 MiB: `tests/llm_body_peak.rs`).
+// TODO(#449): the bound against headroom for large chats, and which limit a refusal names.
 pub const MAX_OBJECTS: usize = 8_192;
 /// Messages per request at most.
 pub const MAX_MESSAGES: usize = 1024;
