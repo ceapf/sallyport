@@ -31,7 +31,7 @@
 //! the directories this launch created, and keeps the session's overlap claims while a container
 //! might still exist.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,7 +69,10 @@ mod inference;
 mod parts;
 mod start;
 mod teardown;
+mod unconfirmed;
 mod verify;
+
+use unconfirmed::Unconfirmed;
 
 use error::join_err;
 pub use error::{LaunchError, RoleStopError, StopError};
@@ -443,7 +446,7 @@ pub struct Launcher {
     /// the cleanup's cap), and a started container nobody holds (a dropped handle, a launch
     /// result nobody received: in before its stop, out once it is confirmed gone). Shutdown
     /// reads it ([`Self::unconfirmed_containers`]) and waits for none.
-    unfinished: Mutex<BTreeSet<(&'static str, String)>>,
+    unfinished: Unconfirmed,
     /// By session id, the model leases of failed inference launches whose cleanup gave up with a
     /// container maybe left: kept until the session's stop has confirmed it gone
     /// ([`Self::take_over_instance`]), so the library refuses to remove those models.
@@ -507,7 +510,7 @@ impl Launcher {
             crash: p.crash,
             cleanup: p.cleanup,
             spawner: p.spawner,
-            unfinished: Mutex::new(BTreeSet::new()),
+            unfinished: Unconfirmed::default(),
             kept_leases: Mutex::new(BTreeMap::new()),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),
         })
@@ -519,17 +522,13 @@ impl Launcher {
     /// without waiting for any (THREAT_MODEL #239 row; RT-AG-08b).
     #[must_use]
     pub fn unconfirmed_containers(&self) -> Vec<String> {
-        let ids: BTreeSet<String> = lock(&self.unfinished)
-            .iter()
-            .map(|(_, id)| id.clone())
-            .collect();
-        ids.into_iter().collect()
+        self.unfinished.ids()
     }
 
     /// The launcher begins removing `role`'s container of `id` (a failed launch's cleanup, or
     /// the stop of one nobody holds): it may be left behind. Idempotent.
     fn cleanup_begins(&self, role: Role, id: &str) {
-        lock(&self.unfinished).insert((role.as_str(), id.to_owned()));
+        self.unfinished.begin(role, id);
     }
 
     /// Keeps the model lease of session `id`'s abandoned instance: its container may be left. One
@@ -547,7 +546,7 @@ impl Launcher {
 
     /// `role`'s container of `id` (and a failed launch's probe) is confirmed gone.
     fn cleanup_confirmed(&self, role: Role, id: &str) {
-        lock(&self.unfinished).remove(&(role.as_str(), id.to_owned()));
+        self.unfinished.confirm(role, id);
     }
 
     /// A caller's handle of `role`'s container of `id` was dropped without a confirmed stop
@@ -601,7 +600,7 @@ impl Launcher {
     }
 }
 
-/// A set guarded by a mutex, poisoned or not: a panic elsewhere must not hide what is left.
+/// What `m` guards, poisoned or not: a panic elsewhere must not hide what is left.
 fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
