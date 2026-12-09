@@ -856,7 +856,9 @@ async fn through_hyper(llm: &Arc<Llm<Arc<Fake>>>, replay: &[u8]) -> Vec<u8> {
 /// RT-INF-07: hyper's writes stay gated until the request has its entry. A replay hyper refuses
 /// and answers by itself (a malformed head, its own 400) reaches the peer as nothing, and is
 /// recorded as exactly one `llm.deny` `http-error`; the backend is never called. Control (first):
-/// a plain request handed over the same way is served, its entry written before the reply.
+/// a plain request handed over the same way is served, its entry written before the reply. That
+/// hyper does write its own 400 for this head, which the gate must drop, is pinned outside the
+/// test by `hyper_answers_a_malformed_head_without_calling_the_service` (`probe_tests.rs`).
 #[tokio::test]
 async fn rt_inf_07_a_request_hyper_answers_by_itself_is_closed_unanswered_and_recorded() {
     let (llm, fake, sink) = setup();
