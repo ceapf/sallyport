@@ -790,7 +790,9 @@ impl Launcher {
     }
 
     /// [`Self::refused`], with `detail`: for a lost launch, the detail [`parts::lost_detail`]
-    /// chose (its panic message, or a literal), shown as a panic message is.
+    /// chose (its panic message, or a literal), shown as a panic message is. A refused append
+    /// is the `unaudited` oplog line, as for every teardown entry: a lost launch's caller is
+    /// gone, so that line is its only sign (RT-AG-08b).
     async fn refused_as(
         &self,
         subject: &Subject,
@@ -803,10 +805,13 @@ impl Launcher {
         let entry = parts::refusal(subject, role, &e, detail, cleanup);
         match self.audit(entry, level).await {
             Ok(()) => e,
-            Err(a) => LaunchError::Unaudited {
-                original: Box::new(e),
-                audit: Box::new(a),
-            },
+            Err(a) => {
+                self.unaudited("sandbox.refuse", subject.id().as_str());
+                LaunchError::Unaudited {
+                    original: Box::new(e),
+                    audit: Box::new(a),
+                }
+            }
         }
     }
 

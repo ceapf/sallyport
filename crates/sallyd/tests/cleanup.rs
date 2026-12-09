@@ -932,6 +932,60 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
     });
 }
 
+/// RT-AG-08b, a lost launch whose `sandbox.refuse` the log refuses: once the cleanup has
+/// released the forms, the oplog holds an `audit entry not written` line naming
+/// `sandbox.refuse` and the session, as every other teardown entry that cannot be written does.
+/// Control: `rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing` (the same lost
+/// launch with a log that takes the entry); in-test, the parked launch holds the folder first.
+#[test]
+fn rt_ag_08b_a_lost_launchs_refusal_the_log_refuses_is_logged_as_not_written() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let body = format!(
+            "{}{FORMS}",
+            mounts(&[mount("~/code/myproject", "/workspace/p", "rw")])
+        );
+        let v = x.f.load(&body);
+        let req = x.request(&v, "unwound-unwritten");
+        let id = req.paths.id().as_str().to_owned();
+        x.starter.panic_next_start(|| {});
+        let mut parked = x.starter.park_next_prepare();
+        let launcher = Arc::clone(&x.launcher);
+        let launch = tokio::spawn(async move { launcher.launch_workspace(req).await });
+
+        parked.reached().await;
+        let e = x.launch(&v, "while-held").await.unwrap_err();
+        assert!(
+            matches!(e, LaunchError::Overlap(_)),
+            "control: the folder is not held: {e}"
+        );
+        x.events.fail(&["sandbox.refuse"]);
+        drop(parked);
+        let e = launch.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&e, LaunchError::Lost(s) if s.as_str() == id),
+            "{e}"
+        );
+        until(&x, "the forms released", || {
+            x.redactors.sessions().is_empty()
+        })
+        .await;
+        let log = x.oplog_text();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("\"audit entry not written\""))
+            .filter(|l| l.contains(" event=\"sandbox.refuse\""))
+            .filter(|l| l.contains(&format!(" session=\"{id}\"")))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        x.events.fail(&[]);
+        x.assert_no_crash();
+        let r = x.launch(&v, "after").await;
+        let r = r.unwrap_or_else(|e| panic!("the unwound launch still holds its claim: {e}"));
+        x.stop(r).await;
+    });
+}
+
 /// How long a control waits, after its task ended with the body leaked, before it reads that
 /// nothing was handed to the cleanup (a guard's drop hands off at once, on the task).
 const SETTLE: Duration = Duration::from_secs(1);
