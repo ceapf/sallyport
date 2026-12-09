@@ -152,8 +152,8 @@ impl Launcher {
 impl Launcher {
     /// Connects to the engine's socket of instance `r` (`infer.sock` in its tmpfs), entering
     /// through its init's root, checking the socket is owned by `ids` (the user's: the engine
-    /// runs under `keep-id`) and that the peer is `ids` (`connect.rs`). Blocking work runs off
-    /// the runtime.
+    /// runs under `keep-id`) and that the peer is `ids` (`connect.rs`). The opens run off the
+    /// runtime; the connect never waits on the engine (a full queue is [`ConnectError::Busy`]).
     ///
     /// # Errors
     /// [`ConnectError`]; [`ConnectError::Gone`] for a handle of no instance or one whose init
@@ -162,17 +162,19 @@ impl Launcher {
         &self,
         r: &RoleRunning,
         ids: crate::sandbox::types::UserIds,
-    ) -> Result<std::os::unix::net::UnixStream, ConnectError> {
+    ) -> Result<tokio::net::UnixStream, ConnectError> {
         let Some(proc_dir) = r.proc_dir.clone() else {
             return Err(ConnectError::Gone);
         };
         let rel = INFER_SOCKET.trim_start_matches('/');
-        tokio::task::spawn_blocking(move || {
+        let s = tokio::task::spawn_blocking(move || {
             let root = instance_root(&proc_dir)?;
             connect(&check(&root, rel, ids)?)
         })
         .await
-        .map_err(|e| ConnectError::Connect(crate::daemon::crash::join_text(&e).into()))?
+        .map_err(|e| ConnectError::Task(crate::daemon::crash::join_text(&e).into()))??;
+        tokio::net::UnixStream::from_std(s)
+            .map_err(|e| ConnectError::Task(format!("the stream could not join the runtime: {e}")))
     }
 }
 

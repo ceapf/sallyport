@@ -204,8 +204,12 @@ static int listen_at(const char *path, int handoff) {
     }
     for (;;) {
         int c = accept(fd, NULL, NULL);
-        if (c < 0) {
+        if (c < 0 && errno == EINTR) {
             continue;
+        }
+        if (c < 0) {
+            /* Out of descriptors or worse: end rather than spin. */
+            return report(-1);
         }
         if (write(c, "1", 1) != 1) {
             /* The peer went first: nothing to answer. */

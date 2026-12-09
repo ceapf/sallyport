@@ -762,6 +762,12 @@ instance whose stand-in engine is the red-team probe's `listen` mode on
   (16 blocks of 4 KiB). The tmpfs is a mount of its own (type `0x1021994`), on another device
   than the host runtime directory. What it holds is charged to the container's memory cgroup
   (tmpfs pages are shared memory of the writer); not measured here.
+- f. A Unix stream `connect` to a listener whose queue is full waits, with no bound, until the
+  listener accepts: a blocking connect to an engine that listens with a backlog of 0 and never
+  accepts would hold its caller. On a non-blocking socket the same connect fails `EAGAIN` at
+  once (Unix sockets do not answer `EINPROGRESS`). With a backlog of 0 one connect is queued and
+  the next is refused (`sandbox/connect_tests.rs`, leg (g) of RT-INF-06). The broker's connect is
+  non-blocking from the start.
 
 ## Test writing
 

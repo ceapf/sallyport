@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
@@ -52,6 +53,8 @@ fn answering(p: &Path, byte: u8) -> std::thread::JoinHandle<()> {
 }
 
 fn first_byte(mut s: std::os::unix::net::UnixStream) -> u8 {
+    // The connect answers a non-blocking stream; this test reads it blocking.
+    s.set_nonblocking(false).unwrap();
     let mut b = [0u8; 1];
     s.read_exact(&mut b).unwrap();
     b[0]
@@ -146,6 +149,61 @@ fn rt_inf_06_a_name_swapped_after_the_check_does_not_move_the_connect() {
     let fresh = check(&dir_fd(&d), "infer.sock", me()).unwrap();
     assert_eq!(first_byte(connect(&fresh).unwrap()), b's');
     swapped_in.join().unwrap();
+}
+
+/// A listener at `p` with a backlog of 0 that never accepts, its queue filled by connects of
+/// its own (kept open in the answer).
+fn full_listener(p: &Path) -> (OwnedFd, Vec<OwnedFd>) {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let l = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    let addr = SocketAddrUnix::new(p).unwrap();
+    rustix::net::bind(&l, &addr).unwrap();
+    rustix::net::listen(&l, 0).unwrap();
+    let mut queued = Vec::new();
+    for _ in 0..16 {
+        let c = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        match rustix::net::connect(&c, &addr) {
+            Ok(()) => queued.push(c),
+            Err(Errno::AGAIN) => return (l, queued),
+            Err(e) => panic!("filling the queue: {e}"),
+        }
+    }
+    panic!("a backlog of 0 took 16 connects");
+}
+
+/// RT-INF-06 (g): an engine that listens and never accepts does not hold the broker's connect.
+#[test]
+fn rt_inf_06_a_listener_whose_queue_is_full_is_refused_at_once() {
+    let d = scratch("connect", "full");
+    let p = d.join("infer.sock");
+    let (_l, _queued) = full_listener(&p);
+    let checked = check(&dir_fd(&d), "infer.sock", me()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(connect(&checked).map(drop));
+    });
+    let answer = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the connect waited on a listener that never accepts");
+    assert_eq!(answer.unwrap_err(), ConnectError::Busy);
+    // Control: a listener that accepts is reached through the same check.
+    let ok = d.join("ok.sock");
+    let t = answering(&ok, b'2');
+    let checked = check(&dir_fd(&d), "ok.sock", me()).unwrap();
+    assert_eq!(first_byte(connect(&checked).unwrap()), b'2');
+    t.join().unwrap();
 }
 
 #[test]

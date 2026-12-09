@@ -6,12 +6,17 @@
 //! checked, whatever the name names by then, and checks the peer's uid and gid. The engine runs
 //! under `--userns=keep-id`, so the expected id is the user's own (PROBE_NOTES, "The connect to
 //! an instance's socket").
+//!
+//! TODO(#448): two connect-time checks wait: the peer's cgroup, through the peer's pidfd only
+//! (`SO_PEERCRED`'s pid is the one recorded at `listen` and may be reused, so `/proc/<pid>` is
+//! never looked up), and that the socket's directory is still the instance's own tmpfs.
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
 use super::types::UserIds as Ids;
 
@@ -21,8 +26,9 @@ pub enum ConnectError {
     /// The instance's init is gone (its `/proc/<pid>/root` cannot be opened).
     #[error("the instance's container is gone")]
     Gone,
-    /// The name could not be opened beneath the root (a link, a component outside it, absent).
-    #[error("the socket could not be opened beneath the instance's root: {0}")]
+    /// The name could not be opened or read beneath the root (a link, a component outside it,
+    /// absent), or the root itself could not be opened for a reason other than its end.
+    #[error("the instance's infer.sock could not be opened or read beneath its root: {0}")]
     Open(Errno),
     /// The object is not a socket.
     #[error("the object at the socket's name is a {0}, not a socket")]
@@ -35,9 +41,15 @@ pub enum ConnectError {
         /// The engine's uid.
         expected: u32,
     },
-    /// The connect failed.
-    #[error("the connect failed: {0}")]
-    Connect(String),
+    /// The listener's queue is full: the engine is not accepting (the connect never waits).
+    #[error("the instance's infer.sock is not accepting (its queue is full)")]
+    Busy,
+    /// The connect, or the read of the peer's credentials, failed.
+    #[error("the connect to the instance's infer.sock failed: {0}")]
+    Connect(Errno),
+    /// The broker's own connect task failed (a panic, or a runtime shutting down).
+    #[error("the broker's connect task failed: {0}")]
+    Task(String),
     /// The peer is another id.
     #[error("the peer is uid {uid} gid {gid}, not the engine's")]
     Peer {
@@ -52,22 +64,26 @@ pub enum ConnectError {
 /// fd: fails once that process is gone, even if its pid was reused.
 ///
 /// # Errors
-/// [`ConnectError::Gone`].
+/// [`ConnectError::Gone`] when the process is gone (`ENOENT`, `ESRCH`); [`ConnectError::Open`]
+/// for any other failure (out of descriptors, say), which is not the instance's end.
 pub(crate) fn instance_root(proc_dir: &OwnedFd) -> Result<OwnedFd, ConnectError> {
     sally_core::fd::openat(
         proc_dir,
         "root",
-        OFlags::PATH | OFlags::DIRECTORY,
+        OFlags::PATH.union(OFlags::DIRECTORY),
         Mode::empty(),
     )
-    .map_err(|_| ConnectError::Gone)
+    .map_err(|e| match e {
+        Errno::NOENT | Errno::SRCH => ConnectError::Gone,
+        other => ConnectError::Open(other),
+    })
 }
 
 /// A socket checked beneath an instance's root, and the id its peer must have.
 #[derive(Debug)]
 pub(crate) struct Checked {
     handle: OwnedFd,
-    pub(crate) expect: Ids,
+    expect: Ids,
 }
 
 /// Opens `rel` beneath `root` and checks it is a socket owned by `expect`'s uid.
@@ -75,11 +91,17 @@ pub(crate) struct Checked {
 /// # Errors
 /// [`ConnectError`]: `Open`, `NotSocket` or `Owner`.
 pub(crate) fn check(root: &OwnedFd, rel: &str, expect: Ids) -> Result<Checked, ConnectError> {
-    let resolve = ResolveFlags::IN_ROOT | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+    // IN_ROOT, as for every container root the broker enters (inside.rs, mount_probe.rs): the
+    // name resolves as the container sees it. With no link followed, it differs from BENEATH
+    // only on `..`, which `rel` (a constant) never holds.
+    // Flags joined by `union`, not `|`: on disjoint bits `^` would be the same value.
+    let resolve = ResolveFlags::IN_ROOT
+        .union(ResolveFlags::NO_SYMLINKS)
+        .union(ResolveFlags::NO_MAGICLINKS);
     let handle = sally_core::fd::openat2(
         root,
         rel,
-        OFlags::PATH | OFlags::NOFOLLOW,
+        OFlags::PATH.union(OFlags::NOFOLLOW),
         Mode::empty(),
         resolve,
     )
@@ -112,18 +134,32 @@ fn kind(t: FileType) -> &'static str {
     }
 }
 
-/// Connects to the checked socket through its handle, and checks the peer.
+/// Connects to the checked socket through its handle, and checks the peer. The socket is
+/// non-blocking from the start, so a listener that never accepts is refused at once rather than
+/// holding the caller: an `AF_UNIX` connect waits while the listener's queue is full. The
+/// stream answered stays non-blocking.
 ///
 /// # Errors
-/// [`ConnectError`]: `Connect` or `Peer`.
+/// [`ConnectError`]: `Busy`, `Connect` or `Peer`.
 pub(crate) fn connect(c: &Checked) -> Result<UnixStream, ConnectError> {
     let link = format!("/proc/self/fd/{}", c.handle.as_raw_fd());
-    let s = UnixStream::connect(link).map_err(|e| ConnectError::Connect(e.to_string()))?;
-    let peer = rustix::net::sockopt::socket_peercred(&s)
-        .map_err(|e| ConnectError::Connect(e.to_string()))?;
+    let addr = SocketAddrUnix::new(link.as_str()).map_err(ConnectError::Connect)?;
+    let s = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC.union(SocketFlags::NONBLOCK),
+        None,
+    )
+    .map_err(ConnectError::Connect)?;
+    match rustix::net::connect(&s, &addr) {
+        Ok(()) => {}
+        Err(Errno::AGAIN) => return Err(ConnectError::Busy),
+        Err(e) => return Err(ConnectError::Connect(e)),
+    }
+    let peer = rustix::net::sockopt::socket_peercred(&s).map_err(ConnectError::Connect)?;
     let (uid, gid) = (peer.uid.as_raw(), peer.gid.as_raw());
     if (uid, gid) == (c.expect.uid, c.expect.gid) {
-        Ok(s)
+        Ok(UnixStream::from(s))
     } else {
         Err(ConnectError::Peer { uid, gid })
     }
