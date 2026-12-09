@@ -129,7 +129,9 @@ fn the_socket_opened_beneath_the_init_root_is_reached_through_its_handle() {
             gid: rustix::process::getegid().as_raw(),
         };
         let mut s = x.launcher.connect_instance(&i, ids).await.unwrap();
-        s.read_exact(&mut b).unwrap();
+        tokio::io::AsyncReadExt::read_exact(&mut s, &mut b)
+            .await
+            .unwrap();
         assert_eq!(&b, b"1");
         x.launcher.stop_role(i).await.unwrap();
     });
@@ -238,7 +240,9 @@ async fn reached_once_it_listens(x: &Lx, i: &RoleRunning) {
     loop {
         if let Ok(mut s) = x.launcher.connect_instance(i, user_ids()).await {
             let mut b = [0u8; 1];
-            s.read_exact(&mut b).unwrap();
+            tokio::io::AsyncReadExt::read_exact(&mut s, &mut b)
+                .await
+                .unwrap();
             assert_eq!(&b, b"1");
             return;
         }
@@ -260,8 +264,9 @@ async fn reached_once_it_listens(x: &Lx, i: &RoleRunning) {
 fn rt_inf_06_a_link_at_the_socket_name_is_not_followed() {
     rt().block_on(async {
         let x = Lx::new();
-        let outside = format!("/tmp/sp-inf06-{}.sock", std::process::id());
-        let _ = std::fs::remove_file(&outside);
+        // In the fixture's own directory, removed with it.
+        let outside = x.xdg.join("inf06.sock").display().to_string();
+        assert!(!outside.contains([' ', '\'', '"', '\\']), "{outside:?}");
         let listener = std::os::unix::net::UnixListener::bind(&outside).unwrap();
         listener.set_nonblocking(true).unwrap();
         let (i, _root) = planted(&x, "i-link", &format!("ln -s {outside} /{SOCK}")).await;
@@ -280,7 +285,6 @@ fn rt_inf_06_a_link_at_the_socket_name_is_not_followed() {
         drop(listener.accept().unwrap());
         reached_once_it_listens(&x, &i).await;
         x.launcher.stop_role(i).await.unwrap();
-        let _ = std::fs::remove_file(&outside);
     });
 }
 
