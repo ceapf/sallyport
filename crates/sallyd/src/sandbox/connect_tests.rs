@@ -1,0 +1,136 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+
+use rustix::fs::{Mode, OFlags};
+
+use super::*;
+use crate::egress::scratch::scratch;
+
+fn me() -> Ids {
+    Ids {
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    }
+}
+
+fn dir_fd(p: &Path) -> OwnedFd {
+    sally_core::fd::open(p, OFlags::PATH | OFlags::DIRECTORY, Mode::empty()).unwrap()
+}
+
+/// A listener at `p` that answers its next connection with `byte`, on a thread.
+fn answering(p: &Path, byte: u8) -> std::thread::JoinHandle<()> {
+    let l = UnixListener::bind(p).unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut c, _)) = l.accept() {
+            let _ = c.write_all(&[byte]);
+        }
+    })
+}
+
+fn first_byte(mut s: std::os::unix::net::UnixStream) -> u8 {
+    let mut b = [0u8; 1];
+    s.read_exact(&mut b).unwrap();
+    b[0]
+}
+
+#[test]
+fn a_socket_owned_by_the_expected_id_is_checked_and_reached_through_its_handle() {
+    let d = scratch("connect", "ok");
+    let t = answering(&d.join("infer.sock"), b'1');
+    let root = dir_fd(&d);
+    let checked = check(&root, "infer.sock", me()).unwrap();
+    assert_eq!(first_byte(connect(&checked).unwrap()), b'1');
+    t.join().unwrap();
+}
+
+#[test]
+fn a_link_to_a_socket_is_refused_and_nothing_connects() {
+    let d = scratch("connect", "link");
+    let outside = scratch("connect", "out");
+    let target = outside.join("o.sock");
+    let _l = UnixListener::bind(&target).unwrap();
+    std::os::unix::fs::symlink(&target, d.join("infer.sock")).unwrap();
+    // The last component: the link itself is opened, and it is not a socket.
+    let e = check(&dir_fd(&d), "infer.sock", me()).unwrap_err();
+    assert_eq!(e, ConnectError::NotSocket("symlink"));
+    // A middle component: the open itself refuses to follow it.
+    std::os::unix::fs::symlink(&*outside, d.join("run")).unwrap();
+    let e = check(&dir_fd(&d), "run/o.sock", me()).unwrap_err();
+    assert_eq!(e, ConnectError::Open(Errno::LOOP));
+    // Control: the same socket, named directly, passes.
+    assert!(check(&dir_fd(&outside), "o.sock", me()).is_ok());
+}
+
+#[test]
+fn a_regular_file_and_a_fifo_are_refused() {
+    let d = scratch("connect", "kinds");
+    std::fs::write(d.join("file"), b"x").unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        d.join("fifo").as_path(),
+        rustix::fs::FileType::Fifo,
+        Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    let root = dir_fd(&d);
+    for (name, kind) in [("file", "regular file"), ("fifo", "fifo")] {
+        let e = check(&root, name, me()).unwrap_err();
+        assert_eq!(e, ConnectError::NotSocket(kind), "{name}");
+    }
+}
+
+#[test]
+fn a_socket_owned_by_another_id_is_refused() {
+    let d = scratch("connect", "owner");
+    let _l = UnixListener::bind(d.join("infer.sock")).unwrap();
+    let other = Ids {
+        uid: me().uid.wrapping_add(1),
+        gid: me().gid,
+    };
+    let e = check(&dir_fd(&d), "infer.sock", other).unwrap_err();
+    assert_eq!(
+        e,
+        ConnectError::Owner {
+            found: me().uid,
+            expected: other.uid
+        }
+    );
+}
+
+#[test]
+fn the_connect_reaches_the_checked_object_when_the_name_is_swapped_after_the_check() {
+    let d = scratch("connect", "swap");
+    let name = d.join("infer.sock");
+    let checked_one = answering(&name, b'c');
+    let checked = check(&dir_fd(&d), "infer.sock", me()).unwrap();
+    // The name now names another listener; the checked socket is still bound, unnamed here.
+    let aside = d.join("aside.sock");
+    std::fs::rename(&name, &aside).unwrap();
+    let swapped_in = answering(&name, b's');
+    assert_eq!(first_byte(connect(&checked).unwrap()), b'c');
+    checked_one.join().unwrap();
+    // Control: a fresh check of the name reaches the swapped-in listener.
+    let fresh = check(&dir_fd(&d), "infer.sock", me()).unwrap();
+    assert_eq!(first_byte(connect(&fresh).unwrap()), b's');
+    swapped_in.join().unwrap();
+}
+
+#[test]
+fn a_peer_other_than_the_expected_id_is_refused() {
+    let d = scratch("connect", "peer");
+    let _t = answering(&d.join("infer.sock"), b'1');
+    let mut checked = check(&dir_fd(&d), "infer.sock", me()).unwrap();
+    checked.expect.gid = me().gid.wrapping_add(1);
+    let e = connect(&checked).unwrap_err();
+    assert_eq!(
+        e,
+        ConnectError::Peer {
+            uid: me().uid,
+            gid: me().gid
+        }
+    );
+}
