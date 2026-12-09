@@ -13,16 +13,14 @@ use std::os::unix::net::UnixStream;
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 
-/// A uid and gid on the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Ids {
-    pub uid: u32,
-    pub gid: u32,
-}
+use super::types::UserIds as Ids;
 
-/// Why the broker does not connect.
+/// Why the broker does not connect to an instance's socket.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum ConnectError {
+pub enum ConnectError {
+    /// The instance's init is gone (its `/proc/<pid>/root` cannot be opened).
+    #[error("the instance's container is gone")]
+    Gone,
     /// The name could not be opened beneath the root (a link, a component outside it, absent).
     #[error("the socket could not be opened beneath the instance's root: {0}")]
     Open(Errno),
@@ -31,13 +29,38 @@ pub(crate) enum ConnectError {
     NotSocket(&'static str),
     /// The socket is owned by another id.
     #[error("the socket is owned by uid {found}, not {expected}")]
-    Owner { found: u32, expected: u32 },
+    Owner {
+        /// The socket's owner.
+        found: u32,
+        /// The engine's uid.
+        expected: u32,
+    },
     /// The connect failed.
     #[error("the connect failed: {0}")]
     Connect(String),
     /// The peer is another id.
     #[error("the peer is uid {uid} gid {gid}, not the engine's")]
-    Peer { uid: u32, gid: u32 },
+    Peer {
+        /// The peer's uid.
+        uid: u32,
+        /// The peer's gid.
+        gid: u32,
+    },
+}
+
+/// Opens the instance's root (`/proc/<pid>/root`) through its init's `/proc/<pid>` directory
+/// fd: fails once that process is gone, even if its pid was reused.
+///
+/// # Errors
+/// [`ConnectError::Gone`].
+pub(crate) fn instance_root(proc_dir: &OwnedFd) -> Result<OwnedFd, ConnectError> {
+    sally_core::fd::openat(
+        proc_dir,
+        "root",
+        OFlags::PATH | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+    .map_err(|_| ConnectError::Gone)
 }
 
 /// A socket checked beneath an instance's root, and the id its peer must have.

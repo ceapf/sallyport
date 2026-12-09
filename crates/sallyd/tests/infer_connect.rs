@@ -119,6 +119,14 @@ fn the_socket_opened_beneath_the_init_root_is_reached_through_its_handle() {
             st.st_uid,
             "the peer is the socket's owner"
         );
+        // The launcher's own connect: the user's ids, through the instance's init root.
+        let ids = sallyd::sandbox::UserIds {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let mut s = x.launcher.connect_instance(&i, ids).await.unwrap();
+        s.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"1");
         x.launcher.stop_role(i).await.unwrap();
     });
 }

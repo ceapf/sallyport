@@ -13,8 +13,6 @@ mod cgroup;
 mod changes;
 mod check;
 mod commands;
-// Wired to the launcher with the engine backend's connect.
-#[allow(dead_code)]
 mod connect;
 mod dirs;
 pub(crate) mod disk;
@@ -47,6 +45,7 @@ pub use binaries::{
 pub use changes::{Change, ChangeKind, ChangesError, session_changes};
 pub use check::{Allowed, Grant, Source, check_argv};
 pub use commands::read_storage;
+pub use connect::ConnectError;
 pub use dirs::{
     DirError, SessionDirs, check_runtime_dir, open_data_root, open_sessions, staged_indices,
 };
