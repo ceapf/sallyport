@@ -50,6 +50,7 @@ use crate::sandbox::inside::{Expect, check_in_container};
 use crate::sandbox::mount_probe::{
     IMAGE_FORMAT, PID_IMAGE_FORMAT, WalkError, parse_image, parse_pid_image, walk_in,
 };
+use crate::sandbox::observer::{InstanceObserver, InstanceWatch};
 use crate::sandbox::oci::intent::Built;
 use crate::sandbox::oci::mounts::destinations;
 use crate::sandbox::scan::LaunchScan;
@@ -102,8 +103,12 @@ pub(super) struct Started {
     pub(super) init_pid: u32,
     /// Its `/proc/<pid>` directory, opened right after the mount check on that pid.
     pub(super) init_dir: rustix::fd::OwnedFd,
-    /// The cgroup event files, opened at launch (workspace only: its watchdog reads them).
+    /// The cgroup event files, opened at launch (the workspace's watchdog and an inference
+    /// instance's observer read them; a harness has none yet, TODO(#132)).
     pub(super) observed: Option<Observed>,
+    /// A pidfd of the init, opened with the event files (an inference instance's observer
+    /// waits on it).
+    pub(super) pidfd: Option<rustix::fd::OwnedFd>,
 }
 
 /// A started harness or inference container. Only [`Launcher::launch_harness`] and
@@ -125,6 +130,9 @@ pub struct RoleRunning {
     /// An inference instance's model, kept in use until the container is confirmed gone: the
     /// library refuses to remove it meanwhile. A harness has none.
     pub(super) lease: Option<ModelLease>,
+    /// An inference instance's cgroup observer, which writes its engine's end; a harness has
+    /// none (TODO(#132)).
+    pub(super) observer: Option<InstanceObserver>,
     pub(super) init_pid: u32,
     /// A stop wrote its `sandbox.stop` entry: a retry does not write another.
     pub(super) stop_audited: bool,
@@ -177,6 +185,7 @@ impl RoleRunning {
             level: self.level,
             dirs: std::mem::take(&mut self.dirs),
             lease: self.lease.take(),
+            observer: self.observer.take(),
             init_pid: self.init_pid,
             stop_audited: self.stop_audited,
             removed: self.removed,
@@ -710,7 +719,7 @@ impl Launcher {
         self.run("init", self.podman.spec_args("init", &container))
             .await?;
         let pid = self.init_pid(&container).await?;
-        let (init_dir, observed) = blocking(move || inside(pid, &expect, role)).await?;
+        let (init_dir, observed, pidfd) = blocking(move || inside(pid, &expect, role)).await?;
         self.verify_config(&container, &built.intent).await?;
         self.run("start", self.podman.spec_args("start", &container))
             .await?;
@@ -721,6 +730,7 @@ impl Launcher {
             init_pid: pid,
             init_dir,
             observed,
+            pidfd,
         })
     }
 
@@ -880,6 +890,7 @@ async fn finish(
         init_pid,
         init_dir,
         observed,
+        pidfd,
     } = started;
     match (extra, observed) {
         (
@@ -913,38 +924,77 @@ async fn finish(
                 "the workspace started without its cgroup events".into(),
             ))
         }
-        (Extra::Role { dirs }, _) => Ok(Launched::Role(RoleRunning {
-            container,
-            name,
-            role,
-            subject,
-            level,
-            dirs,
-            lease: None,
-            init_pid,
-            stop_audited: false,
-            removed: false,
-            owner: Owner::Caller,
-            launcher: Stopper(Arc::clone(launcher)),
-        })),
+        (Extra::Role { dirs }, observed) => {
+            let observer = match (role, observed, pidfd) {
+                (Role::Inference, Some(observed), Some(pidfd)) => {
+                    let watch = InstanceWatch { observed, pidfd };
+                    let crash = &launcher.crash;
+                    Some(InstanceObserver::spawn(
+                        launcher,
+                        subject.clone(),
+                        level,
+                        watch,
+                        crash,
+                    ))
+                }
+                (Role::Inference, ..) => {
+                    return Err(LaunchError::Internal(
+                        "the instance started without its cgroup events".into(),
+                    ));
+                }
+                (Role::Harness | Role::Workspace, ..) => None,
+            };
+            Ok(Launched::Role(RoleRunning {
+                container,
+                name,
+                role,
+                subject,
+                level,
+                dirs,
+                lease: None,
+                observer,
+                init_pid,
+                stop_audited: false,
+                removed: false,
+                owner: Owner::Caller,
+                launcher: Stopper(Arc::clone(launcher)),
+            }))
+        }
     }
 }
 
-/// Step 6, blocking: opens `/proc/<pid>` (the fd then names the process whose mounts are checked
-/// next), compares every pin inside, and for the workspace opens its cgroup event files.
-fn inside(
-    pid: u32,
-    expect: &[Expect],
-    role: Role,
-) -> Result<(rustix::fd::OwnedFd, Option<Observed>), LaunchError> {
+/// What step 6 opened: the init's `/proc/<pid>` directory, its cgroup event files and its pidfd.
+type Inside = (
+    rustix::fd::OwnedFd,
+    Option<Observed>,
+    Option<rustix::fd::OwnedFd>,
+);
+
+/// Step 6, blocking: opens `/proc/<pid>` and a pidfd of it (both then name the process whose
+/// mounts are checked next), compares every pin inside, and opens the cgroup event files of the
+/// workspace and of an inference instance (the pidfd is kept for an instance).
+fn inside(pid: u32, expect: &[Expect], role: Role) -> Result<Inside, LaunchError> {
     let dir = open_proc(pid).map_err(|msg| LaunchError::Command { verb: "init", msg })?;
+    let pidfd = open_pidfd(pid).map_err(|msg| LaunchError::Command { verb: "init", msg })?;
     check_in_container(&dir, expect).map_err(LaunchError::MountMismatch)?;
-    let observed = match role {
-        Role::Workspace => Some(Observed::at_launch(&dir).map_err(LaunchError::CgroupEvents)?),
-        // TODO(#132): the harness and inference cgroup events are not watched yet.
-        Role::Harness | Role::Inference => None,
+    let observe = || Observed::at_launch(&dir).map_err(LaunchError::CgroupEvents);
+    let (observed, pidfd) = match role {
+        Role::Workspace => (Some(observe()?), None),
+        Role::Inference => (Some(observe()?), Some(pidfd)),
+        // TODO(#132): the harness's cgroup events are not watched yet.
+        Role::Harness => (None, None),
     };
-    Ok((dir, observed))
+    Ok((dir, observed, pidfd))
+}
+
+/// Blocking: a pidfd of `pid`, which becomes readable when that process ends.
+fn open_pidfd(pid: u32) -> Result<rustix::fd::OwnedFd, String> {
+    let raw = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| format!("pid {pid} is out of range"))?;
+    rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::NONBLOCK)
+        .map_err(|e| format!("cannot open a pidfd of {pid}: {e}"))
 }
 
 /// Blocking: opens `/proc/<pid>`, so the fd names that process from then on.

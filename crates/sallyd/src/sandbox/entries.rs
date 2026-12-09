@@ -5,7 +5,10 @@
 use sally_core::audit::{Actor, NewEntry};
 use serde_json::{Value, json};
 
-use super::launch::DETAIL_STYLE;
+use super::cgroup::Resource;
+use super::launch::{DETAIL_STYLE, Subject};
+use super::types::Role;
+use super::unload::{UNLOAD_EVENT, UnloadReason};
 
 /// `session.resource_limit` for session `sid` with `args` and, if given, a `detail` declared
 /// raw in [`DETAIL_STYLE`] (it can name what the sandbox wrote).
@@ -19,6 +22,33 @@ pub(crate) fn resource_limit_entry(sid: &str, args: Value, detail: Option<&str>)
         Some(d) => entry.text("detail", d, DETAIL_STYLE),
         None => entry,
     }
+}
+
+/// `session.resource_limit` for an inference instance's counter `resource` that rose to
+/// `count`: the workspace's entry, with the role and the instance named (#132).
+#[must_use]
+pub(crate) fn instance_limit_entry(subject: &Subject, resource: Resource, count: u64) -> NewEntry {
+    subject
+        .entry(
+            "session.resource_limit",
+            Role::Inference,
+            [
+                ("resource", resource.name().into()),
+                ("reason", resource.reason().into()),
+                ("count", count.into()),
+            ],
+        )
+        .decision("deny")
+}
+
+/// `infer.unload` for an inference instance's engine that ended for `reason`.
+#[must_use]
+pub(crate) fn unload_entry(subject: &Subject, reason: UnloadReason) -> NewEntry {
+    subject.entry(
+        UNLOAD_EVENT,
+        Role::Inference,
+        [("reason", reason.as_str().into())],
+    )
 }
 
 /// `session.kill_failed` for session `sid`'s `container`, with podman's errors as `detail`.

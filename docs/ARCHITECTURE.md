@@ -521,7 +521,20 @@ refusal audits the real role.
   (`sp-infer-<id>`) and its probe (`sp-probe-infer-<id>`) as they take a session's: when they
   carry this installation's label and no live session has the id (six prefixes). The id is
   still the caller's until it becomes its session's (#134).
-- The disk watchdog and the cgroup event observer stay workspace-only (#132).
+- The disk watchdog stays workspace-only. The cgroup event observer watches the workspace and
+  an inference instance; a harness's events are not watched yet (#132). An instance's observer
+  audits `session.resource_limit {role: "inference", instance, resource, reason, count}` as the
+  workspace's does, and writes the engine's end, `infer.unload {role, instance, reason}`, once.
+  The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
+  `malformed`, `connect` (the last three come with the engine's request deadline and reply
+  checks). A pidfd of the container's init, opened with the event files right after the mount
+  check, wakes the observer when the init ends; it reads the counters at once: `oom` when the
+  memory kill counter is above its launch count, `exited` when not, and `killed` when the
+  cgroup went before the read. `stop_role` writes `stopped` first if nothing has, before
+  `sandbox.stop` and before the removal, under the same write-once lock, so the observer that
+  the removal wakes writes nothing more. A stop whose own reading finds the cgroup already gone
+  writes `killed`. A session's stop writes its instance's end before `session.stop` once the
+  session owns its instance (#134).
 
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to
 the host disk through its `rw` mounts and through the upper directories of its `staged` mounts

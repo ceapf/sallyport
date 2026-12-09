@@ -82,8 +82,8 @@ cargo-mutants (27.1.0) skips every method and trait function named `new` and eve
 (free ones included) or in a `Default` impl: each is a delegating call or a plain struct literal
 (guard tests in `sally-core/tests/mutants_config.rs`).
 Orchestration that only container tests can prove (`sandbox/launch.rs`, `launch/teardown.rs`,
-`launch/start.rs`, `launch/harness.rs`, `launch/inference.rs`, `watchdog.rs`, `commands.rs`,
-`inside.rs`, `tools/exec.rs`) stays with the `rt_` tests. Per mutant only
+`launch/start.rs`, `launch/harness.rs`, `launch/inference.rs`, `watchdog.rs`, `observer.rs`,
+`commands.rs`, `inside.rs`, `tools/exec.rs`) stays with the `rt_` tests. Per mutant only
 container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `argv` + `scan`,
 `sally-shim` `relay` + `relay_bin` + `relay_write_errors` + `relay_nothread` + `relay_panic`
 (`relay_stall`, which waits out the binary's real bounds, runs in `make test` and CI only). A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
@@ -98,7 +98,7 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   `hf/{mod,error,names,list,plan,head}.rs`; sallyd
   `sandbox/{argv,check,types,profiles,overlap,scan,images,
   changes,cgroup,dirs,podman,binaries,disk,stage,budget,orphans,mount_probe,entries,storage,
-  hermetic}.rs`,
+  hermetic,unload}.rs`,
   `sandbox/launch/{error,parts}.rs`,
   `sandbox/oci/{mod,config,facts,intent,linux,mounts,process,seccomp}.rs`,
   `daemon/{mod,crash,startup,stale,install,bundled,library}.rs`,

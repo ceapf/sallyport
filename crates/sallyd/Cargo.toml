@@ -29,7 +29,9 @@ rustls-pki-types = { version = "1.16.0", features = ["std"] }
 time = { version = "0.3.55", default-features = false }
 # `net`: SO_PEERCRED for the peer-UID check on every broker socket.
 # `rand`: getrandom(2) for single-use approval ids (Task 10; no new crate).
-rustix = { version = "1.1.6", default-features = false, features = ["fs", "net", "process", "rand", "std"] }
+# `event`: poll(2) on an inference instance's init pidfd, to see the engine end (no new crate;
+# tokio's AsyncFd registration is `unsafe` from 1.54).
+rustix = { version = "1.1.6", default-features = false, features = ["event", "fs", "net", "process", "rand", "std"] }
 sally-core = { path = "../sally-core", version = "0.1.0" }
 # The control socket's wire types, shared with the CLI (a workspace crate).
 sally-proto = { path = "../sally-proto", version = "0.1.0" }
