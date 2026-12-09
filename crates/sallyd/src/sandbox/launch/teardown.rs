@@ -312,9 +312,9 @@ impl Launcher {
     /// oplog error line and `sandbox.cleanup_abandoned` and releases the forms, but keeps the
     /// claim (a workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's:
     /// its session's harness claim, until that session stops; RT-AG-08b): no overlapping launch
-    /// starts while the container may still run. The next start's orphan sweep removes a
-    /// session's container and probe, never its directories; an instance's stay until removed
-    /// by hand (TODO(#134); [`abandoned_line`]). Shutdown waits for none of this
+    /// starts while the container may still run. The next start's orphan sweep removes the
+    /// container and probe of every role, never a session's directories ([`abandoned_line`]).
+    /// Shutdown waits for none of this
     /// ([`Launcher::unconfirmed_containers`]).
     pub(super) async fn finish_failed(
         &self,

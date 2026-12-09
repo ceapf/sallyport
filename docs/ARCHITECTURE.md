@@ -389,7 +389,8 @@ and the claims are held until `sallyd` exits.
    session has at most two lines (a container is listed as its probe until the probe is removed,
    before its real `create`); counting four of the longest length per live session (twice, as
    margin), 64 sessions list about 46 KiB, which leaves at least 16 KiB for lines no session
-   accounts for: inference instances, which are listed but not counted (#134), and leftovers of
+   accounts for: inference instances and their probes, which are listed and swept but not
+   counted (#134), and leftovers of
    killed predecessors or containers made outside the daemon under its label. Those can still
    push a listing past the cap (`THREAT_MODEL.md` §6). The relation is unit-tested in
    `sandbox::orphans`. The refusal names the recovery: `podman ps --all --filter
@@ -516,8 +517,10 @@ refusal audits the real role.
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
   value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
   `stop_role` audits `sandbox.stop {role, instance}` and removes the container and its
-  directory. The orphan sweeps do not cover an inference container (`sp-infer-<id>`) or
-  its probe (`sp-probe-infer-<id>`) yet (#134).
+  directory. The startup and periodic orphan sweeps take an inference container
+  (`sp-infer-<id>`) and its probe (`sp-probe-infer-<id>`) as they take a session's: when they
+  carry this installation's label and no live session has the id (six prefixes). The id is
+  still the caller's until it becomes its session's (#134).
 - The disk watchdog and the cgroup event observer stay workspace-only (#132).
 
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to
@@ -1236,8 +1239,8 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   then every session stops at once. A second signal meanwhile exits non-zero at once.
   A `sallyd` killed outright stops nothing; conmon's `--timeout` backstop (§3.3, #92) ends each
   session container `runtime.timeout` + 300 s after its `podman init`, and the next start's
-  orphan sweep removes the workspace and harness containers and probes still left. An inference
-  container (no backstop) and its probe are not swept: they stay until removed by hand (#134).
+  orphan sweep removes the workspace, harness and inference containers and probes still left
+  (an inference container has no backstop yet, #134).
   The start's stale-state step removes `sessions/` and `control.sock` in the runtime directory
   and the instances' profiles (`infer/`) under the data directory.
 - `start-failed`.

@@ -5,8 +5,9 @@
 //! - it carries [`INSTALLATION_LABEL`] equal to this installation's id. A container with no
 //!   label, or another installation's (another daemon, a test run), is never removed. The listing
 //!   is pre-filtered by podman on the label, and the value is compared again here;
-//! - its name is a session container's (`sp-ws-<id>`, `sp-h-<id>`) or its mount-link probe's
-//!   (`sp-probe-ws-<id>`, `sp-probe-h-<id>`) with a plain id inside the sweep's scope;
+//! - its name is a session container's (`sp-ws-<id>`, `sp-h-<id>`, the inference instance's
+//!   `sp-infer-<id>`) or its mount-link probe's (`sp-probe-ws-<id>`, `sp-probe-h-<id>`,
+//!   `sp-probe-infer-<id>`) with a plain id inside the sweep's scope;
 //! - no live session owns that id.
 //!
 //! The listing is one line per container, `<full ID> <name> <installation label>`, each a JSON
@@ -18,8 +19,9 @@
 //! instance's probe (`sp-probe-infer-`), so about 350 containers fit under the launcher's 64 KiB
 //! stdout cap; a longer listing is refused there (#173). The live sessions are bounded so their worst listing fits with room to spare
 //! ([`super::budget::MAX_LIVE_SESSIONS`], checked when a launch reserves its id; the relation
-//! is tested below). Inference instances and outside-made containers are not counted, which
-//! leaves a residual (TODO(#134)). A line that does not parse fails the whole sweep, never
+//! is tested below). Inference instances and outside-made containers are not counted: they
+//! live in the headroom, which leaves a residual until an instance holds the one model slot
+//! (TODO(#134)). A line that does not parse fails the whole sweep, never
 //! skips silently. An orphan is removed by its full ID, never its name, which a new container
 //! could have taken since the listing.
 
@@ -31,13 +33,18 @@ use serde_json::{Value, json};
 use super::launch::DETAIL_STYLE;
 use super::types::{INSTALLATION_LABEL, Installation};
 
-/// The name prefixes of session containers, and of their mount-link probes (RT-FS-02): a
-/// probe left by a killed launch carries its session's id, so it is swept exactly when that
-/// session is not live, never while its launch runs (the sweep, RT-AG-08b). An inference
-/// instance (`sp-infer-<id>`), and its probe (`sp-probe-infer-<id>`), is not a session: its
-/// liveness is not in `Sessions`, so it is not swept here. TODO(#134): sweep instances and
-/// their probes against their own liveness set before any RPC reaches the inference launch.
-pub const SESSION_PREFIXES: [&str; 4] = ["sp-ws-", "sp-h-", "sp-probe-ws-", "sp-probe-h-"];
+/// The name prefixes of a session's containers, and of their mount-link probes (RT-FS-02):
+/// workspace, harness and inference instance. An instance's id is its session's, and a probe
+/// left by a killed launch carries its session's id too, so each is swept exactly when that
+/// session is not live (the sweep, RT-AG-08b).
+pub const SESSION_PREFIXES: [&str; 6] = [
+    "sp-ws-",
+    "sp-h-",
+    "sp-probe-ws-",
+    "sp-probe-h-",
+    "sp-infer-",
+    "sp-probe-infer-",
+];
 
 /// `podman ps` arguments listing this installation's containers, one per line.
 #[must_use]
@@ -280,18 +287,23 @@ mod tests {
             line("sp-ws-a-3", None),         // no label: a foreign container
             line("sp-ws-a-4", Some(OTHER)),  // another installation
             line("other-a-5", Some(OWN)),    // label without the prefix
-            line("sp-infer-a-6", Some(OWN)), // not a session container
+            line("sp-infer-a-6", Some(OWN)), // a session's inference instance
             line("sp-ws-a-7", Some(&format!("{OWN}x"))), // a longer value
             line("sp-ws-a-8", Some(&OWN.to_uppercase())),
-            line("sp-ws-a-9", Some(OWN)),  // live
-            line("sp-ws-A-10", Some(OWN)), // not a plain id
-            line("sp-ws-", Some(OWN)),     // no id
+            line("sp-ws-a-9", Some(OWN)),    // live
+            line("sp-ws-A-10", Some(OWN)),   // not a plain id
+            line("sp-ws-", Some(OWN)),       // no id
+            line("sp-infer-a-9", Some(OWN)), // live
         ]
         .join("\n");
-        assert_eq!(names(&listing, "", &["a-9"]), ["sp-ws-a-1", "sp-h-a-2"]);
+        assert_eq!(
+            names(&listing, "", &["a-9"]),
+            ["sp-ws-a-1", "sp-h-a-2", "sp-infer-a-6"]
+        );
         let o = orphans(&listing, &own(), "", |_| false).unwrap();
         assert_eq!(o[0].id, "a-1");
         assert_eq!(o[1].id, "a-2");
+        assert_eq!(o[2].id, "a-6");
     }
 
     /// Podman prints the label as a JSON string (`""` when missing), so any other
@@ -391,15 +403,14 @@ mod tests {
         }
     }
 
-    /// The longest listing line a session container or its probe can have, newline included: a
-    /// full ID, the longest session prefix (a probe's) with a 64-character id, and an
+    /// The longest listing line a workspace or harness container or its probe can have, newline
+    /// included: a full ID, the longest of their prefixes (a probe's) with a 64-character id, and an
     /// installation UUID, each a JSON string. It and [`line`] follow the `--format` of
     /// [`ps_args`], which `the_listing_asks_podman_for_this_installations_label` pins: a change
     /// there is a change here.
     const MAX_PS_LINE: usize = 185;
 
-    /// An inference instance's probe prefix, the longest of any: listed by the sweep, not swept,
-    /// not counted.
+    /// An inference instance's probe prefix, the longest of any: listed and swept, not counted.
     const INFERENCE_PROBE_PREFIX: &str = "sp-probe-infer-";
 
     /// Listing lines counted per live session: twice its two containers (a workspace and a
@@ -407,9 +418,9 @@ mod tests {
     /// two being margin.
     const LINES_PER_SESSION: usize = 4;
 
-    /// Listing room no live session accounts for: inference instances, which the sweep lists but
-    /// `Sessions` does not count (TODO(#134)), and leftovers of killed predecessors or
-    /// containers made outside this daemon under its label.
+    /// Listing room no live session accounts for: inference instances and their probes, which
+    /// the sweep lists and sweeps but `Sessions` does not count (TODO(#134)), and leftovers of
+    /// killed predecessors or containers made outside this daemon under its label.
     const HEADROOM: usize = 16 * 1024;
 
     /// The listing line for `name` as podman prints it, newline included (exact: the ID is
@@ -425,19 +436,20 @@ mod tests {
         assert!(SessionId::parse(&format!("{id}a")).is_err(), "65 is not");
         let longest = SESSION_PREFIXES
             .iter()
+            .filter(|p| !p.contains("infer"))
             .map(|p| listed(&format!("{p}{id}")).len())
             .max()
             .unwrap();
         assert_eq!(longest, MAX_PS_LINE);
-        // An inference probe's line, uncounted and in the headroom, is 3 bytes longer.
+        // An inference probe's line, swept but uncounted and in the headroom, is 3 bytes longer.
         let infer = listed(&format!("{INFERENCE_PROBE_PREFIX}{id}")).len();
         assert_eq!(infer, MAX_PS_LINE + 3);
     }
 
-    /// The sweep knows every session role's probe prefix, and only those: an inference probe is
-    /// not a session's.
+    /// The sweep knows every role's container and probe prefix, six in all: an inference
+    /// instance's id is its session's, so it goes with its session.
     #[test]
-    fn the_session_prefixes_are_the_session_roles_and_their_probes() {
+    fn the_session_prefixes_are_every_roles_container_and_probe() {
         use crate::sandbox::check::container_prefix;
         use crate::sandbox::mount_probe::probe_prefix;
         let want = [
@@ -445,13 +457,15 @@ mod tests {
             container_prefix(Role::Harness),
             probe_prefix(Role::Workspace),
             probe_prefix(Role::Harness),
+            container_prefix(Role::Inference),
+            probe_prefix(Role::Inference),
         ];
         assert_eq!(SESSION_PREFIXES, want);
         assert_eq!(probe_prefix(Role::Inference), INFERENCE_PROBE_PREFIX);
     }
 
-    /// A probe left by a killed launch is swept with its session's id, and only once that
-    /// session is not live; an inference probe never.
+    /// A container or probe left by a killed launch is swept with its session's id, and only
+    /// once that session is not live: an inference instance and its probe too.
     #[test]
     fn a_probe_is_swept_by_its_sessions_liveness() {
         let listing = [
@@ -459,11 +473,20 @@ mod tests {
             line("sp-probe-h-a-2", Some(OWN)),
             line("sp-probe-ws-a-3", Some(OWN)), // live
             line("sp-probe-infer-a-4", Some(OWN)),
+            line("sp-probe-infer-a-3", Some(OWN)), // live
+            line("sp-infer-a-3", Some(OWN)),       // live
         ]
         .join("\n");
         let o = orphans(&listing, &own(), "", |id| id == "a-3").unwrap();
         let got: Vec<_> = o.iter().map(|o| (o.name.as_str(), o.id.as_str())).collect();
-        assert_eq!(got, [("sp-probe-ws-a-1", "a-1"), ("sp-probe-h-a-2", "a-2")]);
+        assert_eq!(
+            got,
+            [
+                ("sp-probe-ws-a-1", "a-1"),
+                ("sp-probe-h-a-2", "a-2"),
+                ("sp-probe-infer-a-4", "a-4")
+            ]
+        );
     }
 
     #[test]

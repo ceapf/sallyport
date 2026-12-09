@@ -24,11 +24,10 @@
 //! signal during the shutdown, at once. A session's workspace or harness container that
 //! `sallyd` cannot stop because it was killed outright is bounded by conmon's `--timeout`
 //! backstop (#92): it ends `runtime.timeout` + 300 s after its `podman init`;
-//! the next start's orphan sweep removes the workspace and harness containers and probes
-//! still left. An inference container has no
-//! backstop and no sweep yet, so the container and its probe stay until removed by hand
-//! (TODO(#134)); step 4 removes `sessions/` and `control.sock` in the runtime directory and the
-//! instances' profiles (`infer/`) under the data directory.
+//! the next start's orphan sweep removes the workspace, harness and inference containers and
+//! probes still left. An inference container has no backstop yet (TODO(#134)); step 4 removes
+//! `sessions/` and `control.sock` in the runtime directory and the instances' profiles
+//! (`infer/`) under the data directory.
 
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -574,7 +573,7 @@ async fn serve(
         log.error(
             LOG,
             "containers the launcher is removing not confirmed gone",
-            // Session ids, or an inference instance's once one can be launched (#134).
+            // Session ids; an inference instance's id is its session's.
             &[("ids", &cleanups.join(","))],
         );
     }

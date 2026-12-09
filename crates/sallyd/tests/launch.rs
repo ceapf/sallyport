@@ -1010,6 +1010,121 @@ fn rt_ag_08b_a_late_orphan_is_swept_while_a_live_session_and_foreign_containers_
     });
 }
 
+/// RT-AG-08b, an inference instance's container: a live model session (its workspace and its
+/// inference instance under the session's id) and a labelled `sp-infer-<scope>-x` made out of
+/// band. Over the periodic sweeps the session's instance runs on with no orphan entry, and the
+/// other is removed after its entry. Controls, in the same sweeps: the live instance (`is_live`)
+/// and an unlabelled `sp-infer-` container (the label match) are never taken.
+#[test]
+fn rt_ag_08b_a_late_instance_orphan_is_swept_while_a_live_model_sessions_instance_runs() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let ws = x.launch(&x.f.load(""), "model").await.unwrap();
+        let instance = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "model"))
+            .await
+            .unwrap();
+        let unlabelled = format!("sp-infer-{}-f0reign", x.scope);
+        create_out_of_band(&unlabelled, None);
+        let sweeping = tokio::spawn(sallyd::daemon::sweep::every(
+            x.launcher.clone(),
+            x.scope.clone(),
+            Duration::from_millis(500),
+            sallyd::oplog::Oplog::new(std::io::sink()),
+        ));
+        let orphan = format!("sp-infer-{}-x", x.scope);
+        create_out_of_band(&orphan, Some(x.installation.as_str()));
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while exists(&orphan) {
+            assert!(
+                std::time::Instant::now() < end,
+                "the instance orphan was never swept"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Two more periods: the live instance and the unlabelled container are never taken.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        sweeping.abort();
+        assert!(
+            exists(instance.name()),
+            "the live session's instance was swept"
+        );
+        assert!(
+            exists(&unlabelled),
+            "a container without the label was swept"
+        );
+        assert!(podman(&["rm", &unlabelled]).status.success());
+        let removed: Vec<String> = x
+            .events
+            .all()
+            .iter()
+            .filter(|(e, _)| e == "sandbox.orphan_removed")
+            .map(|(_, a)| a["container"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(removed, [orphan], "one entry, the orphan's");
+        x.launcher.stop_role(instance).await.unwrap();
+        x.stop(ws).await;
+    });
+}
+
+/// RT-AG-08b, an inference instance's mount-link probe: as the test above, with a labelled
+/// `sp-probe-infer-<scope>-x` made out of band beside a live model session. Over the periodic
+/// sweeps the session's instance runs on with no orphan entry, and the probe is removed after
+/// its entry. Controls, in the same sweeps: the live instance and an unlabelled
+/// `sp-probe-infer-` container are never taken.
+#[test]
+fn rt_ag_08b_a_late_instance_probe_orphan_is_swept_while_a_live_model_sessions_instance_runs() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let ws = x.launch(&x.f.load(""), "model").await.unwrap();
+        let instance = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "model"))
+            .await
+            .unwrap();
+        let unlabelled = format!("sp-probe-infer-{}-f0reign", x.scope);
+        create_out_of_band(&unlabelled, None);
+        let sweeping = tokio::spawn(sallyd::daemon::sweep::every(
+            x.launcher.clone(),
+            x.scope.clone(),
+            Duration::from_millis(500),
+            sallyd::oplog::Oplog::new(std::io::sink()),
+        ));
+        let orphan = format!("sp-probe-infer-{}-x", x.scope);
+        create_out_of_band(&orphan, Some(x.installation.as_str()));
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while exists(&orphan) {
+            assert!(
+                std::time::Instant::now() < end,
+                "the probe orphan was never swept"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        sweeping.abort();
+        assert!(
+            exists(instance.name()),
+            "the live session's instance was swept"
+        );
+        assert!(
+            exists(&unlabelled),
+            "a container without the label was swept"
+        );
+        assert!(podman(&["rm", &unlabelled]).status.success());
+        let removed: Vec<String> = x
+            .events
+            .all()
+            .iter()
+            .filter(|(e, _)| e == "sandbox.orphan_removed")
+            .map(|(_, a)| a["container"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(removed, [orphan], "one entry, the probe's");
+        x.launcher.stop_role(instance).await.unwrap();
+        x.stop(ws).await;
+    });
+}
+
 /// 6b Rust review H3: a caller that stops waiting (an outer timeout, a closed connection)
 /// leaves no container and no claim behind: the launch finishes in its own task and stops
 /// what nobody received.
