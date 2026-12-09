@@ -9,6 +9,27 @@ use rustix::fs::{Mode, OFlags};
 use super::*;
 use crate::egress::scratch::scratch;
 
+#[test]
+fn a_gone_process_has_no_root_to_open() {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let proc_dir = sally_core::fd::open(
+        format!("/proc/{}", child.id()).as_str(),
+        OFlags::PATH | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+    .unwrap();
+    child.wait().unwrap();
+    assert_eq!(instance_root(&proc_dir).unwrap_err(), ConnectError::Gone);
+    // Control: this process's own root opens.
+    let me = sally_core::fd::open(
+        "/proc/self",
+        OFlags::PATH | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+    .unwrap();
+    assert!(instance_root(&me).is_ok());
+}
+
 fn me() -> Ids {
     Ids {
         uid: rustix::process::geteuid().as_raw(),

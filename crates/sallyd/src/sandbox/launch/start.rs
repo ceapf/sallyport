@@ -134,6 +134,9 @@ pub struct RoleRunning {
     /// An inference instance's cgroup observer, which writes its engine's end; a harness has
     /// none (TODO(#132)).
     pub(super) observer: Option<InstanceObserver>,
+    /// An inference instance's init `/proc/<pid>` directory, opened before its mount check: the
+    /// broker enters the instance's root through it to connect to its socket. A harness has none.
+    pub(super) proc_dir: Option<Arc<rustix::fd::OwnedFd>>,
     pub(super) init_pid: u32,
     /// A stop wrote its `sandbox.stop` entry: a retry does not write another.
     pub(super) stop_audited: bool,
@@ -187,6 +190,7 @@ impl RoleRunning {
             dirs: std::mem::take(&mut self.dirs),
             lease: self.lease.take(),
             observer: self.observer.take(),
+            proc_dir: self.proc_dir.take(),
             init_pid: self.init_pid,
             stop_audited: self.stop_audited,
             removed: self.removed,
@@ -936,6 +940,7 @@ async fn finish(
                 level,
                 dirs,
                 lease: None,
+                proc_dir: (role == Role::Inference).then(|| Arc::new(init_dir)),
                 observer,
                 init_pid,
                 stop_audited: false,

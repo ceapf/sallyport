@@ -21,7 +21,8 @@ use sally_core::manifest::{AuditLevel, ByteSize, Cpus};
 use super::parts::{HostPin, Subject};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
-use crate::sandbox::argv::{MODEL_GUEST, inference_build};
+use crate::sandbox::argv::{INFER_SOCKET, MODEL_GUEST, inference_build};
+use crate::sandbox::connect::{ConnectError, check, connect, instance_root};
 use crate::sandbox::dirs::InstanceDirs;
 use crate::sandbox::types::{
     CheckedRuntime, ImageRef, InferenceSpec, SessionId, VerifiedModel, instance_profiles,
@@ -145,6 +146,33 @@ impl Launcher {
             recheck: Recheck::Pins(vec![model_pin]),
         };
         Ok((prepared, Extra::Role { dirs: made }))
+    }
+}
+
+impl Launcher {
+    /// Connects to the engine's socket of instance `r` (`infer.sock` in its tmpfs), entering
+    /// through its init's root, checking the socket is owned by `ids` (the user's: the engine
+    /// runs under `keep-id`) and that the peer is `ids` (`connect.rs`). Blocking work runs off
+    /// the runtime.
+    ///
+    /// # Errors
+    /// [`ConnectError`]; [`ConnectError::Gone`] for a handle of no instance or one whose init
+    /// has ended.
+    pub async fn connect_instance(
+        &self,
+        r: &RoleRunning,
+        ids: crate::sandbox::types::UserIds,
+    ) -> Result<std::os::unix::net::UnixStream, ConnectError> {
+        let Some(proc_dir) = r.proc_dir.clone() else {
+            return Err(ConnectError::Gone);
+        };
+        let rel = INFER_SOCKET.trim_start_matches('/');
+        tokio::task::spawn_blocking(move || {
+            let root = instance_root(&proc_dir)?;
+            connect(&check(&root, rel, ids)?)
+        })
+        .await
+        .map_err(|e| ConnectError::Connect(crate::daemon::crash::join_text(&e).into()))?
     }
 }
 
