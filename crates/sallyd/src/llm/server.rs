@@ -6,8 +6,9 @@
 //! body framing, and answers every refusal itself after its `llm.deny` entry. Only a request it
 //! accepts goes to hyper, which replays the head ([`io::Io`]); hyper's writes stay gated until
 //! the service has written an entry, so a request hyper refuses by itself is closed unanswered
-//! and recorded `http-error`. Every decision is made on the broker's one parse: a request hyper
-//! reads differently ([`agrees`]) is closed unanswered and recorded `head-mismatch`. The service
+//! and recorded `http-error` (RT-INF-07). Every decision is made on the broker's one parse: a
+//! request hyper reads differently ([`agrees`]) is closed unanswered and recorded
+//! `head-mismatch`. The service
 //! reads the body (at most [`body::MAX_BODY`], within [`BODY_TIMEOUT`]), checks it
 //! ([`body::check`]), records `llm.request`, and only then calls the backend. `llm.response`
 //! (detail) follows the reply, like `egress.close`. A failed append closes the connection

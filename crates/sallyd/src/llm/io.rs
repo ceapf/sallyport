@@ -1,8 +1,8 @@
 //! The stream hyper serves on `llm.sock`. It replays the bytes the broker already read (the head
 //! it checked, and whatever arrived with it), then reads the peer. Its writes are gated: until
 //! the request has its audit entry, whatever hyper writes is dropped (hyper answers some bad
-//! requests by itself: `probe_tests.rs`), so no reply ever precedes its entry. A write the peer
-//! does not take within the stall limit fails the connection.
+//! requests by itself: `probe_tests.rs`), so no reply ever precedes its entry (RT-INF-07). A
+//! write the peer does not take within the stall limit fails the connection.
 
 use std::future::Future as _;
 use std::io;

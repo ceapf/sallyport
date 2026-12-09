@@ -833,6 +833,46 @@ async fn a_request_hyper_reads_differently_is_closed_unanswered_and_recorded() {
     assert!(!sink.events().contains(&"llm.request".to_owned()));
 }
 
+/// Hands `replay` to hyper as the bytes of a request whose checked head is `GET /v1/models`, the
+/// client's write side kept open; answers what the client read.
+async fn through_hyper(llm: &Arc<Llm<Arc<Fake>>>, replay: &[u8]) -> Vec<u8> {
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    let checked_head = checked("GET", "/v1/models", None);
+    let task = tokio::spawn(Arc::clone(llm).hand_to_hyper(
+        server,
+        replay.to_vec(),
+        Route::Models,
+        checked_head,
+    ));
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut out))
+        .await
+        .expect("the connection stayed open")
+        .unwrap();
+    task.await.unwrap();
+    out
+}
+
+/// RT-INF-07: hyper's writes stay gated until the request has its entry. A replay hyper refuses
+/// and answers by itself (a malformed head, its own 400) reaches the peer as nothing, and is
+/// recorded as exactly one `llm.deny` `http-error`; the backend is never called. Control (first):
+/// a plain request handed over the same way is served, its entry written before the reply.
+#[tokio::test]
+async fn rt_inf_07_a_request_hyper_answers_by_itself_is_closed_unanswered_and_recorded() {
+    let (llm, fake, sink) = setup();
+    let served = through_hyper(&llm, b"GET /v1/models HTTP/1.1\r\n\r\n").await;
+    let served = String::from_utf8_lossy(&served).into_owned();
+    assert_eq!(status(&served), 200, "control: {served}");
+    assert_eq!(sink.events(), ["llm.request"]);
+    assert!(denies(&sink).is_empty());
+
+    let out = through_hyper(&llm, b"GARBAGE\r\n\r\n").await;
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(denies(&sink), [("http-error".to_owned(), Value::Null)]);
+    assert_eq!(sink.events(), ["llm.request", "llm.deny"]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn the_reply_cap_is_16_mib_and_a_close_names_itself() {
     assert_eq!(MAX_RESPONSE, 16_777_216);
