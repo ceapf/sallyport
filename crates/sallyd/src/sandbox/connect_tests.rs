@@ -3,12 +3,35 @@
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags};
 
 use super::*;
-use crate::egress::scratch::scratch;
+
+/// A directory for test sockets short enough for `SUN_LEN` (target/ is too deep, in a mutation
+/// run's copy of the tree above all), removed when dropped.
+struct SockDir(PathBuf);
+
+impl std::ops::Deref for SockDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for SockDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(group: &str, name: &str) -> SockDir {
+    let d = std::env::temp_dir().join(format!("sp-{group}-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir(&d).unwrap();
+    SockDir(d)
+}
 
 #[test]
 fn a_gone_process_has_no_root_to_open() {
