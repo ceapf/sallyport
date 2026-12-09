@@ -154,10 +154,12 @@ impl Launcher {
     /// through its init's root, checking the socket is owned by `ids` (the user's: the engine
     /// runs under `keep-id`) and that the peer is `ids` (`connect.rs`). The opens run off the
     /// runtime; the connect never waits on the engine (a full queue is [`ConnectError::Busy`]).
+    /// Reads and writes on the stream answered are the caller's to bound with a deadline.
     ///
     /// # Errors
     /// [`ConnectError`]; [`ConnectError::Gone`] for a handle of no instance or one whose init
-    /// has ended.
+    /// has ended; [`ConnectError::Busy`] for an engine not accepting;
+    /// [`ConnectError::Task`] when the connect task itself fails.
     pub async fn connect_instance(
         &self,
         r: &RoleRunning,
