@@ -13,6 +13,9 @@ mod cgroup;
 mod changes;
 mod check;
 mod commands;
+// Wired to the launcher with the engine backend's connect.
+#[allow(dead_code)]
+mod connect;
 mod dirs;
 pub(crate) mod disk;
 mod entries;
