@@ -5,15 +5,21 @@
 #![allow(dead_code)] // Each target uses only its own oracles.
 
 /// Whether `value`, a `Host` header inside a tunnel to `host`:`port`, names that authority: lower
-/// case and one trailing dot dropped, the same host; the port, when present, the same; absent,
-/// only for 443. Equality, never a prefix.
+/// case and one trailing dot dropped, the same host; the port, when present, digits only and the
+/// same; absent, only for 443. Equality, never a prefix.
 pub fn names_authority(value: &[u8], host: &str, port: u16) -> bool {
     let Ok(text) = std::str::from_utf8(value) else {
         return false;
     };
     let text = text.to_ascii_lowercase();
     let (name, port_ok) = match text.rsplit_once(':') {
-        Some((name, given)) => (name, given.parse::<u16>().is_ok_and(|p| p == port)),
+        Some((name, given)) => {
+            let digits = given.bytes().all(|b| b.is_ascii_digit());
+            (
+                name,
+                digits && given.parse::<u16>().is_ok_and(|p| p == port),
+            )
+        }
         None => (text.as_str(), port == 443),
     };
     let name = name.strip_suffix('.').unwrap_or(name);

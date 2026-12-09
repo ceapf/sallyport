@@ -19,6 +19,8 @@ fn a_host_with_one_more_label_does_not_name_the_authority() {
     assert!(!names_authority(longer, HOST, 443));
     assert!(!names_authority(b"api.mock.testx", HOST, 443));
     assert!(!names_authority(b"api.mock.test:4430", HOST, 443));
+    // A sign is not a digit, though Rust's integer parse takes one.
+    assert!(!names_authority(b"api.mock.test:+443", HOST, 443));
 }
 
 #[test]

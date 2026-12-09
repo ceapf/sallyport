@@ -188,8 +188,9 @@ impl Script {
 pub struct Scripted {
     turns: Mutex<VecDeque<Turn>>,
     served: Mutex<usize>,
-    /// The first [`MAX_SEEN`] checked requests that fit in [`MAX_SEEN_BYTES`], in order (a
-    /// test's view of what was asked).
+    /// Checked requests, in order (a test's view of what was asked): at most [`MAX_SEEN`] of
+    /// them and [`MAX_SEEN_BYTES`] of bodies. A request that does not fit in the bytes left is
+    /// skipped, so a later, smaller one may still be kept after it.
     pub seen: Mutex<Vec<Chat>>,
     /// Serialized bytes of the bodies in `seen`.
     kept: Mutex<usize>,
@@ -226,11 +227,13 @@ impl Scripted {
         let stream = chat.stream;
         let mut seen = locked(&self.seen);
         let mut kept = locked(&self.kept);
-        let size = serde_json::to_vec(&chat.body).map_or(usize::MAX, |b| b.len());
-        let room = MAX_SEEN_BYTES.saturating_sub(*kept);
-        if seen.len() < MAX_SEEN && size <= room {
-            *kept = kept.saturating_add(size);
-            seen.push(chat);
+        // Measured only while there is a place for it (the copy is transient, at most a body).
+        if seen.len() < MAX_SEEN {
+            let size = serde_json::to_vec(&chat.body).map_or(usize::MAX, |b| b.len());
+            if size <= MAX_SEEN_BYTES.saturating_sub(*kept) {
+                *kept = kept.saturating_add(size);
+                seen.push(chat);
+            }
         }
         drop(kept);
         drop(seen);

@@ -67,8 +67,9 @@ const READ_CHUNK: usize = 4096;
 /// What answers a checked chat request: the model (M3), or the scripted model
 /// ([`super::scripted::Scripted`]) in tests.
 pub trait Backend: Send + Sync + 'static {
-    /// Completes `chat`; it must hold `chat.max_tokens`. Either reply is held to
-    /// [`MAX_RESPONSE`] by the server, whatever the backend sends.
+    /// Completes `chat`; it must hold `chat.max_tokens`. What the server sends of either reply
+    /// is held to [`MAX_RESPONSE`], whatever the backend gives it; a whole reply is already in
+    /// memory by then, so a backend bounds its own read of what it relays (the engine's reply).
     fn complete(&self, chat: Chat) -> impl Future<Output = Result<Reply, BackendError>> + Send;
 }
 

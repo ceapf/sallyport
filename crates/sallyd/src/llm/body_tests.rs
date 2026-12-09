@@ -640,14 +640,46 @@ fn the_node_limit_is_checked_on_the_raw_bytes() {
     assert_eq!((e.reason, e.field.as_str()), (Reason::TooMany, ""));
     assert!(check(&numbers(10, None), CONTEXT).is_ok());
     // Nodes counted for `numbers(k)`: the separators and the containers outside strings.
-    let fixed = count_nodes(&numbers(1, None));
+    let fixed = count(&numbers(1, None)).nodes;
     let at = numbers(MAX_NODES + 1 - fixed, None);
-    assert_eq!(count_nodes(&at), MAX_NODES);
+    assert_eq!(count(&at).nodes, MAX_NODES);
     assert!(check(&at, CONTEXT).is_ok());
     let over = numbers(MAX_NODES + 2 - fixed, None);
     assert_eq!(check(&over, CONTEXT).unwrap_err().reason, Reason::TooMany);
     let quoted = br#"{"messages":[{"role":"user","content":"[{,:,}]\",[{"}]}"#;
-    assert_eq!(count_nodes(quoted), 4);
+    assert_eq!(
+        count(quoted),
+        Counts {
+            nodes: 4,
+            objects: 2
+        }
+    );
+}
+
+/// A body whose one tool's `parameters` holds an array of `n` one-key objects.
+fn objects(n: usize) -> Vec<u8> {
+    let head = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"a":["#;
+    let mut b = head.to_vec();
+    for i in 0..n {
+        b.extend_from_slice(if i == 0 { b"{\"\":0}" } else { b",{\"\":0}" });
+    }
+    b.extend_from_slice(b"]}}}]}");
+    b
+}
+
+/// The object limit is counted on the raw bytes too (an object costs far more than its node):
+/// one-key objects under the node limit but one over the object limit are refused `too-many`.
+/// Control: exactly the limit passes.
+#[test]
+fn the_object_limit_is_checked_on_the_raw_bytes() {
+    let fixed = count(&objects(0)).objects;
+    let at = objects(MAX_OBJECTS - fixed);
+    assert_eq!(count(&at).objects, MAX_OBJECTS);
+    assert!(count(&at).nodes < MAX_NODES);
+    assert!(check(&at, CONTEXT).is_ok());
+    let over = objects(MAX_OBJECTS + 1 - fixed);
+    let e = check(&over, CONTEXT).unwrap_err();
+    assert_eq!((e.reason, e.field.as_str()), (Reason::TooMany, ""));
 }
 
 #[test]
