@@ -1,7 +1,11 @@
 //! Probes for the broker's connect to an inference instance's `infer.sock` (PROBE_NOTES, "The
 //! connect to an instance's socket"). Each launches an instance whose stand-in engine listens on
 //! `infer.sock` in the role's tmpfs (the red-team probe's `listen` mode), prints what it sees, and
-//! asserts the basics, so a run on another kernel checks the same.
+//! asserts the basics, so a run on another kernel checks the same. RT-INF-06's container legs
+//! are here too (`rt_inf_06_…`): the stand-in plants an object at the socket's name, holds it,
+//! then listens there; the launcher's connect refuses the object, and reaches the engine once it
+//! listens (the in-test control). Its owner and swap legs are unit tests in
+//! `sandbox/connect_tests.rs`.
 //!
 //! The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -157,16 +161,20 @@ fn the_peer_credentials_after_the_listener_exited() {
     });
 }
 
-/// Probe d inside and probe e: the engine's view of its tmpfs, and a write that fills the tmpfs
-/// fails inside (ENOSPC) while the host runtime directory's free space is unchanged.
+/// RT-INF-06 (f), and probes d (inside) and e: the engine's socket tmpfs is bounded inside (a
+/// 256 KiB write fails `No space left on device`) and is a mount of its own, not the host
+/// runtime directory's filesystem. Control: in-test, a 32 KiB write into it first succeeds.
 #[test]
-fn filling_the_socket_tmpfs_fails_inside_and_spares_the_host() {
+fn rt_inf_06_the_socket_tmpfs_is_bounded_inside_and_its_own() {
     rt().block_on(async {
         let x = Lx::new();
         // Results are kept in the shell until the fill is removed, then written to the tmpfs.
         let fill = "s=$(stat -c \"%u:%g %a\" /run/sallyport; id -u); \
+                    dd if=/dev/zero of=/run/sallyport/fill bs=4096 count=8 2>/dev/null; c=$?; \
+                    rm -f /run/sallyport/fill; \
                     e=$(dd if=/dev/zero of=/run/sallyport/fill bs=4096 count=64 2>&1); r=$?; \
-                    rm -f /run/sallyport/fill; echo \"$s rc=$r $e\" > /run/sallyport/fill.txt";
+                    rm -f /run/sallyport/fill; \
+                    echo \"$s control=$c rc=$r $e\" > /run/sallyport/fill.txt";
         let i = instance(&x, "i-fill", listening_image(fill, false)).await;
         let root = root(&i);
         appears(&root, SOCK);
@@ -187,9 +195,140 @@ fn filling_the_socket_tmpfs_fails_inside_and_spares_the_host() {
             fs.f_blocks,
             host.st_dev
         );
-        assert!(!out.contains("rc=0"), "the fill failed inside: {out}");
+        assert!(out.contains("control=0 "), "control: a small write succeeds: {out}");
+        assert!(!out.contains(" rc=0 "), "the fill failed inside: {out}");
         assert!(out.contains("No space left"), "{out}");
         assert_ne!(dir.st_dev, host.st_dev);
+        x.launcher.stop_role(i).await.unwrap();
+    });
+}
+
+/// How long a planting stand-in holds its object before it listens on the socket's name.
+const PLANT_HOLD_SECS: u32 = 8;
+
+/// The user's own ids: the engine's under `keep-id`.
+fn user_ids() -> sallyd::sandbox::UserIds {
+    sallyd::sandbox::UserIds {
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    }
+}
+
+/// An instance whose stand-in plants an object at the socket's name with `plant` (shell),
+/// holds it for [`PLANT_HOLD_SECS`], removes it and listens there. Returns once the object is
+/// there, with the instance's root.
+async fn planted(x: &Lx, tag: &str, plant: &str) -> (RoleRunning, OwnedFd) {
+    let before = format!("{plant}; sleep {PLANT_HOLD_SECS}; rm -f /{SOCK}");
+    let i = instance(x, tag, listening_image(&before, false)).await;
+    let root = root(&i);
+    let st = rustix::fs::fstat(appears(&root, SOCK)).unwrap();
+    // A plant that failed would leave the engine's own socket: the leg would test nothing.
+    assert_ne!(
+        rustix::fs::FileType::from_raw_mode(st.st_mode),
+        rustix::fs::FileType::Socket,
+        "the plant failed"
+    );
+    (i, root)
+}
+
+/// The control of each planting leg: once the engine listens, the launcher's connect reaches
+/// it (it answers "1"), within twice the hold.
+async fn reached_once_it_listens(x: &Lx, i: &RoleRunning) {
+    let began = Instant::now();
+    loop {
+        if let Ok(mut s) = x.launcher.connect_instance(i, user_ids()).await {
+            let mut b = [0u8; 1];
+            s.read_exact(&mut b).unwrap();
+            assert_eq!(&b, b"1");
+            return;
+        }
+        let limit = Duration::from_secs(u64::from(PLANT_HOLD_SECS) * 2);
+        assert!(
+            began.elapsed() < limit,
+            "the engine's socket was never reached"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// RT-INF-06 (a): a link at the socket's name naming, by absolute path, a socket the test
+/// listens on outside the container is not followed: the connect is refused and the listener
+/// gets nothing. Control: in-test, a connect that follows links (the name through
+/// `/proc/<pid>/root`) reaches that listener; and the launcher's connect reaches the engine
+/// once it listens.
+#[test]
+fn rt_inf_06_a_link_at_the_socket_name_is_not_followed() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let outside = format!("/tmp/sp-inf06-{}.sock", std::process::id());
+        let _ = std::fs::remove_file(&outside);
+        let listener = std::os::unix::net::UnixListener::bind(&outside).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (i, _root) = planted(&x, "i-link", &format!("ln -s {outside} /{SOCK}")).await;
+        let e = x
+            .launcher
+            .connect_instance(&i, user_ids())
+            .await
+            .unwrap_err();
+        assert_eq!(e, sallyd::sandbox::ConnectError::NotSocket("symlink"));
+        let nothing = listener.accept().map(drop).unwrap_err();
+        assert_eq!(nothing.kind(), std::io::ErrorKind::WouldBlock, "{nothing}");
+        // Control: following the link reaches the outside listener.
+        let following = format!("/proc/{}/root/{SOCK}", i.init_pid());
+        let _c = UnixStream::connect(&following).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        drop(listener.accept().unwrap());
+        reached_once_it_listens(&x, &i).await;
+        x.launcher.stop_role(i).await.unwrap();
+        let _ = std::fs::remove_file(&outside);
+    });
+}
+
+/// RT-INF-06 (b): a regular file at the socket's name is refused. Control: in-test, the
+/// launcher's connect reaches the engine once it listens there.
+#[test]
+fn rt_inf_06_a_regular_file_at_the_socket_name_is_refused() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let (i, _root) = planted(&x, "i-file", &format!("echo x > /{SOCK}")).await;
+        let e = x
+            .launcher
+            .connect_instance(&i, user_ids())
+            .await
+            .unwrap_err();
+        assert_eq!(e, sallyd::sandbox::ConnectError::NotSocket("regular file"));
+        reached_once_it_listens(&x, &i).await;
+        x.launcher.stop_role(i).await.unwrap();
+    });
+}
+
+/// RT-INF-06 (b): a FIFO at the socket's name is refused (and nothing blocks on it). The
+/// engine's seccomp profile refuses `mknod`, so the test makes the FIFO itself, from outside,
+/// in the tmpfs (mode 1777) before the engine listens. Control: in-test, the launcher's connect
+/// reaches the engine once it listens there.
+#[test]
+fn rt_inf_06_a_fifo_at_the_socket_name_is_refused() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let hold = format!("sleep {PLANT_HOLD_SECS}; rm -f /{SOCK}");
+        let i = instance(&x, "i-fifo", listening_image(&hold, false)).await;
+        let root = root(&i);
+        let dir = appears(&root, "run/sallyport");
+        rustix::fs::mknodat(
+            &dir,
+            "infer.sock",
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let e = x
+            .launcher
+            .connect_instance(&i, user_ids())
+            .await
+            .unwrap_err();
+        assert_eq!(e, sallyd::sandbox::ConnectError::NotSocket("fifo"));
+        reached_once_it_listens(&x, &i).await;
         x.launcher.stop_role(i).await.unwrap();
     });
 }

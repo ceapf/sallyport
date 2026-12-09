@@ -104,10 +104,15 @@ fn a_regular_file_and_a_fifo_are_refused() {
     }
 }
 
+/// RT-INF-06 (c), as a unit test: nothing outside the instance can make a socket in its tmpfs
+/// under an id other than the engine's (the engine's id is the user's own, keep-id), so the
+/// owner check is shown on a socket the test made, against another expected id. Control:
+/// in-test, the same socket against its owner's id passes.
 #[test]
-fn a_socket_owned_by_another_id_is_refused() {
+fn rt_inf_06_a_socket_owned_by_another_id_is_refused() {
     let d = scratch("connect", "owner");
     let _l = UnixListener::bind(d.join("infer.sock")).unwrap();
+    assert!(check(&dir_fd(&d), "infer.sock", me()).is_ok(), "control");
     let other = Ids {
         uid: me().uid.wrapping_add(1),
         gid: me().gid,
@@ -122,8 +127,11 @@ fn a_socket_owned_by_another_id_is_refused() {
     );
 }
 
+/// RT-INF-06 (d): the two-step interface. The name is swapped to another listener between the
+/// check and the connect; the connect reaches the checked socket. Control: in-test, a fresh
+/// check of the name reaches the swapped-in listener.
 #[test]
-fn the_connect_reaches_the_checked_object_when_the_name_is_swapped_after_the_check() {
+fn rt_inf_06_a_name_swapped_after_the_check_does_not_move_the_connect() {
     let d = scratch("connect", "swap");
     let name = d.join("infer.sock");
     let checked_one = answering(&name, b'c');
