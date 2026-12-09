@@ -386,8 +386,8 @@ and the claims are held until `sallyd` exits.
    they are admitted: at most 64 (`MAX_LIVE_SESSIONS`), counted in the same step that reserves
    the overlap claims and descriptors, before either is checked. The 65th is refused
    `session-limit` before anything is created (stop a session to launch another). A live
-   session has at most two lines (a container is listed as its probe until the probe is removed,
-   before its real `create`); counting four of the longest length per live session (twice, as
+   session has at most two lines, three with an inference instance (a container is listed as its
+   probe until the probe is removed, before its real `create`); counting four of the longest length per live session (twice, as
    margin), 64 sessions list about 46 KiB, which leaves at least 16 KiB for lines no session
    accounts for: inference instances and their probes, which are listed and swept but not
    counted (#134), and leftovers of

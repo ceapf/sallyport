@@ -1010,29 +1010,58 @@ fn rt_ag_08b_a_late_orphan_is_swept_while_a_live_session_and_foreign_containers_
     });
 }
 
+/// A live model session for the sweep tests: a workspace launched as `model`, and an inference
+/// instance under the same session id (`<scope>-model`). Setup only.
+async fn model_session(x: &Lx) -> (Running, sallyd::sandbox::RoleRunning) {
+    let ws = x.launch(&x.f.load(""), "model").await.unwrap();
+    let instance = x
+        .launcher
+        .launch_inference(x.inference(x.model(), "model"))
+        .await
+        .unwrap();
+    (ws, instance)
+}
+
+/// The periodic sweep of the fixture's scope, every 500 ms.
+fn sweep_every_half_second(x: &Lx) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(sallyd::daemon::sweep::every(
+        x.launcher.clone(),
+        x.scope.clone(),
+        Duration::from_millis(500),
+        sallyd::oplog::Oplog::new(std::io::sink()),
+    ))
+}
+
+/// Each `sandbox.orphan_removed` so far: `(container, sweep, id)`.
+fn orphan_entries(x: &Lx) -> Vec<(String, String, String)> {
+    let s = |a: &serde_json::Value, k: &str| a[k].as_str().unwrap_or_default().to_owned();
+    x.events
+        .all()
+        .iter()
+        .filter(|(e, _)| e == "sandbox.orphan_removed")
+        .map(|(_, a)| (s(a, "container"), s(a, "sweep"), s(a, "id")))
+        .collect()
+}
+
+/// A full container ID: 64 hex digits.
+fn is_full_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// RT-AG-08b, an inference instance's container: a live model session (its workspace and its
 /// inference instance under the session's id) and a labelled `sp-infer-<scope>-x` made out of
 /// band. Over the periodic sweeps the session's instance runs on with no orphan entry, and the
-/// other is removed after its entry. Controls, in the same sweeps: the live instance (`is_live`)
-/// and an unlabelled `sp-infer-` container (the label match) are never taken.
+/// other is removed after its entry (`sweep: periodic`, by its full ID). Controls, in the same
+/// sweeps: the live instance (`is_live`) and an unlabelled `sp-infer-` container (the label
+/// match) are never taken.
 #[test]
 fn rt_ag_08b_a_late_instance_orphan_is_swept_while_a_live_model_sessions_instance_runs() {
     rt().block_on(async {
         let x = Lx::new();
-        let ws = x.launch(&x.f.load(""), "model").await.unwrap();
-        let instance = x
-            .launcher
-            .launch_inference(x.inference(x.model(), "model"))
-            .await
-            .unwrap();
+        let (ws, instance) = model_session(&x).await;
         let unlabelled = format!("sp-infer-{}-f0reign", x.scope);
         create_out_of_band(&unlabelled, None);
-        let sweeping = tokio::spawn(sallyd::daemon::sweep::every(
-            x.launcher.clone(),
-            x.scope.clone(),
-            Duration::from_millis(500),
-            sallyd::oplog::Oplog::new(std::io::sink()),
-        ));
+        let sweeping = sweep_every_half_second(&x);
         let orphan = format!("sp-infer-{}-x", x.scope);
         create_out_of_band(&orphan, Some(x.installation.as_str()));
         let end = std::time::Instant::now() + Duration::from_secs(30);
@@ -1055,14 +1084,12 @@ fn rt_ag_08b_a_late_instance_orphan_is_swept_while_a_live_model_sessions_instanc
             "a container without the label was swept"
         );
         assert!(podman(&["rm", &unlabelled]).status.success());
-        let removed: Vec<String> = x
-            .events
-            .all()
-            .iter()
-            .filter(|(e, _)| e == "sandbox.orphan_removed")
-            .map(|(_, a)| a["container"].as_str().unwrap_or_default().to_owned())
-            .collect();
-        assert_eq!(removed, [orphan], "one entry, the orphan's");
+        let entries = orphan_entries(&x);
+        let [(container, sweep, id)] = entries.as_slice() else {
+            panic!("one entry, the orphan's: {entries:?}");
+        };
+        assert_eq!((container, sweep.as_str()), (&orphan, "periodic"));
+        assert!(is_full_id(id), "{id}");
         x.launcher.stop_role(instance).await.unwrap();
         x.stop(ws).await;
     });
@@ -1071,26 +1098,19 @@ fn rt_ag_08b_a_late_instance_orphan_is_swept_while_a_live_model_sessions_instanc
 /// RT-AG-08b, an inference instance's mount-link probe: as the test above, with a labelled
 /// `sp-probe-infer-<scope>-x` made out of band beside a live model session. Over the periodic
 /// sweeps the session's instance runs on with no orphan entry, and the probe is removed after
-/// its entry. Controls, in the same sweeps: the live instance and an unlabelled
-/// `sp-probe-infer-` container are never taken.
+/// its entry (`sweep: periodic`, by its full ID). Controls, in the same sweeps: the live
+/// instance, a labelled `sp-probe-infer-<scope>-model` (a probe of the live session's id, the
+/// same kind as the subject) and an unlabelled `sp-probe-infer-` container are never taken.
 #[test]
 fn rt_ag_08b_a_late_instance_probe_orphan_is_swept_while_a_live_model_sessions_instance_runs() {
     rt().block_on(async {
         let x = Lx::new();
-        let ws = x.launch(&x.f.load(""), "model").await.unwrap();
-        let instance = x
-            .launcher
-            .launch_inference(x.inference(x.model(), "model"))
-            .await
-            .unwrap();
+        let (ws, instance) = model_session(&x).await;
         let unlabelled = format!("sp-probe-infer-{}-f0reign", x.scope);
         create_out_of_band(&unlabelled, None);
-        let sweeping = tokio::spawn(sallyd::daemon::sweep::every(
-            x.launcher.clone(),
-            x.scope.clone(),
-            Duration::from_millis(500),
-            sallyd::oplog::Oplog::new(std::io::sink()),
-        ));
+        let live_probe = format!("sp-probe-infer-{}-model", x.scope);
+        create_out_of_band(&live_probe, Some(x.installation.as_str()));
+        let sweeping = sweep_every_half_second(&x);
         let orphan = format!("sp-probe-infer-{}-x", x.scope);
         create_out_of_band(&orphan, Some(x.installation.as_str()));
         let end = std::time::Instant::now() + Duration::from_secs(30);
@@ -1111,15 +1131,16 @@ fn rt_ag_08b_a_late_instance_probe_orphan_is_swept_while_a_live_model_sessions_i
             exists(&unlabelled),
             "a container without the label was swept"
         );
-        assert!(podman(&["rm", &unlabelled]).status.success());
-        let removed: Vec<String> = x
-            .events
-            .all()
-            .iter()
-            .filter(|(e, _)| e == "sandbox.orphan_removed")
-            .map(|(_, a)| a["container"].as_str().unwrap_or_default().to_owned())
-            .collect();
-        assert_eq!(removed, [orphan], "one entry, the probe's");
+        assert!(exists(&live_probe), "the live session's probe was swept");
+        for name in [&unlabelled, &live_probe] {
+            assert!(podman(&["rm", name]).status.success());
+        }
+        let entries = orphan_entries(&x);
+        let [(container, sweep, id)] = entries.as_slice() else {
+            panic!("one entry, the probe's: {entries:?}");
+        };
+        assert_eq!((container, sweep.as_str()), (&orphan, "periodic"));
+        assert!(is_full_id(id), "{id}");
         x.launcher.stop_role(instance).await.unwrap();
         x.stop(ws).await;
     });

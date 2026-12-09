@@ -44,9 +44,11 @@ impl Sweep {
 }
 
 impl Launcher {
-    /// Removes this installation's session containers that no live session of this launcher
-    /// owns (`sp-ws-<scope>[-…]`, `sp-h-<scope>[-…]`, labelled with this installation's id:
-    /// [`crate::sandbox::orphans`]), so the overlap rule starts from what is
+    /// Removes this installation's session containers and probes that no live session of this
+    /// launcher owns (`sp-ws-`, `sp-h-`, `sp-infer-` and their `sp-probe-` forms, each
+    /// `<scope>[-…]`, labelled with this installation's id: [`crate::sandbox::orphans`]; an
+    /// inference launch does not yet hold its session's id live, TODO(#134)), so the overlap
+    /// rule starts from what is
     /// really running. A container without that label (another daemon's, a test run's) is never
     /// removed. `sallyd` (`daemon::serve`) calls it with an empty scope while it holds the
     /// single-instance lock (the `flock` on its runtime directory, `daemon::startup`) and before

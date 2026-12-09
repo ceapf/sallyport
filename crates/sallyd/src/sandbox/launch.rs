@@ -524,8 +524,8 @@ impl Launcher {
 
     /// A handle of `role`'s container of `id` was dropped with no stop to come: no runtime to
     /// spawn one on, or the launcher's own stop cut short (a runtime shutting down). One oplog
-    /// error line, [`parts::left_line`] (the next start's sweep for a session's container, by
-    /// hand for an instance's); while the container `may_exist`, the id stays among the
+    /// error line, [`parts::left_line`] (the next start's sweep, for every role's container);
+    /// while the container `may_exist`, the id stays among the
     /// unconfirmed containers.
     fn left_running(&self, role: Role, id: &str, container: &str, may_exist: bool) {
         let fields = [
