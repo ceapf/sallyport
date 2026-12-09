@@ -1048,7 +1048,10 @@ the request has its entry, so anything it answers by itself is dropped and recor
 `http-error`.
 
 **The body** (≤ 4 MiB; a larger `Content-Length` is `413` before a byte is read; within 30 s,
-else `408`). Strict nested allowlist, duplicate keys refused:
+else `408`). Bounds first, on the raw bytes: the size, a depth of 64, and at most 65 536 nodes
+(commas, `[` and `{` outside strings; about one per value), else `400 too-many` before any tree
+is built, so the parsed tree stays within a few times the body's size, opaque `parameters`
+included. Strict nested allowlist, duplicate keys refused:
 
 - Top level: `model` (ignored and dropped: the backend never sees it), `messages`, `tools`,
   `tool_choice`, `parallel_tool_calls`, `temperature`, `top_p`, `max_tokens` /

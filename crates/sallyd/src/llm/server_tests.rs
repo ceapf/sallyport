@@ -287,13 +287,21 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
         "control: backend calls"
     );
     let base = sink.rows().len();
-    // 100k tokens, about 1.2 MB: under the body cap, so it is refused for the member itself.
-    let bias: serde_json::Map<String, Value> =
-        (0..100_000).map(|t| (t.to_string(), json!(100))).collect();
+    // 100k tokens, about 1.2 MB: under the body cap, but over the node limit, so it is refused
+    // from its raw bytes before a tree is built. 1k tokens are under both, so they are refused
+    // for the member itself.
+    let bias = |n: u32| -> serde_json::Map<String, Value> {
+        (0..n).map(|t| (t.to_string(), json!(100))).collect()
+    };
     for (case, extra, code) in [
         (
             "logit_bias 100k",
-            json!({"logit_bias": bias}),
+            json!({"logit_bias": bias(100_000)}),
+            "too-many",
+        ),
+        (
+            "logit_bias 1k",
+            json!({"logit_bias": bias(1_000)}),
             "unknown-field",
         ),
         ("logprobs", json!({"logprobs": true}), "unknown-field"),
@@ -325,27 +333,29 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
     assert_eq!(status(&r), 413);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     let after: Vec<_> = sink.rows().into_iter().skip(base).collect();
-    let rows: Vec<(&str, &Value)> = after
+    let rows: Vec<(&str, &Value, &Value)> = after
         .iter()
         .filter(|r| r.event == "llm.deny")
         .map(|r| {
             (
                 r.args["reason"].as_str().unwrap_or_default(),
                 &r.args["status"],
+                &r.args["field"],
             )
         })
         .collect();
     assert_eq!(
         rows,
         [
-            ("unknown-field", &json!(400)),
-            ("unknown-field", &json!(400)),
-            ("token-limit", &json!(400)),
-            ("token-limit", &json!(400)),
-            ("n-must-be-1", &json!(400)),
-            ("body-too-large", &json!(413)),
+            ("too-many", &json!(400), &json!("")),
+            ("unknown-field", &json!(400), &json!("logit_bias")),
+            ("unknown-field", &json!(400), &json!("logprobs")),
+            ("token-limit", &json!(400), &json!("max_tokens")),
+            ("token-limit", &json!(400), &json!("max_tokens")),
+            ("n-must-be-1", &json!(400), &json!("n")),
+            ("body-too-large", &json!(413), &Value::Null),
         ],
-        "one llm.deny row per refusal, in order"
+        "one llm.deny row per refusal, in order, naming its field"
     );
     let r = exchange(
         &llm,

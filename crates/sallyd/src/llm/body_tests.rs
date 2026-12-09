@@ -612,6 +612,44 @@ fn the_size_limit_is_checked_first() {
     assert!(check(&exact, CONTEXT).is_ok());
 }
 
+/// A body whose one tool's `parameters` holds an array of `n` single-digit numbers, padded with
+/// spaces to `len` bytes when `len` is given.
+fn numbers(n: usize, len: Option<usize>) -> Vec<u8> {
+    let head = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"a":["#;
+    let mut b = head.to_vec();
+    for i in 0..n {
+        b.extend_from_slice(if i == 0 { b"1" } else { b",1" });
+    }
+    b.extend_from_slice(b"]}}}]}");
+    if let Some(len) = len {
+        b.resize(len, b' ');
+    }
+    b
+}
+
+/// The node limit is counted on the raw bytes, before any tree is built (a tree costs many times
+/// its bytes): a body at the size limit made of the shortest elements, all inside an opaque
+/// `parameters`, is refused `too-many`. Control: the same shape with a few numbers passes, and so
+/// does one at exactly the limit; brackets, commas and colons inside strings count nothing.
+#[test]
+fn the_node_limit_is_checked_on_the_raw_bytes() {
+    let n = (MAX_BODY - 200) / 2;
+    let full = numbers(n, Some(MAX_BODY));
+    assert_eq!(full.len(), MAX_BODY);
+    let e = check(&full, CONTEXT).unwrap_err();
+    assert_eq!((e.reason, e.field.as_str()), (Reason::TooMany, ""));
+    assert!(check(&numbers(10, None), CONTEXT).is_ok());
+    // Nodes counted for `numbers(k)`: the separators and the containers outside strings.
+    let fixed = count_nodes(&numbers(1, None));
+    let at = numbers(MAX_NODES + 1 - fixed, None);
+    assert_eq!(count_nodes(&at), MAX_NODES);
+    assert!(check(&at, CONTEXT).is_ok());
+    let over = numbers(MAX_NODES + 2 - fixed, None);
+    assert_eq!(check(&over, CONTEXT).unwrap_err().reason, Reason::TooMany);
+    let quoted = br#"{"messages":[{"role":"user","content":"[{,:,}]\",[{"}]}"#;
+    assert_eq!(count_nodes(quoted), 4);
+}
+
 #[test]
 fn nesting_is_bounded() {
     let deep = |n: usize| {
