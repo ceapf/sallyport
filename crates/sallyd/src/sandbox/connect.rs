@@ -28,7 +28,7 @@ pub enum ConnectError {
     Gone,
     /// The name could not be opened or read beneath the root (a link, a component outside it,
     /// absent), or the root itself could not be opened for a reason other than its end.
-    #[error("the instance's infer.sock could not be opened or read beneath its root: {0}")]
+    #[error("the instance's root, or infer.sock beneath it, could not be opened or read: {0}")]
     Open(Errno),
     /// The object is not a socket.
     #[error("the object at the socket's name is a {0}, not a socket")]
@@ -137,7 +137,9 @@ fn kind(t: FileType) -> &'static str {
 /// Connects to the checked socket through its handle, and checks the peer. The socket is
 /// non-blocking from the start, so a listener that never accepts is refused at once rather than
 /// holding the caller: an `AF_UNIX` connect waits while the listener's queue is full. The
-/// stream answered stays non-blocking.
+/// stream answered stays non-blocking and close-on-exec. This bounds the connect only: an engine
+/// that is connected and never answers is the caller's to bound (a deadline on every read and
+/// write).
 ///
 /// # Errors
 /// [`ConnectError`]: `Busy`, `Connect` or `Peer`.

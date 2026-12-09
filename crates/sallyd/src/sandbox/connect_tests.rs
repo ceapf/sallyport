@@ -202,7 +202,13 @@ fn rt_inf_06_a_listener_whose_queue_is_full_is_refused_at_once() {
     let ok = d.join("ok.sock");
     let t = answering(&ok, b'2');
     let checked = check(&dir_fd(&d), "ok.sock", me()).unwrap();
-    assert_eq!(first_byte(connect(&checked).unwrap()), b'2');
+    let s = connect(&checked).unwrap();
+    let fd_flags = rustix::io::fcntl_getfd(&s).unwrap();
+    assert!(
+        fd_flags.contains(rustix::io::FdFlags::CLOEXEC),
+        "{fd_flags:?}"
+    );
+    assert_eq!(first_byte(s), b'2');
     t.join().unwrap();
 }
 
