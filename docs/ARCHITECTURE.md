@@ -1048,7 +1048,15 @@ the request has its entry, so anything it answers by itself is dropped and recor
 `http-error`.
 
 **The body** (≤ 4 MiB; a larger `Content-Length` is `413` before a byte is read; within 30 s,
-else `408`). Strict nested allowlist, duplicate keys refused:
+else `408`). Bounds first, on the raw bytes: the size, a depth of 64, at most 65 536 nodes
+(commas, `[` and `{` outside strings; about one per value) and at most 8 192 objects (`{`
+outside strings; an object costs far more than its node), else `400 too-many` before any tree
+is built. The parsed tree, opaque `parameters` included, then stays within 5 × 4 MiB whatever
+the body's shape (measured at most about 17 MiB, for objects of about a thousand short keys
+each: `crates/sallyd/tests/llm_body_peak.rs`). A chat of 1 024 messages and 128 tools with
+ordinary schemas uses well under both counts; parallel tool calls on most messages, or very large
+tool schemas on all 128 tools, can reach the object count (#449). Strict nested allowlist,
+duplicate keys refused:
 
 - Top level: `model` (ignored and dropped: the backend never sees it), `messages`, `tools`,
   `tool_choice`, `parallel_tool_calls`, `temperature`, `top_p`, `max_tokens` /
@@ -1065,7 +1073,9 @@ else `408`). Strict nested allowlist, duplicate keys refused:
 Refusals are answered `{"error": {"message", "type", "param", "code"}}` (OpenAI's shape) after
 their `llm.deny` entry. **Bounds per session:** 4 connections; 5 requests read per second with a
 burst of 10 (backpressure, as on `agent.sock`); a streamed reply is cut at 16 MiB (no
-`[DONE]`; `llm.response` says `cut: true`); a write stalled for 10 s fails the connection.
+`[DONE]`; `llm.response` says `cut: true`), and a whole reply over 16 MiB is not sent (`502
+backend-error`; `llm.response` says `reason: over-cap`, its serialization stopped at the cap);
+a write stalled for 10 s fails the connection.
 A client that shuts its write side after its request is still answered (hyper's `half_close`
 on; the shim passes half-close on). The cost: a peer that disconnects during a whole
 (non-streamed) completion is noticed only at the first write, so the backend runs on with

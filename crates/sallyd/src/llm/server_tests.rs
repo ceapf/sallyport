@@ -16,6 +16,21 @@ struct Fake {
     calls: AtomicUsize,
     seen: Mutex<Vec<Chat>>,
     fail: bool,
+    /// When not 0, a whole answer whose serialization is exactly this many bytes.
+    whole_bytes: usize,
+}
+
+/// A chat completion whose serialization is `bytes` long (its content padded).
+fn whole_of(bytes: usize) -> Value {
+    let with = |content: String| {
+        json!({"object": "chat.completion", "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+        ]})
+    };
+    let base = serde_json::to_vec(&with(String::new())).unwrap().len();
+    let v = with("x".repeat(bytes - base));
+    assert_eq!(serde_json::to_vec(&v).unwrap().len(), bytes);
+    v
 }
 
 impl Backend for Arc<Fake> {
@@ -25,6 +40,9 @@ impl Backend for Arc<Fake> {
         self.seen.lock().unwrap().push(chat);
         if self.fail {
             return Err(BackendError);
+        }
+        if !stream && self.whole_bytes > 0 {
+            return Ok(Reply::Whole(whole_of(self.whole_bytes)));
         }
         if !stream {
             return Ok(Reply::Whole(
@@ -269,13 +287,21 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
         "control: backend calls"
     );
     let base = sink.rows().len();
-    // 100k tokens, about 1.2 MB: under the body cap, so it is refused for the member itself.
-    let bias: serde_json::Map<String, Value> =
-        (0..100_000).map(|t| (t.to_string(), json!(100))).collect();
+    // 100k tokens, about 1.2 MB: under the body cap, but over the node limit, so it is refused
+    // from its raw bytes before a tree is built. 1k tokens are under both, so they are refused
+    // for the member itself.
+    let bias = |n: u32| -> serde_json::Map<String, Value> {
+        (0..n).map(|t| (t.to_string(), json!(100))).collect()
+    };
     for (case, extra, code) in [
         (
             "logit_bias 100k",
-            json!({"logit_bias": bias}),
+            json!({"logit_bias": bias(100_000)}),
+            "too-many",
+        ),
+        (
+            "logit_bias 1k",
+            json!({"logit_bias": bias(1_000)}),
             "unknown-field",
         ),
         ("logprobs", json!({"logprobs": true}), "unknown-field"),
@@ -307,27 +333,29 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
     assert_eq!(status(&r), 413);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     let after: Vec<_> = sink.rows().into_iter().skip(base).collect();
-    let rows: Vec<(&str, &Value)> = after
+    let rows: Vec<(&str, &Value, &Value)> = after
         .iter()
         .filter(|r| r.event == "llm.deny")
         .map(|r| {
             (
                 r.args["reason"].as_str().unwrap_or_default(),
                 &r.args["status"],
+                &r.args["field"],
             )
         })
         .collect();
     assert_eq!(
         rows,
         [
-            ("unknown-field", &json!(400)),
-            ("unknown-field", &json!(400)),
-            ("token-limit", &json!(400)),
-            ("token-limit", &json!(400)),
-            ("n-must-be-1", &json!(400)),
-            ("body-too-large", &json!(413)),
+            ("too-many", &json!(400), &json!("")),
+            ("unknown-field", &json!(400), &json!("logit_bias")),
+            ("unknown-field", &json!(400), &json!("logprobs")),
+            ("token-limit", &json!(400), &json!("max_tokens")),
+            ("token-limit", &json!(400), &json!("max_tokens")),
+            ("n-must-be-1", &json!(400), &json!("n")),
+            ("body-too-large", &json!(413), &Value::Null),
         ],
-        "one llm.deny row per refusal, in order"
+        "one llm.deny row per refusal, in order, naming its field"
     );
     let r = exchange(
         &llm,
@@ -805,6 +833,48 @@ async fn a_request_hyper_reads_differently_is_closed_unanswered_and_recorded() {
     assert!(!sink.events().contains(&"llm.request".to_owned()));
 }
 
+/// Hands `replay` to hyper as the bytes of a request whose checked head is `GET /v1/models`, the
+/// client's write side kept open; answers what the client read.
+async fn through_hyper(llm: &Arc<Llm<Arc<Fake>>>, replay: &[u8]) -> Vec<u8> {
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    let checked_head = checked("GET", "/v1/models", None);
+    let task = tokio::spawn(Arc::clone(llm).hand_to_hyper(
+        server,
+        replay.to_vec(),
+        Route::Models,
+        checked_head,
+    ));
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut out))
+        .await
+        .expect("the connection stayed open")
+        .unwrap();
+    task.await.unwrap();
+    out
+}
+
+/// RT-INF-07: hyper's writes stay gated until the request has its entry. A replay hyper refuses
+/// and answers by itself (a malformed head, its own 400) reaches the peer as nothing, and is
+/// recorded as exactly one `llm.deny` `http-error`; the backend is never called. Control (first):
+/// a plain request handed over the same way is served, its entry written before the reply. That
+/// hyper does write its own 400 for this head, which the gate must drop, is pinned outside the
+/// test by `hyper_answers_a_malformed_head_without_calling_the_service` (`probe_tests.rs`).
+#[tokio::test]
+async fn rt_inf_07_a_request_hyper_answers_by_itself_is_closed_unanswered_and_recorded() {
+    let (llm, fake, sink) = setup();
+    let served = through_hyper(&llm, b"GET /v1/models HTTP/1.1\r\n\r\n").await;
+    let served = String::from_utf8_lossy(&served).into_owned();
+    assert_eq!(status(&served), 200, "control: {served}");
+    assert_eq!(sink.events(), ["llm.request"]);
+    assert!(denies(&sink).is_empty());
+
+    let out = through_hyper(&llm, b"GARBAGE\r\n\r\n").await;
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(denies(&sink), [("http-error".to_owned(), Value::Null)]);
+    assert_eq!(sink.events(), ["llm.request", "llm.deny"]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn the_reply_cap_is_16_mib_and_a_close_names_itself() {
     assert_eq!(MAX_RESPONSE, 16_777_216);
@@ -899,6 +969,34 @@ async fn a_stream_of_exactly_the_cap_in_two_chunks_is_whole() {
         (json!(false), json!(MAX_RESPONSE))
     );
     assert_eq!(out.len(), 3);
+}
+
+/// A whole (non-streamed) reply is held to the same cap as a stream: one byte over is not sent;
+/// the peer gets `502 backend-error` and `llm.response` says the reply was over the cap.
+/// Control: a reply of exactly the cap is answered 200, whole.
+#[tokio::test]
+async fn a_whole_reply_one_byte_over_the_cap_is_not_sent() {
+    let (llm, _, sink) = setup_with(Fake {
+        whole_bytes: MAX_RESPONSE,
+        ..Fake::default()
+    });
+    let r = exchange(&llm, &post(&chat(json!({})))).await;
+    assert_eq!(status(&r), 200);
+    assert_eq!(sink.last("llm.response")["bytes"], json!(MAX_RESPONSE));
+    assert_eq!(body(&r)["choices"][0]["finish_reason"], json!("stop"));
+
+    let (llm, _, sink) = setup_with(Fake {
+        whole_bytes: MAX_RESPONSE + 1,
+        ..Fake::default()
+    });
+    let r = exchange(&llm, &post(&chat(json!({})))).await;
+    assert_eq!(status(&r), 502);
+    assert!(r.len() < 4096, "{} bytes sent", r.len());
+    assert_eq!(body(&r)["error"]["code"], json!("backend-error"));
+    assert_eq!(
+        sink.last("llm.response"),
+        json!({"status": 502, "reason": "over-cap", "cap": MAX_RESPONSE})
+    );
 }
 
 #[tokio::test]

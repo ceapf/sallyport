@@ -37,6 +37,8 @@ use libfuzzer_sys::fuzz_target;
 use sally_core::model::detect;
 use sally_core::model::gguf::{self, GgufHeader, MAX_KV, MAX_RETAINED_TEXT_BYTES, MAX_TENSORS};
 
+mod oracle;
+
 /// Longest refusal message: the fixed text plus one quoted key or name, escaped and capped.
 const MAX_MESSAGE: usize = 256;
 
@@ -167,10 +169,15 @@ fn check(data: &[u8], file_len: u64) {
 fuzz_target!(|data: &[u8]| {
     // The name step reads no bytes and must take any name.
     if detect::by_name(OsStr::from_bytes(data)).is_ok() {
-        assert!(!data.contains(&b'/') && !data.contains(&0), "a path or NUL passed by_name");
+        assert!(oracle::model_name_allowed(data), "a name off the allowlist passed by_name");
     }
+    // The magic step accepts exactly the inputs that start with the magic.
     if let Ok(candidate) = detect::by_name(OsStr::new("model.gguf")) {
-        let _ = candidate.check_magic(data);
+        assert_eq!(
+            candidate.check_magic(data).is_ok(),
+            oracle::gguf_magic(data),
+            "the magic step disagrees with the magic"
+        );
     }
 
     let len = data.len() as u64;
