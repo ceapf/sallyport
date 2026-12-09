@@ -1,9 +1,10 @@
 //! An inference instance's engine end (#132): its cgroup observer records memory and pids
 //! events as they change, and its end is one `infer.unload` entry with a reason from the closed
 //! list, written once. A stop writes `stopped` before `sandbox.stop`; an engine that ends on its
-//! own is `oom`, `exited`, or `killed` when its counters could not be read before its cgroup
-//! went (`unload.rs` holds the rule and its unit tests; PROBE_NOTES how often the read is in
-//! time). The stand-in engines are test images whose `llama-server` ends by itself.
+//! own is `oom` when a reading before its cgroup went counted a memory kill, else `exited` when
+//! read after its end, else `killed` (`unload.rs` holds the rule and its unit tests; PROBE_NOTES
+//! how often the read is in time). The stand-in engines are test images whose `llama-server`
+//! ends by itself.
 //!
 //! The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -66,8 +67,8 @@ fn request(x: &Lx, tag: &str, image: ImageRef, memory: Option<u64>) -> Inference
     req
 }
 
-/// A stop writes `infer.unload` `stopped`, naming the instance, before `sandbox.stop`, and only
-/// once: the observer, woken by the removal, finds it written.
+/// A stop of a running engine writes `infer.unload` `stopped`, naming the instance, before
+/// `sandbox.stop`, and nothing else.
 #[test]
 fn a_stop_writes_one_unload_stopped_before_sandbox_stop() {
     rt().block_on(async {
@@ -80,8 +81,6 @@ fn a_stop_writes_one_unload_stopped_before_sandbox_stop() {
         let id = i.id().to_owned();
         let from = x.events.all().len();
         x.launcher.stop_role(i).await.unwrap();
-        // Time for the observer to see the end the removal made.
-        tokio::time::sleep(Duration::from_secs(2)).await;
         let after: Vec<(String, Value)> = x.events.all().into_iter().skip(from).collect();
         let events: Vec<&str> = after.iter().map(|(e, _)| e.as_str()).collect();
         assert_eq!(events, [UNLOAD_EVENT, "sandbox.stop"], "{after:?}");
@@ -92,8 +91,8 @@ fn a_stop_writes_one_unload_stopped_before_sandbox_stop() {
     });
 }
 
-/// An engine killed at its memory limit ends `oom` when its counters were read before its
-/// cgroup went, else `killed`, and nothing else; an `oom` end follows the observer's
+/// An engine killed at its memory limit ends `oom` when a reading before its cgroup went
+/// counted the kill, else `killed`, and nothing else; an `oom` end follows the observer's
 /// `session.resource_limit` `oom-kill` entry (role `inference`, the instance named). The stop
 /// that follows writes no second end. Prints the reason: PROBE_NOTES counts it over runs.
 #[test]
@@ -128,8 +127,8 @@ fn an_engine_killed_at_its_memory_limit_ends_once_oom_or_killed() {
     });
 }
 
-/// An engine that exits by itself ends `exited` when its counters were read before its cgroup
-/// went, else `killed`, once; never `oom`, never `stopped`.
+/// An engine that exits by itself ends `exited` when its counters were read after its end,
+/// before its cgroup went, else `killed`, once; never `oom`, never `stopped`.
 #[test]
 fn an_engine_that_exits_by_itself_ends_once_exited_or_killed() {
     rt().block_on(async {

@@ -21,36 +21,74 @@ fn the_seven_reasons_have_their_names() {
     assert_eq!(UNLOAD_EVENT, "infer.unload");
 }
 
+/// A memory kill counted after launch.
+const KILLED_ONCE: [(Resource, u64); 2] = [(Resource::Pids, 3), (Resource::Memory, 2)];
+
 #[test]
 fn an_end_whose_counters_were_not_read_is_killed() {
-    assert_eq!(ended(&LAUNCHED, None), UnloadReason::Killed);
+    assert_eq!(ended(&LAUNCHED, &LAUNCHED, None), UnloadReason::Killed);
+}
+
+#[test]
+fn an_unread_end_after_a_counted_memory_kill_is_oom() {
+    assert_eq!(ended(&LAUNCHED, &KILLED_ONCE, None), UnloadReason::Oom);
 }
 
 #[test]
 fn an_end_with_more_oom_kills_than_at_launch_is_oom() {
-    let after = [(Resource::Pids, 3), (Resource::Memory, 2)];
-    assert_eq!(ended(&LAUNCHED, Some(&after)), UnloadReason::Oom);
+    assert_eq!(
+        ended(&LAUNCHED, &LAUNCHED, Some(&KILLED_ONCE)),
+        UnloadReason::Oom
+    );
+}
+
+#[test]
+fn an_end_read_after_a_counted_memory_kill_is_oom() {
+    assert_eq!(
+        ended(&LAUNCHED, &KILLED_ONCE, Some(&KILLED_ONCE)),
+        UnloadReason::Oom
+    );
 }
 
 #[test]
 fn an_end_with_the_launchs_oom_kills_is_exited() {
-    assert_eq!(ended(&LAUNCHED, Some(&LAUNCHED)), UnloadReason::Exited);
+    assert_eq!(
+        ended(&LAUNCHED, &LAUNCHED, Some(&LAUNCHED)),
+        UnloadReason::Exited
+    );
 }
 
 #[test]
 fn refused_forks_alone_do_not_make_an_end_oom() {
-    let after = [(Resource::Pids, 9), (Resource::Memory, 1)];
-    assert_eq!(ended(&LAUNCHED, Some(&after)), UnloadReason::Exited);
+    let forks = [(Resource::Pids, 9), (Resource::Memory, 1)];
+    assert_eq!(ended(&LAUNCHED, &forks, None), UnloadReason::Killed);
+    assert_eq!(ended(&LAUNCHED, &forks, Some(&forks)), UnloadReason::Exited);
 }
 
 #[test]
-fn a_stop_that_reads_the_counters_offers_stop() {
-    assert_eq!(at_stop(&LAUNCHED, false), Offer::Stop);
+fn a_stop_of_a_running_engine_offers_stop_whatever_was_counted() {
+    assert_eq!(
+        at_stop(&LAUNCHED, &KILLED_ONCE, Some(&KILLED_ONCE), false),
+        Offer::Stop
+    );
+    // A failed reading of a running engine (not a gone cgroup) is still a stop.
+    assert_eq!(at_stop(&LAUNCHED, &LAUNCHED, None, false), Offer::Stop);
 }
 
 #[test]
-fn a_stop_that_finds_the_cgroup_gone_offers_an_unread_end() {
-    assert_eq!(at_stop(&LAUNCHED, true), Offer::Ended(UnloadReason::Killed));
+fn a_stop_after_the_engine_ended_offers_that_end() {
+    assert_eq!(
+        at_stop(&LAUNCHED, &LAUNCHED, None, true),
+        Offer::Ended(UnloadReason::Killed)
+    );
+    assert_eq!(
+        at_stop(&LAUNCHED, &LAUNCHED, Some(&LAUNCHED), true),
+        Offer::Ended(UnloadReason::Exited)
+    );
+    assert_eq!(
+        at_stop(&LAUNCHED, &LAUNCHED, Some(&KILLED_ONCE), true),
+        Offer::Ended(UnloadReason::Oom)
+    );
 }
 
 #[test]

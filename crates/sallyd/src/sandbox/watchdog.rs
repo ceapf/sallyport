@@ -213,6 +213,11 @@ impl Observed {
         &self.launched
     }
 
+    /// The counts last read and audited.
+    pub(super) async fn seen(&self) -> Vec<(Resource, u64)> {
+        self.last.lock().await.clone()
+    }
+
     /// Reads the counters, off the runtime and bounded by [`EVENTS_TIMEOUT`], audits
     /// `session.resource_limit` (`entry` of the resource and its new count) for each one that
     /// grew, and returns the reading. Observe only: nothing is killed. An entry that cannot be

@@ -15,17 +15,20 @@ pub const UNLOAD_EVENT: &str = "infer.unload";
 pub enum UnloadReason {
     /// A stop ended it.
     Stopped,
-    /// It ended on its own, with no memory kill counted.
+    /// It ended on its own, read after its end, with no memory kill counted in its life.
     Exited,
-    /// It ended on its own after the kernel killed a process of it at its memory limit.
+    /// It ended on its own, and a reading before its cgroup went counted a memory kill in its
+    /// life (the kernel killed a process of it at its memory limit; counted from its launch, so
+    /// an earlier kill followed by a clean exit is `oom` too).
     Oom,
-    /// It ended on its own and its counters could not be read before its cgroup went.
+    /// It ended on its own, its counters could not be read after its end, and no reading
+    /// before counted a memory kill.
     Killed,
-    /// It did not answer in time.
+    /// It did not answer in time. TODO(#447): written by the engine backend.
     Deadline,
-    /// It answered with bytes that are not a reply.
+    /// It answered with bytes that are not a reply. TODO(#447).
     Malformed,
-    /// Its socket could not be reached.
+    /// Its socket could not be reached. TODO(#447).
     Connect,
 }
 
@@ -56,30 +59,40 @@ impl UnloadReason {
     }
 }
 
-/// The reason of an end the observer saw: `after`, the counters read once the engine had
-/// ended, against `launched`, the counters at launch. Not read in time: `killed`.
+/// The reason of an end the observer saw, against `launched`, the counters at launch: `seen`,
+/// the last counts read while the engine ran, and `after`, the counters read once it had
+/// ended, if that read came before the cgroup went. `oom` when either counted a memory kill;
+/// otherwise `exited` when read after the end, `killed` when not.
 pub(super) fn ended(
     launched: &[(Resource, u64)],
+    seen: &[(Resource, u64)],
     after: Option<&[(Resource, u64)]>,
 ) -> UnloadReason {
-    let Some(after) = after else {
-        return UnloadReason::Killed;
+    let oom = |now: &[(Resource, u64)]| {
+        risen(launched, now)
+            .iter()
+            .any(|(r, _)| *r == Resource::Memory)
     };
-    if risen(launched, after)
-        .iter()
-        .any(|(r, _)| *r == Resource::Memory)
-    {
+    if oom(seen) || after.is_some_and(oom) {
         UnloadReason::Oom
-    } else {
+    } else if after.is_some() {
         UnloadReason::Exited
+    } else {
+        UnloadReason::Killed
     }
 }
 
-/// What a stop offers: `Stop`, unless its own reading found the cgroup already gone
-/// (`gone`): then the engine had ended before the stop, unread, and the end is offered.
-pub(super) fn at_stop(launched: &[(Resource, u64)], gone: bool) -> Offer {
-    if gone {
-        Offer::Ended(ended(launched, None))
+/// What a stop offers: `Stop`, unless the engine had already ended (`ended_first`: its init
+/// had ended, or the stop's own reading found the cgroup gone): then that end is offered, as
+/// [`ended`] gives it from the stop's reading `after` and the counts `seen` before.
+pub(super) fn at_stop(
+    launched: &[(Resource, u64)],
+    seen: &[(Resource, u64)],
+    after: Option<&[(Resource, u64)]>,
+    ended_first: bool,
+) -> Offer {
+    if ended_first {
+        Offer::Ended(ended(launched, seen, after))
     } else {
         Offer::Stop
     }
