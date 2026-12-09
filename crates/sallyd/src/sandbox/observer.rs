@@ -5,35 +5,52 @@
 //!
 //! It also writes the engine's end, `infer.unload`, once (`unload.rs`). A pidfd of the
 //! container's init, polled on a blocking thread (tokio's fd registration is `unsafe`), wakes
-//! it the moment the init ends; it then reads the counters at once, and
-//! the reason is `oom` when the memory kill counter is above its launch count, `exited` when
-//! not, and `killed` when the cgroup went before the read (PROBE_NOTES: how often the read is in
-//! time). A stop writes `stopped` first if nothing has: it takes the write-once lock, reads the
-//! counters once more, writes, and only then removes the container, so the observer, woken by
-//! that removal, finds the entry written. TODO(#134): a session's stop writes its instance's
-//! end before `session.stop` once the session owns its instance.
+//! it when the init ends; it then reads the counters at once. The reason is `oom` when that
+//! reading, or the last one before it, counts a memory kill since launch; otherwise `exited`
+//! when the reading came before the cgroup went, `killed` when it did not. Whether it does is a
+//! race with the cgroup's removal (PROBE_NOTES, "An inference instance's end").
+//!
+//! A stop takes the write-once lock, reads the counters once more and writes `stopped` if
+//! nothing was written and the engine was still running (its init had not ended and its cgroup
+//! was there); else the end it finds. It does so before it removes the container. A failed
+//! entry does not hold the removal back: the stop's retry writes it. The observer ends with the
+//! handle. TODO(#134): a session's stop writes its instance's end before `session.stop` once the
+//! session owns its instance.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustix::event::{PollFd, PollFlags};
+use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fd::OwnedFd;
 use rustix::io::Errno;
 use sally_core::manifest::AuditLevel;
 
-use super::cgroup::ReadError;
+use super::cgroup::{ReadError, Resource};
 use super::entries::{instance_limit_entry, unload_entry};
 use super::launch::{LaunchError, Launcher, Subject};
-use super::unload::{Offer, Once, at_stop, ended};
+use super::unload::{Offer, Once, UNLOAD_EVENT, at_stop, ended};
 use super::watchdog::{EVENTS_POLL, Observed};
 use crate::daemon::crash::{CrashReporter, join_text};
 
 /// What an inference launch hands its observer: the cgroup's event files and a pidfd of the
-/// container's init, both opened on the init's pid right after its mount check.
+/// container's init, both opened on the init's pid before its mount check.
 #[derive(Debug)]
 pub(super) struct InstanceWatch {
     pub observed: Observed,
     pub pidfd: OwnedFd,
+}
+
+/// Blocking: a pidfd of `pid`, which becomes readable when that process ends.
+///
+/// # Errors
+/// What failed, named.
+pub(super) fn open_pidfd(pid: u32) -> Result<OwnedFd, String> {
+    let raw = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| format!("pid {pid} is out of range"))?;
+    rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::NONBLOCK)
+        .map_err(|e| format!("cannot open a pidfd of {pid}: {e}"))
 }
 
 struct Shared {
@@ -41,12 +58,14 @@ struct Shared {
     subject: Subject,
     level: AuditLevel,
     observed: Observed,
+    /// The init's pidfd, also held by the waiter's thread.
+    pidfd: Arc<OwnedFd>,
     /// Held across the end's reading and its entry, and across a stop's.
     once: tokio::sync::Mutex<Once>,
 }
 
 impl Shared {
-    async fn observe(&self) -> Result<Vec<(super::cgroup::Resource, u64)>, ReadError> {
+    async fn observe(&self) -> Result<Vec<(Resource, u64)>, ReadError> {
         let subject = &self.subject;
         self.observed
             .observe(
@@ -56,6 +75,19 @@ impl Shared {
                 |resource, count| instance_limit_entry(subject, resource, count),
             )
             .await
+    }
+
+    /// The counters read once more: the reading, or `None` when the read failed (a failure
+    /// other than a gone cgroup is logged); and whether the cgroup was gone.
+    async fn last_read(&self) -> (Option<Vec<(Resource, u64)>>, bool) {
+        match self.observe().await {
+            Ok(now) => (Some(now), false),
+            Err(ReadError::Gone) => (None, true),
+            Err(ReadError::Failed(detail)) => {
+                self.unreadable(&detail);
+                (None, false)
+            }
+        }
     }
 
     /// Writes `infer.unload` for `offer` unless one was written; a failed entry is logged and
@@ -72,24 +104,25 @@ impl Shared {
             Ok(()) => once.written(),
             Err(_) => self
                 .launcher
-                .unaudited(super::unload::UNLOAD_EVENT, self.subject.id().as_str()),
+                .unaudited(UNLOAD_EVENT, self.subject.id().as_str()),
         }
         written
     }
 
     /// The engine ended on its own: with `read`, the counters are read once more first, under
-    /// the write-once lock, so a stop cannot write between that reading and its entry; a
-    /// reading that fails (the cgroup already gone) makes the end `killed`.
+    /// the write-once lock, so a stop cannot write between that reading and its entry.
     async fn end(&self, read: bool) {
         let mut once = self.once.lock().await;
-        let after = if read {
-            self.observe().await.ok()
-        } else {
-            None
-        };
-        let reason = ended(self.observed.launched(), after.as_deref());
+        let after = if read { self.last_read().await.0 } else { None };
+        let seen = self.observed.seen().await;
+        let reason = ended(self.observed.launched(), &seen, after.as_deref());
         // A failed entry is logged by `offer`; a stop writes it later.
         let _ = self.offer(&mut once, Offer::Ended(reason)).await;
+    }
+
+    /// Whether the init has ended (its pidfd is readable), without waiting.
+    fn init_ended(&self) -> bool {
+        has_ended(&self.pidfd)
     }
 
     fn unreadable(&self, detail: &str) {
@@ -115,7 +148,7 @@ impl std::fmt::Debug for InstanceObserver {
 
 impl InstanceObserver {
     /// Starts the observer of a started instance: its task, and a blocking thread that waits
-    /// on the pidfd. A panic in the task is reported to `crash` as `watchdog`. Within the
+    /// on the pidfd. A panic in the task is reported to `crash` as `observer`. Within the
     /// runtime.
     pub(super) fn spawn(
         launcher: &Arc<Launcher>,
@@ -124,18 +157,19 @@ impl InstanceObserver {
         watch: InstanceWatch,
         crash: &CrashReporter,
     ) -> Self {
+        let pidfd = Arc::new(watch.pidfd);
         let shared = Arc::new(Shared {
             launcher: Arc::clone(launcher),
             subject,
             level,
             observed: watch.observed,
+            pidfd: Arc::clone(&pidfd),
             once: tokio::sync::Mutex::new(Once::default()),
         });
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
-        let pidfd = watch.pidfd;
         let waiter = tokio::task::spawn_blocking(move || wait_end(&pidfd, &stop));
-        let task = crash.spawn("watchdog", run(Arc::clone(&shared), waiter));
+        let task = crash.spawn("observer", run(Arc::clone(&shared), waiter));
         Self {
             task,
             cancel,
@@ -144,21 +178,19 @@ impl InstanceObserver {
     }
 
     /// Before a stop removes the container: the counters once more, then `infer.unload`
-    /// `stopped` unless an entry was written (an end the stop's reading finds unread is
-    /// `killed`).
+    /// unless an entry was written: `stopped` for a running engine; for one that had already
+    /// ended (its init ended, or its cgroup gone), that end as [`ended`] gives it.
     ///
     /// # Errors
     /// [`LaunchError::Audit`] when the entry cannot be written: a retry of the stop writes it.
     pub(super) async fn stopping(&self) -> Result<(), LaunchError> {
         let s = &self.shared;
         let mut once = s.once.lock().await;
-        let read = s.observe().await;
-        if let Err(ReadError::Failed(detail)) = &read {
-            s.unreadable(detail);
-        }
-        let gone = matches!(read, Err(ReadError::Gone));
-        s.offer(&mut once, at_stop(s.observed.launched(), gone))
-            .await
+        let (after, gone) = s.last_read().await;
+        let ended_first = gone || s.init_ended();
+        let seen = s.observed.seen().await;
+        let offer = at_stop(s.observed.launched(), &seen, after.as_deref(), ended_first);
+        s.offer(&mut once, offer).await
     }
 }
 
@@ -170,10 +202,23 @@ impl Drop for InstanceObserver {
 }
 
 /// How long one `poll` of the pidfd waits before the waiter looks at its cancel flag.
-const POLL_SLICE: rustix::event::Timespec = rustix::event::Timespec {
+const POLL_SLICE: Timespec = Timespec {
     tv_sec: 1,
     tv_nsec: 0,
 };
+
+/// A `poll` that does not wait.
+const NO_WAIT: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 0,
+};
+
+/// Whether `pidfd`'s process has ended, without waiting; a failed `poll` counts as not ended
+/// (the stop then writes `stopped`).
+fn has_ended(pidfd: &OwnedFd) -> bool {
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    matches!(rustix::event::poll(&mut fds, Some(&NO_WAIT)), Ok(n) if n > 0)
+}
 
 /// Blocking, on its own thread: waits until `pidfd` is readable (its process ended), `Ok(true)`,
 /// or `cancel` is set, `Ok(false)`, polling in [`POLL_SLICE`]s.
@@ -199,7 +244,7 @@ type Waiter = tokio::task::JoinHandle<Result<bool, String>>;
 
 /// Reads the counters every [`EVENTS_POLL`] until the engine ends, then writes its end. A
 /// failed or slow read is logged once and the next tick reads again; a pidfd waiter that fails
-/// is logged and left, and the end is then seen as the cgroup gone (`killed`).
+/// is logged and left, and the end is then seen when the cgroup is gone.
 async fn run(s: Arc<Shared>, waiter: Waiter) {
     let mut tick = tokio::time::interval(EVENTS_POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -236,8 +281,12 @@ async fn run(s: Arc<Shared>, waiter: Waiter) {
             }
         };
         if let Some(e) = failed {
-            s.unreadable(&e);
+            s.launcher.end_waiter_failed(s.subject.id().as_str(), &e);
             waiter = None;
         }
     }
 }
+
+#[cfg(test)]
+#[path = "observer_tests.rs"]
+mod tests;

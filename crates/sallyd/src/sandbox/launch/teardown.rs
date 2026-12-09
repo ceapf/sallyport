@@ -443,8 +443,10 @@ impl Launcher {
     /// Stops and removes a harness or inference container, then the directories its launch
     /// created (an instance's; a harness has none, its session's directories stay). Audits
     /// `sandbox.stop` {role} first ({role, instance} for an instance, after its engine's end,
-    /// `infer.unload` `stopped`, unless its observer wrote one), and frees the harness claim
-    /// once the container is gone.
+    /// `infer.unload`, unless its observer wrote one: `stopped` for a running engine, else the
+    /// end the stop found, `killed` when its cgroup was already gone), and frees the harness
+    /// claim once the container is gone. Both entries are attempted before the removal; a
+    /// failed one does not hold it back, and the retry writes it.
     ///
     /// A retry with the returned handle does only what is left: the entry if it failed, the
     /// container (by its id, never its name: a harness name is reused within a live session
@@ -454,7 +456,7 @@ impl Launcher {
     /// [`RoleStopError`] carrying the handle back, when the container cannot be confirmed gone
     /// (the claim is kept), the entry cannot be written, or its directories cannot be removed.
     pub async fn stop_role(&self, mut r: RoleRunning) -> Result<(), Box<RoleStopError>> {
-        // An instance's engine end first (`infer.unload` `stopped`, unless one was written),
+        // An instance's engine end first (`infer.unload`, unless one was written), attempted
         // before the container goes; a retry writes it only if it is still unwritten.
         let unloaded = match &r.observer {
             Some(o) => o.stopping().await,

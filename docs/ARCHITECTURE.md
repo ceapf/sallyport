@@ -527,13 +527,16 @@ refusal audits the real role.
   workspace's does, and writes the engine's end, `infer.unload {role, instance, reason}`, once.
   The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
   `malformed`, `connect` (the last three come with the engine's request deadline and reply
-  checks). A pidfd of the container's init, opened with the event files right after the mount
-  check, wakes the observer when the init ends; it reads the counters at once: `oom` when the
-  memory kill counter is above its launch count, `exited` when not, and `killed` when the
-  cgroup went before the read. `stop_role` writes `stopped` first if nothing has, before
-  `sandbox.stop` and before the removal, under the same write-once lock, so the observer that
-  the removal wakes writes nothing more. A stop whose own reading finds the cgroup already gone
-  writes `killed`. A session's stop writes its instance's end before `session.stop` once the
+  checks, #447). A pidfd of the container's init, opened before the mount check and polled on
+  a blocking thread, wakes the observer when the init ends; it reads the counters at once.
+  The reason is `oom` when that reading, or the last one before it, counts a memory kill since
+  launch; otherwise `exited` when the reading came before the cgroup went, and `killed` when it
+  did not. That read races the cgroup's removal and often loses it (PROBE_NOTES, "An inference
+  instance's end"). `stop_role` takes the same write-once lock, reads the counters once more
+  and, if nothing was written, writes `stopped` for a running engine, or the end it finds for
+  one whose init had ended or whose cgroup was gone. It does so before `sandbox.stop` and
+  before the removal; a failed entry does not hold the removal back, and the stop's retry
+  writes it. A session's stop writes its instance's end before `session.stop` once the
   session owns its instance (#134).
 
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to

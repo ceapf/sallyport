@@ -608,6 +608,16 @@ impl Launcher {
         );
     }
 
+    /// The oplog line for an inference instance's pidfd waiter that failed: its observer then
+    /// sees the engine's end only when the cgroup is gone.
+    pub(super) fn end_waiter_failed(&self, id: &str, detail: &str) {
+        self.oplog.error(
+            "sandbox",
+            "instance end waiter failed",
+            &[("instance", id), ("detail", detail)],
+        );
+    }
+
     /// The oplog line for an audit entry that could not be written while the launcher went on
     /// (the action is still taken: a kill, a stop retry).
     pub(super) fn unaudited(&self, event: &str, sid: &str) {
