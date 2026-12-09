@@ -834,7 +834,9 @@ fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_l
 /// panic, the forms are registered. Then the caller gets `Lost`; the launcher's guard logs the
 /// panic and hands what the launch made to the failed-launch cleanup, which writes
 /// `sandbox.refuse` (`launch-lost`, the panic message as its detail, cleanup "removed"; the
-/// oplog never shows that message), removes the directories,
+/// launcher's own oplog lines never show that message: this fixture has no panic hook, and
+/// `sallyd`'s hook logs every panic's message, masked and capped, which
+/// `tests/daemon.rs` checks), removes the directories,
 /// frees the claim and releases the forms; nothing is left among the unconfirmed containers,
 /// and no task the launcher spawned panicked. Hand check: with the guard's hand-off removed
 /// the refusal never comes.
@@ -921,7 +923,7 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
         assert!(line[0].contains(&id), "{log}");
         assert!(
             !log.contains(common::egress::START_PANIC),
-            "the panic's text reached the oplog: {log}"
+            "the panic's text reached the launcher's own oplog lines: {log}"
         );
         assert_eq!(refusals(), 2, "a second refusal for the unwound launch");
         x.assert_no_crash();
@@ -1124,9 +1126,10 @@ async fn lost_at(step: &str) {
     assert_eq!(refuse["reason"], "launch-lost", "{refuse}");
     assert_eq!(refuse["detail"], STEP_PANIC, "{refuse}");
     assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+    // The launcher's own lines only: this fixture has no panic hook (see the first lost leg).
     assert!(
         !x.oplog_lines.text().contains(STEP_PANIC),
-        "the message in the oplog"
+        "the message in the launcher's own oplog lines"
     );
     until(&x, "the forms released", || {
         x.redactors.sessions().is_empty()
@@ -1266,9 +1269,10 @@ async fn harness_at(end: End) {
     assert_eq!(refuse["reason"], "launch-lost", "{refuse}");
     assert_eq!(refuse["detail"], STEP_PANIC, "{refuse}");
     assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+    // The launcher's own lines only: this fixture has no panic hook (see the first lost leg).
     assert!(
         !x.oplog_lines.text().contains(STEP_PANIC),
-        "the message in the oplog"
+        "the message in the launcher's own oplog lines"
     );
     assert!(!any_left("h", &id), "a container of the lost harness");
     assert!(x.launcher.unconfirmed_containers().is_empty());
