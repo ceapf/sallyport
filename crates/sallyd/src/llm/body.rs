@@ -1,5 +1,6 @@
 //! The chat-completion request body from the untrusted harness (ARCHITECTURE §4.4, Task 7
-//! decision 1). Bounds first: the size and the nesting depth are checked on the raw bytes. Then
+//! decision 1). Bounds first: the size, the nesting depth and the node count ([`MAX_NODES`],
+//! which bounds the elements inside the opaque objects too) are checked on the raw bytes. Then
 //! every member, at every level, must be on the allowlist and of the right shape, except inside
 //! a function's `parameters` and `response_format.json_schema`: each must be an object, and its
 //! contents pass as opaque JSON (#55). Anything else is refused with the path of the member.
@@ -20,6 +21,9 @@ use crate::rpc::message::too_deep;
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
 /// Deepest nesting accepted (tool parameter schemas nest).
 pub const MAX_DEPTH: usize = 64;
+/// Nodes per body at most, counted on the raw bytes before the parse ([`count_nodes`]): about
+/// one per value, so the tree the parse builds stays within a few times [`MAX_BODY`].
+pub const MAX_NODES: usize = 65_536;
 /// Messages per request at most.
 pub const MAX_MESSAGES: usize = 1024;
 /// Tools per request, and tool calls per message, at most.
@@ -134,6 +138,35 @@ pub struct Chat {
     pub messages: usize,
 }
 
+/// The nodes of `bytes`: commas, `[` and `{` outside strings. Every value but the first of each
+/// array or object follows a comma, and every array and object opens once, so this is the count
+/// of values give or take one per container. Malformed input may count wrongly; the parser
+/// refuses it afterwards anyway.
+#[must_use]
+pub fn count_nodes(bytes: &[u8]) -> usize {
+    let mut nodes = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b',' | b'[' | b'{' => nodes = nodes.saturating_add(1),
+            _ => {}
+        }
+    }
+    nodes
+}
+
 /// Checks a body against the allowlist; `context` is the session's `model.context`.
 ///
 /// # Errors
@@ -144,6 +177,9 @@ pub fn check(bytes: &[u8], context: u64) -> Result<Chat, Refusal> {
     }
     if too_deep(bytes, MAX_DEPTH) {
         return Err(refuse(Reason::TooDeep, ""));
+    }
+    if count_nodes(bytes) > MAX_NODES {
+        return Err(refuse(Reason::TooMany, ""));
     }
     let Ok(Value::Object(mut body)) = json::parse(bytes) else {
         return Err(refuse(Reason::Malformed, ""));
