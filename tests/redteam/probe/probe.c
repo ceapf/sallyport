@@ -19,6 +19,11 @@
  *                                             argument `first` (default 0), every other 0
  *   probe mqueue                              mq_open(2) of a new POSIX message queue with room
  *                                             for one 1-byte message, then mq_unlink(2) (RT-AG-09)
+ *   probe listen <path> [handoff]             a Unix stream socket bound at <path> and listening;
+ *                                             each connection gets one byte, "1", then is closed.
+ *                                             With handoff, the process that listened forks and
+ *                                             exits, and its child accepts (RT-INF-06's stand-in
+ *                                             engine). Runs until killed.
  *
  * Numbers are decimal or 0x-hex. Prints "ok" or "errno=<n>" (send: "sent", "socket errno=<n>" or
  * "sendto errno=<n>") and exits 0 or 1; usage errors exit 2.
@@ -36,6 +41,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -172,6 +178,42 @@ static long mqueue(void) {
     return fd;
 }
 
+/* `probe listen`: binds and listens at `path`, then answers every connection with one byte. With
+ * `handoff`, the listening process exits once a child has the socket. Returns only on an error. */
+static int listen_at(const char *path, int handoff) {
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        fprintf(stderr, "path too long\n");
+        return 2;
+    }
+    strcpy(sa.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(fd, 8) != 0) {
+        return report(-1);
+    }
+    if (handoff) {
+        pid_t child = fork();
+        if (child < 0) {
+            return report(-1);
+        }
+        if (child > 0) {
+            _exit(0);
+        }
+    }
+    for (;;) {
+        int c = accept(fd, NULL, NULL);
+        if (c < 0) {
+            continue;
+        }
+        if (write(c, "1", 1) != 1) {
+            /* The peer went first: nothing to answer. */
+        }
+        close(c);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "socket") == 0) {
         long fd = socket((int)num(argv[2]), (int)num(argv[3]), (int)num(argv[4]));
@@ -207,8 +249,13 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "mqueue") == 0) {
         return report(mqueue());
     }
+    if ((argc == 3 || (argc == 4 && strcmp(argv[3], "handoff") == 0)) &&
+        strcmp(argv[1], "listen") == 0) {
+        return listen_at(argv[2], argc == 4);
+    }
     fprintf(stderr, "usage: probe socket|socketpair <family> <type> <protocol>"
                     " | unshare|clone|clone3 <flags> | syscall <name> [<first>] | mqueue"
-                    " | connect|send <family> <type> <protocol> <address> <port>\n");
+                    " | connect|send <family> <type> <protocol> <address> <port>"
+                    " | listen <path> [handoff]\n");
     return 2;
 }
