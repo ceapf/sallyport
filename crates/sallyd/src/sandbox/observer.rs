@@ -186,8 +186,11 @@ impl InstanceObserver {
     pub(super) async fn stopping(&self) -> Result<(), LaunchError> {
         let s = &self.shared;
         let mut once = s.once.lock().await;
+        // The pidfd first: when it says the init had ended, the reading below comes after
+        // that end; when it says running, the stop wins.
+        let init_ended = s.init_ended();
         let (after, gone) = s.last_read().await;
-        let ended_first = gone || s.init_ended();
+        let ended_first = gone || init_ended;
         let seen = s.observed.seen().await;
         let offer = at_stop(s.observed.launched(), &seen, after.as_deref(), ended_first);
         s.offer(&mut once, offer).await

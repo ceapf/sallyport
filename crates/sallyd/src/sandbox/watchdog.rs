@@ -213,7 +213,8 @@ impl Observed {
         &self.launched
     }
 
-    /// The counts last read and audited.
+    /// The counts last read, each counter's as of its last rise, once that rise's entry was
+    /// attempted (the launch counts until a counter grows).
     pub(super) async fn seen(&self) -> Vec<(Resource, u64)> {
         self.last.lock().await.clone()
     }
