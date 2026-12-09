@@ -6,8 +6,9 @@
 //! blob is pinned, re-checked on the host after `create` and compared inside the container
 //! after `init`.
 //!
-//! TODO(#134): the orphan sweeps do not cover `sp-infer-<id>` containers; that must be fixed
-//! before any RPC or daemon path reaches this launch.
+//! The orphan sweeps take `sp-infer-<id>` and `sp-probe-infer-<id>` once no live session has
+//! the id. TODO(#134): the id is still the caller's; it must be its session's, with the one
+//! model slot, before any RPC or daemon path reaches this launch.
 
 use std::sync::Arc;
 
