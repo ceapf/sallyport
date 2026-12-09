@@ -720,6 +720,25 @@ Probed 2026-12-07 on the host (WSL2 kernel 6.18), not in a container.
   after the pid counter wraps in the container's pid namespace). A pidfd would close it; std
   alone does not give one.
 
+## An inference instance's end
+
+Probed 2026-12-09 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun,
+cgroup v2); the GitHub runner's kernel was not probed. A stand-in engine (`sleep 5`, then an
+`awk` string that doubles) under `--memory` 64 MiB, `--rm`, `--init`, launched through
+`launch_inference`; 20 runs each of
+`scripts/test-run.sh cargo test -p sallyd --test instance_end an_engine_killed -- --nocapture`,
+which prints the `infer.unload` reason.
+- The observer wakes on the init's pidfd and reads `memory.events` at once. That read came
+  before the cgroup was removed in 8 of 20 runs (reason `oom`); in 12 the cgroup was already
+  gone (`ENODEV`) and the reason was `killed`. The cgroup goes within milliseconds of the
+  init's end, so the read after the end is a race the observer often loses.
+- With the 1 s ticks' readings counted too (an end is `oom` when the last reading before it
+  already counted a memory kill since launch), 13 of 20 runs gave `oom` and 7 `killed`: in
+  those 7 the kill and the end both fell between two ticks.
+- A clean exit (`sleep 5`, then `exit 0`) has the same race: `exited` when the read wins,
+  `killed` when it loses. So `killed` means the end was not read, not that something killed
+  the engine; the tests accept either and print the reason.
+
 ## Test writing
 
 - `dd of=<name>` while a renamer cycles names loses data when `mv` replaces a re-created name;

@@ -444,7 +444,7 @@ impl Launcher {
     /// created (an instance's; a harness has none, its session's directories stay). Audits
     /// `sandbox.stop` {role} first ({role, instance} for an instance, after its engine's end,
     /// `infer.unload`, unless its observer wrote one: `stopped` for a running engine, else the
-    /// end the stop found, `killed` when its cgroup was already gone), and frees the harness
+    /// end the stop found, as the observer would name it), and frees the harness
     /// claim once the container is gone. Both entries are attempted before the removal; a
     /// failed one does not hold it back, and the retry writes it.
     ///

@@ -81,6 +81,9 @@ fn a_stop_writes_one_unload_stopped_before_sandbox_stop() {
         let id = i.id().to_owned();
         let from = x.events.all().len();
         x.launcher.stop_role(i).await.unwrap();
+        // The observer ends with the handle; a second end written late (a lost write-once, or
+        // an observer left running) would show within this wait.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         let after: Vec<(String, Value)> = x.events.all().into_iter().skip(from).collect();
         let events: Vec<&str> = after.iter().map(|(e, _)| e.as_str()).collect();
         assert_eq!(events, [UNLOAD_EVENT, "sandbox.stop"], "{after:?}");
