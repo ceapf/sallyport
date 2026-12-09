@@ -439,7 +439,7 @@ impl Registry {
         // Line mode: the shell tool's runner, its default directory, the session's one audit
         // handle and operations.
         let line = Line::build(LineParts {
-            exec: PodmanExec::new(self.p.podman.clone(), &running, ops.clone()),
+            exec: PodmanExec::new(self.p.podman.clone(), &running, ops.clone(), crash.clone()),
             record: record.clone(),
             ops: ops.clone(),
             crash: crash.clone(),
@@ -575,7 +575,7 @@ impl Registry {
             ops: ops.clone(),
             crash: crash.clone(),
             ids: self.p.ids,
-            shell: PodmanExec::new(self.p.podman.clone(), running, ops.clone()),
+            shell: PodmanExec::new(self.p.podman.clone(), running, ops.clone(), crash.clone()),
             // No connector (no proxy, or no trust roots): a granted fetch stays unlisted and
             // `tool_unavailable`. Caps as the session proxy's (#103).
             fetch: running.fetch_connector().map(|connector| FetchParts {

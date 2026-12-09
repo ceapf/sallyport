@@ -61,6 +61,7 @@ use super::shell::{
     AttachIo, Captured, Output, Ran, Runner, START_LIMIT, Status, Stdin, Streamer, TIME_LIMIT,
     exec_argv,
 };
+use crate::daemon::crash::CrashReporter;
 use crate::sandbox::{Podman, Running};
 
 /// The session's mounts as the tools reach them, from its launch: the container init's view and
@@ -96,14 +97,17 @@ struct Inner {
     time_limit: Duration,
     /// The session's operations: their stop kills a running call (`killed: session-stop`).
     ops: Ops,
+    /// The session's reporter: a dropped call's kill runs as one of its tasks (`tool`).
+    crash: CrashReporter,
 }
 
 impl PodmanExec {
     /// The runner for `running`'s container, through hermetic `podman`, with [`TIME_LIMIT`]; the
-    /// stop of `ops` kills what it runs.
+    /// stop of `ops` kills what it runs, and a panic in a dropped call's kill is reported to
+    /// `crash`, the session's reporter.
     #[must_use]
-    pub fn new(podman: Podman, running: &Running, ops: Ops) -> Self {
-        Self::with(podman, running, TIME_LIMIT, ops)
+    pub fn new(podman: Podman, running: &Running, ops: Ops, crash: CrashReporter) -> Self {
+        Self::with(podman, running, TIME_LIMIT, ops, crash)
     }
 
     /// The same runner with another time limit per command.
@@ -118,11 +122,18 @@ impl PodmanExec {
                 gate: Arc::clone(&i.gate),
                 time_limit: limit,
                 ops: i.ops.clone(),
+                crash: i.crash.clone(),
             }),
         }
     }
 
-    fn with(podman: Podman, running: &Running, time_limit: Duration, ops: Ops) -> Self {
+    fn with(
+        podman: Podman,
+        running: &Running,
+        time_limit: Duration,
+        ops: Ops,
+        crash: CrashReporter,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 podman,
@@ -131,6 +142,7 @@ impl PodmanExec {
                 gate: running.exec_gate(),
                 time_limit,
                 ops,
+                crash,
             }),
         }
     }
@@ -239,11 +251,34 @@ fn read_stat(dir: &OwnedFd) -> Option<Stat> {
     procs::parse_stat(&text)
 }
 
+/// A dropped call's kill of its session ([`Inner::kill_call`]), run off the runtime.
+type SessionKill = Box<dyn FnOnce() + Send>;
+
 /// What a dropped call kills: the started process at once through its pidfd, and the call's
-/// session off the runtime.
+/// session off the runtime, as a task of the session's reporter.
 struct KillOnDrop {
     pidfd: Option<OwnedFd>,
-    session: Option<(Arc<Inner>, Call)>,
+    session: Option<SessionKill>,
+    crash: CrashReporter,
+}
+
+impl KillOnDrop {
+    /// Nothing to kill yet; a kill's panic goes to `crash`.
+    fn armed_by(crash: CrashReporter) -> Self {
+        Self {
+            pidfd: None,
+            session: None,
+            crash,
+        }
+    }
+
+    /// From now on a drop kills `call`'s session (`None`: no session to kill).
+    fn kills(&mut self, inner: &Arc<Inner>, call: Option<Call>) {
+        self.session = call.map(|c| {
+            let inner = Arc::clone(inner);
+            Box::new(move || inner.kill_call(c)) as SessionKill
+        });
+    }
 }
 
 impl Drop for KillOnDrop {
@@ -251,11 +286,14 @@ impl Drop for KillOnDrop {
         if let Some(fd) = self.pidfd.take() {
             let _ = rustix::process::pidfd_send_signal(&fd, Signal::KILL);
         }
-        if let (Some((inner, call)), Ok(rt)) =
-            (self.session.take(), tokio::runtime::Handle::try_current())
-        {
-            // TODO(#343): a panic in this kill is not reported as a session crash.
-            drop(rt.spawn_blocking(move || inner.kill_call(call)));
+        // Without a runtime (it is shutting down) nothing can run the kill; the container's
+        // removal ends the rest.
+        if let (Some(kill), Ok(_)) = (self.session.take(), tokio::runtime::Handle::try_current()) {
+            // A panic in the blocking kill continues in this task (`joined`), which the session's
+            // reporter reports as `tool`, the run section's name.
+            self.crash.spawn("tool", async move {
+                let _ = super::joined(tokio::task::spawn_blocking(kill).await);
+            });
         }
     }
 }
@@ -359,10 +397,7 @@ impl PodmanExec {
             Err(e) => return out(Status::Failed(format!("podman exec: {e}"))),
         };
         let pipes = pipes(&mut child, io, &counts);
-        let mut guard = KillOnDrop {
-            pidfd: None,
-            session: None,
-        };
+        let mut guard = KillOnDrop::armed_by(me.crash.clone());
         let found = tokio::select! {
             biased;
             why = ended(&me.ops, disconnect.clone()) => Err(Some(why)),
@@ -391,7 +426,7 @@ impl PodmanExec {
             }
         };
         drop(gate);
-        guard.session = call.map(|c| (Arc::clone(me), c));
+        guard.kills(me, call);
         let status = tokio::select! {
             biased;
             // The same awaited kill as a timeout, finished before `tool.result`; a
@@ -647,5 +682,36 @@ mod tests {
         assert_eq!(c.task, "tool");
         assert!(c.payload.contains("the runner panics"), "{}", c.payload);
         assert!(rx.await.is_err(), "the panicked section gave a result");
+    }
+
+    /// A dropped call's kill of its session runs off the runtime as a task of the session's
+    /// reporter: a panic in it is reported as `tool`. Control first: a kill that returns runs
+    /// and reports nothing.
+    #[tokio::test]
+    async fn a_panic_in_a_dropped_calls_kill_is_a_crash() {
+        let (crash, mut crashes) = crate::daemon::crash::CrashReporter::channel();
+        let (ran, done) = tokio::sync::oneshot::channel();
+        let mut guard = super::KillOnDrop::armed_by(crash.clone());
+        guard.session = Some(Box::new(move || {
+            let _ = ran.send(());
+        }));
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .expect("control: the kill ran within 5 s")
+            .expect("control: the kill ran");
+        let mut guard = super::KillOnDrop::armed_by(crash);
+        guard.session = Some(Box::new(|| panic!("the kill panics")));
+        drop(guard);
+        let c = tokio::time::timeout(Duration::from_secs(5), crashes.recv())
+            .await
+            .expect("a crash report within 5 s")
+            .expect("the reporter is alive");
+        assert_eq!(c.task, "tool");
+        assert_eq!(c.payload, "the kill panics");
+        assert!(
+            crashes.try_recv().is_err(),
+            "the control's kill was reported"
+        );
     }
 }

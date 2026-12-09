@@ -90,16 +90,17 @@ pub fn session(x: &Lx, v: &ValidatedManifest, r: &Running, timeout: Duration) ->
         Some(Arc::clone(&shown) as Arc<dyn Approver>),
     );
     let ops = Ops::new();
+    let crash = CrashReporter::channel().0;
     let tools = Tools::new(Parts {
         builtin: v.manifest().tools.builtin.clone(),
         mounts: session_mounts(v, r),
         record: rec,
         exec_gate: r.exec_gate(),
         ops: ops.clone(),
-        crash: CrashReporter::channel().0,
+        crash: crash.clone(),
         // The launcher's ids: the workspace's `--user`.
         ids: ids(),
-        shell: PodmanExec::new(x.podman.clone(), r, ops),
+        shell: PodmanExec::new(x.podman.clone(), r, ops, crash),
         // The container tests do not reach the network; fetch has its own tests (#75).
         fetch: None,
     });

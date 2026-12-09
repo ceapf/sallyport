@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
@@ -40,6 +40,11 @@ struct Fake {
     withdrawn: Mutex<Vec<(u64, Withdraw)>>,
     /// Calls begun.
     begun: AtomicUsize,
+    /// A withdraw panics after it is recorded.
+    withdraw_panics: AtomicBool,
+    /// A withdraw waits for `withdraw_release` after it is recorded.
+    withdraw_holds: AtomicBool,
+    withdraw_release: Notify,
 }
 
 /// Counts a call's end, also when it is dropped mid-way.
@@ -96,6 +101,13 @@ impl ToolHandler for Arc<Fake> {
 
     async fn withdraw(&self, call: u64, why: Withdraw) {
         self.withdrawn.lock().unwrap().push((call, why));
+        if self.withdraw_holds.load(Ordering::SeqCst) {
+            self.withdraw_release.notified().await;
+        }
+        assert!(
+            !self.withdraw_panics.load(Ordering::SeqCst),
+            "the withdraw panicked"
+        );
     }
 }
 
@@ -1564,6 +1576,111 @@ async fn a_dropped_driven_call_that_then_panics_is_still_reported() {
     fake.release.notify_one();
     let crash = crashed(&mut crashes).await;
     assert_eq!(crash.task, "agent.call");
+}
+
+/// The withdraw of a driven call whose caller went away runs on the session's reporter: a panic
+/// in it is reported as `agent.call`. Control:
+/// `a_dropped_driven_call_runs_to_its_end_and_its_prompt_is_withdrawn` (the same withdraw).
+#[tokio::test]
+async fn a_panic_in_a_dropped_driven_calls_withdraw_is_reported() {
+    let (agent, fake, _, mut crashes) = driven_watched();
+    fake.withdraw_panics.store(true, Ordering::SeqCst);
+    let step = tokio::spawn({
+        let agent = Arc::clone(&agent);
+        async move { agent.drive_call("block".into(), Map::new()).await }
+    });
+    reach(&fake.calls, 1).await;
+    step.abort();
+    let _ = step.await;
+    let crash = crashed(&mut crashes).await;
+    assert_eq!(crash.task, "agent.call");
+    assert_eq!(crash.payload, "the withdraw panicked");
+    fake.release.notify_one();
+    reach(&fake.done, 1).await;
+}
+
+/// A call that panics while its closed connection waits in the close's withdraw loop (a stop's
+/// grace), the connection then aborted with the listener before it reaps its calls, is still
+/// reported as `agent.call`. Control: `a_panicked_call_is_reported_at_once_and_releases_its_id_and_slot`
+/// (a call's panic on an open connection).
+#[tokio::test]
+async fn a_call_that_panics_during_the_close_is_reported_though_the_connection_is_aborted() {
+    let (agent, fake, _, mut crashes) = watched();
+    fake.withdraw_holds.store(true, Ordering::SeqCst);
+    let mut c = start(&agent);
+    c.send(&call(1, "block-panic")).await;
+    reach(&fake.calls, 1).await;
+    c.w.shutdown().await.unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while fake.withdrawn.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < end, "the close never withdrew");
+        tokio::task::yield_now().await;
+    }
+    fake.release.notify_one();
+    reach(&fake.ended, 1).await;
+    c.server.abort();
+    let _ = (&mut c.server).await;
+    let crash = crashed(&mut crashes).await;
+    assert_eq!(crash.task, "agent.call");
+    assert_eq!(crash.payload, "the tool panicked");
+}
+
+/// A stream whose reads come from a pipe and whose every write panics.
+struct PanicOnWrite(DuplexStream);
+
+impl tokio::io::AsyncRead for PanicOnWrite {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PanicOnWrite {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        panic!("the write panicked")
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A connection's writer runs on the session's reporter: a panic in it is reported as
+/// `agent.sock`, the connection's own name. Control: `a_dropped_driven_call_that_then_panics_is_still_reported`
+/// and the call leg above (the same receiver sees the panics it is sent).
+#[tokio::test]
+async fn a_panic_in_a_connections_writer_is_reported() {
+    let (agent, _, _, mut crashes) = watched();
+    let (client, server) = tokio::io::duplex(4 * MAX_FRAME);
+    let serving = tokio::spawn(Arc::clone(&agent).serve_stream(PanicOnWrite(server)));
+    let (_r, mut w) = tokio::io::split(client);
+    w.write_all(&framed(&call(1, "echo"))).await.unwrap();
+    let crash = crashed(&mut crashes).await;
+    assert_eq!(crash.task, "agent.sock");
+    assert_eq!(crash.payload, "the write panicked");
+    w.shutdown().await.unwrap();
+    // The connection task ends too: tokio's split halves share a lock the writer's panic
+    // poisoned, so its next read panics (a listener reports that one as `agent.sock` as well).
+    let _ = tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .expect("the connection never ended");
 }
 
 /// The real frame loop over a connection the test owns: the stream's far end and the outbox's
