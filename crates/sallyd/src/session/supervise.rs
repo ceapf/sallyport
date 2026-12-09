@@ -622,10 +622,10 @@ impl Registry {
             // The stop's tries so far: a first entry written in a later round (an earlier one
             // failed with the container gone) counts them all.
             let tries = before.saturating_add(STOP_ATTEMPTS);
-            launcher
+            // A refused append is tried again at the next failed round.
+            reported = launcher
                 .report_workspace_stop_failed(&running, tries, &error)
                 .await;
-            reported = true;
         }
         if logs {
             self.p.oplog.error(

@@ -251,8 +251,9 @@ impl Registry {
         }
         left.attempts = before.saturating_add(STOP_ATTEMPTS);
         if !left.reported {
-            left.reported = true;
-            self.p
+            // A refused append is tried again at the next failed round.
+            left.reported = self
+                .p
                 .launcher
                 .report_role_stop_failed(&running, left.attempts, &error)
                 .await;
@@ -285,8 +286,7 @@ impl Registry {
         };
         left.attempts = before.saturating_add(STOP_ATTEMPTS);
         if !left.reported {
-            left.reported = true;
-            launcher
+            left.reported = launcher
                 .report_take_over_failed(&left.session, left.level, left.attempts, &error)
                 .await;
         }

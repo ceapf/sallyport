@@ -680,19 +680,18 @@ impl Registry {
         // first, so its tries are all the tries so far.
         let tries = super::supervise::STOP_ATTEMPTS;
         let launcher = &self.p.launcher;
-        let reported = launcher.workspace_may_be_there(&e.running, true).await;
-        if reported {
-            launcher
+        let there = launcher.workspace_may_be_there(&e.running, true).await;
+        // A refused append is tried again at the stop's next failed round.
+        let reported = there
+            && launcher
                 .report_workspace_stop_failed(&e.running, tries, &e.error)
                 .await;
-        }
         let left = WorkspaceLeft {
             running: Box::new(e.running),
             failed: 1,
             reported,
         };
-        // Not reported: the probe found it gone.
-        let names = reported.then_some(container).into_iter().collect();
+        let names = there.then_some(container).into_iter().collect();
         Some((StopLeft::Workspace(left), names))
     }
 
