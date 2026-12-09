@@ -16,6 +16,21 @@ struct Fake {
     calls: AtomicUsize,
     seen: Mutex<Vec<Chat>>,
     fail: bool,
+    /// When not 0, a whole answer whose serialization is exactly this many bytes.
+    whole_bytes: usize,
+}
+
+/// A chat completion whose serialization is `bytes` long (its content padded).
+fn whole_of(bytes: usize) -> Value {
+    let with = |content: String| {
+        json!({"object": "chat.completion", "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+        ]})
+    };
+    let base = serde_json::to_vec(&with(String::new())).unwrap().len();
+    let v = with("x".repeat(bytes - base));
+    assert_eq!(serde_json::to_vec(&v).unwrap().len(), bytes);
+    v
 }
 
 impl Backend for Arc<Fake> {
@@ -25,6 +40,9 @@ impl Backend for Arc<Fake> {
         self.seen.lock().unwrap().push(chat);
         if self.fail {
             return Err(BackendError);
+        }
+        if !stream && self.whole_bytes > 0 {
+            return Ok(Reply::Whole(whole_of(self.whole_bytes)));
         }
         if !stream {
             return Ok(Reply::Whole(
@@ -899,6 +917,34 @@ async fn a_stream_of_exactly_the_cap_in_two_chunks_is_whole() {
         (json!(false), json!(MAX_RESPONSE))
     );
     assert_eq!(out.len(), 3);
+}
+
+/// A whole (non-streamed) reply is held to the same cap as a stream: one byte over is not sent;
+/// the peer gets `502 backend-error` and `llm.response` says the reply was over the cap.
+/// Control: a reply of exactly the cap is answered 200, whole.
+#[tokio::test]
+async fn a_whole_reply_one_byte_over_the_cap_is_not_sent() {
+    let (llm, _, sink) = setup_with(Fake {
+        whole_bytes: MAX_RESPONSE,
+        ..Fake::default()
+    });
+    let r = exchange(&llm, &post(&chat(json!({})))).await;
+    assert_eq!(status(&r), 200);
+    assert_eq!(sink.last("llm.response")["bytes"], json!(MAX_RESPONSE));
+    assert_eq!(body(&r)["choices"][0]["finish_reason"], json!("stop"));
+
+    let (llm, _, sink) = setup_with(Fake {
+        whole_bytes: MAX_RESPONSE + 1,
+        ..Fake::default()
+    });
+    let r = exchange(&llm, &post(&chat(json!({})))).await;
+    assert_eq!(status(&r), 502);
+    assert!(r.len() < 4096, "{} bytes sent", r.len());
+    assert_eq!(body(&r)["error"]["code"], json!("backend-error"));
+    assert_eq!(
+        sink.last("llm.response"),
+        json!({"status": 502, "reason": "over-cap", "cap": MAX_RESPONSE})
+    );
 }
 
 #[tokio::test]

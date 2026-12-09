@@ -1065,7 +1065,9 @@ else `408`). Strict nested allowlist, duplicate keys refused:
 Refusals are answered `{"error": {"message", "type", "param", "code"}}` (OpenAI's shape) after
 their `llm.deny` entry. **Bounds per session:** 4 connections; 5 requests read per second with a
 burst of 10 (backpressure, as on `agent.sock`); a streamed reply is cut at 16 MiB (no
-`[DONE]`; `llm.response` says `cut: true`); a write stalled for 10 s fails the connection.
+`[DONE]`; `llm.response` says `cut: true`), and a whole reply over 16 MiB is not sent (`502
+backend-error`; `llm.response` says `reason: over-cap`, its serialization stopped at the cap);
+a write stalled for 10 s fails the connection.
 A client that shuts its write side after its request is still answered (hyper's `half_close`
 on; the shim passes half-close on). The cost: a peer that disconnects during a whole
 (non-streamed) completion is noticed only at the first write, so the backend runs on with
