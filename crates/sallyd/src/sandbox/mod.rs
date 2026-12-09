@@ -21,6 +21,7 @@ mod images;
 mod inside;
 mod launch;
 mod mount_probe;
+mod observer;
 pub mod oci;
 pub(crate) mod orphans;
 mod overlap;
@@ -30,6 +31,7 @@ mod scan;
 mod stage;
 pub mod storage;
 mod types;
+mod unload;
 mod watchdog;
 
 pub use argv::{
@@ -66,6 +68,7 @@ pub use types::{
     InferenceSpec, Installation, ModelBind, ModelLease, OverlayDirs, Role, SessionId, SessionPaths,
     UserIds, VerifiedModel, instance_profiles,
 };
+pub use unload::{UNLOAD_EVENT, UnloadReason};
 /// For the backstop relation test in `session/supervise.rs` (#92).
 #[cfg(test)]
 pub(crate) use {

@@ -1,0 +1,151 @@
+//! An inference instance's engine end (#132): its cgroup observer records memory and pids
+//! events as they change, and its end is one `infer.unload` entry with a reason from the closed
+//! list, written once. A stop writes `stopped` before `sandbox.stop`; an engine that ends on its
+//! own is `oom`, `exited`, or `killed` when its counters could not be read before its cgroup
+//! went (`unload.rs` holds the rule and its unit tests; PROBE_NOTES how often the read is in
+//! time). The stand-in engines are test images whose `llama-server` ends by itself.
+//!
+//! The fixture is `common::container`; these tests never skip.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::time::{Duration, Instant};
+
+use sally_core::manifest::ByteSize;
+use sallyd::sandbox::{ImageRef, InferenceRequest, UNLOAD_EVENT};
+use serde_json::Value;
+
+mod common;
+use common::container::*;
+
+/// The memory limit of the instance whose engine is killed at it.
+const MEMORY: u64 = 64 << 20;
+
+/// How long a test waits for an engine that ends by itself to be recorded.
+const END_WAIT: Duration = Duration::from_secs(60);
+
+/// A test image whose `llama-server` waits `secs` (past the launch's start checks), then runs
+/// `then`.
+fn engine_image(secs: u32, then: &str) -> ImageRef {
+    let bin = "/usr/local/bin/llama-server";
+    image_with(&format!(
+        "RUN echo '#!/bin/sh' > {bin} && echo 'sleep {secs}' >> {bin} && echo \"{then}\" >> {bin}\n"
+    ))
+}
+
+/// A string that doubles until the kernel kills its process at the memory limit.
+const MEMORY_BOMB: &str = r#"exec awk 'BEGIN { s = \"x\"; while (1) s = s s }'"#;
+
+/// The entries since `from` whose event is `event`.
+fn entries(x: &Lx, from: usize, event: &str) -> Vec<Value> {
+    x.events
+        .all()
+        .into_iter()
+        .skip(from)
+        .filter(|(e, _)| e == event)
+        .map(|(_, a)| a)
+        .collect()
+}
+
+/// Waits until an `infer.unload` entry is written after `from`, at most [`END_WAIT`].
+async fn unload_written(x: &Lx, from: usize) -> Value {
+    let began = Instant::now();
+    loop {
+        if let Some(a) = entries(x, from, UNLOAD_EVENT).pop() {
+            return a;
+        }
+        assert!(began.elapsed() < END_WAIT, "no {UNLOAD_EVENT} entry");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// An instance request for `tag` on `image`, under `memory`.
+fn request(x: &Lx, tag: &str, image: ImageRef, memory: Option<u64>) -> InferenceRequest {
+    let mut req = x.inference(x.model(), tag);
+    req.image = image;
+    req.memory = memory.map(ByteSize::from_bytes);
+    req
+}
+
+/// A stop writes `infer.unload` `stopped`, naming the instance, before `sandbox.stop`, and only
+/// once: the observer, woken by the removal, finds it written.
+#[test]
+fn a_stop_writes_one_unload_stopped_before_sandbox_stop() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let i = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "i-unload"))
+            .await
+            .unwrap();
+        let id = i.id().to_owned();
+        let from = x.events.all().len();
+        x.launcher.stop_role(i).await.unwrap();
+        // Time for the observer to see the end the removal made.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after: Vec<(String, Value)> = x.events.all().into_iter().skip(from).collect();
+        let events: Vec<&str> = after.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(events, [UNLOAD_EVENT, "sandbox.stop"], "{after:?}");
+        let unload = &after[0].1;
+        assert_eq!(unload["reason"], "stopped");
+        assert_eq!(unload["role"], "inference");
+        assert_eq!(unload["instance"], id.as_str());
+    });
+}
+
+/// An engine killed at its memory limit ends `oom` when its counters were read before its
+/// cgroup went, else `killed`, and nothing else; an `oom` end follows the observer's
+/// `session.resource_limit` `oom-kill` entry (role `inference`, the instance named). The stop
+/// that follows writes no second end. Prints the reason: PROBE_NOTES counts it over runs.
+#[test]
+fn an_engine_killed_at_its_memory_limit_ends_once_oom_or_killed() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let image = engine_image(5, MEMORY_BOMB);
+        let i = x
+            .launcher
+            .launch_inference(request(&x, "i-oom", image, Some(MEMORY)))
+            .await
+            .unwrap();
+        let id = i.id().to_owned();
+        let from = x.events.all().len();
+        let unload = unload_written(&x, from).await;
+        let reason = unload["reason"].as_str().unwrap().to_owned();
+        println!("instance end probe: reason={reason}");
+        assert!(["oom", "killed"].contains(&reason.as_str()), "{unload}");
+        assert_eq!(unload["instance"], id.as_str());
+        if reason == "oom" {
+            let limits = entries(&x, from, "session.resource_limit");
+            let oom = limits
+                .iter()
+                .find(|a| a["reason"] == "oom-kill")
+                .unwrap_or_else(|| panic!("{limits:?}"));
+            assert_eq!(oom["role"], "inference", "{oom}");
+            assert_eq!(oom["instance"], id.as_str(), "{oom}");
+        }
+        x.launcher.stop_role(i).await.unwrap();
+        assert_eq!(entries(&x, from, UNLOAD_EVENT).len(), 1);
+        assert_eq!(entries(&x, from, "sandbox.stop").len(), 1);
+    });
+}
+
+/// An engine that exits by itself ends `exited` when its counters were read before its cgroup
+/// went, else `killed`, once; never `oom`, never `stopped`.
+#[test]
+fn an_engine_that_exits_by_itself_ends_once_exited_or_killed() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let image = engine_image(5, "exit 0");
+        let i = x
+            .launcher
+            .launch_inference(request(&x, "i-exit", image, None))
+            .await
+            .unwrap();
+        let from = x.events.all().len();
+        let unload = unload_written(&x, from).await;
+        let reason = unload["reason"].as_str().unwrap();
+        println!("instance end probe (exit): reason={reason}");
+        assert!(["exited", "killed"].contains(&reason), "{unload}");
+        x.launcher.stop_role(i).await.unwrap();
+        assert_eq!(entries(&x, from, UNLOAD_EVENT).len(), 1);
+    });
+}

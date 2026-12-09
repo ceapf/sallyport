@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sally_core::audit::NewEntry;
 use sally_core::manifest::{AuditLevel, ByteSize, MountMode, ValidatedManifest};
 use serde_json::{Value, json};
 
@@ -58,8 +59,8 @@ const STATFS_TIMEOUT: Duration = Duration::from_secs(5);
 /// end a healthy relay only if a freeze came before nearly every check of a connect's wait.
 const MIN_GAP: Duration = Duration::from_secs(2);
 const WALK_SPACING: u32 = 4;
-/// How often the observer reads the cgroup's event counters.
-const EVENTS_POLL: Duration = Duration::from_secs(1);
+/// How often the observer reads the cgroup's event counters (an inference instance's too).
+pub(super) const EVENTS_POLL: Duration = Duration::from_secs(1);
 /// A read of the two event files that takes longer counts as unreadable. A stop's last reading
 /// may wait for two of them (the backstop relation test, #92).
 pub(crate) const EVENTS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -183,6 +184,8 @@ pub(super) fn watch_plan(
 #[derive(Debug)]
 pub(super) struct Observed {
     events: Arc<Events>,
+    /// The first reading, at launch.
+    launched: Vec<(Resource, u64)>,
     /// Held across a read and its entries, so each rise is audited once; a count is taken as
     /// the new baseline only after its entry was attempted.
     last: tokio::sync::Mutex<Vec<(Resource, u64)>>,
@@ -200,8 +203,50 @@ impl Observed {
         let baseline = events.read().map_err(|e| e.to_string())?;
         Ok(Self {
             events: Arc::new(events),
+            launched: baseline.clone(),
             last: tokio::sync::Mutex::new(baseline),
         })
+    }
+
+    /// The counts at launch.
+    pub(super) fn launched(&self) -> &[(Resource, u64)] {
+        &self.launched
+    }
+
+    /// Reads the counters, off the runtime and bounded by [`EVENTS_TIMEOUT`], audits
+    /// `session.resource_limit` (`entry` of the resource and its new count) for each one that
+    /// grew, and returns the reading. Observe only: nothing is killed. An entry that cannot be
+    /// written is logged under `id`.
+    pub(super) async fn observe(
+        &self,
+        launcher: &Launcher,
+        level: AuditLevel,
+        id: &str,
+        entry: impl Fn(Resource, u64) -> NewEntry,
+    ) -> Result<Vec<(Resource, u64)>, ReadError> {
+        let mut last = self.last.lock().await;
+        let events = Arc::clone(&self.events);
+        let read = tokio::task::spawn_blocking(move || events.read());
+        let now = match tokio::time::timeout(EVENTS_TIMEOUT, read).await {
+            Ok(Ok(r)) => r?,
+            // Never tokio's text: it escapes the panic message before the oplog's mask.
+            Ok(Err(e)) => return Err(ReadError::Failed(join_text(&e).into())),
+            Err(_) => {
+                return Err(ReadError::Failed(format!(
+                    "the event files took longer than {} s",
+                    EVENTS_TIMEOUT.as_secs()
+                )));
+            }
+        };
+        for (resource, count) in risen(&last, &now) {
+            if launcher.audit(entry(resource, count), level).await.is_err() {
+                launcher.unaudited("session.resource_limit", id);
+            }
+            if let Some(slot) = last.iter_mut().find(|(r, _)| *r == resource) {
+                slot.1 = count;
+            }
+        }
+        Ok(now)
     }
 }
 
@@ -254,33 +299,15 @@ impl Shared {
     /// Reads the cgroup's counters and audits `session.resource_limit` for each one that grew.
     /// Observe only: nothing is killed.
     async fn observe(&self) -> Result<(), ReadError> {
-        let mut last = self.observed.last.lock().await;
-        let events = Arc::clone(&self.observed.events);
-        let read = tokio::task::spawn_blocking(move || events.read());
-        let now = match tokio::time::timeout(EVENTS_TIMEOUT, read).await {
-            Ok(Ok(r)) => r?,
-            // Never tokio's text: it escapes the panic message before the oplog's mask.
-            Ok(Err(e)) => return Err(ReadError::Failed(join_text(&e).into())),
-            Err(_) => {
-                return Err(ReadError::Failed(format!(
-                    "the event files took longer than {} s",
-                    EVENTS_TIMEOUT.as_secs()
-                )));
-            }
-        };
-        for (resource, count) in risen(&last, &now) {
-            let args = json!({"role": "workspace", "resource": resource.name(),
-                "reason": resource.reason(), "count": count});
-            let entry = resource_limit_entry(&self.target.sid, args, None);
-            if self.launcher.audit(entry, self.target.level).await.is_err() {
-                self.launcher
-                    .unaudited("session.resource_limit", &self.target.sid);
-            }
-            if let Some(slot) = last.iter_mut().find(|(r, _)| *r == resource) {
-                slot.1 = count;
-            }
-        }
-        Ok(())
+        let sid = &self.target.sid;
+        self.observed
+            .observe(&self.launcher, self.target.level, sid, |resource, count| {
+                let args = json!({"role": "workspace", "resource": resource.name(),
+                    "reason": resource.reason(), "count": count});
+                resource_limit_entry(sid, args, None)
+            })
+            .await
+            .map(drop)
     }
 
     /// The floor task saw the state filesystem at `used` bytes: wake the stage task when growth
