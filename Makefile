@@ -154,7 +154,8 @@ MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manife
                      manifest/parse.rs manifest/summary.rs manifest/types.rs manifest/units.rs \
                      manifest/diag.rs secrets/store.rs secrets/secret.rs secrets/names.rs audit/entry.rs \
                      audit/redact.rs audit/verify.rs audit/writer.rs audit/declared.rs audit/layout.rs \
-                     audit/tail.rs audit/fit.rs fsutil.rs fd.rs text.rs paths.rs model/mod.rs \
+                     audit/tail.rs audit/fit.rs fsutil.rs fd.rs text.rs paths.rs image_contract.rs \
+                     model/mod.rs \
                      model/detect.rs \
                      model/fit.rs \
                      model/hash.rs \
@@ -254,15 +255,19 @@ shim:
 
 # The workspace and harness images (images/build.sh: fetch with the network, then build without
 # it, through the build helper). Writes target/images/images.lock and images.fetched; installs
-# nothing, so a running sallyd keeps what it uses. Nothing deletes: build contexts (one per
-# inputs' key) and the helper's state accumulate under target/images; clear it by hand.
+# nothing, so a running sallyd keeps what it uses. A fetch or build first moves an earlier
+# images.lock and images.fetched to their .previous names, so one that fails leaves no lock; a
+# run that stops before it (the shim or the helper failing to build) leaves the earlier lock.
+# Nothing deletes: build contexts (one per inputs' key) and the helper's state accumulate under
+# target/images; clear it by hand.
 images: shim
 	$(CARGO) build -q -p sallyd --example build_podman
 	bash images/build.sh all
 
 # Copies target/images/images.lock, re-checked, into sallyd's state directory (the data home's
 # sallyport/, which must already exist: start sallyd once), 0600, by rename. sallyd reads it at
-# its next start. Never run by `make images`.
+# its next start. Never run by `make images`. With no completed build (no images.lock) it refuses
+# and leaves the installed lock as it is.
 images-install:
 	bash images/build.sh install
 
@@ -294,7 +299,7 @@ doctor:
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 328
+REDTEAM_COUNT := 330
 REDTEAM_LISTS := target/redteam-lists
 redteam:
 	@v=$$(podman info --format '{{.Host.CgroupsVersion}}'); \

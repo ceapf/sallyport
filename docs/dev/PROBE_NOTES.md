@@ -344,6 +344,39 @@ storage read first, state re-checked before and after each call), unless it says
   well as before it. The helper refuses every global option before the verb but the exact
   `--default-mounts-file <its own empty file>`; what follows the verb is the build scripts'
   own, trusted code of the checkout (the helper is not a policy boundary).
+- The build's own flags (Dec 2026, through the helper): `--cap-drop=all`, `--http-proxy=false`
+  and `--identity-label=false` are each accepted by 4.9.3's `build`; `--http-proxy=false` gives
+  the same image ID as without it. The workspace and harness contexts build with `--pull=never
+  --network=none --cap-drop=all`. With `--identity-label=false --label sallyport.contract=1` the
+  image's labels are exactly `{"sallyport.contract":"1"}`; without `--identity-label=false`
+  buildah adds `io.buildah.version` (1.33.7). The bases' labels are null; the python base
+  declares five variables (`PATH`, `LANG`, `GPG_KEY`, `PYTHON_VERSION`, `PYTHON_SHA256`), the
+  alpine test base `PATH` alone.
+- The record's tool lines: `unshare /bin/sh -c 'readlink /proc/$PPID/exe'` through the helper
+  names the podman binary that ran (`/usr/bin/podman`); `info` gives `.Host.BuildahVersion` and
+  `.Host.OCIRuntime.Path` (the configured runtime), and `.Host.OCIRuntime.Version` runs to
+  several lines (the first is kept). `getcap` has no version flag (`-V` is refused), so the
+  record holds its sha256.
+- `.Host.OCIRuntime.Path` reports the `[engine.runtimes]` path verbatim (4.9.3, through the
+  helper): with `sandbox.runtime_path` a regular-file copy of crun under `target/tmp` (the
+  user's, 0755), `info` names that copy; with the generated `crun = [...]` line removed, it names
+  `/usr/bin/crun`, podman's own choice. A link to `/usr/bin/crun` would not show the difference:
+  sallyd's binary check resolves it to the real path first.
+- What a `RUN` step sees (RT-SUP-07). Raw podman with `HOME` a planted directory (a
+  `containers.conf` with a volume, a variable and a hooks directory, a drop-in appending a second
+  volume and variable, `mounts.conf`, a hook), no `CONTAINERS_CONF` or `XDG_CONFIG_HOME`,
+  `http_proxy` set, and no `--default-mounts-file`, `--cap-drop=all` or `--http-proxy=false`
+  (`--network=none` kept): the step has both planted volumes and the `/run/secrets` subscription
+  mounted, `http_proxy` in its environment and `CapPrm`/`CapEff`/`CapBnd` `00000000800405fb`;
+  the planted variables are not set and the hook does not run. Through the helper with the
+  build's flags, under the same `HOME` and `XDG_CONFIG_HOME` plants and proxy variables: none of
+  them, every capability set zero. Either way the route table holds only its header and
+  `/proc/net/dev` only `lo`. The confined step's mounts are podman's own (29: the overlay root
+  from the user's store, `/dev` and its device files, `/dev/mqueue`, `/dev/pts`, `/dev/shm`,
+  `/proc` with its masked and read-only parts, `/sys`, `/sys/fs/cgroup`, the masked `/sys`
+  directories), plus `/etc/hostname` and `/run/.containerenv` bound from buildah's run
+  directory for the step (`/var/tmp/buildah<n>/`); no `/etc/hosts` or `/etc/resolv.conf` with
+  `--network=none`.
 - A fresh `XDG_DATA_HOME` (a store podman has never used): `images`, `pull`, `build` and
   `image inspect` through the helper each leave `hooks/`, `config/` and `home/` of the state
   empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to
