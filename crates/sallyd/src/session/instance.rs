@@ -252,7 +252,7 @@ impl Registry {
 
     /// At most [`STOP_ATTEMPTS`] attempts to remove what an abandoned cleanup left of the
     /// instance; the first round that cannot writes `sandbox.stop_failed`, as
-    /// [`Registry::stop_owned`].
+    /// [`Registry::stop_owned`]. TODO(#135): one loop with the other stops.
     async fn take_over(&self, mut left: InstanceLeft) -> Round<InstanceLeft, ()> {
         let launcher = &self.p.launcher;
         let sid = left.session.as_str();

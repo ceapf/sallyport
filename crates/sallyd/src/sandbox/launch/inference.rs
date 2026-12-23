@@ -26,7 +26,7 @@ use std::sync::Arc;
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus};
 
 use super::error::cpu_only;
-use super::parts::{HostPin, Subject};
+use super::parts::{HostPin, Subject, instance_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
 use crate::sandbox::argv::{INFER_SOCKET, MODEL_GUEST, inference_build};
@@ -136,10 +136,11 @@ impl Launcher {
         };
         let common = self.common_args(runtime, req.paths.data_root().join("profiles"));
         let built = inference_build(&common, &spec)?;
+        let [_, name] = instance_containers(sid.as_str());
         let prepared = Prepared {
             subject,
             level: req.level,
-            name: format!("sp-infer-{}", sid.as_str()),
+            name,
             launch_args: vec![("image", present.as_str().into())],
             image: present,
             built,

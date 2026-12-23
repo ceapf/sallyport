@@ -183,10 +183,11 @@ impl Clone for InstanceWork {
 impl Drop for InstanceWork {
     fn drop(&mut self) {
         let mut live = self.sessions.lock();
-        let left = live.work.get(&self.id).map_or(0, |n| n.saturating_sub(1));
-        if left > 0 {
-            live.work.insert(self.id.clone(), left);
-            return;
+        if let Some(guards) = live.work.get_mut(&self.id) {
+            *guards = guards.saturating_sub(1);
+            if *guards > 0 {
+                return;
+            }
         }
         live.work.remove(&self.id);
         drop(live);
@@ -226,7 +227,7 @@ pub enum InstanceClaimError {
     #[error("session {0} is not live")]
     NotLive(String),
     /// This session's instance holds the slot: until its containers are confirmed gone, or
-    /// until `sallyd` exits when a failed launch's cleanup gave up on them.
+    /// until its session's stop has removed them when a failed launch's cleanup gave up.
     #[error("the one model slot is held by session {0}'s instance (container sp-infer-{0})")]
     Busy(String),
 }

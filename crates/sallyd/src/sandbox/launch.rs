@@ -745,7 +745,7 @@ impl Launcher {
                 }
                 Ok(Launched::Role(r)) => {
                     this.stop_role_unreceived(r).await;
-                    Err(this.wrong_handle(&req, &slot).await)
+                    Err(this.wrong_handle(&req, &slot, None).await)
                 }
                 Err(e) => Err(e),
             };

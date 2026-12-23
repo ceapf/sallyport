@@ -28,7 +28,8 @@ use crate::tools::ops::Ops;
 
 /// What a round left.
 pub(super) enum Round<T, D> {
-    /// The container, not confirmed gone, for the next round.
+    /// The container, not confirmed gone, for the next round. A round that only waited for work
+    /// that is not the stop's counts as failed too, for the pause and for an answer.
     Left(T),
     /// Nothing: the container is confirmed gone.
     Gone(D),
