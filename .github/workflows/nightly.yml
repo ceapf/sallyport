@@ -21,8 +21,10 @@ env:
 # Every mutation set runs in round-robin shards, each sized to finish within about two-thirds of
 # its job's limit; a set that outgrows that gets more shards, never fewer mutants.
 # scripts/nightly-shards.sh (in `make test-scripts`) fails when a set's rows do not list every
-# shard once. Measured in run 45048224610 (22 Nov 2026), mutant phase of the slowest shard, about
-# 7 minutes of setup on top: the deny paths 553 mutants, 71 minutes unsharded, 36 at 2 shards.
+# shard once. Measured over seven nightlies of one commit (16 to 22 Dec 2026, runs 49885084366 to
+# 51116033454), mutant phase of the slowest shard, about 7 minutes of setup on top. Runner speed
+# alone moved the deny paths' total by about 40% between nights (sallyd's by 6%), so the slowest
+# night counts. The deny paths: about 660 mutants, 91 minutes at 2 shards, so about 46 at 4.
 jobs:
   mutants:
     runs-on: ubuntu-24.04
@@ -31,8 +33,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { shard: 0/2 }
-          - { shard: 1/2 }
+          - { shard: 0/4 }
+          - { shard: 1/4 }
+          - { shard: 2/4 }
+          - { shard: 3/4 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,14 +71,15 @@ jobs:
           if-no-files-found: ignore
   # The wider scope (CONTRIBUTING.md "Mutation scope"), zero survivors too. Only container-free
   # tests run per mutant, so no podman is needed. Each mutant rebuilds the crate and reruns its
-  # whole test set. Sized as the deny paths are (above), from run 45048224610: core 1619 mutants, 204
-  # minutes of work, its slowest shard about 39 minutes at 6 shards (both of its 2 shards hit the
-  # 90-minute limit); sallyd 3746 mutants, 2044 minutes, about 68 at 36 shards (at 24 its slowest
-  # job took 117, the mutant phase about 110); cli 21 and shim 2 unsharded. The counts leave room for the round-robin split to shift by a third as
-  # mutants are added. Mutant TIMEOUTs (#82) need the 150-minute sallyd limit. Some shards queue
-  # behind the concurrent-job limit; that is fine for a nightly. Tests run under nextest's
-  # `mutants` profile, whose 30 s per-test limit ends a hung test long before the whole-mutant
-  # timeout (#82).
+  # whole test set. Sized as the deny paths are (above), from the same seven nightlies: core 1906
+  # mutants, at least 371 minutes of work on the slowest night, its slowest shard at least 82 at 6
+  # shards (the 90-minute limit cut it), so 41 or more at 12; sallyd about 4000 mutants, about 2800
+  # minutes, 98 at 36 shards, so about 74 at 48; cli 26 and shim 10 unsharded. The counts leave room
+  # for the round-robin split to shift by a third as mutants are added. Mutant TIMEOUTs (#82) need
+  # the 150-minute sallyd limit. At most 20 jobs were seen running at once, so most shards queue;
+  # that is fine for a nightly, but a CI run started meanwhile may queue too. Tests run under
+  # nextest's `mutants` profile, whose 30 s per-test limit ends a hung test long before the
+  # whole-mutant timeout (#82).
   mutants-wide:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.set == 'sallyd' && 150 || 90 }}
@@ -82,48 +87,66 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { set: core, shard: 0/6 }
-          - { set: core, shard: 1/6 }
-          - { set: core, shard: 2/6 }
-          - { set: core, shard: 3/6 }
-          - { set: core, shard: 4/6 }
-          - { set: core, shard: 5/6 }
-          - { set: sallyd, shard: 0/36 }
-          - { set: sallyd, shard: 1/36 }
-          - { set: sallyd, shard: 2/36 }
-          - { set: sallyd, shard: 3/36 }
-          - { set: sallyd, shard: 4/36 }
-          - { set: sallyd, shard: 5/36 }
-          - { set: sallyd, shard: 6/36 }
-          - { set: sallyd, shard: 7/36 }
-          - { set: sallyd, shard: 8/36 }
-          - { set: sallyd, shard: 9/36 }
-          - { set: sallyd, shard: 10/36 }
-          - { set: sallyd, shard: 11/36 }
-          - { set: sallyd, shard: 12/36 }
-          - { set: sallyd, shard: 13/36 }
-          - { set: sallyd, shard: 14/36 }
-          - { set: sallyd, shard: 15/36 }
-          - { set: sallyd, shard: 16/36 }
-          - { set: sallyd, shard: 17/36 }
-          - { set: sallyd, shard: 18/36 }
-          - { set: sallyd, shard: 19/36 }
-          - { set: sallyd, shard: 20/36 }
-          - { set: sallyd, shard: 21/36 }
-          - { set: sallyd, shard: 22/36 }
-          - { set: sallyd, shard: 23/36 }
-          - { set: sallyd, shard: 24/36 }
-          - { set: sallyd, shard: 25/36 }
-          - { set: sallyd, shard: 26/36 }
-          - { set: sallyd, shard: 27/36 }
-          - { set: sallyd, shard: 28/36 }
-          - { set: sallyd, shard: 29/36 }
-          - { set: sallyd, shard: 30/36 }
-          - { set: sallyd, shard: 31/36 }
-          - { set: sallyd, shard: 32/36 }
-          - { set: sallyd, shard: 33/36 }
-          - { set: sallyd, shard: 34/36 }
-          - { set: sallyd, shard: 35/36 }
+          - { set: core, shard: 0/12 }
+          - { set: core, shard: 1/12 }
+          - { set: core, shard: 2/12 }
+          - { set: core, shard: 3/12 }
+          - { set: core, shard: 4/12 }
+          - { set: core, shard: 5/12 }
+          - { set: core, shard: 6/12 }
+          - { set: core, shard: 7/12 }
+          - { set: core, shard: 8/12 }
+          - { set: core, shard: 9/12 }
+          - { set: core, shard: 10/12 }
+          - { set: core, shard: 11/12 }
+          - { set: sallyd, shard: 0/48 }
+          - { set: sallyd, shard: 1/48 }
+          - { set: sallyd, shard: 2/48 }
+          - { set: sallyd, shard: 3/48 }
+          - { set: sallyd, shard: 4/48 }
+          - { set: sallyd, shard: 5/48 }
+          - { set: sallyd, shard: 6/48 }
+          - { set: sallyd, shard: 7/48 }
+          - { set: sallyd, shard: 8/48 }
+          - { set: sallyd, shard: 9/48 }
+          - { set: sallyd, shard: 10/48 }
+          - { set: sallyd, shard: 11/48 }
+          - { set: sallyd, shard: 12/48 }
+          - { set: sallyd, shard: 13/48 }
+          - { set: sallyd, shard: 14/48 }
+          - { set: sallyd, shard: 15/48 }
+          - { set: sallyd, shard: 16/48 }
+          - { set: sallyd, shard: 17/48 }
+          - { set: sallyd, shard: 18/48 }
+          - { set: sallyd, shard: 19/48 }
+          - { set: sallyd, shard: 20/48 }
+          - { set: sallyd, shard: 21/48 }
+          - { set: sallyd, shard: 22/48 }
+          - { set: sallyd, shard: 23/48 }
+          - { set: sallyd, shard: 24/48 }
+          - { set: sallyd, shard: 25/48 }
+          - { set: sallyd, shard: 26/48 }
+          - { set: sallyd, shard: 27/48 }
+          - { set: sallyd, shard: 28/48 }
+          - { set: sallyd, shard: 29/48 }
+          - { set: sallyd, shard: 30/48 }
+          - { set: sallyd, shard: 31/48 }
+          - { set: sallyd, shard: 32/48 }
+          - { set: sallyd, shard: 33/48 }
+          - { set: sallyd, shard: 34/48 }
+          - { set: sallyd, shard: 35/48 }
+          - { set: sallyd, shard: 36/48 }
+          - { set: sallyd, shard: 37/48 }
+          - { set: sallyd, shard: 38/48 }
+          - { set: sallyd, shard: 39/48 }
+          - { set: sallyd, shard: 40/48 }
+          - { set: sallyd, shard: 41/48 }
+          - { set: sallyd, shard: 42/48 }
+          - { set: sallyd, shard: 43/48 }
+          - { set: sallyd, shard: 44/48 }
+          - { set: sallyd, shard: 45/48 }
+          - { set: sallyd, shard: 46/48 }
+          - { set: sallyd, shard: 47/48 }
           - { set: shim, shard: 0/1 }
           - { set: cli, shard: 0/1 }
     steps:
@@ -152,7 +175,7 @@ jobs:
         if: always()
         run: df -h / && free -m && du -sh target 2>/dev/null || true
       # The suffix is the matrix row index, not the shard's k: sallyd shard k is
-      # mutants-wide-sallyd-<k+6>, after core's six rows.
+      # mutants-wide-sallyd-<k+12>, after core's twelve rows.
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
