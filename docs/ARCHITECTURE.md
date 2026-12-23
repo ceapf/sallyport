@@ -1065,7 +1065,10 @@ duplicate keys refused:
 - Message content: text parts only (an image, audio or file part is `400 non-text-part`).
   `tool_calls` only on assistant messages, `tool_call_id` only on tool messages; tool and
   function names match `[A-Za-z0-9_-]{1,64}`. `parameters` and `json_schema` are opaque JSON
-  (#55).
+  objects (#55), each at most 64 KiB, 16 levels (its own object is the first) and 4 096 values,
+  and together at most 256 KiB in one chat; sizes are those of the broker's own serialisation.
+  Past a bound: `400 body-too-large`, `too-deep` or `too-many`, naming the member. The numbers
+  are settings of the server (`SchemaLimits`), with these defaults.
 - The token limit: more than `model.context` is `400 token-limit`, `0` is `400 bad-value`;
   absent, the backend is given `model.context` as the bound (always explicit). The M3 fit
   estimator clamps further.
@@ -1845,8 +1848,8 @@ sallyport/
     the connection closes unanswered). Reasons: 400 `malformed`, `http-version`,
     `transfer-encoding`, `content-length`, `unexpected-body`, `unknown-field`, `bad-value`,
     `missing-field`, `too-many`, `too-deep`, `non-text-part`, `n-must-be-1`, `token-limit`,
-    `body-error`; 404 `not-found`; 408 `body-timeout`; 411 `length-required`; 413
-    `body-too-large`; 431 `head-too-large`; no reply: `head-timeout`, `incomplete-head`,
+    `body-too-large` (a schema, named by `field`), `body-error`; 404 `not-found`; 408
+    `body-timeout`; 411 `length-required`; 413 `body-too-large`; 431 `head-too-large`; no reply: `head-timeout`, `incomplete-head`,
     `http-error`, `head-mismatch`, `audit-failed` (an earlier entry of the request could not be
     written), `peer-uid` (`{reason, uid}`).
   - `llm.response` (detail): `{status, bytes, sha256}` before a whole reply; `{status, stream:

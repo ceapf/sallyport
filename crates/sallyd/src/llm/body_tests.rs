@@ -11,6 +11,24 @@ fn the_body_cap_is_4_mib() {
 
 const CONTEXT: u64 = 8192;
 
+/// The check under the default schema bounds.
+fn check(bytes: &[u8], context: u64) -> Result<Chat, Refusal> {
+    super::check(bytes, context, SchemaLimits::default())
+}
+
+/// The check with no schema bounds, so a body whose bulk lies in a schema meets only the bounds
+/// on the raw bytes.
+fn check_raw(bytes: &[u8]) -> Result<Chat, Refusal> {
+    let none = usize::MAX;
+    let limits = SchemaLimits {
+        bytes: none,
+        levels: none,
+        nodes: none,
+        total: none,
+    };
+    super::check(bytes, CONTEXT, limits)
+}
+
 fn base() -> Value {
     json!({"messages": [{"role": "user", "content": "hi"}]})
 }
@@ -636,16 +654,16 @@ fn the_node_limit_is_checked_on_the_raw_bytes() {
     let n = (MAX_BODY - 200) / 2;
     let full = numbers(n, Some(MAX_BODY));
     assert_eq!(full.len(), MAX_BODY);
-    let e = check(&full, CONTEXT).unwrap_err();
+    let e = check_raw(&full).unwrap_err();
     assert_eq!((e.reason, e.field.as_str()), (Reason::TooMany, ""));
-    assert!(check(&numbers(10, None), CONTEXT).is_ok());
+    assert!(check_raw(&numbers(10, None)).is_ok());
     // Nodes counted for `numbers(k)`: the separators and the containers outside strings.
     let fixed = count(&numbers(1, None)).nodes;
     let at = numbers(MAX_NODES + 1 - fixed, None);
     assert_eq!(count(&at).nodes, MAX_NODES);
-    assert!(check(&at, CONTEXT).is_ok());
+    assert!(check_raw(&at).is_ok());
     let over = numbers(MAX_NODES + 2 - fixed, None);
-    assert_eq!(check(&over, CONTEXT).unwrap_err().reason, Reason::TooMany);
+    assert_eq!(check_raw(&over).unwrap_err().reason, Reason::TooMany);
     let quoted = br#"{"messages":[{"role":"user","content":"[{,:,}]\",[{"}]}"#;
     assert_eq!(
         count(quoted),
@@ -676,9 +694,9 @@ fn the_object_limit_is_checked_on_the_raw_bytes() {
     let at = objects(MAX_OBJECTS - fixed);
     assert_eq!(count(&at).objects, MAX_OBJECTS);
     assert!(count(&at).nodes < MAX_NODES);
-    assert!(check(&at, CONTEXT).is_ok());
+    assert!(check_raw(&at).is_ok());
     let over = objects(MAX_OBJECTS + 1 - fixed);
-    let e = check(&over, CONTEXT).unwrap_err();
+    let e = check_raw(&over).unwrap_err();
     assert_eq!((e.reason, e.field.as_str()), (Reason::TooMany, ""));
 }
 
@@ -692,12 +710,136 @@ fn nesting_is_bounded() {
         )
     };
     // body, tools, tool, function, parameters: 5 levels before the arrays.
-    assert!(check(deep(MAX_DEPTH - 5).as_bytes(), CONTEXT).is_ok());
+    assert!(check_raw(deep(MAX_DEPTH - 5).as_bytes()).is_ok());
+    let e = check_raw(deep(MAX_DEPTH - 4).as_bytes()).unwrap_err();
+    assert_eq!((e.reason, e.field.as_str()), (Reason::TooDeep, ""));
+}
+
+/// The two members that carry an opaque schema: the body holding `schema` there, and its path.
+fn schema_bodies(schema: &Value) -> [(Value, &'static str); 2] {
+    [
+        (
+            with("tools", json!([tool_taking(schema)])),
+            "tools[0].function.parameters",
+        ),
+        (
+            with(
+                "response_format",
+                json!({"type": "json_schema", "json_schema": schema}),
+            ),
+            "response_format.json_schema",
+        ),
+    ]
+}
+
+fn tool_taking(schema: &Value) -> Value {
+    json!({"type": "function", "function": {"name": "f", "parameters": schema}})
+}
+
+/// `at` is accepted and `past` refused for `reason`, in both members that carry a schema.
+fn schema_edge(at: &Value, past: &Value, reason: Reason) {
+    for (body, field) in schema_bodies(at) {
+        assert!(run(&body).is_ok(), "{field}: {:?}", run(&body));
+    }
+    for (body, field) in schema_bodies(past) {
+        let Err(e) = run(&body) else {
+            panic!("{field}: accepted past the bound");
+        };
+        assert_eq!((e.reason, e.field.as_str()), (reason, field));
+    }
+}
+
+/// A schema of exactly `n` bytes serialised.
+fn schema_of(n: usize) -> Value {
+    let v = json!({"s": "x".repeat(n - r#"{"s":""}"#.len())});
+    assert_eq!(serde_json::to_vec(&v).unwrap().len(), n);
+    v
+}
+
+#[test]
+fn a_schema_is_bounded_in_bytes() {
+    schema_edge(
+        &schema_of(64 * 1024),
+        &schema_of(64 * 1024 + 1),
+        Reason::TooLarge,
+    );
+}
+
+/// The size is that of our compact serialisation: blanks between the tokens
+/// count nothing, and a character JSON must escape counts as its escape.
+#[test]
+fn a_schemas_bytes_are_counted_as_it_is_sent() {
+    let blanks = " ".repeat(64 * 1024);
+    let raw = format!(
+        r#"{{"messages":[{{"role":"user","content":"hi"}}],"response_format":{{"type":"json_schema","json_schema":{{{blanks}}}}}}}"#
+    );
+    assert!(check(raw.as_bytes(), CONTEXT).is_ok());
+    // One control character is six bytes sent (`\u0001`).
+    let escaped = |n: usize| json!({"s": "\u{1}".repeat(n)});
+    let fits = (64 * 1024 - r#"{"s":""}"#.len()) / 6;
+    schema_edge(&escaped(fits), &escaped(fits + 1), Reason::TooLarge);
+}
+
+/// The schema's own object is level 1; arrays and objects both nest.
+#[test]
+fn a_schema_is_bounded_in_levels() {
+    // `inner`, itself one level, inside enough arrays and an object to make `levels`.
+    let nested = |levels: usize, inner: &Value| {
+        let arrays = (2..levels).fold(inner.clone(), |v, _| json!([v]));
+        json!({ "a": arrays })
+    };
+    assert_eq!(nested(3, &json!({})), json!({"a": [{}]}));
+    for inner in [json!({}), json!([])] {
+        schema_edge(&nested(16, &inner), &nested(17, &inner), Reason::TooDeep);
+    }
+    let objects = |levels: usize| (1..levels).fold(json!({}), |v, _| json!({ "a": v }));
+    schema_edge(&objects(16), &objects(17), Reason::TooDeep);
+}
+
+/// Every value counts one, the schema's own object and members' values alike; keys do not.
+#[test]
+fn a_schema_is_bounded_in_nodes() {
+    let listed = |nodes: usize| json!({"a": vec![0; nodes - 2]});
+    schema_edge(&listed(4096), &listed(4097), Reason::TooMany);
+    let members = |nodes: usize| {
+        let m: Map<String, Value> = (1..nodes).map(|i| (format!("k{i}"), json!(0))).collect();
+        Value::Object(m)
+    };
+    schema_edge(&members(4096), &members(4097), Reason::TooMany);
+}
+
+/// All of one chat's schemas together: the tools' first, then the response format's; the one
+/// that passes the bound is named.
+#[test]
+fn a_chats_schemas_are_bounded_together() {
+    let full = tool_taking(&schema_of(64 * 1024));
+    let mut body = with("tools", json!([full, full, full, full]));
+    assert!(run(&body).is_ok(), "exactly 256 KiB together");
+    body["response_format"] = json!({"type": "json_schema", "json_schema": {}});
+    deny(&body, Reason::TooLarge, "response_format.json_schema");
+    let five = with(
+        "tools",
+        json!([full, full, full, full, tool_taking(&json!({}))]),
+    );
+    deny(&five, Reason::TooLarge, "tools[4].function.parameters");
+    // One byte past, under bounds of its own.
+    let two = with(
+        "tools",
+        json!([tool_taking(&schema_of(10)), tool_taking(&schema_of(11))]),
+    );
+    let two = serde_json::to_vec(&two).unwrap();
+    let within = |total: usize| {
+        let limits = SchemaLimits {
+            total,
+            ..SchemaLimits::default()
+        };
+        super::check(&two, CONTEXT, limits)
+    };
+    assert!(within(21).is_ok());
+    let e = within(20).unwrap_err();
     assert_eq!(
-        check(deep(MAX_DEPTH - 4).as_bytes(), CONTEXT)
-            .unwrap_err()
-            .reason,
-        Reason::TooDeep
+        (e.reason, e.field.as_str()),
+        (Reason::TooLarge, "tools[1].function.parameters")
     );
 }
 

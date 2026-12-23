@@ -15,6 +15,7 @@
 mod peak;
 
 use sallyd::llm::body::{MAX_BODY, MAX_DEPTH, MAX_NODES, MAX_OBJECTS, Reason, check, count};
+use sallyd::llm::schema::SchemaLimits;
 
 /// The measuring child's entry: its own test, never the one that asserts.
 const CHILD: &str = "peak_child_of_the_chat_body_check";
@@ -161,7 +162,16 @@ fn peak_child_of_the_chat_body_check() {
         other => panic!("unknown batch {other}"),
     };
     if checked == "check" {
-        let answer = check(&bytes, 4096).map(|c| c.messages);
+        // No schema bounds: the bulk of each body lies in one schema, and what is measured is
+        // the most a body under the raw bounds alone can cost. The schema bounds refuse after
+        // the parse, so with them the same body costs no more.
+        let none = SchemaLimits {
+            bytes: usize::MAX,
+            levels: usize::MAX,
+            nodes: usize::MAX,
+            total: usize::MAX,
+        };
+        let answer = check(&bytes, 4096, none).map(|c| c.messages);
         match shape {
             "limits" | "wide" => assert!(answer.is_ok(), "{answer:?}"),
             _ => assert!(
