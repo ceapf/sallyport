@@ -156,7 +156,7 @@ const HOLD_AFTER_MARK: u32 = 2;
 const RUNNING_FORMAT: &str = "{{.State.Running}} {{.State.Pid}}";
 
 /// A podman whose role steps can be armed ([`armed`]): `create` (the role's container, never
-/// its mount-link probe: `--name sp-ws-…` or `--name sp-h-…`), `start`, and `running` (the
+/// its mount-link probe: `--name sp-ws-…`, `sp-h-…` or `sp-infer-…`), `start`, and `running` (the
 /// `inspect` that confirms a started container runs as the checked pid, the last podman
 /// command before the handle is built). An armed step runs the real command, then touches the
 /// marker and holds ([`HOLD_AFTER_MARK`]) before it exits with the real command's status, so the
@@ -168,8 +168,8 @@ pub fn step_podman(at: &Path, real: &Path) -> PathBuf {
              step=none\n\
              if [ \"$3\" = start ]; then step=start; fi\n\
              if [ \"$1\" = inspect ] && [ \"$3\" = '{RUNNING_FORMAT}' ]; then step=running; fi\n\
-             case \" $* \" in *' create '*' --name sp-ws-'*|*' create '*' --name sp-h-'*) \
-             step=create;; esac\n\
+             case \" $* \" in *' create '*' --name sp-ws-'*|*' create '*' --name sp-h-'*|\
+             *' create '*' --name sp-infer-'*) step=create;; esac\n\
              if mv '{at}/arm-'\"$step\" '{at}/taken' 2>/dev/null; then\n\
              '{real}' \"$@\"; rc=$?\n\
              touch '{at}/reached'\n\
