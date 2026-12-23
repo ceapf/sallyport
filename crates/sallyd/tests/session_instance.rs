@@ -962,7 +962,7 @@ fn a_stop_removes_what_an_abandoned_cleanup_left(left: &str) {
         assert!(!exists(&s.container), "the workspace is gone all the same");
         let failed = x.events.args("sandbox.stop_failed").unwrap();
         assert_eq!(failed["role"], "inference", "{failed}");
-        assert_eq!(failed["container"], name, "{failed}");
+        assert_eq!(failed["container"], format!("{left}{}", s.id), "{failed}");
         let busy = launch_on(&x, &other, test_image()).await.unwrap_err();
         assert!(
             busy.to_string().contains(&name),
