@@ -916,7 +916,8 @@ fn a_failed_launch_keeps_its_model_in_use_until_its_container_is_gone() {
 }
 
 /// A failed launch whose cleanup reaches its cap with the container left keeps its model in
-/// use for the daemon's life: after `sandbox.cleanup_abandoned`, remove is still refused
+/// use until its session's stop removes the container (here nothing stops the session): after
+/// `sandbox.cleanup_abandoned`, remove is still refused
 /// `model_in_use`. The model slot stays held too: another session's instance is refused
 /// `model-busy`.
 #[test]

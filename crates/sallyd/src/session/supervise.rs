@@ -94,7 +94,7 @@ pub(super) struct WorkspaceLeft {
 
 impl WorkspaceLeft {
     /// A workspace no round of a stop has tried yet.
-    fn untried(running: Running) -> Self {
+    pub(super) fn untried(running: Running) -> Self {
         Self {
             running: Box::new(running),
             failed: 0,
@@ -639,6 +639,7 @@ impl Registry {
 
     /// `Launcher::confirm`, at most [`STOP_ATTEMPTS`] times, after `failed` rounds of it that
     /// failed; `None` when none succeeded. Its failures are oplog lines under the stop's bound.
+    /// TODO(#135): one loop with the other stops.
     pub(super) async fn end_bounded(&self, gone: &WorkspaceGone, failed: u32) -> Option<Confirmed> {
         let before = failed.saturating_mul(STOP_ATTEMPTS);
         let mut attempt = 1;

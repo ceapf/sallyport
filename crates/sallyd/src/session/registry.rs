@@ -37,7 +37,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::accepted;
 use super::exit::Exit;
-use super::instance::Message;
+use super::instance::{InstanceLeft, Message};
 use super::supervise::{EndLeft, StopLeft, Stopping, Supervised, WorkspaceLeft};
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
@@ -526,34 +526,18 @@ impl Registry {
     async fn discard(self: &Arc<Self>, running: Running, manifest: &str) {
         let sid = running.paths().id().as_str().to_owned();
         let container = running.name().to_owned();
-        // Nobody was told of the session, so it has no instance; from here on it gets none.
-        self.p.launcher.shut_instances(&sid);
-        // No attempt of this stop has failed yet: its count starts here.
-        let (left, waiting_for) = match self.stop_bounded(running, 0).await {
-            Ok(gone) => match self.end_bounded(&gone, 0).await {
-                Some(done) => {
-                    // It is gone: `session.closed`, then its forms leave the redactors (#94).
-                    self.p.launcher.close(done, StopReason::StartFailed).await;
-                    return;
-                }
-                None => (StopLeft::End(EndLeft { gone, failed: 1 }), Vec::new()),
-            },
-            Err(e) => {
-                // Before the session is listed; none when the container is gone. This round is
-                // the stop's first, so its tries are all the tries so far.
-                let tries = super::supervise::STOP_ATTEMPTS;
-                let launcher = &self.p.launcher;
-                let reported = launcher
-                    .report_workspace_stop_failed(&e.running, tries, &e.error)
-                    .await;
-                let left = WorkspaceLeft {
-                    running: Box::new(e.running),
-                    failed: 1,
-                    reported,
-                };
-                // Not reported: the probe found it gone.
-                let names = reported.then(|| container.clone()).into_iter().collect();
-                (StopLeft::Workspace(left), names)
+        // From here on the session gets no instance. Nobody was told of it, so it has none; one
+        // that is there all the same is stopped beside the workspace, by the supervisor below.
+        let state = self.p.launcher.shut_instances(&sid);
+        let instance = InstanceLeft::of(None, state, &running);
+        let (left, waiting_for) = if let Some(i) = &instance {
+            let names = i.containers().into_iter().chain([container.clone()]);
+            let names = names.collect();
+            (StopLeft::Workspace(WorkspaceLeft::untried(running)), names)
+        } else {
+            match self.discard_round(running).await {
+                Some(left) => left,
+                None => return,
             }
         };
         self.p.oplog.error(
@@ -582,15 +566,15 @@ impl Registry {
         );
         let this = Arc::clone(self);
         self.p.crash.spawn("session", async move {
-            // Its first round has just failed (and written its entry unless the container is
-            // gone): the next one comes at a request or after the first pause.
+            // Without an instance, its first round has just failed (and written its entry unless
+            // the container is gone): the next one comes at a request or after the first pause.
             this.retry_stop(Stopping {
                 sid,
                 // It never served a call.
                 ops: Ops::new(),
                 in_flight: 0,
                 left,
-                instance: None,
+                instance,
                 replies: Vec::new(),
                 requests: rx,
                 reason: StopReason::StartFailed,
@@ -598,6 +582,40 @@ impl Registry {
             })
             .await;
         });
+    }
+
+    /// The first round of [`Self::discard`]'s stop, of a session without an instance. `None`: the
+    /// workspace is gone and the session closed. Else what is left, and the containers it waits
+    /// for.
+    async fn discard_round(&self, running: Running) -> Option<(StopLeft, Vec<String>)> {
+        let container = running.name().to_owned();
+        // No attempt of this stop has failed yet: its count starts here.
+        let e = match self.stop_bounded(running, 0).await {
+            Ok(gone) => {
+                let Some(done) = self.end_bounded(&gone, 0).await else {
+                    return Some((StopLeft::End(EndLeft { gone, failed: 1 }), Vec::new()));
+                };
+                // It is gone: `session.closed`, then its forms leave the redactors (#94).
+                self.p.launcher.close(done, StopReason::StartFailed).await;
+                return None;
+            }
+            Err(e) => e,
+        };
+        // Before the session is listed; none when the container is gone. This round is the stop's
+        // first, so its tries are all the tries so far.
+        let tries = super::supervise::STOP_ATTEMPTS;
+        let launcher = &self.p.launcher;
+        let reported = launcher
+            .report_workspace_stop_failed(&e.running, tries, &e.error)
+            .await;
+        let left = WorkspaceLeft {
+            running: Box::new(e.running),
+            failed: 1,
+            reported,
+        };
+        // Not reported: the probe found it gone.
+        let names = reported.then_some(container).into_iter().collect();
+        Some((StopLeft::Workspace(left), names))
     }
 
     /// Session `sid` is stopping: it is listed closing from now on, with `containers`, those its

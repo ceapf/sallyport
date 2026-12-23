@@ -128,9 +128,6 @@ pub struct RoleRunning {
     /// An inference instance's model, kept in use until the container is confirmed gone: the
     /// library refuses to remove it meanwhile. A harness has none.
     pub(super) lease: Option<ModelLease>,
-    /// An inference instance's work, counted while this handle exists: its session's stop waits
-    /// for the handle's end, so for its last entry. A harness has none.
-    pub(super) work: Option<InstanceWork>,
     /// An inference instance's cgroup observer, which writes its engine's end; a harness has
     /// none (TODO(#132)).
     pub(super) observer: Option<InstanceObserver>,
@@ -147,6 +144,10 @@ pub struct RoleRunning {
     pub(super) owner: Owner,
     /// The launcher that stops it when it is dropped.
     pub(super) launcher: Stopper,
+    /// An inference instance's work, counted while this handle exists: its session's stop waits
+    /// for the handle's end, so for its last entry. A harness has none. The last field: fields
+    /// drop in order, so the work ends after the observer has.
+    pub(super) work: Option<InstanceWork>,
 }
 
 impl Drop for RoleRunning {
@@ -442,7 +443,7 @@ impl Launcher {
                 Ok(Launched::Workspace(w)) => {
                     let (r, _) = *w;
                     this.stop_unreceived(r).await;
-                    Err(this.wrong_handle(&req, &slot).await)
+                    Err(this.wrong_handle(&req, &slot, work.clone()).await)
                 }
                 Err(e) => Err(e),
             };
@@ -461,16 +462,18 @@ impl Launcher {
     /// refuses before `create`): its caller has stopped that handle with the stop that retries
     /// until the container is gone. What the request itself made is then cleaned up as after
     /// any failed launch (its directories, then its claim), and the launch is refused
-    /// `internal`.
+    /// `internal`. `work`: an instance's, held by that cleanup too.
     pub(super) async fn wrong_handle(
         self: &Arc<Self>,
         req: &Request,
         slot: &EndedSlot,
+        work: Option<InstanceWork>,
     ) -> LaunchError {
         let owned = req.owned();
         let progress = Progress {
             dirs: owned.clone(),
             owned,
+            work,
             ..Progress::default()
         };
         let guard = Unwind::arm(Arc::clone(self), req.held(slot), progress);

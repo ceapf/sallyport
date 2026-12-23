@@ -352,7 +352,8 @@ impl Launcher {
     /// oplog error line and `sandbox.cleanup_abandoned` and releases the forms, but keeps the
     /// claim (a workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's:
     /// its session's harness claim, until that session stops; an instance's: the model slot and
-    /// its session's live id, until `sallyd` exits; RT-AG-08b): no overlapping launch
+    /// its session's live id, until that session's stop has removed the container
+    /// ([`Self::take_over_instance`]); RT-AG-08b): no overlapping launch
     /// starts while the container may still run. The next start's orphan sweep removes the
     /// container and probe of every role, never a session's directories ([`abandoned_line`]).
     /// Shutdown waits for none of this
@@ -438,8 +439,8 @@ impl Launcher {
     /// append is the `unaudited` line), then the forms released. No unclaim: the claim stays (a
     /// workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's: its
     /// session's harness claim, until that session stops; an instance's: the model slot and its
-    /// session's live id, until `sallyd` exits; RT-AG-08b), and the id stays among the
-    /// unconfirmed containers.
+    /// session's live id, until that session's stop has removed the container; RT-AG-08b), and
+    /// the id stays among the unconfirmed containers.
     async fn abandon(&self, held: &Held, p: &Progress, attempts: u32, last: &LaunchError) {
         let subject = &held.subject;
         let left = Made {
