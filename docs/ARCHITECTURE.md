@@ -1336,10 +1336,10 @@ So after `session.stop` nothing agent-originated of the session is written: no `
 `session.stop` either. Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
 does), the watchdog's (`session.resource_limit`, `session.kill_failed`) and egress closes (#95,
 `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
-session follows it (RT-AUD-03), except entries of the egress and watchdog writers still
-outstanding at teardown (TODO(#156)): (i) an append whose task was aborted while it
-waited for or ran its blocking write (`EgressHandle::shutdown` aborts after its grace without
-awaiting; the handle's and the watchdog's drop do the same); (ii) an `egress.response` started
+session follows it (RT-AUD-03), except entries of the egress and watchdog writers and of an
+instance's observer still outstanding at teardown (TODO(#156)): (i) an append whose task was
+aborted while it waited for or ran its blocking write (`EgressHandle::shutdown` aborts after its
+grace without awaiting; the handle's, the watchdog's and the observer's drop do the same); (ii) an `egress.response` started
 from a body's drop on a detached blocking task, when the abort drops the body or the client
 abandons it within the grace (#72). Such an entry holds the sandbox's own request text (host,
 target), redacted with the session's own forms whenever it lands (the session's egress sink
