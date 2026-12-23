@@ -268,7 +268,7 @@ impl Launcher {
     }
 
     /// `sandbox.stop_failed` for the stop of a harness or an instance that `attempts` tries of
-    /// its session's supervisor could not confirm, `error` the last one's, once per stop
+    /// its owner's stop could not confirm, `error` the last one's, once per stop
     /// (RT-AUD-03). The caller has found the container not gone ([`Self::role_is_gone`]).
     pub(crate) async fn report_role_stop_failed(
         &self,
@@ -568,14 +568,13 @@ impl Launcher {
             // retries remain, for an entry still to write. Checked by id.
             if self.role_is_gone(&mut e.running, logs).await {
                 if after_removal >= STOP_RETRIES_AFTER_REMOVAL {
-                    e.running.owner = Owner::Ended;
+                    e.running.give_up_entries();
                     return;
                 }
                 after_removal += 1;
             } else if !reported {
                 reported = true;
-                let r = &e.running;
-                self.audit_stop_failed(&r.subject, r.role, &r.name, tries, &e.error, r.level)
+                self.report_role_stop_failed(&e.running, tries, &e.error)
                     .await;
             }
             running = e.running;

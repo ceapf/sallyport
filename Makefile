@@ -173,7 +173,7 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs t
                          library.rs) \
                        crates/sallyd/src/oplog.rs \
                        $(addprefix crates/sallyd/src/hf/,mod.rs error.rs conn.rs wire.rs) \
-                       $(addprefix crates/sallyd/src/session/,lookup.rs types.rs exit.rs secrets.rs accepted.rs) \
+                       $(addprefix crates/sallyd/src/session/,lookup.rs types.rs exit.rs secrets.rs accepted.rs wait.rs) \
                        $(addprefix crates/sallyd/src/egress/,addr.rs authority.rs head.rs policy.rs server.rs \
                        hostaddrs.rs tunnel.rs net.rs ca.rs roots.rs rewrite.rs intercept.rs \
                        intercept_parts.rs intercept_tls.rs intercept_report.rs meter.rs inject.rs redact.rs \
@@ -295,7 +295,7 @@ doctor:
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 359
+REDTEAM_COUNT := 361
 REDTEAM_LISTS := target/redteam-lists
 redteam:
 	@v=$$(podman info --format '{{.Host.CgroupsVersion}}'); \

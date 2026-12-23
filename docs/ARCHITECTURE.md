@@ -1318,8 +1318,11 @@ further effect):
    round does not wait for an operation still running past the drain, so that it does not hold
    the model slot for one; then the workspace's (`Launcher::stop`), whatever became of the
    instance's. An instance whose first round ends with its container not found gone writes one
-   `sandbox.stop_failed {role: inference}`; the next rounds try both. An entry of the instance
-   that a whole round could not write is given up once its container is gone.
+   `sandbox.stop_failed {role: inference}`; the next rounds try both, and the instance's also run
+   while an operation past the drain still holds the workspace's back. An entry of the instance
+   that a whole round could not write is given up once its container is gone, with an oplog line
+   naming it. The rounds go one after the other: a `podman rm` of the instance that hangs, not
+   fails, holds the workspace's stop back until podman's time limit ends each try.
 8. Once both succeeded (each container confirmed gone, the tunnels closed, the session released;
    `Launcher::stop` returns a `Confirmed` token): `session.closed {reason}`, actor
    `sallyd`, the session's last entry (#94), then the session's secrets leave the
@@ -1364,7 +1367,8 @@ down meanwhile, the container outlives it with no watchdog until the next start'
 (TODO(#96)). Either way conmon's backstop ends it `runtime.timeout` + 300 s after its
 `podman init` (#92): a bound from `init`, not from the stop. A container that cannot be
 confirmed gone, whether its session started or not, also leaves the session listed as
-stop-failed. It keeps its claims and its disk watchdog until a later stop succeeds. A stop that
+stop-failed. A workspace keeps its claims and its disk watchdog until a later stop succeeds; an
+instance keeps the model slot. A stop that
 cannot confirm its container gone writes one `sandbox.stop_failed` (writers: the supervisor, a
 discard, and both loops that stop a container nobody holds: a launch nobody received, a dropped
 handle), and only while the strict existence probe answers present or unknown, never absent;

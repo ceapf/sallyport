@@ -14,7 +14,9 @@ use tokio::sync::oneshot;
 use super::registry::{LOG, Registry, Reply};
 use super::supervise::{STOP_ATTEMPTS, STOP_RETRY};
 use super::types::StopReason;
-use crate::sandbox::{Role, RoleRunning, logs_a_failed_round, logs_failed_stop_attempt};
+use crate::sandbox::{
+    Role, RoleRunning, RoleStopError, logs_a_failed_round, logs_failed_stop_attempt,
+};
 
 /// Why a session did not take an instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -125,25 +127,54 @@ impl InstanceLeft {
 impl Registry {
     /// One round of the instance's stop, at most [`STOP_ATTEMPTS`] attempts. `None` once its
     /// container is confirmed gone. Every attempt tries the entries still unwritten; one that
-    /// each attempt of the round failed to write is given up when the container is gone (an
-    /// oplog line each time names it), so nothing of the instance follows the session's last
+    /// each attempt of the round failed to write is given up when the container is gone (the
+    /// oplog names it), so the stop writes nothing of the instance after the session's last
     /// entry. A round that ends with the container not found gone gives the instance back for
     /// the next one, and the first such round writes `sandbox.stop_failed` (RT-AUD-03).
     pub(super) async fn stop_instance(&self, left: InstanceLeft) -> Option<InstanceLeft> {
-        let InstanceLeft {
-            mut running,
-            failed,
-            reported,
-        } = left;
         let launcher = &self.p.launcher;
-        let mut attempt = 0_u32;
+        let (before, reported) = (left.failed, left.reported);
+        let (e, gone) = self.stop_instance_bounded(left.running, before).await?;
+        let RoleStopError { running, error } = *e;
+        if gone {
+            running.give_up_entries();
+            return None;
+        }
+        let failed = before.saturating_add(STOP_ATTEMPTS);
+        if !reported {
+            launcher
+                .report_role_stop_failed(&running, failed, &error)
+                .await;
+        }
+        if logs_a_failed_round(before, STOP_ATTEMPTS) {
+            self.p.oplog.error(
+                LOG,
+                "session instance not confirmed gone",
+                &[("session", running.id()), ("detail", &error.to_string())],
+            );
+        }
+        Some(InstanceLeft {
+            running,
+            failed,
+            reported: true,
+        })
+    }
+
+    /// `Launcher::stop_role`, at most [`STOP_ATTEMPTS`] times. `None` once one succeeded, else
+    /// the last attempt's error, with the handle, and whether the container is gone all the
+    /// same. `before`: the stop's attempts that already failed, in earlier rounds. A failed
+    /// attempt is an oplog warning when [`logs_failed_stop_attempt`] says so, as the workspace's
+    /// (`Registry::stop_bounded`). TODO(#135): one loop with the launcher's own.
+    async fn stop_instance_bounded(
+        &self,
+        mut running: RoleRunning,
+        before: u32,
+    ) -> Option<(Box<RoleStopError>, bool)> {
+        let launcher = &self.p.launcher;
+        let mut attempt = 1_u32;
         loop {
-            let mut e = match launcher.stop_role(running).await {
-                Ok(()) => return None,
-                Err(e) => e,
-            };
-            attempt += 1;
-            let count = failed.saturating_add(attempt);
+            let mut e = launcher.stop_role(running).await.err()?;
+            let count = before.saturating_add(attempt);
             let logs = logs_failed_stop_attempt(count);
             if logs {
                 self.p.oplog.warn(
@@ -158,31 +189,9 @@ impl Registry {
             }
             let gone = launcher.role_is_gone(&mut e.running, logs).await;
             if attempt >= STOP_ATTEMPTS {
-                if gone {
-                    e.running.give_up_entries();
-                    return None;
-                }
-                if !reported {
-                    launcher
-                        .report_role_stop_failed(&e.running, count, &e.error)
-                        .await;
-                }
-                if logs_a_failed_round(failed, STOP_ATTEMPTS) {
-                    self.p.oplog.error(
-                        LOG,
-                        "session instance not confirmed gone",
-                        &[
-                            ("session", e.running.id()),
-                            ("detail", &e.error.to_string()),
-                        ],
-                    );
-                }
-                return Some(InstanceLeft {
-                    running: e.running,
-                    failed: count,
-                    reported: true,
-                });
+                return Some((e, gone));
             }
+            attempt += 1;
             running = e.running;
             tokio::time::sleep(STOP_RETRY).await;
         }
@@ -208,15 +217,19 @@ impl Registry {
             ));
         };
         let (reply, taken) = oneshot::channel();
-        let message = Message::Attach(Attach { instance, reply });
-        if let Err(e) = requests.send(message).await {
+        match requests.reserve().await {
+            Ok(place) => place.send(Message::Attach(Attach { instance, reply })),
             // The session ended meanwhile.
-            let instance = match e.0 {
-                Message::Attach(a) => Some(a.instance),
-                Message::Stop(_) => None,
-            };
-            return Err(AttachError::refused(AttachRefusal::NoSession, instance));
+            Err(_) => {
+                return Err(AttachError::refused(
+                    AttachRefusal::NoSession,
+                    Some(instance),
+                ));
+            }
         }
+        // A supervisor that panicked may leave the message unread: the channel frees it, which
+        // drops the handle and ends the wait below, only once no sender is left.
+        drop(requests);
         taken
             .await
             .unwrap_or_else(|_| Err(AttachError::refused(AttachRefusal::NoSession, None)))
