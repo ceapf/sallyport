@@ -210,7 +210,7 @@ fn snapshot_harness_default_and_custom_image() {
 fn inference(f: &Fx, gpu: bool, memory: Option<ByteSize>) -> InferenceSpec {
     let data = f.root.join("home/.local/share/sallyport");
     InferenceSpec {
-        instance: SessionId::parse("i-0001").unwrap(),
+        session: SessionId::parse("i-0001").unwrap(),
         model: common::model::handed(&data, "argv").bind(),
         image: image("inference", D0),
         gpu,

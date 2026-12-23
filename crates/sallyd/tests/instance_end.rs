@@ -47,6 +47,17 @@ fn entries(x: &Lx, from: usize, event: &str) -> Vec<Value> {
         .collect()
 }
 
+/// There is an entry after `from`, and each one names session `id`.
+#[track_caller]
+fn assert_named(x: &Lx, from: usize, id: &str) {
+    let after: Vec<String> = x.events.debug().into_iter().skip(from).collect();
+    assert!(!after.is_empty());
+    let session = format!("session: Some({id:?})");
+    for e in &after {
+        assert!(e.contains(&session), "{e}");
+    }
+}
+
 /// Waits until an `infer.unload` entry is written after `from`, at most [`END_WAIT`].
 async fn unload_written(x: &Lx, from: usize) -> Value {
     let began = Instant::now();
@@ -59,20 +70,22 @@ async fn unload_written(x: &Lx, from: usize) -> Value {
     }
 }
 
-/// An instance request for `tag` on `image`, under `memory`.
+/// An instance request on `image`, under `memory`, for the session `tag` made live for it.
 fn request(x: &Lx, tag: &str, image: ImageRef, memory: Option<u64>) -> InferenceRequest {
+    x.live_session(tag);
     let mut req = x.inference(x.model(), tag);
     req.image = image;
     req.memory = memory.map(ByteSize::from_bytes);
     req
 }
 
-/// A stop of a running engine writes `infer.unload` `stopped`, naming the instance, before
+/// A stop of a running engine writes `infer.unload` `stopped`, naming the session, before
 /// `sandbox.stop`, and nothing else.
 #[test]
 fn a_stop_writes_one_unload_stopped_before_sandbox_stop() {
     rt().block_on(async {
         let x = Lx::new();
+        x.live_session("i-unload");
         let i = x
             .launcher
             .launch_inference(x.inference(x.model(), "i-unload"))
@@ -90,13 +103,13 @@ fn a_stop_writes_one_unload_stopped_before_sandbox_stop() {
         let unload = &after[0].1;
         assert_eq!(unload["reason"], "stopped");
         assert_eq!(unload["role"], "inference");
-        assert_eq!(unload["instance"], id.as_str());
+        assert_named(&x, from, &id);
     });
 }
 
 /// An engine killed at its memory limit ends `oom` when a reading before its cgroup went
 /// counted the kill, else `killed`, and nothing else; an `oom` end follows the observer's
-/// `session.resource_limit` `oom-kill` entry (role `inference`, the instance named). The stop
+/// `session.resource_limit` `oom-kill` entry (role `inference`, the session named). The stop
 /// that follows writes no second end. Prints the reason: PROBE_NOTES counts it over runs.
 #[test]
 fn an_engine_killed_at_its_memory_limit_ends_once_oom_or_killed() {
@@ -114,7 +127,7 @@ fn an_engine_killed_at_its_memory_limit_ends_once_oom_or_killed() {
         let reason = unload["reason"].as_str().unwrap().to_owned();
         println!("instance end probe: reason={reason}");
         assert!(["oom", "killed"].contains(&reason.as_str()), "{unload}");
-        assert_eq!(unload["instance"], id.as_str());
+        assert_named(&x, from, &id);
         if reason == "oom" {
             let limits = entries(&x, from, "session.resource_limit");
             let oom = limits
@@ -122,7 +135,6 @@ fn an_engine_killed_at_its_memory_limit_ends_once_oom_or_killed() {
                 .find(|a| a["reason"] == "oom-kill")
                 .unwrap_or_else(|| panic!("{limits:?}"));
             assert_eq!(oom["role"], "inference", "{oom}");
-            assert_eq!(oom["instance"], id.as_str(), "{oom}");
         }
         x.launcher.stop_role(i).await.unwrap();
         assert_eq!(entries(&x, from, UNLOAD_EVENT).len(), 1);

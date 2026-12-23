@@ -113,7 +113,7 @@ fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
         let paths = x.paths("i-oci");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
         let spec = InferenceSpec {
-            instance: SessionId::parse(&format!("{}-i", x.scope)).unwrap(),
+            session: SessionId::parse(&format!("{}-i", x.scope)).unwrap(),
             model: common::model::handed(&dir.join("data"), "oci").bind(),
             image: test_image(),
             gpu: false,
@@ -377,6 +377,7 @@ fn rt_sup_04_the_cpu_inference_launch_runs_the_one_start_path() {
     let (dir, _cleanup) = scratch("i-path");
     rt().block_on(async {
         let x = Lx::with_podman(|real| wrapper(&dir, real, ""));
+        x.live_session("i-path");
         let i = x
             .launcher
             .launch_inference(x.inference(x.model(), "i-path"))
@@ -663,7 +664,7 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
         let paths = x.paths("md-i-c");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
         let spec = InferenceSpec {
-            instance: SessionId::parse(&format!("{}-md-i-c", x.scope)).unwrap(),
+            session: SessionId::parse(&format!("{}-md-i-c", x.scope)).unwrap(),
             model: x.model().bind(),
             image: image.clone(),
             gpu: false,
@@ -674,6 +675,7 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
         };
         let built = inference_build(&x.common_args(&dirs), &spec).unwrap();
         let took = metadata_controls(&x, &built).await;
+        x.live_session("md-i");
         let mut req = x.inference(x.model(), "md-i");
         req.image = image;
         let i = x.launcher.launch_inference(req).await.unwrap();
@@ -776,20 +778,19 @@ fn rt_sup_06_a_harness_launch_is_refused_with_the_storage_moved() {
     rt().block_on(async {
         let x = moved_store(&dir).await;
         let v = x.f.load("");
-        let paths = x.paths("store-h");
-        let _dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        x.sessions.reserve(paths.id().as_str(), vec![], 0).unwrap();
+        x.live_session("store-h");
         let e = x.launcher.launch_harness(x.harness(&v, "store-h")).await;
         assert_storage_refused(&x, &dir, &e.unwrap_err());
     });
 }
 
-/// RT-SUP-06: as the workspace row, for CPU inference.
+/// RT-SUP-06: as the workspace row, for CPU inference in a reserved session.
 #[test]
 fn rt_sup_06_an_inference_launch_is_refused_with_the_storage_moved() {
     let (dir, _cleanup) = scratch("store-i");
     rt().block_on(async {
         let x = moved_store(&dir).await;
+        x.live_session("store-i");
         let e = x
             .launcher
             .launch_inference(x.inference(x.model(), "store-i"))
@@ -842,30 +843,25 @@ fn rt_sup_04_a_harness_config_altered_between_create_and_start_is_refused() {
 }
 
 /// RT-SUP-04, #123, phase 2: an inference config altered between `init` and `start` is
-/// refused `config-mismatch`, never started, and the instance's directories are gone.
+/// refused `config-mismatch`, never started, and its container is gone.
 #[test]
 fn rt_sup_04_an_inference_config_altered_between_create_and_start_is_refused() {
     let (dir, _cleanup) = scratch("i-altered");
     rt().block_on(async {
         let x = Lx::with_podman(|real| altering_podman(&dir, real, "sp-infer-"));
+        x.live_session("i-altered");
         let req = x.inference(x.model(), "i-altered");
-        let name = format!("sp-infer-{}", req.instance.as_str());
         let e = x.launcher.launch_inference(req).await.unwrap_err();
         assert!(matches!(&e, LaunchError::ConfigMismatch(_)), "{e:?}");
         let args = x.events.args("sandbox.config_mismatch").unwrap();
         assert_eq!(args["role"], "inference");
-        assert!(
-            args["instance"].as_str().unwrap().ends_with("-i-altered"),
-            "{args}"
-        );
-        assert!(!exists(&name));
         let argv = std::fs::read_to_string(dir.join("argv")).unwrap();
         assert!(
             argv.lines().any(|l| verb_of(l) == "init" && !is_probe(l)),
             "{argv}"
         );
         assert!(!argv.lines().any(|l| verb_of(l) == "start"), "{argv}");
-        x.instance("i-altered").assert_gone();
+        x.assert_instance_gone("i-altered");
     });
 }
 

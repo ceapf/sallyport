@@ -49,8 +49,9 @@ impl CheckedRuntime {
     }
 }
 
-/// A session or inference-instance id: `[a-z0-9][a-z0-9-]{0,63}`. It becomes part of container
-/// names and host paths, so it is restricted to characters that are safe in both.
+/// A session id: `[a-z0-9][a-z0-9-]{0,63}`, the id of each of its containers, whatever the role.
+/// It becomes part of container names and host paths, so it is restricted to characters that are
+/// safe in both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionId(String);
 
@@ -352,26 +353,6 @@ impl SessionPaths {
     }
 }
 
-/// The one folder under the data root that holds inference instances' seccomp profiles,
-/// `infer/<id>` each. An instance has no other host directory: its socket directory is a
-/// tmpfs inside its container. Start-up's stale-state step removes the whole folder beneath
-/// the data root's descriptor (`daemon/stale.rs`, [`crate::daemon::stale::INSTANCES`]).
-pub const INSTANCES_DIR: &str = "infer";
-
-/// Where inference instance `id` keeps its seccomp profiles: `<data>/infer/<id>`, `data` being
-/// `~/.local/share/sallyport`. Its launch makes it fresh (the launch's claim on the id); its
-/// stop or a failed launch removes it. An instance is not a session: never a session's
-/// directory.
-///
-/// # Errors
-/// [`ArgvError::Input`] if `data` is not absolute.
-pub fn instance_profiles(data: &Path, id: &SessionId) -> Result<PathBuf, ArgvError> {
-    if !data.is_absolute() {
-        return input("the instance's data root must be absolute");
-    }
-    Ok(data.join(INSTANCES_DIR).join(id.as_str()))
-}
-
 /// The scratch directories of one overlay mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayDirs {
@@ -393,8 +374,8 @@ impl OverlayDirs {
 /// One inference instance (ARCHITECTURE §3.2, AMENDMENTS-01 §6.2).
 #[derive(Debug, Clone)]
 pub struct InferenceSpec {
-    /// Instance id.
-    pub instance: SessionId,
+    /// Its session's id, which is the instance's.
+    pub session: SessionId,
     /// The handed-off model blob (SI-6), mounted read-only.
     pub model: ModelBind,
     /// Inference image.
@@ -496,26 +477,6 @@ impl ModelBind {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_instance_keeps_only_its_profiles_under_infer_and_needs_an_absolute_root() {
-        let id = SessionId::parse("i-1").unwrap();
-        assert_eq!(
-            instance_profiles(Path::new("/d/sp"), &id).unwrap(),
-            Path::new("/d/sp/infer/i-1")
-        );
-        let e = instance_profiles(Path::new("d/sp"), &id).unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            "sandbox argv input: the instance's data root must be absolute"
-        );
-        assert_eq!(INSTANCES_DIR, "infer");
-        assert_eq!(
-            Some(INSTANCES_DIR),
-            crate::daemon::stale::INSTANCES.to_str().ok(),
-            "the launch writes where start-up removes"
-        );
-    }
 
     #[test]
     fn a_session_lives_under_sessions_in_both_roots_and_needs_absolute_roots() {

@@ -34,7 +34,7 @@ use std::time::Duration;
 use sally_core::manifest::{AuditLevel, ValidatedManifest};
 use serde_json::Value;
 
-use super::error::{cpu_only, running_as};
+use super::error::running_as;
 use super::parts::{
     CleanupTries, Ended, EndedSlot, HandOff, HostPin, Made, OnDrop, Owner, Subject, Unwind,
     Unwound, containers_gone, free_claim_once, lost_detail, made_name, on_drop,
@@ -124,9 +124,6 @@ pub struct RoleRunning {
     pub(super) role: Role,
     pub(super) subject: Subject,
     pub(super) level: AuditLevel,
-    /// The directories the launch created and the stop removes (an inference instance's; a
-    /// harness uses its session's and removes none).
-    pub(super) dirs: Vec<std::path::PathBuf>,
     /// An inference instance's model, kept in use until the container is confirmed gone: the
     /// library refuses to remove it meanwhile. A harness has none.
     pub(super) lease: Option<ModelLease>,
@@ -140,7 +137,7 @@ pub struct RoleRunning {
     /// A stop wrote its `sandbox.stop` entry: a retry does not write another.
     pub(super) stop_audited: bool,
     /// A stop confirmed the container gone and freed the claim: a retry touches neither (a new
-    /// harness of the session may hold both by then).
+    /// harness or instance of the session may hold both by then).
     pub(super) removed: bool,
     /// Who stops it ([`Owner`]): what a drop does.
     pub(super) owner: Owner,
@@ -157,7 +154,7 @@ impl Drop for RoleRunning {
         let runtime = tokio::runtime::Handle::try_current().is_ok();
         let (role, id) = (self.role, self.subject.id().as_str().to_owned());
         // A container an earlier stop removed is not recorded as unconfirmed: its stop only
-        // has the entry or the directories left.
+        // has an entry left.
         let may_exist = !self.removed;
         let launcher = Arc::clone(&self.launcher.0);
         match on_drop(self.owner, runtime) {
@@ -186,7 +183,6 @@ impl RoleRunning {
             role: self.role,
             subject: self.subject.clone(),
             level: self.level,
-            dirs: std::mem::take(&mut self.dirs),
             lease: self.lease.take(),
             observer: self.observer.take(),
             proc_dir: self.proc_dir.take(),
@@ -206,7 +202,7 @@ impl RoleRunning {
         &self.container
     }
 
-    /// The container name: `sp-h-<session id>` or `sp-infer-<instance id>`.
+    /// The container name: `sp-h-<session id>` or `sp-infer-<session id>`.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
@@ -218,7 +214,7 @@ impl RoleRunning {
         self.role
     }
 
-    /// The session or instance id.
+    /// The session id.
     #[must_use]
     pub fn id(&self) -> &str {
         self.subject.id().as_str()
@@ -231,12 +227,11 @@ impl RoleRunning {
     }
 }
 
-/// A launch of any role (an enum over the roles, not a trait). An inference
-/// launch carries its instance's profiles directory, which the launcher derives.
+/// A launch of any role (an enum over the roles, not a trait).
 pub(super) enum Request {
     Workspace(WorkspaceRequest),
     Harness(HarnessRequest),
-    Inference(InferenceRequest, PathBuf),
+    Inference(InferenceRequest),
 }
 
 /// What a role's preparation hands on to its handle.
@@ -244,11 +239,11 @@ pub(super) enum Extra {
     /// The workspace's egress listener and disk watch plan, and its session's directories.
     Workspace {
         egress: Option<EgressHandle>,
-        plan: WatchPlan,
+        plan: Box<WatchPlan>,
         paths: SessionPaths,
     },
-    /// A harness (no directories of its own) or an inference instance (its profiles directory).
-    Role { dirs: Vec<PathBuf> },
+    /// A harness or an inference instance: neither has directories of its own.
+    Role,
 }
 
 /// A launched container's handle.
@@ -279,7 +274,7 @@ pub(super) struct Held {
     pub(super) subject: Subject,
     /// Its role.
     pub(super) role: Role,
-    /// Its session's (or instance's) audit level.
+    /// Its session's audit level.
     pub(super) level: AuditLevel,
     /// How its launch task ended, once the watcher of its join has read it: a lost launch's
     /// refusal shows it.
@@ -298,9 +293,9 @@ impl Request {
 
     fn subject(&self) -> Subject {
         match self {
-            Self::Workspace(r) => Subject::Session(r.paths.id().clone()),
-            Self::Harness(r) => Subject::Session(r.paths.id().clone()),
-            Self::Inference(r, _) => Subject::Instance(r.instance.clone()),
+            Self::Workspace(r) => Subject(r.paths.id().clone()),
+            Self::Harness(r) => Subject(r.paths.id().clone()),
+            Self::Inference(r) => Subject(r.paths.id().clone()),
         }
     }
 
@@ -308,7 +303,7 @@ impl Request {
         match self {
             Self::Workspace(_) => Role::Workspace,
             Self::Harness(_) => Role::Harness,
-            Self::Inference(..) => Role::Inference,
+            Self::Inference(_) => Role::Inference,
         }
     }
 
@@ -316,7 +311,7 @@ impl Request {
         match self {
             Self::Workspace(r) => r.manifest.manifest().audit.level,
             Self::Harness(r) => r.manifest.manifest().audit.level,
-            Self::Inference(r, _) => r.level,
+            Self::Inference(r) => r.level,
         }
     }
 
@@ -325,8 +320,7 @@ impl Request {
         match self {
             Self::Workspace(r) => r.paths.created_dirs(),
             // The session's directories are the workspace's: never removed here.
-            Self::Harness(_) => Vec::new(),
-            Self::Inference(_, p) => vec![p.clone()],
+            Self::Harness(_) | Self::Inference(_) => Vec::new(),
         }
     }
 }
@@ -491,8 +485,8 @@ impl Launcher {
     /// is freed before the entry and the forms released after it. Otherwise the rest of the
     /// cleanup goes on in its own task on the daemon's crash reporter, backed off and capped
     /// (`finish_failed`): its claim stays held while a container may exist (a workspace's
-    /// session stays live; a harness keeps its session's harness claim; ARCHITECTURE §3.5,
-    /// RT-AG-08b). Its id is among [`Launcher::unconfirmed_containers`] from before the first
+    /// session stays live; a harness keeps its session's harness claim, an instance the model
+    /// slot; ARCHITECTURE §3.5, RT-AG-08b). Its id is among [`Launcher::unconfirmed_containers`] from before the first
     /// try until its probe and container are confirmed gone. `guard` stays armed until
     /// `sandbox.refuse` has returned: a task that ends before that point hands the cleanup, from
     /// its start, to a task of its own. That task's own refusal then follows this one's, so a
@@ -560,9 +554,8 @@ impl Launcher {
                 // here; `finish_failed` acts on whatever it says.
                 let next = tries.record(gone, false);
                 // A workspace's task is bounded by the session limit (it keeps its claim), a
-                // harness's by one per session, and each by its cap. TODO(#134): an inference
-                // instance has no claim, so nothing bounds how many run at once once its launch
-                // is reachable.
+                // harness's by one per session, an instance's by the one model slot, and each
+                // by its cap.
                 // Never aborted: the task ends at its cap, and shutdown waits for none.
                 let this = Arc::clone(self);
                 self.crash.spawn("sandbox.cleanup", async move {
@@ -576,7 +569,7 @@ impl Launcher {
 
     /// After a refused workspace's last entry (`sandbox.refuse`, or `sandbox.cleaned` or
     /// `sandbox.cleanup_abandoned` after a retried cleanup), its secrets leave the logs'
-    /// redactors. A harness shares its session's id, so only a workspace
+    /// redactors. A harness and an instance share their session's id, so only a workspace
     /// releases them.
     pub(super) async fn forget(&self, held: &Held) {
         if held.role == Role::Workspace {
@@ -589,10 +582,7 @@ impl Launcher {
         match req {
             Request::Workspace(r) => self.admit_workspace(r).await,
             Request::Harness(r) => self.admit_harness(r).await,
-            Request::Inference(r, _) => {
-                cpu_only(r.gpu)?;
-                Ok(r.image.clone())
-            }
+            Request::Inference(r) => self.admit_inference(r).await,
         }
     }
 
@@ -602,8 +592,7 @@ impl Launcher {
         match held.role {
             Role::Workspace => self.sessions.release(id),
             Role::Harness => self.sessions.free_harness(id),
-            // Its fresh directories were its claim, and the cleanup removed or gave them up.
-            Role::Inference => {}
+            Role::Inference => self.sessions.free_instance(id),
         }
     }
 
@@ -617,10 +606,7 @@ impl Launcher {
         let (prepared, extra) = match req {
             Request::Workspace(r) => self.prepare_workspace(r, image, runtime, progress).await?,
             Request::Harness(r) => self.prepare_harness(r, image, runtime).await?,
-            Request::Inference(r, p) => {
-                self.prepare_inference(r, p, image, runtime, progress)
-                    .await?
-            }
+            Request::Inference(r) => self.prepare_inference(r, image, runtime, progress).await?,
         };
         let role = prepared.built.intent.role;
         if role != req.role() || !extra.fits(role) {
@@ -860,7 +846,7 @@ impl Extra {
     fn fits(&self, role: Role) -> bool {
         match self {
             Self::Workspace { .. } => role == Role::Workspace,
-            Self::Role { .. } => role != Role::Workspace,
+            Self::Role => role != Role::Workspace,
         }
     }
 
@@ -920,7 +906,10 @@ async fn finish(
                 owner: Owner::Caller,
                 launcher: Stopper(Arc::clone(launcher)),
             },
-            Watch { plan, observed },
+            Watch {
+                plan: *plan,
+                observed,
+            },
         )))),
         (extra @ Extra::Workspace { .. }, None) => {
             extra.shut_down().await;
@@ -928,7 +917,7 @@ async fn finish(
                 "the workspace started without its cgroup events".into(),
             ))
         }
-        (Extra::Role { dirs }, observed) => {
+        (Extra::Role, observed) => {
             let observer = instance_observer(role, observed, pidfd, &subject, level, launcher)?;
             Ok(Launched::Role(RoleRunning {
                 container,
@@ -936,7 +925,6 @@ async fn finish(
                 role,
                 subject,
                 level,
-                dirs,
                 lease: None,
                 proc_dir: (role == Role::Inference).then(|| Arc::new(init_dir)),
                 observer,

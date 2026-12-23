@@ -25,7 +25,7 @@ pub(crate) fn resource_limit_entry(sid: &str, args: Value, detail: Option<&str>)
 }
 
 /// `session.resource_limit` for an inference instance's counter `resource` that rose to
-/// `count`: the workspace's entry, with the role and the instance named (#132).
+/// `count`: the workspace's entry, with the role named (#132).
 #[must_use]
 pub(crate) fn instance_limit_entry(subject: &Subject, resource: Resource, count: u64) -> NewEntry {
     subject

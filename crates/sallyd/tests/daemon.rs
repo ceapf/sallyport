@@ -381,8 +381,8 @@ fn the_running_daemon_is_hardened() {
 }
 
 /// A stale `control.sock` and stale session socket directories from a previous `sallyd`
-/// are removed under the lock before the new socket is bound, and so are the inference
-/// instances' profiles under the data root; the sessions' data beside them stays.
+/// are removed under the lock before the new socket is bound; the sessions' data under the data
+/// root stays.
 #[test]
 fn stale_sockets_are_removed_at_startup() {
     let env = Env::new();
@@ -390,8 +390,6 @@ fn stale_sockets_are_removed_at_startup() {
     std::fs::set_permissions(env.state(), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(env.state().join("control.sock"), b"stale").unwrap();
     let data = env.root.join("data/sallyport");
-    std::fs::create_dir_all(data.join("infer/old")).unwrap();
-    std::fs::write(data.join("infer/old/seccomp-inference.json"), b"{}").unwrap();
     std::fs::create_dir_all(data.join("sessions/old/stage/0/upper")).unwrap();
     std::fs::write(data.join("sessions/old/stage/0/upper/kept"), b"k").unwrap();
     for d in [data.clone(), data.join("sessions")] {
@@ -414,7 +412,6 @@ fn stale_sockets_are_removed_at_startup() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!env.state().join("sessions").exists());
-    assert!(!data.join("infer").exists());
     assert!(data.join("sessions/old/stage/0/upper/kept").exists());
     terminate(&mut child);
     assert!(child.finish().status.success());

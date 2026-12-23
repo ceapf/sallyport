@@ -39,8 +39,9 @@ fn listening_image(before: &str, handoff: bool) -> ImageRef {
     ))
 }
 
-/// Launches an instance on `image`.
+/// Launches an instance on `image`, in the session `tag` made live for it.
 async fn instance(x: &Lx, tag: &str, image: ImageRef) -> RoleRunning {
+    x.live_session(tag);
     let mut req = x.inference(x.model(), tag);
     req.image = image;
     x.launcher.launch_inference(req).await.unwrap()

@@ -324,12 +324,13 @@ fn rt_fs_26_a_workspace_mount_swapped_after_create_is_refused_by_the_host_rechec
     });
 }
 
-/// A refused inference launch started nothing, and its container and its directory are gone.
-#[track_caller]
-fn assert_gone(p: &Instance, seen: &[String]) {
-    assert!(!started(seen), "{seen:?}");
-    assert!(!exists(&format!("sp-infer-{}", p.id().as_str())));
-    p.assert_gone();
+/// What an inference launch in the live session `tag` is refused for, with an image that is not
+/// in local storage: `model-busy` while the model slot is held, else `digest-mismatch`, found
+/// only once it holds the slot (which its own failure then frees).
+async fn slot_probe(x: &Lx, tag: &str) -> LaunchError {
+    let mut req = x.inference(x.model(), tag);
+    req.image = absent_image();
+    x.launcher.launch_inference(req).await.unwrap_err()
 }
 
 /// A stop whose entry was written but whose removal failed hands the handle back
@@ -371,7 +372,7 @@ fn a_retried_stop_after_a_failed_removal_writes_one_entry() {
 /// RT-FS-26, the model-blob leg (SI-6): the model blob replaced by a copy of itself (same
 /// bytes, another inode) after `create` is caught by the host re-check (`mount-changed`), and
 /// after that re-check but before `init` by the in-container check (`sandbox.mount_mismatch`).
-/// Either way nothing started, and the instance's container and directories are gone.
+/// Either way nothing started, and the instance's container is gone.
 /// Control, first: through the same podman wrapper with nothing armed, inference serving a
 /// freshly pinned blob launches, started through the wrapper.
 #[test]
@@ -379,6 +380,7 @@ fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
     let (dir, _cleanup) = scratch("blob");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        x.live_session("blob-ctl");
         let ctl = x.inference(x.model(), "blob-ctl");
         let (i, seen) = calls(&dir, x.launcher.launch_inference(ctl)).await;
         let i = i.expect("control: the inference launch with nothing swapped succeeds");
@@ -390,6 +392,7 @@ fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
         ];
         for (n, (when, event, reason)) in cases.into_iter().enumerate() {
             let tag = format!("blob-i{n}");
+            x.live_session(&tag);
             // Handed off anew each time: the previous case left the copy in place.
             let model = x.model();
             arm(&dir, when, model.bind().path());
@@ -403,7 +406,8 @@ fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
             );
             assert_eq!(args["role"], "inference");
             assert!(!std::fs::exists(dir.join("when")).unwrap(), "not swapped");
-            assert_gone(&x.instance(&tag), &seen);
+            assert!(!started(&seen), "{seen:?}");
+            x.assert_instance_gone(&tag);
         }
     });
 }
@@ -492,60 +496,136 @@ fn stopping_the_harness_keeps_the_session_and_frees_its_claim() {
     });
 }
 
-/// GPU inference is refused first, audited with no session and the instance
-/// in its args, and nothing is made.
+/// GPU inference is refused first, before its session is looked at; then an instance outside a
+/// live session is refused `no-session`: with no directories, and with a stopped session's
+/// still there. Each is audited with the session, and runs no podman command.
 #[test]
-fn gpu_inference_is_refused_first_and_names_the_instance() {
-    let (dir, _cleanup) = scratch("i-gpu");
+fn an_instance_is_refused_for_a_gpu_first_then_outside_a_live_session() {
+    let (dir, _cleanup) = scratch("i-none");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
         // The fixture's own start-time storage read ran; nothing after it may.
         let built = logged(&dir);
-        let mut req = x.inference(x.model(), "i-gpu");
-        req.gpu = true;
-        let instance = req.instance.as_str().to_owned();
-        let e = x.launcher.launch_inference(req).await.unwrap_err();
+        let refused = |e: &LaunchError, reason: &str| {
+            let (event, args, debug) = last(&x);
+            assert_eq!(event, "sandbox.refuse", "{e:?}");
+            assert_eq!(args["role"], "inference");
+            assert_eq!(args["reason"], reason, "{e:?}");
+            assert_eq!(args["cleanup"], "nothing to clean up");
+            let sid = x.paths("i-none").id().as_str().to_owned();
+            assert!(
+                debug.contains(&format!("session: Some({sid:?})")),
+                "{debug}"
+            );
+            assert_eq!(logged(&dir), built, "no podman command ran");
+        };
+        let mut gpu = x.inference(x.model(), "i-none");
+        gpu.gpu = true;
+        let e = x.launcher.launch_inference(gpu).await.unwrap_err();
         assert!(matches!(e, LaunchError::GpuUnsupported), "{e:?}");
-        let (event, args, debug) = last(&x);
-        assert_eq!(event, "sandbox.refuse");
-        assert_eq!(args["role"], "inference");
-        assert_eq!(args["instance"], instance.as_str());
-        assert_eq!(args["reason"], "gpu-unsupported");
-        assert!(debug.contains("session: None"), "{debug}");
-        x.instance("i-gpu").assert_gone();
-        assert_eq!(logged(&dir), built, "no podman command ran");
+        refused(&e, "gpu-unsupported");
+        let none = x.inference(x.model(), "i-none");
+        let e = x.launcher.launch_inference(none).await.unwrap_err();
+        assert!(matches!(e, LaunchError::NoSession(_)), "{e:?}");
+        refused(&e, "no-session");
+        // Its directories alone do not make a session live.
+        let paths = x.paths("i-none");
+        let _dirs = sallyd::sandbox::SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
+        let stopped = x.inference(x.model(), "i-none");
+        let e = x.launcher.launch_inference(stopped).await.unwrap_err();
+        assert!(matches!(e, LaunchError::Instance(_)), "{e:?}");
+        refused(&e, "no-session");
     });
 }
 
-/// An inference instance's stop is audited with the instance and removes its container
-/// and its one host directory, its profiles; nothing of it is in the runtime directory, its
-/// socket directory being a tmpfs inside the container.
+/// An inference instance uses its session's profiles and makes no host directory: its launch
+/// and its stop are entries of its session, and its stop removes the container only and frees
+/// the model slot, so the session's next instance launches.
 #[test]
-fn stopping_inference_removes_its_container_and_directories() {
+fn stopping_inference_removes_its_container_only_and_frees_the_slot() {
     rt().block_on(async {
         let x = Lx::new();
-        let i = x
+        let sid = x.live_session("i-stop").id().as_str().to_owned();
+        for _ in 0..2 {
+            let i = x
+                .launcher
+                .launch_inference(x.inference(x.model(), "i-stop"))
+                .await
+                .unwrap();
+            assert_eq!(i.name(), format!("sp-infer-{sid}"));
+            assert_eq!(i.id(), sid);
+            let session = format!("session: Some({sid:?})");
+            let (launch, args, debug) = last(&x);
+            assert_eq!(launch, "sandbox.launch");
+            assert_eq!(args["role"], "inference");
+            assert!(debug.contains(&session), "{debug}");
+            x.launcher.stop_role(i).await.unwrap();
+            let (event, args, debug) = last(&x);
+            assert_eq!(event, "sandbox.stop");
+            assert_eq!(args, serde_json::json!({"role": "inference"}));
+            assert!(debug.contains(&session), "{debug}");
+            x.assert_instance_gone("i-stop");
+        }
+    });
+}
+
+/// RT-AG-08b, the model slot: session A's instance cannot be removed once, and A's workspace
+/// stops all the same. A's id stays live, so the periodic sweep leaves the instance alone, and
+/// session B's instance is refused `model-busy`, naming the container it waits for, before any
+/// podman command. Once A's instance is confirmed gone A is no longer live and B's launches.
+/// Control: the same launch for B, refused and then admitted.
+#[test]
+fn rt_ag_08b_the_model_slot_is_held_until_its_instance_is_confirmed_gone() {
+    let (dir, _cleanup) = scratch("slot");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        let v = x.f.load("");
+        let ws_a = x.launch(&v, "slot-a").await.unwrap();
+        let ws_b = x.launch(&v, "slot-b").await.unwrap();
+        let a = x
             .launcher
-            .launch_inference(x.inference(x.model(), "i-stop"))
+            .launch_inference(x.inference(x.model(), "slot-a"))
             .await
             .unwrap();
-        let p = x.instance("i-stop");
-        assert!(p.profiles().join("seccomp-inference.json").is_file());
-        assert!(
-            !x.xdg.join("sallyport/infer").exists(),
-            "no host socket dir"
-        );
-        let (launch, args, debug) = last(&x);
-        assert_eq!(launch, "sandbox.launch");
-        assert_eq!(args["role"], "inference");
-        assert!(debug.contains("session: None"), "{debug}");
-        let name = i.name().to_owned();
-        x.launcher.stop_role(i).await.unwrap();
+        let (name, id_a) = (a.name().to_owned(), a.id().to_owned());
+        std::fs::write(dir.join("when"), "rm").unwrap();
+        let left = x.launcher.stop_role(a).await.unwrap_err();
+        std::fs::remove_file(dir.join("when")).unwrap();
+        let ws_name = ws_a.name().to_owned();
+        x.stop(ws_a).await;
+        assert!(!exists(&ws_name), "A's workspace is gone all the same");
+        assert!(exists(&name), "A's instance is left");
+        assert!(x.sessions.is_live(&id_a), "A's id stays live");
+        let swept = x
+            .launcher
+            .remove_orphans(&x.scope, sallyd::sandbox::Sweep::Periodic)
+            .await
+            .unwrap();
+        assert!(swept.is_empty(), "{swept:?}");
+        assert!(exists(&name), "no sweep takes A's instance");
+
+        let before = logged(&dir);
+        let e = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "slot-b"))
+            .await
+            .unwrap_err();
         let (event, args, _) = last(&x);
-        assert_eq!(event, "sandbox.stop");
-        assert_eq!(args["instance"], p.id().as_str());
+        assert_eq!(event, "sandbox.refuse");
+        assert_eq!(args["reason"], "model-busy", "{e:?}");
+        assert!(args["detail"].as_str().unwrap().contains(&name), "{args}");
+        assert_eq!(logged(&dir), before, "no podman command ran");
+
+        x.launcher.stop_role(left.running).await.unwrap();
         assert!(!exists(&name));
-        p.assert_gone();
+        assert!(!x.sessions.is_live(&id_a), "A ends with its instance");
+        let b = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "slot-b"))
+            .await
+            .expect("control: B's instance launches once the slot is free");
+        x.launcher.stop_role(b).await.unwrap();
+        x.stop(ws_b).await;
     });
 }
 
@@ -564,6 +644,7 @@ fn a_load_is_audited_first_and_its_model_stays_in_use_until_the_stop() {
         let hand = lib.hand_off(entry.digest(), None).unwrap();
         let templates = hand.templates_digest().as_hex().to_owned();
         let model = sallyd::sandbox::VerifiedModel::handed(hand);
+        let sid = x.live_session("i-load").id().as_str().to_owned();
         let from = x.events.all().len();
         let i = x
             .launcher
@@ -574,8 +655,12 @@ fn a_load_is_audited_first_and_its_model_stays_in_use_until_the_stop() {
         let (load, launch) = (&all[from], &all[from + 1]);
         assert_eq!(load.0, "infer.load");
         assert_eq!(launch.0, "sandbox.launch");
-        let p = x.instance("i-load");
-        assert_eq!(load.1["instance"], p.id().as_str());
+        let debug = x.events.debug();
+        assert!(
+            debug[from].contains(&format!("session: Some({sid:?})")),
+            "{}",
+            debug[from]
+        );
         assert_eq!(load.1["role"], "inference");
         assert_eq!(load.1["digest"], entry.digest().as_hex());
         assert_eq!(load.1["templates"], templates.as_str());
@@ -606,13 +691,14 @@ fn library_model(
 }
 
 /// `infer.load` comes before anything of the launch: with its append refused, the launch is
-/// refused, no podman command ran, no instance directory exists, and the model is free again.
+/// refused, no podman command ran, nothing of the instance exists, and the model is free again.
 #[test]
 fn an_unrecorded_load_makes_nothing() {
     use sally_core::library::{Entry, LibraryError};
     let (dir, _cleanup) = scratch("load-unrecorded");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        x.live_session("i-unrec");
         let (lib, entry, model) = library_model(&x, "unrecorded");
         let before = logged(&dir);
         x.events.fail(&["infer.load"]);
@@ -624,7 +710,7 @@ fn an_unrecorded_load_makes_nothing() {
         x.events.fail(&[]);
         assert!(matches!(e, LaunchError::Audit(_)), "{e:?}");
         assert_eq!(logged(&dir), before, "no podman command ran");
-        x.instance("i-unrec").assert_gone();
+        x.assert_instance_gone("i-unrec");
         assert!(!x.events.all().iter().any(|(e, _)| e == "sandbox.launch"));
         let removed = lib.remove(entry.digest(), |_: &Entry| true);
         assert!(
@@ -637,7 +723,8 @@ fn an_unrecorded_load_makes_nothing() {
 /// A failed launch keeps its model in use until its container is confirmed gone: the blob
 /// swapped after `create` refuses the launch, every `rm` fails meanwhile, and remove is
 /// refused `model_in_use` while the container is left; once `rm` works again the retried
-/// cleanup removes it and the model removes.
+/// cleanup removes it and the model removes. The model slot goes the same way: held while the
+/// container is left (another session is refused `model-busy`), free once the cleanup ended.
 #[test]
 fn a_failed_launch_keeps_its_model_in_use_until_its_container_is_gone() {
     use sally_core::library::{Entry, LibraryError};
@@ -647,14 +734,17 @@ fn a_failed_launch_keeps_its_model_in_use_until_its_container_is_gone() {
         let (lib, entry, model) = library_model(&x, "failed");
         arm(&dir, "create", model.bind().path());
         std::fs::write(dir.join("rmfail"), b"").unwrap();
-        let p = x.instance("i-failed");
+        x.live_session("i-failed");
+        x.live_session("i-next");
         let e = x
             .launcher
             .launch_inference(x.inference(model, "i-failed"))
             .await
             .unwrap_err();
-        let name = format!("sp-infer-{}", p.id().as_str());
+        let name = x.instance_name("i-failed");
         assert!(exists(&name), "the container is left: {e:?}");
+        let busy = slot_probe(&x, "i-next").await;
+        assert!(matches!(busy, LaunchError::Instance(_)), "{busy:?}");
         let refused = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
         assert!(matches!(refused, LibraryError::InUse(_)), "{refused:?}");
         std::fs::remove_file(dir.join("rmfail")).unwrap();
@@ -676,12 +766,25 @@ fn a_failed_launch_keeps_its_model_in_use_until_its_container_is_gone() {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         assert!(!exists(&name), "removable only once the container is gone");
+        // The slot is freed just after `sandbox.cleaned`, which follows the lease's end.
+        loop {
+            match slot_probe(&x, "i-next").await {
+                LaunchError::ImageMissing(_) => break,
+                LaunchError::Instance(_) => assert!(
+                    std::time::Instant::now() < deadline,
+                    "the slot was never freed"
+                ),
+                other => panic!("{other:?}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     });
 }
 
 /// A failed launch whose cleanup reaches its cap with the container left keeps its model in
 /// use for the daemon's life: after `sandbox.cleanup_abandoned`, remove is still refused
-/// `model_in_use`.
+/// `model_in_use`. The model slot stays held too: another session's instance is refused
+/// `model-busy`.
 #[test]
 fn an_abandoned_cleanup_keeps_its_model_in_use() {
     use sally_core::library::{Entry, LibraryError};
@@ -693,7 +796,8 @@ fn an_abandoned_cleanup_keeps_its_model_in_use() {
         let (lib, entry, model) = library_model(&x, "abandoned");
         arm(&dir, "create", model.bind().path());
         std::fs::write(dir.join("rmfail"), b"").unwrap();
-        let p = x.instance("i-abandoned");
+        x.live_session("i-abandoned");
+        x.live_session("i-next");
         let e = x
             .launcher
             .launch_inference(x.inference(model, "i-abandoned"))
@@ -709,7 +813,9 @@ fn an_abandoned_cleanup_keeps_its_model_in_use() {
             assert!(Instant::now() < deadline, "never abandoned: {e:?}");
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        assert!(exists(&format!("sp-infer-{}", p.id().as_str())));
+        assert!(exists(&x.instance_name("i-abandoned")));
+        let busy = slot_probe(&x, "i-next").await;
+        assert!(matches!(busy, LaunchError::Instance(_)), "{busy:?}");
         let refused = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
         assert!(matches!(refused, LibraryError::InUse(_)), "{refused:?}");
         std::fs::remove_file(dir.join("rmfail")).unwrap();
@@ -757,13 +863,15 @@ fn an_absent_image_is_refused_for_every_role_before_anything_is_made() {
         x.stop(live).await;
 
         let before = creates();
-        let mut i = x.inference(x.model(), "absent-i");
-        i.image = absent_image();
-        let e = x.launcher.launch_inference(i).await.unwrap_err();
+        x.live_session("absent-i");
+        let e = slot_probe(&x, "absent-i").await;
         assert!(matches!(e, LaunchError::ImageMissing(_)), "{e:?}");
         assert_eq!(last(&x).1["reason"], "digest-mismatch");
         assert_eq!(last(&x).1["role"], "inference");
-        x.instance("absent-i").assert_gone();
+        x.assert_instance_gone("absent-i");
         assert_eq!(creates(), before);
+        // The refusal freed the model slot: a second try is not `model-busy`.
+        let e = slot_probe(&x, "absent-i").await;
+        assert!(matches!(e, LaunchError::ImageMissing(_)), "{e:?}");
     });
 }

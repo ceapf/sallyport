@@ -79,7 +79,7 @@ impl Launcher {
         let built = harness_build(&common, &req.paths, &req.manifest, image)?;
         let sid = req.paths.id();
         let prepared = Prepared {
-            subject: Subject::Session(sid.clone()),
+            subject: Subject(sid.clone()),
             level: req.manifest.manifest().audit.level,
             // TODO(#135): one container-name function for every role.
             name: format!("sp-h-{}", sid.as_str()),
@@ -88,6 +88,6 @@ impl Launcher {
             built,
             recheck: Recheck::Pins(vec![pin]),
         };
-        Ok((prepared, Extra::Role { dirs: Vec::new() }))
+        Ok((prepared, Extra::Role))
     }
 }
