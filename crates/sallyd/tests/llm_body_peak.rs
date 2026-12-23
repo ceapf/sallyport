@@ -14,7 +14,9 @@
 #[path = "../../sally-core/tests/common/peak.rs"]
 mod peak;
 
-use sallyd::llm::body::{MAX_BODY, MAX_DEPTH, MAX_NODES, MAX_OBJECTS, Reason, check, count};
+use sallyd::llm::body::{
+    Counts, MAX_BODY, MAX_DEPTH, MAX_NODES, MAX_OBJECTS, Reason, check, count,
+};
 use sallyd::llm::schema::SchemaLimits;
 
 /// The measuring child's entry: its own test, never the one that asserts.
@@ -63,7 +65,7 @@ impl Body {
         self.0
     }
 
-    fn counts(&self) -> sallyd::llm::body::Counts {
+    fn counts(&self) -> Counts {
         count(&self.0)
     }
 }
