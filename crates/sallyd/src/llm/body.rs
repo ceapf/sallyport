@@ -3,9 +3,9 @@
 //! ([`MAX_NODES`], [`MAX_OBJECTS`], which bound the elements inside the opaque objects too) are
 //! checked on the raw bytes. Then
 //! every member, at every level, must be on the allowlist and of the right shape, except inside
-//! a function's `parameters` and `response_format.json_schema`: each must be an object, and its
-//! contents pass as opaque JSON (#55). Anything else is refused with the path of the member.
-//! `n` must be 1, message content is text only, the token limit is at most the session's
+//! a function's `parameters` and `response_format.json_schema`: each must be an object within
+//! the bounds of [`SchemaLimits`], and its contents pass as opaque JSON (#55). Anything else is
+//! refused with the path of the member. `n` must be 1, message content is text only, the token limit is at most the session's
 //! context, and `model` is dropped (the session's model is used). A key repeated in any object
 //! is malformed. Tool and function names match `[A-Za-z0-9_-]{1,64}`; `tool_calls` belong to
 //! assistant messages and `tool_call_id` to tool messages. What passes is
@@ -15,6 +15,7 @@
 
 use serde_json::{Map, Value};
 
+use super::schema::{SchemaLimits, Schemas};
 use crate::rpc::json;
 use crate::rpc::message::too_deep;
 
@@ -80,9 +81,10 @@ const TOP: [&str; 17] = [
 /// Why a body was refused. The stable code goes to the audit entry and the 400 reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// Over [`MAX_BODY`].
+    /// Over [`MAX_BODY`], or a schema over its [`SchemaLimits`] in bytes (alone or with the
+    /// chat's others).
     TooLarge,
-    /// Nested deeper than [`MAX_DEPTH`].
+    /// Nested deeper than [`MAX_DEPTH`], or a schema deeper than [`SchemaLimits`] allows.
     TooDeep,
     /// Not UTF-8 JSON, or not an object.
     Malformed,
@@ -236,13 +238,14 @@ pub fn count(bytes: &[u8]) -> Counts {
     Counts { nodes, objects }
 }
 
-/// Checks a body against the allowlist; `context` is the session's `model.context`.
+/// Checks a body against the allowlist; `context` is the session's `model.context`, `schemas`
+/// what its opaque schemas may hold.
 ///
 /// # Errors
 /// [`Refusal`] with the reason and the member's path.
-pub fn check(bytes: &[u8], context: u64) -> Result<Chat, Refusal> {
+pub fn check(bytes: &[u8], context: u64, schemas: SchemaLimits) -> Result<Chat, Refusal> {
     let mut body = read(bytes).map_err(Fault::refusal)?;
-    match members(&mut body, context) {
+    match members(&mut body, context, schemas) {
         Ok((stream, max_tokens, messages)) => Ok(Chat {
             body,
             stream,
@@ -277,7 +280,11 @@ fn read(bytes: &[u8]) -> Result<Map<String, Value>, Fault> {
 
 /// Checks every member of a body and takes `model` out; whether it streams, its token limit and
 /// how many messages it has. An object with a key that is not allowed loses its members ([`known`]).
-fn members(body: &mut Map<String, Value>, context: u64) -> Result<(bool, u64, usize), Fault> {
+fn members(
+    body: &mut Map<String, Value>,
+    context: u64,
+    schemas: SchemaLimits,
+) -> Result<(bool, u64, usize), Fault> {
     let body = known(body, "", &TOP)?;
     if let Some(m) = body.remove("model") {
         name(&m, "model")?;
@@ -302,8 +309,9 @@ fn members(body: &mut Map<String, Value>, context: u64) -> Result<(bool, u64, us
             None => return Err(refuse(Reason::BadValue, "n")),
         }
     }
+    let mut schemas = Schemas::within(schemas);
     if let Some(t) = body.get_mut("tools") {
-        tools(t)?;
+        tools(t, &mut schemas)?;
     }
     if let Some(c) = body.get_mut("tool_choice") {
         tool_choice(c)?;
@@ -316,7 +324,7 @@ fn members(body: &mut Map<String, Value>, context: u64) -> Result<(bool, u64, us
         flag(o, "include_usage").map_err(|r| r.within("stream_options"))?;
     }
     if let Some(f) = body.get_mut("response_format") {
-        response_format(f)?;
+        response_format(f, &mut schemas)?;
     }
     Ok((stream, max_tokens, messages))
 }
@@ -417,7 +425,7 @@ fn tool_call(v: &mut Value) -> Result<(), Fault> {
 
 /// `tools`: at most [`MAX_TOOLS`] of `{type: "function", function: {name, description?,
 /// parameters?, strict?}}`.
-fn tools(v: &mut Value) -> Result<(), Fault> {
+fn tools(v: &mut Value, schemas: &mut Schemas) -> Result<(), Fault> {
     let Value::Array(list) = v else {
         return Err(refuse(Reason::BadValue, "tools"));
     };
@@ -425,12 +433,12 @@ fn tools(v: &mut Value) -> Result<(), Fault> {
         return Err(refuse(Reason::TooMany, "tools"));
     }
     for (i, t) in list.iter_mut().enumerate() {
-        tool(t).map_err(|r| r.within(&format!("tools[{i}]")))?;
+        tool(t, schemas).map_err(|r| r.within(&format!("tools[{i}]")))?;
     }
     Ok(())
 }
 
-fn tool(v: &mut Value) -> Result<(), Fault> {
+fn tool(v: &mut Value, schemas: &mut Schemas) -> Result<(), Fault> {
     let t = object(v, "", &["type", "function"])?;
     function_type(t)?;
     let members = ["name", "description", "parameters", "strict"];
@@ -439,8 +447,8 @@ fn tool(v: &mut Value) -> Result<(), Fault> {
     if f.get("description").is_some_and(|d| !d.is_string()) {
         return Err(refuse(Reason::BadValue, "function.description"));
     }
-    if f.get("parameters").is_some_and(|p| !p.is_object()) {
-        return Err(refuse(Reason::BadValue, "function.parameters"));
+    if let Some(p) = f.get("parameters") {
+        schema(p, "function.parameters", schemas)?;
     }
     flag(f, "strict").map_err(|r| r.within("function"))?;
     Ok(())
@@ -476,15 +484,26 @@ fn stop(v: &Value) -> Result<(), Fault> {
 }
 
 /// `response_format`: `{type: text | json_object}` or `{type: json_schema, json_schema: {…}}`.
-fn response_format(v: &mut Value) -> Result<(), Fault> {
+fn response_format(v: &mut Value, schemas: &mut Schemas) -> Result<(), Fault> {
     let f = object(v, "response_format", &["type", "json_schema"])?;
-    let schema = f.get("json_schema");
+    let given = f.get("json_schema");
     match f.get("type").and_then(Value::as_str) {
-        Some("text" | "json_object") if schema.is_none() => Ok(()),
-        Some("json_schema") if schema.is_some_and(Value::is_object) => Ok(()),
-        Some("json_schema") => Err(refuse(Reason::BadValue, "response_format.json_schema")),
+        Some("text" | "json_object") if given.is_none() => Ok(()),
+        Some("json_schema") => schema(
+            given.unwrap_or(&Value::Null),
+            "response_format.json_schema",
+            schemas,
+        ),
         _ => Err(refuse(Reason::BadValue, "response_format.type")),
     }
+}
+
+/// An opaque schema at `at`: an object, within the bounds of [`SchemaLimits`].
+fn schema(v: &Value, at: &str, schemas: &mut Schemas) -> Result<(), Fault> {
+    if !v.is_object() {
+        return Err(refuse(Reason::BadValue, at));
+    }
+    schemas.take(v).map_err(|r| refuse(r, at))
 }
 
 /// `max_tokens` or `max_completion_tokens` (not both): 1 to `context`.

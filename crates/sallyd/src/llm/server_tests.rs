@@ -69,6 +69,7 @@ fn setup_with(fake: Fake) -> (Arc<Llm<Arc<Fake>>>, Arc<Fake>, Arc<Sink>) {
     let settings = Settings {
         model: "local-model".into(),
         context: CONTEXT,
+        schemas: SchemaLimits::default(),
     };
     (
         Arc::new(Llm::new(Arc::clone(&fake), rec, settings)),
@@ -268,6 +269,40 @@ async fn rt_inf_05_other_endpoints_and_parts_never_reach_the_backend() {
     assert_eq!(first["path"], json!("/v1/completions"));
     assert_eq!(first["method"], json!("POST"));
     assert_eq!(rows[base + 15].args["field"], json!("n"));
+}
+
+/// The server checks a chat's schemas against its own settings: a schema past them is answered
+/// 400 naming the member, recorded so, and never reaches the backend. Control: one within them
+/// does.
+#[tokio::test]
+async fn a_schema_past_the_servers_settings_is_refused_by_name() {
+    let fake = Arc::new(Fake::default());
+    let (sink, rec) = recorder("sess-a");
+    let settings = Settings {
+        model: "local-model".into(),
+        context: CONTEXT,
+        schemas: SchemaLimits {
+            bytes: 10,
+            ..SchemaLimits::default()
+        },
+    };
+    let llm = Arc::new(Llm::new(Arc::clone(&fake), rec, settings));
+    let taking = |schema: Value| {
+        let tool = json!({"type": "function", "function": {"name": "f", "parameters": schema}});
+        post(&chat(json!({ "tools": [tool] })))
+    };
+    let r = exchange(&llm, &taking(json!({"a": 1234}))).await;
+    assert_eq!(status(&r), 200, "control: {r}");
+    let r = exchange(&llm, &taking(json!({"a": 12345}))).await;
+    assert_eq!(status(&r), 400, "{r}");
+    let e = body(&r)["error"].clone();
+    assert_eq!(e["code"], "body-too-large");
+    assert_eq!(e["param"], "tools[0].function.parameters");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    let row = sink.rows().into_iter().find(|r| r.event == "llm.deny");
+    let args = row.expect("an llm.deny row").args;
+    assert_eq!(args["reason"], "body-too-large");
+    assert_eq!(args["field"], "tools[0].function.parameters");
 }
 
 /// RT-INF-03 on llm.sock: unknown fields, a huge token limit, a 10 MiB body, `n:
@@ -1071,7 +1106,8 @@ fn a_refused_key_filling_the_largest_body_is_masked_before_its_cut() {
     key.push_str(&"z".repeat(room - key.len()));
     let raw = format!("{open}{key}{close}");
     assert_eq!(raw.len(), body::MAX_BODY);
-    let r = body::check(raw.as_bytes(), 4096).expect_err("an unknown key is refused");
+    let r = body::check(raw.as_bytes(), 4096, SchemaLimits::default())
+        .expect_err("an unknown key is refused");
     // The field is the whole key, so it is under the body by the JSON around the key.
     assert!(
         r.field == key,

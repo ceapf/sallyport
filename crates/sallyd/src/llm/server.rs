@@ -40,6 +40,7 @@ use super::body::{self, Chat};
 use super::head::{self, Head, Parsed};
 use super::io::{Gate, Io};
 use super::reply::{self, Out};
+use super::schema::SchemaLimits;
 use crate::rpc::listen::{self, Peer, Server, until_true};
 use crate::rpc::rate::Rate;
 use crate::rpc::record::{Recorder, SHORT_STYLE};
@@ -94,6 +95,8 @@ pub struct Settings {
     pub model: String,
     /// `model.context`: the bound on the token limit.
     pub context: u64,
+    /// The bounds on a chat's opaque schemas.
+    pub schemas: SchemaLimits,
 }
 
 /// The two routes served.
@@ -296,7 +299,7 @@ impl<B: Backend> Llm<B> {
             Ok(Err(_)) => return self.refused(&gate, 400, "body-error", None).await,
             Ok(Ok(c)) => c.to_bytes(),
         };
-        let chat = match body::check(&bytes, self.settings.context) {
+        let chat = match body::check(&bytes, self.settings.context, self.settings.schemas) {
             Ok(c) => c,
             Err(r) => {
                 return self

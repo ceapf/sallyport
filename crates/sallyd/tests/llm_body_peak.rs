@@ -2,18 +2,18 @@
 //! control that only builds the same bytes, for the shapes whose tree costs most per byte. A
 //! body of the shortest elements (single-digit numbers) and one of one-key objects nested as
 //! deep as allowed must each be refused before the parse, within 4 × `MAX_BODY`. Every body that
-//! reaches the parse is held to 5 × `MAX_BODY`: accepted ones at the size, node and object limits
-//! at once, of wide objects (map entries packed densely), the same with an escape in the long
-//! string (the parser copies it once more), and of objects of twelve keys (three map nodes for
-//! one); and the last with that string as a key that is refused, in the body itself, in a message
-//! and in a tool call. Each is measured in child processes of its own (`common::peak`,
-//! sally-core's), by their peak resident memory: no allocator, no `unsafe`. One child is fresh; one
-//! has checked a body of `MAX_BODY` bytes before that was refused before the parse, so it built no
-//! tree. After other bodies the bound does not hold yet: one shorter body that is no JSON can be
-//! enough (#473). The body is written once into one buffer, so the control holds nothing the
-//! check could reuse. Each child asserts how its check ended, so a body refused earlier for another
-//! reason cannot pass for a bounded parse. A last child checks fifty bodies one after another and
-//! must not grow.
+//! reaches the parse is held to 5 × `MAX_BODY`. The bounds of the schemas refuse these after the
+//! parse, with the whole tree built: bodies at the size, node and object limits at once, of wide
+//! objects (map entries packed densely), the same with an escape in the long string (the parser
+//! copies it once more), and of objects of twelve keys (three map nodes for one). The last is also
+//! sent with that string as a key that is refused, in the body itself, in a message and in a tool
+//! call. Each is measured in child processes of its own (`common::peak`, sally-core's), by their
+//! peak resident memory: no allocator, no `unsafe`. One child is fresh; one has checked a body of
+//! `MAX_BODY` bytes before that was refused before the parse, so it built no tree. After other
+//! bodies the bound does not hold yet: one shorter body that is no JSON can be enough (#473). The
+//! body is written once into one buffer, so the control holds nothing the check could reuse. Each
+//! child asserts how its check ended, so a body refused earlier for another reason cannot pass for
+//! a bounded parse. A last child checks fifty bodies one after another and must not grow.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]
@@ -21,6 +21,7 @@
 mod peak;
 
 use sallyd::llm::body::{MAX_BODY, MAX_DEPTH, MAX_NODES, MAX_OBJECTS, Reason, check, count};
+use sallyd::llm::schema::SchemaLimits;
 
 /// The measuring child's entry: its own test, never the one that asserts.
 const CHILD: &str = "peak_child_of_the_chat_body_check";
@@ -33,6 +34,9 @@ const TEST: &str = "each_costly_body_is_checked_in_bounded_memory";
 /// exactly [`MAX_BODY`].
 struct Body(Vec<u8>);
 
+/// The member that holds the bulk of every body. In each that reaches the parse it exceeds its own
+/// bound of 4 096 values, and is what the check names unless a key is refused before it.
+const SCHEMA: &str = "tools[0].function.parameters";
 /// The start of a body, up to the members of the tool's `parameters`.
 const PARAMETERS_LAST: &[u8] = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"#;
 /// What stands around the long string of a body: a member of the tool's `parameters`.
@@ -231,15 +235,25 @@ fn body(shape: &str) -> Vec<u8> {
 
 /// Checks the body of a shape and asserts how the check ended.
 fn check_body(shape: &str, bytes: &[u8]) {
-    let answer = check(bytes, 4096).map(|c| c.messages);
-    // A refused key is not printed: it is as long as the body.
-    let refused = answer.as_ref().err().map(|r| r.reason);
-    let expected = match shape {
-        "limits" | "wide" | "escaped" | "twelve" => None,
-        "top" | "late" | "call" => Some(Reason::UnknownField),
-        _ => Some(Reason::TooMany),
+    // Only the start of the path: a refused key is nearly as long as the body.
+    const SHOWN: usize = 48;
+    let key_in = |at: &str| {
+        let path = format!("{at}{}", "x".repeat(SHOWN));
+        (Reason::UnknownField, path.chars().take(SHOWN).collect())
     };
-    assert_eq!(refused, expected, "{shape}");
+    let answer = check(bytes, 4096, SchemaLimits::default()).map(|c| c.messages);
+    let refusal = answer.as_ref().expect_err("every shape is refused");
+    let path: String = refusal.field.chars().take(SHOWN).collect();
+    let expected = match shape {
+        // Before the parse: the counts name no member.
+        "numbers" | "chains" => (Reason::TooMany, String::new()),
+        // After it: the body's own keys first, and messages before tools.
+        "top" => key_in("\n"),
+        "late" => key_in("messages[0].\n"),
+        "call" => key_in("messages[0].tool_calls[0].function.\n"),
+        _ => (Reason::TooMany, SCHEMA.to_owned()),
+    };
+    assert_eq!((refusal.reason, path), expected, "{shape}");
     std::hint::black_box(&answer);
 }
 
