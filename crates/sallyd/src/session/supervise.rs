@@ -49,8 +49,8 @@
 //! itself, its pauses backed off and capped, its rounds not, until the container is confirmed
 //! gone; a stop request meanwhile retries at once (RT-AUD-03). An instance is retried so also
 //! while an operation still runs. A stop is answered `Failed` only when each container is gone or
-//! has had a round since the request (or, the workspace, waits for an operation): a shutdown
-//! takes that answer for the end of the attempts.
+//! has had a full round since the request (or, the workspace, waits for an operation): a shutdown
+//! takes that answer for the end of the attempts, and cuts a later round that runs by then.
 
 use std::time::Duration;
 
@@ -369,7 +369,8 @@ impl Registry {
 
     /// A session with `in_flight` operations past the drain is stop-failed, with an oplog line:
     /// its workspace's rounds wait until the last one returns, and a request meanwhile is
-    /// answered `Failed` (`rounds.rs`). TODO(#96): a Shutdown request is answered `Failed` too,
+    /// answered `Failed`, with an instance once that is gone or has had its round (`rounds.rs`).
+    /// TODO(#96): a Shutdown request is answered `Failed` too,
     /// so the container outlives `sallyd` until the next startup sweep, or until conmon's
     /// backstop ends it `runtime.timeout` + 300 s after its `podman init` (#92; a bound from
     /// `init`, not from the stop).
@@ -608,8 +609,9 @@ mod tests {
     /// each of the two times it takes the observer's lock. From there the two containers are two
     /// paths that do not wait for each other, each with a [`PODMAN_TIMEOUT`] budget of its own;
     /// the instance's has one more reading in each of its [`STOP_ATTEMPTS`] and the same pauses.
-    /// The longer path is the one that counts. TODO(#463): a grace computed from the containers a
-    /// session has.
+    /// The longer path is the one that counts. Inside podman the two removals can still queue on
+    /// its own locks: the workspace's path with a second [`PODMAN_TIMEOUT`] would pass
+    /// [`BACKSTOP_GRACE`]. TODO(#463): a grace computed from the containers a session has.
     ///
     /// Untimed waits are outside the relation and fail closed: the audit appends with no
     /// deadline (`session.start`, `session.timeout` or `session.crash`, the `approval.withdraw`

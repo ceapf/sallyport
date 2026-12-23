@@ -86,9 +86,10 @@ struct Asked<R> {
 ///
 /// A request is answered `Failed` only once each container is gone, or a round of it that began
 /// after the request has left it, or (the workspace) operations still run: never on one
-/// container's result alone. A shutdown takes that answer for the end of the attempts, and
-/// `sallyd` then exits, which would cut the other container's round. Once both are gone no
-/// request is answered here: those are the caller's to answer `Stopped`.
+/// container's result alone. A shutdown takes that answer for the end of the attempts and
+/// `sallyd` then exits, so each container has had one full round since the request by then. A
+/// later round, begun after its own pause, may be running at the answer, and a shutdown cuts it.
+/// Once both are gone no request is answered here: those are the caller's to answer `Stopped`.
 struct Answers<R> {
     instance: Count,
     workspace: Count,
@@ -293,23 +294,18 @@ impl Rounds<'_> {
                 workspace.pause_end().filter(|_| running == 0),
             ];
             let ended = tokio::select! {
-                // The ends first: no request is then told of a round or an operation that is over.
+                // The instance's round is polled first, so its removal begins first; and no flood
+                // of requests keeps an end from being seen.
                 biased;
                 gone = instance.ended(pause) => Some((Which::Instance, gone)),
                 gone = workspace.ended(pause) => Some((Which::Workspace, gone)),
                 () = self.ops.idle(), if running > 0 => None,
                 m = self.requests.recv(), if open => {
-                    match m {
-                        Some(m) => {
-                            // Those queued with it share its rounds.
-                            let queued = std::iter::from_fn(|| self.requests.try_recv().ok());
-                            for m in std::iter::once(m).chain(queued) {
-                                if let Some((_, reply)) = m.request() {
-                                    answers.asked(reply);
-                                }
-                            }
-                        }
-                        None => open = false,
+                    open = m.is_some();
+                    // Those queued with it share its rounds.
+                    let queued = std::iter::from_fn(|| self.requests.try_recv().ok());
+                    for (_, reply) in m.into_iter().chain(queued).filter_map(Message::request) {
+                        answers.asked(reply);
                     }
                     None
                 }
@@ -321,9 +317,8 @@ impl Rounds<'_> {
                     c.round_failed();
                 }
             }
-            if running > 0 {
-                running = self.ops.in_flight();
-            }
+            // None enters any more, so this only falls.
+            running = self.ops.in_flight();
         }
     }
 }

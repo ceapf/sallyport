@@ -80,9 +80,9 @@ impl Containers for Script {
         }
     }
 
-    /// 10 s, 20 s, 30 s, and so on.
+    /// 10 s, 20 s, 30 s, and so on; as the launcher's, never none.
     fn pause(&self, failed: u32) -> Duration {
-        secs(10) * failed
+        secs(10) * failed.max(1)
     }
 
     fn round_failed(&self) {
@@ -119,8 +119,13 @@ async fn run<M: Future<Output = ()>>(
     let (tx, mut requests) = mpsc::channel(4);
     let (first, answer) = oneshot::channel();
     let answered = async {
-        let answer = answer.await.ok();
-        answer.map(|a| (a, c.began.elapsed().as_secs()))
+        let answer = answer.await.ok()?;
+        // Ops aside, a failed answer follows a failed round, which is told first.
+        if answer == left() {
+            let seen = c.seen();
+            assert!(seen.iter().any(|s| s.0 == "stop-failed"), "{seen:?}");
+        }
+        Some((answer, c.began.elapsed().as_secs()))
     };
     let ended = async {
         let mut replies = vec![first];
@@ -137,7 +142,9 @@ async fn run<M: Future<Output = ()>>(
         // A reply still held is the caller's: dropping it ends `answered` with `None`.
         drop(replies);
     };
-    let (answered, (), ()) = tokio::join!(answered, ended, meanwhile(tx));
+    // Far past every script here: a wait that never ends fails instead of hanging.
+    let all = async { tokio::join!(answered, ended, meanwhile(tx)) };
+    let (answered, (), ()) = tokio::time::timeout(secs(1_000_000), all).await.unwrap();
     answered
 }
 
@@ -154,6 +161,33 @@ async fn both_first_rounds_begin_at_once_the_instances_first() {
     let seen = [("i", 0), ("w", 0), ("w gone", 3), ("i gone", 5), ("end", 5)];
     assert_eq!(c.seen(), seen);
     assert_eq!(first, None, "the reply is kept for the caller");
+}
+
+/// A stop nobody asked for (a timeout, a crash) begins its rounds at once too.
+#[tokio::test(start_paused = true)]
+async fn the_first_rounds_need_no_request() {
+    let c = Script::of(&[(1, false)], &[(1, false)]);
+    let (_tx, mut requests) = mpsc::channel(1);
+    let rounds = Rounds {
+        sid: "s",
+        ops: &Ops::new(),
+        in_flight: 0,
+        replies: &mut Vec::new(),
+        requests: &mut requests,
+    };
+    assert_eq!(rounds.run(&c, Some(()), (), 0).await, "done");
+    assert_eq!(c.seen(), [("i", 0), ("w", 0), ("i gone", 1), ("w gone", 1)]);
+}
+
+/// The answer waits for one full round of each container and not for a later one, begun after
+/// its own pause.
+#[tokio::test(start_paused = true)]
+async fn a_later_round_of_one_container_does_not_hold_the_answer() {
+    let c = Script::of(&[(15, true)], &[(1, true), (40, false)]);
+    let first = run(&c, &Ops::new(), true, quiet).await;
+    assert_eq!(first, Some((left(), 15)));
+    let seen = c.seen();
+    assert!(seen.contains(&("w", 11)) && seen.contains(&("w gone", 51)));
 }
 
 #[tokio::test(start_paused = true)]

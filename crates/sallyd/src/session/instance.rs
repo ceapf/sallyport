@@ -109,7 +109,7 @@ impl Message {
 pub(super) struct InstanceLeft {
     running: RoleRunning,
     /// The stop's attempts that already failed, in earlier rounds.
-    failed: u32,
+    attempts: u32,
     /// Whether this stop's `sandbox.stop_failed` was written (RT-AUD-03).
     reported: bool,
 }
@@ -119,7 +119,7 @@ impl InstanceLeft {
     pub(super) fn untried(running: RoleRunning) -> Self {
         Self {
             running,
-            failed: 0,
+            attempts: 0,
             reported: false,
         }
     }
@@ -134,7 +134,7 @@ impl Registry {
     /// the next one, and the first such round writes `sandbox.stop_failed` (RT-AUD-03).
     pub(super) async fn stop_instance(&self, left: InstanceLeft) -> Round<InstanceLeft, ()> {
         let launcher = &self.p.launcher;
-        let (before, reported) = (left.failed, left.reported);
+        let (before, reported) = (left.attempts, left.reported);
         let Some((e, gone)) = self.stop_instance_bounded(left.running, before).await else {
             return Round::Gone(());
         };
@@ -143,10 +143,10 @@ impl Registry {
             running.give_up_entries();
             return Round::Gone(());
         }
-        let failed = before.saturating_add(STOP_ATTEMPTS);
+        let attempts = before.saturating_add(STOP_ATTEMPTS);
         if !reported {
             launcher
-                .report_role_stop_failed(&running, failed, &error)
+                .report_role_stop_failed(&running, attempts, &error)
                 .await;
         }
         if logs_a_failed_round(before, STOP_ATTEMPTS) {
@@ -158,7 +158,7 @@ impl Registry {
         }
         Round::Left(InstanceLeft {
             running,
-            failed,
+            attempts,
             reported: true,
         })
     }
