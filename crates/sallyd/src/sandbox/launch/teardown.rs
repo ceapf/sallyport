@@ -48,16 +48,18 @@ impl Launcher {
     /// launcher owns (`sp-ws-`, `sp-h-`, `sp-infer-` and their `sp-probe-` forms, each
     /// `<scope>[-…]`, labelled with this installation's id: [`crate::sandbox::orphans`]), so
     /// the overlap rule starts from what is really running. A container without that label
-    /// (another daemon's, a test run's) is never removed. `sallyd` (`daemon::serve`) calls it with an empty scope while it holds the
-    /// single-instance lock (the `flock` on its runtime directory, `daemon::startup`) and before
-    /// it binds `control.sock`, then periodically (`daemon::sweep`): a `podman
-    /// create` a killed `sallyd` of this installation left running can make its container after
-    /// the startup sweep. A launch reserves its id before it creates anything and keeps it until
-    /// its container is confirmed gone (an instance keeps its session's id through the model
-    /// slot, for itself alone, even once the workspace has stopped), and ids are never reused,
-    /// so no sweep removes a launch in progress. A container that a stop removes between the
-    /// listing and the ownership check is no longer listed by the second look, so it is neither
-    /// audited nor removed (S7). Audits each removal before it.
+    /// (another daemon's, a test run's) is never removed. `sallyd` (`daemon::serve`) calls it
+    /// with an empty scope while it holds the single-instance lock (the `flock` on its runtime
+    /// directory, `daemon::startup`) and before it binds `control.sock`, then periodically
+    /// (`daemon::sweep`): a `podman create` a killed `sallyd` of this installation left running
+    /// can make its container after the startup sweep. A workspace launch reserves its id before
+    /// it creates anything and keeps it until its container is confirmed gone; an instance keeps
+    /// its session's id through the model slot, for itself alone, even once the workspace has
+    /// stopped; and ids are never reused. So no sweep removes either's launch in progress. A
+    /// harness still launching or stopping when its session is released can be swept: it is
+    /// going either way, and whoever removes it, both confirm it gone. A container that a stop
+    /// removes between the listing and the ownership check is no longer listed by the second
+    /// look, so it is neither audited nor removed (S7). Audits each removal before it.
     ///
     /// # Errors
     /// [`LaunchError`] if podman cannot list them, a listing line is malformed, or a removal's
@@ -73,8 +75,8 @@ impl Launcher {
         if found.is_empty() {
             return Ok(Vec::new());
         }
-        // Not live now and still there: an orphan, since a stopped session's id stays live until
-        // its container is confirmed gone.
+        // Not owned now and still there: an orphan, since a session owns its workspace's and its
+        // instance's containers until they are confirmed gone.
         let still = self.list_orphans(scope).await?;
         let listed: Vec<Orphan> = found.into_iter().filter(|o| still.contains(o)).collect();
         let mut removed = Vec::new();
@@ -182,9 +184,15 @@ impl Launcher {
             // once, so no other workspace ever carries this name.
             if self.presence(&e.running.name, logs).await == Presence::Absent {
                 if after_removal >= STOP_RETRIES_AFTER_REMOVAL {
-                    // Gone, though `stop` never got past asking: the session ends here
-                    // (releasing one `stop` released already does nothing).
+                    // Gone: `stop` never got past asking, or it released the session and could
+                    // not remove the scratch. What is left ends in `stop`'s order: the
+                    // watchdog, the proxy with its tunnels, then the release (which does
+                    // nothing a second time).
                     e.running.owner = Owner::Ended;
+                    drop(e.running.watchdog.take());
+                    if let Some(egress) = e.running.egress.take() {
+                        egress.shutdown().await;
+                    }
                     self.sessions.release(&id);
                     return self.cleanup_confirmed(Role::Workspace, &id);
                 }

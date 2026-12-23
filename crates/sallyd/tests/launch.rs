@@ -926,7 +926,7 @@ fn a_ps_listing_over_the_output_cap_is_refused_not_cut() {
 /// session's container survives the same sweeps. Without the sweep it would hold mounts the
 /// overlap rule does not know. A foreign container with a session name survives every sweep:
 /// one with no label (another daemon's, a test run's) and one with another installation's id.
-/// Controls: the sweep loop and `is_live` (the late orphan, the live session); the label match
+/// Controls: the sweep loop and `Sessions::owns` (the late orphan, the live session); the label match
 /// (the two foreign containers), both layers together: podman's `--filter label=` and the
 /// comparison in `sandbox::orphans`. Removing one layer alone leaves the other refusing them,
 /// so each is pinned by its own unit test in `sandbox::orphans` (the listing asks podman for
@@ -1035,7 +1035,7 @@ fn is_full_id(id: &str) -> bool {
 /// inference instance under the session's id) and a labelled `sp-infer-<scope>-x` made out of
 /// band. Over the periodic sweeps the session's instance runs on with no orphan entry, and the
 /// other is removed after its entry (`sweep: periodic`, by its full ID). Controls, in the same
-/// sweeps: the live instance (`is_live`) and an unlabelled `sp-infer-` container (the label
+/// sweeps: the live instance (`Sessions::owns`) and an unlabelled `sp-infer-` container (the label
 /// match) are never taken.
 #[test]
 fn rt_ag_08b_a_late_instance_orphan_is_swept_while_a_live_model_sessions_instance_runs() {

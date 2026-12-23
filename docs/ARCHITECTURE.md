@@ -521,8 +521,8 @@ refusal audits the real role.
   value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the slot. The
   startup and periodic orphan sweeps take an inference container and its probe as they take
-  the session's others: when they carry this installation's label and no live session has the
-  id (six prefixes).
+  the session's others: when they carry this installation's label and no session owns the
+  id's containers of that role (six prefixes).
 - The disk watchdog stays workspace-only. The cgroup event observer watches the workspace and
   an inference instance; a harness's events are not watched yet (#132). An instance's observer
   audits `session.resource_limit {role: "inference", resource, reason, count}` as the
