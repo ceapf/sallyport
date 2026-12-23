@@ -194,6 +194,10 @@ impl Registry {
             }
         }
         let sid = left.session.as_str();
+        if self.p.launcher.instance_state(sid) == InstanceState::Working {
+            // The stop's own handle may have just ended, and its name with it.
+            self.waits_for(sid, &instance_containers(sid));
+        }
         let settled = self.p.launcher.instance_settled(sid);
         match tokio::time::timeout(INSTANCE_WAIT, settled).await {
             Ok(InstanceState::Clear) => {
@@ -204,8 +208,6 @@ impl Registry {
             Ok(InstanceState::Working) | Err(_) => {
                 left.waits = left.waits.saturating_add(1);
                 left.working = true;
-                // The stop's own handle may have ended meanwhile, and its name with it.
-                self.waits_for(sid, &instance_containers(sid));
                 if logs_failed_stop_attempt(left.waits) {
                     self.p.oplog.warn(
                         LOG,
@@ -263,7 +265,7 @@ impl Registry {
                 self.containers_gone(sid, &instance_containers(sid));
                 return Round::Gone(());
             };
-            self.attempt_failed(sid, count, &e);
+            self.attempt_failed(sid, count, &e.1);
             if attempt >= STOP_ATTEMPTS {
                 break e;
             }
@@ -277,7 +279,7 @@ impl Registry {
                 .report_take_over_failed(&left.session, left.level, left.attempts, &error)
                 .await;
         }
-        self.round_left(&left, before, &error);
+        self.round_left(&left, before, &error.1);
         Round::Left(left)
     }
 

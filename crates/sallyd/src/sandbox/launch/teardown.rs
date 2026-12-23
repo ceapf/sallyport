@@ -172,13 +172,7 @@ impl Launcher {
             // socket directory still to remove.
             let mut e = match self.stop(running).await {
                 Ok(gone) => {
-                    if let Err(e) = self.remove_sockets(&gone.paths).await {
-                        self.oplog.error(
-                            "sandbox",
-                            "a stopped workspace's socket directory not removed",
-                            &[("session", &id), ("error", &e.to_string())],
-                        );
-                    }
+                    self.unreceived_sockets_gone(&gone.paths).await;
                     return self.cleanup_confirmed(Role::Workspace, &id);
                 }
                 Err(e) => e,
@@ -196,14 +190,15 @@ impl Launcher {
                 if after_removal >= STOP_RETRIES_AFTER_REMOVAL {
                     // Gone: `stop` never got past asking, or it released the session and could
                     // not remove the scratch. What is left ends in `stop`'s order: the
-                    // watchdog, the proxy with its tunnels, then the release (which does
-                    // nothing a second time).
+                    // watchdog, the proxy with its tunnels, the release (which does nothing a
+                    // second time), then the socket directory.
                     e.running.owner = Owner::Ended;
                     drop(e.running.watchdog.take());
                     if let Some(egress) = e.running.egress.take() {
                         egress.shutdown().await;
                     }
                     self.sessions.release(&id);
+                    self.unreceived_sockets_gone(&e.running.paths).await;
                     return self.cleanup_confirmed(Role::Workspace, &id);
                 }
                 after_removal += 1;
@@ -671,6 +666,11 @@ impl Launcher {
         self.sessions.shut_instances(id)
     }
 
+    /// What is left of session `id`'s instance now.
+    pub(crate) fn instance_state(&self, id: &str) -> InstanceState {
+        self.sessions.instance_state(id)
+    }
+
     /// Resolves once no launch, cleanup, handle or launcher's stop of session `id`'s instance is
     /// left, with what is left then: nothing, or containers an abandoned cleanup gave up on.
     pub(crate) async fn instance_settled(&self, id: &str) -> InstanceState {
@@ -678,26 +678,20 @@ impl Launcher {
     }
 
     /// `sandbox.stop_failed` for an abandoned instance of `session` that `attempts` tries of
-    /// [`Self::take_over_instance`] could not confirm gone, `error` the last one's, once per stop
-    /// (RT-AUD-03).
+    /// [`Self::take_over_instance`] could not confirm gone, `left` the last one's container and
+    /// error, once per stop (RT-AUD-03).
     pub(crate) async fn report_take_over_failed(
         &self,
         session: &SessionId,
         level: AuditLevel,
         attempts: u32,
-        error: &LaunchError,
+        left: &(String, LaunchError),
     ) {
-        let [_, container] = instance_containers(session.as_str());
+        let (container, error) = left;
         let subject = Subject(session.clone());
-        self.audit_stop_failed(
-            &subject,
-            Role::Inference,
-            &container,
-            attempts,
-            error,
-            level,
-        )
-        .await;
+        let role = Role::Inference;
+        self.audit_stop_failed(&subject, role, container, attempts, error, level)
+            .await;
     }
 
     /// The end of a session whose workspace is gone: when nothing of an instance of it is left
@@ -707,15 +701,22 @@ impl Launcher {
     /// # Errors
     /// [`LaunchError::Internal`] while an instance is left, or when the directory cannot be
     /// removed. `gone` stays good for another try.
+    ///
+    /// A launch asked for the session after this looked is refused, as its door is shut; its
+    /// `sandbox.refuse` can then follow `session.closed`. No caller launches for a session that is
+    /// stopping. A harness is not looked at: no session has one yet (TODO(#133)).
     pub async fn confirm(&self, gone: &WorkspaceGone) -> Result<Confirmed, LaunchError> {
         let id = gone.paths.id().as_str();
-        let left = self.sessions.instance_state(id);
-        if left != InstanceState::Clear {
-            return Err(LaunchError::Internal(format!(
+        let clear = || match self.sessions.instance_state(id) {
+            InstanceState::Clear => Ok(()),
+            left => Err(LaunchError::Internal(format!(
                 "session {id} still has an inference instance ({left:?})"
-            )));
-        }
+            ))),
+        };
+        clear()?;
         self.remove_sockets(&gone.paths).await?;
+        // Again, for a refusal asked for meanwhile.
+        clear()?;
         Ok(Confirmed {
             id: id.to_owned(),
             level: gone.level,
@@ -732,26 +733,35 @@ impl Launcher {
     /// later (ids are never reused). It is refused otherwise.
     ///
     /// # Errors
-    /// [`LaunchError`] when it is not the session's to take over, or a container cannot be
-    /// confirmed gone: the slot and the lease are kept, for another try.
+    /// When it is not the session's to take over, or a container cannot be confirmed gone, that
+    /// container's name (the instance's before its probe's) and why: the slot and the lease are
+    /// kept, for another try.
     pub(crate) async fn take_over_instance(
         &self,
         session: &SessionId,
         level: AuditLevel,
         attempts: u32,
-    ) -> Result<(), LaunchError> {
+    ) -> Result<(), Box<(String, LaunchError)>> {
         let id = session.as_str();
+        let [probe, container] = instance_containers(id);
         let state = self.sessions.shut_instances(id);
         if state != InstanceState::Left {
-            return Err(LaunchError::Internal(format!(
-                "no abandoned instance of session {id} to remove ({state:?})"
-            )));
+            let why = format!("no abandoned instance of session {id} to remove ({state:?})");
+            return Err(Box::new((container, LaunchError::Internal(why))));
         }
-        let [probe, container] = instance_containers(id).map(Some);
-        let made = Made { probe, container };
-        for name in [&made.probe, &made.container].into_iter().flatten() {
-            self.remove_container(name).await?;
+        // Both are tried whatever the first gives: a probe that stays does not keep the engine.
+        let probe_left = self.remove_container(&probe).await.err();
+        let left = self.remove_container(&container).await.err();
+        if let Some(e) = left {
+            return Err(Box::new((container, e)));
         }
+        if let Some(e) = probe_left {
+            return Err(Box::new((probe, e)));
+        }
+        let made = Made {
+            probe: Some(probe),
+            container: Some(container),
+        };
         let entry = cleaned_entry(
             &Subject(session.clone()),
             Role::Inference,
@@ -783,6 +793,25 @@ impl Launcher {
             self.unshare_rm(t).await?;
         }
         Ok(())
+    }
+
+    /// Removes the socket directory of a stopped workspace nobody held, in at most
+    /// [`STOP_RETRIES_AFTER_REMOVAL`] more tries, a stop's pause apart; then an oplog line, and the
+    /// next start's stale-state step removes it.
+    async fn unreceived_sockets_gone(&self, paths: &SessionPaths) {
+        let mut tries = 0;
+        while let Err(e) = self.remove_sockets(paths).await {
+            tries += 1;
+            if tries > STOP_RETRIES_AFTER_REMOVAL {
+                self.oplog.error(
+                    "sandbox",
+                    "a stopped workspace's socket directory not removed",
+                    &[("session", paths.id().as_str()), ("error", &e.to_string())],
+                );
+                return;
+            }
+            tokio::time::sleep(self.stop_pause(tries)).await;
+        }
     }
 
     /// Removes the session's socket directory.
