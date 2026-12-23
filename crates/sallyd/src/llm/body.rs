@@ -51,7 +51,7 @@ const ROLES: [&str; 5] = ["system", "developer", "user", "assistant", "tool"];
 // TODO(#55): M4 checks what the stock openai client replays (null refusal, annotations, …).
 const MESSAGE: [&str; 5] = ["role", "content", "name", "tool_calls", "tool_call_id"];
 /// Top-level members (ARCHITECTURE §4.4). [`super::request`] names each as sent or not sent.
-pub(crate) const TOP: [&str; 17] = [
+pub(super) const TOP: [&str; 17] = [
     "model",
     "messages",
     "tools",

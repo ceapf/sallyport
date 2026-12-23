@@ -171,28 +171,92 @@ fn every_accepted_form_is_written_as_it_came() {
     }
 }
 
-/// A member the check let through that no field names is refused, at the top and inside, never
-/// passed on or dropped. Control: the same chat without it is built.
+/// A chat as the check would hand it over, its two bounds apart from its body.
+fn chat(body: Value, stream: bool, max_tokens: u64) -> Chat {
+    let Value::Object(body) = body else {
+        panic!("{body} is no object")
+    };
+    Chat {
+        body,
+        stream,
+        max_tokens,
+        messages: 1,
+    }
+}
+
+/// The token limit and `stream` are the chat's own fields, whatever its body says or leaves out.
+#[test]
+fn the_token_limit_and_stream_come_from_the_check_not_the_body() {
+    let silent = json!({"messages": [{"role": "user", "content": "hi"}]});
+    let mut other = silent.clone();
+    other["max_tokens"] = json!(77);
+    other["stream"] = json!(false);
+    for body in [silent, other] {
+        let request = EngineRequest::from_chat(chat(body, true, 9)).unwrap();
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":9,"stream":true}"#
+        );
+    }
+}
+
+/// A member the check let through that no field names is refused, at the top and in every object
+/// inside, never passed on or dropped. Control: each chat without the added member is built.
 #[test]
 fn an_unnamed_member_is_refused() {
-    let chat = |body: Value| Chat {
-        body: body.as_object().unwrap().clone(),
-        stream: false,
-        max_tokens: 1,
-        messages: 1,
-    };
-    let plain = json!({"messages": [{"role": "user", "content": "hi"}]});
-    assert!(EngineRequest::from_chat(chat(plain)).is_ok(), "control");
-    for body in [
-        with("grammar", json!("g")),
-        json!({"messages": [{"role": "user", "content": "hi", "refusal": "r"}]}),
-        with(
-            "tools",
-            json!([{"type": "function", "function": {"name": "f", "code": "c"}}]),
+    let message = |m: Value| json!({"messages": [m]});
+    let call = json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}});
+    let calls = message(json!({"role": "assistant", "tool_calls": [call]}));
+    let named = json!({"type": "function", "function": {"name": "f"}});
+    let schema = json!({"type": "json_schema", "json_schema": {"name": "x"}});
+    // Each body, and the object in it (a JSON pointer) that gains a member.
+    let cases = [
+        (message(json!({"role": "user", "content": "hi"})), ""),
+        (
+            message(json!({"role": "user", "content": "hi"})),
+            "/messages/0",
         ),
-        with("response_format", json!({"type": "text", "grammar": "g"})),
-    ] {
+        (
+            message(json!({"role": "user", "content": [{"type": "text", "text": "t"}]})),
+            "/messages/0/content/0",
+        ),
+        (calls.clone(), "/messages/0/tool_calls/0"),
+        (calls, "/messages/0/tool_calls/0/function"),
+        (with("tools", json!([named])), "/tools/0"),
+        (with("tools", json!([named])), "/tools/0/function"),
+        (with("tool_choice", named.clone()), "/tool_choice"),
+        (with("tool_choice", named), "/tool_choice/function"),
+        (with("stream_options", json!({})), "/stream_options"),
+        (
+            with("response_format", json!({"type": "text"})),
+            "/response_format",
+        ),
+        (with("response_format", schema), "/response_format"),
+    ];
+    for (body, at) in cases {
+        let built = EngineRequest::from_chat(chat(body.clone(), false, 1));
+        assert!(built.is_ok(), "control {at}: {body}");
+        let mut more = body;
+        more.pointer_mut(at).unwrap()["extra"] = json!("e");
+        let what = more.to_string();
+        assert_eq!(
+            EngineRequest::from_chat(chat(more, false, 1)),
+            Err(Unnamed),
+            "{at}: {what}"
+        );
+    }
+}
+
+/// A content that is neither text nor a list of parts is refused, not dropped.
+#[test]
+fn a_content_of_another_type_is_refused() {
+    for content in [json!(5), json!({"type": "text", "text": "t"}), json!(["t"])] {
+        let body = json!({"messages": [{"role": "user", "content": content}]});
         let what = body.to_string();
-        assert_eq!(EngineRequest::from_chat(chat(body)), Err(Unnamed), "{what}");
+        assert_eq!(
+            EngineRequest::from_chat(chat(body, false, 1)),
+            Err(Unnamed),
+            "{what}"
+        );
     }
 }
