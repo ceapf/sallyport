@@ -7,8 +7,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use jiff::Timestamp;
 use sally_core::audit::{Actor, AuditWriter, Clock, NewEntry};
@@ -43,6 +43,7 @@ impl Home {
 
     /// `jan` entries in January, then `feb` in February.
     fn log(&self, jan: usize, feb: usize) {
+        let _no_start = writer_or_start();
         let clock = TestClock(Arc::new(Mutex::new(JAN.parse().unwrap())));
         let mut w = AuditWriter::open(&self.audit(), Box::new(clock.clone())).unwrap();
         for i in 0..jan + feb {
@@ -59,14 +60,28 @@ impl Home {
     }
 
     fn verify_with(&self, extra: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_sally"))
+        let mut sally = Command::new(env!("CARGO_BIN_EXE_sally"));
+        sally
             .args(["audit", "verify"])
             .args(extra)
             .env_clear()
             .env("HOME", &self.0)
-            .output()
-            .unwrap()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let no_writer = writer_or_start();
+        let child = sally.spawn().unwrap();
+        drop(no_writer);
+        child.wait_with_output().unwrap()
     }
+}
+
+/// Held while a writer is open, and while a `sally` starts. A child gets a copy of every file open
+/// at its fork and keeps it until its exec: one started beside an open writer would keep that
+/// writer's lock past its close, and the next open would be refused.
+fn writer_or_start() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for Home {
