@@ -70,6 +70,32 @@ fn keeping_podman(at: &Path, real: &Path) -> PathBuf {
     })
 }
 
+/// [`keeping_podman`], whose `rm` of the container whose id or name is the text of `<at>/hang`
+/// also waits while that file exists (`<at>/hung` says that one began to), then runs the real
+/// one.
+fn hanging_podman(at: &Path, real: &Path) -> PathBuf {
+    wrap_podman(at, real, |at, real| {
+        format!(
+            "#!/bin/sh\nv=; skip=; l=\nfor a; do\nl=$a\n\
+             if [ -n \"$skip\" ]; then skip=; continue; fi\n\
+             case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
+             done\n\
+             if [ \"$v\" = rm ]; then\n\
+             if [ \"$l\" = \"$(cat '{at}/keep' 2>/dev/null)\" ]; then exit 125; fi\n\
+             if [ \"$l\" = \"$(cat '{at}/hang' 2>/dev/null)\" ]; then : > '{at}/hung'; fi\n\
+             while [ \"$l\" = \"$(cat '{at}/hang' 2>/dev/null)\" ]; do sleep 0.1; done\n\
+             fi\n\
+             exec '{real}' \"$@\"\n"
+        )
+    })
+}
+
+/// A stop request for session `s` from a task of its own.
+fn asking(reg: &Arc<Registry>, s: &SessionInfo) -> tokio::task::JoinHandle<Option<StopOutcome>> {
+    let (reg, id) = (Arc::clone(reg), s.id.clone());
+    tokio::spawn(async move { reg.stop(&id, StopReason::Request).await })
+}
+
 /// An instance of session `s` on `image`, launched and not yet attached.
 async fn launch_on(x: &Lx, s: &SessionInfo, image: ImageRef) -> Result<RoleRunning, LaunchError> {
     let mut req = x.inference(x.model(), "unused");
@@ -435,6 +461,135 @@ fn rt_ag_08b_an_instance_that_cannot_be_removed_does_not_hold_the_workspaces_sto
         assert_eq!(count(&x, "sandbox.stop_failed"), 1, "{all:#?}");
         let stopped = reg.stop(&other.id, StopReason::Request).await;
         assert_eq!(stopped, Some(StopOutcome::Stopped));
+    });
+}
+
+/// RT-AG-08b: an instance whose removal hangs does not hold back the workspace, which is gone
+/// while that `podman rm` still waits. The stop is not answered before that round has ended.
+/// The entries come in the order of any stop, `session.closed` last.
+#[test]
+fn rt_ag_08b_an_instance_whose_removal_hangs_does_not_hold_the_workspaces_stop() {
+    let (dir, _cleanup) = scratch("hung");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| hanging_podman(&dir, real), LONG);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let i = launch(&x, &s).await;
+        let name = i.name().to_owned();
+        std::fs::write(dir.join("hang"), i.container()).unwrap();
+        reg.attach_instance(i).await.unwrap();
+        let stopping = asking(&reg, &s);
+        // Well inside the 120 s after which podman's own time limit would end that `rm`.
+        until(&x, "the workspace's removal", BOUND, || {
+            !exists(&s.container)
+        })
+        .await;
+        assert!(dir.join("hung").exists(), "control: the removal hangs");
+        assert!(exists(&name), "control: the instance is there");
+        // Long enough for an answer on the workspace's end alone to show.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!stopping.is_finished(), "answered on one container alone");
+        assert_eq!(count(&x, "session.closed"), 0, "{:#?}", x.events.all());
+        std::fs::remove_file(dir.join("hang")).unwrap();
+        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        assert_ended_in_order(&x, "request");
+        assert!(!exists(&name));
+    });
+}
+
+/// While the instance's removal hangs, a workspace whose first round failed gets its own next
+/// round: after its pause with no request (`asked` false), or at once at one, its pause being ten
+/// minutes.
+fn a_failed_workspace_goes_beside_a_hung_instance(name: &str, asked: bool) {
+    let (dir, _cleanup) = scratch(name);
+    rt().block_on(async {
+        let pauses = if asked { LONG } else { SHORT };
+        let x = Lx::with_podman_and_cleanup(|real| hanging_podman(&dir, real), pauses);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let i = launch(&x, &s).await;
+        let name = i.name().to_owned();
+        std::fs::write(dir.join("hang"), i.container()).unwrap();
+        std::fs::write(dir.join("keep"), &s.container).unwrap();
+        reg.attach_instance(i).await.unwrap();
+        let first = asking(&reg, &s);
+        until(&x, "the workspace's failed round", BOUND, || {
+            x.oplog_text()
+                .contains("\"session container not confirmed gone\"")
+        })
+        .await;
+        assert!(exists(&s.container), "control: its round failed");
+        let failed = x.events.args("sandbox.stop_failed").unwrap();
+        assert_eq!(failed["role"], "workspace", "{failed}");
+        std::fs::remove_file(dir.join("keep")).unwrap();
+        let second = if asked {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(exists(&s.container), "control: nothing asked yet");
+            Some(asking(&reg, &s))
+        } else {
+            None
+        };
+        until(&x, "the workspace's next round", BOUND, || {
+            !exists(&s.container)
+        })
+        .await;
+        assert!(dir.join("hung").exists() && exists(&name), "control: hung");
+        assert!(!first.is_finished(), "answered on one container alone");
+        std::fs::remove_file(dir.join("hang")).unwrap();
+        assert_eq!(first.await.unwrap(), Some(StopOutcome::Stopped));
+        if let Some(second) = second {
+            assert_eq!(second.await.unwrap(), Some(StopOutcome::Stopped));
+        }
+        assert_ended_in_order(&x, "request");
+        assert_eq!(count(&x, "sandbox.stop_failed"), 1, "{:#?}", x.events.all());
+    });
+}
+
+#[test]
+fn a_workspace_left_beside_a_hung_instance_goes_after_its_own_pause() {
+    a_failed_workspace_goes_beside_a_hung_instance("hung-pause", false);
+}
+
+#[test]
+fn a_workspace_left_beside_a_hung_instance_goes_at_a_request() {
+    a_failed_workspace_goes_beside_a_hung_instance("hung-request", true);
+}
+
+/// An instance's failed round does not answer the stop while the workspace's still runs: a
+/// shutdown takes that answer for the end of the attempts, and `sallyd` exits.
+#[test]
+fn a_stop_is_not_answered_while_the_workspaces_removal_hangs() {
+    let (dir, _cleanup) = scratch("hung-workspace");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| hanging_podman(&dir, real), LONG);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let i = launch(&x, &s).await;
+        let name = i.name().to_owned();
+        std::fs::write(dir.join("keep"), i.container()).unwrap();
+        std::fs::write(dir.join("hang"), &s.container).unwrap();
+        reg.attach_instance(i).await.unwrap();
+        let stopping = asking(&reg, &s);
+        until(&x, "the instance's failed round", BOUND, || {
+            x.oplog_text()
+                .contains("\"session instance not confirmed gone\"")
+        })
+        .await;
+        until(&x, "the workspace's removal", BOUND, || {
+            dir.join("hung").exists()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!stopping.is_finished(), "answered on one container alone");
+        assert!(exists(&s.container), "control: its removal hangs");
+        std::fs::remove_file(dir.join("hang")).unwrap();
+        let answer = stopping.await.unwrap();
+        assert!(matches!(answer, Some(StopOutcome::Failed(_))), "{answer:?}");
+        assert!(!exists(&s.container) && exists(&name));
+        std::fs::remove_file(dir.join("keep")).unwrap();
+        let stopped = reg.stop(&s.id, StopReason::Request).await;
+        assert_eq!(stopped, Some(StopOutcome::Stopped));
+        assert_ended_in_order(&x, "request");
     });
 }
 

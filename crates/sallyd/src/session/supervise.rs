@@ -17,10 +17,12 @@
 //!    flight get what is left of the same deadline, then the one `session.stop {reason,
 //!    in_flight}` is written, and every later write of the handle fails (an oplog line names
 //!    its session and event);
-//! 7. the containers, in rounds of a bounded number of attempts each, until every one is
-//!    confirmed gone: the instance's first (its first round comes before any wait for operations
-//!    past the drain), then the workspace's, `Launcher::stop`, whatever became of the instance's
-//!    (`retry_stop`);
+//! 7. the containers, each in rounds of its own of a bounded number of attempts, until every one
+//!    is confirmed gone (`retry_stop`, `rounds.rs`). The stops begin in order, the instance's
+//!    then the workspace's, and neither waits for the other to end: one try at the instance's
+//!    entries comes first (`infer.unload` if unwritten, `sandbox.stop`), so its `sandbox.stop`
+//!    precedes the workspace's; then both removals run side by side, the workspace's once no
+//!    operation past the drain runs;
 //! 8. once they succeeded (each container confirmed gone, the session released; its
 //!    `Confirmed` token): `session.closed {reason}`, the session's last entry, then its secrets
 //!    leave the logs' redactors (`Launcher::close`, #94); only then is
@@ -46,7 +48,9 @@
 //! none when the strict probe finds it gone after a failed round; the supervisor retries by
 //! itself, its pauses backed off and capped, its rounds not, until the container is confirmed
 //! gone; a stop request meanwhile retries at once (RT-AUD-03). An instance is retried so also
-//! while an operation still runs (`wait.rs`).
+//! while an operation still runs. A stop is answered `Failed` only when each container is gone or
+//! has had a round since the request (or, the workspace, waits for an operation): a shutdown
+//! takes that answer for the end of the attempts.
 
 use std::time::Duration;
 
@@ -57,8 +61,8 @@ use tokio::sync::mpsc;
 use super::exit::Exit;
 use super::instance::{InstanceLeft, Message};
 use super::registry::{LOG, Registry, Reply, SessionState, StopOutcome};
+use super::rounds::{Containers, Round, Rounds, last_requests};
 use super::types::StopReason;
-use super::wait::{Wait, last_requests};
 use crate::approvals::queue::Desk;
 use crate::daemon::crash::{Crash, CrashReceiver, CrashReporter};
 use crate::rpc::listen::Handle;
@@ -74,28 +78,36 @@ pub(super) const STOP_ATTEMPTS: u32 = 3;
 /// Pause between two attempts of a round, the workspace's and the instance's.
 pub(super) const STOP_RETRY: Duration = Duration::from_secs(2);
 
-/// Where a stop's rounds stand when a supervisor takes them over (`retry_stop`).
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Rounds {
-    /// Rounds that already failed.
+/// A workspace its session's stop has not confirmed gone yet.
+pub(super) struct WorkspaceLeft {
+    pub(super) running: Box<Running>,
+    /// The stop's rounds that already failed.
     pub(super) failed: u32,
     /// Whether this stop's `sandbox.stop_failed` has already been written (RT-AUD-03).
     pub(super) reported: bool,
 }
 
-impl Rounds {
-    /// A stop none of whose rounds has run.
-    pub(super) const FRESH: Self = Self {
-        failed: 0,
-        reported: false,
-    };
+impl WorkspaceLeft {
+    /// A workspace no round of a stop has tried yet.
+    fn untried(running: Running) -> Self {
+        Self {
+            running: Box::new(running),
+            failed: 0,
+            reported: false,
+        }
+    }
 }
 
 /// A session whose stop still has containers to remove (`retry_stop`).
 pub(super) struct Stopping {
     pub(super) sid: String,
-    pub(super) running: Running,
-    /// The session's instance, when a first round of its stop did not confirm it gone.
+    /// The session's operations: none enters any more.
+    pub(super) ops: Ops,
+    /// Those in flight when the drain ended.
+    pub(super) in_flight: usize,
+    /// The session's workspace (a failed start's discard ran one round of its stop).
+    pub(super) workspace: WorkspaceLeft,
+    /// The session's instance, if it has one.
     pub(super) instance: Option<InstanceLeft>,
     /// Where the stop's requests so far are answered.
     pub(super) replies: Vec<Reply>,
@@ -103,8 +115,6 @@ pub(super) struct Stopping {
     pub(super) reason: StopReason,
     /// A supervised session's crash reports, logged before its secrets are released.
     pub(super) crashes: Option<CrashReceiver>,
-    /// Where the stop stands (a failed start's discard ran one round).
-    pub(super) rounds: Rounds,
 }
 
 /// What a session's supervisor owns.
@@ -163,39 +173,31 @@ impl Why {
     }
 }
 
-/// Where the workspace of a session that is ending stands.
-enum Workspace {
-    Left(Box<Running>),
-    Gone(Confirmed),
+/// The rounds of session `sid`'s containers.
+struct SessionContainers<'a> {
+    registry: &'a Registry,
+    sid: &'a str,
 }
 
-/// Waits `pause` before a stop's next round, or until a stop request comes, whose replies (and
-/// those of the requests queued with it: they share the round) join `replies`. An attach is
-/// refused and ends no pause. `open`: whether the registry still holds the channel; without it
-/// the pauses alone pace the rounds.
-async fn pause_or_request(
-    pause: Duration,
-    requests: &mut mpsc::Receiver<Message>,
-    open: &mut bool,
-    replies: &mut Vec<Reply>,
-) {
-    let end = tokio::time::sleep(pause);
-    tokio::pin!(end);
-    loop {
-        tokio::select! {
-            m = requests.recv(), if *open => match m.map(Message::request) {
-                Some(Some((_, reply))) => {
-                    replies.extend(reply);
-                    while let Ok(m) = requests.try_recv() {
-                        replies.extend(m.request().and_then(|(_, reply)| reply));
-                    }
-                    return;
-                }
-                Some(None) => {}
-                None => *open = false,
-            },
-            () = &mut end => return,
-        }
+impl Containers for SessionContainers<'_> {
+    type Instance = InstanceLeft;
+    type Workspace = WorkspaceLeft;
+    type Done = Confirmed;
+
+    async fn instance_round(&self, left: InstanceLeft) -> Round<InstanceLeft, ()> {
+        self.registry.stop_instance(left).await
+    }
+
+    async fn workspace_round(&self, left: WorkspaceLeft) -> Round<WorkspaceLeft, Confirmed> {
+        self.registry.stop_workspace(self.sid, left).await
+    }
+
+    fn pause(&self, failed: u32) -> Duration {
+        self.registry.p.launcher.stop_pause(failed)
+    }
+
+    fn round_failed(&self) {
+        self.registry.stop_failed(self.sid);
     }
 }
 
@@ -255,27 +257,24 @@ impl Registry {
         }
         self.seal_session(&record, &mut crashes, reason, in_flight, deadline)
             .await;
-        // The instance before the wait for operations, which has no bound: the one model slot is
-        // not held for them.
-        let wait = Wait {
-            sid: &sid,
-            ops: &ops,
-            in_flight,
-            replies: &mut replies,
-            requests: &mut requests,
-        };
-        let instance = self.wait_out(wait, instance).await;
-        // 7. A crash reported after the reason was chosen is not lost: `retry_stop` logs it
+        // 7. The instance's stop begins first: its entries before the workspace's. A refused one
+        // is written by its next attempt.
+        if let Some(i) = &mut instance {
+            let _ = self.p.launcher.stop_role_entries(i).await;
+        }
+        self.past_the_drain(&sid, in_flight);
+        // A crash reported after the reason was chosen is not lost: `retry_stop` logs it
         // before the session's secrets leave the oplog's redactor.
         self.retry_stop(Stopping {
             sid,
-            running,
-            instance,
+            ops,
+            in_flight,
+            workspace: WorkspaceLeft::untried(running),
+            instance: instance.map(InstanceLeft::untried),
             replies,
             requests,
             reason,
             crashes: Some(crashes),
-            rounds: Rounds::FRESH,
         })
         .await;
     }
@@ -368,30 +367,22 @@ impl Registry {
         }
     }
 
-    /// The first round of the instance's stop, then the wait for the operations still running
-    /// past the drain (`wait.rs`): the session stays stop-failed, every request is answered
-    /// `Failed`, and an instance not gone gets its next rounds, until the last one returns. The
-    /// instance, if it is still not confirmed gone. TODO(#96): a Shutdown request is answered
-    /// `Failed` too, so the container outlives `sallyd` until the next startup sweep, or
-    /// until conmon's backstop ends it `runtime.timeout` + 300 s after its `podman init` (#92;
-    /// a bound from `init`, not from the stop).
-    async fn wait_out(&self, w: Wait<'_>, instance: Option<RoleRunning>) -> Option<InstanceLeft> {
-        let sid = w.sid;
-        let stuck = |in_flight: usize| {
-            self.p.oplog.error(
-                LOG,
-                "session operations still running after the drain",
-                &[("session", sid), ("in_flight", &in_flight.to_string())],
-            );
-            self.stop_failed(sid);
-        };
-        w.out(
-            instance.map(InstanceLeft::untried),
-            |left| self.stop_instance(left),
-            |round| self.p.launcher.stop_pause(round),
-            stuck,
-        )
-        .await
+    /// A session with `in_flight` operations past the drain is stop-failed, with an oplog line:
+    /// its workspace's rounds wait until the last one returns, and a request meanwhile is
+    /// answered `Failed` (`rounds.rs`). TODO(#96): a Shutdown request is answered `Failed` too,
+    /// so the container outlives `sallyd` until the next startup sweep, or until conmon's
+    /// backstop ends it `runtime.timeout` + 300 s after its `podman init` (#92; a bound from
+    /// `init`, not from the stop).
+    fn past_the_drain(&self, sid: &str, in_flight: usize) {
+        if in_flight == 0 {
+            return;
+        }
+        self.p.oplog.error(
+            LOG,
+            "session operations still running after the drain",
+            &[("session", sid), ("in_flight", &in_flight.to_string())],
+        );
+        self.stop_failed(sid);
     }
 
     fn stop_failed(&self, sid: &str) {
@@ -400,49 +391,39 @@ impl Registry {
         }
     }
 
-    /// The session's containers stopped until each is confirmed gone, in rounds: the instance's
-    /// ([`Registry::stop_instance`]), then the workspace's ([`Registry::stop_workspace`]),
-    /// whatever became of the first. The instance's first round is the caller's. A round that
-    /// leaves one unconfirmed sets the stop-failed state and answers `Failed`; the next round
-    /// starts at a stop request or after the launcher's pause (`Launcher::stop_pause`: backed
-    /// off and capped), whichever comes first, with no cap on rounds. Answers every request it
-    /// has.
+    /// The session's containers stopped until each is confirmed gone, side by side, each in
+    /// rounds of its own (`rounds.rs`): the instance's ([`Registry::stop_instance`]) and, once
+    /// no operation runs, the workspace's ([`Registry::stop_workspace`]). A round that leaves its
+    /// container unconfirmed sets the stop-failed state; that container's next round starts at a
+    /// stop request or after the launcher's pause (`Launcher::stop_pause`: backed off and
+    /// capped), whichever comes first, with no cap on rounds. Then the session's end. Answers
+    /// every request it has.
     pub(super) async fn retry_stop(&self, stopping: Stopping) {
         let Stopping {
             sid,
-            running,
-            mut instance,
+            ops,
+            in_flight,
+            workspace,
+            instance,
             mut replies,
             mut requests,
             reason,
             mut crashes,
-            mut rounds,
         } = stopping;
-        let mut workspace = Workspace::Left(Box::new(running));
-        let mut open = true;
-        let done = loop {
-            if rounds.failed > 0 {
-                let pause = self.p.launcher.stop_pause(rounds.failed);
-                pause_or_request(pause, &mut requests, &mut open, &mut replies).await;
-                if let Some(left) = instance {
-                    instance = self.stop_instance(left).await;
-                }
-            }
-            if let Workspace::Left(running) = workspace {
-                workspace = self.stop_workspace(&sid, *running, &mut rounds).await;
-            }
-            match (workspace, instance) {
-                (Workspace::Gone(done), None) => break done,
-                (w, i) => (workspace, instance) = (w, i),
-            }
-            // No `session.closed` until a later round succeeds.
-            rounds.failed = rounds.failed.saturating_add(1);
-            self.stop_failed(&sid);
-            let why = format!("a container of session {sid} could not be confirmed gone");
-            for r in replies.drain(..) {
-                let _ = r.send(StopOutcome::Failed(why.clone()));
-            }
+        let containers = SessionContainers {
+            registry: self,
+            sid: &sid,
         };
+        let rounds = Rounds {
+            sid: &sid,
+            ops: &ops,
+            in_flight,
+            replies: &mut replies,
+            requests: &mut requests,
+        };
+        let failed = workspace.failed;
+        // No `session.closed` until both are gone.
+        let done = rounds.run(&containers, instance, workspace, failed).await;
         if let Some(c) = crashes.as_mut() {
             // Before the release, so a payload is still redacted (see
             // tests/redactors.rs `a_crash_reported_during_a_stop_is_logged_redacted`).
@@ -476,19 +457,24 @@ impl Registry {
     /// TODO(#157): a stop that failed only after the container was removed (the scratch removal)
     /// writes no `sandbox.stop_failed`, but its state, oplog line and reply still say not
     /// confirmed gone, and its rounds are not bounded.
-    async fn stop_workspace(&self, sid: &str, running: Running, rounds: &mut Rounds) -> Workspace {
+    async fn stop_workspace(
+        &self,
+        sid: &str,
+        left: WorkspaceLeft,
+    ) -> Round<WorkspaceLeft, Confirmed> {
         // Every failed round made `STOP_ATTEMPTS` attempts.
-        let before = rounds.failed.saturating_mul(STOP_ATTEMPTS);
-        let e = match self.stop_bounded(running, before).await {
-            Ok(done) => return Workspace::Gone(done),
+        let before = left.failed.saturating_mul(STOP_ATTEMPTS);
+        let e = match self.stop_bounded(*left.running, before).await {
+            Ok(done) => return Round::Gone(done),
             Err(e) => e,
         };
         let StopError { running, error } = *e;
-        if !rounds.reported {
+        let mut reported = left.reported;
+        if !reported {
             // The stop's tries so far: a first entry written in a later round (an earlier one
             // failed with the container gone) counts them all.
             let tries = before.saturating_add(STOP_ATTEMPTS);
-            rounds.reported = self
+            reported = self
                 .p
                 .launcher
                 .report_workspace_stop_failed(&running, tries, &error)
@@ -501,7 +487,11 @@ impl Registry {
                 &[("session", sid), ("detail", &error.to_string())],
             );
         }
-        Workspace::Left(Box::new(running))
+        Round::Left(WorkspaceLeft {
+            running: Box::new(running),
+            failed: left.failed.saturating_add(1),
+            reported,
+        })
     }
 
     /// `Launcher::stop`, at most [`STOP_ATTEMPTS`] times; the token of the one that succeeded,
@@ -584,8 +574,6 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::{STOP_ATTEMPTS, STOP_RETRY};
     use crate::egress::net::STOP_GRACE as EGRESS_STOP_GRACE;
     use crate::rpc::listen::STOP_GRACE as LISTENER_STOP_GRACE;
@@ -612,23 +600,23 @@ mod tests {
     ///   one behind the event observer's lock), the exec gate behind a stage walk
     ///   ([`WALK_DEADLINE`]), and `remove_container`'s `RM_ATTEMPTS - 1` pauses of [`RM_RETRY`];
     /// - `STOP_ATTEMPTS - 1` pauses of [`STOP_RETRY`];
-    /// - the egress server's stop grace, awaited after the container is gone;
-    /// - for a session with an inference instance, before the workspace's stop: the last reading
-    ///   of its counters (up to three [`EVENTS_TIMEOUT`] reads: its own, and one of its
-    ///   observer's before each of the two times it takes the observer's lock) before the seal
-    ///   and at each of [`STOP_ATTEMPTS`], the removal's pauses of [`RM_RETRY`] and the attempts'
-    ///   of [`STOP_RETRY`], as the workspace's.
+    /// - the egress server's stop grace, awaited after the container is gone.
     ///
-    /// The podman budget is one for both containers: with a second [`PODMAN_TIMEOUT`] for the
-    /// instance's the sum would pass [`BACKSTOP_GRACE`]. TODO(#463): a grace computed from the
-    /// containers a session has.
+    /// A session with an inference instance reads its engine's counters twice before either
+    /// removal begins: before the seal, and with the try at the instance's entries after it. One
+    /// reading is up to three [`EVENTS_TIMEOUT`] reads: its own, and one of its observer's before
+    /// each of the two times it takes the observer's lock. From there the two containers are two
+    /// paths that do not wait for each other, each with a [`PODMAN_TIMEOUT`] budget of its own;
+    /// the instance's has one more reading in each of its [`STOP_ATTEMPTS`] and the same pauses.
+    /// The longer path is the one that counts. TODO(#463): a grace computed from the containers a
+    /// session has.
     ///
     /// Untimed waits are outside the relation and fail closed: the audit appends with no
     /// deadline (`session.start`, `session.timeout` or `session.crash`, the `approval.withdraw`
     /// entries `Desk::stop` awaits before the drain deadline starts, `infer.unload` before the
     /// seal and per attempt while unwritten, `sandbox.stop` per attempt,
-    /// `session.resource_limit` under the observer's lock), `wait_out` while operations
-    /// are in flight, and a file-system call blocked inside a stage walk or `statvfs`. Podman
+    /// `session.resource_limit` under the observer's lock), the wait for operations
+    /// in flight past the drain, and a file-system call blocked inside a stage walk or `statvfs`. Podman
     /// hanging past the budget does too. Conmon then fires first: the session ends `relay-lost`, or
     /// the stop finds the container gone (accepted by design).
     #[test]
@@ -637,23 +625,22 @@ mod tests {
             LISTENER_STOP_GRACE <= STOP_DRAIN,
             "{LISTENER_STOP_GRACE:?} > {STOP_DRAIN:?}"
         );
-        let waits = [
-            START_GRACE,
-            EXIT_POLL,
-            STOP_DRAIN,
-            (EVENTS_TIMEOUT * 2 + WALK_DEADLINE) * STOP_ATTEMPTS,
-            RM_RETRY * (RM_ATTEMPTS - 1) * STOP_ATTEMPTS,
-            STOP_RETRY * (STOP_ATTEMPTS - 1),
-            EGRESS_STOP_GRACE,
-            // The instance's.
-            EVENTS_TIMEOUT * 3 * (1 + STOP_ATTEMPTS),
-            RM_RETRY * (RM_ATTEMPTS - 1) * STOP_ATTEMPTS,
-            STOP_RETRY * (STOP_ATTEMPTS - 1),
-        ];
-        let sallyd: Duration = waits.iter().sum();
-        assert!(
-            BACKSTOP_GRACE > sallyd + PODMAN_TIMEOUT,
-            "{BACKSTOP_GRACE:?} <= {sallyd:?} + {PODMAN_TIMEOUT:?}"
-        );
+        let reading = EVENTS_TIMEOUT * 3;
+        // Before either removal begins.
+        let before = START_GRACE + EXIT_POLL + STOP_DRAIN + reading * 2;
+        // The pauses of one container's round.
+        let pauses =
+            RM_RETRY * (RM_ATTEMPTS - 1) * STOP_ATTEMPTS + STOP_RETRY * (STOP_ATTEMPTS - 1);
+        let workspace = before
+            + (EVENTS_TIMEOUT * 2 + WALK_DEADLINE) * STOP_ATTEMPTS
+            + pauses
+            + EGRESS_STOP_GRACE;
+        let instance = before + reading * STOP_ATTEMPTS + pauses;
+        for (path, sallyd) in [("workspace", workspace), ("instance", instance)] {
+            assert!(
+                BACKSTOP_GRACE > sallyd + PODMAN_TIMEOUT,
+                "{path}: {BACKSTOP_GRACE:?} <= {sallyd:?} + {PODMAN_TIMEOUT:?}"
+            );
+        }
     }
 }

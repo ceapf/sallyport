@@ -37,7 +37,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::accepted;
 use super::exit::Exit;
 use super::instance::Message;
-use super::supervise::{Rounds, Stopping, Supervised};
+use super::supervise::{Stopping, Supervised, WorkspaceLeft};
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
 use crate::approvals::policy::Policy;
@@ -566,16 +566,19 @@ impl Registry {
             // gone): the next one comes at a request or after the first pause.
             this.retry_stop(Stopping {
                 sid,
-                running: r,
+                // It never served a call.
+                ops: Ops::new(),
+                in_flight: 0,
+                workspace: WorkspaceLeft {
+                    running: Box::new(r),
+                    failed: 1,
+                    reported,
+                },
                 instance: None,
                 replies: Vec::new(),
                 requests: rx,
                 reason: StopReason::StartFailed,
                 crashes: None,
-                rounds: Rounds {
-                    failed: 1,
-                    reported,
-                },
             })
             .await;
         });

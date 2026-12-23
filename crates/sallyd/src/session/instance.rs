@@ -12,6 +12,7 @@
 use tokio::sync::oneshot;
 
 use super::registry::{LOG, Registry, Reply};
+use super::rounds::Round;
 use super::supervise::{STOP_ATTEMPTS, STOP_RETRY};
 use super::types::StopReason;
 use crate::sandbox::{
@@ -125,20 +126,22 @@ impl InstanceLeft {
 }
 
 impl Registry {
-    /// One round of the instance's stop, at most [`STOP_ATTEMPTS`] attempts. `None` once its
-    /// container is confirmed gone. Every attempt tries the entries still unwritten; one that
+    /// One round of the instance's stop, at most [`STOP_ATTEMPTS`] attempts, [`Round::Gone`] once
+    /// its container is confirmed gone. Every attempt tries the entries still unwritten; one that
     /// each attempt of the round failed to write is given up when the container is gone (the
     /// oplog names it), so the stop writes nothing of the instance after the session's last
     /// entry. A round that ends with the container not found gone gives the instance back for
     /// the next one, and the first such round writes `sandbox.stop_failed` (RT-AUD-03).
-    pub(super) async fn stop_instance(&self, left: InstanceLeft) -> Option<InstanceLeft> {
+    pub(super) async fn stop_instance(&self, left: InstanceLeft) -> Round<InstanceLeft, ()> {
         let launcher = &self.p.launcher;
         let (before, reported) = (left.failed, left.reported);
-        let (e, gone) = self.stop_instance_bounded(left.running, before).await?;
+        let Some((e, gone)) = self.stop_instance_bounded(left.running, before).await else {
+            return Round::Gone(());
+        };
         let RoleStopError { running, error } = *e;
         if gone {
             running.give_up_entries();
-            return None;
+            return Round::Gone(());
         }
         let failed = before.saturating_add(STOP_ATTEMPTS);
         if !reported {
@@ -153,7 +156,7 @@ impl Registry {
                 &[("session", running.id()), ("detail", &error.to_string())],
             );
         }
-        Some(InstanceLeft {
+        Round::Left(InstanceLeft {
             running,
             failed,
             reported: true,
@@ -198,7 +201,7 @@ impl Registry {
     }
 
     /// Hands the live session `instance` was launched for (the handle's own id) its instance: its
-    /// supervisor owns it from then on, and stops it before the workspace.
+    /// supervisor owns it from then on, and its stop begins before the workspace's.
     ///
     /// # Errors
     /// [`AttachError`] with the handle: no such session, the session is closing or has an
