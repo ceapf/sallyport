@@ -80,6 +80,9 @@ struct Asked<R> {
     reply: Option<R>,
     instance: u64,
     workspace: u64,
+    /// Once each container has had its round: the rounds each had begun by then. Those still
+    /// running are waited for too.
+    until: Option<(u64, u64)>,
 }
 
 /// When a stop request is answered `Failed`, and when it starts a round.
@@ -88,8 +91,8 @@ struct Asked<R> {
 /// after the request has left it, or (the workspace) operations still run: never on one
 /// container's result alone. A shutdown takes that answer for the end of the attempts and
 /// `sallyd` then exits, so each container has had one full round since the request by then. A
-/// later round, begun after its own pause, may be running at the answer, and a shutdown cuts it.
-/// Once both are gone no request is answered here: those are the caller's to answer `Stopped`.
+/// later round that one of them had begun meanwhile, after its own pause, is waited for as well;
+/// one begun during that last wait may be running at the answer, and a shutdown cuts it. Once both are gone no request is answered here: those are the caller's to answer `Stopped`.
 struct Answers<R> {
     instance: Count,
     workspace: Count,
@@ -110,6 +113,7 @@ impl<R> Answers<R> {
             reply,
             instance: self.instance.begun,
             workspace: self.workspace.begun,
+            until: None,
         });
     }
 
@@ -149,7 +153,14 @@ impl<R> Answers<R> {
         // when the request came, one that began after it has.
         self.waiting
             .extract_if(.., |a| {
-                (i.gone || i.failed > a.instance) && (w.gone || running || w.failed > a.workspace)
+                let had = (i.gone || i.failed > a.instance)
+                    && (w.gone || running || w.failed > a.workspace);
+                if had && a.until.is_none() {
+                    a.until = Some((i.begun, w.begun));
+                }
+                a.until.is_some_and(|(instance, workspace)| {
+                    (i.gone || i.failed >= instance) && (w.gone || w.failed >= workspace)
+                })
             })
             .filter_map(|a| a.reply)
             .collect()
