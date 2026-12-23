@@ -378,9 +378,10 @@ impl Podman {
     }
 
     /// Re-checks, before each launch, everything podman reads from Sallyport's state: the state
-    /// directory is private, `hooks/` and `config/` are empty, `mounts.conf` is empty and
-    /// `containers.conf` is exactly what was generated; and the podman binary still passes the
-    /// ownership checks of its source (root-owned for the system search). Performs blocking I/O.
+    /// directory is private, `hooks/`, `config/` and `home/` are empty, `mounts.conf` is empty
+    /// and `containers.conf` is exactly what was generated; and the podman binary still passes
+    /// the ownership checks of its source (root-owned for the system search). Performs blocking
+    /// I/O.
     ///
     /// # Errors
     /// [`PodmanError`] naming what changed.
@@ -439,24 +440,41 @@ pub(crate) fn private_dir(dir: &Path) -> Result<(), PodmanError> {
 fn ensure_empty(dir: &Path) -> Result<(), PodmanError> {
     let mut entries = std::fs::read_dir(dir).map_err(io_err(dir))?;
     if entries.next().is_some() {
-        let found = entries_below(dir).join(", ");
+        let found = found_text(&entries_below(dir));
         return dir_err(
             dir,
-            &format!("must be empty; sallyd owns it and puts nothing in it (found {found})"),
+            &format!("must be empty; sallyd owns it and puts nothing in it ({found})"),
         );
     }
     Ok(())
 }
 
-/// Up to [`FOUND_MAX`] entries below `dir`, each as its quoted path from `dir`, so a refusal
-/// says what was written there. It follows no link and skips what it cannot read: the caller
-/// refuses the directory whatever this returns.
+/// What a refusal says about `entries`: the first [`FOUND_MAX`], whether there are more, or that
+/// none could be read.
+fn found_text(entries: &[String]) -> String {
+    if entries.is_empty() {
+        return "its entries could not be read".to_owned();
+    }
+    let named: Vec<&str> = entries.iter().take(FOUND_MAX).map(String::as_str).collect();
+    let more = if entries.len() > FOUND_MAX {
+        " and more"
+    } else {
+        ""
+    };
+    format!("found {}{more}", named.join(", "))
+}
+
+/// Entries below `dir`, each as its quoted path from `dir`, so a refusal says what was written
+/// there: at most one more than [`FOUND_MAX`], which tells the caller the list was cut. It does
+/// not descend into a link, unless a directory is swapped for one while it reads (only the
+/// directory's owner could), and skips what it cannot read: the caller refuses the directory
+/// whatever this returns.
 fn entries_below(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut todo = vec![dir.to_owned()];
     while let Some(next) = todo.pop() {
         for entry in std::fs::read_dir(next).into_iter().flatten().flatten() {
-            if found.len() == FOUND_MAX {
+            if found.len() > FOUND_MAX {
                 return found;
             }
             let path = entry.path();
@@ -848,19 +866,45 @@ pub(crate) mod tests {
         assert!(!msg.contains("behind-the-link"), "{msg}");
     }
 
-    /// The refusal names at most [`FOUND_MAX`] entries, however many there are.
+    /// The refusal names at most [`FOUND_MAX`] entries, however many there are, and says when
+    /// there are more.
     #[test]
     fn a_directory_that_must_be_empty_names_a_bounded_number_of_entries() {
         let s = Scratch::new("found-many");
-        for (n, named) in [(FOUND_MAX, FOUND_MAX), (FOUND_MAX + 3, FOUND_MAX)] {
+        for (n, more) in [(FOUND_MAX, false), (FOUND_MAX + 1, true)] {
             let dir = s.0.join(n.to_string());
             std::fs::create_dir(&dir).unwrap();
             for i in 0..n {
                 touch(&dir.join(format!("entry-{i}")));
             }
             let msg = dir_msg(ensure_empty(&dir));
-            assert_eq!(msg.matches("entry-").count(), named, "{msg}");
+            assert_eq!(msg.matches("entry-").count(), FOUND_MAX, "{msg}");
+            assert_eq!(msg.ends_with(" and more)"), more, "{msg}");
         }
+    }
+
+    /// The bound counts entries over all subdirectories, not per directory.
+    #[test]
+    fn the_bound_on_named_entries_spans_subdirectories() {
+        let s = Scratch::new("found-spread");
+        let dir = s.0.join("home");
+        for sub in ["sub-a", "sub-b"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            for i in 0..FOUND_MAX - 2 {
+                touch(&dir.join(sub).join(format!("entry-{i}")));
+            }
+        }
+        let msg = dir_msg(ensure_empty(&dir));
+        // Each named path is one quoted string; both directories are named before their entries.
+        assert_eq!(msg.matches('"').count(), 2 * FOUND_MAX, "{msg}");
+        assert!(msg.ends_with(" and more)"), "{msg}");
+    }
+
+    /// A directory whose entries could not be read says so, not an empty list.
+    #[test]
+    fn a_refusal_says_when_no_entry_could_be_read() {
+        assert_eq!(found_text(&[]), "its entries could not be read");
+        assert_eq!(found_text(&["\"a\"".to_owned()]), "found \"a\"");
     }
 
     fn chmod(p: &Path, mode: u32) {
