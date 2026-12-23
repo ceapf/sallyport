@@ -1339,9 +1339,12 @@ further effect):
    a shutdown takes that answer for the end of the attempts and `sallyd` exits. An entry of the
    instance that a whole round could not write is given up once its container is gone, with an
    oplog line naming it. Residual risk: a removal of the instance that hangs still delays the
-   answer to the stop, and a shutdown, by its round, as a workspace's does (a second signal exits
-   at once), and the model slot stays held meanwhile; if podman or the disk is stuck for both
-   containers, only conmon's backstop ends the workspace.
+   answer to the stop, and a shutdown, as a workspace's does (a second signal exits at once): by
+   the rest of the round it hangs in and one more, each up to three attempts of four `podman rm`
+   of 120 s; the model slot stays held meanwhile. A later round of one container, begun after its
+   own pause, may still run when a request is answered failed, and a shutdown then cuts it: the
+   exit is non-zero, and the next start's sweep or conmon's backstop ends that container. If
+   podman or the disk is stuck for both containers, only conmon's backstop ends the workspace.
 8. Once both succeeded (each container confirmed gone, the tunnels closed, the session released;
    `Launcher::stop` returns a `Confirmed` token): `session.closed {reason}`, actor
    `sallyd`, the session's last entry (#94), then the session's secrets leave the

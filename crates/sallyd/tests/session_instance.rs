@@ -235,6 +235,30 @@ fn rt_aud_03_a_requested_stop_ends_the_engine_then_the_session_then_its_containe
     });
 }
 
+/// RT-AUD-03: nothing of the workspace's stop begins before the try at the instance's
+/// `sandbox.stop` has ended, although neither removal waits for the other. With that append held,
+/// no second `sandbox.stop` is attempted.
+#[test]
+fn rt_aud_03_the_workspaces_stop_waits_for_the_try_at_the_instances_entry() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let (s, _) = with_instance(&x, &reg, "").await;
+        let held = x.events.held(&["sandbox.stop"]);
+        let stopping = asking(&reg, &s);
+        x.events.until_parked("sandbox.stop", 1).await;
+        // Long enough for a workspace's stop begun beside it to reach its own entry.
+        let second = tokio::time::timeout(
+            Duration::from_secs(3),
+            x.events.until_parked("sandbox.stop", 2),
+        );
+        assert!(second.await.is_err(), "the workspace's stop had begun");
+        drop(held);
+        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        assert_ended_in_order(&x, "request");
+    });
+}
+
 /// RT-AUD-03, a workspace that exits: the same order as a requested stop.
 #[test]
 fn rt_aud_03_a_workspace_that_exits_ends_its_engine_in_the_same_order() {
@@ -513,7 +537,7 @@ fn a_failed_workspace_goes_beside_a_hung_instance(name: &str, asked: bool) {
         std::fs::write(dir.join("keep"), &s.container).unwrap();
         reg.attach_instance(i).await.unwrap();
         let first = asking(&reg, &s);
-        until(&x, "the workspace's failed round", BOUND, || {
+        until(&x, "the workspace's failed round", BOUND * 2, || {
             x.oplog_text()
                 .contains("\"session container not confirmed gone\"")
         })
@@ -570,7 +594,7 @@ fn a_stop_is_not_answered_while_the_workspaces_removal_hangs() {
         std::fs::write(dir.join("hang"), &s.container).unwrap();
         reg.attach_instance(i).await.unwrap();
         let stopping = asking(&reg, &s);
-        until(&x, "the instance's failed round", BOUND, || {
+        until(&x, "the instance's failed round", BOUND * 2, || {
             x.oplog_text()
                 .contains("\"session instance not confirmed gone\"")
         })
