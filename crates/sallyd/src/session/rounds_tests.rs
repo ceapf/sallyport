@@ -19,6 +19,9 @@ struct Script {
     began: Instant,
     instance: Mutex<Vec<(u64, bool)>>,
     workspace: Mutex<Vec<(u64, bool)>>,
+    /// When the work on the instance that is not the stop's ends, from `began`; `None`: there is
+    /// none.
+    work_ends: Option<Duration>,
     seen: Mutex<Vec<(&'static str, u64)>>,
 }
 
@@ -31,6 +34,7 @@ impl Script {
             began: Instant::now(),
             instance: reversed(instance),
             workspace: reversed(workspace),
+            work_ends: None,
             seen: Mutex::default(),
         }
     }
@@ -58,14 +62,16 @@ impl Script {
 }
 
 impl Containers for Script {
-    type Instance = ();
+    /// Whether it waits for work that is not the stop's.
+    type Instance = bool;
     type Workspace = ();
     type Done = &'static str;
 
-    async fn instance_round(&self, (): ()) -> Round<(), ()> {
+    async fn instance_round(&self, _: bool) -> Round<bool, ()> {
         let names = ["i", "i left", "i gone"];
         if self.round(&self.instance, names).await {
-            Round::Left(())
+            let working = |end| self.began.elapsed() < end;
+            Round::Left(self.work_ends.is_some_and(working))
         } else {
             Round::Gone(())
         }
@@ -85,8 +91,17 @@ impl Containers for Script {
         secs(10) * failed.max(1)
     }
 
-    fn round_failed(&self) {
-        self.see("stop-failed");
+    fn waits_for_work(left: &bool) -> bool {
+        *left
+    }
+
+    async fn work_ended(&self) {
+        let end = self.work_ends.expect("nothing waits for work");
+        tokio::time::sleep_until(self.began + end).await;
+    }
+
+    fn waiting_for(&self) -> Vec<String> {
+        vec!["c-i".to_owned(), "c-w".to_owned()]
     }
 }
 
@@ -97,11 +112,19 @@ fn request() -> (Message, oneshot::Receiver<StopOutcome>) {
 }
 
 fn still(n: usize) -> StopOutcome {
-    StopOutcome::Failed(format!("{n} operations of session s still running"))
+    StopOutcome::Failed(format!(
+        "{n} operations of session s still running; not confirmed gone: c-i, c-w"
+    ))
 }
 
 fn left() -> StopOutcome {
-    StopOutcome::Failed("a container of session s could not be confirmed gone".to_owned())
+    StopOutcome::Failed("session s is still closing; not confirmed gone: c-i, c-w".to_owned())
+}
+
+#[test]
+fn an_answer_with_no_container_left_says_so() {
+    let text = "session s is still closing; its containers are gone";
+    assert_eq!(why(0, "s", &[]), text);
 }
 
 /// The answer to the stop's first request, `after` seconds, `None` when it was kept for the
@@ -120,11 +143,6 @@ async fn run<M: Future<Output = ()>>(
     let (first, answer) = oneshot::channel();
     let answered = async {
         let answer = answer.await.ok()?;
-        // Ops aside, a failed round was told by the time its answer is read.
-        if answer == left() {
-            let seen = c.seen();
-            assert!(seen.iter().any(|s| s.0 == "stop-failed"), "{seen:?}");
-        }
         Some((answer, c.began.elapsed().as_secs()))
     };
     let ended = async {
@@ -136,7 +154,7 @@ async fn run<M: Future<Output = ()>>(
             replies: &mut replies,
             requests: &mut requests,
         };
-        let done = rounds.run(c, has_instance.then_some(()), (), 0).await;
+        let done = rounds.run(c, has_instance.then_some(false), (), 0).await;
         assert_eq!(done, "done");
         c.see("end");
         // A reply still held is the caller's: dropping it ends `answered` with `None`.
@@ -175,7 +193,7 @@ async fn the_first_rounds_need_no_request() {
         replies: &mut Vec::new(),
         requests: &mut requests,
     };
-    assert_eq!(rounds.run(&c, Some(()), (), 0).await, "done");
+    assert_eq!(rounds.run(&c, Some(false), (), 0).await, "done");
     assert_eq!(c.seen(), [("i", 0), ("w", 0), ("i gone", 1), ("w gone", 1)]);
 }
 
@@ -208,7 +226,6 @@ async fn without_an_instance_only_the_workspace_has_rounds() {
     let seen = [
         ("w", 0),
         ("w left", 1),
-        ("stop-failed", 1),
         ("w", 11),
         ("w gone", 12),
         ("end", 12),
@@ -227,10 +244,8 @@ async fn a_hung_instance_holds_back_neither_the_workspaces_rounds_nor_its_pauses
         ("i", 0),
         ("w", 0),
         ("w left", 1),
-        ("stop-failed", 1),
         ("w", 11),
         ("w left", 12),
-        ("stop-failed", 12),
         ("w", 32),
         ("w gone", 33),
         ("i gone", 1000),
@@ -248,7 +263,6 @@ async fn a_hung_workspace_holds_back_neither_the_instances_rounds_nor_its_pauses
         ("i", 0),
         ("w", 0),
         ("i left", 1),
-        ("stop-failed", 1),
         ("i", 11),
         ("i gone", 12),
         ("w gone", 1000),
@@ -256,6 +270,19 @@ async fn a_hung_workspace_holds_back_neither_the_instances_rounds_nor_its_pauses
     ];
     assert_eq!(c.seen(), seen);
     assert_eq!(first, None);
+}
+
+/// A round that ended with someone else's work still running is followed by the next one when
+/// that work ends, not at the end of its pause; the round after that one, left with no such
+/// work, waits out its pause again.
+#[tokio::test(start_paused = true)]
+async fn an_instances_pause_ends_with_the_work_it_waits_for() {
+    let mut c = Script::of(&[(5, true), (1, true), (1, false)], &[(1, false)]);
+    c.work_ends = Some(secs(8));
+    let first = run(&c, &Ops::new(), true, quiet).await;
+    assert_eq!(first, Some((left(), 5)));
+    let begun: Vec<_> = c.seen().into_iter().filter(|s| s.0 == "i").collect();
+    assert_eq!(begun, [("i", 0), ("i", 8), ("i", 29)]);
 }
 
 /// Never on one container's result alone, whichever fails first.
@@ -291,7 +318,7 @@ async fn a_request_ends_both_pauses() {
     })
     .await;
     let seen = c.seen();
-    assert_eq!(seen[6..8], [("i", 5), ("w", 5)], "{seen:?}");
+    assert_eq!(seen[4..6], [("i", 5), ("w", 5)], "{seen:?}");
     assert_eq!(answer.take(), Some((left(), 9)));
     // The pauses start again at the end of those rounds, 20 s each.
     let later: Vec<_> = seen
@@ -352,7 +379,7 @@ async fn a_request_without_a_reply_starts_a_round() {
         quiet(tx).await;
     })
     .await;
-    assert_eq!(c.seen()[5..], [("i", 4), ("i gone", 4), ("end", 4)]);
+    assert_eq!(c.seen()[4..], [("i", 4), ("i gone", 4), ("end", 4)]);
 }
 
 /// An operation past the drain: the instance goes, the workspace waits for the operation, and
@@ -504,7 +531,7 @@ async fn a_request_open_at_the_end_is_kept_for_the_caller() {
         requests: &mut requests,
     };
     let (m, mut answer) = request();
-    let (done, ()) = tokio::join!(rounds.run(&c, Some(()), (), 0), async {
+    let (done, ()) = tokio::join!(rounds.run(&c, Some(false), (), 0), async {
         tokio::time::sleep(secs(1)).await;
         tx.send(m).await.unwrap();
     });
@@ -518,8 +545,8 @@ async fn the_pauses_go_on_once_the_registry_dropped_the_channel() {
     let c = Script::of(&[(0, true), (0, false)], &[(0, true), (0, false)]);
     run(&c, &Ops::new(), true, async |tx| drop(tx)).await;
     let seen = c.seen();
-    assert_eq!(seen[6..8], [("i", 10), ("i gone", 10)], "{seen:?}");
-    assert_eq!(seen[8..], [("w", 10), ("w gone", 10), ("end", 10)]);
+    assert_eq!(seen[4..6], [("i", 10), ("i gone", 10)], "{seen:?}");
+    assert_eq!(seen[6..], [("w", 10), ("w gone", 10), ("end", 10)]);
 }
 
 /// The last read of the channel waits for a sender that has its place in it.

@@ -1296,7 +1296,10 @@ async fn instance_at(step: &str, end: End) {
         launch.abort();
         let out = podman(&["rm", "--force", &name]);
         assert!(out.status.success(), "{out:?}");
-        x.stop(ws).await;
+        // The launcher's stop alone: the leaked launch still counts as the session's instance.
+        let gone = x.launcher.stop(ws).await.unwrap();
+        let end = x.launcher.confirm(&gone).await;
+        assert!(end.is_err(), "control: the leaked launch ended: {end:?}");
         x.assert_no_crash();
         return;
     }

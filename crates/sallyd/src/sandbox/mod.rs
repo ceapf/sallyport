@@ -56,9 +56,11 @@ pub use inside::{Expect, check_in_container};
 pub use launch::{
     AuditSink, CLEANUP_TRIES, CleanupSchedule, Confirmed, HarnessRequest, InferenceRequest,
     LaunchBody, LaunchError, LaunchSpawner, Launcher, LauncherParts, PinError, RoleRunning,
-    RoleStopError, Running, SharedAudit, StopError, Sweep, TokioSpawner, WorkspaceRequest,
+    RoleStopError, Running, SharedAudit, StopError, Sweep, TokioSpawner, WorkspaceGone,
+    WorkspaceRequest,
 };
-pub(crate) use launch::{logs_a_failed_round, logs_failed_stop_attempt};
+pub(crate) use launch::{instance_containers, logs_a_failed_round, logs_failed_stop_attempt};
+pub(crate) use overlap::InstanceState;
 pub use overlap::{
     Claim, Conflict, HarnessClaimError, InstanceClaimError, ReserveError, Sessions, claims,
 };

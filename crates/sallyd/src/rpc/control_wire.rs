@@ -30,7 +30,8 @@ pub(crate) fn refusal(reason: &str, detail: Option<String>, errors: Vec<String>)
 ///
 /// The texts declared in it, and their largest raw length, all under
 /// 1276 bytes (4 × `NAME_MAX` + 256):
-/// - a stop's failure: fixed text, a `usize` count and one [`SessionId`] (at most 64 bytes);
+/// - a stop's failure: fixed text, a `usize` count, one [`SessionId`] (at most 64 bytes) and the
+///   names of at most three containers, each a role's prefix and that id;
 /// - a listing's failure ([`ChangesError`]'s text): fixed text, the host libc's errno text,
 ///   numbers from the walk's bounds, a mount index, and at most one `stage/` name escaped four
 ///   characters a byte (`NAME_MAX`, 255 bytes, so 1020).
@@ -117,8 +118,9 @@ pub(crate) fn session(s: &SessionInfo) -> Session {
         container: s.container.clone(),
         state: match s.state {
             SessionState::Running => WireState::Running,
-            SessionState::StopFailed => WireState::StopFailed,
+            SessionState::Closing => WireState::Closing,
         },
+        waiting_for: s.waiting_for.clone(),
         model: s.model.clone(),
     }
 }

@@ -43,7 +43,7 @@ impl Launcher {
         self: &Arc<Self>,
         req: HarnessRequest,
     ) -> Result<RoleRunning, LaunchError> {
-        self.spawn_role(Request::Harness(req)).await
+        self.spawn_role(Request::Harness(req), None).await
     }
 
     /// Step 0: the image, then the session's harness claimed (only while it is live), then the

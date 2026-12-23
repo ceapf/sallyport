@@ -13,7 +13,9 @@ use serde_json::{Map, Value};
 
 use super::DETAIL_STYLE;
 use crate::daemon::crash;
+use crate::sandbox::check::container_prefix;
 use crate::sandbox::inside::Expect;
+use crate::sandbox::mount_probe::probe_prefix;
 use crate::sandbox::types::{ModelBind, Role, SessionId};
 
 /// The session a launch is for, whatever the role: a workspace, harness or inference instance
@@ -43,6 +45,16 @@ impl Subject {
             .session(self.0.as_str())
             .args(Value::Object(m))
     }
+}
+
+/// The two containers a launch of session `id`'s inference instance makes, in the order they are
+/// removed: the mount-link probe, then the instance.
+#[must_use]
+pub(crate) fn instance_containers(id: &str) -> [String; 2] {
+    [
+        format!("{}{id}", probe_prefix(Role::Inference)),
+        format!("{}{id}", container_prefix(Role::Inference)),
+    ]
 }
 
 /// How many more tries a cleanup gets once its containers are confirmed gone, for its
@@ -1101,6 +1113,14 @@ mod tests {
             .count();
         assert_eq!(logged, 10 + 13, "1..=10, then 20 .. 81920");
         assert_eq!(STOP_ATTEMPTS_LOGGED, 10);
+    }
+
+    #[test]
+    fn an_instances_containers_are_its_probe_then_itself() {
+        assert_eq!(
+            instance_containers("s-1"),
+            ["sp-probe-infer-s-1", "sp-infer-s-1"]
+        );
     }
 
     /// A round of failed attempts is logged when any of its attempts is: its round line goes

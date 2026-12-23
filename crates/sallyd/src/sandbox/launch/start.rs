@@ -53,6 +53,7 @@ use crate::sandbox::mount_probe::{
 use crate::sandbox::observer::{InstanceObserver, InstanceWatch, open_pidfd};
 use crate::sandbox::oci::intent::Built;
 use crate::sandbox::oci::mounts::destinations;
+use crate::sandbox::overlap::InstanceWork;
 use crate::sandbox::scan::LaunchScan;
 use crate::sandbox::types::{CheckedRuntime, CommonArgs, ImageRef, ModelLease, Role, SessionPaths};
 use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
@@ -127,6 +128,9 @@ pub struct RoleRunning {
     /// An inference instance's model, kept in use until the container is confirmed gone: the
     /// library refuses to remove it meanwhile. A harness has none.
     pub(super) lease: Option<ModelLease>,
+    /// An inference instance's work, counted while this handle exists: its session's stop waits
+    /// for the handle's end, so for its last entry. A harness has none.
+    pub(super) work: Option<InstanceWork>,
     /// An inference instance's cgroup observer, which writes its engine's end; a harness has
     /// none (TODO(#132)).
     pub(super) observer: Option<InstanceObserver>,
@@ -184,6 +188,7 @@ impl RoleRunning {
             subject: self.subject.clone(),
             level: self.level,
             lease: self.lease.take(),
+            work: self.work.take(),
             observer: self.observer.take(),
             proc_dir: self.proc_dir.take(),
             init_pid: self.init_pid,
@@ -278,12 +283,13 @@ pub(super) enum Launched {
 }
 
 impl Launched {
-    /// A role's handle given the model lease its launch held (an inference instance's; `None`
-    /// for a harness). A workspace holds no model.
-    fn holding(self, lease: Option<ModelLease>) -> Self {
+    /// A role's handle given the model lease its launch held and its share of the launch's work
+    /// (an inference instance's; `None` for a harness). A workspace holds neither.
+    fn holding(self, lease: Option<ModelLease>, work: Option<InstanceWork>) -> Self {
         match self {
             Self::Role(mut r) => {
                 r.lease = lease;
+                r.work = work;
                 Self::Role(r)
             }
             w @ Self::Workspace(_) => w,
@@ -420,16 +426,18 @@ impl HandOff for Launcher {
 
 impl Launcher {
     /// Runs `req` in its own task: dropping the returned future does not interrupt it, and a
-    /// launch that finishes after its caller went away is stopped again.
+    /// launch that finishes after its caller went away is stopped again. `work` counts an
+    /// instance's launch; the task holds it to its end, and what the launch makes holds a clone.
     pub(super) async fn spawn_role(
         self: &Arc<Self>,
         req: Request,
+        work: Option<InstanceWork>,
     ) -> Result<RoleRunning, LaunchError> {
         let id = req.subject().id().clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let this = Arc::clone(self);
         self.spawn_launch(move |slot| async move {
-            let result = match this.launch_role(&req, &slot).await {
+            let result = match this.launch_role(&req, &slot, work.as_ref()).await {
                 Ok(Launched::Role(r)) => Ok(r),
                 Ok(Launched::Workspace(w)) => {
                     let (r, _) = *w;
@@ -472,11 +480,12 @@ impl Launcher {
 
     /// The one launch path. Every `Err` it returns went through `refused()`:
     /// audited, or `Unaudited`. `slot` is where this task's end is told
-    /// ([`Launcher::spawn_launch`]); the launch's guard carries it.
+    /// ([`Launcher::spawn_launch`]); the launch's guard carries it. `work`: an instance's.
     pub(super) async fn launch_role(
         self: &Arc<Self>,
         req: &Request,
         slot: &EndedSlot,
+        work: Option<&InstanceWork>,
     ) -> Result<Launched, LaunchError> {
         let image = match self.admit(req).await {
             Ok(i) => i,
@@ -491,6 +500,7 @@ impl Launcher {
         // here until the handle exists hands what it made to the cleanup.
         let progress = Progress {
             owned: req.owned(),
+            work: work.cloned(),
             ..Progress::default()
         };
         let mut guard = Unwind::arm(Arc::clone(self), req.held(slot), progress);
@@ -651,7 +661,7 @@ impl Launcher {
             Ok(started) => {
                 let launched = finish(extra, started, name, subject, level, role, self).await?;
                 // The model's lease leaves the launch's progress only for the built handle.
-                Ok(launched.holding(progress.lease.take()))
+                Ok(launched.holding(progress.lease.take(), progress.work.clone()))
             }
             Err(e) => {
                 extra.shut_down().await;
@@ -951,6 +961,7 @@ async fn finish(
                 subject,
                 level,
                 lease: None,
+                work: None,
                 proc_dir: (role == Role::Inference).then(|| Arc::new(init_dir)),
                 observer,
                 init_pid,

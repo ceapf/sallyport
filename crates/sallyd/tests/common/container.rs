@@ -936,7 +936,8 @@ impl Lx {
 
     pub async fn stop(&self, r: Running) {
         // A launcher-level stop: no registry, so no `session.closed` (the token is dropped).
-        let _done = self.launcher.stop(r).await.unwrap();
+        let gone = self.launcher.stop(r).await.unwrap();
+        let _done = self.launcher.confirm(&gone).await.unwrap();
     }
 
     /// Drops `r` as a `sallyd` killed outright leaves it: on a thread with no runtime, so no

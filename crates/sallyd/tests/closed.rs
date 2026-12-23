@@ -801,7 +801,8 @@ fn rt_aud_03_a_failed_stop_is_audited_only_while_the_container_may_be_there() {
 /// writes `sandbox.stop_failed` while the container is there (once: a later failed round writes
 /// none), and none when the container went before the failure; that one's first entry, written
 /// in a later round whose probe answers neither way, counts the discard's tries too. Each is
-/// listed stop-failed and stops at a request once podman works.
+/// listed closing, with its container while that may be there, and stops at a request once podman
+/// works.
 ///
 /// Control: in-test, first. The present leg: the same count sees the one entry written while
 /// the container is there, before the gone leg asserts that none is written.
@@ -831,7 +832,9 @@ fn rt_aud_03_a_failed_starts_failed_stop_is_audited_once_while_the_container_is_
             let listed = reg.list();
             assert_eq!(listed.len(), 1, "{ctl}{flags:?}: {listed:?}");
             let s = &listed[0];
-            assert_eq!(s.state, SessionState::StopFailed, "{ctl}{flags:?}");
+            assert_eq!(s.state, SessionState::Closing, "{ctl}{flags:?}");
+            let waits = if there { vec![&s.container] } else { vec![] };
+            assert!(s.waiting_for.iter().eq(waits), "{ctl}{flags:?}: {s:?}");
             assert_eq!(exists(&s.container), there, "{ctl}{flags:?}");
             assert_eq!(
                 count(&x, "sandbox.stop_failed"),

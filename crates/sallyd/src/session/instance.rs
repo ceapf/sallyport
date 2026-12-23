@@ -8,7 +8,15 @@
 //! The handle has one owner at every step: the caller, the message in the channel, then the
 //! supervisor. Whoever drops it hands its container to a launcher stop (RT-AG-08b), so a caller
 //! that goes away in the middle leaves no container without an owner.
+//!
+//! A stop also ends an instance its supervisor was never handed: one still launching, one whose
+//! failed launch is being cleaned up, or one whose handle someone else holds. It waits for that
+//! work and its last entry, and removes by name only what an abandoned cleanup left. Meanwhile
+//! the session is listed closing, with the containers it waits for.
 
+use std::time::Duration;
+
+use sally_core::manifest::AuditLevel;
 use tokio::sync::oneshot;
 
 use super::registry::{LOG, Registry, Reply};
@@ -16,7 +24,8 @@ use super::rounds::Round;
 use super::supervise::{STOP_ATTEMPTS, STOP_RETRY};
 use super::types::StopReason;
 use crate::sandbox::{
-    Role, RoleRunning, RoleStopError, logs_a_failed_round, logs_failed_stop_attempt,
+    InstanceState, LaunchError, Role, RoleRunning, RoleStopError, Running, SessionId,
+    instance_containers, logs_a_failed_round, logs_failed_stop_attempt,
 };
 
 /// Why a session did not take an instance.
@@ -105,62 +114,201 @@ impl Message {
     }
 }
 
-/// An instance its session's stop has not confirmed gone yet.
+/// The longest one round of a session's stop waits for work on its instance that is not the
+/// stop's own: a launch, a failed launch's cleanup, a handle someone else holds.
+pub(super) const INSTANCE_WAIT: Duration = Duration::from_secs(30);
+
+/// What a session's stop has not confirmed gone yet of its inference instance.
 pub(super) struct InstanceLeft {
-    running: RoleRunning,
+    /// The handle the session's supervisor was given, until its container is gone and its
+    /// entries are written or given up.
+    running: Option<RoleRunning>,
+    session: SessionId,
+    /// The session's audit level.
+    level: AuditLevel,
     /// The stop's attempts that already failed, in earlier rounds.
     attempts: u32,
     /// Whether this stop's `sandbox.stop_failed` was written (RT-AUD-03).
     reported: bool,
+    /// The rounds that ended with work not the stop's own still running.
+    waits: u32,
+    /// Whether the last round was one of those.
+    working: bool,
 }
 
 impl InstanceLeft {
-    /// An instance no round of a stop has tried yet.
-    pub(super) fn untried(running: RoleRunning) -> Self {
-        Self {
+    /// What the stop of `workspace`'s session has to end of an instance: the handle `running` its
+    /// supervisor has, and what `state` says was left when the stop shut the door to new ones.
+    /// `None`: nothing.
+    pub(super) fn of(
+        running: Option<RoleRunning>,
+        state: InstanceState,
+        workspace: &Running,
+    ) -> Option<Self> {
+        if running.is_none() && state == InstanceState::Clear {
+            return None;
+        }
+        Some(Self {
             running,
+            session: workspace.paths().id().clone(),
+            level: workspace.level(),
             attempts: 0,
             reported: false,
+            waits: 0,
+            working: false,
+        })
+    }
+
+    /// The handle the session's supervisor was given.
+    pub(super) fn running(&mut self) -> Option<&mut RoleRunning> {
+        self.running.as_mut()
+    }
+
+    /// Whether the next round waits for work that is not the stop's own.
+    pub(super) fn waits_for_work(&self) -> bool {
+        self.working
+    }
+
+    /// The containers the stop waits for. A handle has its instance's alone: its launch's probe is
+    /// gone. Work the stop does not own, or an abandoned cleanup, may have left both.
+    pub(super) fn containers(&self) -> Vec<String> {
+        match &self.running {
+            Some(r) => vec![r.name().to_owned()],
+            None => instance_containers(self.session.as_str()).into(),
         }
     }
 }
 
 impl Registry {
-    /// One round of the instance's stop, at most [`STOP_ATTEMPTS`] attempts, [`Round::Gone`] once
-    /// its container is confirmed gone. Every attempt tries the entries still unwritten; one that
+    /// One round of the instance's stop, [`Round::Gone`] once nothing of it is left: the handle
+    /// the supervisor was given is stopped ([`Registry::stop_owned`]), then the round waits, at
+    /// most [`INSTANCE_WAIT`], for the work on the instance that is not the stop's own. That work
+    /// removes its containers and writes its last entry itself; what an abandoned cleanup left is
+    /// removed by name ([`Registry::take_over`]).
+    pub(super) async fn stop_instance(&self, mut left: InstanceLeft) -> Round<InstanceLeft, ()> {
+        left.working = false;
+        if let Some(running) = left.running.take() {
+            left.running = self.stop_owned(running, &mut left).await;
+            if left.running.is_some() {
+                return Round::Left(left);
+            }
+        }
+        let sid = left.session.as_str();
+        let settled = self.p.launcher.instance_settled(sid);
+        match tokio::time::timeout(INSTANCE_WAIT, settled).await {
+            Ok(InstanceState::Clear) => {
+                self.containers_gone(sid, &instance_containers(sid));
+                Round::Gone(())
+            }
+            Ok(InstanceState::Left) => self.take_over(left).await,
+            Ok(InstanceState::Working) | Err(_) => {
+                left.waits = left.waits.saturating_add(1);
+                left.working = true;
+                // The stop's own handle may have ended meanwhile, and its name with it.
+                self.waits_for(sid, &instance_containers(sid));
+                if logs_failed_stop_attempt(left.waits) {
+                    self.p.oplog.warn(
+                        LOG,
+                        "session instance still launching, cleaned up or held",
+                        &[("session", sid), ("waits", &left.waits.to_string())],
+                    );
+                }
+                Round::Left(left)
+            }
+        }
+    }
+
+    /// At most [`STOP_ATTEMPTS`] attempts to stop the supervisor's own handle; `None` once its
+    /// container is confirmed gone. Every attempt tries the entries still unwritten; one that
     /// each attempt of the round failed to write is given up when the container is gone (the
     /// oplog names it), so the stop writes nothing of the instance after the session's last
-    /// entry. A round that ends with the container not found gone gives the instance back for
-    /// the next one, and the first such round writes `sandbox.stop_failed` (RT-AUD-03).
-    pub(super) async fn stop_instance(&self, left: InstanceLeft) -> Round<InstanceLeft, ()> {
-        let launcher = &self.p.launcher;
-        let (before, reported) = (left.attempts, left.reported);
-        let Some((e, gone)) = self.stop_instance_bounded(left.running, before).await else {
-            return Round::Gone(());
-        };
+    /// entry. With the container not found gone the handle comes back for the next round, and
+    /// the first such round writes `sandbox.stop_failed` (RT-AUD-03).
+    async fn stop_owned(
+        &self,
+        running: RoleRunning,
+        left: &mut InstanceLeft,
+    ) -> Option<RoleRunning> {
+        let before = left.attempts;
+        let (e, gone) = self.stop_instance_bounded(running, before).await?;
         let RoleStopError { running, error } = *e;
         if gone {
             running.give_up_entries();
-            return Round::Gone(());
+            return None;
         }
-        let attempts = before.saturating_add(STOP_ATTEMPTS);
-        if !reported {
-            launcher
-                .report_role_stop_failed(&running, attempts, &error)
+        left.attempts = before.saturating_add(STOP_ATTEMPTS);
+        if !left.reported {
+            left.reported = true;
+            self.p
+                .launcher
+                .report_role_stop_failed(&running, left.attempts, &error)
                 .await;
         }
+        self.round_left(left, before, &error);
+        Some(running)
+    }
+
+    /// At most [`STOP_ATTEMPTS`] attempts to remove what an abandoned cleanup left of the
+    /// instance; the first round that cannot writes `sandbox.stop_failed`, as
+    /// [`Registry::stop_owned`].
+    async fn take_over(&self, mut left: InstanceLeft) -> Round<InstanceLeft, ()> {
+        let launcher = &self.p.launcher;
+        let sid = left.session.as_str();
+        let before = left.attempts;
+        let mut attempt = 1_u32;
+        let error = loop {
+            let count = before.saturating_add(attempt);
+            let taken = launcher.take_over_instance(&left.session, left.level, count);
+            let Err(e) = taken.await else {
+                self.containers_gone(sid, &instance_containers(sid));
+                return Round::Gone(());
+            };
+            self.attempt_failed(sid, count, &e);
+            if attempt >= STOP_ATTEMPTS {
+                break e;
+            }
+            attempt += 1;
+            tokio::time::sleep(STOP_RETRY).await;
+        };
+        left.attempts = before.saturating_add(STOP_ATTEMPTS);
+        if !left.reported {
+            left.reported = true;
+            launcher
+                .report_take_over_failed(&left.session, left.level, left.attempts, &error)
+                .await;
+        }
+        self.round_left(&left, before, &error);
+        Round::Left(left)
+    }
+
+    /// The oplog line of a failed attempt, `count` the stop's so far, when
+    /// [`logs_failed_stop_attempt`] says so.
+    fn attempt_failed(&self, sid: &str, count: u32, error: &LaunchError) {
+        if logs_failed_stop_attempt(count) {
+            self.p.oplog.warn(
+                LOG,
+                "instance stop failed",
+                &[
+                    ("session", sid),
+                    ("attempt", &count.to_string()),
+                    ("detail", &error.to_string()),
+                ],
+            );
+        }
+    }
+
+    /// The oplog line of a round whose attempts all failed, after `before` earlier ones.
+    fn round_left(&self, left: &InstanceLeft, before: u32, error: &LaunchError) {
         if logs_a_failed_round(before, STOP_ATTEMPTS) {
             self.p.oplog.error(
                 LOG,
                 "session instance not confirmed gone",
-                &[("session", running.id()), ("detail", &error.to_string())],
+                &[
+                    ("session", left.session.as_str()),
+                    ("detail", &error.to_string()),
+                ],
             );
         }
-        Round::Left(InstanceLeft {
-            running,
-            attempts,
-            reported: true,
-        })
     }
 
     /// `Launcher::stop_role`, at most [`STOP_ATTEMPTS`] times. `None` once one succeeded, else
@@ -178,19 +326,13 @@ impl Registry {
         loop {
             let mut e = launcher.stop_role(running).await.err()?;
             let count = before.saturating_add(attempt);
+            self.attempt_failed(e.running.id(), count, &e.error);
             let logs = logs_failed_stop_attempt(count);
-            if logs {
-                self.p.oplog.warn(
-                    LOG,
-                    "instance stop failed",
-                    &[
-                        ("session", e.running.id()),
-                        ("attempt", &count.to_string()),
-                        ("detail", &e.error.to_string()),
-                    ],
-                );
-            }
             let gone = launcher.role_is_gone(&mut e.running, logs).await;
+            if gone {
+                // Only its entries are left to write.
+                self.containers_gone(e.running.id(), &[e.running.name().to_owned()]);
+            }
             if attempt >= STOP_ATTEMPTS {
                 return Some((e, gone));
             }
