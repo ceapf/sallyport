@@ -496,8 +496,31 @@ impl Launcher {
     /// [`RoleStopError`] carrying the handle back, when the container cannot be confirmed gone
     /// (the claim is kept) or an entry cannot be written.
     pub async fn stop_role(&self, mut r: RoleRunning) -> Result<(), Box<RoleStopError>> {
-        // An instance's engine end first (`infer.unload`, unless one was written), attempted
-        // before the container goes; a retry writes it only if it is still unwritten.
+        let written = self.stop_role_entries(&mut r).await;
+        if !r.removed {
+            if let Err(error) = self.remove_container(&r.container).await {
+                return Err(Box::new(RoleStopError { running: r, error }));
+            }
+            self.role_gone(&mut r);
+        }
+        match written {
+            Ok(()) => {
+                r.owner = Owner::Ended;
+                Ok(())
+            }
+            Err(error) => Err(Box::new(RoleStopError { running: r, error })),
+        }
+    }
+
+    /// One try at the entries of `r`'s stop that are not written yet: an instance's engine end
+    /// (`infer.unload`, unless its observer wrote one), then `sandbox.stop` {role}. Removes
+    /// nothing. A session's supervisor makes this try before it begins the workspace's stop, so
+    /// that the instance's `sandbox.stop` comes first although neither removal waits for the
+    /// other.
+    ///
+    /// # Errors
+    /// The first entry that could not be written; the next try writes what is left.
+    pub(crate) async fn stop_role_entries(&self, r: &mut RoleRunning) -> Result<(), LaunchError> {
         let unloaded = match &r.observer {
             Some(o) => o.stopping().await,
             None => Ok(()),
@@ -511,19 +534,7 @@ impl Launcher {
             r.stop_audited = a.is_ok();
             a
         };
-        if !r.removed {
-            if let Err(error) = self.remove_container(&r.container).await {
-                return Err(Box::new(RoleStopError { running: r, error }));
-            }
-            self.role_gone(&mut r);
-        }
-        match unloaded.and(audited) {
-            Ok(()) => {
-                r.owner = Owner::Ended;
-                Ok(())
-            }
-            Err(error) => Err(Box::new(RoleStopError { running: r, error })),
-        }
+        unloaded.and(audited)
     }
 
     /// `r`'s container is confirmed gone, once per handle: its model is no longer in use, even

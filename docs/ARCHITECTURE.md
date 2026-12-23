@@ -550,7 +550,8 @@ refusal audits the real role.
   and moves no clock. It is refused, and the handle comes back, for a session that is gone or
   closing, one that has an instance, or a harness's handle; whoever drops a handle has the
   launcher stop its container. The session's stop writes the engine's end before `session.stop`
-  and removes the instance before the workspace (§5.4, "Stop order"). An engine that ends by
+  and begins the instance's stop before the workspace's; neither removal waits for the other
+  (§5.4, "Stop order"). An engine that ends by
   itself leaves its session running without one, and the session keeps the slot until its stop
   (TODO(#447)). No control method launches or attaches an instance yet.
 
@@ -1283,12 +1284,13 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   be read reliably and one chosen inside the sandbox would prove nothing. The registry checks the
   init's `/proc/<pid>` fd every 250 ms; a lookup through it fails once that process is gone,
   even if its pid is reused. The backstop's grace outlasts every timed wait `sallyd` adds from
-  `podman init` to the end of a timeout stop plus one 120 s podman budget (a relation test).
+  `podman init` to the end of a timeout stop plus one 120 s podman budget, on the workspace's
+  path and on the instance's, which do not wait for each other (a relation test).
   Untimed waits are outside it: audit appends with no deadline (`session.start`, `session.timeout` or
   `session.crash`, the entries `Desk::stop` awaits before the drain deadline starts: its own
   `approval.withdraw` entries and, for a decision in flight, that decision's `approval.decide`
   entries and withdraws (up to twice `max_pending` for a `deny_all_session`), `sandbox.stop`,
-  `session.resource_limit`), `wait_out` while operations are in flight, and a file-system call
+  `session.resource_limit`), the wait for operations in flight past the drain, and a file-system call
   blocked in a stage walk or `statvfs`. A session whose launch tail or stop meets one of them,
   or podman hanging past the budget, may instead end `relay-lost`, by the backstop (fail
   closed).
@@ -1323,15 +1325,23 @@ further effect):
    flight at the deadline either lands before `session.stop` or fails, and a failed write has
    no effect and no reply. A refused write is an oplog line naming only the session and the
    event. `session.stop` has no other writer (the best-effort `start-failed` one included).
-7. The containers, in rounds of up to 3 attempts each: the instance's (`stop_role`), whose first
-   round does not wait for an operation still running past the drain, so that it does not hold
-   the model slot for one; then the workspace's (`Launcher::stop`), whatever became of the
-   instance's. An instance whose first round ends with its container not found gone writes one
-   `sandbox.stop_failed {role: inference}`; the next rounds try both, and the instance's also run
-   while an operation past the drain still holds the workspace's back. An entry of the instance
-   that a whole round could not write is given up once its container is gone, with an oplog line
-   naming it. The rounds go one after the other: a `podman rm` of the instance that hangs, not
-   fails, holds the workspace's stop back until podman's time limit ends each try.
+7. The containers. The stops begin in order, the instance's then the workspace's, and neither
+   waits for the other to end. First one try at the instance's entries (`infer.unload` if it is
+   still unwritten, then its `sandbox.stop`; a refused one is written by its next attempt), so
+   that its `sandbox.stop` comes before the workspace's. Then each container has its own rounds
+   of up to 3 attempts (`stop_role`, `Launcher::stop`), with its own count, pauses and
+   `sandbox.stop_failed`: a `podman rm` that fails or hangs holds back only its own container.
+   The workspace's rounds wait for the operations still running past the drain; the instance's do
+   not, so such an operation does not hold the model slot. A stop request ends both pauses; one
+   that comes during a round has that container's next round start without its pause. A request
+   is answered failed only when each container is gone, or a round begun after the request has
+   left it, or (the workspace) operations still run: never on one container's result alone, since
+   a shutdown takes that answer for the end of the attempts and `sallyd` exits. An entry of the
+   instance that a whole round could not write is given up once its container is gone, with an
+   oplog line naming it. Residual risk: a removal of the instance that hangs still delays the
+   answer to the stop, and a shutdown, by its round, as a workspace's does (a second signal exits
+   at once), and the model slot stays held meanwhile; if podman or the disk is stuck for both
+   containers, only conmon's backstop ends the workspace.
 8. Once both succeeded (each container confirmed gone, the tunnels closed, the session released;
    `Launcher::stop` returns a `Confirmed` token): `session.closed {reason}`, actor
    `sallyd`, the session's last entry (#94), then the session's secrets leave the
