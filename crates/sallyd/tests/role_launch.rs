@@ -689,7 +689,7 @@ fn rt_ag_08b_a_released_sessions_harness_is_swept_while_its_instance_is_held() {
 /// it is answered (absent). The container is confirmed gone all the same, so the slot is freed
 /// and nothing is left unconfirmed. Control: before the drop the slot is held.
 #[test]
-fn a_dropped_instance_found_gone_only_by_the_probe_frees_the_model_slot() {
+fn rt_ag_08b_a_dropped_instance_found_gone_only_by_the_probe_frees_the_model_slot() {
     use std::time::{Duration, Instant};
     let short = sallyd::sandbox::CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
     let (dir, _cleanup) = scratch("probe-gone");
@@ -733,7 +733,7 @@ fn a_dropped_instance_found_gone_only_by_the_probe_frees_the_model_slot() {
 /// probe, it still releases its session once the stop gives up on the rest, so the folder it
 /// held `rw` launches again. Control: before the drop the same folder is refused `overlap`.
 #[test]
-fn a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folders() {
+fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folders() {
     use std::time::{Duration, Instant};
     let short = sallyd::sandbox::CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
     let (dir, _cleanup) = scratch("ws-probe-gone");
