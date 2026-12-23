@@ -16,8 +16,10 @@
 use serde_json::{Map, Value};
 
 use super::schema::{SchemaLimits, Schemas};
-use crate::rpc::json;
-use crate::rpc::message::too_deep;
+use crate::rpc::json::{self, Bounds, Refused, Strict};
+/// For `tests/llm_body_peak.rs`, which places its bodies at the limits.
+#[doc(hidden)]
+pub use crate::rpc::json::{Counts, count};
 
 /// Largest body accepted (ARCHITECTURE §4.4: 4 MiB).
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -195,47 +197,23 @@ pub struct Chat {
     pub messages: usize,
 }
 
-/// What [`count`] found in a body's raw bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Counts {
-    /// Commas, `[` and `{` outside strings. Every value but the first of each array or object
-    /// follows a comma, and every array and object opens once, so this is the count of values
-    /// give or take one per container.
-    pub nodes: usize,
-    /// `{` outside strings: the objects.
-    pub objects: usize,
-}
+/// The bounds of a body's raw bytes.
+const BOUNDS: Bounds = Bounds {
+    bytes: MAX_BODY,
+    depth: MAX_DEPTH,
+    nodes: MAX_NODES,
+    objects: MAX_OBJECTS,
+};
 
-/// The [`Counts`] of `bytes`. Malformed input may count wrongly; the parser refuses it
-/// afterwards anyway.
-#[must_use]
-pub fn count(bytes: &[u8]) -> Counts {
-    let mut nodes = 0usize;
-    let mut objects = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for &b in bytes {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b',' | b'[' => nodes = nodes.saturating_add(1),
-            b'{' => {
-                nodes = nodes.saturating_add(1);
-                objects = objects.saturating_add(1);
-            }
-            _ => {}
+impl From<Refused> for Reason {
+    fn from(r: Refused) -> Self {
+        match r {
+            Refused::TooLarge => Self::TooLarge,
+            Refused::TooDeep => Self::TooDeep,
+            Refused::TooMany => Self::TooMany,
+            Refused::Malformed => Self::Malformed,
         }
     }
-    Counts { nodes, objects }
 }
 
 /// Checks a body against the allowlist; `context` is the session's `model.context`, `schemas`
@@ -262,19 +240,10 @@ pub fn check(bytes: &[u8], context: u64, schemas: SchemaLimits) -> Result<Chat, 
 
 /// The body as an object, its bounds checked on the raw bytes before the parse.
 fn read(bytes: &[u8]) -> Result<Map<String, Value>, Fault> {
-    if bytes.len() > MAX_BODY {
-        return Err(refuse(Reason::TooLarge, ""));
-    }
-    if too_deep(bytes, MAX_DEPTH) {
-        return Err(refuse(Reason::TooDeep, ""));
-    }
-    let counts = count(bytes);
-    if counts.nodes > MAX_NODES || counts.objects > MAX_OBJECTS {
-        return Err(refuse(Reason::TooMany, ""));
-    }
-    match json::parse(bytes) {
-        Ok(Value::Object(body)) => Ok(body),
-        _ => Err(refuse(Reason::Malformed, "")),
+    match json::read_within(bytes, BOUNDS) {
+        Ok(Strict(Value::Object(body))) => Ok(body),
+        Ok(_) => Err(refuse(Reason::Malformed, "")),
+        Err(r) => Err(refuse(r.into(), "")),
     }
 }
 

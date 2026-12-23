@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 
 use super::*;
+use crate::rpc::json::count;
 
 #[test]
 fn the_body_cap_is_4_mib() {
@@ -698,7 +699,7 @@ fn numbers(n: usize, len: Option<usize>) -> Vec<u8> {
 /// The node limit is counted on the raw bytes, before any tree is built (a tree costs many times
 /// its bytes): a body at the size limit made of the shortest elements, all inside an opaque
 /// `parameters`, is refused `too-many`. Control: the same shape with a few numbers passes, and so
-/// does one at exactly the limit; brackets, commas and colons inside strings count nothing.
+/// does one at exactly the limit.
 #[test]
 fn the_node_limit_is_checked_on_the_raw_bytes() {
     let n = (MAX_BODY - 200) / 2;
@@ -714,14 +715,6 @@ fn the_node_limit_is_checked_on_the_raw_bytes() {
     assert!(check_raw(&at).is_ok());
     let over = numbers(MAX_NODES + 2 - fixed, None);
     assert_eq!(check_raw(&over).unwrap_err().reason, Reason::TooMany);
-    let quoted = br#"{"messages":[{"role":"user","content":"[{,:,}]\",[{"}]}"#;
-    assert_eq!(
-        count(quoted),
-        Counts {
-            nodes: 4,
-            objects: 2
-        }
-    );
 }
 
 /// A body whose one tool's `parameters` holds an array of `n` one-key objects.
