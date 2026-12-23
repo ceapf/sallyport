@@ -43,6 +43,16 @@ exception: `make redteam` fails when the ignored `rt_` tests are anything but ex
 - `tests/redteam/` also holds the syscall probe `probe/probe.c` (built into the test image at
   test time, never linked into a product binary) and the TLS clients `tls/verify.go` and
   `tls/verify.py` that check the interception CA's certificates (`crates/sallyd/tests/session_ca.rs`).
+- **On the built images.** The images workflow runs every row that names the relay a second time,
+  on what `make images` built. `tests/redteam/image-job-rows` lists the rows and their tests,
+  which call the same functions as the rows' `rt_` tests and are ignored everywhere else (one of
+  RT-FS-09's two has checks of its own: that the harness image launches its entry).
+  RT-FS-09's run on the built images themselves. The others run on an image derived from each
+  (`crates/sallyd/tests/common/built.rs`): the built image by its digest and one layer that adds
+  the clients the probes call (busybox's `nc`, `wget` and `kill`, a relay the test builds from the tree and the
+  syscall probe), checked to change nothing else before a test uses it. So they show the built
+  images' layers, not the exact digests that ship. A row's tests that start no container, or
+  drive `net.sock` from the host only, are not in the list.
 - Not built: the separate harness crate (`tests/redteam/harness/`), the fixture manifest files
   (`fixtures/manifests/`), attack scripts other than the model scripts, and a stand-alone mock
   upstream (`mock_upstream/`) that an earlier version of this section described.
@@ -300,4 +310,7 @@ test first. 6. Raise `REDTEAM_COUNT` in the `Makefile` by the number of `rt_` te
 fails the run. Every test in a module whose name starts `rt_` (`approvals::rt_tests`) counts
 too, since the filter selects it. The count goes down only in a PR that removes a test, and its
 description names every test that left; removing, renaming or ignoring an `rt_` test is the
-maintainer's decision.
+maintainer's decision. 7. A row that names the relay (the word shim, a word starting relay,
+`/opt/sallyport/` or `podman-init`) also runs on the built images: add it to
+`tests/redteam/image-job-rows` with its tests there. `scripts/image-job-rows.sh` fails
+`make test-scripts` until the rows and the list agree.

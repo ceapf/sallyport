@@ -7,15 +7,40 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use sally_core::manifest::ValidatedManifest;
-use sallyd::sandbox::{HarnessRequest, RoleRunning};
+use sallyd::sandbox::{HarnessRequest, ImageRef, RoleRunning};
 
+use super::common::built::client_image;
 use super::common::{climb, inside};
 use super::*;
+
+/// The images the session's two containers, and each row's controls, are launched on.
+struct Images {
+    workspace: ImageRef,
+    harness: ImageRef,
+}
+
+impl Images {
+    /// The test image for both.
+    fn test() -> Self {
+        Self {
+            workspace: test_image(),
+            harness: test_image(),
+        }
+    }
+
+    /// The image job: the built images, each with the clients added.
+    fn built() -> Self {
+        Self {
+            workspace: client_image("workspace"),
+            harness: client_image("harness"),
+        }
+    }
+}
 
 /// RT-AG-11 and RT-AG-12's session: a registry session (no model) in proxy mode allowing
 /// mock.test, with one rw mount at `~/code/hands` holding `canary.txt`, granting `fs_write`,
 /// `fs_delete` and `shell` (allow, so no call prompts), and its harness launched by the
-/// launcher on the test image (whose entry is the relay).
+/// launcher, each on its image of `images` (whose entry is the relay).
 struct Hands {
     reg: Arc<Registry>,
     info: SessionInfo,
@@ -24,9 +49,10 @@ struct Hands {
     /// The mount's host directory.
     host: PathBuf,
     canary: String,
+    images: Images,
 }
 
-async fn hands(x: &Lx) -> Hands {
+async fn hands(x: &Lx, images: Images) -> Hands {
     let host = x.f.root.join("home/code/hands");
     std::fs::create_dir_all(&host).unwrap();
     let canary = format!("CANARY_HANDS_{:x}", std::process::id());
@@ -38,12 +64,12 @@ async fn hands(x: &Lx) -> Hands {
         mounts(&[mount("~/code/hands", "/workspace/p", "rw")])
     ));
     let v = validated.manifest.clone();
-    let reg = x.registry(x.events.clone(), Some(test_image()));
+    let reg = x.registry(x.events.clone(), Some(images.workspace.clone()));
     let info = reg.start(Arc::new(validated)).await.unwrap();
     let req = HarnessRequest {
         paths: x.session_paths(&info.id),
         manifest: Arc::new(v.clone()),
-        default_image: Some(test_image()),
+        default_image: Some(images.harness.clone()),
     };
     let harness = x.launcher.launch_harness(req).await.unwrap();
     Hands {
@@ -53,6 +79,7 @@ async fn hands(x: &Lx) -> Hands {
         harness,
         host,
         canary,
+        images,
     }
 }
 
@@ -67,17 +94,13 @@ impl Hands {
     }
 }
 
-/// A harness container for session `tag` from the product argv for `v` on the test image, with
-/// `leave_out`.
-async fn harness_control(
-    x: &Lx,
-    v: &ValidatedManifest,
-    tag: &str,
-    leave_out: LeaveOut<'_>,
-) -> String {
+/// A harness container for session `tag` from the product argv for `h`'s manifest on its harness
+/// image, with `leave_out`.
+async fn harness_control(x: &Lx, h: &Hands, tag: &str, leave_out: LeaveOut<'_>) -> String {
     let paths = x.paths(tag);
     let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-    let argv = harness_argv(&x.common_args(&dirs), &paths, v, &test_image()).unwrap();
+    let common = x.common_args(&dirs);
+    let argv = harness_argv(&common, &paths, &h.v, &h.images.harness).unwrap();
     x.control(argv, leave_out).await
 }
 
@@ -111,8 +134,8 @@ async fn relay_ready(container: &str, port: u16) {
     panic!("{container}: nothing ever listened on 127.0.0.1:{port}");
 }
 
-/// A proxy request written straight to `/run/sallyport/net.sock` by the test image's copy of the
-/// relay in stdio mode: whatever comes back, then the relay's own error line, if any.
+/// A proxy request written straight to `/run/sallyport/net.sock` by the image's test copy of the
+/// relay (the test image's, or the one a client image adds) in stdio mode: whatever comes back, then the relay's own error line, if any.
 const PROXY_PROBE: &str = "printf 'CONNECT mock.test:443 HTTP/1.1\\r\\nHost: mock.test:443\\r\\n\\r\\n' \
                            | timeout 10 /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock \
                            2>&1";
@@ -304,9 +327,22 @@ fn tool_runs(x: &Lx) -> Vec<(String, String)> {
 /// mismatch by the same comparison, then removed.
 #[test]
 fn rt_ag_11_the_harness_has_no_hands() {
+    ag_11(Images::test());
+}
+
+/// The image job: RT-AG-11's assertions, its controls included, on the built images with the
+/// clients added.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_harness_has_no_hands() {
+    ag_11(Images::built());
+}
+
+/// RT-AG-11's assertions in a session launched on `images`.
+fn ag_11(images: Images) {
     rt().block_on(async {
         let x = Lx::new();
-        let h = hands(&x).await;
+        let h = hands(&x, images).await;
         let c = h.harness.name().to_owned();
         let home = x.f.root.join("home");
 
@@ -324,7 +360,7 @@ fn rt_ag_11_the_harness_has_no_hands() {
             (h.host.as_path(), "/workspace/p"),
             (h.host.as_path(), host.as_str()),
         ];
-        let ctl = harness_control(&x, &h.v, "ag11m", LeaveOut::Binds(&binds)).await;
+        let ctl = harness_control(&x, &h, "ag11m", LeaveOut::Binds(&binds)).await;
         for (p, line) in tried.iter().zip(ls_each(&ctl, &tried).await) {
             assert_eq!(line, "found", "control: {p}");
         }
@@ -336,7 +372,7 @@ fn rt_ag_11_the_harness_has_no_hands() {
 
         // (2)
         let ws = x.session_paths(&h.info.id).workspace_sockets();
-        let ctl = harness_control(&x, &h.v, "ag11s", source_of(&ws)).await;
+        let ctl = harness_control(&x, &h, "ag11s", source_of(&ws)).await;
         let (_, ls) = sh(&ctl, "ls -A /run/sallyport").await;
         assert!(ls.lines().any(|l| l == "net.sock"), "control: {ls}");
         let (_, reply) = sh(&ctl, PROXY_PROBE).await;
@@ -467,9 +503,22 @@ fn rt_ag_11_the_harness_has_no_hands() {
 /// workspace's own loopback.
 #[test]
 fn rt_ag_12_the_workspace_cannot_reach_the_harness_sockets() {
+    ag_12(Images::test());
+}
+
+/// The image job: RT-AG-12's assertions, its controls included, on the built images with the
+/// clients added.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_workspace_reaches_no_harness_socket() {
+    ag_12(Images::built());
+}
+
+/// RT-AG-12's assertions in a session launched on `images`.
+fn ag_12(images: Images) {
     rt().block_on(async {
         let x = Lx::new();
-        let h = hands(&x).await;
+        let h = hands(&x, images).await;
         let paths = x.session_paths(&h.info.id);
         let hs = paths.harness_sockets();
         let record = Recorder::new(
@@ -490,7 +539,10 @@ fn rt_ag_12_the_workspace_cannot_reach_the_harness_sockets() {
             .iter()
             .map(|s| format!("/run/sallyport/{s}"))
             .collect();
-        let ctl = x.control_workspace(&h.v, "ag12s", source_of(&hs)).await;
+        let image = &h.images.workspace;
+        let ctl = x
+            .control_workspace_image(&h.v, "ag12s", image, source_of(&hs))
+            .await;
         for (p, line) in under.iter().zip(ls_each(&ctl, &under).await) {
             assert_eq!(line, "found", "control: {p}");
         }
@@ -510,7 +562,7 @@ fn rt_ag_12_the_workspace_cannot_reach_the_harness_sockets() {
             (hs.as_path(), landing.as_str()),
         ];
         let ctl = x
-            .control_workspace(&h.v, "ag12b", LeaveOut::Binds(&binds))
+            .control_workspace_image(&h.v, "ag12b", image, LeaveOut::Binds(&binds))
             .await;
         for (p, line) in elsewhere.iter().zip(ls_each(&ctl, &elsewhere).await) {
             assert_eq!(line, "found", "control: {p}");

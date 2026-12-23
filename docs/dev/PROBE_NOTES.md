@@ -422,6 +422,14 @@ storage read first, state re-checked before and after each call), unless it says
   and exit 0; `getcap <file>` on a file it cannot reach prints `<file> (Permission denied)` on
   stdout and exits 0; GNU find over the same tree reports the directory on stderr and exits 1.
   So the walk runs `find -xdev -type f -exec getcap {} +` and fails on any output.
+- An image derived by `COPY` alone (Dec 2026, podman 4.9.3). `FROM` a built image by its local
+  digest, then `COPY --from=<the pinned alpine base>` and `COPY`, through the helper with the
+  build's flags: `RootFS.Layers` is the built image's list and one more, and `.Config` is byte for
+  byte the same. `podman image diff <derived> <built>` lists `A` for each added file and `C` for
+  each folder on the way to it, and `C` for a file replaced.
+- The python base has no `nc`, `wget` or `kill` file (`kill` is only dash's builtin, which
+  `podman exec` cannot run). Alpine's busybox runs on it once its loader is at
+  `/usr/lib/ld-musl-x86_64.so.1` (`/lib` is a link to `usr/lib` there); a copy named `nc` is `nc`.
 
 ## Kernel and namespaces
 

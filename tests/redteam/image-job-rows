@@ -1,0 +1,13 @@
+# The red-team rows the image job (.github/workflows/images.yml) runs on the built images: every
+# row of REDTEAM_SUITE.md that names the relay, each with its tests as nextest names them. The
+# tests run a row's own assertions, or the harness image's launch, on what `make images` built. scripts/image-job-rows.sh checks
+# the rows and the tests against the suite and the tree, builds the job's selection from this
+# file and fails a run in which anything else, or less, ran.
+RT-FS-09 the_built_workspace_image_passes_the_entry_checks the_built_harness_image_launches_its_entry
+RT-NET-03 the_built_image_reaches_no_host_off_the_list
+RT-NET-09 the_built_image_is_held_to_the_proxy_limits
+RT-NET-10 the_built_image_gets_the_same_answers_past_the_relay the_built_image_ends_its_session_when_the_relay_is_killed
+RT-SEC-09 the_built_image_meets_interception_for_grant_hosts_only
+RT-SEC-13 the_built_image_gets_no_plain_http_to_a_grant_host
+RT-AG-11 hands::the_built_harness_has_no_hands
+RT-AG-12 hands::the_built_workspace_reaches_no_harness_socket

@@ -1,12 +1,40 @@
 name: images
-# The image build (`make images`) and the tests that run on what it builds: when images/ changes,
-# and weekly so a moved base or a changed host tool shows up. Not a required check.
+# The image build (`make images`) and the tests that run on what it builds: when images/, the relay,
+# those tests or what they share changes, and weekly so a moved base or a changed host tool shows
+# up. A change to sallyd alone waits for the weekly run. Not a required check. Both path lists are
+# the same; tests/scripts/image_job_rows_test.sh fails when one lacks a file with a listed test.
 on:
   pull_request:
-    paths: ["images/**", ".github/workflows/images.yml"]
+    paths:
+      - "images/**"
+      - ".github/workflows/images.yml"
+      - "scripts/image-job-rows.sh"
+      - "scripts/test-run.sh"
+      - "tests/redteam/image-job-rows"
+      - "tests/redteam/probe/probe.c"
+      - "crates/sally-shim/**"
+      - "crates/sallyd/tests/common/**"
+      - "crates/sallyd/tests/egress.rs"
+      - "crates/sallyd/tests/escape.rs"
+      - "crates/sallyd/tests/intercept.rs"
+      - "crates/sallyd/tests/rpc/hands.rs"
+      - "crates/sallyd/tests/session.rs"
   push:
     branches: [main]
-    paths: ["images/**", ".github/workflows/images.yml"]
+    paths:
+      - "images/**"
+      - ".github/workflows/images.yml"
+      - "scripts/image-job-rows.sh"
+      - "scripts/test-run.sh"
+      - "tests/redteam/image-job-rows"
+      - "tests/redteam/probe/probe.c"
+      - "crates/sally-shim/**"
+      - "crates/sallyd/tests/common/**"
+      - "crates/sallyd/tests/egress.rs"
+      - "crates/sallyd/tests/escape.rs"
+      - "crates/sallyd/tests/intercept.rs"
+      - "crates/sallyd/tests/rpc/hands.rs"
+      - "crates/sallyd/tests/session.rs"
   schedule:
     - cron: "23 4 * * 1"
 permissions:
@@ -52,10 +80,18 @@ jobs:
       - run: make images
       - run: cat target/images/images.lock target/images/images.fetched
       # By exact selection, ignored ones included; a selection that matches nothing fails.
-      - name: the build's tests and the tests on the built images
+      - name: the build's tests
         run: >-
           bash scripts/test-run.sh cargo nextest run --locked -p sallyd --run-ignored all
           --no-tests=fail -E 'binary(image_build) - test(=image_helper_inner)
-          | binary(build_helper)
-          | test(=the_built_workspace_image_passes_the_entry_checks)
-          | test(=the_built_harness_image_launches_its_entry)'
+          | binary(build_helper)'
+      # The red-team rows that name the relay, on the images just built. The selection is the
+      # committed list, and the step fails unless exactly the listed tests ran and passed.
+      - name: the relay's red-team rows on the built images
+        run: |
+          set -euo pipefail
+          rows="$(bash scripts/image-job-rows.sh filter tests/redteam/image-job-rows)"
+          bash scripts/test-run.sh cargo nextest run --locked --color never -p sallyd \
+            --run-ignored all --no-tests=fail --no-fail-fast -E "$rows" 2>&1 |
+            tee target/image-job-rows.log
+          bash scripts/image-job-rows.sh ran tests/redteam/image-job-rows target/image-job-rows.log

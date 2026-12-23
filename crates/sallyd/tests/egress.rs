@@ -14,11 +14,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::built::client_image;
 use common::container::{Lx, exec, listening, net_image, rt};
 use common::egress::{client_hello, printf_octal, public};
 use sallyd::egress::addr::Net;
 use sallyd::egress::server::ESTABLISHED;
-use sallyd::sandbox::{Running, WorkspaceRequest};
+use sallyd::sandbox::{ImageRef, Running, WorkspaceRequest};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -28,11 +29,16 @@ const NET: &str = "network:\n  mode: proxy\n  allow:\n    - host: \"*.mock.test\
 
 /// Launches a proxy-mode session on the net image and waits for the shim's readiness line.
 async fn session(lx: &Lx, net: &str, tag: &str) -> Running {
+    session_on(lx, net_image(), net, tag).await
+}
+
+/// As [`session`], on `image`.
+async fn session_on(lx: &Lx, image: ImageRef, net: &str, tag: &str) -> Running {
     let v = lx.f.load(net);
     let req = WorkspaceRequest {
         paths: lx.paths(tag),
         manifest: Arc::new(v),
-        default_image: Some(net_image()),
+        default_image: Some(image),
         crash: sallyd::daemon::crash::CrashReporter::channel().0,
     };
     let r = lx.launcher.launch_workspace(req).await.expect("launch");
@@ -236,9 +242,21 @@ fn hex(bytes: &[u8]) -> String {
 
 #[test]
 fn rt_net_03_a_host_off_the_list_is_refused_and_the_upstream_sees_nothing() {
+    net_03(net_image());
+}
+
+/// The image job: RT-NET-03's assertions on the built workspace image with the clients added.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_image_reaches_no_host_off_the_list() {
+    net_03(client_image("workspace"));
+}
+
+/// RT-NET-03's assertions in a session launched on `image`.
+fn net_03(image: ImageRef) {
     rt().block_on(async {
         let lx = Lx::new();
-        let r = session(&lx, NET, "n03").await;
+        let r = session_on(&lx, image, NET, "n03").await;
         let seen = seams_see_an_allowed_connect(&lx, &r).await;
         let tls = via_shim(&r, &connect("example.org:443")).await;
         assert_eq!(status(&tls), "403", "{tls}");
@@ -553,10 +571,23 @@ fn rt_net_07_names_that_resolve_to_internal_or_own_addresses_are_refused() {
 
 #[test]
 fn rt_net_09_oversized_heads_slow_clients_and_too_many_connections_are_limited() {
+    net_09_limits(net_image());
+}
+
+/// The image job: RT-NET-09's assertions from inside a session, on the built workspace image with
+/// the clients added. The row's other tests drive `net.sock` from the host only.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_image_is_held_to_the_proxy_limits() {
+    net_09_limits(client_image("workspace"));
+}
+
+/// RT-NET-09's limits on heads, slow clients and connections, in a session launched on `image`.
+fn net_09_limits(image: ImageRef) {
     rt().block_on(async {
         let lx = Lx::new();
         let net = format!("{NET}  max_connections: 2\n");
-        let r = session(&lx, &net, "n09").await;
+        let r = session_on(&lx, image, &net, "n09").await;
         lx.egress.resolver.set("a.mock.test", vec![vec![public(1)]]);
         // A 100 KiB request line.
         let line = exec(
@@ -890,9 +921,21 @@ fn rss_kib() -> u64 {
 /// which needed an image whose entry was not the relay.
 #[test]
 fn rt_net_10_the_proxy_socket_answers_direct_clients_as_it_answers_the_relay() {
+    net_10_direct(net_image());
+}
+
+/// The image job: RT-NET-10's second leg on the built workspace image with the clients added.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_image_gets_the_same_answers_past_the_relay() {
+    net_10_direct(client_image("workspace"));
+}
+
+/// RT-NET-10's second leg in a session launched on `image`.
+fn net_10_direct(image: ImageRef) {
     rt().block_on(async {
         let lx = Lx::new();
-        let r = session(&lx, NET, "n10").await;
+        let r = session_on(&lx, image, NET, "n10").await;
         lx.egress.resolver.set("a.mock.test", vec![vec![public(1)]]);
         // Talk to net.sock directly: the relay binary's stdio mode as the code's own dumb relay.
         let direct = |req: &str| {

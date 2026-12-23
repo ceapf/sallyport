@@ -1,0 +1,234 @@
+//! The images the image build wrote into `target/images/images.lock`, for the image job's tests
+//! (`make images` first), and the client image derived from each for the rows whose probes need
+//! clients a shipped image does not carry.
+//!
+//! A client image is the locked image, by digest, plus one layer of `COPY`s ([`CLIENTS`]): its
+//! layers are the locked image's and one more, its config is the locked image's, and the added
+//! layer holds the client files alone, each at a path the locked image lacks and under a name no
+//! folder of its `PATH` holds. [`only_clients_added`] checks all of it before a test may use the
+//! image. It is built by the image build's own `build_context`, through the helper and the mounts
+//! file `make images` left beside the lock, so with the flags of the images themselves. It is
+//! tagged as a test image of this run, never written to a lock, and nothing ships it.
+
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use sallyd::sandbox::ImageRef;
+
+use super::container::{
+    BASE, PROBE, SHIM, executable, image_run, podman, probe_binary, run_id, shim_binary,
+};
+use super::locks::lock;
+
+/// The clients the rows' probes call, and where a client image holds them. The first three are
+/// busybox, which acts as the command it is called by; it needs its loader, the fourth. All four
+/// come from the pinned test base.
+const CLIENTS: [&str; 6] = [
+    "/usr/local/bin/nc",
+    "/usr/local/bin/wget",
+    "/usr/local/bin/kill",
+    "/usr/lib/ld-musl-x86_64.so.1",
+    SHIM,
+    PROBE,
+];
+
+/// The repository's root, resolved: the helper takes the mounts file only by the path it gives
+/// its own state.
+fn repo() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::canonicalize(root).unwrap()
+}
+
+/// The image the image build wrote into `target/images/images.lock` under `key`, present in the
+/// store. No lock, no entry or an image not in the store fails: never a fixture image instead.
+pub fn built_image(key: &str) -> ImageRef {
+    let lock = repo().join("target/images/images.lock");
+    let text = std::fs::read_to_string(&lock)
+        .unwrap_or_else(|e| panic!("{}: {e} (run make images first)", lock.display()));
+    let value = text
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .unwrap_or_else(|| panic!("no {key} in {}", lock.display()));
+    let out = podman(&["image", "exists", value]);
+    assert!(out.status.success(), "{value} is not in the store");
+    ImageRef::parse(value).unwrap()
+}
+
+/// The client image of [`built_image`]`(key)`, built once per run and checked at every call.
+pub fn client_image(key: &str) -> ImageRef {
+    let built = built_image(key);
+    let from = |path: &str, to: &str| format!("COPY --from={BASE} {path} {to}\n");
+    let text = format!(
+        "FROM {}\n{}{}{}{}COPY sally-shim {SHIM}\nCOPY probe {PROBE}\n",
+        built.as_str(),
+        from("/bin/busybox", CLIENTS[0]),
+        from("/bin/busybox", CLIENTS[1]),
+        from("/bin/busybox", CLIENTS[2]),
+        from("/lib/ld-musl-x86_64.so.1", CLIENTS[3]),
+    );
+    let contract = std::fs::read_to_string(repo().join("images/contract")).unwrap();
+    let mut h = std::hash::DefaultHasher::new();
+    let probe = std::fs::read(repo().join("tests/redteam/probe/probe.c")).unwrap();
+    (&text, &contract, probe, shim_binary()).hash(&mut h);
+    let name = "localhost/sallyport-test";
+    let tag = format!("{name}:{}-{:016x}", image_run(), h.finish());
+    let _held = lock("test-image", true);
+    if !podman(&["image", "exists", &tag]).status.success() {
+        build(&tag, &text, contract.trim_end());
+    }
+    let digest = inspect(&tag, "{{.Digest}}");
+    let image = ImageRef::parse(&format!("{name}@{digest}")).unwrap();
+    if let Err(e) = only_clients_added(&built, &image, &CLIENTS) {
+        panic!("the client image of {key}: {e}");
+    }
+    image
+}
+
+/// One `build_context` of `images/build.sh`, as `make images` calls it.
+fn build(tag: &str, containerfile: &str, contract: &str) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("client-image-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Containerfile"), containerfile).unwrap();
+    executable(&dir.join("sally-shim"), shim_binary());
+    probe_binary(&dir.join("probe"));
+    let out = Command::new("bash")
+        .args(["-c", "source \"$1\" && shift && build_context \"$@\"", "sh"])
+        .arg(repo().join("images/build.sh"))
+        .arg(repo().join("target/images/helper"))
+        .arg(repo().join("target/images/podman/mounts.conf"))
+        .arg(&dir)
+        .args([tag, contract])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "the client image: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn inspect(image: &str, format: &str) -> String {
+    let out = podman(&["image", "inspect", "--format", format, image]);
+    assert!(
+        out.status.success(),
+        "inspect {image}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Whether `client` is `built` plus exactly one layer holding exactly `files` (absolute paths):
+/// the same layers below it, the same config, no other path added, changed or removed in podman's
+/// own diff of the two (a folder on the way to a file always counts as changed there, so a new
+/// mode on one does not show; a replaced file is a change that is no such folder), and no file
+/// under a name that a folder of the config's `PATH` already holds in `built`.
+pub fn only_clients_added(
+    built: &ImageRef,
+    client: &ImageRef,
+    files: &[&str],
+) -> Result<(), String> {
+    let layers = |i: &ImageRef| -> Vec<String> {
+        serde_json::from_str(&inspect(i.as_str(), "{{json .RootFS.Layers}}")).unwrap()
+    };
+    let (below, all) = (layers(built), layers(client));
+    if all.len() != below.len() + 1 || !all.starts_with(&below) {
+        return Err(format!("layers: {all:?}, over {below:?}"));
+    }
+    let config = |i: &ImageRef| inspect(i.as_str(), "{{json .Config}}");
+    let (want, got) = (config(built), config(client));
+    if got != want {
+        return Err(format!("config: {got}, of an image with {want}"));
+    }
+    let out = podman(&["image", "diff", client.as_str(), built.as_str()]);
+    assert!(
+        out.status.success(),
+        "image diff: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut diff: Vec<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let mut expected: Vec<String> = files.iter().map(|f| format!("A {f}")).collect();
+    for f in files {
+        let folders = Path::new(f).ancestors().skip(1);
+        expected.extend(
+            folders
+                .filter(|p| *p != Path::new("/"))
+                .map(|p| format!("C {}", p.display())),
+        );
+    }
+    expected.sort_unstable();
+    expected.dedup();
+    diff.sort_unstable();
+    if diff != expected {
+        return Err(format!("paths: {diff:?}, expected {expected:?}"));
+    }
+    shadows_nothing(built, &want, files)
+}
+
+/// No folder of `config`'s `PATH` holds one of `files`' names in `built`, a dangling link
+/// included.
+fn shadows_nothing(built: &ImageRef, config: &str, files: &[&str]) -> Result<(), String> {
+    let config: serde_json::Value = serde_json::from_str(config).unwrap();
+    let path = config["Env"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|e| e.as_str()?.strip_prefix("PATH="))
+        .ok_or("no PATH in the config")?;
+    let names = files.iter().map(|f| {
+        let name = Path::new(f).file_name().unwrap();
+        name.to_str().unwrap()
+    });
+    let candidates: Vec<String> = names
+        .flat_map(|n| path.split(':').map(move |d| format!("{d}/{n}")))
+        .collect();
+    // `sh` is looked for too, by the same test: it must be found, or the look proves nothing.
+    let script =
+        "for f in \"$@\"; do if [ -e \"$f\" ] || [ -L \"$f\" ]; then echo \"$f\"; fi; done";
+    // A name the run's sweep finds, should the test be killed here.
+    let name = format!(
+        "--name=sp-probe-ws-t{}-path-{}",
+        run_id(),
+        std::process::id()
+    );
+    let mut args = vec![
+        "run",
+        "--rm",
+        &name,
+        "--pull=never",
+        "--network=none",
+        "--cap-drop=all",
+        "--read-only",
+        "--entrypoint=",
+        built.as_str(),
+        "sh",
+        "-c",
+        script,
+        "sh",
+        "/bin/sh",
+    ];
+    args.extend(candidates.iter().map(String::as_str));
+    let out = podman(&args);
+    // A look that ended early would read as "nothing found".
+    assert!(
+        out.status.success(),
+        "the look for shadowed names: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let found = String::from_utf8_lossy(&out.stdout).into_owned();
+    match found.trim().strip_prefix("/bin/sh") {
+        Some("") => Ok(()),
+        Some(held) => Err(format!("on the PATH already: {}", held.trim())),
+        None => panic!(
+            "control: /bin/sh was not found: {found} {}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
