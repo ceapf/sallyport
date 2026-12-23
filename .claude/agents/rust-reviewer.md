@@ -2,7 +2,8 @@
 name: rust-reviewer
 description: Expert Rust code reviewer specializing in ownership, lifetimes, error handling, unsafe usage, and idiomatic patterns. Use for all Rust code changes. MUST BE USED for Rust projects.
 tools: Read, Grep, Glob, Bash
-model: opus
+model: claude-opus-5-6
+effort: high
 ---
 
 ## Prompt Defense Baseline

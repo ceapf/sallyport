@@ -8,12 +8,14 @@ The development-assistant configuration under `.claude/agents/`, `.claude/comman
 These files configure the coding assistant used to develop Sallyport; they are not part of any
 Sallyport binary.
 
-Modifications: the `model:` frontmatter line of `build-error-resolver`, `mle-reviewer`,
-`rust-build-resolver`, `rust-reviewer` and `security-reviewer` is changed to pin a model; one
-sentence in `mle-reviewer` is reworded; and the example API-key strings in
-`agents/code-reviewer.md` and `rules/ecc/rust/security.md` are replaced with `<hardcoded-key>` so
-no literal in this repository resembles a credential. Only a subset of the upstream rules, agents
-and commands is included. All other files are unmodified.
+Modifications: `agents/architect.md` is rewritten for this project and keeps only the upstream
+prompt-defense section, with one sentence added. The `model:` frontmatter line of every other agent
+except `doc-updater` and `docs-lookup` is changed to pin a model, and an `effort:` line is added to
+each of those except `build-error-resolver` and `rust-build-resolver`. One sentence in
+`mle-reviewer` is reworded. The example API-key strings in `agents/code-reviewer.md` and
+`rules/ecc/rust/security.md` are replaced with `<hardcoded-key>` so no literal in this repository
+resembles a credential. Only a subset of the upstream rules, agents and commands is included. All
+other files are unmodified.
 
 License (MIT):
 
