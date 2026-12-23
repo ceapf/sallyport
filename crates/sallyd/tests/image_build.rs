@@ -930,7 +930,9 @@ fn mounts(r: &Report) -> Vec<Mount> {
 
 /// The mounts a confined build step sees, by mount point and type: podman's own, and of the host
 /// only the step's two files from buildah's own run directory (type [`HOST_FS`], checked by
-/// root) and the root filesystem from the user's image store.
+/// root) and the root filesystem from the user's image store. The entries under `/proc/` and
+/// `/sys/`, but for the cgroup mount, are podman's default masked and read-only paths (4.9.3),
+/// each there exactly when the host's kernel has it ([`step_mounts`]).
 const STEP_MOUNTS: &[(&str, &str)] = &[
     ("/", "overlay"),
     ("/dev", "tmpfs"),
@@ -946,18 +948,23 @@ const STEP_MOUNTS: &[(&str, &str)] = &[
     ("/etc/hostname", HOST_FS),
     ("/proc", "proc"),
     ("/proc/acpi", "tmpfs"),
+    ("/proc/asound", "proc"),
     ("/proc/bus", "proc"),
     ("/proc/fs", "proc"),
     ("/proc/irq", "proc"),
     ("/proc/kcore", "devtmpfs"),
     ("/proc/keys", "devtmpfs"),
+    ("/proc/latency_stats", "devtmpfs"),
+    ("/proc/sched_debug", "devtmpfs"),
     ("/proc/scsi", "tmpfs"),
     ("/proc/sys", "proc"),
     ("/proc/sysrq-trigger", "proc"),
     ("/proc/timer_list", "devtmpfs"),
+    ("/proc/timer_stats", "devtmpfs"),
     ("/run/.containerenv", HOST_FS),
     ("/sys", "sysfs"),
     ("/sys/dev/block", "tmpfs"),
+    ("/sys/devices/virtual/powercap", "tmpfs"),
     ("/sys/firmware", "tmpfs"),
     ("/sys/fs/cgroup", "cgroup2"),
     ("/sys/fs/selinux", "tmpfs"),
@@ -967,7 +974,21 @@ const STEP_MOUNTS: &[(&str, &str)] = &[
 /// buildah's run directory.
 const HOST_FS: &str = "<host>";
 
-/// The step's mounts are exactly [`STEP_MOUNTS`]; each host file is bound from buildah's run
+/// [`STEP_MOUNTS`] on this host. Podman mounts over a fixed list of kernel paths, and the runtime
+/// skips one the kernel does not have: GitHub's runner has `/proc/latency_stats` and no
+/// `/sys/fs/selinux`, WSL2 the other way round. Neither has `/proc/asound`, `/proc/sched_debug`,
+/// `/proc/timer_stats` or the powercap directory: their types here are by analogy.
+fn step_mounts() -> Vec<(&'static str, &'static str)> {
+    let kernel =
+        |p: &str| (p.starts_with("/proc/") || p.starts_with("/sys/")) && p != "/sys/fs/cgroup";
+    STEP_MOUNTS
+        .iter()
+        .copied()
+        .filter(|(p, _)| !kernel(p) || Path::new(p).try_exists().unwrap())
+        .collect()
+}
+
+/// The step's mounts are exactly [`step_mounts`]; each host file is bound from buildah's run
 /// directory for this step, and the root's layers are in the user's image store (`data`, the
 /// data home).
 fn mounts_exact(r: &Report, data: &Path) -> Result<(), String> {
@@ -982,8 +1003,9 @@ fn mounts_exact(r: &Report, data: &Path) -> Result<(), String> {
         })
         .collect();
     got.sort_unstable();
-    if got != STEP_MOUNTS {
-        return Err(format!("mounts: {got:?}"));
+    let want = step_mounts();
+    if got != want {
+        return Err(format!("mounts: {got:?}, expected {want:?}"));
     }
     let store = format!("upperdir={}/containers/storage/", data.display());
     match all.iter().find(|m| m.point == "/") {

@@ -384,7 +384,9 @@ storage read first, state re-checked before and after each call), unless it says
   `/proc` with its masked and read-only parts, `/sys`, `/sys/fs/cgroup`, the masked `/sys`
   directories), plus `/etc/hostname` and `/run/.containerenv` bound from buildah's run
   directory for the step (`/var/tmp/buildah<n>/`); no `/etc/hosts` or `/etc/resolv.conf` with
-  `--network=none`.
+  `--network=none`. A masked or read-only path the kernel does not have is skipped, so the list
+  differs by host: GitHub's runner masks `/proc/latency_stats` and has no `/sys/fs/selinux`,
+  WSL2 the other way round (Dec 2026).
 - A fresh `XDG_DATA_HOME` (a store podman has never used): `images`, `pull`, `build` and
   `image inspect` through the helper each leave `hooks/`, `config/` and `home/` of the state
   empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to
