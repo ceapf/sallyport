@@ -590,9 +590,11 @@ impl Launcher {
         if let Some(egress) = r.egress.take() {
             egress.shutdown().await;
         }
-        // The broker writes a brokered mount's folder itself, container or not: a write inside its
-        // blocking call ends before another session may claim that folder. No bound: one that
-        // never returns keeps the claim (fails closed), and the log says what is waited for.
+        // RT-AG-08b: the broker writes a brokered mount's folder itself, container or not: a write
+        // inside its blocking call ends before another session may claim that folder. (One in
+        // the workspace's view holds the exec gate, so the removal above waited for it.) No
+        // bound: one that never returns keeps the claim (fails closed), and the log says what
+        // is waited for.
         let in_flight = r.ops.drained(STOP_DRAIN).await;
         if in_flight > 0 {
             self.oplog.error(

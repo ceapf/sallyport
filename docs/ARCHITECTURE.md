@@ -1326,8 +1326,8 @@ confirmed stop, is stopped by a launcher task until it is confirmed gone, its cl
 held meanwhile (RT-AG-08b). A workspace's handle carries its session's operations: dropped or
 stopped, it admits no further one and tells those in flight to end, and the session's folders are
 released only once the last has ended, so the broker never writes a folder another session was
-given. At shutdown, which stops every session at once, it makes `sallyd`
-exit non-zero; the shutdown error (from
+given. At shutdown, which stops every session at once, a container not confirmed gone makes
+`sallyd` exit non-zero; the shutdown error (from
 `Launcher::unconfirmed_containers`) names the sessions, the failed launches and the launches
 nobody holds whose containers are not confirmed gone. A launch that failed was never registered
 as a session (a harness launch's session was, but not the harness), so nothing lists it
