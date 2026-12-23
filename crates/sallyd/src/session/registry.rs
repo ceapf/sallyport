@@ -361,7 +361,8 @@ impl Registry {
                 return Err(StartError::Exited(e));
             }
         };
-        let ops = Ops::new();
+        // The handle's own tracker, so losing the handle closes what every server below admits.
+        let ops = running.ops();
         // The session's one audit handle: its stop seals it with `session.stop`.
         // TODO(#28): the `llm.sock` server (PR C) takes a clone of it.
         let record = Recorder::new(Arc::clone(&self.p.audit), sid.clone(), level)
@@ -440,7 +441,6 @@ impl Registry {
             running,
             agent: handle,
             desk,
-            ops,
             exit,
             crash,
             crashes,

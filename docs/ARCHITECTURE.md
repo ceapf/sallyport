@@ -1323,7 +1323,10 @@ on), each line carrying the count so far; a supervisor round writes its line onl
 attempt, and the loops log "container stop failed" under the same rule. A started container
 always has an owner: a launch result sent but never received, or a handle dropped without a
 confirmed stop, is stopped by a launcher task until it is confirmed gone, its claims and slot
-held meanwhile (RT-AG-08b). At shutdown, which stops every session at once, it makes `sallyd`
+held meanwhile (RT-AG-08b). A workspace's handle carries its session's operations: dropped or
+stopped, it admits no further one and tells those in flight to end, and the session's folders are
+released only once the last has ended, so the broker never writes a folder another session was
+given. At shutdown, which stops every session at once, it makes `sallyd`
 exit non-zero; the shutdown error (from
 `Launcher::unconfirmed_containers`) names the sessions, the failed launches and the launches
 nobody holds whose containers are not confirmed gone. A launch that failed was never registered

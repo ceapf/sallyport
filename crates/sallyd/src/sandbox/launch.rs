@@ -59,6 +59,7 @@ use crate::daemon::crash::CrashReporter;
 use crate::oplog::Oplog;
 use crate::session::secrets::{Redactors, SessionRedacted};
 use crate::session::types::StopReason;
+use crate::tools::ops::Ops;
 
 mod error;
 mod harness;
@@ -164,6 +165,9 @@ pub struct Running {
     /// The egress listener (`network.mode: proxy`); aborted on drop.
     egress: Option<EgressHandle>,
     exec_gate: Arc<tokio::sync::Mutex<()>>,
+    /// The session's operations ([`Running::ops`]): closed when this handle is stopped or
+    /// dropped, and waited for before the session's mounts are released.
+    ops: Ops,
     /// The container's init: its pid and its `/proc/<pid>` directory, opened right after the
     /// mount check on that pid. Lookups through the fd fail once that process is gone, even if
     /// the pid is reused.
@@ -184,15 +188,20 @@ impl Drop for Running {
     /// confirmed stop (a launch result nobody received, a lost owner) is handed whole, its
     /// watchdog and egress listener still running, to a launcher task that stops it until
     /// confirmed gone; a launcher's stop that is itself dropped is reported, never spawned
-    /// again. The session's forms are not released here: they stay masked until `sallyd`
+    /// again. Either way the session's operations close and those in flight are told to end. The
+    /// session's forms are not released here: they stay masked until `sallyd`
     /// exits, as a received session may still have writers (fails safe).
     fn drop(&mut self) {
+        // First, and here rather than in the spawned stop: whoever held this handle may be a
+        // supervisor that panicked before it closed the session's operations.
+        self.ops.stop();
         let runtime = tokio::runtime::Handle::try_current().is_ok();
         let id = self.paths.id().as_str().to_owned();
         let launcher = Arc::clone(&self.launcher.0);
         // TODO(#157): a handle `stop` handed back after removing its container (its scratch
-        // removal failed) is still recorded as unconfirmed when dropped with no runtime: a
-        // false unclean exit, never a missed one.
+        // removal failed) is still recorded as unconfirmed when dropped with no runtime, and so is
+        // one whose stop waits for an operation after the removal: a false unclean exit, never
+        // a missed one.
         match on_drop(self.owner, runtime) {
             OnDrop::Nothing => {}
             OnDrop::Stop => {
@@ -221,6 +230,7 @@ impl Running {
             watchdog: self.watchdog.take(),
             egress: self.egress.take(),
             exec_gate: Arc::clone(&self.exec_gate),
+            ops: self.ops.clone(),
             init_pid: self.init_pid,
             init_dir: Arc::clone(&self.init_dir),
             disk_floor: self.disk_floor,
@@ -270,6 +280,15 @@ impl Running {
     #[must_use]
     pub fn exec_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.exec_gate)
+    }
+
+    /// The session's operations. The run of every tool call (a drive step's included) and every
+    /// attached command enters this one tracker, so none starts once the container is being
+    /// stopped, and the session's folders are not released to another session while one still
+    /// runs. A call's preparation, which only reads, does not enter.
+    #[must_use]
+    pub fn ops(&self) -> Ops {
+        self.ops.clone()
     }
 
     /// The session proxy's connector for the `fetch` tool: `Some` only for a proxy-mode session

@@ -57,6 +57,7 @@ use crate::sandbox::types::{
     CheckedRuntime, CommonArgs, ImageRef, InstancePaths, Role, SessionPaths,
 };
 use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
+use crate::tools::ops::Ops;
 
 /// What a launch pinned: re-checked on the host after `podman create`, and every bind pin
 /// compared inside the container after `init`. One list serves both, so no pin can be left out
@@ -874,6 +875,7 @@ async fn finish(
                 watchdog: None,
                 egress,
                 exec_gate: Arc::new(tokio::sync::Mutex::new(())),
+                ops: Ops::new(),
                 init_pid,
                 init_dir: Arc::new(init_dir),
                 disk_floor: floor,

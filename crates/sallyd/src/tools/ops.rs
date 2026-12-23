@@ -6,6 +6,10 @@
 //! that has not begun aborts), then waits at most [`STOP_DRAIN`] for the operations inside to
 //! end. Each of them writes its own `tool.result`, completed or aborted. A file operation already
 //! inside its blocking call runs to its end: it is never cut between two syscalls.
+//!
+//! The workspace's handle owns the tracker (`sandbox::Running::ops`). A handle dropped without a
+//! stop raises the same signal, and the launcher releases the session's folders only once
+//! nothing is in flight, with no bound on that wait.
 
 use std::sync::Arc;
 use std::time::Duration;
