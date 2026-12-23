@@ -73,6 +73,9 @@ const CONMON_CANDIDATES: [&str; 5] = [
 /// nothing podman would read from them can appear.
 const EMPTY_DIRS: [&str; 3] = ["hooks", "config", "home"];
 
+/// How many entries the refusal of a directory that must be empty names.
+const FOUND_MAX: usize = 8;
+
 /// Why hermetic podman could not be set up.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -436,9 +439,34 @@ pub(crate) fn private_dir(dir: &Path) -> Result<(), PodmanError> {
 fn ensure_empty(dir: &Path) -> Result<(), PodmanError> {
     let mut entries = std::fs::read_dir(dir).map_err(io_err(dir))?;
     if entries.next().is_some() {
-        return dir_err(dir, "must be empty; sallyd owns it and puts nothing in it");
+        let found = entries_below(dir).join(", ");
+        return dir_err(
+            dir,
+            &format!("must be empty; sallyd owns it and puts nothing in it (found {found})"),
+        );
     }
     Ok(())
+}
+
+/// Up to [`FOUND_MAX`] entries below `dir`, each as its quoted path from `dir`, so a refusal
+/// says what was written there. It follows no link and skips what it cannot read: the caller
+/// refuses the directory whatever this returns.
+fn entries_below(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(next) = todo.pop() {
+        for entry in std::fs::read_dir(next).into_iter().flatten().flatten() {
+            if found.len() == FOUND_MAX {
+                return found;
+            }
+            let path = entry.path();
+            found.push(format!("{:?}", path.strip_prefix(dir).unwrap_or(&path)));
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push(path);
+            }
+        }
+    }
+    found
 }
 
 /// A regular file (not a symlink) owned by the current user, mode 0600, holding exactly
@@ -792,6 +820,47 @@ pub(crate) mod tests {
         let mut p = podman_at(&s.0);
         p.bin = "/nonexistent/podman".into();
         assert!(matches!(p.recheck(), Err(PodmanError::Binary(_))));
+    }
+
+    /// The refusal of a directory that must be empty names what it holds: nested entries by
+    /// their path below it, a link as itself (never what it points to), a name's control
+    /// characters escaped.
+    #[test]
+    fn a_directory_that_must_be_empty_names_what_it_holds() {
+        let s = Scratch::new("found");
+        let (dir, outside) = (s.0.join("home"), s.0.join("outside"));
+        std::fs::create_dir_all(dir.join(".cache/tool")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        ensure_empty(&outside).unwrap();
+        touch(&outside.join("behind-the-link"));
+        touch(&dir.join(".cache/tool/a\nb"));
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        let msg = dir_msg(ensure_empty(&dir));
+        for want in [
+            "must be empty; ",
+            r#"".cache""#,
+            r#"".cache/tool""#,
+            r#"".cache/tool/a\nb""#,
+            r#""link""#,
+        ] {
+            assert!(msg.contains(want), "{want}: {msg}");
+        }
+        assert!(!msg.contains("behind-the-link"), "{msg}");
+    }
+
+    /// The refusal names at most [`FOUND_MAX`] entries, however many there are.
+    #[test]
+    fn a_directory_that_must_be_empty_names_a_bounded_number_of_entries() {
+        let s = Scratch::new("found-many");
+        for (n, named) in [(FOUND_MAX, FOUND_MAX), (FOUND_MAX + 3, FOUND_MAX)] {
+            let dir = s.0.join(n.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            for i in 0..n {
+                touch(&dir.join(format!("entry-{i}")));
+            }
+            let msg = dir_msg(ensure_empty(&dir));
+            assert_eq!(msg.matches("entry-").count(), named, "{msg}");
+        }
     }
 
     fn chmod(p: &Path, mode: u32) {
