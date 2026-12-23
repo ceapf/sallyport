@@ -1255,6 +1255,96 @@ fn rt_ag_08b_a_received_workspace_dropped_without_a_stop_is_stopped() {
     });
 }
 
+/// How long a folder must stay refused after its container is gone while an operation runs: well
+/// past what a stop with nothing in flight takes from there to the release.
+const STILL_HELD: Duration = Duration::from_secs(5);
+
+/// Asserts `v`'s folder is refused as `overlap` for [`STILL_HELD`]; `tag` names the attempts.
+async fn assert_folder_held(x: &Lx, v: &sally_core::manifest::ValidatedManifest, tag: &str) {
+    let end = std::time::Instant::now() + STILL_HELD;
+    let mut n = 0;
+    while std::time::Instant::now() < end {
+        n += 1;
+        let refused = x.launch(v, &format!("{tag}-{n}")).await;
+        assert!(
+            matches!(refused, Err(LaunchError::Overlap(_))),
+            "the folder was released while an operation of its session ran: {:?}",
+            refused.map(|r| r.name().to_owned())
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// RT-AG-08b: a workspace handle dropped without a stop (its owner lost, a panicked supervisor)
+/// admits no operation of its session from that moment, tells the ones in flight to end, and
+/// keeps its folder refused to other sessions until the last one ended, though the container is
+/// gone: a write by the broker never lands in a folder another session holds. Control first:
+/// before the drop an operation is admitted; after the operation ends the folder launches.
+#[test]
+fn rt_ag_08b_a_dropped_workspace_ends_its_operations_before_its_folder_is_released() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let r = x.launch(&v, "ops-dropped").await.unwrap();
+        let name = r.name().to_owned();
+        let ops = r.ops();
+        let running = ops.enter().expect("control: an operation is admitted");
+        drop(r);
+        // No await since the drop: nothing the launcher spawned has run yet.
+        assert!(ops.enter().is_none(), "an operation entered after the drop");
+        tokio::select! {
+            biased;
+            () = ops.stopped() => {}
+            () = std::future::ready(()) => panic!("the drop raised no stop signal"),
+        }
+        until("the dropped handle's container is gone", STOP_BOUND, || {
+            !exists(&name)
+        })
+        .await;
+        assert_folder_held(&x, &v, "ops-dropped-held").await;
+        drop(running);
+        let again = relaunch(&x, &v, "ops-dropped-again").await;
+        x.stop(again).await;
+    });
+}
+
+/// RT-AG-08b: the launcher's stop itself admits no operation and keeps the folder refused until
+/// the last one ended, whatever its caller did before. Control first: before the stop an
+/// operation is admitted; after the operation ends the stop is confirmed and the folder launches.
+#[test]
+fn rt_ag_08b_a_stop_ends_the_operations_before_the_folder_is_released() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let r = x.launch(&v, "ops-stopped").await.unwrap();
+        let name = r.name().to_owned();
+        let ops = r.ops();
+        let running = ops.enter().expect("control: an operation is admitted");
+        let launcher = x.launcher.clone();
+        let stop = tokio::spawn(async move { launcher.stop(r).await });
+        until("the container is gone", STOP_BOUND, || !exists(&name)).await;
+        assert!(ops.enter().is_none(), "an operation entered during a stop");
+        tokio::time::timeout(Duration::from_secs(1), ops.stopped())
+            .await
+            .expect("the operation in flight was not told to stop");
+        assert_folder_held(&x, &v, "ops-stopped-held").await;
+        until("the log says what is waited for", STOP_BOUND, || {
+            x.oplog_text().lines().any(|l| {
+                l.contains("a stopped session's folders wait for its operations to end")
+                    && l.contains("in_flight=\"1\"")
+            })
+        })
+        .await;
+        assert!(!stop.is_finished(), "the stop ended before the operation");
+        drop(running);
+        let _done = stop.await.unwrap().expect("the stop is confirmed");
+        let again = x.launch(&v, "ops-stopped-again").await.unwrap();
+        x.stop(again).await;
+    });
+}
+
 /// 6b security review M4 / L5: everything podman reads from Sallyport's state is re-checked
 /// before each launch; a line in the empty mounts file refuses the launch.
 #[test]

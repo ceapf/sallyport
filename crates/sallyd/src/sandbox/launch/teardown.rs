@@ -21,6 +21,7 @@ use crate::sandbox::orphans::{
     Orphan, not_removed, orphans, ps_args, removal_entry, removal_failed_entry,
 };
 use crate::sandbox::types::{Role, SessionPaths};
+use crate::tools::ops::STOP_DRAIN;
 
 /// Which orphan sweep runs, named in each `sandbox.orphan_removed` and
 /// `sandbox.orphan_remove_failed`.
@@ -537,8 +538,9 @@ impl Launcher {
         }
     }
 
-    /// Stops and removes the container, discards the `.git` overlays, the profiles and the
-    /// socket directory, keeps the `staged` upper directories, and releases the session's
+    /// Closes the session's operations and tells those in flight to end, stops and removes the
+    /// container, waits for the last operation, discards the `.git` overlays, the profiles and
+    /// the socket directory, keeps the `staged` upper directories, and releases the session's
     /// mounts. Audits `sandbox.stop` first, once per stop: a retry with the returned handle
     /// whose entry was written does not write another (RT-AUD-03). On success, the
     /// [`Confirmed`] token for [`Launcher::close`], and the handle is ended (its drop does
@@ -551,6 +553,9 @@ impl Launcher {
     /// (#157).
     pub async fn stop(&self, mut r: Running) -> Result<Confirmed, Box<StopError>> {
         let sid = r.paths.id().as_str().to_owned();
+        // A supervisor closed them already; a stop without one (a launch nobody received, a
+        // dropped handle) must not wait below for operations still being admitted.
+        r.ops.stop();
         if let Some(w) = &r.watchdog {
             w.last_reading().await;
         }
@@ -584,6 +589,20 @@ impl Launcher {
         drop(r.watchdog.take());
         if let Some(egress) = r.egress.take() {
             egress.shutdown().await;
+        }
+        // RT-AG-08b: the broker writes a brokered mount's folder itself, container or not: a write
+        // inside its blocking call ends before another session may claim that folder. (One in
+        // the workspace's view holds the exec gate, so the removal above waited for it.) No
+        // bound: one that never returns keeps the claim (fails closed), and the log says what
+        // is waited for.
+        let in_flight = r.ops.drained(STOP_DRAIN).await;
+        if in_flight > 0 {
+            self.oplog.error(
+                "sandbox",
+                "a stopped session's folders wait for its operations to end",
+                &[("session", &sid), ("in_flight", &in_flight.to_string())],
+            );
+            r.ops.idle().await;
         }
         let cleaned = self.remove_dirs(&r.paths, true).await;
         self.sessions.release(&sid);

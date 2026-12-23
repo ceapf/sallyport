@@ -91,10 +91,11 @@ pub(super) struct Supervised {
     /// The session's audit handle, shared with its tools, desk and agent server.
     pub(super) record: Recorder,
     pub(super) timeout: Duration,
+    /// The workspace, with the session's operations ([`Running::ops`]): should this supervisor
+    /// panic, dropping it closes them and hands the container to the launcher.
     pub(super) running: Running,
     pub(super) agent: Option<Handle>,
     pub(super) desk: Desk,
-    pub(super) ops: Ops,
     pub(super) exit: Exit,
     /// The session's crash reporter, whose reports `crashes` receives.
     pub(super) crash: CrashReporter,
@@ -164,13 +165,13 @@ impl Registry {
             running,
             agent,
             desk,
-            ops,
             exit,
             crash,
             mut crashes,
             mut requests,
             first,
         } = s;
+        let ops = running.ops();
         let why = match first {
             Some(r) => Why::Other(r),
             None => Why::first(&mut requests, timeout, &mut crashes, &exit).await,
