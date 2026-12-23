@@ -1,7 +1,7 @@
 //! `sally doctor` for M1: host facts only. It starts nothing, pulls nothing and
 //! touches no network. Each check is a pure function over a fact the thin [`facts`] reads.
 //! `scripts/doctor.sh` stays the developer preflight. TODO(#119): the container-backed
-//! checks (a test container, the limits bind, runtime provenance) come with M6 task 4.
+//! checks (a test container, the limits bind, runtime provenance) are missing.
 
 use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
