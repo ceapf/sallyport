@@ -120,7 +120,7 @@ async fn run<M: Future<Output = ()>>(
     let (first, answer) = oneshot::channel();
     let answered = async {
         let answer = answer.await.ok()?;
-        // Ops aside, a failed answer follows a failed round, which is told first.
+        // Ops aside, a failed round was told by the time its answer is read.
         if answer == left() {
             let seen = c.seen();
             assert!(seen.iter().any(|s| s.0 == "stop-failed"), "{seen:?}");
