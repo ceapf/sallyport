@@ -26,8 +26,7 @@
 //! backstop (#92): it ends `runtime.timeout` + 300 s after its `podman init`;
 //! the next start's orphan sweep removes the workspace, harness and inference containers and
 //! probes still left. An inference container has no backstop yet (TODO(#134)); step 4 removes
-//! `sessions/` and `control.sock` in the runtime directory and the instances' profiles
-//! (`infer/`) under the data directory.
+//! `sessions/` and `control.sock` in the runtime directory.
 
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -57,8 +56,8 @@ use crate::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, DirError, DiskFloor, Installation, LaunchError,
     LaunchSpawner, Launcher, LauncherParts, PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost,
     ProbeError, ScanLimits, Sessions, SharedAudit, Sweep, TokioSpawner, UserIds, VERSION_TIMEOUT,
-    check_runtime_dir, hold_running, open_data_root, open_sessions, outside_system_rule,
-    probe_version, read_storage, resolve_podman, version_error,
+    check_runtime_dir, hold_running, open_sessions, outside_system_rule, probe_version,
+    read_storage, resolve_podman, version_error,
 };
 use crate::session::lookup::SharedEgress;
 use crate::session::secrets::Redactors;
@@ -105,9 +104,6 @@ pub enum DaemonError {
     /// The sessions' data directory could not be opened.
     #[error("sessions directory: {0}")]
     SessionsDir(#[source] DirError),
-    /// Sallyport's data directory could not be opened.
-    #[error("data directory: {0}")]
-    DataDir(#[source] DirError),
     /// Podman or the runtime failed a check.
     #[error(transparent)]
     Podman(#[from] PodmanError),
@@ -447,7 +443,6 @@ async fn serve(
         storage,
         ids,
         xdg_runtime_dir: dirs.runtime.clone(),
-        data_dir: dirs.state(),
         audit_dir: dirs.paths.audit(),
         sessions,
         audit: Arc::clone(&audit),
@@ -479,17 +474,6 @@ async fn serve(
             source: std::io::Error::other(super::crash::join_text(&e)),
         })?
         .map_err(io("removing stale sockets"))?;
-    // The inference instances' profiles a previous sallyd left, beneath the data root's fd.
-    let data = dirs.state();
-    tokio::task::spawn_blocking(move || {
-        let fd = open_data_root(&data).map_err(DaemonError::DataDir)?;
-        stale::remove_instances(&fd).map_err(io("removing stale instance profiles"))
-    })
-    .await
-    .map_err(|e| DaemonError::Io {
-        what: "removing stale instance profiles",
-        source: std::io::Error::other(super::crash::join_text(&e)),
-    })??;
     // The model library: opened and swept before anything can import or pull (#211).
     let library = super::library::start(dirs.state(), disk_floor, Arc::clone(&audit), log).await?;
     // The models.* control methods use it.
@@ -573,7 +557,7 @@ async fn serve(
         log.error(
             LOG,
             "containers the launcher is removing not confirmed gone",
-            // Session ids, or an inference instance's (meant to be its session's, #134).
+            // Session ids, whatever the container's role.
             &[("ids", &cleanups.join(","))],
         );
     }

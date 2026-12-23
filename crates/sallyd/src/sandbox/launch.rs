@@ -360,9 +360,6 @@ pub struct LauncherParts {
     pub ids: UserIds,
     /// `$XDG_RUNTIME_DIR`.
     pub xdg_runtime_dir: PathBuf,
-    /// Sallyport's data root, `~/.local/share/sallyport`: an inference instance's profiles go
-    /// under `infer/<id>` in it.
-    pub data_dir: PathBuf,
     /// The audit log's directory, `Paths::audit()`: its filesystem is watched by the free-space
     /// floor for every workspace launch (RT-AG-09).
     pub audit_dir: PathBuf,
@@ -405,7 +402,6 @@ pub struct Launcher {
     pub(super) storage: StorageCheck,
     ids: UserIds,
     xdg_runtime_dir: PathBuf,
-    data_dir: PathBuf,
     audit_dir: PathBuf,
     sessions: Arc<Sessions>,
     audit: Arc<dyn AuditSink>,
@@ -418,7 +414,7 @@ pub struct Launcher {
     crash: CrashReporter,
     cleanup: CleanupSchedule,
     spawner: Arc<dyn LaunchSpawner>,
-    /// By role and id (a workspace and a harness share their session's id), the containers
+    /// By role and id (every role's container has its session's id), the containers
     /// this launcher is removing and has not confirmed gone: a failed launch's probe or
     /// container (in before the first cleanup try, out once both are confirmed gone, never at
     /// the cleanup's cap), and a started container nobody holds (a dropped handle, a launch
@@ -454,8 +450,8 @@ struct Progress {
     probe: Option<String>,
     container: Option<String>,
     /// The launch's claim was freed: a cleanup run again from its start (handed off by the
-    /// launch guard) never frees it a second time, which for a harness could free a newer
-    /// harness's claim of the same session.
+    /// launch guard) never frees it a second time, which for a harness or an instance could
+    /// free a newer one's claim of the same session.
     unclaimed: bool,
     /// An inference launch's model lease: held while this progress is, so through a failed
     /// launch's cleanup until it ends, and moved into the handle when the launch succeeds.
@@ -472,7 +468,6 @@ impl Launcher {
             storage: p.storage,
             ids: p.ids,
             xdg_runtime_dir: p.xdg_runtime_dir,
-            data_dir: p.data_dir,
             audit_dir: p.audit_dir,
             sessions: p.sessions,
             audit: p.audit,
@@ -633,7 +628,7 @@ impl Launcher {
         self.oplog.error(
             "sandbox",
             "instance end waiter failed",
-            &[("instance", id), ("detail", detail)],
+            &[("session", id), ("detail", detail)],
         );
     }
 
@@ -808,7 +803,7 @@ impl Launcher {
             .sum();
         let sid = req.paths.id();
         let prepared = Prepared {
-            subject: Subject::Session(sid.clone()),
+            subject: Subject(sid.clone()),
             level: req.manifest.manifest().audit.level,
             name: format!("sp-ws-{}", sid.as_str()),
             launch_args: vec![
@@ -822,7 +817,7 @@ impl Launcher {
         };
         let extra = Extra::Workspace {
             egress,
-            plan,
+            plan: Box::new(plan),
             paths: req.paths.clone(),
         };
         Ok((prepared, extra))

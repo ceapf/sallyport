@@ -46,9 +46,7 @@ pub use changes::{Change, ChangeKind, ChangesError, session_changes};
 pub use check::{Allowed, Grant, Source, check_argv};
 pub use commands::read_storage;
 pub use connect::ConnectError;
-pub use dirs::{
-    DirError, SessionDirs, check_runtime_dir, open_data_root, open_sessions, staged_indices,
-};
+pub use dirs::{DirError, SessionDirs, check_runtime_dir, open_sessions, staged_indices};
 pub use disk::DiskFloor;
 pub use inside::Mismatch;
 /// Public only for `tests/launch.rs`, which compares identities inside a real container; the
@@ -61,14 +59,16 @@ pub use launch::{
     RoleStopError, Running, SharedAudit, StopError, Sweep, TokioSpawner, WorkspaceRequest,
 };
 pub(crate) use launch::{logs_a_failed_round, logs_failed_stop_attempt};
-pub use overlap::{Claim, Conflict, HarnessClaimError, ReserveError, Sessions, claims};
+pub use overlap::{
+    Claim, Conflict, HarnessClaimError, InstanceClaimError, ReserveError, Sessions, claims,
+};
 pub use podman::{PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost};
 pub use profiles::profile;
 pub use scan::{GitScan, LaunchScan, Pin, PinKind, ScanError, ScanLimits, scan_mounts};
 pub use types::{
-    ArgvError, CheckedRuntime, CommonArgs, INSTALLATION_LABEL, INSTANCES_DIR, ImageRef,
-    InferenceSpec, Installation, ModelBind, ModelLease, OverlayDirs, Role, SessionId, SessionPaths,
-    UserIds, VerifiedModel, instance_profiles,
+    ArgvError, CheckedRuntime, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec,
+    Installation, ModelBind, ModelLease, OverlayDirs, Role, SessionId, SessionPaths, UserIds,
+    VerifiedModel,
 };
 pub use unload::{UNLOAD_EVENT, UnloadReason};
 /// For the backstop relation test in `session/supervise.rs` (#92).

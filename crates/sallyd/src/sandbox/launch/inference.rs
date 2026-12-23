@@ -1,44 +1,45 @@
-//! The CPU inference launch (#123): GPU inference is refused first
-//! (TODO(#116), M3). An instance is not a session: its entries carry `instance` in their args.
-//! Its socket directory is a tmpfs inside its container, so it binds no host directory
-//! read-write; its one host directory holds its seccomp profiles (`<data>/infer/<id>`), made
-//! fresh by this launch, which is also its claim on the id, and removed by its stop. The model
-//! blob is pinned, re-checked on the host after `create` and compared inside the container
-//! after `init`.
+//! The CPU inference launch (#123): GPU inference is refused first (TODO(#116), M3). An
+//! instance belongs to a live session and carries that session's id: `sp-infer-<id>`, its
+//! mount-link probe `sp-probe-infer-<id>`, and entries that name the session with role
+//! `inference`. The id comes from the session's directories, never from a caller's choice of
+//! name.
 //!
-//! The orphan sweeps take `sp-infer-<id>` and `sp-probe-infer-<id>` once no live session has
-//! the id. TODO(#134): the id is still the caller's, and the launch claims nothing in
-//! `Sessions`. Before any RPC or daemon path reaches this launch, it must claim its session's id
-//! (atomic with that session's liveness, with the one model slot) and hold it until its
-//! container is confirmed gone, and a session's stop must end its instance before the id stops
-//! being live; until then the sweep takes an instance whose id no live session holds, even
-//! mid-launch.
+//! There is one model slot (`Sessions::claim_instance`). The launch claims it at admission,
+//! atomically with its session's liveness, and it is freed only once the instance's containers
+//! are confirmed gone: by the stop, or by a failed launch's cleanup. A cleanup that gives up
+//! keeps it until `sallyd` exits. Meanwhile every other inference launch is refused
+//! `model-busy`, naming the container it waits for, and the session's id stays live even if its
+//! workspace stops first, so no orphan sweep takes the instance.
+//!
+//! An instance makes no host directory. Its seccomp profile is in its session's `profiles/`,
+//! which the workspace launch wrote for every role, and its socket directory is a tmpfs inside
+//! its container. The model blob is pinned, re-checked on the host after `create` and compared
+//! inside the container after `init`.
 
 use std::sync::Arc;
 
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus};
 
+use super::error::cpu_only;
 use super::parts::{HostPin, Subject};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
 use crate::sandbox::argv::{INFER_SOCKET, MODEL_GUEST, inference_build};
 use crate::sandbox::connect::{ConnectError, check, connect, instance_root};
-use crate::sandbox::dirs::InstanceDirs;
-use crate::sandbox::types::{
-    CheckedRuntime, ImageRef, InferenceSpec, SessionId, VerifiedModel, instance_profiles,
-};
+use crate::sandbox::dirs::check_instance_dirs;
+use crate::sandbox::types::{CheckedRuntime, ImageRef, InferenceSpec, SessionPaths, VerifiedModel};
 
 /// The audit event of a model handed to an engine, written before anything of its launch is
 /// made.
 pub const LOAD_EVENT: &str = "infer.load";
 
-/// What an inference launch needs: [`InferenceSpec`], and the audit level of its entries. The
-/// launcher derives the instance's profiles directory from its id (`<data>/infer/<id>`).
-/// Not `Clone`: its model is one hand-off, for one load.
+/// What an inference launch needs: its session's directories (and with them its id), the
+/// engine's settings and the audit level of its entries. Not `Clone`: its model is one
+/// hand-off, for one load.
 #[derive(Debug)]
 pub struct InferenceRequest {
-    /// Instance id; never reused.
-    pub instance: SessionId,
+    /// The session's directories: its workspace launch made them. The instance's id is theirs.
+    pub paths: SessionPaths,
     /// The model the library handed off for this load (SI-6), mounted read-only.
     pub model: VerifiedModel,
     /// Inference image.
@@ -53,48 +54,47 @@ pub struct InferenceRequest {
     pub cpus: Cpus,
     /// `--memory`; optional because mmap'd weights count as page cache.
     pub memory: Option<ByteSize>,
-    /// The audit level of the instance's entries.
+    /// The session's audit level.
     pub level: AuditLevel,
 }
 
 impl Launcher {
-    /// Launches a CPU inference container and starts it once every check passed, through the
-    /// one launch path. The work runs in its own task, like [`Launcher::launch_workspace`].
+    /// Launches the CPU inference container of a live session and starts it once every check
+    /// passed, through the one launch path. The work runs in its own task, like
+    /// [`Launcher::launch_workspace`].
     ///
     /// # Errors
-    /// [`LaunchError`]: [`LaunchError::GpuUnsupported`] first for a GPU request; otherwise as
-    /// for the workspace, with the instance's directory removed on a failure.
+    /// [`LaunchError`]: [`LaunchError::GpuUnsupported`] first for a GPU request, then
+    /// `no-session` for a session that is not live and `model-busy` while the model slot is
+    /// held; otherwise as for the harness.
     pub async fn launch_inference(
         self: &Arc<Self>,
         req: InferenceRequest,
     ) -> Result<RoleRunning, LaunchError> {
-        let profiles = instance_profiles(&self.data_dir, &req.instance);
-        // TODO(#135): refuse inside the spawned task, so a dropped caller cannot cut the entry.
-        match profiles {
-            Ok(p) => self.spawn_role(Request::Inference(req, p)).await,
-            Err(e) => {
-                let subject = Subject::Instance(req.instance.clone());
-                Err(self
-                    .refused(
-                        &subject,
-                        crate::sandbox::types::Role::Inference,
-                        e.into(),
-                        req.level,
-                        "nothing to clean up".into(),
-                    )
-                    .await)
-            }
-        }
+        self.spawn_role(Request::Inference(req)).await
+    }
+
+    /// Step 0: CPU only, the session's directories checked, then the model slot claimed (only
+    /// while the session is live). The claim comes last, with no await after it, so a launch
+    /// task cut short here never holds the slot without the guard that frees it.
+    pub(super) async fn admit_inference(
+        &self,
+        req: &InferenceRequest,
+    ) -> Result<ImageRef, LaunchError> {
+        cpu_only(req.gpu)?;
+        let paths = req.paths.clone();
+        blocking(move || check_instance_dirs(&paths).map_err(LaunchError::NoSession)).await?;
+        self.sessions.claim_instance(req.paths.id().as_str())?;
+        Ok(req.image.clone())
     }
 
     /// `infer.load` for the model first (SI-4: before anything of the launch is made); then the
-    /// image found, the instance's profiles directory made (recorded in `progress`), the
-    /// model's bind taken from its hand-off, the argv built. The model's lease goes with the
-    /// launch, so the library refuses to remove the model until the container is gone.
+    /// image found, the model's bind taken from its hand-off, the argv built. The model's lease
+    /// goes with the launch, so the library refuses to remove the model until the container is
+    /// gone.
     pub(super) async fn prepare_inference(
         &self,
         req: &InferenceRequest,
-        profiles: &std::path::Path,
         image: &ImageRef,
         runtime: CheckedRuntime,
         progress: &mut Progress,
@@ -102,7 +102,8 @@ impl Launcher {
         // Held by the launch's progress from here: through a failed launch's cleanup until it
         // ends, or moved into the handle.
         progress.lease = Some(req.model.lease());
-        let subject = Subject::Instance(req.instance.clone());
+        let sid = req.paths.id();
+        let subject = Subject(sid.clone());
         self.audit(
             subject.entry(
                 LOAD_EVENT,
@@ -113,18 +114,10 @@ impl Launcher {
         )
         .await?;
         let present = self.image_present(image).await?;
-        let p = profiles.to_owned();
-        let created = blocking(move || Ok(InstanceDirs::create(&p))).await?;
-        let made = vec![profiles.to_owned()];
-        progress.dirs = match &created {
-            Ok(_) => made.clone(),
-            Err(e) => e.created.clone(),
-        };
-        let dirs = created?;
         let bind = req.model.bind();
         let model_pin = HostPin::model(&bind, MODEL_GUEST);
         let spec = InferenceSpec {
-            instance: req.instance.clone(),
+            session: sid.clone(),
             model: bind,
             image: image.clone(),
             // Refused at admission (TODO(#116)): no GPU before M3.
@@ -134,18 +127,18 @@ impl Launcher {
             cpus: req.cpus,
             memory: req.memory,
         };
-        let common = self.common_args(runtime, dirs.profiles().to_owned());
+        let common = self.common_args(runtime, req.paths.data_root().join("profiles"));
         let built = inference_build(&common, &spec)?;
         let prepared = Prepared {
             subject,
             level: req.level,
-            name: format!("sp-infer-{}", req.instance.as_str()),
+            name: format!("sp-infer-{}", sid.as_str()),
             launch_args: vec![("image", present.as_str().into())],
             image: present,
             built,
             recheck: Recheck::Pins(vec![model_pin]),
         };
-        Ok((prepared, Extra::Role { dirs: made }))
+        Ok((prepared, Extra::Role))
     }
 }
 

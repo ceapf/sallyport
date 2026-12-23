@@ -173,13 +173,45 @@ pub enum HarnessClaimError {
     Claimed(String),
 }
 
+/// Why an inference launch could not claim the model slot for its session.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InstanceClaimError {
+    /// The session is not live: an instance runs only for a live session.
+    #[error("session {0} is not live")]
+    NotLive(String),
+    /// The slot is held for this session's instance until that container is confirmed gone.
+    #[error("the one model slot is taken until container sp-infer-{0} is gone")]
+    Busy(String),
+}
+
+/// What one live session holds.
+#[derive(Debug)]
+struct Held {
+    claims: Vec<Claim>,
+    fds: u64,
+    /// Released while its instance still held the model slot: only the id is left, live until
+    /// the instance is freed. Nothing new launches into it.
+    released: bool,
+}
+
 #[derive(Debug, Default)]
 struct Live {
-    held: BTreeMap<String, (Vec<Claim>, u64)>,
+    held: BTreeMap<String, Held>,
     fds: u64,
     /// Live sessions with a harness launched or launching: its container name is taken, so a
     /// second launch is refused before it could create, or clean up, a container of that name.
     harnesses: BTreeSet<String>,
+    /// The session whose inference instance holds the one model slot, from its launch's
+    /// admission until its containers are confirmed gone.
+    instance: Option<String>,
+}
+
+impl Live {
+    /// Whether something may still launch into session `id`.
+    fn open(&self, id: &str) -> bool {
+        self.held.get(id).is_some_and(|h| !h.released)
+    }
 }
 
 impl Sessions {
@@ -220,18 +252,26 @@ impl Sessions {
         }
         admit_session(self.max_sessions, live.held.len())?;
         if let Some(c) = conflict(
-            live.held.iter().map(|(k, v)| (k.as_str(), v.0.as_slice())),
+            live.held
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.claims.as_slice())),
             &claims,
         ) {
             return Err(c.into());
         }
         admit(self.fd_budget, live.fds, fds)?;
         live.fds = live.fds.saturating_add(fds);
-        live.held.insert(id.to_owned(), (claims, fds));
+        let held = Held {
+            claims,
+            fds,
+            released: false,
+        };
+        live.held.insert(id.to_owned(), held);
         Ok(())
     }
 
-    /// Whether `id` holds claims.
+    /// Whether `id` is live: reserved and not released, or released with its instance still
+    /// holding the model slot. No orphan sweep takes a live id's container.
     #[must_use]
     pub fn is_live(&self, id: &str) -> bool {
         self.lock().held.contains_key(id)
@@ -244,7 +284,7 @@ impl Sessions {
     /// [`HarnessClaimError`] when `id` is not live or its harness is already claimed.
     pub(crate) fn claim_harness(&self, id: &str) -> Result<(), HarnessClaimError> {
         let mut live = self.lock();
-        if !live.held.contains_key(id) {
+        if !live.open(id) {
             return Err(HarnessClaimError::NotLive(id.to_owned()));
         }
         if !live.harnesses.insert(id.to_owned()) {
@@ -265,13 +305,54 @@ impl Sessions {
         self.lock().harnesses.remove(id);
     }
 
-    /// Forgets `id`, its harness claim with it, and frees its descriptors (teardown; only the
-    /// launcher releases, #17).
+    /// Claims the one model slot for live session `id`'s inference instance, atomically with the
+    /// liveness check, so a release cannot come between them.
+    ///
+    /// # Errors
+    /// [`InstanceClaimError`] when `id` is not live, or the slot is held (by any session).
+    pub(crate) fn claim_instance(&self, id: &str) -> Result<(), InstanceClaimError> {
+        let mut live = self.lock();
+        if !live.open(id) {
+            return Err(InstanceClaimError::NotLive(id.to_owned()));
+        }
+        if let Some(holder) = &live.instance {
+            return Err(InstanceClaimError::Busy(holder.clone()));
+        }
+        live.instance = Some(id.to_owned());
+        Ok(())
+    }
+
+    /// Frees the model slot if `id`'s instance holds it: its containers are confirmed gone, or
+    /// never existed. A session released meanwhile ends here.
+    pub(crate) fn free_instance(&self, id: &str) {
+        let mut live = self.lock();
+        if live.instance.as_deref() != Some(id) {
+            return;
+        }
+        live.instance = None;
+        if !live.open(id) {
+            live.held.remove(id);
+        }
+    }
+
+    /// Forgets `id`, its harness claim with it, and frees its folders and descriptors
+    /// (teardown; only the launcher releases, #17). While its instance holds the model slot
+    /// the id itself stays live, so no sweep takes that instance (RT-AG-08b);
+    /// [`Self::free_instance`] then ends it.
     pub(crate) fn release(&self, id: &str) {
         let mut live = self.lock();
         live.harnesses.remove(id);
-        if let Some((_, fds)) = live.held.remove(id) {
-            live.fds = live.fds.saturating_sub(fds);
+        let Some(held) = live.held.remove(id) else {
+            return;
+        };
+        live.fds = live.fds.saturating_sub(held.fds);
+        if live.instance.as_deref() == Some(id) {
+            let left = Held {
+                claims: Vec::new(),
+                fds: 0,
+                released: true,
+            };
+            live.held.insert(id.to_owned(), left);
         }
     }
 }
@@ -402,6 +483,92 @@ mod tests {
             s.claim_harness("a"),
             Err(HarnessClaimError::NotLive(_))
         ));
+    }
+
+    /// An instance claims only a live session, and there is one slot for all of them: a second
+    /// claim, by another session or the same one, is refused naming the container it waits
+    /// for, until the slot is freed; only its holder's id frees it.
+    #[test]
+    fn an_instance_claims_a_live_session_and_the_one_slot() {
+        let s = Sessions::new(BIG, MANY);
+        let not_live = s.claim_instance("a").unwrap_err();
+        assert_eq!(not_live, InstanceClaimError::NotLive("a".into()));
+        assert_eq!(not_live.to_string(), "session a is not live");
+        s.reserve("a", Vec::new(), 1).unwrap();
+        s.reserve("b", Vec::new(), 1).unwrap();
+        // The refused claim took nothing: the slot is free for a live session.
+        s.claim_instance("a").unwrap();
+        for id in ["b", "a"] {
+            let busy = s.claim_instance(id).unwrap_err();
+            assert_eq!(busy, InstanceClaimError::Busy("a".into()), "{id}");
+            assert_eq!(
+                busy.to_string(),
+                "the one model slot is taken until container sp-infer-a is gone"
+            );
+        }
+        s.free_instance("b");
+        assert!(s.claim_instance("b").is_err(), "b does not hold the slot");
+        s.free_instance("a");
+        assert!(s.is_live("a"), "freeing the slot does not end the session");
+        s.claim_instance("b").unwrap();
+    }
+
+    /// A session released while its instance's claim is held stays live, so no sweep takes the
+    /// instance, and the slot stays taken; its folders and descriptors are free and nothing
+    /// new launches into it. Freeing the instance ends it.
+    #[test]
+    fn a_released_session_stays_live_until_its_instance_is_freed() {
+        let s = Sessions::new(100, 2);
+        s.reserve("a", vec![c("/h/p", MountMode::Rw)], 60).unwrap();
+        s.claim_harness("a").unwrap();
+        s.claim_instance("a").unwrap();
+        s.release("a");
+        assert!(s.is_live("a"));
+        assert!(!s.has_harness("a"));
+        assert_eq!(
+            s.claim_harness("a"),
+            Err(HarnessClaimError::NotLive("a".into()))
+        );
+        assert_eq!(
+            s.reserve("a", vec![], 0),
+            Err(ReserveError::Duplicate("a".into()))
+        );
+        s.reserve("b", vec![c("/h/p", MountMode::Rw)], 100).unwrap();
+        assert_eq!(
+            s.claim_instance("b"),
+            Err(InstanceClaimError::Busy("a".into()))
+        );
+        assert!(
+            matches!(
+                s.reserve("c", vec![], 0),
+                Err(ReserveError::SessionLimit(_))
+            ),
+            "it still counts among the live sessions"
+        );
+        // Released again: no descriptor is freed twice.
+        s.release("a");
+        assert!(s.is_live("a"));
+        s.free_instance("a");
+        assert!(!s.is_live("a"));
+        assert!(matches!(
+            s.reserve("c", vec![], 1),
+            Err(ReserveError::FdBudget(_))
+        ));
+        s.claim_instance("b").unwrap();
+    }
+
+    /// A released session whose instance is gone takes no new one.
+    #[test]
+    fn a_released_session_claims_no_instance() {
+        let s = Sessions::new(BIG, MANY);
+        s.reserve("a", Vec::new(), 1).unwrap();
+        s.claim_instance("a").unwrap();
+        s.release("a");
+        s.free_instance("a");
+        assert_eq!(
+            s.claim_instance("a"),
+            Err(InstanceClaimError::NotLive("a".into()))
+        );
     }
 
     /// Path containment alone is a conflict, even with no identity to compare.

@@ -393,8 +393,7 @@ and the claims are held until `sallyd` exits.
    session has at most two lines, three with an inference instance (a container is listed as its
    probe until the probe is removed, before its real `create`); counting four of the longest length per live session (twice, as
    margin), 64 sessions list about 46 KiB, which leaves at least 16 KiB for lines no session
-   accounts for: inference instances and their probes, which are listed and swept but not
-   counted (#134), and leftovers of
+   accounts for: the one inference instance (one model slot) and its probe, and leftovers of
    killed predecessors or containers made outside the daemon under its label. Those can still
    push a listing past the cap (`THREAT_MODEL.md` §6). The relation is unit-tested in
    `sandbox::orphans`. The refusal names the recovery: `podman ps --all --filter
@@ -498,16 +497,20 @@ refusal audits the real role.
   compares it at `/run/sallyport` after `init`. `sp-h-<id>`, audited with the session.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim; the
   session layer stops the harness before the workspace (#133).
-- **CPU inference**: `gpu-unsupported` first (#116). An instance is not a session: its entries
-  carry `instance` in their args and no session. Its socket directory is a tmpfs inside its
-  container; its one host directory, `<data>/infer/<id>` (its seccomp profiles, which podman
-  reads at `create`), the launcher derives and creates fresh and 0700: an id in use is refused
-  before anything is created. Its stop or a failed launch removes it, and the next start's
-  stale-state step removes all of `<data>/infer/` beneath the data root's descriptor (one fixed
-  name; `sessions/` beside it is never touched). The profiles cannot live in a session's runtime
-  directory yet: an instance has no session until its id becomes its session's (#134), and
-  `sessions/<id>`, made fresh, is the workspace launch's claim on the id. The model comes only
-  from the library's hand-off (the one constructor of `VerifiedModel`): under the library's
+- **CPU inference**: `gpu-unsupported` first (#116). An instance belongs to a live session and has
+  its id, taken from the session's directories, never from a caller: `sp-infer-<id>`, its probe
+  `sp-probe-infer-<id>`, its entries audited with the session. The session's data directory and
+  `profiles/` must exist as private directories (`no-session`; never created): podman reads the
+  inference profile there at `create`. Its socket directory is a tmpfs inside its container, so
+  an instance makes no host directory. Then it claims the one **model slot**, refused
+  `no-session` unless the session is live and `model-busy` while any instance holds it, naming
+  the container it waits for (live check and claim under one lock, `Sessions::claim_instance`).
+  The slot is freed only once the instance's containers are confirmed gone, by its stop or a
+  failed launch's cleanup, not when its session stops. Until then the session's id stays live
+  even after its workspace has stopped (its folders and descriptors are free by then, nothing
+  new launches into it, and it still counts among the 64), so no orphan sweep takes the
+  instance. After `sandbox.cleanup_abandoned` the slot is held until `sallyd` exits. The model
+  comes only from the library's hand-off (the one constructor of `VerifiedModel`): under the library's
   lock `Library::begin_hand_off` reads the row, opens the blob once without following a link
   and takes the model's loan; `PendingHandOff::check` then runs off the lock, on that
   descriptor: type, owner,
@@ -520,15 +523,14 @@ refusal audits the real role.
   until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
   value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
-  `stop_role` audits `sandbox.stop {role, instance}` and removes the container and its
-  directory. The startup and periodic orphan sweeps take an inference container
-  (`sp-infer-<id>`) and its probe (`sp-probe-infer-<id>`) as they take a session's: when they
-  carry this installation's label and no live session has the id (six prefixes). The id is
-  still the caller's until it becomes its session's (#134).
+  `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the slot. The
+  startup and periodic orphan sweeps take an inference container and its probe as they take
+  the session's others: when they carry this installation's label and no live session has the
+  id (six prefixes).
 - The disk watchdog stays workspace-only. The cgroup event observer watches the workspace and
   an inference instance; a harness's events are not watched yet (#132). An instance's observer
-  audits `session.resource_limit {role: "inference", instance, resource, reason, count}` as the
-  workspace's does, and writes the engine's end, `infer.unload {role, instance, reason}`, once.
+  audits `session.resource_limit {role: "inference", resource, reason, count}` as the
+  workspace's does, and writes the engine's end, `infer.unload {role, reason}`, once.
   The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
   `malformed`, `connect` (the last three come with the engine's request deadline and reply
   checks, #447). A pidfd of the container's init, opened before the mount check and polled on
@@ -1262,8 +1264,7 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   session container `runtime.timeout` + 300 s after its `podman init`, and the next start's
   orphan sweep removes the workspace, harness and inference containers and probes still left
   (an inference container has no backstop yet, #134).
-  The start's stale-state step removes `sessions/` and `control.sock` in the runtime directory
-  and the instances' profiles (`infer/`) under the data directory.
+  The start's stale-state step removes `sessions/` and `control.sock` in the runtime directory.
 - `start-failed`.
 - `relay-lost`: the workspace container ended on its own. Its entry is the relay, so whatever
   ended it (the relay killed or failed, a listener lost, the kernel's OOM killer, conmon's
@@ -1378,7 +1379,8 @@ as a session (a harness launch's session was, but not the harness), so nothing l
 stop-failed and no disk watchdog watches its container. Its cleanup is
 retried in its own task, backed off and capped (ten tries): the launch's claims are released when
 the cleanup finishes. After `sandbox.cleanup_abandoned` a workspace launch's claims are held until
-`sallyd` exits, so no periodic sweep takes its container; a harness launch's claim goes when its
+`sallyd` exits, so no periodic sweep takes its container, and so is an inference launch's model
+slot; a harness launch's claim goes when its
 session stops, and the periodic sweep then takes its container. Shutdown does not wait for such
 a cleanup; while one has not confirmed its container gone (retrying or abandoned), `sallyd`
 exits non-zero naming it. Directories its cleanup could not remove stay: the next start's

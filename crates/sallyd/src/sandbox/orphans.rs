@@ -19,9 +19,9 @@
 //! instance's probe (`sp-probe-infer-`), so about 350 containers fit under the launcher's 64 KiB
 //! stdout cap; a longer listing is refused there (#173). The live sessions are bounded so their worst listing fits with room to spare
 //! ([`super::budget::MAX_LIVE_SESSIONS`], checked when a launch reserves its id; the relation
-//! is tested below). Inference instances and outside-made containers are not counted: they
-//! live in the headroom, which leaves a residual until an instance holds the one model slot
-//! (TODO(#134)). A line that does not parse fails the whole sweep, never
+//! is tested below). The one inference instance (it holds the one model slot) and its probe, and
+//! outside-made containers, are not counted: they live in the headroom. A line that does not
+//! parse fails the whole sweep, never
 //! skips silently. An orphan is removed by its full ID, never its name, which a new container
 //! could have taken since the listing.
 
@@ -35,10 +35,9 @@ use super::types::{INSTALLATION_LABEL, Installation};
 
 /// The name prefixes the sweep takes: a session's containers and their mount-link probes
 /// (RT-FS-02), workspace, harness and inference instance. A probe left by a killed launch
-/// carries its container's id, and an instance's id is meant to be its session's, so each is
-/// swept exactly when no live session has the id (the sweep, RT-AG-08b). TODO(#134): until an
-/// inference launch claims its session's id, an instance whose id no live session holds is
-/// swept even while it runs.
+/// carries its container's id, and an instance's id is its session's, which the model slot keeps
+/// live until the instance is confirmed gone, so each is swept exactly when no live session has
+/// the id (the sweep, RT-AG-08b).
 pub const ORPHAN_PREFIXES: [&str; 6] = [
     "sp-ws-",
     "sp-h-",
@@ -417,12 +416,12 @@ mod tests {
 
     /// Listing lines counted per live session: twice its two containers (a workspace and a
     /// harness, each a probe until the probe is removed before its real `create`), the factor of
-    /// two being margin. A model session has a third line, its instance's (188 bytes at most):
-    /// three lines fit in the four counted, but instances are not bounded yet (TODO(#134)).
+    /// two being margin. The one session holding the model slot has a third line, its
+    /// instance's (188 bytes at most), which fits in the four counted.
     const LINES_PER_SESSION: usize = 4;
 
-    /// Listing room no live session accounts for: inference instances and their probes, which
-    /// the sweep lists and sweeps but `Sessions` does not count (TODO(#134)), and leftovers of
+    /// Listing room no live session accounts for: the one inference instance and its probe
+    /// (one model slot, `Sessions::claim_instance`), and leftovers of
     /// killed predecessors or containers made outside this daemon under its label.
     const HEADROOM: usize = 16 * 1024;
 
@@ -450,7 +449,7 @@ mod tests {
     }
 
     /// The sweep knows every role's container and probe prefix, six in all: an inference
-    /// instance's id is meant to be its session's, so it goes with its session.
+    /// instance's id is its session's, so it goes with its session.
     #[test]
     fn the_session_prefixes_are_every_roles_container_and_probe() {
         use crate::sandbox::check::container_prefix;

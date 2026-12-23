@@ -47,17 +47,16 @@ impl Sweep {
 impl Launcher {
     /// Removes this installation's session containers and probes that no live session of this
     /// launcher owns (`sp-ws-`, `sp-h-`, `sp-infer-` and their `sp-probe-` forms, each
-    /// `<scope>[-…]`, labelled with this installation's id: [`crate::sandbox::orphans`]; an
-    /// inference launch does not yet hold its session's id live, TODO(#134)), so the overlap
-    /// rule starts from what is
-    /// really running. A container without that label (another daemon's, a test run's) is never
+    /// `<scope>[-…]`, labelled with this installation's id: [`crate::sandbox::orphans`]), so
+    /// the overlap rule starts from what is really running. A container without that label (another daemon's, a test run's) is never
     /// removed. `sallyd` (`daemon::serve`) calls it with an empty scope while it holds the
     /// single-instance lock (the `flock` on its runtime directory, `daemon::startup`) and before
     /// it binds `control.sock`, then periodically (`daemon::sweep`): a `podman
     /// create` a killed `sallyd` of this installation left running can make its container after
     /// the startup sweep. A launch reserves its id before it creates anything and keeps it until
-    /// its container is confirmed gone, and ids are never reused, so no sweep removes a launch in
-    /// progress. A container that a stop removes between the listing and the liveness check is
+    /// its container is confirmed gone (an instance holds its session's id live through the
+    /// model slot, even once the workspace has stopped), and ids are never reused, so no sweep
+    /// removes a launch in progress. A container that a stop removes between the listing and the liveness check is
     /// no longer listed by the second look, so it is neither audited nor removed (S7). Audits
     /// each removal before it.
     ///
@@ -253,7 +252,7 @@ impl Launcher {
     /// (the supervisor, a failed start's discard), and from [`Self::stop_unreceived`] after its
     /// own probe (RT-AUD-03).
     async fn audit_workspace_stop_failed(&self, r: &Running, attempts: u32, error: &LaunchError) {
-        let subject = Subject::Session(r.paths.id().clone());
+        let subject = Subject(r.paths.id().clone());
         self.audit_stop_failed(&subject, Role::Workspace, &r.name, attempts, error, r.level)
             .await;
     }
@@ -289,8 +288,8 @@ impl Launcher {
             p.container = None;
         }
         while let Some(d) = p.dirs.first() {
-            // Only what this role's launch can create (`sessions/<id>` under either root, or
-            // `infer/<id>` under the data root).
+            // Only what this role's launch can create (a workspace's `sessions/<id>` under
+            // either root).
             if !p.owned.contains(d) {
                 return Err(LaunchError::Internal(format!(
                     "refusing to remove {}",
@@ -314,7 +313,8 @@ impl Launcher {
     /// forms released. A last try with the probe or the container not confirmed gone writes an
     /// oplog error line and `sandbox.cleanup_abandoned` and releases the forms, but keeps the
     /// claim (a workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's:
-    /// its session's harness claim, until that session stops; RT-AG-08b): no overlapping launch
+    /// its session's harness claim, until that session stops; an instance's: the model slot and
+    /// its session's live id, until `sallyd` exits; RT-AG-08b): no overlapping launch
     /// starts while the container may still run. The next start's orphan sweep removes the
     /// container and probe of every role, never a session's directories ([`abandoned_line`]).
     /// Shutdown waits for none of this
@@ -328,11 +328,11 @@ impl Launcher {
         mut next: NextTry,
         first: LaunchError,
     ) {
-        let who = (held.subject.kind(), held.subject.id().as_str());
+        let id = held.subject.id().as_str();
         self.oplog.error(
             "sandbox",
             "a failed launch's cleanup is retried",
-            &[who, ("error", &first.to_string())],
+            &[("session", id), ("error", &first.to_string())],
         );
         let mut last = first;
         loop {
@@ -356,7 +356,7 @@ impl Launcher {
             if gone {
                 // No engine can hold the model any more.
                 p.lease = None;
-                self.cleanup_confirmed(held.role, who.1);
+                self.cleanup_confirmed(held.role, id);
             }
             next = tries.record(gone, result.is_ok());
             if let Err(e) = result {
@@ -382,7 +382,7 @@ impl Launcher {
                 "sandbox",
                 "a failed launch's directories not removed",
                 &[
-                    (subject.kind(), subject.id().as_str()),
+                    ("session", subject.id().as_str()),
                     ("error", &last.to_string()),
                 ],
             );
@@ -399,8 +399,9 @@ impl Launcher {
     /// gone: one oplog error line naming them, then `sandbox.cleanup_abandoned` (a refused
     /// append is the `unaudited` line), then the forms released. No unclaim: the claim stays (a
     /// workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's: its
-    /// session's harness claim, until that session stops; an instance has none; RT-AG-08b), and
-    /// the id stays among the unconfirmed containers.
+    /// session's harness claim, until that session stops; an instance's: the model slot and its
+    /// session's live id, until `sallyd` exits; RT-AG-08b), and the id stays among the
+    /// unconfirmed containers.
     async fn abandon(&self, held: &Held, p: &Progress, attempts: u32, last: &LaunchError) {
         let subject = &held.subject;
         let left = Made {
@@ -416,7 +417,7 @@ impl Launcher {
             "sandbox",
             abandoned_line(held.role),
             &[
-                (subject.kind(), subject.id().as_str()),
+                ("session", subject.id().as_str()),
                 ("containers", &names),
                 ("attempts", &attempts.to_string()),
                 ("error", &last.to_string()),
@@ -441,21 +442,20 @@ impl Launcher {
         self.forget(held).await;
     }
 
-    /// Stops and removes a harness or inference container, then the directories its launch
-    /// created (an instance's; a harness has none, its session's directories stay). Audits
-    /// `sandbox.stop` {role} first ({role, instance} for an instance, after its engine's end,
+    /// Stops and removes a harness or inference container; its session's directories stay.
+    /// Audits `sandbox.stop` {role} first (for an instance, after its engine's end,
     /// `infer.unload`, unless its observer wrote one: `stopped` for a running engine, else the
-    /// end the stop found, as the observer would name it), and frees the harness
-    /// claim once the container is gone. Both entries are attempted before the removal; a
-    /// failed one does not hold it back, and the retry writes it.
+    /// end the stop found, as the observer would name it), and frees the claim (the session's
+    /// harness, or the model slot) once the container is gone. Both entries are attempted
+    /// before the removal; a failed one does not hold it back, and the retry writes it.
     ///
     /// A retry with the returned handle does only what is left: the entry if it failed, the
-    /// container (by its id, never its name: a harness name is reused within a live session
+    /// container (by its id, never its name: a name is reused within a live session
     /// once the claim is free) and the claim only until they are confirmed gone and freed, once.
     ///
     /// # Errors
     /// [`RoleStopError`] carrying the handle back, when the container cannot be confirmed gone
-    /// (the claim is kept), the entry cannot be written, or its directories cannot be removed.
+    /// (the claim is kept) or an entry cannot be written.
     pub async fn stop_role(&self, mut r: RoleRunning) -> Result<(), Box<RoleStopError>> {
         // An instance's engine end first (`infer.unload`, unless one was written), attempted
         // before the container goes; a retry writes it only if it is still unwritten.
@@ -477,12 +477,13 @@ impl Launcher {
                 return Err(Box::new(RoleStopError { running: r, error }));
             }
             r.removed = true;
-            // The engine is gone: its model is no longer in use, even if removing the
-            // directories below fails and the handle comes back in a `RoleStopError`.
+            // The engine is gone: its model is no longer in use, even if an entry failed and
+            // the handle comes back in a `RoleStopError`.
             r.lease = None;
             match r.role {
                 Role::Harness => self.sessions.free_harness(r.subject.id().as_str()),
-                Role::Workspace | Role::Inference => {}
+                Role::Inference => self.sessions.free_instance(r.subject.id().as_str()),
+                Role::Workspace => {}
             }
             // A stop of a container nobody holds leaves the unconfirmed ones as soon as it is
             // gone; a caller's stop was never among them.
@@ -490,14 +491,7 @@ impl Launcher {
                 self.cleanup_confirmed(r.role, r.subject.id().as_str());
             }
         }
-        let mut cleaned = Ok(());
-        for d in &r.dirs {
-            if let Err(e) = self.unshare_rm(d).await {
-                cleaned = Err(e);
-                break;
-            }
-        }
-        match unloaded.and(audited).and(cleaned) {
+        match unloaded.and(audited) {
             Ok(()) => {
                 r.owner = Owner::Ended;
                 Ok(())
@@ -530,10 +524,10 @@ impl Launcher {
             if logs {
                 self.stop_attempt_failed(role, &e.running.name, tries, &e.error);
             }
-            // `stop_role` also fails with the container gone (the entry, the directories, or a
-            // container that went by itself): nothing runs any more, so no entry, and only a
-            // bounded number of retries remain, for what the retry still does (the claim, an
-            // instance's directories, which no sweep removes). Checked by id.
+            // `stop_role` also fails with the container gone (an entry, or a container that
+            // went by itself): nothing runs any more, so no `sandbox.stop_failed`, and only a
+            // bounded number of retries remain, for what the retry still does (an entry, the
+            // claim). Checked by id.
             let gone = e.running.removed
                 || self.presence(&e.running.container, logs).await == Presence::Absent;
             if gone {
