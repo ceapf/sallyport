@@ -561,10 +561,17 @@ fn a_failed_workspace_goes_beside_a_hung_instance(name: &str, asked: bool) {
         assert!(dir.join("hung").exists() && exists(&name), "control: hung");
         assert!(!first.is_finished(), "answered on one container alone");
         std::fs::remove_file(dir.join("hang")).unwrap();
-        assert_eq!(first.await.unwrap(), Some(StopOutcome::Stopped));
+        // Which answer the first request gets is a race here: both containers have had their
+        // round once the instance's ends, and the workspace's later one may not have ended yet
+        // although its container is gone (`rounds_tests.rs` holds the rule on a paused clock).
+        assert!(first.await.unwrap().is_some());
         if let Some(second) = second {
             assert_eq!(second.await.unwrap(), Some(StopOutcome::Stopped));
         }
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
         assert_ended_in_order(&x, "request");
         assert_eq!(count(&x, "sandbox.stop_failed"), 1, "{:#?}", x.events.all());
     });

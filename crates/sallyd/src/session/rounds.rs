@@ -6,7 +6,8 @@
 //! not hold the one model slot.
 //!
 //! One loop owns it all and is the channel's only reader. A round is kept by that loop and
-//! polled to its end: nothing cuts one, and none has a task of its own.
+//! polled to its end: nothing in this file cuts one, only the end of `sallyd` does, and none has
+//! a task of its own.
 //!
 //! What a round does is the caller's ([`Containers`]), so this file starts no container and its
 //! tests need none.
@@ -80,9 +81,6 @@ struct Asked<R> {
     reply: Option<R>,
     instance: u64,
     workspace: u64,
-    /// Once each container has had its round: the rounds each had begun by then. Those still
-    /// running are waited for too.
-    until: Option<(u64, u64)>,
 }
 
 /// When a stop request is answered `Failed`, and when it starts a round.
@@ -90,11 +88,10 @@ struct Asked<R> {
 /// A request is answered `Failed` only once each container is gone, or a round of it that began
 /// after the request has left it, or (the workspace) operations still run: never on one
 /// container's result alone. A shutdown takes that answer for the end of the attempts and
-/// `sallyd` then exits, so each container still there has had one full round since the request by
-/// then (none, for a workspace held by operations). A later round that one of them had begun
-/// meanwhile, after its own pause, is waited for as well; one begun during that last wait may be
-/// running at the answer, and a shutdown cuts it. Once both are gone no request is answered
-/// here: those are the caller's to answer `Stopped`.
+/// `sallyd` then exits, so the rule protects each container's first full round after the request
+/// (a workspace held by operations may have none, #96). A later one, begun after its container's
+/// own pause, does not delay the answer: it may still run then, and a shutdown cuts it. Once
+/// both are gone no request is answered here: those are the caller's to answer `Stopped`.
 struct Answers<R> {
     instance: Count,
     workspace: Count,
@@ -115,7 +112,6 @@ impl<R> Answers<R> {
             reply,
             instance: self.instance.begun,
             workspace: self.workspace.begun,
-            until: None,
         });
     }
 
@@ -155,14 +151,7 @@ impl<R> Answers<R> {
         // when the request came, one that began after it has.
         self.waiting
             .extract_if(.., |a| {
-                let had = (i.gone || i.failed > a.instance)
-                    && (w.gone || running || w.failed > a.workspace);
-                if had && a.until.is_none() {
-                    a.until = Some((i.begun, w.begun));
-                }
-                a.until.is_some_and(|(instance, workspace)| {
-                    (i.gone || i.failed >= instance) && (w.gone || w.failed >= workspace)
-                })
+                (i.gone || i.failed > a.instance) && (w.gone || running || w.failed > a.workspace)
             })
             .filter_map(|a| a.reply)
             .collect()
