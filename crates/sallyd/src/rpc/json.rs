@@ -2,10 +2,11 @@
 //! could show one value to a reader and another to the broker. This parse refuses an object
 //! that repeats a key, at any depth (Task 7).
 //!
-//! A peer that chooses how much it sends goes through [`read_within`], the one way in that takes
-//! [`Bounds`]: the size, the depth and the counts are checked on the raw bytes, so nothing is
-//! built of an input past any of them. The harness's chat body and an engine's reply both do.
-//! [`parse`] is for callers whose input is bounded before it gets here.
+//! [`read_within`] is the way in that takes [`Bounds`]: the size, the depth and the counts are
+//! checked on the raw bytes, so nothing is built of an input past any of them. The harness's chat
+//! body goes through it; an engine's reply will (TODO(#309)). [`parse`] is for callers that bound
+//! their input themselves; a frame of `agent.sock` is one, its size and depth bounded and its
+//! values not counted (TODO(#464)).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -37,7 +38,8 @@ fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
 pub struct Bounds {
     /// Bytes.
     pub bytes: usize,
-    /// Containers open at once.
+    /// Containers open at once. The parser has a limit of its own: more than 127 are
+    /// [`Refused::Malformed`] whatever this says.
     pub depth: usize,
     /// [`Counts::nodes`].
     pub nodes: usize,
@@ -62,13 +64,27 @@ pub enum Refused {
     Malformed,
 }
 
+/// A type that keeps this module's rules when it is read: it refuses a repeated key and bad UTF-8
+/// at any depth, in what it does not name too. [`read_within`] takes no other.
+///
+/// A derived `Deserialize` does not: what it does not name goes to serde's own skip, which
+/// accepts both, and `Value` or a map keeps the last of two equal keys. So a type gets this only
+/// with a visitor written by hand that refuses a repeat of every key and reads what it does not
+/// name as [`Skip`], and with tests for a repeated unnamed key, and for a repeat and bad UTF-8
+/// inside an unnamed member.
+pub trait StrictRead: DeserializeOwned {}
+
+impl StrictRead for Strict {}
+
+impl StrictRead for Skip {}
+
 /// Reads one `T` from `bytes` once their raw form is within `bounds`. `T` decides what is built:
-/// [`Strict`] everything, a type of a caller's own what it names, with [`Skip`] for the rest.
+/// [`Strict`] everything, [`Skip`] nothing.
 ///
 /// # Errors
 /// The first bound passed, or [`Refused::Malformed`]; the parser's own error, which may quote
 /// the peer's text, is left out.
-pub fn read_within<T: DeserializeOwned>(bytes: &[u8], bounds: Bounds) -> Result<T, Refused> {
+pub fn read_within<T: StrictRead>(bytes: &[u8], bounds: Bounds) -> Result<T, Refused> {
     if bytes.len() > bounds.bytes {
         return Err(Refused::TooLarge);
     }
@@ -126,7 +142,8 @@ pub fn count(bytes: &[u8]) -> Counts {
 }
 
 /// A value read under the strict rules and not built: a repeated key in it, at any depth, is
-/// refused as in [`Strict`]. It holds the keys of the objects still open, and nothing after.
+/// refused as in [`Strict`]. It holds the keys of the objects still open, and nothing after; the
+/// parser itself holds one string at a time, when that has an escape in it.
 // TODO(#309): the engine's reply reader is its caller.
 #[cfg_attr(not(test), expect(dead_code, reason = "no engine reply is read yet"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,6 +395,53 @@ mod tests {
         }
     }
 
+    /// A text past several bounds is refused by the first of size, depth and counts.
+    #[test]
+    fn the_first_bound_passed_gives_the_reason() {
+        let text = br#"[[[{"a":1},{"b":2}]]]"#;
+        let none = Bounds {
+            bytes: 0,
+            depth: 0,
+            nodes: 0,
+            objects: 0,
+        };
+        let sized = Bounds {
+            bytes: text.len(),
+            ..none
+        };
+        let deep = Bounds { depth: 4, ..sized };
+        for (bounds, why) in [
+            (none, Refused::TooLarge),
+            (sized, Refused::TooDeep),
+            (deep, Refused::TooMany),
+        ] {
+            assert_eq!(both(text, bounds), Err(why), "{bounds:?}");
+        }
+    }
+
+    /// The parser's own limit on open containers holds under a wider bound.
+    #[test]
+    fn a_wider_depth_than_the_parsers_is_malformed_past_it() {
+        let nested = |n: usize| ["[".repeat(n), "]".repeat(n)].concat();
+        let wide = Bounds {
+            nodes: 1000,
+            depth: 500,
+            ..WIDE
+        };
+        assert!(both(nested(127).as_bytes(), wide).is_ok());
+        assert_eq!(both(nested(128).as_bytes(), wide), Err(Refused::Malformed));
+    }
+
+    /// An escaped backslash does not escape the quote after it: what follows the string counts.
+    #[test]
+    fn a_string_that_ends_in_a_backslash_ends() {
+        let counts = Counts {
+            nodes: 4,
+            objects: 1,
+        };
+        assert_eq!(count(br#"["\\",[{}]]"#), counts);
+    }
+
     /// Brackets, braces and commas inside strings, past an escaped quote too, count for nothing.
     #[test]
     fn a_strings_contents_are_not_counted() {
@@ -398,6 +462,8 @@ mod tests {
         let every =
             r#"{"a":[1,-2,3.5,"s","\n",true,false,null,{"b":{}}],"c":18446744073709551615}"#;
         assert!(both(every.as_bytes(), WIDE).is_ok());
+        // Integers past 64 bits, each way, are read as floats.
+        assert!(both(b"[18446744073709551616,-9223372036854775809]", WIDE).is_ok());
         let escaped = [&br#"{"a":1,""#[..], b"\\", br#"u0061":2}"#].concat();
         for bad in [
             &br#"{"a":1,"a":2}"#[..],

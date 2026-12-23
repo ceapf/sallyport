@@ -25,10 +25,10 @@ pub use crate::rpc::json::{Counts, count};
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
 /// Deepest nesting accepted (tool parameter schemas nest).
 pub const MAX_DEPTH: usize = 64;
-/// Nodes per body at most, counted on the raw bytes before the parse ([`json::count`]): about one per
+/// Nodes per body at most, counted on the raw bytes before the parse ([`count`]): about one per
 /// value, each a 32-byte `Value` in the tree the parse builds.
 pub const MAX_NODES: usize = 65_536;
-/// Objects per body at most, counted on the raw bytes before the parse ([`json::count`]). An object
+/// Objects per body at most, counted on the raw bytes before the parse ([`count`]). An object
 /// costs far more than its node (a map of its own: about 640 bytes for one key), so with
 /// [`MAX_NODES`] this keeps the tree within 5 × [`MAX_BODY`] whatever the shape (measured at
 /// most about 17 MiB: `tests/llm_body_peak.rs`).
