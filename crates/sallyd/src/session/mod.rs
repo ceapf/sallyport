@@ -7,9 +7,11 @@ pub mod lookup;
 pub mod secrets;
 pub mod types;
 
+mod instance;
 mod registry;
 mod supervise;
 
+pub use instance::{AttachError, AttachRefusal};
 pub use registry::{
     AGENT_SOCK, Registry, RegistryParts, SessionInfo, SessionState, StartError, StopOutcome,
 };

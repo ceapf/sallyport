@@ -36,7 +36,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::accepted;
 use super::exit::Exit;
-use super::supervise::{Request, Rounds, Supervised};
+use super::instance::Message;
+use super::supervise::{Rounds, Stopping, Supervised};
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
 use crate::approvals::policy::Policy;
@@ -60,7 +61,7 @@ use crate::tools::{self, FetchParts, Parts, Tools};
 
 /// The session's tool socket in its harness socket directory.
 pub const AGENT_SOCK: &str = "agent.sock";
-/// Stop requests queued per session.
+/// Messages (stop requests, an instance's attach) queued per session.
 const REQUESTS: usize = 16;
 /// The oplog component.
 pub(super) const LOG: &str = "session";
@@ -192,7 +193,7 @@ pub(super) struct Live {
     driver: Option<Arc<Driver>>,
     /// Its line mode; `None` for a workspace whose session never started.
     line: Option<Arc<Line<PodmanExec>>>,
-    requests: mpsc::Sender<Request>,
+    requests: mpsc::Sender<Message>,
 }
 
 /// A stop request on its way: the session id and where its answer comes.
@@ -454,7 +455,7 @@ impl Registry {
         if let Some(e) = failed {
             let (reply, done) = oneshot::channel();
             if tx
-                .send((StopReason::StartFailed, Some(reply)))
+                .send(Message::Stop((StopReason::StartFailed, Some(reply))))
                 .await
                 .is_ok()
             {
@@ -563,32 +564,35 @@ impl Registry {
         self.p.crash.spawn("session", async move {
             // Its first round has just failed (and written its entry unless the container is
             // gone): the next one comes at a request or after the first pause.
-            this.retry_stop(
+            this.retry_stop(Stopping {
                 sid,
-                r,
-                Vec::new(),
-                rx,
-                StopReason::StartFailed,
-                None,
-                Rounds {
+                running: r,
+                instance: None,
+                replies: Vec::new(),
+                requests: rx,
+                reason: StopReason::StartFailed,
+                crashes: None,
+                rounds: Rounds {
                     failed: 1,
                     reported,
                 },
-            )
+            })
             .await;
         });
+    }
+
+    /// The channel of session `id`'s supervisor.
+    pub(super) fn requests(&self, id: &str) -> Option<mpsc::Sender<Message>> {
+        self.live().get(id).map(|l| l.requests.clone())
     }
 
     /// Sends a stop request to session `id`. `Err`: the outcome is already known (`None`: no
     /// such session).
     async fn ask(&self, id: &str, reason: StopReason) -> Result<Asked, Option<StopOutcome>> {
-        let requests = self
-            .live()
-            .get(id)
-            .map(|l| l.requests.clone())
-            .ok_or(None)?;
+        let requests = self.requests(id).ok_or(None)?;
         let (reply, done) = oneshot::channel();
-        if requests.send((reason, Some(reply))).await.is_err() {
+        let stop = Message::Stop((reason, Some(reply)));
+        if requests.send(stop).await.is_err() {
             return Err(Some(self.supervisor_gone(id)));
         }
         Ok(Asked {
