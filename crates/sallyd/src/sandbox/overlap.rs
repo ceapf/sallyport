@@ -26,6 +26,7 @@ use sally_core::manifest::{MountMode, ValidatedManifest};
 use super::budget::{
     FdRefusal, MAX_LIVE_SESSIONS, SessionLimit, admit, admit_session, session_budget,
 };
+use super::types::Role;
 
 /// Bound on the ancestor walk (the kernel's path depth is far below it).
 const MAX_ANCESTORS: usize = 4096;
@@ -180,8 +181,9 @@ pub enum InstanceClaimError {
     /// The session is not live: an instance runs only for a live session.
     #[error("session {0} is not live")]
     NotLive(String),
-    /// The slot is held for this session's instance until that container is confirmed gone.
-    #[error("the one model slot is taken until container sp-infer-{0} is gone")]
+    /// This session's instance holds the slot: until its containers are confirmed gone, or
+    /// until `sallyd` exits when a failed launch's cleanup gave up on them.
+    #[error("the one model slot is held by session {0}'s instance (container sp-infer-{0})")]
     Busy(String),
 }
 
@@ -271,10 +273,19 @@ impl Sessions {
     }
 
     /// Whether `id` is live: reserved and not released, or released with its instance still
-    /// holding the model slot. No orphan sweep takes a live id's container.
+    /// holding the model slot.
     #[must_use]
     pub fn is_live(&self, id: &str) -> bool {
         self.lock().held.contains_key(id)
+    }
+
+    /// Whether `id` still owns a container (or probe) of `role`, so no orphan sweep takes it:
+    /// every role's while the session is open; once it is released, only its instance's, while
+    /// that holds the model slot.
+    #[must_use]
+    pub(crate) fn owns(&self, role: Role, id: &str) -> bool {
+        let live = self.lock();
+        live.open(id) || (role == Role::Inference && live.held.contains_key(id))
     }
 
     /// Claims the harness of live session `id`, atomically with the liveness check, so a release
@@ -337,8 +348,8 @@ impl Sessions {
 
     /// Forgets `id`, its harness claim with it, and frees its folders and descriptors
     /// (teardown; only the launcher releases, #17). While its instance holds the model slot
-    /// the id itself stays live, so no sweep takes that instance (RT-AG-08b);
-    /// [`Self::free_instance`] then ends it.
+    /// the id itself stays live for that instance alone, so no sweep takes it (RT-AG-08b,
+    /// [`Self::owns`]); [`Self::free_instance`] then ends it.
     pub(crate) fn release(&self, id: &str) {
         let mut live = self.lock();
         live.harnesses.remove(id);
@@ -503,7 +514,7 @@ mod tests {
             assert_eq!(busy, InstanceClaimError::Busy("a".into()), "{id}");
             assert_eq!(
                 busy.to_string(),
-                "the one model slot is taken until container sp-infer-a is gone"
+                "the one model slot is held by session a's instance (container sp-infer-a)"
             );
         }
         s.free_instance("b");
@@ -555,6 +566,25 @@ mod tests {
             Err(ReserveError::FdBudget(_))
         ));
         s.claim_instance("b").unwrap();
+    }
+
+    /// An open session owns every role's containers; released with its instance held, only the
+    /// instance's; with the instance freed, or never known, none.
+    #[test]
+    fn a_released_session_owns_only_its_instance() {
+        const ROLES: [Role; 3] = [Role::Workspace, Role::Harness, Role::Inference];
+        let s = Sessions::new(BIG, MANY);
+        let owned = |id: &str| ROLES.map(|r| s.owns(r, id));
+        assert_eq!(owned("a"), [false; 3]);
+        s.reserve("a", Vec::new(), 1).unwrap();
+        assert_eq!(owned("a"), [true; 3]);
+        s.claim_harness("a").unwrap();
+        s.claim_instance("a").unwrap();
+        assert_eq!(owned("a"), [true; 3]);
+        s.release("a");
+        assert_eq!(owned("a"), [false, false, true]);
+        s.free_instance("a");
+        assert_eq!(owned("a"), [false; 3]);
     }
 
     /// A released session whose instance is gone takes no new one.

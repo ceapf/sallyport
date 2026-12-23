@@ -394,6 +394,19 @@ mod tests {
         assert!(msg(root_dir(&r)).contains("not writable by group or others"));
     }
 
+    /// A symlinked root is refused, whatever it names, and so is a data root opened for its
+    /// `sessions/`. Control: the directory it names passes.
+    #[test]
+    fn a_symlinked_root_is_refused() {
+        let s = Scratch::new("root-link");
+        let (real, link) = (s.0.join("real"), s.0.join("link"));
+        root_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(msg(root_dir(&link)).contains("must be a directory"));
+        assert!(open_sessions(&link).is_err());
+        assert!(!real.join("sessions").exists(), "nothing made through it");
+    }
+
     /// The daemon's one `sessions/` fd, made 0700 if missing and the same
     /// directory sessions are created in.
     #[test]

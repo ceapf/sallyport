@@ -585,7 +585,8 @@ pub(crate) fn cleaned_entry(
 /// The oplog line of a failed launch's abandoned cleanup. It promises the next start's orphan
 /// sweep for every role's container and probe.
 /// An abandoned launch keeps every directory it made: no sweep removes a session's, so the line
-/// says so (a harness or inference launch makes none).
+/// says so (a harness or inference launch makes none). One line for all, matched on the role so
+/// that a new one is decided here.
 #[must_use]
 pub(crate) const fn abandoned_line(role: Role) -> &'static str {
     match role {
@@ -1019,7 +1020,7 @@ mod tests {
         }
         [container_prefix(role), probe_prefix(role)]
             .iter()
-            .all(|p| ORPHAN_PREFIXES.contains(p))
+            .all(|p| ORPHAN_PREFIXES.contains(&(*p, role)))
     }
 
     /// The abandon line promises the next start's sweep only for a role whose container and

@@ -10,7 +10,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use sallyd::sandbox::{ImageRef, LaunchError};
+use sallyd::sandbox::{ImageRef, InstanceClaimError, LaunchError};
 
 mod common;
 use common::container::*;
@@ -33,6 +33,7 @@ fn absent_image() -> ImageRef {
 /// re-check), of the real container: the mount-link probe's calls (`sp-probe-` in the argv),
 /// which run first, never swap. Armed with `rm`, it fails every `rm` until disarmed instead;
 /// while `<at>/rmfail` exists it fails every `rm` of the real container too, armed or not.
+/// While `<at>/existsfail` exists, every other `container exists` fails, the first one too.
 /// The verb is the first word after the global `--flag value` pairs.
 fn logging_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
@@ -52,6 +53,9 @@ fn logging_podman(at: &Path, real: &Path) -> PathBuf {
              if [ \"$v\" = init ] && [ \"$when\" = init ]; then swap; fi\n\
              if [ \"$v\" = rm ] && {{ [ \"$when\" = rm ] || [ -n \"$rmfail\" ]; }}; then \
              exit 125; fi\n\
+             if [ \"$v\" = container ] && [ -e '{at}/existsfail' ]; then\n\
+             if [ -e '{at}/asked' ]; then rm -f '{at}/asked'; \
+             else : >'{at}/asked'; exit 125; fi; fi\n\
              '{real}' \"$@\"\nrc=$?\n\
              if [ $rc -eq 0 ] && [ \"$v\" = create ] && [ \"$when\" = create ]; then swap; fi\n\
              exit $rc\n"
@@ -333,6 +337,12 @@ async fn slot_probe(x: &Lx, tag: &str) -> LaunchError {
     x.launcher.launch_inference(req).await.unwrap_err()
 }
 
+/// Whether an inference launch was refused because the model slot is held (not `no-session`,
+/// the claim's other refusal).
+fn is_busy(e: &LaunchError) -> bool {
+    matches!(e, LaunchError::Instance(InstanceClaimError::Busy(_)))
+}
+
 /// A stop whose entry was written but whose removal failed hands the handle back
 /// with the container and the claim kept; the retry removes it without a second
 /// `sandbox.stop`.
@@ -497,8 +507,8 @@ fn stopping_the_harness_keeps_the_session_and_frees_its_claim() {
 }
 
 /// GPU inference is refused first, before its session is looked at; then an instance outside a
-/// live session is refused `no-session`: with no directories, and with a stopped session's
-/// still there. Each is audited with the session, and runs no podman command.
+/// live session is refused `no-session`: with no directories, and with a session's directories
+/// there that never went live. Each is audited with the session, and runs no podman command.
 #[test]
 fn an_instance_is_refused_for_a_gpu_first_then_outside_a_live_session() {
     let (dir, _cleanup) = scratch("i-none");
@@ -531,9 +541,12 @@ fn an_instance_is_refused_for_a_gpu_first_then_outside_a_live_session() {
         // Its directories alone do not make a session live.
         let paths = x.paths("i-none");
         let _dirs = sallyd::sandbox::SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        let stopped = x.inference(x.model(), "i-none");
-        let e = x.launcher.launch_inference(stopped).await.unwrap_err();
-        assert!(matches!(e, LaunchError::Instance(_)), "{e:?}");
+        let never_live = x.inference(x.model(), "i-none");
+        let e = x.launcher.launch_inference(never_live).await.unwrap_err();
+        assert!(
+            matches!(e, LaunchError::Instance(InstanceClaimError::NotLive(_))),
+            "{e:?}"
+        );
         refused(&e, "no-session");
     });
 }
@@ -627,6 +640,128 @@ fn rt_ag_08b_the_model_slot_is_held_until_its_instance_is_confirmed_gone() {
         x.launcher.stop_role(b).await.unwrap();
         x.stop(ws_b).await;
     });
+}
+
+/// RT-AG-08b, the sweep beside a released session: A's workspace stopped while its instance
+/// could not be removed, so A's id is kept for the instance alone. A harness container and a
+/// harness probe of that id, made out of band under this installation's label (as an abandoned
+/// harness launch leaves them), are removed by the next periodic sweep, and the instance stays.
+/// Control: in-test, the same sweep before A's workspace stops takes neither.
+#[test]
+fn rt_ag_08b_a_released_sessions_harness_is_swept_while_its_instance_is_held() {
+    let (dir, _cleanup) = scratch("released");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        let ws = x.launch(&x.f.load(""), "released").await.unwrap();
+        let i = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "released"))
+            .await
+            .unwrap();
+        let name = i.name().to_owned();
+        let left = ["sp-h-", "sp-probe-h-"].map(|p| format!("{p}{}", i.id()));
+        for l in &left {
+            create_out_of_band(l, Some(x.installation.as_str()));
+        }
+        let sweep = || {
+            x.launcher
+                .remove_orphans(&x.scope, sallyd::sandbox::Sweep::Periodic)
+        };
+        let swept = sweep().await.unwrap();
+        assert!(swept.is_empty(), "control: a live session's: {swept:?}");
+
+        std::fs::write(dir.join("when"), "rm").unwrap();
+        let held = x.launcher.stop_role(i).await.unwrap_err();
+        std::fs::remove_file(dir.join("when")).unwrap();
+        x.stop(ws).await;
+        let mut swept = sweep().await.unwrap();
+        swept.sort();
+        assert_eq!(swept, left, "the harness's, and not the instance");
+        assert!(left.iter().all(|l| !exists(l)));
+        assert!(exists(&name), "no sweep takes the instance");
+        x.launcher.stop_role(held.running).await.unwrap();
+        assert!(!exists(&name));
+    });
+}
+
+/// The model slot of a dropped instance's stop (RT-AG-08b): the removal works, but podman fails
+/// each time the stop asks whether the container is gone, and only the stop's own probe after
+/// it is answered (absent). The container is confirmed gone all the same, so the slot is freed
+/// and nothing is left unconfirmed. Control: before the drop the slot is held.
+#[test]
+fn a_dropped_instance_found_gone_only_by_the_probe_frees_the_model_slot() {
+    use std::time::{Duration, Instant};
+    let short = sallyd::sandbox::CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+    let (dir, _cleanup) = scratch("probe-gone");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| logging_podman(&dir, real), short);
+        x.live_session("i-gone");
+        x.live_session("i-next");
+        let i = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "i-gone"))
+            .await
+            .unwrap();
+        let name = i.name().to_owned();
+        let busy = slot_probe(&x, "i-next").await;
+        assert!(is_busy(&busy), "control: {busy:?}");
+        std::fs::write(dir.join("existsfail"), b"").unwrap();
+        drop(i);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match slot_probe(&x, "i-next").await {
+                LaunchError::ImageMissing(_) => break,
+                e if is_busy(&e) => {
+                    assert!(Instant::now() < deadline, "the slot was never freed");
+                }
+                other => panic!("{other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        std::fs::remove_file(dir.join("existsfail")).unwrap();
+        assert!(!exists(&name));
+        let left = x.launcher.unconfirmed_containers();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(
+            !x.events.list().iter().any(|e| e == "sandbox.stop_failed"),
+            "the container was never seen left"
+        );
+    });
+}
+
+/// The same for a dropped workspace's stop (RT-AG-08b): found gone only by the stop's own
+/// probe, it still releases its session once the stop gives up on the rest, so the folder it
+/// held `rw` launches again. Control: before the drop the same folder is refused `overlap`.
+#[test]
+fn a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folders() {
+    use std::time::{Duration, Instant};
+    let short = sallyd::sandbox::CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+    let (dir, _cleanup) = scratch("ws-probe-gone");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| logging_podman(&dir, real), short);
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let ws = x.launch(&v, "w-gone").await.unwrap();
+        let name = ws.name().to_owned();
+        let e = x.launch(&v, "w-next").await.unwrap_err();
+        assert!(matches!(e, LaunchError::Overlap(_)), "control: {e:?}");
+        std::fs::write(dir.join("existsfail"), b"").unwrap();
+        drop(ws);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !x.launcher.unconfirmed_containers().is_empty() || x.sessions.is_live(&id_of(&name)) {
+            assert!(Instant::now() < deadline, "the session was never released");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        std::fs::remove_file(dir.join("existsfail")).unwrap();
+        assert!(!exists(&name));
+        let next = x.launch(&v, "w-again").await.unwrap();
+        x.stop(next).await;
+    });
+}
+
+/// The session id a workspace container's name carries.
+fn id_of(name: &str) -> String {
+    name.strip_prefix("sp-ws-").unwrap().to_owned()
 }
 
 /// A load is `infer.load` naming what the hand-off checked, written before `sandbox.launch`;
@@ -744,7 +879,7 @@ fn a_failed_launch_keeps_its_model_in_use_until_its_container_is_gone() {
         let name = x.instance_name("i-failed");
         assert!(exists(&name), "the container is left: {e:?}");
         let busy = slot_probe(&x, "i-next").await;
-        assert!(matches!(busy, LaunchError::Instance(_)), "{busy:?}");
+        assert!(is_busy(&busy), "{busy:?}");
         let refused = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
         assert!(matches!(refused, LibraryError::InUse(_)), "{refused:?}");
         std::fs::remove_file(dir.join("rmfail")).unwrap();
@@ -770,7 +905,7 @@ fn a_failed_launch_keeps_its_model_in_use_until_its_container_is_gone() {
         loop {
             match slot_probe(&x, "i-next").await {
                 LaunchError::ImageMissing(_) => break,
-                LaunchError::Instance(_) => assert!(
+                e if is_busy(&e) => assert!(
                     std::time::Instant::now() < deadline,
                     "the slot was never freed"
                 ),
@@ -815,7 +950,7 @@ fn an_abandoned_cleanup_keeps_its_model_in_use() {
         }
         assert!(exists(&x.instance_name("i-abandoned")));
         let busy = slot_probe(&x, "i-next").await;
-        assert!(matches!(busy, LaunchError::Instance(_)), "{busy:?}");
+        assert!(is_busy(&busy), "{busy:?}");
         let refused = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
         assert!(matches!(refused, LibraryError::InUse(_)), "{refused:?}");
         std::fs::remove_file(dir.join("rmfail")).unwrap();

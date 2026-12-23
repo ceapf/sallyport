@@ -1,15 +1,16 @@
 //! The CPU inference launch (#123): GPU inference is refused first (TODO(#116), M3). An
 //! instance belongs to a live session and carries that session's id: `sp-infer-<id>`, its
 //! mount-link probe `sp-probe-infer-<id>`, and entries that name the session with role
-//! `inference`. The id comes from the session's directories, never from a caller's choice of
-//! name.
+//! `inference`. The request carries the session's directories and no id of its own: the id is
+//! theirs, and the launch is refused unless a session with it is live. TODO(#134): a session's
+//! stop does not end its instance; only the instance's handle does.
 //!
 //! There is one model slot (`Sessions::claim_instance`). The launch claims it at admission,
 //! atomically with its session's liveness, and it is freed only once the instance's containers
 //! are confirmed gone: by the stop, or by a failed launch's cleanup. A cleanup that gives up
 //! keeps it until `sallyd` exits. Meanwhile every other inference launch is refused
-//! `model-busy`, naming the container it waits for, and the session's id stays live even if its
-//! workspace stops first, so no orphan sweep takes the instance.
+//! `model-busy`, naming the container it waits for, and the session's id stays live for the
+//! instance alone if its workspace stops first, so no orphan sweep takes the instance.
 //!
 //! An instance makes no host directory. Its seccomp profile is in its session's `profiles/`,
 //! which the workspace launch wrote for every role, and its socket directory is a tmpfs inside

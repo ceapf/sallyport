@@ -486,10 +486,10 @@ impl Launcher {
     /// cleanup goes on in its own task on the daemon's crash reporter, backed off and capped
     /// (`finish_failed`): its claim stays held while a container may exist (a workspace's
     /// session stays live; a harness keeps its session's harness claim, an instance the model
-    /// slot; ARCHITECTURE §3.5, RT-AG-08b). Its id is among [`Launcher::unconfirmed_containers`] from before the first
-    /// try until its probe and container are confirmed gone. `guard` stays armed until
-    /// `sandbox.refuse` has returned: a task that ends before that point hands the cleanup, from
-    /// its start, to a task of its own. That task's own refusal then follows this one's, so a
+    /// slot; ARCHITECTURE §3.5, RT-AG-08b). Its id is among
+    /// [`Launcher::unconfirmed_containers`] from before the first try until its probe and
+    /// container are confirmed gone. `guard` stays armed until `sandbox.refuse` has returned: a
+    /// task that ends before that point hands the cleanup, from its start, to a task of its own. That task's own refusal then follows this one's, so a
     /// launch lost there has two, the second `launch-lost` (the only entry that says it was
     /// lost; the cleanup run again frees nothing twice).
     ///
