@@ -31,7 +31,11 @@ expect 0 "sign-off only" "$(printf 'fix: x\n\nSigned-off-by: Planted <planted@ex
 expect 0 "prose mentioning authors" "$(printf 'docs: credit co-authors in the README')"
 expect 1 "co-author" "$(printf 'fix: x\n\n%s: Bot <bot@example.invalid>' "$co")"
 expect 1 "co-author lowercase" "$(printf 'fix: x\n\n%s: Bot <b@example.invalid>' "${co,,}")"
-expect 1 "session" "$(printf 'fix: x\n\nClaude''-Session: abc')"
+# Any "<word>-session" trailer, whatever tool writes it.
+expect 1 "session" "$(printf 'fix: x\n\nTool''-Session: abc')"
+expect 1 "session lowercase" "$(printf 'fix: x\n\nhelper''-session: abc')"
+expect 1 "session after a longer name" "$(printf 'fix: x\n\nSome-Tool2''-Session: abc')"
+expect 0 "prose mentioning a session" "$(printf 'docs: x\n\nThe log names a closed-session: line.')"
 expect 1 "tool footer" "$(printf 'fix: x\n\nGenerated'' with some tool')"
 expect 1 "tool footer after an emoji" "$(printf 'fix: x\n\n\xf0\x9f\xa4\x96 Generated'' with some tool')"
 expect 1 "tool footer after an emoji, no space" "$(printf 'fix: x\n\n\xf0\x9f\xa4\x96generated'' with x')"

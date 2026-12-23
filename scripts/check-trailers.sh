@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # scripts/check-trailers.sh <base> <head> — fails if any commit in <base>..<head> has a co-author
-# or tool line in its message. Commits carry Signed-off-by only (CLAUDE.md, Conventions).
+# or tool line in its message. Commits carry Signed-off-by only (CONTRIBUTING.md, Conventions). A
+# tool line is any "<word>-session" trailer, on any line of the message, or a "Generated with"
+# footer.
 # Runs in CI (doctor-syntax job) on every pull request; tested by tests/scripts/check_trailers_test.sh.
 set -euo pipefail
 
@@ -8,7 +10,7 @@ base="${1:?usage: check-trailers.sh <base> <head>}"
 head="${2:?usage: check-trailers.sh <base> <head>}"
 # The footer form only: a line that starts with "Generated with", after an optional emoji
 # (non-ASCII bytes under LC_ALL=C). Prose that mentions the phrase mid-line passes.
-re='^[[:space:]]*(co-authored-by|claude-session)[[:space:]]*:|^[[:space:]]*([^[:print:][:space:]]+[[:space:]]*)?generated with'
+re='^[[:space:]]*(co-authored-by|[[:alnum:]_-]+-session)[[:space:]]*:|^[[:space:]]*([^[:print:][:space:]]+[[:space:]]*)?generated with'
 export LC_ALL=C
 
 # A plain assignment, so an unknown or unfetched SHA fails here (set -e) instead of passing empty.
