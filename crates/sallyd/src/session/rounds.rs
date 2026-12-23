@@ -90,9 +90,11 @@ struct Asked<R> {
 /// A request is answered `Failed` only once each container is gone, or a round of it that began
 /// after the request has left it, or (the workspace) operations still run: never on one
 /// container's result alone. A shutdown takes that answer for the end of the attempts and
-/// `sallyd` then exits, so each container has had one full round since the request by then. A
-/// later round that one of them had begun meanwhile, after its own pause, is waited for as well;
-/// one begun during that last wait may be running at the answer, and a shutdown cuts it. Once both are gone no request is answered here: those are the caller's to answer `Stopped`.
+/// `sallyd` then exits, so each container still there has had one full round since the request by
+/// then (none, for a workspace held by operations). A later round that one of them had begun
+/// meanwhile, after its own pause, is waited for as well; one begun during that last wait may be
+/// running at the answer, and a shutdown cuts it. Once both are gone no request is answered
+/// here: those are the caller's to answer `Stopped`.
 struct Answers<R> {
     instance: Count,
     workspace: Count,

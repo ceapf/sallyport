@@ -235,7 +235,7 @@ fn rt_aud_03_a_requested_stop_ends_the_engine_then_the_session_then_its_containe
     });
 }
 
-/// RT-AUD-03: nothing of the workspace's stop begins before the try at the instance's
+/// RT-AUD-03: the workspace's `sandbox.stop` is not attempted before the try at the instance's
 /// `sandbox.stop` has ended, although neither removal waits for the other. With that append held,
 /// no second `sandbox.stop` is attempted.
 #[test]
@@ -247,7 +247,8 @@ fn rt_aud_03_the_workspaces_stop_waits_for_the_try_at_the_instances_entry() {
         let held = x.events.held(&["sandbox.stop"]);
         let stopping = asking(&reg, &s);
         x.events.until_parked("sandbox.stop", 1).await;
-        // Long enough for a workspace's stop begun beside it to reach its own entry.
+        // Long enough for a workspace's stop begun beside it to reach its own entry, past the
+        // watchdog's last reading (by hand: without the try both appends are held at once).
         let second = tokio::time::timeout(
             Duration::from_secs(3),
             x.events.until_parked("sandbox.stop", 2),
