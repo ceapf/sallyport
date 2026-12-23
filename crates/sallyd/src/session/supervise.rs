@@ -50,7 +50,7 @@
 //! gone; a stop request meanwhile retries at once (RT-AUD-03). An instance is retried so also
 //! while an operation still runs. A stop is answered `Failed` only when each container is gone or
 //! has had a full round since the request (or, the workspace, waits for an operation): a shutdown
-//! takes that answer for the end of the attempts (`rounds.rs` says which later round it cuts).
+//! takes that answer for the end of the attempts, and cuts a later round that runs by then.
 
 use std::time::Duration;
 

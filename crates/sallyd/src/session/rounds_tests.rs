@@ -179,23 +179,25 @@ async fn the_first_rounds_need_no_request() {
     assert_eq!(c.seen(), [("i", 0), ("w", 0), ("i gone", 1), ("w gone", 1)]);
 }
 
-/// A later round that one container runs when the other's first has ended is waited for: if it
-/// removes the last container, the stop has not failed. One begun during that wait is not.
+/// The answer waits for one full round of each container and not for a later one, begun after
+/// its own pause; that one goes on to its end all the same.
 #[tokio::test(start_paused = true)]
-async fn the_answer_waits_for_a_later_round_that_runs() {
-    let c = Script::of(&[(15, false)], &[(1, true), (40, false)]);
-    let first = run(&c, &Ops::new(), true, quiet).await;
-    assert_eq!(first, None, "both are gone at 51 s");
-    // The same with the containers swapped, and with the first one left.
-    let c = Script::of(&[(1, true), (40, false)], &[(15, false)]);
-    assert_eq!(run(&c, &Ops::new(), true, quiet).await, None);
-    for (instance, workspace) in [
-        ([(15, true), (100, true)], [(1, true), (40, false)]),
-        ([(1, true), (40, false)], [(15, true), (100, true)]),
+async fn a_later_round_of_the_other_container_does_not_delay_the_answer() {
+    let (later, other) = ([(1, true), (50, false)], [(15, true)]);
+    for (instance, workspace, begins, gone) in [
+        (&later[..], &other[..], "i", "i gone"),
+        (&other[..], &later[..], "w", "w gone"),
     ] {
-        let c = Script::of(&instance, &workspace);
+        let c = Script::of(instance, workspace);
         let first = run(&c, &Ops::new(), true, quiet).await;
-        assert_eq!(first, Some((left(), 51)), "{instance:?} {workspace:?}");
+        assert_eq!(first, Some((left(), 15)), "{begins}");
+        let seen = c.seen();
+        let of_it: Vec<_> = seen
+            .iter()
+            .filter(|(what, _)| [begins, gone].contains(what))
+            .copied()
+            .collect();
+        assert_eq!(of_it, [(begins, 0), (begins, 11), (gone, 61)], "{seen:?}");
     }
 }
 
