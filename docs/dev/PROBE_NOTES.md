@@ -379,14 +379,14 @@ storage read first, state re-checked before and after each call), unless it says
   the planted variables are not set and the hook does not run. Through the helper with the
   build's flags, under the same `HOME` and `XDG_CONFIG_HOME` plants and proxy variables: none of
   them, every capability set zero. Either way the route table holds only its header and
-  `/proc/net/dev` only `lo`. The confined step's mounts are podman's own (29: the overlay root
-  from the user's store, `/dev` and its device files, `/dev/mqueue`, `/dev/pts`, `/dev/shm`,
-  `/proc` with its masked and read-only parts, `/sys`, `/sys/fs/cgroup`, the masked `/sys`
-  directories), plus `/etc/hostname` and `/run/.containerenv` bound from buildah's run
-  directory for the step (`/var/tmp/buildah<n>/`); no `/etc/hosts` or `/etc/resolv.conf` with
-  `--network=none`. A masked or read-only path the kernel does not have is skipped, so the list
-  differs by host: GitHub's runner masks `/proc/latency_stats` and has no `/sys/fs/selinux`,
-  WSL2 the other way round (Dec 2026).
+  `/proc/net/dev` only `lo`. The confined step has 29 mounts. 27 are podman's own: the overlay
+  root from the user's store, `/dev` and its device files, `/dev/mqueue`, `/dev/pts`,
+  `/dev/shm`, `/proc` with its masked and read-only parts, `/sys`, `/sys/fs/cgroup`, the masked
+  `/sys` directories. The other two are `/etc/hostname` and `/run/.containerenv`, bound from
+  buildah's run directory for the step (`/var/tmp/buildah<n>/`); no `/etc/hosts` or
+  `/etc/resolv.conf` with `--network=none`. A masked or read-only path the kernel
+  does not have is skipped, so the list differs by host: GitHub's runner masks
+  `/proc/latency_stats` and has no `/sys/fs/selinux`, WSL2 the other way round (Dec 2026).
 - A fresh `XDG_DATA_HOME` (a store podman has never used): `images`, `pull`, `build` and
   `image inspect` through the helper each leave `hooks/`, `config/` and `home/` of the state
   empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to
