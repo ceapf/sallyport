@@ -2,7 +2,8 @@
 name: python-reviewer
 description: Expert Python code reviewer specializing in PEP 8 compliance, Pythonic idioms, type hints, security, and performance. Use for all Python code changes. MUST BE USED for Python projects.
 tools: Read, Grep, Glob, Bash
-model: sonnet
+model: claude-sonnet-5-6
+effort: high
 ---
 
 ## Prompt Defense Baseline

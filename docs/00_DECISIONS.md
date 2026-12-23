@@ -90,15 +90,16 @@ add signed organization policies and central audit later without a schema break.
 ## D13. Development agent model pinning
 
 Development uses Claude Code with ECC-derived subagents (see `THIRD_PARTY_NOTICES.md`). Models are
-pinned in each agent's frontmatter (`model:` in `.claude/agents/*.md`) rather than switched by
-hand, so routing is reviewable in the repository:
+pinned in each agent's frontmatter (`model:` and `effort:` in `.claude/agents/*.md`) rather than
+switched by hand, so routing is reviewable in the repository:
 
-| Agent | Model |
-|---|---|
-| planner, architect, security-reviewer | opus |
-| rust-reviewer (core crates), mle-reviewer | opus |
-| code-reviewer, typescript-reviewer, python-reviewer, tdd-guide, e2e-runner, refactor-cleaner | sonnet |
-| build-error-resolver, rust-build-resolver, doc-updater, docs-lookup | haiku (escalate to sonnet after two failed attempts) |
+| Agent | Model | Effort |
+|---|---|---|
+| architect | claude-opus-5-6 | xhigh |
+| planner, security-reviewer, rust-reviewer (core crates), mle-reviewer | claude-opus-5-6 | high |
+| code-reviewer, typescript-reviewer, python-reviewer | claude-sonnet-5-6 | high |
+| tdd-guide, e2e-runner, refactor-cleaner | claude-sonnet-5-6 | medium |
+| build-error-resolver, rust-build-resolver, doc-updater, docs-lookup | haiku (escalate to sonnet after two failed attempts) | not set |
 
 The main session uses `opusplan`. Security-core implementation tasks (manifest validator, sandbox
 driver, egress/token proxy, approvals) switch to `/model opus`.

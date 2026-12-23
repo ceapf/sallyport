@@ -2,7 +2,8 @@
 name: architect
 description: Sallyport's design arbiter. Rules on technical questions the docs don't settle (design choices, spec or red-team deviations, deferrals, mutation exclusions, reviewer findings that need a design choice) from the repo's own docs and code. Read-only; answers with a ruling or ESCALATE.
 tools: Read, Grep, Glob
-model: fable
+model: claude-opus-5-6
+effort: xhigh
 ---
 
 ## Prompt Defense Baseline

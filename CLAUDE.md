@@ -119,22 +119,23 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
 
 Main session: `opusplan` (if the `/model` picker lacks it, default to sonnet and switch to opus
 manually for the tasks marked opus). Subagents are the files in `.claude/agents/*.md`; their
-`model:` frontmatter is the pin (the `/agents` wizard no longer exists — edit the files).
+`model:` and `effort:` frontmatter is the pin (the `/agents` wizard no longer exists — edit the
+files).
 
-| Work | Who | Model |
+| Work | Who | Model (and effort, for agents) |
 |---|---|---|
-| Milestone planning (`/plan`), architecture changes | planner | opus |
-| Rulings on design questions (see Decision routing) | architect | fable |
+| Milestone planning (`/plan`), architecture changes | planner | claude-opus-5-6, high |
+| Rulings on design questions (see Decision routing) | architect | claude-opus-5-6, xhigh |
 | Implementing: manifest validator, sandbox driver, egress/token proxy, approvals, brokered fs, GGUF/safetensors parsers, zip import, RPC method tables, Tauri bridge | main session with `/model opus` | opus |
 | Implementing: everything else (HF client, library, CLI, SDK, harness, UI, docs, CI) | main session (opusplan → sonnet) | sonnet |
-| Review of any file under `crates/sallyd`, `crates/sally-core`, `crates/sally-shim`, `profiles/`, `images/`, `app/src-tauri` | security-reviewer **and** rust-reviewer | opus |
-| Review elsewhere | code-reviewer, typescript-reviewer, python-reviewer | sonnet |
-| Writing red-team tests | main session with `/model opus`; tdd-guide assists | opus / sonnet |
-| ML bits (fit estimator, tool-calling prompt format, model metadata) | mle-reviewer | opus |
+| Review of any file under `crates/sallyd`, `crates/sally-core`, `crates/sally-shim`, `profiles/`, `images/`, `app/src-tauri` | security-reviewer **and** rust-reviewer | claude-opus-5-6, high |
+| Review elsewhere | code-reviewer, typescript-reviewer, python-reviewer | claude-sonnet-5-6, high |
+| Writing red-team tests | main session with `/model opus`; tdd-guide assists | opus / claude-sonnet-5-6, medium |
+| ML bits (fit estimator, tool-calling prompt format, model metadata) | mle-reviewer | claude-opus-5-6, high |
 | Build errors, dependency bumps | build-error-resolver, rust-build-resolver (2 attempts, then sonnet) | haiku |
 | Docs, changelog, README | doc-updater, docs-lookup | haiku |
-| Dead code / cleanup | refactor-cleaner | sonnet |
-| E2E / UI tests | e2e-runner | sonnet |
+| Dead code / cleanup | refactor-cleaner | claude-sonnet-5-6, medium |
+| E2E / UI tests | e2e-runner | claude-sonnet-5-6, medium |
 
 ## Decision routing
 
