@@ -45,20 +45,20 @@ impl Sweep {
 }
 
 impl Launcher {
-    /// Removes this installation's session containers and probes that no live session of this
+    /// Removes this installation's session containers and probes that no session of this
     /// launcher owns (`sp-ws-`, `sp-h-`, `sp-infer-` and their `sp-probe-` forms, each
     /// `<scope>[-…]`, labelled with this installation's id: [`crate::sandbox::orphans`]), so
-    /// the overlap rule starts from what is really running. A container without that label (another daemon's, a test run's) is never
-    /// removed. `sallyd` (`daemon::serve`) calls it with an empty scope while it holds the
+    /// the overlap rule starts from what is really running. A container without that label
+    /// (another daemon's, a test run's) is never removed. `sallyd` (`daemon::serve`) calls it with an empty scope while it holds the
     /// single-instance lock (the `flock` on its runtime directory, `daemon::startup`) and before
     /// it binds `control.sock`, then periodically (`daemon::sweep`): a `podman
     /// create` a killed `sallyd` of this installation left running can make its container after
     /// the startup sweep. A launch reserves its id before it creates anything and keeps it until
-    /// its container is confirmed gone (an instance holds its session's id live through the
-    /// model slot, even once the workspace has stopped), and ids are never reused, so no sweep
-    /// removes a launch in progress. A container that a stop removes between the listing and the liveness check is
-    /// no longer listed by the second look, so it is neither audited nor removed (S7). Audits
-    /// each removal before it.
+    /// its container is confirmed gone (an instance keeps its session's id through the model
+    /// slot, for itself alone, even once the workspace has stopped), and ids are never reused,
+    /// so no sweep removes a launch in progress. A container that a stop removes between the
+    /// listing and the ownership check is no longer listed by the second look, so it is neither
+    /// audited nor removed (S7). Audits each removal before it.
     ///
     /// # Errors
     /// [`LaunchError`] if podman cannot list them, a listing line is malformed, or a removal's
@@ -142,11 +142,11 @@ impl Launcher {
         }
     }
 
-    /// This installation's containers in `scope` that no live session owns.
+    /// This installation's containers in `scope` that no session owns.
     async fn list_orphans(&self, scope: &str) -> Result<Vec<Orphan>, LaunchError> {
         let out = self.run("ps", ps_args(&self.installation)).await?;
-        orphans(&out, &self.installation, scope, |id| {
-            self.sessions.is_live(id)
+        orphans(&out, &self.installation, scope, |role, id| {
+            self.sessions.owns(role, id)
         })
         .map_err(|msg| LaunchError::Command { verb: "ps", msg })
     }
@@ -183,7 +183,10 @@ impl Launcher {
             // once, so no other workspace ever carries this name.
             if self.presence(&e.running.name, logs).await == Presence::Absent {
                 if after_removal >= STOP_RETRIES_AFTER_REMOVAL {
+                    // Gone, though `stop` never got past asking: the session ends here
+                    // (releasing one `stop` released already does nothing).
                     e.running.owner = Owner::Ended;
+                    self.sessions.release(&id);
                     return self.cleanup_confirmed(Role::Workspace, &id);
                 }
                 after_removal += 1;
@@ -476,20 +479,7 @@ impl Launcher {
             if let Err(error) = self.remove_container(&r.container).await {
                 return Err(Box::new(RoleStopError { running: r, error }));
             }
-            r.removed = true;
-            // The engine is gone: its model is no longer in use, even if an entry failed and
-            // the handle comes back in a `RoleStopError`.
-            r.lease = None;
-            match r.role {
-                Role::Harness => self.sessions.free_harness(r.subject.id().as_str()),
-                Role::Inference => self.sessions.free_instance(r.subject.id().as_str()),
-                Role::Workspace => {}
-            }
-            // A stop of a container nobody holds leaves the unconfirmed ones as soon as it is
-            // gone; a caller's stop was never among them.
-            if r.owner == Owner::Launcher {
-                self.cleanup_confirmed(r.role, r.subject.id().as_str());
-            }
+            self.role_gone(&mut r);
         }
         match unloaded.and(audited) {
             Ok(()) => {
@@ -497,6 +487,24 @@ impl Launcher {
                 Ok(())
             }
             Err(error) => Err(Box::new(RoleStopError { running: r, error })),
+        }
+    }
+
+    /// `r`'s container is confirmed gone, once per handle: its model is no longer in use, even
+    /// if an entry failed and the handle comes back in a [`RoleStopError`]; a container nobody
+    /// holds leaves the unconfirmed ones (a caller's stop was never among them); and the claim
+    /// (the session's harness, or the model slot) is freed.
+    fn role_gone(&self, r: &mut RoleRunning) {
+        r.removed = true;
+        r.lease = None;
+        let id = r.subject.id().as_str();
+        if r.owner == Owner::Launcher {
+            self.cleanup_confirmed(r.role, id);
+        }
+        match r.role {
+            Role::Harness => self.sessions.free_harness(id),
+            Role::Inference => self.sessions.free_instance(id),
+            Role::Workspace => {}
         }
     }
 
@@ -524,18 +532,18 @@ impl Launcher {
             if logs {
                 self.stop_attempt_failed(role, &e.running.name, tries, &e.error);
             }
-            // `stop_role` also fails with the container gone (an entry, or a container that
-            // went by itself): nothing runs any more, so no `sandbox.stop_failed`, and only a
-            // bounded number of retries remain, for what the retry still does (an entry, the
-            // claim). Checked by id.
-            let gone = e.running.removed
-                || self.presence(&e.running.container, logs).await == Presence::Absent;
-            if gone {
+            // `stop_role` also fails with the container gone (an entry, or podman failing when
+            // asked after the removal): nothing runs any more, so the claim is freed here if the
+            // stop could not, there is no `sandbox.stop_failed`, and only a bounded number of
+            // retries remain, for an entry still to write. Checked by id.
+            if !e.running.removed
+                && self.presence(&e.running.container, logs).await == Presence::Absent
+            {
+                self.role_gone(&mut e.running);
+            }
+            if e.running.removed {
                 if after_removal >= STOP_RETRIES_AFTER_REMOVAL {
                     e.running.owner = Owner::Ended;
-                    if !e.running.removed {
-                        self.cleanup_confirmed(role, &id);
-                    }
                     return;
                 }
                 after_removal += 1;

@@ -286,8 +286,8 @@ inference argv, even one the policy grants.
 `--rm` cleanup removes it, with no `sallyd`. The workspace and the harness each carry their
 session manifest's value; `check_argv` requires exactly that value, once, as two tokens, and
 refuses a policy without one or with one no longer than the grace (podman reads 0 as none). An
-inference container carries none: it has no `runtime.timeout`, and an instance is not a
-session's. The value is not in the OCI config; the verifier (§3.5) compares podman's
+inference container carries none yet: its launch is given no `runtime.timeout` (TODO(#134)).
+The value is not in the OCI config; the verifier (§3.5) compares podman's
 `.Config.Timeout` with it instead (0 for inference).
 
 Podman configuration outside the argv (`containers.conf`, `mounts.conf`, OCI hooks,
@@ -498,8 +498,9 @@ refusal audits the real role.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim; the
   session layer stops the harness before the workspace (#133).
 - **CPU inference**: `gpu-unsupported` first (#116). An instance belongs to a live session and has
-  its id, taken from the session's directories, never from a caller: `sp-infer-<id>`, its probe
-  `sp-probe-infer-<id>`, its entries audited with the session. The session's data directory and
+  its id: the request carries the session's directories, and the id is theirs. Its container is
+  `sp-infer-<id>`, its probe `sp-probe-infer-<id>`, and its entries are audited with the
+  session. The session's data directory and
   `profiles/` must exist as private directories (`no-session`; never created): podman reads the
   inference profile there at `create`. Its socket directory is a tmpfs inside its container, so
   an instance makes no host directory. Then it claims the one **model slot**, refused
@@ -507,9 +508,9 @@ refusal audits the real role.
   the container it waits for (live check and claim under one lock, `Sessions::claim_instance`).
   The slot is freed only once the instance's containers are confirmed gone, by its stop or a
   failed launch's cleanup, not when its session stops. Until then the session's id stays live
-  even after its workspace has stopped (its folders and descriptors are free by then, nothing
-  new launches into it, and it still counts among the 64), so no orphan sweep takes the
-  instance. After `sandbox.cleanup_abandoned` the slot is held until `sallyd` exits. The model
+  for the instance alone, even after its workspace has stopped (its folders and descriptors are
+  free by then, nothing new launches into it, and it still counts among the 64), so no orphan
+  sweep takes the instance. After `sandbox.cleanup_abandoned` the slot is held until `sallyd` exits. The model
   comes only from the library's hand-off (the one constructor of `VerifiedModel`): under the library's
   lock `Library::begin_hand_off` reads the row, opens the blob once without following a link
   and takes the model's loan; `PendingHandOff::check` then runs off the lock, on that
@@ -1378,11 +1379,12 @@ nobody holds whose containers are not confirmed gone. A launch that failed was n
 as a session (a harness launch's session was, but not the harness), so nothing lists it
 stop-failed and no disk watchdog watches its container. Its cleanup is
 retried in its own task, backed off and capped (ten tries): the launch's claims are released when
-the cleanup finishes. After `sandbox.cleanup_abandoned` a workspace launch's claims are held until
-`sallyd` exits, so no periodic sweep takes its container, and so is an inference launch's model
-slot; a harness launch's claim goes when its
-session stops, and the periodic sweep then takes its container. Shutdown does not wait for such
-a cleanup; while one has not confirmed its container gone (retrying or abandoned), `sallyd`
+the cleanup finishes. After `sandbox.cleanup_abandoned` a workspace launch's claims, or an
+inference launch's model slot, are held until `sallyd` exits, so no periodic sweep takes its
+container; with the slot held, every inference launch is refused `model-busy` until then. A
+harness launch's claim goes when its session stops, and the periodic sweep then takes its
+container, even while the session's instance still holds the slot: a stopped session's id is
+kept for its instance alone. Shutdown does not wait for such a cleanup; while one has not confirmed its container gone (retrying or abandoned), `sallyd`
 exits non-zero naming it. Directories its cleanup could not remove stay: the next start's
 stale-state step removes a workspace launch's socket directory; the rest are recorded and not
 swept, and the command that will discard kept stages removes them (THREAT_MODEL.md §6;

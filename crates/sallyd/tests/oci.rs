@@ -841,12 +841,19 @@ fn rt_sup_04_an_inference_config_altered_between_create_and_start_is_refused() {
     let (dir, _cleanup) = scratch("i-altered");
     rt().block_on(async {
         let x = Lx::with_podman(|real| altering_podman(&dir, real, "sp-infer-"));
-        x.live_session("i-altered");
+        let sid = x.live_session("i-altered").id().as_str().to_owned();
         let req = x.inference(x.model(), "i-altered");
         let e = x.launcher.launch_inference(req).await.unwrap_err();
         assert!(matches!(&e, LaunchError::ConfigMismatch(_)), "{e:?}");
         let args = x.events.args("sandbox.config_mismatch").unwrap();
         assert_eq!(args["role"], "inference");
+        let at = x.events.list();
+        let at = at.iter().position(|e| e == "sandbox.config_mismatch");
+        let entry = &x.events.debug()[at.unwrap()];
+        assert!(
+            entry.contains(&format!("session: Some({sid:?})")),
+            "{entry}"
+        );
         let argv = std::fs::read_to_string(dir.join("argv")).unwrap();
         assert!(
             argv.lines().any(|l| verb_of(l) == "init" && !is_probe(l)),

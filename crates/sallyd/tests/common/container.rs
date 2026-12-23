@@ -1532,6 +1532,24 @@ pub async fn hold_connections(x: &Lx, container: &str, port: u16, n: usize) {
     }
 }
 
+/// `podman create` of a session-named container out of band, with `label` if given.
+#[allow(dead_code)] // Only the sweep tests make one.
+pub fn create_out_of_band(name: &str, label: Option<&str>) {
+    let image = test_image();
+    let mut args = vec!["create", "--pull=never", "--network=none", "--name", name];
+    let label = label.map(|id| format!("sallyport.installation={id}"));
+    if let Some(l) = &label {
+        args.extend(["--label", l.as_str()]);
+    }
+    args.push(image.as_str());
+    let made = podman(&args);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+}
+
 /// Whether `container` exists. `podman container exists` exits 0 when it does and 1 when it does
 /// not; any other status is podman failing, which panics rather than reading as gone.
 pub fn exists(container: &str) -> bool {

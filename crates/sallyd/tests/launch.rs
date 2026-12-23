@@ -920,23 +920,6 @@ fn a_ps_listing_over_the_output_cap_is_refused_not_cut() {
     });
 }
 
-/// `podman create` of a session-named container out of band, with `label` if given.
-fn create_out_of_band(name: &str, label: Option<&str>) {
-    let image = test_image();
-    let mut args = vec!["create", "--pull=never", "--network=none", "--name", name];
-    let label = label.map(|id| format!("sallyport.installation={id}"));
-    if let Some(l) = &label {
-        args.extend(["--label", l.as_str()]);
-    }
-    args.push(image.as_str());
-    let made = podman(&args);
-    assert!(
-        made.status.success(),
-        "{}",
-        String::from_utf8_lossy(&made.stderr)
-    );
-}
-
 /// RT-AG-08b (from a security review): a session container of this
 /// installation that appears after the startup sweep (a `podman create` a killed `sallyd` left
 /// running) is removed by the periodic sweep within one period, audited first, while a live
