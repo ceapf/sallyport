@@ -238,12 +238,18 @@ impl RoleRunning {
     }
 
     /// Ends the handle of a container confirmed gone whose last entries could not be written:
-    /// its drop stops nothing, so no late entry of it is written. A handle whose container may
-    /// be there is dropped as any other.
+    /// its drop stops nothing, so no stop writes a late entry of it. A `sandbox.stop` never
+    /// written is an oplog line here; each refused `infer.unload` was one when it was refused. A
+    /// handle whose container may be there is dropped as any other.
     pub(crate) fn give_up_entries(mut self) {
-        if self.removed {
-            self.owner = Owner::Ended;
+        if !self.removed {
+            return;
         }
+        if !self.stop_audited {
+            let launcher = &self.launcher.0;
+            launcher.unaudited("sandbox.stop", self.subject.id().as_str());
+        }
+        self.owner = Owner::Ended;
     }
 }
 

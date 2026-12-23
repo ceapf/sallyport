@@ -2,8 +2,9 @@
 //! instance belongs to a live session and carries that session's id: `sp-infer-<id>`, its
 //! mount-link probe `sp-probe-infer-<id>`, and entries that name the session with role
 //! `inference`. The request carries the session's directories and no id of its own: the id is
-//! theirs, and the launch is refused unless a session with it is live. TODO(#134): a session's
-//! stop does not end its instance; only the instance's handle does.
+//! theirs, and the launch is refused unless a session with it is live. A session's stop ends the
+//! instance its supervisor was handed (`Registry::attach_instance`); until then the instance's
+//! handle alone does. TODO(#134): a stop does not wait for an instance still launching.
 //!
 //! There is one model slot (`Sessions::claim_instance`). The launch claims it at admission,
 //! atomically with its session's liveness, and it is freed only once the instance's containers

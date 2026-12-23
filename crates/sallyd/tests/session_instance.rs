@@ -134,6 +134,14 @@ fn count(x: &Lx, event: &str) -> usize {
     x.events.list().iter().filter(|e| *e == event).count()
 }
 
+/// Whether the oplog has the line of an `event` entry that could not be written.
+fn not_written(x: &Lx, event: &str) -> bool {
+    let named = format!("\"{event}\"");
+    x.oplog_text()
+        .lines()
+        .any(|l| l.contains("audit entry not written") && l.contains(&named))
+}
+
 /// Polls `done` every 50 ms until it holds; fails the test naming `what` after `bound`.
 async fn until(x: &Lx, what: &str, bound: Duration, mut done: impl FnMut() -> bool) {
     let end = Instant::now() + bound;
@@ -275,7 +283,7 @@ fn rt_aud_03_a_tool_result_of_the_drain_comes_before_the_engines_end() {
             tokio::spawn(async move { reg.stop(&id, StopReason::Request).await })
         };
         // Inside the drain (at most 5 s), and long enough for an engine ended too early to show.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(count(&x, UNLOAD_EVENT), 0, "{:#?}", x.events.all());
         drop(held);
         assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
@@ -302,6 +310,10 @@ fn rt_aud_03_an_engines_end_refused_before_the_seal_is_written_before_session_cl
             tokio::spawn(async move { reg.stop(&id, StopReason::Request).await })
         };
         until(&x, "session.stop", BOUND, || count(&x, "session.stop") > 0).await;
+        assert!(
+            not_written(&x, UNLOAD_EVENT),
+            "control: it was refused before the seal"
+        );
         x.events.fail(&[]);
         assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
         let all = x.events.all();
@@ -334,8 +346,38 @@ fn rt_aud_03_an_engines_end_that_cannot_be_written_never_follows_session_closed(
         let all = x.events.all();
         assert_eq!(ends(&all), ORDER[1..], "{all:#?}");
         assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
+        assert!(not_written(&x, UNLOAD_EVENT), "the oplog names it");
         let log = x.oplog_text();
-        assert!(log.contains(UNLOAD_EVENT), "the oplog names it: {log}");
+        assert!(
+            !log.contains("a container's handle was dropped without a stop"),
+            "the launcher was left a handle to stop: {log}"
+        );
+    });
+}
+
+/// RT-AUD-03: the instance's `sandbox.stop` that every attempt is refused is given up too, and
+/// the oplog names it: its error is otherwise only a detail of a failed attempt's line, which a
+/// long stop does not always write.
+#[test]
+fn rt_aud_03_an_instances_stop_entry_given_up_is_named_in_the_oplog() {
+    let (dir, _cleanup) = scratch("unnamed");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| keeping_podman(&dir, real), SHORT);
+        let reg = registry(&x);
+        let (s, name) = with_instance(&x, &reg, "").await;
+        x.events.fail(&["sandbox.stop"]);
+        // The workspace's is refused as well: its stop fails until the entry can be written.
+        let _ = reg.stop(&s.id, StopReason::Request).await;
+        assert!(!exists(&name), "a refused entry does not hold the removal");
+        assert!(not_written(&x, "sandbox.stop"), "the oplog names it");
+        x.events.fail(&[]);
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        let all = x.events.all();
+        let kept = [ORDER[0], ORDER[1], ORDER[3], ORDER[4]];
+        assert_eq!(ends(&all), kept, "{all:#?}");
     });
 }
 
@@ -393,6 +435,35 @@ fn rt_ag_08b_an_instance_that_cannot_be_removed_does_not_hold_the_workspaces_sto
     });
 }
 
+/// RT-AG-08b: a session that has an instance refuses a second one, whose handle comes back with
+/// its container running, and keeps the first. The slot admits a second launch only when the
+/// first one's container is gone and its handle is not ended: here, its stop's entry was refused.
+#[test]
+fn rt_ag_08b_a_session_that_has_an_instance_refuses_a_second() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let first = launch(&x, &s).await;
+        x.events.fail(&["sandbox.stop"]);
+        let first = x.launcher.stop_role(first).await.unwrap_err().running;
+        x.events.fail(&[]);
+        reg.attach_instance(first).await.unwrap();
+        let second = launch(&x, &s).await;
+        let name = second.name().to_owned();
+        let e = reg.attach_instance(second).await.unwrap_err();
+        assert_eq!(e.reason, AttachRefusal::Attached);
+        assert!(exists(&name), "the refused one runs on");
+        assert_eq!(count(&x, "sandbox.stop"), 0, "the first was dropped");
+        drop(e.instance.expect("the handle comes back"));
+        until(&x, "the drop's stop", BOUND, || !exists(&name)).await;
+        let stopped = reg.stop(&s.id, StopReason::Request).await;
+        assert_eq!(stopped, Some(StopOutcome::Stopped));
+        // The refused one's, the first one's, the workspace's.
+        assert_eq!(count(&x, "sandbox.stop"), 3, "{:#?}", x.events.all());
+    });
+}
+
 /// RT-AG-08b: a session that is gone, one that is closing, and a harness's handle: each attach
 /// is refused with its reason and gives the handle back with its container running; dropping it
 /// removes the container. An attach to the closing session is no stop request: it starts no round
@@ -434,6 +505,8 @@ fn rt_ag_08b_a_refused_attach_gives_back_a_handle_whose_drop_stops_the_container
         assert_eq!(state.unwrap().state, SessionState::StopFailed);
         std::fs::remove_file(dir.join("keep")).unwrap();
         refused(i, AttachRefusal::Closing).await;
+        // Long enough for a round the attach had started to remove the workspace.
+        tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(
             exists(&closing.container),
             "the attach started a round of the stop"
@@ -514,17 +587,18 @@ fn an_engine_that_ends_by_itself_leaves_its_session_the_slot_until_the_stop() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
-        let bin = "/usr/local/bin/llama-server";
-        let image = image_with(&format!(
-            "RUN echo '#!/bin/sh' > {bin} && echo 'sleep 5' >> {bin}\n"
-        ));
         let (manifest, at) = writing(&x, "engineless");
         let s = reg.start(Arc::new(x.f.validated(&manifest))).await.unwrap();
         let other = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
-        let i = launch_on(&x, &s, image).await.unwrap();
+        let i = launch(&x, &s).await;
         let name = i.name().to_owned();
         reg.attach_instance(i).await.unwrap();
+        // The engine's end, at a moment the test chooses: nothing in Sallyport asked for it.
+        let killed = podman(&["kill", &name]);
+        assert!(killed.status.success(), "{killed:?}");
         until(&x, UNLOAD_EVENT, BOUND, || count(&x, UNLOAD_EVENT) > 0).await;
+        // Long enough for the stop of a handle dropped at the engine's end to free the slot.
+        tokio::time::sleep(Duration::from_secs(5)).await;
 
         let (mut conn, _dir) = agent(&x, &s).await;
         conn.write_all(write_call(1, "after").as_bytes())

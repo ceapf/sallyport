@@ -10,6 +10,7 @@ pub mod types;
 mod instance;
 mod registry;
 mod supervise;
+mod wait;
 
 pub use instance::{AttachError, AttachRefusal};
 pub use registry::{
