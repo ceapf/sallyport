@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rustix::fs::{Mode, OFlags};
 use sally_core::manifest::{MountMode, ValidatedManifest};
@@ -160,6 +160,50 @@ pub struct Sessions {
     fd_budget: u64,
     /// The most sessions live at once ([`super::budget::MAX_LIVE_SESSIONS`]).
     max_sessions: usize,
+    /// Wakes whoever waits for a session's instance work to end.
+    work_ended: tokio::sync::Notify,
+}
+
+/// Work on one session's inference instance: its launch, a failed launch's cleanup, its handle, a
+/// launcher's stop. Counted from [`Sessions::instance_work`] until the last clone is dropped, a
+/// panic's unwinding included, so a session's stop waits for the work and its last entry and not
+/// for the model slot, which is freed before them.
+#[derive(Debug)]
+pub(crate) struct InstanceWork {
+    sessions: Arc<Sessions>,
+    id: String,
+}
+
+impl Clone for InstanceWork {
+    fn clone(&self) -> Self {
+        self.sessions.instance_work(&self.id)
+    }
+}
+
+impl Drop for InstanceWork {
+    fn drop(&mut self) {
+        let mut live = self.sessions.lock();
+        let left = live.work.get(&self.id).map_or(0, |n| n.saturating_sub(1));
+        if left > 0 {
+            live.work.insert(self.id.clone(), left);
+            return;
+        }
+        live.work.remove(&self.id);
+        drop(live);
+        self.sessions.work_ended.notify_waiters();
+    }
+}
+
+/// What is left of a session's inference instance, read under one lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstanceState {
+    /// No work, and the session does not hold the model slot: no container of an instance of it
+    /// is left, and no entry of one is still to come.
+    Clear,
+    /// A launch, a cleanup, a handle or a launcher's stop is still there.
+    Working,
+    /// No work, but the session still holds the slot: a cleanup gave up on its containers.
+    Left,
 }
 
 /// Why a harness launch could not claim its session's harness.
@@ -195,6 +239,8 @@ struct Held {
     /// Released while its instance still held the model slot: only the id is left, live until
     /// the instance is freed. Nothing new launches into it.
     released: bool,
+    /// Its session is stopping: no new instance claims it ([`Sessions::shut_instances`]).
+    shut: bool,
 }
 
 #[derive(Debug, Default)]
@@ -207,12 +253,24 @@ struct Live {
     /// The session whose inference instance holds the one model slot, from its launch's
     /// admission until its containers are confirmed gone.
     instance: Option<String>,
+    /// The guards of each session's instance work ([`InstanceWork`]); no entry for none.
+    work: BTreeMap<String, usize>,
 }
 
 impl Live {
     /// Whether something may still launch into session `id`.
     fn open(&self, id: &str) -> bool {
         self.held.get(id).is_some_and(|h| !h.released)
+    }
+
+    fn instance_state(&self, id: &str) -> InstanceState {
+        if self.work.contains_key(id) {
+            InstanceState::Working
+        } else if self.instance.as_deref() == Some(id) {
+            InstanceState::Left
+        } else {
+            InstanceState::Clear
+        }
     }
 }
 
@@ -225,6 +283,7 @@ impl Sessions {
             live: Mutex::new(Live::default()),
             fd_budget,
             max_sessions,
+            work_ended: tokio::sync::Notify::new(),
         }
     }
 
@@ -267,6 +326,7 @@ impl Sessions {
             claims,
             fds,
             released: false,
+            shut: false,
         };
         live.held.insert(id.to_owned(), held);
         Ok(())
@@ -320,10 +380,11 @@ impl Sessions {
     /// liveness check, so a release cannot come between them.
     ///
     /// # Errors
-    /// [`InstanceClaimError`] when `id` is not live, or the slot is held (by any session).
+    /// [`InstanceClaimError`] when `id` is not live or its session is stopping, or the slot is
+    /// held (by any session).
     pub(crate) fn claim_instance(&self, id: &str) -> Result<(), InstanceClaimError> {
         let mut live = self.lock();
-        if !live.open(id) {
+        if !live.held.get(id).is_some_and(|h| !h.released && !h.shut) {
             return Err(InstanceClaimError::NotLive(id.to_owned()));
         }
         if let Some(holder) = &live.instance {
@@ -346,6 +407,50 @@ impl Sessions {
         }
     }
 
+    /// Work on `id`'s instance begins, counted until the guard is dropped. It claims nothing and is
+    /// never refused: a launch takes it before its claim, so a stop that shuts the door between the
+    /// two still waits for the launch's refusal.
+    pub(crate) fn instance_work(self: &Arc<Self>, id: &str) -> InstanceWork {
+        let mut live = self.lock();
+        let guards = live.work.entry(id.to_owned()).or_default();
+        *guards = guards.saturating_add(1);
+        InstanceWork {
+            sessions: Arc::clone(self),
+            id: id.to_owned(),
+        }
+    }
+
+    /// Shuts `id`'s door to new instances: its session is stopping, and every later claim for it is
+    /// refused as for a session that is not live. What its instance is then.
+    pub(crate) fn shut_instances(&self, id: &str) -> InstanceState {
+        let mut live = self.lock();
+        if let Some(held) = live.held.get_mut(id) {
+            held.shut = true;
+        }
+        live.instance_state(id)
+    }
+
+    /// What is left of `id`'s instance now.
+    pub(crate) fn instance_state(&self, id: &str) -> InstanceState {
+        self.lock().instance_state(id)
+    }
+
+    /// Resolves once `id`'s instance has no work: with [`InstanceState::Clear`] or
+    /// [`InstanceState::Left`].
+    pub(crate) async fn instance_settled(&self, id: &str) -> InstanceState {
+        loop {
+            let ended = self.work_ended.notified();
+            tokio::pin!(ended);
+            // Before the look, so a guard dropped right after it still wakes this.
+            ended.as_mut().enable();
+            let state = self.instance_state(id);
+            if state != InstanceState::Working {
+                return state;
+            }
+            ended.await;
+        }
+    }
+
     /// Forgets `id`, its harness claim with it, and frees its folders and descriptors
     /// (teardown; only the launcher releases, #17). While its instance holds the model slot
     /// the id itself stays live for that instance alone, so no sweep takes it (RT-AG-08b,
@@ -362,6 +467,7 @@ impl Sessions {
                 claims: Vec::new(),
                 fds: 0,
                 released: true,
+                shut: true,
             };
             live.held.insert(id.to_owned(), left);
         }
@@ -522,6 +628,99 @@ mod tests {
         s.free_instance("a");
         assert!(s.is_live("a"), "freeing the slot does not end the session");
         s.claim_instance("b").unwrap();
+    }
+
+    /// A session whose stop shut the door claims no instance, and is told whether it holds one;
+    /// its own claims stay, and another session is not affected.
+    #[test]
+    fn a_stopping_session_claims_no_instance() {
+        let s = Arc::new(Sessions::new(BIG, MANY));
+        s.reserve("a", Vec::new(), 1).unwrap();
+        s.reserve("b", Vec::new(), 1).unwrap();
+        assert_eq!(s.shut_instances("a"), InstanceState::Clear);
+        let refused = s.claim_instance("a").unwrap_err();
+        assert_eq!(refused, InstanceClaimError::NotLive("a".into()));
+        assert!(s.is_live("a") && s.owns(Role::Workspace, "a"));
+        s.claim_harness("a").unwrap();
+        s.claim_instance("b").unwrap();
+        assert_eq!(s.shut_instances("b"), InstanceState::Left);
+        s.free_instance("b");
+        let refused = s.claim_instance("b").unwrap_err();
+        assert_eq!(refused, InstanceClaimError::NotLive("b".into()));
+        // An id that is not live has no door to shut.
+        assert_eq!(s.shut_instances("c"), InstanceState::Clear);
+        assert!(!s.is_live("c"));
+    }
+
+    /// The slot alone does not say that an instance's work has ended: the work is counted, over
+    /// every clone, and what is left is `Left` only when it ended with the slot still held.
+    #[test]
+    fn an_instance_is_working_until_its_last_guard_is_dropped() {
+        let s = Arc::new(Sessions::new(BIG, MANY));
+        s.reserve("a", Vec::new(), 1).unwrap();
+        let task = s.instance_work("a");
+        assert_eq!(s.instance_state("a"), InstanceState::Working, "no claim");
+        assert_eq!(s.instance_state("b"), InstanceState::Clear, "another's");
+        s.claim_instance("a").unwrap();
+        let handle = task.clone();
+        drop(task);
+        assert_eq!(s.instance_state("a"), InstanceState::Working, "the clone");
+        s.free_instance("a");
+        assert_eq!(
+            s.instance_state("a"),
+            InstanceState::Working,
+            "its last entry is still to come"
+        );
+        drop(handle);
+        assert_eq!(s.instance_state("a"), InstanceState::Clear);
+
+        let gave_up = s.instance_work("a");
+        s.claim_instance("a").unwrap();
+        s.release("a");
+        assert_eq!(s.shut_instances("a"), InstanceState::Working, "released");
+        drop(gave_up);
+        assert_eq!(s.instance_state("a"), InstanceState::Left);
+        s.free_instance("a");
+        assert_eq!(s.instance_state("a"), InstanceState::Clear);
+        assert!(s.lock().work.is_empty(), "nothing is kept of ended work");
+    }
+
+    #[test]
+    fn a_panic_ends_the_work_it_unwinds() {
+        let s = Arc::new(Sessions::new(BIG, MANY));
+        let work = s.instance_work("a");
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _work = work;
+            panic!("a launch task");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(s.instance_state("a"), InstanceState::Clear);
+    }
+
+    /// The wait ends at the last guard's drop and not before, also for one that began before the
+    /// drop; with no work it ends at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_an_instance_ends_with_its_last_work() {
+        let s = Arc::new(Sessions::new(BIG, MANY));
+        s.reserve("a", Vec::new(), 1).unwrap();
+        s.claim_instance("a").unwrap();
+        assert_eq!(s.instance_settled("a").await, InstanceState::Left);
+        let (one, two, other) = (
+            s.instance_work("a"),
+            s.instance_work("a"),
+            s.instance_work("b"),
+        );
+        let began = tokio::time::Instant::now();
+        let drops = async {
+            for work in [one, two] {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                drop(work);
+            }
+        };
+        let (state, ()) = tokio::join!(s.instance_settled("a"), drops);
+        assert_eq!(state, InstanceState::Left);
+        assert_eq!(began.elapsed().as_secs(), 6);
+        drop(other);
     }
 
     /// A session released while its instance's claim is held stays live, so no sweep takes the
