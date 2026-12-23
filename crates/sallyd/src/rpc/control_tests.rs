@@ -1698,7 +1698,7 @@ fn every_stop_failed_text_is_under_the_refusal_bound() {
     let n = usize::MAX;
     for why in [
         format!("{n} operations of session {sid} still running"),
-        format!("the container of session {sid} could not be confirmed gone"),
+        format!("a container of session {sid} could not be confirmed gone"),
         format!("the supervisor of session {sid} ended"),
     ] {
         assert!(why.len() < REFUSAL_RAW_MAX, "{why}");

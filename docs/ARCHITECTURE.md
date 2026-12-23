@@ -538,8 +538,15 @@ refusal audits the real role.
   and, if nothing was written, writes `stopped` for a running engine, or the end it finds for
   one whose init had ended or whose cgroup was gone. It does so before `sandbox.stop` and
   before the removal; a failed entry does not hold the removal back, and the stop's retry
-  writes it. A session's stop writes its instance's end before `session.stop` once the
-  session owns its instance (#134).
+  writes it.
+- A session's supervisor owns its instance: `Registry::attach_instance` hands a live session the
+  handle launched for its id, over the supervisor's own channel. An attach is not a stop request
+  and moves no clock. It is refused, and the handle comes back, for a session that is gone or
+  closing, one that has an instance, or a harness's handle; whoever drops a handle has the
+  launcher stop its container. The session's stop writes the engine's end before `session.stop`
+  and removes the instance before the workspace (§5.4, "Stop order"). An engine that ends by
+  itself leaves its session running without one, and the session keeps the slot until its stop
+  (TODO(#447)). No control method launches or attaches an instance yet.
 
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to
 the host disk through its `rw` mounts and through the upper directories of its `staged` mounts
@@ -1297,7 +1304,9 @@ further effect):
    (`outcome: aborted`). The agent listener shuts down meanwhile.
 5. At most 5 s (`STOP_DRAIN`) for the operations in flight to end, each with its `tool.result`.
    A session task that panics meanwhile is audited `session.crash`, so `session.crash`
-   may precede a `session.stop` of any reason; the reason stays the first one.
+   may precede a `session.stop` of any reason; the reason stays the first one. Then, for a
+   session with an inference instance, its engine's end, `infer.unload` (§3.5): the engine
+   served the calls of the drain. A refused one is an oplog line, and step 7 writes it.
 6. The seal, then the one `session.stop {reason, in_flight}`. The session's
    audit handle (one per session, shared by its tools, approvals desk and agent server) stops
    admitting writes; writes already in flight get what is left of the same 5 s deadline; then
@@ -1305,8 +1314,13 @@ further effect):
    flight at the deadline either lands before `session.stop` or fails, and a failed write has
    no effect and no reply. A refused write is an oplog line naming only the session and the
    event. `session.stop` has no other writer (the best-effort `start-failed` one included).
-7. `Launcher::stop`, retried up to 3 times.
-8. Once it succeeded (the container confirmed gone, its tunnels closed, the session released;
+7. The containers, in rounds of up to 3 attempts each: the instance's (`stop_role`), whose first
+   round does not wait for an operation still running past the drain, so that it does not hold
+   the model slot for one; then the workspace's (`Launcher::stop`), whatever became of the
+   instance's. An instance whose first round ends with its container not found gone writes one
+   `sandbox.stop_failed {role: inference}`; the next rounds try both. An entry of the instance
+   that a whole round could not write is given up once its container is gone.
+8. Once both succeeded (each container confirmed gone, the tunnels closed, the session released;
    `Launcher::stop` returns a `Confirmed` token): `session.closed {reason}`, actor
    `sallyd`, the session's last entry (#94), then the session's secrets leave the
    logs' redactors (`Launcher::close`, which takes the token). Only then does the session

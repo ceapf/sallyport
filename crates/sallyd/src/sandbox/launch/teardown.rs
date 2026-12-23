@@ -257,6 +257,29 @@ impl Launcher {
         due
     }
 
+    /// Whether `r`'s container is gone after a failed [`Self::stop_role`]: removed by that stop
+    /// (only an entry is left to write), or not found by the strict probe, by id. Its claim is
+    /// freed then, if the stop could not. `log`: an unknown answer is an oplog warning.
+    pub(crate) async fn role_is_gone(&self, r: &mut RoleRunning, log: bool) -> bool {
+        if !r.removed && self.presence(&r.container, log).await == Presence::Absent {
+            self.role_gone(r);
+        }
+        r.removed
+    }
+
+    /// `sandbox.stop_failed` for the stop of a harness or an instance that `attempts` tries of
+    /// its session's supervisor could not confirm, `error` the last one's, once per stop
+    /// (RT-AUD-03). The caller has found the container not gone ([`Self::role_is_gone`]).
+    pub(crate) async fn report_role_stop_failed(
+        &self,
+        r: &RoleRunning,
+        attempts: u32,
+        error: &LaunchError,
+    ) {
+        self.audit_stop_failed(&r.subject, r.role, &r.name, attempts, error, r.level)
+            .await;
+    }
+
     /// `sandbox.stop_failed` for a workspace stop that `attempts` tries could not confirm,
     /// `error` the last one's, once per stop: through [`Self::report_workspace_stop_failed`]
     /// (the supervisor, a failed start's discard), and from [`Self::stop_unreceived`] after its
@@ -543,12 +566,7 @@ impl Launcher {
             // asked after the removal): nothing runs any more, so the claim is freed here if the
             // stop could not, there is no `sandbox.stop_failed`, and only a bounded number of
             // retries remain, for an entry still to write. Checked by id.
-            if !e.running.removed
-                && self.presence(&e.running.container, logs).await == Presence::Absent
-            {
-                self.role_gone(&mut e.running);
-            }
-            if e.running.removed {
+            if self.role_is_gone(&mut e.running, logs).await {
                 if after_removal >= STOP_RETRIES_AFTER_REMOVAL {
                     e.running.owner = Owner::Ended;
                     return;

@@ -225,6 +225,25 @@ impl RoleRunning {
     pub fn init_pid(&self) -> u32 {
         self.init_pid
     }
+
+    /// An instance's session is ending: its engine's end is written now (`infer.unload`, unless
+    /// one was), `stopped` while it runs. A refused entry is an oplog line, and
+    /// [`Launcher::stop_role`] writes it. Nothing for a harness.
+    pub(crate) async fn engine_ending(&self) {
+        if let Some(o) = &self.observer {
+            // `stopping` logs a refused entry.
+            let _ = o.stopping().await;
+        }
+    }
+
+    /// Ends the handle of a container confirmed gone whose last entries could not be written:
+    /// its drop stops nothing, so no late entry of it is written. A handle whose container may
+    /// be there is dropped as any other.
+    pub(crate) fn give_up_entries(mut self) {
+        if self.removed {
+            self.owner = Owner::Ended;
+        }
+    }
 }
 
 /// A launch of any role (an enum over the roles, not a trait).
