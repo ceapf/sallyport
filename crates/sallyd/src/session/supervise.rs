@@ -31,9 +31,8 @@
 //! write means no effect. Teardown entries (`sandbox.*`, the watchdog's, egress closes) follow
 //! it, and `session.closed` follows them, except entries of the egress and watchdog writers and
 //! of an instance's observer still outstanding at teardown (TODO(#156)): an append whose task was
-//! aborted
-//! while it waited for or ran its blocking write, and an `egress.response` started from a
-//! body's drop on a detached task (#72). Such an entry holds the sandbox's own request text
+//! aborted while it waited for or ran its blocking write, and an `egress.response` started from
+//! a body's drop on a detached task (#72). Such an entry holds the sandbox's own request text
 //! (host, target), redacted with the session's own forms whenever it lands, plus counts
 //! and secret names; watchdog entries hold no sandbox text. A stop-failed session has no
 //! `session.closed` until a later stop succeeds; a refused `session.closed` append is an oplog
@@ -59,7 +58,7 @@ use super::exit::Exit;
 use super::instance::{InstanceLeft, Message};
 use super::registry::{LOG, Registry, Reply, SessionState, StopOutcome};
 use super::types::StopReason;
-use super::wait::Wait;
+use super::wait::{Wait, last_requests};
 use crate::approvals::queue::Desk;
 use crate::daemon::crash::{Crash, CrashReceiver, CrashReporter};
 use crate::rpc::listen::Handle;
@@ -378,8 +377,8 @@ impl Registry {
     /// until conmon's backstop ends it `runtime.timeout` + 300 s after its `podman init` (#92;
     /// a bound from `init`, not from the stop).
     async fn wait_out(&self, w: Wait<'_>, instance: Option<RoleRunning>) -> Option<InstanceLeft> {
-        let (sid, in_flight) = (w.sid, w.in_flight);
-        let stuck = || {
+        let sid = w.sid;
+        let stuck = |in_flight: usize| {
             self.p.oplog.error(
                 LOG,
                 "session operations still running after the drain",
@@ -457,12 +456,7 @@ impl Registry {
         // Listed until its last entry is written, so a shutdown asking meanwhile waits for it;
         // removed before the requests close, so an ask in between is still answered here.
         self.live().remove(&sid);
-        requests.close();
-        // `recv`, not `try_recv`: it also waits for a sender that has its place in the channel and
-        // has not put its message there yet, so no message is left behind unanswered.
-        while let Some(m) = requests.recv().await {
-            replies.extend(m.request().and_then(|(_, reply)| reply));
-        }
+        last_requests(&mut requests, &mut replies).await;
         for r in replies.drain(..) {
             let _ = r.send(StopOutcome::Stopped);
         }

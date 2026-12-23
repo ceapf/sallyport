@@ -305,16 +305,19 @@ fn rt_aud_03_an_engines_end_refused_before_the_seal_is_written_before_session_cl
         let reg = registry(&x);
         let (s, name) = with_instance(&x, &reg, "").await;
         x.events.fail(&[UNLOAD_EVENT]);
+        let held = x.events.held(&["session.stop"]);
         let stopping = {
             let (reg, id) = (Arc::clone(&reg), s.id.clone());
             tokio::spawn(async move { reg.stop(&id, StopReason::Request).await })
         };
-        until(&x, "session.stop", BOUND, || count(&x, "session.stop") > 0).await;
+        // Held at the seal's own entry: the instance's stop has not begun.
+        x.events.until_parked("session.stop", 1).await;
         assert!(
             not_written(&x, UNLOAD_EVENT),
             "control: it was refused before the seal"
         );
         x.events.fail(&[]);
+        drop(held);
         assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
         let all = x.events.all();
         let ends = ends(&all);

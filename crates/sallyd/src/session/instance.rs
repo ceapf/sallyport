@@ -227,8 +227,10 @@ impl Registry {
                 ));
             }
         }
-        // A supervisor that panicked may leave the message unread: the channel frees it, which
-        // drops the handle and ends the wait below, only once no sender is left.
+        // A supervisor that panicked at this moment may leave the message unread. The channel frees
+        // it, which drops the handle and ends the wait below, only once no sender is left: not
+        // this one, and the registry's own goes at the session's next stop, at the latest the
+        // shutdown that a supervisor's panic begins.
         drop(requests);
         taken
             .await
