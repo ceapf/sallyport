@@ -552,32 +552,74 @@ badtool "not executable" "$tmp/tools/plain"
 badtool "a relative path" "tools/good"
 badtool "missing" "$tmp/tools/none"
 
-# podman_tools over a stand-in helper answering podman's report.
+# podman_tools over a stand-in helper with a private HOME, and a stand-in podman whose `info`
+# writes into its HOME, as a package query podman runs may. The helper runs podman, and what
+# `unshare` is given, in one cleared environment; it answers the path of the podman that ran it.
+phome="$tmp/podman-home"
+pinfo="$tmp/podman-info"
+pformat='{{println .Host.BuildahVersion}}{{println .Host.OCIRuntime.Path}}{{.Host.OCIRuntime.Version}}'
+mkdir -p "$tmp/pbin" "$phome"
+# podman_helper <podman path> <version> <buildah> <runtime path> <runtime version> [<info status>]
 podman_helper() {
+  rm -f "$pinfo"
+  cat >"$tmp/pbin/podman" <<EOF
+#!/bin/sh
+echo "\$HOME \$(find "\$HOME" -mindepth 1 | wc -l) \$CONTAINERS_CONF:\$XDG_CONFIG_HOME:\$XDG_DATA_HOME" >>'$pinfo'
+[ "\$1 \$2 \$3" = "info --format $pformat" ] || exit 99
+mkdir "\$HOME/.rpmdb" && echo x >"\$HOME/.rpmdb/x"
+echo '$3'
+echo '$4'
+printf '$5'
+exit ${6:-0}
+EOF
+  chmod 755 "$tmp/pbin/podman"
   cat >"$tmp/ph" <<EOF
 #!/bin/sh
+run() {
+  env -i PATH='$tmp/pbin:/usr/bin:/bin' HOME='$phome' CONTAINERS_CONF=/conf XDG_CONFIG_HOME=/xc \\
+    XDG_DATA_HOME=/xd "\$@"
+}
 case "\$1 \$2 \$3" in
-  "unshare /bin/sh -c") echo '$1' ;;
+  "unshare /bin/sh -c")
+    case "\$4" in
+      *PPID*) echo '$1' ;;
+      *) shift && run "\$@" ;;
+    esac
+    ;;
   "version --format {{.Client.Version}}") echo '$2' ;;
-  "info --format {{.Host.BuildahVersion}}") echo '$3' ;;
-  "info --format {{.Host.OCIRuntime.Path}}") echo '$4' ;;
-  "info --format {{.Host.OCIRuntime.Version}}") printf '$5' ;;
+  "info --format "*) run '$tmp/pbin/podman' "\$@" ;;
   *) exit 99 ;;
 esac
 EOF
   chmod 755 "$tmp/ph"
 }
-podman_helper /usr/bin/podman 4.9.3 1.33.7 /usr/bin/crun 'crun version 1.30\ncommit: x\n'
-check "podman and the runtime from podman's report" '[ "$(podman_tools "$tmp/ph")" = "tool /usr/bin/podman podman 4.9.3 buildah 1.33.7
+# info_home <field>: a field of the one `info` call's record (its HOME, the entries in it at the
+# call, its configuration variables); nothing when there was not exactly one call.
+info_home() {
+  [ "$(wc -l <"$pinfo")" -eq 1 ] && cut -d' ' -f"$1" "$pinfo"
+}
+podman_helper "$tmp/pbin/podman" 4.9.3 1.33.7 /usr/bin/crun 'crun version 1.30\ncommit: x\n'
+check "podman and the runtime from podman's report" '[ "$(podman_tools "$tmp/ph")" = "tool $tmp/pbin/podman podman 4.9.3 buildah 1.33.7
 tool /usr/bin/crun crun version 1.30" ]'
+check "podman's info leaves the private HOME empty" '[ -z "$(find "$phome" -mindepth 1)" ]'
+check "podman's info runs once, in a fresh empty HOME, removed after" \
+  'h="$(info_home 1)" && [ "$h" != "$phome" ] && [ "$(info_home 2)" = 0 ] && [ ! -e "$h" ]'
+check "podman's info keeps the helper's configuration" '[ "$(info_home 3)" = /conf:/xc:/xd ]'
+podman_helper "$tmp/pbin/podman" 4.9.3 1.33.7 /usr/bin/crun 'crun 1\n' 3
+check "a failed podman info is refused" '! podman_tools "$tmp/ph" 2>/dev/null'
+check "a failed podman info leaves no HOME behind" 'h="$(info_home 1)" && [ ! -e "$h" ]'
 podman_helper podman 4.9.3 1.33.7 /usr/bin/crun 'crun 1\n'
 check "a relative podman path is refused" '! podman_tools "$tmp/ph" 2>/dev/null'
-podman_helper /usr/bin/podman 4.9.3 "" /usr/bin/crun 'crun 1\n'
+check "a relative podman path is never run" '[ ! -e "$pinfo" ]'
+podman_helper "$tmp/pbin/podman" 4.9.3 "" /usr/bin/crun 'crun 1\n'
 check "an empty buildah version is refused" '! podman_tools "$tmp/ph" 2>/dev/null'
-podman_helper /usr/bin/podman 4.9.3 1.33.7 crun 'crun 1\n'
+podman_helper "$tmp/pbin/podman" 4.9.3 1.33.7 crun 'crun 1\n'
 check "a relative runtime path is refused" '! podman_tools "$tmp/ph" 2>/dev/null'
-podman_helper /usr/bin/podman 4.9.3 1.33.7 /usr/bin/crun '\ncrun 1\n'
+podman_helper "$tmp/pbin/podman" 4.9.3 1.33.7 /usr/bin/crun '\ncrun 1\n'
 check "a runtime version with a blank first line is refused" '! podman_tools "$tmp/ph" 2>/dev/null'
+podman_helper "$tmp/pbin/podman" 4.9.3 1.33.7 /usr/bin/crun ''
+err="$(podman_tools "$tmp/ph" 2>&1)" && err="recorded: $err"
+check "an empty runtime version is refused" '[[ "$err" == *"fewer than three lines"* ]]'
 
 # fetch_inputs: sallyd's state directory must exist as the user's 0700 directory; fetch creates
 # only the inputs folder in it (0700) and fetches nothing otherwise. The pins name one file and

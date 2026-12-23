@@ -362,6 +362,14 @@ storage read first, state re-checked before and after each call), unless it says
   user's, 0755), `info` names that copy; with the generated `crun = [...]` line removed, it names
   `/usr/bin/crun`, podman's own choice. A link to `/usr/bin/crun` would not show the difference:
   sallyd's binary check resolves it to the real path first.
+- `podman info` (4.9.3) asks the host's package manager which package owns each of its tools
+  (conmon, the runtime, netavark, aardvark-dns, pasta, slirp4netns): here `dpkg-query --search`,
+  and `/usr/bin/rpm -q -f` where rpm is installed. `podman version` and `podman unshare` run no
+  such query (`strace -f -e trace=execve`). rpm as Debian and Ubuntu package it keeps its database
+  in `$HOME/.rpmdb` and creates it on a query, so `info` under the helper's private `HOME` leaves
+  files there and the empty-`HOME` check refuses the call. No rpm on this host, so the files were
+  seen on the CI runner only. The record therefore runs its one `info` call under the helper's
+  `unshare` with a fresh `HOME` of its own. sallyd itself never runs `podman info`.
 - What a `RUN` step sees (RT-SUP-07). Raw podman with `HOME` a planted directory (a
   `containers.conf` with a volume, a variable and a hooks directory, a drop-in appending a second
   volume and variable, `mounts.conf`, a hook), no `CONTAINERS_CONF` or `XDG_CONFIG_HOME`,

@@ -45,8 +45,9 @@
 #          never publish one unredacted. A CI runner's holds the runner's paths only.
 # install  Copies a checked images.lock into sallyd's state directory (separate from build).
 #
-# Output: target/images/. No recursive delete here; fetch and the install unlink only their own
-# temporary file. A fetch or a build that starts first moves an earlier images.lock to
+# Output: target/images/. Nothing is deleted there; fetch and the install unlink only their own
+# temporary file, and podman_tools removes the fresh HOME it made for one call (outside this
+# folder). A fetch or a build that starts first moves an earlier images.lock to
 # images.lock.previous and the record images.fetched to images.fetched.previous (retire_lock:
 # renames, never a delete), so a fetch or build that fails leaves no images.lock for the install
 # to copy and no record. A run stopped before either starts (a failed shim or helper build in
@@ -626,25 +627,45 @@ tool_line() (
 
 # podman_tools <helper>: the record's lines for podman (its own binary, as the process that runs
 # `unshare`, with its buildah version) and the runtime it ran (its path and first version line,
-# from podman's own report through the helper, never a binary found on PATH).
+# from podman's own report, never a binary found on PATH). `podman info` asks the host's package
+# manager for its tools' versions, and rpm as Debian builds it keeps a database in HOME. So that
+# one call runs under `unshare`, by the podman that ran it and in the helper's environment, but
+# with HOME a fresh empty folder, removed after (one stopped by a signal may leave it): the
+# helper's private HOME stays empty.
 podman_tools() (
   set -euo pipefail
-  local helper="$1" path version buildah rpath rversion x
+  local helper="$1" path version report buildah rpath rversion x
   # shellcheck disable=SC2016 # expanded inside podman unshare
   path="$("$helper" unshare /bin/sh -c 'readlink /proc/$PPID/exe')" || exit 1
+  if [[ "$path" != /* ]]; then
+    echo "images: podman's own binary: '$path' is not an absolute path" >&2
+    exit 1
+  fi
   version="$("$helper" version --format '{{.Client.Version}}')" || exit 1
-  buildah="$("$helper" info --format '{{.Host.BuildahVersion}}')" || exit 1
-  rpath="$("$helper" info --format '{{.Host.OCIRuntime.Path}}')" || exit 1
-  rversion="$("$helper" info --format '{{.Host.OCIRuntime.Version}}')" || exit 1
-  rversion="${rversion%%$'\n'*}"
+  # The runtime's version runs to several lines, so it comes last. The other two hold no newline:
+  # the configured runtime path is refused with a control character in it (sallyd's toml_path).
+  # shellcheck disable=SC2016 # expanded inside podman unshare
+  report="$("$helper" unshare /bin/sh -c '
+    set -eu
+    h="$(mktemp -d)"
+    rc=0
+    HOME="$h" "$1" info --format "$2" || rc=$?
+    rm -r -- "$h"
+    exit "$rc"
+  ' sh "$path" '{{println .Host.BuildahVersion}}{{println .Host.OCIRuntime.Path}}{{.Host.OCIRuntime.Version}}')" ||
+    exit 1
+  { IFS= read -r buildah && IFS= read -r rpath && IFS= read -r rversion; } <<<"$report" || {
+    echo "images: podman's report has fewer than three lines" >&2
+    exit 1
+  }
   for x in "$path" "$version" "$buildah" "$rpath" "$rversion"; do
     if ! _line_ok "$x"; then
       echo "images: podman's report: '$x' is not one printable line" >&2
       exit 1
     fi
   done
-  if [[ "$path" != /* || "$rpath" != /* ]]; then
-    echo "images: podman's report: $path, $rpath: not absolute paths" >&2
+  if [[ "$rpath" != /* ]]; then
+    echo "images: podman's report: the runtime $rpath: not an absolute path" >&2
     exit 1
   fi
   printf 'tool %s podman %s buildah %s\n' "$path" "$version" "$buildah"
