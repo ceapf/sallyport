@@ -63,9 +63,11 @@ jobs:
         run: scripts/disk-check.sh target "$(podman info --format '{{.Store.GraphRoot}}')"
       - run: make nextest shim-check
   # The red-team rows implemented so far (`make redteam`); a required check from Task 6c on.
+  # The limit leaves room for a slow package mirror: the prerequisites step alone has taken 25
+  # minutes, and the rest of the job up to 20.
   redteam:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
