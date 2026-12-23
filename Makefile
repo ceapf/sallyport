@@ -183,8 +183,8 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs t
                        $(addprefix crates/sallyd/src/rpc/,agent.rs control.rs control_methods.rs frame.rs \
                        json.rs listen.rs mcp.rs message.rs rate.rs record.rs drive.rs attach.rs \
                        line.rs control_line.rs control_wire.rs control_models.rs) \
-                       $(addprefix crates/sallyd/src/llm/,body.rs head.rs io.rs reply.rs schema.rs \
-                       scripted.rs server.rs) \
+                       $(addprefix crates/sallyd/src/llm/,body.rs head.rs io.rs reply.rs request.rs \
+                       schema.rs scripted.rs server.rs) \
                        $(addprefix crates/sallyd/src/approvals/,action.rs glob.rs handler.rs hub.rs \
                        policy.rs queue.rs queue/decide.rs queue/fields.rs queue/types.rs render.rs) \
                        $(addprefix crates/sallyd/src/tools/,args.rs path.rs tag.rs fs.rs shell.rs procs.rs \

@@ -4,13 +4,15 @@
 //! Invariants: never panics; a complete head lies within the first 8 KiB; an accepted body is
 //! within 4 MiB, has 1 to 1024 messages, a token limit within the context, and no `model`
 //! member; every top-level member forwarded is on the allowlist; every schema it carries is an
-//! object within the size bounds, alone and with the others.
+//! object within the size bounds, alone and with the others; and an engine request can be built
+//! from it.
 #![no_main]
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
 use sallyd::llm::body::{self, MAX_BODY, MAX_MESSAGES};
 use sallyd::llm::head::{self, MAX_HEAD, Parsed};
+use sallyd::llm::request::EngineRequest;
 use sallyd::llm::schema::SchemaLimits;
 
 const CONTEXT: u64 = 8192;
@@ -55,5 +57,6 @@ fuzz_target!(|data: &[u8]| {
             total += bytes;
         }
         assert!(total <= limits.total, "oversize schemas accepted together");
+        assert!(EngineRequest::from_chat(c).is_ok(), "an accepted chat fits no engine request");
     }
 });
