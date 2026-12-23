@@ -3,7 +3,6 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::rpc::json::count;
 
 #[test]
 fn the_body_cap_is_4_mib() {
