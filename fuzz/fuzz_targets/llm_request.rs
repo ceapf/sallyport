@@ -1,5 +1,5 @@
 //! Fuzz target: arbitrary bytes → `llm.sock`'s request-head parser and chat-body checker
-//! (Task 7 decision 6; CLAUDE.md: every parser of untrusted bytes has one).
+//! (Task 7 decision 6; CONTRIBUTING.md: every parser of untrusted bytes has one).
 //!
 //! Invariants: never panics; a complete head lies within the first 8 KiB; an accepted body is
 //! within 4 MiB, has 1 to 1024 messages, a token limit within the context, and no `model`

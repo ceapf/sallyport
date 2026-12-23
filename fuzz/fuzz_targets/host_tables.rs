@@ -1,7 +1,7 @@
 //! Fuzz target: arbitrary bytes → the parser of the host's own tables (`/proc/net/fib_trie`,
 //! `if_inet6`, `ipv6_route`) that the egress address filter reads on every connection. The
 //! kernel writes the format, but the values come partly from the network (advertised prefixes
-//! and routes), and the parser gates SI-9; CLAUDE.md: every such parser has a fuzz target.
+//! and routes), and the parser gates SI-9; CONTRIBUTING.md: every such parser has a fuzz target.
 //!
 //! Input: one byte saying which IPv6 files exist (bit 0: `if_inet6`, bit 1: `ipv6_route`), then
 //! the three texts separated by `#` (no table holds one). Non-UTF-8 input returns (production

@@ -2,9 +2,9 @@
 # scripts/redteam-guard.sh <wsl test> <count> <ignored list> <run list> — the red-team selection
 # guard of `make redteam`. Both lists are `cargo nextest list --message-format oneline` output
 # ("<binary> <test>" per line) for the rt_ filter: <ignored list> with `--run-ignored only`,
-# <run list> with the default. It fails unless the only ignored rt_ test is <wsl test> (CLAUDE.md:
-# the one approved #[ignore]) and exactly <count> rt_ tests run, so neither an added #[ignore] nor
-# a lost test file turns into a green run that skipped rows, and a count left behind when tests
+# <run list> with the default. It fails unless the only ignored rt_ test is <wsl test>
+# (CONTRIBUTING.md: the one approved #[ignore]) and exactly <count> rt_ tests run, so neither an
+# added #[ignore] nor a lost test file turns into a green run that skipped rows, and a count left behind when tests
 # land fails too. Tested by tests/scripts/redteam_guard_test.sh.
 set -euo pipefail
 

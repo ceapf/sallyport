@@ -3,9 +3,9 @@
 Date: 2026-11-09. Written after the manifest validator landed and before anything else was built.
 
 **Precedence.** Where this file conflicts with `ARCHITECTURE.md`, `THREAT_MODEL.md`,
-`MANIFEST_SPEC.md`, `MILESTONES.md`, `REDTEAM_SUITE.md` or `CLAUDE.md`, this file wins until the
-change has been folded into that doc. Fold each section in the task that implements it (§9), then
-delete the section here and say so in the commit.
+`MANIFEST_SPEC.md`, `MILESTONES.md`, `REDTEAM_SUITE.md` or `CONTRIBUTING.md`, this file wins until
+the change has been folded into that doc. Fold each section in the task that implements it (§9),
+then delete the section here and say so in the commit.
 
 ## 0. The change in one paragraph
 
@@ -69,7 +69,7 @@ connection per request is now one per tunnel.
 
 ## 5–8. Folded
 
-§5 and §7 are folded into `MANIFEST_SPEC.md` (§1, §1.1); §8 into `CLAUDE.md` and
+§5 and §7 are folded into `MANIFEST_SPEC.md` (§1, §1.1); §8 into `CONTRIBUTING.md` and
 `THREAT_MODEL.md` (Task 2b).
 
 ## 6. Sandbox details
@@ -93,7 +93,7 @@ Anything from a sandbox that `sallyd` relays to a terminal or the UI in line mod
 
 | Task | Change |
 |---|---|
-| **2b (new)** | §7 schema delta + §5 finding; same reviewers as Task 2; fold into `MANIFEST_SPEC.md` |
+| **2b (new)** | §7 schema delta + §5 finding; fold into `MANIFEST_SPEC.md` |
 | 1 follow-up | §15 tooling and CI hygiene; §11 item 7 doctor checks |
 | 5 shim | §3.3 generic relay + `--stdio` |
 | 6 sandbox | roles (§2), argv (§6.1), protected paths (§6.3), socket scan, session-overlap check, runtime parameter (§6.5); fold into `ARCHITECTURE.md §3` |
@@ -128,7 +128,7 @@ connect to an IP address.
 2. Which non-recursive bind form works with `nosuid,nodev` (`-v …:bind` vs `--mount type=bind,…,bind-nonrecursive`).
 3. `/proc/<sallyd-pid>/fd/<n>` as a mount source; else inode re-check immediately before spawn.
 4. `rcgen` can emit name constraints and path length 0; a stock `curl`/Python client honours them.
-5. MCP 2026-07-28 message shapes (docs-lookup), and what the Python `mcp` package in the harness image negotiates.
+5. MCP 2026-07-28 message shapes, and what the Python `mcp` package in the harness image negotiates.
 6. Which YAML crate the manifest parser uses. It must not be `serde_yaml` (archived) or `serde_yml` (RUSTSEC-2025-0068). Report it.
 7. *(Folded into `scripts/doctor.sh` V13–V16 in Task 1f.)*
 
@@ -150,7 +150,7 @@ connect to an IP address.
 
 ## 14. Considered and rejected
 
-TOML instead of YAML (parser already hardened; the original requirements specified YAML). An MCP SDK crate inside the broker (too much untrusted-input surface for four methods). Landlock or `NoNewPrivileges` on `sallyd` (inherited by Podman; breaks `newuidmap`, as V12 showed). MicroVMs for the workspace on WSL2 (Unix sockets do not cross the VM boundary cleanly; no GPU story). nftables/eBPF egress filtering (needs root; `--network=none` plus a socket is stronger). Ollama or vLLM as the engine (extra daemon and pickle exposure for no v1 benefit). Per-write approval on `rw` mounts (approval fatigue; staged mounts are the better answer). Router mode for model switching (file and network reach inside Z2).
+TOML instead of YAML (parser already hardened; the original requirements specified YAML). An MCP SDK crate inside the broker (too much untrusted-input surface for four methods). Landlock or `NoNewPrivileges` on `sallyd` (inherited by Podman; breaks `newuidmap`). MicroVMs for the workspace on WSL2 (Unix sockets do not cross the VM boundary cleanly; no GPU story). nftables/eBPF egress filtering (needs root; `--network=none` plus a socket is stronger). Ollama or vLLM as the engine (extra daemon and pickle exposure for no v1 benefit). Per-write approval on `rw` mounts (approval fatigue; staged mounts are the better answer). Router mode for model switching (file and network reach inside Z2).
 
 ## 15. Folded
 

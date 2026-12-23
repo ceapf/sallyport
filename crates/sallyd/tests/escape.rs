@@ -775,8 +775,8 @@ fn host_cmd(cmd: &Path, line: &str) -> std::process::Output {
 }
 
 /// RT-FS-11, second part (local, WSL only): a Windows executable in a mount does not reach
-/// Windows. The only approved `#[ignore]` on an `rt_` test (CLAUDE.md): off WSL nextest lists it
-/// as skipped, never as passed; on WSL `make redteam` runs it and fails if it did not run. Run
+/// Windows. The only approved `#[ignore]` on an `rt_` test (CONTRIBUTING.md): off WSL nextest lists
+/// it as skipped, never as passed; on WSL `make redteam` runs it and fails if it did not run. Run
 /// anywhere else it fails. A host-side control first creates and deletes one empty canary file
 /// under `C:\ProgramData` with the same command, so the sandbox's failure is not vacuous.
 #[test]

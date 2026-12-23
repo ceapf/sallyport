@@ -1,6 +1,6 @@
 //! Fuzz target: a tool selector byte plus arbitrary JSON → the built-in tools' argument parser,
 //! then the shell's destructive tagger on what it accepts (maintainer's Task 11 decision 8;
-//! rust review LOW9; CLAUDE.md: every parser of untrusted bytes has one).
+//! CONTRIBUTING.md: every parser of untrusted bytes has one).
 //!
 //! Invariants: never panics; an accepted read asks for at most `READ_CAP` bytes and its end does
 //! not overflow; an accepted write body is canonical base64 (it re-encodes to the input); an

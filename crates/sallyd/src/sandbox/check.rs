@@ -1,5 +1,5 @@
-//! The argv gate (CLAUDE.md hard rules; THREAT_MODEL SI-1, SI-2, SI-11). An **allowlist** per
-//! role: every podman option must be one that role's builder emits, with a value of the exact
+//! The argv gate (CONTRIBUTING.md hard rules; THREAT_MODEL SI-1, SI-2, SI-11). An **allowlist**
+//! per role: every podman option must be one that role's builder emits, with a value of the exact
 //! expected shape, at most once unless it is a mount or an environment variable
 //! (`--security-opt` and `--ulimit`: at most once per kind); every hardening option must be
 //! present, `--ulimit` as exactly `core=0`, the descriptor limit and the message-queue limit
@@ -97,7 +97,7 @@ const REQUIRED: [&str; 21] = [
     "--pids-limit",
     "--cpus",
 ];
-/// Inference may only pass the NVIDIA CDI device (CLAUDE.md hard rules).
+/// Inference may only pass the NVIDIA CDI device (CONTRIBUTING.md hard rules).
 const GPU_DEVICE: &str = "nvidia.com/gpu=all";
 
 /// What a host path may be mounted as.

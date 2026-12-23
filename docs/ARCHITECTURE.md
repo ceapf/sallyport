@@ -1347,7 +1347,7 @@ TODO(#216)). A failed `session.start` append is followed by a best-effort `sessi
 
 ```
 sallyport/
-├── CLAUDE.md
+├── CONTRIBUTING.md                  # the rules every change follows
 ├── THREAT_MODEL.md
 ├── SECURITY.md                      # M6
 ├── README.md
@@ -1394,7 +1394,7 @@ sallyport/
 │   └── install.sh                   # M6
 ├── docs/
 │   ├── 00_DECISIONS.md  01_SCOPE.md  ARCHITECTURE.md  MANIFEST_SPEC.md  MILESTONES.md
-│   └── reports/M*.md                # written by Claude Code at each milestone end
+│   └── reports/M*.md                # one for each milestone, written at its end
 └── .github/workflows/
     ├── ci.yml                       # every PR: rust, coverage, deny, fuzz, zizmor, doctor-syntax, redteam (rootless podman on ubuntu-24.04)
     └── nightly.yml                  # the mutation runs and a loaded repeat that reports only (§8)

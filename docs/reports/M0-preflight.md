@@ -22,7 +22,6 @@ Ubuntu 24.04 · WSL kernel 5.15 at M0, 6.18 at the latest re-run.
 | V9 | GitHub Actions has rootless Podman | UNVERIFIED | UNVERIFIED | Settled by the first red-team CI run. |
 | V10 | Nested virtualization | PASS | **PASS** | `/dev/kvm` present. |
 | V11 | sm_120 training stack | n/a | n/a | v2. |
-| V12 | Claude Code `/sandbox` with rootless Podman | sandbox **FAILS** | sandbox **FAILS** | Under bubblewrap, `no_new_privs` blocks setuid `newuidmap` (`write to uid_map failed: Operation not permitted`). Sandbox mode stays off; Podman outside it is unaffected. |
 | V13 | Rootless overlay upper dir under keep-id | — | **PASS** | Deletions appear as 0/0 character-device whiteouts owned by the mapped root uid. |
 | V14 | Pinned OCI runtime | — | **PASS** | Upstream crun 1.30.1; SHA-256 matches `runtime.lock`, GPG signature verified at install. |
 | V15 | Kernel ≥ 6.6 | — | **PASS** | |
@@ -45,5 +44,3 @@ Blocking checks (V1, V4, V5, V6) passed at every run. No M1 blockers remain.
 1. Doctor treats cgroup v1 as **FAIL**, never WARN.
 2. The sandbox argv never contains `--dns=none`.
 3. The Hugging Face client reads `lfs.sha256`.
-4. Claude Code sandbox mode stays off for this repository; `.claude/settings.json` permissions are
-   the guardrail.

@@ -178,7 +178,7 @@ jobs:
           for t in tests/scripts/*_test.sh; do
             grep -qxF "bash $t" <<<"$listed" || { echo "$t is not in make test-scripts"; exit 1; }
           done
-      # Commits carry Signed-off-by only: no co-author or tool lines (CLAUDE.md, Conventions).
+      # Commits carry Signed-off-by only: no co-author or tool lines (CONTRIBUTING.md, Conventions).
       - name: no co-author or tool lines in the pull request's commits
         if: github.event_name == 'pull_request'
         env:

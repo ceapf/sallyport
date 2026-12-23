@@ -16,9 +16,6 @@ __pycache__
 app/src-tauri/target
 app/src-tauri/gen
 
-# Claude Code (per-user overrides)
-.claude/settings.local.json
-
 # Secrets / env
 .env*
 

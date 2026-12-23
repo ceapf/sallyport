@@ -1,6 +1,6 @@
 //! Fuzz target: arbitrary bytes → the spliced tunnel's first-read check (SI-9, RT-NET-13;
-//! CLAUDE.md: every parser of untrusted bytes has one). The parsing is rustls's; this target
-//! holds the check around it.
+//! CONTRIBUTING.md: every parser of untrusted bytes has one). The parsing is rustls's; this
+//! target holds the check around it.
 //!
 //! The first input byte picks the bytes judged: odd, the rest of the input as it is; even, a
 //! minimal well-formed client hello built here whose server name is the rest of the input (so

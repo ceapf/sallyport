@@ -86,7 +86,7 @@ pub use start::RoleRunning;
 use start::{Extra, Launched, Prepared, Recheck, Request};
 pub use teardown::Sweep;
 
-/// Longest free-text value in an audit entry (CLAUDE.md: nothing above 4 KiB is logged).
+/// Longest free-text value in an audit entry (CONTRIBUTING.md: nothing above 4 KiB is logged).
 const AUDIT_TEXT_CAP: usize = 4096;
 /// The style of a launch or teardown `detail` in an audit entry: cut at
 /// [`AUDIT_TEXT_CAP`] on a character boundary, unescaped, as [`capped`]. Podman's and the

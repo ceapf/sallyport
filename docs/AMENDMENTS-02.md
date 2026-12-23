@@ -3,7 +3,7 @@
 Date: 2026-11-09. Written after Task 2b, before Task 1f.
 
 **Precedence.** Same rule as Amendments 01: where this file conflicts with `ARCHITECTURE.md`,
-`THREAT_MODEL.md`, `MANIFEST_SPEC.md`, `MILESTONES.md`, `REDTEAM_SUITE.md`, `CLAUDE.md` or
+`THREAT_MODEL.md`, `MANIFEST_SPEC.md`, `MILESTONES.md`, `REDTEAM_SUITE.md`, `CONTRIBUTING.md` or
 `AMENDMENTS-01.md`, this file wins until the change has been folded into that doc. Fold each
 section in the task that implements it, then delete the section here and say so in the commit.
 
@@ -126,8 +126,7 @@ Decision: the export of the code enum is deferred to Task 7.
 - **1f** gains B5 and the full doctor re-run.
 - **6a** gains `staged` and `.git` overlay mounts. **6b** drops the protected-path overlays and the
   teardown verification they would have needed, and gains B4.
-- **7 (rpc)** and **10 (approvals)** are implemented on sonnet with a mandatory opus security
-  review, as originally routed.
+- **7 (rpc)** and **10 (approvals)** get a mandatory security review.
 - Old red-team rows may be rewritten; each such PR carries an old → new table.
 - **Pace:** M1 is estimated at about 13 work units. At Checkpoint 3 (after Task 6c), compare
   effort used against the plan. If the overrun exceeds half, cut in this order: fetch-write approvals, `{basic}`, the
@@ -136,7 +135,7 @@ Decision: the export of the code enum is deferred to Task 7.
 ## Decisions after Task 1f
 
 - **B3** (one `tools.acknowledge_unapproved` list) lands in **Task 6a**, together with the
-  `staged` validator mode. Same opus reviewers as Task 2. That PR updates the example manifests
+  `staged` validator mode. That PR updates the example manifests
   and `MANIFEST_SPEC.md`.
 - **Agent commits** stay discarded in v1; importing them as a branch stays v1.1. `summary()`
   states this (implemented with the B2 `.git` overlays in Task 6a). For M4: the reference

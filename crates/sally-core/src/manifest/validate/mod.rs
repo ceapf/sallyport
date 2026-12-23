@@ -1,6 +1,6 @@
 //! Semantic validation: `Manifest` + host facts + secret catalog → `ValidatedManifest`.
 //!
-//! Every check here has an allow and a deny unit test (CLAUDE.md, MANIFEST_SPEC §3).
+//! Every check here has an allow and a deny unit test (CONTRIBUTING.md, MANIFEST_SPEC §3).
 
 mod ack;
 mod exposure;

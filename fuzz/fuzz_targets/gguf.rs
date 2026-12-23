@@ -1,5 +1,5 @@
 //! Fuzz target: arbitrary bytes → model detect and the strict GGUF header parser (SI-6;
-//! CLAUDE.md: every parser of untrusted bytes has one).
+//! CONTRIBUTING.md: every parser of untrusted bytes has one).
 //!
 //! The parser runs three times: with `file_len` equal to the input's length, shorter by the
 //! input's last byte, and longer by a thousand times it (a file that shrank or grew after its

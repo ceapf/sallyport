@@ -116,7 +116,7 @@ impl NewEntry {
 
     /// The arguments as given, **before redaction** (they are redacted when written). Declared
     /// texts are not in them: [`Self::resolved`] gives the args as they are written. For audit
-    /// sinks and tests; never log or display them (CLAUDE.md: no secret values in logs).
+    /// sinks and tests; never log or display them (CONTRIBUTING.md: no secret values in logs).
     #[must_use]
     pub fn arguments(&self) -> &Value {
         &self.args

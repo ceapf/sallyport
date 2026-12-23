@@ -1,5 +1,5 @@
-//! Fuzz target: arbitrary bytes → audit log line parser and head-file parser (SI-4; CLAUDE.md: every parser of
-//! untrusted bytes has one).
+//! Fuzz target: arbitrary bytes → audit log line parser and head-file parser (SI-4;
+//! CONTRIBUTING.md: every parser of untrusted bytes has one).
 //!
 //! Invariants: never panics; an accepted line is byte-for-byte the canonical serialization of
 //! its entry, carries a hash that matches its contents, and respects the field rules.

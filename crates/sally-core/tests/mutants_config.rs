@@ -1025,7 +1025,7 @@ fn no_fn_new_in_mutation_scope_holds_logic() {
     }
     assert!(
         found.is_empty(),
-        "move this logic into a named function (CLAUDE.md):\n{}",
+        "move this logic into a named function (CONTRIBUTING.md):\n{}",
         found.join("\n")
     );
     let (file, ty) = CLEAN_NEW;
@@ -1062,7 +1062,7 @@ fn no_default_impl_in_mutation_scope_holds_logic() {
     }
     assert!(
         found.is_empty(),
-        "move this logic into a named function or a literal (CLAUDE.md):\n{}",
+        "move this logic into a named function or a literal (CONTRIBUTING.md):\n{}",
         found.join("\n")
     );
     let (file, ty) = CLEAN_DEFAULT;

@@ -1,4 +1,4 @@
-# cargo-mutants configuration, read together with the Makefile's --file lists (CLAUDE.md
+# cargo-mutants configuration, read together with the Makefile's --file lists (CONTRIBUTING.md
 # "Mutation scope"). Every exclusion meets the maintainer's equivalence rule (issue #36): (i) the
 # same value, proven by the test its group names; or (ii) a difference only on power loss, in a
 # race no test can force, or at an exact clock instant. The container-only group is the one

@@ -1,6 +1,6 @@
 # Weekly dependency PRs (AMENDMENTS-01 §15): one grouped PR per ecosystem and directory per week,
 # all SemVer levels included. Every PR still has to pass `cargo deny` and the full CI set; nothing
-# auto-merges. Merge policy for these PRs: CLAUDE.md, "Public repository rules".
+# auto-merges. Merge policy for these PRs: CONTRIBUTING.md, "Public repository rules".
 version: 2
 updates:
   - package-ecosystem: cargo

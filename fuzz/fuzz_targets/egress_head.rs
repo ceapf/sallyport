@@ -1,6 +1,6 @@
 //! Fuzz target: arbitrary bytes → the egress proxy's request-head parser, then the CONNECT
-//! authority parser and the audit text (SI-9; CLAUDE.md: every parser of untrusted bytes has
-//! one).
+//! authority parser and the audit text (SI-9; CONTRIBUTING.md: every parser of untrusted
+//! bytes has one).
 //!
 //! Invariants: never panics; a complete head lies within the first 8 KiB and its target is a
 //! slice of the input; an accepted authority is canonical (it round-trips through `host:port`)
