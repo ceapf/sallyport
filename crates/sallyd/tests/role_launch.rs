@@ -608,7 +608,9 @@ fn rt_ag_08b_the_model_slot_is_held_until_its_instance_is_confirmed_gone() {
         let left = x.launcher.stop_role(a).await.unwrap_err();
         std::fs::remove_file(dir.join("when")).unwrap();
         let ws_name = ws_a.name().to_owned();
-        x.stop(ws_a).await;
+        let gone = x.launcher.stop(ws_a).await.unwrap();
+        let early = x.launcher.confirm(&gone).await;
+        assert!(early.is_err(), "A has not ended: {early:?}");
         assert!(!exists(&ws_name), "A's workspace is gone all the same");
         assert!(exists(&name), "A's instance is left");
         assert!(x.sessions.is_live(&id_a), "A's id stays live");
@@ -635,6 +637,7 @@ fn rt_ag_08b_the_model_slot_is_held_until_its_instance_is_confirmed_gone() {
         x.launcher.stop_role(left.running).await.unwrap();
         assert!(!exists(&name));
         assert!(!x.sessions.is_live(&id_a), "A ends with its instance");
+        let _done = x.launcher.confirm(&gone).await.expect("control: it ended");
         let b = x
             .launcher
             .launch_inference(x.inference(x.model(), "slot-b"))
@@ -676,7 +679,8 @@ fn rt_ag_08b_a_released_sessions_harness_is_swept_while_its_instance_is_held() {
         std::fs::write(dir.join("when"), "rm").unwrap();
         let held = x.launcher.stop_role(i).await.unwrap_err();
         std::fs::remove_file(dir.join("when")).unwrap();
-        x.stop(ws).await;
+        // The launcher's stop alone: the session has not ended while its instance is held.
+        let _gone = x.launcher.stop(ws).await.unwrap();
         let mut swept = sweep().await.unwrap();
         swept.sort();
         assert_eq!(swept, left, "the harness's, and not the instance");
@@ -926,12 +930,7 @@ fn library_model(
     sally_core::library::Entry,
     sallyd::sandbox::VerifiedModel,
 ) {
-    let data = x.f.root.join(format!("data-{tag}"));
-    drop(common::model::handed(&data, tag));
-    let mut lib = sally_core::library::Library::open(&data, 0).unwrap();
-    let entry = lib.list().unwrap().pop().unwrap();
-    let hand = lib.hand_off(entry.digest(), None).unwrap();
-    (lib, entry, sallyd::sandbox::VerifiedModel::handed(hand))
+    common::model::library(&x.f.root, tag)
 }
 
 /// `infer.load` comes before anything of the launch: with its append refused, the launch is

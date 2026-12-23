@@ -1139,10 +1139,11 @@ fn rt_sec_07_an_entry_written_after_the_release_holds_no_credential_in_its_host(
             .unwrap();
         // Bounded, so a stop that waited for the held append fails instead of hanging.
         let bound = Duration::from_secs(60);
-        let done = tokio::time::timeout(bound, lx.launcher.stop(r))
+        let gone = tokio::time::timeout(bound, lx.launcher.stop(r))
             .await
             .expect("the stop waited for the held append")
             .unwrap();
+        let done = lx.launcher.confirm(&gone).await.unwrap();
         lx.events.until_parked("egress.close", 1).await;
         tokio::time::timeout(
             bound,

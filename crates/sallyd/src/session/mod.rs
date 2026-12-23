@@ -16,4 +16,7 @@ pub use instance::{AttachError, AttachRefusal};
 pub use registry::{
     AGENT_SOCK, Registry, RegistryParts, SessionInfo, SessionState, StartError, StopOutcome,
 };
+/// The text of a failed stop, for the bound the control socket's tests hold it to.
+#[cfg(test)]
+pub(crate) use rounds::why as stop_failed_text;
 pub use types::StopReason;

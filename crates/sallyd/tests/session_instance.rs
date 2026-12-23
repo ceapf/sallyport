@@ -90,6 +90,49 @@ fn hanging_podman(at: &Path, real: &Path) -> PathBuf {
     })
 }
 
+/// A podman whose `create` of an inference instance (its probe's not) waits after the real one
+/// while `<at>/park` exists (`<at>/parked` says that it began to), and then fails while
+/// `<at>/failcreate` does; and whose `rm` of a container whose name begins with the text of
+/// `<at>/rmfail` fails while that file exists. Otherwise the real one.
+fn launching_podman(at: &Path, real: &Path) -> PathBuf {
+    wrap_podman(at, real, |at, real| {
+        format!(
+            "#!/bin/sh\nv=; skip=; l=\nfor a; do\nl=$a\n\
+             if [ -n \"$skip\" ]; then skip=; continue; fi\n\
+             case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
+             done\n\
+             case \"$v $*\" in create*\" sp-infer-\"*)\n\
+             '{real}' \"$@\" || exit $?\n\
+             [ -e '{at}/park' ] && : > '{at}/parked'\n\
+             while [ -e '{at}/park' ]; do sleep 0.1; done\n\
+             [ -e '{at}/failcreate' ] && exit 125\n\
+             exit 0 ;;\n\
+             esac\n\
+             if [ \"$v\" = rm ] && [ -s '{at}/rmfail' ]; then\n\
+             case \"$l\" in \"$(cat '{at}/rmfail')\"*) exit 125 ;; esac\n\
+             fi\n\
+             exec '{real}' \"$@\"\n"
+        )
+    })
+}
+
+/// Session `s` as it is listed.
+#[track_caller]
+fn row(reg: &Registry, s: &SessionInfo) -> SessionInfo {
+    let mut rows = reg.list().into_iter();
+    rows.find(|l| l.id == s.id).expect("the session is listed")
+}
+
+/// Both containers a launch of `s`'s instance makes, then its workspace: what a stop waits for
+/// that was handed no instance and finds one's work.
+fn all_three(s: &SessionInfo) -> [String; 3] {
+    [
+        format!("sp-probe-infer-{}", s.id),
+        format!("sp-infer-{}", s.id),
+        s.container.clone(),
+    ]
+}
+
 /// A stop request for session `s` from a task of its own.
 fn asking(reg: &Arc<Registry>, s: &SessionInfo) -> tokio::task::JoinHandle<Option<StopOutcome>> {
     let (reg, id) = (Arc::clone(reg), s.id.clone());
@@ -675,26 +718,29 @@ fn rt_ag_08b_a_refused_attach_gives_back_a_handle_whose_drop_stops_the_container
             until(&x, "the drop's stop", BOUND, || !exists(&name)).await;
         };
 
-        // Gone: the instance outlives its session's workspace, held by this test.
-        let gone = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
-        let i = launch(&x, &gone).await;
-        let stopped = reg.stop(&gone.id, StopReason::Request).await;
-        assert_eq!(stopped, Some(StopOutcome::Stopped));
-        refused(i, AttachRefusal::NoSession).await;
+        // Gone: a workspace the registry does not know. (A session of its own would stay closing
+        // while this test holds its instance.)
+        let ws = x.launch(&x.f.load(""), "gone").await.unwrap();
+        let i = x.launcher.launch_inference(x.inference(x.model(), "gone"));
+        refused(i.await.unwrap(), AttachRefusal::NoSession).await;
+        x.stop(ws).await;
 
         // Closing: its workspace cannot be removed, and only a request starts the next round.
         let closing = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
         let i = launch(&x, &closing).await;
         std::fs::write(dir.join("keep"), &closing.container).unwrap();
-        let stopped = reg.stop(&closing.id, StopReason::Request).await;
-        assert!(
-            matches!(stopped, Some(StopOutcome::Failed(_))),
-            "{stopped:?}"
-        );
-        let state = reg.list().into_iter().find(|l| l.id == closing.id);
-        assert_eq!(state.unwrap().state, SessionState::StopFailed);
+        let first = asking(&reg, &closing);
+        until(&x, "the workspace's failed round", BOUND, || {
+            x.oplog_text()
+                .contains("\"session container not confirmed gone\"")
+        })
+        .await;
+        assert_eq!(row(&reg, &closing).state, SessionState::Closing);
         std::fs::remove_file(dir.join("keep")).unwrap();
+        assert!(!first.is_finished(), "the instance is not gone");
         refused(i, AttachRefusal::Closing).await;
+        let first = first.await.unwrap();
+        assert!(matches!(first, Some(StopOutcome::Failed(_))), "{first:?}");
         // Long enough for a round the attach had started to remove the workspace.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(
@@ -751,11 +797,13 @@ fn rt_ag_08b_a_caller_gone_mid_attach_leaves_no_container_without_an_owner() {
         let i = launch(&x, &closing).await;
         let name = i.name().to_owned();
         std::fs::write(dir.join("keep"), &closing.container).unwrap();
-        let stopped = reg.stop(&closing.id, StopReason::Request).await;
-        assert!(
-            matches!(stopped, Some(StopOutcome::Failed(_))),
-            "{stopped:?}"
-        );
+        let first = asking(&reg, &closing);
+        until(&x, "the workspace's failed round", BOUND, || {
+            x.oplog_text()
+                .contains("\"session container not confirmed gone\"")
+        })
+        .await;
+        assert!(!first.is_finished(), "the instance is not gone");
         assert!(
             exists(&name),
             "control: the closing session's instance runs"
@@ -765,6 +813,250 @@ fn rt_ag_08b_a_caller_gone_mid_attach_leaves_no_container_without_an_owner() {
         std::fs::remove_file(dir.join("keep")).unwrap();
         let stopped = reg.stop(&closing.id, StopReason::Request).await;
         assert_eq!(stopped, Some(StopOutcome::Stopped));
+    });
+}
+
+/// Asserts that `s`, whose stop was asked and whose instance is not its supervisor's, stays
+/// closing for the instance alone: its workspace goes, the row names both of the instance's
+/// containers, and `session.closed` is not written, also a while later.
+async fn assert_waits_for_the_instance(x: &Lx, reg: &Registry, s: &SessionInfo) {
+    until(x, "the workspace's removal", BOUND, || {
+        row(reg, s).waiting_for == all_three(s)[..2]
+    })
+    .await;
+    assert!(!exists(&s.container), "the workspace is gone");
+    // Long enough for a stop that waited for nothing more to write its last entry.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(count(x, "session.closed"), 0, "{:#?}", x.events.all());
+    assert_eq!(row(reg, s).state, SessionState::Closing);
+    assert_eq!(row(reg, s).waiting_for, all_three(s)[..2]);
+}
+
+/// Asserts that the last entry of all is the one `session.closed`, and that no container of
+/// `s`'s instance is left.
+#[track_caller]
+fn assert_closed_last(x: &Lx, s: &SessionInfo) {
+    let all = x.events.all();
+    assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
+    assert_eq!(count(x, "session.closed"), 1, "{all:#?}");
+    for name in all_three(s) {
+        assert!(!exists(&name), "{name} is left");
+    }
+}
+
+/// RT-AG-08b: a session stopped while its instance is still launching (its container made, its
+/// launch not returned) loses its workspace at once and stays closing until the launch has
+/// ended and nothing of it is left. `session.closed` comes after the instance's last entry.
+#[test]
+fn rt_ag_08b_a_stop_waits_for_an_instance_still_launching() {
+    let (dir, _cleanup) = scratch("launching");
+    rt().block_on(async {
+        let x = Arc::new(Lx::with_podman(|real| launching_podman(&dir, real)));
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        std::fs::write(dir.join("park"), b"").unwrap();
+        let launching = {
+            let (x, s) = (Arc::clone(&x), s.clone());
+            tokio::spawn(async move { launch_on(&x, &s, test_image()).await })
+        };
+        until(&x, "the parked launch", BOUND, || {
+            dir.join("parked").exists()
+        })
+        .await;
+        let stopping = asking(&reg, &s);
+        assert_waits_for_the_instance(&x, &reg, &s).await;
+        assert!(!stopping.is_finished(), "answered with the launch running");
+        assert!(exists(&all_three(&s)[1]), "control: its container is there");
+        std::fs::remove_file(dir.join("park")).unwrap();
+        // Whether the launch still succeeds is its own business: its handle is dropped here.
+        drop(launching.await.unwrap());
+        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        assert_closed_last(&x, &s);
+    });
+}
+
+/// RT-AUD-03: a launch refused as its session stops is still waited for until its
+/// `sandbox.refuse` is written, although it holds no container and no model slot by then.
+#[test]
+fn rt_aud_03_a_failed_launchs_refusal_comes_before_session_closed() {
+    rt().block_on(async {
+        let x = Arc::new(Lx::new());
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let held = x.events.held(&["sandbox.refuse"]);
+        let absent = format!("localhost/sallyport-absent@sha256:{}", "0".repeat(64));
+        let launching = {
+            let (x, s) = (Arc::clone(&x), s.clone());
+            let image = ImageRef::parse(&absent).unwrap();
+            tokio::spawn(async move { launch_on(&x, &s, image).await })
+        };
+        x.events.until_parked("sandbox.refuse", 1).await;
+        let stopping = asking(&reg, &s);
+        assert_waits_for_the_instance(&x, &reg, &s).await;
+        drop(held);
+        assert!(launching.await.unwrap().is_err(), "control: it was refused");
+        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        assert_eq!(count(&x, "sandbox.refuse"), 1, "{:#?}", x.events.all());
+        assert_closed_last(&x, &s);
+    });
+}
+
+/// RT-AUD-03: the stop of an instance whose handle was dropped is waited for until its last
+/// entry, although its container is gone and the slot is free: an `infer.unload` refused at first
+/// is written before `session.closed`.
+#[test]
+fn rt_aud_03_a_dropped_instances_last_entry_comes_before_session_closed() {
+    rt().block_on(async {
+        let pauses = CleanupSchedule::with_pauses([Duration::from_secs(8); 9]);
+        let x = Lx::with_podman_and_cleanup(Path::to_owned, pauses);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let i = launch(&x, &s).await;
+        let name = i.name().to_owned();
+        x.events.fail(&[UNLOAD_EVENT]);
+        drop(i);
+        until(&x, "the drop's removal", BOUND, || !exists(&name)).await;
+        let stopping = asking(&reg, &s);
+        assert_waits_for_the_instance(&x, &reg, &s).await;
+        assert_eq!(count(&x, UNLOAD_EVENT), 0, "control: refused so far");
+        x.events.fail(&[]);
+        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        assert_eq!(count(&x, UNLOAD_EVENT), 1, "{:#?}", x.events.all());
+        assert_closed_last(&x, &s);
+    });
+}
+
+/// RT-AG-08b: what an abandoned launch cleanup left of an instance is removed by its session's
+/// stop, by name. While that fails too the stop is answered `Failed`, with one
+/// `sandbox.stop_failed`; once it works both containers are gone, the model slot is free, the
+/// model can be removed, and nothing is unconfirmed.
+///
+/// `left`: the prefix of the container the cleanup could not remove.
+fn a_stop_removes_what_an_abandoned_cleanup_left(left: &str) {
+    use sally_core::library::{Entry, LibraryError};
+    let (dir, _cleanup) = scratch(&format!("abandoned-{left}"));
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| launching_podman(&dir, real), SHORT);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let other = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let (lib, entry, model) = common::model::library(&x.f.root, "abandoned");
+        std::fs::write(dir.join("failcreate"), b"").unwrap();
+        std::fs::write(dir.join("rmfail"), left).unwrap();
+        let mut req = x.inference(model, "unused");
+        req.paths = x.session_paths(&s.id);
+        assert!(x.launcher.launch_inference(req).await.is_err());
+        until(&x, "the abandoned cleanup", BOUND * 2, || {
+            count(&x, "sandbox.cleanup_abandoned") > 0
+        })
+        .await;
+        std::fs::remove_file(dir.join("failcreate")).unwrap();
+        let [probe, name, _] = all_three(&s);
+        assert!(exists(&format!("{left}{}", s.id)), "control: it is left");
+
+        let answer = reg.stop(&s.id, StopReason::Request).await;
+        let Some(StopOutcome::Failed(why)) = answer else {
+            panic!("{answer:?}")
+        };
+        assert!(why.contains(&probe) && why.contains(&name), "{why}");
+        assert!(!exists(&s.container), "the workspace is gone all the same");
+        let failed = x.events.args("sandbox.stop_failed").unwrap();
+        assert_eq!(failed["role"], "inference", "{failed}");
+        assert_eq!(failed["container"], name, "{failed}");
+        let busy = launch_on(&x, &other, test_image()).await.unwrap_err();
+        assert!(
+            busy.to_string().contains(&name),
+            "control: the slot: {busy}"
+        );
+        let used = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
+        assert!(matches!(used, LibraryError::InUse(_)), "control: {used:?}");
+        let left = x.launcher.unconfirmed_containers();
+        assert_eq!(left, [s.id.as_str()], "control: it is unconfirmed");
+
+        std::fs::remove_file(dir.join("rmfail")).unwrap();
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        assert_closed_last(&x, &s);
+        assert_eq!(count(&x, "sandbox.stop_failed"), 1, "{:#?}", x.events.all());
+        assert_eq!(count(&x, "sandbox.cleaned"), 1, "{:#?}", x.events.all());
+        assert_eq!(x.launcher.unconfirmed_containers(), Vec::<String>::new());
+        lib.remove(entry.digest(), |_: &Entry| true).unwrap();
+        let next = launch(&x, &other).await;
+        reg.attach_instance(next).await.unwrap();
+        let stopped = reg.stop(&other.id, StopReason::Request).await;
+        assert_eq!(stopped, Some(StopOutcome::Stopped));
+    });
+}
+
+#[test]
+fn rt_ag_08b_a_stop_removes_the_instance_an_abandoned_cleanup_left() {
+    a_stop_removes_what_an_abandoned_cleanup_left("sp-infer-");
+}
+
+#[test]
+fn rt_ag_08b_a_stop_removes_the_probe_an_abandoned_cleanup_left() {
+    a_stop_removes_what_an_abandoned_cleanup_left("sp-probe-infer-");
+}
+
+/// RT-AG-08b: a session that is stopping gets no instance: a launch for it is refused
+/// `no-session` and makes nothing, although its workspace is still there.
+#[test]
+fn rt_ag_08b_a_stopping_session_launches_no_instance() {
+    let (dir, _cleanup) = scratch("door");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| keeping_podman(&dir, real), LONG);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        std::fs::write(dir.join("keep"), &s.container).unwrap();
+        let stopped = reg.stop(&s.id, StopReason::Request).await;
+        assert!(
+            matches!(stopped, Some(StopOutcome::Failed(_))),
+            "{stopped:?}"
+        );
+        assert!(exists(&s.container), "control: its workspace is there");
+        assert_eq!(row(&reg, &s).waiting_for, [s.container.as_str()]);
+        let e = launch_on(&x, &s, test_image()).await.unwrap_err();
+        let refusal = x.events.args("sandbox.refuse").unwrap();
+        assert_eq!(refusal["reason"], "no-session", "{e}: {refusal}");
+        assert_eq!(count(&x, "infer.load"), 0, "{:#?}", x.events.all());
+        // Control: the same launch for a session that is not stopping.
+        let live = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        drop(launch(&x, &live).await);
+        let stopped = reg.stop(&live.id, StopReason::Request).await;
+        assert_eq!(stopped, Some(StopOutcome::Stopped));
+        std::fs::remove_file(dir.join("keep")).unwrap();
+        let stopped = reg.stop(&s.id, StopReason::Request).await;
+        assert_eq!(stopped, Some(StopOutcome::Stopped));
+    });
+}
+
+/// A session is listed closing from its stop's first step, so during its drain already, with the
+/// containers it waits for: its own instance's one container, then its workspace.
+#[test]
+fn a_session_in_its_drain_is_listed_closing() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let (manifest, _) = writing(&x, "draining");
+        let (s, name) = with_instance(&x, &reg, &manifest).await;
+        assert_eq!(row(&reg, &s), s, "control: running, waiting for nothing");
+        let (mut conn, _dir) = agent(&x, &s).await;
+        let held = x.events.held(&["tool.result"]);
+        conn.write_all(write_call(1, "late").as_bytes())
+            .await
+            .unwrap();
+        x.events.until_parked("tool.result", 1).await;
+        let stopping = asking(&reg, &s);
+        // The drain lasts at most 5 s, and the call it waits for is held.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(count(&x, "session.stop"), 0, "control: still in its drain");
+        assert_eq!(row(&reg, &s).state, SessionState::Closing);
+        assert_eq!(row(&reg, &s).waiting_for, [name, s.container.clone()]);
+        drop(held);
+        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        assert!(reg.list().is_empty());
     });
 }
 

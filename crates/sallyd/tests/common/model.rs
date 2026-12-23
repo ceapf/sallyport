@@ -33,6 +33,18 @@ pub fn gguf(tag: &str) -> Vec<u8> {
     out
 }
 
+/// A library under `<root>/data-<tag>` with one model, its row, and a hand-off of it from that
+/// same library.
+#[allow(dead_code)] // Only the tests of a model in use take one.
+pub fn library(root: &Path, tag: &str) -> (Library, Entry, VerifiedModel) {
+    let data = root.join(format!("data-{tag}"));
+    drop(handed(&data, tag));
+    let mut lib = Library::open(&data, 0).unwrap();
+    let entry = lib.list().unwrap().pop().unwrap();
+    let hand = lib.hand_off(entry.digest(), None).unwrap();
+    (lib, entry, VerifiedModel::handed(hand))
+}
+
 /// Imports `gguf(tag)` into the library under `data_dir` (made 0700 when missing) and hands it
 /// off. Its blob is `<data_dir>/library/blobs/sha256/<digest>`.
 pub fn handed(data_dir: &Path, tag: &str) -> VerifiedModel {

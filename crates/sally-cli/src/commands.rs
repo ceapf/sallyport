@@ -114,9 +114,12 @@ pub(crate) fn call<T: DeserializeOwned>(
 fn session_line(p: &mut Printer<'_, '_>, s: &Session) {
     let state = match s.state {
         SessionState::Running => "running",
-        SessionState::StopFailed => "stop-failed",
+        SessionState::Closing => "closing",
     };
-    let base: [&str; 7] = [&s.id, "  ", state, "  ", &s.manifest, "  ", &s.container];
+    let mut base: Vec<&str> = vec![&s.id, "  ", state, "  ", &s.manifest, "  ", &s.container];
+    for (i, name) in s.waiting_for.iter().enumerate() {
+        base.extend([if i == 0 { "  waiting for " } else { ", " }, name]);
+    }
     match (&s.model.kind, &s.model.sha256) {
         // The hash `sallyd` computed of the script it parsed, with its turns.
         // A scripted session is always driven in M1.

@@ -2,14 +2,17 @@
 //! instance belongs to a live session and carries that session's id: `sp-infer-<id>`, its
 //! mount-link probe `sp-probe-infer-<id>`, and entries that name the session with role
 //! `inference`. The request carries the session's directories and no id of its own: the id is
-//! theirs, and the launch is refused unless a session with it is live. A session's stop ends the
-//! instance its supervisor was handed (`Registry::attach_instance`); until then the instance's
-//! handle alone does. TODO(#134): a stop does not wait for an instance still launching.
+//! theirs, and the launch is refused unless a session with it is live and not stopping. A
+//! session's stop ends the instance its supervisor was handed (`Registry::attach_instance`);
+//! until then the instance's handle alone does. The stop waits for an instance it was not handed
+//! (one still launching, a failed launch's cleanup, a handle someone else holds): all of them are
+//! counted (`InstanceWork`) until their last entry.
 //!
 //! There is one model slot (`Sessions::claim_instance`). The launch claims it at admission,
 //! atomically with its session's liveness, and it is freed only once the instance's containers
 //! are confirmed gone: by the stop, or by a failed launch's cleanup. A cleanup that gives up
-//! keeps it until `sallyd` exits. Meanwhile every other inference launch is refused
+//! keeps it until its session's stop has removed them
+//! ([`Launcher::take_over_instance`]). Meanwhile every other inference launch is refused
 //! `model-busy`, naming the container it waits for, and the session's id stays live for the
 //! instance alone if its workspace stops first, so no orphan sweep takes the instance.
 //!
@@ -73,7 +76,9 @@ impl Launcher {
         self: &Arc<Self>,
         req: InferenceRequest,
     ) -> Result<RoleRunning, LaunchError> {
-        self.spawn_role(Request::Inference(req)).await
+        // Counted before the task exists: a stop of the session from here on waits for it.
+        let work = self.sessions.instance_work(req.paths.id().as_str());
+        self.spawn_role(Request::Inference(req), Some(work)).await
     }
 
     /// Step 0: CPU only, the session's directories checked, then the model slot claimed (only

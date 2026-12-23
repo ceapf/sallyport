@@ -59,8 +59,26 @@ fn info(id: &str) -> SessionInfo {
         manifest: "t".to_owned(),
         container: format!("sp-w-{id}"),
         state: SessionState::Running,
+        waiting_for: Vec::new(),
         model: sally_proto::SessionModel::none(),
     }
+}
+
+/// A closing session is listed with the containers it waits for; a running one, and a closing
+/// one that waits for none, without the field.
+#[test]
+fn a_closing_session_names_what_it_waits_for_on_the_wire() {
+    let wire = |s: &SessionInfo| super::value(&crate::rpc::control_methods::session(s));
+    let running = wire(&info("s-1"));
+    assert_eq!(running["state"], "running");
+    assert!(running.get("waiting_for").is_none(), "{running}");
+    let mut closing = info("s-1");
+    closing.state = SessionState::Closing;
+    assert!(wire(&closing).get("waiting_for").is_none());
+    closing.waiting_for = vec!["sp-infer-s-1".to_owned(), "sp-ws-s-1".to_owned()];
+    let closing = wire(&closing);
+    assert_eq!(closing["state"], "closing");
+    assert_eq!(closing["waiting_for"], json!(["sp-infer-s-1", "sp-ws-s-1"]));
 }
 
 impl SessionSet for Arc<Fake> {
@@ -1689,19 +1707,24 @@ fn the_refusal_bound_ties_to_name_max_and_the_id_grammar() {
 }
 
 /// Every stop-failed text, at its largest (a 64-byte id, the largest
-/// count), is under the bound. Pinned by copy: the two texts `session/supervise.rs` builds
-/// inline, and `registry.rs`'s `unanswered` text (pinned by its own test too). A copy cannot
-/// see a changed or new text in either file: such a change restates this list (and the bound).
+/// count, the three containers a session can wait for), is under the bound. The supervisor's are
+/// its own function's; `registry.rs`'s `unanswered` text is pinned by copy (and by its own test):
+/// a copy cannot see a changed or new text there, so such a change restates this list (and the
+/// bound).
 #[test]
 fn every_stop_failed_text_is_under_the_refusal_bound() {
+    use crate::session::stop_failed_text;
     let sid = "a".repeat(64);
-    let n = usize::MAX;
+    let [probe, instance] = crate::sandbox::instance_containers(&sid);
+    let names = [probe, instance, format!("sp-ws-{sid}")];
     for why in [
-        format!("{n} operations of session {sid} still running"),
-        format!("a container of session {sid} could not be confirmed gone"),
+        stop_failed_text(usize::MAX, &sid, &names),
+        stop_failed_text(0, &sid, &names),
+        stop_failed_text(0, &sid, &[]),
         format!("the supervisor of session {sid} ended"),
     ] {
         assert!(why.len() < REFUSAL_RAW_MAX, "{why}");
+        assert!(why.contains(&sid), "{why}");
     }
 }
 

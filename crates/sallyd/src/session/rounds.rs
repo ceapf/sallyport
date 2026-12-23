@@ -3,7 +3,10 @@
 //! and pauses, and no round, pause or retry of one waits for the other, so a removal that hangs
 //! holds back only its own container. The workspace's rounds also wait for the operations the
 //! drain left in flight, which has no bound; the instance's do not, so such an operation does
-//! not hold the one model slot.
+//! not hold the one model slot. An instance's pause also ends when the work it waits for does.
+//!
+//! The session's last step, once both are gone, is a second run with one side only: its
+//! "workspace" is then what [`crate::sandbox::Launcher::confirm`] still has to end.
 //!
 //! One loop owns it all and is the channel's only reader. A round is kept by that loop and
 //! polled to its end: nothing in this file cuts one, only the end of `sallyd` does, and none has
@@ -52,11 +55,18 @@ pub(super) trait Containers {
         left: Self::Workspace,
     ) -> impl Future<Output = Round<Self::Workspace, Self::Done>> + Send;
 
+    /// Whether `left` waits for work on the instance that is not this stop's (a launch, someone
+    /// else's handle): its pause then ends with that work.
+    fn waits_for_work(left: &Self::Instance) -> bool;
+
+    /// Resolves once no such work is left.
+    fn work_ended(&self) -> impl Future<Output = ()> + Send;
+
     /// The pause after a container's `failed`th failed round.
     fn pause(&self, failed: u32) -> Duration;
 
-    /// A round left its container; called before any request is answered for it.
-    fn round_failed(&self);
+    /// The containers not yet confirmed gone, for an answer.
+    fn waiting_for(&self) -> Vec<String>;
 }
 
 /// Which container.
@@ -271,7 +281,8 @@ impl Rounds<'_> {
         let mut open = true;
         loop {
             for r in answers.failed(running > 0) {
-                let _ = r.send(StopOutcome::Failed(why(running, self.sid)));
+                let why = why(running, self.sid, &c.waiting_for());
+                let _ = r.send(StopOutcome::Failed(why));
             }
             if let Some(t) = instance.take_due(answers.wants(Which::Instance)) {
                 answers.begins(Which::Instance);
@@ -295,12 +306,17 @@ impl Rounds<'_> {
                 // Operations hold the workspace's rounds, not its pause.
                 workspace.pause_end().filter(|_| running == 0),
             ];
+            let waits = instance.left.as_ref().is_some_and(C::waits_for_work);
             let ended = tokio::select! {
                 // The instance's round is polled first, so its removal begins first; and no flood
                 // of requests keeps an end from being seen.
                 biased;
                 gone = instance.ended(pause) => Some((Which::Instance, gone)),
                 gone = workspace.ended(pause) => Some((Which::Workspace, gone)),
+                () = c.work_ended(), if waits => {
+                    instance.due = Instant::now();
+                    None
+                }
                 () = self.ops.idle(), if running > 0 => None,
                 m = self.requests.recv(), if open => {
                     open = m.is_some();
@@ -315,9 +331,6 @@ impl Rounds<'_> {
             };
             if let Some((which, gone)) = ended {
                 answers.ended(which, gone);
-                if !gone {
-                    c.round_failed();
-                }
             }
             // None enters any more, so this only falls.
             running = self.ops.in_flight();
@@ -347,12 +360,17 @@ pub(super) async fn last_requests(
     }
 }
 
-/// Why a stop request of session `sid` is answered `Failed`, `running` operations in flight.
-fn why(running: usize, sid: &str) -> String {
+/// Why a stop request of session `sid` is answered `Failed`: `running` operations in flight, the
+/// containers it waits for. With neither, only the last removal (its socket directory) or a late
+/// refusal's entry is still to come.
+pub(crate) fn why(running: usize, sid: &str, waiting_for: &[String]) -> String {
+    let names = waiting_for.join(", ");
     if running > 0 {
-        format!("{running} operations of session {sid} still running")
+        format!("{running} operations of session {sid} still running; not confirmed gone: {names}")
+    } else if names.is_empty() {
+        format!("session {sid} is still closing; its containers are gone")
     } else {
-        format!("a container of session {sid} could not be confirmed gone")
+        format!("session {sid} is still closing; not confirmed gone: {names}")
     }
 }
 

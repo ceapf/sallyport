@@ -16,8 +16,9 @@
 //! gets exactly one `session.stop`. A start runs in its own task: a caller that goes away
 //! mid-start leaves nothing half-made.
 //!
-//! A workspace that cannot be confirmed gone, whether its session started or not, stays listed
-//! as stop-failed, keeping its claims and its disk watchdog; a later stop request or
+//! A session is listed closing from its stop's first step until its end, with the containers the
+//! stop waits for. A workspace that cannot be confirmed gone, whether its session started or not,
+//! keeps its claims and its disk watchdog meanwhile; a later stop request or
 //! [`Registry::shutdown`] retries it, and shutdown counts what is still unconfirmed.
 
 use std::collections::HashMap;
@@ -37,7 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::accepted;
 use super::exit::Exit;
 use super::instance::Message;
-use super::supervise::{Stopping, Supervised, WorkspaceLeft};
+use super::supervise::{EndLeft, StopLeft, Stopping, Supervised, WorkspaceLeft};
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
 use crate::approvals::policy::Policy;
@@ -101,9 +102,9 @@ pub struct RegistryParts {
 pub enum SessionState {
     /// Started and not yet stopping.
     Running,
-    /// Its container could not be confirmed gone (or operations of it were still running); a
-    /// stop request retries.
-    StopFailed,
+    /// Stopping, from the stop's first step until every container of it is confirmed gone and its
+    /// last entry written; a stop request retries what is left at once.
+    Closing,
 }
 
 /// A live session, as `sessions.list` shows it.
@@ -117,6 +118,9 @@ pub struct SessionInfo {
     pub container: String,
     /// Where it is.
     pub state: SessionState,
+    /// The containers a closing session's stop has not confirmed gone, in the order it takes
+    /// them. Empty while closing: only its last folders or entries are left.
+    pub waiting_for: Vec<String>,
     /// Its model.
     pub model: SessionModel,
 }
@@ -175,10 +179,10 @@ pub enum StartError {
 /// How a stop ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopOutcome {
-    /// The container is gone and the session released.
+    /// Every container of the session is gone and the session released.
     Stopped,
-    /// The container could not be confirmed gone, or operations of the session still run; the
-    /// session stays listed as stop-failed.
+    /// A container could not be confirmed gone, or operations of the session still run; the
+    /// session stays listed as closing.
     Failed(String),
 }
 
@@ -291,7 +295,7 @@ impl Registry {
     ///
     /// # Errors
     /// [`StartError`]. Nothing of the session is left running, except a container that could not
-    /// be confirmed gone (listed as stop-failed).
+    /// be confirmed gone (listed as closing).
     pub async fn start(
         self: &Arc<Self>,
         validated: Arc<Validated>,
@@ -421,6 +425,7 @@ impl Registry {
             manifest: v.name.clone(),
             container: running.name().to_owned(),
             state: SessionState::Running,
+            waiting_for: Vec::new(),
             model,
         };
         let (tx, rx) = mpsc::channel(REQUESTS);
@@ -516,27 +521,41 @@ impl Registry {
 
     /// Stops a workspace whose session never started (no `session.start`, so no
     /// `session.stop`). One that cannot be confirmed gone writes `sandbox.stop_failed` (none when
-    /// the probe finds the container gone) and stays listed as stop-failed, under a supervisor
+    /// the probe finds the container gone) and stays listed as closing, under a supervisor
     /// that retries it by itself, backed off and capped, and at once on a request (RT-AUD-03).
     async fn discard(self: &Arc<Self>, running: Running, manifest: &str) {
         let sid = running.paths().id().as_str().to_owned();
+        let container = running.name().to_owned();
+        // Nobody was told of the session, so it has no instance; from here on it gets none.
+        self.p.launcher.shut_instances(&sid);
         // No attempt of this stop has failed yet: its count starts here.
-        let e = match self.stop_bounded(running, 0).await {
-            Ok(done) => {
-                // It is gone: `session.closed`, then its forms leave the redactors (#94).
-                self.p.launcher.close(done, StopReason::StartFailed).await;
-                return;
+        let (left, waiting_for) = match self.stop_bounded(running, 0).await {
+            Ok(gone) => match self.end_bounded(&gone, 0).await {
+                Some(done) => {
+                    // It is gone: `session.closed`, then its forms leave the redactors (#94).
+                    self.p.launcher.close(done, StopReason::StartFailed).await;
+                    return;
+                }
+                None => (StopLeft::End(EndLeft { gone, failed: 1 }), Vec::new()),
+            },
+            Err(e) => {
+                // Before the session is listed; none when the container is gone. This round is
+                // the stop's first, so its tries are all the tries so far.
+                let tries = super::supervise::STOP_ATTEMPTS;
+                let launcher = &self.p.launcher;
+                let reported = launcher
+                    .report_workspace_stop_failed(&e.running, tries, &e.error)
+                    .await;
+                let left = WorkspaceLeft {
+                    running: Box::new(e.running),
+                    failed: 1,
+                    reported,
+                };
+                // Not reported: the probe found it gone.
+                let names = reported.then(|| container.clone()).into_iter().collect();
+                (StopLeft::Workspace(left), names)
             }
-            Err(e) => e,
         };
-        // Before the stop-failed state is listed; none when the container is gone. This round is
-        // the stop's first, so its tries are all the tries so far.
-        let reported = self
-            .p
-            .launcher
-            .report_workspace_stop_failed(&e.running, super::supervise::STOP_ATTEMPTS, &e.error)
-            .await;
-        let r = e.running;
         self.p.oplog.error(
             LOG,
             "workspace of a failed start not confirmed gone",
@@ -549,8 +568,9 @@ impl Registry {
                 info: SessionInfo {
                     id: sid.clone(),
                     manifest: manifest.to_owned(),
-                    container: r.name().to_owned(),
-                    state: SessionState::StopFailed,
+                    container,
+                    state: SessionState::Closing,
+                    waiting_for,
                     model: SessionModel::none(),
                 },
                 desk: None,
@@ -569,11 +589,7 @@ impl Registry {
                 // It never served a call.
                 ops: Ops::new(),
                 in_flight: 0,
-                workspace: WorkspaceLeft {
-                    running: Box::new(r),
-                    failed: 1,
-                    reported,
-                },
+                left,
                 instance: None,
                 replies: Vec::new(),
                 requests: rx,
@@ -582,6 +598,38 @@ impl Registry {
             })
             .await;
         });
+    }
+
+    /// Session `sid` is stopping: it is listed closing from now on, with `containers`, those its
+    /// stop waits for in the order it takes them.
+    pub(super) fn begins_closing(&self, sid: &str, containers: Vec<String>) {
+        if let Some(l) = self.live().get_mut(sid) {
+            l.info.state = SessionState::Closing;
+            l.info.waiting_for = containers;
+        }
+    }
+
+    /// `containers` of the closing session `sid` are confirmed gone.
+    pub(super) fn containers_gone(&self, sid: &str, containers: &[String]) {
+        if let Some(l) = self.live().get_mut(sid) {
+            l.info.waiting_for.retain(|c| !containers.contains(c));
+        }
+    }
+
+    /// The closing session `sid` waits for `containers` too, before the others.
+    pub(super) fn waits_for(&self, sid: &str, containers: &[String]) {
+        if let Some(l) = self.live().get_mut(sid) {
+            let rest = std::mem::take(&mut l.info.waiting_for);
+            let others = rest.into_iter().filter(|c| !containers.contains(c));
+            l.info.waiting_for = containers.iter().cloned().chain(others).collect();
+        }
+    }
+
+    /// The containers session `sid`'s stop waits for.
+    pub(super) fn waiting_for(&self, sid: &str) -> Vec<String> {
+        self.live()
+            .get(sid)
+            .map_or_else(Vec::new, |l| l.info.waiting_for.clone())
     }
 
     /// The channel of session `id`'s supervisor.
@@ -796,6 +844,7 @@ mod tests {
                     manifest: "m".into(),
                     container: "c".into(),
                     state: SessionState::Running,
+                    waiting_for: Vec::new(),
                     model: SessionModel::none(),
                 },
                 desk: None,
