@@ -450,10 +450,10 @@ fn ensure_empty(dir: &Path) -> Result<(), PodmanError> {
 }
 
 /// What a refusal says about `entries`: the first [`FOUND_MAX`], whether there are more, or that
-/// none could be read.
+/// none could be listed (unreadable, or gone since the check).
 fn found_text(entries: &[String]) -> String {
     if entries.is_empty() {
-        return "its entries could not be read".to_owned();
+        return "no entry could be listed".to_owned();
     }
     let named: Vec<&str> = entries.iter().take(FOUND_MAX).map(String::as_str).collect();
     let more = if entries.len() > FOUND_MAX {
@@ -467,8 +467,8 @@ fn found_text(entries: &[String]) -> String {
 /// Entries below `dir`, each as its quoted path from `dir`, so a refusal says what was written
 /// there: at most one more than [`FOUND_MAX`], which tells the caller the list was cut. It does
 /// not descend into a link, unless a directory is swapped for one while it reads (only the
-/// directory's owner could), and skips what it cannot read: the caller refuses the directory
-/// whatever this returns.
+/// owner of the private directory, or root, could), and skips what it cannot read: the caller
+/// refuses the directory whatever this returns.
 fn entries_below(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut todo = vec![dir.to_owned()];
@@ -898,12 +898,14 @@ pub(crate) mod tests {
         // Each named path is one quoted string; both directories are named before their entries.
         assert_eq!(msg.matches('"').count(), 2 * FOUND_MAX, "{msg}");
         assert!(msg.ends_with(" and more)"), "{msg}");
+        // The walk itself stops there; the message alone would hide one that reads the whole tree.
+        assert_eq!(entries_below(&dir).len(), FOUND_MAX + 1);
     }
 
-    /// A directory whose entries could not be read says so, not an empty list.
+    /// A directory whose entries could not be listed says so, not an empty list.
     #[test]
-    fn a_refusal_says_when_no_entry_could_be_read() {
-        assert_eq!(found_text(&[]), "its entries could not be read");
+    fn a_refusal_says_when_no_entry_could_be_listed() {
+        assert_eq!(found_text(&[]), "no entry could be listed");
         assert_eq!(found_text(&["\"a\"".to_owned()]), "found \"a\"");
     }
 
