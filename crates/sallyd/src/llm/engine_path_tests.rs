@@ -126,6 +126,14 @@ impl Path {
             conn
         });
         let got = asked.await.unwrap();
+        let entry = self.recorded(before).await;
+        drop(engine);
+        (got, entry)
+    }
+
+    /// The `llm.response` of the one chat asked since the log held `before` entries: a stream's
+    /// is written after its connection has closed, so the harness's end may come first.
+    async fn recorded(&self, before: usize) -> Value {
         let recorded = async {
             while self.sink.events().len() < before + 2 {
                 sleep(Duration::from_millis(1)).await;
@@ -137,8 +145,7 @@ impl Path {
             self.sink.events()[before..],
             ["llm.request", "llm.response"]
         );
-        drop(engine);
-        (got, self.sink.last("llm.response"))
+        self.sink.last("llm.response")
     }
 
     async fn serves(&mut self) {
@@ -416,6 +423,7 @@ async fn rt_inf_08_a_time_limit_passed_loses_the_engine() {
         ([STREAMED, &says("a")].concat(), true, 1800),
     ] {
         let mut path = path().await;
+        let before = path.sink.events().len();
         let began = Instant::now();
         let asked = path.ask(&json!({"stream": true})).await;
         let (mut conn, _) = path.asked().await;
@@ -433,7 +441,7 @@ async fn rt_inf_08_a_time_limit_passed_loses_the_engine() {
         } else {
             assert!(got.starts_with("HTTP/1.1 200") && !got.contains("[DONE]"));
         }
-        assert_eq!(path.sink.last("llm.response")["reason"], "model-lost");
+        assert_eq!(path.recorded(before).await["reason"], "model-lost");
         path.is_lost(Loss::Deadline).await;
         drop(engine);
     }
