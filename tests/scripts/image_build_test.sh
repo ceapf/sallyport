@@ -315,6 +315,7 @@ d="$tmp/state"
 mkdir -m 700 "$d"
 lock="$tmp/images.lock"
 good="workspace=localhost/sallyport-workspace@sha256:$(printf 'b%.0s' {1..64})
+inference=localhost/sallyport-inference@sha256:$(printf 'b%.0s' {1..64})
 engine_commit=$(printf 'c%.0s' {1..40})"
 printf '%s\n' "$good" >"$lock"
 install_lock "$lock" "$d" >/dev/null

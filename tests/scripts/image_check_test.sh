@@ -143,6 +143,30 @@ printf 'workspace python3\n' >"$tmp/bases"
 no_base "a base the pins do not name" "'python3', the base of workspace, is not in the pins" \
   workspace "$tmp/bases"
 
+# An image that starts from nothing: the inference image alone, by the one exact line, and with no
+# step to run.
+scratch="FROM scratch
+COPY llama-server /usr/local/bin/llama-server
+"
+image=inference
+expect 0 "the inference image from nothing" "$scratch"
+expect 1 "the inference image from a pinned base" "${from}RUN true
+"
+expect 1 "from nothing, with a step" "${scratch}RUN true
+"
+expect 1 "from nothing, with a stage name" "FROM scratch AS x
+"
+expect 1 "from nothing, in capitals" "FROM SCRATCH
+"
+expect 1 "from nothing, twice" "${scratch}FROM scratch
+"
+image=workspace
+expect 1 "another image from nothing" "$scratch"
+# A list that says so for another image is refused itself, whatever the file holds.
+printf 'workspace scratch\n' >"$tmp/bases"
+no_base "a list with another image from nothing" "only the inference image starts from nothing" \
+  workspace "$tmp/bases"
+
 # Network reach and parsing changes.
 expect 1 "ADD of a URL" "${from}ADD https://probe.invalid/f /f
 "
@@ -250,6 +274,8 @@ pin "file f https://x.example/f $(printf 'c%.0s' {1..64}) 10 img img2" "a file t
 pin "file f https://x.example/f $(printf 'c%.0s' {1..64}) 10 ../img" "a file whose image is a path"
 pin "file harness https://x.example/f $(printf 'c%.0s' {1..64}) 10 img" "the harness command's name"
 pin "file sally-shim https://x.example/f $(printf 'c%.0s' {1..64}) 10 img" "the shim's name"
+pin "file llama-server https://x.example/f $(printf 'c%.0s' {1..64}) 10 img" "the engine's name"
+pin "base scratch $ref" "a base called scratch"
 printf 'base img %s\nfile img https://x.example/f %s 10 img\n' "$ref" \
   "$(printf 'c%.0s' {1..64})" >"$tmp/twice"
 expect 1 "pins: a name twice" "${from}" "$tmp/twice"

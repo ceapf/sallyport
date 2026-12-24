@@ -1,0 +1,11 @@
+# The CPU inference image: the engine (images/engine.sh compiles it) and nothing else, so no shell,
+# no library and no configuration file. images/check-containerfile.sh runs on it first and lets
+# this image alone start from nothing. No step can set a mode here: the engine's, 0755, is the
+# build context's. The launch starts `llama-server` by its bare name, through PATH; the image has
+# no relay.
+FROM scratch
+COPY llama-server /usr/local/bin/llama-server
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+USER 65534:65534
+ENTRYPOINT []
+CMD []

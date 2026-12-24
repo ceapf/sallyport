@@ -66,6 +66,37 @@ fn the_socket_tmpfs_is_the_socket_directory_at_its_size() {
     );
 }
 
+/// The inference image holds the engine where the launch finds it: the launch starts
+/// `llama-server` by its bare name, so the engine's folder is on the image's `PATH`, which is the
+/// image's only variable, and no folder searched before it is in the image at all. The build
+/// checks the built image for the same file.
+#[test]
+fn the_inference_image_holds_the_engine_on_its_path() {
+    let entry = "/usr/local/bin/llama-server";
+    let script = include_str!("../../../../images/engine.sh");
+    assert!(script.lines().any(|l| l == format!("ENGINE_ENTRY={entry}")));
+    let file = include_str!("../../../../images/inference/Containerfile");
+    let copies: Vec<&str> = file.lines().filter(|l| l.starts_with("COPY ")).collect();
+    assert_eq!(copies, [format!("COPY llama-server {entry}")]);
+    let variables: Vec<&str> = include_str!("../../../../images/inference/env")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect();
+    let [path] = variables[..] else {
+        panic!("{variables:?}");
+    };
+    assert!(file.lines().any(|l| l == format!("ENV {path}")));
+    let files = include_str!("../../../../images/inference/files");
+    let held = |p: &str| files.lines().any(|l| l.ends_with(&format!(" {p}")));
+    let found = path
+        .strip_prefix("PATH=")
+        .unwrap()
+        .split(':')
+        .find(|folder| held(folder));
+    assert_eq!(found, Some("/usr/local/bin"));
+    assert!(held(entry));
+}
+
 /// RT-AG-16 (#92): the grace is pinned as a literal, and the backstop is
 /// `runtime.timeout` + grace, with overflow refused.
 #[test]

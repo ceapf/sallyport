@@ -27,16 +27,17 @@
 # build    No network. First the engine (images/engine.sh): llama.cpp's server compiled from its
 #          pinned source in the same confined build step, read out of that image from outside and
 #          compared with the snapshots in images/engine. It goes to target/images/engine/ with a
-#          record of its own; no image holds it yet, and its build image has no lock line. A
-#          failure there ends the build. Then, for each pinned base: reads its raw config (the
-#          blob whose sha256 is the image ID, from `save`) and refuses an ONBUILD trigger in it,
+#          record of its own, and from there into the inference image; the image it was compiled
+#          in has no lock line. A failure there ends the build.
+#          Then, for each pinned base: reads its raw config (the blob whose sha256 is the image ID, from `save`) and refuses an ONBUILD trigger in it,
 #          which would run as a step of the build that the Containerfile check never sees. Then
 #          for each image:
 #          re-checks the fetched-inputs folder and each input (regular file, not a link, 0600)
 #          and hashes each against images/pins at use, never against anything fetch wrote;
-#          assembles a build context from its images/<image> files, the static shim and the
-#          fetched files only; checks the whole context at use (exactly the named regular files,
-#          each mode and each byte, fetched files against the pins); runs
+#          assembles a build context from its images/<image> files, the static shim (in the
+#          inference image the engine in its place) and the fetched files only; checks the whole
+#          context at use (exactly the named regular files, each mode and each byte, fetched
+#          files against the pins); runs
 #          images/check-containerfile.sh on the context's Containerfile, which may start from
 #          the one base images/bases sets for this image; builds it confined
 #          (build_context); then checks the image without running it: its config, its labels
@@ -44,22 +45,28 @@
 #          in images/env, read strictly: no proxy, certificate or verification variable), and
 #          from outside under `podman unshare` no set-uid or set-gid entry (files and
 #          directories), no file capability, the entry (and in the harness image its command)
-#          in place, no mount left behind. Only when every image passes, and every host tool's
-#          version reads as one line, does it write images.lock and, beside it, the record
+#          in place, no mount left behind. The inference image has its own list of variables
+#          (PATH alone), a second label, the engine's commit, and two checks more
+#          (check_engine_image): every path in it equals images/inference/files, and what the
+#          engine would load at its start equals images/inference/libs (none).
+#          Only when every image passes, and every host tool's version reads as one line, does it write images.lock and, beside it, the record
 #          images.fetched: each base by its pinned reference and image ID, each pinned file,
-#          every file of each context with the sha256 taken at use, the lock's lines, and each
-#          host tool by the path that ran and its version. A developer machine's record holds host paths (its home, its user name):
-#          never publish one unredacted. A CI runner's holds the runner's paths only.
-# install  Copies a checked images.lock into sallyd's state directory (separate from build).
+#          every file of each context with the sha256 taken at use, the engine's own record, the
+#          lock's lines, and each host tool by the path that ran and its version. A developer
+#          machine's record holds host paths (its home, its user name): never publish one
+#          unredacted. A CI runner's holds the runner's paths only.
+# install  Copies a checked images.lock into sallyd's state directory (separate from build). A
+#          lock that names the inference image without the engine's commit, or the commit alone,
+#          is refused.
 #
 # Output: target/images/. Nothing is deleted there; fetch and the install unlink only their own
 # temporary file, and podman_tools removes the fresh HOME it made for one call (outside this
 # folder). A fetch or a build that starts first moves an earlier images.lock to
 # images.lock.previous and the records images.fetched and engine/record to their .previous names
 # (retire_lock: renames, never a delete), so a fetch or build that fails leaves no images.lock
-# for the install to copy and no record. A run stopped before either starts (a failed shim or helper build in
-# `make images`, no build helper) moves nothing: the earlier lock stays. Each context goes into a
-# directory named by its key and is reused only when identical; a differing one is refused by
+# for the install to copy and no record. A run stopped before either starts (a failed shim or
+# helper build in `make images`, no build helper) moves nothing: the earlier lock stays. Each
+# context goes into a directory named by its key and is reused only when identical; a differing one is refused by
 # name. The key covers the context's inputs (bytes and modes), the pins, images/contract and
 # build_context's own text, so a changed build flag never reuses an older tag. It does not cover
 # the helper's generated containers.conf, its environment allowlist, podman or the runtime: a
@@ -129,7 +136,7 @@ print("clean")
 # Compares an image's decoded environment and labels (argv[1], argv[2]: JSON from `image
 # inspect`) with the committed list (argv[3]: read_env's lines) and the contract (argv[4]), and
 # prints `equal` only when the environment is that list in that order and the labels are exactly
-# the contract label. The arrays are compared decoded, so a value holding a newline cannot pass
+# the contract label and, when the engine's commit is given (argv[5]), its label. The arrays are compared decoded, so a value holding a newline cannot pass
 # as two entries. Any exception refuses: nothing is printed.
 # shellcheck disable=SC2016 # Python source
 IMAGE_CONFIG_PY='
@@ -149,7 +156,10 @@ if want[-1] != "":
 want = want[:-1]
 if env != want:
     raise ValueError("environment " + repr(env) + ", want " + repr(want))
-if labels != {"sallyport.contract": sys.argv[4]}:
+want = {"sallyport.contract": sys.argv[4]}
+if len(sys.argv) > 5:
+    want["sallyport.engine-commit"] = sys.argv[5]
+if labels != want:
     raise ValueError("labels " + repr(labels))
 print("equal")
 '
@@ -350,19 +360,22 @@ _has_command() {
   [[ "$1" == harness ]]
 }
 
-# _sources <src> <image> <shim> <inputs>: "name mode source" lines, what the context holds and
-# nothing else: of the pinned files, those pinned for this image. The engine's build (engine.sh)
-# holds its build step and its table program, and no relay: nothing of its image ever starts.
-# Needs read_pins to have run.
+# _sources <src> <image> <entry> <inputs>: "name mode source" lines, what the context holds and
+# nothing else: of the pinned files, those pinned for this image. <entry> is the file the launch
+# starts: the relay, or the engine in the inference image. The engine's build (engine.sh) holds
+# its build step and its table program, and no entry: nothing of its image ever starts. Needs
+# read_pins to have run.
 _sources() {
-  local src="$1" img="$2" shim="$3" inputs="$4" i
+  local src="$1" img="$2" entry="$3" inputs="$4" i
   printf 'Containerfile 644 %s\n' "$src/$img/Containerfile"
-  if [[ "$img" == engine ]]; then
-    printf 'compile.sh 644 %s\n' "$src/$img/compile.sh"
-    printf 'tables.cpp 644 %s\n' "$src/$img/tables.cpp"
-  else
-    printf 'sally-shim 755 %s\n' "$shim"
-  fi
+  case "$img" in
+    engine)
+      printf 'compile.sh 644 %s\n' "$src/$img/compile.sh"
+      printf 'tables.cpp 644 %s\n' "$src/$img/tables.cpp"
+      ;;
+    inference) printf 'llama-server 755 %s\n' "$entry" ;;
+    *) printf 'sally-shim 755 %s\n' "$entry" ;;
+  esac
   if _has_command "$img"; then
     printf 'harness 755 %s\n' "$src/$img/harness"
   fi
@@ -539,13 +552,13 @@ check_base() (
   printf '%s\n' "$id"
 )
 
-# check_image <helper> <image> <ref> <contract> <env list>: the image's config, labels and
-# environment, then its files from outside, running nothing from it. The walk mounts the image
-# under `podman unshare`, unmounts it on exit, and then confirms its mount point is no longer
-# listed (another image's mount is not its own).
+# check_image <helper> <image> <ref> <contract> <env list> [<engine commit>]: the image's config,
+# labels and environment, then its files from outside, running nothing from it. The walk mounts
+# the image under `podman unshare`, unmounts it on exit, and then confirms its mount point is no
+# longer listed (another image's mount is not its own).
 check_image() (
   set -euo pipefail
-  local helper="$1" img="$2" ref="$3" contract="$4" envfile="$5" cfg want mounted
+  local helper="$1" img="$2" ref="$3" contract="$4" envfile="$5" commit="${6:-}" cfg want mounted
   local list env labels verdict
   # RT-SUP-05's image facts: no entrypoint, no health check, no volume, the non-root user.
   cfg="$("$helper" image inspect --format \
@@ -556,7 +569,7 @@ check_image() (
     echo "images: $img: config: $cfg (want $want)" >&2
     exit 1
   fi
-  # The labels exactly the contract's, and the environment exactly the committed list, read
+  # The labels exactly the contract's (and the engine commit's), and the environment exactly the committed list, read
   # strictly every build (read_env).
   # Every entry is a non-empty line, so the one newline the substitution strips is put back.
   list="$(read_env "$envfile")" || exit 1
@@ -564,19 +577,22 @@ check_image() (
   env="$("$helper" image inspect --format '{{json .Config.Env}}' "$ref")" || exit 1
   labels="$("$helper" image inspect --format '{{json .Config.Labels}}' "$ref")" || exit 1
   verdict="$(env -i /usr/bin/python3 -I -c "$IMAGE_CONFIG_PY" "$env" "$labels" "$list" \
-    "$contract")" || verdict=""
+    "$contract" ${commit:+"$commit"})" || verdict=""
   if [[ "$verdict" != equal ]]; then
     echo "images: $img: environment $env and labels $labels: want $envfile's list in order and" \
-      "exactly $CONTRACT_LABEL=$contract" >&2
+      "exactly $CONTRACT_LABEL=$contract${commit:+ and $ENGINE_LABEL=$commit}" >&2
     exit 1
   fi
   if [[ ! -x /usr/bin/find || ! -x /usr/sbin/getcap ]]; then
     echo "images: the walk needs /usr/bin/find and /usr/sbin/getcap" >&2
     exit 1
   fi
-  # The paths the launch runs: the relay in every image, and the harness command in the harness
-  # image.
+  # The paths the launch runs: the engine in the inference image; else the relay, and the harness
+  # command in the harness image.
   local paths=("$ENTRY")
+  if [[ "$img" == inference ]]; then
+    paths=("$ENGINE_ENTRY")
+  fi
   if _has_command "$img"; then
     paths+=("$HARNESS_COMMAND")
   fi
@@ -631,20 +647,21 @@ no_mount_left() (
   done <<<"$left"
 )
 
-# build_context <helper> <mounts file> <context> <tag> <contract>: the one podman build of the
-# chain, confined by its own flags (RT-SUP-07), never by the build tool's defaults, besides the helper's
-# private environment (no user configuration, no hooks directory, the configured runtime, a
+# build_context <helper> <mounts file> <context> <tag> <contract> [<engine commit>]: the one podman
+# build of the chain, confined by its own flags (RT-SUP-07), never by the build tool's defaults,
+# besides the helper's private environment (no user configuration, no hooks directory, the configured runtime, a
 # cleared process environment) and its empty mounts file, given as the global
 # --default-mounts-file. --network=none: no step reaches a network; --pull=never: a FROM not in
 # the store fails, nothing is pulled; --cap-drop=all: every step runs with no capability (the
 # committed list is empty: a step that needs one is the maintainer's decision, never a flag added
 # here; the helper's containers.conf sets default_capabilities = [] as well); --http-proxy=false:
-# no proxy variable is passed in; --identity-label=false: the only label is the contract's. No
-# --device and no --volume: the context is the only thing a step sees of the host.
+# no proxy variable is passed in; --identity-label=false: the only label is the contract's, and
+# the engine commit's when one is given. No --device and no --volume: the context is the only
+# thing a step sees of the host.
 build_context() {
   "$1" --default-mounts-file "$2" build --pull=never --network=none --cap-drop=all \
     --http-proxy=false --identity-label=false --no-cache --layers=false --timestamp 0 \
-    --label "sallyport.contract=$5" -q -f "$3/Containerfile" -t "$4" "$3" >/dev/null
+    --label "sallyport.contract=$5" ${6:+--label "sallyport.engine-commit=$6"} -q -f "$3/Containerfile" -t "$4" "$3" >/dev/null
 }
 
 # _line_ok <text>: one line of printable ASCII, 1 to TOOL_LINE_MAX bytes.
@@ -728,13 +745,16 @@ podman_tools() (
 # <image>...: builds each image as <repo>:<tag prefix><key> (<repo> with {} replaced by the
 # image's name), checks it against <src>/contract and <src>/env, and only when every image passes
 # and every tool line reads writes <out>/images.lock (one <image>=<repo>@<digest> line each) and
-# the record <out>/images.fetched.
+# the record <out>/images.fetched. The inference image needs build_engine to have run: it holds
+# the engine of <out>/engine and is checked against <src>/inference besides, and its lock line is
+# followed by the engine's commit.
 build_images() (
   set -euo pipefail
   local pins="$1" src="$2" out="$3" inputs="$4" helper="$5" mounts="$6" shim="$7" repo="$8"
   local prefix="$9"
   shift 9
   local img line ctx key name tag digest lock=() rec=() i id contract mode file t sha
+  local entry envfile commit tools=(/usr/bin/find /usr/sbin/getcap /usr/bin/python3)
   # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
   retire_lock "$out" || exit 1
   read_pins "$pins" || exit 1
@@ -750,13 +770,20 @@ build_images() (
     rec+=("file ${PIN_FILE_NAMES[$i]} ${PIN_FILE_SHAS[$i]} ${PIN_FILE_URLS[$i]}")
   done
   for img in "$@"; do
-    line="$(assemble "$pins" "$src" "$img" "$shim" "$inputs" "$out")" || exit 1
+    entry="$shim" envfile="$src/env" commit=""
+    if [[ "$img" == inference ]]; then
+      entry="$out/engine/llama-server" envfile="$src/inference/env"
+    fi
+    line="$(assemble "$pins" "$src" "$img" "$entry" "$inputs" "$out")" || exit 1
     read -r ctx key <<<"$line"
-    context_at_use "$pins" "$src" "$img" "$shim" "$inputs" "$ctx" || exit 1
+    context_at_use "$pins" "$src" "$img" "$entry" "$inputs" "$ctx" || exit 1
+    if [[ "$img" == inference ]]; then
+      commit="$(engine_built "$out" "$ctx/llama-server")" || exit 1
+    fi
     while read -r name mode file; do
       sha="$(_sha "$ctx/$name")" || exit 1
       rec+=("context $img $name $sha")
-    done < <(_sources "$src" "$img" "$shim" "$inputs")
+    done < <(_sources "$src" "$img" "$entry" "$inputs")
     bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" "$img" "$src/bases" ||
       exit 1
     name="${repo//\{\}/$img}"
@@ -764,7 +791,7 @@ build_images() (
     # TODO(#437): the key does not cover the helper's configuration, so a tag built under an
     # older one is reused here.
     if ! "$helper" image exists "$tag"; then
-      build_context "$helper" "$mounts" "$ctx" "$tag" "$contract" || exit 1
+      build_context "$helper" "$mounts" "$ctx" "$tag" "$contract" ${commit:+"$commit"} || exit 1
     fi
     # The digest first, then every check by it: the image checked is the image locked.
     digest="$("$helper" image inspect --format '{{.Digest}}' "$tag")" || exit 1
@@ -772,18 +799,27 @@ build_images() (
       echo "images: $img: digest '$digest'" >&2
       exit 1
     fi
-    check_image "$helper" "$img" "$name@$digest" "$contract" "$src/env" || exit 1
+    check_image "$helper" "$img" "$name@$digest" "$contract" "$envfile" ${commit:+"$commit"} ||
+      exit 1
     lock+=("$img=$name@$digest")
+    if [[ "$img" == inference ]]; then
+      check_engine_image "$helper" "$name@$digest" "$src/inference" "$out/engine" || exit 1
+      lock+=("engine_commit=$commit")
+      while IFS= read -r line; do
+        rec+=("$line")
+      done <"$out/engine/record"
+      tools+=(/usr/bin/readelf)
+    fi
   done
   for line in "${lock[@]}"; do
     rec+=("lock $line")
   done
   # The host tools the build ran: podman and the runtime from podman's report, the walk's find
-  # and getcap, the base check's python3, and sha256sum and tar as this shell finds them.
+  # and getcap, the base check's python3, the readelf that read the engine, and sha256sum and tar
+  # as this shell finds them.
   t="$(podman_tools "$helper")" || exit 1
   rec+=("$t")
-  for file in /usr/bin/find /usr/sbin/getcap /usr/bin/python3 "$(type -P sha256sum)" \
-    "$(type -P tar)"; do
+  for file in "${tools[@]}" "$(type -P sha256sum)" "$(type -P tar)"; do
     t="$(tool_line "$file")" || exit 1
     rec+=("$t")
   done
@@ -819,7 +855,7 @@ env_state_dir() {
 # not a link, and replaces <state dir>/images.lock by a 0600 temporary file renamed over it.
 install_lock() (
   set -euo pipefail
-  local lock="$1" dir="$2" line key seen=() tmp
+  local lock="$1" dir="$2" line key seen=() tmp engine=0
   if [[ ! -e "$lock" && ! -L "$lock" ]]; then
     echo "images: no build has completed: $lock does not exist (run make images)" >&2
     exit 1
@@ -846,6 +882,13 @@ install_lock() (
   done <"$lock"
   if [[ ${#seen[@]} -eq 0 ]]; then
     echo "images: $lock: empty" >&2
+    exit 1
+  fi
+  for key in inference engine_commit; do
+    [[ " ${seen[*]} " == *" $key "* ]] && engine=$((engine + 1))
+  done
+  if ((engine == 1)); then
+    echo "images: $lock: inference and engine_commit come together" >&2
     exit 1
   fi
   _state_dir_ok "$dir" || exit 1
@@ -898,7 +941,7 @@ main() {
     build_engine "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" "$pstate/mounts.conf" \
       "$root/crates/sally-core/src/model/mod.rs" 'localhost/sallyport-{}' ''
     build_images "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" \
-      "$pstate/mounts.conf" "$shim" 'localhost/sallyport-{}' '' workspace harness
+      "$pstate/mounts.conf" "$shim" 'localhost/sallyport-{}' '' workspace harness inference
   fi
 }
 
