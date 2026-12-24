@@ -103,7 +103,7 @@ pub(super) fn at_stop(
 
 /// How long an engine's own end is waited for once a chat's connection to it failed: an engine
 /// that exits or is killed closes its connections first, and is seen to end a moment later.
-const END_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const END_WAIT: Duration = Duration::from_secs(2);
 
 /// What a loss the backend told of says of the engine: how long to wait for its own end, whose
 /// reason is then the entry's, and the reason if it is still running after that.

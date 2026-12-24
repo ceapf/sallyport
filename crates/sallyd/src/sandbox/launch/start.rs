@@ -44,6 +44,7 @@ use super::{
     Stopper, WorkspaceRequest, blocking,
 };
 use crate::egress::net::EgressHandle;
+use crate::llm::engine::Loss;
 use crate::sandbox::commands::container_id;
 use crate::sandbox::images::PresentImage;
 use crate::sandbox::inside::{Expect, check_in_container};
@@ -241,6 +242,23 @@ impl RoleRunning {
         if let Some(o) = &self.observer {
             // `stopping` logs a refused entry.
             let _ = o.stopping().await;
+        }
+    }
+
+    /// As [`engine_ending`](Self::engine_ending), for an instance whose session ends since its
+    /// engine was lost: the entry has the loss's reason, unless the engine ended by itself.
+    pub(crate) async fn engine_lost(&self, loss: Loss) {
+        if let Some(o) = &self.observer {
+            let _ = o.lost(loss).await;
+        }
+    }
+
+    /// Resolves once an instance's engine has ended by itself and its `infer.unload` was tried;
+    /// never for a harness.
+    pub(crate) async fn engine_over(&self) {
+        match &self.observer {
+            Some(o) => o.over().await,
+            None => std::future::pending().await,
         }
     }
 

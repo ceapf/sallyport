@@ -23,16 +23,22 @@
 
 use std::sync::Arc;
 
+use rustix::fd::OwnedFd;
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus};
+use tokio::net::UnixStream;
 
 use super::error::cpu_only;
 use super::parts::{HostPin, Subject, instance_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
+use crate::llm::engine::{Dial, DialError};
+use crate::oplog::Oplog;
 use crate::sandbox::argv::{INFER_SOCKET, MODEL_GUEST, inference_build};
-use crate::sandbox::connect::{ConnectError, check, connect, instance_root};
+use crate::sandbox::connect::{ConnectError, Named, check, connect, instance_root};
 use crate::sandbox::dirs::check_instance_dirs;
-use crate::sandbox::types::{CheckedRuntime, ImageRef, InferenceSpec, SessionPaths, VerifiedModel};
+use crate::sandbox::types::{
+    CheckedRuntime, ImageRef, InferenceSpec, SessionPaths, UserIds, VerifiedModel,
+};
 
 /// The audit event of a model handed to an engine, written before anything of its launch is
 /// made.
@@ -166,20 +172,73 @@ impl Launcher {
     pub async fn connect_instance(
         &self,
         r: &RoleRunning,
-        ids: crate::sandbox::types::UserIds,
-    ) -> Result<tokio::net::UnixStream, ConnectError> {
-        let Some(proc_dir) = r.proc_dir.clone() else {
-            return Err(ConnectError::Gone);
-        };
-        let rel = INFER_SOCKET.trim_start_matches('/');
-        let s = tokio::task::spawn_blocking(move || {
-            let root = instance_root(&proc_dir)?;
-            connect(&check(&root, rel, ids)?)
-        })
-        .await
-        .map_err(|e| ConnectError::Task(crate::daemon::crash::join_text(&e).into()))??;
-        tokio::net::UnixStream::from_std(s)
-            .map_err(|e| ConnectError::Task(format!("the stream could not join the runtime: {e}")))
+        ids: UserIds,
+    ) -> Result<UnixStream, ConnectError> {
+        reach(r.proc_dir.clone(), ids).await
+    }
+}
+
+/// One connection to the socket of the instance whose init's `/proc/<pid>` is `proc_dir`
+/// ([`Launcher::connect_instance`]); without one there is no instance.
+async fn reach(proc_dir: Option<Arc<OwnedFd>>, ids: UserIds) -> Result<UnixStream, ConnectError> {
+    let proc_dir = proc_dir.ok_or(ConnectError::Gone)?;
+    let rel = INFER_SOCKET.trim_start_matches('/');
+    let s = tokio::task::spawn_blocking(move || {
+        let root = instance_root(&proc_dir)?;
+        connect(&check(&root, rel, ids)?)
+    })
+    .await
+    .map_err(|e| ConnectError::Task(crate::daemon::crash::join_text(&e).into()))??;
+    UnixStream::from_std(s)
+        .map_err(|e| ConnectError::Task(format!("the stream could not join the runtime: {e}")))
+}
+
+/// How the engine's backend reaches its instance: the connect of
+/// [`Launcher::connect_instance`], for as long as the instance runs. It holds nothing of the
+/// container: once the init has ended, every connect says so.
+#[derive(Debug)]
+pub(crate) struct InstanceSocket {
+    proc_dir: Option<Arc<OwnedFd>>,
+    ids: UserIds,
+    session: String,
+    oplog: Oplog,
+    named: Named,
+}
+
+impl RoleRunning {
+    /// The way to this instance's socket, for a peer with `ids`; a harness's is always gone.
+    pub(crate) fn socket(&self, ids: UserIds) -> InstanceSocket {
+        InstanceSocket {
+            proc_dir: self.proc_dir.clone(),
+            ids,
+            session: self.id().to_owned(),
+            oplog: self.launcher.0.oplog.clone(),
+            named: Named::default(),
+        }
+    }
+}
+
+impl Dial for InstanceSocket {
+    type Stream = UnixStream;
+
+    /// The check that refused is an oplog line: the backend and `infer.unload` say `connect`, or
+    /// `deadline` for an engine that never got ready.
+    async fn dial(&self) -> Result<UnixStream, DialError> {
+        match reach(self.proc_dir.clone(), self.ids).await {
+            Ok(s) => {
+                self.named.connected();
+                Ok(s)
+            }
+            Err(e) => {
+                if self.named.first(&e) {
+                    let detail = e.to_string();
+                    let fields = [("session", self.session.as_str()), ("detail", &detail)];
+                    self.oplog
+                        .warn("sandbox", "instance socket refused", &fields);
+                }
+                Err(DialError::from(&e))
+            }
+        }
     }
 }
 

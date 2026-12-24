@@ -957,6 +957,15 @@ async fn another_start_failure_is_refused_and_recorded() {
             StartError::Id(std::io::Error::other("no entropy")),
             "start-failed",
         ),
+        (
+            StartError::Engine(crate::llm::engine::Loss::Deadline),
+            "start-failed",
+        ),
+        (
+            StartError::ModelSocket(std::io::Error::other("no room")),
+            "start-failed",
+        ),
+        (StartError::Stopped, "start-failed"),
     ] {
         let detail = e.to_string();
         let f = fx("start-failed");

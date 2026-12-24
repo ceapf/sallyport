@@ -75,17 +75,22 @@ pub enum DialError {
 }
 
 /// How the engine was lost, as the backend saw it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Loss {
     /// The instance has ended.
+    #[error("the engine has ended")]
     Gone,
     /// No connection within the limit, or a refused socket.
+    #[error("the engine could not be reached")]
     Connect,
     /// A connection ended before its reply did.
+    #[error("the engine ended a reply in the middle")]
     EarlyEnd,
     /// Bytes no engine of ours sends, or past a bound.
+    #[error("the engine sent a malformed reply")]
     Malformed,
     /// A time limit passed.
+    #[error("the engine did not answer in time")]
     Deadline,
 }
 

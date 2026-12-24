@@ -59,7 +59,9 @@ pub use launch::{
     RoleStopError, Running, SharedAudit, StopError, Sweep, TokioSpawner, WorkspaceGone,
     WorkspaceRequest,
 };
-pub(crate) use launch::{instance_containers, logs_a_failed_round, logs_failed_stop_attempt};
+pub(crate) use launch::{
+    InstanceSocket, instance_containers, logs_a_failed_round, logs_failed_stop_attempt,
+};
 pub(crate) use overlap::InstanceState;
 pub use overlap::{
     Claim, Conflict, HarnessClaimError, InstanceClaimError, ReserveError, Sessions, claims,
@@ -80,5 +82,6 @@ pub(crate) use {
     commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY},
     launch::START_GRACE,
     stage::WALK_DEADLINE,
+    unload::END_WAIT,
     watchdog::EVENTS_TIMEOUT,
 };

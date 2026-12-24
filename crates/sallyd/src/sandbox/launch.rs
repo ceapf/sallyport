@@ -76,6 +76,7 @@ pub use error::{LaunchError, RoleStopError, StopError};
 pub(crate) use error::{stderr_text, stdout_text};
 pub use harness::HarnessRequest;
 pub use inference::InferenceRequest;
+pub(crate) use inference::InstanceSocket;
 pub(crate) use parts::Subject;
 pub use parts::{
     CLEANUP_TRIES, CleanupSchedule, LaunchBody, LaunchSpawner, PinError, TokioSpawner,

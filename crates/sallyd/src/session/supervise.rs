@@ -1,18 +1,20 @@
 //! One session's life after its start.
 //!
 //! The supervisor waits for the first reason (a request, the timeout, a crash, the container's
-//! exit), meanwhile taking the session's inference instance when it is handed one
-//! (`instance.rs`; an attach moves no clock), and ends the session once:
+//! exit, the loss of the engine of a served model), meanwhile taking the session's inference
+//! instance when it is handed one (`instance.rs`; an attach moves no clock) and then its model's
+//! server (`model.rs`), and ends the session once:
 //! 1. the session's operations close, at once: a call arriving from now on is denied
 //!    `session-stopping`, and nothing new starts;
 //! 2. `session.timeout` (timeout) or `session.crash` (crash);
 //! 3. every pending approval is withdrawn (`approval.withdraw`, `session-stop`);
 //! 4. the stop signal: a running shell is killed, a write or delete that has not begun aborts;
-//!    the agent listener shuts down meanwhile;
+//!    the agent listener and the model's server shut down meanwhile, a chat under way with its
+//!    `llm.response`;
 //! 5. at most [`STOP_DRAIN`] for the operations in flight to end, each with its `tool.result`;
 //!    a panic reported meanwhile is audited `session.crash`. Then the engine's end,
-//!    `infer.unload`, for a session with an instance (a refused entry is an oplog line, and the
-//!    instance's stop writes it);
+//!    `infer.unload`, for a session with an instance, with the reason of its loss if it was lost
+//!    (a refused entry is an oplog line, and the instance's stop writes it);
 //! 6. the seal: the session's audit handle stops admitting writes, those in
 //!    flight get what is left of the same deadline, then the one `session.stop {reason,
 //!    in_flight}` is written, and every later write of the handle fails (an oplog line names
@@ -64,16 +66,17 @@ use tokio::sync::mpsc;
 
 use super::exit::Exit;
 use super::instance::{InstanceLeft, Message};
+use super::model::{Model, told};
 use super::registry::{LOG, Registry, Reply, StopOutcome};
 use super::rounds::{Containers, Round, Rounds, last_requests};
 use super::types::StopReason;
 use crate::approvals::queue::Desk;
 use crate::daemon::crash::{Crash, CrashReceiver, CrashReporter};
+use crate::llm::engine::Loss;
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
 use crate::sandbox::{
-    Confirmed, RoleRunning, Running, StopError, WorkspaceGone, logs_a_failed_round,
-    logs_failed_stop_attempt,
+    Confirmed, Running, StopError, WorkspaceGone, logs_a_failed_round, logs_failed_stop_attempt,
 };
 use crate::tools::ops::{Ops, STOP_DRAIN};
 
@@ -163,18 +166,23 @@ pub(super) struct Supervised {
 enum Why {
     Asked(StopReason, Option<Reply>),
     Crashed(Crash),
+    /// The engine never got ready; its start waits for the answer.
+    Unready(Loss, Reply),
+    /// The engine of a served model was lost.
+    Lost(Loss),
     Other(StopReason),
 }
 
 impl Why {
     /// The first of: a request (or the registry gone: shutdown), the timeout, a crash, the
-    /// container's exit. An instance attached meanwhile goes into `instance`.
+    /// container's exit, the loss of the session's engine. An instance attached meanwhile, and
+    /// its server, go into `model`.
     async fn first(
         requests: &mut mpsc::Receiver<Message>,
         timeout: Duration,
         crashes: &mut CrashReceiver,
         exit: &Exit,
-        instance: &mut Option<RoleRunning>,
+        model: &mut Model,
     ) -> Self {
         // One clock for the whole wait: an attach does not start it again (RT-AG-09).
         let timeout = tokio::time::sleep(timeout);
@@ -183,15 +191,27 @@ impl Why {
             tokio::select! {
                 m = requests.recv() => match m {
                     Some(Message::Stop((r, reply))) => return Self::Asked(r, reply),
-                    // TODO(#447): an engine that ends by itself leaves its session running with
-                    // no engine; its handle, and with it the model slot, is kept until the stop.
-                    Some(Message::Attach(a)) => a.take(instance),
+                    // An engine that ends before its model is served ends no session: its start
+                    // tells of it. Until the stop the session keeps the handle, and with it the
+                    // model slot.
+                    Some(Message::Attach(a)) => a.take(&mut model.instance),
+                    Some(Message::Serve(s)) => model.serve(*s),
+                    Some(Message::Unready(loss, reply)) => return Self::Unready(loss, reply),
                     None => return Self::Other(StopReason::Shutdown),
                 },
                 () = &mut timeout => return Self::Other(StopReason::Timeout),
                 Some(c) = crashes.recv() => return Self::Crashed(c),
                 () = exit.exited() => return Self::Other(StopReason::RelayLost),
+                loss = model.lost() => return Self::Lost(loss),
             }
+        }
+    }
+
+    /// The loss that ended it, if one did.
+    fn loss(&self) -> Option<Loss> {
+        match self {
+            Self::Unready(loss, _) | Self::Lost(loss) => Some(*loss),
+            Self::Asked(..) | Self::Crashed(_) | Self::Other(_) => None,
         }
     }
 }
@@ -276,25 +296,27 @@ impl Containers for SessionEnd<'_> {
 }
 
 /// Steps 3, 4 and 5: prompts withdrawn, the stop signal, then at most [`STOP_DRAIN`] for the
-/// operations in flight while the agent listener shuts down. One deadline covers the drain and
-/// the seal's wait; it is returned with the operations still in flight.
+/// operations in flight while the agent listener and the model's server (`model`) shut down. One
+/// deadline covers the drain and the seal's wait; it is returned with the operations still in
+/// flight.
 async fn drain(
     desk: Desk,
     crash: &CrashReporter,
     ops: &Ops,
     agent: Option<Handle>,
+    model: Option<Handle>,
 ) -> (tokio::time::Instant, usize) {
     if let Err(e) = desk.stop().await {
         crash.joined("approvals", e);
     }
     ops.stop();
     let deadline = tokio::time::Instant::now() + STOP_DRAIN;
-    let listener = async {
-        if let Some(h) = agent {
+    let shut = |listener: Option<Handle>| async {
+        if let Some(h) = listener {
             h.shutdown().await;
         }
     };
-    let ((), in_flight) = tokio::join!(listener, ops.drained(STOP_DRAIN));
+    let ((), (), in_flight) = tokio::join!(shut(agent), shut(model), ops.drained(STOP_DRAIN));
     (deadline, in_flight)
 }
 
@@ -314,25 +336,32 @@ impl Registry {
             first,
         } = s;
         let ops = running.ops();
-        let mut instance = None;
+        let mut model = Model::default();
         let why = match first {
             Some(r) => Why::Other(r),
-            None => Why::first(&mut requests, timeout, &mut crashes, &exit, &mut instance).await,
+            None => Why::first(&mut requests, timeout, &mut crashes, &exit, &mut model).await,
         };
         // 1. Before any await.
         ops.close();
         let state = self.p.launcher.shut_instances(&sid);
+        let Model { instance, serving } = model;
+        let (server, mut lost) = serving.map(|s| (s.handle, s.lost)).unzip();
+        let loss = why.loss();
         let mut instance = InstanceLeft::of(instance, state, &running);
         let containers = instance.iter().flat_map(InstanceLeft::containers);
         let containers = containers.chain([running.name().to_owned()]).collect();
         self.begins_closing(&sid, containers);
         let mut replies = Vec::new();
         let reason = self.reason(why, &record, timeout, &mut replies).await;
-        let (deadline, in_flight) = drain(desk, &crash, &ops, agent).await;
+        let (deadline, in_flight) = drain(desk, &crash, &ops, agent, server).await;
         // After the drain, whose calls the engine still served. The seal keeps its deadline: a
-        // slow read of the engine's counters shortens the wait for late writes only.
+        // slow read of the engine's counters, or the wait for the end of one that was lost,
+        // shortens the wait for late writes only.
         if let Some(i) = instance.as_mut().and_then(InstanceLeft::running) {
-            i.engine_ending().await;
+            match loss.or_else(|| told(lost.as_mut())) {
+                Some(loss) => i.engine_lost(loss).await,
+                None => i.engine_ending().await,
+            }
         }
         self.seal_session(&record, &mut crashes, reason, in_flight, deadline)
             .await;
@@ -394,6 +423,11 @@ impl Registry {
                 self.crashed(record, &c).await;
                 StopReason::Crash
             }
+            Why::Unready(_, reply) => {
+                replies.push(reply);
+                StopReason::StartFailed
+            }
+            Why::Lost(_) => StopReason::ModelLost,
             Why::Other(r) => r,
         };
         if reason == StopReason::Timeout {
@@ -722,8 +756,8 @@ mod tests {
     use crate::egress::net::STOP_GRACE as EGRESS_STOP_GRACE;
     use crate::rpc::listen::STOP_GRACE as LISTENER_STOP_GRACE;
     use crate::sandbox::{
-        BACKSTOP_GRACE, EVENTS_TIMEOUT, PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY, START_GRACE,
-        WALK_DEADLINE,
+        BACKSTOP_GRACE, END_WAIT, EVENTS_TIMEOUT, PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY,
+        START_GRACE, WALK_DEADLINE,
     };
     use crate::session::exit::EXIT_POLL;
     use crate::session::instance::INSTANCE_WAIT;
@@ -738,8 +772,8 @@ mod tests {
     ///   clock starts;
     /// - [`EXIT_POLL`]: the exit check that may run first;
     /// - [`STOP_DRAIN`]: the drain and the seal (`session.stop`) share one deadline; the agent
-    ///   listener's shutdown is joined with the drain (`drain`), so its grace
-    ///   ([`LISTENER_STOP_GRACE`]) adds no term while it is at most [`STOP_DRAIN`], which the
+    ///   listener's shutdown and the model server's are joined with the drain (`drain`), so their
+    ///   grace ([`LISTENER_STOP_GRACE`]) adds no term while it is at most [`STOP_DRAIN`], which the
     ///   test asserts;
     /// - per [`STOP_ATTEMPTS`]: the watchdog's last reading (up to two [`EVENTS_TIMEOUT`] reads,
     ///   one behind the event observer's lock), the exec gate behind a stage walk
@@ -750,7 +784,8 @@ mod tests {
     /// A session with an inference instance reads its engine's counters twice before either
     /// removal begins: before the seal, and with the try at the instance's entries after it. One
     /// reading is up to three [`EVENTS_TIMEOUT`] reads: its own, and one of its observer's before
-    /// each of the two times it takes the observer's lock. From there the two containers are two
+    /// each of the two times it takes the observer's lock. An engine whose loss was told while the
+    /// session ended is given [`END_WAIT`] to end by itself. From there the two containers are two
     /// paths that do not wait for each other, each with a [`PODMAN_TIMEOUT`] budget of its own;
     /// the instance's has one more reading in each of its [`STOP_ATTEMPTS`], the same pauses, and
     /// one [`INSTANCE_WAIT`] for work on it that is not the stop's own.
@@ -774,7 +809,7 @@ mod tests {
         );
         let reading = EVENTS_TIMEOUT * 3;
         // Before either removal begins.
-        let before = START_GRACE + EXIT_POLL + STOP_DRAIN + reading * 2;
+        let before = START_GRACE + EXIT_POLL + STOP_DRAIN + END_WAIT + reading * 2;
         // The pauses of one container's round.
         let pauses =
             RM_RETRY * (RM_ATTEMPTS - 1) * STOP_ATTEMPTS + STOP_RETRY * (STOP_ATTEMPTS - 1);

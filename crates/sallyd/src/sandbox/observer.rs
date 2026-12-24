@@ -225,12 +225,18 @@ impl InstanceObserver {
             return s.offer(&mut once, Offer::Lost(reason)).await;
         }
         // Not under the write-once lock, which the end takes to write its entry.
-        let _ = tokio::time::timeout(wait, s.over.subscribe().wait_for(|over| *over)).await;
+        let _ = tokio::time::timeout(wait, self.over()).await;
         let mut once = s.once.lock().await;
         let now = s.look().await;
         let launched = s.observed.launched();
         let offer = at_loss(reason, launched, &now.seen, now.after.as_deref(), now.ended);
         s.offer(&mut once, offer).await
+    }
+
+    /// Resolves once the engine has ended by itself and its entry was tried.
+    pub(super) async fn over(&self) {
+        // The sender lives as long as `self`: this ends by the condition only.
+        let _ = self.shared.over.subscribe().wait_for(|over| *over).await;
     }
 }
 
