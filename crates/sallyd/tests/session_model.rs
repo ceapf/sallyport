@@ -117,6 +117,121 @@ fn rt_inf_04_an_engine_killed_at_its_memory_limit_ends_its_session_model_lost() 
     });
 }
 
+/// RT-INF-09, a session whose containers' memory limits together pass 75% of the host's memory:
+/// refused before anything of it is made, no container and no entry, though its workspace and its
+/// engine are each within the share. Control: in-test, first, the same model with an engine
+/// limit that fits beside the same workspace is served, and its containers are listed.
+#[test]
+fn rt_inf_09_a_model_past_the_hosts_share_is_refused_with_nothing_made() {
+    rt().block_on(async {
+        let control = Lx::new();
+        let reg = registry(&control);
+        let half = ByteSize::from_bytes(HOST_MEMORY.bytes() / 2);
+        let begin = |x: &Lx, reg: &Arc<Registry>, workspace: &str| {
+            let mut m = model(x, "valid");
+            m.memory = half;
+            let v = x.f.validated(&format!("runtime:\n  memory: {workspace}\n"));
+            let reg = Arc::clone(reg);
+            async move { reg.start_with_model(Arc::new(v), m).await }
+        };
+        let s = begin(&control, &reg, "3GiB").await.unwrap();
+        assert!(control.listed(), "control: its containers are listed");
+        stop(&reg, &s).await;
+
+        let x = Lx::new();
+        let reg = registry(&x);
+        for workspace in ["12GiB", "4GiB"] {
+            let e = begin(&x, &reg, workspace).await.unwrap_err();
+            assert!(matches!(e, StartError::HostMemory(_)), "{workspace}: {e}");
+            assert!(!x.listed(), "{workspace}: a container was made");
+            assert!(x.events.list().is_empty(), "{:?}", x.events.list());
+            assert!(reg.list().is_empty());
+        }
+    });
+}
+
+/// `script` run by a shell inside the instance of session `s`: beside the engine, in its cgroup
+/// and under its seccomp profile. Its exit code and output.
+async fn inside(s: &SessionInfo, script: &str) -> (i32, String) {
+    let (c, script) = (format!("sp-infer-{}", s.id), script.to_owned());
+    let run = move || exec_in(&c, &["sh", "-c", &script]);
+    tokio::task::spawn_blocking(run).await.unwrap()
+}
+
+/// RT-INF-09, a process bomb in the engine's container: it stops at the role's 64 processes, the
+/// kernel refusing the rest; the host still forks, `sallyd` ends the session as ever, and the
+/// next one is served a model. Control: in-test, first, a few processes in the same container
+/// all start and end, and none is refused.
+#[test]
+fn rt_inf_09_a_process_bomb_in_the_engines_container_stops_at_its_limit() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        let cg = instance_cgroup(&x, &s).await;
+        assert_eq!(cg.number("pids.max"), MAX_TASKS);
+        let few = "for i in 1 2 3 4 5; do sleep 1 & done; wait; echo ended";
+        let (code, out) = inside(&s, few).await;
+        assert_eq!((code, out.trim()), (0, "ended"));
+        assert_eq!(cg.counter("pids.events", "max"), 0, "control: refused");
+
+        let bomb = "(b() { b | b & }; b) >/dev/null 2>&1 & echo started";
+        let (code, out) = inside(&s, bomb).await;
+        assert_eq!((code, out.trim()), (0, "started"));
+        let deadline = Instant::now() + BOUND;
+        while cg.counter("pids.events", "max") == 0 {
+            assert!(Instant::now() < deadline, "no process was refused");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let peak = cg.number("pids.peak");
+        assert!(peak <= MAX_TASKS, "{peak}");
+        let host = std::process::Command::new("true").status().unwrap();
+        assert!(host.success(), "the host still forks");
+        stop(&reg, &s).await;
+        assert_the_next_is_served(&x, &reg, &s).await;
+    });
+}
+
+/// RT-INF-09, a CPU spin in the engine's container: four busy loops together get the instance's
+/// one CPU and no more, throttled by the kernel. Control: in-test, first, the same loops in an
+/// instance launched with four CPUs use more than one.
+#[test]
+fn rt_inf_09_a_cpu_spin_in_the_engines_container_stays_in_its_limit() {
+    const SPIN: &str = "for i in 1 2 3 4; do (while :; do :; done) >/dev/null 2>&1 & done";
+    /// One CPU, and what a quota per 100 ms lets a window of [`SPAN`] show above it.
+    const ONE: f64 = 1.1;
+    const SPAN: Duration = Duration::from_secs(3);
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let mut m = model(&x, "valid");
+        m.cpus = Cpus::from_millis(4000);
+        let s = start(&x, &reg, m).await.unwrap();
+        assert_eq!(inside(&s, SPIN).await.0, 0);
+        let cg = instance_cgroup(&x, &s).await;
+        let deadline = Instant::now() + BOUND;
+        // A busy host gives the loops their CPUs late, never more than the limit.
+        while cg.cpus_over(SPAN / 3).await <= ONE {
+            assert!(Instant::now() < deadline, "control: never above one CPU");
+        }
+        stop(&reg, &s).await;
+
+        let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        assert_eq!(inside(&s, SPIN).await.0, 0);
+        let cg = instance_cgroup(&x, &s).await;
+        let deadline = Instant::now() + BOUND;
+        while cg.counter("cpu.stat", "nr_throttled") == 0 {
+            assert!(Instant::now() < deadline, "never throttled");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let used = cg.cpus_over(SPAN).await;
+        assert!(used <= ONE, "{used} CPUs");
+        stop(&reg, &s).await;
+        assert_the_next_is_served(&x, &reg, &s).await;
+    });
+}
+
 /// RT-INF-04, an engine that ends while no chat is with it: its session does not run on without
 /// a model. Control: in-test, first, a chat it answers.
 #[test]

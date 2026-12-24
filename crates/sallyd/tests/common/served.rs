@@ -3,7 +3,7 @@
 //! `tests/session_model.rs` runs those with the stand-in engine, whose answer is what we think
 //! the bundled engine does; `tests/engine_rows.rs` asks the bundled engine itself, with a model.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ pub const BOUND: Duration = Duration::from_secs(60);
 /// The engine's context in these tests, in tokens.
 pub const CONTEXT: u32 = 512;
 /// The most processes and threads an instance may have (its `--pids-limit`).
-const MAX_TASKS: u64 = 64;
+pub const MAX_TASKS: u64 = 64;
 /// In a tool's schema, it makes the stand-in's `spin` mode work for ever.
 const COSTLY: &str = "spin-on-this";
 
@@ -317,18 +317,54 @@ pub async fn is_lost_between_chats(x: &Lx, reg: &Registry, s: &SessionInfo) {
 /// instance's cgroup.
 pub async fn stays_below_its_process_limit(x: &Lx, s: &SessionInfo) {
     answers_whole_and_streamed(x, s).await;
+    let cg = instance_cgroup(x, s).await;
+    assert_eq!(cg.number("pids.max"), MAX_TASKS);
+    let peak = cg.number("pids.peak");
+    assert!((1..MAX_TASKS).contains(&peak), "{peak}");
+}
+
+/// The cgroup of a session's instance, as the host sees it.
+pub struct Cgroup(PathBuf);
+
+/// The cgroup of the instance of session `s`.
+pub async fn instance_cgroup(x: &Lx, s: &SessionInfo) -> Cgroup {
     let inspect = ["inspect", "--format", "{{.State.CgroupPath}}"].map(str::to_owned);
     let instance = [format!("sp-infer-{}", s.id)];
     let path = x.hermetic(&[&inspect[..], &instance].concat()).await;
-    let dir = Path::new("/sys/fs/cgroup")
-        .join(path.trim().trim_start_matches('/'))
-        .join("container");
-    let read = |file: &str| -> u64 {
-        let text = std::fs::read_to_string(dir.join(file));
-        let text = text.unwrap_or_else(|e| panic!("{file}: {e}"));
-        text.trim().parse().unwrap()
-    };
-    assert_eq!(read("pids.max"), MAX_TASKS);
-    let peak = read("pids.peak");
-    assert!((1..MAX_TASKS).contains(&peak), "{peak}");
+    let dir = Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'));
+    Cgroup(dir.join("container"))
+}
+
+impl Cgroup {
+    fn read(&self, file: &str) -> String {
+        let text = std::fs::read_to_string(self.0.join(file));
+        text.unwrap_or_else(|e| panic!("{file}: {e}"))
+    }
+
+    /// The number a file holds.
+    pub fn number(&self, file: &str) -> u64 {
+        self.read(file).trim().parse().unwrap()
+    }
+
+    /// The value of the line `key` of a file of counters.
+    #[allow(dead_code)] // Only the stand-in's legs read counters.
+    pub fn counter(&self, file: &str, key: &str) -> u64 {
+        let text = self.read(file);
+        let value = text
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '));
+        value
+            .unwrap_or_else(|| panic!("{key} in {text}"))
+            .parse()
+            .unwrap()
+    }
+
+    /// How many CPUs its processes used together over the next `span`.
+    #[allow(dead_code)] // Only the stand-in's legs measure it.
+    pub async fn cpus_over(&self, span: Duration) -> f64 {
+        let used = || Duration::from_micros(self.counter("cpu.stat", "usage_usec"));
+        let (from, began) = (used(), Instant::now());
+        tokio::time::sleep(span).await;
+        (used() - from).as_secs_f64() / began.elapsed().as_secs_f64()
+    }
 }

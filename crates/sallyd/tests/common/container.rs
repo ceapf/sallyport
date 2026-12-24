@@ -1233,9 +1233,33 @@ impl Lx {
     /// no `sallyd` at all; the container id.
     #[allow(dead_code)] // Only the launch tests run the backstop.
     pub async fn backstop_workspace(&self, v: &ValidatedManifest, tag: &str, secs: u64) -> String {
-        let mut argv = self.product_workspace_argv(v, tag, &test_image());
+        let argv = self.product_workspace_argv(v, tag, &test_image());
+        self.backstop(argv, v.manifest().runtime.timeout, secs)
+            .await
+    }
+
+    /// [`Lx::backstop_workspace`] for an instance: the product-built inference argv of
+    /// [`engine_spec`] for session `tag`.
+    #[allow(dead_code)] // Only the launch tests run the backstop.
+    pub async fn backstop_instance(&self, tag: &str, secs: u64) -> String {
+        self.backstop(self.product_instance_argv(tag), ENGINE_TIMEOUT, secs)
+            .await
+    }
+
+    /// The product-built inference argv of [`engine_spec`] for session `tag`, its session's
+    /// directories made.
+    #[allow(dead_code)] // Only the launch tests run the backstop.
+    pub fn product_instance_argv(&self, tag: &str) -> Vec<String> {
+        let paths = self.paths(tag);
+        let dirs = SessionDirs::create(&paths, &self.xdg, &[], 0).unwrap();
+        let spec = engine_spec(paths.id().as_str(), self.model().bind());
+        sallyd::sandbox::inference_argv(&self.common_args(&dirs), &spec).unwrap()
+    }
+
+    /// `argv`, checked to carry the backstop of `timeout`, started with it at `secs`.
+    async fn backstop(&self, mut argv: Vec<String>, timeout: Duration, secs: u64) -> String {
         let at = only_flag(&argv, "--timeout", "--timeout");
-        let want = v.manifest().runtime.timeout.as_secs() + 300;
+        let want = timeout.as_secs() + 300;
         let got = value_after(&argv, at, "the product backstop");
         assert_eq!(got, want.to_string(), "the product backstop");
         argv[at + 1] = secs.to_string();
