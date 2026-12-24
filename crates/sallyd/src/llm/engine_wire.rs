@@ -110,10 +110,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
     }
 }
 
-/// `wrote`, or all of `len` when the engine has closed.
+/// `wrote`, or all of `len` when the engine has closed. A close with bytes it had not read is a
+/// reset.
 fn unless_closed(wrote: io::Result<usize>, len: usize) -> io::Result<usize> {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset};
     match wrote {
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(len),
+        Err(e) if matches!(e.kind(), BrokenPipe | ConnectionReset) => Ok(len),
         other => other,
     }
 }

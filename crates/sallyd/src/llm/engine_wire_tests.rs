@@ -214,10 +214,24 @@ async fn a_reply_may_come_before_the_request_is_read() {
 }
 
 /// An engine that answers and closes just as the request is written: its answer can be read, and
-/// every write fails.
+/// every write fails with `broken`.
 struct Closing {
     reply: &'static [u8],
     written: bool,
+    broken: io::ErrorKind,
+    /// Whether it takes several slices at once, as a Unix socket does.
+    vectored: bool,
+}
+
+impl Closing {
+    fn with(reply: &'static [u8], broken: io::ErrorKind, vectored: bool) -> Self {
+        Self {
+            reply,
+            written: false,
+            broken,
+            vectored,
+        }
+    }
 }
 
 impl AsyncRead for Closing {
@@ -238,8 +252,24 @@ impl AsyncRead for Closing {
 
 impl AsyncWrite for Closing {
     fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-        self.get_mut().written = true;
-        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        assert!(!self.vectored, "a plain write, though it takes slices");
+        let me = self.get_mut();
+        me.written = true;
+        Poll::Ready(Err(me.broken.into()))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let me = self.get_mut();
+        me.written = true;
+        Poll::Ready(Err(me.broken.into()))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.vectored
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -255,17 +285,35 @@ impl AsyncWrite for Closing {
 /// go; an engine that said nothing ended early.
 #[tokio::test]
 async fn an_answer_given_before_the_connection_broke_is_read() {
-    for (reply, wanted) in [
-        (
-            &b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"[..],
-            Ok(400),
-        ),
-        (b"", Err(WireFault::EarlyEnd)),
-    ] {
-        let written = false;
-        let sent = post("/", vec![b'x'; 4096]).unwrap();
-        let got = Exchange::begin(Closing { reply, written }, sent, CAP).await;
-        assert_eq!(got.map(|x| x.status()), wanted);
+    let answer = &b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"[..];
+    let nothing = &b""[..];
+    for vectored in [false, true] {
+        for broken in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {
+            for (reply, wanted) in [(answer, Ok(400)), (nothing, Err(WireFault::EarlyEnd))] {
+                let sent = post("/", vec![b'x'; 4096]).unwrap();
+                let engine = Closing::with(reply, broken, vectored);
+                let got = Exchange::begin(engine, sent, CAP).await;
+                let got = got.map(|x| x.status());
+                assert_eq!(got, wanted, "{broken:?}, vectored: {vectored}");
+            }
+        }
+    }
+}
+
+/// Only a closed engine's failure is passed over.
+#[tokio::test]
+async fn another_failed_write_is_the_exchange_s_failure() {
+    for vectored in [false, true] {
+        let mut counted = Counted {
+            inner: Closing::with(b"", io::ErrorKind::PermissionDenied, vectored),
+            left: CAP,
+        };
+        let failed = if vectored {
+            counted.write_vectored(&[io::IoSlice::new(b"x")]).await
+        } else {
+            counted.write(b"x").await
+        };
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 }
 
@@ -299,10 +347,7 @@ async fn slices_are_written_together() {
     assert_eq!(&got, b"headbody");
     // As the stream says of itself.
     let whole = Counted {
-        inner: Closing {
-            reply: b"",
-            written: false,
-        },
+        inner: Closing::with(b"", io::ErrorKind::BrokenPipe, false),
         left: CAP,
     };
     assert!(!whole.is_write_vectored());
