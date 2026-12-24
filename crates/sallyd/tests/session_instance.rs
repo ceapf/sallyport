@@ -830,12 +830,23 @@ async fn assert_waits_for_the_instance(x: &Lx, reg: &Registry, s: &SessionInfo) 
     assert_eq!(row(reg, s).waiting_for, all_three(s)[..2]);
 }
 
-/// Waits until the session whose stop `stopping` asked for is closed. The request itself may be
-/// answered `Failed` before that: a round waits for the instance's work at most 30 s, which a
-/// loaded host can pass.
-async fn until_closed(x: &Lx, stopping: tokio::task::JoinHandle<Option<StopOutcome>>) {
-    let answer = stopping.await.unwrap();
-    assert!(answer.is_some(), "the session was not listed");
+/// Asserts what a stop request asked at `asked` was answered: `Stopped`, once `session.closed` is
+/// written, or `Failed` once a round has waited out the 30 s it gives the instance's work, which
+/// a loaded host can pass. An earlier `Failed` would let a shutdown exit with that work running.
+/// Then waits until the session is closed.
+async fn until_closed(
+    x: &Lx,
+    asked: Instant,
+    stopping: tokio::task::JoinHandle<Option<StopOutcome>>,
+) {
+    match stopping.await.unwrap() {
+        Some(StopOutcome::Stopped) => assert_eq!(count(x, "session.closed"), 1),
+        Some(StopOutcome::Failed(why)) => {
+            let after = asked.elapsed();
+            assert!(after >= Duration::from_secs(30), "{after:?}: {why}");
+        }
+        None => panic!("the session was not listed"),
+    }
     until(x, "session.closed", BOUND, || {
         count(x, "session.closed") > 0
     })
@@ -873,13 +884,13 @@ fn rt_ag_08b_a_stop_waits_for_an_instance_still_launching() {
             dir.join("parked").exists()
         })
         .await;
-        let stopping = asking(&reg, &s);
+        let (asked, stopping) = (Instant::now(), asking(&reg, &s));
         assert_waits_for_the_instance(&x, &reg, &s).await;
         assert!(exists(&all_three(&s)[1]), "control: its container is there");
         std::fs::remove_file(dir.join("park")).unwrap();
         // Whether the launch still succeeds is its own business: its handle is dropped here.
         drop(launching.await.unwrap());
-        until_closed(&x, stopping).await;
+        until_closed(&x, asked, stopping).await;
         assert_closed_last(&x, &s);
     });
 }
@@ -901,14 +912,14 @@ fn rt_aud_03_a_failed_launchs_retried_cleanup_ends_before_session_closed() {
         std::fs::write(dir.join("rmfail"), "sp-infer-").unwrap();
         assert!(launch_on(&x, &s, test_image()).await.is_err());
         assert_eq!(count(&x, "sandbox.refuse"), 1, "{:#?}", x.events.all());
-        let stopping = asking(&reg, &s);
+        let (asked, stopping) = (Instant::now(), asking(&reg, &s));
         assert_waits_for_the_instance(&x, &reg, &s).await;
         assert!(exists(&all_three(&s)[1]), "control: its container is there");
         for event in ["sandbox.cleaned", "sandbox.cleanup_abandoned"] {
             assert_eq!(count(&x, event), 0, "control: {:#?}", x.events.all());
         }
         std::fs::remove_file(dir.join("rmfail")).unwrap();
-        until_closed(&x, stopping).await;
+        until_closed(&x, asked, stopping).await;
         // Long enough for a try of the cleanup that the stop had not waited for.
         tokio::time::sleep(PAUSE + Duration::from_secs(2)).await;
         assert_closed_last(&x, &s);
@@ -933,11 +944,11 @@ fn rt_aud_03_a_failed_launchs_refusal_comes_before_session_closed() {
             tokio::spawn(async move { launch_on(&x, &s, image).await })
         };
         x.events.until_parked("sandbox.refuse", 1).await;
-        let stopping = asking(&reg, &s);
+        let (asked, stopping) = (Instant::now(), asking(&reg, &s));
         assert_waits_for_the_instance(&x, &reg, &s).await;
         drop(held);
         assert!(launching.await.unwrap().is_err(), "control: it was refused");
-        until_closed(&x, stopping).await;
+        until_closed(&x, asked, stopping).await;
         assert_eq!(count(&x, "sandbox.refuse"), 1, "{:#?}", x.events.all());
         assert_closed_last(&x, &s);
     });
@@ -949,7 +960,7 @@ fn rt_aud_03_a_failed_launchs_refusal_comes_before_session_closed() {
 #[test]
 fn rt_aud_03_a_dropped_instances_last_entry_comes_before_session_closed() {
     rt().block_on(async {
-        // The launcher gives the entry up after three of these: later than the stop's looks below.
+        // The launcher gives the entry up after three of these, 45 s: later than the looks below.
         let pauses = CleanupSchedule::with_pauses([Duration::from_secs(15); CLEANUP_TRIES - 1]);
         let x = Lx::with_podman_and_cleanup(Path::to_owned, pauses);
         let reg = registry(&x);
@@ -959,13 +970,52 @@ fn rt_aud_03_a_dropped_instances_last_entry_comes_before_session_closed() {
         x.events.fail(&[UNLOAD_EVENT]);
         drop(i);
         until(&x, "the drop's removal", BOUND, || !exists(&name)).await;
-        let stopping = asking(&reg, &s);
+        let (asked, stopping) = (Instant::now(), asking(&reg, &s));
         assert_waits_for_the_instance(&x, &reg, &s).await;
         assert_eq!(count(&x, UNLOAD_EVENT), 0, "control: refused so far");
         x.events.fail(&[]);
-        until_closed(&x, stopping).await;
+        until_closed(&x, asked, stopping).await;
         assert_eq!(count(&x, UNLOAD_EVENT), 1, "{:#?}", x.events.all());
         assert_closed_last(&x, &s);
+    });
+}
+
+/// RT-AUD-03: a start that fails with an instance of its session there all the same stops its
+/// workspace at once and is listed closing until the instance has ended, whose last entry comes
+/// before `session.closed`. No caller can launch one for a session it was not told of: here the
+/// id is read from the log while `session.start` is held back.
+#[test]
+fn rt_aud_03_a_failed_starts_instance_ends_before_session_closed() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let held = x.events.held(&["session.start"]);
+        let starting = {
+            let (reg, v) = (Arc::clone(&reg), Arc::new(x.f.validated("")));
+            tokio::spawn(async move { reg.start(v).await })
+        };
+        x.events.until_parked("session.start", 1).await;
+        let logged = x.events.debug();
+        let launch = logged.iter().find(|e| e.contains("\"sandbox.launch\""));
+        let (_, id) = launch.unwrap().split_once("session: Some(\"").unwrap();
+        let mut req = x.inference(x.model(), "unused");
+        req.paths = x.session_paths(id.split_once('"').unwrap().0);
+        let i = x.launcher.launch_inference(req).await.unwrap();
+        x.events.fail(&["session.start"]);
+        drop(held);
+        assert!(starting.await.unwrap().is_err(), "control: it failed");
+        let s = reg.list().pop().expect("the session is listed");
+        assert_waits_for_the_instance(&x, &reg, &s).await;
+        assert!(exists(i.name()), "control: the instance runs");
+        drop(i);
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        assert_closed_last(&x, &s);
+        assert_eq!(count(&x, UNLOAD_EVENT), 1, "{:#?}", x.events.all());
+        let closed = x.events.args("session.closed").unwrap();
+        assert_eq!(closed["reason"], "start-failed");
     });
 }
 

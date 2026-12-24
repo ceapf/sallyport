@@ -194,7 +194,7 @@ impl Registry {
             }
         }
         let sid = left.session.as_str();
-        if self.p.launcher.instance_state(sid) == InstanceState::Working {
+        if self.p.launcher.instance_state(sid) != InstanceState::Clear {
             // The stop's own handle may have just ended, and its name with it.
             self.waits_for(sid, &instance_containers(sid));
         }

@@ -125,7 +125,8 @@ pub(super) struct Stopping {
     pub(super) ops: Ops,
     /// Those in flight when the drain ended.
     pub(super) in_flight: usize,
-    /// The session's workspace, or its end (a failed start's discard ran one round).
+    /// The session's workspace, or its end (a failed start's discard ran one round, unless the
+    /// session has an instance).
     pub(super) left: StopLeft,
     /// What is left of the session's instance, if anything.
     pub(super) instance: Option<InstanceLeft>,
