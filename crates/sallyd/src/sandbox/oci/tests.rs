@@ -355,14 +355,74 @@ fn the_config_podman_writes_for_each_role_passes() {
     let mut h = intent();
     h.role = Role::Harness;
     check(&good(&h, &f), &h, &f).unwrap();
-    let mut inf = intent();
-    inf.role = Role::Inference;
-    inf.hostname = None;
-    inf.memory = None;
-    inf.timeout = None;
-    let mut fi = facts();
-    fi.paths.timeout = 0;
+    let (inf, fi) = inference();
     check(&good(&inf, &fi), &inf, &fi).unwrap();
+}
+
+/// An engine's config holds exactly its launch's memory, CPU and process limits: another value,
+/// and a limit missing. Control: the config podman writes for the intent passes.
+#[test]
+fn an_engines_limits_in_the_config_are_its_launchs() {
+    let (i, f) = inference();
+    check(&good(&i, &f), &i, &f).unwrap();
+    for (limit, key) in [
+        ("memory", "limit"),
+        ("memory", "swap"),
+        ("cpu", "quota"),
+        ("pids", "limit"),
+    ] {
+        for by in [-1, 1] {
+            refused_with("linux.resources", &i, &f, |v| {
+                let at = &mut v["linux"]["resources"][limit][key];
+                *at = json!(at.as_i64().unwrap() + by);
+            });
+        }
+        refused_with("linux.resources", &i, &f, |v| {
+            let r = v["linux"]["resources"].as_object_mut().unwrap();
+            assert!(r.remove(limit).is_some(), "{limit}");
+        });
+    }
+}
+
+/// An engine takes settings from its environment, so its image may declare only the committed
+/// names: any other is refused by its name, though the config holds it as the image does, and
+/// its value is not shown. Controls: the same image without it passes, and a workspace's image
+/// may declare it.
+#[test]
+fn an_engines_image_declares_no_variable_off_the_committed_list() {
+    let (i, clean) = inference();
+    check(&good(&i, &clean), &i, &clean).unwrap();
+    for name in [
+        "LLAMA_ARG_CTX_SIZE",
+        "HF_TOKEN",
+        "LD_PRELOAD",
+        "HOME",
+        "path",
+    ] {
+        let extra = format!("{name}=/evil-value");
+        let mut f = clean.clone();
+        f.image.env.as_mut().unwrap().push(extra.clone());
+        let mut v = good(&i, &f);
+        let env = v["process"]["env"].as_array_mut().unwrap();
+        env.retain(|x| !x.as_str().unwrap().starts_with(&format!("{name}=")));
+        env.push(json!(extra));
+        let e = check(&v, &i, &f).unwrap_err();
+        assert_eq!(
+            (e.field, e.why.as_str()),
+            (
+                format!("process.env.{name}"),
+                "an engine's image may not declare it"
+            )
+        );
+    }
+    let mut f = facts();
+    f.image.env.as_mut().unwrap().push("EXTRA=1".to_owned());
+    let mut v = good(&intent(), &f);
+    v["process"]["env"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("EXTRA=1"));
+    check(&v, &intent(), &f).unwrap();
 }
 
 /// RT-AG-16 (#92): podman's `.Config.Timeout` is exactly the argv's
@@ -1015,22 +1075,19 @@ fn mounts_are_exactly_the_intended_set() {
 }
 
 /// An inference intent as its builder makes it: the socket tmpfs, the model bound read-only,
-/// no hostname, memory or timeout; with the facts its config is checked against.
+/// no hostname and no variable; with the facts its config is checked against.
 fn inference() -> (Intent, Facts) {
     let mut i = intent();
     i.role = Role::Inference;
     i.hostname = None;
-    i.memory = None;
-    i.timeout = None;
+    i.env = Vec::new();
     i.sockets_tmpfs = true;
     i.mounts = vec![Wanted::Bind {
         host: "/d/library/blobs/sha256/ab".into(),
         guest: "/models/model.gguf".into(),
         rw: false,
     }];
-    let mut f = facts();
-    f.paths.timeout = 0;
-    (i, f)
+    (i, facts())
 }
 
 /// The inference role's socket directory is its own tmpfs: the verifier wants
