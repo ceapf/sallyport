@@ -17,19 +17,26 @@ use std::marker::PhantomData;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 
-use super::body::{MAX_DEPTH, MAX_NODES, MAX_OBJECTS, MAX_TOOLS, is_function_name, is_name};
+use super::body::{MAX_DEPTH, MAX_TOOLS, is_function_name, is_name};
 use super::server::MAX_RESPONSE;
 use crate::rpc::json::{self, Bounds, Skip, StrictRead};
 
 /// Most bytes in one event of a stream.
 pub const MAX_EVENT: usize = 1024 * 1024;
 
+/// Most nodes in a whole reply or an event, counted on the raw bytes ([`json::count`]). Not a
+/// chat body's number: what is not named here is skipped, and builds no tree.
+pub const MAX_REPLY_NODES: usize = 65_536;
+
+/// Most objects in a whole reply or an event, counted likewise.
+pub const MAX_REPLY_OBJECTS: usize = 8_192;
+
 /// The bounds of a whole reply.
 pub const WHOLE: Bounds = Bounds {
     bytes: MAX_RESPONSE,
     depth: MAX_DEPTH,
-    nodes: MAX_NODES,
-    objects: MAX_OBJECTS,
+    nodes: MAX_REPLY_NODES,
+    objects: MAX_REPLY_OBJECTS,
 };
 
 /// The bounds of one event of a stream.
