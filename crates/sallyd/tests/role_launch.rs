@@ -603,12 +603,17 @@ fn an_image_whose_label_names_another_engine_is_refused_before_create() {
         assert!(made(&seen) && started(&seen), "control: {seen:?}");
         x.launcher.stop_role(i).await.unwrap();
         let other = format!("LABEL sallyport.engine-commit={}\n", "0".repeat(40));
-        for image in [image_with(&other), unlabelled_image()] {
+        for (image, fault) in [
+            (image_with(&other), "0".repeat(40)),
+            (unlabelled_image(), "missing".to_owned()),
+        ] {
             let mut req = x.inference(x.model(), "i-label");
             req.image = as_engine(image);
             let (e, seen) = calls(&dir, x.launcher.launch_inference(req)).await;
             let e = e.unwrap_err();
             assert!(matches!(e, LaunchError::EngineMismatch(_)), "{e:?}");
+            let want = format!("label sallyport.engine-commit is {fault}, and");
+            assert!(e.to_string().contains(&want), "{e}");
             let (event, args, _) = last(&x);
             assert_eq!(event, "sandbox.refuse");
             assert_eq!(args["role"], "inference");

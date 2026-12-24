@@ -155,7 +155,7 @@ impl ContainerPaths {
     }
 }
 
-/// The fields of an image's `Config` that reach the OCI config. Not
+/// The fields of an image's `Config` that reach the OCI config, and its labels, which do not. Not
 /// `deny_unknown_fields`: the other fields are not read here. Image health checks and
 /// image-declared volumes are disabled by the argv (`--no-healthcheck`, `--image-volume=ignore`),
 /// and a container whose inspect output shows a health check is refused. Whatever reaches

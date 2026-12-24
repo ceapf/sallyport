@@ -591,6 +591,21 @@ mod tests {
         assert!(matches!(cpu_only(true), Err(LaunchError::GpuUnsupported)));
         assert_eq!(LaunchError::GpuUnsupported.reason(), "gpu-unsupported");
         assert_eq!(LaunchError::GpuUnsupported.event(), "sandbox.refuse");
+        let pin = LaunchError::from(PinError {
+            path: "/p".into(),
+            msg: "moved".into(),
+        });
+        assert_eq!(pin.reason(), "mount-changed");
+        assert_eq!(pin.event(), "sandbox.refuse");
+        assert_eq!(pin.detail(), "pinned path: /p: moved");
+    }
+
+    /// The commit in `images.lock` and the one in the image's label `sallyport.engine-commit` are
+    /// each held to the model checks' own: another, a missing or a malformed one is
+    /// `engine-mismatch`, and the text says which of the two is at fault and how. A malformed
+    /// label is not shown.
+    #[test]
+    fn an_engine_of_another_commit_is_refused_naming_the_lock_or_the_label() {
         let lock = |commit: &str| {
             let text = format!("engine_commit={commit}\n");
             let lock = crate::daemon::bundled::parse_lock(text.as_bytes()).unwrap();
@@ -607,15 +622,20 @@ mod tests {
             assert!(e.detail().contains(ENGINE_COMMIT), "{e}");
         }
         let labelled = |label: &str| {
-            let config = json!({"Labels": {"other": "x", ENGINE_LABEL: label}});
+            let config = json!({"Labels": {"other": "x", "sallyport.engine-commit": label}});
             labelled_engine(config.to_string().as_bytes())
+        };
+        let says = |what: &str| {
+            format!(
+                "the inference image's label sallyport.engine-commit is {what}, and this \
+                 sallyd's model checks are for engine commit {ENGINE_COMMIT}"
+            )
         };
         assert!(labelled(ENGINE_COMMIT).is_ok());
         let fault = |r: Result<(), LaunchError>| {
             let e = r.unwrap_err();
             assert_eq!(e.reason(), "engine-mismatch");
             assert_eq!(e.event(), "sandbox.refuse");
-            assert!(e.detail().contains(ENGINE_COMMIT), "{e}");
             let text = e.detail();
             let LaunchError::EngineMismatch(f) = e else {
                 panic!("{e:?}")
@@ -624,10 +644,7 @@ mod tests {
         };
         let (f, text) = fault(labelled(&other));
         assert_eq!(f, EngineFault::LabelOther(lock(&other)));
-        assert!(
-            text.contains(&format!("{ENGINE_LABEL} is {other}, and")),
-            "{text}"
-        );
+        assert_eq!(text, says(&other));
         for bad in [
             String::new(),
             "1".repeat(39),
@@ -638,27 +655,23 @@ mod tests {
         ] {
             let (f, text) = fault(labelled(&bad));
             assert_eq!(f, EngineFault::LabelMalformed, "{bad:?}");
-            let shown = text.split(", and").next().unwrap();
-            assert!(bad.is_empty() || !shown.contains(bad.trim()), "{text}");
+            assert_eq!(text, says("not 40 lowercase hex digits"));
         }
         for none in [
             &b"{}"[..],
             br#"{"Labels":null}"#,
             br#"{"Labels":{"a":"b"}}"#,
         ] {
-            assert_eq!(fault(labelled_engine(none)).0, EngineFault::LabelMissing);
+            let (f, text) = fault(labelled_engine(none));
+            assert_eq!(f, EngineFault::LabelMissing);
+            assert_eq!(text, says("missing"));
         }
         for bad in [&b""[..], b"[]", br#"{"Labels":{"a":1}}"#] {
-            let (f, _) = fault(labelled_engine(bad));
+            let (f, text) = fault(labelled_engine(bad));
             assert!(matches!(f, EngineFault::Config(_)), "{f:?}");
+            let want = "the inference image's config cannot be read: ";
+            assert!(text.starts_with(want), "{text}");
         }
-        let pin = LaunchError::from(PinError {
-            path: "/p".into(),
-            msg: "moved".into(),
-        });
-        assert_eq!(pin.reason(), "mount-changed");
-        assert_eq!(pin.event(), "sandbox.refuse");
-        assert_eq!(pin.detail(), "pinned path: /p: moved");
     }
 
     /// RT-FS-16: a mount point beneath a mount is its own reason, not a changed mount.

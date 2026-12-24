@@ -7,7 +7,8 @@
 //! the model is named by its SHA-256, as `sally models list` shows it. Its file is copied out of
 //! the user's library, which is only read, and goes through the import and the hand-off of a
 //! library of the test's own. Without `MODEL`, or without the image and its engine's commit in the
-//! lock, every test fails: none skips, and none falls back to the stand-in.
+//! lock and the same commit in the image's label `sallyport.engine-commit`, every test fails: none
+//! skips, and none falls back to the stand-in.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::os::unix::fs::PermissionsExt;

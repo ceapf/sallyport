@@ -81,8 +81,10 @@ impl Launcher {
     ///
     /// # Errors
     /// [`LaunchError`]: [`LaunchError::GpuUnsupported`] first for a GPU request, then
-    /// [`LaunchError::EngineMismatch`], then `no-session` for a session that is not live and
-    /// `model-busy` while the model slot is held; otherwise as for the harness.
+    /// [`LaunchError::EngineMismatch`] for the lock's commit, then `no-session` for a session that
+    /// is not live and `model-busy` while the model slot is held; [`LaunchError::EngineMismatch`]
+    /// for the image's own label comes after the claim, `infer.load` and the image's lookup;
+    /// otherwise as for the harness.
     pub async fn launch_inference(
         self: &Arc<Self>,
         req: InferenceRequest,

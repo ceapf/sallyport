@@ -45,7 +45,7 @@ pub struct EngineCommit(String);
 impl EngineCommit {
     /// `text` as an engine commit; `None` unless it is exactly 40 digits of `0-9a-f`.
     #[must_use]
-    pub fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         lower_hex(text, COMMIT_HEX).then(|| Self(text.to_owned()))
     }
 
