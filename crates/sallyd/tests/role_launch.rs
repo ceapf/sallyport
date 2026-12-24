@@ -730,8 +730,10 @@ fn rt_ag_08b_a_dropped_instance_found_gone_only_by_the_probe_frees_the_model_slo
 }
 
 /// The same for a dropped workspace's stop (RT-AG-08b): found gone only by the stop's own
-/// probe, it still releases its session once the stop gives up on the rest, so the folder it
-/// held `rw` launches again. Control: before the drop the same folder is refused `overlap`.
+/// probe, it still removes its scratch and releases its session once the stop gives up on the
+/// rest, so the folder it held `rw` launches again. Its `sandbox.stop` entry is refused on every
+/// try too, and the log says at the end that it is missing. Controls: before the drop the same
+/// folder is refused `overlap` and the scratch is there.
 #[test]
 fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folders() {
     use std::time::{Duration, Instant};
@@ -745,7 +747,10 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folde
         let name = ws.name().to_owned();
         let e = x.launch(&v, "w-next").await.unwrap_err();
         assert!(matches!(e, LaunchError::Overlap(_)), "control: {e:?}");
+        let scratch = ws.paths().data_root().join("profiles");
+        assert!(scratch.exists(), "control: {scratch:?}");
         std::fs::write(dir.join("existsfail"), b"").unwrap();
+        x.events.fail(&["sandbox.stop"]);
         drop(ws);
         let deadline = Instant::now() + Duration::from_secs(60);
         while !x.launcher.unconfirmed_containers().is_empty() || x.sessions.is_live(&id_of(&name)) {
@@ -753,7 +758,15 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folde
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         std::fs::remove_file(dir.join("existsfail")).unwrap();
+        x.events.fail(&[]);
         assert!(!exists(&name));
+        assert_gave_up(&x);
+        assert!(!scratch.exists(), "left: {scratch:?}");
+        let log = x.oplog_text();
+        let unwritten = log
+            .lines()
+            .filter(|l| l.contains("audit entry not written") && l.contains("sandbox.stop"));
+        assert_eq!(unwritten.count(), 1, "{log}");
         let next = x.launch(&v, "w-again").await.unwrap();
         x.stop(next).await;
     });
@@ -786,9 +799,11 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_waits_for_its_oper
         }
         std::fs::remove_file(dir.join("existsfail")).unwrap();
         assert!(!exists(&name));
+        assert_gave_up(&x);
         let e = x.launch(&v, "w-ops-held").await.unwrap_err();
         assert!(matches!(e, LaunchError::Overlap(_)), "{e:?}");
         drop(running);
+        let end = Instant::now() + Duration::from_secs(60);
         while x.sessions.is_live(&id_of(&name)) {
             assert!(Instant::now() < end, "the session was never released");
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -796,6 +811,14 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_waits_for_its_oper
         let next = x.launch(&v, "w-ops-again").await.unwrap();
         x.stop(next).await;
     });
+}
+
+/// Asserts that a dropped workspace's stop of `x` gave up after its bounded tries: one failed and
+/// then three more, none of which got past asking. A stop that was confirmed logs fewer.
+fn assert_gave_up(x: &Lx) {
+    let log = x.oplog_text();
+    let tries = log.lines().filter(|l| l.contains("container stop failed"));
+    assert_eq!(tries.count(), 4, "{log}");
 }
 
 /// The session id a workspace container's name carries.

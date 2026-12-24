@@ -158,8 +158,9 @@ impl Launcher {
     /// (RT-AG-08b). Meanwhile the handle keeps its disk watchdog and egress policy, so the
     /// session stays bounded (RT-AG-09), and its id is among the unconfirmed containers. The
     /// first failure with the container not confirmed gone is audited as `sandbox.stop_failed`
-    /// (RT-AUD-03); one with it gone is retried a bounded number of times, which release the
-    /// claims and remove the scratch.
+    /// (RT-AUD-03); one with it gone is retried a bounded number of times, and then the claims are
+    /// released and the scratch removed all the same ([`Self::release_gone`]). The id stays
+    /// among the unconfirmed ones while that waits for an operation in flight (#157).
     pub(super) async fn stop_unreceived(&self, mut running: Running) {
         running.owner = Owner::Launcher;
         let id = running.paths.id().as_str().to_owned();
@@ -185,17 +186,19 @@ impl Launcher {
             // once, so no other workspace ever carries this name.
             if self.presence(&e.running.name, logs).await == Presence::Absent {
                 if after_removal >= STOP_RETRIES_AFTER_REMOVAL {
-                    // Gone: `stop` never got past asking, or it released the session and could
-                    // not remove the scratch. What is left ends in `stop`'s order: the
-                    // watchdog, the proxy with its tunnels, the session's operations, then the
-                    // release (which does nothing a second time).
+                    // Gone: `stop` never got past asking, or it could not remove the scratch.
+                    // Nobody is told of what stays undone from here on, so the log is.
                     e.running.owner = Owner::Ended;
-                    drop(e.running.watchdog.take());
-                    if let Some(egress) = e.running.egress.take() {
-                        egress.shutdown().await;
+                    if let Err(error) = self.release_gone(&mut e.running).await {
+                        self.oplog.error(
+                            "sandbox",
+                            "a stopped session's scratch was not removed",
+                            &[("session", &id), ("error", &error.to_string())],
+                        );
                     }
-                    self.operations_ended(&e.running).await;
-                    self.sessions.release(&id);
+                    if !e.running.stop_audited {
+                        self.unaudited("sandbox.stop", &id);
+                    }
                     return self.cleanup_confirmed(Role::Workspace, &id);
                 }
                 after_removal += 1;
@@ -605,23 +608,13 @@ impl Launcher {
         // Holding the exec gate waits out a walk in progress (which holds it while the container
         // is frozen) and keeps a new one from freezing the container during removal.
         let gate = Arc::clone(&r.exec_gate);
-        let held = gate.lock().await;
+        let held = self.hold_gate(&gate, &sid).await;
         let removed = self.remove_container(&r.name).await;
         drop(held);
         if let Err(error) = removed {
             return Err(Box::new(StopError { running: r, error }));
         }
-        // The container is gone: nothing left to watch, and no client left for the proxy. Its
-        // open tunnels end with `session-stopped` before the socket directory goes. Until here a
-        // failed stop hands the handle back alive, so the policy holds while the container may
-        // still exist.
-        drop(r.watchdog.take());
-        if let Some(egress) = r.egress.take() {
-            egress.shutdown().await;
-        }
-        self.operations_ended(&r).await;
-        let cleaned = self.remove_dirs(&r.paths, true).await;
-        self.sessions.release(&sid);
+        let cleaned = self.release_gone(&mut r).await;
         match audited.and(cleaned) {
             Ok(()) => {
                 r.owner = Owner::Ended;
@@ -632,6 +625,46 @@ impl Launcher {
             }
             Err(error) => Err(Box::new(StopError { running: r, error })),
         }
+    }
+
+    /// The exec gate of `session`, held, for its container's removal. No bound: a write in the
+    /// workspace's view that never returns keeps the container and the claims (fails closed),
+    /// and the log says what is waited for.
+    async fn hold_gate<'g>(
+        &self,
+        gate: &'g tokio::sync::Mutex<()>,
+        session: &str,
+    ) -> tokio::sync::MutexGuard<'g, ()> {
+        let mut lock = std::pin::pin!(gate.lock());
+        if let Ok(held) = tokio::time::timeout(STOP_DRAIN, &mut lock).await {
+            return held;
+        }
+        self.oplog.error(
+            "sandbox",
+            "a session's removal waits for the work in its container to end",
+            &[("session", session)],
+        );
+        lock.await
+    }
+
+    /// The end of a session whose container is gone, whichever way the stop learned it. Nothing
+    /// is left to watch, and no client is left for the proxy, whose open tunnels end with
+    /// `session-stopped`. Until here a failed stop hands the handle back alive, so the policy
+    /// holds while the container may still exist. Then the last operation ends, the scratch goes,
+    /// and the folders are released, also when the scratch could not be removed. A second call
+    /// does only what is left.
+    ///
+    /// # Errors
+    /// When the scratch could not be removed.
+    async fn release_gone(&self, r: &mut Running) -> Result<(), LaunchError> {
+        drop(r.watchdog.take());
+        if let Some(egress) = r.egress.take() {
+            egress.shutdown().await;
+        }
+        self.operations_ended(r).await;
+        let cleaned = self.remove_dirs(&r.paths, true).await;
+        self.sessions.release(r.paths.id().as_str());
+        cleaned
     }
 
     /// Waits for the last operation of `r`'s session, whose container is gone, before its folders

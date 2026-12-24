@@ -624,13 +624,16 @@ is contained and not audited.
 
 Teardown stays with `Launcher::stop`, which keeps the staged data. Dropping the session's handle
 stops every watchdog task and any walk in progress. A launch whose caller had gone before the result
-was sent is stopped with retries until its container is gone, and keeps its watchdog meanwhile.
-A result sent but never received drops the handle with no stop (open, fix planned, #292).
+was sent, or never received it, is stopped with retries until its container is gone, and keeps its
+watchdog meanwhile. A stop that finds the container gone but cannot finish gives up after three more
+tries: it then does what is left (below) all the same, and the operations log names what it could
+not do.
 
 **Teardown** (`Launcher::stop`) audits `sandbox.stop`, then runs
 `podman rm --force --volumes --time 0` (every removal takes the container's anonymous volumes)
 and confirms the container is gone (`podman container exists`). If it is not gone, the session
-keeps its claims and the caller gets the handle back to retry. Otherwise teardown removes
+keeps its claims and the caller gets the handle back to retry. Otherwise teardown ends the
+watchdog and the proxy, waits for the session's last file operation (no bound), removes
 `git/` and `profiles/` through `podman unshare` (overlay work directories belong to the
 container's user namespace), removes the socket directory, keeps `stage/`, and releases the
 overlap claims. After a teardown that succeeded, the registry writes the session's last entry,

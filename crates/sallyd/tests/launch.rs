@@ -1464,6 +1464,39 @@ fn rt_ag_08b_a_stop_ends_the_operations_before_the_folder_is_released() {
     });
 }
 
+/// A stop waits for the work that holds the session's exec gate before it removes the container,
+/// without a bound, and the log says so once. Controls: the container is still there while it
+/// waits, and a stop that finds the gate free writes no such line.
+#[test]
+fn a_stop_that_waits_at_the_exec_gate_says_so() {
+    const LINE: &str = "a session's removal waits for the work in its container to end";
+    rt().block_on(async {
+        let x = Lx::new();
+        let v = x.f.load("");
+        let free = x.launch(&v, "gate-free").await.unwrap();
+        x.stop(free).await;
+        assert!(!x.oplog_text().contains(LINE), "control: a free gate");
+
+        let r = x.launch(&v, "gate-held").await.unwrap();
+        let name = r.name().to_owned();
+        let gate = r.exec_gate();
+        let held = gate.lock().await;
+        let launcher = x.launcher.clone();
+        let stop = tokio::spawn(async move { launcher.stop(r).await });
+        until("the log says what is waited for", STOP_BOUND, || {
+            x.oplog_text().contains(LINE)
+        })
+        .await;
+        assert!(exists(&name), "removed under the work that holds the gate");
+        assert!(!stop.is_finished());
+        drop(held);
+        let _done = stop.await.unwrap().expect("the stop is confirmed");
+        assert!(!exists(&name));
+        let log = x.oplog_text();
+        assert_eq!(log.matches(LINE).count(), 1, "{log}");
+    });
+}
+
 /// 6b security review M4 / L5: everything podman reads from Sallyport's state is re-checked
 /// before each launch; a line in the empty mounts file refuses the launch.
 #[test]
