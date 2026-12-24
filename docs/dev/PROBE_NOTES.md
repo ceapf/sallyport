@@ -1077,8 +1077,11 @@ Built at the same commit a49db739 with `LLAMA_OPENSSL=OFF` and run (2026-12-23).
 - The HTTP library cannot be left out: the server is linked with it. Without TLS an `https` URL is
   refused by name. Over plain `http`, `--model-url` downloaded a file whole, and `-hf` with
   `HF_ENDPOINT` set sent its request. With no network the download failed.
-- With `--offline` the same commands made no request, also with `LLAMA_ARG_OFFLINE=0` set. A local
-  model loads and answers as before. Not tried: what else in the server makes requests.
+- With `--offline` three download options made no request: `--model-url`, `--hf-repo` (`-hf`) and
+  `--mmproj-url`; the first two also with `LLAMA_ARG_OFFLINE=0` set. A local model loads and
+  answers as before.
+- It does not stop every one: `--docker-repo` does not look at it, and only the missing TLS stops
+  that request (2026-12-24). A launch never passes that option, and its container has no network.
 
 ## Hugging Face Hub API shapes (for the HF client)
 

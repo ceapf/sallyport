@@ -283,9 +283,9 @@ that context and CPU limit. So a layer on a GPU, `--models-dir`, `--models-prese
 refused (AMENDMENTS-01 §6.2).
 
 The engine's HTTP client cannot be left out of its build (`docs/dev/PROBE_NOTES.md`). What stops a
-download is, in order: no flag, variable or config file for one passes; `--offline`, with which the
-options that download a model make no request; the seccomp filter, which allows Unix sockets only;
-and no network.
+download is, in order: no flag, variable or config file for one passes; `--offline`, with which
+three download options, measured, make no request (`--model-url`, `--hf-repo`, `--mmproj-url`; it
+does not stop every one); the seccomp filter, which allows Unix sockets only; and no network.
 
 `--memory` is computed for exactly this command, which writes out one slot, no cache of earlier
 prompts (8 GiB by default), no context checkpoints (32 by default), flash attention on, and the

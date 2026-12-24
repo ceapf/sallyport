@@ -1291,7 +1291,8 @@ fn an_engine_policy_out_of_its_bounds_is_refused() {
 }
 
 /// The engine starts offline: its HTTP client cannot be left out of its build, and with
-/// `--offline` it downloads no model. An argv without the token, or with it twice, is refused.
+/// `--offline` three download options, measured, make no request. An argv without the token, or
+/// with it twice, is refused.
 /// Control: the builder's argv, which has it once.
 #[test]
 fn an_engine_that_is_not_started_offline_is_refused() {
