@@ -117,12 +117,11 @@ flowchart LR
   audit/audit-YYYYMM.jsonl    # hash-chained; audit.head = newest {seq, hash}; audit.lock
   sessions/                   # 0700
   sessions/<id>/              # 0700, created fresh per session (#10)
-  sessions/<id>/profiles/     # the embedded seccomp profiles, written 0600 at launch
+  sessions/<id>/profiles/     # the embedded seccomp profiles, written 0600 at launch, an inference
+                              # instance's among them (its socket is in a tmpfs in its container)
   sessions/<id>/stage/<n>/{upper,work}   # staged mount n: kept for `sally session changes`;
                                          # sandbox::staged_changes lists upper/ (RT-FS-15)
   sessions/<id>/git/<k>/{upper,work}     # .git overlays of rw mounts: discarded at teardown
-  infer/<id>/                 # 0700, an inference instance's seccomp profiles; its socket is in a
-                              # tmpfs inside its container, never on the host
   podman/                     # 0700: hermetic podman (#11, §3.5)
   podman/containers.conf      #   generated at startup; CONTAINERS_CONF of every podman call
   podman/config/              #   empty; XDG_CONFIG_HOME of every podman call
@@ -376,8 +375,9 @@ and the claims are held until `sallyd` exits.
    synced), and never regenerated), has a session container's name and no live session owns it. One without the
    label (another daemon's, a test run's, or one made before the label existed) is never
    removed. The label is compared in `sandbox::orphans`, after podman's own label filter. A
-   workspace or harness launch reserves its id before it creates anything, so no sweep takes one
-   in progress (an inference launch holds no session's id yet, so a sweep can take it, #134); a
+   workspace launch reserves its id before it creates anything, and an instance keeps its
+   session's through the model slot, so no sweep takes either's launch in progress (a harness's
+   only once its session is released, when it is going either way); a
    container a stop removes during the sweep drops out of its second listing; a failed periodic
    sweep is an oplog line, retried at the next. The listing asks podman for one label only,
    `<full ID> <name> <installation label>`, each a JSON string, never the whole label set: a
