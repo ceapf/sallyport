@@ -162,6 +162,9 @@ impl Members for Choice {
     }
 }
 
+/// A model's `reasoning_content` is not named, so it is skipped: the request check would refuse
+/// a message that carries it back.
+// TODO(#466): pass it on, with the request check taking it back.
 #[derive(Debug, Default)]
 struct Message {
     role: Option<String>,
