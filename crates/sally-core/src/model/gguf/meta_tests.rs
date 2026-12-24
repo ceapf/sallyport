@@ -17,6 +17,44 @@ fn floats_compare_by_bits_and_read_back() {
     assert_eq!(format!("{:?}", F64Bits(2.25f64.to_bits())), "2.25");
 }
 
+/// The ids of the metadata value types are the engine's own, by the names it gives them, in the
+/// snapshot the image build compares with the engine it built; the id past the last is none.
+#[test]
+fn the_metadata_value_types_are_the_engines_own() {
+    let ours: Vec<String> = (0..13)
+        .map(|id| {
+            let name = match super::value_type(0, id) {
+                Ok(ValueType::U8) => "u8",
+                Ok(ValueType::I8) => "i8",
+                Ok(ValueType::U16) => "u16",
+                Ok(ValueType::I16) => "i16",
+                Ok(ValueType::U32) => "u32",
+                Ok(ValueType::I32) => "i32",
+                Ok(ValueType::F32) => "f32",
+                Ok(ValueType::Bool) => "bool",
+                Ok(ValueType::String) => "str",
+                Ok(ValueType::U64) => "u64",
+                Ok(ValueType::I64) => "i64",
+                Ok(ValueType::F64) => "f64",
+                // The parser names an array apart from the scalar types.
+                Err(GgufError::NestedArray(0)) => "arr",
+                other => panic!("{id}: {other:?}"),
+            };
+            format!("metadata {id} {name}")
+        })
+        .collect();
+    let engine: Vec<&str> =
+        crate::model::tests::snapshot(include_str!("../../../../../images/engine/value-types"))
+            .into_iter()
+            .filter(|line| line.starts_with("metadata "))
+            .collect();
+    assert_eq!(ours, engine);
+    assert_eq!(
+        super::value_type(0, 13),
+        Err(GgufError::BadValueType(0, 13))
+    );
+}
+
 fn only_value(file: Gguf) -> Value {
     let header: GgufHeader = file.parse().unwrap();
     header.metadata().last().unwrap().value().clone()

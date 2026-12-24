@@ -509,6 +509,86 @@ fn the_table_equals_the_second_writing_both_ways() {
     assert_eq!(KEYS.len(), 277);
 }
 
+/// Entries of the table that are no pattern of the engine's: one architecture's own name in place
+/// of `{arch}`, where its read is narrower than the union (the table's doc says why).
+const LITERAL: &[&str] = &[
+    "dflash.attention.compress_ratios",
+    "granite_swa.attention.rope_pattern",
+];
+
+/// The engine's key names that no entry covers, in the snapshot's order within each group.
+const NOT_IN_THE_TABLE: &[&str] = &[
+    // The parser's own refusals.
+    "general.alignment",
+    "split.count",
+    "tokenizer.chat_template",
+    // The engine checks these types itself, and throws.
+    "tokenizer.ggml.merges",
+    "tokenizer.ggml.precompiled_charsmap",
+    "tokenizer.ggml.suppress_tokens",
+    // Read as text, through the map of every scalar: a file's own sampling defaults.
+    "general.sampling.sequence",
+    "general.sampling.top_k",
+    "general.sampling.top_p",
+    "general.sampling.min_p",
+    "general.sampling.xtc_probability",
+    "general.sampling.xtc_threshold",
+    "general.sampling.temp",
+    "general.sampling.penalty_last_n",
+    "general.sampling.penalty_repeat",
+    "general.sampling.mirostat",
+    "general.sampling.mirostat_tau",
+    "general.sampling.mirostat_eta",
+    // Read from an adapter's file only, which no launch passes.
+    "general.type",
+    "adapter.type",
+    "adapter.lora.alpha",
+    "adapter.lora.task_name",
+    "adapter.lora.prompt_prefix",
+    "adapter.alora.invocation_tokens",
+    // Named and never read by the loader: descriptions, and names kept for writers.
+    "general.quantization_version",
+    "general.author",
+    "general.version",
+    "general.url",
+    "general.description",
+    "general.license",
+    "general.source.url",
+    "general.source.huggingface.repository",
+    "{arch}.tensor_data_layout",
+    "tokenizer.ggml.cls_token_id",
+    "tokenizer.huggingface.json",
+    "tokenizer.rwkv.world",
+];
+
+/// Every key the table names is one the engine names, but for the literal entries, and every name
+/// of the engine's is in the table or in [`NOT_IN_THE_TABLE`], never both: a name that comes or
+/// goes with another engine fails here. The snapshot is the one the image build compares with
+/// the engine's source.
+#[test]
+fn the_table_covers_the_engines_own_key_names() {
+    let engine: Vec<String> =
+        crate::model::tests::snapshot(include_str!("../../../../../images/engine/key-names"))
+            .into_iter()
+            .map(|name| name.replace("%s", "{arch}"))
+            .collect();
+    let names: HashSet<&str> = engine.iter().map(String::as_str).collect();
+    assert_eq!(names.len(), engine.len(), "a name twice");
+    let mut covered = HashSet::new();
+    let listed = KEYS.iter().map(|(k, _)| k).filter(|k| !LITERAL.contains(k));
+    for key in listed.chain(NOT_IN_THE_TABLE) {
+        assert!(names.contains(key), "{key}: the engine names no such key");
+        assert!(covered.insert(*key), "{key}: in the table and in the list");
+    }
+    let mut left: Vec<&str> = names.difference(&covered).copied().collect();
+    left.sort_unstable();
+    assert!(left.is_empty(), "in no list: {left:?}");
+    for key in LITERAL {
+        assert!(KEYS.iter().any(|(k, _)| k == key), "{key}");
+        assert!(!names.contains(key), "{key}: the engine's own name");
+    }
+}
+
 #[test]
 fn keys_with_their_own_refusal_stay_out_of_the_table() {
     let own = [

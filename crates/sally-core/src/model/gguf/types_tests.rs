@@ -72,6 +72,47 @@ fn every_row_matches_the_upstream_struct_sums() {
     assert_eq!(TYPES.len(), 36);
 }
 
+/// The table is the engine's own, both ways: every row of the snapshot the image build compares
+/// with the engine it built (id, name, elements per block, bytes per block) is a row here, but
+/// for the ids whose support was removed, which hold no element (a block size of 0). The engine
+/// prints its names in its own case.
+#[test]
+fn the_table_equals_the_engines_own() {
+    let engine: Vec<(u32, String, u64, u64)> =
+        crate::model::tests::snapshot(include_str!("../../../../../images/engine/value-types"))
+            .into_iter()
+            .filter_map(|line| line.strip_prefix("tensor "))
+            .map(|line| {
+                // The name comes last: a removed type's holds spaces.
+                let cell: Vec<&str> = line.splitn(4, ' ').collect();
+                (
+                    cell[0].parse().unwrap(),
+                    cell[3].to_uppercase(),
+                    cell[1].parse().unwrap(),
+                    cell[2].parse().unwrap(),
+                )
+            })
+            .collect();
+    let ids: Vec<u32> = engine.iter().map(|r| r.0).collect();
+    assert_eq!(ids, (0..44).collect::<Vec<u32>>(), "an id is missing");
+    for (id, name, block, _) in &engine {
+        assert_eq!(GgmlType::from_id(*id).is_none(), *block == 0, "{id} {name}");
+    }
+    let live: Vec<_> = engine.into_iter().filter(|r| r.2 != 0).collect();
+    let table: Vec<_> = TYPES
+        .iter()
+        .map(|t| {
+            (
+                t.id(),
+                t.name().to_uppercase(),
+                t.block_size(),
+                t.block_bytes(),
+            )
+        })
+        .collect();
+    assert_eq!(table, live);
+}
+
 #[test]
 fn ids_are_strictly_ascending() {
     for pair in TYPES.windows(2) {
