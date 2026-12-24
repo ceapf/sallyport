@@ -212,11 +212,28 @@ fn shmem_once(pid: u32, settled: impl Fn(u64) -> bool) -> u64 {
 /// The size of the socket tmpfs, all of which the fill below takes.
 const TMPFS_BYTES: u64 = 64 << 10;
 
+/// How often the fill is made and removed for the host's free space. Every other test and build
+/// may use the host's disk too, so one pair of readings can move for their sake alone; the middle
+/// one of nine cannot, and it would follow a fill that took the host's space.
+const ROUNDS: usize = 9;
+
+/// Removes the file `fill` in `sockets`, which takes that whole tmpfs, and answers how many bytes
+/// `host`'s filesystem has gained over the two readings right beside the removal. Control: the
+/// tmpfs itself gains the whole fill.
+fn gained_at_removal(sockets: &std::path::Path, host: &std::path::Path) -> i64 {
+    let (own_full, host_full) = (free_at(sockets), free_at(host));
+    std::fs::remove_file(sockets.join("fill")).unwrap();
+    let (host_after, own_after) = (free_at(host), free_at(sockets));
+    assert_eq!((own_full, own_after), (0, TMPFS_BYTES), "control: the fill");
+    host_after.checked_signed_diff(host_full).unwrap()
+}
+
 /// RT-INF-06 (f), and probes d (inside) and e: the engine's socket tmpfs is bounded inside (a
 /// 256 KiB write fails `No space left on device`), is a mount of its own, and what fills it is
 /// charged to the instance and takes nothing from the host runtime directory. The engine
 /// leaves the fill in place; the test removes it through the init's root, so each reading with
-/// it and without it is taken right beside the removal. Controls, in-test: a 32 KiB write into
+/// it and without it is taken right beside the removal, then fills it again itself, to read the
+/// host's space more than once ([`ROUNDS`]). Controls, in-test: a 32 KiB write into
 /// it first succeeds, and the tmpfs's own free space grows by the fill at the same removal.
 #[test]
 fn rt_inf_06_the_socket_tmpfs_is_bounded_inside_and_its_own() {
@@ -235,23 +252,24 @@ fn rt_inf_06_the_socket_tmpfs_is_bounded_inside_and_its_own() {
         let out = std::fs::read_to_string(inside.join("tmp/fill.txt")).unwrap();
         let sockets = inside.join("run/sallyport");
         let charged = shmem_once(i.init_pid(), |now| now >= TMPFS_BYTES);
-        let (own_full, host_full) = (free_at(&sockets), free_at(&x.xdg));
-        std::fs::remove_file(sockets.join("fill")).unwrap();
-        let (host_after, own_after) = (free_at(&x.xdg), free_at(&sockets));
+        let mut gains = vec![gained_at_removal(&sockets, &x.xdg)];
         let uncharged = shmem_once(i.init_pid(), |now| now + TMPFS_BYTES <= charged);
+        while gains.len() < ROUNDS {
+            std::fs::write(sockets.join("fill"), vec![0; TMPFS_BYTES as usize]).unwrap();
+            gains.push(gained_at_removal(&sockets, &x.xdg));
+        }
         println!(
-            "probe e: shmem of the instance {charged} with the fill, {uncharged} without; free in \
-             the tmpfs {own_full} and {own_after}; free in the host runtime dir {host_full} and \
-             {host_after}"
+            "probe e: shmem of the instance {charged} with the fill, {uncharged} without; the \
+             host runtime dir gained {gains:?} at each removal"
         );
-        assert_eq!((own_full, own_after), (0, TMPFS_BYTES), "control: the fill");
         assert!(
             uncharged + TMPFS_BYTES <= charged,
             "the fill was not charged to the instance: {charged} with it, {uncharged} without"
         );
+        gains.sort_unstable();
         assert!(
-            host_after < host_full + TMPFS_BYTES / 2,
-            "the fill took the host's space: {host_full} free with it, {host_after} without"
+            gains[ROUNDS / 2] < TMPFS_BYTES as i64 / 2,
+            "the fill took the host's space: it gained {gains:?} at each removal"
         );
         // The tmpfs is the container's own mount: not the host runtime directory's filesystem.
         let dir = rustix::fs::fstat(beneath(&root, "run/sallyport").unwrap()).unwrap();
