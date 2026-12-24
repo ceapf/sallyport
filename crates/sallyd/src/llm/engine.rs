@@ -8,7 +8,8 @@
 //! whose stream nobody reads any more, closes its connection at once.
 //!
 //! A chat can fail alone: the engine answered another status, gave up in the middle of a stream,
-//! or made a tool call no client could send back. Anything else that goes wrong loses the engine
+//! or made a tool call no client could send back; its reply is too long as the broker writes it;
+//! or the broker itself could not connect. Anything else that goes wrong loses the engine
 //! ([`Loss`]): it is told once, the chats that wait fail at once, and nothing connects again.
 //! What a loss means for the instance is not decided here.
 

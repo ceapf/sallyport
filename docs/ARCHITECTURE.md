@@ -1272,9 +1272,10 @@ nobody waits for any more closes its connection at once. What comes back is host
   engine closed before it had the whole request), sends an event that is an `error` object and
   nothing else, or makes a tool call whose id, name or number the request check would refuse from
   a client that sends it back; more than 128 tool-call deltas in one event count as such. So does
-  a reply within the bounds as the engine sent it, but over 16 MiB as the broker writes it.
+  a reply within the bounds as the engine sent it, but over 16 MiB as the broker writes it, and a
+  chat whose connection the broker itself could not make (no file descriptor left, for example).
 - Anything else loses the engine: a malformed answer, a bound or a time limit passed, a connection
-  that ends early, no connection. It is told once, the chats that wait fail at once, nothing
+  that ends early, an engine that takes none. It is told once, the chats that wait fail at once, nothing
   connects again, and the session ends `model-lost` (§5.4).
 - Before the first chat the engine is asked `GET /health` until it answers 200, for at most
   300 s, 5 s an attempt and 250 ms between two. A refused connect, another status and an attempt
