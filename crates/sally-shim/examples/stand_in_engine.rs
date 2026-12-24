@@ -15,6 +15,8 @@ use std::time::Duration;
 const MODE: &str = "/etc/stand-in-engine";
 /// Made when it first answers with 503, for a test to see that it was asked.
 const ASKED: &str = "/tmp/asked";
+/// Holds the kernel's `/proc/uptime` as it was when the client of a `silent` stream had left.
+const ENDED: &str = "/tmp/ended";
 /// Answers with 503 before the first 200, in mode `loading`.
 const LOADING: usize = 4;
 /// How long the link stands at the socket's name in mode `planted`: the broker's first look comes
@@ -180,7 +182,11 @@ fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
         Mode::Early => return Ok(()),
         Mode::Grow => grow(),
         // The request was read whole: the next that comes is the end.
-        Mode::Silent => return conn.read(&mut [0u8; 1]).map(drop),
+        Mode::Silent => {
+            let left = conn.read(&mut [0u8; 1]).map(drop);
+            std::fs::write(ENDED, std::fs::read("/proc/uptime")?)?;
+            return left;
+        }
         _ => {}
     }
     event(conn, "{}", r#""stop""#)?;

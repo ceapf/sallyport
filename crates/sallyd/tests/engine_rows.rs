@@ -160,7 +160,8 @@ fn a_harness_that_leaves_frees_the_engine() {
     rt().block_on(async {
         let x = Lx::new();
         let (reg, s) = served(&x).await;
-        is_freed_by_a_harness_that_leaves(&x, &s, Duration::from_secs(20)).await;
+        // When the bundled engine saw its connection end is not read: it says so nowhere.
+        let _ = is_freed_by_a_harness_that_leaves(&x, &s, Duration::from_secs(20)).await;
         stop(&reg, &s).await;
     });
 }

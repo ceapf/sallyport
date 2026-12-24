@@ -21,6 +21,8 @@ pub const BOUND: Duration = Duration::from_secs(60);
 pub const CONTEXT: u32 = 512;
 /// The most processes and threads an instance may have (its `--pids-limit`).
 pub const MAX_TASKS: u64 = 64;
+/// How long the harness that leaves takes its stream, in seconds.
+pub const STAYS: u32 = 5;
 /// In a tool's schema, it makes the stand-in's `spin` mode work for ever.
 const COSTLY: &str = "spin-on-this";
 
@@ -268,15 +270,29 @@ pub async fn refuses(x: &Lx, s: &SessionInfo, body: fn(bool) -> Value, status: u
 
 /// Leg: a harness that leaves in the middle of a long reply, through the relay in its own
 /// container, frees the engine: the next chat is answered inside `next`. Control: the harness
-/// had a part of the stream before it left.
-pub async fn is_freed_by_a_harness_that_leaves(x: &Lx, s: &SessionInfo, next: Duration) {
+/// had a part of the stream before it left. When its client began and when it had left, on the
+/// kernel's clock ([`uptime`]); it stays [`STAYS`] seconds.
+pub async fn is_freed_by_a_harness_that_leaves(
+    x: &Lx,
+    s: &SessionInfo,
+    next: Duration,
+) -> (f64, f64) {
     let h = harness(x, s).await;
     let long = chat("Count from one to one thousand, in words.", true);
-    // Killed after 5 s, in the middle of the stream.
-    let script = format!("timeout 5 {}; echo; echo left", wget_chat(&long));
+    // Killed in the middle of the stream.
+    let script = format!(
+        "echo \"began $(cat /proc/uptime)\"; timeout {STAYS} {}; echo; \
+         echo \"left $(cat /proc/uptime)\"",
+        wget_chat(&long)
+    );
     let (_, got) = within(h.name(), &script).await;
     assert!(got.contains(r#""content":""#), "{got}");
-    assert!(got.contains("left") && !got.contains("[DONE]"), "{got}");
+    assert!(!got.contains("[DONE]"), "{got}");
+    let at = |mark: &str| {
+        let line = got.lines().find_map(|l| l.strip_prefix(mark));
+        uptime(line.unwrap_or_else(|| panic!("no {mark:?} in {got}")))
+    };
+    let stamps = (at("began "), at("left "));
     let began = Instant::now();
     assert_answers(x, s).await;
     assert!(began.elapsed() < next, "{:?}", began.elapsed());
@@ -284,6 +300,14 @@ pub async fn is_freed_by_a_harness_that_leaves(x: &Lx, s: &SessionInfo, next: Du
     let first = first.iter().find(|(e, _)| e == "llm.response").unwrap();
     assert_eq!(first.1["peer_gone"], true, "{first:?}");
     x.launcher.stop_role(h).await.unwrap();
+    stamps
+}
+
+/// The seconds since the host's start in the text of a `/proc/uptime`, which every container
+/// reads from the one kernel, in steps of 10 ms.
+pub fn uptime(text: &str) -> f64 {
+    let first = text.split_whitespace().next();
+    first.and_then(|n| n.parse().ok()).expect("an uptime")
 }
 
 /// Leg: a chat whose tool schema costs the engine a lot of work ends inside `total`, answered or

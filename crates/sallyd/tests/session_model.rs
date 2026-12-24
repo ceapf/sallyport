@@ -526,7 +526,9 @@ fn rt_inf_08_a_chat_the_engine_refuses_leaves_the_session_running() {
 /// RT-INF-08, a harness that leaves in the middle of a reply, through the real relay in its own
 /// container: the relay can only pass the close on as a half-close, and the chat ends all the
 /// same. The stand-in serves one connection at a time and says nothing more, so no failed write
-/// tells of the close; it answers the next chat at once: it saw its connection end.
+/// tells of the close: its connection ends within 1 s of the client's end, on the kernel's clock,
+/// and it answers the next chat. Control: in-test, the connection was open until the client was
+/// ended.
 #[test]
 fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
     rt().block_on(async {
@@ -536,7 +538,20 @@ fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
         // Far past the harness's leaving: were that not seen, the engine would be lost here.
         m.limits.gap = Duration::from_secs(20);
         let s = start(&x, &reg, m).await.unwrap();
-        is_freed_by_a_harness_that_leaves(&x, &s, Duration::from_secs(10)).await;
+        let next = Duration::from_secs(10);
+        let (began, left) = is_freed_by_a_harness_that_leaves(&x, &s, next).await;
+        let ended = ["cat", "/tmp/ended"];
+        let (code, ended) = exec_in(&format!("sp-infer-{}", s.id), &ended);
+        assert_eq!(code, 0, "{ended}");
+        let ended = uptime(&ended);
+        println!("the engine's connection ended {:.2} s after", ended - left);
+        assert!(ended - left < 1.0, "began {began}, left {left}: {ended}");
+        // Less the clock's steps.
+        let stayed = f64::from(STAYS) - 0.02;
+        assert!(
+            ended - began >= stayed,
+            "began {began}, left {left}: {ended}"
+        );
         stop(&reg, &s).await;
     });
 }
