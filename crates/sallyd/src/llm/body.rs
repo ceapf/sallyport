@@ -32,13 +32,9 @@ pub const MAX_NODES: usize = 40_960;
 /// object costs far more than its node (a map of its own: about 640 bytes for one key). With
 /// [`MAX_NODES`] this keeps what the check adds within 5 × [`MAX_BODY`], also for a body refused
 /// after the parse: the tree, a refused key included, and the parser's own copy of a long string
-/// that has an escape. It is measured in a fresh process and in one whose only earlier body was of
-/// [`MAX_BODY`] bytes and refused before the parse; the shapes are in `tests/llm_body_peak.rs`, at
-/// most about 18.4 MiB. After other bodies the next check can add more than that bound: one shorter
-/// body that is no JSON can be enough, three whose trees were built are, and after many it is up
-/// to about 26 MiB. glibc then keeps large strings in its heap, among what earlier checks left. It
-/// levels off, and is one amount for the daemon.
-// TODO(#473): the bound in a process that has checked other bodies before.
+/// that has an escape. It is measured in a fresh process and in one that has checked bodies
+/// before, whose trees were built or not; the shapes are in `tests/llm_body_peak.rs`, at most about
+/// 18.3 MiB. It rests on `sallyd`'s allocator setting (`daemon::startup::MMAP_THRESHOLD`).
 // TODO(#449): the bound against headroom for large chats, and which limit a refusal names.
 pub const MAX_OBJECTS: usize = 8_192;
 /// Messages per request at most.

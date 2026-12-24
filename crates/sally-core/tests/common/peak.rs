@@ -43,14 +43,16 @@ pub struct Peaks {
 
 /// The longest [`measure`] and [`measure_both`] wait for a child: a corpus batch is a few parses,
 /// far under a second; RT-MDL-03's cap-sized batches parse a 64 MiB header each, under a second
-/// in a debug build. A child still running then is killed and the test fails (mutation runs bound
-/// every wait). For those cap-sized batches this wait is the only time bound.
+/// in a debug build; RT-INF-03's growing child checks 24 bodies in about 1.3 s, and in about 6 s
+/// on a loaded machine. A child still running then is killed and the test fails (mutation runs
+/// bound every wait). For those cap-sized batches this wait is the only time bound.
 pub const CHILD_WAIT: Duration = Duration::from_secs(15);
 
 /// The longest [`assert_preset_child_still_measures`] waits for a whole memory test, which runs
 /// one child per batch, each under [`CHILD_WAIT`]. Measured in a debug test build: RT-MAN-01's
-/// memory test about 0.3 s, RT-MDL-03's two about 3 s together, so this leaves room for a loaded
-/// or instrumented run. A guard that times out is looked into, not given a larger bound.
+/// memory test about 0.3 s, RT-MDL-03's two about 3 s together, RT-INF-03's chat body test about
+/// 7 s (14 s under load), so this leaves room for a loaded or instrumented run. A guard that times
+/// out is looked into, not given a larger bound.
 pub const PARENT_WAIT: Duration = Duration::from_secs(60);
 
 /// How often a measure looks whether the child has ended.
@@ -63,13 +65,17 @@ pub fn batch() -> Option<String> {
 
 /// The value of `field` (`VmHWM:`, `VmPeak:`) in this process's status, in KiB.
 fn status_kib(field: &str) -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
-    status
-        .lines()
+    kib_in("/proc/self/status", field)
+}
+
+/// The value of `field` in the `/proc` file `path`, in KiB.
+fn kib_in(path: &str, field: &str) -> u64 {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    text.lines()
         .find_map(|l| l.strip_prefix(field))
         .and_then(|v| v.trim().strip_suffix("kB"))
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or_else(|| panic!("no {field} in /proc/self/status:\n{status}"))
+        .unwrap_or_else(|| panic!("no {field} in {path}:\n{text}"))
 }
 
 /// The peak resident memory of this process so far, in KiB (`VmHWM`).
@@ -77,9 +83,11 @@ pub fn peak_kib() -> u64 {
     status_kib("VmHWM:")
 }
 
-/// The resident memory of this process now, in KiB (`VmRSS`).
+/// The resident memory of this process now, in KiB: `Rss` in `/proc/self/smaps_rollup`, which
+/// walks the pages. `VmRSS` adds up counters kept for each CPU, and some kernels leave out what a
+/// CPU has not handed in yet.
 pub fn resident_kib() -> u64 {
-    status_kib("VmRSS:")
+    kib_in("/proc/self/smaps_rollup", "Rss:")
 }
 
 /// The peak address space of this process so far, in KiB (`VmPeak`).
@@ -107,8 +115,17 @@ pub fn measure(entry: &str, batch: &str) -> u64 {
     kib
 }
 
-/// Allocator settings a measuring child of [`measure_both`] never inherits: each would move what
-/// its meters see. `MALLOC_TOP_PAD_`, `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`,
+/// [`measure`], with the child's allocator settings the caller's: it inherits none of
+/// [`ALLOCATOR_ENV`], and gets `env`.
+pub fn measure_with(entry: &str, batch: &str, env: &[(&str, &str)]) -> u64 {
+    let child = run(child_entry(entry), batch, env, ALLOCATOR_ENV, CHILD_WAIT);
+    let kib = reported(&child, REPORT, batch);
+    eprintln!("{MEASURED}{batch}: {kib} KiB");
+    kib
+}
+
+/// Allocator settings a measuring child of [`measure_with`] or [`measure_both`] never inherits:
+/// each would move what its meters see. `MALLOC_TOP_PAD_`, `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`,
 /// `MALLOC_MMAP_MAX_` and `GLIBC_TUNABLES` change when the heap grows, shrinks or maps, so a large
 /// pad or threshold gives every child room a parse's reservations hide in (address-space meter);
 /// `MALLOC_PERTURB_` makes glibc write what it hands out, so reserved memory turns resident (both

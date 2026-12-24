@@ -868,6 +868,21 @@ instance whose stand-in engine is the red-team probe's `listen` mode on
   it and the other allocator settings (`common::peak::ALLOCATOR_ENV`); RT-MDL-03 passes with it
   set in the parent. The others' effects are reasoned from glibc's documentation, not measured.
   (RT-MDL-03)
+- glibc raises its mapping threshold to the largest mapped block freed so far (up to 32 MiB), and
+  a process that has freed one of 4 MiB then keeps blocks up to that size in its heap. Measured on
+  glibc 2.39 (Ubuntu 24.04, WSL2, debug test binary) with the check of a chat body, KiB over a
+  fresh control, highest of three runs over nine shapes, with the default arenas: fresh 18,348;
+  after a 4 MiB body refused before the parse 18,748; after one of 3.5 MiB that is no JSON 21,896;
+  after three chats whose trees were built 22,412. With one arena (`MALLOC_ARENA_MAX=1`), as in
+  `sallyd`, whose checks run on its first thread: 18,704, 18,872, 21,900 and 22,296, and in two of
+  24 runs of the shapes with an escape near the string's end 25,464 and 25,556 after the chats.
+  With `MALLOC_MMAP_THRESHOLD_=131072` in the environment the threshold stays where it is: at most
+  18,716 in 1,080 runs with one arena, 30 for each shape and each of the four; 52 mixed chats in
+  one process left it 16 KiB larger than the first four did. `GLIBC_TUNABLES` with
+  `glibc.malloc.mmap_threshold=33554432` wins over the variable: 22,152 after the chats, 18,028
+  without it. In a program with file capabilities (a copy of `printenv` with
+  `cap_net_bind_service+ep`) the variable is gone from the environment; that a set-id program loses
+  it the same way is glibc's documentation, not measured. (RT-INF-03)
 
 ## Fuzz crate on pinned stable
 

@@ -380,6 +380,160 @@ fn the_running_daemon_is_hardened() {
     assert!(child.finish().status.success());
 }
 
+/// One `execve` of `sallyd`'s own, as strace writes it.
+#[derive(Debug)]
+struct Start {
+    /// Its arguments, the name first, as one text.
+    argv: String,
+    env: Vec<String>,
+}
+
+/// `sallyd`'s own `execve`s, oldest first, of a start with `vars` added to the private environment
+/// and two arguments, which `sallyd` does not read. It is started through a link, so that its name
+/// is not its binary's path.
+fn starts_with(vars: &[(&str, &str)]) -> Vec<Start> {
+    let env = Env::new();
+    let trace = env.root.join("trace");
+    let link = env.root.join("named-sallyd");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_sallyd"), &link).unwrap();
+    let mut strace = Command::new("strace");
+    // No `-f`: `sallyd`'s own process only.
+    strace
+        .args(["-qq", "-v", "-s", "4096", "-e", "trace=execve", "-e"])
+        .args(["signal=none", "-o"])
+        .arg(&trace)
+        .arg(&link)
+        .args(["one", "two words"]);
+    let mut c = env.command(strace);
+    c.envs(vars.iter().copied());
+    let mut tracer = Guard::spawn(c);
+    let sock = env.state().join("control.sock");
+    let end = Instant::now() + Duration::from_secs(60);
+    while !sock.exists() {
+        if let Some(status) = tracer.try_wait() {
+            panic!("sallyd exited {status}: {}", tracer.stderr());
+        }
+        assert!(Instant::now() < end, "control.sock never appeared");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let sallyd = *tracer.children().first().expect("strace runs sallyd");
+    signal(sallyd, rustix::process::Signal::TERM);
+    let _ = tracer.finish();
+    let trace = std::fs::read_to_string(&trace).unwrap();
+    let execs = trace.lines().filter(|l| l.starts_with("execve(\""));
+    execs
+        .map(|l| {
+            let (call, vars) = l.rsplit_once(", [").expect("the environment");
+            let (vars, _) = vars.rsplit_once(']').expect("the environment's end");
+            let (_, argv) = call.split_once(", [").expect("the arguments");
+            Start {
+                argv: argv.to_owned(),
+                env: vars
+                    .split(", ")
+                    .map(|v| v.trim_matches('"').to_owned())
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// The variables of the allocator in `env`, and the mark of a restart.
+fn allocator_vars(env: &[String]) -> Vec<&str> {
+    let ours = ["MALLOC_", "GLIBC_TUNABLES", "SALLYD_RESTARTED"];
+    let mut vars: Vec<&str> = env.iter().map(String::as_str).collect();
+    vars.retain(|v| ours.iter().any(|o| v.starts_with(o)));
+    vars.sort_unstable();
+    vars
+}
+
+/// The `sallyd` that serves has its allocator settings and none of glibc's variables that would
+/// override them, started with none of them or with all; the bound on a chat body's memory rests on
+/// them (RT-INF-03). It starts itself again for that, once, with its arguments and the rest of its
+/// environment kept. Control: in-test, one started with the settings does not start itself again.
+#[test]
+fn sallyd_serves_with_its_own_allocator_settings() {
+    let own = ["MALLOC_MMAP_THRESHOLD_=131072", "SALLYD_RESTARTED=1"];
+    let hostile = [
+        ("GLIBC_TUNABLES", "glibc.malloc.mmap_threshold=33554432"),
+        ("MALLOC_MMAP_MAX_", "0"),
+        ("MALLOC_MMAP_THRESHOLD_", "33554432"),
+        ("MALLOC_TOP_PAD_", "1048576"),
+        ("MALLOC_TRIM_THRESHOLD_", "33554432"),
+    ];
+    let threshold = [("MALLOC_MMAP_THRESHOLD_", "131072")];
+    let [plain, set, right] = std::thread::scope(|s| {
+        [&[][..], &hostile, &threshold]
+            .map(|vars| s.spawn(move || starts_with(vars)))
+            .map(|t| t.join().unwrap())
+    });
+    for (starts, before) in [(&plain, 0), (&set, hostile.len())] {
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        let [first, again] = [&starts[0], &starts[1]];
+        assert_eq!(allocator_vars(&first.env).len(), before, "control");
+        assert_eq!(allocator_vars(&again.env), own);
+        assert!(
+            first
+                .argv
+                .ends_with(r#"/named-sallyd", "one", "two words"]"#),
+            "control: {first:?}"
+        );
+        assert_eq!(again.argv, first.argv);
+        let rest = |env: &[String]| {
+            let ours: Vec<String> = allocator_vars(env)
+                .iter()
+                .map(|v| (*v).to_owned())
+                .collect();
+            let mut rest = env.to_vec();
+            rest.retain(|v| !ours.contains(v));
+            rest.sort_unstable();
+            rest
+        };
+        assert_eq!(rest(&again.env), rest(&first.env));
+    }
+    assert_eq!(right.len(), 1, "control: {right:?}");
+    assert_eq!(allocator_vars(&right[0].env), own[..1]);
+}
+
+/// A `sallyd` that cannot get its allocator settings never serves: one that has started itself
+/// again and still lacks them, and one whose binary is gone when it is to start again. Each
+/// refuses the start by name and makes nothing in the runtime directory. Control:
+/// `sallyd_serves_with_its_own_allocator_settings`.
+#[test]
+fn a_sallyd_without_its_allocator_settings_refuses_the_start() {
+    let env = Env::new();
+    let refused = |c: Command, why: &str| {
+        let mut child = Guard::spawn(c);
+        // One that was not refused would serve, and never end by itself.
+        let end = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().is_none() {
+            assert!(
+                Instant::now() < end,
+                "sallyd still runs, not refused: {why}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.finish();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{log}");
+        assert!(log.contains(why), "{log}");
+        assert!(!env.state().exists(), "{log}");
+    };
+    let mut again = env.sallyd();
+    again.env("SALLYD_RESTARTED", "1");
+    refused(again, "MALLOC_MMAP_THRESHOLD_ is still wrong");
+    // Its file has no name any more; this test's descriptor still starts it.
+    let copy = env.root.join("sallyd");
+    std::fs::copy(env!("CARGO_BIN_EXE_sallyd"), &copy).unwrap();
+    let open = std::fs::File::open(&copy).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&open);
+    let nameless = format!("/proc/{}/fd/{fd}", std::process::id());
+    refused(
+        env.command(Command::new(nameless)),
+        "could not start itself again",
+    );
+}
+
 /// A stale `control.sock` and stale session socket directories from a previous `sallyd`
 /// are removed under the lock before the new socket is bound; the sessions' data under the data
 /// root stays.
@@ -1124,13 +1278,14 @@ fn user_podman(env: &Env) -> (PathBuf, PathBuf) {
 /// `HOME` and `XDG_CONFIG_HOME` hostile in `sallyd`'s own environment, `sallyd` starts (a
 /// podman that read the hostile `containers.conf` would go remote and fail `remove_orphans`),
 /// and every podman it runs is the resolved trusted binary with exactly the allowlisted
-/// environment and no hostile value in its environment or argv. `PATH` is never consulted:
+/// environment and no hostile value in its environment or argv (`sallyd` itself keeps them through
+/// its restart, so podman's parent has them all). `PATH` is never consulted:
 /// a user-owned `podman` first on it never runs, and every podman seen is
 /// the system search's root-owned binary (this fails if `sallyd` looks at `PATH`).
 /// strace holds each new process for [`EXEC_HOLD_US`] after `execve` so `/proc/<pid>/environ`
 /// can be read. A reading counts only when it is stable and past `execve`, and every exec'd pid
 /// must have one (#187). The control: the same scan finds every hostile value
-/// in `sallyd`'s own `execve`.
+/// in each of `sallyd`'s own two `execve`s.
 #[test]
 fn rt_sup_04_hostile_variables_in_sallyd_s_environment_never_reach_podman() {
     let env = Env::new();
@@ -1296,16 +1451,20 @@ fn rt_sup_04_hostile_variables_in_sallyd_s_environment_never_reach_podman() {
             "pid {pid} exec'd unread: {blind:?}; {diag}"
         );
     }
-    // The control: sallyd's own execve (made by strace, before sallyd hardens) shows them all.
-    let own = text
+    // The control: sallyd's own execves (made by strace and by its restart, before sallyd hardens)
+    // show them all, the restarted one, podman's parent, too.
+    let own: Vec<&str> = text
         .lines()
-        .find(|l| l.contains("execve(") && l.contains(env!("CARGO_BIN_EXE_sallyd")))
-        .expect("sallyd's execve");
-    assert_eq!(
-        hostile_values_in(own, &hostile).len(),
-        hostile.len(),
-        "{own}"
-    );
+        .filter(|l| l.contains("execve(") && l.contains(env!("CARGO_BIN_EXE_sallyd")))
+        .collect();
+    assert_eq!(own.len(), 2, "sallyd's own execves: {own:?}");
+    for own in own {
+        assert_eq!(
+            hostile_values_in(own, &hostile).len(),
+            hostile.len(),
+            "{own}"
+        );
+    }
 }
 
 /// The version token `<name> --version` prints on its first line.

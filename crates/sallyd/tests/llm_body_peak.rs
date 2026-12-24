@@ -7,19 +7,22 @@
 //! objects (map entries packed densely), the same with an escape in the long string (the parser
 //! copies it once more), and of objects of twelve keys (three map nodes for one). The last is also
 //! sent with that string as a key that is refused, in the body itself, in a message and in a tool
-//! call. Each is measured in child processes of its own (`common::peak`, sally-core's), by their
-//! peak resident memory: no allocator, no `unsafe`. One child is fresh; one has checked a body of
-//! `MAX_BODY` bytes before that was refused before the parse, so it built no tree. After other
-//! bodies the bound does not hold yet: one shorter body that is no JSON can be enough (#473). The
-//! body is written once into one buffer, so the control holds nothing the check could reuse. Each
-//! child asserts how its check ended, so a body refused earlier for another reason cannot pass for
-//! a bounded parse. A last child checks fifty bodies one after another and must not grow.
+//! call, and with the escape near the string's end. Each is measured in child processes of its own
+//! (`common::peak`, sally-core's), by their peak resident memory: no allocator, no `unsafe`. They
+//! run with `sallyd`'s own allocator settings (`daemon::startup::MMAP_THRESHOLD`), without which
+//! the bound does not hold: glibc then keeps what earlier bodies left. One child is fresh; the
+//! others have checked bodies before, as a daemon that serves chats has: one of the cap's size, or
+//! three whose tree was built. The body is written once into one buffer, so the control holds
+//! nothing the check could reuse. Each child asserts how its check ended, so a body refused earlier
+//! for another reason cannot pass for a bounded parse. A last child checks bodies one after another,
+//! round after round, and must not grow.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]
 #[path = "../../sally-core/tests/common/peak.rs"]
 mod peak;
 
+use sallyd::daemon::startup::MMAP_THRESHOLD;
 use sallyd::llm::body::{
     Counts, MAX_BODY, MAX_DEPTH, MAX_NODES, MAX_OBJECTS, Reason, check, count,
 };
@@ -58,6 +61,11 @@ const CALL_KEY: (&[u8], &[u8]) = (
 );
 const LATE_KEY: (&[u8], &[u8]) = (
     br#""s":0}}}],"messages":[{"role":"user","content":"hi","\n"#,
+    br#"":0}]}"#,
+);
+/// [`LATE_KEY`] without its escape.
+const PLAIN_LATE_KEY: (&[u8], &[u8]) = (
+    br#""s":0}}}],"messages":[{"role":"user","content":"hi",""#,
     br#"":0}]}"#,
 );
 
@@ -231,8 +239,20 @@ fn body(shape: &str) -> Vec<u8> {
         "top" => twelve(TOOLS_FIRST, TOP_KEY),
         "late" => twelve(TOOLS_FIRST, LATE_KEY),
         "call" => twelve(TOOLS_FIRST, CALL_KEY),
+        "tail" => escaped_near_its_end(twelve(PARAMETERS_LAST, PLAIN)),
+        "latetail" => escaped_near_its_end(twelve(TOOLS_FIRST, PLAIN_LATE_KEY)),
+        // No JSON, and shorter than the cap.
+        "malformed" => vec![b'x'; MAX_BODY / 8 * 7],
         other => panic!("unknown batch {other}"),
     }
+}
+
+/// `body` with an escape in its long string, 300 KiB before the end: the parser finds it only
+/// after most of the string, and copies that much at once.
+fn escaped_near_its_end(mut body: Vec<u8>) -> Vec<u8> {
+    let at = body.len() - 300 * 1024;
+    body[at..at + 2].copy_from_slice(br"\n");
+    body
 }
 
 /// Checks the body of a shape and asserts how the check ended.
@@ -249,9 +269,11 @@ fn check_body(shape: &str, bytes: &[u8]) {
     let expected = match shape {
         // Before the parse: the counts name no member.
         "numbers" | "chains" => (Reason::TooMany, String::new()),
+        "malformed" => (Reason::Malformed, String::new()),
         // After it: the body's own keys first, and messages before tools.
         "top" => key_in("\n"),
         "late" => key_in("messages[0].\n"),
+        "latetail" => key_in("messages[0]."),
         "call" => key_in("messages[0].tool_calls[0].function.\n"),
         _ => (Reason::TooMany, SCHEMA.to_owned()),
     };
@@ -260,20 +282,26 @@ fn check_body(shape: &str, bytes: &[u8]) {
 }
 
 /// With [`peak::CHILD`] set: builds the batch's body, checks it unless the batch is a control,
-/// asserts how the check ended, and reports its peaks; otherwise nothing. A `used` batch has
-/// checked and dropped another body of [`MAX_BODY`] bytes before, refused before the parse, so no
-/// tree was built: the allocator already places large strings differently then.
+/// asserts how the check ended, and reports its peaks; otherwise nothing. A batch with a history
+/// has checked and dropped other bodies before, as a daemon that serves chats has: `used`, one of
+/// [`MAX_BODY`] bytes refused before the parse, so that it adds nothing of its own; `chats`, three
+/// whose tree was built; `short`, a smaller one that is no JSON. The peak is the highest of the
+/// process's life, so with `chats` it is that of the history's own checks where these are higher.
 #[test]
 fn peak_child_of_the_chat_body_check() {
     let Some(batch) = peak::batch() else {
         return;
     };
     let (shape, how) = batch.split_once('-').unwrap_or((batch.as_str(), ""));
-    match how {
-        "build" | "check" => {}
-        // Refused before the parse, so it adds nothing of its own.
-        "used" => check_body("numbers", &numbers()),
+    let before: &[&str] = match how {
+        "build" | "check" => &[],
+        "used" => &["numbers"],
+        "chats" => &["late"; 3],
+        "short" => &["malformed"],
         other => panic!("unknown batch {other}"),
+    };
+    for shape in before {
+        check_body(shape, &body(shape));
     }
     let bytes = body(shape);
     if how != "build" {
@@ -283,12 +311,21 @@ fn peak_child_of_the_chat_body_check() {
     peak::report();
 }
 
+/// A child's allocator settings: `sallyd`'s own, and one arena, since the daemon checks a body on
+/// its first thread and a test's thread would get an arena of its own.
+const SETTINGS: [(&str, &str); 2] = [MMAP_THRESHOLD, ("MALLOC_ARENA_MAX", "1")];
+
+/// The peak of a child for `batch`.
+fn measure(batch: &str) -> u64 {
+    peak::measure_with(CHILD, batch, &SETTINGS)
+}
+
 #[test]
 fn each_costly_body_is_checked_in_bounded_memory() {
     // A body refused by its counts, before the parse, adds nothing to speak of; it is held to
     // 4 x MAX_BODY. A body under both counts builds its tree, accepted or refused after it, and
-    // is held to 5 x MAX_BODY, in a fresh process and in one that has refused a body before its
-    // parse. Both are compared with the fresh control, so what that body left behind counts too.
+    // is held to 5 x MAX_BODY, in a fresh process and in one that has checked bodies before. All
+    // are compared with the fresh control, so what an earlier body left behind counts too.
     for (shape, times) in [
         ("numbers", 4),
         ("chains", 4),
@@ -299,11 +336,18 @@ fn each_costly_body_is_checked_in_bounded_memory() {
         ("top", 5),
         ("late", 5),
         ("call", 5),
+        ("tail", 5),
+        ("latetail", 5),
     ] {
         let bound = u64::try_from(times * MAX_BODY / 1024).unwrap();
-        let built = peak::measure(CHILD, &format!("{shape}-build"));
-        for how in ["check", "used"] {
-            let checked = peak::measure(CHILD, &format!("{shape}-{how}"));
+        let built = measure(&format!("{shape}-build"));
+        let histories: &[&str] = match (shape, times) {
+            ("tail", _) => &["check", "used", "chats", "short"],
+            (_, 5) => &["check", "used", "chats"],
+            _ => &["check", "used"],
+        };
+        for how in histories {
+            let checked = measure(&format!("{shape}-{how}"));
             let added = checked.saturating_sub(built);
             println!("{shape}, {how}: added {added} KiB of {bound} KiB");
             assert!(
@@ -318,37 +362,46 @@ fn each_costly_body_is_checked_in_bounded_memory() {
 /// The growing child's entry.
 const GROWTH_CHILD: &str = "growth_child_of_the_chat_body_check";
 
-/// With [`peak::CHILD`] set: checks fifty bodies of about [`MAX_BODY`] bytes one after another,
-/// each refused after its whole tree was built, with its key in the refusal's path, and asserts
-/// that the fiftieth leaves the process no larger than the tenth did, give or take 1 MiB.
+/// The bodies of one round of chats: a key refused after its whole tree was built, a string that
+/// is copied late, a shorter body that is no JSON, and a tree that costs most per byte.
+const ROUND: [&str; 4] = ["late", "tail", "malformed", "twelve"];
+
+/// With [`peak::CHILD`] set to a number of rounds: checks the bodies of [`ROUND`] one after
+/// another, each a copy of one built before, and asserts that the last round leaves the process no
+/// larger than the first did, give or take 200 KiB: both marks follow the same body. Over the
+/// [`ROUNDS`] of the test that is 40 KiB for each chat of any one kind.
 #[test]
 fn growth_child_of_the_chat_body_check() {
-    if peak::batch().is_none() {
+    const SLACK_KIB: u64 = 200;
+    let Some(batch) = peak::batch() else {
         return;
-    }
-    const CHATS: usize = 50;
-    const SETTLED: usize = 10;
-    const SLACK_KIB: u64 = 1024;
-    let mut settled = 0;
-    let bytes = body("late");
-    for chat in 1..=CHATS {
-        check_body("late", &bytes.clone());
-        if chat == SETTLED {
-            settled = peak::resident_kib();
+    };
+    let rounds: usize = batch.parse().expect("a number of rounds");
+    let bodies = ROUND.map(|shape| (shape, body(shape)));
+    let mut marks = Vec::new();
+    for _ in 0..rounds {
+        for (shape, bytes) in &bodies {
+            check_body(shape, &bytes.clone());
         }
+        marks.push(peak::resident_kib());
     }
-    let end = peak::resident_kib();
-    println!("resident after {SETTLED} chats {settled} KiB, after {CHATS} {end} KiB");
+    println!("resident after each round, KiB: {marks:?}");
+    let [first, .., last] = marks[..] else {
+        panic!("{rounds} rounds have no first and last");
+    };
     assert!(
-        end <= settled + SLACK_KIB,
-        "{CHATS} chats left {end} KiB resident, {SETTLED} left {settled} KiB"
+        last <= first + SLACK_KIB,
+        "the rounds left {marks:?} KiB resident"
     );
     peak::report();
 }
 
+/// How many rounds the growing child runs: 24 chats, five of each kind between the marks.
+const ROUNDS: usize = 6;
+
 #[test]
-fn fifty_chats_leave_the_process_no_larger_than_ten() {
-    peak::measure(GROWTH_CHILD, "late-often");
+fn six_rounds_of_chats_leave_the_process_no_larger_than_the_first() {
+    peak::measure_with(GROWTH_CHILD, &ROUNDS.to_string(), &SETTINGS);
 }
 
 /// With the child variable already set to a batch the child accepts, the memory test still

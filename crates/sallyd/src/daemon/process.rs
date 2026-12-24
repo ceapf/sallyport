@@ -1,16 +1,67 @@
-//! The startup calls that change the `sallyd` process for good: the first hardening, the root
-//! and set-id refusal, and the raised `NOFILE`.
+//! The startup calls that change the `sallyd` process for good: its restart with its allocator
+//! settings, the first hardening, the root and set-id refusal, and the raised `NOFILE`.
 //! A test process cannot make them and keep working (a non-dumpable process cannot read its own
 //! `/proc/self/…` files as other tests do), so the binary's tests in `tests/daemon.rs` cover
 //! them; the decisions are the pure functions of `startup.rs`.
 
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+
 use rustix::fs::Mode;
 use rustix::process::{DumpableBehavior, Resource, Rlimit};
 
-use super::startup::{StartError, check_ids, nofile_target};
+use super::startup::{
+    ALLOCATOR_OVERRIDES, MMAP_THRESHOLD, RESTARTED, StartError, check_ids, has_allocator_settings,
+    nofile_target,
+};
 
-/// The first hardening: umask 077, no core dumps, not dumpable. Runs first, before the runtime,
-/// secrets and the audit log exist.
+/// Goes on with `sallyd`'s allocator settings only: a process without them becomes, in place, the
+/// same binary with the same arguments and those settings.
+///
+/// After [`check_own_ids`], since glibc does not take its variables in a set-id program. Nor does
+/// it in a file with capabilities, which the ids do not show: glibc 2.39 removes them from the
+/// environment there (PROBE_NOTES), so such a `sallyd` starts itself again once and then refuses.
+/// Before [`harden`], since a trace of a start cannot read the arguments of a non-dumpable
+/// process's `execve`, and RT-SUP-04 takes every such call for a podman of `sallyd`'s.
+///
+/// The binary is the path that `/proc/self/exe` names: a `sallyd` started through the dynamic
+/// loader by hand starts the loader again, not itself, with whatever arguments followed
+/// `sallyd`'s own name.
+///
+/// # Errors
+/// [`StartError::Restart`] when the binary cannot be started again: `sallyd` never goes on
+/// without the settings. (The failed call has put back the default `SIGPIPE`, so with stderr a
+/// pipe that nobody reads any more the refusal ends by that signal, unsaid.)
+/// [`StartError::Allocator`] as [`has_allocator_settings`].
+pub fn with_allocator_settings() -> Result<(), StartError> {
+    if has_allocator_settings(|name| std::env::var_os(name))? {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|source| StartError::Restart {
+        path: "/proc/self/exe".to_owned(),
+        source,
+    })?;
+    let mut again = Command::new(&exe);
+    let mut args = std::env::args_os();
+    if let Some(name) = args.next() {
+        again.arg0(name);
+    }
+    for name in ALLOCATOR_OVERRIDES {
+        again.env_remove(name);
+    }
+    let (name, value) = MMAP_THRESHOLD;
+    again.args(args).env(name, value).env(RESTARTED, "1");
+    // Returns only when it failed.
+    let source = again.exec();
+    Err(StartError::Restart {
+        path: exe.display().to_string(),
+        source,
+    })
+}
+
+/// The first hardening: umask 077, no core dumps, not dumpable. The first step of the `sallyd`
+/// that serves, before the runtime, secrets and the audit log exist; only the id check and
+/// [`with_allocator_settings`] come before it.
 ///
 /// # Errors
 /// [`StartError::Harden`] naming the call.
