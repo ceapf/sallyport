@@ -392,15 +392,18 @@ fn rt_inf_08_a_chat_the_engine_refuses_leaves_the_session_running() {
 
 /// RT-INF-08, a harness that leaves in the middle of a reply, through the real relay in its own
 /// container: the relay can only pass the close on as a half-close, and the chat ends all the
-/// same. The stand-in, which serves one connection at a time and streams for ever, then answers
-/// the next chat: it saw its connection close. Control: in-test, the bytes of the stream that the
-/// harness got before it left.
+/// same. The stand-in serves one connection at a time and says nothing more, so no failed write
+/// tells of the close; it answers the next chat at once: it saw its connection end. Control:
+/// in-test, the bytes of the stream that the harness got before it left.
 #[test]
 fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
-        let s = start(&x, &reg, model(&x, "endless")).await.unwrap();
+        let mut m = model(&x, "silent");
+        // Far past the harness's leaving: were that not seen, the engine would be lost here.
+        m.limits.gap = Duration::from_secs(20);
+        let s = start(&x, &reg, m).await.unwrap();
         let request = HarnessRequest {
             paths: x.session_paths(&s.id),
             manifest: Arc::new(x.f.load("")),
@@ -409,7 +412,7 @@ fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
         let h = x.launcher.launch_harness(request).await.unwrap();
         let name = h.name().to_owned();
         let body = chat("hi", true).to_string();
-        // `wget` is killed after 2 s, with the stream still running.
+        // `wget` is killed after 2 s, in the middle of the stream.
         let script = format!(
             "until {}; do sleep 0.1; done; timeout 2 wget -q -O - --header \
              'Content-Type: application/json' --post-data '{body}' \
@@ -422,7 +425,8 @@ fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
         assert!(got.contains("hello") && got.contains("left"), "{got}");
         let began = Instant::now();
         assert_answers(&x, &s).await;
-        assert!(began.elapsed() < Duration::from_secs(5));
+        // The close, within 1 s, and that chat.
+        assert!(began.elapsed() < Duration::from_secs(2));
         let first = x.events.all();
         let first = first.iter().find(|(e, _)| e == "llm.response").unwrap();
         assert_eq!(first.1["peer_gone"], true, "{first:?}");

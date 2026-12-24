@@ -43,8 +43,8 @@ enum Mode {
     Grow,
     /// Works for ever on a request that holds [`MARKER`]; answers others.
     Spin,
-    /// Streams for ever, until its client leaves.
-    Endless,
+    /// Falls silent in the middle of a stream, until its client leaves.
+    Silent,
     /// Answers a chat with this status.
     Status(u16),
 }
@@ -57,7 +57,7 @@ fn mode(word: &str) -> io::Result<Mode> {
         "exit" => Mode::Exit,
         "grow" => Mode::Grow,
         "spin" => Mode::Spin,
-        "endless" => Mode::Endless,
+        "silent" => Mode::Silent,
         "400" => Mode::Status(400),
         "500" => Mode::Status(500),
         other => return Err(io::Error::other(format!("no such mode: {other:?}"))),
@@ -129,15 +129,15 @@ fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
         return whole(conn, &format!(r#"{{"choices":[{choice}]}}"#));
     }
     conn.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
-    let mut sent = 0;
-    while sent < EVENTS || mode == Mode::Endless {
+    for _ in 0..EVENTS {
         event(conn, r#"{"content":"hello"}"#, "null")?;
         std::thread::sleep(PAUSE);
-        sent = sent.saturating_add(1);
     }
     match mode {
         Mode::Exit => std::process::exit(3),
         Mode::Grow => grow(),
+        // The request was read whole: the next that comes is the end.
+        Mode::Silent => return conn.read(&mut [0u8; 1]).map(drop),
         _ => {}
     }
     event(conn, "{}", r#""stop""#)?;
