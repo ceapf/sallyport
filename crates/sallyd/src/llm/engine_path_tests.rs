@@ -433,6 +433,14 @@ async fn rt_inf_08_a_time_limit_passed_loses_the_engine() {
         } else {
             assert!(got.starts_with("HTTP/1.1 200") && !got.contains("[DONE]"));
         }
+        // The entry follows the end the harness saw; the control's two come before.
+        let recorded = async {
+            while path.sink.events().len() < 4 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let recorded = tokio::time::timeout(Duration::from_secs(60), recorded).await;
+        assert!(recorded.is_ok(), "{:?}", path.sink.events());
         assert_eq!(path.sink.last("llm.response")["reason"], "model-lost");
         path.is_lost(Loss::Deadline).await;
         drop(engine);
