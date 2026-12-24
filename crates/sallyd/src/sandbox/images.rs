@@ -9,7 +9,8 @@
 //! [`CONTRACT_LABEL`] (`image-mismatch`, RT-SUP-08): the image build writes it, so an image built
 //! for another contract than this `sallyd`'s is found before anything is created. The label is
 //! the word of whoever built the image: it finds a mix-up, not a forged image. An image that a
-//! manifest names and `images.lock` does not is not checked, since it brings its own entry.
+//! manifest names is not checked when `images.lock` names none of its digests, since it brings
+//! its own entry.
 
 use sally_core::image_contract::{self, IMAGE_CONTRACT};
 

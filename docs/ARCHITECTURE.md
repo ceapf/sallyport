@@ -177,9 +177,10 @@ Every bundled image must also carry this `sallyd`'s contract number, exactly, in
 `sallyport.contract` (`images/contract`, `sally_core::image_contract::IMAGE_CONTRACT`), else the
 launch is refused `image-mismatch`, whose text says what to run. Checked are an image taken as a
 role's bundled default, an inference image, and any image of which `images.lock` names a digest,
-whatever name, role and digest it has in the manifest (podman can list two for one image). An image outside the lock is not checked: it brings
-its own entry. Both labels are the word of whoever built the image. They find a mix-up, not a
-forged image.
+whatever name, role and digest it has in the manifest (podman can list two for one image). An
+image that a manifest names is not checked when the lock names none of its digests: it brings its
+own entry. Both labels are the word of whoever built the image. They find a mix-up, not a forged
+image.
 
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,
@@ -475,9 +476,9 @@ has removed it, below).
    along with the role socket directories, `profiles/` (with the embedded profiles written
    0600), and the overlay upper and work directories, each 0700. `$XDG_RUNTIME_DIR` must be
    owned by the user and 0700. Before any of them is made comes the **image check** (`images.rs`,
-   RT-SUP-01/02/08): hermetic `podman image exists` must find the pinned reference and `image inspect` must list the pinned
-   digest among its `RepoDigests` (exactly one JSON list of strings; anything else is refused).
-   Otherwise the launch is refused `digest-mismatch`; a podman error is refused as `podman`. The
+   RT-SUP-01/02/08): hermetic `podman image exists` must find the pinned reference and `image
+   inspect` must list the pinned digest among its `RepoDigests` (exactly one JSON list of
+   strings; anything else is refused). Otherwise the launch is refused `digest-mismatch`; a podman error is refused as `podman`. The
    check exists for the clear reason only: enforcement is the digest reference plus
    `--pull=never` at `podman create`, so nothing depends on the gap between the two. A bundled
    image's contract label is read there too, by digest (§3.1): `image-mismatch`, also when the
