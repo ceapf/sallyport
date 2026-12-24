@@ -1190,8 +1190,9 @@ nobody waits for any more closes its connection at once. What comes back is host
   65 536 nodes and 8 192 objects before it is parsed. A 200 must mark its body's end: one
   `Content-Length`, or `chunked` alone. A stream is `data` events and comments, nothing else.
 - One whole reply costs the broker at most 4 × 16 MiB of memory while it is read, checked and
-  written out (measured at most about 48 MiB, for a text that fills the cap:
-  `crates/sallyd/tests/llm_engine_peak.rs`); no buffer is sized by the engine's
+  written out (measured at most about 48 MiB, for a text that fills the cap, in a fresh process and
+  in one that has held a buffer of that size before: `crates/sallyd/tests/llm_engine_peak.rs`). It
+  is written into one buffer with room for the cap; no buffer is sized by the engine's
   `Content-Length`. One reply is read at a time, but finished ones can wait for slow clients: up
   to three more of 16 MiB for each session. A reply that fills the cap holds the daemon's one
   thread for about 50 ms while it is checked, written out and hashed (measured, release build).

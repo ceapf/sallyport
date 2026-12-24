@@ -692,13 +692,16 @@ fn response(record: &Recorder, status: Option<u16>, mut summary: Value) -> NewEn
 }
 
 /// `v` serialized, or `None` when that is more than `cap` bytes: the writer refuses the byte
-/// past the cap, so a reply over it is never held whole in its serialized form.
+/// past the cap, so a reply over it is never held whole in its serialized form. The buffer has room
+/// for `cap` bytes from the start: one that grows is copied beside itself, which costs a long reply
+/// its own length once more (RT-INF-08). What stays unused is given back.
 fn serialized_within(v: &Value, cap: usize) -> Option<Vec<u8>> {
     let mut out = Capped {
-        buf: Vec::new(),
+        buf: Vec::with_capacity(cap),
         cap,
     };
     serde_json::to_writer(&mut out, v).ok()?;
+    out.buf.shrink_to_fit();
     Some(out.buf)
 }
 

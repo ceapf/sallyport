@@ -1198,6 +1198,14 @@ async fn a_stream_of_exactly_the_cap_in_two_chunks_is_whole() {
     assert_eq!(out.len(), 3);
 }
 
+/// Finished replies can wait for slow clients, so a short one does not keep the cap's room.
+#[test]
+fn a_short_reply_keeps_no_room_for_a_long_one() {
+    let out = serialized_within(&json!({"a": 1}), MAX_RESPONSE).unwrap();
+    assert_eq!(out, br#"{"a":1}"#);
+    assert!(out.capacity() < 1024, "{} bytes kept", out.capacity());
+}
+
 /// A whole (non-streamed) reply is held to the same cap as a stream: one byte over is not sent;
 /// the peer gets `502 backend-error` and `llm.response` says the reply was over the cap.
 /// Control: a reply of exactly the cap is answered 200, whole.

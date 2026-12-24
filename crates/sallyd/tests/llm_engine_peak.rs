@@ -29,6 +29,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 const CHILD: &str = "peak_child_of_one_engine_reply";
 /// The test that measures, run again with the child variable preset.
 const TEST: &str = "rt_inf_08_a_whole_reply_is_read_in_bounded_memory";
+/// The end of a batch's name when its child has written and freed a buffer of [`MAX_RESPONSE`]
+/// bytes before, as a daemon that has read a whole reply has: the allocator then places large
+/// buffers differently.
+const USED: &str = "-used";
 /// What a reply may add to the control's peak.
 const BOUND: usize = 4 * MAX_RESPONSE;
 
@@ -255,10 +259,19 @@ async fn exchange(parts: Parts) -> String {
 /// and reports its peaks; otherwise nothing.
 #[test]
 fn peak_child_of_one_engine_reply() {
-    let Some(shape) = peak::batch() else {
+    let Some(batch) = peak::batch() else {
         return;
     };
-    let (parts, status) = reply(&shape);
+    let shape = match batch.strip_suffix(USED) {
+        Some(shape) => {
+            let mut before = Vec::with_capacity(MAX_RESPONSE);
+            before.resize(MAX_RESPONSE, b'x');
+            drop(std::hint::black_box(before));
+            shape
+        }
+        None => batch.as_str(),
+    };
+    let (parts, status) = reply(shape);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -273,13 +286,17 @@ fn rt_inf_08_a_whole_reply_is_read_in_bounded_memory() {
     let bound = u64::try_from(BOUND / 1024).unwrap();
     let control = peak::measure(CHILD, "short");
     for shape in ["text", "array", "keys", "escaped"] {
-        let added = peak::measure(CHILD, shape).saturating_sub(control);
-        // A reply near the cap was held at least once: the meter sees it.
-        assert!(added >= bound / 8, "{shape}: only {added} KiB were seen");
-        assert!(
-            added <= bound,
-            "{shape}: {added} KiB over the control's {control} KiB; the bound is {bound} KiB"
-        );
+        // Both against the fresh control, so an earlier buffer can only add to the figure.
+        for batch in [shape.to_owned(), format!("{shape}{USED}")] {
+            let added = peak::measure(CHILD, &batch).saturating_sub(control);
+            println!("{batch}: added {added} KiB of {bound} KiB");
+            // A reply near the cap was held at least once: the meter sees it.
+            assert!(added >= bound / 8, "{batch}: only {added} KiB were seen");
+            assert!(
+                added <= bound,
+                "{batch}: {added} KiB over the control's {control} KiB; the bound is {bound} KiB"
+            );
+        }
     }
 }
 
