@@ -51,8 +51,9 @@ pub const CHILD_WAIT: Duration = Duration::from_secs(15);
 /// The longest [`assert_preset_child_still_measures`] waits for a whole memory test, which runs
 /// one child per batch, each under [`CHILD_WAIT`]. Measured in a debug test build: RT-MAN-01's
 /// memory test about 0.3 s, RT-MDL-03's two about 3 s together, RT-INF-03's chat body test about
-/// 7 s (14 s under load), so this leaves room for a loaded or instrumented run. A guard that times
-/// out is looked into, not given a larger bound.
+/// 7 s (14 s under load), RT-INF-08's engine reply test about 7 s (37 s once under heavy load), so
+/// this leaves room for a loaded or instrumented run. A guard that times out is looked into, not
+/// given a larger bound.
 pub const PARENT_WAIT: Duration = Duration::from_secs(60);
 
 /// How often a measure looks whether the child has ended.
