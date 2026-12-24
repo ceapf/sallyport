@@ -570,7 +570,7 @@ refusal audits the real role.
   socket directory. The launch, then the instance, holds the model's lease
   until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
-  value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
+  value, so a daemon restart forgets them (its startup sweep removes the `sp-infer-` container).
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the slot. The
   startup and periodic orphan sweeps take an inference container and its probe as they take
   the session's others: when they carry this installation's label and no session owns the
