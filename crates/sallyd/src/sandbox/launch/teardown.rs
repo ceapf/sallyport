@@ -561,8 +561,8 @@ impl Launcher {
     /// handle), retried until the container is confirmed gone, the pauses backed off and
     /// capped (RT-AG-08b); its id is among the unconfirmed containers meanwhile, unless an earlier
     /// stop already removed the container. The first failure with the container not confirmed
-    /// gone is audited as `sandbox.stop_failed` (RT-AUD-03). TODO(#135): one loop with
-    /// [`Self::stop_unreceived`], which also logs an entry it gave up writing; this one does not.
+    /// gone is audited as `sandbox.stop_failed` (RT-AUD-03). A `sandbox.stop` it gave up writing is
+    /// an oplog line. TODO(#135): one loop with [`Self::stop_unreceived`].
     pub(super) async fn stop_role_unreceived(&self, mut running: RoleRunning) {
         running.owner = Owner::Launcher;
         let (role, id) = (running.role, running.subject.id().as_str().to_owned());
