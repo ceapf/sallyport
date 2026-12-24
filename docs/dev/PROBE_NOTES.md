@@ -878,7 +878,9 @@ instance whose stand-in engine is the red-team probe's `listen` mode on
   24 runs of the shapes with an escape near the string's end 25,464 and 25,556 after the chats.
   With `MALLOC_MMAP_THRESHOLD_=131072` in the environment the threshold stays where it is: at most
   18,716 in 1,080 runs with one arena, 30 for each shape and each of the four; 52 mixed chats in
-  one process left it 16 KiB larger than the first four did. `GLIBC_TUNABLES` with
+  one process left it 16 KiB larger than the first four did. Fifty mixed chats in one process, over
+  a control that only copies the bodies, three runs: 18,944, 18,760 and 18,980 with the setting,
+  25,584, 25,596 and 25,608 without it. `GLIBC_TUNABLES` with
   `glibc.malloc.mmap_threshold=33554432` wins over the variable: 22,152 after the chats, 18,028
   without it. In a program with file capabilities (a copy of `printenv` with
   `cap_net_bind_service+ep`) the variable is gone from the environment; that a set-id program loses

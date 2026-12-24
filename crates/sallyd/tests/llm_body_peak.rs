@@ -14,7 +14,8 @@
 //! others have checked bodies before, as a daemon that serves chats has: one of the cap's size, or
 //! three whose tree was built. The body is written once into one buffer, so the control holds
 //! nothing the check could reuse. Each child asserts how its check ended, so a body refused earlier
-//! for another reason cannot pass for a bounded parse. A last child checks bodies one after another,
+//! for another reason cannot pass for a bounded parse. Another child checks fifty bodies of mixed
+//! shapes, each within the bound, and goes over it without the settings; a last one checks bodies
 //! round after round, and must not grow.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -402,6 +403,75 @@ const ROUNDS: usize = 6;
 #[test]
 fn six_rounds_of_chats_leave_the_process_no_larger_than_the_first() {
     peak::measure_with(GROWTH_CHILD, &ROUNDS.to_string(), &SETTINGS);
+}
+
+/// The entry of the child that serves many chats.
+const MIXED_CHILD: &str = "peak_child_of_fifty_mixed_chats";
+/// The shapes held to 5 x [`MAX_BODY`], one after another in one process.
+const MIXED: [&str; 9] = [
+    "limits", "wide", "escaped", "twelve", "top", "late", "call", "tail", "latetail",
+];
+/// How many chats that child serves.
+const CHATS: usize = 50;
+/// How long it may run: 50 checks take about 3 s, and several times that on a loaded machine.
+const MIXED_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The shape of chat `i`: every shape once in each nine, each nine in an order of its own, so that
+/// most shapes come after different ones.
+fn mixed(i: usize) -> &'static str {
+    const STEPS: [usize; 6] = [1, 2, 4, 5, 7, 8];
+    let n = MIXED.len();
+    MIXED[(i % n * STEPS[i / n]) % n]
+}
+
+/// With [`peak::CHILD`] set: builds each body of [`MIXED`] once, then copies one for each of
+/// [`CHATS`] chats and checks it, unless the batch is the control, and reports its peaks. It prints
+/// the peak after each chat: the first that is too high is the chat that went over.
+#[test]
+fn peak_child_of_fifty_mixed_chats() {
+    let Some(batch) = peak::batch() else {
+        return;
+    };
+    let checks = match batch.as_str() {
+        "copied" => false,
+        "checked" | "checked-unset" => true,
+        other => panic!("unknown batch {other}"),
+    };
+    let bodies = MIXED.map(|shape| (shape, body(shape)));
+    for chat in 0..CHATS {
+        let shape = mixed(chat);
+        let (_, bytes) = bodies.iter().find(|(s, _)| *s == shape).expect("a body");
+        let bytes = bytes.clone();
+        if checks {
+            check_body(shape, &bytes);
+        }
+        std::hint::black_box(&bytes);
+        println!("chat {chat}, {shape}: peak {} KiB", peak::peak_kib());
+    }
+    peak::report();
+}
+
+/// Fifty chats of nine shapes, each at the limits, are each checked within 5 x [`MAX_BODY`] in one
+/// process that has `sallyd`'s allocator settings: the peak is the highest of the process's life.
+/// The same process without the setting goes over, so the bound rests on it (#473).
+#[test]
+fn fifty_mixed_chats_stay_in_the_bound_only_with_the_setting() {
+    let bound = u64::try_from(5 * MAX_BODY / 1024).unwrap();
+    let measure =
+        |batch: &str, env: &[(&str, &str)]| peak::measure_for(MIXED_CHILD, batch, env, MIXED_WAIT);
+    let copied = measure("copied", &SETTINGS);
+    let with = measure("checked", &SETTINGS).saturating_sub(copied);
+    let without = measure("checked-unset", &SETTINGS[1..]).saturating_sub(copied);
+    println!("fifty chats: added {with} KiB with the setting, {without} without, of {bound} KiB");
+    assert!(
+        with <= bound,
+        "a check added {with} KiB with the setting; the bound is {bound} KiB"
+    );
+    assert!(
+        without > bound,
+        "without the setting the checks added {without} KiB, within the bound of {bound} KiB: this \
+         glibc keeps it by itself, so look again at whether sallyd's restart is needed (#473)"
+    );
 }
 
 /// With the child variable already set to a batch the child accepts, the memory test still

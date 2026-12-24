@@ -21,7 +21,7 @@ use super::startup::{
 /// After [`check_own_ids`], since glibc does not take its variables in a set-id program. Nor does
 /// it in a file with capabilities, which the ids do not show: glibc 2.39 removes them from the
 /// environment there (PROBE_NOTES), so such a `sallyd` starts itself again once and then refuses.
-/// Before [`harden`], since a trace of a start cannot read the arguments of a non-dumpable
+/// Only 2.39 was measured (#474). Before `main` starts the log's thread, and before [`harden`], since a trace of a start cannot read the arguments of a non-dumpable
 /// process's `execve`, and RT-SUP-04 takes every such call for a podman of `sallyd`'s.
 ///
 /// The binary is the path that `/proc/self/exe` names: a `sallyd` started through the dynamic
@@ -33,6 +33,8 @@ use super::startup::{
 /// without the settings. (The failed call has put back the default `SIGPIPE`, so with stderr a
 /// pipe that nobody reads any more the refusal ends by that signal, unsaid.)
 /// [`StartError::Allocator`] as [`has_allocator_settings`].
+// TODO(#474): a glibc before 2.39 may ignore the variable in a file with capabilities and leave it
+// visible; such a start would have to be refused.
 pub fn with_allocator_settings() -> Result<(), StartError> {
     if has_allocator_settings(|name| std::env::var_os(name))? {
         return Ok(());

@@ -81,7 +81,11 @@ impl Env {
 
     /// Starts `sallyd` and waits until `control.sock` exists.
     fn start(&self) -> Guard {
-        let mut child = Guard::spawn(self.sallyd());
+        self.serving(Guard::spawn(self.sallyd()))
+    }
+
+    /// `child`, a `sallyd` of this environment, once `control.sock` exists.
+    fn serving(&self, mut child: Guard) -> Guard {
         let sock = self.state().join("control.sock");
         let end = Instant::now() + Duration::from_secs(60);
         while !sock.exists() {
@@ -388,10 +392,22 @@ struct Start {
     env: Vec<String>,
 }
 
-/// `sallyd`'s own `execve`s, oldest first, of a start with `vars` added to the private environment
-/// and two arguments, which `sallyd` does not read. It is started through a link, so that its name
-/// is not its binary's path.
-fn starts_with(vars: &[(&str, &str)]) -> Vec<Start> {
+/// What the first thread of a `sallyd` did, of the calls [`TRACED`].
+#[derive(Debug)]
+struct Trace {
+    /// Its `execve`s, oldest first.
+    starts: Vec<Start>,
+    /// The names of the other calls before the last `execve`, and after it.
+    before: Vec<String>,
+    after: Vec<String>,
+}
+
+/// The calls that start a program, a thread or a child, take a lock, or make or bind a socket.
+const TRACED: &str = "trace=execve,clone,clone3,flock,socket,socketpair,bind";
+
+/// The trace of a start with `vars` added to the private environment and two arguments, which
+/// `sallyd` does not read. It is started through a link, so that its name is not its binary's path.
+fn starts_with(vars: &[(&str, &str)]) -> Trace {
     let env = Env::new();
     let trace = env.root.join("trace");
     let link = env.root.join("named-sallyd");
@@ -399,7 +415,7 @@ fn starts_with(vars: &[(&str, &str)]) -> Vec<Start> {
     let mut strace = Command::new("strace");
     // No `-f`: `sallyd`'s own process only.
     strace
-        .args(["-qq", "-v", "-s", "4096", "-e", "trace=execve", "-e"])
+        .args(["-qq", "-v", "-s", "4096", "-e", TRACED, "-e"])
         .args(["signal=none", "-o"])
         .arg(&trace)
         .arg(&link)
@@ -420,8 +436,19 @@ fn starts_with(vars: &[(&str, &str)]) -> Vec<Start> {
     signal(sallyd, rustix::process::Signal::TERM);
     let _ = tracer.finish();
     let trace = std::fs::read_to_string(&trace).unwrap();
-    let execs = trace.lines().filter(|l| l.starts_with("execve(\""));
-    execs
+    let lines: Vec<&str> = trace.lines().collect();
+    let is_exec = |l: &&str| l.starts_with("execve(\"");
+    let last = lines.iter().rposition(is_exec).expect("an execve");
+    let calls = |lines: &[&str]| {
+        lines
+            .iter()
+            .filter(|l| !is_exec(l))
+            .map(|l| l.split('(').next().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let starts = lines
+        .iter()
+        .filter(|l| is_exec(l))
         .map(|l| {
             let (call, vars) = l.rsplit_once(", [").expect("the environment");
             let (vars, _) = vars.rsplit_once(']').expect("the environment's end");
@@ -434,7 +461,12 @@ fn starts_with(vars: &[(&str, &str)]) -> Vec<Start> {
                     .collect(),
             }
         })
-        .collect()
+        .collect();
+    Trace {
+        starts,
+        before: calls(&lines[..last]),
+        after: calls(&lines[last..]),
+    }
 }
 
 /// The variables of the allocator in `env`, and the mark of a restart.
@@ -449,7 +481,9 @@ fn allocator_vars(env: &[String]) -> Vec<&str> {
 /// The `sallyd` that serves has its allocator settings and none of glibc's variables that would
 /// override them, started with none of them or with all; the bound on a chat body's memory rests on
 /// them (RT-INF-03). It starts itself again for that, once, with its arguments and the rest of its
-/// environment kept. Control: in-test, one started with the settings does not start itself again.
+/// environment kept, before it has started a thread, taken a lock or made a socket. Controls:
+/// in-test, one started with the settings does not start itself again, and the trace shows a thread
+/// or child and the lock once the restarted one goes on.
 #[test]
 fn sallyd_serves_with_its_own_allocator_settings() {
     let own = ["MALLOC_MMAP_THRESHOLD_=131072", "SALLYD_RESTARTED=1"];
@@ -466,7 +500,16 @@ fn sallyd_serves_with_its_own_allocator_settings() {
             .map(|vars| s.spawn(move || starts_with(vars)))
             .map(|t| t.join().unwrap())
     });
-    for (starts, before) in [(&plain, 0), (&set, hostile.len())] {
+    for (trace, before) in [(&plain, 0), (&set, hostile.len())] {
+        assert_eq!(trace.before, [""; 0], "called before the restart");
+        for call in [&["clone", "clone3"][..], &["flock"]] {
+            assert!(
+                call.iter().any(|c| trace.after.iter().any(|a| a == c)),
+                "control: no {call:?} after the restart in {:?}",
+                trace.after
+            );
+        }
+        let starts = &trace.starts;
         assert_eq!(starts.len(), 2, "{starts:?}");
         let [first, again] = [&starts[0], &starts[1]];
         assert_eq!(allocator_vars(&first.env).len(), before, "control");
@@ -490,8 +533,8 @@ fn sallyd_serves_with_its_own_allocator_settings() {
         };
         assert_eq!(rest(&again.env), rest(&first.env));
     }
-    assert_eq!(right.len(), 1, "control: {right:?}");
-    assert_eq!(allocator_vars(&right[0].env), own[..1]);
+    assert_eq!(right.starts.len(), 1, "control: {right:?}");
+    assert_eq!(allocator_vars(&right.starts[0].env), own[..1]);
 }
 
 /// A `sallyd` that cannot get its allocator settings never serves: one that has started itself
@@ -1458,6 +1501,10 @@ fn rt_sup_04_hostile_variables_in_sallyd_s_environment_never_reach_podman() {
         .filter(|l| l.contains("execve(") && l.contains(env!("CARGO_BIN_EXE_sallyd")))
         .collect();
     assert_eq!(own.len(), 2, "sallyd's own execves: {own:?}");
+    // The second one's allocator settings are not in any podman's environment above either.
+    for var in ["MALLOC_MMAP_THRESHOLD_=131072", "SALLYD_RESTARTED=1"] {
+        assert!(own[1].contains(&format!("\"{var}\"")), "{var}: {}", own[1]);
+    }
     for own in own {
         assert_eq!(
             hostile_values_in(own, &hostile).len(),
@@ -1896,6 +1943,90 @@ fn use_podman_wrapper(env: &Env, script: &str) {
         ),
     )
     .unwrap();
+}
+
+/// The allocator settings `sallyd` runs with (RT-INF-03) stay its own: no podman call of a start
+/// and of a whole session has one of them in its environment, and neither does the first process of
+/// a container or a command run in it. `sallyd` is started with both variables set, so it holds
+/// them for certain. Controls, in-test: the calls that launch and run are among those read, and
+/// both environments in the container were printed.
+#[test]
+fn no_podman_call_and_no_container_gets_the_allocator_settings() {
+    let env = Env::new();
+    let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("bus");
+    std::os::unix::fs::symlink(bus, env.root.join("run/bus")).unwrap();
+    let image = load_test_image(&env);
+    let calls = env.root.join("calls");
+    std::fs::create_dir(&calls).unwrap();
+    let (dir, real) = (calls.display().to_string(), trusted_podman());
+    assert!(!dir.contains('\''), "single-quoted in the script");
+    // One file for each call, by its pid: the arguments, then the environment.
+    use_podman_wrapper(
+        &env,
+        &format!(
+            "#!/bin/sh\n\
+             {{ printf 'arg %s\\n' \"$@\"; tr '\\0' '\\n' <\"/proc/$$/environ\"; }} \
+             >>'{dir}/'\"$$\" || exit 125\n\
+             exec '{}' \"$@\"\n",
+            real.display()
+        ),
+    );
+    let mut c = env.sallyd();
+    c.env("MALLOC_MMAP_THRESHOLD_", "131072")
+        .env("SALLYD_RESTARTED", "1");
+    let mut d = env.serving(Guard::spawn(c));
+    let mut client = sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
+    let argv = [
+        "sh",
+        "-c",
+        "tr '\\0' '\\n' </proc/1/environ && echo between && env",
+    ]
+    .map(str::to_owned);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = sally_cli::run::sandbox_run(
+        &mut client,
+        &plain_manifest(&image),
+        &argv,
+        std::io::empty(),
+        &mut sally_cli::commands::Out {
+            out: &mut out,
+            err: &mut err,
+        },
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    drop(client);
+    terminate(&mut d);
+    let ended = d.finish();
+    assert!(
+        ended.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+    let ours = |text: &str| {
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        allocator_vars(&lines).join(" ")
+    };
+    let printed = String::from_utf8(out).unwrap();
+    let (first, run) = printed.split_once("between\n").expect("both environments");
+    for text in [first, run] {
+        assert!(text.lines().any(|l| l.starts_with("PATH=")), "{printed}");
+        assert_eq!(ours(text), "", "in the container: {printed}");
+    }
+    let saved: Vec<String> = std::fs::read_dir(&calls)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    for text in &saved {
+        assert!(text.lines().any(|l| l.starts_with("PATH=")), "{text}");
+        assert_eq!(ours(text), "", "in a podman call: {text}");
+    }
+    for call in ["arg create", "arg init", "arg start", "arg exec"] {
+        assert!(
+            saved.iter().any(|text| text.lines().any(|l| l == call)),
+            "control: no call has `{call}` among {}",
+            saved.len()
+        );
+    }
 }
 
 /// The failed launch's session id, from the oplog line its retried cleanup writes, in `log`
