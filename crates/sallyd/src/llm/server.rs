@@ -16,10 +16,10 @@
 //! whose stream ends after its request is gone: its chat is cancelled, and recorded so
 //! (RT-INF-08).
 //!
-//! The backend is a constructor argument (Task 7 decision 2). Until M3 none is served in
-//! production: `llm.sock` stays unserved, and the scripted model ([`super::scripted`]) answers
-//! a driven session's driver, never a harness.
-// TODO(#53): Task 12 serves no llm.sock backend until M3.
+//! The backend is a constructor argument (Task 7 decision 2). A session started with a model is
+//! served its engine's ([`super::engine`], `session/model.rs`); the scripted model
+//! ([`super::scripted`]) answers a driven session's driver, never a harness.
+// TODO(#53): no control method starts a session with a model.
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -70,8 +70,8 @@ const STREAM_BUFFER: usize = 16;
 /// Bytes read at a time while the head is incomplete.
 const READ_CHUNK: usize = 4096;
 
-/// What answers a checked chat request: the model (M3), or the scripted model
-/// ([`super::scripted::Scripted`]) in tests.
+/// What answers a checked chat request: the engine of the session's model
+/// ([`super::engine::Engine`]), or the scripted model ([`super::scripted::Scripted`]) in tests.
 pub trait Backend: Send + Sync + 'static {
     /// Completes `chat`; it must hold `chat.max_tokens`. What the server sends of either reply
     /// is held to [`MAX_RESPONSE`], whatever the backend gives it; a whole reply is already in
@@ -747,18 +747,19 @@ async fn pump(
         if sent.saturating_add(e.len()) > MAX_RESPONSE {
             break Ended::Cut("over-cap");
         }
-        hash.update(&e);
-        sent = sent.saturating_add(e.len());
-        events = events.saturating_add(1);
         // The stop first: neither a backend that always has a next event nor a peer that reads
         // none holds it up.
         tokio::select! {
             biased;
             reason = &mut stopped => break Ended::Cut(reason),
-            sent = tx.send(e) => if sent.is_err() {
+            passed = tx.send(e.clone()) => if passed.is_err() {
                 break Ended::PeerGone;
             },
         }
+        // Only what was passed on.
+        hash.update(&e);
+        sent = sent.saturating_add(e.len());
+        events = events.saturating_add(1);
     };
     let ended = match ended {
         Ended::Done => tokio::select! {

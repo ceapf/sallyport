@@ -709,8 +709,14 @@ async fn a_stream_its_peer_does_not_read_is_cut_by_the_stop() {
         stop.send("session-stop").unwrap();
         let ended = tokio::time::timeout(Duration::from_secs(1), task).await;
         ended.expect("the stream outlived the stop").unwrap();
-        assert_cut(&sink.last("llm.response"), "session-stop");
-        assert_eq!(out.recv().await.unwrap(), reply::event(&json!({"n": 1})));
+        let entry = sink.last("llm.response");
+        assert_cut(&entry, "session-stop");
+        // What was passed on, and no more.
+        let first = reply::event(&json!({"n": 1}));
+        assert_eq!(entry["events"], json!(1));
+        assert_eq!(entry["bytes"], json!(first.len()));
+        assert_eq!(entry["sha256"], json!(sha256_hex(&first)));
+        assert_eq!(out.recv().await.unwrap(), first);
         assert_eq!(out.recv().await, None);
     }
 }
@@ -727,7 +733,9 @@ async fn a_stream_that_never_waits_is_cut_by_the_stop() {
     }
     let (tx, mut out) = mpsc::channel(8);
     pump(events_rx, tx, rec, std::future::ready("model-lost")).await;
-    assert_cut(&sink.last("llm.response"), "model-lost");
+    let entry = sink.last("llm.response");
+    assert_cut(&entry, "model-lost");
+    assert_eq!((&entry["events"], &entry["bytes"]), (&json!(0), &json!(0)));
     assert_eq!(out.recv().await, None);
 }
 

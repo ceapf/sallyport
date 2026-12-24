@@ -2055,7 +2055,7 @@ sallyport/
     peer that leaves at that moment may not get. A chat under way when the server stops is cut:
     `reason: session-stop`, with `status: null` when nothing was sent, else `cut: true`. When the
     server stops since the engine is lost, the reason is `model-lost`, and a chat that was sent
-    nothing gets its 502. An answer that was ready before the stop is still sent. All this ends
+    nothing gets its 502. A chat's answer that was ready before the stop is still sent. All this ends
     within the 2 s that the server's shutdown waits; a chat still there is aborted (one whose
     entry takes longer to write, or whose client does not read). A request cut before its
     `llm.request` leaves no entry.
