@@ -820,7 +820,8 @@ which prints the `infer.unload` reason.
 ## The connect to an instance's socket
 
 Probed 2026-12-09 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun);
-the GitHub runner's kernel was not probed yet. `crates/sallyd/tests/infer_connect.rs` launches an
+on the GitHub runner (ubuntu-24.04, image 20261129.29.1, Podman 4.9.3) the same tests passed on
+2026-12-24, so a. holds there too. `crates/sallyd/tests/infer_connect.rs` launches an
 instance whose stand-in engine is the red-team probe's `listen` mode on
 `/run/sallyport/infer.sock`, and prints what it sees.
 - a. `/proc/<init>/root` opened `O_PATH`, then `openat2(root, "run/sallyport/infer.sock",
