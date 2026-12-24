@@ -15,13 +15,14 @@
 //! [`HEAD_TIMEOUT`]; each list exchange [`LIST_TIMEOUT`] in all; a file body may take as long as
 //! it needs, but a wait for its next bytes longer than [`BODY_IDLE`] stops it (the partial is
 //! kept for a resume).
-
-// TODO(#209): the first caller (a user-initiated control method) writes model.import and
-// model.refuse before their effect is visible, passes the daemon's free-space floor as the
-// library's reserve, and reads the token from the secrets store.
+//!
+//! Its one caller is `models.pull` (`rpc::control_pull`), through [`hub`]: the entry `model.pull`
+//! before the first lookup, `model.import` before the row, `model.refuse` for every refusal. The
+//! library it writes into was opened with the state filesystem's free-space floor as its reserve.
 
 pub mod conn;
 pub mod error;
+pub mod hub;
 mod wire;
 
 use std::sync::{Arc, Mutex};

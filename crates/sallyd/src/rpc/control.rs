@@ -26,7 +26,7 @@ use sally_proto::{Closed, Flood, notification};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use super::agent::{WRITE_TIMEOUT, error_object, failure, line, success};
 use super::control_line::{Attachment, Bound, Event};
@@ -43,6 +43,7 @@ use crate::approvals::Client;
 use crate::approvals::hub::{Hub, Note, Watch};
 use crate::approvals::queue::who;
 use crate::daemon::crash::CrashReporter;
+use crate::hf::hub::Puller;
 
 pub use super::mcp::CONTROL_METHODS;
 
@@ -50,6 +51,8 @@ pub use super::mcp::CONTROL_METHODS;
 pub const MAX_FRAME: usize = sally_proto::MAX_FRAME;
 /// Control connections at once.
 pub const MAX_CONNECTIONS: usize = 16;
+/// Pulls at once, over every connection.
+pub const MAX_PULLS: usize = 1;
 
 /// What the control socket is built from, once, by the daemon.
 pub struct ControlParts<S> {
@@ -72,6 +75,8 @@ pub struct ControlParts<S> {
     pub crash: CrashReporter,
     /// The model library, opened and swept at start: the `models.*` methods use it.
     pub library: crate::hf::SharedLibrary,
+    /// What fetches a file of the Hub for `models.pull`.
+    pub puller: Arc<dyn Puller>,
 }
 
 /// The control socket's server.
@@ -79,7 +84,9 @@ pub struct Control<S> {
     pub(super) p: ControlParts<S>,
     /// The daemon-wide read rate.
     rate: Mutex<Rate>,
-    stop: watch::Sender<bool>,
+    /// The one place a pull runs in.
+    pub(super) pulls: Arc<Semaphore>,
+    pub(super) stop: watch::Sender<bool>,
 }
 
 /// One connection's state.
@@ -123,6 +130,7 @@ impl<S: SessionSet> Control<S> {
         Self {
             p,
             rate: Mutex::new(Rate::new(READ_RATE, READ_BURST)),
+            pulls: Arc::new(Semaphore::new(MAX_PULLS)),
             stop: watch::Sender::new(false),
         }
     }
@@ -221,7 +229,7 @@ impl<S: SessionSet> Control<S> {
     }
 
     /// The reply to one frame (empty for none); `None` closes the connection. `reader` is the
-    /// connection's, only watched for its end while a drive step runs.
+    /// connection's, only watched for its end while a drive step or a pull runs.
     async fn handle<R: AsyncBufRead + Unpin>(
         &self,
         frame: &[u8],
@@ -264,19 +272,7 @@ impl<S: SessionSet> Control<S> {
         if !self.request(&call, conn.client).await {
             return None;
         }
-        // A drive step can wait long (on a prompt): if its driver goes away meanwhile, the step
-        // is dropped, which withdraws that prompt, and the connection closes, leaving the seat
-        // gone. Only a drive is raced; other methods are not drop-safe and run to their end.
-        let done = if matches!(call, Call::Drive(_)) {
-            tokio::select! {
-                biased;
-                d = self.run(call, conn, &id) => d,
-                () = closed(reader) => Done::Close,
-            }
-        } else {
-            self.run(call, conn, &id).await
-        };
-        match done {
+        match self.run(call, conn, &id, reader).await {
             Done::Ok(result) => Some(success(&id, result)),
             Done::Refused(data) => Some(refused(&id, &data)),
             Done::Close => None,
@@ -374,8 +370,9 @@ async fn next_event(attach: &mut Option<Attachment>) -> Event {
 /// Returns when `reader`'s peer closed (end of stream, a half-close included, or a read error);
 /// never while bytes wait unread: those are a next request, kept in the buffer for it, and a
 /// close behind them is seen at the next frame's read (a prompt the step waits on meanwhile
-/// ends at its timeout, a deny). Cancel-safe (`fill_buf`).
-async fn closed<R: AsyncBufRead + Unpin>(reader: &mut R) {
+/// ends at its timeout, a deny; a pull goes on to its own end or `sallyd`'s). Cancel-safe
+/// (`fill_buf`).
+pub(super) async fn closed<R: AsyncBufRead + Unpin>(reader: &mut R) {
     match reader.fill_buf().await {
         Ok([]) | Err(_) => {}
         Ok(_) => std::future::pending().await,

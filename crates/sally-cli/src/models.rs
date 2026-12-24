@@ -1,4 +1,4 @@
-//! `sally models import|list|inspect|rm`: the model library, through `sallyd`. Every name and
+//! `sally models pull|import|list|inspect|rm`: the model library, through `sallyd`. Every name and
 //! template a file's author chose passes the clean-check before it is shown.
 
 use std::path::Path;
@@ -43,6 +43,25 @@ pub fn import(c: &mut Client, file: &Path, sha256: Option<&str>, o: &mut Out<'_>
         params["sha256"] = json!(hex);
     }
     match call::<Model>(c, method::MODELS_IMPORT, params) {
+        Ok(m) => {
+            let mut p = Printer::new(o);
+            model_line(&mut p, &m);
+            p.code()
+        }
+        Err(e) => failed(&e, o.err),
+    }
+}
+
+/// What a pull's user is told before it starts, on standard error.
+const PULL_NOTE: &str = "sally: this may take minutes. Ctrl-C stops it; the same command then goes on from there while \
+     sallyd runs.";
+
+/// `sally models pull <repo> <file>`: `sallyd` downloads the file into the library; prints the
+/// model. The call lasts as long as the download: the connection's end stops it.
+pub fn pull(c: &mut Client, repo: &str, file: &str, o: &mut Out<'_>) -> u8 {
+    let _ = writeln!(o.err, "{PULL_NOTE}");
+    let params = json!({ "repo": repo, "file": file });
+    match call::<Model>(c, method::MODELS_PULL, params) {
         Ok(m) => {
             let mut p = Printer::new(o);
             model_line(&mut p, &m);

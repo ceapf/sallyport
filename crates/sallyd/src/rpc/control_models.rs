@@ -1,5 +1,6 @@
 //! The library's control methods: `models.import`, `models.list`, `models.inspect` and
-//! `models.remove`. The library runs on a blocking thread, under its lock.
+//! `models.remove` (`models.pull` is in `control_pull.rs`). The library runs on a blocking
+//! thread, under its lock.
 //!
 //! Every change is its entry first (SI-4): the library asks its gate, which appends
 //! `model.import` or `model.remove`, before the blob is linked and the row inserted, or before
@@ -84,7 +85,7 @@ pub fn digest_of(p: DigestParams) -> Result<Digest, NotAdmitted> {
 }
 
 /// A library row as the wire carries it: the source name escaped.
-fn model(e: &Entry) -> Model {
+pub(super) fn model(e: &Entry) -> Model {
     Model {
         digest: e.digest().as_hex().to_owned(),
         size: e.size(),
@@ -129,7 +130,7 @@ fn wire_len<T: serde::Serialize + ?Sized>(t: &T) -> usize {
 }
 
 /// A change's entry args: the row it adds or removes, and the client that asked.
-fn change_args(e: &Entry, client: Client) -> Value {
+pub(super) fn change_args(e: &Entry, client: Client) -> Value {
     json!({
         "digest": e.digest().as_hex(),
         "size": e.size(),
@@ -175,18 +176,8 @@ impl Failed {
     /// The digest the error names, if any.
     fn digest(&self) -> Option<&Digest> {
         match self {
-            Self::Library(
-                LibraryError::HashMismatch { actual: d, .. }
-                | LibraryError::NotFound(d)
-                | LibraryError::NotRecorded(d)
-                | LibraryError::NotStored(d, _)
-                | LibraryError::BlobMismatch(d)
-                | LibraryError::BlobLinked { digest: d, .. }
-                | LibraryError::BlobHashMismatch(d)
-                | LibraryError::TemplatesMismatch(d)
-                | LibraryError::InUse(d),
-            ) => Some(d),
-            Self::Library(_) | Self::Unavailable => None,
+            Self::Library(e) => named_by(e),
+            Self::Unavailable => None,
         }
     }
 
@@ -196,6 +187,22 @@ impl Failed {
             Self::Library(e) => escape_capped(e.to_string().as_bytes(), DETAIL_CHARS),
             Self::Unavailable => "the model library could not be reached".to_owned(),
         }
+    }
+}
+
+/// The digest `e` names, if any.
+pub(super) fn named_by(e: &LibraryError) -> Option<&Digest> {
+    match e {
+        LibraryError::HashMismatch { actual: d, .. }
+        | LibraryError::NotFound(d)
+        | LibraryError::NotRecorded(d)
+        | LibraryError::NotStored(d, _)
+        | LibraryError::BlobMismatch(d)
+        | LibraryError::BlobLinked { digest: d, .. }
+        | LibraryError::BlobHashMismatch(d)
+        | LibraryError::TemplatesMismatch(d)
+        | LibraryError::InUse(d) => Some(d),
+        _ => None,
     }
 }
 

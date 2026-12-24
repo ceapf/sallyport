@@ -229,6 +229,8 @@ async fn drive_over_control(r: &Rx, id: &str) -> Value {
         library: Arc::new(std::sync::Mutex::new(
             sally_core::library::Library::open(&state, 0).unwrap(),
         )),
+        // Only `sessions.drive` is called: nothing is looked up before a pull.
+        puller: Arc::new(sallyd::hf::hub::SystemHub::system()),
     }));
     let (client, server) = tokio::io::duplex(1 << 20);
     let peer = sallyd::rpc::listen::Peer { uid: 1000, pid: 7 };

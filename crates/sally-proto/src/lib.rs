@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 mod models;
 
-pub use models::{DigestParams, ImportParams, Inspection, Model, ModelTemplate, Models};
+pub use models::{
+    DigestParams, ImportParams, Inspection, Model, ModelTemplate, Models, PullParams,
+};
 
 /// Largest frame either side of `control.sock` reads (ARCHITECTURE §4: 1 MiB). `sallyd` refuses
 /// a longer request; a client treats a longer reply or notification as fatal.
@@ -67,8 +69,10 @@ pub mod method {
     pub const MODELS_INSPECT: &str = "models.inspect";
     /// Remove one model from the library.
     pub const MODELS_REMOVE: &str = "models.remove";
+    /// Download one file of a Hugging Face repository into the library.
+    pub const MODELS_PULL: &str = "models.pull";
     /// Every method, in the order above.
-    pub const ALL: [&str; 14] = [
+    pub const ALL: [&str; 15] = [
         SESSIONS_CREATE,
         SESSIONS_LIST,
         SESSIONS_STOP,
@@ -83,6 +87,7 @@ pub mod method {
         MODELS_LIST,
         MODELS_INSPECT,
         MODELS_REMOVE,
+        MODELS_PULL,
     ];
 }
 
@@ -628,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn the_method_list_is_the_fourteen_names() {
+    fn the_method_list_is_the_fifteen_names() {
         assert_eq!(
             method::ALL,
             [
@@ -646,6 +651,7 @@ mod tests {
                 "models.list",
                 "models.inspect",
                 "models.remove",
+                "models.pull",
             ]
         );
     }

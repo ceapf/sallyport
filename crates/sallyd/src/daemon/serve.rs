@@ -510,6 +510,7 @@ async fn serve(
         secrets: Arc::new(dirs.paths.secrets_file()),
         crash: crash.clone(),
         library,
+        puller: Arc::new(crate::hf::hub::SystemHub::system()),
     }))
     .listen(bind_control(lock)?, ids.uid, crash.clone());
     log.info(LOG, "serving", &[("socket", CONTROL_SOCK)]);

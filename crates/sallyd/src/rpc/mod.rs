@@ -7,6 +7,7 @@ pub mod control;
 pub mod control_line;
 pub mod control_methods;
 pub mod control_models;
+pub mod control_pull;
 pub(crate) mod control_wire;
 pub mod drive;
 pub(crate) mod frame;

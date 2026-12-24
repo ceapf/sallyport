@@ -306,6 +306,11 @@ async fn rt_mdl_11_denied_addresses_are_never_dialled() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), "hf_address_denied");
+    // The text says it was the tables, and which failure.
+    assert!(
+        matches!(&err, PullError::HostTables(why) if err.to_string().ends_with(&why.to_string())),
+        "{err}"
+    );
     assert_eq!(
         near.lookups().len(),
         lookups,

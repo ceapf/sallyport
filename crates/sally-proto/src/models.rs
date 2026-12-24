@@ -21,7 +21,17 @@ pub struct ImportParams {
     pub sha256: Option<String>,
 }
 
-/// One model of the library, as `models.list` and `models.import` answer it.
+/// `models.pull` params: one file of one Hugging Face repository, at its default branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullParams {
+    /// The repository, `namespace/name`.
+    pub repo: String,
+    /// The file's exact path in it.
+    pub file: String,
+}
+
+/// One model of the library, as `models.list`, `models.import` and `models.pull` answer it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
@@ -86,5 +96,14 @@ mod tests {
         assert!(serde_json::from_str::<DigestParams>(r#"{"digest":"a","path":"/m"}"#).is_err());
         let d: DigestParams = serde_json::from_str(r#"{"digest":"ab"}"#).unwrap();
         assert_eq!(d.digest, "ab");
+        let l: PullParams = serde_json::from_str(r#"{"repo":"o/m","file":"m.gguf"}"#).unwrap();
+        assert_eq!((l.repo.as_str(), l.file.as_str()), ("o/m", "m.gguf"));
+        for more in [
+            r#"{"repo":"o/m"}"#,
+            r#"{"file":"m.gguf"}"#,
+            r#"{"repo":"o/m","file":"m.gguf","revision":"main"}"#,
+        ] {
+            assert!(serde_json::from_str::<PullParams>(more).is_err(), "{more}");
+        }
     }
 }

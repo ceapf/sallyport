@@ -58,6 +58,8 @@ fn cx() -> Cx {
             sally_core::library::Library::open(&x.f.root.join("home/.local/share/sallyport"), 0)
                 .unwrap(),
         )),
+        // No test here pulls: nothing is looked up before a pull.
+        puller: Arc::new(sallyd::hf::hub::SystemHub::system()),
     }));
     Cx {
         x,

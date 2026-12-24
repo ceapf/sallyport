@@ -59,6 +59,34 @@ fn import_sends_the_absolute_path_and_prints_the_model() {
     assert_eq!(req[0]["params"]["sha256"], json!(digest()));
 }
 
+/// A pull says that it may take minutes and how to stop it before it is asked for, sends exactly
+/// the repository and the file, and prints the model; a refusal prints its reason after the note.
+#[test]
+fn pull_says_what_to_expect_then_sends_the_two_names() {
+    let note = format!("{PULL_NOTE}\n");
+    for word in ["minutes", "Ctrl-C", "goes on from there"] {
+        assert!(note.contains(word), "{note}");
+    }
+    let mut fake = daemon("m-pull", vec![Ok(model("m.gguf"))]);
+    let (code, out, err) = run(&fake, |c, o| pull(c, "org/m", "q/m.gguf", o));
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(err, note);
+    assert!(out.starts_with(&digest()), "{out}");
+    let req = fake.requests();
+    assert_eq!(req[0]["method"], json!("models.pull"));
+    let want = json!({"repo": "org/m", "file": "q/m.gguf"});
+    assert_eq!(req[0]["params"], want);
+
+    let refused = json!({"code": -32000, "message": "refused",
+                         "data": {"reason": "pull-busy", "detail": "another pull is running"}});
+    let fake = daemon("m-pull-no", vec![Err(refused)]);
+    let (code, out, err) = run(&fake, |c, o| pull(c, "org/m", "m.gguf", o));
+    assert_eq!(code, EXIT_REFUSED);
+    assert!(out.is_empty());
+    let why = "sally: refused: pull-busy: another pull is running\n";
+    assert_eq!(err, format!("{note}{why}"));
+}
+
 /// List prints one line per model; a name that fails the clean-check is shown escaped and makes
 /// the exit refused.
 #[test]

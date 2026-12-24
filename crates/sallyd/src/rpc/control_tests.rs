@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
+use sally_core::hf::names::{RepoId, RepoPath};
 use sally_core::manifest::{FetchWrites, ShellPolicy, Validated};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, DuplexStream, ReadHalf, WriteHalf, split};
 
@@ -13,6 +14,8 @@ use crate::approvals::action::{Action, Bound};
 use crate::approvals::policy::Policy;
 use crate::approvals::render::{ACTION_CHARS, FULL_WIRE_BYTES, NOTE_CHARS, Prompt};
 use crate::approvals::{Approver, Desk, Gate, Limits};
+use crate::hf::SharedLibrary;
+use crate::hf::hub::{PullGate, Pulling};
 use crate::llm::scripted::Script;
 use crate::rpc::control_methods::{
     DETAIL_CHARS, ID_CHARS, MAX_ERROR_LINES, REPLY_BYTES, error_lines, fit, refusal_entry,
@@ -225,10 +228,31 @@ fn store_of(root: &Path, names: &BTreeSet<String>) -> PathBuf {
 }
 
 fn fx_with(tag: &str, catalog: BTreeSet<String>) -> Fx {
+    fx_of(tag, catalog, |_| 0, Arc::new(NoHub))
+}
+
+/// The Hub of a fixture whose test pulls nothing.
+struct NoHub;
+
+impl Puller for NoHub {
+    fn pull(&self, _: SharedLibrary, _: RepoId, _: RepoPath, _: PullGate) -> Pulling {
+        panic!("this fixture has no Hub");
+    }
+}
+
+/// A fixture whose library keeps `reserve(state directory)` bytes free and whose pulls go to
+/// `puller`.
+fn fx_of(
+    tag: &str,
+    catalog: BTreeSet<String>,
+    reserve: impl FnOnce(&Path) -> u64,
+    puller: Arc<dyn Puller>,
+) -> Fx {
     let scratch = Scratch::new(tag);
     let secrets = store_of(&scratch.0, &catalog);
     let sessions_dir = crate::sandbox::open_sessions(&scratch.0.join("state")).unwrap();
-    let library = sally_core::library::Library::open(&scratch.0.join("state"), 0).unwrap();
+    let state = scratch.0.join("state");
+    let library = sally_core::library::Library::open(&state, reserve(&state)).unwrap();
     let (sink, record) = recorder("");
     let fake = Arc::new(Fake::default());
     let hub = Arc::new(Hub::default());
@@ -241,6 +265,7 @@ fn fx_with(tag: &str, catalog: BTreeSet<String>) -> Fx {
         secrets: Arc::new(secrets),
         crash: crate::daemon::crash::CrashReporter::channel().0,
         library: Arc::new(std::sync::Mutex::new(library)),
+        puller,
     }));
     Fx {
         control,
@@ -424,10 +449,10 @@ async fn exchange(lines: &[&[u8]]) -> (Vec<Value>, Vec<Row>) {
     (replies, f.rows())
 }
 
-/// Exactly these fourteen, in this order, and the CLI's names are the
+/// Exactly these fifteen, in this order, and the CLI's names are the
 /// same ones.
 #[test]
-fn the_control_table_is_exactly_the_fourteen_methods() {
+fn the_control_table_is_exactly_the_fifteen_methods() {
     assert_eq!(
         CONTROL_METHODS,
         [
@@ -445,6 +470,7 @@ fn the_control_table_is_exactly_the_fourteen_methods() {
             "models.list",
             "models.inspect",
             "models.remove",
+            "models.pull",
         ]
     );
     assert_eq!(CONTROL_METHODS, sally_proto::method::ALL);
@@ -476,6 +502,7 @@ fn every_method_parses_names_itself_and_only_reads_are_rated() {
         json!({}),
         json!({ "digest": digest }),
         json!({ "digest": digest }),
+        json!({"repo": "org/m", "file": "m.gguf"}),
     ];
     assert_eq!(params.len(), CONTROL_METHODS.len());
     let mut rated = Vec::new();
@@ -1804,3 +1831,6 @@ mod line_mode;
 
 #[path = "control_models_tests.rs"]
 mod models;
+
+#[path = "control_pull_tests.rs"]
+mod pull;

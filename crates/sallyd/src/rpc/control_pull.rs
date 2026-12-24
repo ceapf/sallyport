@@ -1,0 +1,276 @@
+//! `models.pull`: one file of one Hugging Face repository into the library, in one call that
+//! answers when the pull ends. One pull at a time, daemon-wide; a second is refused
+//! [`PULL_BUSY`]. TODO(#467): pulls that outlive their connection, and progress.
+//!
+//! The pull runs in a task of its own (SI-4, in this order): `model.pull` with the repository
+//! and the file, then the first lookup, then, before the blob is linked and the row inserted,
+//! `model.import`. An entry that cannot be written goes no further: no reply, the connection
+//! closes. Every refusal is a `model.refuse` with its reason, the repository and the file.
+//!
+//! The pull ends when its connection does, or when `sallyd` stops: its connections close, the
+//! partial stays for a resume, and its task writes `model.refuse` with reason [`STOPPED`]. The
+//! one exception is a pull whose gate was asked first ([`Turn`]): what follows is short and
+//! cannot be cut, so the pull runs to its end and no `model.refuse` follows a row.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sally_core::audit::Actor;
+use sally_core::hf::HfError;
+use sally_core::hf::names::{RepoId, RepoPath};
+use sally_core::library::{Entry, LibraryError};
+use sally_core::model::hash::Digest;
+use sally_core::text::escape_capped;
+use sally_proto::{ErrorData, PullParams, method};
+use serde_json::{Map, Value, json};
+use tokio::io::AsyncBufRead;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
+
+use super::control::{Control, closed};
+use super::control_methods::{DETAIL_CHARS, Done, SessionSet, refusal, value};
+use super::control_models::{IMPORT_EVENT, REFUSE_EVENT, change_args, model, named_by};
+use super::listen::until_true;
+use super::record::Recorder;
+use crate::approvals::Client;
+use crate::approvals::queue::who;
+use crate::hf::hub::{PullGate, Puller};
+use crate::hf::{PullError, SharedLibrary};
+
+/// The audit event of a pull, written before its first lookup or connection.
+pub const PULL_EVENT: &str = "model.pull";
+/// The reason of a pull asked for while another runs.
+pub const PULL_BUSY: &str = "pull-busy";
+/// The reason of a pull whose connection closed, or whose `sallyd` stopped, before its end.
+pub const STOPPED: &str = "stopped";
+/// The crash reporter's name for a pull's task.
+const TASK: &str = "pull";
+
+/// `models.pull`, admitted: the repository and the file as they were asked for. Whether they
+/// name anything is decided by the call, so that a refused name is a `model.refuse`.
+#[derive(Debug)]
+pub struct PullCall {
+    repo: String,
+    file: String,
+}
+
+impl PullCall {
+    /// The call for `p`.
+    #[must_use]
+    pub fn admit(p: PullParams) -> Self {
+        Self {
+            repo: p.repo,
+            file: p.file,
+        }
+    }
+
+    /// The two names as every entry of this pull carries them, escaped and capped.
+    pub(crate) fn request_args(&self, m: &mut Map<String, Value>) {
+        let shown = |s: &str| Value::from(escape_capped(s.as_bytes(), DETAIL_CHARS));
+        m.insert("repository".into(), shown(&self.repo));
+        m.insert("file".into(), shown(&self.file));
+    }
+
+    /// The names, each checked.
+    fn names(&self) -> Result<(RepoId, RepoPath), HfError> {
+        Ok((RepoId::parse(&self.repo)?, RepoPath::parse(&self.file)?))
+    }
+}
+
+/// Which came first, the promote's gate or the pull's stop. Only the first of them acts.
+#[derive(Debug, Default)]
+struct Turn(AtomicBool);
+
+impl Turn {
+    /// Whether this caller is the first.
+    fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// Why a pull was refused, as its entry and its client are told.
+struct Refused {
+    reason: &'static str,
+    digest: Option<Digest>,
+    detail: String,
+}
+
+impl Refused {
+    /// A refusal of this method's own.
+    fn plain(reason: &'static str, detail: &str) -> Self {
+        Self {
+            reason,
+            digest: None,
+            detail: detail.to_owned(),
+        }
+    }
+}
+
+impl From<PullError> for Refused {
+    fn from(e: PullError) -> Self {
+        Self {
+            reason: e.code(),
+            digest: match &e {
+                PullError::Library(l) => named_by(l).cloned(),
+                _ => None,
+            },
+            detail: escape_capped(e.to_string().as_bytes(), DETAIL_CHARS),
+        }
+    }
+}
+
+/// One pull and what its entries say.
+struct Pull {
+    rec: Recorder,
+    client: Client,
+    /// The repository and the file, as [`PullCall::request_args`] shows them.
+    asked: Map<String, Value>,
+}
+
+impl Pull {
+    /// `args` with the repository, the file and the client.
+    fn args(&self, mut args: Map<String, Value>) -> Value {
+        args.extend(self.asked.clone());
+        args.insert("client".into(), who(self.client));
+        Value::Object(args)
+    }
+
+    /// Writes `model.pull`; whether it was written.
+    async fn begun(&self) -> bool {
+        let entry = self
+            .rec
+            .entry(Actor::User, PULL_EVENT, None)
+            .args(self.args(Map::new()));
+        self.rec.append(entry).await
+    }
+
+    /// Writes `model.refuse`; the client's refusal, or the close when it was not written.
+    async fn refuse(&self, r: Refused) -> Done {
+        let mut args = Map::new();
+        args.insert("method".into(), Value::from(method::MODELS_PULL));
+        args.insert("reason".into(), Value::from(r.reason));
+        args.insert(
+            "digest".into(),
+            json!(r.digest.as_ref().map(Digest::as_hex)),
+        );
+        let entry = self
+            .rec
+            .entry(Actor::Sallyd, REFUSE_EVENT, Some("refuse"))
+            .args(self.args(args));
+        if self.rec.append(entry).await {
+            let data: ErrorData = refusal(r.reason, Some(r.detail), Vec::new());
+            Done::Refused(data)
+        } else {
+            Done::Close
+        }
+    }
+
+    /// The library's gate: refused once the stop came first, else `model.import`, written from
+    /// the library's blocking thread.
+    fn gate(&self, turn: Arc<Turn>) -> PullGate {
+        let rec = self.rec.clone();
+        let rt = tokio::runtime::Handle::current();
+        let (asked, client) = (self.asked.clone(), self.client);
+        Box::new(move |e: &Entry| {
+            if !turn.take() {
+                return false;
+            }
+            let mut args = change_args(e, client);
+            if let Some(m) = args.as_object_mut() {
+                m.extend(asked);
+            }
+            rt.block_on(rec.append(rec.entry(Actor::User, IMPORT_EVENT, None).args(args)))
+        })
+    }
+
+    /// The pull from its first entry to its last. `stop` resolves when it must end, its sender
+    /// gone included.
+    async fn run(
+        self,
+        puller: Arc<dyn Puller>,
+        library: SharedLibrary,
+        (repo, file): (RepoId, RepoPath),
+        stop: oneshot::Receiver<()>,
+    ) -> Done {
+        if !self.begun().await {
+            return Done::Close;
+        }
+        let turn = Arc::new(Turn::default());
+        let mut pulling = puller.pull(library, repo, file, self.gate(Arc::clone(&turn)));
+        let ended = tokio::select! {
+            // The stop first: a pull stopped already connects nothing.
+            biased;
+            _ = stop => if turn.take() { None } else { Some(pulling.as_mut().await) },
+            r = &mut pulling => Some(r),
+        };
+        // Its connections are closed before an entry says that it ended.
+        drop(pulling);
+        match ended {
+            Some(Ok(entry)) => Done::Ok(value(&model(&entry))),
+            Some(Err(PullError::Library(LibraryError::NotRecorded(_)))) => Done::Close,
+            Some(Err(e)) => self.refuse(e.into()).await,
+            None => {
+                let why = "the pull was stopped; the same call goes on from what was stored";
+                self.refuse(Refused::plain(STOPPED, why)).await
+            }
+        }
+    }
+}
+
+impl<S: SessionSet> Control<S> {
+    /// `models.pull`. `reader` is the connection's, only watched for its end: that, or
+    /// `sallyd`'s stop, ends the pull, and the pull's last entry is awaited before this closes.
+    /// Dropped, it ends the pull too, unawaited.
+    pub(crate) async fn models_pull<R: AsyncBufRead + Unpin>(
+        &self,
+        call: PullCall,
+        client: Client,
+        reader: &mut R,
+    ) -> Done {
+        let mut asked = Map::new();
+        call.request_args(&mut asked);
+        let pull = Pull {
+            rec: self.p.record.clone(),
+            client,
+            asked,
+        };
+        let names = match call.names() {
+            Ok(names) => names,
+            Err(e) => return pull.refuse(PullError::from(e).into()).await,
+        };
+        let Ok(place) = Arc::clone(&self.pulls).try_acquire_owned() else {
+            let why = "another pull is running; one runs at a time";
+            return pull.refuse(Refused::plain(PULL_BUSY, why)).await;
+        };
+        let (stop, stopping) = oneshot::channel();
+        let mut ended = self.spawn_pull(pull, names, place, stopping);
+        tokio::select! {
+            biased;
+            // A task that panicked answers nothing (its crash is reported).
+            done = &mut ended => return done.unwrap_or(Done::Close),
+            () = closed(reader) => {}
+            () = until_true(self.stop.subscribe()) => {}
+        }
+        drop(stop);
+        let _ = ended.await;
+        Done::Close
+    }
+
+    /// Runs `pull` in its own task, which holds `place` until its last entry is written.
+    fn spawn_pull(
+        &self,
+        pull: Pull,
+        names: (RepoId, RepoPath),
+        place: OwnedSemaphorePermit,
+        stop: oneshot::Receiver<()>,
+    ) -> oneshot::Receiver<Done> {
+        let (tell, ended) = oneshot::channel();
+        let (puller, library) = (Arc::clone(&self.p.puller), Arc::clone(&self.p.library));
+        self.p.crash.spawn(TASK, async move {
+            let done = pull.run(puller, library, names, stop).await;
+            // Before the answer: a client told that its pull ended may ask for the next.
+            drop(place);
+            let _ = tell.send(done);
+        });
+        ended
+    }
+}
