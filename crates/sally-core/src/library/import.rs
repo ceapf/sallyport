@@ -19,8 +19,9 @@
 //!    against this import's size; otherwise the import is refused and the blob left as found.
 //! 7. The row, then the quarantine directory removed.
 //!
-//! Any refusal removes the quarantine directory and leaves no blob and no row. The source is
-//! only ever read.
+//! Any refusal removes the quarantine directory and leaves no blob and no row. The row is the
+//! point of no return: once it is written the import stands and answers the entry inserted. The
+//! source is only ever read.
 #![deny(clippy::indexing_slicing)]
 
 use std::fs::File;
@@ -32,7 +33,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::quarantine::{BLOB, Quarantine};
-use super::{Entry, Library, LibraryError, SourceName, blob};
+use super::{Entry, Gate, Library, LibraryError, SourceName, blob};
 use crate::model::detect::{self, Candidate, DetectError, Format};
 use crate::model::gguf;
 use crate::model::hash::{Digest, Hasher};
@@ -49,6 +50,7 @@ pub(super) fn run(
     lib: &mut Library,
     source: &Path,
     expected: Option<&Digest>,
+    gate: impl Gate,
 ) -> Result<Entry, LibraryError> {
     let file_name = source.file_name().ok_or(DetectError::FormatNotAllowed)?;
     let candidate = detect::by_name(file_name)?;
@@ -83,7 +85,11 @@ pub(super) fn run(
         source_name,
         imported_at: jiff::Timestamp::now(),
     };
-    let stored = store(lib, &copy, quarantine.dir(), BLOB, entry)?;
+    let digest = entry.digest.clone();
+    let stored = store(lib, &copy, quarantine.dir(), BLOB, entry, gate).map_err(|e| match e {
+        LibraryError::NotRecorded(_) => e,
+        e => LibraryError::NotStored(digest, Box::new(e)),
+    })?;
     drop(quarantine);
     Ok(stored)
 }
@@ -102,7 +108,23 @@ pub(super) fn store(
     dir: &OwnedFd,
     name: &str,
     entry: Entry,
+    gate: impl Gate,
 ) -> Result<Entry, LibraryError> {
+    // A digest listed already is answered by the row found here, read before anything changes,
+    // so no read-back after the insert can turn a listed model into a refusal.
+    let listed = lib.index.get(&entry.digest)?;
+    // Listed with its blob in place: nothing would change, so nothing is recorded and the gate
+    // is not asked (as a pull of a stored digest asks none). A listed digest whose blob is
+    // missing or fails its checks goes on: restoring a missing blob is a change.
+    if let Some(stored) = &listed
+        && blob::open_checked(&lib.dirs.blobs, stored).is_ok()
+    {
+        return Ok(stored.clone());
+    }
+    // The caller records the change first (SI-4): nothing below is visible until it has.
+    if !gate(&entry) {
+        return Err(LibraryError::NotRecorded(entry.digest));
+    }
     rustix::fs::fchmod(file, Mode::from_raw_mode(BLOB_MODE))
         .map_err(|e| LibraryError::io("make the file read-only", e))?;
     file.sync_all()
@@ -117,15 +139,29 @@ pub(super) fn store(
     } else {
         drop(blob::open_checked(&lib.dirs.blobs, &entry)?);
     }
-    if let Err(e) = lib.index.insert(&entry) {
-        if created {
-            let _ = rustix::fs::unlinkat(&lib.dirs.blobs, entry.digest.as_hex(), AtFlags::empty());
+    let inserted = match lib.index.insert(&entry) {
+        Ok(inserted) => inserted,
+        Err(e) => {
+            if created {
+                let _ =
+                    rustix::fs::unlinkat(&lib.dirs.blobs, entry.digest.as_hex(), AtFlags::empty());
+            }
+            return Err(e);
         }
-        return Err(e);
+    };
+    // The row is the point of no return: once written, the model stands and the answer is what
+    // was inserted, never a read-back that can fail on its own (a refusal for a model the
+    // library lists). A digest listed before answers the row found before the insert. Only a
+    // row another writer inserted in between is read back (sallyd holds one library behind one
+    // lock, so only a second process could). That arm is defensive: no test reaches it, as no
+    // test runs a second writer between the read and the insert.
+    match (inserted, listed) {
+        (Some(stored), _) | (None, Some(stored)) => Ok(stored),
+        (None, None) => lib
+            .index
+            .get(&entry.digest)?
+            .ok_or(LibraryError::IndexCorrupt),
     }
-    lib.index
-        .get(&entry.digest)?
-        .ok_or(LibraryError::IndexCorrupt)
 }
 
 /// Whether a file of `size` bytes fits in `available` bytes while leaving `reserve` free. An

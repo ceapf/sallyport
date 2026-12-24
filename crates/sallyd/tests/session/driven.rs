@@ -226,6 +226,9 @@ async fn drive_over_control(r: &Rx, id: &str) -> Value {
         // No store file: an empty store (these manifests grant no secret).
         secrets: Arc::new(r.x.f.root.join("no-secrets/secrets.toml")),
         crash: sallyd::daemon::crash::CrashReporter::channel().0,
+        library: Arc::new(std::sync::Mutex::new(
+            sally_core::library::Library::open(&state, 0).unwrap(),
+        )),
     }));
     let (client, server) = tokio::io::duplex(1 << 20);
     let peer = sallyd::rpc::listen::Peer { uid: 1000, pid: 7 };

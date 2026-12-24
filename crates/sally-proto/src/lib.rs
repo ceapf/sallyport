@@ -12,6 +12,10 @@
 
 use serde::{Deserialize, Serialize};
 
+mod models;
+
+pub use models::{DigestParams, ImportParams, Inspection, Model, ModelTemplate, Models};
+
 /// Largest frame either side of `control.sock` reads (ARCHITECTURE §4: 1 MiB). `sallyd` refuses
 /// a longer request; a client treats a longer reply or notification as fatal.
 pub const MAX_FRAME: usize = 1024 * 1024;
@@ -55,8 +59,16 @@ pub mod method {
     pub const APPROVALS_DECIDE: &str = "approvals.decide";
     /// Attach this connection as an approver.
     pub const APPROVALS_WATCH: &str = "approvals.watch";
+    /// Import a model file from a host path into the library.
+    pub const MODELS_IMPORT: &str = "models.import";
+    /// Every model in the library.
+    pub const MODELS_LIST: &str = "models.list";
+    /// One model, with its chat templates.
+    pub const MODELS_INSPECT: &str = "models.inspect";
+    /// Remove one model from the library.
+    pub const MODELS_REMOVE: &str = "models.remove";
     /// Every method, in the order above.
-    pub const ALL: [&str; 10] = [
+    pub const ALL: [&str; 14] = [
         SESSIONS_CREATE,
         SESSIONS_LIST,
         SESSIONS_STOP,
@@ -67,6 +79,10 @@ pub mod method {
         APPROVALS_LIST,
         APPROVALS_DECIDE,
         APPROVALS_WATCH,
+        MODELS_IMPORT,
+        MODELS_LIST,
+        MODELS_INSPECT,
+        MODELS_REMOVE,
     ];
 }
 
@@ -595,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn the_method_list_is_the_ten_names() {
+    fn the_method_list_is_the_fourteen_names() {
         assert_eq!(
             method::ALL,
             [
@@ -609,6 +625,10 @@ mod tests {
                 "approvals.list",
                 "approvals.decide",
                 "approvals.watch",
+                "models.import",
+                "models.list",
+                "models.inspect",
+                "models.remove",
             ]
         );
     }

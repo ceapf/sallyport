@@ -54,6 +54,10 @@ fn cx() -> Cx {
         // The store the fixture's egress reads its values from (`common::egress::canary_store`).
         secrets: Arc::new(x.f.root.join("egress-secrets/secrets.toml")),
         crash: sallyd::daemon::crash::CrashReporter::channel().0,
+        library: Arc::new(std::sync::Mutex::new(
+            sally_core::library::Library::open(&x.f.root.join("home/.local/share/sallyport"), 0)
+                .unwrap(),
+        )),
     }));
     Cx {
         x,

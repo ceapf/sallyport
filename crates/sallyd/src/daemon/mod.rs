@@ -5,6 +5,7 @@ pub mod bundled;
 pub mod crash;
 pub mod helper;
 pub mod install;
+pub(crate) mod library;
 pub mod process;
 pub mod serve;
 pub mod stale;

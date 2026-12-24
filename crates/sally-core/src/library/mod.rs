@@ -32,9 +32,10 @@
 //! most a blob without a row, which nothing lists or resolves.
 //!
 //! Neither inspect nor an import that finds its blob already stored hashes the blob again: a
-//! blob rewritten in place at the same size by the owner's own uid is not detected here. The
-//! content control is the SHA-256 checked again by whatever hands a blob to an engine (SI-6;
-//! that caller does not exist yet, see `blob_ok`).
+//! blob rewritten in place at the same size by the owner's own uid is not detected there. The
+//! content control is [`Library::hand_off`], the one door from the library to an engine: on one
+//! descriptor it checks the link count, the SHA-256 of every byte and the header again, at
+//! every load (SI-6).
 //!
 //! Every open beneath the library goes through [`crate::fd::openat2`] from a pinned directory
 //! descriptor with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`; the index is
@@ -42,26 +43,33 @@
 //!
 //! The API is synchronous: async callers use `spawn_blocking`.
 
-// TODO(#209): the models.* RPC methods and the model.import / model.remove / model.refuse audit
-// entries land with the first sallyd caller, with the audit-before-effect ordering tested there.
-// TODO(#210): library:// name resolution, and refusing to remove a model in use.
+// TODO(#209): a pull has no control method, so no code appends its model.pull entry.
+// TODO(#210): library:// name resolution.
 
 mod blob;
 mod dirs;
 mod download;
 mod error;
+mod handoff;
 mod import;
 mod index;
 mod name;
 mod quarantine;
+mod sweep;
+mod templates;
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Weak;
 
 use rustix::fs::{AtFlags, ResolveFlags};
 
 pub use download::{Download, Verified};
 pub use error::LibraryError;
+pub use handoff::{HandOff, PendingHandOff};
 pub use name::SourceName;
+pub use sweep::{Leftover, Swept};
+pub use templates::Template;
 
 use crate::model::detect::Format;
 use crate::model::gguf::{self, GgufHeader};
@@ -71,6 +79,18 @@ use crate::model::hash::Digest;
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_MAGICLINKS);
+
+/// Asked once before a change to the library becomes visible, with the entry it is about to
+/// store (before the blob is linked and the row inserted) or remove (before the row is
+/// deleted). `false` refuses the change: nothing is changed and the call answers
+/// [`LibraryError::NotRecorded`]. sallyd's gate appends the change's audit entry, so a change is
+/// recorded before it is visible and a failed append changes nothing (SI-4). Every library
+/// change takes one; there is no ungated form. An import or promote of a digest already listed,
+/// its blob in place, changes nothing and does not ask it. A closure passed as a gate names its
+/// argument's type (`|e: &Entry| ...`) so the compiler can take it for one.
+pub trait Gate: FnOnce(&Entry) -> bool {}
+
+impl<F: FnOnce(&Entry) -> bool> Gate for F {}
 
 /// One model in the library: one row of the index. Its `Debug` shows the source name escaped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +154,20 @@ impl Inspected {
     pub const fn header(&self) -> &GgufHeader {
         &self.header
     }
+
+    /// Every chat template of the model, the named ones included, in key order, each with the
+    /// SHA-256 of its text.
+    #[must_use]
+    pub fn templates(&self) -> Vec<Template<'_>> {
+        templates::of(&self.header)
+    }
+
+    /// One digest over every chat template, keys and texts (see [`Inspected::templates`]): a
+    /// file with one more named template does not have the digest of the file without it.
+    #[must_use]
+    pub fn templates_digest(&self) -> Digest {
+        templates::digest(&self.templates())
+    }
 }
 
 /// The model library under one data directory.
@@ -149,6 +183,12 @@ pub struct Library {
     next_quarantine: u32,
     /// Bytes an import must leave free on the library's filesystem.
     reserve: u64,
+    /// `library/blobs/sha256`, for the path a hand-off names (the bind's source).
+    blobs_path: PathBuf,
+    /// The loan of each model with a hand-off begun: every [`PendingHandOff`] and [`HandOff`]
+    /// holds it, so a live one means the model is in use. Dead entries are dropped at the next
+    /// begin.
+    loans: BTreeMap<Digest, Weak<()>>,
 }
 
 impl Library {
@@ -167,7 +207,6 @@ impl Library {
     /// [`LibraryError::UnknownIndexVersion`] for an index of another schema,
     /// [`LibraryError::IndexCorrupt`] for an index holding anything but this library's table,
     /// [`LibraryError::Io`] and [`LibraryError::Index`] otherwise.
-    // TODO(#209): sallyd passes the state filesystem's free-space floor as `reserve`.
     pub fn open(data_dir: &Path, reserve: u64) -> Result<Self, LibraryError> {
         let (dirs, lib_path) = dirs::open(data_dir)?;
         let index = index::Index::open(&dirs.lib, &lib_path)?;
@@ -176,27 +215,80 @@ impl Library {
             index,
             next_quarantine: 0,
             reserve,
+            blobs_path: lib_path.join("blobs").join("sha256"),
+            loans: BTreeMap::new(),
         })
+    }
+
+    /// Begins handing the model `digest` to an engine, the one door from the library to a load
+    /// (SI-6): its row, and its blob opened once beneath `blobs/`, never following a link. The
+    /// model is in use from here on: [`Library::remove`] refuses it while the returned
+    /// [`PendingHandOff`], or the [`HandOff`] its [`PendingHandOff::check`] makes, lives. The
+    /// check hashes the whole file and needs no library, so a caller sharing the library behind
+    /// a lock releases the lock before it. Every load runs both again; nothing is cached.
+    ///
+    /// Loans live in this `Library` value: the in-use refusal holds for hand-offs of the same
+    /// value (sallyd opens one per daemon), not across processes or restarts.
+    ///
+    /// # Errors
+    /// [`LibraryError::NotFound`] for a digest with no row; [`LibraryError::BlobMismatch`] for a
+    /// blob that is missing, reached through a link at its name, or not readable; or an I/O or
+    /// index error.
+    // TODO(#209): a refused hand-off writes no entry here; whoever starts an engine with it
+    // records a model.refuse that names the check.
+    pub fn begin_hand_off(&mut self, digest: &Digest) -> Result<PendingHandOff, LibraryError> {
+        handoff::begin(self, digest)
+    }
+
+    /// [`Library::begin_hand_off`] then [`PendingHandOff::check`] with `templates` (the chat
+    /// templates' digest the caller showed the user, if it gives one), holding `self` throughout.
+    ///
+    /// # Errors
+    /// As [`Library::begin_hand_off`], then as [`PendingHandOff::check`].
+    pub fn hand_off(
+        &mut self,
+        digest: &Digest,
+        templates: Option<&Digest>,
+    ) -> Result<HandOff, LibraryError> {
+        self.begin_hand_off(digest)?.check(templates)
+    }
+
+    /// Whether a hand-off of `digest`, begun or checked, is alive.
+    fn in_use(&self, digest: &Digest) -> bool {
+        self.loans
+            .get(digest)
+            .is_some_and(|loan| loan.strong_count() > 0)
     }
 
     /// Imports the model file at `source`: the whole SI-6 chain on a private copy, then the copy
     /// is stored read-only under its SHA-256 and listed. Importing bytes already in the library
-    /// returns their existing row.
+    /// returns their existing row (without asking `gate` when their blob is in place).
     ///
     /// # Errors
     /// The first check that failed: [`LibraryError::Detect`] (name or magic),
     /// [`LibraryError::SourceNameNotAllowed`], [`LibraryError::SymlinkInImport`],
     /// [`LibraryError::NotRegularFile`], [`LibraryError::InsufficientDisk`],
-    /// [`LibraryError::SourceChanged`], [`LibraryError::Gguf`], [`LibraryError::HashMismatch`]
-    /// when `expected` is given and differs, [`LibraryError::BlobMismatch`] when a blob already
-    /// stored under the digest fails its checks, [`LibraryError::QuarantineBusy`], or an I/O or
-    /// index error. A refusal leaves no blob, no row and no quarantine directory.
+    /// [`LibraryError::QuarantineBusy`], [`LibraryError::SourceChanged`], [`LibraryError::Gguf`],
+    /// [`LibraryError::HashMismatch`] when `expected` is given and differs, or an I/O error. Only
+    /// the mismatch names the file's digest.
+    ///
+    /// Once every check has passed: [`LibraryError::NotRecorded`] when `gate` refuses, and for
+    /// anything else [`LibraryError::NotStored`], which names the digest and holds the reason: a
+    /// blob already stored under it that fails its checks ([`LibraryError::BlobMismatch`]), or an
+    /// I/O or index error. [`Library::promote`] answers those reasons as they are: its caller
+    /// knows the digest.
+    ///
+    /// A refusal leaves no blob, no row and no quarantine directory.
+    ///
+    /// `gate` is asked once, with the verified entry, before the blob is linked and the row
+    /// inserted (see [`Gate`]).
     pub fn import_file(
         &mut self,
         source: &Path,
         expected: Option<&Digest>,
+        gate: impl Gate,
     ) -> Result<Entry, LibraryError> {
-        import::run(self, source, expected)
+        import::run(self, source, expected, gate)
     }
 
     /// Begins (or resumes) the download of a file the publisher lists as `file_name`, `size`
@@ -222,17 +314,22 @@ impl Library {
 
     /// Promotes a verified download (see [`Download::verify`]) through the tail shared with
     /// import: read-only, synced, linked under its digest, the row; then the partial's name is
-    /// removed. Bytes already in the library return their existing row.
+    /// removed. Bytes already in the library return their existing row (without asking `gate`
+    /// when their blob is in place).
     ///
     /// # Errors
     /// [`LibraryError::BlobChanged`] when the partial's name no longer names the verified file
-    /// (the name is left as found); otherwise the partial is deleted and the error is
-    /// [`LibraryError::BlobMismatch`] for a blob already stored under the digest that fails its
-    /// checks, or an I/O or index error. No refusal writes a row, and a blob the tail created
-    /// is removed again; that removal is best effort, and a blob it leaves has no row, so
-    /// nothing lists or resolves it.
-    pub fn promote(&mut self, verified: Verified) -> Result<Entry, LibraryError> {
-        download::promote(self, verified)
+    /// (the name is left as found); [`LibraryError::NotRecorded`] when `gate` refuses (the
+    /// partial is kept as it was, for the next pull to verify again); otherwise the partial is
+    /// deleted and the error is [`LibraryError::BlobMismatch`] for a blob already stored under
+    /// the digest that fails its checks, or an I/O or index error. No refusal writes a row, and
+    /// a blob the tail created is removed again; that removal is best effort, and a blob it
+    /// leaves has no row, so nothing lists or resolves it.
+    ///
+    /// `gate` is asked once, with the verified entry, before the blob is linked and the row
+    /// inserted (see [`Gate`]).
+    pub fn promote(&mut self, verified: Verified, gate: impl Gate) -> Result<Entry, LibraryError> {
+        download::promote(self, verified, gate)
     }
 
     /// The row stored under `digest`, if any, with its blob checked as inspect checks it (a
@@ -278,22 +375,48 @@ impl Library {
         Ok(Inspected { entry, header })
     }
 
-    /// Removes a model: its row first, then its blob. A blob already gone is not an error.
+    /// The start sweep: removes the quarantine directories of processes that are gone, the
+    /// partials no download holds, and the blobs no row lists, each recorded through `record`
+    /// before it goes (see the module `sweep`'s rules). Run it before any import or pull; a
+    /// `false` from `record` stops the sweep and leaves that leftover and the rest as found.
     ///
     /// # Errors
-    /// [`LibraryError::NotFound`] for a digest with no row; an I/O error if the blob could not
-    /// be unlinked (the row is already gone, so the blob is an orphan nothing lists).
-    pub fn remove(&self, digest: &Digest) -> Result<(), LibraryError> {
+    /// An I/O or index error; what was removed before it stays removed.
+    pub fn sweep(&mut self, record: impl FnMut(&Leftover) -> bool) -> Result<Swept, LibraryError> {
+        sweep::run(self, record)
+    }
+
+    /// Removes a model: `gate` is asked with its row (see [`Gate`]), then the row goes, then the
+    /// blob. Returns the row removed.
+    ///
+    /// The row's delete is the point of no return: once it is gone the removal stands, and no
+    /// error follows it. The blob's unlink is best effort; a blob it leaves has no row, so
+    /// nothing lists or resolves it, and the start sweep removes it.
+    ///
+    /// # Errors
+    /// [`LibraryError::NotFound`] for a digest with no row; [`LibraryError::InUse`] while a
+    /// [`HandOff`] of it lives (`gate` is not asked; row and blob stay);
+    /// [`LibraryError::NotRecorded`] when `gate` refuses (row and blob stay); an index error
+    /// before the row is deleted.
+    pub fn remove(&self, digest: &Digest, gate: impl Gate) -> Result<Entry, LibraryError> {
+        let entry = self
+            .index
+            .get(digest)?
+            .ok_or_else(|| LibraryError::NotFound(digest.clone()))?;
+        if self.in_use(digest) {
+            return Err(LibraryError::InUse(entry.digest));
+        }
+        // The caller records the removal first (SI-4): nothing below is visible until it has.
+        if !gate(&entry) {
+            return Err(LibraryError::NotRecorded(entry.digest));
+        }
         if !self.index.delete(digest)? {
             return Err(LibraryError::NotFound(digest.clone()));
         }
-        match rustix::fs::unlinkat(&self.dirs.blobs, digest.as_hex(), AtFlags::empty()) {
-            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-            Err(e) => return Err(LibraryError::io("remove the blob", e)),
-        }
+        let _ = rustix::fs::unlinkat(&self.dirs.blobs, digest.as_hex(), AtFlags::empty());
         // The removal is already visible; a failed directory fsync only weakens durability.
         let _ = rustix::fs::fsync(&self.dirs.blobs);
-        Ok(())
+        Ok(entry)
     }
 }
 

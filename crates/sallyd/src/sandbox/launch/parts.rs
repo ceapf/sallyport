@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use super::DETAIL_STYLE;
 use crate::daemon::crash;
 use crate::sandbox::inside::Expect;
-use crate::sandbox::types::{Role, SessionId, VerifiedModel};
+use crate::sandbox::types::{ModelBind, Role, SessionId};
 
 /// Who a launch is for. A workspace or harness belongs to a session, whose id is the entry's
 /// session; an inference instance is not a session, so its id goes in the entry's args as
@@ -734,9 +734,9 @@ impl HostPin {
         })
     }
 
-    /// The model blob, bound at `guest`, with the identity it was pinned with at import.
+    /// The model blob, bound at `guest`, with the identity its hand-off pinned.
     #[must_use]
-    pub(crate) fn model(m: &VerifiedModel, guest: &str) -> Self {
+    pub(crate) fn model(m: &ModelBind, guest: &str) -> Self {
         let (dev, ino) = m.identity();
         Self {
             host: m.path().to_owned(),
@@ -1608,15 +1608,9 @@ mod tests {
     }
 
     #[test]
-    fn a_model_pin_keeps_the_identity_of_its_import() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let (dir, _gone) = scratch("model");
-        let digest = "b".repeat(64);
-        let blob = dir.join("sha256").join(&digest);
-        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
-        std::fs::write(&blob, b"GGUF").unwrap();
-        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o444)).unwrap();
-        let m = VerifiedModel::pin(&dir, &digest).unwrap();
+    fn a_model_pin_keeps_the_identity_of_its_hand_off() {
+        let lib = crate::hf::testkit::TmpLib::open("parts-model", 0);
+        let m = lib.handed("b").bind();
         let pin = HostPin::model(&m, "/models/model.gguf");
         let (dev, ino) = m.identity();
         assert_eq!(
@@ -1629,9 +1623,9 @@ mod tests {
         );
         pin.recheck().unwrap();
         // Written before the rename, so both inodes exist at once: never the same number.
-        let new = dir.join("new");
+        let new = m.path().with_file_name("new");
         std::fs::write(&new, b"GGUF").unwrap();
-        std::fs::rename(&new, &blob).unwrap();
+        std::fs::rename(&new, m.path()).unwrap();
         assert!(pin.recheck().is_err(), "a new file at the same path");
     }
 }

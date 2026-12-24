@@ -87,26 +87,26 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   summary,types,units,diag}.rs`, `secrets/{store,secret,names}.rs`,
   `audit/{entry,redact,verify,writer,declared,layout,tail,fit}.rs`, `fsutil.rs`, `fd.rs`, `text.rs`,
   `paths.rs`, `model/{mod,detect,fit,hash}.rs`, `model/gguf/{mod,error,read,types,meta,tensors,keys}.rs`,
-  `library/{mod,error,dirs,index,quarantine,import,blob,name,download}.rs`,
+  `library/{mod,error,dirs,index,quarantine,import,blob,name,download,templates,sweep,handoff}.rs`,
   `hf/{mod,error,names,list,plan,head}.rs`; sallyd
   `sandbox/{argv,check,types,profiles,overlap,scan,images,
   changes,cgroup,dirs,podman,binaries,disk,stage,budget,orphans,mount_probe,entries,storage,
   hermetic}.rs`,
   `sandbox/launch/{error,parts}.rs`,
   `sandbox/oci/{mod,config,facts,intent,linux,mounts,process,seccomp}.rs`,
-  `daemon/{mod,crash,startup,stale,install,bundled}.rs`,
+  `daemon/{mod,crash,startup,stale,install,bundled,library}.rs`,
   `oplog.rs`, `hf/{mod,error,conn,wire}.rs` (tests hermetic: a mock Hub behind the dialer seam),
   `session/{lookup,types,exit,secrets,accepted}.rs`, `egress/{addr,authority,head,policy,server,
   hostaddrs,tunnel,net,ca,roots,rewrite,intercept,intercept_parts,intercept_tls,intercept_report,
   meter,inject,redact,local,hello,splice}.rs` (net.rs tests stay hermetic: nothing leaves the machine),
-  `rpc/{agent,control,control_methods,control_line,control_wire,drive,attach,line,frame,json,listen,
-  mcp,message,rate,record}.rs`,
+  `rpc/{agent,control,control_methods,control_line,control_wire,control_models,drive,attach,line,
+  frame,json,listen,mcp,message,rate,record}.rs`,
   `llm/{body,head,io,reply,scripted,server}.rs`, `approvals/{action,glob,handler,hub,policy,queue,render}.rs`,
   `approvals/queue/{decide,fields,types}.rs`,
   `tools/{args,path,tag,fs,shell,procs,mod,dac,ops,fetch,fetch_url,fetch_client,pipe}.rs`; sally-shim
   `args.rs`, `end.rs`, `entry.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
-  `secrets.rs`, `local.rs`, `doctor.rs`, `usage.rs`, `drive.rs`, `run.rs`, `consent.rs` (clap definitions and
-  `main.rs` are out).
+  `secrets.rs`, `local.rs`, `doctor.rs`, `usage.rs`, `drive.rs`, `run.rs`, `consent.rs`, `models.rs` (clap
+  definitions and `main.rs` are out).
 
 A local mutation run (through the `make mutants*` targets, never bare `cargo mutants`) holds
 the per-user `disk-free` lock (shared); the disk-floor writer tests take it exclusively, so

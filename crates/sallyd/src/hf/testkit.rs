@@ -16,7 +16,11 @@ use sally_core::library::Library;
 use sally_core::model::hash::{Digest, Hasher};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
 
-use super::{HfClient, SharedLibrary};
+use sally_core::hf::list::FileList;
+use sally_core::hf::names::{RepoId, RepoPath};
+use sally_core::library::Entry;
+
+use super::{HfClient, PullError, SharedLibrary};
 use crate::egress::addr::{HostNets, Net};
 use crate::egress::hostaddrs::HostAddrsError;
 use crate::egress::roots::BundleFiles;
@@ -210,6 +214,20 @@ impl Hub {
     }
 }
 
+impl HfClient<Hub, Hub, Hub> {
+    /// [`HfClient::pull`] through a gate that lets the promote in, for tests about the pull
+    /// itself.
+    pub(super) async fn pull_allowed(
+        &self,
+        lib: &SharedLibrary,
+        repo: &RepoId,
+        list: &FileList,
+        path: &RepoPath,
+    ) -> Result<Entry, PullError> {
+        self.pull(lib, repo, list, path, |_: &Entry| true).await
+    }
+}
+
 impl Resolver for Hub {
     async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         self.lookups.lock().unwrap().push(host.to_owned());
@@ -399,14 +417,19 @@ pub(super) fn list_json(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 /// The SHA-256 of `bytes`.
-pub(super) fn sha(bytes: &[u8]) -> Digest {
+pub(crate) fn sha(bytes: &[u8]) -> Digest {
     let mut h = Hasher::default();
     h.update(bytes);
     h.finish()
 }
 
 /// A small valid GGUF v3 file: two string keys (the second is `tag`), one F32 tensor of 8.
-pub(super) fn gguf(tag: &str) -> Vec<u8> {
+pub(crate) fn gguf(tag: &str) -> Vec<u8> {
+    gguf_with(tag, &[])
+}
+
+/// [`gguf`] with the string keys `more` after its own.
+pub(crate) fn gguf_with(tag: &str, more: &[(String, String)]) -> Vec<u8> {
     fn s(out: &mut Vec<u8>, v: &[u8]) {
         out.extend_from_slice(&(v.len() as u64).to_le_bytes());
         out.extend_from_slice(v);
@@ -415,8 +438,10 @@ pub(super) fn gguf(tag: &str) -> Vec<u8> {
     let mut out = b"GGUF".to_vec();
     out.extend_from_slice(&3_u32.to_le_bytes());
     out.extend_from_slice(&1_u64.to_le_bytes());
-    out.extend_from_slice(&2_u64.to_le_bytes());
-    for (k, v) in [("general.architecture", "llama"), ("general.name", tag)] {
+    out.extend_from_slice(&(2 + more.len() as u64).to_le_bytes());
+    let own = [("general.architecture", "llama"), ("general.name", tag)];
+    let more = more.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    for (k, v) in own.into_iter().chain(more) {
         s(&mut out, k.as_bytes());
         out.extend_from_slice(&STRING.to_le_bytes());
         s(&mut out, v.as_bytes());
@@ -432,13 +457,13 @@ pub(super) fn gguf(tag: &str) -> Vec<u8> {
 }
 
 /// A private data directory with a library in it, removed on drop.
-pub(super) struct TmpLib {
+pub(crate) struct TmpLib {
     root: PathBuf,
-    pub(super) lib: SharedLibrary,
+    pub(crate) lib: SharedLibrary,
 }
 
 impl TmpLib {
-    pub(super) fn open(tag: &str, reserve: u64) -> Self {
+    pub(crate) fn open(tag: &str, reserve: u64) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
         let root = std::env::temp_dir().join(format!("sp-hf-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -471,6 +496,17 @@ impl TmpLib {
 
     pub(super) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Imports `gguf(tag)` and hands it off, as a load takes a model.
+    pub(crate) fn handed(&self, tag: &str) -> crate::sandbox::VerifiedModel {
+        let src = self.root.join(format!("{tag}.gguf"));
+        std::fs::write(&src, gguf(tag)).unwrap();
+        let mut lib = self.lib.lock().unwrap();
+        let entry = lib.import_file(&src, None, |_: &Entry| true).unwrap();
+        std::fs::remove_file(&src).unwrap();
+        let hand = lib.hand_off(entry.digest(), None).unwrap();
+        crate::sandbox::VerifiedModel::handed(hand)
     }
 }
 

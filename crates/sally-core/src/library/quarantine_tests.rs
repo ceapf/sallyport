@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::library::Library;
-use crate::library::testkit::{TmpRoot, gguf, names};
+use crate::library::testkit::{TmpRoot, allow, gguf, names};
 
 /// The name is the process id and the counter.
 #[test]
@@ -20,7 +20,7 @@ fn an_existing_name_is_skipped_and_kept() {
     std::fs::create_dir(&taken).unwrap();
     std::fs::write(taken.join("blob"), b"theirs").unwrap();
     let source = root.source("m.gguf", &gguf("skip"));
-    lib.import_file(&source, None).unwrap();
+    lib.import_file(&source, None, allow).unwrap();
     assert_eq!(std::fs::read(taken.join("blob")).unwrap(), b"theirs");
     assert_eq!(names(&root.quarantine()), [name(std::process::id(), 0)]);
 }
@@ -36,7 +36,7 @@ fn the_tries_are_bounded_at_64() {
             std::fs::create_dir(root.quarantine().join(name(std::process::id(), n))).unwrap();
         }
         let source = root.source("m.gguf", &gguf("busy"));
-        let got = lib.import_file(&source, None);
+        let got = lib.import_file(&source, None, allow);
         assert_eq!(got.is_ok(), ok, "{taken}: {got:?}");
         if !ok {
             assert_eq!(got.unwrap_err().code(), "quarantine_busy");
@@ -54,7 +54,7 @@ fn the_counter_moves_on_and_quarantine_empties() {
     let mut lib = Library::open(root.path(), 0).unwrap();
     for tag in ["a", "b", "c"] {
         let source = root.source(&format!("{tag}.gguf"), &gguf(tag));
-        lib.import_file(&source, None).unwrap();
+        lib.import_file(&source, None, allow).unwrap();
         assert!(names(&root.quarantine()).is_empty());
     }
     assert_eq!(lib.next_quarantine, 3);

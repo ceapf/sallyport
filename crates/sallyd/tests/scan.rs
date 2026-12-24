@@ -7,8 +7,8 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
 use sallyd::sandbox::{
-    ChangeKind, PinKind, ScanError, ScanLimits, SessionDirs, VerifiedModel, check_runtime_dir,
-    claims, scan_mounts, staged_indices,
+    ChangeKind, PinKind, ScanError, ScanLimits, SessionDirs, check_runtime_dir, claims,
+    scan_mounts, staged_indices,
 };
 
 mod common;
@@ -366,53 +366,22 @@ fn a_pre_existing_session_directory_with_loose_permissions_is_refused() {
 
 // ---- the model blob (#10) -------------------------------------------------------------------
 
+/// A model reaches a bind only through the library's hand-off (its refusals are the library's
+/// own tests): the bind names the blob under its digest in the library, with the identity of the
+/// file there, and the model's row and templates digest are the hand-off's.
 #[test]
-fn a_model_blob_is_pinned_only_when_named_by_hash_read_only_and_not_a_symlink() {
+fn a_model_bind_is_its_hand_offs_blob_and_identity() {
     let f = Fx::new();
-    let blobs = f.root.join("blobs");
-    std::fs::create_dir_all(blobs.join("sha256")).unwrap();
-    let blob = |hex: &str, perm: u32| {
-        let p = blobs.join("sha256").join(hex);
-        std::fs::write(&p, b"GGUF").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(perm)).unwrap();
-        p
-    };
-    let ok = blob(D0, 0o444);
-    let m = VerifiedModel::pin(&blobs, D0).unwrap();
-    let meta = std::fs::metadata(&ok).unwrap();
-    assert_eq!(m.identity(), (meta.dev(), meta.ino()));
-    assert_eq!(m.path(), ok);
-    blob(D1, 0o644);
-    assert!(VerifiedModel::pin(&blobs, D1).is_err(), "writable");
-    std::os::unix::fs::symlink(&ok, blobs.join("sha256").join(D2)).unwrap();
-    assert!(VerifiedModel::pin(&blobs, D2).is_err(), "symlink");
-    for bad in ["", "../x", &D0.to_uppercase().replace('0', "A"), &D0[1..]] {
-        assert!(VerifiedModel::pin(&blobs, bad).is_err(), "{bad:?}");
-    }
-    // A short hex name is refused by its name even when such a read-only file exists.
-    blob(&D0[1..], 0o444);
-    assert!(
-        VerifiedModel::pin(&blobs, &D0[1..]).is_err(),
-        "63 hex digits"
-    );
-    // A read-only directory under a hex name is not a blob.
-    let d3 = "3".repeat(64);
-    let dir = blobs.join("sha256").join(&d3);
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    assert!(VerifiedModel::pin(&blobs, &d3).is_err(), "directory");
-    // Pinning opens with O_PATH: it never reads the blob, so read permission is not needed.
-    let d4 = "4".repeat(64);
-    blob(&d4, 0o000);
-    assert!(VerifiedModel::pin(&blobs, &d4).is_ok(), "mode 0000");
-    // No symlink anywhere on the way, not only at the blob itself.
-    let aliased = f.root.join("aliased");
-    std::fs::create_dir_all(&aliased).unwrap();
-    std::os::unix::fs::symlink(blobs.join("sha256"), aliased.join("sha256")).unwrap();
-    assert!(
-        VerifiedModel::pin(&aliased, D0).is_err(),
-        "symlinked sha256 dir"
-    );
+    let data = f.root.join("data");
+    let m = common::model::handed(&data, "scan");
+    let bind = m.bind();
+    let digest = m.entry().digest().as_hex().to_owned();
+    assert_eq!(bind.path(), data.join("library/blobs/sha256").join(&digest));
+    let meta = std::fs::symlink_metadata(bind.path()).unwrap();
+    assert_eq!(bind.identity(), (meta.dev(), meta.ino()));
+    assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+    assert_eq!(m.templates_digest().as_hex().len(), 64);
+    assert_eq!(bind, m.bind());
 }
 
 #[test]

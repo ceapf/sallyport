@@ -66,7 +66,7 @@ pub enum PullError {
 impl PullError {
     /// The stable reason code.
     #[must_use]
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::Hf(e) => e.code(),
             Self::Library(e) => e.code(),
@@ -86,3 +86,7 @@ impl PullError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "error_tests.rs"]
+mod tests;

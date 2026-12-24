@@ -61,7 +61,7 @@ pub(super) fn read<R: Read>(r: &mut Reader<R>, count: u64) -> Result<Meta, GgufE
 }
 
 /// `tokenizer.chat_template` or `tokenizer.chat_template.<name>`.
-fn is_template(key: &str) -> bool {
+pub(crate) fn is_template(key: &str) -> bool {
     key.strip_prefix(TEMPLATE_KEY)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }

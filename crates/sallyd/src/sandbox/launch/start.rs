@@ -54,7 +54,7 @@ use crate::sandbox::oci::intent::Built;
 use crate::sandbox::oci::mounts::destinations;
 use crate::sandbox::scan::LaunchScan;
 use crate::sandbox::types::{
-    CheckedRuntime, CommonArgs, ImageRef, InstancePaths, Role, SessionPaths,
+    CheckedRuntime, CommonArgs, ImageRef, InstancePaths, ModelLease, Role, SessionPaths,
 };
 use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
 use crate::tools::ops::Ops;
@@ -125,6 +125,9 @@ pub struct RoleRunning {
     /// The directories the launch created and the stop removes (an inference instance's; a
     /// harness uses its session's and removes none).
     pub(super) dirs: Vec<std::path::PathBuf>,
+    /// An inference instance's model, kept in use until the container is confirmed gone: the
+    /// library refuses to remove it meanwhile. A harness has none.
+    pub(super) lease: Option<ModelLease>,
     pub(super) init_pid: u32,
     /// A stop wrote its `sandbox.stop` entry: a retry does not write another.
     pub(super) stop_audited: bool,
@@ -176,6 +179,7 @@ impl RoleRunning {
             subject: self.subject.clone(),
             level: self.level,
             dirs: std::mem::take(&mut self.dirs),
+            lease: self.lease.take(),
             init_pid: self.init_pid,
             stop_audited: self.stop_audited,
             removed: self.removed,
@@ -241,6 +245,20 @@ pub(super) enum Extra {
 pub(super) enum Launched {
     Workspace(Box<(Running, Watch)>),
     Role(RoleRunning),
+}
+
+impl Launched {
+    /// A role's handle given the model lease its launch held (an inference instance's; `None`
+    /// for a harness). A workspace holds no model.
+    fn holding(self, lease: Option<ModelLease>) -> Self {
+        match self {
+            Self::Role(mut r) => {
+                r.lease = lease;
+                Self::Role(r)
+            }
+            w @ Self::Workspace(_) => w,
+        }
+    }
 }
 
 /// What a failed launch holds until its cleanup ends (its claim; a workspace's forms too), and
@@ -499,6 +517,10 @@ impl Launcher {
         let cleanup = self.clean_failed(guard.made()).await;
         let p = guard.made();
         let gone = containers_gone(p.probe.as_deref(), p.container.as_deref());
+        if gone {
+            // No engine can hold the model any more.
+            p.lease = None;
+        }
         if gone && named {
             self.cleanup_confirmed(held.role, &id);
         }
@@ -605,7 +627,11 @@ impl Launcher {
             prepared.name.clone(),
         );
         match self.start_prepared(prepared, progress).await {
-            Ok(started) => finish(extra, started, name, subject, level, role, self).await,
+            Ok(started) => {
+                let launched = finish(extra, started, name, subject, level, role, self).await?;
+                // The model's lease leaves the launch's progress only for the built handle.
+                Ok(launched.holding(progress.lease.take()))
+            }
             Err(e) => {
                 extra.shut_down().await;
                 Err(e)
@@ -898,6 +924,7 @@ async fn finish(
             subject,
             level,
             dirs,
+            lease: None,
             init_pid,
             stop_audited: false,
             removed: false,

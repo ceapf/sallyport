@@ -53,7 +53,9 @@ use super::overlap::{Sessions, claims};
 use super::podman::Podman;
 use super::scan::{LaunchScan, ScanLimits, scan_mounts};
 use super::storage::StorageCheck;
-use super::types::{CheckedRuntime, ImageRef, Installation, Role, SessionPaths, UserIds};
+use super::types::{
+    CheckedRuntime, ImageRef, Installation, ModelLease, Role, SessionPaths, UserIds,
+};
 use super::watchdog::{Target, WatchPlan, Watchdog, watch_plan};
 use crate::daemon::crash::CrashReporter;
 use crate::oplog::Oplog;
@@ -423,6 +425,9 @@ pub struct Launcher {
     /// result nobody received: in before its stop, out once it is confirmed gone). Shutdown
     /// reads it ([`Self::unconfirmed_containers`]) and waits for none.
     unfinished: Mutex<BTreeSet<(&'static str, String)>>,
+    /// The model leases of failed inference launches whose cleanup gave up with a container
+    /// maybe left: kept for the daemon's life, so the library refuses to remove those models.
+    kept_leases: Mutex<Vec<ModelLease>>,
     /// One stage walk at a time across all sessions, so a sandbox with a huge or deep tree
     /// cannot multiply `sallyd`'s open fds or blocking threads (6c-1 review M2/M3).
     pub(super) walks: Arc<tokio::sync::Semaphore>,
@@ -452,6 +457,9 @@ struct Progress {
     /// launch guard) never frees it a second time, which for a harness could free a newer
     /// harness's claim of the same session.
     unclaimed: bool,
+    /// An inference launch's model lease: held while this progress is, so through a failed
+    /// launch's cleanup until it ends, and moved into the handle when the launch succeeds.
+    lease: Option<ModelLease>,
 }
 
 impl Launcher {
@@ -478,6 +486,7 @@ impl Launcher {
             cleanup: p.cleanup,
             spawner: p.spawner,
             unfinished: Mutex::new(BTreeSet::new()),
+            kept_leases: Mutex::new(Vec::new()),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
@@ -499,6 +508,13 @@ impl Launcher {
     /// the stop of one nobody holds): it may be left behind. Idempotent.
     fn cleanup_begins(&self, role: Role, id: &str) {
         lock(&self.unfinished).insert((role.as_str(), id.to_owned()));
+    }
+
+    /// Keeps a model lease for the daemon's life: its launch's container may be left.
+    fn keep_lease(&self, lease: Option<ModelLease>) {
+        if let Some(l) = lease {
+            lock(&self.kept_leases).push(l);
+        }
     }
 
     /// `role`'s container of `id` (and a failed launch's probe) is confirmed gone.
