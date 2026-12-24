@@ -2,7 +2,7 @@
 #
 # read_pins <file> fills, in file order:
 #   PIN_BASE_NAMES, PIN_BASE_REFS                          (base entries)
-#   PIN_FILE_NAMES, PIN_FILE_URLS, PIN_FILE_SHAS, PIN_FILE_BYTES   (file entries)
+#   PIN_FILE_NAMES, PIN_FILE_URLS, PIN_FILE_SHAS, PIN_FILE_BYTES, PIN_FILE_IMAGES   (file entries)
 # and fails (exit 1, one line on stderr naming the line) on any line that is not a comment, a
 # blank line or one well-formed entry, and on a name used twice.
 
@@ -20,7 +20,7 @@ read_pins() {
   local -a f
   local -A seen=()
   PIN_BASE_NAMES=() PIN_BASE_REFS=()
-  PIN_FILE_NAMES=() PIN_FILE_URLS=() PIN_FILE_SHAS=() PIN_FILE_BYTES=()
+  PIN_FILE_NAMES=() PIN_FILE_URLS=() PIN_FILE_SHAS=() PIN_FILE_BYTES=() PIN_FILE_IMAGES=()
   if [[ ! -f "$file" ]]; then
     echo "pins: $file: not a regular file" >&2
     return 1
@@ -57,13 +57,13 @@ read_pins() {
         PIN_BASE_NAMES+=("$name") PIN_BASE_REFS+=("${f[2]}")
         ;;
       file)
-        if [[ ${#f[@]} -ne 5 || ! "${f[2]}" =~ $PIN_URL_RE || ! "${f[3]}" =~ $PIN_SHA_RE ||
-          ! "${f[4]}" =~ $PIN_BYTES_RE ]]; then
-          echo "pins: $file:$n: want: file <name> https://<url> <sha256> <bytes>" >&2
+        if [[ ${#f[@]} -ne 6 || ! "${f[2]}" =~ $PIN_URL_RE || ! "${f[3]}" =~ $PIN_SHA_RE ||
+          ! "${f[4]}" =~ $PIN_BYTES_RE || ! "${f[5]}" =~ $PIN_NAME_RE ]]; then
+          echo "pins: $file:$n: want: file <name> https://<url> <sha256> <bytes> <image>" >&2
           return 1
         fi
         PIN_FILE_NAMES+=("$name") PIN_FILE_URLS+=("${f[2]}")
-        PIN_FILE_SHAS+=("${f[3]}") PIN_FILE_BYTES+=("${f[4]}")
+        PIN_FILE_SHAS+=("${f[3]}") PIN_FILE_BYTES+=("${f[4]}") PIN_FILE_IMAGES+=("${f[5]}")
         ;;
       *)
         echo "pins: $file:$n: unknown entry '$kind'" >&2

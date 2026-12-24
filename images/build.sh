@@ -321,7 +321,7 @@ _has_command() {
 }
 
 # _sources <src> <image> <shim> <inputs>: "name mode source" lines, what the context holds and
-# nothing else. Needs read_pins to have run.
+# nothing else: of the pinned files, those pinned for this image. Needs read_pins to have run.
 _sources() {
   local src="$1" img="$2" shim="$3" inputs="$4" i
   printf 'Containerfile 644 %s\n' "$src/$img/Containerfile"
@@ -330,7 +330,21 @@ _sources() {
     printf 'harness 755 %s\n' "$src/$img/harness"
   fi
   for i in "${!PIN_FILE_NAMES[@]}"; do
+    [[ "${PIN_FILE_IMAGES[$i]}" == "$img" ]] || continue
     printf '%s 644 %s\n' "${PIN_FILE_NAMES[$i]}" "$inputs/${PIN_FILE_NAMES[$i]}"
+  done
+}
+
+# _files_used <src>: every pinned file names an image that <src> holds a Containerfile for: one
+# that names another would be fetched and reach no context. Needs read_pins to have run.
+_files_used() {
+  local i
+  for i in "${!PIN_FILE_NAMES[@]}"; do
+    if [[ ! -f "$1/${PIN_FILE_IMAGES[$i]}/Containerfile" ]]; then
+      echo "images: ${PIN_FILE_NAMES[$i]} is pinned for the image ${PIN_FILE_IMAGES[$i]}, which" \
+        "has no Containerfile" >&2
+      return 1
+    fi
   done
 }
 
@@ -686,6 +700,7 @@ build_images() (
   # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
   retire_lock "$out" || exit 1
   read_pins "$pins" || exit 1
+  _files_used "$src" || exit 1
   contract="$(read_contract "$src/contract")" || exit 1
   read_env "$src/env" >/dev/null || exit 1
   # Every pinned base, before anything is assembled, on every call.

@@ -6,9 +6,10 @@
 #   digest is that of the multi-platform index; podman runs its linux/amd64 manifest, and the
 #   build's record (images.fetched) lists the reference as pulled. Every FROM line must name
 #   one of these references exactly.
-# file <name> https://<url> <sha256, 64 hex> <bytes>
+# file <name> https://<url> <sha256, 64 hex> <bytes> <image>
 #   A wheel, a distribution package from a dated snapshot at an exact version, or a tarball:
-#   downloaded by images/fetch.sh and hashed as an opaque file, never opened by the fetch.
+#   downloaded by images/fetch.sh and hashed as an opaque file, never opened by the fetch. It is
+#   copied into the build context of the image it names (images/<image>/) and into no other.
 #
 # One entry per line, fields separated by spaces. A name appears once. Any other line fails.
 #

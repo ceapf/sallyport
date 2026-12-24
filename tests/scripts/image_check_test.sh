@@ -182,16 +182,19 @@ pin "base img docker://registry.example/img@sha256:$(printf 'a%.0s' {1..64})" "a
 pin "base Img $ref" "a name in upper case"
 pin "base img $ref extra" "an extra field"
 pin "image img $ref" "an unknown kind"
-pin "file f http://x.example/f $(printf 'c%.0s' {1..64}) 10" "a file over http"
-pin "file f https://x.example/f $(printf 'c%.0s' {1..63}) 10" "a short hash"
-pin "file f https://x.example/f $(printf 'c%.0s' {1..64}) 0" "a file of 0 bytes"
-pin "file harness https://x.example/f $(printf 'c%.0s' {1..64}) 10" "the harness command's name"
-pin "file sally-shim https://x.example/f $(printf 'c%.0s' {1..64}) 10" "the shim's name"
-printf 'base img %s\nfile img https://x.example/f %s 10\n' "$ref" "$(printf 'c%.0s' {1..64})" \
-  >"$tmp/twice"
+pin "file f http://x.example/f $(printf 'c%.0s' {1..64}) 10 img" "a file over http"
+pin "file f https://x.example/f $(printf 'c%.0s' {1..63}) 10 img" "a short hash"
+pin "file f https://x.example/f $(printf 'c%.0s' {1..64}) 0 img" "a file of 0 bytes"
+pin "file f https://x.example/f $(printf 'c%.0s' {1..64}) 10" "a file that names no image"
+pin "file f https://x.example/f $(printf 'c%.0s' {1..64}) 10 img img2" "a file that names two images"
+pin "file f https://x.example/f $(printf 'c%.0s' {1..64}) 10 ../img" "a file whose image is a path"
+pin "file harness https://x.example/f $(printf 'c%.0s' {1..64}) 10 img" "the harness command's name"
+pin "file sally-shim https://x.example/f $(printf 'c%.0s' {1..64}) 10 img" "the shim's name"
+printf 'base img %s\nfile img https://x.example/f %s 10 img\n' "$ref" \
+  "$(printf 'c%.0s' {1..64})" >"$tmp/twice"
 expect 1 "pins: a name twice" "${from}" "$tmp/twice"
-printf 'base img %s\nfile f https://x.example/f %s 10\n' "$ref" "$(printf 'c%.0s' {1..64})" \
-  >"$tmp/both"
+printf 'base img %s\nfile f https://x.example/f %s 10 img\n' "$ref" \
+  "$(printf 'c%.0s' {1..64})" >"$tmp/both"
 expect 0 "pins: one of each kind" "${from}" "$tmp/both"
 
 if [ "$fail" -ne 0 ]; then

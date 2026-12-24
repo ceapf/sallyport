@@ -40,7 +40,7 @@ printf 'shim' >"$tmp/shim"
 printf 'wheel' >"$inputs/w"
 chmod 600 "$inputs/w"
 pins="$tmp/pins"
-printf 'base b registry.example/b@sha256:%s\nfile w https://x.example/w %s 5\n' \
+printf 'base b registry.example/b@sha256:%s\nfile w https://x.example/w %s 5 img\n' \
   "$(printf 'a%.0s' {1..64})" "$(printf 'wheel' | sha256sum | cut -d' ' -f1)" >"$pins"
 # The helper answers the base check's two calls (the base's image ID, and `save` as a tar holding
 # the config blob) from $tmp/base-id and $tmp/base.tar; any other call is recorded and fails.
@@ -96,15 +96,15 @@ fresh
 check "the context holds the named files" \
   '[ "$(cd "$ctx" && ls | tr "\n" " ")" = "Containerfile sally-shim w " ]'
 check "the entry is 0755" '[ "$(stat -c %a "$ctx/sally-shim")" = 755 ]'
-# The harness image's context also holds its command, 0755.
+# The harness image's context also holds its command, 0755, and not the file pinned for img.
 mkdir -p "$src/harness"
 cp "$src/img/Containerfile" "$src/harness/Containerfile"
 printf '#!/bin/sh\nexec sleep 1\n' >"$src/harness/harness"
 hline="$(assemble "$pins" "$src" harness "$tmp/shim" "$inputs" "$out")"
 hctx="${hline% *}"
-check "the harness context holds its command" \
+check "the harness context holds its command and no other image's file" \
   'context_at_use "$pins" "$src" harness "$tmp/shim" "$inputs" "$hctx" &&
-   [ "$(cd "$hctx" && ls | tr "\n" " ")" = "Containerfile harness sally-shim w " ]'
+   [ "$(cd "$hctx" && ls | tr "\n" " ")" = "Containerfile harness sally-shim " ]'
 check "the harness command is 0755" '[ "$(stat -c %a "$hctx/harness")" = 755 ]'
 # The same inputs give the same directory, reused as it is.
 again="$(assemble "$pins" "$src" img "$tmp/shim" "$inputs" "$out")"
@@ -191,6 +191,11 @@ ln -s "$tmp/w-real" "$inputs/w"
 refused "an input that is a link" "w: $inputs/w must be"
 rm "$inputs/w"
 mv "$tmp/w-real" "$inputs/w"
+# A pinned file of an image that has no Containerfile would be fetched and used by nothing.
+cp "$pins" "$tmp/pins-good"
+sed 's/ 5 img$/ 5 other/' "$tmp/pins-good" >"$pins"
+refused "a file pinned for an image that is not there" "w is pinned for the image other"
+cp "$tmp/pins-good" "$pins"
 # The contract and the environment list are read before anything is built.
 printf '01\n' >"$src/contract"
 refused "a bad contract" "contract:"
@@ -625,7 +630,8 @@ check "an empty runtime version is refused" '[[ "$err" == *"fewer than three lin
 # only the inputs folder in it (0700) and fetches nothing otherwise. The pins name one file and
 # no base, so the stand-in curl is the only other call.
 fpins="$tmp/fpins"
-printf 'file w https://x.example/w %s 5\n' "$(printf 'wheel' | sha256sum | cut -d' ' -f1)" >"$fpins"
+printf 'file w https://x.example/w %s 5 img\n' "$(printf 'wheel' | sha256sum | cut -d' ' -f1)" \
+  >"$fpins"
 cat >"$tmp/fcurl" <<EOF
 #!/bin/sh
 touch '$tmp/curl-ran'

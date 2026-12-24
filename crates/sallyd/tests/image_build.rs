@@ -335,7 +335,7 @@ fn payload_pin(body: &[u8]) -> (String, String) {
         .map(|x| format!("{x:02x}"))
         .collect();
     let line = format!(
-        "file payload https://files.example/payload {sha} {}\n",
+        "file payload https://files.example/payload {sha} {} img\n",
         body.len()
     );
     (sha, line)
