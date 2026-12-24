@@ -43,8 +43,7 @@
 //!
 //! The API is synchronous: async callers use `spawn_blocking`.
 
-// TODO(#209): the models.* RPC methods and the model.import / model.remove / model.refuse audit
-// entries land with the first sallyd caller, with the audit-before-effect ordering tested there.
+// TODO(#209): a pull has no control method, so no code appends its model.pull entry.
 // TODO(#210): library:// name resolution.
 
 mod blob;
@@ -208,7 +207,6 @@ impl Library {
     /// [`LibraryError::UnknownIndexVersion`] for an index of another schema,
     /// [`LibraryError::IndexCorrupt`] for an index holding anything but this library's table,
     /// [`LibraryError::Io`] and [`LibraryError::Index`] otherwise.
-    // TODO(#209): sallyd passes the state filesystem's free-space floor as `reserve`.
     pub fn open(data_dir: &Path, reserve: u64) -> Result<Self, LibraryError> {
         let (dirs, lib_path) = dirs::open(data_dir)?;
         let index = index::Index::open(&dirs.lib, &lib_path)?;
