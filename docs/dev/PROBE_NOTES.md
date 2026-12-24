@@ -387,6 +387,13 @@ storage read first, state re-checked before and after each call), unless it says
   `/etc/resolv.conf` with `--network=none`. A masked or read-only path the kernel
   does not have is skipped, so the list differs by host: GitHub's runner masks
   `/proc/latency_stats` and has no `/sys/fs/selinux`, WSL2 the other way round (Dec 2026).
+  Mount flags on WSL2: the read-only paths `/proc/bus`, `/proc/fs`, `/proc/irq`, `/proc/sys` and
+  `/proc/sysrq-trigger` are `ro,nosuid,nodev,noexec,relatime`, as is `/sys` (`/proc` and
+  `/sys/fs/cgroup` are `rw`), the masks that are a `tmpfs` `ro,relatime`, the ones that are a
+  device file (`devtmpfs`) `ro,nosuid,relatime`. Neither host has `/proc/asound`, `/proc/sched_debug`,
+  `/proc/timer_stats` or `/sys/devices/virtual/powercap`, so the types the test expects for them
+  (`proc`, `devtmpfs`, `devtmpfs`, `tmpfs`) were not measured. `podman build` documents no
+  `unmask` option; `podman run` has one.
 - A fresh `XDG_DATA_HOME` (a store podman has never used): `images`, `pull`, `build` and
   `image inspect` through the helper each leave `hooks/`, `config/` and `home/` of the state
   empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to

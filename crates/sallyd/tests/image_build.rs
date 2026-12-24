@@ -22,6 +22,7 @@ use std::process::Command;
 use common::container::{BASE, docker_image_with, executable, image_run, podman, test_runtime};
 use common::locks::lock;
 use common::plant::{Hostile, Plant, assert_plain, hostile_home};
+use sallyd::sandbox::oci::linux::{MASKED, READONLY};
 
 /// The re-executed helper: the file holding its NUL-separated arguments.
 const INNER: &str = "SP_IMAGE_HELPER_ARGV";
@@ -814,7 +815,7 @@ fn report_step() -> String {
 }
 
 /// What one build step wrote ([`report_step`]), read from outside the image.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Report {
     route: String,
     dev: String,
@@ -901,13 +902,14 @@ fn only_lo(r: &Report) -> Result<(), String> {
     }
 }
 
-/// One mount the step saw: its mount point, filesystem type, root within its source, and the
-/// filesystem's options.
+/// One mount the step saw: its mount point, filesystem type, root within its source, the mount's
+/// own options (`flags`: `ro` or `rw` and the like) and the filesystem's (`options`).
 #[derive(Debug)]
 struct Mount {
     point: String,
     fstype: String,
     root: String,
+    flags: String,
     options: String,
 }
 
@@ -921,11 +923,31 @@ fn mounts(r: &Report) -> Vec<Mount> {
             Mount {
                 root: left.get(3).expect("root").to_string(),
                 point: left.get(4).expect("mount point").to_string(),
+                flags: left.get(5).expect("mount options").to_string(),
                 fstype: right.first().expect("type").to_string(),
                 options: right.get(2).unwrap_or(&"").to_string(),
             }
         })
         .collect()
+}
+
+/// The report with the one mount line at `point` changed, or taken out (`None`).
+fn with_mount_line(r: &Report, point: &str, change: impl Fn(&str) -> Option<String>) -> Report {
+    let at = |l: &str| l.split(' ').nth(4) == Some(point);
+    assert_eq!(
+        r.mountinfo.lines().filter(|l| at(l)).count(),
+        1,
+        "control: one mount at {point}"
+    );
+    let mut changed = r.clone();
+    changed.mountinfo = r
+        .mountinfo
+        .lines()
+        .filter_map(|l| if at(l) { change(l) } else { Some(l.to_owned()) })
+        .map(|l| l + "\n")
+        .collect();
+    assert_ne!(changed.mountinfo, r.mountinfo, "control: {point} changed");
+    changed
 }
 
 /// The mounts a confined build step sees, by mount point and type: podman's own, and of the host
@@ -977,20 +999,51 @@ const HOST_FS: &str = "<host>";
 /// [`STEP_MOUNTS`] on this host. Podman mounts over a fixed list of kernel paths, and the runtime
 /// skips one the kernel does not have: GitHub's runner has `/proc/latency_stats` and no
 /// `/sys/fs/selinux`, WSL2 the other way round. Neither has `/proc/asound`, `/proc/sched_debug`,
-/// `/proc/timer_stats` or the powercap directory: their types here are by analogy.
+/// `/proc/timer_stats` or the powercap directory: their types here are by analogy, not measured.
 fn step_mounts() -> Vec<(&'static str, &'static str)> {
-    let kernel =
-        |p: &str| (p.starts_with("/proc/") || p.starts_with("/sys/")) && p != "/sys/fs/cgroup";
     STEP_MOUNTS
         .iter()
         .copied()
-        .filter(|(p, _)| !kernel(p) || Path::new(p).try_exists().unwrap())
+        .filter(|(p, _)| !kernel_path(p) || Path::new(p).try_exists().unwrap())
         .collect()
 }
 
-/// The step's mounts are exactly [`step_mounts`]; each host file is bound from buildah's run
-/// directory for this step, and the root's layers are in the user's image store (`data`, the
-/// data home).
+/// One of podman's default masked or read-only paths in [`STEP_MOUNTS`].
+fn kernel_path(p: &str) -> bool {
+    (p.starts_with("/proc/") || p.starts_with("/sys/")) && p != "/sys/fs/cgroup"
+}
+
+/// The kernel paths of [`STEP_MOUNTS`] with one of `types`, sorted.
+fn kernel_paths(types: &[&str]) -> Vec<&'static str> {
+    let mut paths: Vec<&str> = STEP_MOUNTS
+        .iter()
+        .filter(|(p, t)| kernel_path(p) && types.contains(t))
+        .map(|(p, _)| *p)
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+/// [`STEP_MOUNTS`], written by hand, names the same kernel paths as the launch check's two lists:
+/// read-only paths are typed `proc`, masked ones `tmpfs` or `devtmpfs`. Neither measured host has
+/// all of them, so without this one could leave the list unseen.
+fn assert_kernel_paths_agree() {
+    let sorted = |paths: &[&'static str]| {
+        let mut paths = paths.to_vec();
+        paths.sort_unstable();
+        paths
+    };
+    assert_eq!(kernel_paths(&["proc"]), sorted(&READONLY), "read-only");
+    assert_eq!(
+        kernel_paths(&["tmpfs", "devtmpfs"]),
+        sorted(&MASKED),
+        "masked"
+    );
+}
+
+/// The step's mounts are exactly [`step_mounts`], the read-only paths among them mounted `ro`;
+/// each host file is bound from buildah's run directory for this step, and the root's layers are
+/// in the user's image store (`data`, the data home).
 fn mounts_exact(r: &Report, data: &Path) -> Result<(), String> {
     let all = mounts(r);
     let mut got: Vec<(&str, &str)> = all
@@ -1002,10 +1055,24 @@ fn mounts_exact(r: &Report, data: &Path) -> Result<(), String> {
             (m.point.as_str(), if host { HOST_FS } else { &m.fstype })
         })
         .collect();
-    got.sort_unstable();
-    let want = step_mounts();
-    if got != want {
-        return Err(format!("mounts: {got:?}, expected {want:?}"));
+    let mut missing = step_mounts();
+    // One for one, so a second mount at an expected point is extra.
+    missing.retain(|w| match got.iter().position(|g| g == w) {
+        Some(i) => {
+            got.swap_remove(i);
+            false
+        }
+        None => true,
+    });
+    if !(missing.is_empty() && got.is_empty()) {
+        return Err(format!("mounts: missing {missing:?}, extra {got:?}"));
+    }
+    let readonly = kernel_paths(&["proc"]);
+    if let Some(m) = all
+        .iter()
+        .find(|m| readonly.contains(&m.point.as_str()) && !m.flags.split(',').any(|f| f == "ro"))
+    {
+        return Err(format!("mounts: not read-only: {} ({})", m.point, m.flags));
     }
     let store = format!("upperdir={}/containers/storage/", data.display());
     match all.iter().find(|m| m.point == "/") {
@@ -1141,10 +1208,13 @@ const CANNED_DEV: &str = "Inter-|   Receive |  Transmit\n face |bytes packets|by
 /// the same parse it shows both planted volumes and the subscription mount, a non-zero
 /// capability set and the proxy variable. A build with a network, the route clause's direct
 /// control, is what the hard rules forbid: the canned table with one route and a second
-/// interface fails the same route clauses. The control shows no planted `containers.conf`
-/// variable and no hook run on podman 4.9.3, so neither is a clause here.
+/// interface fails the same route clauses. For podman's masked and read-only paths, `podman
+/// build` 4.9.3 documents no option that takes one away: the confined step's own table with one
+/// line changed fails the mounts clause. The control shows no planted `containers.conf` variable and no hook run on
+/// podman 4.9.3, so neither is a clause here.
 #[test]
 fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hostile_configuration() {
+    assert_kernel_paths_agree();
     let data = data_home();
     let b = Build::new("sup07", BASE, "", &report_step());
     let ctx = b.assemble();
@@ -1177,7 +1247,14 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
     for p in ["/hostile", "/hostile2", "/run/secrets/hostile"] {
         assert!(points.iter().any(|x| x == p), "control: {p} in {points:?}");
     }
-    assert!(mounts_exact(&control, &data).is_err(), "control: mounts");
+    let refused = mounts_exact(&control, &data).expect_err("control: mounts");
+    let (_, extra) = refused.split_once("], extra [").expect("control: extra");
+    for p in ["/hostile", "/hostile2", "/run/secrets/hostile"] {
+        assert!(
+            extra.contains(&format!("(\"{p}\", ")),
+            "control: {p} extra: {refused}"
+        );
+    }
     assert!(caps_zero(&control).is_err(), "control: capabilities");
     // The clause sees the proxy itself, not a missing environment read.
     let proxy = no_proxy(&control).unwrap_err();
@@ -1224,6 +1301,27 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
     let confined = report(reference);
     no_route(&confined).unwrap();
     only_lo(&confined).unwrap();
+    // The masks' analogue control: the step's own table with one line changed.
+    let writable = with_mount_line(&confined, "/proc/sys", |l| {
+        Some(l.replacen(" ro,", " rw,", 1))
+    });
+    let refused = mounts_exact(&writable, &data).expect_err("control: /proc/sys writable");
+    assert!(
+        refused.starts_with("mounts: not read-only: /proc/sys "),
+        "control: /proc/sys writable: {refused}"
+    );
+    let unmasked = with_mount_line(&confined, "/proc/kcore", |_| None);
+    assert_eq!(
+        mounts_exact(&unmasked, &data),
+        Err("mounts: missing [(\"/proc/kcore\", \"devtmpfs\")], extra []".to_owned()),
+        "control: /proc/kcore unmasked"
+    );
+    let twice = with_mount_line(&confined, "/proc/sys", |l| Some(format!("{l}\n{l}")));
+    assert_eq!(
+        mounts_exact(&twice, &data),
+        Err("mounts: missing [], extra [(\"/proc/sys\", \"proc\")]".to_owned()),
+        "control: a second mount over /proc/sys"
+    );
     mounts_exact(&confined, &data).unwrap();
     caps_zero(&confined).unwrap();
     no_proxy(&confined).unwrap();
