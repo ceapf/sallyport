@@ -1,8 +1,9 @@
 //! Bounds on the opaque JSON schemas of a chat (ARCHITECTURE §4.4): a tool's `parameters` and
 //! `response_format.json_schema`. Their contents are not checked against any schema language (no
 //! limit on the numbers inside them either), but an engine compiles them, so each is bounded in
-//! size, depth and count of values, and all of one chat together in size. The size is that of
-//! our own compact serialisation, the form a backend sends its engine; it is counted, never kept.
+//! size, depth and count of values, and all of one chat together in size (RT-INF-03). The size is
+//! that of our own compact serialisation, the form a backend sends its engine; it is counted,
+//! never kept.
 #![deny(clippy::indexing_slicing)]
 
 use std::io;
