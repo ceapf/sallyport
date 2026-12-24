@@ -52,7 +52,7 @@ test: test-scripts shim-check
 # Shell-script tests (doctor's --redact filter, the commit trailer check, the mutation and
 # coverage gates, the mutation lists' path check, the nightly's shard matrix, the test-run sweep,
 # the CI disk check, the loaded repeat's verdicts, the image build's Containerfile check and pins
-# reader, its fetcher, and its context checks and lock install).
+# reader, its fetcher, and its context checks and lock install, and the image job's rows).
 test-scripts:
 	bash tests/scripts/redact_test.sh
 	bash tests/scripts/check_trailers_test.sh
@@ -68,6 +68,7 @@ test-scripts:
 	bash tests/scripts/image_check_test.sh
 	bash tests/scripts/image_fetch_test.sh
 	bash tests/scripts/image_build_test.sh
+	bash tests/scripts/image_job_rows_test.sh
 
 # CI runner (AMENDMENTS-01 §15). nextest skips doctests, so they run separately.
 nextest:

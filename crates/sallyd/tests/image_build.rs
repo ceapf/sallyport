@@ -5,7 +5,9 @@
 //! refused; an image holding a set-uid file, a set-gid file, a set-gid directory or a file
 //! capability fails the check from outside, each alone, as do an entry that is not executable
 //! or is a link, a harness command that is missing, not executable or a link, each config
-//! difference, and a mount of the walked image left behind (another image's mount does not). The image job runs the same functions on the real images.
+//! difference, and a mount of the walked image left behind (another image's mount does not). The
+//! image job runs the same functions on the real images. An image derived for that job's tests
+//! (`common/built.rs`) that adds anything but its clients is refused.
 //!
 //! The build's helper here is a wrapper that re-executes this test binary into
 //! `sallyd::daemon::helper::run` (the function the example's `main` calls, rebuilt with the
@@ -1403,6 +1405,82 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
     ]
     .to_vec();
     assert_eq!(builds, [want]);
+}
+
+/// The check that keeps a client image (`common/built.rs`) a stand-in for the image it is derived
+/// from: one more layer, holding the named files alone. Shown first to pass on such an image;
+/// then a path beside the named ones, a replaced file, a removed file, a changed config, a name
+/// the `PATH` already holds, a second layer, no layer at all and another layer below each fail
+/// it, alone.
+#[test]
+fn a_client_image_that_changes_anything_else_is_refused() {
+    use common::built::only_clients_added;
+    use sallyd::sandbox::ImageRef;
+    const CLIENT: &str = "/usr/local/bin/client";
+    let b = Build::new("client", BASE, "", "");
+    let out = b.build();
+    assert!(out.status.success(), "{}", text(&out));
+    let lock = b.lock().unwrap();
+    let built = ImageRef::parse(lock.trim().strip_prefix("img=").unwrap()).unwrap();
+    // `lines` on top of `from`, by the build the client images use.
+    let derive = |from: &ImageRef, lines: &str| {
+        let file = format!("FROM {}\nCOPY client {CLIENT}\n{lines}", from.as_str());
+        let (key, _) = payload_pin(file.as_bytes());
+        let ctx = b.root.join(format!("client-{key}"));
+        std::fs::create_dir_all(&ctx).unwrap();
+        std::fs::write(ctx.join("Containerfile"), &file).unwrap();
+        // Its own bytes, so a file copied over another of the image is a change.
+        executable(&ctx.join("client"), key.as_bytes());
+        let tag = format!("{REPO}:{}-{}", image_run(), &key[..16]);
+        let p = |p: &Path| p.display().to_string();
+        let args = [
+            p(&b.root.join("bin/helper")),
+            p(&b.root.join("state/mounts.conf")),
+            p(&ctx),
+            tag.clone(),
+            CONTRACT.to_owned(),
+        ];
+        let out = b.script("build_context", &args.each_ref().map(String::as_str));
+        assert!(out.status.success(), "{lines}: {}", text(&out));
+        let digest = podman(&["image", "inspect", "--format", "{{.Digest}}", &tag]);
+        ImageRef::parse(&format!("{REPO}@{}", text(&digest).trim())).unwrap()
+    };
+    let good = derive(&built, "");
+    only_clients_added(&built, &good, &[CLIENT]).unwrap();
+
+    let removed = "USER 0:0\nRUN rm /opt/test-leg\nUSER 65534:65534\n";
+    for (lines, files, want) in [
+        ("COPY client /opt/extra\n", &[CLIENT][..], "paths: "),
+        (
+            "COPY client /opt/sallyport/sally-shim\n",
+            &[CLIENT],
+            "paths: ",
+        ),
+        (removed, &[CLIENT], "paths: "),
+        ("ENV EXTRA=1\n", &[CLIENT], "config: "),
+        (
+            "COPY client /usr/local/bin/ls\n",
+            &[CLIENT, "/usr/local/bin/ls"],
+            "on the PATH already: /bin/ls",
+        ),
+    ] {
+        let e = only_clients_added(&built, &derive(&built, lines), files).unwrap_err();
+        assert!(e.starts_with(want), "{lines}: {e}");
+    }
+    // As many layers as `built`, the top one another: `client` over it has the right number.
+    let base = ImageRef::parse(BASE).unwrap();
+    let sibling = derive(&base, "COPY client /opt/sibling\n");
+    for (image, files) in [
+        (
+            derive(&good, "COPY client /opt/second\n"),
+            &[CLIENT, "/opt/second"][..],
+        ),
+        (built.clone(), &[]),
+        (derive(&sibling, ""), &[CLIENT]),
+    ] {
+        let e = only_clients_added(&built, &image, files).unwrap_err();
+        assert!(e.starts_with("layers: "), "{e}");
+    }
 }
 
 /// RT-SUP-07: a fetched input is hashed against the pins at use. Control, first: the input as

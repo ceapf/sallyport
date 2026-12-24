@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::built::client_image;
 use common::container::{Lx, exec, listening, net_image, rt};
 use common::egress::tls_upstream;
 use common::forms::{
@@ -29,7 +30,7 @@ use common::intercept::{
 };
 use sally_core::audit::{Actor, NewEntry};
 use sally_core::manifest::AuditLevel;
-use sallyd::sandbox::{AuditSink, Running, WorkspaceRequest};
+use sallyd::sandbox::{AuditSink, ImageRef, Running, WorkspaceRequest};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -82,10 +83,14 @@ async fn session(lx: &Lx, tag: &str) -> Running {
 }
 
 async fn session_of(lx: &Lx, tag: &str, manifest: &str) -> Running {
+    session_on(lx, net_image(), tag, manifest).await
+}
+
+async fn session_on(lx: &Lx, image: ImageRef, tag: &str, manifest: &str) -> Running {
     let req = WorkspaceRequest {
         paths: lx.paths(tag),
         manifest: Arc::new(lx.f.load(manifest)),
-        default_image: Some(net_image()),
+        default_image: Some(image),
         crash: sallyd::daemon::crash::CrashReporter::channel().0,
     };
     let r = lx.launcher.launch_workspace(req).await.expect("launch");
@@ -110,9 +115,21 @@ async fn session_of(lx: &Lx, tag: &str, manifest: &str) -> Running {
 /// first: splicing grant hosts fails it on its `egress.allow`, before any host-side leg runs.
 #[test]
 fn rt_sec_09_a_grant_host_gets_a_session_ca_leaf_and_any_other_host_its_own_chain() {
+    sec_09(net_image());
+}
+
+/// The image job: RT-SEC-09's assertions on the built workspace image with the clients added.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_image_meets_interception_for_grant_hosts_only() {
+    sec_09(client_image("workspace"));
+}
+
+/// RT-SEC-09's assertions in a session launched on `image`.
+fn sec_09(image: ImageRef) {
     rt().block_on(async {
         let lx = Lx::new();
-        let r = session(&lx, "sec09").await;
+        let r = session_on(&lx, image, "sec09", MANIFEST).await;
         let sock = lx.paths("sec09").workspace_sockets().join("net.sock");
         let ca = session_ca(&lx, "sec09");
 
@@ -209,9 +226,21 @@ fn rt_sec_09_a_grant_host_gets_a_session_ca_leaf_and_any_other_host_its_own_chai
 /// or audit sink fails the test instead of passing it.
 #[test]
 fn rt_sec_13_plain_http_to_a_grant_host_is_never_forwarded() {
+    sec_13(net_image());
+}
+
+/// The image job: RT-SEC-13's assertions on the built workspace image with the clients added.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_image_gets_no_plain_http_to_a_grant_host() {
+    sec_13(client_image("workspace"));
+}
+
+/// RT-SEC-13's assertions in a session launched on `image`.
+fn sec_13(image: ImageRef) {
     rt().block_on(async {
         let lx = Lx::new();
-        let r = session(&lx, "sec13").await;
+        let r = session_on(&lx, image, "sec13", MANIFEST).await;
         let count = |name: &str| lx.events.list().iter().filter(|e| *e == name).count();
         let closes = |lx: &Lx| {
             lx.events

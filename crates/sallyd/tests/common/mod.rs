@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sally_core::manifest::{HostEnv, Validated, ValidatedManifest, load};
+pub mod built;
 pub mod container;
 pub mod egress;
 pub mod forms;

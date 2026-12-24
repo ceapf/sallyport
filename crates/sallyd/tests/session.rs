@@ -543,8 +543,20 @@ fn a_container_that_exits_ends_its_session_and_frees_its_mounts() {
 /// relay was there to kill (one live `sally-shim` before the kill).
 #[test]
 fn rt_net_10_a_killed_relay_ends_the_session_relay_lost() {
+    net_10_killed(net_image());
+}
+
+/// The image job: RT-NET-10's kill leg on the built workspace image with the clients added.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_image_ends_its_session_when_the_relay_is_killed() {
+    net_10_killed(common::built::client_image("workspace"));
+}
+
+/// RT-NET-10's kill leg in a session whose workspace is launched on `image`.
+fn net_10_killed(image: sallyd::sandbox::ImageRef) {
     rt().block_on(async {
-        let r = registry_with(Some(net_image()));
+        let r = registry_with(Some(image));
         r.x.egress
             .resolver
             .set("mock.test", vec![vec![tls_upstream()]]);

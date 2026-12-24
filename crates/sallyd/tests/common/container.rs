@@ -74,8 +74,8 @@ impl Drop for RemoveOnDrop {
 }
 
 /// The probe, compiled static from the red-team tree. Test-only: it goes into the throwaway test
-/// image and nowhere else (CONTRIBUTING.md).
-fn probe_binary(out: &Path) {
+/// images and nowhere else (CONTRIBUTING.md).
+pub fn probe_binary(out: &Path) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/redteam/probe/probe.c");
     let status = Command::new("cc")
         .args(["-static", "-O2", "-Wall", "-Wextra", "-Werror", "-o"])
@@ -288,7 +288,7 @@ pub fn listening(port: u16) -> String {
 
 /// The static shim, built once per test process as `make shim` builds the shipped one. A
 /// missing musl target or a failed build fails the test.
-fn shim_binary() -> &'static [u8] {
+pub fn shim_binary() -> &'static [u8] {
     static SHIM_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     SHIM_BYTES.get_or_init(shim_build)
 }
@@ -1123,9 +1123,8 @@ impl Lx {
         self.control(argv, leave_out).await
     }
 
-    /// [`Lx::control_workspace`] from `image` (an [`image_with`] image) instead of the test
-    /// image. The [`LeaveOut`] variants that add binds need the test image, so they panic here.
-    #[allow(dead_code)] // Only the escape tests run image controls.
+    /// [`Lx::control_workspace`] from `image` instead of the test image.
+    #[allow(dead_code)] // Only the escape and rpc tests run image controls.
     pub async fn control_workspace_image(
         &self,
         v: &ValidatedManifest,
@@ -1133,10 +1132,6 @@ impl Lx {
         image: &ImageRef,
         leave_out: LeaveOut<'_>,
     ) -> String {
-        assert!(
-            !matches!(leave_out, LeaveOut::Bind { .. } | LeaveOut::Binds(_)),
-            "an image control adds no bind (they are placed before the test image)"
-        );
         let argv = self.product_workspace_argv(v, tag, image);
         self.control(argv, leave_out).await
     }
@@ -1259,10 +1254,11 @@ impl Lx {
         path
     }
 
-    /// Inserts one `ro` bind per `(host, guest)` just before the argv's image.
+    /// Inserts one `ro` bind per `(host, guest)` just before the argv's image: its first argument
+    /// that is an image reference pinned by digest.
     fn add_binds(&self, argv: &mut Vec<String>, binds: &[(&Path, &str)]) {
-        let image = test_image();
-        let at = argv.iter().position(|a| a == image.as_str()).unwrap();
+        let image = |a: &String| ImageRef::parse(a).is_ok();
+        let at = argv.iter().position(image).unwrap();
         let specs = binds.iter().flat_map(|(host, guest)| {
             let host = self.below_root(host);
             [

@@ -10,6 +10,7 @@ use std::path::Path;
 use sallyd::sandbox::Running;
 
 mod common;
+use common::built::built_image;
 use common::container::*;
 use common::*;
 
@@ -641,21 +642,6 @@ async fn fs09_checks(r: Running) -> Running {
         "PID 1 is the container's init running the relay"
     );
     r
-}
-
-/// The image the image build wrote into `target/images/images.lock` under `key`, present in the
-/// store. No lock, no entry or an image not in the store fails: never a fixture image instead.
-fn built_image(key: &str) -> sallyd::sandbox::ImageRef {
-    let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/images/images.lock");
-    let text = std::fs::read_to_string(&lock)
-        .unwrap_or_else(|e| panic!("{}: {e} (run make images first)", lock.display()));
-    let value = text
-        .lines()
-        .find_map(|l| l.strip_prefix(&format!("{key}=")))
-        .unwrap_or_else(|| panic!("no {key} in {}", lock.display()));
-    let out = podman(&["image", "exists", value]);
-    assert!(out.status.success(), "{value} is not in the store");
-    sallyd::sandbox::ImageRef::parse(value).unwrap()
 }
 
 /// The image job: RT-FS-09's assertions on a workspace launched from the built workspace image
