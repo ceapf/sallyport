@@ -443,3 +443,7 @@ where
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "engine_path_tests.rs"]
+mod path_tests;
