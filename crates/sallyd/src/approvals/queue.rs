@@ -457,7 +457,8 @@ impl Desk {
 impl Inner {
     /// Withdraws a shown prompt that was taken out of the queue: its entry, then its asker's
     /// answer, in a task of its own that starts at the first poll. A panic in it is reported
-    /// before this returns, and the caller goes on.
+    /// before this returns, and the caller goes on (RT-AG-15: the other prompts are still
+    /// withdrawn before `session.stop`).
     async fn withdraw_taken(self: &Arc<Self>, e: Entry, why: Withdraw) {
         let inner = Arc::clone(self);
         let withdrawing = async move {

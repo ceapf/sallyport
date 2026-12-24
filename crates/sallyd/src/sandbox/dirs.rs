@@ -67,8 +67,8 @@ pub struct DirError {
 }
 
 /// The session directories a [`SessionDirs::create_recorded`] has made so far, and only those: a
-/// failed launch removes exactly these. The caller keeps a clone, which has them when the call
-/// returns, fails or panics.
+/// failed launch removes exactly these (RT-AG-08b). The caller keeps a clone, which has them when
+/// the call returns, fails or panics.
 #[derive(Debug, Clone, Default)]
 pub struct MadeDirs(Arc<Mutex<Vec<PathBuf>>>);
 

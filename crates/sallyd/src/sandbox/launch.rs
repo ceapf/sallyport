@@ -945,7 +945,8 @@ impl Launcher {
 }
 
 /// Runs `make`, which creates a session's directories, off the async runtime. Every directory
-/// it made is then `progress`'s to remove, also when it failed or panicked on the way.
+/// it made is then `progress`'s to remove, also when it failed or panicked on the way
+/// (RT-AG-08b: a failed launch leaves nothing behind).
 async fn recorded<T: Send + 'static>(
     progress: &mut Progress,
     make: impl FnOnce(&MadeDirs) -> Result<T, DirError> + Send + 'static,

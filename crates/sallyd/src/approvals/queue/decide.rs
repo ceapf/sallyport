@@ -140,6 +140,7 @@ impl Inner {
         } else {
             Err(DecideError::Unrecorded)
         };
+        // TODO(#487): a panic at one of these leaves the ones after it without their entry.
         for e in rest {
             let written = self.decided(&e, d, client, How::Via(&via)).await;
             if !self

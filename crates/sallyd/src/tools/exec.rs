@@ -255,7 +255,7 @@ fn read_stat(dir: &OwnedFd) -> Option<Stat> {
 type SessionKill = Box<dyn FnOnce() -> tokio::task::JoinHandle<()> + Send>;
 
 /// What a dropped call kills: the started process at once through its pidfd, and the call's
-/// session off the runtime, as a task of the session's reporter.
+/// session off the runtime, as a task of the session's reporter (RT-AG-15).
 struct KillOnDrop {
     pidfd: Option<OwnedFd>,
     session: Option<SessionKill>,
@@ -302,8 +302,8 @@ impl Drop for KillOnDrop {
 
 /// Starts a dropped call's kill with `start`. A panic in the kill, or in `start` itself (tokio's
 /// when the host refuses the blocking pool a thread), continues in a task that the session's
-/// reporter reports as `tool`, the run section's name. Neither leaves the drop: one may run while
-/// its call's panic unwinds, and a second panic there would end `sallyd`.
+/// reporter reports as `tool`, the run section's name (RT-AG-15). Neither leaves the drop: one may
+/// run while its call's panic unwinds, and a second panic there would end `sallyd`.
 fn hand_over(crash: &CrashReporter, start: impl FnOnce() -> tokio::task::JoinHandle<()>) {
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
     crash.spawn("tool", async move {

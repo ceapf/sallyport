@@ -27,7 +27,9 @@
 //!   ends), and every queued reply and its slot are dropped.
 //! - Finished calls are reaped as they end (RT-AG-17). A call whose task panics is reported to
 //!   the session's crash reporter as `agent.call` at once (the session then stops); its id and
-//!   slot are released and its connection stays open until the session's stop.
+//!   slot are released and its connection stays open until the session's stop. The connection's
+//!   writer and the withdraw of a driven call are the reporter's too, so the session's stop finds
+//!   each panic before its last entry (RT-AG-15).
 //! - The broker never sends a request; replies are the only messages it writes.
 
 use std::collections::HashMap;
@@ -90,8 +92,8 @@ struct WithdrawOnDrop<T: ToolHandler> {
     handler: Arc<T>,
     call: u64,
     armed: bool,
-    /// The session's reporter: a panic here is a session crash (`agent.call`). One inside the
-    /// prompt's withdraw the queue reports itself (`approval.withdraw`).
+    /// The session's reporter: a panic here is a session crash (`agent.call`, RT-AG-15). One
+    /// inside the prompt's withdraw the queue reports itself (`approval.withdraw`).
     crash: CrashReporter,
 }
 
