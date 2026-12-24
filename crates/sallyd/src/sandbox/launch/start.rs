@@ -102,7 +102,7 @@ pub(super) struct Started {
     pub(super) container: String,
     /// The container init's host pid.
     pub(super) init_pid: u32,
-    /// Its `/proc/<pid>` directory, opened right after the mount check on that pid.
+    /// Its `/proc/<pid>` directory, opened before the mount check, which reads through it.
     pub(super) init_dir: rustix::fd::OwnedFd,
     /// The cgroup event files, opened at launch (the workspace's watchdog and an inference
     /// instance's observer read them; a harness has none yet, TODO(#132)).

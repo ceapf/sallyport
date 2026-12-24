@@ -137,8 +137,20 @@ fn the_socket_opened_beneath_the_init_root_is_reached_through_its_handle() {
     });
 }
 
-/// Probe c: when the process that listened has exited and a child accepts, whom the peer
-/// credentials name (the listener's, recorded at `listen`).
+/// The pid, uid and gid the peer credentials of a new connection through `handle` name, once
+/// the engine has answered on it.
+fn answered_by(handle: &OwnedFd) -> (i32, u32, u32) {
+    let mut s = connect(handle).unwrap();
+    let mut b = [0u8; 1];
+    s.read_exact(&mut b).unwrap();
+    let peer = rustix::net::sockopt::socket_peercred(&s).unwrap();
+    let pid = peer.pid.as_raw_nonzero().get();
+    (pid, peer.uid.as_raw(), peer.gid.as_raw())
+}
+
+/// Probe c: when the process that listened has exited and a child accepts, the peer
+/// credentials still name the listener, recorded at `listen`: its uid and gid (the user's),
+/// and its pid, which no process has any more.
 #[test]
 fn the_peer_credentials_after_the_listener_exited() {
     rt().block_on(async {
@@ -146,45 +158,95 @@ fn the_peer_credentials_after_the_listener_exited() {
         let i = instance(&x, "i-hand", listening_image("true", true)).await;
         let root = root(&i);
         let handle = appears(&root, SOCK);
-        // Time for the listener to hand over and exit.
+        // Time for the listener to listen and hand over.
         std::thread::sleep(Duration::from_millis(500));
-        let mut s = connect(&handle).unwrap();
-        let mut b = [0u8; 1];
-        s.read_exact(&mut b).unwrap();
-        let peer = rustix::net::sockopt::socket_peercred(&s).unwrap();
-        let pid = peer.pid.as_raw_nonzero().get();
-        let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
-        println!(
-            "probe c: peer uid {} gid {} pid {pid}; that pid alive: {alive}",
-            peer.uid.as_raw(),
-            peer.gid.as_raw()
-        );
+        let (listener, ..) = answered_by(&handle);
+        let began = Instant::now();
+        while std::path::Path::new(&format!("/proc/{listener}")).exists() {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the listener, pid {listener}, never exited"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let peer = answered_by(&handle);
+        println!("probe c: the listener is gone; peer pid, uid, gid {peer:?}");
+        let ids = user_ids();
+        assert_eq!(peer, (listener, ids.uid, ids.gid));
         x.launcher.stop_role(i).await.unwrap();
     });
 }
 
+/// The free space of the filesystem `path` is on, in bytes.
+fn free_at(path: &std::path::Path) -> u64 {
+    let v = rustix::fs::statvfs(path).unwrap();
+    v.f_bavail * v.f_frsize
+}
+
+/// The shared memory (tmpfs pages included) charged to the memory cgroup of `pid`, in bytes.
+fn shmem_of(pid: u32) -> u64 {
+    let groups = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let own = groups.lines().find_map(|l| l.strip_prefix("0::/")).unwrap();
+    let stat = std::path::Path::new("/sys/fs/cgroup")
+        .join(own)
+        .join("memory.stat");
+    let stat = std::fs::read_to_string(stat).unwrap();
+    let shmem = stat.lines().find_map(|l| l.strip_prefix("shmem "));
+    shmem.unwrap().parse().unwrap()
+}
+
+/// The size of the socket tmpfs, all of which the fill below takes.
+const TMPFS_BYTES: u64 = 64 << 10;
+
 /// RT-INF-06 (f), and probes d (inside) and e: the engine's socket tmpfs is bounded inside (a
-/// 256 KiB write fails `No space left on device`) and is a mount of its own, not the host
-/// runtime directory's filesystem. Control: in-test, a 32 KiB write into it first succeeds.
+/// 256 KiB write fails `No space left on device`), is a mount of its own, and what fills it is
+/// charged to the instance and takes nothing from the host runtime directory. The engine
+/// leaves the fill in place; the test removes it through the init's root, so each reading with
+/// it and without it is taken right beside the removal. Controls, in-test: a 32 KiB write into
+/// it first succeeds, and the tmpfs's own free space grows by the fill at the same removal.
 #[test]
 fn rt_inf_06_the_socket_tmpfs_is_bounded_inside_and_its_own() {
     rt().block_on(async {
         let x = Lx::new();
-        // Results are kept in the shell until the fill is removed, then written to the tmpfs.
+        // The results go to /tmp: the socket tmpfs is full, and stays so.
         let fill = "s=$(stat -c \"%u:%g %a\" /run/sallyport; id -u); \
                     dd if=/dev/zero of=/run/sallyport/fill bs=4096 count=8 2>/dev/null; c=$?; \
                     rm -f /run/sallyport/fill; \
                     e=$(dd if=/dev/zero of=/run/sallyport/fill bs=4096 count=64 2>&1); r=$?; \
-                    rm -f /run/sallyport/fill; \
-                    echo \"$s control=$c rc=$r $e\" > /run/sallyport/fill.txt";
+                    echo \"$s control=$c rc=$r $e\" > /tmp/fill.txt";
         let i = instance(&x, "i-fill", listening_image(fill, false)).await;
         let root = root(&i);
         appears(&root, SOCK);
-        let out = std::fs::read_to_string(format!(
-            "/proc/{}/root/run/sallyport/fill.txt",
-            i.init_pid()
-        ))
-        .unwrap();
+        let inside = std::path::PathBuf::from(format!("/proc/{}/root", i.init_pid()));
+        let out = std::fs::read_to_string(inside.join("tmp/fill.txt")).unwrap();
+        let sockets = inside.join("run/sallyport");
+        let charged = shmem_of(i.init_pid());
+        let (own_full, host_full) = (free_at(&sockets), free_at(&x.xdg));
+        std::fs::remove_file(sockets.join("fill")).unwrap();
+        let (host_after, own_after) = (free_at(&x.xdg), free_at(&sockets));
+        // The kernel gathers a cgroup's counters with a delay of up to some seconds.
+        let began = Instant::now();
+        let uncharged = loop {
+            let now = shmem_of(i.init_pid());
+            if now + TMPFS_BYTES <= charged || began.elapsed() > Duration::from_secs(10) {
+                break now;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        println!(
+            "probe e: shmem of the instance {charged} with the fill, {uncharged} without; free in \
+             the tmpfs {own_full} and {own_after}; free in the host runtime dir {host_full} and \
+             {host_after}"
+        );
+        assert_eq!((own_full, own_after), (0, TMPFS_BYTES), "control: the fill");
+        assert!(
+            uncharged + TMPFS_BYTES <= charged,
+            "the fill was not charged to the instance: {charged} with it, {uncharged} without"
+        );
+        assert!(
+            host_after < host_full + TMPFS_BYTES / 2,
+            "the fill took the host's space: {host_full} free with it, {host_after} without"
+        );
         // The tmpfs is the container's own mount: not the host runtime directory's filesystem.
         let dir = rustix::fs::fstat(beneath(&root, "run/sallyport").unwrap()).unwrap();
         let host = rustix::fs::stat(&x.xdg).unwrap();

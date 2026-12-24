@@ -155,6 +155,8 @@ impl Launcher {
     /// runs under `keep-id`) and that the peer is `ids` (`connect.rs`). The opens run off the
     /// runtime; the connect never waits on the engine (a full queue is [`ConnectError::Busy`]).
     /// Reads and writes on the stream answered are the caller's to bound with a deadline.
+    /// TODO(#447): a refusal is not audited here; the engine's client writes its entry, naming
+    /// the check (RT-INF-06).
     ///
     /// # Errors
     /// [`ConnectError`]; [`ConnectError::Gone`] for a handle of no instance or one whose init
