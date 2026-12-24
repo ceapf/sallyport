@@ -13,6 +13,9 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::llm::body::MAX_NODES;
+use crate::llm::engine_testkit::{
+    DONE, STREAMED, answer, piece, request, says, sized, stops, whole,
+};
 use crate::llm::schema::SchemaLimits;
 use crate::llm::server::{Llm, Settings};
 use crate::rpc::testkit::{Sink, recorder};
@@ -20,8 +23,6 @@ use crate::rpc::testkit::{Sink, recorder};
 /// The session's token limit.
 const CONTEXT: u64 = 4096;
 const CHAT_HEAD: &str = "POST /v1/chat/completions HTTP/1.1\r\n";
-const STREAMED: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-const DONE: &str = "data: [DONE]\n\n";
 
 /// Connects to the stand-in, while it accepts.
 struct Socket {
@@ -87,22 +88,6 @@ fn chat(extra: &Value) -> Vec<u8> {
     format!("{CHAT_HEAD}Host: h\r\nContent-Length: {length}\r\n\r\n{body}").into_bytes()
 }
 
-/// Reads one request to its end.
-async fn request(conn: &mut UnixStream) -> String {
-    let mut got = String::new();
-    loop {
-        got.push(char::from(conn.read_u8().await.unwrap()));
-        if let Some((head, body)) = got.split_once("\r\n\r\n") {
-            let length = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length: "));
-            if body.len().to_string() == length.unwrap() {
-                return got;
-            }
-        }
-    }
-}
-
 impl Path {
     /// The harness's end of a new connection, with `raw` sent on it.
     async fn harness(&self, raw: &[u8]) -> UnixStream {
@@ -141,9 +126,13 @@ impl Path {
             conn
         });
         let got = asked.await.unwrap();
-        while self.sink.events().len() < before + 2 {
-            sleep(Duration::from_millis(1)).await;
-        }
+        let recorded = async {
+            while self.sink.events().len() < before + 2 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let recorded = tokio::time::timeout(Duration::from_secs(60), recorded).await;
+        assert!(recorded.is_ok(), "{:?}", self.sink.events());
         assert_eq!(
             self.sink.events()[before..],
             ["llm.request", "llm.response"]
@@ -166,6 +155,7 @@ impl Path {
         let got = self.ask(&json!({})).await.await.unwrap();
         assert!(got.starts_with("HTTP/1.1 502"), "{got}");
         assert!(self.conns.try_recv().is_err(), "the engine was asked again");
+        assert!(self.lost.try_recv().is_err(), "a second loss was told");
     }
 }
 
@@ -185,38 +175,9 @@ fn lost_entry() -> Value {
     json!({"reason": "model-lost", "status": 502})
 }
 
-fn sized(body: &str) -> String {
-    let length = body.len();
-    format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}")
-}
-
-/// A whole answer that says `text`, with `extra` beside its choices.
-fn answer(text: &str, extra: &Value) -> Value {
-    let message = json!({"role": "assistant", "content": text});
-    let choice = json!({"index": 0, "message": message, "finish_reason": "stop"});
-    let mut v = json!({"choices": [choice]});
-    for (k, x) in extra.as_object().unwrap() {
-        v[k] = x.clone();
-    }
-    v
-}
-
-fn whole(text: &str) -> String {
-    sized(&answer(text, &json!({})).to_string())
-}
-
-fn piece(s: &str) -> String {
-    format!("{:x}\r\n{s}\r\n", s.len())
-}
-
-fn says(text: &str) -> String {
-    let v = json!({"choices": [{"index": 0, "delta": {"content": text}}]});
-    piece(&format!("data: {v}\n\n"))
-}
-
-fn stops() -> String {
-    let v = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
-    piece(&format!("data: {v}\n\n")) + &piece(DONE)
+/// The end of an honest stream.
+fn ends() -> String {
+    stops() + DONE
 }
 
 /// A stream cut after `events` events: the harness has its 200 and no `[DONE]`.
@@ -315,8 +276,9 @@ async fn rt_inf_05_the_engines_other_routes_are_never_reached() {
 #[tokio::test(start_paused = true)]
 async fn rt_inf_08_a_head_past_its_bound_loses_the_engine() {
     let mut path = path().await;
-    let fill = "a".repeat(MAX_HEAD);
-    let reply = format!("HTTP/1.1 200 OK\r\nX: {fill}\r\nContent-Length: 0\r\n\r\n");
+    // An honest answer but for its head: nothing else can refuse it.
+    let fill = format!("200 OK\r\nX: {}\r\n", "a".repeat(MAX_HEAD));
+    let reply = whole("ok").replacen("200 OK\r\n", &fill, 1);
     let (got, entry) = path.exchange(false, reply.as_bytes()).await;
     is_the_fixed_502(&got);
     assert_eq!(entry, lost_entry());
@@ -346,8 +308,12 @@ async fn rt_inf_08_another_status_passes_none_of_the_engines_bytes() {
 #[tokio::test(start_paused = true)]
 async fn rt_inf_08_an_event_past_its_bound_loses_the_engine() {
     let mut path = path().await;
-    let long = says(&"x".repeat(engine_reply::MAX_EVENT));
-    let reply = [STREAMED, &says("a"), &long, &stops()].concat();
+    // Its line has no end, so that only the bound on what is held ends it before the gap does.
+    let long = piece(&format!(
+        "data: {}",
+        "x".repeat(engine_reply::MAX_EVENT + 8)
+    ));
+    let reply = [STREAMED, &says("a"), &long].concat();
     let (got, entry) = path.exchange(true, reply.as_bytes()).await;
     is_cut(&got, &entry, 1);
     path.is_lost(Loss::Malformed).await;
@@ -358,7 +324,7 @@ async fn rt_inf_08_an_event_with_a_repeated_key_loses_the_engine() {
     let mut path = path().await;
     // In a member that is skipped.
     let bad = piece("data: {\"choices\":[],\"x\":{\"k\":1,\"k\":1}}\n\n");
-    let reply = [STREAMED, &says("a"), &bad, &stops()].concat();
+    let reply = [STREAMED, &says("a"), &bad, &ends()].concat();
     let (got, entry) = path.exchange(true, reply.as_bytes()).await;
     is_cut(&got, &entry, 1);
     path.is_lost(Loss::Malformed).await;
@@ -377,7 +343,7 @@ async fn rt_inf_08_a_member_off_the_list_is_not_passed_on() {
     event["choices"] = json!([choice]);
     let event = piece(&format!("data: {event}\n\n"));
     let (got, entry) = path
-        .exchange(true, [STREAMED, &event, &stops()].concat().as_bytes())
+        .exchange(true, [STREAMED, &event, &ends()].concat().as_bytes())
         .await;
     assert!(got.contains("[DONE]"), "{got}");
     assert_eq!(entry["cut"], false);
@@ -414,9 +380,16 @@ async fn rt_inf_08_a_long_skipped_array_is_refused_by_count() {
 #[tokio::test(start_paused = true)]
 async fn rt_inf_08_a_whole_reply_past_the_cap_loses_the_engine() {
     let mut path = path().await;
-    let (got, entry) = path
-        .exchange(false, whole(&"x".repeat(MAX_RESPONSE)).as_bytes())
-        .await;
+    // An honest answer under the cap, whose framing takes it past: only its raw bytes are too many.
+    let text = "x".repeat(MAX_RESPONSE - 64 * 1024);
+    let body = answer(&text, &json!({})).to_string();
+    let chunks = body.as_bytes().chunks(1024);
+    let chunks: String = chunks
+        .map(|c| piece(std::str::from_utf8(c).unwrap()))
+        .collect();
+    let reply = [STREAMED, &chunks, "0\r\n\r\n"].concat();
+    assert!(reply.len() > MAX_RESPONSE && body.len() < MAX_RESPONSE - 32 * 1024);
+    let (got, entry) = path.exchange(false, reply.as_bytes()).await;
     is_the_fixed_502(&got);
     assert_eq!(entry, lost_entry());
     path.is_lost(Loss::Malformed).await;
@@ -427,7 +400,7 @@ async fn rt_inf_08_a_stream_past_the_cap_loses_the_engine() {
     let mut path = path().await;
     // Comments reach the harness never, and the cap all the same.
     let comment = piece(&format!(":{}\n", "x".repeat(64 * 1024)));
-    let reply = [STREAMED, &says("a"), &comment.repeat(256), &stops()].concat();
+    let reply = [STREAMED, &says("a"), &comment.repeat(256), &ends()].concat();
     let (got, entry) = path.exchange(true, reply.as_bytes()).await;
     is_cut(&got, &entry, 1);
     path.is_lost(Loss::Malformed).await;
@@ -490,7 +463,7 @@ async fn rt_inf_08_two_chats_take_turns() {
         .unwrap();
     sleep(Duration::from_secs(60)).await;
     assert!(path.conns.try_recv().is_err(), "two chats at the engine");
-    conn.write_all(stops().as_bytes()).await.unwrap();
+    conn.write_all(ends().as_bytes()).await.unwrap();
     assert!(first.await.unwrap().contains("[DONE]"));
     let (mut conn, _) = path.asked().await;
     conn.write_all(whole("ok").as_bytes()).await.unwrap();
