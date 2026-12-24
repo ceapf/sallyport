@@ -66,7 +66,12 @@ fn fixed(method: Method, path: &'static str) -> hyper::http::request::Builder {
         .header(CONNECTION, "close")
 }
 
-/// Every byte read is counted; the one past the cap fails the read.
+/// Most bytes taken by one read: hyper offers all the room it has, and it is cleared first.
+const READ: usize = 16_384;
+
+/// Every byte read is counted; the one past the cap fails the read. A write that fails since the
+/// engine has closed counts as done: the engine may have answered before it had the whole
+/// request, and the reads tell, by that answer or by the end of the stream.
 struct Counted<S> {
     inner: S,
     left: usize,
@@ -95,7 +100,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
                 Err(io::Error::other(PastCap))
             });
         }
-        let room = buf.remaining().min(me.left);
+        let room = buf.remaining().min(me.left).min(READ);
         let mut part = ReadBuf::new(buf.initialize_unfilled_to(room));
         ready!(Pin::new(&mut me.inner).poll_read(cx, &mut part))?;
         let read = part.filled().len();
@@ -105,13 +110,35 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
     }
 }
 
+/// `wrote`, or all of `len` when the engine has closed.
+fn unless_closed(wrote: io::Result<usize>, len: usize) -> io::Result<usize> {
+    match wrote {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(len),
+        other => other,
+    }
+}
+
 impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let wrote = Pin::new(&mut self.get_mut().inner).poll_write(cx, buf);
+        wrote.map(|w| unless_closed(w, buf.len()))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let wrote = Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs);
+        wrote.map(|w| unless_closed(w, bufs.iter().map(|b| b.len()).sum()))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

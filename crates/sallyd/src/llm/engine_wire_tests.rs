@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 use super::*;
+use crate::llm::engine_testkit::request;
 
 /// The broker's end of a connection to an engine that writes `reply` once a request has begun,
 /// and the task that then holds the engine's end.
@@ -36,28 +37,6 @@ const CAP: usize = 256 * 1024;
 
 async fn read(reply: &str) -> Result<(u16, Vec<u8>), WireFault> {
     answered(reply.as_bytes(), CAP).await
-}
-
-/// Reads one request: its head, and the body its `Content-Length` says.
-async fn request(engine: &mut DuplexStream) -> String {
-    let mut got = Vec::new();
-    loop {
-        let mut b = [0u8; 1];
-        if engine.read(&mut b).await.unwrap() == 0 {
-            break;
-        }
-        got.push(b[0]);
-        let text = String::from_utf8_lossy(&got).into_owned();
-        if let Some((head, body)) = text.split_once("\r\n\r\n") {
-            let length = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length: "));
-            if body.len() == length.map_or(0, |n| n.parse().unwrap()) {
-                break;
-            }
-        }
-    }
-    String::from_utf8(got).unwrap()
 }
 
 #[tokio::test]
@@ -232,6 +211,101 @@ async fn a_reply_may_come_before_the_request_is_read() {
         .await
         .unwrap();
     assert_eq!(begun.await.unwrap(), Ok(400));
+}
+
+/// An engine that answers and closes just as the request is written: its answer can be read, and
+/// every write fails.
+struct Closing {
+    reply: &'static [u8],
+    written: bool,
+}
+
+impl AsyncRead for Closing {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        if !me.written {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        buf.put_slice(std::mem::take(&mut me.reply));
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Closing {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        self.get_mut().written = true;
+        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// What the engine said before it closed counts, not that the rest of the request had nowhere to
+/// go; an engine that said nothing ended early.
+#[tokio::test]
+async fn an_answer_given_before_the_connection_broke_is_read() {
+    for (reply, wanted) in [
+        (
+            &b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"[..],
+            Ok(400),
+        ),
+        (b"", Err(WireFault::EarlyEnd)),
+    ] {
+        let written = false;
+        let sent = post("/", vec![b'x'; 4096]).unwrap();
+        let got = Exchange::begin(Closing { reply, written }, sent, CAP).await;
+        assert_eq!(got.map(|x| x.status()), wanted);
+    }
+}
+
+/// A read is bounded, however much room hyper offers: that room is cleared before each one.
+#[tokio::test]
+async fn one_read_takes_no_more_than_its_share() {
+    let (mut engine, broker) = duplex(1024 * 1024);
+    engine.write_all(&vec![b'x'; 256 * 1024]).await.unwrap();
+    let mut counted = Counted {
+        inner: broker,
+        left: CAP,
+    };
+    let mut room = vec![0; 256 * 1024];
+    assert_eq!(counted.read(&mut room).await.unwrap(), 16 * 1024);
+    assert_eq!(counted.left, CAP - 16 * 1024);
+}
+
+/// Several slices go out in one write, so that hyper need not copy a body behind its head.
+#[tokio::test]
+async fn slices_are_written_together() {
+    let (mut engine, broker) = duplex(64);
+    let mut counted = Counted {
+        inner: broker,
+        left: CAP,
+    };
+    assert!(counted.is_write_vectored());
+    let slices = [io::IoSlice::new(b"head"), io::IoSlice::new(b"body")];
+    assert_eq!(counted.write_vectored(&slices).await.unwrap(), 8);
+    let mut got = [0; 8];
+    engine.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"headbody");
+    // As the stream says of itself.
+    let whole = Counted {
+        inner: Closing {
+            reply: b"",
+            written: false,
+        },
+        left: CAP,
+    };
+    assert!(!whole.is_write_vectored());
 }
 
 #[tokio::test]
