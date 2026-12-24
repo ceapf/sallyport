@@ -99,10 +99,8 @@ fn a_hidden_repository_is_answered_with_how_to_send_the_token() {
         ("hf_not_found", true, false),
     ] {
         let refused = json!({"code": -32000, "message": "refused", "data": {"reason": reason}});
-        let mut fake = daemon(
-            &format!("m-hidden-{reason}-{use_token}"),
-            vec![Err(refused)],
-        );
+        // Short tags: the socket's path must fit under the mutation runs' long TMPDIR.
+        let mut fake = daemon("m-hidden", vec![Err(refused)]);
         let (code, out, err) = run(&fake, |c, o| pull(c, "org/m", "m.gguf", use_token, o));
         assert_eq!(code, EXIT_REFUSED);
         assert!(out.is_empty());
@@ -125,8 +123,7 @@ fn a_name_that_may_be_a_token_is_never_sent() {
         (value.as_str(), "org/m", HfError::RepoInvalid),
     ] {
         for use_token in [true, false] {
-            let tag = format!("m-typed-{}-{use_token}", why.code());
-            let mut fake = daemon(&tag, vec![Ok(model("m.gguf"))]);
+            let mut fake = daemon("m-typed", vec![Ok(model("m.gguf"))]);
             let (code, out, err) = run(&fake, |c, o| pull(c, repo, file, use_token, o));
             assert_eq!(code, EXIT_FAILED);
             assert!(out.is_empty());
