@@ -414,6 +414,15 @@ fn a_command_line_naming_secrets_in_any_case_is_matched() {
     assert!(names_secrets(&args(&["--x", "Secret"])));
     assert!(names_secrets(&args(&["session", "my-SECRET.toml"])));
     assert!(names_secrets(&args(&["secret"])));
+    // A value typed after the pull's flag, which takes none.
+    assert!(names_secrets(&args(&[
+        "models",
+        "pull",
+        "--use-hub-token",
+        "x"
+    ])));
+    assert!(names_secrets(&args(&["--Token=x"])));
+    assert!(!names_secrets(&args(&["models", "pull", "tok", "en"])));
     assert!(!names_secrets(&args(&[
         "secre",
         "t",

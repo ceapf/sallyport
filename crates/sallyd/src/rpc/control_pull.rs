@@ -7,19 +7,27 @@
 //! `model.import`. An entry that cannot be written goes no further: no reply, the connection
 //! closes. Every refusal is a `model.refuse` with its reason, the repository and the file.
 //!
+//! A pull carries the Hub's token only when it asks (`use_token`): then the store is read afresh,
+//! before `model.pull`, for the one name [`TOKEN_NAME`]; a store that cannot be read, or that
+//! does not hold it, refuses the pull. Otherwise the store is not opened. `rpc.request` and
+//! `model.pull` say whether the pull was given it, never its value.
+//!
 //! The pull ends when its connection does, or when `sallyd` stops: its connections close, the
 //! partial stays for a resume, and its task writes `model.refuse` with reason [`STOPPED`]. The
 //! one exception is a pull whose gate was asked first ([`Turn`]): what follows is short and
 //! cannot be cut, so the pull runs to its end and no `model.refuse` follows a row.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sally_core::audit::Actor;
 use sally_core::hf::HfError;
 use sally_core::hf::names::{RepoId, RepoPath};
+use sally_core::hf::plan::TOKEN_NAME;
 use sally_core::library::{Entry, LibraryError};
 use sally_core::model::hash::Digest;
+use sally_core::secrets::Secret;
 use sally_core::text::escape_capped;
 use sally_proto::{ErrorData, PullParams, method};
 use serde_json::{Map, Value, json};
@@ -33,6 +41,7 @@ use super::listen::until_true;
 use super::record::Recorder;
 use crate::approvals::Client;
 use crate::approvals::queue::who;
+use crate::egress::inject::{SecretSource as _, StoreFile};
 use crate::hf::hub::{PullGate, Puller};
 use crate::hf::{PullError, SharedLibrary};
 
@@ -42,6 +51,10 @@ pub const PULL_EVENT: &str = "model.pull";
 pub const PULL_BUSY: &str = "pull-busy";
 /// The reason of a pull whose connection closed, or whose `sallyd` stopped, before its end.
 pub const STOPPED: &str = "stopped";
+/// The reason of a pull that asked for the token when the store could not be read.
+pub const STORE_UNREADABLE: &str = "secret-store";
+/// The reason of a pull that asked for the token when the store does not hold it.
+pub const TOKEN_MISSING: &str = "secret-missing";
 /// The crash reporter's name for a pull's task.
 const TASK: &str = "pull";
 
@@ -51,6 +64,7 @@ const TASK: &str = "pull";
 pub struct PullCall {
     repo: String,
     file: String,
+    use_token: bool,
 }
 
 impl PullCall {
@@ -60,14 +74,23 @@ impl PullCall {
         Self {
             repo: p.repo,
             file: p.file,
+            use_token: p.use_token,
         }
     }
 
-    /// The two names as every entry of this pull carries them, escaped and capped.
+    /// What `rpc.request` records: the two names, and whether the token was asked for.
     pub(crate) fn request_args(&self, m: &mut Map<String, Value>) {
+        m.extend(self.shown());
+        m.insert("token".into(), Value::from(self.use_token));
+    }
+
+    /// The two names as every entry of this pull carries them, escaped and capped.
+    fn shown(&self) -> Map<String, Value> {
         let shown = |s: &str| Value::from(escape_capped(s.as_bytes(), DETAIL_CHARS));
+        let mut m = Map::new();
         m.insert("repository".into(), shown(&self.repo));
         m.insert("file".into(), shown(&self.file));
+        m
     }
 
     /// The names, each checked.
@@ -100,9 +123,28 @@ impl Refused {
         Self {
             reason,
             digest: None,
-            detail: detail.to_owned(),
+            detail: escape_capped(detail.as_bytes(), DETAIL_CHARS),
         }
     }
+}
+
+/// The Hub's token from the secrets store at `path`, read now, on a blocking thread.
+async fn stored_token(path: Arc<PathBuf>) -> Result<Secret<String>, Refused> {
+    let store = StoreFile {
+        path: path.to_path_buf(),
+    };
+    let loaded = tokio::task::spawn_blocking(move || store.load(&[TOKEN_NAME.to_owned()]))
+        .await
+        .map_err(|_| Refused::from(PullError::Task))?
+        // The store's error names the file and never its text.
+        .map_err(|e| Refused::plain(STORE_UNREADABLE, &e.to_string()))?;
+    let token = loaded.into_iter().next().map(|(_, value)| value);
+    token.ok_or_else(|| {
+        let why = format!(
+            "{TOKEN_NAME:?} is not in the secrets store (sally secrets set {TOKEN_NAME:?})"
+        );
+        Refused::plain(TOKEN_MISSING, &why)
+    })
 }
 
 impl From<PullError> for Refused {
@@ -122,8 +164,10 @@ impl From<PullError> for Refused {
 struct Pull {
     rec: Recorder,
     client: Client,
-    /// The repository and the file, as [`PullCall::request_args`] shows them.
+    /// The repository and the file, as [`PullCall::shown`] gives them.
     asked: Map<String, Value>,
+    /// The secrets store, for a pull that asked for the token; `None`: it is not opened.
+    store: Option<Arc<PathBuf>>,
 }
 
 impl Pull {
@@ -134,12 +178,14 @@ impl Pull {
         Value::Object(args)
     }
 
-    /// Writes `model.pull`; whether it was written.
-    async fn begun(&self) -> bool {
+    /// Writes `model.pull`, saying whether the pull has the token; whether it was written.
+    async fn begun(&self, token: bool) -> bool {
+        let mut args = Map::new();
+        args.insert("token".into(), Value::from(token));
         let entry = self
             .rec
             .entry(Actor::User, PULL_EVENT, None)
-            .args(self.args(Map::new()));
+            .args(self.args(args));
         self.rec.append(entry).await
     }
 
@@ -191,11 +237,19 @@ impl Pull {
         (repo, file): (RepoId, RepoPath),
         stop: oneshot::Receiver<()>,
     ) -> Done {
-        if !self.begun().await {
+        let token = match &self.store {
+            None => None,
+            Some(path) => match stored_token(Arc::clone(path)).await {
+                Ok(token) => Some(token),
+                Err(refused) => return self.refuse(refused).await,
+            },
+        };
+        if !self.begun(token.is_some()).await {
             return Done::Close;
         }
         let turn = Arc::new(Turn::default());
-        let mut pulling = puller.pull(library, repo, file, self.gate(Arc::clone(&turn)));
+        let gate = self.gate(Arc::clone(&turn));
+        let mut pulling = puller.pull(library, repo, file, token, gate);
         let ended = tokio::select! {
             // The stop first: a pull stopped already connects nothing.
             biased;
@@ -226,12 +280,11 @@ impl<S: SessionSet> Control<S> {
         client: Client,
         reader: &mut R,
     ) -> Done {
-        let mut asked = Map::new();
-        call.request_args(&mut asked);
         let pull = Pull {
             rec: self.p.record.clone(),
             client,
-            asked,
+            asked: call.shown(),
+            store: call.use_token.then(|| Arc::clone(&self.p.secrets)),
         };
         let names = match call.names() {
             Ok(names) => names,

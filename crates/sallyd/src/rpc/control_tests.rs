@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use sally_core::hf::names::{RepoId, RepoPath};
 use sally_core::manifest::{FetchWrites, ShellPolicy, Validated};
+use sally_core::secrets::Secret;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, DuplexStream, ReadHalf, WriteHalf, split};
 
 use super::*;
@@ -235,7 +236,14 @@ fn fx_with(tag: &str, catalog: BTreeSet<String>) -> Fx {
 struct NoHub;
 
 impl Puller for NoHub {
-    fn pull(&self, _: SharedLibrary, _: RepoId, _: RepoPath, _: PullGate) -> Pulling {
+    fn pull(
+        &self,
+        _: SharedLibrary,
+        _: RepoId,
+        _: RepoPath,
+        _: Option<Secret<String>>,
+        _: PullGate,
+    ) -> Pulling {
         panic!("this fixture has no Hub");
     }
 }

@@ -374,6 +374,121 @@ async fn a_name_that_is_not_pulled_is_refused_before_the_hub() {
     assert!(r.get("result").is_some(), "{r}");
 }
 
+/// The value [`store_of`] stores under `name`.
+fn stored(name: &str) -> String {
+    format!("sp-control-{name}-{}", "v".repeat(20))
+}
+
+/// A fixture over `hub` whose secrets store holds `names`.
+fn storing(tag: &str, hub: &MockHub, names: &[&str]) -> Fx {
+    let names = names.iter().map(|n| (*n).to_owned()).collect();
+    fx_of(tag, names, |_| 0, hub.puller())
+}
+
+/// The request for `file` with the token.
+fn ask_with_token(file: &str) -> Value {
+    json!({ "repo": "org/m", "file": file, "use_token": true })
+}
+
+/// The `Authorization` headers the Hub saw from its request `from` on.
+fn auths(hub: &MockHub, from: usize) -> Vec<Option<String>> {
+    hub.seen()[from..].iter().map(|s| s.auth.clone()).collect()
+}
+
+/// With `HF_TOKEN` stored, a pull that does not ask for it sends no `Authorization`. The
+/// control first: the same store and Hub, asked with `use_token`, carries it on every hop to the
+/// Hub. Both entries say which it was, and the value is in no entry and no reply.
+#[tokio::test]
+async fn rt_mdl_11_a_pull_that_does_not_ask_carries_no_token() {
+    let hub = serving(vec![("a.gguf", gguf("asks")), ("b.gguf", gguf("does not"))]);
+    let f = storing("pull-token", &hub, &["HF_TOKEN"]);
+    let mut w = f.connect();
+    let value = stored("HF_TOKEN");
+    let asked = w.call("models.pull", ask_with_token("a.gguf")).await;
+    assert!(asked.get("result").is_some(), "control: {asked}");
+    let bearer = Some(format!("Bearer {value}"));
+    assert_eq!(auths(&hub, 0), [bearer.clone(), bearer], "control");
+    for event in ["rpc.request", "model.pull"] {
+        assert_eq!(f.sink.last(event)["token"], json!(true), "{event}");
+    }
+
+    let from = hub.seen().len();
+    let plain = w.call("models.pull", ask("b.gguf")).await;
+    assert!(plain.get("result").is_some(), "{plain}");
+    assert_eq!(auths(&hub, from), [None, None]);
+    for event in ["rpc.request", "model.pull"] {
+        assert_eq!(f.sink.last(event)["token"], json!(false), "{event}");
+    }
+    let events = f.events();
+    for event in &events {
+        assert!(!f.sink.last(event).to_string().contains(&value), "{event}");
+    }
+    assert!(!format!("{asked}{plain}").contains(&value));
+}
+
+/// A pull that asks for the token when the store does not hold `HF_TOKEN` (empty, or holding
+/// other secrets only) is refused `secret-missing` before `model.pull`, and nothing is looked
+/// up; a token stored after that is used by the next pull.
+#[tokio::test]
+async fn a_token_that_is_not_stored_refuses_the_pull_that_asks() {
+    for (tag, others) in [("none", vec![]), ("other", vec!["GITHUB_TOKEN"])] {
+        let hub = serving(vec![("m.gguf", gguf(tag))]);
+        let f = storing(&format!("pull-token-{tag}"), &hub, &others);
+        let mut w = f.connect();
+        let r = w.call("models.pull", ask_with_token("m.gguf")).await;
+        assert_eq!(reason(&r), "secret-missing", "{tag}: {r}");
+        assert_eq!(
+            r["error"]["data"]["detail"],
+            json!(r#""HF_TOKEN" is not in the secrets store (sally secrets set "HF_TOKEN")"#)
+        );
+        assert_eq!(f.events(), ["rpc.request", "model.refuse"], "{tag}");
+        let refuse = f.sink.last("model.refuse");
+        assert_eq!(refuse["reason"], json!("secret-missing"));
+        assert_eq!(refuse["repository"], json!("org/m"));
+        assert_eq!(refuse["file"], json!("m.gguf"));
+        assert!(hub.lookups().is_empty() && hub.seen().is_empty(), "{tag}");
+
+        store_of(
+            &f.scratch.0,
+            &std::iter::once("HF_TOKEN".to_owned()).collect(),
+        );
+        let r = w.call("models.pull", ask_with_token("m.gguf")).await;
+        assert!(r.get("result").is_some(), "stored since: {r}");
+        let bearer = Some(format!("Bearer {}", stored("HF_TOKEN")));
+        assert_eq!(auths(&hub, 0), [bearer.clone(), bearer]);
+    }
+}
+
+/// A store that cannot be read (malformed; readable by others) refuses a pull that asks for the
+/// token `secret-store`, before `model.pull`, with a detail that names the file and never its
+/// text, and nothing is looked up. A pull that does not ask never opens it and is stored.
+#[tokio::test]
+async fn an_unreadable_store_refuses_only_a_pull_that_asks() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for loose in [false, true] {
+        let hub = serving(vec![("m.gguf", gguf("store"))]);
+        let f = storing(&format!("pull-store-{loose}"), &hub, &["HF_TOKEN"]);
+        if loose {
+            let path = f.scratch.0.join("secrets/secrets.toml");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        } else {
+            corrupt(&f);
+        }
+        let mut w = f.connect();
+        let r = w.call("models.pull", ask_with_token("m.gguf")).await;
+        assert_eq!(reason(&r), "secret-store", "{r}");
+        let detail = r["error"]["data"]["detail"].as_str().unwrap();
+        assert!(detail.contains("secrets.toml"), "{detail}");
+        assert!(!detail.contains("sp-"), "{detail}");
+        assert_eq!(f.events(), ["rpc.request", "model.refuse"]);
+        assert_eq!(f.sink.last("model.refuse")["file"], json!("m.gguf"));
+        assert!(hub.lookups().is_empty() && hub.seen().is_empty());
+
+        let r = w.call("models.pull", ask("m.gguf")).await;
+        assert!(r.get("result").is_some(), "no token asked for: {r}");
+    }
+}
+
 /// A Hub that only hands its gate out, and answers once `go` is set.
 #[derive(Default)]
 struct HeldGate {
@@ -384,7 +499,14 @@ struct HeldGate {
 }
 
 impl Puller for Arc<HeldGate> {
-    fn pull(&self, _: SharedLibrary, _: RepoId, _: RepoPath, gate: PullGate) -> Pulling {
+    fn pull(
+        &self,
+        _: SharedLibrary,
+        _: RepoId,
+        _: RepoPath,
+        _: Option<Secret<String>>,
+        gate: PullGate,
+    ) -> Pulling {
         *self.gate.lock().unwrap() = Some(gate);
         let (go, entry) = (Arc::clone(&self.go), Arc::clone(&self.entry));
         Box::pin(async move {

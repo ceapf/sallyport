@@ -67,8 +67,8 @@ pub struct ControlParts<S> {
     /// The host facts a manifest is validated against, read once at start.
     pub env: Arc<HostEnv>,
     /// The secrets store file: the names a manifest may grant are read from it afresh for each
-    /// validation (`StoreNames`), so a `sally secrets set|rm` counts from the
-    /// next `sessions.create` on.
+    /// validation (`StoreNames`), and the Hub's token for each pull that asks for it, so a
+    /// `sally secrets set|rm` counts from the next `sessions.create` or `models.pull` on.
     pub secrets: Arc<PathBuf>,
     /// The daemon's crash reporter: the stop of a session whose bound connection closed runs
     /// in a task of the daemon's.

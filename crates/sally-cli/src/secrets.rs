@@ -28,14 +28,18 @@ secret.\nA value is never an argument. Run `sally secrets set NAME` and type it 
 NAME | sally secrets list | sally secrets rm NAME";
 
 /// Whether a command line that did not parse also gets [`ARGV_WARNING`] after the fixed parse
-/// error ([`crate::usage::parse_error`]): any argument holding `secret` in any
-/// case, so `secret` and `Secrets` typos count too. A false match only adds the warning.
+/// error ([`crate::usage::parse_error`]): any argument holding `secret` or `token` in any
+/// case, so `secret` and `Secrets` typos count too, and a value typed after
+/// `--use-hub-token`. A false match only adds the warning.
 #[must_use]
 pub fn names_secrets(args: &[std::ffi::OsString]) -> bool {
+    let holds = |arg: &[u8], word: &[u8]| {
+        arg.windows(word.len())
+            .any(|w| w.eq_ignore_ascii_case(word))
+    };
     args.iter().any(|a| {
-        a.as_encoded_bytes()
-            .windows(b"secret".len())
-            .any(|w| w.eq_ignore_ascii_case(b"secret"))
+        let arg = a.as_encoded_bytes();
+        holds(arg, b"secret") || holds(arg, b"token")
     })
 }
 

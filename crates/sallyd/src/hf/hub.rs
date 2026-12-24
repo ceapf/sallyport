@@ -11,6 +11,7 @@ use std::pin::Pin;
 
 use sally_core::hf::names::{RepoId, RepoPath, Revision};
 use sally_core::library::Entry;
+use sally_core::secrets::Secret;
 
 use super::{HfClient, PullError, SharedLibrary};
 use crate::egress::net::{ProcHostAddrs, SystemResolver, TcpDialer};
@@ -25,11 +26,18 @@ pub type Pulling = Pin<Box<dyn Future<Output = Result<Entry, PullError>> + Send>
 
 /// What fetches a file of the Hub into the library.
 pub trait Puller: Send + Sync + 'static {
-    /// Pulls `file` of `repo` into `library`. `gate` is asked before the blob is linked and the
-    /// row inserted; a digest already stored changes nothing and does not ask it. Nothing is
-    /// looked up or connected before the first poll.
-    fn pull(&self, library: SharedLibrary, repo: RepoId, file: RepoPath, gate: PullGate)
-    -> Pulling;
+    /// Pulls `file` of `repo` into `library`, with `token` on the hops to the Hub itself, if one
+    /// is given; it is dropped (wiped) with the pull. `gate` is asked before the blob is linked
+    /// and the row inserted; a digest already stored changes nothing and does not ask it.
+    /// Nothing is looked up or connected before the first poll.
+    fn pull(
+        &self,
+        library: SharedLibrary,
+        repo: RepoId,
+        file: RepoPath,
+        token: Option<Secret<String>>,
+        gate: PullGate,
+    ) -> Pulling;
 }
 
 /// The Hub over a resolver, a dialer and this host's own addresses.
@@ -81,16 +89,15 @@ where
         library: SharedLibrary,
         repo: RepoId,
         file: RepoPath,
+        token: Option<Secret<String>>,
         gate: PullGate,
     ) -> Pulling {
         let (resolver, dialer, own) =
             (self.resolver.clone(), self.dialer.clone(), self.own.clone());
         let roots = self.roots.clone();
         Box::pin(async move {
-            // TODO(#209): the token of the secrets store; none is sent, so only public
-            // repositories answer.
             let client = tokio::task::spawn_blocking(move || {
-                HfClient::with_roots(resolver, dialer, own, &roots, None)
+                HfClient::with_roots(resolver, dialer, own, &roots, token)
             })
             .await
             .map_err(|_| PullError::Task)??;

@@ -29,6 +29,10 @@ pub struct PullParams {
     pub repo: String,
     /// The file's exact path in it.
     pub file: String,
+    /// Whether this pull carries the token stored as `HF_TOKEN`, for a gated or private
+    /// repository. Never the token itself.
+    #[serde(default)]
+    pub use_token: bool,
 }
 
 /// One model of the library, as `models.list`, `models.import` and `models.pull` answer it.
@@ -98,10 +102,15 @@ mod tests {
         assert_eq!(d.digest, "ab");
         let l: PullParams = serde_json::from_str(r#"{"repo":"o/m","file":"m.gguf"}"#).unwrap();
         assert_eq!((l.repo.as_str(), l.file.as_str()), ("o/m", "m.gguf"));
+        assert!(!l.use_token, "a token is sent only when asked for");
+        let l: PullParams =
+            serde_json::from_str(r#"{"repo":"o/m","file":"m","use_token":true}"#).unwrap();
+        assert!(l.use_token);
         for more in [
             r#"{"repo":"o/m"}"#,
             r#"{"file":"m.gguf"}"#,
             r#"{"repo":"o/m","file":"m.gguf","revision":"main"}"#,
+            r#"{"repo":"o/m","file":"m.gguf","use_token":"x"}"#,
         ] {
             assert!(serde_json::from_str::<PullParams>(more).is_err(), "{more}");
         }
