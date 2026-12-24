@@ -22,11 +22,11 @@ use crate::rpc::message::too_deep;
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
 /// Deepest nesting accepted (tool parameter schemas nest).
 pub const MAX_DEPTH: usize = 64;
-/// Nodes per body at most, counted on the raw bytes before the parse ([`count`]): about one per
-/// value, each a 32-byte `Value` in the tree the parse builds.
+/// Nodes per body at most, counted on the raw bytes before the parse ([`count`], RT-INF-03): about
+/// one per value, each a 32-byte `Value` in the tree the parse builds.
 pub const MAX_NODES: usize = 65_536;
-/// Objects per body at most, counted on the raw bytes before the parse ([`count`]). An object
-/// costs far more than its node (a map of its own: about 640 bytes for one key), so with
+/// Objects per body at most, counted on the raw bytes before the parse ([`count`], RT-INF-03). An
+/// object costs far more than its node (a map of its own: about 640 bytes for one key), so with
 /// [`MAX_NODES`] this keeps the tree within 5 × [`MAX_BODY`] whatever the shape (measured at
 /// most about 17 MiB: `tests/llm_body_peak.rs`).
 // TODO(#449): the bound against headroom for large chats, and which limit a refusal names.

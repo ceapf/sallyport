@@ -177,7 +177,7 @@ fn peak_child_of_the_chat_body_check() {
 
 #[test]
 fn each_costly_body_is_checked_in_bounded_memory() {
-    // A body refused before the parse adds nothing to speak of; the brief bound for it is
+    // A body refused by its counts, before the parse, adds nothing to speak of; it is held to
     // 4 x MAX_BODY. A body accepted under all limits builds its tree: measured at most about
     // 17 MiB (the wide shape), held to 5 x MAX_BODY.
     for (shape, times) in [("numbers", 4), ("chains", 4), ("limits", 5), ("wide", 5)] {
