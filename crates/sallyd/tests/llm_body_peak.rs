@@ -7,9 +7,10 @@
 //! string (the parser copies it once more), and of objects of twelve keys (three map nodes for
 //! one); and the last with that string as a key that is refused, in the body itself, in a message
 //! and in a tool call. Each is measured in child processes of its own (`common::peak`,
-//! sally-core's), by their peak resident memory: no allocator, no `unsafe`. One child is fresh, one
-//! has checked a body before, as a daemon that serves chats has; after several bodies the bound does
-//! not hold yet (#473). The body is written once into one buffer, so the control holds nothing the
+//! sally-core's), by their peak resident memory: no allocator, no `unsafe`. One child is fresh; one
+//! has checked a body of `MAX_BODY` bytes before that was refused before the parse, so it built no
+//! tree. After other bodies the bound does not hold yet: one shorter body that is no JSON can be
+//! enough (#473). The body is written once into one buffer, so the control holds nothing the
 //! check could reuse. Each child asserts how its check ended, so a body refused earlier for another
 //! reason cannot pass for a bounded parse. A last child checks fifty bodies one after another and
 //! must not grow.
@@ -244,8 +245,8 @@ fn check_body(shape: &str, bytes: &[u8]) {
 
 /// With [`peak::CHILD`] set: builds the batch's body, checks it unless the batch is a control,
 /// asserts how the check ended, and reports its peaks; otherwise nothing. A `used` batch has
-/// checked and dropped another body of [`MAX_BODY`] bytes before, as a daemon that has served a
-/// chat has: the allocator then places large strings differently.
+/// checked and dropped another body of [`MAX_BODY`] bytes before, refused before the parse, so no
+/// tree was built: the allocator already places large strings differently then.
 #[test]
 fn peak_child_of_the_chat_body_check() {
     let Some(batch) = peak::batch() else {
@@ -270,8 +271,8 @@ fn peak_child_of_the_chat_body_check() {
 fn each_costly_body_is_checked_in_bounded_memory() {
     // A body refused by its counts, before the parse, adds nothing to speak of; it is held to
     // 4 x MAX_BODY. A body under both counts builds its tree, accepted or refused after it, and
-    // is held to 5 x MAX_BODY, in a fresh process and in one that has checked a body before. Both
-    // are compared with the fresh control, so what an earlier body left behind counts too.
+    // is held to 5 x MAX_BODY, in a fresh process and in one that has refused a body before its
+    // parse. Both are compared with the fresh control, so what that body left behind counts too.
     for (shape, times) in [
         ("numbers", 4),
         ("chains", 4),
