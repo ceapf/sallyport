@@ -2,9 +2,10 @@
 //! maintainer design after the 6c-1 reviews).
 //!
 //! The floor is a launcher setting (`DiskFloor`), the same one `sallyd`'s configuration sets, so
-//! these tests run on whatever filesystem holds the target directory. They place the floor a few
-//! hundred MiB below its current free space, so a full-speed writer crosses it quickly. There is
-//! no test-only path in the launcher. The fixture is `common::container`; these tests never skip.
+//! these tests run on whatever filesystem holds the target directory. The writer tests place the
+//! floor 2 GiB below its current free space; after the launch a host file takes that room down to
+//! a few hundred MiB, so a full-speed writer crosses the floor quickly. There is no test-only path
+//! in the launcher. The fixture is `common::container`; these tests never skip.
 //! A floor writer test whose disk-free lock never came free has not run: under
 //! `scripts/test-run.sh` it lists itself and returns, so its first-pass PASS is not a verdict;
 //! the wrapper re-runs it once and exits 6 if it still cannot run. Outside the wrapper it fails.
@@ -27,6 +28,12 @@ const MIB: u64 = 1 << 20;
 
 /// One file-tool write's content: what one agent frame (256 KiB) carries, less its encoding.
 const CHUNK: usize = 128 * 1024;
+
+/// How far above the floor the brokered test's host file stops before the refusal: eight writes,
+/// 1 MiB. The tool's own writes make the rest of the way. It does not go to the floor itself:
+/// `fallocate` can use blocks for the file's own block map on top of the length asked for, and
+/// another process can take space between the reading and the call, so the host file could cross.
+const TOOL_STRETCH: u64 = 8 * CHUNK as u64;
 
 /// These tests write hundreds of MiB at full speed against a floor relative to the free space
 /// they saw. They hold the I/O lock exclusively: two at once would eat each other's margin, and
@@ -74,13 +81,13 @@ fn floor_and_launcher(margin: u64) -> (u64, Lx) {
     (floor, x)
 }
 
-/// The room above the floor at a floor writer test's start: what other processes may take before
-/// its launch without the launch being refused. A [`Fill`] then takes the room down to what the
-/// test needs.
+/// The room above the floor at a floor writer test's start. Other processes may take it before the
+/// launch without the launch being refused, less the `stage_size` of a session with a staged
+/// mount (1 GiB in the staged writer's test). A [`Fill`] then takes the room down to what the test
+/// needs.
 const START_ROOM: u64 = 2048 * MIB;
 
-/// How far below the floor [`gone_while_held_below`] holds the free space. The rest of the floor
-/// stays free with a broken watchdog too.
+/// How far below the floor a [`Fill`] holds the free space, once a test wants it crossed.
 const HOLD: u64 = 64 * MIB;
 
 /// A host file that takes free space, so that a test's room above the floor does not depend on
@@ -187,11 +194,15 @@ fn rt_ag_09_a_full_speed_writer_in_an_rw_mount_is_stopped_by_the_floor() {
 
 /// The broker's own writes obey the floor. In a `brokered` mount that writes unasked
 /// (`approve: {writes: []}`) the file tool is the only writer, and it writes on the host outside
-/// the container. Control, in the same session and handler: right after the floor is placed, a
-/// write succeeds and the host sees it. Then tool writes cross the floor and the one refused is
-/// refused `disk-floor`. With free space then held down by a host file, the next write is refused
-/// too, its file absent on the host, and the watchdog (which watches the mount's root) kills the
-/// session with `session.resource_limit`.
+/// the container. Control, in the same session and handler, with the host file already in place
+/// 128 MiB above the floor: a write succeeds and the host sees it. Then tool writes cross the
+/// floor and the one refused is refused `disk-floor`. Before each of them the host file takes back
+/// what other processes freed, but it stops [`TOOL_STRETCH`] above the floor, and at least that
+/// much was written by accepted tool writes: the host file never makes the crossing. Another
+/// process that takes space at that moment can add to it; the test cannot tell. After the refusal
+/// the same file holds the free space below the floor: the next write is refused too, its file
+/// absent on the host, and the watchdog kills the session with `session.resource_limit`. The label
+/// `filesystem.mounts[0]` is the proof that the mount's entry, not the audit log's, killed it.
 #[test]
 fn rt_ag_09_broker_writes_in_a_brokered_mount_are_stopped_by_the_floor() {
     let Some(_serial) =
@@ -216,6 +227,13 @@ fn rt_ag_09_broker_writes_in_a_brokered_mount_are_stopped_by_the_floor() {
                 json!({"path": format!("/workspace/notes/{name}"), "content_b64": b64}),
             )
         };
+        let hog = Fill::at(x.f.root.join("hog"));
+        assert_eq!(
+            hog.dev(),
+            std::fs::metadata(&notes).unwrap().dev(),
+            "hog: on the mount's filesystem"
+        );
+        hog.down_to(floor + room);
         let out = write("control", "eA==").await;
         assert!(!out.is_error, "control: the write ran: {}", out.text);
         assert_eq!(
@@ -226,24 +244,22 @@ fn rt_ag_09_broker_writes_in_a_brokered_mount_are_stopped_by_the_floor() {
         let chunk = BASE64.encode(vec![0_u8; CHUNK]);
         let cap = 2 * room / CHUNK as u64;
         let mut refused = None;
-        // Before each write the host file takes back what others freed: the room falls with the
-        // writes. It never takes the free space below the floor, so a tool write is what crosses.
-        let hog = Fill::at(x.f.root.join("hog"));
-        assert_eq!(
-            hog.dev(),
-            std::fs::metadata(&notes).unwrap().dev(),
-            "hog: on the mount's filesystem"
-        );
         for i in 0..cap {
-            hog.down_to(floor + room.saturating_sub(i * CHUNK as u64));
+            // The host file takes back what others freed and stops TOOL_STRETCH above the floor.
+            let left = room.saturating_sub(i * CHUNK as u64);
+            hog.down_to(floor + left.max(TOOL_STRETCH));
             let out = write(&format!("fill{i}"), &chunk).await;
             if out.is_error {
-                refused = Some(out.text);
+                refused = Some((i, out.text));
                 break;
             }
         }
-        let text = refused.expect("no write refused within twice the room");
+        let (i, text) = refused.expect("no write refused within twice the room");
         assert_eq!(text, "failed: disk-floor");
+        assert!(
+            i * CHUNK as u64 >= TOOL_STRETCH,
+            "crossing: only {i} tool writes were accepted"
+        );
         let result = x.events.args("tool.result").unwrap();
         assert_eq!(
             (result["outcome"].as_str(), result["code"].as_str()),
