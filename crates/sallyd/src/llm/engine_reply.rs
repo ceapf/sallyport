@@ -256,7 +256,7 @@ pub fn whole(bytes: &[u8], model: &str) -> Result<Value, Fault> {
     }
     let choice = answer.choice()?.ok_or(Fault::Malformed)?;
     let finish = choice.finish()?.ok_or(Fault::Malformed)?;
-    let (Some(message), None) = (choice.message, choice.delta) else {
+    let (Some(mut message), None) = (choice.message, choice.delta) else {
         return Err(Fault::Malformed);
     };
     let mut out = message.text()?;
@@ -270,8 +270,23 @@ pub fn whole(bytes: &[u8], model: &str) -> Result<Value, Fault> {
         let calls = calls.into_iter().map(Call::complete);
         out.insert("tool_calls".into(), calls.collect::<Result<_, _>>()?);
     }
-    let choices = json!([{"index": 0, "message": out, "finish_reason": finish}]);
-    answer.written("chat.completion", model, choices)
+    let choice = object([
+        ("index", 0.into()),
+        ("message", out.into()),
+        ("finish_reason", finish.into()),
+    ]);
+    answer.written("chat.completion", model, vec![choice].into())
+}
+
+/// An object of `members`, which are moved into it: `json!` copies what it is given, and a
+/// reply's text can be as long as the whole reply.
+fn object<const N: usize>(members: [(&str, Value); N]) -> Value {
+    Value::Object(
+        members
+            .map(|(k, v)| (k.to_owned(), v))
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// What one event of a stream was.
@@ -346,7 +361,7 @@ impl Chunks {
             return Err(Fault::Malformed);
         }
         let finish = choice.finish()?;
-        let (Some(delta), None) = (choice.delta, choice.message) else {
+        let (Some(mut delta), None) = (choice.delta, choice.message) else {
             return Err(Fault::Malformed);
         };
         let mut out = delta.text()?;
@@ -467,8 +482,8 @@ impl Choice {
 }
 
 impl Message {
-    /// The role, which can only be `assistant`, and the content, each if given.
-    fn text(&self) -> Result<Map<String, Value>, Fault> {
+    /// Takes the role, which can only be `assistant`, and the content, each if given.
+    fn text(&mut self) -> Result<Map<String, Value>, Fault> {
         let mut out = Map::new();
         match self.role.as_deref() {
             None => {}
@@ -477,8 +492,8 @@ impl Message {
             }
             Some(_) => return Err(Fault::Malformed),
         }
-        if let Some(c) = &self.content {
-            out.insert("content".into(), c.as_str().into());
+        if let Some(content) = self.content.take() {
+            out.insert("content".into(), content.into());
         }
         Ok(out)
     }
@@ -516,10 +531,9 @@ impl Call {
         let mut out = Map::new();
         out.insert("id".into(), id.into());
         out.insert("type".into(), "function".into());
-        out.insert(
-            "function".into(),
-            json!({"name": name, "arguments": arguments.unwrap_or_default()}),
-        );
+        let arguments = arguments.unwrap_or_default();
+        let function = object([("name", name.into()), ("arguments", arguments.into())]);
+        out.insert("function".into(), function);
         Ok(out)
     }
 }

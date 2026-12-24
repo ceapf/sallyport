@@ -1189,6 +1189,11 @@ nobody waits for any more closes its connection at once. What comes back is host
   framing. An event's data is at most 1 MiB; an event, and a whole reply, is held to 64 levels,
   65 536 nodes and 8 192 objects before it is parsed. A 200 must mark its body's end: one
   `Content-Length`, or `chunked` alone. A stream is `data` events and comments, nothing else.
+- One whole reply costs the broker at most 4 × 16 MiB of memory while it is read, checked and
+  written out (measured at most about 48 MiB, for a text that fills the cap:
+  `crates/sallyd/tests/llm_engine_peak.rs`); no buffer is sized by the engine's
+  `Content-Length`. One reply is read at a time, but finished ones can wait for slow clients: up
+  to three more of 16 MiB for each session.
 - Only named members are read and written on; `object` and `model` are the broker's own. The
   harness gets its 200 only with the first checked chunk of a stream, and `[DONE]` only after the
   engine's own, which must follow a finish reason.
