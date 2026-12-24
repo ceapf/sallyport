@@ -315,10 +315,8 @@ impl<T: ToolHandler> Agent<T> {
             let (got, reader) = tokio::select! {
                 biased;
                 () = &mut stopped => return,
-                Some(r) = conn.tasks.join_next(), if !conn.tasks.is_empty() => {
-                    self.reaped(r);
-                    continue;
-                }
+                // Its panic, if any, was reported by its own task (`CrashReporter::owned`).
+                Some(_) = conn.tasks.join_next(), if !conn.tasks.is_empty() => continue,
                 got = &mut frame => got,
             };
             let keep = match got {
@@ -351,18 +349,9 @@ impl<T: ToolHandler> Agent<T> {
         }
         let Conn { out, mut tasks, .. } = conn;
         drop(out);
-        while let Some(r) = tasks.join_next().await {
-            self.reaped(r);
-        }
-        // Its panic, if any, was reported by its own task: this join only waits for the end.
+        // A panic was reported by the task it was in: these joins only wait for the end.
+        while tasks.join_next().await.is_some() {}
         let _ = (&mut writer.0).await;
-    }
-
-    /// A call task's end: a panic goes to the session's reporter.
-    fn reaped(&self, ended: Result<(), tokio::task::JoinError>) {
-        if let Err(e) = ended {
-            self.crash.joined(CALL_TASK, e);
-        }
     }
 
     /// One tool call of a driven session: the transport-free front half
