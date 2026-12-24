@@ -1082,11 +1082,13 @@ backend-error`; `llm.response` says `reason: over-cap`, its serialization stoppe
 panics midway is cut too; a backend that gives no answer is `502 backend-error`, or `503 busy`
 when the chat waited too long for its place, and the reason itself is in `llm.response` alone;
 a write stalled for 10 s fails the connection.
-A client that shuts its write side after its request is still answered (hyper's `half_close`
-on; the shim passes half-close on). The cost: a peer that disconnects during a whole
-(non-streamed) completion is noticed only at the first write, so the backend runs on with
-nobody listening, bounded by the connection cap and the rate; the M3 backend must stop such a
-completion (#60). The backend is a constructor argument:
+On the chat route the end of the client's stream after its request means that the client is gone:
+through the shim, which passes a close on as a half-close, the two look the same. The chat is
+cancelled at once (the backend's work is dropped, a chat that waits for its place leaves the wait)
+and `llm.response` says `peer_gone`. A client that shuts its write side and then waits for a chat
+gets no reply; `GET /v1/models` is still answered to one, and a body cut short is still `400
+body-error`. A client that sends more bytes after its request and then closes may be noticed only
+at the first failed write or a time limit. The backend is a constructor argument:
 until M3 none is served in production (#53). The scripted model is `sallyd::llm::scripted`:
 one strict parser and a `Backend` over it, used by the llm server's tests
 and, as its turn source, by driven sessions (§4.1); only the explicit `model` param of
@@ -1889,7 +1891,8 @@ sallyport/
     written), `peer-uid` (`{reason, uid}`).
   - `llm.response` (detail): `{status, bytes, sha256}` before a whole reply; `{status, stream:
     true, events, bytes, sha256, cut, peer_gone}` after a stream ends (a peer that is gone ends
-    it at once), with `reason` when it was cut; `{status, reason}` before a backend failure is
+    it at once), with `reason` when it was cut; `{status: null, peer_gone: true}` when the peer
+    was gone before anything was sent; `{status, reason}` before a backend failure is
     answered: 503 `model-busy-wait`, or 502 with `engine-error` (and its `engine_status`),
     `bad-tool-call`, `model-lost` or `backend-error`.
 - **Approval rendering** (`approvals::render`; Task 10): the broker builds
