@@ -1,0 +1,247 @@
+//! The model of a session started with one ([`Registry::start_with_model`]), and what its
+//! supervisor holds of it.
+//!
+//! The session is listed and supervised first, so its stop reaches a start that still waits.
+//! Then, in this order: the instance is launched and handed to the supervisor (`instance.rs`);
+//! its engine is waited for until it is ready; `llm.sock` is bound (0600) beside `agent.sock`;
+//! and the supervisor is handed its server, which listens from then on. A supervisor that is
+//! ending its session takes nothing, so no chat is served after a stop began.
+//!
+//! A step that fails ends the session `start-failed`. For an engine that never got ready,
+//! `infer.unload` says why; a session stopped meanwhile keeps the reason of that stop. The start
+//! answers once the session has ended.
+//!
+//! From then on the loss of the engine ends the session `model-lost`: its backend told of one
+//! ([`Loss`]), or the engine ended by itself. Nothing starts another.
+
+use std::sync::Arc;
+
+use sally_core::manifest::{AuditLevel, ByteSize, Cpus};
+use tokio::net::UnixListener;
+use tokio::sync::{mpsc, oneshot};
+
+use super::instance::Message;
+use super::registry::{Registry, StartError};
+use super::types::StopReason;
+use crate::daemon::crash::CrashReporter;
+use crate::egress::net::bind;
+use crate::llm::engine::{Engine, Limits, Loss};
+use crate::llm::schema::SchemaLimits;
+use crate::llm::server::{Llm, Settings};
+use crate::rpc::listen::Handle;
+use crate::rpc::record::Recorder;
+use crate::sandbox::{
+    ImageRef, InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, VerifiedModel,
+};
+use crate::tools::ops::Ops;
+
+/// The session's model socket in its harness socket directory.
+pub const LLM_SOCK: &str = "llm.sock";
+
+/// The model a session is started with, and how its engine runs. Not `Clone`: its model is one
+/// hand-off, for one load.
+#[derive(Debug)]
+pub struct ModelStart {
+    /// The model the library handed off for this load (SI-6).
+    pub model: VerifiedModel,
+    /// The inference image.
+    pub image: ImageRef,
+    /// The engine's context, and the bound on a chat's token limit.
+    pub context: u32,
+    /// The instance's `--cpus`.
+    pub cpus: Cpus,
+    /// The instance's `--memory`.
+    pub memory: Option<ByteSize>,
+    /// The time limits and the reply's bound of the engine's backend.
+    pub limits: Limits,
+}
+
+/// What the start of a session's model takes from the session.
+pub(super) struct ModelSession {
+    pub(super) sid: String,
+    pub(super) paths: SessionPaths,
+    pub(super) level: AuditLevel,
+    /// The session's audit handle.
+    pub(super) record: Recorder,
+    /// Closed, then stopped, by the session's stop.
+    pub(super) ops: Ops,
+    pub(super) crash: CrashReporter,
+}
+
+/// A session's model server on its way to its supervisor: bound, and not listening yet.
+pub(super) struct Serve {
+    server: Arc<Llm<Engine<InstanceSocket>>>,
+    listener: UnixListener,
+    uid: u32,
+    crash: CrashReporter,
+    lost: mpsc::Receiver<Loss>,
+    /// Answered once it listens; dropped when the session is ending.
+    taken: oneshot::Sender<()>,
+}
+
+/// A session's model server, listening.
+pub(super) struct Serving {
+    pub(super) handle: Handle,
+    pub(super) lost: mpsc::Receiver<Loss>,
+}
+
+/// What a session's supervisor holds of its model.
+#[derive(Default)]
+pub(super) struct Model {
+    /// The session's inference instance.
+    pub(super) instance: Option<RoleRunning>,
+    /// Its server, once the engine was ready.
+    pub(super) serving: Option<Serving>,
+}
+
+impl Model {
+    /// The supervisor takes the server, which listens from now on.
+    pub(super) fn serve(&mut self, s: Serve) {
+        self.serving = Some(Serving {
+            handle: s.server.listen(s.listener, s.uid, s.crash),
+            lost: s.lost,
+        });
+        let _ = s.taken.send(());
+    }
+
+    /// Resolves once the engine of a served model is lost: its backend told of it, or it ended by
+    /// itself. An engine that is not served yet is its start's to report.
+    pub(super) async fn lost(&mut self) -> Loss {
+        let (Some(s), Some(i)) = (&mut self.serving, &self.instance) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            // The backend's word first: it saw more than an end.
+            biased;
+            Some(loss) = s.lost.recv() => loss,
+            () = i.engine_over() => Loss::Gone,
+        }
+    }
+}
+
+/// The loss the backend told of while the session was ending for another reason: the engine's
+/// end says so all the same, whatever `session.stop` says.
+pub(super) fn told(lost: Option<&mut mpsc::Receiver<Loss>>) -> Option<Loss> {
+    lost?.try_recv().ok()
+}
+
+/// A start of a model that failed.
+struct Failed {
+    /// The engine never got ready, for this reason.
+    loss: Option<Loss>,
+    error: StartError,
+}
+
+impl From<StartError> for Failed {
+    fn from(error: StartError) -> Self {
+        Self { loss: None, error }
+    }
+}
+
+impl Registry {
+    /// Starts the model of session `s`, listed and supervised, and answers once its `llm.sock` is
+    /// served; a failure is answered once the session has ended.
+    pub(super) async fn start_model(
+        &self,
+        s: ModelSession,
+        m: ModelStart,
+    ) -> Result<(), StartError> {
+        let sid = s.sid.clone();
+        let Err(Failed { loss, error }) = self.bring_up(s, m).await else {
+            return Ok(());
+        };
+        if let Some(requests) = self.requests(&sid) {
+            let (reply, done) = oneshot::channel();
+            let end = match loss {
+                Some(loss) => Message::Unready(loss, reply),
+                None => Message::Stop((StopReason::StartFailed, Some(reply))),
+            };
+            let sent = requests.send(end).await;
+            // Not held through the wait: see `attach_instance`.
+            drop(requests);
+            if sent.is_ok() {
+                let _ = done.await;
+            }
+        }
+        Err(error)
+    }
+
+    async fn bring_up(&self, s: ModelSession, m: ModelStart) -> Result<(), Failed> {
+        let ids = self.p.ids;
+        // Its digest, not the name its file had when it was imported.
+        let name = m.model.entry().digest().as_hex().to_owned();
+        let socket = s.paths.harness_sockets().join(LLM_SOCK);
+        // A session that has ended gets no launch: its refusal would follow the last entry.
+        if s.ops.is_closed() {
+            return Err(StartError::Stopped.into());
+        }
+        let instance = self
+            .p
+            .launcher
+            .launch_inference(InferenceRequest {
+                paths: s.paths,
+                model: m.model,
+                image: m.image,
+                gpu: false,
+                gpu_layers: 0,
+                context: m.context,
+                cpus: m.cpus,
+                memory: m.memory,
+                level: s.level,
+            })
+            .await
+            .map_err(StartError::Launch)?;
+        let (engine, lost) = Engine::begin(instance.socket(ids), name.clone(), m.limits);
+        // Refused: the session is ending. The handle comes back, and its drop stops the instance.
+        self.attach_instance(instance)
+            .await
+            .map_err(|_| StartError::Stopped)?;
+        let ready = tokio::select! {
+            biased;
+            () = s.ops.stopped() => return Err(StartError::Stopped.into()),
+            ready = engine.ready() => ready,
+        };
+        ready.map_err(|loss| Failed {
+            loss: Some(loss),
+            error: StartError::Engine(loss),
+        })?;
+        let listener = bind(&socket).map_err(StartError::ModelSocket)?;
+        let settings = Settings {
+            model: name,
+            context: m.context.into(),
+            schemas: SchemaLimits::default(),
+        };
+        let (taken, served) = oneshot::channel();
+        let serve = Message::Serve(Box::new(Serve {
+            server: Arc::new(Llm::new(engine, s.record, settings)),
+            listener,
+            uid: ids.uid,
+            crash: s.crash,
+            lost,
+            taken,
+        }));
+        let requests = self.requests(&s.sid).ok_or(StartError::Stopped)?;
+        let sent = requests.send(serve).await;
+        drop(requests);
+        sent.map_err(|_| StartError::Stopped)?;
+        Ok(served.await.map_err(|_| StartError::Stopped)?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_loss_told_as_the_session_ends_is_found_once() {
+        assert_eq!(told(None), None);
+        let (tx, mut rx) = mpsc::channel(1);
+        assert_eq!(told(Some(&mut rx)), None);
+        tx.try_send(Loss::Malformed).unwrap();
+        // The backend is gone with its server by then.
+        drop(tx);
+        assert_eq!(told(Some(&mut rx)), Some(Loss::Malformed));
+        assert_eq!(told(Some(&mut rx)), None);
+    }
+}

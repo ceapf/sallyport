@@ -21,6 +21,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 const EVENTS: usize = 3;
 /// What the `grow` mode writes at a time.
 const BLOCK: usize = 1024 * 1024;
+/// The blocks it holds at its peak: 256 MiB.
+const GROWN: usize = 256;
 /// In a request, it makes the `spin` mode work for ever.
 const MARKER: &str = "spin-on-this";
 
@@ -37,7 +39,7 @@ enum Mode {
     Never,
     /// Exits in the middle of a stream.
     Exit,
-    /// Takes memory without end in the middle of a stream.
+    /// Takes [`GROWN`] blocks of memory in the middle of a stream, then goes on with it.
     Grow,
     /// Works for ever on a request that holds [`MARKER`]; answers others.
     Spin,
@@ -143,10 +145,10 @@ fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
     conn.write_all(b"0\r\n\r\n")
 }
 
-/// Takes memory, and uses it, until the kernel ends this process.
+/// Takes and uses [`GROWN`] blocks of memory, and gives them back.
 fn grow() {
     let mut held = Vec::new();
-    loop {
+    while held.len() < GROWN {
         held.push(std::hint::black_box(vec![1u8; BLOCK]));
     }
 }

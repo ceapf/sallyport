@@ -33,6 +33,51 @@ fn scratch(group: &str, name: &str) -> SockDir {
     SockDir(d)
 }
 
+/// What the engine's backend is told of each refusal: which are tried again, and which end it.
+#[test]
+fn a_refusal_is_told_to_the_backend_as_what_it_is() {
+    let peer = ConnectError::Peer { uid: 1, gid: 1 };
+    let owner = ConnectError::Owner {
+        found: 1,
+        expected: 2,
+    };
+    let task = ConnectError::Task("panicked".into());
+    for (e, told) in [
+        (ConnectError::Busy, DialError::NotNow),
+        (ConnectError::Connect(Errno::CONNREFUSED), DialError::NotNow),
+        (ConnectError::Open(Errno::NOENT), DialError::Refused),
+        (ConnectError::NotSocket("fifo"), DialError::Refused),
+        (owner, DialError::Refused),
+        (peer, DialError::Refused),
+        (ConnectError::Gone, DialError::Gone),
+        (task, DialError::Broker),
+    ] {
+        assert_eq!(DialError::from(&e), told, "{e}");
+    }
+}
+
+/// Each check that refuses is named once, however often it refuses; a connection that is made
+/// begins again.
+#[test]
+fn a_refusing_check_is_named_once_until_a_connection_is_made() {
+    let named = Named::default();
+    let absent = ConnectError::Open(Errno::NOENT);
+    let fifo = ConnectError::NotSocket("fifo");
+    assert!(named.first(&absent));
+    assert!(!named.first(&absent));
+    assert!(!named.first(&ConnectError::Open(Errno::LOOP)));
+    assert!(named.first(&fifo));
+    assert!(!named.first(&absent) && !named.first(&fifo));
+    // Not refusals of the socket: a loading engine gives both many times.
+    assert!(!named.first(&ConnectError::Busy));
+    assert!(!named.first(&ConnectError::Connect(Errno::CONNREFUSED)));
+    assert!(!named.first(&ConnectError::Gone));
+    // The broker's own fault is named.
+    assert!(named.first(&ConnectError::Task("panicked".into())));
+    named.connected();
+    assert!(named.first(&absent));
+}
+
 #[test]
 fn a_gone_process_has_no_root_to_open() {
     let mut child = std::process::Command::new("true").spawn().unwrap();

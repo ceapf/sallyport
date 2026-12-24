@@ -716,8 +716,8 @@ impl<S: SessionSet> Control<S> {
 /// entry append, or that append's task, failed. Its log holds the records of what was accepted
 /// and no launch entry after them, so this refusal is their ending. Listed in full so a new
 /// kind of failure must say.
-// TODO(#259): `Socket` and `Exited` also fail after the id exists; their session's own log
-// ends itself, but the refusal does not name it.
+// TODO(#259): `Socket`, `Exited` and the failures of a model's start also come after the id
+// exists; their session's own log ends itself, but the refusal does not name it.
 fn refused_start_id(e: &StartError) -> Option<&str> {
     match e {
         StartError::Audit { id, .. } | StartError::Join { id, .. } => Some(id),
@@ -727,6 +727,9 @@ fn refused_start_id(e: &StartError) -> Option<&str> {
         | StartError::Launch(_)
         | StartError::Exited(_)
         | StartError::Socket(_)
+        | StartError::Engine(_)
+        | StartError::ModelSocket(_)
+        | StartError::Stopped
         | StartError::Task(_) => None,
     }
 }
@@ -742,6 +745,9 @@ fn start_reason(e: &StartError) -> &'static str {
         | StartError::Exited(_)
         | StartError::Audit { .. }
         | StartError::Socket(_)
+        | StartError::Engine(_)
+        | StartError::ModelSocket(_)
+        | StartError::Stopped
         | StartError::Join { .. }
         | StartError::Task(_) => "start-failed",
     }

@@ -11,14 +11,18 @@
 //! (`SO_PEERCRED`'s pid is the one recorded at `listen` and may be reused, so `/proc/<pid>` is
 //! never looked up), and that the socket's directory is still the instance's own tmpfs.
 
+use std::collections::HashSet;
+use std::mem::{Discriminant, discriminant};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
 use super::types::UserIds as Ids;
+use crate::llm::engine::DialError;
 
 /// Why the broker does not connect to an instance's socket.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -58,6 +62,45 @@ pub enum ConnectError {
         /// The peer's gid.
         gid: u32,
     },
+}
+
+impl From<&ConnectError> for DialError {
+    /// What the engine's backend is told: an engine that is not accepting may accept later, and
+    /// a socket that is not the engine's is refused.
+    fn from(e: &ConnectError) -> Self {
+        match e {
+            ConnectError::Busy | ConnectError::Connect(_) => Self::NotNow,
+            ConnectError::Open(_)
+            | ConnectError::NotSocket(_)
+            | ConnectError::Owner { .. }
+            | ConnectError::Peer { .. } => Self::Refused,
+            ConnectError::Gone => Self::Gone,
+            ConnectError::Task(_) => Self::Broker,
+        }
+    }
+}
+
+/// The checks that refused an instance's socket and were named in the log since the last
+/// connection: an engine is asked many times while it loads, and each check is named once.
+#[derive(Debug, Default)]
+pub(crate) struct Named(Mutex<HashSet<Discriminant<ConnectError>>>);
+
+impl Named {
+    /// Whether `e` is to be named now: a refusal of the socket, or the broker's own fault, not
+    /// named yet.
+    pub(crate) fn first(&self, e: &ConnectError) -> bool {
+        matches!(DialError::from(e), DialError::Refused | DialError::Broker)
+            && self.named().insert(discriminant(e))
+    }
+
+    /// A connection was made.
+    pub(crate) fn connected(&self) {
+        self.named().clear();
+    }
+
+    fn named(&self) -> MutexGuard<'_, HashSet<Discriminant<ConnectError>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Opens the instance's root (`/proc/<pid>/root`) through its init's `/proc/<pid>` directory

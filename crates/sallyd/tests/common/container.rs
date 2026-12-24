@@ -173,6 +173,18 @@ pub const HARNESS_PATH: &str = "/opt/sallyport/harness";
 /// As [`build`], with `extra` appended to the Containerfile and, when `format` is set, built in
 /// that image format instead of the default OCI one (both are part of the input key).
 fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (String, String) {
+    build_of(name, entry, extra, format, &[])
+}
+
+/// As [`build_with`], with the stand-in engine's binary `engine` as the file `engine` that
+/// `extra` may copy (empty: none).
+fn build_of(
+    name: &str,
+    entry: Entry,
+    extra: &str,
+    format: Option<&str>,
+    engine: &[u8],
+) -> (String, String) {
     use std::hash::{Hash, Hasher};
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/redteam/probe/probe.c");
     let shim = shim_binary();
@@ -182,10 +194,11 @@ fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (S
     containerfile(entry, extra).hash(&mut h);
     // After `extra`, and tagged by `Option`, so no `extra` reads as a format.
     format.hash(&mut h);
+    engine.hash(&mut h);
     let tag = format!("localhost/{name}:{}-{:016x}", image_run(), h.finish());
     let _held = lock("test-image", true);
     if !podman(&["image", "exists", &tag]).status.success() {
-        build_image(&tag, entry, shim, extra, format);
+        build_image(&tag, entry, shim, extra, format, engine);
     }
     let out = podman(&["image", "inspect", "--format", "{{.Digest}}", &tag]);
     assert!(
@@ -219,7 +232,14 @@ const STAND_IN: &str = "#!/bin/sh\nexec sleep 2147483647\n";
 /// Every image carries the relay at [`SHIM`] (for the tests' own `--stdio` use) and, unless
 /// `entry` says otherwise, at [`ENTRY_PATH`]; the idle stand-in at [`HARNESS_PATH`] and as
 /// `llama-server`; and the probe.
-fn build_image(tag: &str, entry: Entry, shim: &[u8], extra: &str, format: Option<&str>) {
+fn build_image(
+    tag: &str,
+    entry: Entry,
+    shim: &[u8],
+    extra: &str,
+    format: Option<&str>,
+    engine: &[u8],
+) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("test-image-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -232,6 +252,9 @@ fn build_image(tag: &str, entry: Entry, shim: &[u8], extra: &str, format: Option
     executable(&dir.join("harness"), STAND_IN.as_bytes());
     executable(&dir.join("llama-server"), STAND_IN.as_bytes());
     probe_binary(&dir.join("probe"));
+    if !engine.is_empty() {
+        executable(&dir.join("engine"), engine);
+    }
     let mut args = vec![
         "build",
         "--pull=never",
@@ -294,6 +317,37 @@ fn shim_binary() -> &'static [u8] {
 }
 
 fn shim_build() -> Vec<u8> {
+    static_build("sally-shim", &["-p", "sally-shim"])
+}
+
+/// The stand-in engine (`crates/sally-shim/examples/stand_in_engine.rs`), built as the shim is.
+fn engine_binary() -> &'static [u8] {
+    static ENGINE_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    ENGINE_BYTES.get_or_init(|| {
+        let what = ["-p", "sally-shim", "--example", "stand_in_engine"];
+        static_build("examples/stand_in_engine", &what)
+    })
+}
+
+/// As [`test_image`], whose `llama-server` is the stand-in engine in `mode` (its own source
+/// names the modes).
+#[allow(dead_code)] // Only the tests of a session with a model run an engine that answers.
+pub fn engine_image(mode: &str) -> ImageRef {
+    let extra = format!(
+        "COPY engine /usr/local/bin/llama-server\nRUN echo '{mode}' > /etc/stand-in-engine\n"
+    );
+    let (_, pinned) = build_of(
+        "sallyport-test",
+        Entry::Relay,
+        &extra,
+        None,
+        engine_binary(),
+    );
+    ImageRef::parse(&pinned).unwrap()
+}
+
+/// The release binary `out` of a static build of `what`.
+fn static_build(out: &str, what: &[&str]) -> Vec<u8> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let target = "x86_64-unknown-linux-musl";
@@ -301,16 +355,8 @@ fn shim_build() -> Vec<u8> {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("shim-build");
     let status = Command::new(cargo)
         .current_dir(&root)
-        .args([
-            "build",
-            "-q",
-            "--locked",
-            "--release",
-            "-p",
-            "sally-shim",
-            "--target",
-            target,
-        ])
+        .args(["build", "-q", "--locked", "--release", "--target", target])
+        .args(what)
         .arg("--target-dir")
         .arg(&dir)
         // A plain release build even under coverage or a wrapper (Rust review L11).
@@ -322,8 +368,8 @@ fn shim_build() -> Vec<u8> {
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .status()
         .expect("cargo must run");
-    assert!(status.success(), "building the musl sally-shim failed");
-    std::fs::read(dir.join(format!("{target}/release/sally-shim"))).unwrap()
+    assert!(status.success(), "building the musl {out} failed");
+    std::fs::read(dir.join(format!("{target}/release/{out}"))).unwrap()
 }
 
 /// The image of the proxy-mode tests. Every test image's entry is the relay, which sallyd's

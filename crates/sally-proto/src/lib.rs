@@ -204,6 +204,8 @@ pub enum ModelKind {
     None,
     /// A script of turns, answered by `sallyd` (data, never code).
     Scripted,
+    /// A model of the library, answered by an inference engine.
+    Library,
 }
 
 /// A session's requested model: strict, `driven` required.
@@ -225,7 +227,7 @@ pub struct SessionModel {
     pub kind: ModelKind,
     /// Whether the session is driven.
     pub driven: bool,
-    /// The script's SHA-256 (hex), for a scripted model.
+    /// The SHA-256 (hex) of the script, or of the library's model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     /// The script's turns, for a scripted model.
@@ -690,6 +692,16 @@ mod tests {
         assert_eq!(
             to_value(&s).unwrap(),
             json!({"kind": "scripted", "driven": true, "sha256": "ab", "turns": 3})
+        );
+        let s = SessionModel {
+            kind: ModelKind::Library,
+            driven: false,
+            sha256: Some("cd".into()),
+            turns: None,
+        };
+        assert_eq!(
+            to_value(&s).unwrap(),
+            json!({"kind": "library", "driven": false, "sha256": "cd"})
         );
     }
 
