@@ -194,8 +194,9 @@ pub const ENTRY_PATH: &str = "/opt/sallyport/sally-shim";
 /// The harness command the relay runs as its child; in the test images, an idle stand-in.
 pub const HARNESS_PATH: &str = "/opt/sallyport/harness";
 
-/// As [`build`], with `extra` appended to the Containerfile and, when `format` is set, built in
-/// that image format instead of the default OCI one (both are part of the input key).
+/// As [`build`], with the engine's label ([`labelled`]) and `extra` appended to the Containerfile
+/// and, when `format` is set, built in that image format instead of the default OCI one (all are
+/// part of the input key).
 fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (String, String) {
     build_of(name, entry, &labelled(extra), format, &[])
 }

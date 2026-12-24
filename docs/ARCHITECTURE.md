@@ -169,7 +169,10 @@ unless `engine_commit` is there and is the commit that the model checks were wri
 (`sally_core::model::ENGINE_COMMIT`): another engine may read a file otherwise than the parser
 that passed it. A launch takes no image alone, but one value that holds an image and the
 commit named beside it (`Bundled::engine`); outside the tests only the lock's reader makes a
-`Bundled`.
+`Bundled`. The image must name the same commit itself, as 40 lowercase hex digits in its label
+`sallyport.engine-commit`, read by digest from the local store: a lock and an image that do not
+belong together are refused `engine-mismatch` too, and so is an image without the label. The label
+is the word of whoever built the image. It finds a mix-up, not a forged image.
 
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,
@@ -537,9 +540,10 @@ refusal audits the real role.
   compares it at `/run/sallyport` after `init`. `sp-h-<id>`, audited with the session.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim; the
   session layer stops the harness before the workspace (#133).
-- **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1), before any
-  podman command of this launch (the session's workspace runs by then, and is stopped with the
-  session). An instance belongs to a live session and has its id: the request carries the
+- **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1): for the
+  commit in `images.lock` before any podman command of this launch, for the image's own label
+  once the image is found and before `create` (the session's workspace runs by then, and is
+  stopped with the session). An instance belongs to a live session and has its id: the request carries the
   session's directories, and the id is theirs. Its container is `sp-infer-<id>`,
   its probe `sp-probe-infer-<id>`, and its entries are audited with the session. The session's
   data directory and `profiles/` must exist as private directories (`no-session`; never created):
@@ -560,9 +564,10 @@ refusal audits the real role.
   mode, a link count of one (`blob_linked` otherwise), the SHA-256 of every byte against the
   name, the header parsed again under today's rules and, when the caller gives it, the
   templates digest; the pin is that descriptor's identity. A request consumes its model, so
-  every load has a hand-off of its own. The launch writes `infer.load {digest, templates, size,
-  format}` before anything else of it, then pins the blob, re-checks and compares it like the
-  harness's socket directory. The launch, then the instance, holds the model's lease
+  every load has a hand-off of its own. The launch writes `infer.load {image, engine_commit,
+  digest, templates, size, format}` before anything else of it (`engine_commit` is the lock's),
+  then checks the image's label, pins the blob, re-checks and compares it like the harness's
+  socket directory. The launch, then the instance, holds the model's lease
   until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
   value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
