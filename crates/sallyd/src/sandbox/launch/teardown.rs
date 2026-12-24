@@ -873,7 +873,8 @@ impl Launcher {
 
     /// Removes the socket directory of a stopped workspace nobody held, in at most
     /// [`STOP_RETRIES_AFTER_REMOVAL`] more tries, a stop's pause apart; then an oplog line, and the
-    /// next start's stale-state step removes it.
+    /// next start's stale-state step removes it. Nobody held the workspace, so nothing else of the
+    /// session was launched; a harness is not looked at (TODO(#133)).
     async fn unreceived_sockets_gone(&self, paths: &SessionPaths) {
         let mut tries = 0;
         while let Err(e) = self.remove_sockets(paths).await {
