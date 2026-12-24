@@ -227,7 +227,8 @@ impl Scripted {
         let stream = chat.stream;
         let mut seen = locked(&self.seen);
         let mut kept = locked(&self.kept);
-        // Measured only while there is a place for it (the copy is transient, at most a body).
+        // Measured only while there is a place for it. The copy is dropped at once; it can be longer
+        // than the body was, since a number may be written out longer than it came.
         if seen.len() < MAX_SEEN {
             let size = serde_json::to_vec(&chat.body).map_or(usize::MAX, |b| b.len());
             if size <= MAX_SEEN_BYTES.saturating_sub(*kept) {
