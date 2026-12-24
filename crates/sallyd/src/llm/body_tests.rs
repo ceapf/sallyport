@@ -9,6 +9,12 @@ fn the_body_cap_is_4_mib() {
     assert_eq!(MAX_BODY, 4_194_304);
 }
 
+/// The two counts that hold a chat's tree within its memory bound (`tests/llm_body_peak.rs`).
+#[test]
+fn the_counts_are_40960_nodes_and_8192_objects() {
+    assert_eq!((MAX_NODES, MAX_OBJECTS), (40_960, 8_192));
+}
+
 const CONTEXT: u64 = 8192;
 
 fn base() -> Value {

@@ -24,11 +24,13 @@ pub const MAX_BODY: usize = 4 * 1024 * 1024;
 pub const MAX_DEPTH: usize = 64;
 /// Nodes per body at most, counted on the raw bytes before the parse ([`count`], RT-INF-03): about
 /// one per value, each a 32-byte `Value` in the tree the parse builds.
-pub const MAX_NODES: usize = 65_536;
+pub const MAX_NODES: usize = 40_960;
 /// Objects per body at most, counted on the raw bytes before the parse ([`count`], RT-INF-03). An
-/// object costs far more than its node (a map of its own: about 640 bytes for one key), so with
-/// [`MAX_NODES`] this keeps the tree within 5 × [`MAX_BODY`] whatever the shape (measured at
-/// most about 17 MiB: `tests/llm_body_peak.rs`).
+/// object costs far more than its node (a map of its own: about 640 bytes for one key). With
+/// [`MAX_NODES`] this keeps what the check adds within 5 × [`MAX_BODY`], also for a body refused
+/// after the parse: the tree, the parser's own copy of a long string that has an escape, and the
+/// path of a refused key. The shapes measured are in `tests/llm_body_peak.rs`, at most about
+/// 18 MiB.
 // TODO(#449): the bound against headroom for large chats, and which limit a refusal names.
 pub const MAX_OBJECTS: usize = 8_192;
 /// Messages per request at most.
@@ -508,12 +510,15 @@ fn object<'a>(v: &'a Value, at: &str, allowed: &[&str]) -> Result<&'a Map<String
     }
 }
 
-/// The refusal with `prefix` in front of its path.
-fn prefixed(r: Refusal, prefix: &str) -> Refusal {
-    Refusal {
-        field: join(prefix, &r.field),
-        ..r
+/// The refusal with `prefix` in front of its path, put into the same string: a refused key can be
+/// nearly as long as the body, and the tree holds it once already.
+fn prefixed(mut r: Refusal, prefix: &str) -> Refusal {
+    r.field.reserve_exact(prefix.len().saturating_add(1));
+    if !r.field.is_empty() {
+        r.field.insert(0, '.');
     }
+    r.field.insert_str(0, prefix);
+    r
 }
 
 fn join(a: &str, b: &str) -> String {

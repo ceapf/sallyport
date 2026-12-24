@@ -1,11 +1,13 @@
 //! The memory a chat body's check adds (`sallyd::llm::body::check`, ARCHITECTURE §4.4) above a
 //! control that only builds the same bytes, for the shapes whose tree costs most per byte. A
 //! body of the shortest elements (single-digit numbers) and one of one-key objects nested as
-//! deep as allowed must each be refused before the parse, within 4 × `MAX_BODY`. A body at the
-//! size, node and object limits at once, and one of wide objects (map entries packed densely)
-//! under all limits, are accepted, within 5 × `MAX_BODY`. Each is measured in a child process of
-//! its own (`common::peak`, sally-core's), by its peak resident memory: no allocator, no
-//! `unsafe`. The body is written once into one buffer, so the control holds nothing the check
+//! deep as allowed must each be refused before the parse, within 4 × `MAX_BODY`. Every body that
+//! reaches the parse is held to 5 × `MAX_BODY`: accepted ones at the size, node and object limits
+//! at once, of wide objects (map entries packed densely), the same with an escape in the long
+//! string (the parser copies it once more), and of objects of twelve keys (three map nodes for
+//! one); and the last with that string as a refused key, which the refusal's path holds beside the
+//! tree. Each is measured in a child process of its own (`common::peak`, sally-core's), by its
+//! peak resident memory: no allocator, no `unsafe`. The body is written once into one buffer, so the control holds nothing the check
 //! could reuse. Each child asserts how its check ended, so a body refused earlier for another
 //! reason cannot pass for a bounded parse.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -27,10 +29,29 @@ const TEST: &str = "each_costly_body_is_checked_in_bounded_memory";
 /// exactly [`MAX_BODY`].
 struct Body(Vec<u8>);
 
+/// The start of a body, up to the members of the tool's `parameters`.
+const PARAMETERS_LAST: &[u8] = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"#;
+/// What stands around the long string of a body: a member of the tool's `parameters`.
+const PLAIN: (&[u8], &[u8]) = (br#""s":""#, br#""}}}]}"#);
+/// The same, with an escape at the string's start: the parser unescapes such a string into a
+/// buffer of its own, beside the string it builds.
+const ESCAPED: (&[u8], &[u8]) = (br#""s":"\n"#, br#""}}}]}"#);
+/// The start of a body whose message comes last, and what stands around a long string that is a
+/// key of that message, which no message may have.
+const TOOLS_FIRST: &[u8] = br#"{"tools":[{"type":"function","function":{"name":"f","parameters":{"#;
+const LATE_KEY: (&[u8], &[u8]) = (
+    br#""s":0}}}],"messages":[{"role":"user","content":"hi","\n"#,
+    br#"":0}]}"#,
+);
+
 impl Body {
     fn open() -> Self {
+        Self::begin(PARAMETERS_LAST)
+    }
+
+    fn begin(head: &[u8]) -> Self {
         let mut b = Vec::with_capacity(MAX_BODY);
-        b.extend_from_slice(br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"#);
+        b.extend_from_slice(head);
         Self(b)
     }
 
@@ -50,8 +71,12 @@ impl Body {
         self.push(b"],");
     }
 
-    fn close(mut self) -> Vec<u8> {
-        let (open, tail) = (br#""s":""#, br#""}}}]}"#);
+    fn close(self) -> Vec<u8> {
+        self.close_around(PLAIN)
+    }
+
+    /// Closes the body with one long string between the two parts of `around`.
+    fn close_around(mut self, (open, tail): (&[u8], &[u8])) -> Vec<u8> {
         self.push(open);
         let pad = MAX_BODY - self.0.len() - tail.len();
         let len = self.0.len() + pad;
@@ -104,7 +129,7 @@ fn at_the_limits() -> Vec<u8> {
 /// Objects of about a thousand short distinct keys each (map entries pack densely), whose
 /// values are one-key objects while the object limit lasts, then one-byte strings, up to the
 /// node limit; then the string up to the size limit.
-fn wide() -> Vec<u8> {
+fn wide(around: (&[u8], &[u8])) -> Vec<u8> {
     const ENTRIES: usize = 1000;
     const LARGE: usize = 80;
     let mut b = Body::open();
@@ -135,11 +160,43 @@ fn wide() -> Vec<u8> {
         b.push(b"}");
     }
     b.push(b"],");
-    let body = b.close();
+    let body = b.close_around(around);
     let c = count(&body);
     assert!(c.nodes <= MAX_NODES && c.objects <= MAX_OBJECTS, "{c:?}");
     assert!(
         c.nodes + 2 * LARGE >= MAX_NODES,
+        "{c:?}: the nodes were not filled"
+    );
+    body
+}
+
+/// The object limit met by the values of one wide object: as many of twelve keys as the node
+/// limit takes (a map node holds eleven entries, so each costs three), the others of one key;
+/// then the long string between the two parts of `around`.
+fn twelve(head: &[u8], around: (&[u8], &[u8])) -> Vec<u8> {
+    const KEYS: usize = 12;
+    let twelve: Vec<String> = ('a'..='l').map(|k| format!("\"{k}\":\"v\"")).collect();
+    assert_eq!(twelve.len(), KEYS);
+    let twelve = format!("{{{}}}", twelve.join(","));
+    let mut b = Body::begin(head);
+    let (start, rest) = (b.counts(), count(&[around.0, around.1].concat()));
+    // The wide object itself: its `{` and the comma after it.
+    let objects = MAX_OBJECTS - start.objects - rest.objects - 1;
+    let nodes = MAX_NODES - start.nodes - rest.nodes - 2;
+    // Each value takes its `{` and all but the first the comma before it.
+    let large = (nodes + 1 - 2 * objects) / (KEYS - 1);
+    b.push(b"\"w\":{");
+    for i in 0..objects {
+        let comma = if i > 0 { "," } else { "" };
+        let value = if i < large { &twelve } else { r#"{"k":"v"}"# };
+        b.push(format!("{comma}\"k{i}\":{value}").as_bytes());
+    }
+    b.push(b"},");
+    let body = b.close_around(around);
+    let c = count(&body);
+    assert_eq!(c.objects, MAX_OBJECTS);
+    assert!(
+        c.nodes <= MAX_NODES && c.nodes + KEYS > MAX_NODES,
         "{c:?}: the nodes were not filled"
     );
     body
@@ -157,18 +214,22 @@ fn peak_child_of_the_chat_body_check() {
         "numbers" => numbers(),
         "chains" => chains(),
         "limits" => at_the_limits(),
-        "wide" => wide(),
+        "wide" => wide(PLAIN),
+        "escaped" => wide(ESCAPED),
+        "twelve" => twelve(PARAMETERS_LAST, ESCAPED),
+        "late" => twelve(TOOLS_FIRST, LATE_KEY),
         other => panic!("unknown batch {other}"),
     };
     if checked == "check" {
         let answer = check(&bytes, 4096).map(|c| c.messages);
-        match shape {
-            "limits" | "wide" => assert!(answer.is_ok(), "{answer:?}"),
-            _ => assert!(
-                matches!(&answer, Err(r) if r.reason == Reason::TooMany),
-                "{answer:?}"
-            ),
-        }
+        // A refused key is not printed: it is as long as the body.
+        let refused = answer.as_ref().err().map(|r| r.reason);
+        let expected = match shape {
+            "limits" | "wide" | "escaped" | "twelve" => None,
+            "late" => Some(Reason::UnknownField),
+            _ => Some(Reason::TooMany),
+        };
+        assert_eq!(refused, expected, "{shape}");
         std::hint::black_box(&answer);
     }
     std::hint::black_box(&bytes);
@@ -178,13 +239,22 @@ fn peak_child_of_the_chat_body_check() {
 #[test]
 fn each_costly_body_is_checked_in_bounded_memory() {
     // A body refused by its counts, before the parse, adds nothing to speak of; it is held to
-    // 4 x MAX_BODY. A body accepted under all limits builds its tree: measured at most about
-    // 17 MiB (the wide shape), held to 5 x MAX_BODY.
-    for (shape, times) in [("numbers", 4), ("chains", 4), ("limits", 5), ("wide", 5)] {
+    // 4 x MAX_BODY. A body under both counts builds its tree, accepted or refused after it:
+    // measured at most about 18 MiB (twelve keys an object), held to 5 x MAX_BODY.
+    for (shape, times) in [
+        ("numbers", 4),
+        ("chains", 4),
+        ("limits", 5),
+        ("wide", 5),
+        ("escaped", 5),
+        ("twelve", 5),
+        ("late", 5),
+    ] {
         let bound = u64::try_from(times * MAX_BODY / 1024).unwrap();
         let built = peak::measure(CHILD, &format!("{shape}-build"));
         let checked = peak::measure(CHILD, &format!("{shape}-check"));
         let added = checked.saturating_sub(built);
+        println!("{shape}: added {added} KiB of {bound} KiB");
         assert!(
             added <= bound,
             "{shape}: the check added {added} KiB over the build's {built} KiB; the bound is \
