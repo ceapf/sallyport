@@ -108,7 +108,7 @@ pub(crate) const SOCKETS_TMPFS_BYTES: u64 = 65_536;
 pub(crate) const SOCKETS_TMPFS: &str = "/run/sallyport:rw,noexec,nosuid,nodev,size=65536";
 /// Harness resources are fixed in v1 (AMENDMENTS-01 §2).
 const HARNESS_CPU_MILLIS: u32 = 1000;
-const HARNESS_MEMORY: u64 = 1024 * 1024 * 1024;
+pub(super) const HARNESS_MEMORY: u64 = 1024 * 1024 * 1024;
 /// The relay's default connection budget (`sally-shim`'s `MAX_CONNECTIONS`) is sized to half of
 /// this: lowering it means checking that budget again.
 const HARNESS_PIDS: u32 = 128;

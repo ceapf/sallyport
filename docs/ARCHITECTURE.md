@@ -479,7 +479,8 @@ has removed it, below).
    keep-id map shape, the seccomp filter by content (the embedded profile converted for the
    native architecture), exactly the mounts with their options (each overlay's `lowerdir`
    included, parents before children), the args and environment as built plus the image's
-   `Env`, the working directory `/` whatever the image declares (`--workdir /`), rlimits
+   `Env` (an inference image may declare `PATH` and nothing else: the engine takes settings from
+   its environment), the working directory `/` whatever the image declares (`--workdir /`), rlimits
    (exactly these four: CORE 0/0, NOFILE exactly 512/512, MSGQUEUE 0/0, NPROC within `sallyd`'s
    own hard limit), cgroup limits with swap equal to memory, `cgroupsPath` in the systemd form only (doctor
    requires systemd), masked and read-only paths, annotations and hostname. Beside the config,
@@ -849,7 +850,7 @@ request is `-32000` with `data`
   the cleanup's first try, whose detail is the panic message (masked before any cut) or a fixed
   literal. The launch's guard hands the container, the directories, the claim and the forms to
   that cleanup, which releases the forms of a launch that ends before its handle exists. Any
-  other start failure is `shutting-down` or
+  other start failure is `shutting-down`, `host-memory` (§5.4) or
   `start-failed` with its own `session.refuse`. A start whose `manifest.acknowledged_risk` or
   `manifest.warn` entry could not be written, or whose writing task failed, launches nothing;
   its `session.refuse` (`start-failed`) carries the session's `id` and, in `detail`, the entry
@@ -1357,7 +1358,10 @@ refusal (§7, egress audit events). Plain-HTTP requests are refused 405
 ### 5.4 Session start and stop
 The session registry (`sallyd::session`, Task 12) owns every live session.
 
-**Start**, in this order:
+**Start**, in this order. A session with a model is first held to the host's memory, once: the
+limits of its containers together (the workspace's `runtime.memory`, the harness's 1 GiB, the
+engine's) are at most 75% of the host's total memory, not of what is free. Over it the start is
+refused `host-memory`, with nothing made (RT-INF-09).
 1. The session id is minted, and what the validation accepted is audited
    (`sallyd::session::accepted`): one `manifest.acknowledged_risk` per acknowledgement in
    effect, then `manifest.warn`. A failed append, or one whose task failed, launches nothing:
@@ -2058,7 +2062,7 @@ sallyport/
     `sandbox.launch`.
   - `session.refuse` (actor `sallyd`, decision `refuse`): `{method, id?, reason, detail?,
     error?, client}`; reasons `unknown-session`, `listing-failed`, `shutting-down`,
-    `start-failed`, `launch-lost`, `stop-failed`. A `start-failed` carries `id` when an audit
+    `host-memory`, `start-failed`, `launch-lost`, `stop-failed`. A `start-failed` carries `id` when an audit
     append of the start (a manifest entry or `session.start`), or that append's task, failed;
     not yet for a failed `agent.sock` bind or a container that exited early (#259). A
     `launch-lost` (a launch task that was lost) carries `id`.

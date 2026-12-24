@@ -23,6 +23,7 @@ use super::argv::{
     BACKSTOP_GRACE, CA_BUNDLE, CA_BUNDLE_VARS, HARNESS_API_KEY, OPENAI_BASE_URL, PLACEHOLDER,
     PROXY_URL, PROXY_VARS, SESSION_CA, SOCKETS_TMPFS, engine_command, entry_command,
 };
+use super::budget::{HOST_SHARE_PERCENT, within_host_share};
 use super::mount_probe::probe_prefix;
 use super::types::{
     ArgvError, INSTALLATION_LABEL, ImageRef, Installation, Role, UserIds, WORKDIR, msgqueue_ulimit,
@@ -242,18 +243,9 @@ fn check_globals(args: &[String], a: &Allowed) -> Result<(), ArgvError> {
     }
 }
 
-/// The most of the host's total memory that Sallyport's containers may be given, in percent.
-const HOST_SHARE_PERCENT: u128 = 75;
-
-/// Whether `bytes` are at most [`HOST_SHARE_PERCENT`] of a host with `host_memory` bytes in all
-/// (its total, not what is free now).
-pub(crate) fn within_host_share(bytes: u64, host_memory: u64) -> bool {
-    u128::from(bytes) * 100 <= u128::from(host_memory) * HOST_SHARE_PERCENT
-}
-
 /// The limits an inference policy may name at all.
 fn check_engine(e: &EnginePolicy) -> Result<(), ArgvError> {
-    if !within_host_share(e.memory, e.host_memory) {
+    if !within_host_share(e.memory.into(), e.host_memory) {
         return forbid(format!(
             "--memory {}b is more than {HOST_SHARE_PERCENT}% of the host's {} bytes",
             e.memory, e.host_memory

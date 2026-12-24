@@ -54,6 +54,7 @@ use crate::rpc::agent::Agent;
 use crate::rpc::drive::{CallFn, Driver};
 use crate::rpc::line::{Line, LineParts};
 use crate::rpc::record::Recorder;
+use crate::sandbox::budget::{HostMemory, admit_memory};
 use crate::sandbox::{
     ArgvError, AuditSink, LaunchError, Launcher, Podman, Running, SessionPaths, UserIds,
     WorkspaceRequest,
@@ -136,6 +137,10 @@ pub enum StartError {
     /// `sallyd` is shutting down.
     #[error("sallyd is shutting down")]
     ShuttingDown,
+    /// The memory limits of the session's containers together are more than the host's share;
+    /// nothing of it was made.
+    #[error(transparent)]
+    HostMemory(#[from] HostMemory),
     /// No session id could be drawn.
     #[error("session id: {0}")]
     Id(#[source] io::Error),
@@ -375,6 +380,13 @@ impl Registry {
         let start = self.starts.read().await;
         if self.closing.load(Ordering::SeqCst) {
             return Err(StartError::ShuttingDown);
+        }
+        // Once, before anything of the session exists. Without a model it has one container,
+        // whose memory the validation bounded.
+        if let Some(m) = &model {
+            let workspace = validated.manifest.manifest().runtime.memory;
+            let host = self.p.host_memory.bytes();
+            admit_memory(workspace.bytes(), m.memory.bytes(), host)?;
         }
         let id = fresh_id(&self.p.scope).map_err(StartError::Id)?;
         let sid = id.as_str().to_owned();

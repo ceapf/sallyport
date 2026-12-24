@@ -951,8 +951,10 @@ async fn a_launch_refusal_tells_the_launchers_reason_and_detail() {
 /// Any other start failure gets its own `session.refuse`.
 #[tokio::test]
 async fn another_start_failure_is_refused_and_recorded() {
+    let over = crate::sandbox::budget::admit_memory(2, 1 << 30, 1 << 30).unwrap_err();
     for (e, code) in [
         (StartError::ShuttingDown, "shutting-down"),
+        (StartError::HostMemory(over), "host-memory"),
         (
             StartError::Id(std::io::Error::other("no entropy")),
             "start-failed",

@@ -722,6 +722,7 @@ fn refused_start_id(e: &StartError) -> Option<&str> {
     match e {
         StartError::Audit { id, .. } | StartError::Join { id, .. } => Some(id),
         StartError::ShuttingDown
+        | StartError::HostMemory(_)
         | StartError::Id(_)
         | StartError::Paths(_)
         | StartError::Launch(_)
@@ -739,6 +740,7 @@ fn refused_start_id(e: &StartError) -> Option<&str> {
 fn start_reason(e: &StartError) -> &'static str {
     match e {
         StartError::ShuttingDown => "shutting-down",
+        StartError::HostMemory(_) => "host-memory",
         StartError::Launch(l) => l.reason(),
         StartError::Id(_)
         | StartError::Paths(_)
