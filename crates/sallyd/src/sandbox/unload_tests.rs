@@ -75,6 +75,71 @@ fn a_stop_of_a_running_engine_offers_stop_whatever_was_counted() {
     assert_eq!(at_stop(&LAUNCHED, &LAUNCHED, None, false), Offer::Stop);
 }
 
+/// What the backend saw, and what it says of the engine: a connection that ended or was refused
+/// may be the engine's own end, which is waited for; bytes and time limits need no such wait.
+#[test]
+fn each_loss_has_its_wait_and_its_reason() {
+    let two = Duration::from_secs(2);
+    for (loss, wanted) in [
+        (Loss::EarlyEnd, (two, UnloadReason::Malformed)),
+        (Loss::Connect, (two, UnloadReason::Connect)),
+        (Loss::Gone, (two, UnloadReason::Connect)),
+        (Loss::Malformed, (Duration::ZERO, UnloadReason::Malformed)),
+        (Loss::Deadline, (Duration::ZERO, UnloadReason::Deadline)),
+    ] {
+        assert_eq!(lost(loss), wanted, "{loss:?}");
+    }
+}
+
+#[test]
+fn a_loss_of_a_running_engine_offers_the_losss_reason() {
+    for reason in [UnloadReason::Malformed, UnloadReason::Connect] {
+        for after in [Some(&LAUNCHED[..]), None] {
+            assert_eq!(
+                at_loss(reason, &LAUNCHED, &LAUNCHED, after, false),
+                Offer::Lost(reason)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_loss_of_an_engine_that_ended_offers_that_end() {
+    for (after, wanted) in [
+        (None, UnloadReason::Killed),
+        (Some(&LAUNCHED[..]), UnloadReason::Exited),
+        (Some(&KILLED_ONCE[..]), UnloadReason::Oom),
+    ] {
+        assert_eq!(
+            at_loss(UnloadReason::Malformed, &LAUNCHED, &LAUNCHED, after, true),
+            Offer::Ended(wanted)
+        );
+    }
+}
+
+/// A loss and an exit, whichever is offered first: one entry, with the first one's reason, and
+/// the stop that follows writes nothing more.
+#[test]
+fn a_loss_racing_an_exit_writes_the_first_one_offered() {
+    let (exit, loss) = (
+        Offer::Ended(UnloadReason::Exited),
+        Offer::Lost(UnloadReason::Deadline),
+    );
+    for (first, second, wanted) in [
+        (exit, loss, UnloadReason::Exited),
+        (loss, exit, UnloadReason::Deadline),
+    ] {
+        let mut once = Once::default();
+        assert_eq!(once.offer(first), Some(wanted));
+        // Not written yet: the later one does not change it.
+        assert_eq!(once.offer(second), Some(wanted));
+        assert_eq!(once.offer(Offer::Stop), Some(wanted));
+        once.written();
+        assert_eq!(once.offer(second), None);
+        assert_eq!(once.offer(Offer::Stop), None);
+    }
+}
+
 #[test]
 fn a_stop_after_the_engine_ended_offers_that_end() {
     assert_eq!(

@@ -1,11 +1,14 @@
 //! The engine's end: one `infer.unload` entry per inference instance, with a reason from a
 //! closed list, written once. The instance's observer writes the end it sees (the engine ended
-//! on its own); the stop path writes `stopped` if nothing has. Pure: the reason and the
-//! write-once rule, tested without a container. `deadline`, `malformed` and `connect` are
-//! defined now and written once sallyd's requests to the engine have a deadline and their
-//! replies are checked.
+//! on its own), and the reason of a loss the engine's backend told of (`llm/engine.rs`):
+//! `deadline`, `malformed` or `connect`, unless the engine turns out to have ended; the stop path
+//! writes `stopped` if nothing has. Pure: the reasons and the write-once rule, tested without a
+//! container.
+
+use std::time::Duration;
 
 use super::cgroup::{Resource, risen};
+use crate::llm::engine::Loss;
 
 /// The audit event of an engine's end.
 pub const UNLOAD_EVENT: &str = "infer.unload";
@@ -24,11 +27,11 @@ pub enum UnloadReason {
     /// It ended on its own, its counters could not be read after its end, and no reading
     /// before counted a memory kill.
     Killed,
-    /// It did not answer in time. TODO(#447): written by the engine backend.
+    /// It did not answer in time.
     Deadline,
-    /// It answered with bytes that are not a reply. TODO(#447).
+    /// It answered with bytes that are not a reply, or ended one in the middle and ran on.
     Malformed,
-    /// Its socket could not be reached. TODO(#447).
+    /// Its socket could not be reached.
     Connect,
 }
 
@@ -98,11 +101,44 @@ pub(super) fn at_stop(
     }
 }
 
+/// How long an engine's own end is waited for once a chat's connection to it failed: an engine
+/// that exits or is killed closes its connections first, and is seen to end a moment later.
+const END_WAIT: Duration = Duration::from_secs(2);
+
+/// What a loss the backend told of says of the engine: how long to wait for its own end, whose
+/// reason is then the entry's, and the reason if it is still running after that.
+pub(super) fn lost(loss: Loss) -> (Duration, UnloadReason) {
+    match loss {
+        // Its container runs, yet it ended a reply in the middle.
+        Loss::EarlyEnd => (END_WAIT, UnloadReason::Malformed),
+        Loss::Connect | Loss::Gone => (END_WAIT, UnloadReason::Connect),
+        Loss::Malformed => (Duration::ZERO, UnloadReason::Malformed),
+        Loss::Deadline => (Duration::ZERO, UnloadReason::Deadline),
+    }
+}
+
+/// What a loss offers after its wait: `reason`, unless the engine had ended by then (as
+/// [`at_stop`] tells it).
+pub(super) fn at_loss(
+    reason: UnloadReason,
+    launched: &[(Resource, u64)],
+    seen: &[(Resource, u64)],
+    after: Option<&[(Resource, u64)]>,
+    ended_first: bool,
+) -> Offer {
+    match at_stop(launched, seen, after, ended_first) {
+        Offer::Stop => Offer::Lost(reason),
+        ended => ended,
+    }
+}
+
 /// What is offered for the entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Offer {
     /// The observer saw the engine end on its own, for this reason.
     Ended(UnloadReason),
+    /// The backend lost the engine, for this reason; a stop follows.
+    Lost(UnloadReason),
     /// A stop is about to remove the container.
     Stop,
 }
@@ -123,7 +159,7 @@ impl Once {
             return None;
         }
         let reason = match offer {
-            Offer::Ended(r) => r,
+            Offer::Ended(r) | Offer::Lost(r) => r,
             Offer::Stop => UnloadReason::Stopped,
         };
         Some(*self.first.get_or_insert(reason))

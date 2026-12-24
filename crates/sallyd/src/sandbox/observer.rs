@@ -15,7 +15,8 @@
 //! was there); else the end it finds. It does so before it removes the container. A failed
 //! entry does not hold the removal back: the stop's retry writes it. The observer ends with the
 //! handle. The stop of a session that owns its instance takes the same step before
-//! `session.stop`, and the instance's own stop finds the entry written.
+//! `session.stop`, and the instance's own stop finds the entry written. When what ends the
+//! session is the loss of its engine, that step offers the loss instead (`InstanceObserver::lost`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,9 +29,10 @@ use sally_core::manifest::AuditLevel;
 use super::cgroup::{ReadError, Resource};
 use super::entries::{instance_limit_entry, unload_entry};
 use super::launch::{LaunchError, Launcher, Subject};
-use super::unload::{Offer, Once, UNLOAD_EVENT, at_stop, ended};
+use super::unload::{Offer, Once, UNLOAD_EVENT, at_loss, at_stop, ended, lost};
 use super::watchdog::{EVENTS_POLL, Observed};
 use crate::daemon::crash::{CrashReporter, join_text};
+use crate::llm::engine::Loss;
 
 /// What an inference launch hands its observer: a pidfd of the container's init, opened before
 /// its mount check, and the cgroup's event files, opened after that check.
@@ -62,6 +64,8 @@ struct Shared {
     pidfd: Arc<OwnedFd>,
     /// Held across the end's reading and its entry, and across a stop's.
     once: tokio::sync::Mutex<Once>,
+    /// Whether the observer has seen the end and offered it.
+    over: tokio::sync::watch::Sender<bool>,
 }
 
 impl Shared {
@@ -118,6 +122,20 @@ impl Shared {
         let reason = ended(self.observed.launched(), &seen, after.as_deref());
         // A failed entry is logged by `offer`; a stop writes it later.
         let _ = self.offer(&mut once, Offer::Ended(reason)).await;
+        self.over.send_replace(true);
+    }
+
+    /// Where the engine is, for whoever holds the write-once lock.
+    async fn look(&self) -> Look {
+        // The pidfd first: when it says the init had ended, the reading below comes after
+        // that end; when it says running, the stop or the loss wins.
+        let init_ended = self.init_ended();
+        let (after, gone) = self.last_read().await;
+        Look {
+            after,
+            seen: self.observed.seen().await,
+            ended: gone || init_ended,
+        }
     }
 
     /// Whether the init has ended (its pidfd is readable), without waiting.
@@ -165,6 +183,7 @@ impl InstanceObserver {
             observed: watch.observed,
             pidfd: Arc::clone(&pidfd),
             once: tokio::sync::Mutex::new(Once::default()),
+            over: tokio::sync::watch::Sender::new(false),
         });
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
@@ -186,15 +205,43 @@ impl InstanceObserver {
     pub(super) async fn stopping(&self) -> Result<(), LaunchError> {
         let s = &self.shared;
         let mut once = s.once.lock().await;
-        // The pidfd first: when it says the init had ended, the reading below comes after
-        // that end; when it says running, the stop wins.
-        let init_ended = s.init_ended();
-        let (after, gone) = s.last_read().await;
-        let ended_first = gone || init_ended;
-        let seen = s.observed.seen().await;
-        let offer = at_stop(s.observed.launched(), &seen, after.as_deref(), ended_first);
+        let now = s.look().await;
+        let launched = s.observed.launched();
+        let offer = at_stop(launched, &now.seen, now.after.as_deref(), now.ended);
         s.offer(&mut once, offer).await
     }
+
+    /// The engine's backend lost it: `infer.unload` unless an entry was written, with the loss's
+    /// reason. A loss that may be the engine's own end is given a moment for that end, whose
+    /// reason is then the entry's (`unload.rs`, `lost`). The session's stop follows.
+    ///
+    /// # Errors
+    /// As for [`stopping`](Self::stopping).
+    pub(super) async fn lost(&self, loss: Loss) -> Result<(), LaunchError> {
+        let s = &self.shared;
+        let (wait, reason) = lost(loss);
+        if wait.is_zero() {
+            let mut once = s.once.lock().await;
+            return s.offer(&mut once, Offer::Lost(reason)).await;
+        }
+        // Not under the write-once lock, which the end takes to write its entry.
+        let _ = tokio::time::timeout(wait, s.over.subscribe().wait_for(|over| *over)).await;
+        let mut once = s.once.lock().await;
+        let now = s.look().await;
+        let launched = s.observed.launched();
+        let offer = at_loss(reason, launched, &now.seen, now.after.as_deref(), now.ended);
+        s.offer(&mut once, offer).await
+    }
+}
+
+/// Where the engine is, read once more.
+struct Look {
+    /// The counters, unless they could not be read.
+    after: Option<Vec<(Resource, u64)>>,
+    /// The last counts read while it ran.
+    seen: Vec<(Resource, u64)>,
+    /// Whether it had ended: its init had, or its cgroup was gone.
+    ended: bool,
 }
 
 impl Drop for InstanceObserver {
