@@ -79,14 +79,56 @@ pub trait Backend: Send + Sync + 'static {
 pub enum Reply {
     /// One chat-completion object.
     Whole(Value),
-    /// Chunk objects, sent as server-sent events, then `[DONE]`.
-    Stream(mpsc::Receiver<Value>),
+    /// A streamed completion. A channel that closes before [`StreamItem::End`] is a cut stream:
+    /// a backend that failed or panicked never looks like one that finished.
+    Stream(mpsc::Receiver<StreamItem>),
 }
 
-/// The backend failed (answered 502).
+/// What a streaming backend sends.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamItem {
+    /// A chunk object, sent as a server-sent event.
+    Event(Value),
+    /// The completion is whole: `[DONE]` is sent.
+    End,
+    /// The completion ends here without being whole, for this reason, which only the log says:
+    /// no `[DONE]` is sent.
+    Cut(&'static str),
+}
+
+/// The backend gave no answer. The harness is told `busy` (503) or `backend-error` (502); the
+/// reason itself is in `llm.response` alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the model backend failed")]
-pub struct BackendError;
+pub enum BackendError {
+    /// The chat waited for the engine's one place until its total limit.
+    #[error("the model is busy")]
+    Busy,
+    /// The engine answered with this status, none of its bytes passed on.
+    #[error("the engine answered {0}")]
+    Status(u16),
+    /// This chat failed, for this reason; the session goes on.
+    #[error("the model backend failed: {0}")]
+    Failed(&'static str),
+    /// The engine is lost, and the session ends.
+    #[error("the engine is lost")]
+    Lost,
+}
+
+impl BackendError {
+    /// The status and the code the harness is sent, and what `llm.response` says beside them.
+    fn answer(self) -> (u16, &'static str, Value) {
+        const FAILED: &str = "backend-error";
+        match self {
+            Self::Busy => (503, "busy", json!({"reason": "model-busy-wait"})),
+            Self::Status(s) => {
+                let summary = json!({"reason": "engine-error", "engine_status": s});
+                (502, FAILED, summary)
+            }
+            Self::Failed(reason) => (502, FAILED, json!({"reason": reason})),
+            Self::Lost => (502, FAILED, json!({"reason": "model-lost"})),
+        }
+    }
+}
 
 /// A session's model settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,17 +368,10 @@ impl<B: Backend> Llm<B> {
     /// Calls the backend and builds the reply; `llm.response` records what was returned.
     async fn answer(&self, chat: Chat) -> Result<hyper::Response<Out>, Closed> {
         match self.backend.complete(chat).await {
-            Err(BackendError) => {
-                self.append(response(
-                    &self.record,
-                    502,
-                    json!({"reason": "backend-error"}),
-                ))
-                .await?;
-                Ok(reply::json_response(
-                    502,
-                    reply::error_body("backend-error", None),
-                ))
+            Err(e) => {
+                let (status, code, summary) = e.answer();
+                self.append(response(&self.record, status, summary)).await?;
+                Ok(reply::json_response(status, reply::error_body(code, None)))
             }
             Ok(Reply::Whole(v)) => {
                 let Some(out) = serialized_within(&v, MAX_RESPONSE) else {
@@ -497,42 +532,56 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) -> O
     }
 }
 
+/// How a pumped stream ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// Whole: `[DONE]` goes out.
+    Done,
+    /// Cut, for this reason.
+    Cut(&'static str),
+    /// Nobody reads it any more.
+    PeerGone,
+}
+
 /// Forwards a backend stream as server-sent events (cut at [`MAX_RESPONSE`]), then records
-/// `llm.response`.
-async fn pump(mut rx: mpsc::Receiver<Value>, tx: mpsc::Sender<Bytes>, record: Recorder) {
+/// `llm.response`. `[DONE]` is sent for [`StreamItem::End`] alone.
+async fn pump(mut rx: mpsc::Receiver<StreamItem>, tx: mpsc::Sender<Bytes>, record: Recorder) {
     let (mut hash, mut sent, mut events) = (Sha256::new(), 0usize, 0usize);
-    let (mut cut, mut gone) = (false, false);
-    loop {
+    let ended = loop {
         // A peer that is gone ends the stream at once, not at the backend's next event.
-        let next = tokio::select! {
+        let item = tokio::select! {
             v = rx.recv() => v,
-            () = tx.closed() => None,
+            () = tx.closed() => break Ended::PeerGone,
         };
-        let Some(v) = next else {
-            gone = tx.is_closed();
-            break;
+        let v = match item {
+            Some(StreamItem::Event(v)) => v,
+            Some(StreamItem::End) => break Ended::Done,
+            Some(StreamItem::Cut(reason)) => break Ended::Cut(reason),
+            // The backend's task ended without saying how.
+            None => break Ended::Cut("backend-error"),
         };
         let e = reply::event(&v);
         if sent.saturating_add(e.len()) > MAX_RESPONSE {
-            cut = true;
-            break;
+            break Ended::Cut("over-cap");
         }
         hash.update(&e);
         sent = sent.saturating_add(e.len());
         events = events.saturating_add(1);
         if tx.send(e).await.is_err() {
-            gone = true;
-            break;
+            break Ended::PeerGone;
         }
-    }
-    if !cut && !gone {
+    };
+    if ended == Ended::Done {
         let _ = tx.send(Bytes::from_static(reply::DONE)).await;
     }
     drop((tx, rx));
-    let summary = json!({
+    let mut summary = json!({
         "stream": true, "events": events, "bytes": sent, "sha256": hex(&hash.finalize()),
-        "cut": cut, "peer_gone": gone,
+        "cut": matches!(ended, Ended::Cut(_)), "peer_gone": ended == Ended::PeerGone,
     });
+    if let (Ended::Cut(reason), Some(o)) = (ended, summary.as_object_mut()) {
+        o.insert("reason".into(), reason.into());
+    }
     let _ = record.append(response(&record, 200, summary)).await;
 }
 

@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::body::Chat;
-use super::server::{Backend, BackendError, Reply};
+use super::server::{Backend, BackendError, Reply, StreamItem};
 use crate::rpc::json;
 use crate::rpc::message::{MAX_DEPTH, too_deep};
 
@@ -249,7 +249,7 @@ impl Scripted {
     pub fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
         let (request, turn, stream) = self.next(chat);
         let Some((mut msg, finish)) = turn.and_then(|t| message(request, &t)) else {
-            return Err(BackendError);
+            return Err(BackendError::Failed("backend-error"));
         };
         let id = format!("chatcmpl-scripted-{request}");
         if !stream {
@@ -270,14 +270,15 @@ impl Scripted {
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
             })
         };
-        let events = [
-            chunk(json!({"role": "assistant"}), Value::Null),
-            chunk(Value::Object(msg), Value::Null),
-            chunk(json!({}), json!(finish)),
+        let items = [
+            StreamItem::Event(chunk(json!({"role": "assistant"}), Value::Null)),
+            StreamItem::Event(chunk(Value::Object(msg), Value::Null)),
+            StreamItem::Event(chunk(json!({}), json!(finish))),
+            StreamItem::End,
         ];
-        let (tx, rx) = mpsc::channel(events.len());
-        for e in events {
-            // The channel holds every event: a full or closed channel cannot happen here.
+        let (tx, rx) = mpsc::channel(items.len());
+        for e in items {
+            // The channel holds every item: a full or closed channel cannot happen here.
             let _ = tx.try_send(e);
         }
         Ok(Reply::Stream(rx))
@@ -383,9 +384,10 @@ mod tests {
             panic!("not a stream")
         };
         let mut chunks = Vec::new();
-        while let Ok(c) = rx.try_recv() {
+        while let Ok(StreamItem::Event(c)) = rx.try_recv() {
             chunks.push(c);
         }
+        assert!(rx.try_recv().is_err(), "nothing follows the end");
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
         assert_eq!(chunks[1]["choices"][0]["delta"]["content"], "hi");

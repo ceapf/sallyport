@@ -15,7 +15,7 @@ const CONTEXT: u64 = 4096;
 struct Fake {
     calls: AtomicUsize,
     seen: Mutex<Vec<Chat>>,
-    fail: bool,
+    fail: Option<BackendError>,
     /// When not 0, a whole answer whose serialization is exactly this many bytes.
     whole_bytes: usize,
 }
@@ -38,8 +38,8 @@ impl Backend for Arc<Fake> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let stream = chat.stream;
         self.seen.lock().unwrap().push(chat);
-        if self.fail {
-            return Err(BackendError);
+        if let Some(e) = self.fail {
+            return Err(e);
         }
         if !stream && self.whole_bytes > 0 {
             return Ok(Reply::Whole(whole_of(self.whole_bytes)));
@@ -54,10 +54,10 @@ impl Backend for Arc<Fake> {
         let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
             for t in ["a", "b"] {
-                let _ = tx
-                    .send(json!({"choices": [{"delta": {"content": t}}]}))
-                    .await;
+                let event = json!({"choices": [{"delta": {"content": t}}]});
+                let _ = tx.send(StreamItem::Event(event)).await;
             }
+            let _ = tx.send(StreamItem::End).await;
         });
         Ok(Reply::Stream(rx))
     }
@@ -637,7 +637,7 @@ async fn a_slow_body_is_refused_after_its_timeout() {
 #[tokio::test]
 async fn a_backend_failure_is_a_recorded_502() {
     let (llm, _, sink) = setup_with(Fake {
-        fail: true,
+        fail: Some(BackendError::Failed("backend-error")),
         ..Fake::default()
     });
     let r = exchange(&llm, &post(&chat(json!({})))).await;
@@ -941,15 +941,23 @@ async fn the_server_stop_ends_a_live_connection() {
     assert!(sink.rows().is_empty());
 }
 
-/// Streams events of the given encoded sizes through [`pump`]; the `llm.response` arguments and
-/// what reached the peer.
+/// Streams events of the given encoded sizes, then an end, through [`pump`]; the `llm.response`
+/// arguments and what reached the peer.
 async fn pumped(sizes: &[usize]) -> (Value, Vec<Bytes>) {
-    let (sink, rec) = recorder("sess-a");
-    let (events_tx, events_rx) = mpsc::channel(sizes.len());
-    for &n in sizes {
+    let events = sizes.iter().map(|&n| {
         let v = json!("x".repeat(n - 10));
         assert_eq!(reply::event(&v).len(), n);
-        events_tx.send(v).await.unwrap();
+        StreamItem::Event(v)
+    });
+    pumped_items(events.chain([StreamItem::End]).collect()).await
+}
+
+/// [`pumped`], of `items`, after which the backend's sender is dropped.
+async fn pumped_items(items: Vec<StreamItem>) -> (Value, Vec<Bytes>) {
+    let (sink, rec) = recorder("sess-a");
+    let (events_tx, events_rx) = mpsc::channel(items.len().max(1));
+    for i in items {
+        events_tx.send(i).await.unwrap();
     }
     drop(events_tx);
     let (tx, mut rx) = mpsc::channel(4);
@@ -962,8 +970,85 @@ async fn pumped(sizes: &[usize]) -> (Value, Vec<Bytes>) {
     (sink.last("llm.response"), out)
 }
 
-/// A peer that goes away while the backend is idle ends the stream at once (rust review L5):
-/// the pump does not wait for the backend's next event, and records the peer as gone.
+/// Only an explicit end gives `[DONE]`: a stream whose backend went away without one, as a task
+/// that panicked does, and one cut by its backend are cut, and the log says why. Control: the
+/// same event, then an end.
+#[tokio::test]
+async fn a_stream_without_its_end_is_cut_and_never_done() {
+    let event = || StreamItem::Event(json!("x"));
+    let done = Bytes::from_static(reply::DONE);
+    let (resp, out) = pumped_items(vec![event(), StreamItem::End]).await;
+    assert_eq!(out.last(), Some(&done), "control");
+    assert_eq!((&resp["cut"], resp.get("reason")), (&json!(false), None));
+    for (items, reason) in [
+        (vec![event()], "backend-error"),
+        (vec![], "backend-error"),
+        (
+            vec![event(), StreamItem::Cut("bad-tool-call"), event()],
+            "bad-tool-call",
+        ),
+    ] {
+        let events = items
+            .iter()
+            .take_while(|i| matches!(i, StreamItem::Event(_)));
+        let events = events.count();
+        let (resp, out) = pumped_items(items).await;
+        assert!(!out.contains(&done), "{reason}");
+        assert_eq!(out.len(), events);
+        assert_eq!(resp["cut"], json!(true), "{resp}");
+        assert_eq!(resp["reason"], json!(reason));
+        assert_eq!(resp["peer_gone"], json!(false));
+    }
+    let (resp, _) = pumped(&[MAX_RESPONSE + 1]).await;
+    assert_eq!(resp["reason"], json!("over-cap"));
+}
+
+/// Each way a backend can fail: the harness learns only that it is busy or that the backend
+/// failed, and the log says which failure it was.
+#[tokio::test]
+async fn a_backends_failure_is_named_in_the_log_alone() {
+    let failed = "backend-error";
+    for (error, status_sent, code, logged) in [
+        (
+            BackendError::Busy,
+            503,
+            "busy",
+            json!({"reason": "model-busy-wait"}),
+        ),
+        (
+            BackendError::Status(500),
+            502,
+            failed,
+            json!({"reason": "engine-error", "engine_status": 500}),
+        ),
+        (
+            BackendError::Failed("bad-tool-call"),
+            502,
+            failed,
+            json!({"reason": "bad-tool-call"}),
+        ),
+        (
+            BackendError::Lost,
+            502,
+            failed,
+            json!({"reason": "model-lost"}),
+        ),
+    ] {
+        let (llm, _, sink) = setup_with(Fake {
+            fail: Some(error),
+            ..Fake::default()
+        });
+        let r = exchange(&llm, &post(&chat(json!({})))).await;
+        assert_eq!(status(&r), status_sent, "{error}");
+        let sent = json!({"message": code, "type": "server_error", "code": code, "param": null});
+        assert_eq!(body(&r), json!({"error": sent}));
+        let mut logged = logged;
+        logged["status"] = json!(status_sent);
+        assert_eq!(sink.last("llm.response"), logged);
+    }
+}
+
+/// A peer that goes away while the backend is idle ends the stream at once: the pump does not wait for the backend's next event, and records the peer as gone.
 #[tokio::test]
 async fn a_stream_ends_when_its_peer_is_gone() {
     let (sink, rec) = recorder("sess-a");
