@@ -1205,7 +1205,8 @@ nobody waits for any more closes its connection at once. What comes back is host
 - A chat fails alone when the engine answers another status (only its head is read, also when the
   engine closed before it had the whole request), sends an event that is an `error` object and
   nothing else, or makes a tool call whose id, name or number the request check would refuse from
-  a client that sends it back; more than 128 tool-call deltas in one event count as such.
+  a client that sends it back; more than 128 tool-call deltas in one event count as such. So does
+  a reply within the bounds as the engine sent it, but over 16 MiB as the broker writes it.
 - Anything else loses the engine: a malformed answer, a bound or a time limit passed, a connection
   that ends early, no connection. It is told once, the chats that wait fail at once, and nothing
   connects again.

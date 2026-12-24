@@ -61,7 +61,7 @@ pub const RATE: u32 = 5;
 /// Requests read back to back per session at most.
 pub const BURST: u32 = 10;
 /// Bytes of one reply body at most: a longer stream is cut, and a longer whole reply is not sent
-/// (`502 backend-error`, `llm.response` reason `over-cap`).
+/// (`502 backend-error`, `llm.response` reason `over-cap`; RT-INF-08).
 pub const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 /// Events buffered between the backend and the peer.
 const STREAM_BUFFER: usize = 16;
