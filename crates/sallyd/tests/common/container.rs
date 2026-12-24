@@ -253,7 +253,9 @@ fn labelled(extra: &str) -> String {
     )
 }
 
-fn contract_label() -> String {
+/// The Containerfile line of a bundled image's contract label, with this tree's number. A test
+/// image whose `extra` begins another stage sets it again there: the last stage has only its own.
+pub fn contract_label() -> String {
     let n = sally_core::image_contract::IMAGE_CONTRACT;
     format!("LABEL sallyport.contract={n}\n")
 }
@@ -268,6 +270,12 @@ pub fn image_without_engine_label() -> ImageRef {
 #[allow(dead_code)] // Only the tests of a bundled image's contract.
 pub fn image_without_labels() -> ImageRef {
     unlabelled("")
+}
+
+/// The tag of [`image_without_labels`].
+#[allow(dead_code)] // Only the daemon's test of a bundled image's contract.
+pub fn image_without_labels_tag() -> String {
+    build_of("sallyport-test", Entry::Relay, "", None, &[]).0
 }
 
 fn unlabelled(extra: &str) -> ImageRef {

@@ -176,8 +176,8 @@ belong together are refused `engine-mismatch` too, and so is an image without th
 Every bundled image must also carry this `sallyd`'s contract number, exactly, in its label
 `sallyport.contract` (`images/contract`, `sally_core::image_contract::IMAGE_CONTRACT`), else the
 launch is refused `image-mismatch`, whose text says what to run. Checked are an image taken as a
-role's bundled default, an inference image, and any image whose digest `images.lock` names,
-whatever name and role it has in the manifest. An image outside the lock is not checked: it brings
+role's bundled default, an inference image, and any image of which `images.lock` names a digest,
+whatever name, role and digest it has in the manifest (podman can list two for one image). An image outside the lock is not checked: it brings
 its own entry. Both labels are the word of whoever built the image. They find a mix-up, not a
 forged image.
 

@@ -1205,6 +1205,7 @@ fn rt_sup_08_a_bundled_image_of_another_contract_is_refused_for_every_role() {
         let live = x.launch(&v, "contract").await.expect("control: launches");
         let before = creates(&dir);
         assert!(before > 0, "control: a launch's create is logged");
+        let from = x.events.all().len();
         for (image, is) in &bad {
             let mut ws = x.request(&v, "contract-ws");
             ws.default_image = Some(image.clone());
@@ -1223,6 +1224,11 @@ fn rt_sup_08_a_bundled_image_of_another_contract_is_refused_for_every_role() {
             assert_image_mismatch(&x, &e, "inference", is);
         }
         assert_eq!(creates(&dir), before, "no create for a refused image");
+        // One entry for each refusal: no launch was announced and nothing was left to clean.
+        let events: Vec<String> = x.events.all().into_iter().map(|(e, _)| e).collect();
+        let wrote = events[from..].iter().filter(|e| *e != "infer.load");
+        let wrote: Vec<&String> = wrote.collect();
+        assert_eq!(wrote, ["sandbox.refuse"; 6], "{events:?}");
         let harness = x.launcher.launch_harness(x.harness(&v, "contract"));
         let harness = harness.await.expect("control: the harness launches");
         let engine = x.inference(x.model(), "contract");
@@ -1234,9 +1240,10 @@ fn rt_sup_08_a_bundled_image_of_another_contract_is_refused_for_every_role() {
     });
 }
 
-/// RT-SUP-08: a manifest that names an image by a digest of `images.lock`, whichever entry it
-/// is, gets the same check; one that names an image the lock does not is not checked, since it
-/// brings its own entry. The two launchers differ in their lock only.
+/// RT-SUP-08: a manifest that names an image by a digest of `images.lock`, here the one of its
+/// inference entry, gets the same check; one that names an image the lock does not is not
+/// checked, since it brings its own entry. The two launchers differ in their lock only. (That
+/// each of the three entries counts is a unit test's.)
 #[test]
 fn rt_sup_08_a_manifest_that_names_a_bundled_digest_is_checked_like_the_default() {
     let (dir, _cleanup) = scratch("contract-named");

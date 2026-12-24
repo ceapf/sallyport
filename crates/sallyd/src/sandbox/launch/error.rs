@@ -140,9 +140,11 @@ pub enum LaunchError {
     GpuUnsupported,
     /// A bundled image was built for another contract than this `sallyd`'s, or does not say which
     /// ([`ContractFault`]).
+    // TODO(#182): what to run for an inference image, which no build makes yet.
     #[error(
         "{image}: {fault}, and this sallyd needs contract {IMAGE_CONTRACT}: run `make images`, \
-         then `make images-install`, then restart sallyd"
+         then `make images-install`, then restart sallyd; a manifest that names this digest must \
+         name the new one"
     )]
     ImageMismatch {
         /// The reference.

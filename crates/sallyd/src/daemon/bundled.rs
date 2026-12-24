@@ -80,15 +80,14 @@ impl Bundled {
         })
     }
 
-    /// Whether one of the three image entries has `image`'s digest, whatever name and role it
-    /// has here: the digest is the image, the name is only where it was found.
-    pub(crate) fn names(&self, image: &ImageRef) -> bool {
-        let digest = |i: &ImageRef| i.as_str().rsplit_once('@').map(|(_, d)| d.to_owned());
-        let of = digest(image);
+    /// Whether one of the three image entries has `digest`, whatever its role here: the digest
+    /// is the image, the name is only where it was found.
+    pub(crate) fn names(&self, digest: &str) -> bool {
         [&self.workspace, &self.harness, &self.inference]
             .into_iter()
             .flatten()
-            .any(|entry| digest(entry) == of)
+            .filter_map(|entry| entry.as_str().rsplit_once('@'))
+            .any(|(_, d)| d == digest)
     }
 }
 

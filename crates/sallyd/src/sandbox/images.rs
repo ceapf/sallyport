@@ -6,12 +6,12 @@
 //! re-checked, and fails closed on any podman error or ambiguous result.
 //!
 //! A bundled image must also carry this `sallyd`'s contract number in its own label
-//! [`CONTRACT_LABEL`] (`image-mismatch`): the image build writes it, so an image of another build
-//! than the one this `sallyd` was made for is found before anything is created. The label is the
-//! word of whoever built the image: it finds a mix-up, not a forged image. An image that a
+//! [`CONTRACT_LABEL`] (`image-mismatch`, RT-SUP-08): the image build writes it, so an image built
+//! for another contract than this `sallyd`'s is found before anything is created. The label is
+//! the word of whoever built the image: it finds a mix-up, not a forged image. An image that a
 //! manifest names and `images.lock` does not is not checked, since it brings its own entry.
 
-use sally_core::image_contract::IMAGE_CONTRACT;
+use sally_core::image_contract::{self, IMAGE_CONTRACT};
 
 use super::commands::Stored;
 use super::launch::{HarnessRequest, LaunchError, Launcher, WorkspaceRequest};
@@ -53,9 +53,10 @@ impl Chosen {
     }
 
     /// Whether the image's contract label is checked: it was taken as the bundled one, whatever
-    /// the lock says, or `lock` names its digest, whoever named it here.
-    fn is_stamped(&self, lock: &Bundled) -> bool {
-        self.bundled || lock.names(&self.image)
+    /// the lock says, or `lock` names one of `digests`, all that podman lists for the local image.
+    /// One image can have its own digest and that of the index it came from.
+    fn is_stamped(&self, digests: &[String], lock: &Bundled) -> bool {
+        self.bundled || digests.iter().any(|d| lock.names(d))
     }
 }
 
@@ -70,7 +71,7 @@ pub enum ContractFault {
     #[error("the image's label {CONTRACT_LABEL} is missing")]
     Missing,
     /// The label is no contract number.
-    #[error("the image's label {CONTRACT_LABEL} is not a number")]
+    #[error("the image's label {CONTRACT_LABEL} is not a contract number")]
     Malformed,
     /// The label names another number.
     #[error("the image's label {CONTRACT_LABEL} is {0}")]
@@ -87,7 +88,8 @@ fn contract(config: &[u8], image: &ImageRef) -> Result<ImageConfig, LaunchError>
         Err(e) => ContractFault::Config(e),
         Ok(c) => match c.labels.as_ref().and_then(|l| l.get(CONTRACT_LABEL)) {
             None => ContractFault::Missing,
-            Some(text) => match decimal(text) {
+            // The label is the number of `images/contract` without its newline.
+            Some(text) => match image_contract::parse(format!("{text}\n").as_bytes()) {
                 None => ContractFault::Malformed,
                 Some(n) if n == IMAGE_CONTRACT => return Ok(c),
                 Some(n) => ContractFault::Other(n),
@@ -98,11 +100,6 @@ fn contract(config: &[u8], image: &ImageRef) -> Result<ImageConfig, LaunchError>
         image: image.as_str().to_owned(),
         fault,
     })
-}
-
-/// `text` as a number, only in its one decimal form: no sign, leading zero or space.
-fn decimal(text: &str) -> Option<u32> {
-    text.parse::<u32>().ok().filter(|n| n.to_string() == text)
 }
 
 impl WorkspaceRequest {
@@ -215,8 +212,9 @@ impl Launcher {
         let out = self
             .run("image inspect", args.into_iter().map(Into::into))
             .await?;
-        if carries_digest(&out, digest) {
-            self.with_contract(chosen).await
+        let listed = digests(&out);
+        if listed.iter().any(|d| d == digest) {
+            self.with_contract(chosen, &listed).await
         } else {
             Err(missing(
                 image,
@@ -225,16 +223,21 @@ impl Launcher {
         }
     }
 
-    /// The contract check of an image that was found, where it applies ([`Chosen::is_stamped`]).
-    async fn with_contract(&self, chosen: &Chosen) -> Result<PresentImage, LaunchError> {
+    /// The contract check of an image that was found with `digests`, where it applies
+    /// ([`Chosen::is_stamped`]).
+    async fn with_contract(
+        &self,
+        chosen: &Chosen,
+        digests: &[String],
+    ) -> Result<PresentImage, LaunchError> {
         let image = chosen.image.clone();
-        let config = if chosen.is_stamped(&self.bundled) {
+        let config = if chosen.is_stamped(digests, &self.bundled) {
             let args = ["image", "inspect", "--format", IMAGE_FORMAT, image.as_str()];
             let out = self
                 .run_raw(
                     "image inspect",
                     args.into_iter().map(Into::into),
-                    MAX_INSPECT + 1,
+                    MAX_INSPECT.saturating_add(1),
                 )
                 .await?;
             contract(&out, &image)?
@@ -249,35 +252,30 @@ fn missing(image: &str, why: &str) -> LaunchError {
     LaunchError::ImageMissing(format!("{image}: {why}"))
 }
 
-/// `inspect` is podman's output for one image: a single JSON list of `name@digest` strings. Any
-/// other shape (several lines, not JSON, not strings) is ambiguous and does not match.
-fn carries_digest(inspect: &str, digest: &str) -> bool {
-    let Ok(refs) = serde_json::from_str::<Vec<String>>(inspect.trim()) else {
-        return false;
-    };
+/// The digests in `inspect`, podman's output for one image: a single JSON list of `name@digest`
+/// strings. Any other shape (several lines, not JSON, not strings) is ambiguous and has none.
+fn digests(inspect: &str) -> Vec<String> {
+    let refs = serde_json::from_str::<Vec<String>>(inspect.trim()).unwrap_or_default();
     refs.iter()
-        .any(|r| r.rsplit_once('@').is_some_and(|(_, d)| d == digest))
+        .filter_map(|r| r.rsplit_once('@').map(|(_, d)| d.to_owned()))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::carries_digest;
+    use super::digests;
 
     const D: &str = "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc";
 
+    /// Every digest of the image, whatever name stands before it; a reference without one is
+    /// passed over.
     #[test]
-    fn the_pinned_digest_must_be_among_the_repo_digests() {
+    fn an_images_digests_are_those_of_its_repo_digests() {
         let one = format!("[\"docker.io/library/alpine@{D}\"]\n");
-        assert!(carries_digest(&one, D));
-        let two = format!(
-            "[\"docker.io/library/alpine@sha256:{}\",\"x@{D}\"]",
-            "c".repeat(64)
-        );
-        assert!(carries_digest(&two, D));
-        assert!(!carries_digest(
-            &format!("[\"x@sha256:{}\"]", "c".repeat(64)),
-            D
-        ));
+        assert_eq!(digests(&one), [D]);
+        let other = format!("sha256:{}", "c".repeat(64));
+        let two = format!("[\"docker.io/library/alpine@{other}\",\"y:1\",\"x@{D}\"]");
+        assert_eq!(digests(&two), [other.as_str(), D]);
     }
 
     /// The start path runs only the image that was found.
@@ -310,8 +308,9 @@ mod tests {
     }
 
     /// The label is checked for an image taken as the bundled one, without a lock too, and for
-    /// one whose digest the lock names in any of its three entries, whatever name it has here.
-    /// Another digest under the lock's own name is not the lock's image.
+    /// one with any digest that the lock names in one of its three entries, whatever name and
+    /// digest it was asked for by. Another digest under the lock's own name is not the lock's
+    /// image.
     #[test]
     fn a_bundled_image_is_checked_and_so_is_any_the_lock_names_by_digest() {
         #![allow(clippy::unwrap_used)]
@@ -327,16 +326,27 @@ mod tests {
             engine_commit: None,
         };
         let none = Bundled::default();
+        let listed = |digits: &str| -> Vec<String> {
+            let hex = digits.chars().map(|d| d.to_string().repeat(64));
+            hex.map(|h| format!("sha256:{h}")).collect()
+        };
         for digit in ['a', 'b', 'c'] {
             let elsewhere = Chosen::named(of("ghcr.io/x/tools", digit));
-            assert!(elsewhere.is_stamped(&lock), "{digit}");
-            assert!(!elsewhere.is_stamped(&none), "{digit}");
+            let own = listed(&digit.to_string());
+            assert!(elsewhere.is_stamped(&own, &lock), "{digit}");
+            assert!(!elsewhere.is_stamped(&own, &none), "{digit}");
+            // Asked for by its other digest, which the lock does not name.
+            let index = Chosen::named(of("ghcr.io/x/tools", 'e'));
+            let both = listed(&format!("e{digit}"));
+            assert!(index.is_stamped(&both, &lock), "{digit}");
+            assert!(!index.is_stamped(&listed("e"), &lock), "{digit}");
         }
         let other = of("localhost/sallyport-workspace", 'd');
-        assert!(!Chosen::named(other.clone()).is_stamped(&lock));
+        let own = listed("d");
+        assert!(!Chosen::named(other.clone()).is_stamped(&own, &lock));
         for lock in [&lock, &none] {
             let default = Chosen::bundled(other.clone());
-            assert!(default.is_stamped(lock));
+            assert!(default.is_stamped(&own, lock));
             assert_eq!(default.image(), &other);
         }
     }
@@ -368,17 +378,18 @@ mod tests {
             format!(
                 "{}: the image's label sallyport.contract is {what}, and this sallyd needs \
                  contract {own}: run `make images`, then `make images-install`, then restart \
-                 sallyd",
+                 sallyd; a manifest that names this digest must name the new one",
                 image.as_str()
             )
         };
-        for n in [0, IMAGE_CONTRACT + 1, u32::MAX] {
+        for n in [IMAGE_CONTRACT + 1, u32::MAX] {
             let (f, text) = refused(&labels(&[("sallyport.contract", &n.to_string())]));
             assert_eq!(f, ContractFault::Other(n));
             assert_eq!(text, says(&n.to_string()));
         }
         for bad in [
             String::new(),
+            "0".to_owned(),
             format!("0{own}"),
             format!("+{own}"),
             format!("{own}\n"),
@@ -388,7 +399,7 @@ mod tests {
         ] {
             let (f, text) = refused(&labels(&[("sallyport.contract", &bad)]));
             assert_eq!(f, ContractFault::Malformed, "{bad:?}");
-            assert_eq!(text, says("not a number"));
+            assert_eq!(text, says("not a contract number"));
         }
         for none in [
             &b"{}"[..],
@@ -425,7 +436,7 @@ mod tests {
             format!("x@{D}"),
             format!("[\"x@{D}x\"]"),
         ] {
-            assert!(!carries_digest(&bad, D), "{bad:?}");
+            assert!(!digests(&bad).contains(&D.to_owned()), "{bad:?}");
         }
     }
 
