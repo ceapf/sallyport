@@ -530,8 +530,10 @@ refusal audits the real role.
   audits `session.resource_limit {role: "inference", resource, reason, count}` as the
   workspace's does, and writes the engine's end, `infer.unload {role, reason}`, once.
   The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
-  `malformed`, `connect` (the last three come with the engine's request deadline and reply
-  checks, #447). A pidfd of the container's init, opened before the mount check and polled on
+  `malformed`, `connect` (the last three are losses the engine's backend tells of, §4.4). A
+  connection that ended early or could not be made gives the engine up to 2 s to end by itself:
+  its own end is then the reason, else `malformed` for an early end and `connect` for the other.
+  Malformed bytes and a passed time limit are the reason at once. A pidfd of the container's init, opened before the mount check and polled on
   a blocking thread, wakes the observer when the init ends; it reads the counters at once.
   The reason is `oom` when that reading, or the last one before it, counts a memory kill since
   launch; otherwise `exited` when the reading came before the cgroup went, and `killed` when it
@@ -550,9 +552,10 @@ refusal audits the real role.
   (§5.4, "Stop order"). An instance the supervisor was never handed (still launching, its failed
   launch being cleaned up, its handle held or dropped by someone else) is counted from before
   its launch task exists until its last entry (`InstanceWork`), and the session's stop waits for
-  that count, not for the slot, which is freed earlier. An engine that ends by
-  itself leaves its session running without one, and the session keeps the slot until its stop
-  (TODO(#447)). No control method launches or attaches an instance yet.
+  that count, not for the slot, which is freed earlier. Once the session's model is served
+  (§5.4), an engine that ends by itself ends its session `model-lost`; an instance attached
+  without a server leaves its session running, which keeps the slot until its stop. No control
+  method launches or attaches an instance yet.
 
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to
 the host disk through its `rw` mounts and through the upper directories of its `staged` mounts
@@ -1146,13 +1149,16 @@ cancelled at once (the backend's work is dropped, a chat that waits for its plac
 and `llm.response` says `peer_gone`. A client that shuts its write side and then waits for a chat
 gets no reply; `GET /v1/models` is still answered to one, and a body cut short is still `400
 body-error`. A client that sends more bytes after its request and then closes may be noticed only
-at the first failed write or a time limit. The backend is a constructor argument:
-until M3 none is served in production (#53). The scripted model is `sallyd::llm::scripted`:
+at the first failed write or a time limit. The backend is a constructor argument: a session
+started with a model is served the engine's (§5.4), and no control method starts one yet (#53).
+The scripted model is `sallyd::llm::scripted`:
 one strict parser and a `Backend` over it, used by the llm server's tests
 and, as its turn source, by driven sessions (§4.1); only the explicit `model` param of
 `sessions.create` enables it, and it answers a driver, never a harness.
 
-**The engine** (`llm::engine`, a backend without a production caller yet). No byte of either side
+**The engine** (`llm::engine`, the backend of a session's own instance). It reaches the instance
+by the checked connect of §3.5; the check that refused is named once in the operational log. No
+byte of either side
 reaches the other unparsed. To the engine goes one request per connection, with a fixed path and
 head (`Host: localhost`, `Connection: close`, and the JSON body's type and length), its body
 written from the checked chat's named members; `max_tokens` is always there. One chat at a time
@@ -1181,8 +1187,8 @@ nobody waits for any more closes its connection at once. What comes back is host
   nothing else, or makes a tool call whose id, name or number the request check would refuse from
   a client that sends it back; more than 128 tool-call deltas in one event count as such.
 - Anything else loses the engine: a malformed answer, a bound or a time limit passed, a connection
-  that ends early, no connection. It is told once, the chats that wait fail at once, and nothing
-  connects again.
+  that ends early, no connection. It is told once, the chats that wait fail at once, nothing
+  connects again, and the session ends `model-lost` (§5.4).
 - Before the first chat the engine is asked `GET /health` until it answers 200, for at most
   300 s, 5 s an attempt and 250 ms between two. A refused connect, another status and an attempt
   without an answer are tried again; malformed bytes, an early end and the instance's own end are
@@ -1309,8 +1315,17 @@ The session registry (`sallyd::session`, Task 12) owns every live session.
    `session.closed`.
 3. The container's init is watched for exit.
 4. Approvals, tools and the agent server are built in memory.
-5. Audit `session.start` (`model: {kind: "none"}` until a session can have a model).
-6. Bind `agent.sock` (0600) in the session's harness socket directory and serve it.
+5. Audit `session.start` (`model: {kind: "none"}`; `{kind: "library", driven: false, sha256}`,
+   the model's digest, for a session started with a model).
+6. Bind `agent.sock` (0600) in the session's harness socket directory and serve it. The session
+   is listed and supervised from here.
+7. For a session started with a model (`Registry::start_with_model`, which no control method
+   calls yet): its instance is launched (§3.5) and handed to the supervisor; its engine is
+   waited for until it is ready (§4.4); `llm.sock` is bound (0600) beside `agent.sock` and
+   handed to the supervisor, which serves it from then on. A stop or a shutdown meanwhile ends
+   the session for its own reason, and the start with it. An engine that is never ready ends
+   the session `start-failed`, with the cause in `infer.unload`. The caller is answered once
+   the model is served, or once the session has ended.
 
 A failed `session.start` append binds nothing, writes a best-effort `session.stop`
 (`start-failed`: the entry may have reached the log) and stops the workspace. Any failure after it
@@ -1318,7 +1333,7 @@ ends the session with reason `start-failed`. Every `session.start` gets exactly 
 `session.stop`. Every workspace the registry received gets exactly one `session.closed` once
 its stop is confirmed, including one whose session never started (`start-failed`).
 
-TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
+TODO(#28): the harness container (Task 13).
 
 **Stop reasons:**
 - `request`: a client asked.
@@ -1353,6 +1368,9 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   closed).
 - `disconnect`: the control connection that created a session with `lifetime: "connection"`
   ended (§4.1).
+- `model-lost`: the engine of the session's model was lost, by its backend's word (§4.4) or since
+  it ended by itself, also between two chats. `infer.unload` names the cause. No engine is
+  started again.
 
 **Stop order** (once a stop returns, nothing from the session has any
 further effect):
@@ -1370,12 +1388,13 @@ further effect):
 4. The stop signal: a running `shell` is killed (`killed: session-stop`, the kill finished before
    its `tool.result`), an attached command likewise (its `sandbox.exec_result` `killed:
    session-stop`, and its attach answered so), and a write or delete that has not begun aborts
-   (`outcome: aborted`). The agent listener shuts down meanwhile.
+   (`outcome: aborted`). The agent listener and the `llm.sock` server shut down meanwhile; a chat
+   under way is cut, with its `llm.response`.
 5. At most 5 s (`STOP_DRAIN`) for the operations in flight to end, each with its `tool.result`.
    A session task that panics meanwhile is audited `session.crash`, so `session.crash`
    may precede a `session.stop` of any reason; the reason stays the first one. Then, for a
-   session with an inference instance, its engine's end, `infer.unload` (§3.5): the engine
-   served the calls of the drain. A refused one is an oplog line, and step 7 writes it.
+   session with an inference instance, its engine's end, `infer.unload` (§3.5), with the cause of
+   a loss told by then, whatever ended the session. A refused one is an oplog line, and step 7 writes it.
 6. The seal, then the one `session.stop {reason, in_flight}`. The session's
    audit handle (one per session, shared by its tools, approvals desk and agent server) stops
    admitting writes; writes already in flight get what is left of the same 5 s deadline; then
