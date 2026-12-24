@@ -52,9 +52,10 @@ pub struct Models {
 pub struct ModelTemplate {
     /// `tokenizer.chat_template` or `tokenizer.chat_template.<name>`.
     pub key: String,
-    /// The template, whole. Text the file's author chose: show it as text, never as markup.
-    pub text: String,
-    /// The SHA-256 of the text.
+    /// The template, whole, or `null` when the reply had no room for it (it is never cut). Text
+    /// the file's author chose: show it as text, never as markup.
+    pub text: Option<String>,
+    /// The SHA-256 of the text, sent or not.
     pub sha256: String,
 }
 

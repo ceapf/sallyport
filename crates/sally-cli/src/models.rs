@@ -6,9 +6,9 @@ use std::path::Path;
 use sally_proto::{Inspection, Model, Models, method};
 use serde_json::json;
 
-use crate::EXIT_FAILED;
 use crate::client::Client;
 use crate::commands::{Out, Printer, call, failed};
+use crate::{EXIT_FAILED, EXIT_REFUSED};
 
 /// One model as a line: digest, size, format, the name it was imported as, when.
 fn model_line(p: &mut Printer<'_, '_>, m: &Model) {
@@ -67,7 +67,8 @@ pub fn list(c: &mut Client, o: &mut Out<'_>) -> u8 {
 }
 
 /// `sally models inspect <digest>`: the model, then every chat template (the named ones too),
-/// each with its key and SHA-256 and then its text, and last the digest over all of them.
+/// each with its key and SHA-256 and then its text, and last the digest over all of them. A text
+/// the reply had no room for is a line that says so, and makes the exit refused.
 pub fn inspect(c: &mut Client, digest: &str, o: &mut Out<'_>) -> u8 {
     match call::<Inspection>(c, method::MODELS_INSPECT, json!({ "digest": digest })) {
         Ok(i) => {
@@ -75,9 +76,15 @@ pub fn inspect(c: &mut Client, digest: &str, o: &mut Out<'_>) -> u8 {
             model_line(&mut p, &i.model);
             for t in &i.templates {
                 p.line(&["template ", &t.key, "  sha256 ", &t.sha256]);
-                p.text(&t.text);
+                match &t.text {
+                    Some(text) => p.text(text),
+                    None => p.line(&["(text not shown: too long for one reply)"]),
+                }
             }
             p.line(&["templates sha256 ", &i.templates_sha256]);
+            if i.templates.iter().any(|t| t.text.is_none()) {
+                return EXIT_REFUSED;
+            }
             p.code()
         }
         Err(e) => failed(&e, o.err),

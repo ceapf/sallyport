@@ -365,6 +365,11 @@ fn a_failed_insert_unlinks_only_its_own_blob() {
     let source = root.source("m.gguf", &gguf("insert"));
     let err = lib.import_file(&source, None, allow).unwrap_err();
     assert_eq!(err.code(), "index_error");
+    let want = sha(&gguf("insert"));
+    assert!(
+        matches!(&err, LibraryError::NotStored(d, _) if *d == want),
+        "the failure names the digest: {err:?}"
+    );
     assert!(names(&root.blobs()).is_empty());
     assert!(names(&root.quarantine()).is_empty());
 

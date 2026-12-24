@@ -57,6 +57,10 @@ pub enum LibraryError {
     /// recorded); nothing was changed.
     #[error("the change to model {0} could not be recorded; nothing was changed")]
     NotRecorded(Digest),
+    /// An import failed once the file's digest was known, for the reason it holds (whose code and
+    /// text are this error's too); no row was written. Its caller can name the digest.
+    #[error("{1}")]
+    NotStored(Digest, #[source] Box<LibraryError>),
     /// The model's blob is missing or no longer matches its row (type, owner, write bits, size).
     #[error("the blob of model {0} is missing or does not match the library index")]
     BlobMismatch(Digest),
@@ -130,10 +134,11 @@ pub enum LibraryError {
 impl LibraryError {
     /// The stable reason code.
     #[must_use]
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::Detect(e) => e.code(),
             Self::Gguf(e) => e.code(),
+            Self::NotStored(_, e) => e.code(),
             Self::SymlinkInImport => "symlink_in_import",
             Self::NotRegularFile => "not_regular_file",
             Self::SourceNameNotAllowed => "source_name_not_allowed",

@@ -425,6 +425,11 @@ pub(crate) fn sha(bytes: &[u8]) -> Digest {
 
 /// A small valid GGUF v3 file: two string keys (the second is `tag`), one F32 tensor of 8.
 pub(crate) fn gguf(tag: &str) -> Vec<u8> {
+    gguf_with(tag, &[])
+}
+
+/// [`gguf`] with the string keys `more` after its own.
+pub(crate) fn gguf_with(tag: &str, more: &[(String, String)]) -> Vec<u8> {
     fn s(out: &mut Vec<u8>, v: &[u8]) {
         out.extend_from_slice(&(v.len() as u64).to_le_bytes());
         out.extend_from_slice(v);
@@ -433,8 +438,10 @@ pub(crate) fn gguf(tag: &str) -> Vec<u8> {
     let mut out = b"GGUF".to_vec();
     out.extend_from_slice(&3_u32.to_le_bytes());
     out.extend_from_slice(&1_u64.to_le_bytes());
-    out.extend_from_slice(&2_u64.to_le_bytes());
-    for (k, v) in [("general.architecture", "llama"), ("general.name", tag)] {
+    out.extend_from_slice(&(2 + more.len() as u64).to_le_bytes());
+    let own = [("general.architecture", "llama"), ("general.name", tag)];
+    let more = more.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    for (k, v) in own.into_iter().chain(more) {
         s(&mut out, k.as_bytes());
         out.extend_from_slice(&STRING.to_le_bytes());
         s(&mut out, v.as_bytes());

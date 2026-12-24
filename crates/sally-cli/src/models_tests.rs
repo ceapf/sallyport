@@ -109,6 +109,36 @@ fn inspect_prints_every_template_and_the_digest_over_them() {
     assert_eq!(fake.requests()[0]["params"], json!({"digest": digest()}));
 }
 
+/// A template whose text the reply left out is named with its digest and a line that says so,
+/// and the exit is refused: something was not shown.
+#[test]
+fn inspect_names_a_text_it_did_not_get_and_is_refused() {
+    let t = |key: &str, text: Value| json!({"key": key, "text": text, "sha256": "cd".repeat(32)});
+    let fake = daemon(
+        "m-inspect-cut",
+        vec![Ok(json!({
+            "model": model("m.gguf"),
+            "templates": [t("tokenizer.chat_template", Value::Null),
+                          t("tokenizer.chat_template.tool_use", json!("shown"))],
+            "templates_sha256": "ef".repeat(32),
+        }))],
+    );
+    let (code, out, err) = run(&fake, |c, o| inspect(c, &digest(), o));
+    assert_eq!(code, EXIT_REFUSED, "{err}");
+    let lines: Vec<&str> = out.lines().skip(1).collect();
+    let sha = "cd".repeat(32);
+    assert_eq!(
+        lines,
+        [
+            format!("template tokenizer.chat_template  sha256 {sha}"),
+            "(text not shown: too long for one reply)".to_owned(),
+            format!("template tokenizer.chat_template.tool_use  sha256 {sha}"),
+            "shown".to_owned(),
+            format!("templates sha256 {}", "ef".repeat(32)),
+        ]
+    );
+}
+
 /// rm prints what was removed; a refusal prints its reason and exits refused.
 #[test]
 fn rm_prints_the_removed_digest_and_a_refusal_its_reason() {

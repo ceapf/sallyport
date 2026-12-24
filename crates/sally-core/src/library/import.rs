@@ -85,7 +85,11 @@ pub(super) fn run(
         source_name,
         imported_at: jiff::Timestamp::now(),
     };
-    let stored = store(lib, &copy, quarantine.dir(), BLOB, entry, gate)?;
+    let digest = entry.digest.clone();
+    let stored = store(lib, &copy, quarantine.dir(), BLOB, entry, gate).map_err(|e| match e {
+        LibraryError::NotRecorded(_) => e,
+        e => LibraryError::NotStored(digest, Box::new(e)),
+    })?;
     drop(quarantine);
     Ok(stored)
 }

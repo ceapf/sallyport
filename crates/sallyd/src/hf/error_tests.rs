@@ -81,7 +81,7 @@ fn scan(body: &str, file: &str) -> Scan {
 /// Every arm that hands off to a wrapped error's own `code()`, by file and variant, with the file
 /// of [`CODE_FILES`] that holds the wrapped error's codes. A new wrapped error fails the scan
 /// until it is listed here and its file is read.
-const DELEGATED: [(&str, &str, &str); 4] = [
+const DELEGATED: [(&str, &str, &str); 5] = [
     (
         "crates/sallyd/src/hf/error.rs",
         "Hf",
@@ -101,6 +101,11 @@ const DELEGATED: [(&str, &str, &str); 4] = [
         "crates/sally-core/src/library/error.rs",
         "Gguf",
         "crates/sally-core/src/model/gguf/error.rs",
+    ),
+    (
+        "crates/sally-core/src/library/error.rs",
+        "NotStored",
+        "crates/sally-core/src/library/error.rs",
     ),
 ];
 

@@ -6,7 +6,7 @@
 use std::sync::atomic::Ordering::SeqCst;
 
 use super::*;
-use crate::hf::testkit::{gguf, sha};
+use crate::hf::testkit::{gguf, gguf_with, sha};
 
 /// Writes `bytes` to `<scratch>/src/<name>` and returns its absolute path as text.
 fn source(f: &Fx, name: &str, bytes: &[u8]) -> String {
@@ -87,6 +87,34 @@ async fn an_import_whose_entry_fails_stores_nothing() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// An import that fails after its entry is written, before the row, is a `model.refuse` naming
+/// the digest that entry names: here the blob directory takes no new file. No row, no blob and
+/// no quarantine entry are left. Control: the same file imports once the directory takes it.
+#[tokio::test]
+async fn an_import_that_fails_past_its_entry_is_refused_naming_its_digest() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fx("models-import-late");
+    let bytes = gguf("import-late");
+    let path = source(&f, "m.gguf", &bytes);
+    let hex = json!(sha(&bytes).as_hex());
+    let dir = f.scratch.0.join("state/library/blobs/sha256");
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let mut w = f.connect();
+    let r = w.call("models.import", json!({ "path": path })).await;
+    mode(0o700);
+    assert_eq!(reason(&r), "io_error", "{r}");
+    assert_eq!(f.events(), ["rpc.request", "model.import", "model.refuse"]);
+    assert_eq!(f.sink.last("model.import")["digest"], hex);
+    assert_eq!(f.sink.last("model.refuse")["digest"], hex);
+    assert!(blobs(&f).is_empty());
+    assert_eq!(quarantine(&f), 0);
+    let list = w.call("models.list", json!({})).await;
+    assert_eq!(list["result"]["models"], json!([]));
+    let r = w.call("models.import", json!({ "path": path })).await;
+    assert_eq!(r["result"]["digest"], hex, "control: {r}");
 }
 
 /// Importing bytes the library lists already answers the listed row and writes no entry but
@@ -246,6 +274,46 @@ async fn inspect_answers_the_row_and_its_templates() {
         json!(sha(b"").as_hex()),
         "no template: the digest of no input"
     );
+}
+
+/// The most templates the parser accepts, each at its longest: the reply stays under the
+/// client's frame cap. Every key and digest is in it, and the texts it has no room for are
+/// `null`; those it has are whole. Control: with one of them short, that one is sent though a
+/// longer one before it was not.
+#[tokio::test]
+async fn inspect_leaves_out_the_texts_that_do_not_fit_and_keeps_every_key_and_digest() {
+    use sally_core::model::gguf::{MAX_STRING_BYTES, MAX_TEMPLATES, TEMPLATE_KEY};
+    let f = fx("models-inspect-large");
+    let mut w = f.connect();
+    let long = |i: u64| {
+        let mut t = format!("{i:02}");
+        t.extend(std::iter::repeat_n('x', MAX_STRING_BYTES as usize - 2));
+        t
+    };
+    let mut keys: Vec<(String, String)> = (0..MAX_TEMPLATES)
+        .map(|i| (format!("{TEMPLATE_KEY}.t{i:02}"), long(i)))
+        .collect();
+    keys.last_mut().unwrap().1 = "short".to_owned();
+    let bytes = gguf_with("large", &keys);
+    let path = source(&f, "m.gguf", &bytes);
+    let r = w.call("models.import", json!({ "path": path })).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let hex = sha(&bytes).as_hex().to_owned();
+    let r = w.call("models.inspect", json!({ "digest": hex })).await;
+    let size = serde_json::to_vec(&r).unwrap().len();
+    assert!(size < sally_proto::MAX_FRAME, "{size}");
+    let shown = r["result"]["templates"].as_array().unwrap();
+    assert_eq!(shown.len(), keys.len());
+    let mut sent = 0;
+    for (t, (key, text)) in shown.iter().zip(&keys) {
+        assert_eq!(t["key"], json!(key));
+        assert_eq!(t["sha256"], json!(sha(text.as_bytes()).as_hex()));
+        assert!(t["text"] == json!(text) || t["text"].is_null(), "{key}");
+        sent += usize::from(!t["text"].is_null());
+    }
+    assert!(sent > 1 && sent < keys.len(), "{sent} sent");
+    assert_eq!(shown.last().unwrap()["text"], json!("short"));
+    assert!(shown[shown.len() - 2]["text"].is_null());
 }
 
 /// A library whose lock a panic poisoned is refused `library_unavailable`, one `model.refuse`

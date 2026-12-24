@@ -654,9 +654,9 @@ G7 Make the machine unusable
 │                                                    on its own connection; RESIDUAL after it: a watcher
 │                                                    that reads slowly is still dropped; §6]
 ├─ Huge model download fills disk                   [size check vs free space before pull → RT-MDL-09 when it lands]
-│  ├─ Keep stopped pulls' partials on the disk      [OPEN (#211): kept with no limit on count or age;
-│  │                                                 a 0444 leftover refuses every later pull of its
-│  │                                                 digest; §6]
+│  ├─ Keep stopped pulls' partials on the disk      [RESIDUAL while sallyd runs: kept with no limit on
+│  │                                                 count or age; the start sweep removes each one
+│  │                                                 no download holds; §6]
 │  └─ Hold a pull open by sending a little inside each idle window
 │                                                   [RESIDUAL: only the 60 s idle wait is bounded; §6]
 ├─ GGUF with 2^40 tensors makes the parser spin     [bounded counts → RT-MDL-03 when it lands]

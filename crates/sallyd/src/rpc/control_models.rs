@@ -19,7 +19,9 @@ use sally_proto::{DigestParams, ImportParams, Inspection, Model, ModelTemplate, 
 use serde_json::{Map, Value, json};
 
 use super::control::Control;
-use super::control_methods::{DETAIL_CHARS, Done, NotAdmitted, SessionSet, refusal, value};
+use super::control_methods::{
+    DETAIL_CHARS, Done, NotAdmitted, REPLY_BYTES, SessionSet, refusal, value,
+};
 use super::record::Recorder;
 use crate::approvals::Client;
 use crate::approvals::queue::who;
@@ -92,21 +94,37 @@ fn model(e: &Entry) -> Model {
     }
 }
 
-/// An inspected model as the wire carries it: every template, whole, with its digest.
+/// An inspected model as the wire carries it: every template with its key and digest, and its
+/// text, whole, while the reply stays within [`REPLY_BYTES`]. The parser accepts more text than
+/// a frame holds, so a text there is no room for is left out, never cut.
 fn inspection(i: &Inspected) -> Inspection {
-    Inspection {
+    let mut out = Inspection {
         model: model(i.entry()),
-        templates: i
-            .templates()
-            .iter()
-            .map(|t| ModelTemplate {
-                key: t.key().to_owned(),
-                text: t.text().to_owned(),
-                sha256: t.digest().as_hex().to_owned(),
-            })
-            .collect(),
+        templates: Vec::new(),
         templates_sha256: i.templates_digest().as_hex().to_owned(),
+    };
+    let texts = i.templates();
+    out.templates = texts
+        .iter()
+        .map(|t| ModelTemplate {
+            key: t.key().to_owned(),
+            text: None,
+            sha256: t.digest().as_hex().to_owned(),
+        })
+        .collect();
+    let mut room = REPLY_BYTES.saturating_sub(wire_len(&out));
+    for (shown, t) in out.templates.iter_mut().zip(&texts) {
+        if let Some(left) = room.checked_sub(wire_len(t.text())) {
+            room = left;
+            shown.text = Some(t.text().to_owned());
+        }
     }
+    out
+}
+
+/// The bytes `t` takes on the wire; more than any room if it does not serialize.
+fn wire_len<T: serde::Serialize + ?Sized>(t: &T) -> usize {
+    serde_json::to_vec(t).map_or(usize::MAX, |v| v.len())
 }
 
 /// A change's entry args: the row it adds or removes, and the client that asked.
@@ -160,6 +178,7 @@ impl Failed {
                 LibraryError::HashMismatch { actual: d, .. }
                 | LibraryError::NotFound(d)
                 | LibraryError::NotRecorded(d)
+                | LibraryError::NotStored(d, _)
                 | LibraryError::BlobMismatch(d),
             ) => Some(d),
             Self::Library(_) | Self::Unavailable => None,
