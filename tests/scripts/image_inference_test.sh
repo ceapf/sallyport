@@ -66,7 +66,7 @@ sed "s/ 0:0 / $(id -u):$(id -g) /" "$root/images/inference/files" >"$src/inferen
 cat >"$tmp/helper" <<EOF
 #!/bin/sh
 case "\$*" in
-  "image exists "*) exit 1 ;;
+  "image exists "*) test -e '$tmp/tag-there' ;;
   "--default-mounts-file /m build "*) printf '%s\n' "\$@" >'$tmp/build-argv' ;;
   "image inspect --format {{.Digest}} $name:x-"*) echo '$digest' ;;
   "image inspect --format entrypoint="*) echo "entrypoint=null health=null volumes=0 user=65534:65534" ;;
@@ -177,6 +177,17 @@ differs "a program that needs libraries" \
 # tag that another image holds, or a context changed while podman read it, would leave this.
 differs "another static program in the image" 'printf x >>"$b/llama-server"' \
   "/usr/local/bin/llama-server in the image is not the file built into it"
+# The same when the tag is already there and nothing is built: the image under it is judged too.
+rm -f "$tmp/build-argv"
+: >"$tmp/tag-there"
+reset
+rc=0
+inference || rc=$?
+check "an image found under its tag passes ($err)" '[ "$rc" -eq 0 ] && [ ! -e "$tmp/build-argv" ]'
+differs "another static program in an image found under its tag" 'printf x >>"$b/llama-server"' \
+  "/usr/local/bin/llama-server in the image is not the file built into it"
+check "nothing was built for it" '[ ! -e "$tmp/build-argv" ]'
+rm "$tmp/tag-there"
 differs "a program that is no ELF file" 'printf "#!/bin/sh\n" >"$b/llama-server"' \
   "was not read as a position-independent program"
 differs "a cut ELF file" 'head -c 100 "$tmp/static" >"$b/llama-server"' \
@@ -203,8 +214,23 @@ check "a check of no file's bytes is refused" \
   '! alone launched_bytes inference "$name@$digest" && grep -q "no file to compare" "$tmp/err"'
 check "a file with no hash to compare is refused" \
   '! alone launched_bytes inference "$name@$digest" "$engine_path="'
-check "a file that is not there is refused" \
-  '! alone launched_bytes inference "$name@$digest" "/usr/local/bin/none=$sha"'
+check "a file that is not there is refused, as unread and not as different" \
+  '! alone launched_bytes inference "$name@$digest" "/usr/local/bin/none=$sha" &&
+   ! grep -q "is not the file built into it" "$tmp/err"'
+# check_image refuses a link before this; here the comparison's own refusal is seen alone.
+chmod 755 "$image"
+mv "$image/usr/local/bin/llama-server" "$image/usr/local/bin/other"
+ln -s other "$image/usr/local/bin/llama-server"
+check "a link to the same bytes is refused by the check of the bytes" \
+  '! alone "${bytes_check[@]}" && grep -q "a link at $engine_path" "$tmp/err"'
+reset
+# The files that are compared are the ones the walk looks for, by one list.
+check "each image has its launched files" \
+  '[ "$(for i in workspace harness inference; do _launched "$i"; done)" = \
+     "sally-shim /opt/sallyport/sally-shim
+sally-shim /opt/sallyport/sally-shim
+harness /opt/sallyport/harness
+llama-server $engine_path" ]'
 
 # The engine that goes in is the one the engine's build recorded.
 differs "an engine that is not its record's" 'printf x >>"$out/engine/llama-server"' \

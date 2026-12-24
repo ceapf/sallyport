@@ -5,10 +5,10 @@
 # (env_state_dir, which main calls, is its one read of XDG_DATA_HOME and HOME). The tools the
 # script runs itself (sha256sum, tar, stat, cp, mv, the context check's find, ...) are found on
 # the invoking shell's PATH, as make finds cargo, and the record names sha256sum and tar by the
-# path this shell found; the walk's find and getcap (inside `podman unshare`, under the helper's
-# environment) and the base check's python3 (under `env -i`) are absolute paths, since no shell
-# PATH reaches them. The other tools of a script inside `podman unshare` (stat, cp, mv, ...) are
-# found on the helper's own PATH.
+# path this shell found; the walk's find and getcap and the sha256sum that reads the finished image
+# (inside `podman unshare`, under the helper's environment) and the base check's python3 (under
+# `env -i`) are absolute paths, since no shell PATH reaches them. The other tools of a script
+# inside `podman unshare` (stat, cp, mv, ...) are found on the helper's own PATH.
 #
 # Every podman call runs through the build helper (crates/sallyd/examples/build_podman.rs):
 # sallyd's own hermetic podman setup, in a state directory of this checkout (never sallyd's),
@@ -365,6 +365,20 @@ _has_command() {
   [[ "$1" == harness ]]
 }
 
+# _launched <image>: "name path" lines: each file of the context that the launch starts, and where
+# it lies in the image. The relay, and in the harness image its command; in the inference image
+# the engine. The walk from outside and the comparison of the bytes both take their paths here.
+_launched() {
+  if [[ "$1" == inference ]]; then
+    printf 'llama-server %s\n' "$ENGINE_ENTRY"
+    return
+  fi
+  printf 'sally-shim %s\n' "$ENTRY"
+  if _has_command "$1"; then
+    printf 'harness %s\n' "$HARNESS_COMMAND"
+  fi
+}
+
 # _sources <src> <image> <entry> <inputs>: "name mode source" lines, what the context holds and
 # nothing else: of the pinned files, those pinned for this image. <entry> is the file the launch
 # starts: the relay, or the engine in the inference image. The engine's build (engine.sh) holds
@@ -422,7 +436,9 @@ _want_sha() {
 }
 
 # context_at_use <pins> <src> <image> <entry> <inputs> <context>: the context holds exactly the
-# named entries, each a regular file with its mode and bytes. Checked just before the build.
+# named entries, each a regular file with its mode and bytes. Checked just before the build. Prints
+# "<name> <sha256>" for each, the hash that was compared: whoever needs it later takes it from
+# here, since a file hashed again may have changed.
 context_at_use() (
   set -euo pipefail
   local pins="$1" src="$2" img="$3" entry="$4" inputs="$5" ctx="$6" name mode file want got
@@ -445,6 +461,7 @@ context_at_use() (
       echo "images: $img: $name in $ctx differs from its source or pin" >&2
       exit 1
     fi
+    printf '%s %s\n' "$name" "$got"
   done < <(_sources "$src" "$img" "$entry" "$inputs")
 )
 
@@ -592,15 +609,11 @@ check_image() (
     echo "images: the walk needs /usr/bin/find and /usr/sbin/getcap" >&2
     exit 1
   fi
-  # The paths the launch runs: the engine in the inference image; else the relay, and the harness
-  # command in the harness image.
-  local paths=("$ENTRY")
-  if [[ "$img" == inference ]]; then
-    paths=("$ENGINE_ENTRY")
-  fi
-  if _has_command "$img"; then
-    paths+=("$HARNESS_COMMAND")
-  fi
+  local paths=() launched path
+  launched="$(_launched "$img")" || exit 1
+  while read -r _ path; do
+    paths+=("$path")
+  done <<<"$launched"
   # The walk prints the image's mount point, its one line on stdout.
   # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
   if ! mounted="$("$helper" unshare /bin/sh -c "$FIRST_LINK_SH"'
@@ -632,9 +645,10 @@ check_image() (
   no_mount_left "$helper" "$img" "$mounted"
 )
 
-# launched_bytes <helper> <image> <ref> <path>=<sha256>...: each file the launch runs has, in the
-# finished image, the bytes hashed before its build, whether the image was built now or found
-# under its tag. After check_image, which judged each one's type, mode and path.
+# launched_bytes <helper> <image> <ref> <path>=<sha256>...: each file of ours that the launch
+# starts (_launched) has, in the finished image, the bytes hashed before its build, whether the
+# image was built now or found under its tag. What the base brings, a script's interpreter
+# included, is not compared. After check_image, which judged each one's type, mode and path.
 launched_bytes() (
   set -euo pipefail
   local helper="$1" img="$2" ref="$3" mounted
@@ -795,9 +809,14 @@ build_images() (
   local pins="$1" src="$2" out="$3" inputs="$4" helper="$5" mounts="$6" shim="$7" repo="$8"
   local prefix="$9"
   shift 9
-  local img line ctx key name tag digest lock=() rec=() i id contract mode file t sha
-  local entry envfile commit engine_sha="" runs=()
+  local img line ctx key name tag digest lock=() rec=() i id contract file t sha
+  local entry envfile commit held launched runs=()
+  local -A sums=()
   local tools=(/usr/bin/find /usr/sbin/getcap /usr/bin/python3)
+  # The comparison's own (launched_bytes), named beside the one this shell finds when they differ.
+  if [[ "$(type -P sha256sum)" != /usr/bin/sha256sum ]]; then
+    tools+=(/usr/bin/sha256sum)
+  fi
   # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
   retire_lock "$out" || exit 1
   read_pins "$pins" || exit 1
@@ -819,21 +838,23 @@ build_images() (
     fi
     line="$(assemble "$pins" "$src" "$img" "$entry" "$inputs" "$out")" || exit 1
     read -r ctx key <<<"$line"
-    context_at_use "$pins" "$src" "$img" "$entry" "$inputs" "$ctx" || exit 1
+    held="$(context_at_use "$pins" "$src" "$img" "$entry" "$inputs" "$ctx")" || exit 1
+    sums=()
+    while read -r name sha; do
+      rec+=("context $img $name $sha")
+      sums["$name"]="$sha"
+    done <<<"$held"
     if [[ "$img" == inference ]]; then
       line="$(engine_built "$out" "$ctx/llama-server")" || exit 1
-      read -r commit engine_sha <<<"$line"
+      read -r commit sha <<<"$line"
+      sums[llama-server]="$sha"
     fi
+    # A file with no hash here has none to equal, and is refused.
+    launched="$(_launched "$img")" || exit 1
     runs=()
-    while read -r name mode file; do
-      sha="$(_sha "$ctx/$name")" || exit 1
-      rec+=("context $img $name $sha")
-      case "$name" in
-        sally-shim) runs+=("$ENTRY=$sha") ;;
-        harness) runs+=("$HARNESS_COMMAND=$sha") ;;
-        llama-server) runs+=("$ENGINE_ENTRY=$engine_sha") ;;
-      esac
-    done < <(_sources "$src" "$img" "$entry" "$inputs")
+    while read -r name file; do
+      runs+=("$file=${sums["$name"]:-}")
+    done <<<"$launched"
     bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" "$img" "$src/bases" ||
       exit 1
     name="${repo//\{\}/$img}"

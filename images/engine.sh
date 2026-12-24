@@ -120,7 +120,7 @@ build_engine() (
   set -euo pipefail
   local pins="$1" src="$2" out="$3" inputs="$4" helper="$5" mounts="$6" model="$7" repo="$8"
   local prefix="$9" dir="$3/engine"
-  local commit contract line ctx key name mode file i base="" tag digest sha t rec=()
+  local commit contract line ctx key held name i base="" tag digest sha t rec=()
   # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
   retire_lock "$out" engine/record || exit 1
   read_pins "$pins" || exit 1
@@ -128,7 +128,7 @@ build_engine() (
   contract="$(read_contract "$src/contract")" || exit 1
   line="$(assemble "$pins" "$src" engine "" "$inputs" "$out")" || exit 1
   read -r ctx key <<<"$line"
-  context_at_use "$pins" "$src" engine "" "$inputs" "$ctx" || exit 1
+  held="$(context_at_use "$pins" "$src" engine "" "$inputs" "$ctx")" || exit 1
   bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" engine "$src/bases" ||
     exit 1
   # The file names exactly one pinned base; an ONBUILD trigger in it would be a step of ours.
@@ -157,10 +157,9 @@ build_engine() (
     as_committed engine "$src/engine/$t" "$dir/$t" || exit 1
   done
   rec+=("engine $commit $name@$digest")
-  while read -r name mode file; do
-    sha="$(_sha "$ctx/$name")" || exit 1
-    rec+=("context engine $name $sha")
-  done < <(_sources "$src" engine "" "$inputs")
+  while IFS= read -r line; do
+    rec+=("context engine $line")
+  done <<<"$held"
   for t in llama-server "${ENGINE_TABLES[@]}"; do
     sha="$(_sha "$dir/$t")" || exit 1
     rec+=("output $t $sha")
