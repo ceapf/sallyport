@@ -5,14 +5,13 @@
 //! connects through the broker's own descriptor link (`/proc/self/fd/<n>`) to the object
 //! checked, whatever the name names by then, and checks the peer's uid and gid. The engine runs
 //! under `--userns=keep-id`, so the expected id is the user's own (PROBE_NOTES, "The connect to
-//! an instance's socket").
+//! an instance's socket"). RT-INF-06 tests both steps and the entry of a refusal.
 //!
 //! TODO(#448): two connect-time checks wait: the peer's cgroup, through the peer's pidfd only
 //! (`SO_PEERCRED`'s pid is the one recorded at `listen` and may be reused, so `/proc/<pid>` is
 //! never looked up), and that the socket's directory is still the instance's own tmpfs.
 
 use std::collections::HashSet;
-use std::mem::{Discriminant, discriminant};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -80,17 +79,73 @@ impl From<&ConnectError> for DialError {
     }
 }
 
-/// The checks that refused an instance's socket and were named in the log since the last
-/// connection: an engine is asked many times while it loads, and each check is named once.
+/// A check that refused what stands at the socket's name, or who listens there (RT-INF-06).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Check {
+    /// A symbolic link, at the name or on the way to it.
+    Link,
+    /// It could not be opened or read, for another reason.
+    Open,
+    /// It is no socket.
+    Type,
+    /// Another id owns it.
+    Owner,
+    /// Another id listens there.
+    Peer,
+}
+
+impl Check {
+    /// The check's name in the audit entry.
+    #[must_use]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Open => "open",
+            Self::Type => "type",
+            Self::Owner => "owner",
+            Self::Peer => "peer",
+        }
+    }
+}
+
+/// Why a connect that does not only wait for the engine failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Cause {
+    /// Nothing stands at the socket's name: an engine that has not listened yet has none.
+    Absent,
+    /// A check refused what stands there.
+    Refused(Check),
+    /// The broker's own fault.
+    Broker,
+}
+
+impl Cause {
+    /// The cause of `e`; none for an engine that is gone or not accepting.
+    fn of(e: &ConnectError) -> Option<Self> {
+        Some(match e {
+            ConnectError::Busy | ConnectError::Connect(_) | ConnectError::Gone => return None,
+            ConnectError::Open(Errno::NOENT) => Self::Absent,
+            ConnectError::Open(Errno::LOOP) | ConnectError::NotSocket(SYMLINK) => {
+                Self::Refused(Check::Link)
+            }
+            ConnectError::Open(_) => Self::Refused(Check::Open),
+            ConnectError::NotSocket(_) => Self::Refused(Check::Type),
+            ConnectError::Owner { .. } => Self::Refused(Check::Owner),
+            ConnectError::Peer { .. } => Self::Refused(Check::Peer),
+            ConnectError::Task(_) => Self::Broker,
+        })
+    }
+}
+
+/// The causes named since the last connection: an engine is asked many times while it loads,
+/// and each cause is named once.
 #[derive(Debug, Default)]
-pub(crate) struct Named(Mutex<HashSet<Discriminant<ConnectError>>>);
+pub(crate) struct Named(Mutex<HashSet<Cause>>);
 
 impl Named {
-    /// Whether `e` is to be named now: a refusal of the socket, or the broker's own fault, not
-    /// named yet.
-    pub(crate) fn first(&self, e: &ConnectError) -> bool {
-        matches!(DialError::from(e), DialError::Refused | DialError::Broker)
-            && self.named().insert(discriminant(e))
+    /// The cause of `e`, if it is to be named now: it has one, which was not named yet.
+    pub(crate) fn first(&self, e: &ConnectError) -> Option<Cause> {
+        Cause::of(e).filter(|c| self.named().insert(*c))
     }
 
     /// A connection was made.
@@ -98,7 +153,7 @@ impl Named {
         self.named().clear();
     }
 
-    fn named(&self) -> MutexGuard<'_, HashSet<Discriminant<ConnectError>>> {
+    fn named(&self) -> MutexGuard<'_, HashSet<Cause>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -163,12 +218,15 @@ pub(crate) fn check(root: &OwnedFd, rel: &str, expect: Ids) -> Result<Checked, C
     Ok(Checked { handle, expect })
 }
 
+/// What a symbolic link is called in a refusal.
+const SYMLINK: &str = "symlink";
+
 /// What a file type is called in a refusal.
 fn kind(t: FileType) -> &'static str {
     match t {
         FileType::RegularFile => "regular file",
         FileType::Directory => "directory",
-        FileType::Symlink => "symlink",
+        FileType::Symlink => SYMLINK,
         FileType::Fifo => "fifo",
         FileType::CharacterDevice => "character device",
         FileType::BlockDevice => "block device",

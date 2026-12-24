@@ -56,26 +56,58 @@ fn a_refusal_is_told_to_the_backend_as_what_it_is() {
     }
 }
 
-/// Each check that refuses is named once, however often it refuses; a connection that is made
-/// begins again.
+/// RT-INF-06, what an entry says of a refusal: the check, by its own name. An absent socket and
+/// the broker's own fault refuse nothing that stands there.
+#[test]
+fn a_refusal_is_named_by_its_check() {
+    let owner = ConnectError::Owner {
+        found: 1,
+        expected: 2,
+    };
+    for (e, check) in [
+        (ConnectError::NotSocket(kind(FileType::Symlink)), "link"),
+        (ConnectError::Open(Errno::LOOP), "link"),
+        (ConnectError::Open(Errno::ACCESS), "open"),
+        (ConnectError::NotSocket("fifo"), "type"),
+        (owner, "owner"),
+        (ConnectError::Peer { uid: 1, gid: 2 }, "peer"),
+    ] {
+        let Some(Cause::Refused(c)) = Cause::of(&e) else {
+            panic!("{e}: not refused");
+        };
+        assert_eq!(c.as_str(), check, "{e}");
+    }
+    let absent = ConnectError::Open(Errno::NOENT);
+    assert_eq!(Cause::of(&absent), Some(Cause::Absent));
+    let task = ConnectError::Task("panicked".into());
+    assert_eq!(Cause::of(&task), Some(Cause::Broker));
+}
+
+/// Each cause is named once, however often it comes; a connection that is made begins again.
 #[test]
 fn a_refusing_check_is_named_once_until_a_connection_is_made() {
     let named = Named::default();
     let absent = ConnectError::Open(Errno::NOENT);
     let fifo = ConnectError::NotSocket("fifo");
-    assert!(named.first(&absent));
-    assert!(!named.first(&absent));
-    assert!(!named.first(&ConnectError::Open(Errno::LOOP)));
-    assert!(named.first(&fifo));
-    assert!(!named.first(&absent) && !named.first(&fifo));
+    assert_eq!(named.first(&absent), Some(Cause::Absent));
+    assert_eq!(named.first(&absent), None);
+    // A link is a refusal of its own, also after an absent socket.
+    let link = named.first(&ConnectError::Open(Errno::LOOP));
+    assert_eq!(link, Some(Cause::Refused(Check::Link)));
+    assert_eq!(named.first(&fifo), Some(Cause::Refused(Check::Type)));
+    // Another kind of file, refused by the same check.
+    assert_eq!(named.first(&ConnectError::NotSocket("directory")), None);
+    assert_eq!(named.first(&absent), None);
     // Not refusals of the socket: a loading engine gives both many times.
-    assert!(!named.first(&ConnectError::Busy));
-    assert!(!named.first(&ConnectError::Connect(Errno::CONNREFUSED)));
-    assert!(!named.first(&ConnectError::Gone));
+    assert_eq!(named.first(&ConnectError::Busy), None);
+    let refused = ConnectError::Connect(Errno::CONNREFUSED);
+    assert_eq!(named.first(&refused), None);
+    assert_eq!(named.first(&ConnectError::Gone), None);
     // The broker's own fault is named.
-    assert!(named.first(&ConnectError::Task("panicked".into())));
+    let task = ConnectError::Task("panicked".into());
+    assert_eq!(named.first(&task), Some(Cause::Broker));
     named.connected();
-    assert!(named.first(&absent));
+    assert_eq!(named.first(&absent), Some(Cause::Absent));
 }
 
 #[test]

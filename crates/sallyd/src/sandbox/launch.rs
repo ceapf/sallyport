@@ -666,6 +666,16 @@ impl Launcher {
         );
     }
 
+    /// The oplog line for an inference instance's socket that the broker does not talk to, with
+    /// the connect's own words. The audit entry names the check only.
+    pub(super) fn socket_refused(&self, id: &str, detail: &str) {
+        self.oplog.warn(
+            "sandbox",
+            "instance socket refused",
+            &[("session", id), ("detail", detail)],
+        );
+    }
+
     /// The oplog line for an audit entry that could not be written while the launcher went on
     /// (the action is still taken: a kill, a stop retry).
     pub(super) fn unaudited(&self, event: &str, sid: &str) {

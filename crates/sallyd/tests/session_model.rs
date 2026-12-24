@@ -152,6 +152,29 @@ fn rt_inf_08_a_start_waits_for_a_loading_engine() {
     });
 }
 
+/// RT-INF-06 (a) and (b), through the engine's client: an engine that puts a link and then a file
+/// at its socket's name is not connected to, and each check that refused is one
+/// `infer.refuse` entry that names it, however often the start asks. Control: in-test, the same
+/// engine is reached once it listens there, and its chat is answered; and
+/// `rt_inf_08_a_start_waits_for_a_loading_engine`, a start that waits with no such entry.
+#[test]
+fn rt_inf_06_a_refused_socket_is_an_entry_that_names_the_check() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let s = start(&x, &reg, model(&x, "planted")).await.unwrap();
+        assert_answers(&x, &s).await;
+        stop(&reg, &s).await;
+        let all = x.events.all();
+        let refused = all.iter().filter(|(e, _)| e == "infer.refuse");
+        let refused: Vec<_> = refused.map(|(_, a)| a.clone()).collect();
+        let named = |check: &str| json!({"role": "inference", "check": check});
+        assert_eq!(refused, [named("link"), named("type")]);
+        assert_story(&x, &["llm.response"], &["stopped"], "request");
+        x.assert_no_crash();
+    });
+}
+
 /// RT-INF-08, an engine that is never ready: the start fails inside its limit, the engine's end
 /// says `deadline`, and the session ends `start-failed`, before the caller is answered. Control:
 /// `rt_inf_08_a_start_waits_for_a_loading_engine`, on the same path.

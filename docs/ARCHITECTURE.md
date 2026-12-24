@@ -549,6 +549,13 @@ refusal audits the real role.
   before the removal; a failed entry does not hold the removal back, and the stop's retry
   writes it. An engine that ends inside the launch's start grace has no observer yet: the launch
   fails with `sandbox.refuse`, and no `infer.unload` is written.
+- What stands at an instance's socket name and is refused by a check is not connected to, and is
+  an `infer.refuse {role, check}` entry, decision `deny`, before the engine's backend is told:
+  `link` (at the name or on the way to it), `type` (no socket), `owner`, `peer`, or `open` (it
+  could not be opened or read for another reason). While an engine loads it is asked four times a
+  second, so each check is one entry until a connection is made. A name where nothing stands is no
+  refusal: a line in the operations log, as is the broker's own fault. The session's stop waits for
+  an entry that is being written.
 - A session's supervisor owns its instance: `Registry::attach_instance` hands a live session the
   handle launched for its id, over the supervisor's own channel. An attach is not a stop request
   and moves no clock. It is refused, and the handle comes back, for a session that is gone or

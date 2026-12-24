@@ -17,6 +17,9 @@ const MODE: &str = "/etc/stand-in-engine";
 const ASKED: &str = "/tmp/asked";
 /// Answers with 503 before the first 200, in mode `loading`.
 const LOADING: usize = 4;
+/// How long each thing stands at the socket's name in mode `planted`: the broker asks four times
+/// a second.
+const PLANTED: Duration = Duration::from_secs(2);
 /// A stream's pause between two events.
 const PAUSE: Duration = Duration::from_millis(100);
 /// Events before a stream's end, or before what the mode does in its middle.
@@ -49,6 +52,9 @@ enum Mode {
     Spin,
     /// Falls silent in the middle of a stream, until its client leaves.
     Silent,
+    /// As `Valid`, once a link and then a file have stood at the socket's name, each for
+    /// [`PLANTED`].
+    Planted,
     /// Answers a chat with this status.
     Status(u16),
 }
@@ -63,6 +69,7 @@ fn mode(word: &str) -> io::Result<Mode> {
         "grow" => Mode::Grow,
         "spin" => Mode::Spin,
         "silent" => Mode::Silent,
+        "planted" => Mode::Planted,
         "400" => Mode::Status(400),
         "500" => Mode::Status(500),
         other => return Err(io::Error::other(format!("no such mode: {other:?}"))),
@@ -73,6 +80,9 @@ fn main() -> io::Result<()> {
     let mode = mode(std::fs::read_to_string(MODE)?.trim())?;
     let socket = std::env::args().skip_while(|a| a != "--host").nth(1);
     let socket = socket.ok_or_else(|| io::Error::other("no --host"))?;
+    if mode == Mode::Planted {
+        plant(&socket)?;
+    }
     let listener = UnixListener::bind(socket)?;
     let mut refusals = match mode {
         Mode::Loading => LOADING,
@@ -94,6 +104,16 @@ fn main() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Puts a link and then a file at `socket`, and takes each away again.
+fn plant(socket: &str) -> io::Result<()> {
+    std::os::unix::fs::symlink("/tmp", socket)?;
+    std::thread::sleep(PLANTED);
+    std::fs::remove_file(socket)?;
+    std::fs::write(socket, b"")?;
+    std::thread::sleep(PLANTED);
+    std::fs::remove_file(socket)
 }
 
 /// One request: its head and its body.

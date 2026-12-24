@@ -30,12 +30,12 @@ use tokio::net::UnixStream;
 use super::error::cpu_only;
 use super::parts::{HostPin, Subject, instance_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
-use super::{LaunchError, Launcher, Progress, blocking};
+use super::{LaunchError, Launcher, Progress, Stopper, blocking};
 use crate::llm::engine::{Dial, DialError};
-use crate::oplog::Oplog;
 use crate::sandbox::argv::{INFER_SOCKET, MODEL_GUEST, inference_build};
-use crate::sandbox::connect::{ConnectError, Named, check, connect, instance_root};
+use crate::sandbox::connect::{Cause, ConnectError, Named, check, connect, instance_root};
 use crate::sandbox::dirs::check_instance_dirs;
+use crate::sandbox::entries::{REFUSE_EVENT, socket_refused_entry};
 use crate::sandbox::types::{
     CheckedRuntime, ImageRef, InferenceSpec, SessionPaths, UserIds, VerifiedModel,
 };
@@ -162,8 +162,8 @@ impl Launcher {
     /// runs under `keep-id`) and that the peer is `ids` (`connect.rs`). The opens run off the
     /// runtime; the connect never waits on the engine (a full queue is [`ConnectError::Busy`]).
     /// Reads and writes on the stream answered are the caller's to bound with a deadline.
-    /// TODO(#447): a refusal is not audited here; the engine's client writes its entry, naming
-    /// the check (RT-INF-06).
+    /// A refusal is the caller's to audit: the engine's backend does it ([`InstanceSocket`],
+    /// RT-INF-06).
     ///
     /// # Errors
     /// [`ConnectError`]; [`ConnectError::Gone`] for a handle of no instance or one whose init
@@ -200,9 +200,38 @@ async fn reach(proc_dir: Option<Arc<OwnedFd>>, ids: UserIds) -> Result<UnixStrea
 pub(crate) struct InstanceSocket {
     proc_dir: Option<Arc<OwnedFd>>,
     ids: UserIds,
-    session: String,
-    oplog: Oplog,
+    subject: Subject,
+    level: AuditLevel,
+    launcher: Stopper,
     named: Named,
+}
+
+impl InstanceSocket {
+    /// Names `cause`, of the failed connect `e`: a line in the oplog, with the detail, and for a
+    /// check that refused what stands at the name its `infer.refuse` entry (RT-INF-06). The
+    /// entry is written in a task of its own, counted as the instance's work: a caller that
+    /// gives up does not cut it short, and the session's stop waits for it.
+    async fn name(&self, cause: Cause, e: &ConnectError) {
+        let launcher = Arc::clone(&self.launcher.0);
+        let session = self.subject.id().as_str();
+        let detail = e.to_string();
+        launcher.socket_refused(session, &detail);
+        let Cause::Refused(check) = cause else {
+            return;
+        };
+        let work = launcher.sessions.instance_work(session);
+        let entry = socket_refused_entry(&self.subject, check);
+        let (level, session) = (self.level, session.to_owned());
+        let written = tokio::spawn(async move {
+            if launcher.audit(entry, level).await.is_err() {
+                launcher.unaudited(REFUSE_EVENT, &session);
+            }
+            drop(work);
+        });
+        // The task holds no lock and nothing in it is expected to panic; the connect is refused
+        // either way.
+        let _ = written.await;
+    }
 }
 
 impl RoleRunning {
@@ -211,8 +240,9 @@ impl RoleRunning {
         InstanceSocket {
             proc_dir: self.proc_dir.clone(),
             ids,
-            session: self.id().to_owned(),
-            oplog: self.launcher.0.oplog.clone(),
+            subject: self.subject.clone(),
+            level: self.level,
+            launcher: Stopper(Arc::clone(&self.launcher.0)),
             named: Named::default(),
         }
     }
@@ -221,8 +251,8 @@ impl RoleRunning {
 impl Dial for InstanceSocket {
     type Stream = UnixStream;
 
-    /// The check that refused is an oplog line: the backend and `infer.unload` say `connect`, or
-    /// `deadline` for an engine that never got ready.
+    /// What refused is named before the backend is told ([`InstanceSocket::name`]); the backend
+    /// and `infer.unload` say `connect` only, or `deadline` for an engine that never got ready.
     async fn dial(&self) -> Result<UnixStream, DialError> {
         match reach(self.proc_dir.clone(), self.ids).await {
             Ok(s) => {
@@ -230,11 +260,8 @@ impl Dial for InstanceSocket {
                 Ok(s)
             }
             Err(e) => {
-                if self.named.first(&e) {
-                    let detail = e.to_string();
-                    let fields = [("session", self.session.as_str()), ("detail", &detail)];
-                    self.oplog
-                        .warn("sandbox", "instance socket refused", &fields);
+                if let Some(cause) = self.named.first(&e) {
+                    self.name(cause, &e).await;
                 }
                 Err(DialError::from(&e))
             }
