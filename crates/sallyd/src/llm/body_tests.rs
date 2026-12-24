@@ -111,6 +111,50 @@ fn a_refused_keys_path_is_shorter_than_its_body() {
     }
 }
 
+/// The path then ends with the object that holds the key, without a dot.
+#[test]
+fn an_empty_refused_key_names_the_object_that_holds_it() {
+    let user = r#"{"messages":[{"role":"user"}]"#;
+    let cases = [
+        (r#"{"":0}"#.to_owned(), ""),
+        (r#"{"messages":[{"":0}]}"#.to_owned(), "messages[0]"),
+        (
+            r#"{"messages":[{"role":"user","content":[{"type":"text","":0}]}]}"#.to_owned(),
+            "messages[0].content[0]",
+        ),
+        (format!(r#"{user},"tool_choice":{{"":0}}}}"#), "tool_choice"),
+        (
+            format!(r#"{user},"tools":[{{"type":"function","function":{{"":0}}}}]}}"#),
+            "tools[0].function",
+        ),
+    ];
+    for (body, field) in cases {
+        let r = check(body.as_bytes(), CONTEXT).unwrap_err();
+        assert_eq!(
+            (r.reason, r.field.as_str()),
+            (Reason::UnknownField, field),
+            "{body}"
+        );
+    }
+}
+
+/// Of several keys that are not allowed, the first in the order of the parsed object is named,
+/// whatever stands beside it.
+#[test]
+fn the_first_of_several_refused_keys_is_named() {
+    for body in [
+        r#"{"zz":0,"aa":{"b":1},"messages":[{"role":"user"}],"mm":[]}"#,
+        r#"{"messages":[{"role":"user"}],"aa":0,"zz":0}"#,
+    ] {
+        let r = check(body.as_bytes(), CONTEXT).unwrap_err();
+        assert_eq!(
+            (r.reason, r.field.as_str()),
+            (Reason::UnknownField, "aa"),
+            "{body}"
+        );
+    }
+}
+
 #[test]
 fn a_minimal_body_passes() {
     let c = run(&base()).unwrap();

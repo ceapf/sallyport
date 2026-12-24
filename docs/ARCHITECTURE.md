@@ -1121,10 +1121,12 @@ else `408`). Bounds first, on the raw bytes: the size, a depth of 64, at most 40
 (commas, `[` and `{` outside strings; about one per value) and at most 8 192 objects (`{`
 outside strings; an object costs far more than its node), else `400 too-many` before any tree
 is built. What the check adds then stays within 5 × 4 MiB, also when the body is refused after
-the parse: the tree, opaque `parameters` included, the parser's own copy of a long string that has
-an escape, and the path of a refused key. The shapes measured (`crates/sallyd/tests/llm_body_peak.rs`)
+the parse: the tree, opaque `parameters` included, and the parser's own copy of a long string that
+has an escape. A refused key is moved out of the tree, not copied, and gets its path in front once
+the tree is gone. The shapes measured (`crates/sallyd/tests/llm_body_peak.rs`)
 are one-key objects beside numbers, objects of about a thousand short keys, and objects of twelve
-keys, the last two with such a string of about 3 MiB: at most about 18 MiB. A chat of 1 024
+keys, the last two with such a string of about 3.7 MiB, also as a refused key: at most about
+18.3 MiB, in a fresh process and in one that has checked a body before. A chat of 1 024
 messages and 128 tools with ordinary schemas uses well under both counts. Such a chat has under five
 nodes to an object (a plain message three, a schema about three), so the object count is met first:
 by parallel tool calls on most messages, or very large tool schemas on all 128 tools. A schema with

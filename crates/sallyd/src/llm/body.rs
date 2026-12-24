@@ -28,9 +28,9 @@ pub const MAX_NODES: usize = 40_960;
 /// Objects per body at most, counted on the raw bytes before the parse ([`count`], RT-INF-03). An
 /// object costs far more than its node (a map of its own: about 640 bytes for one key). With
 /// [`MAX_NODES`] this keeps what the check adds within 5 × [`MAX_BODY`], also for a body refused
-/// after the parse: the tree, the parser's own copy of a long string that has an escape, and the
-/// path of a refused key. The shapes measured are in `tests/llm_body_peak.rs`, at most about
-/// 18 MiB.
+/// after the parse: the tree, a refused key included, and the parser's own copy of a long string
+/// that has an escape. It is measured in a fresh process and in one that has checked a body
+/// before; the shapes are in `tests/llm_body_peak.rs`, at most about 18.3 MiB.
 // TODO(#449): the bound against headroom for large chats, and which limit a refusal names.
 pub const MAX_OBJECTS: usize = 8_192;
 /// Messages per request at most.
@@ -126,10 +126,49 @@ pub struct Refusal {
     pub field: String,
 }
 
-fn refuse(reason: Reason, field: impl Into<String>) -> Refusal {
-    Refusal {
+/// A refusal while the body's tree is still there. A key that is not allowed can be nearly as long
+/// as the body, so it is moved out of the tree, never copied beside it, and the path is put in
+/// front of it only once the tree is gone ([`Fault::refusal`]).
+struct Fault {
+    reason: Reason,
+    /// The path in names of this module and indices: of the refused member, or of the object that
+    /// holds `key`.
+    at: String,
+    /// The key that is not allowed, as the body spells it; empty when `at` names the member.
+    key: String,
+}
+
+impl Fault {
+    /// With `prefix` in front of its path.
+    fn within(self, prefix: &str) -> Self {
+        let at = if self.at.is_empty() {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}.{}", self.at)
+        };
+        Self { at, ..self }
+    }
+
+    /// The refusal, its path in the refused key's own string. Call it with the tree gone: that
+    /// string may have to move to grow.
+    fn refusal(self) -> Refusal {
+        let (mut at, mut field) = (self.at, self.key);
+        if !at.is_empty() && !field.is_empty() {
+            at.push('.');
+        }
+        field.insert_str(0, &at);
+        Refusal {
+            reason: self.reason,
+            field,
+        }
+    }
+}
+
+fn refuse(reason: Reason, at: impl Into<String>) -> Fault {
+    Fault {
         reason,
-        field: field.into(),
+        at: at.into(),
+        key: String::new(),
     }
 }
 
@@ -195,6 +234,24 @@ pub fn count(bytes: &[u8]) -> Counts {
 /// # Errors
 /// [`Refusal`] with the reason and the member's path.
 pub fn check(bytes: &[u8], context: u64) -> Result<Chat, Refusal> {
+    let mut body = read(bytes).map_err(Fault::refusal)?;
+    match members(&mut body, context) {
+        Ok((stream, max_tokens, messages)) => Ok(Chat {
+            body,
+            stream,
+            max_tokens,
+            messages,
+        }),
+        Err(fault) => {
+            // The tree goes before the refused key's string grows by its path.
+            drop(body);
+            Err(fault.refusal())
+        }
+    }
+}
+
+/// The body as an object, its bounds checked on the raw bytes before the parse.
+fn read(bytes: &[u8]) -> Result<Map<String, Value>, Fault> {
     if bytes.len() > MAX_BODY {
         return Err(refuse(Reason::TooLarge, ""));
     }
@@ -205,23 +262,27 @@ pub fn check(bytes: &[u8], context: u64) -> Result<Chat, Refusal> {
     if counts.nodes > MAX_NODES || counts.objects > MAX_OBJECTS {
         return Err(refuse(Reason::TooMany, ""));
     }
-    let Ok(Value::Object(mut body)) = json::parse(bytes) else {
-        return Err(refuse(Reason::Malformed, ""));
-    };
-    if let Some(k) = body.keys().find(|k| !TOP.contains(&k.as_str())) {
-        return Err(refuse(Reason::UnknownField, k.as_str()));
+    match json::parse(bytes) {
+        Ok(Value::Object(body)) => Ok(body),
+        _ => Err(refuse(Reason::Malformed, "")),
     }
+}
+
+/// Checks every member of a body and takes `model` out; whether it streams, its token limit and
+/// how many messages it has. A body with a key that is not allowed loses its members.
+fn members(body: &mut Map<String, Value>, context: u64) -> Result<(bool, u64, usize), Fault> {
+    let body = known(body, "", &TOP)?;
     if let Some(m) = body.remove("model") {
         name(&m, "model")?;
     }
-    let messages = messages(body.get("messages"))?;
-    let max_tokens = token_limit(&body, context)?.unwrap_or(context);
-    let stream = flag(&body, "stream")?.unwrap_or(false);
-    flag(&body, "parallel_tool_calls")?;
-    number(&body, "temperature", 0.0, 2.0)?;
-    number(&body, "top_p", 0.0, 1.0)?;
-    number(&body, "presence_penalty", -2.0, 2.0)?;
-    number(&body, "frequency_penalty", -2.0, 2.0)?;
+    let messages = messages(body.get_mut("messages"))?;
+    let max_tokens = token_limit(body, context)?.unwrap_or(context);
+    let stream = flag(body, "stream")?.unwrap_or(false);
+    flag(body, "parallel_tool_calls")?;
+    number(body, "temperature", 0.0, 2.0)?;
+    number(body, "top_p", 0.0, 1.0)?;
+    number(body, "presence_penalty", -2.0, 2.0)?;
+    number(body, "frequency_penalty", -2.0, 2.0)?;
     if let Some(s) = body.get("seed")
         && s.as_i64().is_none()
     {
@@ -234,32 +295,27 @@ pub fn check(bytes: &[u8], context: u64) -> Result<Chat, Refusal> {
             None => return Err(refuse(Reason::BadValue, "n")),
         }
     }
-    if let Some(t) = body.get("tools") {
+    if let Some(t) = body.get_mut("tools") {
         tools(t)?;
     }
-    if let Some(c) = body.get("tool_choice") {
+    if let Some(c) = body.get_mut("tool_choice") {
         tool_choice(c)?;
     }
     if let Some(s) = body.get("stop") {
         stop(s)?;
     }
-    if let Some(o) = body.get("stream_options") {
+    if let Some(o) = body.get_mut("stream_options") {
         let o = object(o, "stream_options", &["include_usage"])?;
-        flag(o, "include_usage").map_err(|r| prefixed(r, "stream_options"))?;
+        flag(o, "include_usage").map_err(|r| r.within("stream_options"))?;
     }
-    if let Some(f) = body.get("response_format") {
+    if let Some(f) = body.get_mut("response_format") {
         response_format(f)?;
     }
-    Ok(Chat {
-        body,
-        stream,
-        max_tokens,
-        messages,
-    })
+    Ok((stream, max_tokens, messages))
 }
 
 /// `messages`: required, 1 to [`MAX_MESSAGES`]; each checked.
-fn messages(v: Option<&Value>) -> Result<usize, Refusal> {
+fn messages(v: Option<&mut Value>) -> Result<usize, Fault> {
     let list = match v {
         None => return Err(refuse(Reason::Missing, "messages")),
         Some(Value::Array(a)) if !a.is_empty() => a,
@@ -268,14 +324,14 @@ fn messages(v: Option<&Value>) -> Result<usize, Refusal> {
     if list.len() > MAX_MESSAGES {
         return Err(refuse(Reason::TooMany, "messages"));
     }
-    for (i, m) in list.iter().enumerate() {
-        message(m).map_err(|r| prefixed(r, &format!("messages[{i}]")))?;
+    for (i, m) in list.iter_mut().enumerate() {
+        message(m).map_err(|r| r.within(&format!("messages[{i}]")))?;
     }
     Ok(list.len())
 }
 
 /// One message: a known role and only the members of [`MESSAGE`].
-fn message(v: &Value) -> Result<(), Refusal> {
+fn message(v: &mut Value) -> Result<(), Fault> {
     let m = object(v, "", &MESSAGE)?;
     let role = match m.get("role").and_then(Value::as_str) {
         Some(r) if ROLES.contains(&r) => r,
@@ -289,7 +345,7 @@ fn message(v: &Value) -> Result<(), Refusal> {
     if role != "tool" && m.contains_key("tool_call_id") {
         return Err(refuse(Reason::UnknownField, "tool_call_id"));
     }
-    if let Some(c) = m.get("content") {
+    if let Some(c) = m.get_mut("content") {
         content(c)?;
     }
     if let Some(n) = m.get("name") {
@@ -298,26 +354,26 @@ fn message(v: &Value) -> Result<(), Refusal> {
     if let Some(id) = m.get("tool_call_id") {
         name(id, "tool_call_id")?;
     }
-    if let Some(calls) = m.get("tool_calls") {
+    if let Some(calls) = m.get_mut("tool_calls") {
         let Value::Array(calls) = calls else {
             return Err(refuse(Reason::BadValue, "tool_calls"));
         };
         if calls.len() > MAX_TOOLS {
             return Err(refuse(Reason::TooMany, "tool_calls"));
         }
-        for (i, c) in calls.iter().enumerate() {
-            tool_call(c).map_err(|r| prefixed(r, &format!("tool_calls[{i}]")))?;
+        for (i, c) in calls.iter_mut().enumerate() {
+            tool_call(c).map_err(|r| r.within(&format!("tool_calls[{i}]")))?;
         }
     }
     Ok(())
 }
 
 /// Content: a string, `null`, or an array of text parts.
-fn content(v: &Value) -> Result<(), Refusal> {
+fn content(v: &mut Value) -> Result<(), Fault> {
     match v {
         Value::String(_) | Value::Null => Ok(()),
         Value::Array(parts) => {
-            for (i, p) in parts.iter().enumerate() {
+            for (i, p) in parts.iter_mut().enumerate() {
                 let at = format!("content[{i}]");
                 // The kind decides first: an image part is refused as one, whatever it holds.
                 match p.get("type").and_then(Value::as_str) {
@@ -340,15 +396,11 @@ fn content(v: &Value) -> Result<(), Refusal> {
 }
 
 /// An assistant's tool call: `{id, type: "function", function: {name, arguments}}`.
-fn tool_call(v: &Value) -> Result<(), Refusal> {
+fn tool_call(v: &mut Value) -> Result<(), Fault> {
     let c = object(v, "", &["id", "type", "function"])?;
     name(c.get("id").unwrap_or(&Value::Null), "id")?;
     function_type(c)?;
-    let f = object(
-        c.get("function").unwrap_or(&Value::Null),
-        "function",
-        &["name", "arguments"],
-    )?;
+    let f = function(c, "function", &["name", "arguments"])?;
     function_name(f.get("name").unwrap_or(&Value::Null), "function.name")?;
     if !f.get("arguments").is_some_and(Value::is_string) {
         return Err(refuse(Reason::BadValue, "function.arguments"));
@@ -358,27 +410,24 @@ fn tool_call(v: &Value) -> Result<(), Refusal> {
 
 /// `tools`: at most [`MAX_TOOLS`] of `{type: "function", function: {name, description?,
 /// parameters?, strict?}}`.
-fn tools(v: &Value) -> Result<(), Refusal> {
+fn tools(v: &mut Value) -> Result<(), Fault> {
     let Value::Array(list) = v else {
         return Err(refuse(Reason::BadValue, "tools"));
     };
     if list.len() > MAX_TOOLS {
         return Err(refuse(Reason::TooMany, "tools"));
     }
-    for (i, t) in list.iter().enumerate() {
-        tool(t).map_err(|r| prefixed(r, &format!("tools[{i}]")))?;
+    for (i, t) in list.iter_mut().enumerate() {
+        tool(t).map_err(|r| r.within(&format!("tools[{i}]")))?;
     }
     Ok(())
 }
 
-fn tool(v: &Value) -> Result<(), Refusal> {
+fn tool(v: &mut Value) -> Result<(), Fault> {
     let t = object(v, "", &["type", "function"])?;
     function_type(t)?;
-    let f = object(
-        t.get("function").unwrap_or(&Value::Null),
-        "function",
-        &["name", "description", "parameters", "strict"],
-    )?;
+    let members = ["name", "description", "parameters", "strict"];
+    let f = function(t, "function", &members)?;
     function_name(f.get("name").unwrap_or(&Value::Null), "function.name")?;
     if f.get("description").is_some_and(|d| !d.is_string()) {
         return Err(refuse(Reason::BadValue, "function.description"));
@@ -386,12 +435,12 @@ fn tool(v: &Value) -> Result<(), Refusal> {
     if f.get("parameters").is_some_and(|p| !p.is_object()) {
         return Err(refuse(Reason::BadValue, "function.parameters"));
     }
-    flag(f, "strict").map_err(|r| prefixed(r, "function"))?;
+    flag(f, "strict").map_err(|r| r.within("function"))?;
     Ok(())
 }
 
 /// `tool_choice`: `none`, `auto`, `required`, or `{type: "function", function: {name}}`.
-fn tool_choice(v: &Value) -> Result<(), Refusal> {
+fn tool_choice(v: &mut Value) -> Result<(), Fault> {
     if let Value::String(s) = v {
         return if ["none", "auto", "required"].contains(&s.as_str()) {
             Ok(())
@@ -400,12 +449,8 @@ fn tool_choice(v: &Value) -> Result<(), Refusal> {
         };
     }
     let c = object(v, "tool_choice", &["type", "function"])?;
-    function_type(c).map_err(|r| prefixed(r, "tool_choice"))?;
-    let f = object(
-        c.get("function").unwrap_or(&Value::Null),
-        "tool_choice.function",
-        &["name"],
-    )?;
+    function_type(c).map_err(|r| r.within("tool_choice"))?;
+    let f = function(c, "tool_choice.function", &["name"])?;
     function_name(
         f.get("name").unwrap_or(&Value::Null),
         "tool_choice.function.name",
@@ -413,7 +458,7 @@ fn tool_choice(v: &Value) -> Result<(), Refusal> {
 }
 
 /// `stop`: a string, or at most [`MAX_STOP`] strings; each at most [`MAX_STOP_BYTES`].
-fn stop(v: &Value) -> Result<(), Refusal> {
+fn stop(v: &Value) -> Result<(), Fault> {
     let short = |s: &Value| s.as_str().is_some_and(|s| s.len() <= MAX_STOP_BYTES);
     match v {
         Value::String(_) if short(v) => Ok(()),
@@ -424,7 +469,7 @@ fn stop(v: &Value) -> Result<(), Refusal> {
 }
 
 /// `response_format`: `{type: text | json_object}` or `{type: json_schema, json_schema: {…}}`.
-fn response_format(v: &Value) -> Result<(), Refusal> {
+fn response_format(v: &mut Value) -> Result<(), Fault> {
     let f = object(v, "response_format", &["type", "json_schema"])?;
     let schema = f.get("json_schema");
     match f.get("type").and_then(Value::as_str) {
@@ -436,7 +481,7 @@ fn response_format(v: &Value) -> Result<(), Refusal> {
 }
 
 /// `max_tokens` or `max_completion_tokens` (not both): 1 to `context`.
-fn token_limit(body: &Map<String, Value>, context: u64) -> Result<Option<u64>, Refusal> {
+fn token_limit(body: &Map<String, Value>, context: u64) -> Result<Option<u64>, Fault> {
     let (a, b) = (body.get("max_tokens"), body.get("max_completion_tokens"));
     let (key, v) = match (a, b) {
         (Some(_), Some(_)) => return Err(refuse(Reason::TokenLimit, "max_completion_tokens")),
@@ -451,8 +496,20 @@ fn token_limit(body: &Map<String, Value>, context: u64) -> Result<Option<u64>, R
     }
 }
 
+/// `function` of `o`, required, as an object whose members are all in `allowed`.
+fn function<'a>(
+    o: &'a mut Map<String, Value>,
+    at: &str,
+    allowed: &[&str],
+) -> Result<&'a mut Map<String, Value>, Fault> {
+    match o.get_mut("function") {
+        Some(v) => object(v, at, allowed),
+        None => Err(refuse(Reason::BadValue, at)),
+    }
+}
+
 /// `type` must be `"function"`.
-fn function_type(o: &Map<String, Value>) -> Result<(), Refusal> {
+fn function_type(o: &Map<String, Value>) -> Result<(), Fault> {
     if o.get("type").and_then(Value::as_str) == Some("function") {
         Ok(())
     } else {
@@ -461,7 +518,7 @@ fn function_type(o: &Map<String, Value>) -> Result<(), Refusal> {
 }
 
 /// A non-empty string of at most [`MAX_NAME_BYTES`].
-fn name(v: &Value, at: &str) -> Result<(), Refusal> {
+fn name(v: &Value, at: &str) -> Result<(), Fault> {
     match v.as_str() {
         Some(s) if !s.is_empty() && s.len() <= MAX_NAME_BYTES => Ok(()),
         _ => Err(refuse(Reason::BadValue, at)),
@@ -469,7 +526,7 @@ fn name(v: &Value, at: &str) -> Result<(), Refusal> {
 }
 
 /// A tool or function name: `[A-Za-z0-9_-]{1,64}`.
-fn function_name(v: &Value, at: &str) -> Result<(), Refusal> {
+fn function_name(v: &Value, at: &str) -> Result<(), Fault> {
     let ok = |s: &str| {
         (1..=MAX_FUNCTION_NAME).contains(&s.len())
             && s.bytes()
@@ -482,7 +539,7 @@ fn function_name(v: &Value, at: &str) -> Result<(), Refusal> {
 }
 
 /// `key`, if present, must be a boolean.
-fn flag(o: &Map<String, Value>, key: &str) -> Result<Option<bool>, Refusal> {
+fn flag(o: &Map<String, Value>, key: &str) -> Result<Option<bool>, Fault> {
     match o.get(key) {
         None => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -491,7 +548,7 @@ fn flag(o: &Map<String, Value>, key: &str) -> Result<Option<bool>, Refusal> {
 }
 
 /// `key`, if present, must be a number in `lo..=hi`.
-fn number(o: &Map<String, Value>, key: &str, lo: f64, hi: f64) -> Result<(), Refusal> {
+fn number(o: &Map<String, Value>, key: &str, lo: f64, hi: f64) -> Result<(), Fault> {
     match o.get(key).map(Value::as_f64) {
         None => Ok(()),
         Some(Some(x)) if (lo..=hi).contains(&x) => Ok(()),
@@ -500,33 +557,33 @@ fn number(o: &Map<String, Value>, key: &str, lo: f64, hi: f64) -> Result<(), Ref
 }
 
 /// `v` as an object whose members are all in `allowed`.
-fn object<'a>(v: &'a Value, at: &str, allowed: &[&str]) -> Result<&'a Map<String, Value>, Refusal> {
-    let Value::Object(o) = v else {
-        return Err(refuse(Reason::BadValue, at));
-    };
-    match o.keys().find(|k| !allowed.contains(&k.as_str())) {
-        Some(k) => Err(refuse(Reason::UnknownField, join(at, k))),
-        None => Ok(o),
+fn object<'a>(
+    v: &'a mut Value,
+    at: &str,
+    allowed: &[&str],
+) -> Result<&'a mut Map<String, Value>, Fault> {
+    match v {
+        Value::Object(o) => known(o, at, allowed),
+        _ => Err(refuse(Reason::BadValue, at)),
     }
 }
 
-/// The refusal with `prefix` in front of its path, put into the same string: a refused key can be
-/// nearly as long as the body, and the tree holds it once already.
-fn prefixed(mut r: Refusal, prefix: &str) -> Refusal {
-    r.field.reserve_exact(prefix.len().saturating_add(1));
-    if !r.field.is_empty() {
-        r.field.insert(0, '.');
+/// `o`, whose members must all be in `allowed`. The first that is not is moved out into the
+/// refusal, and the object's other members go.
+fn known<'a>(
+    o: &'a mut Map<String, Value>,
+    at: &str,
+    allowed: &[&str],
+) -> Result<&'a mut Map<String, Value>, Fault> {
+    let unknown = |k: &String| !allowed.contains(&k.as_str());
+    if !o.keys().any(unknown) {
+        return Ok(o);
     }
-    r.field.insert_str(0, prefix);
-    r
-}
-
-fn join(a: &str, b: &str) -> String {
-    match (a.is_empty(), b.is_empty()) {
-        (true, _) => b.to_owned(),
-        (false, true) => a.to_owned(),
-        (false, false) => format!("{a}.{b}"),
-    }
+    let mut keys = std::mem::take(o).into_iter().map(|(k, _)| k);
+    Err(Fault {
+        key: keys.find(unknown).unwrap_or_default(),
+        ..refuse(Reason::UnknownField, at)
+    })
 }
 
 #[cfg(test)]
