@@ -96,18 +96,18 @@ impl Lines {
             Some([b':', b' ', value @ ..] | [b':', value @ ..]) => value,
             _ => return Err(Fault::Malformed),
         };
-        let data = match self.data.take() {
-            None => value.to_vec(),
-            Some(mut data) => {
-                data.push(b'\n');
-                data.extend_from_slice(value);
-                data
-            }
-        };
-        if data.len() > MAX_EVENT {
+        // Checked before the line is added: the two together are never held past the bound.
+        let held = self.data.as_ref().map_or(0, |d| d.len().saturating_add(1));
+        if held.saturating_add(value.len()) > MAX_EVENT {
             return Err(Fault::Malformed);
         }
-        self.data = Some(data);
+        match &mut self.data {
+            None => self.data = Some(value.to_vec()),
+            Some(data) => {
+                data.push(b'\n');
+                data.extend_from_slice(value);
+            }
+        }
         Ok(None)
     }
 }
