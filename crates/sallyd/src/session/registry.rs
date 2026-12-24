@@ -16,8 +16,9 @@
 //! gets exactly one `session.stop`. A start runs in its own task: a caller that goes away
 //! mid-start leaves nothing half-made.
 //!
-//! A workspace that cannot be confirmed gone, whether its session started or not, stays listed
-//! as stop-failed, keeping its claims and its disk watchdog; a later stop request or
+//! A session is listed closing from its stop's first step until its end, with the containers the
+//! stop waits for. A workspace that cannot be confirmed gone, whether its session started or not,
+//! keeps its claims and its disk watchdog meanwhile; a later stop request or
 //! [`Registry::shutdown`] retries it, and shutdown counts what is still unconfirmed.
 
 use std::collections::HashMap;
@@ -36,7 +37,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::accepted;
 use super::exit::Exit;
-use super::supervise::{Request, Rounds, Supervised};
+use super::instance::{InstanceLeft, Message};
+use super::supervise::{EndLeft, StopLeft, Stopping, Supervised, WorkspaceLeft};
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
 use crate::approvals::policy::Policy;
@@ -60,7 +62,7 @@ use crate::tools::{self, FetchParts, Parts, Tools};
 
 /// The session's tool socket in its harness socket directory.
 pub const AGENT_SOCK: &str = "agent.sock";
-/// Stop requests queued per session.
+/// Messages (stop requests, an instance's attach) queued per session.
 const REQUESTS: usize = 16;
 /// The oplog component.
 pub(super) const LOG: &str = "session";
@@ -100,9 +102,9 @@ pub struct RegistryParts {
 pub enum SessionState {
     /// Started and not yet stopping.
     Running,
-    /// Its container could not be confirmed gone (or operations of it were still running); a
-    /// stop request retries.
-    StopFailed,
+    /// Stopping, from the stop's first step until every container of it is confirmed gone and its
+    /// last entry written; a stop request retries what is left at once.
+    Closing,
 }
 
 /// A live session, as `sessions.list` shows it.
@@ -116,6 +118,9 @@ pub struct SessionInfo {
     pub container: String,
     /// Where it is.
     pub state: SessionState,
+    /// The containers a closing session's stop has not confirmed gone, in the order it takes
+    /// them. Empty while closing: only its last folders or entries are left.
+    pub waiting_for: Vec<String>,
     /// Its model.
     pub model: SessionModel,
 }
@@ -174,10 +179,10 @@ pub enum StartError {
 /// How a stop ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopOutcome {
-    /// The container is gone and the session released.
+    /// Every container of the session is gone and the session released.
     Stopped,
-    /// The container could not be confirmed gone, or operations of the session still run; the
-    /// session stays listed as stop-failed.
+    /// A container could not be confirmed gone, or operations of the session still run; the
+    /// session stays listed as closing.
     Failed(String),
 }
 
@@ -192,7 +197,7 @@ pub(super) struct Live {
     driver: Option<Arc<Driver>>,
     /// Its line mode; `None` for a workspace whose session never started.
     line: Option<Arc<Line<PodmanExec>>>,
-    requests: mpsc::Sender<Request>,
+    requests: mpsc::Sender<Message>,
 }
 
 /// A stop request on its way: the session id and where its answer comes.
@@ -290,7 +295,7 @@ impl Registry {
     ///
     /// # Errors
     /// [`StartError`]. Nothing of the session is left running, except a container that could not
-    /// be confirmed gone (listed as stop-failed).
+    /// be confirmed gone (listed as closing).
     pub async fn start(
         self: &Arc<Self>,
         validated: Arc<Validated>,
@@ -420,6 +425,7 @@ impl Registry {
             manifest: v.name.clone(),
             container: running.name().to_owned(),
             state: SessionState::Running,
+            waiting_for: Vec::new(),
             model,
         };
         let (tx, rx) = mpsc::channel(REQUESTS);
@@ -454,7 +460,7 @@ impl Registry {
         if let Some(e) = failed {
             let (reply, done) = oneshot::channel();
             if tx
-                .send((StopReason::StartFailed, Some(reply)))
+                .send(Message::Stop((StopReason::StartFailed, Some(reply))))
                 .await
                 .is_ok()
             {
@@ -515,32 +521,30 @@ impl Registry {
 
     /// Stops a workspace whose session never started (no `session.start`, so no
     /// `session.stop`). One that cannot be confirmed gone writes `sandbox.stop_failed` (none when
-    /// the probe finds the container gone) and stays listed as stop-failed, under a supervisor
+    /// the probe finds the container gone) and stays listed as closing, under a supervisor
     /// that retries it by itself, backed off and capped, and at once on a request (RT-AUD-03).
     async fn discard(self: &Arc<Self>, running: Running, manifest: &str) {
         let sid = running.paths().id().as_str().to_owned();
-        // No attempt of this stop has failed yet: its count starts here.
-        let e = match self.stop_bounded(running, 0).await {
-            Ok(done) => {
-                // It is gone: `session.closed`, then its forms leave the redactors (#94).
-                self.p.launcher.close(done, StopReason::StartFailed).await;
+        let container = running.name().to_owned();
+        // From here on the session gets no instance. Nobody was told of it, so it has none; one
+        // that is there all the same is stopped beside the workspace, by the supervisor below.
+        let state = self.p.launcher.shut_instances(&sid);
+        let instance = InstanceLeft::of(None, state, &running);
+        let (left, waiting_for) = if let Some(i) = &instance {
+            let names = i.containers().into_iter().chain([container.clone()]);
+            let names = names.collect();
+            (StopLeft::Workspace(WorkspaceLeft::untried(running)), names)
+        } else {
+            let Some(left) = self.discard_round(running).await else {
                 return;
-            }
-            Err(e) => e,
+            };
+            self.p.oplog.error(
+                LOG,
+                "workspace of a failed start not confirmed gone",
+                &[("session", &sid)],
+            );
+            left
         };
-        // Before the stop-failed state is listed; none when the container is gone. This round is
-        // the stop's first, so its tries are all the tries so far.
-        let reported = self
-            .p
-            .launcher
-            .report_workspace_stop_failed(&e.running, super::supervise::STOP_ATTEMPTS, &e.error)
-            .await;
-        let r = e.running;
-        self.p.oplog.error(
-            LOG,
-            "workspace of a failed start not confirmed gone",
-            &[("session", &sid)],
-        );
         let (tx, rx) = mpsc::channel(REQUESTS);
         self.live().insert(
             sid.clone(),
@@ -548,8 +552,9 @@ impl Registry {
                 info: SessionInfo {
                     id: sid.clone(),
                     manifest: manifest.to_owned(),
-                    container: r.name().to_owned(),
-                    state: SessionState::StopFailed,
+                    container,
+                    state: SessionState::Closing,
+                    waiting_for,
                     model: SessionModel::none(),
                 },
                 desk: None,
@@ -561,34 +566,105 @@ impl Registry {
         );
         let this = Arc::clone(self);
         self.p.crash.spawn("session", async move {
-            // Its first round has just failed (and written its entry unless the container is
-            // gone): the next one comes at a request or after the first pause.
-            this.retry_stop(
+            // Without an instance, its first round has just failed (and written its entry unless
+            // the container is gone): the next one comes at a request or after the first pause.
+            this.retry_stop(Stopping {
                 sid,
-                r,
-                Vec::new(),
-                rx,
-                StopReason::StartFailed,
-                None,
-                Rounds {
-                    failed: 1,
-                    reported,
-                },
-            )
+                // It never served a call.
+                ops: Ops::new(),
+                in_flight: 0,
+                left,
+                instance,
+                replies: Vec::new(),
+                requests: rx,
+                reason: StopReason::StartFailed,
+                crashes: None,
+            })
             .await;
         });
+    }
+
+    /// The first round of [`Self::discard`]'s stop, of a session without an instance. `None`: the
+    /// workspace is gone and the session closed. Else what is left, and the containers it waits
+    /// for.
+    async fn discard_round(&self, running: Running) -> Option<(StopLeft, Vec<String>)> {
+        let container = running.name().to_owned();
+        // No attempt of this stop has failed yet: its count starts here.
+        let e = match self.stop_bounded(running, 0).await {
+            Ok(gone) => {
+                let Some(done) = self.end_bounded(&gone, 0).await else {
+                    return Some((StopLeft::End(EndLeft { gone, failed: 1 }), Vec::new()));
+                };
+                // It is gone: `session.closed`, then its forms leave the redactors (#94).
+                self.p.launcher.close(done, StopReason::StartFailed).await;
+                return None;
+            }
+            Err(e) => e,
+        };
+        // Before the session is listed; none when the container is gone. This round is the stop's
+        // first, so its tries are all the tries so far.
+        let tries = super::supervise::STOP_ATTEMPTS;
+        let launcher = &self.p.launcher;
+        let reported = launcher.workspace_may_be_there(&e.running, true).await;
+        if reported {
+            launcher
+                .report_workspace_stop_failed(&e.running, tries, &e.error)
+                .await;
+        }
+        let left = WorkspaceLeft {
+            running: Box::new(e.running),
+            failed: 1,
+            reported,
+        };
+        // Not reported: the probe found it gone.
+        let names = reported.then_some(container).into_iter().collect();
+        Some((StopLeft::Workspace(left), names))
+    }
+
+    /// Session `sid` is stopping: it is listed closing from now on, with `containers`, those its
+    /// stop waits for in the order it takes them.
+    pub(super) fn begins_closing(&self, sid: &str, containers: Vec<String>) {
+        if let Some(l) = self.live().get_mut(sid) {
+            l.info.state = SessionState::Closing;
+            l.info.waiting_for = containers;
+        }
+    }
+
+    /// `containers` of the closing session `sid` are confirmed gone.
+    pub(super) fn containers_gone(&self, sid: &str, containers: &[String]) {
+        if let Some(l) = self.live().get_mut(sid) {
+            l.info.waiting_for.retain(|c| !containers.contains(c));
+        }
+    }
+
+    /// The closing session `sid` waits for `containers` too, before the others.
+    pub(super) fn waits_for(&self, sid: &str, containers: &[String]) {
+        if let Some(l) = self.live().get_mut(sid) {
+            let rest = std::mem::take(&mut l.info.waiting_for);
+            let others = rest.into_iter().filter(|c| !containers.contains(c));
+            l.info.waiting_for = containers.iter().cloned().chain(others).collect();
+        }
+    }
+
+    /// The containers session `sid`'s stop waits for.
+    pub(super) fn waiting_for(&self, sid: &str) -> Vec<String> {
+        self.live()
+            .get(sid)
+            .map_or_else(Vec::new, |l| l.info.waiting_for.clone())
+    }
+
+    /// The channel of session `id`'s supervisor.
+    pub(super) fn requests(&self, id: &str) -> Option<mpsc::Sender<Message>> {
+        self.live().get(id).map(|l| l.requests.clone())
     }
 
     /// Sends a stop request to session `id`. `Err`: the outcome is already known (`None`: no
     /// such session).
     async fn ask(&self, id: &str, reason: StopReason) -> Result<Asked, Option<StopOutcome>> {
-        let requests = self
-            .live()
-            .get(id)
-            .map(|l| l.requests.clone())
-            .ok_or(None)?;
+        let requests = self.requests(id).ok_or(None)?;
         let (reply, done) = oneshot::channel();
-        if requests.send((reason, Some(reply))).await.is_err() {
+        let stop = Message::Stop((reason, Some(reply)));
+        if requests.send(stop).await.is_err() {
             return Err(Some(self.supervisor_gone(id)));
         }
         Ok(Asked {
@@ -789,6 +865,7 @@ mod tests {
                     manifest: "m".into(),
                     container: "c".into(),
                     state: SessionState::Running,
+                    waiting_for: Vec::new(),
                     model: SessionModel::none(),
                 },
                 desk: None,

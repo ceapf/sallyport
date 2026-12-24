@@ -15,7 +15,7 @@ use sallyd::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, HarnessRequest, ImageRef,
     InferenceRequest, Installation, LaunchError, Launcher, LauncherParts, Podman, PodmanHost,
     Running, ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions, UserIds, VerifiedModel,
-    WorkspaceRequest, instance_profiles, resolve_podman,
+    WorkspaceRequest, resolve_podman,
 };
 
 use sallyd::session::{Registry, RegistryParts};
@@ -25,7 +25,7 @@ use super::Fx;
 /// The base image CI pulls by digest; everything else is built from it without a network.
 pub const BASE: &str = "docker.io/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc";
 /// Container name prefixes of every role and of its mount-link probe (`sp-ws-`, `sp-h-`,
-/// `sp-infer-`, each also after `sp-probe-`; then the session or instance id).
+/// `sp-infer-`, each also after `sp-probe-`; then the session id).
 const PREFIXES: [&str; 6] = [
     "sp-ws-",
     "sp-h-",
@@ -799,7 +799,6 @@ impl Lx {
             storage,
             ids: ids(),
             xdg_runtime_dir: xdg.clone(),
-            data_dir: layout.state(),
             audit_dir: audit_dir.clone(),
             sessions: Arc::clone(&sessions),
             audit: events.clone(),
@@ -937,7 +936,8 @@ impl Lx {
 
     pub async fn stop(&self, r: Running) {
         // A launcher-level stop: no registry, so no `session.closed` (the token is dropped).
-        let _done = self.launcher.stop(r).await.unwrap();
+        let gone = self.launcher.stop(r).await.unwrap();
+        let _done = self.launcher.confirm(&gone).await.unwrap();
     }
 
     /// Drops `r` as a `sallyd` killed outright leaves it: on a thread with no runtime, so no
@@ -1012,11 +1012,25 @@ impl Lx {
         }
     }
 
-    /// A CPU inference request for instance `tag` serving `model`.
+    /// Session `tag` made live with no workspace container: its directories as the workspace
+    /// launch makes them, and its id reserved. For the tests of a role launched beside it that
+    /// are not about the workspace.
+    #[allow(dead_code)] // Only the role launch tests launch beside a live session.
+    pub fn live_session(&self, tag: &str) -> SessionPaths {
+        let paths = self.paths(tag);
+        let _dirs = SessionDirs::create(&paths, &self.xdg, &[], 0).unwrap();
+        self.sessions
+            .reserve(paths.id().as_str(), vec![], 0)
+            .unwrap();
+        paths
+    }
+
+    /// A CPU inference request for the session `tag` (live first: [`Lx::live_session`], or its
+    /// workspace launched) serving `model`.
     #[allow(dead_code)] // Only the role launch tests launch inference.
     pub fn inference(&self, model: VerifiedModel, tag: &str) -> InferenceRequest {
         InferenceRequest {
-            instance: SessionId::parse(&format!("{}-{tag}", self.scope)).unwrap(),
+            paths: self.paths(tag),
             model,
             image: test_image(),
             gpu: false,
@@ -1035,17 +1049,29 @@ impl Lx {
         super::model::handed(&self.f.root.join("data"), "container")
     }
 
-    /// Inference instance `tag`: its id and its one host directory.
+    /// The container name of session `tag`'s inference instance.
     #[allow(dead_code)] // Only the role launch tests launch inference.
-    pub fn instance(&self, tag: &str) -> Instance {
-        let id = SessionId::parse(&format!("{}-{tag}", self.scope)).unwrap();
-        let profiles =
-            instance_profiles(&self.f.root.join("home/.local/share/sallyport"), &id).unwrap();
-        Instance {
-            id,
-            profiles,
-            runtime: self.xdg.join("sallyport"),
+    pub fn instance_name(&self, tag: &str) -> String {
+        format!("sp-infer-{}", self.paths(tag).id().as_str())
+    }
+
+    /// Session `tag`'s instance is gone and left nothing of its own on the host: no container
+    /// or mount-link probe, no `infer/` under either root, and its session's profiles, which it
+    /// used and did not make, are still there.
+    #[allow(dead_code)] // Only the role launch tests launch inference.
+    #[track_caller]
+    pub fn assert_instance_gone(&self, tag: &str) {
+        let paths = self.paths(tag);
+        assert!(!exists(&self.instance_name(tag)));
+        assert!(!exists(&format!("sp-probe-infer-{}", paths.id().as_str())));
+        for root in [
+            self.xdg.join("sallyport"),
+            self.f.root.join("home/.local/share/sallyport"),
+        ] {
+            assert!(!root.join("infer").exists(), "{}", root.display());
         }
+        let profile = paths.data_root().join("profiles/seccomp-inference.json");
+        assert!(profile.is_file(), "{}", profile.display());
     }
 
     /// The common argv inputs for a session's directories.
@@ -1507,6 +1533,24 @@ pub async fn hold_connections(x: &Lx, container: &str, port: u16, n: usize) {
     }
 }
 
+/// `podman create` of a session-named container out of band, with `label` if given.
+#[allow(dead_code)] // Only the sweep tests make one.
+pub fn create_out_of_band(name: &str, label: Option<&str>) {
+    let image = test_image();
+    let mut args = vec!["create", "--pull=never", "--network=none", "--name", name];
+    let label = label.map(|id| format!("sallyport.installation={id}"));
+    if let Some(l) = &label {
+        args.extend(["--label", l.as_str()]);
+    }
+    args.push(image.as_str());
+    let made = podman(&args);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+}
+
 /// Whether `container` exists. `podman container exists` exits 0 when it does and 1 when it does
 /// not; any other status is podman failing, which panics rather than reading as gone.
 pub fn exists(container: &str) -> bool {
@@ -1519,36 +1563,6 @@ pub fn exists(container: &str) -> bool {
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ),
-    }
-}
-
-/// One inference instance as the tests see it: its id, its one host directory (its seccomp
-/// profiles) and the runtime root where nothing of it may be.
-#[allow(dead_code)] // Only the role launch and OCI tests launch inference.
-pub struct Instance {
-    id: SessionId,
-    profiles: PathBuf,
-    runtime: PathBuf,
-}
-
-#[allow(dead_code)] // Only the role launch and OCI tests launch inference.
-impl Instance {
-    /// The instance id.
-    pub fn id(&self) -> &SessionId {
-        &self.id
-    }
-
-    /// Its profiles directory, `<data>/infer/<id>`.
-    pub fn profiles(&self) -> &Path {
-        &self.profiles
-    }
-
-    /// Nothing of the instance is on the host: no profiles directory, and nothing under the
-    /// runtime root's `infer/` (where its socket directory was before it became a tmpfs).
-    #[track_caller]
-    pub fn assert_gone(&self) {
-        assert!(!self.profiles.exists(), "{}", self.profiles.display());
-        assert!(!self.runtime.join("infer").exists());
     }
 }
 

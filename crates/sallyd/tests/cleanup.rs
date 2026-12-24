@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sallyd::sandbox::{CLEANUP_TRIES, CleanupSchedule, HarnessClaimError, LaunchError, Sweep};
+use sallyd::sandbox::{
+    CLEANUP_TRIES, CleanupSchedule, HarnessClaimError, InstanceClaimError, LaunchError, Sweep,
+};
 
 mod common;
 use common::container::*;
@@ -952,12 +954,15 @@ fn with_forms(x: &Lx, folder: &str) -> sally_core::manifest::ValidatedManifest {
     ))
 }
 
-/// Every `sandbox.refuse` but the `overlap` ones the probes cause: a lost launch's.
+/// Every `sandbox.refuse` but the `overlap` and `model-busy` ones the probes cause: a lost
+/// launch's.
 fn lost_refusals(x: &Lx) -> Vec<serde_json::Value> {
     x.events
         .all()
         .into_iter()
-        .filter(|(e, a)| e == "sandbox.refuse" && a["reason"] != "overlap")
+        .filter(|(e, a)| {
+            e == "sandbox.refuse" && a["reason"] != "overlap" && a["reason"] != "model-busy"
+        })
         .map(|(_, a)| a)
         .collect()
 }
@@ -1225,6 +1230,127 @@ async fn harness_at(end: End) {
     x.launcher.stop_role(h).await.unwrap();
     x.stop(ws).await;
     x.assert_no_crash();
+}
+
+/// RT-AG-08b: an inference launch task lost right after its container's `create` holds nothing
+/// ([`instance_at`]): no container or probe, and the model slot is free. Control first, in its
+/// own fixture: the same step with the task's future leaked, so its guard never drops, keeps
+/// the container and the slot.
+#[test]
+fn rt_ag_08b_an_instance_launch_task_lost_after_create_holds_nothing() {
+    rt().block_on(async {
+        instance_at("create", End::Leak).await;
+        instance_at("create", End::Panic).await;
+    });
+}
+
+/// RT-AG-08b: as the test above, for an inference launch task lost right after `podman start`,
+/// with the engine running.
+#[test]
+fn rt_ag_08b_an_instance_launch_task_lost_after_start_holds_nothing() {
+    rt().block_on(async {
+        instance_at("start", End::Leak).await;
+        instance_at("start", End::Panic).await;
+    });
+}
+
+/// RT-AG-08b: as the test above, for an inference launch task lost after the check that its
+/// started container runs, the last podman command before its handle is built.
+#[test]
+fn rt_ag_08b_an_instance_launch_task_lost_before_its_handle_holds_nothing() {
+    rt().block_on(async {
+        instance_at("running", End::Leak).await;
+        instance_at("running", End::Panic).await;
+    });
+}
+
+/// One leg of an inference launch parked after `step`, beside its session's running workspace,
+/// ended as `end` says. While parked its container is listed and another live session's
+/// instance is refused `model-busy`. Leaked ([`End::Leak`], the control), both still hold and
+/// nothing reached the cleanup; its container is then removed by hand. Panicked, its caller gets
+/// `Lost`; the cleanup's `sandbox.refuse` says `launch-lost` with the panic message (cleanup
+/// "removed"); no container or probe is left, nothing is unconfirmed, one guard line, no
+/// launcher task panicked; the workspace still answers, and the other session's instance
+/// launches, so the slot is free.
+async fn instance_at(step: &str, end: End) {
+    let (x, dir, _gone) = stepped(&format!("infer-{step}-{end:?}"));
+    let ws = x.launch(&x.f.load(""), "m").await.unwrap();
+    let id = ws.paths().id().as_str().to_owned();
+    let name = x.instance_name("m");
+    x.live_session("next");
+    let mut at = x.steps.arm_next(end, armed(&dir, step));
+    let launcher = Arc::clone(&x.launcher);
+    let req = x.inference(x.model(), "m");
+    let launch = tokio::spawn(async move { launcher.launch_inference(req).await });
+    at.reached().await;
+    assert!(listed_name(&name), "parked: no instance container");
+    assert_slot_held_by(&x, &id, "parked").await;
+    at.go();
+    if end == End::Leak {
+        at.leaked().await;
+        tokio::time::sleep(SETTLE).await;
+        assert!(listed_name(&name), "control: no instance container");
+        assert_slot_held_by(&x, &id, "control").await;
+        assert!(lost_refusals(&x).is_empty(), "control: refused");
+        assert!(guard_lines(&x).is_empty(), "control: the guard acted");
+        launch.abort();
+        let out = podman(&["rm", "--force", &name]);
+        assert!(out.status.success(), "{out:?}");
+        // The launcher's stop alone: the leaked launch still counts as the session's instance.
+        let gone = x.launcher.stop(ws).await.unwrap();
+        let end = x.launcher.confirm(&gone).await;
+        assert!(end.is_err(), "control: the leaked launch ended: {end:?}");
+        x.assert_no_crash();
+        return;
+    }
+    let e = launch.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&e, LaunchError::Lost(s) if s.as_str() == id),
+        "{e}"
+    );
+    until(&x, "the lost instance's sandbox.refuse", || {
+        !lost_refusals(&x).is_empty()
+    })
+    .await;
+    let refusals = lost_refusals(&x);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    let refuse = &refusals[0];
+    assert_eq!(refuse["role"], "inference", "{refuse}");
+    assert_eq!(refuse["reason"], "launch-lost", "{refuse}");
+    assert_eq!(refuse["detail"], STEP_PANIC, "{refuse}");
+    assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+    assert!(
+        !x.oplog_lines.text().contains(STEP_PANIC),
+        "the message in the oplog"
+    );
+    assert!(!any_left("infer", &id), "a container of the lost instance");
+    assert!(x.launcher.unconfirmed_containers().is_empty());
+    let lines = guard_lines(&x);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(&id), "{lines:?}");
+    x.assert_no_crash();
+
+    let (code, out) = exec(&ws, "echo still").await;
+    assert_eq!((code, out.trim()), (0, "still"), "the workspace");
+    let next = x.launcher.launch_inference(x.inference(x.model(), "next"));
+    let next = next.await;
+    let next = next.unwrap_or_else(|e| panic!("the model slot is still held: {e}"));
+    x.launcher.stop_role(next).await.unwrap();
+    x.stop(ws).await;
+    x.assert_no_crash();
+}
+
+/// The live session `next` is refused an instance because `holder`'s holds the model slot.
+async fn assert_slot_held_by(x: &Lx, holder: &str, when: &str) {
+    let e = x
+        .launcher
+        .launch_inference(x.inference(x.model(), "next"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, LaunchError::Instance(InstanceClaimError::Busy(h)) if h == holder),
+        "{when}: the slot is not held: {e}"
+    );
 }
 
 /// A launch task lost after its failed launch's `sandbox.refuse` was written and before its

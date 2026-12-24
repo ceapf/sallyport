@@ -335,8 +335,9 @@ pub struct DecideParams {
 pub enum SessionState {
     /// Started and not yet stopping.
     Running,
-    /// Its container could not be confirmed gone; a stop retries.
-    StopFailed,
+    /// Stopping, from the stop's first step until its last container is confirmed gone and its
+    /// last entry written; a stop request retries what is left at once.
+    Closing,
 }
 
 /// A live session (`sessions.create` result, `sessions.list` entries).
@@ -350,6 +351,10 @@ pub struct Session {
     pub container: String,
     /// Where it is.
     pub state: SessionState,
+    /// The containers a closing session waits for, not yet confirmed gone, in the order its
+    /// stop takes them; absent when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_for: Vec<String>,
     /// Its model.
     pub model: SessionModel,
 }
@@ -510,10 +515,20 @@ mod tests {
             id: "s1".into(),
             manifest: "m".into(),
             container: "sp-w-s1".into(),
-            state: SessionState::StopFailed,
+            state: SessionState::Closing,
+            waiting_for: vec!["sp-infer-s1".into(), "sp-ws-s1".into()],
             model: SessionModel::none(),
         };
-        assert_eq!(to_value(&s).unwrap()["state"], "stop-failed");
+        let v = to_value(&s).unwrap();
+        assert_eq!(v["state"], "closing");
+        assert_eq!(v["waiting_for"], json!(["sp-infer-s1", "sp-ws-s1"]));
+        let none = Session {
+            waiting_for: Vec::new(),
+            ..s
+        };
+        let v = to_value(&none).unwrap();
+        assert!(v.get("waiting_for").is_none(), "{v}");
+        assert_eq!(from_value::<Session>(v).unwrap(), none);
         let c = Change {
             mount: 0,
             kind: ChangeKind::Replaced,

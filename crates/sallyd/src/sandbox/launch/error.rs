@@ -9,7 +9,7 @@ use crate::egress::net::EgressError;
 use crate::sandbox::dirs::DirError;
 use crate::sandbox::inside::Mismatch;
 use crate::sandbox::mount_probe::Refused;
-use crate::sandbox::overlap::{HarnessClaimError, ReserveError};
+use crate::sandbox::overlap::{HarnessClaimError, InstanceClaimError, ReserveError};
 use crate::sandbox::podman::PodmanError;
 use crate::sandbox::scan::ScanError;
 use crate::sandbox::types::{ArgvError, SessionId};
@@ -93,7 +93,12 @@ pub enum LaunchError {
     /// The harness's session is not live, or its harness is already claimed.
     #[error(transparent)]
     Harness(#[from] HarnessClaimError),
-    /// A directory the harness's session should have made is missing or not private.
+    /// The instance's session is not live, or the one model slot is held until another
+    /// instance's container is confirmed gone.
+    #[error(transparent)]
+    Instance(#[from] InstanceClaimError),
+    /// A directory the harness's or instance's session should have made is missing or not
+    /// private.
     #[error("session directory: {0}")]
     NoSession(#[source] DirError),
     /// GPU inference is refused until M3 (TODO(#116)): only CPU inference launches.
@@ -130,8 +135,6 @@ pub enum LaunchError {
     /// own `sandbox.refuse` for it is written by the cleanup the task's guard hands it to, with
     /// the panic message as its detail, masked before any cut; its caller writes an entry of
     /// its own too, as that one may never be written.
-    /// TODO(#135): an inference launch's id is an instance's, not a session's; carry the
-    /// subject.
     #[error("the launch task ended without a result")]
     Lost(SessionId),
     /// The session's egress could not be set up: trust roots, session CA, CA files, or the
@@ -171,6 +174,7 @@ impl LaunchError {
             | Self::NoDefaultImage
             | Self::NoHarnessImage
             | Self::Harness(_)
+            | Self::Instance(_)
             | Self::NoSession(_)
             | Self::GpuUnsupported
             | Self::Pin(_)
@@ -207,8 +211,11 @@ impl LaunchError {
             Self::CgroupEvents(_) => "cgroup-events",
             Self::ImageMissing(_) => "digest-mismatch",
             Self::NoDefaultImage | Self::NoHarnessImage => "no-default-image",
-            Self::Harness(HarnessClaimError::NotLive(_)) | Self::NoSession(_) => "no-session",
+            Self::Harness(HarnessClaimError::NotLive(_))
+            | Self::Instance(InstanceClaimError::NotLive(_))
+            | Self::NoSession(_) => "no-session",
             Self::Harness(HarnessClaimError::Claimed(_)) => "overlap",
+            Self::Instance(InstanceClaimError::Busy(_)) => "model-busy",
             Self::GpuUnsupported => "gpu-unsupported",
             Self::Pin(_) => "mount-changed",
             Self::Command { .. } => "podman",
@@ -245,7 +252,7 @@ pub struct StopError {
 }
 
 /// [`Launcher::stop_role`](super::Launcher::stop_role) could not confirm the container is gone,
-/// or could not remove the directories after; the error carries the handle back for a retry.
+/// or could not write an entry; the error carries the handle back for a retry.
 #[derive(Debug, thiserror::Error)]
 #[error("stop {}: {error}", running.name)]
 pub struct RoleStopError {
@@ -465,9 +472,10 @@ mod tests {
         );
     }
 
-    /// A harness outside a live session, or without its
-    /// directories, is `no-session`; a second harness is `overlap`; GPU inference and a changed
-    /// pin each have their own reason.
+    /// A harness or instance outside a live session, or without its
+    /// directories, is `no-session`; a second harness is `overlap`; an instance while the model
+    /// slot is held is `model-busy`, naming the container; GPU inference and a changed pin each
+    /// have their own reason.
     #[test]
     fn role_refusals_have_their_own_reasons() {
         let not_live = LaunchError::from(HarnessClaimError::NotLive("s".into()));
@@ -476,6 +484,13 @@ mod tests {
         let claimed = LaunchError::from(HarnessClaimError::Claimed("s".into()));
         assert_eq!(claimed.reason(), "overlap");
         assert_eq!(claimed.detail(), "session s already has a harness (sp-h-s)");
+        let not_live = LaunchError::from(InstanceClaimError::NotLive("s".into()));
+        assert_eq!(not_live.reason(), "no-session");
+        assert_eq!(not_live.event(), "sandbox.refuse");
+        let busy = LaunchError::from(InstanceClaimError::Busy("s".into()));
+        assert_eq!(busy.reason(), "model-busy");
+        assert_eq!(busy.event(), "sandbox.refuse");
+        assert!(busy.detail().contains("sp-infer-s"), "{busy}");
         let dirs = LaunchError::NoSession(DirError {
             path: "/d".into(),
             msg: "gone".into(),

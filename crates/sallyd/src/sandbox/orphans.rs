@@ -8,7 +8,8 @@
 //! - its name is one of a session's containers (`sp-ws-<id>`, `sp-h-<id>`, the inference
 //!   instance's `sp-infer-<id>`) or its mount-link probe (`sp-probe-ws-<id>`, `sp-probe-h-<id>`,
 //!   `sp-probe-infer-<id>`) with a plain id inside the sweep's scope;
-//! - no live session owns that id.
+//! - no session owns that id's containers of that role ([`super::Sessions`]: an open session owns
+//!   every role's, one released while its instance holds the model slot only the instance's).
 //!
 //! The listing is one line per container, `<full ID> <name> <installation label>`, each a JSON
 //! string ([`ps_args`]; podman prints `""` for a missing label), so a label value holding a
@@ -17,13 +18,13 @@
 //! image author likes. A line is daemon-bounded (ID, name and UUID): at most
 //! 185 bytes for a session container or its probe (`sp-probe-ws-`), 188 for an inference
 //! instance's probe (`sp-probe-infer-`), so about 350 containers fit under the launcher's 64 KiB
-//! stdout cap; a longer listing is refused there (#173). The live sessions are bounded so their worst listing fits with room to spare
-//! ([`super::budget::MAX_LIVE_SESSIONS`], checked when a launch reserves its id; the relation
-//! is tested below). Inference instances and outside-made containers are not counted: they
-//! live in the headroom, which leaves a residual until an instance holds the one model slot
-//! (TODO(#134)). A line that does not parse fails the whole sweep, never
-//! skips silently. An orphan is removed by its full ID, never its name, which a new container
-//! could have taken since the listing.
+//! stdout cap; a longer listing is refused there (#173). The live sessions are bounded so their
+//! worst listing fits with room to spare ([`super::budget::MAX_LIVE_SESSIONS`], checked when a
+//! launch reserves its id; the relation is tested below). The one inference instance (it holds
+//! the one model slot) and its probe, and outside-made containers, are not counted: they live in
+//! the headroom. A line that does not parse fails the whole sweep, never skips silently. An
+//! orphan is removed by its full ID, never its name, which a new container could have taken
+//! since the listing.
 
 use std::ffi::OsString;
 
@@ -31,21 +32,19 @@ use sally_core::audit::{Actor, NewEntry};
 use serde_json::{Value, json};
 
 use super::launch::DETAIL_STYLE;
-use super::types::{INSTALLATION_LABEL, Installation};
+use super::types::{INSTALLATION_LABEL, Installation, Role};
 
-/// The name prefixes the sweep takes: a session's containers and their mount-link probes
-/// (RT-FS-02), workspace, harness and inference instance. A probe left by a killed launch
-/// carries its container's id, and an instance's id is meant to be its session's, so each is
-/// swept exactly when no live session has the id (the sweep, RT-AG-08b). TODO(#134): until an
-/// inference launch claims its session's id, an instance whose id no live session holds is
-/// swept even while it runs.
-pub const ORPHAN_PREFIXES: [&str; 6] = [
-    "sp-ws-",
-    "sp-h-",
-    "sp-probe-ws-",
-    "sp-probe-h-",
-    "sp-infer-",
-    "sp-probe-infer-",
+/// The name prefixes the sweep takes, each with the role it names: a session's containers and
+/// their mount-link probes (RT-FS-02), workspace, harness and inference instance. A probe left
+/// by a killed launch carries its container's id, and an instance's id is its session's, so each
+/// is swept exactly when no session owns the id's containers of its role (the sweep, RT-AG-08b).
+pub const ORPHAN_PREFIXES: [(&str, Role); 6] = [
+    ("sp-ws-", Role::Workspace),
+    ("sp-h-", Role::Harness),
+    ("sp-probe-ws-", Role::Workspace),
+    ("sp-probe-h-", Role::Harness),
+    ("sp-infer-", Role::Inference),
+    ("sp-probe-infer-", Role::Inference),
 ];
 
 /// `podman ps` arguments listing this installation's containers, one per line.
@@ -89,7 +88,8 @@ struct Listed {
     label: String,
 }
 
-/// The orphans in `listing` (the output of [`ps_args`]).
+/// The orphans in `listing` (the output of [`ps_args`]); `owned` says whether a session still
+/// owns an id's containers of a role.
 ///
 /// # Errors
 /// A line that is not exactly three JSON strings (a full container ID, a name and the
@@ -98,7 +98,7 @@ pub fn orphans(
     listing: &str,
     installation: &Installation,
     scope: &str,
-    is_live: impl Fn(&str) -> bool,
+    owned: impl Fn(Role, &str) -> bool,
 ) -> Result<Vec<Orphan>, String> {
     let mut out = Vec::new();
     for (n, line) in listing.lines().enumerate() {
@@ -113,14 +113,14 @@ pub fn orphans(
         if label != installation.as_str() {
             continue;
         }
-        let Some(id) = ORPHAN_PREFIXES
+        let Some((role, id)) = ORPHAN_PREFIXES
             .iter()
-            .find_map(|p| name.strip_prefix(p))
-            .filter(|id| plain_name(id) && in_scope(id, scope))
+            .find_map(|(p, role)| Some((*role, name.strip_prefix(p)?)))
+            .filter(|(_, id)| plain_name(id) && in_scope(id, scope))
         else {
             continue;
         };
-        if is_live(id) {
+        if owned(role, id) {
             continue;
         }
         out.push(Orphan {
@@ -232,7 +232,7 @@ mod tests {
     }
 
     fn names(listing: &str, scope: &str, live: &[&str]) -> Vec<String> {
-        orphans(listing, &own(), scope, |id| live.contains(&id))
+        orphans(listing, &own(), scope, |_, id| live.contains(&id))
             .unwrap()
             .into_iter()
             .map(|o| o.name)
@@ -265,18 +265,18 @@ mod tests {
     #[test]
     fn an_orphan_carries_its_full_container_id() {
         let listing = line("sp-ws-a-1", Some(OWN));
-        let o = orphans(&listing, &own(), "", |_| false).unwrap();
+        let o = orphans(&listing, &own(), "", |_, _| false).unwrap();
         assert_eq!(o.len(), 1);
         assert_eq!(o[0].container, cid("sp-ws-a-1"));
         assert_eq!(o[0].container.len(), 64);
         let reused = listing.replacen(&cid("sp-ws-a-1"), &cid("sp-ws-a-1x"), 1);
-        let again = orphans(&reused, &own(), "", |_| false).unwrap();
+        let again = orphans(&reused, &own(), "", |_, _| false).unwrap();
         assert_eq!(again[0].name, o[0].name);
         assert_ne!(again, o);
         // Every hex digit, `a` to `f` and `0` to `9`, is one.
         for id in ["0123456789abcdef".repeat(4), "f9".repeat(32)] {
             let l = format!("\"{id}\" \"sp-ws-a-1\" \"{OWN}\"");
-            let o = orphans(&l, &own(), "", |_| false).unwrap();
+            let o = orphans(&l, &own(), "", |_, _| false).unwrap();
             assert_eq!(o[0].container, id);
         }
     }
@@ -302,7 +302,7 @@ mod tests {
             names(&listing, "", &["a-9"]),
             ["sp-ws-a-1", "sp-h-a-2", "sp-infer-a-6"]
         );
-        let o = orphans(&listing, &own(), "", |_| false).unwrap();
+        let o = orphans(&listing, &own(), "", |_, _| false).unwrap();
         assert_eq!(o[0].id, "a-1");
         assert_eq!(o[1].id, "a-2");
         assert_eq!(o[2].id, "a-6");
@@ -323,7 +323,7 @@ mod tests {
             "{}".to_owned(),
         ] {
             let listing = format!("\"{a}\" \"sp-ws-a-1\" {bad}");
-            let e = orphans(&listing, &own(), "", |_| false).unwrap_err();
+            let e = orphans(&listing, &own(), "", |_, _| false).unwrap_err();
             assert_eq!(e, "ps line 1: malformed", "{bad:?}");
         }
     }
@@ -382,10 +382,14 @@ mod tests {
             format!("\"{id}\" \"sp-ws-a-1\" \"0123"),
         ] {
             let listing = format!("{}\n{bad}", line("sp-ws-a-0", Some(OWN)));
-            let e = orphans(&listing, &own(), "", |_| false).unwrap_err();
+            let e = orphans(&listing, &own(), "", |_, _| false).unwrap_err();
             assert_eq!(e, "ps line 2: malformed", "{bad:?}");
         }
-        assert!(orphans("\n  \n", &own(), "", |_| false).unwrap().is_empty());
+        assert!(
+            orphans("\n  \n", &own(), "", |_, _| false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -417,12 +421,12 @@ mod tests {
 
     /// Listing lines counted per live session: twice its two containers (a workspace and a
     /// harness, each a probe until the probe is removed before its real `create`), the factor of
-    /// two being margin. A model session has a third line, its instance's (188 bytes at most):
-    /// three lines fit in the four counted, but instances are not bounded yet (TODO(#134)).
+    /// two being margin. The one session holding the model slot has a third line, its
+    /// instance's (188 bytes at most), which fits in the four counted.
     const LINES_PER_SESSION: usize = 4;
 
-    /// Listing room no live session accounts for: inference instances and their probes, which
-    /// the sweep lists and sweeps but `Sessions` does not count (TODO(#134)), and leftovers of
+    /// Listing room no live session accounts for: the one inference instance and its probe
+    /// (one model slot, `Sessions::claim_instance`), and leftovers of
     /// killed predecessors or containers made outside this daemon under its label.
     const HEADROOM: usize = 16 * 1024;
 
@@ -439,8 +443,8 @@ mod tests {
         assert!(SessionId::parse(&format!("{id}a")).is_err(), "65 is not");
         let longest = ORPHAN_PREFIXES
             .iter()
-            .filter(|p| !p.contains("infer"))
-            .map(|p| listed(&format!("{p}{id}")).len())
+            .filter(|(_, role)| *role != Role::Inference)
+            .map(|(p, _)| listed(&format!("{p}{id}")).len())
             .max()
             .unwrap();
         assert_eq!(longest, MAX_PS_LINE);
@@ -450,18 +454,18 @@ mod tests {
     }
 
     /// The sweep knows every role's container and probe prefix, six in all: an inference
-    /// instance's id is meant to be its session's, so it goes with its session.
+    /// instance's id is its session's, so it goes with its session.
     #[test]
     fn the_session_prefixes_are_every_roles_container_and_probe() {
         use crate::sandbox::check::container_prefix;
         use crate::sandbox::mount_probe::probe_prefix;
         let want = [
-            container_prefix(Role::Workspace),
-            container_prefix(Role::Harness),
-            probe_prefix(Role::Workspace),
-            probe_prefix(Role::Harness),
-            container_prefix(Role::Inference),
-            probe_prefix(Role::Inference),
+            (container_prefix(Role::Workspace), Role::Workspace),
+            (container_prefix(Role::Harness), Role::Harness),
+            (probe_prefix(Role::Workspace), Role::Workspace),
+            (probe_prefix(Role::Harness), Role::Harness),
+            (container_prefix(Role::Inference), Role::Inference),
+            (probe_prefix(Role::Inference), Role::Inference),
         ];
         assert_eq!(ORPHAN_PREFIXES, want);
         assert_eq!(probe_prefix(Role::Inference), INFERENCE_PROBE_PREFIX);
@@ -480,7 +484,7 @@ mod tests {
             line("sp-infer-a-3", Some(OWN)),       // live
         ]
         .join("\n");
-        let o = orphans(&listing, &own(), "", |id| id == "a-3").unwrap();
+        let o = orphans(&listing, &own(), "", |_, id| id == "a-3").unwrap();
         let got: Vec<_> = o.iter().map(|o| (o.name.as_str(), o.id.as_str())).collect();
         assert_eq!(
             got,
@@ -489,6 +493,26 @@ mod tests {
                 ("sp-probe-h-a-2", "a-2"),
                 ("sp-probe-infer-a-4", "a-4")
             ]
+        );
+    }
+
+    /// The owner is asked about the name's role, container and probe alike: with only the
+    /// inference role owned (a session released while its instance holds the model slot), the
+    /// id's workspace and harness names are orphans and the instance's are not.
+    #[test]
+    fn each_name_is_owned_by_its_role() {
+        let listing: Vec<String> = ORPHAN_PREFIXES
+            .iter()
+            .map(|(p, _)| line(&format!("{p}a-1"), Some(OWN)))
+            .collect();
+        let o = orphans(&listing.join("\n"), &own(), "", |role, id| {
+            role == Role::Inference && id == "a-1"
+        })
+        .unwrap();
+        let got: Vec<_> = o.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(
+            got,
+            ["sp-ws-a-1", "sp-h-a-1", "sp-probe-ws-a-1", "sp-probe-h-a-1"]
         );
     }
 
@@ -519,7 +543,7 @@ mod tests {
 
         let worst = listing(MAX_LIVE_SESSIONS);
         let text = stdout_text("ps", worst.as_bytes(), OUTPUT_CAP).unwrap();
-        let found = orphans(&text, &own(), "", |_| false).unwrap();
+        let found = orphans(&text, &own(), "", |_, _| false).unwrap();
         assert_eq!(found.len(), LINES_PER_SESSION * MAX_LIVE_SESSIONS);
 
         let fits = OUTPUT_CAP / (LINES_PER_SESSION * MAX_PS_LINE);

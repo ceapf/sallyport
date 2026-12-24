@@ -14,8 +14,8 @@
 //! nothing was written and the engine was still running (its init had not ended and its cgroup
 //! was there); else the end it finds. It does so before it removes the container. A failed
 //! entry does not hold the removal back: the stop's retry writes it. The observer ends with the
-//! handle. TODO(#134): a session's stop writes its instance's end before `session.stop` once the
-//! session owns its instance.
+//! handle. The stop of a session that owns its instance takes the same step before
+//! `session.stop`, and the instance's own stop finds the entry written.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

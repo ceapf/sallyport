@@ -116,7 +116,8 @@ fn start_sends_the_manifest_text_and_prints_the_session() {
                                "state": "running", "model": none});
                 if req["method"] == "sessions.list" {
                     json!({"sessions": [s, {"id": "s-2", "manifest": "u",
-                           "container": "sp-w-s-2", "state": "stop-failed", "model": none}]})
+                           "container": "sp-w-s-2", "state": "closing",
+                           "waiting_for": ["sp-infer-s-2", "sp-w\u{1b}-s-2"], "model": none}]})
                 } else {
                     s
                 }
@@ -138,7 +139,8 @@ fn start_sends_the_manifest_text_and_prints_the_session() {
     let o = f.sally(&["session", "list"]);
     assert_eq!(
         stdout(&o),
-        "s-1  running  t  sp-w-s-1\ns-2  stop-failed  u  sp-w-s-2\n"
+        "s-1  running  t  sp-w-s-1\n\
+         s-2  closing  u  sp-w-s-2  waiting for sp-infer-s-2, sp-w\\x1b-s-2\n"
     );
     let o = f.sally(&["session", "stop", "s-1"]);
     assert_eq!(stdout(&o), "stopped s-1\n");

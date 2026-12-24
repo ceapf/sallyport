@@ -715,7 +715,7 @@ pub fn inference_argv(c: &CommonArgs, s: &InferenceSpec) -> Result<Vec<String>, 
 pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvError> {
     let mut a = Argv::begin(
         c,
-        format!("sp-infer-{}", s.instance.as_str()),
+        format!("sp-infer-{}", s.session.as_str()),
         Role::Inference,
     )?;
     a.tmpfs(SMALL_TMP, false);

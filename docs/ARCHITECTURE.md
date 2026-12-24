@@ -117,12 +117,11 @@ flowchart LR
   audit/audit-YYYYMM.jsonl    # hash-chained; audit.head = newest {seq, hash}; audit.lock
   sessions/                   # 0700
   sessions/<id>/              # 0700, created fresh per session (#10)
-  sessions/<id>/profiles/     # the embedded seccomp profiles, written 0600 at launch
+  sessions/<id>/profiles/     # the embedded seccomp profiles, written 0600 at launch, an inference
+                              # instance's among them (its socket is in a tmpfs in its container)
   sessions/<id>/stage/<n>/{upper,work}   # staged mount n: kept for `sally session changes`;
                                          # sandbox::staged_changes lists upper/ (RT-FS-15)
   sessions/<id>/git/<k>/{upper,work}     # .git overlays of rw mounts: discarded at teardown
-  infer/<id>/                 # 0700, an inference instance's seccomp profiles; its socket is in a
-                              # tmpfs inside its container, never on the host
   podman/                     # 0700: hermetic podman (#11, §3.5)
   podman/containers.conf      #   generated at startup; CONTAINERS_CONF of every podman call
   podman/config/              #   empty; XDG_CONFIG_HOME of every podman call
@@ -286,8 +285,8 @@ inference argv, even one the policy grants.
 `--rm` cleanup removes it, with no `sallyd`. The workspace and the harness each carry their
 session manifest's value; `check_argv` requires exactly that value, once, as two tokens, and
 refuses a policy without one or with one no longer than the grace (podman reads 0 as none). An
-inference container carries none: it has no `runtime.timeout`, and an instance is not a
-session's. The value is not in the OCI config; the verifier (§3.5) compares podman's
+inference container carries none yet: its launch is given no `runtime.timeout` (TODO(#134)).
+The value is not in the OCI config; the verifier (§3.5) compares podman's
 `.Config.Timeout` with it instead (0 for inference).
 
 Podman configuration outside the argv (`containers.conf`, `mounts.conf`, OCI hooks,
@@ -340,7 +339,7 @@ masked and read-only `/proc` and `/sys` paths, not the profile.
 ### 3.5 Launch (normative, Task 6b)
 `sallyd::sandbox::Launcher::launch_workspace`, in this order. The launch runs in its own task:
 a caller that goes away cannot interrupt it, and a launch whose caller has gone before the result
-is sent is stopped again; a result sent but never received is not (open, fix planned, #292). Any
+is sent is stopped again; so is one whose result is sent but never received (RT-AG-08b). Any
 failure audits `sandbox.refuse` (or `sandbox.mount_mismatch`) with a reason and the cleanup
 outcome. It removes the container by its name `sp-ws-<id>`, even when `create` printed no id,
 and removes only the directories this launch created: an id whose directories exist is refused
@@ -349,7 +348,8 @@ are released only once the cleanup has finished, which needs the container confi
 cleanup that fails is retried in its own task, backed off and capped (ten tries, pauses 2 s
 doubling to 60 s); it ends with `sandbox.cleaned` (then the claims are released) or, when the
 probe or container is still not confirmed gone at the tenth try, `sandbox.cleanup_abandoned`,
-and the claims are held until `sallyd` exits.
+and the claims are held until `sallyd` exits (an inference instance's until its session's stop
+has removed it, below).
 
 0. **Image**. The workspace image is resolved first: the manifest's
    `runtime.image`, else the bundled default, the `workspace` entry of `images.lock` (§3.1).
@@ -376,8 +376,9 @@ and the claims are held until `sallyd` exits.
    synced), and never regenerated), has a session container's name and no live session owns it. One without the
    label (another daemon's, a test run's, or one made before the label existed) is never
    removed. The label is compared in `sandbox::orphans`, after podman's own label filter. A
-   workspace or harness launch reserves its id before it creates anything, so no sweep takes one
-   in progress (an inference launch holds no session's id yet, so a sweep can take it, #134); a
+   workspace launch reserves its id before it creates anything, and an instance keeps its
+   session's through the model slot, so no sweep takes either's launch in progress (a harness's
+   only once its session is released, when it is going either way); a
    container a stop removes during the sweep drops out of its second listing; a failed periodic
    sweep is an oplog line, retried at the next. The listing asks podman for one label only,
    `<full ID> <name> <installation label>`, each a JSON string, never the whole label set: a
@@ -393,8 +394,7 @@ and the claims are held until `sallyd` exits.
    session has at most two lines, three with an inference instance (a container is listed as its
    probe until the probe is removed, before its real `create`); counting four of the longest length per live session (twice, as
    margin), 64 sessions list about 46 KiB, which leaves at least 16 KiB for lines no session
-   accounts for: inference instances and their probes, which are listed and swept but not
-   counted (#134), and leftovers of
+   accounts for: the one inference instance (one model slot) and its probe, and leftovers of
    killed predecessors or containers made outside the daemon under its label. Those can still
    push a listing past the cap (`THREAT_MODEL.md` §6). The relation is unit-tested in
    `sandbox::orphans`. The refusal names the recovery: `podman ps --all --filter
@@ -498,16 +498,22 @@ refusal audits the real role.
   compares it at `/run/sallyport` after `init`. `sp-h-<id>`, audited with the session.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim; the
   session layer stops the harness before the workspace (#133).
-- **CPU inference**: `gpu-unsupported` first (#116). An instance is not a session: its entries
-  carry `instance` in their args and no session. Its socket directory is a tmpfs inside its
-  container; its one host directory, `<data>/infer/<id>` (its seccomp profiles, which podman
-  reads at `create`), the launcher derives and creates fresh and 0700: an id in use is refused
-  before anything is created. Its stop or a failed launch removes it, and the next start's
-  stale-state step removes all of `<data>/infer/` beneath the data root's descriptor (one fixed
-  name; `sessions/` beside it is never touched). The profiles cannot live in a session's runtime
-  directory yet: an instance has no session until its id becomes its session's (#134), and
-  `sessions/<id>`, made fresh, is the workspace launch's claim on the id. The model comes only
-  from the library's hand-off (the one constructor of `VerifiedModel`): under the library's
+- **CPU inference**: `gpu-unsupported` first (#116). An instance belongs to a live session and has
+  its id: the request carries the session's directories, and the id is theirs. Its container is
+  `sp-infer-<id>`, its probe `sp-probe-infer-<id>`, and its entries are audited with the
+  session. The session's data directory and
+  `profiles/` must exist as private directories (`no-session`; never created): podman reads the
+  inference profile there at `create`. Its socket directory is a tmpfs inside its container, so
+  an instance makes no host directory. Then it claims the one **model slot**, refused
+  `no-session` unless the session is live and `model-busy` while any instance holds it, naming
+  the container it waits for (live check and claim under one lock, `Sessions::claim_instance`).
+  The slot is freed only once the instance's containers are confirmed gone, by its stop or a
+  failed launch's cleanup, not when its session stops. Until then the session's id stays live
+  for the instance alone, even after its workspace has stopped (its folders and descriptors are
+  free by then, nothing new launches into it, and it still counts among the 64), so no orphan
+  sweep takes the instance. After `sandbox.cleanup_abandoned` the slot is held until the
+  session's stop has removed what the cleanup left (§5.4, step 7). The model
+  comes only from the library's hand-off (the one constructor of `VerifiedModel`): under the library's
   lock `Library::begin_hand_off` reads the row, opens the blob once without following a link
   and takes the model's loan; `PendingHandOff::check` then runs off the lock, on that
   descriptor: type, owner,
@@ -520,15 +526,14 @@ refusal audits the real role.
   until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
   value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
-  `stop_role` audits `sandbox.stop {role, instance}` and removes the container and its
-  directory. The startup and periodic orphan sweeps take an inference container
-  (`sp-infer-<id>`) and its probe (`sp-probe-infer-<id>`) as they take a session's: when they
-  carry this installation's label and no live session has the id (six prefixes). The id is
-  still the caller's until it becomes its session's (#134).
+  `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the slot. The
+  startup and periodic orphan sweeps take an inference container and its probe as they take
+  the session's others: when they carry this installation's label and no session owns the
+  id's containers of that role (six prefixes).
 - The disk watchdog stays workspace-only. The cgroup event observer watches the workspace and
   an inference instance; a harness's events are not watched yet (#132). An instance's observer
-  audits `session.resource_limit {role: "inference", instance, resource, reason, count}` as the
-  workspace's does, and writes the engine's end, `infer.unload {role, instance, reason}`, once.
+  audits `session.resource_limit {role: "inference", resource, reason, count}` as the
+  workspace's does, and writes the engine's end, `infer.unload {role, reason}`, once.
   The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
   `malformed`, `connect` (the last three come with the engine's request deadline and reply
   checks, #447). A pidfd of the container's init, opened before the mount check and polled on
@@ -541,8 +546,19 @@ refusal audits the real role.
   one whose init had ended or whose cgroup was gone. It does so before `sandbox.stop` and
   before the removal; a failed entry does not hold the removal back, and the stop's retry
   writes it. An engine that ends inside the launch's start grace has no observer yet: the launch
-  fails with `sandbox.refuse`, and no `infer.unload` is written. A session's stop writes its
-  instance's end before `session.stop` once the session owns its instance (#134).
+  fails with `sandbox.refuse`, and no `infer.unload` is written.
+- A session's supervisor owns its instance: `Registry::attach_instance` hands a live session the
+  handle launched for its id, over the supervisor's own channel. An attach is not a stop request
+  and moves no clock. It is refused, and the handle comes back, for a session that is gone or
+  closing, one that has an instance, or a harness's handle; whoever drops a handle has the
+  launcher stop its container. The session's stop writes the engine's end before `session.stop`
+  and begins the instance's stop before the workspace's; neither removal waits for the other
+  (§5.4, "Stop order"). An instance the supervisor was never handed (still launching, its failed
+  launch being cleaned up, its handle held or dropped by someone else) is counted from before
+  its launch task exists until its last entry (`InstanceWork`), and the session's stop waits for
+  that count, not for the slot, which is freed earlier. An engine that ends by
+  itself leaves its session running without one, and the session keeps the slot until its stop
+  (TODO(#447)). No control method launches or attaches an instance yet.
 
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to
 the host disk through its `rw` mounts and through the upper directories of its `staged` mounts
@@ -621,16 +637,21 @@ is contained and not audited.
 
 Teardown stays with `Launcher::stop`, which keeps the staged data. Dropping the session's handle
 stops every watchdog task and any walk in progress. A launch whose caller had gone before the result
-was sent is stopped with retries until its container is gone, and keeps its watchdog meanwhile.
-A result sent but never received drops the handle with no stop (open, fix planned, #292).
+was sent, or never received it, is stopped with retries until its container is gone, and keeps its
+watchdog meanwhile. A stop that finds the container gone but cannot finish gives up after three more
+tries: it then does what is left (below) all the same, and the operations log names what it could
+not do.
 
 **Teardown** (`Launcher::stop`) audits `sandbox.stop`, then runs
 `podman rm --force --volumes --time 0` (every removal takes the container's anonymous volumes)
 and confirms the container is gone (`podman container exists`). If it is not gone, the session
-keeps its claims and the caller gets the handle back to retry. Otherwise teardown removes
+keeps its claims and the caller gets the handle back to retry. Otherwise teardown ends the
+watchdog and the proxy, waits for the session's last file operation (no bound), removes
 `git/` and `profiles/` through `podman unshare` (overlay work directories belong to the
-container's user namespace), removes the socket directory, keeps `stage/`, and releases the
-overlap claims. After a teardown that succeeded, the registry writes the session's last entry,
+container's user namespace; each is tried, whatever became of the other), keeps `stage/`, and
+releases the overlap claims. The socket directory goes after it, once nothing of the session's
+instance is left: `Launcher::confirm` removes it, or the launcher's own stop of a workspace nobody
+held. After a teardown that succeeded, the registry writes the session's last entry,
 `session.closed`, through `Launcher::close` (§5.4, #94).
 
 **Hermetic podman** (#11). Every podman process gets a cleared environment plus
@@ -915,8 +936,12 @@ request is `-32000` with `data`
     Anything prompt-like in that terminal is sandbox output: the exit status and `sally audit
     tail` are authoritative.
 - `sessions.stop`: an unknown id is `unknown-session` (`session.refuse`); a container not
-  confirmed gone is `stop-failed` (`session.refuse` in the control log: the session's own log
-  is sealed by then).
+  confirmed gone is `stop-failed`, its text naming the containers waited for (`session.refuse`
+  in the control log: the session's own log is sealed by then).
+- `sessions.list` shows a session `running`, or `closing` from its stop's first step until its
+  last entry, with `waiting_for`: its containers not yet confirmed gone, in stop order (absent
+  when none is left). An instance its supervisor owns is `sp-infer-<id>`; one it does not own,
+  or an abandoned cleanup's, is `sp-probe-infer-<id>` and `sp-infer-<id>`; then the workspace.
 - `sessions.changes`: needs no manifest, so it serves a live and a stopped session alike, across
   restarts; it trusts only the directory names `sallyd` writes and fails closed on any other
   (`listing-failed`, `session.refuse`). Paths are escaped by `sallyd`.
@@ -1262,8 +1287,7 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   session container `runtime.timeout` + 300 s after its `podman init`, and the next start's
   orphan sweep removes the workspace, harness and inference containers and probes still left
   (an inference container has no backstop yet, #134).
-  The start's stale-state step removes `sessions/` and `control.sock` in the runtime directory
-  and the instances' profiles (`infer/`) under the data directory.
+  The start's stale-state step removes `sessions/` and `control.sock` in the runtime directory.
 - `start-failed`.
 - `relay-lost`: the workspace container ended on its own. Its entry is the relay, so whatever
   ended it (the relay killed or failed, a listener lost, the kernel's OOM killer, conmon's
@@ -1271,12 +1295,13 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   be read reliably and one chosen inside the sandbox would prove nothing. The registry checks the
   init's `/proc/<pid>` fd every 250 ms; a lookup through it fails once that process is gone,
   even if its pid is reused. The backstop's grace outlasts every timed wait `sallyd` adds from
-  `podman init` to the end of a timeout stop plus one 120 s podman budget (a relation test).
+  `podman init` to the end of a timeout stop plus one 120 s podman budget, on the workspace's
+  path and on the instance's, which do not wait for each other (a relation test).
   Untimed waits are outside it: audit appends with no deadline (`session.start`, `session.timeout` or
   `session.crash`, the entries `Desk::stop` awaits before the drain deadline starts: its own
   `approval.withdraw` entries and, for a decision in flight, that decision's `approval.decide`
   entries and withdraws (up to twice `max_pending` for a `deny_all_session`), `sandbox.stop`,
-  `session.resource_limit`), `wait_out` while operations are in flight, and a file-system call
+  `session.resource_limit`), the wait for operations in flight past the drain, and a file-system call
   blocked in a stage walk or `statvfs`. A session whose launch tail or stop meets one of them,
   or podman hanging past the budget, may instead end `relay-lost`, by the backstop (fail
   closed).
@@ -1286,7 +1311,8 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
 **Stop order** (once a stop returns, nothing from the session has any
 further effect):
 1. The session's operations close, before anything else: a call that reaches the tools from now
-   on is denied `session-stopping`.
+   on is denied `session-stopping`. With them its door to new instances shuts (step 7), and the
+   session is listed `closing`.
 2. `session.timeout` or `session.crash`, for those reasons.
 3. Every pending prompt is withdrawn (`approval.withdraw`, `session-stop`); no call queues after
    it. A prompt whose decision has not yet settled its call (its entry is still being written)
@@ -1301,7 +1327,9 @@ further effect):
    (`outcome: aborted`). The agent listener shuts down meanwhile.
 5. At most 5 s (`STOP_DRAIN`) for the operations in flight to end, each with its `tool.result`.
    A session task that panics meanwhile is audited `session.crash`, so `session.crash`
-   may precede a `session.stop` of any reason; the reason stays the first one.
+   may precede a `session.stop` of any reason; the reason stays the first one. Then, for a
+   session with an inference instance, its engine's end, `infer.unload` (§3.5): the engine
+   served the calls of the drain. A refused one is an oplog line, and step 7 writes it.
 6. The seal, then the one `session.stop {reason, in_flight}`. The session's
    audit handle (one per session, shared by its tools, approvals desk and agent server) stops
    admitting writes; writes already in flight get what is left of the same 5 s deadline; then
@@ -1309,9 +1337,42 @@ further effect):
    flight at the deadline either lands before `session.stop` or fails, and a failed write has
    no effect and no reply. A refused write is an oplog line naming only the session and the
    event. `session.stop` has no other writer (the best-effort `start-failed` one included).
-7. `Launcher::stop`, retried up to 3 times.
-8. Once it succeeded (the container confirmed gone, its tunnels closed, the session released;
-   `Launcher::stop` returns a `Confirmed` token): `session.closed {reason}`, actor
+7. The containers. The stops begin in order, the instance's then the workspace's, and neither
+   waits for the other to end. First one try at the instance's entries (`infer.unload` if it is
+   still unwritten, then its `sandbox.stop`; a refused one is written by its next attempt), so
+   that its `sandbox.stop` comes before the workspace's. Then each container has its own rounds
+   of up to 3 attempts (`stop_role`, `Launcher::stop`), with its own count, pauses and
+   `sandbox.stop_failed`: a `podman rm` that fails or hangs holds back only its own container.
+   The workspace's rounds wait for the operations still running past the drain; the instance's do
+   not, so such an operation does not hold the model slot. A stop request ends both pauses; one
+   that comes during a round has that container's next round start without its pause. A request
+   is answered failed only when each container is gone, or a round begun after the request has
+   left it, or (the workspace) operations still run: never on one container's result alone, since
+   a shutdown takes that answer for the end of the attempts and `sallyd` exits. An entry of the
+   instance that a whole round could not write is given up once its container is gone, with an
+   oplog line naming it. Residual risk: a removal of the instance that hangs still delays the
+   answer to the stop, and a shutdown, as a workspace's does (a second signal exits at once): by
+   the rest of the round it hangs in and one more, each three attempts of four `podman rm` of up
+   to 120 s, with podman's other calls between them; the model slot stays held meanwhile. Each
+   container gets one full round after the request, except a workspace held by operations still
+   running, which may get none (#96). A later round, begun after its container's own pause, does
+   not delay the answer: it may still run when a shutdown is answered, and the exit cuts it. That
+   exit is non-zero and names the session, and the next start's sweep removes what is left;
+   conmon's backstop also ends the workspace, but not the instance, which has none yet (#134). If
+   podman or the disk is stuck for both containers, only conmon's backstop ends the workspace.
+   The instance's side also ends an instance the supervisor was not handed (§3.5). Step 1 shut
+   the door: a later launch for the session is refused `no-session`. A round, after the
+   supervisor's own handle if it has one, waits at most 30 s for the work on the instance, which
+   removes its containers and writes its last entry itself; a round that ends before it does
+   counts as failed, and the next one starts when the work ends, at the latest after its pause.
+   Only when the work has ended with the slot still held (its cleanup gave up) does the stop
+   remove `sp-probe-infer-<id>` and `sp-infer-<id>` by name: ids are never reused and the door is
+   shut, so no other container has those names. It then writes `sandbox.cleaned`, frees the slot
+   and the model, and the id is no longer reported unconfirmed.
+8. Once both succeeded (each container confirmed gone, the tunnels closed, the session
+   released), `Launcher::confirm` checks that nothing of an instance is left, removes the
+   session's socket directory and gives the `Confirmed` token (in rounds as above, with the same
+   pauses): `session.closed {reason}`, actor
    `sallyd`, the session's last entry (#94), then the session's secrets leave the
    logs' redactors (`Launcher::close`, which takes the token). Only then does the session
    leave the live set and are the stops answered, so a shutdown asking meanwhile waits for its
@@ -1323,10 +1384,10 @@ So after `session.stop` nothing agent-originated of the session is written: no `
 `session.stop` either. Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
 does), the watchdog's (`session.resource_limit`, `session.kill_failed`) and egress closes (#95,
 `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
-session follows it (RT-AUD-03), except entries of the egress and watchdog writers still
-outstanding at teardown (TODO(#156)): (i) an append whose task was aborted while it
-waited for or ran its blocking write (`EgressHandle::shutdown` aborts after its grace without
-awaiting; the handle's and the watchdog's drop do the same); (ii) an `egress.response` started
+session follows it (RT-AUD-03), except entries of the egress and watchdog writers and of an
+instance's observer still outstanding at teardown (TODO(#156)): (i) an append whose task was
+aborted while it waited for or ran its blocking write (`EgressHandle::shutdown` aborts after its
+grace without awaiting; the handle's, the watchdog's and the observer's drop do the same); (ii) an `egress.response` started
 from a body's drop on a detached blocking task, when the abort drops the body or the client
 abandons it within the grace (#72). Such an entry holds the sandbox's own request text (host,
 target), redacted with the session's own forms whenever it lands (the session's egress sink
@@ -1336,16 +1397,18 @@ hold no sandbox text. A panic reported after the seal is an oplog line only.
 A session with no `session.closed` is one whose teardown did not complete, or whose
 `session.closed` append was refused; the oplog names the latter (an error line naming only the
 session and the event), and the stop still answers stopped, since the session is already
-removed and released. A stop-failed session has none until a later stop succeeds, nor
+removed and released. A closing session has none until its stop succeeds, nor
 does a shutdown that cannot confirm its container gone. A stop that failed only after the
 container was removed (the `sandbox.stop` append, the scratch removal) also has none until a
-retry succeeds; it is reported as not confirmed gone (TODO(#157)).
+retry succeeds. After the round that confirms the container gone, whichever it is, neither the
+listing nor a stop's answer names it; the oplog's lines and the error of a shutdown still say "not
+confirmed gone" (TODO(#157)).
 
 A file operation already inside its blocking call is never cut. What it can still do is bounded
 in data, not in time: a write writes its own content (at most one agent frame, 256 KiB) and never
 copies an existing file (§4.3); a delete removes one name; how long the call takes is the file
 system's. One still running after the drain leaves `in_flight > 0`: the stop answers failed and
-the session stays stop-failed until it returns; then the supervisor removes the container by
+the session stays closing until it returns; then the supervisor removes the container by
 itself. Its `tool.result` is refused by the seal (an oplog line names it), so `in_flight: n`
 counts the `tool.run` entries that have no result. Residual risk: a hung or slow file system
 under a mount, or the release of a very large file's blocks, keeps an idle container (listener
@@ -1354,7 +1417,8 @@ down meanwhile, the container outlives it with no watchdog until the next start'
 (TODO(#96)). Either way conmon's backstop ends it `runtime.timeout` + 300 s after its
 `podman init` (#92): a bound from `init`, not from the stop. A container that cannot be
 confirmed gone, whether its session started or not, also leaves the session listed as
-stop-failed. It keeps its claims and its disk watchdog until a later stop succeeds. A stop that
+closing. A workspace keeps its claims and its disk watchdog until a later stop succeeds; an
+instance keeps the model slot. A stop that
 cannot confirm its container gone writes one `sandbox.stop_failed` (writers: the supervisor, a
 discard, and both loops that stop a container nobody holds: a launch nobody received, a dropped
 handle), and only while the strict existence probe answers present or unknown, never absent;
@@ -1374,13 +1438,17 @@ given. At shutdown, which stops every session at once, a container not confirmed
 `sallyd` exit non-zero; the shutdown error (from
 `Launcher::unconfirmed_containers`) names the sessions, the failed launches and the launches
 nobody holds whose containers are not confirmed gone. A launch that failed was never registered
-as a session (a harness launch's session was, but not the harness), so nothing lists it
-stop-failed and no disk watchdog watches its container. Its cleanup is
+as a session (a harness's or an instance's session was), so nothing lists it but, once an
+instance's session stops, that session's `waiting_for`; no disk watchdog watches its container.
+Its cleanup is
 retried in its own task, backed off and capped (ten tries): the launch's claims are released when
-the cleanup finishes. After `sandbox.cleanup_abandoned` a workspace launch's claims are held until
-`sallyd` exits, so no periodic sweep takes its container; a harness launch's claim goes when its
-session stops, and the periodic sweep then takes its container. Shutdown does not wait for such
-a cleanup; while one has not confirmed its container gone (retrying or abandoned), `sallyd`
+the cleanup finishes. After `sandbox.cleanup_abandoned` a workspace launch's claims are held
+until `sallyd` exits, and an inference launch's model slot until its session's stop has removed
+the container (step 7), so no periodic sweep takes either; with the slot held, every inference
+launch is refused `model-busy` until then. A
+harness launch's claim goes when its session stops, and the periodic sweep then takes its
+container, even while the session's instance still holds the slot: a stopped session's id is
+kept for its instance alone. Shutdown does not wait for such a cleanup; while one has not confirmed its container gone (retrying or abandoned), `sallyd`
 exits non-zero naming it. Directories its cleanup could not remove stay: the next start's
 stale-state step removes a workspace launch's socket directory; the rest are recorded and not
 swept, and the command that will discard kept stages removes them (THREAT_MODEL.md §6;

@@ -90,7 +90,7 @@ async fn start(x: &Lx, role: Role) -> Boxed {
             let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
             let model = common::model::handed(&x.f.root.join("data"), "roles");
             let spec = InferenceSpec {
-                instance: SessionId::parse(&format!("{}-{tag}", x.scope)).unwrap(),
+                session: SessionId::parse(&format!("{}-{tag}", x.scope)).unwrap(),
                 model: model.bind(),
                 image: test_image(),
                 gpu: false,

@@ -31,7 +31,7 @@
 //! the directories this launch created, and keeps the session's overlap claims while a container
 //! might still exist.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,7 +49,7 @@ use super::budget::session_cost;
 use super::dirs::{SessionDirs, staged_indices};
 use super::disk::DiskFloor;
 use super::oci::intent::Built;
-use super::overlap::{Sessions, claims};
+use super::overlap::{InstanceWork, Sessions, claims};
 use super::podman::Podman;
 use super::scan::{LaunchScan, ScanLimits, scan_mounts};
 use super::storage::StorageCheck;
@@ -83,7 +83,7 @@ pub use parts::{
 #[cfg(test)]
 pub(crate) use parts::{Directories, Made, abandoned_entry, refusal, stop_failed_entry};
 use parts::{Ended, EndedSlot, OnDrop, Owner, on_drop};
-pub(crate) use parts::{logs_a_failed_round, logs_failed_stop_attempt};
+pub(crate) use parts::{instance_containers, logs_a_failed_round, logs_failed_stop_attempt};
 pub use start::RoleRunning;
 use start::{Extra, Launched, Prepared, Recheck, Request};
 pub use teardown::Sweep;
@@ -318,13 +318,36 @@ impl Running {
     pub fn paths(&self) -> &SessionPaths {
         &self.paths
     }
+
+    /// The session's audit level.
+    pub(crate) fn level(&self) -> AuditLevel {
+        self.level
+    }
 }
 
 /// Proof that a workspace's stop succeeded: its container confirmed gone, its tunnels closed,
-/// its scratch removed and its claims released. Only [`Launcher::stop`] makes one, on its Ok
-/// path, and only [`Launcher::close`] takes it, so a received session's `session.closed` and
-/// the release of its forms follow a confirmed stop by construction (#94). No
-/// `Clone` and no public constructor.
+/// its overlays and profiles removed and its claims released. Only [`Launcher::stop`] makes one,
+/// on its Ok path. Its session may still have an instance: [`Launcher::confirm`] says when it has
+/// ended.
+#[derive(Debug)]
+#[must_use = "the session's socket directory is still there, and `Launcher::confirm` needs it"]
+pub struct WorkspaceGone {
+    paths: SessionPaths,
+    level: AuditLevel,
+}
+
+impl WorkspaceGone {
+    /// The session's id.
+    pub(crate) fn id(&self) -> &str {
+        self.paths.id().as_str()
+    }
+}
+
+/// Proof that nothing of a session is left: its workspace confirmed gone ([`WorkspaceGone`]), no
+/// inference instance of it, no launch of one and no entry of one still to come, and its socket
+/// directory removed. Only [`Launcher::confirm`] makes one, and only [`Launcher::close`] takes
+/// it, so a received session's `session.closed` and the release of its forms follow a confirmed
+/// stop by construction (#94). No `Clone` and no public constructor.
 #[derive(Debug)]
 #[must_use = "dropping it skips the session's `session.closed` and the release of its forms"]
 pub struct Confirmed {
@@ -360,9 +383,6 @@ pub struct LauncherParts {
     pub ids: UserIds,
     /// `$XDG_RUNTIME_DIR`.
     pub xdg_runtime_dir: PathBuf,
-    /// Sallyport's data root, `~/.local/share/sallyport`: an inference instance's profiles go
-    /// under `infer/<id>` in it.
-    pub data_dir: PathBuf,
     /// The audit log's directory, `Paths::audit()`: its filesystem is watched by the free-space
     /// floor for every workspace launch (RT-AG-09).
     pub audit_dir: PathBuf,
@@ -405,7 +425,6 @@ pub struct Launcher {
     pub(super) storage: StorageCheck,
     ids: UserIds,
     xdg_runtime_dir: PathBuf,
-    data_dir: PathBuf,
     audit_dir: PathBuf,
     sessions: Arc<Sessions>,
     audit: Arc<dyn AuditSink>,
@@ -418,16 +437,17 @@ pub struct Launcher {
     crash: CrashReporter,
     cleanup: CleanupSchedule,
     spawner: Arc<dyn LaunchSpawner>,
-    /// By role and id (a workspace and a harness share their session's id), the containers
+    /// By role and id (every role's container has its session's id), the containers
     /// this launcher is removing and has not confirmed gone: a failed launch's probe or
     /// container (in before the first cleanup try, out once both are confirmed gone, never at
     /// the cleanup's cap), and a started container nobody holds (a dropped handle, a launch
     /// result nobody received: in before its stop, out once it is confirmed gone). Shutdown
     /// reads it ([`Self::unconfirmed_containers`]) and waits for none.
     unfinished: Mutex<BTreeSet<(&'static str, String)>>,
-    /// The model leases of failed inference launches whose cleanup gave up with a container
-    /// maybe left: kept for the daemon's life, so the library refuses to remove those models.
-    kept_leases: Mutex<Vec<ModelLease>>,
+    /// By session id, the model leases of failed inference launches whose cleanup gave up with a
+    /// container maybe left: kept until the session's stop has confirmed it gone
+    /// ([`Self::take_over_instance`]), so the library refuses to remove those models.
+    kept_leases: Mutex<BTreeMap<String, ModelLease>>,
     /// One stage walk at a time across all sessions, so a sandbox with a huge or deep tree
     /// cannot multiply `sallyd`'s open fds or blocking threads (6c-1 review M2/M3).
     pub(super) walks: Arc<tokio::sync::Semaphore>,
@@ -454,12 +474,15 @@ struct Progress {
     probe: Option<String>,
     container: Option<String>,
     /// The launch's claim was freed: a cleanup run again from its start (handed off by the
-    /// launch guard) never frees it a second time, which for a harness could free a newer
-    /// harness's claim of the same session.
+    /// launch guard) never frees it a second time, which for a harness or an instance could
+    /// free a newer one's claim of the same session.
     unclaimed: bool,
     /// An inference launch's model lease: held while this progress is, so through a failed
     /// launch's cleanup until it ends, and moved into the handle when the launch succeeds.
     lease: Option<ModelLease>,
+    /// An inference launch's work, counted while this progress is held: a failed launch's
+    /// cleanup is work until its last entry is written.
+    work: Option<InstanceWork>,
 }
 
 impl Launcher {
@@ -472,7 +495,6 @@ impl Launcher {
             storage: p.storage,
             ids: p.ids,
             xdg_runtime_dir: p.xdg_runtime_dir,
-            data_dir: p.data_dir,
             audit_dir: p.audit_dir,
             sessions: p.sessions,
             audit: p.audit,
@@ -486,7 +508,7 @@ impl Launcher {
             cleanup: p.cleanup,
             spawner: p.spawner,
             unfinished: Mutex::new(BTreeSet::new()),
-            kept_leases: Mutex::new(Vec::new()),
+            kept_leases: Mutex::new(BTreeMap::new()),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
@@ -510,11 +532,17 @@ impl Launcher {
         lock(&self.unfinished).insert((role.as_str(), id.to_owned()));
     }
 
-    /// Keeps a model lease for the daemon's life: its launch's container may be left.
-    fn keep_lease(&self, lease: Option<ModelLease>) {
+    /// Keeps the model lease of session `id`'s abandoned instance: its container may be left. One
+    /// for each id: the session's claim stays, so no second instance of it is launched.
+    fn keep_lease(&self, id: &str, lease: Option<ModelLease>) {
         if let Some(l) = lease {
-            lock(&self.kept_leases).push(l);
+            lock(&self.kept_leases).insert(id.to_owned(), l);
         }
+    }
+
+    /// Drops the lease [`Self::keep_lease`] kept for `id`.
+    fn drop_kept_lease(&self, id: &str) {
+        lock(&self.kept_leases).remove(id);
     }
 
     /// `role`'s container of `id` (and a failed launch's probe) is confirmed gone.
@@ -633,7 +661,7 @@ impl Launcher {
         self.oplog.error(
             "sandbox",
             "instance end waiter failed",
-            &[("instance", id), ("detail", detail)],
+            &[("session", id), ("detail", detail)],
         );
     }
 
@@ -697,7 +725,7 @@ impl Launcher {
         let crash = req.crash.clone();
         self.spawn_launch(move |slot| async move {
             let req = Request::Workspace(req);
-            let result = match this.launch_role(&req, &slot).await {
+            let result = match this.launch_role(&req, &slot, None).await {
                 Ok(Launched::Workspace(w)) => {
                     let (mut r, watch) = *w;
                     let target = Target {
@@ -717,7 +745,7 @@ impl Launcher {
                 }
                 Ok(Launched::Role(r)) => {
                     this.stop_role_unreceived(r).await;
-                    Err(this.wrong_handle(&req, &slot).await)
+                    Err(this.wrong_handle(&req, &slot, None).await)
                 }
                 Err(e) => Err(e),
             };
@@ -808,7 +836,7 @@ impl Launcher {
             .sum();
         let sid = req.paths.id();
         let prepared = Prepared {
-            subject: Subject::Session(sid.clone()),
+            subject: Subject(sid.clone()),
             level: req.manifest.manifest().audit.level,
             name: format!("sp-ws-{}", sid.as_str()),
             launch_args: vec![
@@ -822,7 +850,7 @@ impl Launcher {
         };
         let extra = Extra::Workspace {
             egress,
-            plan,
+            plan: Box::new(plan),
             paths: req.paths.clone(),
         };
         Ok((prepared, extra))

@@ -13,40 +13,25 @@ use serde_json::{Map, Value};
 
 use super::DETAIL_STYLE;
 use crate::daemon::crash;
+use crate::sandbox::check::container_prefix;
 use crate::sandbox::inside::Expect;
+use crate::sandbox::mount_probe::probe_prefix;
 use crate::sandbox::types::{ModelBind, Role, SessionId};
 
-/// Who a launch is for. A workspace or harness belongs to a session, whose id is the entry's
-/// session; an inference instance is not a session, so its id goes in the entry's args as
-/// `instance` (no entry schema change).
+/// The session a launch is for, whatever the role: a workspace, harness or inference instance
+/// has its session's id, and its entries name the session and the role.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Subject {
-    /// A session (workspace, harness).
-    Session(SessionId),
-    /// An inference instance. TODO(#135): an `InstanceId` newtype.
-    Instance(SessionId),
-}
+pub(crate) struct Subject(pub(crate) SessionId);
 
 impl Subject {
-    /// The session or instance id.
+    /// The session id.
     #[must_use]
     pub(crate) fn id(&self) -> &SessionId {
-        match self {
-            Self::Session(id) | Self::Instance(id) => id,
-        }
+        &self.0
     }
 
-    /// What the id names, as an oplog key: `session` or `instance`.
-    #[must_use]
-    pub(crate) fn kind(&self) -> &'static str {
-        match self {
-            Self::Session(_) => "session",
-            Self::Instance(_) => "instance",
-        }
-    }
-
-    /// A `sallyd` entry for `event` about this subject's `role` container: `args`, plus `role`
-    /// and, for an instance, `instance`.
+    /// A `sallyd` entry of this session for `event` about its `role` container: `args`, plus
+    /// `role`.
     #[must_use]
     pub(crate) fn entry(
         &self,
@@ -56,20 +41,25 @@ impl Subject {
     ) -> NewEntry {
         let mut m: Map<String, Value> = args.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
         m.insert("role".into(), role.as_str().into());
-        let e = NewEntry::new(Actor::Sallyd, event);
-        match self {
-            Self::Session(id) => e.session(id.as_str()).args(Value::Object(m)),
-            Self::Instance(id) => {
-                m.insert("instance".into(), id.as_str().into());
-                e.args(Value::Object(m))
-            }
-        }
+        NewEntry::new(Actor::Sallyd, event)
+            .session(self.0.as_str())
+            .args(Value::Object(m))
     }
 }
 
+/// The two containers a launch of session `id`'s inference instance makes, in the order they are
+/// removed: the mount-link probe, then the instance.
+#[must_use]
+pub(crate) fn instance_containers(id: &str) -> [String; 2] {
+    [
+        format!("{}{id}", probe_prefix(Role::Inference)),
+        format!("{}{id}", container_prefix(Role::Inference)),
+    ]
+}
+
 /// How many more tries a cleanup gets once its containers are confirmed gone, for its
-/// directories, a retry pause apart: a failed launch's and a stop nobody received
-/// (`stop_role_unreceived`).
+/// directories or a last entry, a retry pause apart: a failed launch's and a stop nobody
+/// received (`stop_role_unreceived`; `stop_unreceived`, then again for its socket directory).
 pub(crate) const STOP_RETRIES_AFTER_REMOVAL: u32 = 3;
 
 /// How many failed attempts of one stop are each an oplog line; after these, only each doubling
@@ -508,9 +498,9 @@ pub(crate) enum NextTry {
     Done(Directories),
     /// The last try ended with the probe or the container not confirmed gone: write
     /// `sandbox.cleanup_abandoned` and end, keeping the claim (a workspace's until `sallyd`
-    /// exits, a harness's until its session stops; an instance has none; RT-AG-08b). The next
-    /// start's orphan sweep removes the container and probe of every role, never a session's
-    /// directories ([`abandoned_line`]).
+    /// exits, a harness's until its session stops, an instance's model slot until its session's
+    /// stop has removed the container; RT-AG-08b). The next start's orphan sweep removes the
+    /// container and probe of every role, never a session's directories ([`abandoned_line`]).
     Abandoned,
 }
 
@@ -605,11 +595,11 @@ pub(crate) fn cleaned_entry(
 }
 
 /// The oplog line of a failed launch's abandoned cleanup. It promises the next start's orphan
-/// sweep for every role's container and probe (an inference instance's by its id, meant to be
-/// its session's, #134).
-/// An abandoned launch keeps every directory it made: no sweep removes a session's, so its line
-/// says so; an instance's one directory, its profiles, goes with the next start's stale-state
-/// step (`daemon/stale.rs`).
+/// sweep for every role's container and probe, and for an instance's its session's stop before
+/// that.
+/// An abandoned launch keeps every directory it made: no sweep removes a session's, so the line
+/// says so (a harness or inference launch makes none). Matched on the role so that a new one is
+/// decided here.
 #[must_use]
 pub(crate) const fn abandoned_line(role: Role) -> &'static str {
     match role {
@@ -618,15 +608,15 @@ pub(crate) const fn abandoned_line(role: Role) -> &'static str {
              and probe, not its directories"
         }
         Role::Inference => {
-            "a failed launch's cleanup abandoned; the next start's sweep removes its container \
-             and probe, and its stale-state step its profiles directory"
+            "a failed launch's cleanup abandoned; its session's stop, or else the next start's \
+             sweep removes its container and probe, not its directories"
         }
     }
 }
 
 /// The oplog line of a container handle dropped with no stop to come while the container may
 /// still exist: it leaves the container to the next start's orphan sweep, which covers every
-/// role's (an inference instance's by its id, meant to be its session's, #134).
+/// role's.
 #[must_use]
 pub(crate) const fn left_line(role: Role) -> &'static str {
     match role {
@@ -793,49 +783,32 @@ mod tests {
         (std::fs::canonicalize(&*guard).unwrap(), guard)
     }
 
-    /// A session's entry names the session and the role; an instance's names no session and
-    /// carries the instance in its args.
+    /// An entry names the session and the role, for every role.
     #[test]
-    fn a_session_entry_names_the_session_and_an_instance_entry_its_args() {
-        let s = Subject::Session(sid("s-1"));
+    fn an_entry_names_the_session_and_the_role() {
+        let s = Subject(sid("s-1"));
         assert_eq!(s.id().as_str(), "s-1");
-        assert_eq!(s.kind(), "session");
-        assert_eq!(Subject::Instance(sid("i-0")).kind(), "instance");
-        let e = s.entry("sandbox.stop", Role::Harness, [("x", Value::from(1))]);
-        assert_eq!(e.event(), "sandbox.stop");
-        assert_eq!(
-            e.arguments(),
-            &serde_json::json!({"role": "harness", "x": 1})
-        );
-        let line = format!("{e:?}");
-        assert!(line.contains("\"s-1\""), "{line}");
-        let i = Subject::Instance(sid("i-1"));
-        assert_eq!(i.id().as_str(), "i-1");
-        let e = i.entry("sandbox.refuse", Role::Inference, []);
-        assert_eq!(
-            e.arguments(),
-            &serde_json::json!({"role": "inference", "instance": "i-1"})
-        );
-        let line = format!("{e:?}");
-        assert!(line.contains("session: None"), "{line}");
+        for role in ROLES {
+            let e = s.entry("sandbox.stop", role, [("x", Value::from(1))]);
+            assert_eq!(e.event(), "sandbox.stop");
+            assert_eq!(
+                e.arguments(),
+                &serde_json::json!({"role": role.as_str(), "x": 1})
+            );
+            let line = format!("{e:?}");
+            assert!(line.contains("session: Some(\"s-1\")"), "{line}");
+        }
     }
 
-    /// The role and instance keys are the launcher's: a caller's same-named arg is replaced.
+    /// The role key is the launcher's: a caller's same-named arg is replaced.
     #[test]
-    fn the_role_and_instance_keys_cannot_be_forged_by_args() {
-        let i = Subject::Instance(sid("i-2"));
-        let e = i.entry(
+    fn the_role_key_cannot_be_forged_by_args() {
+        let e = Subject(sid("s-2")).entry(
             "sandbox.stop",
             Role::Inference,
-            [
-                ("role", Value::from("workspace")),
-                ("instance", Value::from("x")),
-            ],
+            [("role", Value::from("workspace"))],
         );
-        assert_eq!(
-            e.arguments(),
-            &serde_json::json!({"role": "inference", "instance": "i-2"})
-        );
+        assert_eq!(e.arguments(), &serde_json::json!({"role": "inference"}));
     }
 
     /// While a container may exist, a failed launch's cleanup tries again after each pause of
@@ -993,11 +966,10 @@ mod tests {
     }
 
     /// `sandbox.cleanup_abandoned` is denied, names only what may still exist, the tries and
-    /// the directories, and carries the last error as its detail; an instance's names the
-    /// instance.
+    /// the directories, and carries the last error as its detail.
     #[test]
     fn the_abandoned_entry_is_denied_and_names_what_is_left() {
-        let s = Subject::Session(sid("s-4"));
+        let s = Subject(sid("s-4"));
         let left = Made {
             probe: None,
             container: Some("sp-ws-s-4".into()),
@@ -1024,7 +996,7 @@ mod tests {
             })
         );
         assert!(format!("{e:?}").contains("\"s-4\""));
-        let i = Subject::Instance(sid("i-4"));
+        let i = Subject(sid("i-4"));
         let left = Made {
             probe: Some("sp-probe-infer-i-4".into()),
             container: None,
@@ -1041,7 +1013,6 @@ mod tests {
             e.resolved(&sally_core::audit::Redactor::default()),
             serde_json::json!({
                 "role": "inference",
-                "instance": "i-4",
                 "container": null,
                 "probe": "sp-probe-infer-i-4",
                 "attempts": 10,
@@ -1066,29 +1037,27 @@ mod tests {
         }
         [container_prefix(role), probe_prefix(role)]
             .iter()
-            .all(|p| ORPHAN_PREFIXES.contains(p))
+            .all(|p| ORPHAN_PREFIXES.contains(&(*p, role)))
     }
 
     /// The abandon line promises the next start's sweep only for a role whose container and
     /// probe names the sweep covers (every role's, now); every role's line says the cleanup was
-    /// abandoned. A session's directories are named without a promise (an abandoned launch
-    /// keeps them, and no sweep removes them); an instance's profiles directory goes with the
-    /// next start's stale-state step.
+    /// abandoned. The directories are named without a promise (an abandoned launch keeps them,
+    /// and no sweep removes them). Only an instance's line names its session's stop, which
+    /// removes no other role's leftovers.
     #[test]
     fn the_abandon_line_promises_a_sweep_only_for_a_role_the_sweep_covers() {
         for role in ROLES {
             let line = abandoned_line(role);
             let promised = line.contains("the next start's sweep removes");
             assert_eq!(promised, swept(role), "{role:?}: {line}");
+            let stop = line.contains("its session's stop, or else");
+            assert_eq!(stop, role == Role::Inference, "{role:?}: {line}");
             assert!(
                 line.starts_with("a failed launch's cleanup abandoned; "),
                 "{role:?}: {line}"
             );
-            let directories = match role {
-                Role::Workspace | Role::Harness => "not its directories",
-                Role::Inference => "its stale-state step its profiles directory",
-            };
-            assert!(line.contains(directories), "{role:?}: {line}");
+            assert!(line.contains("not its directories"), "{role:?}: {line}");
         }
     }
 
@@ -1152,6 +1121,14 @@ mod tests {
             .count();
         assert_eq!(logged, 10 + 13, "1..=10, then 20 .. 81920");
         assert_eq!(STOP_ATTEMPTS_LOGGED, 10);
+    }
+
+    #[test]
+    fn an_instances_containers_are_its_probe_then_itself() {
+        assert_eq!(
+            instance_containers("s-1"),
+            ["sp-probe-infer-s-1", "sp-infer-s-1"]
+        );
     }
 
     /// A round of failed attempts is logged when any of its attempts is: its round line goes
@@ -1342,7 +1319,7 @@ mod tests {
         let head = "m".repeat(crash::MAX_PAYLOAD - 10);
         let message = format!("{head}{form}{}", "t".repeat(3000));
         let lost = super::super::LaunchError::Lost(sid("s-6"));
-        let subject = Subject::Session(sid("s-6"));
+        let subject = Subject(sid("s-6"));
         let entry = refusal(
             &subject,
             Role::Workspace,
@@ -1475,11 +1452,11 @@ mod tests {
     }
 
     /// `sandbox.stop_failed` is denied and names the role, the container, the tries and the
-    /// last error; an instance's names the instance.
+    /// last error.
     #[test]
     fn the_stop_failed_entry_is_denied_and_names_the_container() {
         let e = stop_failed_entry(
-            &Subject::Session(sid("s-5")),
+            &Subject(sid("s-5")),
             Role::Workspace,
             "sp-ws-s-5",
             3,
@@ -1498,7 +1475,7 @@ mod tests {
         );
         assert!(format!("{e:?}").contains("\"s-5\""));
         let e = stop_failed_entry(
-            &Subject::Instance(sid("i-5")),
+            &Subject(sid("i-5")),
             Role::Inference,
             "sp-infer-i-5",
             1,
@@ -1508,7 +1485,6 @@ mod tests {
             e.resolved(&sally_core::audit::Redactor::default()),
             serde_json::json!({
                 "role": "inference",
-                "instance": "i-5",
                 "container": "sp-infer-i-5",
                 "attempts": 1,
                 "detail": "x",
@@ -1517,10 +1493,10 @@ mod tests {
     }
 
     /// `sandbox.cleaned` names the role and what the cleanup handled, with no decision
-    /// and no podman text; an instance's carries the instance.
+    /// and no podman text.
     #[test]
     fn the_cleaned_entry_names_what_was_cleaned_and_carries_no_decision() {
-        let s = Subject::Session(sid("s-3"));
+        let s = Subject(sid("s-3"));
         let made = Made {
             probe: None,
             container: Some("sp-ws-s-3".into()),
@@ -1539,7 +1515,7 @@ mod tests {
             })
         );
         assert!(format!("{e:?}").contains("\"s-3\""));
-        let i = Subject::Instance(sid("i-3"));
+        let i = Subject(sid("i-3"));
         let made = Made {
             probe: Some("sp-probe-infer-i-3".into()),
             container: None,
@@ -1549,7 +1525,6 @@ mod tests {
             e.resolved(&sally_core::audit::Redactor::default()),
             serde_json::json!({
                 "role": "inference",
-                "instance": "i-3",
                 "container": null,
                 "probe": "sp-probe-infer-i-3",
                 "attempts": 7,

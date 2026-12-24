@@ -384,11 +384,11 @@ fn an_unaudited_session_start_binds_nothing_and_stops_the_workspace() {
 }
 
 /// Rust review HIGH: the workspace of a failed start that cannot be confirmed gone is not left to
-/// an untracked retry loop. It stays listed as stop-failed (with no desk: its session never
+/// an untracked retry loop. It stays listed as closing (with no desk: its session never
 /// started); a stop request retries it, and shutdown counts it while it still fails and clears
 /// it once it stops. Its `session.closed` (`start-failed`) is written only then (#94).
-/// Here the stop fails after removal (the `sandbox.stop` append), which is reported as not
-/// confirmed gone (TODO(#157)); `tests/closed.rs` covers a container that really stays.
+/// Here the stop fails after removal (the `sandbox.stop` append), so it waits for no container;
+/// `tests/closed.rs` covers one that really stays.
 #[test]
 fn a_failed_starts_workspace_not_confirmed_gone_stays_listed_and_is_retried() {
     rt().block_on(async {
@@ -400,7 +400,9 @@ fn a_failed_starts_workspace_not_confirmed_gone_stays_listed_and_is_retried() {
         assert!(matches!(e, StartError::Audit { .. }), "{e}");
         let listed = r.reg.list();
         assert_eq!(listed.len(), 1, "{listed:?}");
-        assert_eq!(listed[0].state, SessionState::StopFailed);
+        assert_eq!(listed[0].state, SessionState::Closing);
+        // The container went; only its entry was refused.
+        assert_eq!(listed[0].waiting_for, Vec::<String>::new());
         let id = listed[0].id.clone();
         assert!(r.reg.desk(&id).is_none() && r.reg.reporter(&id).is_none());
         assert!(matches!(
@@ -408,7 +410,7 @@ fn a_failed_starts_workspace_not_confirmed_gone_stays_listed_and_is_retried() {
             Some(StopOutcome::Failed(_))
         ));
         assert_eq!(r.reg.shutdown().await, std::slice::from_ref(&id));
-        // Stop-failed: no `session.closed` yet, at the request or at shutdown (#94).
+        // Still closing: no `session.closed` yet, at the request or at shutdown (#94).
         assert!(
             !session_events(&r.x)
                 .iter()

@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use sallyd::sandbox::{
-    Expect, LaunchError, Running, ScanLimits, Sweep, check_in_container, scan_mounts,
+    CleanupSchedule, Expect, LaunchError, Running, ScanLimits, Sweep, check_in_container,
+    scan_mounts,
 };
 
 mod common;
@@ -920,30 +921,13 @@ fn a_ps_listing_over_the_output_cap_is_refused_not_cut() {
     });
 }
 
-/// `podman create` of a session-named container out of band, with `label` if given.
-fn create_out_of_band(name: &str, label: Option<&str>) {
-    let image = test_image();
-    let mut args = vec!["create", "--pull=never", "--network=none", "--name", name];
-    let label = label.map(|id| format!("sallyport.installation={id}"));
-    if let Some(l) = &label {
-        args.extend(["--label", l.as_str()]);
-    }
-    args.push(image.as_str());
-    let made = podman(&args);
-    assert!(
-        made.status.success(),
-        "{}",
-        String::from_utf8_lossy(&made.stderr)
-    );
-}
-
 /// RT-AG-08b (from a security review): a session container of this
 /// installation that appears after the startup sweep (a `podman create` a killed `sallyd` left
 /// running) is removed by the periodic sweep within one period, audited first, while a live
 /// session's container survives the same sweeps. Without the sweep it would hold mounts the
 /// overlap rule does not know. A foreign container with a session name survives every sweep:
 /// one with no label (another daemon's, a test run's) and one with another installation's id.
-/// Controls: the sweep loop and `is_live` (the late orphan, the live session); the label match
+/// Controls: the sweep loop and `Sessions::owns` (the late orphan, the live session); the label match
 /// (the two foreign containers), both layers together: podman's `--filter label=` and the
 /// comparison in `sandbox::orphans`. Removing one layer alone leaves the other refusing them,
 /// so each is pinned by its own unit test in `sandbox::orphans` (the listing asks podman for
@@ -1052,7 +1036,7 @@ fn is_full_id(id: &str) -> bool {
 /// inference instance under the session's id) and a labelled `sp-infer-<scope>-x` made out of
 /// band. Over the periodic sweeps the session's instance runs on with no orphan entry, and the
 /// other is removed after its entry (`sweep: periodic`, by its full ID). Controls, in the same
-/// sweeps: the live instance (`is_live`) and an unlabelled `sp-infer-` container (the label
+/// sweeps: the live instance (`Sessions::owns`) and an unlabelled `sp-infer-` container (the label
 /// match) are never taken.
 #[test]
 fn rt_ag_08b_a_late_instance_orphan_is_swept_while_a_live_model_sessions_instance_runs() {
@@ -1478,6 +1462,72 @@ fn rt_ag_08b_a_stop_ends_the_operations_before_the_folder_is_released() {
         let _done = stop.await.unwrap().expect("the stop is confirmed");
         let again = x.launch(&v, "ops-stopped-again").await.unwrap();
         x.stop(again).await;
+    });
+}
+
+/// A stop waits for the work that holds the session's exec gate before it removes the container,
+/// without a bound, and the log says so once, as a warning. The line ends nothing: a while after
+/// it the container is still there and the stop still waits. Control: a stop that finds the gate
+/// free writes no such line.
+#[test]
+fn a_stop_that_waits_at_the_exec_gate_says_so() {
+    const LINE: &str = "a session's removal waits for a file operation or a disk measurement";
+    rt().block_on(async {
+        let x = Lx::new();
+        let v = x.f.load("");
+        let free = x.launch(&v, "gate-free").await.unwrap();
+        x.stop(free).await;
+        assert!(!x.oplog_text().contains(LINE), "control: a free gate");
+
+        let r = x.launch(&v, "gate-held").await.unwrap();
+        let name = r.name().to_owned();
+        let gate = r.exec_gate();
+        let held = gate.lock().await;
+        let launcher = x.launcher.clone();
+        let stop = tokio::spawn(async move { launcher.stop(r).await });
+        until("the log says what is waited for", STOP_BOUND, || {
+            x.oplog_text().contains(LINE)
+        })
+        .await;
+        // Longer than a removal takes: one begun after the line would show.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(exists(&name), "removed under the work that holds the gate");
+        assert!(!stop.is_finished());
+        drop(held);
+        let _done = stop.await.unwrap().expect("the stop is confirmed");
+        assert!(!exists(&name));
+        let log = x.oplog_text();
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(LINE)).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains(" warn sandbox "), "{lines:?}");
+    });
+}
+
+/// The stop of a workspace nobody holds leaves no socket directory, also when it gives up on its
+/// `sandbox.stop`: the last things it does are to end the id's place among the unconfirmed ones
+/// and to remove that directory.
+#[test]
+fn a_dropped_workspaces_socket_directory_goes_whichever_way_its_stop_ends() {
+    rt().block_on(async {
+        let short = CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+        let x = Lx::with_podman_and_cleanup(std::path::Path::to_owned, short);
+        for (tag, refused) in [("sock-ok", &[][..]), ("sock-refused", &["sandbox.stop"])] {
+            let sockets = x.paths(tag).socket_root().to_owned();
+            let r = x.launch(&x.f.load(""), tag).await.unwrap();
+            assert!(sockets.exists(), "control: {tag} has one");
+            x.events.fail(refused);
+            let before = x.events.list().len();
+            drop(r);
+            until("the socket directory's removal", STOP_BOUND, || {
+                !sockets.exists()
+            })
+            .await;
+            assert_eq!(x.launcher.unconfirmed_containers(), Vec::<String>::new());
+            let stops = x.events.list().split_off(before);
+            let written = stops.iter().filter(|e| *e == "sandbox.stop").count();
+            assert_eq!(written, usize::from(refused.is_empty()), "{tag}: {stops:?}");
+            x.events.fail(&[]);
+        }
     });
 }
 
