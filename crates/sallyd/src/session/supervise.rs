@@ -154,7 +154,7 @@ impl Why {
         exit: &Exit,
         instance: &mut Option<RoleRunning>,
     ) -> Self {
-        // One clock for the whole wait: an attach does not start it again.
+        // One clock for the whole wait: an attach does not start it again (RT-AG-09).
         let timeout = tokio::time::sleep(timeout);
         tokio::pin!(timeout);
         loop {
