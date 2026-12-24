@@ -48,7 +48,7 @@ impl Mismatch {
         Self::escaped(field.as_ref(), why.as_ref())
     }
 
-    /// [`new`](Self::new), out of a `fn new` so the escaping is mutation-tested (CLAUDE.md).
+    /// [`new`](Self::new), out of a `fn new` so the escaping is mutation-tested (CONTRIBUTING.md).
     fn escaped(field: &str, why: &str) -> Self {
         Self {
             field: escape_capped(field.as_bytes(), PART_CAP),

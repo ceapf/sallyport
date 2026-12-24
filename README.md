@@ -67,7 +67,7 @@ order:
 3. An agent harness in its own container, with review of staged changes before they reach your
    files.
 
-The full plan is in [`docs/MILESTONES.md`](docs/MILESTONES.md).
+Each milestone's goal and state are in [`docs/MILESTONES.md`](docs/MILESTONES.md).
 
 ## Platform
 
@@ -80,7 +80,8 @@ with the Container Toolkit (CDI) for GPU inference. `scripts/doctor.sh` checks a
 make lint test
 ```
 
-The Rust toolchain is pinned in `rust-toolchain.toml`.
+The Rust toolchain is pinned in `rust-toolchain.toml`. The rules every change follows are in
+[`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Security
 

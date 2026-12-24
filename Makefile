@@ -1,4 +1,4 @@
-# Sallyport developer entry points. `make lint test` is the per-task gate (CLAUDE.md).
+# Sallyport developer entry points. `make lint test` is the per-task gate (CONTRIBUTING.md).
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
@@ -74,8 +74,8 @@ nextest:
 	$(TEST_RUN) $(CARGO) nextest run --workspace --no-fail-fast
 	$(CARGO) test -q --workspace --doc
 
-# Line-coverage gates (CLAUDE.md): sally-core >= 90%; sallyd egress >= 85% over the whole module
-# directory, lib tests only (Task 8). rpc and llm are gated at the same
+# Line-coverage gates (CONTRIBUTING.md): sally-core >= 90%; sallyd egress >= 85% over the whole
+# module directory, lib tests only (Task 8). rpc and llm are gated at the same
 # floor (Task 7), approvals (Task 10) and tools
 # (Task 11; tools/exec.rs is container-only and counts as uncovered here).
 COV_MIN_CORE ?= 90
@@ -142,8 +142,8 @@ mutants:
 	  $(if $(MUTANTS_OUT),--output $(MUTANTS_OUT)) $(foreach f,$(MUTANTS_FILES),--file '$(f)'); \
 	  bash scripts/mutants-gate.sh $$? $(if $(MUTANTS_OUT),$(MUTANTS_OUT)/mutants.out,mutants.out)
 
-# The wider scope (CLAUDE.md "Mutation scope"): every other file whose security decisions can be
-# tested without starting a container, zero survivors too. Per mutant only container-free tests
+# The wider scope (CONTRIBUTING.md "Mutation scope"): every other file whose security decisions can
+# be tested without starting a container, zero survivors too. Per mutant only container-free tests
 # run: the crate's unit tests plus the integration binaries that start no container (sally-core's
 # all start none). Launch, teardown and the watchdog tasks stay with the rt_ tests. egress/net.rs is
 # in: its unit tests are hermetic (fakes, a loopback dialer, `localhost` from
@@ -277,14 +277,15 @@ shim-check: shim
 	if [ "$$n" != 1 ]; then echo "shim-check: sally-shim has dependencies besides std"; exit 1; fi; \
 	echo "shim-check: ok (static, std only)"
 
-# Redacted by default: doctor output goes into reports and issues (CLAUDE.md, public repository rules).
+# Redacted by default: doctor output goes into reports and issues (CONTRIBUTING.md, public
+# repository rules).
 doctor:
 	bash scripts/doctor.sh --redact
 
 # Red-team rows implemented so far: every test named `rt_<row>_…` in the workspace (Task 6c);
 # Task 13 adds the harness and the remaining M1 rows. No GPU needed. RT-AG-09 needs cgroup v2:
-# without it the run fails, never skips (CLAUDE.md). An empty selection fails too, and so does a
-# selection whose only ignored rt_ test is not the WSL one or that does not run exactly
+# without it the run fails, never skips (CONTRIBUTING.md). An empty selection fails too, and so does
+# a selection whose only ignored rt_ test is not the WSL one or that does not run exactly
 # REDTEAM_COUNT rt_ tests (scripts/redteam-guard.sh). The filter also takes every test of a module
 # named rt_ (approvals::rt_tests). A PR that adds rt_ tests raises the count by the number it adds;
 # the count goes down only in a PR that removes a test, named in its description. On a rebase

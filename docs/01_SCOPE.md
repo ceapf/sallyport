@@ -1,6 +1,6 @@
 # 01 — v1 scope
 
-Scope: sized for ~6–8 weeks of focused work, with Claude Code doing most typing. The cut line is:
+The cut line is:
 **v1 proves the security architecture end-to-end with one engine, one format, one harness, and
 a UI good enough that a non-expert can pull a GGUF and chat or run a coding agent safely.**
 Everything that does not serve that sentence is v2+.

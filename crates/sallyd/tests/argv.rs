@@ -1,7 +1,7 @@
 //! Tasks 6a/6b: the pure `podman create` argv builder for every role (AMENDMENTS-01 §2, §6.1,
 //! §6.2) and every mount mode, including `staged` and the `.git` overlay (AMENDMENTS-02 B2), plus
-//! the forbidden-flag checker the red-team harness relies on (CLAUDE.md hard rules). Git scans
-//! come from the real launch scanner over fixture trees: only it can construct one (#10).
+//! the forbidden-flag checker the red-team harness relies on (CONTRIBUTING.md hard rules). Git
+//! scans come from the real launch scanner over fixture trees: only it can construct one (#10).
 //!
 //! Over the 800-line guideline on purpose: one allow and one deny case per checker predicate,
 //! kept next to each other so a reviewer sees every rule of `check_argv` in one file.

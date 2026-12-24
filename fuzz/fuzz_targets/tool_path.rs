@@ -1,5 +1,6 @@
 //! Fuzz target: arbitrary text → the file tools' guest-path parser and the `.git` check
-//! (SI-8; maintainer's Task 11 decision 8; CLAUDE.md: every parser of untrusted bytes has one).
+//! (SI-8; maintainer's Task 11 decision 8; CONTRIBUTING.md: every parser of untrusted bytes has
+//! one).
 //!
 //! Invariants: never panics; a located path names a mount that exists, and its relative path is
 //! canonical (no empty, `.` or `..` segment, no leading or trailing `/`), within the length bound

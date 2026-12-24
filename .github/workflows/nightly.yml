@@ -65,9 +65,9 @@ jobs:
           name: mutants-out-${{ strategy.job-index }}
           path: mutants.out/
           if-no-files-found: ignore
-  # The wider scope (CLAUDE.md "Mutation scope"), zero survivors too. Only container-free tests
-  # run per mutant, so no podman is needed. Each mutant rebuilds the crate and reruns its whole
-  # test set. Sized as the deny paths are (above), from run 45048224610: core 1619 mutants, 204
+  # The wider scope (CONTRIBUTING.md "Mutation scope"), zero survivors too. Only container-free
+  # tests run per mutant, so no podman is needed. Each mutant rebuilds the crate and reruns its
+  # whole test set. Sized as the deny paths are (above), from run 45048224610: core 1619 mutants, 204
   # minutes of work, its slowest shard about 39 minutes at 6 shards (both of its 2 shards hit the
   # 90-minute limit); sallyd 3746 mutants, 2044 minutes, about 68 at 36 shards (at 24 its slowest
   # job took 117, the mutant phase about 110); cli 21 and shim 2 unsharded. The counts leave room for the round-robin split to shift by a third as

@@ -14,8 +14,9 @@ pub enum ArgvError {
     /// entry outside its mount).
     #[error("sandbox argv input: {0}")]
     Input(String),
-    /// The argv contains a flag or value the sandbox must never run with (CLAUDE.md hard rules).
-    /// From the builder this means a bug: it checks its own output and refuses to return it.
+    /// The argv contains a flag or value the sandbox must never run with (CONTRIBUTING.md hard
+    /// rules). From the builder this means a bug: it checks its own output and refuses to return
+    /// it.
     #[error("sandbox argv refused: {0}")]
     Forbidden(String),
 }

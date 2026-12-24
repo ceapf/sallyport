@@ -14,7 +14,7 @@ publish = false
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
-# CLAUDE.md: unwrap denied outside tests (clippy.toml allows it in tests); expect warns.
+# CONTRIBUTING.md: unwrap denied outside tests (clippy.toml allows it in tests); expect warns.
 unwrap_used = "deny"
 expect_used = "warn"
 # `indexing_slicing = "deny"` is enabled per parser module with #![deny(clippy::indexing_slicing)].

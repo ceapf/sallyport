@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/doctor.sh — Sallyport host preflight.
 #
-# Verifies the load-bearing assumptions V1–V12 from docs/00_DECISIONS.md, V13–V16 from
+# Verifies the load-bearing assumptions V1–V11 from docs/00_DECISIONS.md, V13–V16 from
 # docs/AMENDMENTS-01.md §11 / AMENDMENTS-02 B5, V17 (the token proxy's trust roots, Task 9a), plus
 # the developer toolchain. Prints one status
 # line per check:
@@ -24,8 +24,8 @@
 #                          $XDG_DATA_HOME/sallyport/bin/crun if installed, else Podman's default).
 #                          Sallyport itself passes `--runtime <sandbox.runtime_path>` (AMENDMENTS-02 B5).
 #
-# Rules this script obeys (CLAUDE.md): no sudo, no --privileged / --cap-add / host networking /
-# --userns=host / seccomp=unconfined; the only --device is nvidia.com/gpu.
+# Rules this script obeys (CONTRIBUTING.md): no sudo, no --privileged / --cap-add / host networking
+# / --userns=host / seccomp=unconfined; the only --device is nvidia.com/gpu.
 
 set -u
 
@@ -150,8 +150,6 @@ tool_line nvidia-ctk nvidia-ctk --version
 tool_line jq jq --version
 tool_line curl curl --version
 tool_line strace strace --version
-tool_line claude claude --version
-tool_line bwrap bwrap --version
 tool_line socat socat -V
 for p in musl-tools "${TAURI_PKGS[@]}" uidmap slirp4netns passt; do
   if dpkg_installed "$p"; then
@@ -412,30 +410,6 @@ fi
 # ---------------------------------------------------------------------------------------------
 # V11 — Blackwell training stack
 report V11 UNVERIFIED "n/a in v1" ""
-
-# ---------------------------------------------------------------------------------------------
-# V12 — rootless Podman from the current shell (run once normally, once under Claude Code /sandbox)
-# Claude Code's Linux sandbox is bubblewrap-based; bwrap always sets no_new_privs, which stops the
-# setuid newuidmap that rootless Podman needs. The bwrap probe approximates /sandbox (it lacks the
-# fs/network policy layer) and tells us whether sandbox mode can coexist with Podman.
-if have podman; then
-  out="$("${PM[@]}" run --rm "$ALPINE" true 2>&1; echo "exit=$?")"
-  bw="bwrap not installed (Claude Code /sandbox unavailable)"
-  if have bwrap; then
-    bw="$(bwrap --dev-bind / / "${PM[@]}" run --rm "$ALPINE" true 2>&1 | grep -v 'shared mount' | tail -n 3; echo "exit=${PIPESTATUS[0]}")"
-  fi
-  raw="\$ podman run --rm alpine true"$'\n'"$out"$'\n'"\$ bwrap --dev-bind / / podman run --rm alpine true   (approximates Claude Code /sandbox)"$'\n'"$bw"
-  bw_state="bwrap absent"
-  if echo "$bw" | grep -qx 'exit=0'; then bw_state="under bwrap: OK"
-  elif have bwrap; then bw_state="under bwrap: FAILS (no_new_privs blocks newuidmap) -> keep /sandbox off"; fi
-  if echo "$out" | grep -qx 'exit=0'; then
-    report V12 PASS "podman OK in this shell; $bw_state" "$raw"
-  else
-    report V12 FAIL "podman run alpine true failed in this shell; $bw_state" "$raw"
-  fi
-else
-  report V12 UNVERIFIED "podman not installed" ""
-fi
 
 # ---------------------------------------------------------------------------------------------
 # V13 — rootless overlay volume with a kept upper dir under --userns=keep-id (blocking: `staged`

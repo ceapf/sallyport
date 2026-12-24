@@ -87,22 +87,9 @@ Reserve two fields, build nothing: the manifest has an optional `policy:` block 
 `signature`) that v1 parses and ignores, and audit entries carry `org_id: null`. That is enough to
 add signed organization policies and central audit later without a schema break.
 
-## D13. Development agent model pinning
+## D13. Withdrawn
 
-Development uses Claude Code with ECC-derived subagents (see `THIRD_PARTY_NOTICES.md`). Models are
-pinned in each agent's frontmatter (`model:` and `effort:` in `.claude/agents/*.md`) rather than
-switched by hand, so routing is reviewable in the repository:
-
-| Agent | Model | Effort |
-|---|---|---|
-| architect | claude-opus-5-6 | xhigh |
-| planner, security-reviewer, rust-reviewer (core crates), mle-reviewer | claude-opus-5-6 | high |
-| code-reviewer, typescript-reviewer, python-reviewer | claude-sonnet-5-6 | high |
-| tdd-guide, e2e-runner, refactor-cleaner | claude-sonnet-5-6 | medium |
-| build-error-resolver, rust-build-resolver, doc-updater, docs-lookup | haiku (escalate to sonnet after two failed attempts) | not set |
-
-The main session uses `opusplan`. Security-core implementation tasks (manifest validator, sandbox
-driver, egress/token proxy, approvals) switch to `/model opus`.
+Withdrawn. The number is not used again.
 
 ## D14. Image registry
 
@@ -148,7 +135,6 @@ Verified at M0 on the development machine; full results in `docs/reports/M0-pref
 | V9 | GitHub Actions `ubuntu-24.04` has rootless Podman | unverified | Settled by the first red-team CI run; fallback `apt-get install podman`. |
 | V10 | Nested virtualization available | **PASS** | `/dev/kvm` present, so the gVisor KVM platform is an option for v2. |
 | V11 | Blackwell sm_120 training stack | n/a | v2. |
-| V12 | Claude Code `/sandbox` coexists with rootless Podman | **FAIL (expected)** | bubblewrap blocks `newuidmap`. Sandbox mode stays off for this repository; `.claude/settings.json` permissions are the guardrail. |
 
 Development target hardware class: x86-64 workstation, NVIDIA RTX 50-series GPU with 16 GB VRAM,
 WSL2 Ubuntu 24.04. Toolchain: Rust 1.99.1 stable + musl target, Python 3.12, Node 26 LTS.

@@ -2,8 +2,8 @@
 //!
 //! Generated from the parsed struct, never from YAML text, so it cannot drift from what is
 //! enforced. It must never claim *less* than the manifest grants, and every setting that widens
-//! the blast radius is named in plain words (SI-5). Host paths are realpaths (CLAUDE.md
-//! conventions).
+//! the blast radius is named in plain words (SI-5). Host paths are realpaths
+//! (CONTRIBUTING.md conventions).
 //!
 //! RT-MAN-05 (launch summary disguise): every string that comes from the manifest or the host is
 //! escaped to printable ASCII by the shared [`crate::text`] alphabet before it is placed in a line,

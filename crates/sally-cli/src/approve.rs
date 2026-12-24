@@ -105,7 +105,7 @@ struct Lines {
 
 impl Lines {
     /// Lines for a screen of `columns` (`None`: not a terminal, rows left whole). Not named `new`:
-    /// it holds logic, and cargo-mutants skips functions named `new` (CLAUDE.md).
+    /// it holds logic, and cargo-mutants skips functions named `new` (CONTRIBUTING.md).
     fn on(columns: Option<usize>) -> Self {
         let usable = columns.map(|c| c.saturating_sub(1).max(1));
         Self {

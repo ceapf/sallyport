@@ -1,5 +1,5 @@
-//! Fuzz target: arbitrary bytes → secrets-store parser (CLAUDE.md: every parser of untrusted
-//! bytes has one).
+//! Fuzz target: arbitrary bytes → secrets-store parser (CONTRIBUTING.md: every parser of
+//! untrusted bytes has one).
 //!
 //! Invariants: never panics; an accepted store re-parses from its own saved form to the same
 //! names; and no error text contains any 8+ character run from the input (a secret that failed

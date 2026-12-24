@@ -1,7 +1,8 @@
 //! Fuzz target: arbitrary bytes → the parser of the kernel's mount table
 //! (`/proc/self/mountinfo`) that the manifest validator reads, on WSL, to refuse a mount root on
 //! a Windows drive's filesystem type (RT-FS-11). The kernel writes the table, but mount points
-//! and FUSE subtypes in it are chosen by users; CLAUDE.md: every such parser has a fuzz target.
+//! and FUSE subtypes in it are chosen by users; CONTRIBUTING.md: every such parser has a fuzz
+//! target.
 //!
 //! Input: eight bytes of mount id (little-endian), then the table's bytes.
 //!

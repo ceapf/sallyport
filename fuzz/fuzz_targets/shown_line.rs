@@ -1,6 +1,6 @@
 //! Fuzz target: arbitrary bytes → the reader of a line a launch shows
 //! (`sally_core::text::refused_escape`, RT-MAN-05). The lines it reads hold manifest and host
-//! text, escaped; CLAUDE.md: every reader of untrusted text has a fuzz target.
+//! text, escaped; CONTRIBUTING.md: every reader of untrusted text has a fuzz target.
 //!
 //! Input: the bytes, read two ways: as a line (when it is UTF-8), and as raw text the escapers
 //! write out.

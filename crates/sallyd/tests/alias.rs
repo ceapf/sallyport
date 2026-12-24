@@ -8,7 +8,7 @@
 //! The validator must see the alias, and an unprivileged user cannot bind-mount on the host. The
 //! test therefore re-runs itself in a private mount namespace inside podman's rootless user
 //! namespace (`podman unshare unshare -m`). Its mounts die with that namespace, so none reaches
-//! the pause namespace that later podman calls share (CLAUDE.md); the outer run checks that.
+//! the pause namespace that later podman calls share (CONTRIBUTING.md); the outer run checks that.
 //! Aliases of directories *inside* a protected folder are not detected: the same ancestry gap as
 //! the overlap rule's re-review M-2 (open, optional: #17, #28).
 //!

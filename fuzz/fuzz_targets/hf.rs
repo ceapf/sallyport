@@ -1,6 +1,6 @@
 //! Fuzz target: arbitrary bytes → the Hugging Face client's parsers of Hub-chosen text: the file
 //! list JSON, Content-Range, Location (through the redirect plan), Retry-After, and the path,
-//! repository and revision checks (CLAUDE.md: every parser of untrusted bytes has one).
+//! repository and revision checks (CONTRIBUTING.md: every parser of untrusted bytes has one).
 //!
 //! Invariants:
 //! - never panics, on any input;

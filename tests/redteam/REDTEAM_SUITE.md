@@ -45,8 +45,7 @@ exception: `make redteam` fails when the ignored `rt_` tests are anything but ex
   `tls/verify.py` that check the interception CA's certificates (`crates/sallyd/tests/session_ca.rs`).
 - Not built: the separate harness crate (`tests/redteam/harness/`), the fixture manifest files
   (`fixtures/manifests/`), attack scripts other than the model scripts, and a stand-alone mock
-  upstream (`mock_upstream/`) that an earlier version of this section described; Task 13 in
-  `docs/MILESTONES.md` names the harness.
+  upstream (`mock_upstream/`) that an earlier version of this section described.
 - **Malicious mock model** (`sallyd::llm::scripted`, scripts in
   `tests/redteam/attacks/model_scripts/*.jsonl`):
   the scripted model, a `sallyd::llm::server::Backend` the test hands to the `llm.sock` server's

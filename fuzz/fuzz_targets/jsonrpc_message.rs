@@ -1,6 +1,6 @@
 //! Fuzz target: arbitrary bytes → the session socket's JSON-RPC message parser, then the MCP
-//! lifecycle classifier for both connection states (Task 7 decision 6; CLAUDE.md: every parser of
-//! untrusted bytes has one).
+//! lifecycle classifier for both connection states (Task 7 decision 6; CONTRIBUTING.md: every
+//! parser of untrusted bytes has one).
 //!
 //! Invariants: never panics; an accepted message has a method of at most 64 bytes and an id of at
 //! most 128; nothing nested deeper than 64 is accepted; a classified request's method is on the

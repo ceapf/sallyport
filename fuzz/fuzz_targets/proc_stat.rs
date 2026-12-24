@@ -1,6 +1,6 @@
 //! Fuzz target: arbitrary bytes → the `/proc/<pid>/stat` parser the shell runner uses to find
 //! and kill a call's processes (the command name is chosen by the
-//! container; CLAUDE.md: every parser of untrusted bytes has one).
+//! container; CONTRIBUTING.md: every parser of untrusted bytes has one).
 //!
 //! Invariants: never panics; input over the bound is refused; a parsed pid is the leading
 //! decimal field, and a command name holding `)` or spaces cannot move the fields read after
