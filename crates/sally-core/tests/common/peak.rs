@@ -43,7 +43,7 @@ pub struct Peaks {
 
 /// The longest [`measure`] and [`measure_both`] wait for a child: a corpus batch is a few parses,
 /// far under a second; RT-MDL-03's cap-sized batches parse a 64 MiB header each, under a second
-/// in a debug build; RT-INF-03's growing child checks 24 bodies in about 1.3 s, and in about 6 s
+/// in a debug build; RT-INF-03's growing child checks 32 bodies in about 2 s, and in about 9 s
 /// on a loaded machine. A child still running then is killed and the test fails (mutation runs
 /// bound every wait). For those cap-sized batches this wait is the only time bound.
 pub const CHILD_WAIT: Duration = Duration::from_secs(15);

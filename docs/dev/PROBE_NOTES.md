@@ -879,12 +879,28 @@ instance whose stand-in engine is the red-team probe's `listen` mode on
   With `MALLOC_MMAP_THRESHOLD_=131072` in the environment the threshold stays where it is: at most
   18,716 in 1,080 runs with one arena, 30 for each shape and each of the four; 52 mixed chats in
   one process left it 16 KiB larger than the first four did. Fifty mixed chats in one process, over
-  a control that only copies the bodies, three runs: 18,944, 18,760 and 18,980 with the setting,
-  25,584, 25,596 and 25,608 without it. `GLIBC_TUNABLES` with
+  a control that only copies the bodies: with the setting 18,112 to 19,076 in 40 runs, and once
+  19,228 on a loaded machine; without it 24,784 to 25,088 in the same 40, and up to 25,608 in three
+  before them. `GLIBC_TUNABLES` with
   `glibc.malloc.mmap_threshold=33554432` wins over the variable: 22,152 after the chats, 18,028
   without it. In a program with file capabilities (a copy of `printenv` with
   `cap_net_bind_service+ep`) the variable is gone from the environment; that a set-id program loses
   it the same way is glibc's documentation, not measured. (RT-INF-03)
+- With that threshold a process that checks four large bodies round after round does not grow, but
+  glibc's per-thread cache can keep one tree's worth of heap once, by how the heap is laid out.
+  Resident KiB after each of eight rounds, one arena, the same test binary (a part of each refused
+  key is kept by a hand mutation):
+
+  | kept per round | per-thread cache off (`glibc.malloc.tcache_count=0`) | cache on |
+  |---|---|---|
+  | nothing | 30,516 in all eight | 34,656, then up to 34,668 |
+  | 64 KiB | 30,588, 23,652, then 64 more a round to 24,036 | 34,792, then about 68 more a round to 35,256 |
+  | the whole key | 34,284, 31,048, then about 3,760 more a round to 53,616 | 38,424, then about 3,760 more a round to 64,768 |
+
+  The step down of about 7 MiB after the first round is why the growth test compares its last round
+  with the lowest earlier one: against the first round 64 KiB kept each time would pass. Without the
+  threshold, and with the cache off, all eight are 19,420: less stays resident then, though a
+  check's peak is higher. (RT-INF-03)
 
 ## Fuzz crate on pinned stable
 

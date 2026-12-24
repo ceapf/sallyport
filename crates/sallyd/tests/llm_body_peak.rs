@@ -324,7 +324,7 @@ fn measure(batch: &str) -> u64 {
 #[test]
 fn each_costly_body_is_checked_in_bounded_memory() {
     // A body refused by its counts, before the parse, adds nothing to speak of; it is held to
-    // 4 x MAX_BODY. A body under both counts builds its tree, accepted or refused after it, and
+    // 4 x MAX_BODY. A body under both counts builds its tree and is refused only after it, and
     // is held to 5 x MAX_BODY, in a fresh process and in one that has checked bodies before. All
     // are compared with the fresh control, so what an earlier body left behind counts too.
     for (shape, times) in [
