@@ -689,6 +689,22 @@ async fn a_malformed_readiness_answer_fails_the_start_at_once() {
     }
 }
 
+/// A readiness answer is held to the head's bound, and all of it to little more.
+#[tokio::test(start_paused = true)]
+async fn a_readiness_answer_is_bounded() {
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX: \r\n\r\n";
+    let edge = head.replace("X: ", &format!("X: {}", "a".repeat(MAX_HEAD - head.len())));
+    assert_eq!(edge.len(), MAX_HEAD);
+    let mut r = rig();
+    assert_eq!(ready(&mut r, &[&edge]).await.0, Ok(()));
+    // Interim answers are no head's: only the cap on all of it ends them.
+    let interim = "HTTP/1.1 100 Continue\r\n\r\n";
+    let over = interim.repeat((MAX_HEAD + HEALTH_BODY) / interim.len() + 1);
+    let mut r = rig();
+    let (got, took) = ready(&mut r, &[&over]).await;
+    assert_eq!((got, took), (Err(Loss::Malformed), Duration::ZERO));
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_instance_that_ends_while_it_loads_fails_the_start_at_once() {
     let mut r = rig_with(Limits::default(), &[DialError::Gone], None);
