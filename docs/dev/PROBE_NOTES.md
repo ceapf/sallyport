@@ -812,8 +812,9 @@ instance whose stand-in engine is the red-team probe's `listen` mode on
   (16 blocks of 4 KiB). The tmpfs is a mount of its own (type `0x1021994`), on another device
   than the host runtime directory. What it holds is charged to the instance: `shmem` in its
   cgroup's `memory.stat` falls by at least the 64 KiB when the fill is removed (tmpfs pages are
-  shared memory of the writer). The host runtime directory's free space is the same just before
-  and just after that removal, while the tmpfs's own goes from 0 to 64 KiB.
+  shared memory of the writer). The free space of the host runtime directory (the test's own, on
+  the build disk) is the same just before and just after that removal, while the tmpfs's own goes
+  from 0 to 64 KiB.
 - f. A Unix stream `connect` to a listener whose queue is full waits, with no bound, until the
   listener accepts: a blocking connect to an engine that listens with a backlog of 0 and never
   accepts would hold its caller. On a non-blocking socket the same connect fails `EAGAIN` at

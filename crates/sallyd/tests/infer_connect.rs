@@ -196,6 +196,19 @@ fn shmem_of(pid: u32) -> u64 {
     shmem.unwrap().parse().unwrap()
 }
 
+/// [`shmem_of`] `pid` once `settled` accepts it, or what it is after 10 s: the kernel gathers a
+/// cgroup's counters with a delay of up to some seconds.
+fn shmem_once(pid: u32, settled: impl Fn(u64) -> bool) -> u64 {
+    let began = Instant::now();
+    loop {
+        let now = shmem_of(pid);
+        if settled(now) || began.elapsed() > Duration::from_secs(10) {
+            return now;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The size of the socket tmpfs, all of which the fill below takes.
 const TMPFS_BYTES: u64 = 64 << 10;
 
@@ -221,19 +234,11 @@ fn rt_inf_06_the_socket_tmpfs_is_bounded_inside_and_its_own() {
         let inside = std::path::PathBuf::from(format!("/proc/{}/root", i.init_pid()));
         let out = std::fs::read_to_string(inside.join("tmp/fill.txt")).unwrap();
         let sockets = inside.join("run/sallyport");
-        let charged = shmem_of(i.init_pid());
+        let charged = shmem_once(i.init_pid(), |now| now >= TMPFS_BYTES);
         let (own_full, host_full) = (free_at(&sockets), free_at(&x.xdg));
         std::fs::remove_file(sockets.join("fill")).unwrap();
         let (host_after, own_after) = (free_at(&x.xdg), free_at(&sockets));
-        // The kernel gathers a cgroup's counters with a delay of up to some seconds.
-        let began = Instant::now();
-        let uncharged = loop {
-            let now = shmem_of(i.init_pid());
-            if now + TMPFS_BYTES <= charged || began.elapsed() > Duration::from_secs(10) {
-                break now;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
+        let uncharged = shmem_once(i.init_pid(), |now| now + TMPFS_BYTES <= charged);
         println!(
             "probe e: shmem of the instance {charged} with the fill, {uncharged} without; free in \
              the tmpfs {own_full} and {own_after}; free in the host runtime dir {host_full} and \
