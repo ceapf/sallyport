@@ -361,8 +361,13 @@ impl Chunks {
             return Err(Fault::Malformed);
         };
         let mut out = delta.text()?;
-        let calls = delta.tool_calls.unwrap_or_default().into_iter();
+        let calls = delta.tool_calls.unwrap_or_default();
+        // Each is written out many times larger than an engine can write it.
+        if calls.len() > MAX_TOOLS {
+            return Err(Fault::BadToolCall);
+        }
         let calls = calls
+            .into_iter()
             .map(|c| self.call(c))
             .collect::<Result<Vec<Value>, Fault>>()?;
         if !calls.is_empty() {

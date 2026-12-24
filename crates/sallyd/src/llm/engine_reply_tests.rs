@@ -269,6 +269,17 @@ fn a_call_that_could_not_come_back_is_a_bad_tool_call() {
     assert_eq!(as_stream(vec![call("i", "n"); 128]), Ok(()));
     assert_eq!(as_whole(vec![call("i", "n"); 129]), bad);
     assert_eq!(as_stream(vec![call("i", "n"); 129]), bad);
+    // Deltas of one call are cheap for the engine and are written out larger: one event holds no
+    // more of them than a chat has calls.
+    let in_one_event = |n: usize| {
+        let mut opened = call("i", "n");
+        opened["index"] = json!(0);
+        let more = vec![json!({"index": 0}); n];
+        let events = [vec![opened], more].map(|c| delta(&json!({"tool_calls": c})));
+        stream(&events).map(|_| ())
+    };
+    assert_eq!(in_one_event(128), Ok(()));
+    assert_eq!(in_one_event(129), bad);
     for member in ["id", "function"] {
         let mut c = call("i", "n");
         c.as_object_mut().unwrap().remove(member);
