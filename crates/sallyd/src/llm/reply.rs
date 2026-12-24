@@ -27,6 +27,7 @@ pub fn phrase(status: u16) -> &'static str {
         413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -34,7 +35,7 @@ pub fn phrase(status: u16) -> &'static str {
 /// The JSON error body for `reason` (and the field it names, if any).
 #[must_use]
 pub fn error_body(reason: &str, field: Option<&str>) -> Vec<u8> {
-    let kind = if reason == "backend-error" {
+    let kind = if matches!(reason, "backend-error" | "busy") {
         "server_error"
     } else {
         "invalid_request_error"
@@ -147,6 +148,7 @@ mod tests {
             (413, "Content Too Large"),
             (431, "Request Header Fields Too Large"),
             (502, "Bad Gateway"),
+            (503, "Service Unavailable"),
             (599, "Error"),
         ] {
             assert_eq!(phrase(s), p);

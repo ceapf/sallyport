@@ -1161,6 +1161,9 @@ their `llm.deny` entry. **Bounds per session:** 4 connections; 5 requests read p
 burst of 10 (backpressure, as on `agent.sock`); a streamed reply is cut at 16 MiB (no
 `[DONE]`; `llm.response` says `cut: true`), and a whole reply over 16 MiB is not sent (`502
 backend-error`; `llm.response` says `reason: over-cap`, its serialization stopped at the cap);
+`[DONE]` is sent only when the backend said that its stream is whole, so one that fails or
+panics midway is cut too; a backend that gives no answer is `502 backend-error`, or `503 busy`
+when the chat waited too long for its place, and the reason itself is in `llm.response` alone;
 a write stalled for 10 s fails the connection.
 A client that shuts its write side after its request is still answered (hyper's `half_close`
 on; the shim passes half-close on). The cost: a peer that disconnects during a whole
@@ -1984,8 +1987,9 @@ sallyport/
     written), `peer-uid` (`{reason, uid}`).
   - `llm.response` (detail): `{status, bytes, sha256}` before a whole reply; `{status, stream:
     true, events, bytes, sha256, cut, peer_gone}` after a stream ends (a peer that is gone ends
-    it at once); `{status: 502, reason:
-    "backend-error"}` before a backend failure is answered.
+    it at once), with `reason` when it was cut; `{status, reason}` before a backend failure is
+    answered: 503 `model-busy-wait`, or 502 with `engine-error` (and its `engine_status`),
+    `bad-tool-call`, `model-lost` or `backend-error`.
 - **Approval rendering** (`approvals::render`; Task 10): the broker builds
   the text from the action itself. Printable ASCII is shown as is except `\` (`\\`); every other
   ASCII byte is `\xNN` and every other character `\u{…}`, so controls, ESC/CSI/OSC, bidi and
