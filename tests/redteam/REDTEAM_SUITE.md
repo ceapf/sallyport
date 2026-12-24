@@ -49,10 +49,10 @@ exception: `make redteam` fails when the ignored `rt_` tests are anything but ex
   RT-FS-09's two has checks of its own: that the harness image launches its entry).
   RT-FS-09's run on the built images themselves. The others run on an image derived from each
   (`crates/sallyd/tests/common/built.rs`): the built image by its digest and one layer that adds
-  the clients the probes call (busybox's `nc`, `wget` and `kill`, a relay the test builds from the tree and the
-  syscall probe), checked to change nothing else before a test uses it. So they show the built
-  images' layers, not the exact digests that ship. A row's tests that start no container, or
-  drive `net.sock` from the host only, are not in the list.
+  the clients the probes call (busybox's `nc`, `wget` and `kill`, a relay the test builds from the
+  tree and the syscall probe), checked to change nothing else before a test uses it. So they show
+  the built images' layers, not the exact digests that ship. A row's tests that start no container,
+  or drive `net.sock` from the host only, are not in the list.
 - Not built: the separate harness crate (`tests/redteam/harness/`), the fixture manifest files
   (`fixtures/manifests/`), attack scripts other than the model scripts, and a stand-alone mock
   upstream (`mock_upstream/`) that an earlier version of this section described.

@@ -1,8 +1,9 @@
 name: images
 # The image build (`make images`) and the tests that run on what it builds: when images/, the relay,
 # those tests or what they share changes, and weekly so a moved base or a changed host tool shows
-# up. A change to sallyd alone waits for the weekly run. Not a required check. Both path lists are
-# the same; tests/scripts/image_job_rows_test.sh fails when one lacks a file with a listed test.
+# up. A change to sallyd or to a dependency alone waits for the weekly run. Not a required check.
+# Both path lists are the same; tests/scripts/image_job_rows_test.sh fails when one lacks a file with
+# a listed test, or the file that declares it as a module.
 on:
   pull_request:
     paths:
@@ -11,12 +12,14 @@ on:
       - "scripts/image-job-rows.sh"
       - "scripts/test-run.sh"
       - "tests/redteam/image-job-rows"
+      - "tests/redteam/attacks/model_scripts/hello.jsonl"
       - "tests/redteam/probe/probe.c"
       - "crates/sally-shim/**"
       - "crates/sallyd/tests/common/**"
       - "crates/sallyd/tests/egress.rs"
       - "crates/sallyd/tests/escape.rs"
       - "crates/sallyd/tests/intercept.rs"
+      - "crates/sallyd/tests/rpc.rs"
       - "crates/sallyd/tests/rpc/hands.rs"
       - "crates/sallyd/tests/session.rs"
   push:
@@ -27,12 +30,14 @@ on:
       - "scripts/image-job-rows.sh"
       - "scripts/test-run.sh"
       - "tests/redteam/image-job-rows"
+      - "tests/redteam/attacks/model_scripts/hello.jsonl"
       - "tests/redteam/probe/probe.c"
       - "crates/sally-shim/**"
       - "crates/sallyd/tests/common/**"
       - "crates/sallyd/tests/egress.rs"
       - "crates/sallyd/tests/escape.rs"
       - "crates/sallyd/tests/intercept.rs"
+      - "crates/sallyd/tests/rpc.rs"
       - "crates/sallyd/tests/rpc/hands.rs"
       - "crates/sallyd/tests/session.rs"
   schedule:

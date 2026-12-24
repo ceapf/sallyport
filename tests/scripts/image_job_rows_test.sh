@@ -221,14 +221,30 @@ for text in 'scripts/image-job-rows.sh filter tests/redteam/image-job-rows' \
     fail=1
   fi
 done
-# The job runs, on a pull request and on main, when a file that holds a listed test changes.
+# The job runs, on a pull request and on main, when a file that holds a listed test changes, or the
+# file that declares that one as its module (a test in a subfolder uses its parent's helpers).
+tests="$root/crates/sallyd/tests"
+needed=()
+while read -r file; do
+  needed+=("$file")
+  part="${file#"$tests/"}"
+  [[ "$part" == */* ]] || continue
+  parents="$(grep -rlFx -- "#[path = \"$part\"]" "$tests")" || true
+  if [ -z "$parents" ]; then
+    echo "FAIL: no file under crates/sallyd/tests declares $part" >&2
+    fail=1
+  fi
+  while read -r parent; do
+    [ -z "$parent" ] || needed+=("$parent")
+  done <<<"$parents"
+done < <(grep -rl '^ *#\[ignore = "image job only' "$tests" | sort)
 while read -r file; do
   n="$(grep -cFx -- "      - \"${file#"$root/"}\"" "$wf")" || true
   if [ "$n" -ne 2 ]; then
     echo "FAIL: images.yml's two path filters name ${file#"$root/"} $n times" >&2
     fail=1
   fi
-done < <(grep -rl '^ *#\[ignore = "image job only' "$root/crates/sallyd/tests" | sort)
+done < <(printf '%s\n' "${needed[@]}" | sort -u)
 
 [ "$fail" -eq 0 ] && echo "image_job_rows_test: ok"
 exit "$fail"

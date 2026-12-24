@@ -135,7 +135,8 @@ async fn relay_ready(container: &str, port: u16) {
 }
 
 /// A proxy request written straight to `/run/sallyport/net.sock` by the image's test copy of the
-/// relay (the test image's, or the one a client image adds) in stdio mode: whatever comes back, then the relay's own error line, if any.
+/// relay (the test image's, or the one a client image adds) in stdio mode: whatever comes back,
+/// then the relay's own error line, if any.
 const PROXY_PROBE: &str = "printf 'CONNECT mock.test:443 HTTP/1.1\\r\\nHost: mock.test:443\\r\\n\\r\\n' \
                            | timeout 10 /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock \
                            2>&1";
