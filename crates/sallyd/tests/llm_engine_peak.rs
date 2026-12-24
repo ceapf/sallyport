@@ -173,6 +173,18 @@ fn reply(shape: &str) -> (Parts, &'static str) {
         "short" => (once("ok"), vec![], "200"),
         // An honest answer whose text fills the cap.
         "text" => (times(&"x".repeat(4096), ROOM / 4096), vec![], "200"),
+        // The same text with an escape at its start: the parser unescapes such a string into a
+        // buffer of its own first.
+        "escaped" => {
+            let text = Part {
+                times: ROOM / 4096,
+                make: Box::new(|i| match i {
+                    0 => format!(r"\n{}", "x".repeat(4094)),
+                    _ => "x".repeat(4096),
+                }),
+            };
+            (text, vec![], "200")
+        }
         // A long array of small values that is skipped: past the count of values.
         "array" => {
             let values = times(&",0".repeat(2048), ROOM / 4096);
@@ -260,7 +272,7 @@ fn peak_child_of_one_engine_reply() {
 fn rt_inf_08_a_whole_reply_is_read_in_bounded_memory() {
     let bound = u64::try_from(BOUND / 1024).unwrap();
     let control = peak::measure(CHILD, "short");
-    for shape in ["text", "array", "keys"] {
+    for shape in ["text", "array", "keys", "escaped"] {
         let added = peak::measure(CHILD, shape).saturating_sub(control);
         // A reply near the cap was held at least once: the meter sees it.
         assert!(added >= bound / 8, "{shape}: only {added} KiB were seen");
