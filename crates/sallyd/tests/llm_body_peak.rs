@@ -39,7 +39,9 @@ const PLAIN: (&[u8], &[u8]) = (br#""s":""#, br#""}}}]}"#);
 /// buffer of its own, beside the string it builds.
 const ESCAPED: (&[u8], &[u8]) = (br#""s":"\n"#, br#""}}}]}"#);
 /// The start of a body whose tool comes first, and what stands around a long string that is a key
-/// nothing allows: of the body itself, of its message, and of the function of a tool call.
+/// nothing allows: of the body itself, of its message, and of the function of a tool call. The
+/// body's own key has no path to grow by and is found while its object is taken apart, so `top` is
+/// a figure only; `late` and `call` are the shapes that fail when a key is copied beside the tree.
 const TOOLS_FIRST: &[u8] = br#"{"tools":[{"type":"function","function":{"name":"f","parameters":{"#;
 const TOP_KEY: (&[u8], &[u8]) = (br#""s":0}}}],"\n"#, br#"":0}"#);
 const CALL_KEY: (&[u8], &[u8]) = (
@@ -268,7 +270,7 @@ fn each_costly_body_is_checked_in_bounded_memory() {
     // A body refused by its counts, before the parse, adds nothing to speak of; it is held to
     // 4 x MAX_BODY. A body under both counts builds its tree, accepted or refused after it, and
     // is held to 5 x MAX_BODY, in a fresh process and in one that has checked a body before. Both
-    // are compared with the fresh control, so an earlier body can only add to the figure.
+    // are compared with the fresh control, so what an earlier body left behind counts too.
     for (shape, times) in [
         ("numbers", 4),
         ("chains", 4),

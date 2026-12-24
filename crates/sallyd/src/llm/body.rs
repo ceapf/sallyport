@@ -30,7 +30,7 @@ pub const MAX_NODES: usize = 40_960;
 /// [`MAX_NODES`] this keeps what the check adds within 5 × [`MAX_BODY`], also for a body refused
 /// after the parse: the tree, a refused key included, and the parser's own copy of a long string
 /// that has an escape. It is measured in a fresh process and in one that has checked a body
-/// before; the shapes are in `tests/llm_body_peak.rs`, at most about 18.3 MiB.
+/// before; the shapes are in `tests/llm_body_peak.rs`, at most about 18.4 MiB.
 // TODO(#449): the bound against headroom for large chats, and which limit a refusal names.
 pub const MAX_OBJECTS: usize = 8_192;
 /// Messages per request at most.
@@ -156,6 +156,8 @@ impl Fault {
         if !at.is_empty() && !field.is_empty() {
             at.push('.');
         }
+        // By the path only: a string that grows by itself may double.
+        field.reserve_exact(at.len());
         field.insert_str(0, &at);
         Refusal {
             reason: self.reason,
@@ -269,7 +271,7 @@ fn read(bytes: &[u8]) -> Result<Map<String, Value>, Fault> {
 }
 
 /// Checks every member of a body and takes `model` out; whether it streams, its token limit and
-/// how many messages it has. A body with a key that is not allowed loses its members.
+/// how many messages it has. An object with a key that is not allowed loses its members ([`known`]).
 fn members(body: &mut Map<String, Value>, context: u64) -> Result<(bool, u64, usize), Fault> {
     let body = known(body, "", &TOP)?;
     if let Some(m) = body.remove("model") {
@@ -581,6 +583,7 @@ fn known<'a>(
     }
     let mut keys = std::mem::take(o).into_iter().map(|(k, _)| k);
     Err(Fault {
+        // There is one: `any` found it above.
         key: keys.find(unknown).unwrap_or_default(),
         ..refuse(Reason::UnknownField, at)
     })
