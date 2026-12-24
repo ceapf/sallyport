@@ -509,8 +509,8 @@ pub(crate) enum NextTry {
     /// The last try ended with the probe or the container not confirmed gone: write
     /// `sandbox.cleanup_abandoned` and end, keeping the claim (a workspace's until `sallyd`
     /// exits, a harness's until its session stops; an instance has none; RT-AG-08b). The next
-    /// start's orphan sweep removes a session's container and probe, never its directories; an
-    /// instance's stay (TODO(#134); [`abandoned_line`]).
+    /// start's orphan sweep removes the container and probe of every role, never a session's
+    /// directories ([`abandoned_line`]).
     Abandoned,
 }
 
@@ -605,10 +605,11 @@ pub(crate) fn cleaned_entry(
 }
 
 /// The oplog line of a failed launch's abandoned cleanup. It promises the next start's orphan
-/// sweep only for a role whose container and probe names that sweep covers (a session's): no
-/// sweep removes an inference instance's (TODO(#134)), so its line says they stay. No line
-/// promises the directories: an abandoned launch keeps every one it made, and no sweep removes
-/// them.
+/// sweep for every role's container and probe (an inference instance's by its id, meant to be
+/// its session's, #134).
+/// An abandoned launch keeps every directory it made: no sweep removes a session's, so its line
+/// says so; an instance's one directory, its profiles, goes with the next start's stale-state
+/// step (`daemon/stale.rs`).
 #[must_use]
 pub(crate) const fn abandoned_line(role: Role) -> &'static str {
     match role {
@@ -617,24 +618,20 @@ pub(crate) const fn abandoned_line(role: Role) -> &'static str {
              and probe, not its directories"
         }
         Role::Inference => {
-            "a failed launch's cleanup abandoned; an instance is never swept, so its container, \
-             probe and directories stay until removed by hand"
+            "a failed launch's cleanup abandoned; the next start's sweep removes its container \
+             and probe, and its stale-state step its profiles directory"
         }
     }
 }
 
 /// The oplog line of a container handle dropped with no stop to come while the container may
-/// still exist. As [`abandoned_line`], it leaves the container to the next start's orphan sweep
-/// only for a session's role; an inference instance's is never swept (TODO(#134)).
+/// still exist: it leaves the container to the next start's orphan sweep, which covers every
+/// role's (an inference instance's by its id, meant to be its session's, #134).
 #[must_use]
 pub(crate) const fn left_line(role: Role) -> &'static str {
     match role {
-        Role::Workspace | Role::Harness => {
+        Role::Workspace | Role::Harness | Role::Inference => {
             "container not confirmed gone, left to the next start's sweep"
-        }
-        Role::Inference => {
-            "container not confirmed gone; an instance is never swept, so it stays until removed \
-             by hand"
         }
     }
 }
@@ -642,7 +639,7 @@ pub(crate) const fn left_line(role: Role) -> &'static str {
 /// `sandbox.cleanup_abandoned`: a failed launch's cleanup reached its last try with its
 /// mount-link probe or container not confirmed gone. Denied: `left` names only what may still
 /// exist; its claim stays held ([`NextTry::Abandoned`]), and the next start's orphan sweep
-/// removes a session's container and probe (an instance's stay: [`abandoned_line`]).
+/// removes the container and probe of every role ([`abandoned_line`]).
 /// `last` is the last try's error, declared raw text as every teardown `detail`.
 #[must_use]
 pub(crate) fn abandoned_entry(
@@ -1058,23 +1055,25 @@ mod tests {
     /// match below stops compiling until someone looks here.
     const ROLES: [Role; 3] = [Role::Workspace, Role::Harness, Role::Inference];
 
-    /// Whether the next start's orphan sweep covers `role`'s container and probe names.
+    /// Whether the next start's orphan sweep covers `role`'s container and probe names: every
+    /// role's today; it keeps the line tests honest for a role the sweep might not cover.
     fn swept(role: Role) -> bool {
         use crate::sandbox::check::container_prefix;
         use crate::sandbox::mount_probe::probe_prefix;
-        use crate::sandbox::orphans::SESSION_PREFIXES;
+        use crate::sandbox::orphans::ORPHAN_PREFIXES;
         match role {
             Role::Workspace | Role::Harness | Role::Inference => {}
         }
         [container_prefix(role), probe_prefix(role)]
             .iter()
-            .all(|p| SESSION_PREFIXES.contains(p))
+            .all(|p| ORPHAN_PREFIXES.contains(p))
     }
 
     /// The abandon line promises the next start's sweep only for a role whose container and
-    /// probe names the sweep covers (an inference instance's are not, TODO(#134)); every role's
-    /// line says the cleanup was abandoned and names the directories without promising them
-    /// (an abandoned launch keeps them, and no sweep removes them).
+    /// probe names the sweep covers (every role's, now); every role's line says the cleanup was
+    /// abandoned. A session's directories are named without a promise (an abandoned launch
+    /// keeps them, and no sweep removes them); an instance's profiles directory goes with the
+    /// next start's stale-state step.
     #[test]
     fn the_abandon_line_promises_a_sweep_only_for_a_role_the_sweep_covers() {
         for role in ROLES {
@@ -1085,10 +1084,11 @@ mod tests {
                 line.starts_with("a failed launch's cleanup abandoned; "),
                 "{role:?}: {line}"
             );
-            assert!(
-                line.contains("not its directories") || line.contains("directories stay"),
-                "{role:?}: {line}"
-            );
+            let directories = match role {
+                Role::Workspace | Role::Harness => "not its directories",
+                Role::Inference => "its stale-state step its profiles directory",
+            };
+            assert!(line.contains(directories), "{role:?}: {line}");
         }
     }
 

@@ -121,6 +121,8 @@ flowchart LR
   sessions/<id>/stage/<n>/{upper,work}   # staged mount n: kept for `sally session changes`;
                                          # sandbox::staged_changes lists upper/ (RT-FS-15)
   sessions/<id>/git/<k>/{upper,work}     # .git overlays of rw mounts: discarded at teardown
+  infer/<id>/                 # 0700, an inference instance's seccomp profiles; its socket is in a
+                              # tmpfs inside its container, never on the host
   podman/                     # 0700: hermetic podman (#11, §3.5)
   podman/containers.conf      #   generated at startup; CONTAINERS_CONF of every podman call
   podman/config/              #   empty; XDG_CONFIG_HOME of every podman call
@@ -134,7 +136,6 @@ flowchart LR
                               # default sandbox.runtime_path. Never the distro crun (AMENDMENTS-02 B5)
 $XDG_RUNTIME_DIR/sallyport/   # $XDG_RUNTIME_DIR must be ours and 0700 (checked at launch)
   control.sock                # 0600; CLI + UI
-  infer/<instance-id>/infer.sock   # created by llama-server inside Z2
   sessions/<session-id>/      # 0700, created fresh per session
   sessions/<session-id>/workspace/net.sock   # created by sallyd, workspace role only (proxy mode)
   sessions/<session-id>/harness/{llm,agent}.sock   # created by sallyd, harness role only
@@ -181,7 +182,9 @@ policy (`Allowed`), an **allowlist**:
   name/value pairs plus `expose_env` placeholders); `--workdir /` (that value only, as two
   tokens), `--image-volume=ignore` and a bare `--no-healthcheck` are required, and every other
   health-check option is refused;
-- every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included),
+- every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
+  `--tmpfs` once per target: `/tmp` in every role, and the socket directory besides it in the
+  inference role only), no bind and tmpfs at, above or below the same path,
   every hardening option exactly once, `--ulimit` as exactly `core=0`, `nofile=512:512` and
   `msgqueue=0:0`;
 - every `-v` source a declared source of that role at its declared guest path: `ro` grants only a
@@ -263,7 +266,7 @@ and exits with the child's status; a lost listener kills the child.
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> [--memory <m>b --memory-swap <m>b]
   --init --env-host=false [--device nvidia.com/gpu=all]
   -v <blobs>/sha256/<hex>:/models/model.gguf:ro,…
-  -v $XDG_RUNTIME_DIR/sallyport/infer/<id>:/run/sallyport:rw,…   # llama-server creates infer.sock
+  --tmpfs /run/sallyport:rw,noexec,nosuid,nodev,size=65536   # llama-server creates infer.sock
   <inference image>@sha256:<digest>
   llama-server --host /run/sallyport/infer.sock -m /models/model.gguf
                -ngl <n> -c <ctx> --jinja --no-webui -np 1 --log-disable
@@ -272,7 +275,10 @@ and exits with the child's status; a lost listener kills the child.
 accepts exactly this command with only the `-ngl`/`-c` numbers varying, so `--models-dir`,
 `--models-preset`, `--slot-save-path`, `--webui*`, `--path`, `--lora`, `-hf` and every other flag
 are refused (AMENDMENTS-01 §6.2). Each role has its own socket directory; no role can see
-another's sockets.
+another's sockets. The inference role's is a tmpfs inside its container, not a host directory:
+`check_argv` requires exactly two `--tmpfs` there (`/tmp` and that one, with exactly those
+options), refuses that tmpfs in a workspace or harness argv, and refuses any `rw` bind in an
+inference argv, even one the policy grants.
 
 `--timeout` (#92) is the bound on a session's container whose
 `sallyd` was killed outright: conmon kills the container `runtime.timeout` + 300 s after its own
@@ -356,8 +362,8 @@ and the claims are held until `sallyd` exits.
    directory reached through a bind alias or a second mount of the same filesystem therefore
    still conflicts. No sandbox ever holds write access to an ancestor, a descendant or the same
    directory as another session's mount, so no live sandbox can swap what another session's
-   launch scan pinned. `Launcher::remove_orphans` removes `sp-ws-*`/`sp-h-*` containers (and
-   their mount-link probes, `sp-probe-ws-*`/`sp-probe-h-*`) a
+   launch scan pinned. `Launcher::remove_orphans` removes `sp-ws-*`/`sp-h-*`/`sp-infer-*` containers (and
+   their mount-link probes, `sp-probe-ws-*`/`sp-probe-h-*`/`sp-probe-infer-*`) a
    previous `sallyd` of this installation left running (audited `sandbox.orphan_removed` with
    the name, the full ID it removes by, and `sweep: startup`); `sallyd` calls it before it accepts the first launch, then every 60 s
    (`sweep: periodic`): a `podman create` a killed `sallyd` left running can make
@@ -370,7 +376,8 @@ and the claims are held until `sallyd` exits.
    synced), and never regenerated), has a session container's name and no live session owns it. One without the
    label (another daemon's, a test run's, or one made before the label existed) is never
    removed. The label is compared in `sandbox::orphans`, after podman's own label filter. A
-   launch reserves its id before it creates anything, so no sweep takes a launch in progress; a
+   workspace or harness launch reserves its id before it creates anything, so no sweep takes one
+   in progress (an inference launch holds no session's id yet, so a sweep can take it, #134); a
    container a stop removes during the sweep drops out of its second listing; a failed periodic
    sweep is an oplog line, retried at the next. The listing asks podman for one label only,
    `<full ID> <name> <installation label>`, each a JSON string, never the whole label set: a
@@ -383,10 +390,11 @@ and the claims are held until `sallyd` exits.
    they are admitted: at most 64 (`MAX_LIVE_SESSIONS`), counted in the same step that reserves
    the overlap claims and descriptors, before either is checked. The 65th is refused
    `session-limit` before anything is created (stop a session to launch another). A live
-   session has at most two lines (a container is listed as its probe until the probe is removed,
-   before its real `create`); counting four of the longest length per live session (twice, as
+   session has at most two lines, three with an inference instance (a container is listed as its
+   probe until the probe is removed, before its real `create`); counting four of the longest length per live session (twice, as
    margin), 64 sessions list about 46 KiB, which leaves at least 16 KiB for lines no session
-   accounts for: inference instances, which are listed but not counted (#134), and leftovers of
+   accounts for: inference instances and their probes, which are listed and swept but not
+   counted (#134), and leftovers of
    killed predecessors or containers made outside the daemon under its label. Those can still
    push a listing past the cap (`THREAT_MODEL.md` §6). The relation is unit-tested in
    `sandbox::orphans`. The refusal names the recovery: `podman ps --all --filter
@@ -491,9 +499,14 @@ refusal audits the real role.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim; the
   session layer stops the harness before the workspace (#133).
 - **CPU inference**: `gpu-unsupported` first (#116). An instance is not a session: its entries
-  carry `instance` in their args and no session. The launcher derives and creates
-  `$XDG_RUNTIME_DIR/sallyport/infer/<id>` (the socket directory) and `<data>/infer/<id>/profiles`,
-  fresh and 0700: an id in use is refused before anything is created. The model comes only
+  carry `instance` in their args and no session. Its socket directory is a tmpfs inside its
+  container; its one host directory, `<data>/infer/<id>` (its seccomp profiles, which podman
+  reads at `create`), the launcher derives and creates fresh and 0700: an id in use is refused
+  before anything is created. Its stop or a failed launch removes it, and the next start's
+  stale-state step removes all of `<data>/infer/` beneath the data root's descriptor (one fixed
+  name; `sessions/` beside it is never touched). The profiles cannot live in a session's runtime
+  directory yet: an instance has no session until its id becomes its session's (#134), and
+  `sessions/<id>`, made fresh, is the workspace launch's claim on the id. The model comes only
   from the library's hand-off (the one constructor of `VerifiedModel`): under the library's
   lock `Library::begin_hand_off` reads the row, opens the blob once without following a link
   and takes the model's loan; `PendingHandOff::check` then runs off the lock, on that
@@ -502,15 +515,34 @@ refusal audits the real role.
   name, the header parsed again under today's rules and, when the caller gives it, the
   templates digest; the pin is that descriptor's identity. A request consumes its model, so
   every load has a hand-off of its own. The launch writes `infer.load {digest, templates, size,
-  format}` before anything else of it, then pins the blob and the socket directory, re-checks
-  and compares them like the harness's. The launch, then the instance, holds the model's lease
+  format}` before anything else of it, then pins the blob, re-checks and compares it like the
+  harness's socket directory. The launch, then the instance, holds the model's lease
   until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
   value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
-  `stop_role` audits `sandbox.stop {role, instance}` and removes the container and both
-  directories. The orphan sweeps do not cover an inference container (`sp-infer-<id>`) or
-  its probe (`sp-probe-infer-<id>`) yet (#134).
-- The disk watchdog and the cgroup event observer stay workspace-only (#132).
+  `stop_role` audits `sandbox.stop {role, instance}` and removes the container and its
+  directory. The startup and periodic orphan sweeps take an inference container
+  (`sp-infer-<id>`) and its probe (`sp-probe-infer-<id>`) as they take a session's: when they
+  carry this installation's label and no live session has the id (six prefixes). The id is
+  still the caller's until it becomes its session's (#134).
+- The disk watchdog stays workspace-only. The cgroup event observer watches the workspace and
+  an inference instance; a harness's events are not watched yet (#132). An instance's observer
+  audits `session.resource_limit {role: "inference", instance, resource, reason, count}` as the
+  workspace's does, and writes the engine's end, `infer.unload {role, instance, reason}`, once.
+  The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
+  `malformed`, `connect` (the last three come with the engine's request deadline and reply
+  checks, #447). A pidfd of the container's init, opened before the mount check and polled on
+  a blocking thread, wakes the observer when the init ends; it reads the counters at once.
+  The reason is `oom` when that reading, or the last one before it, counts a memory kill since
+  launch; otherwise `exited` when the reading came before the cgroup went, and `killed` when it
+  did not. That read races the cgroup's removal and often loses it (PROBE_NOTES, "An inference
+  instance's end"). `stop_role` takes the same write-once lock, reads the counters once more
+  and, if nothing was written, writes `stopped` for a running engine, or the end it finds for
+  one whose init had ended or whose cgroup was gone. It does so before `sandbox.stop` and
+  before the removal; a failed entry does not hold the removal back, and the stop's retry
+  writes it. An engine that ends inside the launch's start grace has no observer yet: the launch
+  fails with `sandbox.refuse`, and no `infer.unload` is written. A session's stop writes its
+  instance's end before `session.stop` once the session owns its instance (#134).
 
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to
 the host disk through its `rw` mounts and through the upper directories of its `staged` mounts
@@ -1228,10 +1260,10 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   then every session stops at once. A second signal meanwhile exits non-zero at once.
   A `sallyd` killed outright stops nothing; conmon's `--timeout` backstop (§3.3, #92) ends each
   session container `runtime.timeout` + 300 s after its `podman init`, and the next start's
-  orphan sweep removes the workspace and harness containers and probes still left. An inference
-  container (no backstop) and its probe are not swept, and the start's stale-state step removes
-  only `sessions/` and `control.sock`, so `infer/<id>` under both the runtime and the data
-  directory survives too: all of them stay until removed by hand (#134).
+  orphan sweep removes the workspace, harness and inference containers and probes still left
+  (an inference container has no backstop yet, #134).
+  The start's stale-state step removes `sessions/` and `control.sock` in the runtime directory
+  and the instances' profiles (`infer/`) under the data directory.
 - `start-failed`.
 - `relay-lost`: the workspace container ended on its own. Its entry is the relay, so whatever
   ended it (the relay killed or failed, a listener lost, the kernel's OOM killer, conmon's
@@ -1433,8 +1465,9 @@ sallyport/
   that are unit-tested by snapshot (RT-SUP-01 also asserts that no builder's argv carries a
   forbidden flag; an unpinned image is refused at validation, RT-MAN-02). No REST API in v1.
 - **Unix socket bidirectionality with `--userns=keep-id`**: host UID == container UID, so
-  `llama-server` can create `infer.sock` in a bind-mounted dir and `sallyd` can connect, and vice
-  versa for `agent.sock`. Verify in M1 (V5).
+  `llama-server` can create `infer.sock` in its container's own tmpfs and `sallyd` can connect to
+  it, and a harness can connect to the `agent.sock` that `sallyd` makes in a bind-mounted
+  directory. Verify in M1 (V5).
 - **VRAM fit estimate** (GGUF metadata keys `general.architecture`, `<arch>.block_count`,
   `<arch>.embedding_length`, `<arch>.attention.head_count`, `<arch>.attention.head_count_kv`):
   `weights = file_size`; `kv = 2 * n_layer * ctx * n_head_kv * (n_embd / n_head) * 2 bytes` (f16

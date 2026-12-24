@@ -55,6 +55,17 @@ fn the_image_build_places_and_checks_the_entry_the_launch_runs() {
     }
 }
 
+/// The socket tmpfs's spelled-out value is the socket directory with exactly these options and
+/// [`SOCKETS_TMPFS_BYTES`] as its size, and nothing in it is `exec`.
+#[test]
+fn the_socket_tmpfs_is_the_socket_directory_at_its_size() {
+    assert_eq!(SOCKETS_TMPFS_BYTES, 65_536);
+    assert_eq!(
+        SOCKETS_TMPFS,
+        format!("{SOCKETS_GUEST}:rw,noexec,nosuid,nodev,size={SOCKETS_TMPFS_BYTES}")
+    );
+}
+
 /// RT-AG-16 (#92): the grace is pinned as a literal, and the backstop is
 /// `runtime.timeout` + grace, with overflow refused.
 #[test]

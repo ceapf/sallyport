@@ -45,9 +45,11 @@ impl Sweep {
 }
 
 impl Launcher {
-    /// Removes this installation's session containers that no live session of this launcher
-    /// owns (`sp-ws-<scope>[-…]`, `sp-h-<scope>[-…]`, labelled with this installation's id:
-    /// [`crate::sandbox::orphans`]), so the overlap rule starts from what is
+    /// Removes this installation's session containers and probes that no live session of this
+    /// launcher owns (`sp-ws-`, `sp-h-`, `sp-infer-` and their `sp-probe-` forms, each
+    /// `<scope>[-…]`, labelled with this installation's id: [`crate::sandbox::orphans`]; an
+    /// inference launch does not yet hold its session's id live, TODO(#134)), so the overlap
+    /// rule starts from what is
     /// really running. A container without that label (another daemon's, a test run's) is never
     /// removed. `sallyd` (`daemon::serve`) calls it with an empty scope while it holds the
     /// single-instance lock (the `flock` on its runtime directory, `daemon::startup`) and before
@@ -287,8 +289,8 @@ impl Launcher {
             p.container = None;
         }
         while let Some(d) = p.dirs.first() {
-            // Only what this role's launch can create (`sessions/<id>` or `infer/<id>` under
-            // either root).
+            // Only what this role's launch can create (`sessions/<id>` under either root, or
+            // `infer/<id>` under the data root).
             if !p.owned.contains(d) {
                 return Err(LaunchError::Internal(format!(
                     "refusing to remove {}",
@@ -313,9 +315,9 @@ impl Launcher {
     /// oplog error line and `sandbox.cleanup_abandoned` and releases the forms, but keeps the
     /// claim (a workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's:
     /// its session's harness claim, until that session stops; RT-AG-08b): no overlapping launch
-    /// starts while the container may still run. The next start's orphan sweep removes a
-    /// session's container and probe, never its directories; an instance's stay until removed
-    /// by hand (TODO(#134); [`abandoned_line`]). Shutdown waits for none of this
+    /// starts while the container may still run. The next start's orphan sweep removes the
+    /// container and probe of every role, never a session's directories ([`abandoned_line`]).
+    /// Shutdown waits for none of this
     /// ([`Launcher::unconfirmed_containers`]).
     pub(super) async fn finish_failed(
         &self,
@@ -441,8 +443,11 @@ impl Launcher {
 
     /// Stops and removes a harness or inference container, then the directories its launch
     /// created (an instance's; a harness has none, its session's directories stay). Audits
-    /// `sandbox.stop` {role} first ({role, instance} for an instance), and frees the harness
-    /// claim once the container is gone.
+    /// `sandbox.stop` {role} first ({role, instance} for an instance, after its engine's end,
+    /// `infer.unload`, unless its observer wrote one: `stopped` for a running engine, else the
+    /// end the stop found, as the observer would name it), and frees the harness
+    /// claim once the container is gone. Both entries are attempted before the removal; a
+    /// failed one does not hold it back, and the retry writes it.
     ///
     /// A retry with the returned handle does only what is left: the entry if it failed, the
     /// container (by its id, never its name: a harness name is reused within a live session
@@ -452,6 +457,12 @@ impl Launcher {
     /// [`RoleStopError`] carrying the handle back, when the container cannot be confirmed gone
     /// (the claim is kept), the entry cannot be written, or its directories cannot be removed.
     pub async fn stop_role(&self, mut r: RoleRunning) -> Result<(), Box<RoleStopError>> {
+        // An instance's engine end first (`infer.unload`, unless one was written), attempted
+        // before the container goes; a retry writes it only if it is still unwritten.
+        let unloaded = match &r.observer {
+            Some(o) => o.stopping().await,
+            None => Ok(()),
+        };
         let audited = if r.stop_audited {
             Ok(())
         } else {
@@ -486,7 +497,7 @@ impl Launcher {
                 break;
             }
         }
-        match audited.and(cleaned) {
+        match unloaded.and(audited).and(cleaned) {
             Ok(()) => {
                 r.owner = Owner::Ended;
                 Ok(())

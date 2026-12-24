@@ -720,6 +720,57 @@ Probed 2026-12-07 on the host (WSL2 kernel 6.18), not in a container.
   after the pid counter wraps in the container's pid namespace). A pidfd would close it; std
   alone does not give one.
 
+## An inference instance's end
+
+Probed 2026-12-09 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun,
+cgroup v2); the GitHub runner's kernel was not probed. A stand-in engine (`sleep 5`, then an
+`awk` string that doubles) under `--memory` 64 MiB, `--rm`, `--init`, launched through
+`launch_inference`; 20 runs each of
+`scripts/test-run.sh cargo test -p sallyd --test instance_end an_engine_killed -- --nocapture`,
+which prints the `infer.unload` reason.
+- The observer wakes on the init's pidfd and reads `memory.events` at once. That read came
+  before the cgroup was removed in 8 of 20 runs (reason `oom`); in 12 the cgroup was already
+  gone (`ENODEV`) and the reason was `killed`. The cgroup goes within milliseconds of the
+  init's end, so the read after the end is a race the observer often loses.
+- With the 1 s ticks' readings counted too (an end is `oom` when the last reading before it
+  already counted a memory kill since launch), 13 of 20 runs gave `oom` and 7 `killed`: in
+  those 7 the kill and the end both fell between two ticks.
+- A clean exit (`sleep 5`, then `exit 0`) has the same race: `exited` when the read wins,
+  `killed` when it loses. So `killed` means the end was not read, not that something killed
+  the engine; the tests accept either and print the reason.
+
+## The connect to an instance's socket
+
+Probed 2026-12-09 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun);
+the GitHub runner's kernel was not probed yet. `crates/sallyd/tests/infer_connect.rs` launches an
+instance whose stand-in engine is the red-team probe's `listen` mode on
+`/run/sallyport/infer.sock`, and prints what it sees.
+- a. `/proc/<init>/root` opened `O_PATH`, then `openat2(root, "run/sallyport/infer.sock",
+  O_PATH | O_NOFOLLOW, RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` gives a
+  handle whose `fstat` is a socket; `connect` to `/proc/self/fd/<handle>` reaches the engine (it
+  answers). Works.
+- b. `getsockopt(SOL_SOCKET, SO_PEERPIDFD)` on a Unix stream socket returns a pidfd (checked by
+  hand on a socket pair). rustix 1.1.6 has no getter for it, and a raw call needs `unsafe`.
+- c. With the process that listened gone (it forked, its child accepts, it exited),
+  `SO_PEERCRED` still names that process: its uid and gid, and its pid, which no longer exists.
+  The peer credentials are recorded at `listen`, not at `accept`.
+- d. Inside, `/run/sallyport` is `0:0` mode `1777` and the engine runs as uid 1000. From the
+  host through the init's root, the directory is `100000:100000` (the namespace's root) and the
+  socket `1000:1000` mode `0755`: the engine's uid is the user's own on the host (`keep-id`), so
+  the peer's uid and gid after the connect are the user's.
+- e. A 64 × 4 KiB write into the tmpfs fails with `No space left on device` after 64 KiB
+  (16 blocks of 4 KiB). The tmpfs is a mount of its own (type `0x1021994`), on another device
+  than the host runtime directory. What it holds is charged to the instance: `shmem` in its
+  cgroup's `memory.stat` falls by at least the 64 KiB when the fill is removed (tmpfs pages are
+  shared memory of the writer). The host runtime directory's free space is the same just before
+  and just after that removal, while the tmpfs's own goes from 0 to 64 KiB.
+- f. A Unix stream `connect` to a listener whose queue is full waits, with no bound, until the
+  listener accepts: a blocking connect to an engine that listens with a backlog of 0 and never
+  accepts would hold its caller. On a non-blocking socket the same connect fails `EAGAIN` at
+  once (Unix sockets do not answer `EINPROGRESS`). With a backlog of 0 one connect is queued and
+  the next is refused (`sandbox/connect_tests.rs`, leg (g) of RT-INF-06). The broker's connect is
+  non-blocking from the start.
+
 ## Test writing
 
 - `dd of=<name>` while a renamer cycles names loses data when `mv` replaces a re-created name;

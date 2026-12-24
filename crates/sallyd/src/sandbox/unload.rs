@@ -1,0 +1,140 @@
+//! The engine's end: one `infer.unload` entry per inference instance, with a reason from a
+//! closed list, written once. The instance's observer writes the end it sees (the engine ended
+//! on its own); the stop path writes `stopped` if nothing has. Pure: the reason and the
+//! write-once rule, tested without a container. `deadline`, `malformed` and `connect` are
+//! defined now and written once sallyd's requests to the engine have a deadline and their
+//! replies are checked.
+
+use super::cgroup::{Resource, risen};
+
+/// The audit event of an engine's end.
+pub const UNLOAD_EVENT: &str = "infer.unload";
+
+/// Why an engine ended: the closed list of `infer.unload`'s `reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnloadReason {
+    /// A stop ended it.
+    Stopped,
+    /// It ended on its own, read after its end, with no memory kill counted in its life.
+    Exited,
+    /// It ended on its own, and a reading before its cgroup went counted a memory kill in its
+    /// life (the kernel killed a process of it at its memory limit; counted from its launch, so
+    /// an earlier kill followed by a clean exit is `oom` too).
+    Oom,
+    /// It ended on its own, its counters could not be read after its end, and no reading
+    /// before counted a memory kill.
+    Killed,
+    /// It did not answer in time. TODO(#447): written by the engine backend.
+    Deadline,
+    /// It answered with bytes that are not a reply. TODO(#447).
+    Malformed,
+    /// Its socket could not be reached. TODO(#447).
+    Connect,
+}
+
+impl UnloadReason {
+    /// Every reason, in the order the list names them.
+    pub const ALL: [Self; 7] = [
+        Self::Stopped,
+        Self::Exited,
+        Self::Oom,
+        Self::Killed,
+        Self::Deadline,
+        Self::Malformed,
+        Self::Connect,
+    ];
+
+    /// The entry's `reason`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Exited => "exited",
+            Self::Oom => "oom",
+            Self::Killed => "killed",
+            Self::Deadline => "deadline",
+            Self::Malformed => "malformed",
+            Self::Connect => "connect",
+        }
+    }
+}
+
+/// The reason of an end the observer saw, against `launched`, the counters at launch: `seen`,
+/// the last counts read while the engine ran, and `after`, the counters read once it had
+/// ended, if that read came before the cgroup went. `oom` when either counted a memory kill;
+/// otherwise `exited` when read after the end, `killed` when not.
+pub(super) fn ended(
+    launched: &[(Resource, u64)],
+    seen: &[(Resource, u64)],
+    after: Option<&[(Resource, u64)]>,
+) -> UnloadReason {
+    let oom = |now: &[(Resource, u64)]| {
+        risen(launched, now)
+            .iter()
+            .any(|(r, _)| *r == Resource::Memory)
+    };
+    if oom(seen) || after.is_some_and(oom) {
+        UnloadReason::Oom
+    } else if after.is_some() {
+        UnloadReason::Exited
+    } else {
+        UnloadReason::Killed
+    }
+}
+
+/// What a stop offers: `Stop`, unless the engine had already ended (`ended_first`: its init
+/// had ended, or the stop's own reading found the cgroup gone): then that end is offered, as
+/// [`ended`] gives it from the stop's reading `after` and the counts `seen` before.
+pub(super) fn at_stop(
+    launched: &[(Resource, u64)],
+    seen: &[(Resource, u64)],
+    after: Option<&[(Resource, u64)]>,
+    ended_first: bool,
+) -> Offer {
+    if ended_first {
+        Offer::Ended(ended(launched, seen, after))
+    } else {
+        Offer::Stop
+    }
+}
+
+/// What is offered for the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Offer {
+    /// The observer saw the engine end on its own, for this reason.
+    Ended(UnloadReason),
+    /// A stop is about to remove the container.
+    Stop,
+}
+
+/// The write-once rule of an instance's `infer.unload`.
+#[derive(Debug, Default)]
+pub(super) struct Once {
+    /// The entry was written.
+    done: bool,
+    /// The first reason offered, kept for a retry when its entry failed.
+    first: Option<UnloadReason>,
+}
+
+impl Once {
+    /// The reason to write now for `offer`, or `None` when the entry was written.
+    pub(super) fn offer(&mut self, offer: Offer) -> Option<UnloadReason> {
+        if self.done {
+            return None;
+        }
+        let reason = match offer {
+            Offer::Ended(r) => r,
+            Offer::Stop => UnloadReason::Stopped,
+        };
+        Some(*self.first.get_or_insert(reason))
+    }
+
+    /// The entry was written: nothing is offered again.
+    pub(super) fn written(&mut self) {
+        self.done = true;
+    }
+}
+
+#[cfg(test)]
+#[path = "unload_tests.rs"]
+mod tests;

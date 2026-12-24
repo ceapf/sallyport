@@ -1,12 +1,18 @@
 //! The CPU inference launch (#123): GPU inference is refused first
-//! (TODO(#116), M3). An instance is not a session: its entries carry `instance` in their args,
-//! and its two directories (the socket directory and the profiles) are made fresh by this
-//! launch, which is also its claim on the id, and removed by its stop. The model blob and the
-//! socket directory are pinned, re-checked on the host after `create` and compared inside the
-//! container after `init`.
+//! (TODO(#116), M3). An instance is not a session: its entries carry `instance` in their args.
+//! Its socket directory is a tmpfs inside its container, so it binds no host directory
+//! read-write; its one host directory holds its seccomp profiles (`<data>/infer/<id>`), made
+//! fresh by this launch, which is also its claim on the id, and removed by its stop. The model
+//! blob is pinned, re-checked on the host after `create` and compared inside the container
+//! after `init`.
 //!
-//! TODO(#134): the orphan sweeps do not cover `sp-infer-<id>` containers; that must be fixed
-//! before any RPC or daemon path reaches this launch.
+//! The orphan sweeps take `sp-infer-<id>` and `sp-probe-infer-<id>` once no live session has
+//! the id. TODO(#134): the id is still the caller's, and the launch claims nothing in
+//! `Sessions`. Before any RPC or daemon path reaches this launch, it must claim its session's id
+//! (atomic with that session's liveness, with the one model slot) and hold it until its
+//! container is confirmed gone, and a session's stop must end its instance before the id stops
+//! being live; until then the sweep takes an instance whose id no live session holds, even
+//! mid-launch.
 
 use std::sync::Arc;
 
@@ -15,19 +21,20 @@ use sally_core::manifest::{AuditLevel, ByteSize, Cpus};
 use super::parts::{HostPin, Subject};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
-use crate::sandbox::argv::{MODEL_GUEST, SOCKETS_GUEST, inference_build};
+use crate::sandbox::argv::{INFER_SOCKET, MODEL_GUEST, inference_build};
+use crate::sandbox::connect::{ConnectError, check, connect, instance_root};
 use crate::sandbox::dirs::InstanceDirs;
 use crate::sandbox::types::{
-    CheckedRuntime, ImageRef, InferenceSpec, InstancePaths, SessionId, VerifiedModel,
+    CheckedRuntime, ImageRef, InferenceSpec, SessionId, VerifiedModel, instance_profiles,
 };
 
 /// The audit event of a model handed to an engine, written before anything of its launch is
 /// made.
 pub const LOAD_EVENT: &str = "infer.load";
 
-/// What an inference launch needs: [`InferenceSpec`] without its socket directory, which the
-/// launcher derives from the instance id (`$XDG_RUNTIME_DIR/sallyport/infer/<id>`),
-/// and the audit level of its entries. Not `Clone`: its model is one hand-off, for one load.
+/// What an inference launch needs: [`InferenceSpec`], and the audit level of its entries. The
+/// launcher derives the instance's profiles directory from its id (`<data>/infer/<id>`).
+/// Not `Clone`: its model is one hand-off, for one load.
 #[derive(Debug)]
 pub struct InferenceRequest {
     /// Instance id; never reused.
@@ -56,18 +63,14 @@ impl Launcher {
     ///
     /// # Errors
     /// [`LaunchError`]: [`LaunchError::GpuUnsupported`] first for a GPU request; otherwise as
-    /// for the workspace, with the instance's directories removed on a failure.
+    /// for the workspace, with the instance's directory removed on a failure.
     pub async fn launch_inference(
         self: &Arc<Self>,
         req: InferenceRequest,
     ) -> Result<RoleRunning, LaunchError> {
-        let paths = InstancePaths::under(
-            req.instance.clone(),
-            &self.xdg_runtime_dir.join(crate::daemon::startup::STATE_DIR),
-            &self.data_dir,
-        );
+        let profiles = instance_profiles(&self.data_dir, &req.instance);
         // TODO(#135): refuse inside the spawned task, so a dropped caller cannot cut the entry.
-        match paths {
+        match profiles {
             Ok(p) => self.spawn_role(Request::Inference(req, p)).await,
             Err(e) => {
                 let subject = Subject::Instance(req.instance.clone());
@@ -85,14 +88,13 @@ impl Launcher {
     }
 
     /// `infer.load` for the model first (SI-4: before anything of the launch is made); then the
-    /// image found, the instance's directories made (recorded in `progress`), the socket
-    /// directory pinned and the model's bind taken from its hand-off, the argv built. The
-    /// model's lease goes with the launch, so the library refuses to remove the model until the
-    /// container is gone.
+    /// image found, the instance's profiles directory made (recorded in `progress`), the
+    /// model's bind taken from its hand-off, the argv built. The model's lease goes with the
+    /// launch, so the library refuses to remove the model until the container is gone.
     pub(super) async fn prepare_inference(
         &self,
         req: &InferenceRequest,
-        paths: &InstancePaths,
+        profiles: &std::path::Path,
         image: &ImageRef,
         runtime: CheckedRuntime,
         progress: &mut Progress,
@@ -111,21 +113,18 @@ impl Launcher {
         )
         .await?;
         let present = self.image_present(image).await?;
-        let (p, xdg) = (paths.clone(), self.xdg_runtime_dir.clone());
-        let created = blocking(move || Ok(InstanceDirs::create(&p, &xdg))).await?;
-        let made = paths.created_dirs();
+        let p = profiles.to_owned();
+        let created = blocking(move || Ok(InstanceDirs::create(&p))).await?;
+        let made = vec![profiles.to_owned()];
         progress.dirs = match &created {
             Ok(_) => made.clone(),
             Err(e) => e.created.clone(),
         };
         let dirs = created?;
-        let sockets = paths.socket_dir().to_owned();
-        let socket_pin = blocking(move || Ok(HostPin::dir(&sockets, SOCKETS_GUEST)?)).await?;
         let bind = req.model.bind();
         let model_pin = HostPin::model(&bind, MODEL_GUEST);
         let spec = InferenceSpec {
             instance: req.instance.clone(),
-            socket_dir: paths.socket_dir().to_owned(),
             model: bind,
             image: image.clone(),
             // Refused at admission (TODO(#116)): no GPU before M3.
@@ -144,9 +143,42 @@ impl Launcher {
             launch_args: vec![("image", present.as_str().into())],
             image: present,
             built,
-            recheck: Recheck::Pins(vec![model_pin, socket_pin]),
+            recheck: Recheck::Pins(vec![model_pin]),
         };
         Ok((prepared, Extra::Role { dirs: made }))
+    }
+}
+
+impl Launcher {
+    /// Connects to the engine's socket of instance `r` (`infer.sock` in its tmpfs), entering
+    /// through its init's root, checking the socket is owned by `ids` (the user's: the engine
+    /// runs under `keep-id`) and that the peer is `ids` (`connect.rs`). The opens run off the
+    /// runtime; the connect never waits on the engine (a full queue is [`ConnectError::Busy`]).
+    /// Reads and writes on the stream answered are the caller's to bound with a deadline.
+    /// TODO(#447): a refusal is not audited here; the engine's client writes its entry, naming
+    /// the check (RT-INF-06).
+    ///
+    /// # Errors
+    /// [`ConnectError`]; [`ConnectError::Gone`] for a handle of no instance or one whose init
+    /// has ended; [`ConnectError::Busy`] for an engine not accepting;
+    /// [`ConnectError::Task`] when the connect task itself fails.
+    pub async fn connect_instance(
+        &self,
+        r: &RoleRunning,
+        ids: crate::sandbox::types::UserIds,
+    ) -> Result<tokio::net::UnixStream, ConnectError> {
+        let Some(proc_dir) = r.proc_dir.clone() else {
+            return Err(ConnectError::Gone);
+        };
+        let rel = INFER_SOCKET.trim_start_matches('/');
+        let s = tokio::task::spawn_blocking(move || {
+            let root = instance_root(&proc_dir)?;
+            connect(&check(&root, rel, ids)?)
+        })
+        .await
+        .map_err(|e| ConnectError::Task(crate::daemon::crash::join_text(&e).into()))??;
+        tokio::net::UnixStream::from_std(s)
+            .map_err(|e| ConnectError::Task(format!("the stream could not join the runtime: {e}")))
     }
 }
 

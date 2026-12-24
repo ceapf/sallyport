@@ -43,6 +43,8 @@ label=disable
 --no-healthcheck
 --tmpfs
 /tmp:rw,noexec,nosuid,nodev,size=268435456
+--tmpfs
+/run/sallyport:rw,noexec,nosuid,nodev,size=65536
 --pids-limit
 64
 --cpus
