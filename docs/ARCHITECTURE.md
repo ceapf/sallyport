@@ -1194,9 +1194,9 @@ and, as its turn source, by driven sessions (§4.1); only the explicit `model` p
 `sessions.create` enables it, and it answers a driver, never a harness.
 
 **The engine** (`llm::engine`, the backend of a session's own instance). It reaches the instance
-by the checked connect of §3.5; a check that refuses is named in the operational log, once
-between two connections that were made. No byte of either side reaches the other unparsed. To the engine goes one request per connection, with a fixed path and
-head (`Host: localhost`, `Connection: close`, and the JSON body's type and length), its body
+by the checked connect of §3.5; what a check refuses is recorded as said there. No byte of either
+side reaches the other unparsed. To the engine goes one request per connection, with a fixed path
+and head (`Host: localhost`, `Connection: close`, and the JSON body's type and length), its body
 written from the checked chat's named members; `max_tokens` is always there. One chat at a time
 is with the engine; the others wait in the broker, at most 1 800 s, then `503 busy`. A chat that
 nobody waits for any more closes its connection at once. What comes back is hostile input:
