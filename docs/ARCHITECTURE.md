@@ -1126,7 +1126,9 @@ has an escape. A refused key is moved out of the tree, not copied, and gets its 
 the tree is gone. The shapes measured (`crates/sallyd/tests/llm_body_peak.rs`)
 are one-key objects beside numbers, objects of about a thousand short keys, and objects of twelve
 keys, the last two with such a string of about 3.7 MiB, also as a refused key: at most about
-18.4 MiB, in a fresh process and in one that has checked a body before. A chat of 1 024
+18.4 MiB, in a fresh process and in one that has checked a body before. A process that has checked
+several can hold more, up to about 26 MiB for the next check: glibc then keeps large strings among
+what earlier trees left. That levels off, and is one amount for the daemon (#473). A chat of 1 024
 messages and 128 tools with ordinary schemas uses well under both counts. Such a chat has under five
 nodes to an object (a plain message three, a schema about three), so the object count is met first:
 by parallel tool calls on most messages, or very large tool schemas on all 128 tools. A schema with

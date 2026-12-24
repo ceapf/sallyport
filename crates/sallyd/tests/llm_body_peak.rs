@@ -8,10 +8,11 @@
 //! one); and the last with that string as a key that is refused, in the body itself, in a message
 //! and in a tool call. Each is measured in child processes of its own (`common::peak`,
 //! sally-core's), by their peak resident memory: no allocator, no `unsafe`. One child is fresh, one
-//! has checked a body before, as a daemon that serves chats has. The body is written once into one
-//! buffer, so the control holds nothing the check could reuse. Each child asserts how its check
-//! ended, so a body refused earlier for another reason cannot pass for a bounded parse. A last child
-//! checks fifty such bodies one after another and must not grow.
+//! has checked a body before, as a daemon that serves chats has; after several bodies the bound does
+//! not hold yet (#473). The body is written once into one buffer, so the control holds nothing the
+//! check could reuse. Each child asserts how its check ended, so a body refused earlier for another
+//! reason cannot pass for a bounded parse. A last child checks fifty bodies one after another and
+//! must not grow.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]
@@ -312,8 +313,9 @@ fn growth_child_of_the_chat_body_check() {
     const SETTLED: usize = 10;
     const SLACK_KIB: u64 = 1024;
     let mut settled = 0;
+    let bytes = body("late");
     for chat in 1..=CHATS {
-        check_body("late", &body("late"));
+        check_body("late", &bytes.clone());
         if chat == SETTLED {
             settled = peak::resident_kib();
         }

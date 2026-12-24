@@ -30,7 +30,10 @@ pub const MAX_NODES: usize = 40_960;
 /// [`MAX_NODES`] this keeps what the check adds within 5 × [`MAX_BODY`], also for a body refused
 /// after the parse: the tree, a refused key included, and the parser's own copy of a long string
 /// that has an escape. It is measured in a fresh process and in one that has checked a body
-/// before; the shapes are in `tests/llm_body_peak.rs`, at most about 18.4 MiB.
+/// before; the shapes are in `tests/llm_body_peak.rs`, at most about 18.4 MiB. A process that has
+/// checked several bodies can hold more: glibc then keeps large strings among what earlier trees
+/// left, up to about 26 MiB for the next check. It levels off, and is one amount for the daemon.
+// TODO(#473): the bound in a process that has checked several bodies.
 // TODO(#449): the bound against headroom for large chats, and which limit a refusal names.
 pub const MAX_OBJECTS: usize = 8_192;
 /// Messages per request at most.
