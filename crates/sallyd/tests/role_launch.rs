@@ -583,6 +583,44 @@ fn an_instance_of_another_engine_commit_is_refused_with_nothing_made() {
     });
 }
 
+/// An inference image whose own label names another engine commit than its `images.lock`, or that
+/// has none: its instance is refused `engine-mismatch`, audited, before any container of it is
+/// made. Control, first: the same image with the right label launches.
+#[test]
+fn an_image_whose_label_names_another_engine_is_refused_before_create() {
+    let (dir, _cleanup) = scratch("i-label");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        x.live_session("i-label");
+        let made = |seen: &[String]| seen.iter().any(|v| v == "create");
+        let (i, seen) = calls(
+            &dir,
+            x.launcher
+                .launch_inference(x.inference(x.model(), "i-label")),
+        )
+        .await;
+        let i = i.expect("control: the right label launches");
+        assert!(made(&seen) && started(&seen), "control: {seen:?}");
+        x.launcher.stop_role(i).await.unwrap();
+        let other = format!("LABEL sallyport.engine-commit={}\n", "0".repeat(40));
+        for image in [image_with(&other), unlabelled_image()] {
+            let mut req = x.inference(x.model(), "i-label");
+            req.image = as_engine(image);
+            let (e, seen) = calls(&dir, x.launcher.launch_inference(req)).await;
+            let e = e.unwrap_err();
+            assert!(matches!(e, LaunchError::EngineMismatch(_)), "{e:?}");
+            let (event, args, _) = last(&x);
+            assert_eq!(event, "sandbox.refuse");
+            assert_eq!(args["role"], "inference");
+            assert_eq!(args["reason"], "engine-mismatch");
+            assert!(!made(&seen) && !started(&seen), "{seen:?}");
+            // The slot is free again: the next one is refused for its image.
+            let e = slot_probe(&x, "i-label").await;
+            assert!(matches!(e, LaunchError::ImageMissing(_)), "{e:?}");
+        }
+    });
+}
+
 /// An inference instance uses its session's profiles and makes no host directory: its launch
 /// and its stop are entries of its session, and its stop removes the container only and frees
 /// the model slot, so the session's next instance launches.
@@ -943,6 +981,8 @@ fn a_load_is_audited_first_and_its_model_stays_in_use_until_the_stop() {
         assert_eq!(load.1["templates"], templates.as_str());
         assert_eq!(load.1["size"], entry.size());
         assert_eq!(load.1["format"], "gguf");
+        assert_eq!(load.1["image"], test_image().as_str());
+        assert_eq!(load.1["engine_commit"], sally_core::model::ENGINE_COMMIT);
         let e = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
         assert!(matches!(e, LibraryError::InUse(_)), "{e:?}");
         x.launcher.stop_role(i).await.unwrap();

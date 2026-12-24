@@ -197,7 +197,21 @@ pub const HARNESS_PATH: &str = "/opt/sallyport/harness";
 /// As [`build`], with `extra` appended to the Containerfile and, when `format` is set, built in
 /// that image format instead of the default OCI one (both are part of the input key).
 fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (String, String) {
-    build_of(name, entry, extra, format, &[])
+    build_of(name, entry, &labelled(extra), format, &[])
+}
+
+/// `extra` behind the label an inference image carries, with the engine commit of the model
+/// checks. Every test image has it but [`unlabelled_image`]; `extra` may set it again.
+fn labelled(extra: &str) -> String {
+    let commit = sally_core::model::ENGINE_COMMIT;
+    format!("LABEL sallyport.engine-commit={commit}\n{extra}")
+}
+
+/// As [`test_image`], without the label that names its engine commit.
+#[allow(dead_code)] // Only the test of an inference image's label.
+pub fn unlabelled_image() -> ImageRef {
+    let (_, pinned) = build_of("sallyport-test", Entry::Relay, "", None, &[]);
+    ImageRef::parse(&pinned).unwrap()
 }
 
 /// As [`build_with`], with the stand-in engine's binary `engine` as the file `engine` that
@@ -363,7 +377,7 @@ pub fn engine_image(mode: &str) -> ImageRef {
     let (_, pinned) = build_of(
         "sallyport-test",
         Entry::Relay,
-        &extra,
+        &labelled(&extra),
         None,
         engine_binary(),
     );

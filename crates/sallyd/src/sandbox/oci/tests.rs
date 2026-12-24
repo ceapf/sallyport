@@ -49,6 +49,7 @@ fn facts() -> Facts {
             env: Some(vec![PATH.into()]),
             entrypoint: None,
             stop_signal: None,
+            labels: None,
         },
         init: "/usr/bin/catatonit".into(),
         arch: "x86_64",

@@ -38,11 +38,17 @@ const COMMIT_HEX: usize = 40;
 /// The digits of an image digest.
 const DIGEST_HEX: usize = 64;
 
-/// The engine commit the bundled inference image was built from: 40 lowercase hex digits.
+/// An engine commit, as the lock or an inference image's label names it: 40 lowercase hex digits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineCommit(String);
 
 impl EngineCommit {
+    /// `text` as an engine commit; `None` unless it is exactly 40 digits of `0-9a-f`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        lower_hex(text, COMMIT_HEX).then(|| Self(text.to_owned()))
+    }
+
     /// The digits.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -197,11 +203,7 @@ fn image(n: usize, key: &'static str, value: &str) -> Result<ImageRef, LockError
 
 /// `value` as an engine commit.
 fn commit(n: usize, value: &str) -> Result<EngineCommit, LockError> {
-    if lower_hex(value, COMMIT_HEX) {
-        Ok(EngineCommit(value.to_owned()))
-    } else {
-        Err(LockError::BadCommit(n))
-    }
+    EngineCommit::parse(value).ok_or(LockError::BadCommit(n))
 }
 
 /// Exactly `len` digits of `0-9a-f`.

@@ -27,15 +27,16 @@ use std::sync::Arc;
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration};
 use tokio::net::UnixStream;
 
-use super::error::{cpu_only, known_engine};
+use super::error::{cpu_only, known_engine, labelled_engine};
 use super::parts::{HostPin, Subject, instance_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
-use crate::daemon::bundled::EngineImage;
+use crate::daemon::bundled::{EngineCommit, EngineImage};
 use crate::sandbox::argv::{MODEL_GUEST, inference_build};
 use crate::sandbox::connect::ConnectError;
 use crate::sandbox::dirs::check_instance_dirs;
 use crate::sandbox::infer_socket::{InstanceSocket, Refusals, reach};
+use crate::sandbox::oci::facts::{IMAGE_FORMAT, MAX_INSPECT};
 use crate::sandbox::types::{
     CheckedRuntime, ImageRef, InferenceSpec, SessionPaths, UserIds, VerifiedModel,
 };
@@ -108,7 +109,8 @@ impl Launcher {
     }
 
     /// `infer.load` for the model first (SI-4: before anything of the launch is made); then the
-    /// image found, the model's bind taken from its hand-off, the argv built. The model's lease
+    /// image found and its own label checked against the engine the model checks know, the
+    /// model's bind taken from its hand-off, the argv built. The model's lease
     /// goes with the launch, so the library refuses to remove the model until the container is
     /// gone.
     pub(super) async fn prepare_inference(
@@ -127,12 +129,27 @@ impl Launcher {
             subject.entry(
                 LOAD_EVENT,
                 crate::sandbox::types::Role::Inference,
-                load_args(&req.model),
+                load_args(&req.model, &req.image),
             ),
             req.level,
         )
         .await?;
         let present = self.image_present(image).await?;
+        let config = self
+            .run_raw(
+                "image inspect",
+                [
+                    "image",
+                    "inspect",
+                    "--format",
+                    IMAGE_FORMAT,
+                    present.as_str(),
+                ]
+                .map(Into::into),
+                MAX_INSPECT + 1,
+            )
+            .await?;
+        labelled_engine(&config)?;
         let bind = req.model.bind();
         let model_pin = HostPin::model(&bind, MODEL_GUEST);
         let spec = InferenceSpec {
@@ -204,10 +221,16 @@ impl RoleRunning {
     }
 }
 
-/// The args of a model's `infer.load` entry: what the hand-off checked.
-pub(crate) fn load_args(m: &VerifiedModel) -> [(&'static str, serde_json::Value); 4] {
+/// The args of a model's `infer.load` entry: what the hand-off checked, and the image it is
+/// loaded into with the engine commit its lock names.
+fn load_args(m: &VerifiedModel, image: &EngineImage) -> [(&'static str, serde_json::Value); 6] {
     let e = m.entry();
     [
+        ("image", image.image().as_str().into()),
+        (
+            "engine_commit",
+            image.commit().map(EngineCommit::as_str).into(),
+        ),
         ("digest", e.digest().as_hex().into()),
         ("templates", m.templates_digest().as_hex().into()),
         ("size", e.size().into()),
