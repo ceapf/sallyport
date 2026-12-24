@@ -97,6 +97,7 @@ fn model(e: &Entry) -> Model {
 /// An inspected model as the wire carries it: every template with its key and digest, and its
 /// text, whole, while the reply stays within [`REPLY_BYTES`]. The parser accepts more text than
 /// a frame holds, so a text there is no room for is left out, never cut.
+// TODO(#468): a method that answers one text, for those left out.
 fn inspection(i: &Inspected) -> Inspection {
     let mut out = Inspection {
         model: model(i.entry()),

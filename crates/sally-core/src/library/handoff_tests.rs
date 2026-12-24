@@ -147,7 +147,8 @@ fn a_row_whose_blob_is_gone_or_linked_by_name_is_refused() {
     );
 }
 
-/// A blob that fails its type, owner, mode or size check on the descriptor is refused.
+/// A blob that fails its mode or size check on the descriptor is refused. (The same check's type
+/// and owner: `blob_tests.rs`.)
 #[test]
 fn a_blob_with_a_write_bit_or_another_size_is_refused() {
     let root = TmpRoot::new("handoff-mode");
