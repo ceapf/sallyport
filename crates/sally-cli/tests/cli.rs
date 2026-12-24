@@ -48,6 +48,48 @@ fn changes_print_escaped_paths_exactly() {
     assert_eq!(sent["params"], json!({"id": "s-1"}));
 }
 
+/// `--use-hub-token` is a bare flag that reaches the request as `use_token`; a value given to it,
+/// or typed after it, is refused with the shell-history warning, never repeated and never sent.
+#[test]
+fn the_token_flag_is_sent_and_takes_no_value() {
+    let f = Fake::new("pull", |req| {
+        let error = json!({"code": -32000, "message": "refused",
+                           "data": {"reason": "hf_timeout"}});
+        format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": req["id"], "error": error})
+        )
+    });
+    f.sally(&["models", "pull", "org/m", "m.gguf"]);
+    f.sally(&["models", "pull", "org/m", "m.gguf", "--use-hub-token"]);
+    let sent: Vec<_> = f.requests.lock().unwrap().clone();
+    let asked: Vec<_> = sent.iter().map(|r| &r["params"]["use_token"]).collect();
+    assert_eq!(asked, [&json!(false), &json!(true)]);
+
+    let value = "VALUEzq7Kp";
+    let joined = format!("--use-hub-token={value}");
+    for args in [
+        &["models", "pull", "org/m", "m.gguf", &joined][..],
+        &[
+            "models",
+            "pull",
+            "org/m",
+            "m.gguf",
+            "--use-hub-token",
+            value,
+        ],
+        &["models", "pull", "org/m", "--use-hub-token", value],
+        &["models", "pull", "--use-hub-token", value, "org/m"],
+    ] {
+        let o = f.sally(args);
+        assert_ne!(o.status.code(), Some(0), "{args:?}");
+        let err = stderr(&o);
+        assert!(err.contains("shell history"), "{args:?}: {err}");
+        assert!(!format!("{err}{}", stdout(&o)).contains(value), "{args:?}");
+    }
+    assert_eq!(f.methods().len(), 2, "a value typed with the flag was sent");
+}
+
 /// RT-FS-15: a hostile reply with a raw newline and escape sequence in a path is
 /// escaped before it reaches the terminal, and the command fails. Control: the CLI's
 /// clean-check (`clean::line` in `commands::Printer`). Named `rt_` so `make redteam` runs it.

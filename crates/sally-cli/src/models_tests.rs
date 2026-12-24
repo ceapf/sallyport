@@ -114,6 +114,29 @@ fn a_hidden_repository_is_answered_with_how_to_send_the_token() {
     }
 }
 
+/// A token typed after the flag takes the place of a name left out: nothing is sent (`sallyd`
+/// would record it), it is not repeated, and the shell-history warning says what to do.
+#[test]
+fn a_name_that_may_be_a_token_is_never_sent() {
+    let value = format!("hub-{}", "v".repeat(24));
+    for (repo, file, why) in [
+        ("org/m", value.as_str(), HfError::PathInvalid),
+        (value.as_str(), "m.gguf", HfError::RepoInvalid),
+        (value.as_str(), "org/m", HfError::RepoInvalid),
+    ] {
+        for use_token in [true, false] {
+            let tag = format!("m-typed-{}-{use_token}", why.code());
+            let mut fake = daemon(&tag, vec![Ok(model("m.gguf"))]);
+            let (code, out, err) = run(&fake, |c, o| pull(c, repo, file, use_token, o));
+            assert_eq!(code, EXIT_FAILED);
+            assert!(out.is_empty());
+            assert_eq!(err, format!("sally: {why}\n{ARGV_WARNING}\n"));
+            assert!(!err.contains(&value));
+            assert!(fake.requests().is_empty(), "sent: {repo} {file}");
+        }
+    }
+}
+
 /// List prints one line per model; a name that fails the clean-check is shown escaped and makes
 /// the exit refused.
 #[test]

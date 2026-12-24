@@ -9,18 +9,20 @@
 //!
 //! A pull carries the Hub's token only when it asks (`use_token`): then the store is read afresh,
 //! before `model.pull`, for the one name [`TOKEN_NAME`]; a store that cannot be read, or that
-//! does not hold it, refuses the pull. Otherwise the store is not opened. `rpc.request` and
-//! `model.pull` say whether the pull was given it, never its value.
+//! does not hold it, refuses the pull. Otherwise the store is not opened. `rpc.request` says
+//! whether the pull asked for it and `model.pull` whether it was given it, never its value.
 //!
 //! A digest the library holds already is answered from it: the list is asked for, nothing
 //! changes, and no `model.import` follows.
 //!
 //! The pull ends when its connection does, when the client sends anything more on it (nothing
 //! else would show that such a client has gone), or when `sallyd` stops: its connections close,
-//! the partial stays for a resume, and its task writes `model.refuse` with reason [`STOPPED`].
+//! the partial stays for a resume, and its task writes `model.refuse` with reason [`STOPPED`]
+//! (also when the stop falls into the delete of a partial the Hub's answer has just spoiled).
 //! Two steps are not cut, and hold the one place until they end:
 //! - the check of the whole file: its verdict is the pull's end (a mismatch is refused as one),
-//!   and a check that passes after the stop stores nothing ([`STOPPED`]);
+//!   and a check that passes after the stop stores nothing ([`STOPPED`], unless an import has
+//!   stored the digest meanwhile: then nothing changes and no entry follows, as above);
 //! - what follows a gate that was asked before the stop ([`Turn`]): the pull runs to its end and
 //!   no `model.refuse` follows a row.
 //!
@@ -287,7 +289,7 @@ impl Pull {
             Some(Ok(entry)) => Done::Ok(value(&model(&entry))),
             Some(Err(PullError::Library(LibraryError::NotRecorded(_)))) if !stopped => Done::Close,
             None | Some(Err(PullError::Library(LibraryError::NotRecorded(_)))) => {
-                let why = "the pull was stopped; the same call goes on from what was stored";
+                let why = "the pull was stopped; the same call goes on from what is still stored";
                 self.refuse(Refused::plain(STOPPED, why)).await
             }
             Some(Err(e)) => self.refuse(e.into()).await,
@@ -316,7 +318,8 @@ impl<S: SessionSet> Control<S> {
             Err(e) => return pull.refuse(PullError::from(e).into()).await,
         };
         let Ok(place) = Arc::clone(&self.pulls).try_acquire_owned() else {
-            let why = "another pull is running; one runs at a time";
+            let why = "another pull is running, or a stopped one still checks its whole file; one \
+                       runs at a time";
             return pull.refuse(Refused::plain(PULL_BUSY, why)).await;
         };
         let (stop, stopping) = oneshot::channel();

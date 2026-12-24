@@ -18,7 +18,8 @@
 //!
 //! Its one caller is `models.pull` (`rpc::control_pull`), through [`hub`]: the entry `model.pull`
 //! before the first lookup, `model.import` before the row, `model.refuse` for every refusal. A
-//! client is made for one pull and holds the token only when that pull asked for it. The library it writes into was opened with the state filesystem's free-space floor as its reserve.
+//! client is made for one pull and holds the token only when that pull asked for it. The library
+//! it writes into was opened with the state filesystem's free-space floor as its reserve.
 
 pub mod conn;
 pub mod error;
@@ -182,16 +183,16 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
         let wanted = list.wanted(path)?;
         let w = wanted.clone();
         // One hold of the library: no pull can finish between the check and the begin.
-        let start = with_library(lib, move |l| match l.stored(w.sha256())? {
-            Some(entry) => Ok(Fetched::Stored(entry)),
+        let begun = with_library(lib, move |l| match l.stored(w.sha256())? {
+            Some(entry) => Ok(Err(entry)),
             None => l
                 .begin_download(w.path().file_name(), w.sha256(), w.size())
-                .map(Fetched::Whole),
+                .map(Ok),
         })
         .await?;
-        // Begun, and whole only once the rest is fetched.
-        let Fetched::Whole(d) = start else {
-            return Ok(start);
+        let d = match begun {
+            Ok(d) => d,
+            Err(entry) => return Ok(Fetched::Stored(entry)),
         };
         let d = match next_fetch(d.written(), d.size()) {
             Some(from) => self.fetch(d, repo, list.commit(), wanted, from).await?,

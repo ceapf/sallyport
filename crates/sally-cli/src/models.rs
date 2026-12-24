@@ -3,12 +3,15 @@
 
 use std::path::Path;
 
+use sally_core::hf::HfError;
+use sally_core::hf::names::{RepoId, RepoPath};
 use sally_core::hf::plan::TOKEN_NAME;
 use sally_proto::{Inspection, Model, Models, method};
 use serde_json::json;
 
 use crate::client::{Client, Error};
 use crate::commands::{Out, Printer, call, failed};
+use crate::secrets::ARGV_WARNING;
 use crate::{EXIT_FAILED, EXIT_REFUSED};
 
 /// One model as a line: digest, size, format, the name it was imported as, when.
@@ -58,12 +61,19 @@ const PULL_NOTE: &str = "sally: this may take minutes. Ctrl-C stops it; the same
      goes on from there while sallyd runs.";
 
 /// The reasons with which the Hub hides a repository from a pull without a token.
-const HIDDEN: [&str; 2] = ["hf_unauthorized", "hf_not_found"];
+const HIDDEN: [&str; 2] = [HfError::Unauthorized.code(), HfError::NotFound.code()];
 
 /// `sally models pull <repo> <file> [--use-hub-token]`: `sallyd` downloads the file into the
 /// library; prints the model. The call lasts as long as the download: the connection's end stops
 /// it. With `use_token` the request asks for the stored token; its value never comes here.
+///
+/// A name `sallyd` would refuse is refused here, not repeated and not sent: it may be a token
+/// typed after the flag in place of a name left out, and `sallyd` records the names it is sent.
 pub fn pull(c: &mut Client, repo: &str, file: &str, use_token: bool, o: &mut Out<'_>) -> u8 {
+    if let Err(e) = RepoId::parse(repo).and(RepoPath::parse(file)) {
+        let _ = writeln!(o.err, "sally: {e}\n{ARGV_WARNING}");
+        return EXIT_FAILED;
+    }
     let _ = writeln!(o.err, "{PULL_NOTE}");
     let params = json!({ "repo": repo, "file": file, "use_token": use_token });
     match call::<Model>(c, method::MODELS_PULL, params) {

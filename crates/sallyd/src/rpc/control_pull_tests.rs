@@ -249,16 +249,18 @@ async fn rt_mdl_04_a_pull_of_other_bytes_than_listed_is_refused() {
 /// created. The control, a small file of the same repository, fits and is stored.
 #[tokio::test]
 async fn rt_mdl_09_a_pull_larger_than_the_free_space_is_refused_before_it_starts() {
-    /// Room above the reserve: enough for the small file whatever else writes meanwhile.
-    const ROOM: u64 = 1 << 30;
-    /// More than that room, and less than a disk these tests run on has free: refused for the
-    /// reserve, not for the disk.
-    const HUGE: u64 = 4 << 30;
+    // The reserve leaves a quarter of what is free, and the file is half of it: refused for the
+    // reserve, not for the disk, with a quarter of the free space as the margin on both sides
+    // for whatever else writes or deletes meanwhile.
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let disk = std::fs::File::open(target).unwrap();
+    let free = crate::sandbox::disk::space(&disk).unwrap().free;
+    let (room, huge_size) = (free / 4, (free / 2).min(sally_core::hf::MAX_FILE_SIZE));
     let small = gguf("small");
     let one = String::from_utf8(list_json(&[("small.gguf", &small)])).unwrap();
     let huge = format!(
         r#"{{"rfilename":"huge.gguf","size":{n},"lfs":{{"sha256":"{h}","size":{n}}}}},"#,
-        n = HUGE,
+        n = huge_size,
         h = sha(b"huge").as_hex()
     );
     let list = one.replace("\"siblings\":[", &format!("\"siblings\":[{huge}"));
@@ -271,12 +273,7 @@ async fn rt_mdl_09_a_pull_larger_than_the_free_space_is_refused_before_it_starts
         };
         reply("200 OK", &[], body)
     });
-    let free = |state: &Path| {
-        let dir = std::fs::File::open(state).unwrap();
-        let free = crate::sandbox::disk::space(&dir).unwrap().free;
-        free.saturating_sub(ROOM)
-    };
-    let f = fx_of("pull-disk", BTreeSet::new(), free, hub.puller());
+    let f = fx_of("pull-disk", BTreeSet::new(), |_| free - room, hub.puller());
     let mut w = f.connect_storing();
     let ok = w.call("models.pull", ask("small.gguf")).await;
     assert_eq!(ok["result"]["digest"], json!(sha(&small).as_hex()), "{ok}");
@@ -741,6 +738,74 @@ async fn a_gate_after_the_stop_stores_nothing() {
     assert_eq!(f.events(), ["rpc.request", "model.pull", "model.refuse"]);
     assert_eq!(listed(&f), 0);
     assert!(blobs(&f).is_empty());
+}
+
+/// Sets its flag when it is dropped, and takes its time: an entry whose append begins before
+/// that finds the flag unset.
+struct SlowEnd(Arc<AtomicBool>);
+
+impl Drop for SlowEnd {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(50));
+        self.0.store(true, SeqCst);
+    }
+}
+
+/// Aborts its task when it is dropped, as the client's guard on a connection's task does.
+struct Aborts(tokio::task::JoinHandle<()>);
+
+impl Drop for Aborts {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A Hub whose pull holds one connection's task open and never ends; the flag is set once that
+/// task has ended.
+#[derive(Default)]
+struct Connected(Arc<AtomicBool>);
+
+impl Puller for Connected {
+    fn pull(
+        &self,
+        _: SharedLibrary,
+        _: RepoId,
+        _: RepoPath,
+        _: Option<Secret<String>>,
+        _: Arc<AtomicBool>,
+        _: PullGate,
+    ) -> Pulling {
+        let end = SlowEnd(Arc::clone(&self.0));
+        Box::pin(async move {
+            let _conn = Aborts(tokio::spawn(async move {
+                let _end = end;
+                std::future::pending().await
+            }));
+            std::future::pending().await
+        })
+    }
+}
+
+/// When the entry that says a pull ended is written, its connections have ended.
+#[tokio::test]
+async fn a_stopped_pulls_connections_end_before_its_entry() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let hub = Arc::new(Connected(Arc::clone(&ended)));
+    let f = fx_of("pull-conn", BTreeSet::new(), |_| 0, hub);
+    let at_refusal = Arc::new(StdMutex::new(None));
+    let told = Arc::clone(&at_refusal);
+    *f.sink.on_append.lock().unwrap() = Some(Box::new(move |event| {
+        if event == "model.refuse" {
+            *told.lock().unwrap() = Some(ended.load(SeqCst));
+        }
+    }));
+    let mut w = f.connect_storing();
+    w.send("models.pull", ask("m.gguf")).await;
+    until("no pull", || f.events().len() == 2).await;
+    f.control.stop();
+    w.ended().await;
+    assert_eq!(f.events(), ["rpc.request", "model.pull", "model.refuse"]);
+    assert_eq!(*at_refusal.lock().unwrap(), Some(true));
 }
 
 /// A pull whose task panics answers nothing: the connection closes, and the place is free.
