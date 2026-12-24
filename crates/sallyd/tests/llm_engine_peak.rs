@@ -17,8 +17,8 @@ use std::task::{Context, Poll, Waker};
 
 use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::AuditLevel;
-use sallyd::llm::body::MAX_NODES;
 use sallyd::llm::engine::{Dial, DialError, Engine, Limits};
+use sallyd::llm::engine_reply::MAX_REPLY_NODES;
 use sallyd::llm::schema::SchemaLimits;
 use sallyd::llm::server::{Llm, MAX_RESPONSE, Settings};
 use sallyd::rpc::record::Recorder;
@@ -193,7 +193,7 @@ fn reply(shape: &str) -> (Parts, &'static str) {
         }
         // A skipped object with as many long keys as fit: its keys are held, to refuse a repeat.
         "keys" => {
-            let keys = MAX_NODES - 64;
+            let keys = MAX_REPLY_NODES - 64;
             let fill = "k".repeat(ROOM / keys - 12);
             let keys = Part {
                 times: keys,

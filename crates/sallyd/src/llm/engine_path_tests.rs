@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::llm::body::MAX_NODES;
+use crate::llm::engine_reply::MAX_REPLY_NODES;
 use crate::llm::engine_testkit::{
     DONE, STREAMED, answer, piece, request, says, sized, stops, whole,
 };
@@ -371,7 +371,9 @@ async fn rt_inf_08_a_long_skipped_array_is_refused_by_count() {
     };
     let mut path = path().await;
     // The rest of the answer has a few nodes of its own.
-    let (got, _) = path.exchange(false, array(MAX_NODES - 32).as_bytes()).await;
+    let (got, _) = path
+        .exchange(false, array(MAX_REPLY_NODES - 32).as_bytes())
+        .await;
     assert_eq!(
         body(&got),
         answer("ok", &json!({"object": "chat.completion", "model": "m"}))
