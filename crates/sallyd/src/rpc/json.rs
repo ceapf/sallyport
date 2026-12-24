@@ -79,7 +79,8 @@ impl StrictRead for Strict {}
 impl StrictRead for Skip {}
 
 /// Reads one `T` from `bytes` once their raw form is within `bounds`. `T` decides what is built:
-/// [`Strict`] everything, [`Skip`] nothing.
+/// [`Strict`] everything, [`Skip`] nothing. Tried by RT-INF-03 for a chat's body, and by
+/// RT-INF-08 for an engine's reply and what is skipped in it.
 ///
 /// # Errors
 /// The first bound passed, or [`Refused::Malformed`]; the parser's own error, which may quote
