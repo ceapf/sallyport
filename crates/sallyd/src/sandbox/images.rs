@@ -52,11 +52,17 @@ impl Chosen {
         &self.image
     }
 
-    /// Whether the image's contract label is checked: it was taken as the bundled one, whatever
-    /// the lock says, or `lock` names one of `digests`, all that podman lists for the local image.
-    /// One image can have its own digest and that of the index it came from.
-    fn is_stamped(&self, digests: &[String], lock: &Bundled) -> bool {
-        self.bundled || digests.iter().any(|d| lock.names(d))
+    /// What `inspect`, podman's `RepoDigests` of the local image, says of it. `None`: `digest`,
+    /// the pinned one, is not among its digests, or the output is no such list. Else whether its
+    /// contract label is checked: it was taken as the bundled one, whatever the lock says, or
+    /// `lock` names any of its digests. One image can have its own digest and that of the index
+    /// it came from.
+    fn found(&self, digest: &str, inspect: &str, lock: &Bundled) -> Option<bool> {
+        let listed = digests(inspect);
+        listed
+            .iter()
+            .any(|d| d == digest)
+            .then(|| self.bundled || listed.iter().any(|d| lock.names(d)))
     }
 }
 
@@ -212,26 +218,24 @@ impl Launcher {
         let out = self
             .run("image inspect", args.into_iter().map(Into::into))
             .await?;
-        let listed = digests(&out);
-        if listed.iter().any(|d| d == digest) {
-            self.with_contract(chosen, &listed).await
-        } else {
-            Err(missing(
+        let Some(stamped) = chosen.found(digest, &out, &self.bundled) else {
+            return Err(missing(
                 image,
                 "the local image does not carry the pinned digest",
-            ))
-        }
+            ));
+        };
+        self.with_contract(chosen, stamped).await
     }
 
-    /// The contract check of an image that was found with `digests`, where it applies
-    /// ([`Chosen::is_stamped`]).
+    /// The contract check of an image that was found, where it applies: `stamped`, as
+    /// [`Chosen::found`] says.
     async fn with_contract(
         &self,
         chosen: &Chosen,
-        digests: &[String],
+        stamped: bool,
     ) -> Result<PresentImage, LaunchError> {
         let image = chosen.image.clone();
-        let config = if chosen.is_stamped(digests, &self.bundled) {
+        let config = if stamped {
             let args = ["image", "inspect", "--format", IMAGE_FORMAT, image.as_str()];
             let out = self
                 .run_raw(
@@ -326,27 +330,38 @@ mod tests {
             engine_commit: None,
         };
         let none = Bundled::default();
-        let listed = |digits: &str| -> Vec<String> {
-            let hex = digits.chars().map(|d| d.to_string().repeat(64));
-            hex.map(|h| format!("sha256:{h}")).collect()
+        // What is said of `chosen` when podman lists these digests for it.
+        let found = |chosen: &Chosen, digits: &str, lock: &Bundled| {
+            let refs: Vec<_> = digits
+                .chars()
+                .map(|d| of("x/y", d).as_str().to_owned())
+                .collect();
+            let (_, digest) = chosen.image().as_str().split_once('@').unwrap();
+            chosen.found(digest, &serde_json::to_string(&refs).unwrap(), lock)
         };
         for digit in ['a', 'b', 'c'] {
+            let own = digit.to_string();
             let elsewhere = Chosen::named(of("ghcr.io/x/tools", digit));
-            let own = listed(&digit.to_string());
-            assert!(elsewhere.is_stamped(&own, &lock), "{digit}");
-            assert!(!elsewhere.is_stamped(&own, &none), "{digit}");
+            assert_eq!(found(&elsewhere, &own, &lock), Some(true), "{digit}");
+            assert_eq!(found(&elsewhere, &own, &none), Some(false), "{digit}");
             // Asked for by its other digest, which the lock does not name.
             let index = Chosen::named(of("ghcr.io/x/tools", 'e'));
-            let both = listed(&format!("e{digit}"));
-            assert!(index.is_stamped(&both, &lock), "{digit}");
-            assert!(!index.is_stamped(&listed("e"), &lock), "{digit}");
+            for both in [format!("e{digit}"), format!("{digit}e")] {
+                assert_eq!(found(&index, &both, &lock), Some(true), "{both}");
+            }
+            assert_eq!(found(&index, "e", &lock), Some(false), "{digit}");
+            // The lock's image, but not the one that was asked for.
+            assert_eq!(found(&index, &own, &lock), None, "{digit}");
         }
         let other = of("localhost/sallyport-workspace", 'd');
-        let own = listed("d");
-        assert!(!Chosen::named(other.clone()).is_stamped(&own, &lock));
+        assert_eq!(
+            found(&Chosen::named(other.clone()), "d", &lock),
+            Some(false)
+        );
         for lock in [&lock, &none] {
             let default = Chosen::bundled(other.clone());
-            assert!(default.is_stamped(&own, lock));
+            assert_eq!(found(&default, "d", lock), Some(true));
+            assert_eq!(found(&default, "a", lock), None);
             assert_eq!(default.image(), &other);
         }
     }
@@ -424,9 +439,19 @@ mod tests {
         contract(&long, &image).unwrap();
     }
 
+    /// An image is found only when podman lists the pinned digest for it, in one JSON list of
+    /// strings. Any other output finds nothing, for the bundled image too.
     #[test]
     fn ambiguous_or_malformed_output_does_not_match() {
+        #![allow(clippy::unwrap_used)]
+        use super::{Bundled, Chosen, ImageRef};
         let line = format!("[\"x@{D}\"]");
+        let image = ImageRef::parse(&format!("ghcr.io/x/tools@{D}")).unwrap();
+        let lock = Bundled::default();
+        let of = [Chosen::named(image.clone()), Chosen::bundled(image)];
+        for chosen in &of {
+            assert!(chosen.found(D, &line, &lock).is_some(), "control");
+        }
         for bad in [
             String::new(),
             "null".to_owned(),
@@ -436,7 +461,9 @@ mod tests {
             format!("x@{D}"),
             format!("[\"x@{D}x\"]"),
         ] {
-            assert!(!digests(&bad).contains(&D.to_owned()), "{bad:?}");
+            for chosen in &of {
+                assert_eq!(chosen.found(D, &bad, &lock), None, "{bad:?}");
+            }
         }
     }
 
