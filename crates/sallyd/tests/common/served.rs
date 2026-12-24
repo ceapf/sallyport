@@ -33,9 +33,11 @@ pub fn registry(x: &Lx) -> Arc<Registry> {
     )
 }
 
-/// Starts a session with the model `m`.
+/// Starts a session with the model `m`. Its workspace has 1 GiB, not the default 8: with that,
+/// a real model of a few GiB would be over the fixture host's memory share.
 pub async fn start(x: &Lx, reg: &Arc<Registry>, m: ModelStart) -> Result<SessionInfo, StartError> {
-    reg.start_with_model(Arc::new(x.f.validated("")), m).await
+    let v = x.f.validated("runtime:\n  memory: 1GiB\n");
+    reg.start_with_model(Arc::new(v), m).await
 }
 
 /// A chat, streamed or whole, whose one message says `text`.
@@ -363,8 +365,11 @@ impl Cgroup {
     #[allow(dead_code)] // Only the stand-in's legs measure it.
     pub async fn cpus_over(&self, span: Duration) -> f64 {
         let used = || Duration::from_micros(self.counter("cpu.stat", "usage_usec"));
-        let (from, began) = (used(), Instant::now());
+        // The clock is read outside both readings, so a pause between them never adds to the share.
+        let began = Instant::now();
+        let from = used();
         tokio::time::sleep(span).await;
-        (used() - from).as_secs_f64() / began.elapsed().as_secs_f64()
+        let spent = used() - from;
+        spent.as_secs_f64() / began.elapsed().as_secs_f64()
     }
 }

@@ -119,8 +119,9 @@ fn rt_inf_04_an_engine_killed_at_its_memory_limit_ends_its_session_model_lost() 
 
 /// RT-INF-09, a session whose containers' memory limits together pass 75% of the host's memory:
 /// refused before anything of it is made, no container and no entry, though its workspace and its
-/// engine are each within the share. Control: in-test, first, the same model with an engine
-/// limit that fits beside the same workspace is served, and its containers are listed.
+/// engine are each within the share. The smaller workspace and the engine alone are exactly at
+/// it: the harness's 1 GiB, always counted, is what passes it. Control: in-test, first, the same
+/// engine limit beside a workspace smaller by that 1 GiB is served, and its containers are listed.
 #[test]
 fn rt_inf_09_a_model_past_the_hosts_share_is_refused_with_nothing_made() {
     rt().block_on(async {
@@ -136,6 +137,7 @@ fn rt_inf_09_a_model_past_the_hosts_share_is_refused_with_nothing_made() {
         };
         let s = begin(&control, &reg, "3GiB").await.unwrap();
         assert!(control.listed(), "control: its containers are listed");
+        assert_answers(&control, &s).await;
         stop(&reg, &s).await;
 
         let x = Lx::new();
@@ -146,6 +148,28 @@ fn rt_inf_09_a_model_past_the_hosts_share_is_refused_with_nothing_made() {
             assert!(!x.listed(), "{workspace}: a container was made");
             assert!(x.events.list().is_empty(), "{:?}", x.events.list());
             assert!(reg.list().is_empty());
+        }
+    });
+}
+
+/// RT-AG-16, an engine's backstop is its own session's: the instance that a session starts has
+/// the `--timeout` of that session's manifest and no fixed one, as its workspace has. Control:
+/// in-test, a session with another `runtime.timeout` gives both its containers another.
+#[test]
+fn rt_ag_16_an_instance_has_its_own_sessions_backstop() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        for (timeout, backstop) in [("7m", "720"), ("31m", "2160")] {
+            let v = x.f.validated(&format!("runtime:\n  timeout: {timeout}\n"));
+            let started = reg.start_with_model(Arc::new(v), model(&x, "valid")).await;
+            let s = started.unwrap();
+            for name in [format!("sp-infer-{}", s.id), s.container.clone()] {
+                let inspect = ["inspect", "--format", "{{.Config.Timeout}}", &name];
+                let got = x.hermetic(&inspect.map(str::to_owned)).await;
+                assert_eq!(got.trim(), backstop, "{timeout}: {name}");
+            }
+            stop(&reg, &s).await;
         }
     });
 }

@@ -661,6 +661,74 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
     });
 }
 
+/// RT-SUP-03, the engine's other sources of settings: an engine reads its environment and two
+/// config files before its command line, so an inference image that declares a variable of the
+/// engine's, or holds one of the files or a link in the place of one, is refused before its
+/// container starts, by the name. Control: in-test, first, the same image without them starts;
+/// and a workspace's image may bring all of them.
+#[test]
+fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
+    const SYSTEM: &str = "/etc/llama.cpp/config.ini";
+    const USER: &str = "/.config/llama.cpp/config.ini";
+    let file = |at: &str| {
+        let dir = at.trim_end_matches("/config.ini");
+        format!("RUN mkdir -p {dir} && echo 'swa-full = true' > {at}\n")
+    };
+    rt().block_on(async {
+        let x = Lx::new();
+        x.live_session("brings");
+        let launch = |image: ImageRef| {
+            let mut req = x.inference(x.model(), "brings");
+            req.image = image;
+            x.launcher.launch_inference(req)
+        };
+        let plain = launch(test_image()).await.unwrap();
+        x.launcher.stop_role(plain).await.unwrap();
+
+        let env = "ENV LLAMA_ARG_CTX_SIZE=1\n";
+        let e = launch(image_with(env)).await.unwrap_err();
+        let LaunchError::ConfigMismatch(m) = &e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(m.field, "process.env.LLAMA_ARG_CTX_SIZE");
+        x.assert_instance_gone("brings");
+
+        let link = format!("RUN mkdir -p /.config/llama.cpp && ln -s /etc/passwd {USER}\n");
+        let held = "the image holds it";
+        let legs = [
+            (file(SYSTEM), SYSTEM, held),
+            (file(USER), USER, held),
+            (link, USER, "not reached without a link"),
+        ];
+        for (n, (extra, at, why)) in legs.into_iter().enumerate() {
+            let e = match launch(image_with(&extra)).await {
+                Ok(i) => {
+                    x.launcher.stop_role(i).await.unwrap();
+                    panic!("{extra}: the engine started")
+                }
+                Err(e) => e,
+            };
+            let LaunchError::EngineConfig(r) = &e else {
+                panic!("{extra}: {e:?}")
+            };
+            assert_eq!(r.dest, at);
+            assert!(r.why.starts_with(why), "{extra}: {r}");
+            let refusals = x.events.list();
+            let refusals = refusals.iter().filter(|e| *e == "sandbox.refuse");
+            assert_eq!(refusals.count(), n + 1, "{extra}: one entry for each");
+            let args = x.events.args("sandbox.refuse").unwrap();
+            assert_eq!(args["reason"], "engine-config", "{args}");
+            x.assert_instance_gone("brings");
+        }
+
+        let all = [env, &file(SYSTEM), &file(USER)].concat();
+        let mut req = x.request(&x.f.load(""), "brings-ws");
+        req.default_image = Some(image_with(&all));
+        let ws = x.launcher.launch_workspace(req).await.unwrap();
+        x.stop(ws).await;
+    });
+}
+
 /// A podman wrapper at `at` that records each call's arguments, one line each, in `<at>/calls`.
 /// With `moved`, it also moves hermetic podman's graph root to `<at>/store`, outside its data
 /// home; without, the store stays where hermetic podman keeps it. The run root stays (its
