@@ -187,13 +187,14 @@ impl Launcher {
                 if after_removal >= STOP_RETRIES_AFTER_REMOVAL {
                     // Gone: `stop` never got past asking, or it released the session and could
                     // not remove the scratch. What is left ends in `stop`'s order: the
-                    // watchdog, the proxy with its tunnels, then the release (which does
-                    // nothing a second time).
+                    // watchdog, the proxy with its tunnels, the session's operations, then the
+                    // release (which does nothing a second time).
                     e.running.owner = Owner::Ended;
                     drop(e.running.watchdog.take());
                     if let Some(egress) = e.running.egress.take() {
                         egress.shutdown().await;
                     }
+                    self.operations_ended(&e.running).await;
                     self.sessions.release(&id);
                     return self.cleanup_confirmed(Role::Workspace, &id);
                 }
@@ -618,20 +619,7 @@ impl Launcher {
         if let Some(egress) = r.egress.take() {
             egress.shutdown().await;
         }
-        // RT-AG-08b: the broker writes a brokered mount's folder itself, container or not: a write
-        // inside its blocking call ends before another session may claim that folder. (One in
-        // the workspace's view holds the exec gate, so the removal above waited for it.) No
-        // bound: one that never returns keeps the claim (fails closed), and the log says what
-        // is waited for.
-        let in_flight = r.ops.drained(STOP_DRAIN).await;
-        if in_flight > 0 {
-            self.oplog.error(
-                "sandbox",
-                "a stopped session's folders wait for its operations to end",
-                &[("session", &sid), ("in_flight", &in_flight.to_string())],
-            );
-            r.ops.idle().await;
-        }
+        self.operations_ended(&r).await;
         let cleaned = self.remove_dirs(&r.paths, true).await;
         self.sessions.release(&sid);
         match audited.and(cleaned) {
@@ -643,6 +631,27 @@ impl Launcher {
                 })
             }
             Err(error) => Err(Box::new(StopError { running: r, error })),
+        }
+    }
+
+    /// Waits for the last operation of `r`'s session, whose container is gone, before its folders
+    /// are released (RT-AG-08b). The broker writes a brokered mount's folder itself, container
+    /// or not: a write inside its blocking call ends before another session may claim that
+    /// folder. (One in the workspace's view holds the exec gate, so a removal waits for it.) No
+    /// bound: one that never returns keeps the claim (fails closed), and the log says what is
+    /// waited for.
+    async fn operations_ended(&self, r: &Running) {
+        let in_flight = r.ops.drained(STOP_DRAIN).await;
+        if in_flight > 0 {
+            self.oplog.error(
+                "sandbox",
+                "a stopped session's folders wait for its operations to end",
+                &[
+                    ("session", r.paths.id().as_str()),
+                    ("in_flight", &in_flight.to_string()),
+                ],
+            );
+            r.ops.idle().await;
         }
     }
 

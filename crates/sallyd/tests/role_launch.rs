@@ -759,6 +759,45 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folde
     });
 }
 
+/// That stop's giving up waits for the session's operations as a confirmed stop does (RT-AG-08b):
+/// with one still in flight the folder stays refused, though the container is gone and the stop
+/// asks no more. Controls: before the drop an operation is admitted; once it has ended the
+/// session is released and the folder launches.
+#[test]
+fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_waits_for_its_operations() {
+    use std::time::{Duration, Instant};
+    let short = sallyd::sandbox::CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+    let (dir, _cleanup) = scratch("ws-probe-ops");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| logging_podman(&dir, real), short);
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let ws = x.launch(&v, "w-ops").await.unwrap();
+        let name = ws.name().to_owned();
+        let running = ws.ops().enter().expect("control: an operation is admitted");
+        std::fs::write(dir.join("existsfail"), b"").unwrap();
+        drop(ws);
+        let end = Instant::now() + Duration::from_secs(60);
+        while !x.oplog_text().contains("wait for its operations to end") {
+            assert!(Instant::now() < end, "the stop never waited");
+            let live = x.sessions.is_live(&id_of(&name));
+            assert!(live, "released with an operation in flight");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        std::fs::remove_file(dir.join("existsfail")).unwrap();
+        assert!(!exists(&name));
+        let e = x.launch(&v, "w-ops-held").await.unwrap_err();
+        assert!(matches!(e, LaunchError::Overlap(_)), "{e:?}");
+        drop(running);
+        while x.sessions.is_live(&id_of(&name)) {
+            assert!(Instant::now() < end, "the session was never released");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let next = x.launch(&v, "w-ops-again").await.unwrap();
+        x.stop(next).await;
+    });
+}
+
 /// The session id a workspace container's name carries.
 fn id_of(name: &str) -> String {
     name.strip_prefix("sp-ws-").unwrap().to_owned()
