@@ -133,6 +133,15 @@ engine_commit=$commit" ]'
 check "the record holds the engine's own and the tool that read it" \
   'grep -Fxq "output llama-server $(_sha "$tmp/static")" "$out/images.fetched" &&
    grep -q "^tool /usr/bin/readelf " "$out/images.fetched"'
+# With another sha256sum first on this shell's PATH, the record names both: the one that hashed the
+# context, and the one that read the image.
+mkdir "$tmp/first"
+ln -s /usr/bin/sha256sum "$tmp/first/sha256sum"
+rc=0
+PATH="$tmp/first:$PATH" inference || rc=$?
+check "the record names each sha256sum that ran ($err)" \
+  '[ "$rc" -eq 0 ] && grep -q "^tool $tmp/first/sha256sum " "$out/images.fetched" &&
+   grep -q "^tool /usr/bin/sha256sum " "$out/images.fetched"'
 check "the build labels the image with the contract and the commit" \
   '[ "$(grep -A1 -x -e --label "$tmp/build-argv" | grep -v -x -e --label -e --)" = \
      "sallyport.contract=1
