@@ -49,6 +49,11 @@ pub enum LaunchError {
     /// only.
     #[error("image link at a mount destination: {0}")]
     MountLink(Refused),
+    /// The engine's image holds a config file the engine would read (RT-SUP-03), or the way to
+    /// one is a link or cannot be walked, so none can be ruled out: found in the same probe.
+    /// Names the guest path only.
+    #[error("the engine's image may hold no config file: {0}")]
+    EngineConfig(Refused),
     /// The mount-link probe could not be created, inited, read, walked or removed, or ran
     /// another image than the container: the launch never goes on without it.
     #[error("mount-link probe {step}: {msg}")]
@@ -166,6 +171,7 @@ impl LaunchError {
             | Self::Podman(_)
             | Self::StorageRoot(_)
             | Self::MountLink(_)
+            | Self::EngineConfig(_)
             | Self::Probe { .. }
             | Self::NotRunning(_)
             | Self::DiskSpace(_)
@@ -204,6 +210,7 @@ impl LaunchError {
             Self::StorageRoot(_) => "storage-root",
             Self::MountMismatch(_) => "mount-mismatch",
             Self::MountLink(_) => "mount-link",
+            Self::EngineConfig(_) => "engine-config",
             Self::Probe { .. } => "probe",
             Self::ConfigMismatch(_) => "config-mismatch",
             Self::NotRunning(_) => "not-running",
@@ -421,10 +428,10 @@ mod tests {
         assert_eq!(LaunchError::NoDefaultImage.event(), "sandbox.refuse");
     }
 
-    /// A link found by the mount-link probe and a failed probe step are two refusals, neither a
-    /// mount mismatch; each names only the guest destination or the probe step.
+    /// A link found by the mount-link probe, a config file found there and a failed probe step
+    /// are three refusals, none a mount mismatch; each names only the guest path or the step.
     #[test]
-    fn a_mount_link_and_a_failed_probe_have_their_own_reasons() {
+    fn what_the_mount_link_probe_finds_and_its_own_failure_have_their_own_reasons() {
         let link = LaunchError::MountLink(Refused {
             dest: "/workspace/b/c".into(),
             why: "not reached without a link".into(),
@@ -434,6 +441,16 @@ mod tests {
         assert_eq!(
             link.to_string(),
             "image link at a mount destination: /workspace/b/c: not reached without a link"
+        );
+        let config = LaunchError::EngineConfig(Refused {
+            dest: "/etc/x.ini".into(),
+            why: "the image holds it".into(),
+        });
+        assert_eq!(config.event(), "sandbox.refuse");
+        assert_eq!(config.reason(), "engine-config");
+        assert_eq!(
+            config.to_string(),
+            "the engine's image may hold no config file: /etc/x.ini: the image holds it"
         );
         let probe = LaunchError::Probe {
             step: "init",

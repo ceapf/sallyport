@@ -6,7 +6,8 @@
 //! same checked argv minus every host-folder bind, and walks every
 //! destination of the launch inside the probe's root filesystem. A link at or above any of them
 //! refuses the launch; the probe is removed before the real container is created, and both must
-//! run the same image id.
+//! run the same image id. The same walk looks for what the role's image may not hold at all: the
+//! engine's config files (RT-SUP-03).
 //!
 //! The walk sees the image's tree only: a destination nested inside a host folder (a `.git`
 //! shield inside an `rw` mount) resolves there at the real `init`, and stays covered by the
@@ -53,6 +54,10 @@ pub enum WalkError {
     /// A destination is at or below a link, or is neither a directory nor a regular file.
     #[error(transparent)]
     Link(Refused),
+    /// The image holds something at a path its role bars, or that cannot be ruled out: a link at
+    /// or above the path, or any other refusal of [`walk`].
+    #[error(transparent)]
+    Barred(Refused),
 }
 
 /// The resolve flags of the walk: no component may be a symlink or a magic link, and `..` stays
@@ -90,12 +95,14 @@ pub fn walk(root: impl AsFd, dest: &str) -> Result<Found, Refused> {
 }
 
 /// Walks every destination inside the root of the process whose `/proc/<pid>` directory is
-/// `proc_dir` (held, so a reused pid names nothing: the open of `root` fails instead).
+/// `proc_dir` (held, so a reused pid names nothing: the open of `root` fails instead), then
+/// every path of `barred`, at which the image may hold nothing.
 ///
 /// # Errors
 /// [`WalkError::Root`] if the root cannot be opened; [`WalkError::Link`] for the first
-/// destination [`walk`] refuses.
-pub fn walk_in(proc_dir: impl AsFd, dests: &[String]) -> Result<(), WalkError> {
+/// destination [`walk`] refuses; [`WalkError::Barred`] for the first barred path that is there
+/// or that [`walk`] refuses.
+pub fn walk_in(proc_dir: impl AsFd, dests: &[String], barred: &[&str]) -> Result<(), WalkError> {
     let root = sally_core::fd::openat(
         proc_dir,
         "root",
@@ -105,6 +112,14 @@ pub fn walk_in(proc_dir: impl AsFd, dests: &[String]) -> Result<(), WalkError> {
     .map_err(WalkError::Root)?;
     for d in dests {
         walk(&root, d).map_err(WalkError::Link)?;
+    }
+    for b in barred {
+        if walk(&root, b).map_err(WalkError::Barred)? == Found::Present {
+            return Err(WalkError::Barred(Refused {
+                dest: (*b).to_owned(),
+                why: "the image holds it".into(),
+            }));
+        }
     }
     Ok(())
 }
@@ -128,15 +143,15 @@ pub fn probe_name(name: &str, role: Role) -> Option<String> {
         .map(|id| format!("{}{id}", probe_prefix(role)))
 }
 
-/// The probe argv: the real container's `args` with every `-v` pair and the `--device` pair
-/// left out and the `--name` value replaced by `probe`; from the `image` token on, unchanged.
+/// The probe argv: the real container's `args` with every `-v` pair left out and the `--name`
+/// value replaced by `probe`; from the `image` token on, unchanged.
 #[must_use]
 pub fn probe_argv(args: &[String], probe: &str, image: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut it = args.iter();
     while let Some(tok) = it.next() {
         match tok.as_str() {
-            "-v" | "--device" => {
+            "-v" => {
                 it.next();
             }
             "--name" => {

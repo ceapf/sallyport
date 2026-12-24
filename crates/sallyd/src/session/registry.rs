@@ -87,7 +87,8 @@ pub struct RegistryParts {
     /// The bundled images `images.lock` names. A manifest without `runtime.image` gets the
     /// workspace image; with none the launcher refuses it `no-default-image`.
     pub images: Bundled,
-    /// The host's total memory: an engine gets at most three quarters of it.
+    /// The host's total memory: the containers of one session with a model are limited to at
+    /// most three quarters of it together, whatever other sessions are live.
     pub host_memory: ByteSize,
     /// The operational log.
     pub oplog: Oplog,
@@ -381,8 +382,9 @@ impl Registry {
         if self.closing.load(Ordering::SeqCst) {
             return Err(StartError::ShuttingDown);
         }
-        // Once, before anything of the session exists. Without a model it has one container,
-        // whose memory the validation bounded.
+        // Once, before anything of the session exists. Without a model it starts with one
+        // container, whose memory the validation bounded.
+        // TODO(#133): a session that starts a harness and has no model is not held to the sum.
         if let Some(m) = &model {
             let workspace = validated.manifest.manifest().runtime.memory;
             let host = self.p.host_memory.bytes();

@@ -46,6 +46,7 @@ use super::{
 use crate::egress::net::EgressHandle;
 use crate::llm::engine::Loss;
 use crate::sandbox::commands::container_id;
+use crate::sandbox::engine::barred_files;
 use crate::sandbox::images::PresentImage;
 use crate::sandbox::inside::{Expect, check_in_container};
 use crate::sandbox::mount_probe::{
@@ -797,8 +798,9 @@ impl Launcher {
     }
 
     /// The probe's `create`, `init`, inspect (its pid and image id), the walk of every
-    /// destination of the launch under its held `/proc/<pid>` directory, and a second inspect
-    /// while that directory is held, which must show the same pid and image.
+    /// destination of the launch, and of every path the role's image may not hold, under its
+    /// held `/proc/<pid>` directory, and a second inspect while that directory is held, which
+    /// must show the same pid and image.
     async fn probe_walk(&self, built: &Built) -> Result<String, LaunchError> {
         let p = &built.probe;
         self.run("create", p.argv.iter().map(OsString::from))
@@ -816,10 +818,12 @@ impl Launcher {
             msg: format!("unexpected {:?}", out.trim()),
         })?;
         let dests = destinations(&built.intent);
+        let barred = barred_files(built.intent.role);
         let dir = blocking(move || {
             let dir = open_proc(pid).map_err(|msg| LaunchError::Probe { step: "walk", msg })?;
-            walk_in(&dir, &dests).map_err(|e| match e {
+            walk_in(&dir, &dests, barred).map_err(|e| match e {
                 WalkError::Link(r) => LaunchError::MountLink(r),
+                WalkError::Barred(r) => LaunchError::EngineConfig(r),
                 e @ WalkError::Root(_) => LaunchError::Probe {
                     step: "walk",
                     msg: e.to_string(),

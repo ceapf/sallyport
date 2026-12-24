@@ -16,6 +16,7 @@ mod commands;
 mod connect;
 mod dirs;
 pub(crate) mod disk;
+mod engine;
 mod entries;
 pub mod hermetic;
 mod images;

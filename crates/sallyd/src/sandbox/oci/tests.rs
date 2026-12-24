@@ -942,6 +942,29 @@ fn an_id_map_longer_than_the_kernel_accepts_is_refused() {
     assert_eq!(e.why, "more mappings than the kernel accepts");
 }
 
+/// An intent that asks for a limit of 0 is not met by a config without that limit. (What podman
+/// writes for a 0 is not measured; `check_argv` refuses one first.) Control: the same config with
+/// its limits passes.
+#[test]
+fn a_limit_of_zero_is_not_met_by_a_config_without_the_limit() {
+    let (i, f) = inference();
+    let own = good(&i, &f);
+    check(&own, &i, &f).unwrap();
+    for limit in ["memory", "cpu", "pids"] {
+        let mut i = i.clone();
+        match limit {
+            "memory" => i.memory = Some(0),
+            "cpu" => i.cpu_millis = Some(0),
+            _ => i.pids = Some(0),
+        }
+        let mut v = own.clone();
+        let resources = v["linux"]["resources"].as_object_mut().unwrap();
+        resources.remove(limit).unwrap();
+        let e = check(&v, &i, &f).unwrap_err();
+        assert_eq!(e.field, "linux.resources", "{limit}");
+    }
+}
+
 #[test]
 fn resources_are_exactly_the_argv_s_with_no_swap() {
     let r = "linux.resources";

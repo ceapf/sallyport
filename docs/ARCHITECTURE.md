@@ -275,18 +275,26 @@ and exits with the child's status; a lost listener kills the child.
 ```
 `-m` is always passed (without it llama-server boots as a multi-model router). The policy names
 this launch's own memory, CPU and process limits, its context and the host's total memory:
-`check_argv` requires exactly those limits (`--memory` is never left out), refuses a memory limit
-above 75% of the host's total and a context of 0 (the engine reads it as the model's own), and
-compares the command token for token with the one for that context and CPU limit. So a layer on a
-GPU, `--models-dir`, `--models-preset`, `--slot-save-path`, `--webui*`, `--path`, `--lora`, `-hf`,
-a cache type and every other flag are refused (AMENDMENTS-01 §6.2).
+`check_argv` requires exactly those limits (`--memory` is never left out), refuses a limit of 0
+(podman reads it as none), a memory limit above 75% of the host's total and a context of 0 (the
+engine reads it as the model's own), and compares the command token for token with the one for
+that context and CPU limit. So a layer on a GPU, `--models-dir`, `--models-preset`,
+`--slot-save-path`, `--webui*`, `--path`, `--lora`, `-hf`, a cache type and every other flag are
+refused (AMENDMENTS-01 §6.2).
 
-`--memory` is computed for exactly this command, so nothing that decides what the engine holds in
-memory is left to its default: one slot, no cache of earlier prompts (8 GiB by default), no
-context checkpoints (32 by default), flash attention on, and the engine's own default batch sizes
-written out. `<threads>` is `--cpus` rounded up, 1 to 48: by default the engine takes one thread
-per host CPU, for its work and again for HTTP, whatever `--cpus` says. It runs `-t` +
-`--threads-http` + 3 threads, which stays under the 64 of `--pids-limit`.
+`--memory` is computed for exactly this command, which writes out one slot, no cache of earlier
+prompts (8 GiB by default), no context checkpoints (32 by default), flash attention on, and the
+engine's own default batch sizes. It relies on the engine's defaults for the rest: a KV cache of
+type f16, which the estimate counts, the model's file mapped and not read into memory, no
+full-size cache for a model with a sliding window, and weights repacked for the CPU where the
+engine can. The engine also takes settings from its environment and from two config files it reads
+first, `/etc/llama.cpp/config.ini` and `/.config/llama.cpp/config.ini` (`HOME` is `/`): an image
+that declares a variable other than `PATH`, or holds either file, is refused before its container
+starts (§3.5, RT-SUP-03).
+
+`<threads>` is `--cpus` rounded up, 1 to 48: by default the engine takes one thread per host CPU,
+for its work and again for HTTP, whatever `--cpus` says. It runs `-t` + `--threads-http` + 3
+threads, which stays under the 64 of `--pids-limit`.
 
 Each role has its own socket directory; no role can see
 another's sockets. The inference role's is a tmpfs inside its container, not a host directory:
@@ -461,7 +469,9 @@ has removed it, below).
    (its name recorded first), `create` and `init`, its pid and image id read, every mount
    destination of the launch walked inside its root filesystem with no link allowed, then
    removed and confirmed gone whatever the walk found. A link at or above a destination, or any
-   failure, refuses the launch. The walk sees the image's tree only: a destination nested in a
+   failure, refuses the launch. For the inference role the walk also refuses an image that holds
+   one of the engine's config files (§3.3), or a link in the way of one: `sandbox.refuse`, reason
+   `engine-config`. The walk sees the image's tree only: a destination nested in a
    host folder (a `.git` shield in an `rw` mount) stays with the launch scan, the host re-check
    and step 7's pin check. Then `podman create`, its image id compared with the probe's; then
    every pin is re-checked on the host (`LaunchScan::recheck_host`), then `podman init`. The
@@ -1359,8 +1369,9 @@ refusal (§7, egress audit events). Plain-HTTP requests are refused 405
 The session registry (`sallyd::session`, Task 12) owns every live session.
 
 **Start**, in this order. A session with a model is first held to the host's memory, once: the
-limits of its containers together (the workspace's `runtime.memory`, the harness's 1 GiB, the
-engine's) are at most 75% of the host's total memory, not of what is free. Over it the start is
+limits of its containers together (the workspace's `runtime.memory`, the harness's 1 GiB, whether
+or not the session has started one, and the engine's) are at most 75% of the host's total memory,
+not of what is free, and what other live sessions have is not counted. Over it the start is
 refused `host-memory`, with nothing made (RT-INF-09).
 1. The session id is minted, and what the validation accepted is audited
    (`sallyd::session::accepted`): one `manifest.acknowledged_risk` per acknowledgement in

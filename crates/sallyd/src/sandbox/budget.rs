@@ -9,8 +9,8 @@
 //! so the orphan sweep's container listing stays under the launcher's stdout cap.
 //!
 //! The memory limits of a session with a model are added up before anything of it is made
-//! ([`admit_memory`]): each container is held to its own, and together they leave the host a
-//! quarter of its memory.
+//! ([`admit_memory`]): each container is held to its own, and those of this one session together
+//! leave the host a quarter of its memory. What other live sessions may use is not counted.
 
 use super::argv::HARNESS_MEMORY;
 use crate::egress::server::ADMISSION_EXTRA;
@@ -132,7 +132,8 @@ pub struct HostMemory {
 
 /// Admits a session whose workspace gets `workspace` bytes of memory and whose model's engine
 /// gets `engine`, on a host with `host` in all, when these and the harness's together are at most
-/// [`HOST_SHARE_PERCENT`] of it.
+/// [`HOST_SHARE_PERCENT`] of it. The harness's is always counted, whether or not the session has
+/// started one.
 ///
 /// # Errors
 /// [`HostMemory`] naming the four numbers.
@@ -156,6 +157,8 @@ pub(crate) fn admit_memory(workspace: u64, engine: u64, host: u64) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::server::MAX_CONNECTIONS as LLM_CONNECTIONS;
+    use crate::rpc::agent::MAX_CONNECTIONS as AGENT_CONNECTIONS;
 
     const GIB: u64 = 1 << 30;
 
@@ -209,8 +212,6 @@ mod tests {
         assert!(within_host_share(75, 101) && !within_host_share(76, 101));
         assert!(!within_host_share(u128::from(u64::MAX), u64::MAX));
     }
-    use crate::llm::server::MAX_CONNECTIONS as LLM_CONNECTIONS;
-    use crate::rpc::agent::MAX_CONNECTIONS as AGENT_CONNECTIONS;
 
     #[test]
     fn fixed_part_covers_every_holder() {

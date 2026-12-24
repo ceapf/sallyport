@@ -169,31 +169,31 @@ fn walk_in_opens_the_root_beneath_the_proc_dir_and_stops_at_the_first_refusal() 
     let (base, _g) = tree("walk-in");
     let proc_dir = dir(&base);
     let fine = ["/workspace/a".to_owned(), "/workspace/p".to_owned()];
-    assert_eq!(walk_in(&proc_dir, &fine), Ok(()));
+    assert_eq!(walk_in(&proc_dir, &fine, &[]), Ok(()));
     let some = [
         "/workspace/a".to_owned(),
         "/tmp".to_owned(),
         "/workspace/b/c".to_owned(),
     ];
     assert_eq!(
-        walk_in(&proc_dir, &some),
+        walk_in(&proc_dir, &some, &[]),
         Err(WalkError::Link(Refused {
             dest: "/tmp".into(),
             why: link(Errno::LOOP),
         }))
     );
-    assert_eq!(walk_in(&proc_dir, &[]), Ok(()));
+    assert_eq!(walk_in(&proc_dir, &[], &[]), Ok(()));
     // No `root` beneath the directory: the probe's root cannot be opened.
     let elsewhere = dir(&base.join("root/workspace"));
     assert_eq!(
-        walk_in(&elsewhere, &fine),
+        walk_in(&elsewhere, &fine, &[]),
         Err(WalkError::Root(Errno::NOENT))
     );
     // A `root` that is not a directory is not a root.
     let file_root = base.join("root/workspace/a");
     std::fs::write(file_root.join("root"), b"x").unwrap();
     assert_eq!(
-        walk_in(dir(&file_root), &fine),
+        walk_in(dir(&file_root), &fine, &[]),
         Err(WalkError::Root(Errno::NOTDIR))
     );
     assert_eq!(
@@ -205,6 +205,47 @@ fn walk_in_opens_the_root_beneath_the_proc_dir_and_stops_at_the_first_refusal() 
         why: "w".into(),
     };
     assert_eq!(WalkError::Link(r).to_string(), "/tmp: w");
+}
+
+/// A barred path must hold nothing: a file, a directory, a FIFO or a link there, or a link above
+/// it, stops the walk, by the path. Control: the same root passes with a barred path that is
+/// absent, its directory there or not.
+#[test]
+fn walk_in_refuses_an_image_that_holds_a_barred_path() {
+    let (base, _g) = tree("barred");
+    let proc_dir = dir(&base);
+    assert_eq!(
+        walk_in(&proc_dir, &[], &["/etc/x.ini", "/.config/y/x.ini"]),
+        Ok(())
+    );
+    for (path, why) in [
+        ("/workspace/f", "the image holds it".to_owned()),
+        ("/workspace/a", "the image holds it".to_owned()),
+        (
+            "/workspace/fifo",
+            "a Fifo, not a directory or a regular file".to_owned(),
+        ),
+        ("/workspace/q", link(Errno::LOOP)),
+        ("/workspace/b/c", link(Errno::LOOP)),
+    ] {
+        let held = Refused {
+            dest: path.into(),
+            why,
+        };
+        assert_eq!(
+            walk_in(&proc_dir, &[], &["/etc/x.ini", path]),
+            Err(WalkError::Barred(held.clone()))
+        );
+        assert_eq!(
+            WalkError::Barred(held.clone()).to_string(),
+            held.to_string()
+        );
+    }
+    // A link at a destination is named first.
+    assert!(matches!(
+        walk_in(&proc_dir, &["/tmp".to_owned()], &["/workspace/f"]),
+        Err(WalkError::Link(_))
+    ));
 }
 
 #[test]
@@ -248,7 +289,7 @@ fn strings(v: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn the_probe_argv_leaves_out_every_bind_and_the_device_and_takes_the_probe_name() {
+fn the_probe_argv_leaves_out_every_bind_and_takes_the_probe_name() {
     let args = strings(&[
         "--runtime",
         "/r",
@@ -260,8 +301,6 @@ fn the_probe_argv_leaves_out_every_bind_and_the_device_and_takes_the_probe_name(
         "/h:/g:ro",
         "--tmpfs",
         "/tmp:rw",
-        "--device",
-        "nvidia.com/gpu=all",
         "-v",
         "/h2:/g2:O,upperdir=u",
         "--env",

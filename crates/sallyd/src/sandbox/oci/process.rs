@@ -7,15 +7,13 @@ use super::config::{Capabilities, Process, Rlimit, User};
 use super::facts::Facts;
 use super::intent::Intent;
 use super::{Mismatch, ensure};
+use crate::sandbox::engine::IMAGE_ENV;
 use crate::sandbox::types::{MSGQUEUE_LIMIT, NOFILE_LIMIT, Role, WORKDIR};
 
 /// `--init`: podman runs the checked catatonit at this path, then the command.
 pub const INIT_GUEST: &str = "/run/podman-init";
 /// The umask podman gives the process (0o022).
 const UMASK: u32 = 0o022;
-/// The variables an inference image may declare. The engine takes settings from its environment
-/// (`LLAMA_ARG_*`), so an image must not be able to add one.
-const ENGINE_IMAGE_ENV: [&str; 1] = ["PATH"];
 
 /// Checks `p` against the intent; `hostname` is the config's (podman sets `HOSTNAME` from it).
 ///
@@ -80,7 +78,7 @@ fn split(pair: &str) -> Option<(&str, &str)> {
 
 /// What the environment must be: the image's `Env`, then `container=podman`, then the argv's
 /// `--env` pairs, then `HOSTNAME` and `HOME` (the image's `HOME` if it sets one, else `/`). An
-/// inference image that declares a name off [`ENGINE_IMAGE_ENV`] is refused.
+/// inference image that declares a name off [`IMAGE_ENV`] is refused.
 fn wanted_env<'a>(
     i: &'a Intent,
     f: &'a Facts,
@@ -89,11 +87,12 @@ fn wanted_env<'a>(
     let mut want = BTreeMap::new();
     for pair in f.image.env.as_deref().unwrap_or_default() {
         let (n, v) = split(pair).ok_or_else(|| Mismatch::new("image.Env", "not NAME=value"))?;
-        ensure(
-            i.role != Role::Inference || ENGINE_IMAGE_ENV.contains(&n),
-            &format!("process.env.{n}"),
-            "an engine's image may not declare it",
-        )?;
+        if i.role == Role::Inference && !IMAGE_ENV.contains(&n) {
+            return Err(Mismatch::new(
+                format!("process.env.{n}"),
+                "an engine's image may not declare it",
+            ));
+        }
         want.insert(n, v);
     }
     let home = want.get("HOME").copied().unwrap_or("/");

@@ -1184,6 +1184,58 @@ fn an_inference_argv_carries_exactly_its_launchs_limits() {
     }
 }
 
+/// A limit of 0 is none to podman, so an engine's policy may not name one, though the argv
+/// carries the same 0. Control: the least of each limit passes.
+#[test]
+fn an_engine_policy_that_names_no_limit_is_refused() {
+    let f = Fx::new();
+    let (base, ia) = inference_base(&f);
+    let with_limits = |memory: u64, pids: u32, millis: u32| {
+        let cpus = Cpus::from_millis(millis);
+        let spec = InferenceSpec {
+            memory: ByteSize::from_bytes(memory),
+            cpus,
+            ..inference(&f)
+        };
+        let policy = Allowed {
+            engine: Some(EnginePolicy {
+                memory,
+                pids,
+                cpus,
+                ..ia.engine.clone().unwrap()
+            }),
+            ..ia.clone()
+        };
+        // The builder checks its own argv, so the argv is the base's with these limits put in.
+        let bytes = format!("{memory}b");
+        let mut a = replacing(&base, "--memory", &["--memory", &bytes]);
+        a = replacing(&a, "--memory-swap", &["--memory-swap", &bytes]);
+        a = replacing(&a, "--pids-limit", &["--pids-limit", &pids.to_string()]);
+        a = replacing(&a, "--cpus", &["--cpus", &cpus.to_string()]);
+        let threads = millis.div_ceil(1000).max(1).to_string();
+        a = replacing(&a, "-t", &["-t", &threads]);
+        a = replacing(&a, "-tb", &["-tb", &threads]);
+        (inference_argv(&f.common, &spec), check_argv(&a, &policy))
+    };
+    let (built, checked) = with_limits(1, 1, 1);
+    built.unwrap();
+    checked.unwrap();
+    for (flag, memory, pids, millis) in [
+        ("--memory", 0, 1, 1),
+        ("--pids-limit", 1, 0, 1),
+        ("--cpus", 1, 1, 0),
+    ] {
+        let (built, checked) = with_limits(memory, pids, millis);
+        let why = format!("an engine's {flag} must be above 0");
+        let refused = |r: &dyn std::fmt::Debug| assert!(format!("{r:?}").contains(&why), "{r:?}");
+        refused(&checked);
+        // The process limit is the builder's own constant.
+        if flag != "--pids-limit" {
+            refused(&built);
+        }
+    }
+}
+
 /// The policy itself: an engine gets at most three quarters of the host's total memory and a
 /// context of at least 1, whatever the argv says; an inference policy names its engine's limits,
 /// and no other role's does. Control: exactly three quarters passes.
@@ -1248,13 +1300,14 @@ fn an_engine_command_one_token_away_is_refused() {
     let (a, ia) = inference_base(&f);
     check_argv(&a, &ia).unwrap();
     let at = a.iter().position(|x| x == "llama-server").unwrap();
-    let refused = |b: &[String], what: &str| {
-        let r = check_argv(b, &ia);
+    let refused_under = |b: &[String], policy: &Allowed, what: &str| {
+        let r = check_argv(b, policy);
         assert!(
             matches!(&r, Err(ArgvError::Forbidden(m)) if m.starts_with("the Inference command must be")),
             "{what}: {r:?}"
         );
     };
+    let refused = |b: &[String], what: &str| refused_under(b, &ia, what);
     for i in at..a.len() {
         let mut left_out = a.clone();
         let gone = left_out.remove(i);
@@ -1280,15 +1333,22 @@ fn an_engine_command_one_token_away_is_refused() {
     }
     // The policy's own values: the same argv under another context or CPU limit.
     let engine = ia.engine.clone().unwrap();
-    let context = EnginePolicy {
-        context: 4096,
-        ..engine
-    };
-    let policy = Allowed {
-        engine: Some(context),
+    let under = |engine: EnginePolicy| Allowed {
+        engine: Some(engine),
         ..ia.clone()
     };
-    assert_forbidden(&a, &policy, "another context's command");
+    let context = under(EnginePolicy {
+        context: 4096,
+        ..engine.clone()
+    });
+    refused_under(&a, &context, "another context's command");
+    // Three CPUs, in the policy and the argv, with the command of four.
+    let cpus = under(EnginePolicy {
+        cpus: Cpus::from_millis(3000),
+        ..engine
+    });
+    let three = replacing(&a, "--cpus", &["--cpus", "3"]);
+    refused_under(&three, &cpus, "another CPU limit's command");
 }
 
 /// An inference argv carries exactly two tmpfs, `/tmp` as before and the socket directory's

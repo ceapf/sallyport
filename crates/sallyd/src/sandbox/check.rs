@@ -21,9 +21,10 @@ use sally_core::manifest::{Cpus, NetworkMode};
 
 use super::argv::{
     BACKSTOP_GRACE, CA_BUNDLE, CA_BUNDLE_VARS, HARNESS_API_KEY, OPENAI_BASE_URL, PLACEHOLDER,
-    PROXY_URL, PROXY_VARS, SESSION_CA, SOCKETS_TMPFS, engine_command, entry_command,
+    PROXY_URL, PROXY_VARS, SESSION_CA, SOCKETS_TMPFS, entry_command,
 };
 use super::budget::{HOST_SHARE_PERCENT, within_host_share};
+use super::engine::engine_command;
 use super::mount_probe::probe_prefix;
 use super::types::{
     ArgvError, INSTALLATION_LABEL, ImageRef, Installation, Role, UserIds, WORKDIR, msgqueue_ulimit,
@@ -245,6 +246,17 @@ fn check_globals(args: &[String], a: &Allowed) -> Result<(), ArgvError> {
 
 /// The limits an inference policy may name at all.
 fn check_engine(e: &EnginePolicy) -> Result<(), ArgvError> {
+    for (flag, none) in [
+        ("--memory", e.memory == 0),
+        ("--pids-limit", e.pids == 0),
+        ("--cpus", e.cpus.millis() == 0),
+    ] {
+        if none {
+            return forbid(format!(
+                "an engine's {flag} must be above 0 (podman reads 0 as no limit)"
+            ));
+        }
+    }
     if !within_host_share(e.memory.into(), e.host_memory) {
         return forbid(format!(
             "--memory {}b is more than {HOST_SHARE_PERCENT}% of the host's {} bytes",
@@ -428,20 +440,13 @@ fn check_option(
             Some(t) => fixed(&t.to_string()),
             None => forbid("podman option --timeout is not allowed here"),
         },
-        // The engine's limits are this launch's own, by exact value.
-        ("--pids-limit", Some(v)) => match &a.engine {
-            Some(e) => fixed(&e.pids.to_string()),
-            None => ok(positive(v)),
-        },
-        ("--cpus", Some(v)) => match &a.engine {
-            Some(e) => fixed(&e.cpus.to_string()),
-            None => ok(cpus_ok(v)),
-        },
-        ("--memory", Some(v)) => {
-            seen.memory = Some(v.to_owned());
+        ("--pids-limit" | "--cpus" | "--memory", Some(v)) => {
+            if flag == "--memory" {
+                seen.memory = Some(v.to_owned());
+            }
             match &a.engine {
-                Some(e) => fixed(&format!("{}b", e.memory)),
-                None => ok(v.strip_suffix('b').is_some_and(positive)),
+                Some(e) => fixed(&engine_limit(flag, e)),
+                None => ok(limit_ok(flag, v)),
             }
         }
         ("--memory-swap", Some(v)) => {
@@ -485,6 +490,25 @@ fn name_ok(v: &str, role: Role, probe: bool) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     })
+}
+
+/// The one value of the limit `flag` (`--pids-limit`, `--cpus`, else `--memory`) in the argv of
+/// an engine under `e`: its launch's own.
+fn engine_limit(flag: &str, e: &EnginePolicy) -> String {
+    match flag {
+        "--pids-limit" => e.pids.to_string(),
+        "--cpus" => e.cpus.to_string(),
+        _ => format!("{}b", e.memory),
+    }
+}
+
+/// Whether `v` is a limit at all for `flag`, as for [`engine_limit`]: well-formed and above 0.
+fn limit_ok(flag: &str, v: &str) -> bool {
+    match flag {
+        "--pids-limit" => positive(v),
+        "--cpus" => cpus_ok(v),
+        _ => v.strip_suffix('b').is_some_and(positive),
+    }
 }
 
 fn positive(v: &str) -> bool {

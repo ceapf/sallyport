@@ -17,6 +17,7 @@ use sally_core::manifest::{
 };
 
 use super::check::{Allowed, EnginePolicy, Grant, Source, check_argv};
+use super::engine::{INFERENCE_PIDS, engine_command};
 use super::mount_probe::{probe_argv, probe_name};
 use super::oci::intent::{Built, Intent, Probe, Wanted};
 use super::scan::{GitScan, LaunchScan};
@@ -114,65 +115,6 @@ pub(super) const HARNESS_MEMORY: u64 = 1024 * 1024 * 1024;
 const HARNESS_PIDS: u32 = 128;
 /// `/tmp` of the harness and inference containers.
 const SMALL_TMP: u64 = 256 * 1024 * 1024;
-/// The engine's threads and processes. It makes `-t` + `--threads-http` + 3 of them, so
-/// [`ENGINE_THREADS_MAX`] and [`ENGINE_HTTP_THREADS`] stay below it (the relation test).
-const INFERENCE_PIDS: u32 = 64;
-/// Most threads the engine computes with, whatever its CPU limit.
-const ENGINE_THREADS_MAX: u32 = 48;
-/// The engine's HTTP threads. By default it takes one per host CPU.
-const ENGINE_HTTP_THREADS: &str = "4";
-
-/// The engine's `-t` and `-tb`: its CPU limit rounded up, at least 1. By default it takes one
-/// per host CPU, whatever `--cpus` says.
-fn engine_threads(cpus: Cpus) -> u32 {
-    cpus.millis().div_ceil(1000).clamp(1, ENGINE_THREADS_MAX)
-}
-
-/// The engine's whole command, for a context of `context` cells and a CPU limit of `cpus`. The
-/// builder emits it and [`check_argv`] compares every token with it. It always passes `-m` and
-/// never a flag granting file or network reach. No setting that decides what the engine holds in
-/// memory is left to its default, since `--memory` is computed for exactly this command:
-/// - no layer on a GPU, one slot, no cache of earlier prompts (`--cache-ram`, 8 GiB by default)
-///   and no context checkpoints (32 by default);
-/// - flash attention on, and the engine's own default batch sizes, written out: the compute
-///   buffers follow from them.
-pub(super) fn engine_command(context: u32, cpus: Cpus) -> Vec<String> {
-    let (context, threads) = (context.to_string(), engine_threads(cpus).to_string());
-    [
-        "llama-server",
-        "--host",
-        INFER_SOCKET,
-        "-m",
-        MODEL_GUEST,
-        "-ngl",
-        "0",
-        "-c",
-        &context,
-        "--jinja",
-        "--no-webui",
-        "-np",
-        "1",
-        "--log-disable",
-        "-t",
-        &threads,
-        "-tb",
-        &threads,
-        "--threads-http",
-        ENGINE_HTTP_THREADS,
-        "--cache-ram",
-        "0",
-        "--ctx-checkpoints",
-        "0",
-        "--flash-attn",
-        "on",
-        "--batch-size",
-        "2048",
-        "--ubatch-size",
-        "512",
-    ]
-    .map(str::to_owned)
-    .to_vec()
-}
 
 /// How long past `runtime.timeout` conmon kills a session's container by itself (`--timeout`,
 /// #92): the bound on a container, the instance's included, whose `sallyd` was
