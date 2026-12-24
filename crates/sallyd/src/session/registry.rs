@@ -5,16 +5,16 @@
 //! ([`super::accepted`]: one `manifest.acknowledged_risk` per acknowledgement in effect, then
 //! `manifest.warn`) → `launch_workspace` (overlap and fd budget reserved, `sandbox.launch`
 //! audited) → the init's exit watch → approvals, tools and the agent server built in memory → audit
-//! `session.start {model:{kind:"none"}}` → bind `agent.sock` (0600) in the session's harness
-//! socket directory → listen. A failed append of what the validation accepted, or one whose task
+//! `session.start`, which names the model (`{kind: "none"}` without one) → bind `agent.sock`
+//! (0600) in the session's harness socket directory → listen. A failed append of what the validation accepted, or one whose task
 //! failed, launches nothing: the session's log keeps the entries written before it, with no
 //! `sandbox.launch` or `sandbox.refuse` after them, and the caller's error names the session and
 //! the entry (the control log's `session.refuse`, `start-failed`). A failed launch is the
 //! launcher's `sandbox.refuse` only; a failed `session.start` append binds nothing, writes a
 //! best-effort `session.stop` (`start-failed`: the entry may have reached the log) and stops the
 //! workspace; any failure after it ends the session with `start-failed`, and a start with a model
-//! (`model.rs`) goes on from here. Every `session.start` gets exactly one `session.stop`. A start runs in its own task: a caller that goes away
-//! mid-start leaves nothing half-made.
+//! (`model.rs`) goes on from here. Every `session.start` gets exactly one `session.stop`. A start
+//! runs in its own task: a caller that goes away mid-start leaves nothing half-made.
 //!
 //! A session is listed closing from its stop's first step until its end, with the containers the
 //! stop waits for. A workspace that cannot be confirmed gone, whether its session started or not,
@@ -321,13 +321,13 @@ impl Registry {
     ///
     /// # Errors
     /// [`StartError`], as for [`start`](Self::start); a failure of the model's start is answered
-    /// once the session has ended.
+    /// once the session has ended, or its stop has failed.
     pub async fn start_with_model(
         self: &Arc<Self>,
         validated: Arc<Validated>,
         model: ModelStart,
     ) -> Result<SessionInfo, StartError> {
-        self.start_task(validated, None, Some(model)).await
+        self.start_task(validated, Source::Model(model)).await
     }
 
     /// [`start`](Self::start), declared driven when there is a `script`.
@@ -339,32 +339,37 @@ impl Registry {
         validated: Arc<Validated>,
         script: Option<Script>,
     ) -> Result<SessionInfo, StartError> {
-        self.start_task(validated, script, None).await
+        let source = script.map_or(Source::None, Source::Script);
+        self.start_task(validated, source).await
     }
 
     async fn start_task(
         self: &Arc<Self>,
         validated: Arc<Validated>,
-        script: Option<Script>,
-        model: Option<ModelStart>,
+        source: Source,
     ) -> Result<SessionInfo, StartError> {
         let this = Arc::clone(self);
         let (tx, rx) = oneshot::channel();
         self.p.crash.spawn("session", async move {
-            let _ = tx.send(this.start_owned(validated, script, model).await);
+            let _ = tx.send(this.start_owned(validated, source).await);
         });
         rx.await.map_err(StartError::Task)?
     }
 
-    /// `script`: the session is declared driven: it serves no socket of the
-    /// harness's, its recorder writes the harness's entries as the driver's, and a
-    /// [`Driver`] answers `sessions.drive`. Never with a `model`.
+    /// With a script the session is declared driven: it serves no socket of the harness's, its
+    /// recorder writes the harness's entries as the driver's, and a [`Driver`] answers
+    /// `sessions.drive`.
     async fn start_owned(
         self: Arc<Self>,
         validated: Arc<Validated>,
-        script: Option<Script>,
-        model: Option<ModelStart>,
+        source: Source,
     ) -> Result<SessionInfo, StartError> {
+        let shown = source.shown();
+        let (script, model) = match source {
+            Source::None => (None, None),
+            Source::Script(s) => (Some(s), None),
+            Source::Model(m) => (None, Some(m)),
+        };
         let start = self.starts.read().await;
         if self.closing.load(Ordering::SeqCst) {
             return Err(StartError::ShuttingDown);
@@ -423,7 +428,6 @@ impl Registry {
             crash: crash.clone(),
             cwd: tools::default_cwd(&tools::exec::session_mounts(&manifest, &running)),
         });
-        let shown = model_of(script.as_ref(), model.as_ref());
         let begun = NewEntry::new(Actor::Sallyd, "session.start")
             .session(&sid)
             .decision("allow")
@@ -846,22 +850,31 @@ impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
     }
 }
 
-/// The model a session is started with, as listed and as `session.start` records it.
-fn model_of(script: Option<&Script>, model: Option<&ModelStart>) -> SessionModel {
-    match (script, model) {
-        (Some(s), _) => SessionModel {
-            kind: ModelKind::Scripted,
-            driven: true,
-            sha256: Some(s.sha256.clone()),
-            turns: u32::try_from(s.turns.len()).ok(),
-        },
-        (None, Some(m)) => SessionModel {
-            kind: ModelKind::Library,
-            driven: false,
-            sha256: Some(m.model.entry().digest().as_hex().to_owned()),
-            turns: None,
-        },
-        (None, None) => SessionModel::none(),
+/// What answers a session's chats: one of these, so a driven session never has a model too.
+enum Source {
+    None,
+    Script(Script),
+    Model(ModelStart),
+}
+
+impl Source {
+    /// As listed, and as `session.start` records it.
+    fn shown(&self) -> SessionModel {
+        match self {
+            Self::None => SessionModel::none(),
+            Self::Script(s) => SessionModel {
+                kind: ModelKind::Scripted,
+                driven: true,
+                sha256: Some(s.sha256.clone()),
+                turns: u32::try_from(s.turns.len()).ok(),
+            },
+            Self::Model(m) => SessionModel {
+                kind: ModelKind::Library,
+                driven: false,
+                sha256: Some(m.model.entry().digest().as_hex().to_owned()),
+                turns: None,
+            },
+        }
     }
 }
 
