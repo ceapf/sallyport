@@ -32,8 +32,8 @@ use super::unload::{Offer, Once, UNLOAD_EVENT, at_stop, ended};
 use super::watchdog::{EVENTS_POLL, Observed};
 use crate::daemon::crash::{CrashReporter, join_text};
 
-/// What an inference launch hands its observer: the cgroup's event files and a pidfd of the
-/// container's init, both opened on the init's pid before its mount check.
+/// What an inference launch hands its observer: a pidfd of the container's init, opened before
+/// its mount check, and the cgroup's event files, opened after that check.
 #[derive(Debug)]
 pub(super) struct InstanceWatch {
     pub observed: Observed,

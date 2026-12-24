@@ -107,7 +107,7 @@ pub(super) struct Started {
     /// The cgroup event files, opened at launch (the workspace's watchdog and an inference
     /// instance's observer read them; a harness has none yet, TODO(#132)).
     pub(super) observed: Option<Observed>,
-    /// A pidfd of the init, opened with the event files (an inference instance's observer
+    /// A pidfd of the init, opened before the mount check (an inference instance's observer
     /// waits on it).
     pub(super) pidfd: Option<rustix::fd::OwnedFd>,
 }

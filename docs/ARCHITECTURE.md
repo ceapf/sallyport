@@ -540,8 +540,9 @@ refusal audits the real role.
   and, if nothing was written, writes `stopped` for a running engine, or the end it finds for
   one whose init had ended or whose cgroup was gone. It does so before `sandbox.stop` and
   before the removal; a failed entry does not hold the removal back, and the stop's retry
-  writes it. A session's stop writes its instance's end before `session.stop` once the
-  session owns its instance (#134).
+  writes it. An engine that ends inside the launch's start grace has no observer yet: the launch
+  fails with `sandbox.refuse`, and no `infer.unload` is written. A session's stop writes its
+  instance's end before `session.stop` once the session owns its instance (#134).
 
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to
 the host disk through its `rw` mounts and through the upper directories of its `staged` mounts

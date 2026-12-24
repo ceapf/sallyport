@@ -1,5 +1,5 @@
 //! An inference instance's engine end (#132): its cgroup observer records memory and pids
-//! events as they change, and its end is one `infer.unload` entry with a reason from the closed
+//! events as they change, while the engine runs on, and its end is one `infer.unload` entry with a reason from the closed
 //! list, written once. A stop writes `stopped` before `sandbox.stop`; an engine that ends on its
 //! own is `oom` when a reading before its cgroup went counted a memory kill, else `exited` when
 //! read after its end, else `killed` (`unload.rs` holds the rule and its unit tests; PROBE_NOTES
@@ -36,6 +36,9 @@ fn engine_image(secs: u32, then: &str) -> ImageRef {
 /// A string that doubles until the kernel kills its process at the memory limit.
 const MEMORY_BOMB: &str = r#"exec awk 'BEGIN { s = \"x\"; while (1) s = s s }'"#;
 
+/// The same string in a child of the engine, which runs on after the child is killed.
+const CHILD_BOMB: &str = r#"awk 'BEGIN { s = \"x\"; while (1) s = s s }'; exec sleep 600"#;
+
 /// The entries since `from` whose event is `event`.
 fn entries(x: &Lx, from: usize, event: &str) -> Vec<Value> {
     x.events
@@ -47,14 +50,15 @@ fn entries(x: &Lx, from: usize, event: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Waits until an `infer.unload` entry is written after `from`, at most [`END_WAIT`].
-async fn unload_written(x: &Lx, from: usize) -> Value {
+/// Waits until an entry of `event` that `wanted` accepts is written after `from`, at most
+/// [`END_WAIT`].
+async fn written(x: &Lx, from: usize, event: &str, wanted: impl Fn(&Value) -> bool) -> Value {
     let began = Instant::now();
     loop {
-        if let Some(a) = entries(x, from, UNLOAD_EVENT).pop() {
+        if let Some(a) = entries(x, from, event).into_iter().find(&wanted) {
             return a;
         }
-        assert!(began.elapsed() < END_WAIT, "no {UNLOAD_EVENT} entry");
+        assert!(began.elapsed() < END_WAIT, "no such {event} entry");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -94,6 +98,38 @@ fn a_stop_writes_one_unload_stopped_before_sandbox_stop() {
     });
 }
 
+/// A memory kill in an engine that runs on is recorded when it happens, not at the end: a
+/// child of the engine is killed at the instance's limit, and the `session.resource_limit`
+/// entry (role `inference`, the instance named) is there before any stop, with no engine end.
+/// The stop then writes `stopped`: an earlier kill of a child is not the engine's end.
+#[test]
+fn a_memory_kill_in_a_running_engine_is_recorded_before_any_stop() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let image = engine_image(5, CHILD_BOMB);
+        let i = x
+            .launcher
+            .launch_inference(request(&x, "i-limit", image, Some(MEMORY)))
+            .await
+            .unwrap();
+        let id = i.id().to_owned();
+        let from = x.events.all().len();
+        let limit = written(&x, from, "session.resource_limit", |a| {
+            a["reason"] == "oom-kill"
+        })
+        .await;
+        assert_eq!(limit["role"], "inference", "{limit}");
+        assert_eq!(limit["instance"], id.as_str(), "{limit}");
+        // Two more readings: the engine is still running, so no end is written.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(entries(&x, from, UNLOAD_EVENT), Vec::<Value>::new());
+        x.launcher.stop_role(i).await.unwrap();
+        let ends = entries(&x, from, UNLOAD_EVENT);
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(ends[0]["reason"], "stopped", "{ends:?}");
+    });
+}
+
 /// An engine killed at its memory limit ends `oom` when a reading before its cgroup went
 /// counted the kill, else `killed`, and nothing else; an `oom` end follows the observer's
 /// `session.resource_limit` `oom-kill` entry (role `inference`, the instance named). The stop
@@ -110,7 +146,7 @@ fn an_engine_killed_at_its_memory_limit_ends_once_oom_or_killed() {
             .unwrap();
         let id = i.id().to_owned();
         let from = x.events.all().len();
-        let unload = unload_written(&x, from).await;
+        let unload = written(&x, from, UNLOAD_EVENT, |_| true).await;
         let reason = unload["reason"].as_str().unwrap().to_owned();
         println!("instance end probe: reason={reason}");
         assert!(["oom", "killed"].contains(&reason.as_str()), "{unload}");
@@ -143,7 +179,7 @@ fn an_engine_that_exits_by_itself_ends_once_exited_or_killed() {
             .await
             .unwrap();
         let from = x.events.all().len();
-        let unload = unload_written(&x, from).await;
+        let unload = written(&x, from, UNLOAD_EVENT, |_| true).await;
         let reason = unload["reason"].as_str().unwrap();
         println!("instance end probe (exit): reason={reason}");
         assert!(["exited", "killed"].contains(&reason), "{unload}");
