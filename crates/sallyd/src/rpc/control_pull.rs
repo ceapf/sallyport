@@ -9,8 +9,9 @@
 //!
 //! A pull carries the Hub's token only when it asks (`use_token`): then the store is read afresh,
 //! before `model.pull`, for the one name [`TOKEN_NAME`]; a store that cannot be read, or that
-//! does not hold it, refuses the pull. Otherwise the store is not opened. `rpc.request` says
-//! whether the pull asked for it and `model.pull` whether it was given it, never its value.
+//! does not hold it, refuses the pull. Otherwise the store is not opened (RT-MDL-11).
+//! `rpc.request` says whether the pull asked for it and `model.pull` whether it was given it,
+//! never its value.
 //!
 //! A digest the library holds already is answered from it: the list is asked for, nothing
 //! changes, and no `model.import` follows.

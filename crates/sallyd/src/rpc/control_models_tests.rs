@@ -384,8 +384,9 @@ async fn a_poisoned_library_is_refused_unavailable() {
     assert!(again.get("result").is_some(), "{again}");
 }
 
-/// A digest that is not 64 lowercase hex digits, a relative path, or an unknown field is
-/// invalid params: the library is never asked.
+/// A digest that is not 64 lowercase hex digits, a relative path, an unknown field, or a token
+/// typed where a pull says whether it asks for one is invalid params: the library is never asked,
+/// and no entry has what was typed.
 #[tokio::test]
 async fn library_params_are_checked_before_the_library() {
     let f = fx("models-params");
@@ -396,9 +397,17 @@ async fn library_params_are_checked_before_the_library() {
         ("models.import", json!({ "path": "m.gguf" })),
         ("models.import", json!({ "path": "/m.gguf", "sha256": "x" })),
         ("models.list", json!({ "x": 1 })),
+        (
+            "models.pull",
+            json!({ "repo": "o/m", "file": "m.gguf", "use_token": "typed-here" }),
+        ),
+        ("models.pull", json!({ "repo": "o/m" })),
     ] {
         let r = w.call(m, p).await;
         assert_eq!(r["error"]["code"], json!(-32602), "{m}: {r}");
+        assert_eq!(reason(&r), "invalid-params", "{m}: {r}");
+        assert!(!r.to_string().contains("typed-here"), "{r}");
     }
     assert!(!f.events().iter().any(|e| e.starts_with("model.")));
+    assert!(!format!("{:?}", f.rows()).contains("typed-here"));
 }

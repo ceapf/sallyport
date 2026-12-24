@@ -249,13 +249,15 @@ async fn rt_mdl_04_a_pull_of_other_bytes_than_listed_is_refused() {
 /// created. The control, a small file of the same repository, fits and is stored.
 #[tokio::test]
 async fn rt_mdl_09_a_pull_larger_than_the_free_space_is_refused_before_it_starts() {
-    // The reserve leaves a quarter of what is free, and the file is half of it: refused for the
-    // reserve, not for the disk, with a quarter of the free space as the margin on both sides
-    // for whatever else writes or deletes meanwhile.
+    // The file is half of what is free, or the largest the client takes, and the reserve leaves
+    // half of the file: refused for the reserve, not for the disk, however large it is. On both
+    // sides at least half of the file's size is left for whatever else writes or deletes
+    // meanwhile.
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
     let disk = std::fs::File::open(target).unwrap();
     let free = crate::sandbox::disk::space(&disk).unwrap().free;
-    let (room, huge_size) = (free / 4, (free / 2).min(sally_core::hf::MAX_FILE_SIZE));
+    let huge_size = (free / 2).min(sally_core::hf::MAX_FILE_SIZE);
+    let room = huge_size / 2;
     let small = gguf("small");
     let one = String::from_utf8(list_json(&[("small.gguf", &small)])).unwrap();
     let huge = format!(
