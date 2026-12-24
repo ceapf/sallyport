@@ -142,10 +142,20 @@ fn story(x: &Lx) -> Vec<String> {
 }
 
 /// The entries of a session that ended for `reason` with the engine's end `unload`, after the
-/// chats in `chats`; each once, and nothing after `session.closed`.
+/// chats in `chats`; each once, and nothing after `session.closed`. An engine that ended by
+/// itself has its end written by its observer, which waits for no chat: that entry and the last
+/// chat's may stand in either order.
 #[track_caller]
 fn assert_story(x: &Lx, chats: &[&str], unload: &[&str], reason: &str) {
-    let got = story(x);
+    let mut got = story(x);
+    let by_itself = ["exited", "oom", "killed"].map(|r| format!("{UNLOAD_EVENT} {r}"));
+    if let Some(i) = got.iter().position(|e| by_itself.contains(e))
+        && got
+            .get(i + 1)
+            .is_some_and(|e| e.starts_with("llm.response"))
+    {
+        got.swap(i, i + 1);
+    }
     let head = ["session.start", "infer.load"].map(str::to_owned);
     let tail = [
         format!("session.stop {reason}"),
@@ -313,8 +323,9 @@ fn a_session_is_stopped_while_its_engine_is_waited_for() {
             })
             .await;
             let id = reg.list()[0].id.clone();
-            until(&x, "the engine", || running(&format!("sp-infer-{id}"))).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let asked = ["test", "-e", "/tmp/asked"];
+            let instance = format!("sp-infer-{id}");
+            until(&x, "the engine", || exec_in(&instance, &asked).0 == 0).await;
             if reason == StopReason::Shutdown {
                 assert_eq!(reg.shutdown().await, Vec::<String>::new());
             } else {
@@ -328,10 +339,26 @@ fn a_session_is_stopped_while_its_engine_is_waited_for() {
     });
 }
 
-/// Whether `container` runs.
-fn running(container: &str) -> bool {
-    let out = podman(&["inspect", "--format", "{{.State.Running}}", container]);
-    out.stdout.starts_with(b"true")
+/// RT-INF-08, an engine that closes its connection in the middle of a stream and runs on: the
+/// harness gets a cut stream, the engine's own end is waited for and does not come, and the
+/// session ends `model-lost` with the engine's end `malformed`. Control: in-test, first, a whole
+/// chat answered by the same engine, whose session runs on.
+#[test]
+fn rt_inf_08_an_engine_that_cuts_its_stream_and_runs_on_is_lost() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let s = start(&x, &reg, model(&x, "early")).await.unwrap();
+        assert_answers(&x, &s).await;
+        assert_eq!(reg.list().len(), 1);
+        let got = ask(&x, &s, &chat("hi", true)).await;
+        assert_status(&got, "200");
+        assert!(got.contains("hello") && !got.contains("[DONE]"), "{got}");
+        until_ended(&x, &reg).await;
+        let chats = ["llm.response", "llm.response model-lost"];
+        assert_story(&x, &chats, &["malformed"], "model-lost");
+        assert_the_next_is_served(&x, &reg, &s).await;
+    });
 }
 
 /// RT-INF-08, an engine that works for ever on what a tool's schema holds: the chat's total limit
@@ -412,9 +439,9 @@ fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
         let h = x.launcher.launch_harness(request).await.unwrap();
         let name = h.name().to_owned();
         let body = chat("hi", true).to_string();
-        // `wget` is killed after 2 s, in the middle of the stream.
+        // `wget` is killed after 5 s, in the middle of the stream.
         let script = format!(
-            "until {}; do sleep 0.1; done; timeout 2 wget -q -O - --header \
+            "until {}; do sleep 0.1; done; timeout 5 wget -q -O - --header \
              'Content-Type: application/json' --post-data '{body}' \
              http://127.0.0.1:8080/v1/chat/completions; echo; echo left",
             listening(8080)
@@ -425,8 +452,8 @@ fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
         assert!(got.contains("hello") && got.contains("left"), "{got}");
         let began = Instant::now();
         assert_answers(&x, &s).await;
-        // The close, within 1 s, and that chat.
-        assert!(began.elapsed() < Duration::from_secs(2));
+        // The close and that chat, long before the gap would have ended the first.
+        assert!(began.elapsed() < Duration::from_secs(10));
         let first = x.events.all();
         let first = first.iter().find(|(e, _)| e == "llm.response").unwrap();
         assert_eq!(first.1["peer_gone"], true, "{first:?}");

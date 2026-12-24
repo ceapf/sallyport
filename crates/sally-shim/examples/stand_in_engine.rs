@@ -13,6 +13,8 @@ use std::time::Duration;
 
 /// The file that holds the mode.
 const MODE: &str = "/etc/stand-in-engine";
+/// Made when it first answers with 503, for a test to see that it was asked.
+const ASKED: &str = "/tmp/asked";
 /// Answers with 503 before the first 200, in mode `loading`.
 const LOADING: usize = 4;
 /// A stream's pause between two events.
@@ -39,6 +41,8 @@ enum Mode {
     Never,
     /// Exits in the middle of a stream.
     Exit,
+    /// Closes its connection in the middle of a stream, and runs on.
+    Early,
     /// Takes [`GROWN`] blocks of memory in the middle of a stream, then goes on with it.
     Grow,
     /// Works for ever on a request that holds [`MARKER`]; answers others.
@@ -55,6 +59,7 @@ fn mode(word: &str) -> io::Result<Mode> {
         "loading" => Mode::Loading,
         "never" => Mode::Never,
         "exit" => Mode::Exit,
+        "early" => Mode::Early,
         "grow" => Mode::Grow,
         "spin" => Mode::Spin,
         "silent" => Mode::Silent,
@@ -78,6 +83,7 @@ fn main() -> io::Result<()> {
         let mut conn = conn?;
         let served = if refusals > 0 {
             refusals = refusals.saturating_sub(1);
+            std::fs::write(ASKED, b"")?;
             request(&mut conn).and_then(|_| status(&mut conn, 503))
         } else {
             serve(&mut conn, mode)
@@ -135,6 +141,7 @@ fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
     }
     match mode {
         Mode::Exit => std::process::exit(3),
+        Mode::Early => return Ok(()),
         Mode::Grow => grow(),
         // The request was read whole: the next that comes is the end.
         Mode::Silent => return conn.read(&mut [0u8; 1]).map(drop),
