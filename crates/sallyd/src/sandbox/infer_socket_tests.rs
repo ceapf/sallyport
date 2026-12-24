@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
@@ -86,6 +87,13 @@ impl Rig {
             .join(INFER_SOCKET.trim_start_matches('/'))
     }
 
+    /// The same name through the root's descriptor: short enough to bind a socket to, however
+    /// long the temporary folder's path is (a mutation run's is).
+    fn short_name(&self) -> PathBuf {
+        let root = self.socket.proc_dir.as_ref().unwrap().as_raw_fd();
+        PathBuf::from(format!("/proc/self/fd/{root}/root{INFER_SOCKET}"))
+    }
+
     async fn dial(&self) -> Result<(), DialError> {
         self.socket.dial().await.map(drop)
     }
@@ -138,7 +146,7 @@ const UNWRITTEN: &str = "audit entry not written";
 #[tokio::test]
 async fn each_check_is_one_entry_before_the_engine_is_ready_and_one_after() {
     let r = Rig::new("once");
-    let name = r.name();
+    let name = r.short_name();
     for round in 0..4 {
         if round == 2 {
             assert_eq!(r.checks(), ["link", "type"]);
@@ -313,7 +321,7 @@ async fn a_handle_of_no_instance_is_gone() {
         ConnectError::Gone
     );
     // Control: with its root and a listener there, the same call connects.
-    let _listener = UnixListener::bind(r.name()).unwrap();
+    let _listener = UnixListener::bind(r.short_name()).unwrap();
     let to = r.socket.proc_dir.clone();
     assert!(reach(to, r.socket.ids).await.is_ok());
 }
