@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use sallyd::sandbox::{
-    Expect, LaunchError, Running, ScanLimits, Sweep, check_in_container, scan_mounts,
+    CleanupSchedule, Expect, LaunchError, Running, ScanLimits, Sweep, check_in_container,
+    scan_mounts,
 };
 
 mod common;
@@ -1499,6 +1500,34 @@ fn a_stop_that_waits_at_the_exec_gate_says_so() {
         let lines: Vec<&str> = log.lines().filter(|l| l.contains(LINE)).collect();
         assert_eq!(lines.len(), 1, "{log}");
         assert!(lines[0].contains(" warn sandbox "), "{lines:?}");
+    });
+}
+
+/// The stop of a workspace nobody holds leaves no socket directory, also when it gives up on its
+/// `sandbox.stop`: the last things it does are to end the id's place among the unconfirmed ones
+/// and to remove that directory.
+#[test]
+fn a_dropped_workspaces_socket_directory_goes_whichever_way_its_stop_ends() {
+    rt().block_on(async {
+        let short = CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+        let x = Lx::with_podman_and_cleanup(std::path::Path::to_owned, short);
+        for (tag, refused) in [("sock-ok", &[][..]), ("sock-refused", &["sandbox.stop"])] {
+            let sockets = x.paths(tag).socket_root().to_owned();
+            let r = x.launch(&x.f.load(""), tag).await.unwrap();
+            assert!(sockets.exists(), "control: {tag} has one");
+            x.events.fail(refused);
+            let before = x.events.list().len();
+            drop(r);
+            until("the socket directory's removal", STOP_BOUND, || {
+                !sockets.exists()
+            })
+            .await;
+            assert_eq!(x.launcher.unconfirmed_containers(), Vec::<String>::new());
+            let stops = x.events.list().split_off(before);
+            let written = stops.iter().filter(|e| *e == "sandbox.stop").count();
+            assert_eq!(written, usize::from(refused.is_empty()), "{tag}: {stops:?}");
+            x.events.fail(&[]);
+        }
     });
 }
 

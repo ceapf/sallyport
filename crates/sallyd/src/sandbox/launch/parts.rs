@@ -58,8 +58,8 @@ pub(crate) fn instance_containers(id: &str) -> [String; 2] {
 }
 
 /// How many more tries a cleanup gets once its containers are confirmed gone, for its
-/// directories, a retry pause apart: a failed launch's and a stop nobody received
-/// (`stop_role_unreceived`).
+/// directories or a last entry, a retry pause apart: a failed launch's and a stop nobody
+/// received (`stop_role_unreceived`; `stop_unreceived`, then again for its socket directory).
 pub(crate) const STOP_RETRIES_AFTER_REMOVAL: u32 = 3;
 
 /// How many failed attempts of one stop are each an oplog line; after these, only each doubling
@@ -499,8 +499,8 @@ pub(crate) enum NextTry {
     /// The last try ended with the probe or the container not confirmed gone: write
     /// `sandbox.cleanup_abandoned` and end, keeping the claim (a workspace's until `sallyd`
     /// exits, a harness's until its session stops, an instance's model slot until its session's
-    /// stop has removed the container; RT-AG-08b). The next start's orphan sweep removes the container and probe of every role, never a session's
-    /// directories ([`abandoned_line`]).
+    /// stop has removed the container; RT-AG-08b). The next start's orphan sweep removes the
+    /// container and probe of every role, never a session's directories ([`abandoned_line`]).
     Abandoned,
 }
 

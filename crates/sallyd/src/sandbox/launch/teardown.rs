@@ -161,7 +161,9 @@ impl Launcher {
     /// first failure with the container not confirmed gone is audited as `sandbox.stop_failed`
     /// (RT-AUD-03); one with it gone is retried a bounded number of times, and then the claims are
     /// released and the scratch removed all the same ([`Self::release_gone`]). The id stays
-    /// among the unconfirmed ones while that waits for an operation in flight (#157).
+    /// among the unconfirmed ones while that waits for an operation in flight (#157). Whichever
+    /// way it ends, the socket directory goes last, once the id has left the unconfirmed ones: no
+    /// container is left to name.
     pub(super) async fn stop_unreceived(&self, mut running: Running) {
         running.owner = Owner::Launcher;
         let id = running.paths.id().as_str().to_owned();
@@ -174,8 +176,8 @@ impl Launcher {
             // socket directory still to remove.
             let mut e = match self.stop(running).await {
                 Ok(gone) => {
-                    self.unreceived_sockets_gone(&gone.paths).await;
-                    return self.cleanup_confirmed(Role::Workspace, &id);
+                    self.cleanup_confirmed(Role::Workspace, &id);
+                    return self.unreceived_sockets_gone(&gone.paths).await;
                 }
                 Err(e) => e,
             };
@@ -204,8 +206,8 @@ impl Launcher {
                         self.unaudited("sandbox.stop", &id);
                     }
                     e.running.owner = Owner::Ended;
-                    self.unreceived_sockets_gone(&e.running.paths).await;
-                    return self.cleanup_confirmed(Role::Workspace, &id);
+                    self.cleanup_confirmed(Role::Workspace, &id);
+                    return self.unreceived_sockets_gone(&e.running.paths).await;
                 }
                 after_removal += 1;
             } else if !reported {
@@ -764,13 +766,14 @@ impl Launcher {
     /// either (no container, launch, cleanup, handle or entry still to come), its socket
     /// directory is removed, and the token for [`Launcher::close`] says so.
     ///
+    /// A launch asked for the session after this looked is refused, as its door is shut; its
+    /// `sandbox.refuse` can then follow `session.closed` (TODO(#156)). No caller launches for a
+    /// session that is stopping. A harness is not looked at: no session has one yet
+    /// (TODO(#133)).
+    ///
     /// # Errors
     /// [`LaunchError::Internal`] while an instance is left, or when the directory cannot be
     /// removed. `gone` stays good for another try.
-    ///
-    /// A launch asked for the session after this looked is refused, as its door is shut; its
-    /// `sandbox.refuse` can then follow `session.closed`. No caller launches for a session that is
-    /// stopping. A harness is not looked at: no session has one yet (TODO(#133)).
     pub async fn confirm(&self, gone: &WorkspaceGone) -> Result<Confirmed, LaunchError> {
         let id = gone.paths.id().as_str();
         let clear = || match self.sessions.instance_state(id) {
@@ -815,7 +818,8 @@ impl Launcher {
             let why = format!("no abandoned instance of session {id} to remove ({state:?})");
             return Err(Box::new((container, LaunchError::Internal(why))));
         }
-        // Both are tried whatever the first gives: a probe that stays does not keep the engine.
+        // Both are tried whatever the first gives, although one launch leaves only one of them:
+        // its probe is confirmed gone before its container is made.
         let probe_left = self.remove_container(&probe).await.err();
         let left = self.remove_container(&container).await.err();
         if let Some(e) = left {

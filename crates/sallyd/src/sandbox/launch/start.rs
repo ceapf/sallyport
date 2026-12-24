@@ -147,7 +147,8 @@ pub struct RoleRunning {
     pub(super) launcher: Stopper,
     /// An inference instance's work, counted while this handle exists: its session's stop waits
     /// for the handle's end, so for its last entry. A harness has none. The last field: fields
-    /// drop in order, so the work ends after the observer has.
+    /// drop in order, so the work ends after the observer was told to end (an append of its that
+    /// has begun still lands, TODO(#156)).
     pub(super) work: Option<InstanceWork>,
 }
 

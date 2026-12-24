@@ -535,16 +535,16 @@ impl Registry {
             let names = names.collect();
             (StopLeft::Workspace(WorkspaceLeft::untried(running)), names)
         } else {
-            match self.discard_round(running).await {
-                Some(left) => left,
-                None => return,
-            }
+            let Some(left) = self.discard_round(running).await else {
+                return;
+            };
+            self.p.oplog.error(
+                LOG,
+                "workspace of a failed start not confirmed gone",
+                &[("session", &sid)],
+            );
+            left
         };
-        self.p.oplog.error(
-            LOG,
-            "workspace of a failed start not confirmed gone",
-            &[("session", &sid)],
-        );
         let (tx, rx) = mpsc::channel(REQUESTS);
         self.live().insert(
             sid.clone(),
