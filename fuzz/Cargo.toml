@@ -77,6 +77,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "engine_reply"
+path = "fuzz_targets/engine_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "egress_rewrite"
 path = "fuzz_targets/egress_rewrite.rs"
 test = false
