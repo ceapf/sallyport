@@ -10,6 +10,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use sallyd::daemon::bundled::Bundled;
 use sallyd::sandbox::{ImageRef, InstanceClaimError, LaunchError};
 
 mod common;
@@ -630,7 +631,7 @@ fn an_image_whose_label_names_another_engine_is_refused_before_create() {
         let other = format!("LABEL sallyport.engine-commit={}\n", "0".repeat(40));
         for (image, fault) in [
             (image_with(&other), "0".repeat(40)),
-            (unlabelled_image(), "missing".to_owned()),
+            (image_without_engine_label(), "missing".to_owned()),
         ] {
             let mut req = x.inference(x.model(), "i-label");
             req.image = as_engine(image);
@@ -1162,6 +1163,113 @@ fn an_abandoned_cleanup_keeps_its_model_in_use() {
         let refused = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
         assert!(matches!(refused, LibraryError::InUse(_)), "{refused:?}");
         std::fs::remove_file(dir.join("rmfail")).unwrap();
+    });
+}
+
+/// The refusal of a bundled image for its contract label: `e` and the last entry name `role` and
+/// say that the label `is` what it is.
+fn assert_image_mismatch(x: &Lx, e: &LaunchError, role: &str, is: &str) {
+    assert!(matches!(e, LaunchError::ImageMismatch { .. }), "{e:?}");
+    let want = format!("label sallyport.contract is {is}, and");
+    assert!(e.to_string().contains(&want), "{e}");
+    let (event, args, _) = last(x);
+    assert_eq!(event, "sandbox.refuse");
+    assert_eq!(args["role"], role);
+    assert_eq!(args["reason"], "image-mismatch");
+}
+
+/// The `create` calls the wrapper of `dir` has seen.
+fn creates(dir: &Path) -> usize {
+    verbs(dir).iter().filter(|v| *v == "create").count()
+}
+
+/// RT-SUP-08: a bundled image of another contract number, and one with no label, is refused
+/// `image-mismatch` for every role before anything is created. The first one has another engine
+/// commit too: as an inference image it is refused for its contract first. Controls: the same
+/// harness and instance launch with the right labels, and the refusals freed their claims.
+#[test]
+fn rt_sup_08_a_bundled_image_of_another_contract_is_refused_for_every_role() {
+    let (dir, _cleanup) = scratch("contract");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        let other = sally_core::image_contract::IMAGE_CONTRACT + 1;
+        let both = format!(
+            "LABEL sallyport.contract={other}\nLABEL sallyport.engine-commit={}\n",
+            "0".repeat(40)
+        );
+        let bad = [
+            (image_with(&both), other.to_string()),
+            (image_without_labels(), "missing".to_owned()),
+        ];
+        let v = x.f.load("");
+        let live = x.launch(&v, "contract").await.expect("control: launches");
+        let before = creates(&dir);
+        assert!(before > 0, "control: a launch's create is logged");
+        for (image, is) in &bad {
+            let mut ws = x.request(&v, "contract-ws");
+            ws.default_image = Some(image.clone());
+            let e = x.launcher.launch_workspace(ws).await.unwrap_err();
+            assert_image_mismatch(&x, &e, "workspace", is);
+            assert!(!x.paths("contract-ws").socket_root().exists());
+
+            let mut h = x.harness(&v, "contract");
+            h.default_image = Some(image.clone());
+            let e = x.launcher.launch_harness(h).await.unwrap_err();
+            assert_image_mismatch(&x, &e, "harness", is);
+
+            let mut i = x.inference(x.model(), "contract");
+            i.image = as_engine(image.clone());
+            let e = x.launcher.launch_inference(i).await.unwrap_err();
+            assert_image_mismatch(&x, &e, "inference", is);
+        }
+        assert_eq!(creates(&dir), before, "no create for a refused image");
+        let harness = x.launcher.launch_harness(x.harness(&v, "contract"));
+        let harness = harness.await.expect("control: the harness launches");
+        let engine = x.inference(x.model(), "contract");
+        let engine = x.launcher.launch_inference(engine).await;
+        let engine = engine.expect("control: the instance launches");
+        x.launcher.stop_role(engine).await.unwrap();
+        x.launcher.stop_role(harness).await.unwrap();
+        x.stop(live).await;
+    });
+}
+
+/// RT-SUP-08: a manifest that names an image by a digest of `images.lock`, whichever entry it
+/// is, gets the same check; one that names an image the lock does not is not checked, since it
+/// brings its own entry. The two launchers differ in their lock only.
+#[test]
+fn rt_sup_08_a_manifest_that_names_a_bundled_digest_is_checked_like_the_default() {
+    let (dir, _cleanup) = scratch("contract-named");
+    let named = image_without_labels();
+    let (ws, h) = (
+        format!("runtime:\n  image: {}\n", named.as_str()),
+        format!("harness:\n  image: {}\n", named.as_str()),
+    );
+    rt().block_on(async {
+        {
+            let x = Lx::with_podman(|real| logging_podman(&dir, real));
+            let r = x.launch(&x.f.load(&ws), "named").await;
+            let r = r.expect("control: an image outside the lock is not checked");
+            let harness = x.harness(&x.f.load(&h), "named");
+            let harness = x.launcher.launch_harness(harness).await;
+            let harness = harness.expect("control: nor is a harness image outside the lock");
+            x.launcher.stop_role(harness).await.unwrap();
+            x.stop(r).await;
+        }
+        // Another role's entry: the digest is what counts.
+        let lock = Bundled {
+            inference: Some(named.clone()),
+            ..Bundled::default()
+        };
+        let x = Lx::with_podman_and_lock(|real| logging_podman(&dir, real), lock);
+        let before = creates(&dir);
+        let e = x.launch(&x.f.load(&ws), "named-ws").await.unwrap_err();
+        assert_image_mismatch(&x, &e, "workspace", "missing");
+        x.live_session("named-h");
+        let harness = x.harness(&x.f.load(&h), "named-h");
+        let e = x.launcher.launch_harness(harness).await.unwrap_err();
+        assert_image_mismatch(&x, &e, "harness", "missing");
+        assert_eq!(creates(&dir), before, "no create for a refused image");
     });
 }
 

@@ -47,6 +47,7 @@ use crate::egress::net::EgressHandle;
 use crate::llm::engine::Loss;
 use crate::sandbox::commands::container_id;
 use crate::sandbox::engine::barred_files;
+use crate::sandbox::images::Chosen;
 use crate::sandbox::images::PresentImage;
 use crate::sandbox::inside::{Expect, check_in_container};
 use crate::sandbox::mount_probe::{
@@ -57,7 +58,7 @@ use crate::sandbox::oci::intent::Built;
 use crate::sandbox::oci::mounts::destinations;
 use crate::sandbox::overlap::InstanceWork;
 use crate::sandbox::scan::LaunchScan;
-use crate::sandbox::types::{CheckedRuntime, CommonArgs, ImageRef, ModelLease, Role, SessionPaths};
+use crate::sandbox::types::{CheckedRuntime, CommonArgs, ModelLease, Role, SessionPaths};
 use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
 use crate::tools::ops::Ops;
 
@@ -637,7 +638,7 @@ impl Launcher {
     }
 
     /// Step 0: the refusals that need nothing made, and the role's claim. The image to run.
-    async fn admit(&self, req: &Request) -> Result<ImageRef, LaunchError> {
+    async fn admit(&self, req: &Request) -> Result<Chosen, LaunchError> {
         match req {
             Request::Workspace(r) => self.admit_workspace(r).await,
             Request::Harness(r) => self.admit_harness(r).await,
@@ -658,7 +659,7 @@ impl Launcher {
     async fn prepare_and_start(
         self: &Arc<Self>,
         req: &Request,
-        image: &ImageRef,
+        image: &Chosen,
         progress: &mut Progress,
     ) -> Result<Launched, LaunchError> {
         let runtime = self.checked_runtime().await?;

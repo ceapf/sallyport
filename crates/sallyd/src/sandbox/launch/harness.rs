@@ -16,6 +16,7 @@ use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, blocking};
 use crate::sandbox::argv::{SOCKETS_GUEST, harness_build};
 use crate::sandbox::dirs::check_harness_dirs;
+use crate::sandbox::images::Chosen;
 use crate::sandbox::types::{CheckedRuntime, ImageRef, SessionPaths};
 
 /// What a harness launch needs.
@@ -48,10 +49,7 @@ impl Launcher {
 
     /// Step 0: the image, then the session's harness claimed (only while it is live), then the
     /// session's directories checked; a failure frees the claim.
-    pub(super) async fn admit_harness(
-        &self,
-        req: &HarnessRequest,
-    ) -> Result<ImageRef, LaunchError> {
+    pub(super) async fn admit_harness(&self, req: &HarnessRequest) -> Result<Chosen, LaunchError> {
         let image = req.image()?;
         let sid = req.paths.id().as_str();
         self.sessions.claim_harness(sid)?;
@@ -69,14 +67,14 @@ impl Launcher {
     pub(super) async fn prepare_harness(
         &self,
         req: &HarnessRequest,
-        image: &ImageRef,
+        image: &Chosen,
         runtime: CheckedRuntime,
     ) -> Result<(Prepared, Extra), LaunchError> {
         let present = self.image_present(image).await?;
         let sockets = req.paths.harness_sockets();
         let pin = blocking(move || Ok(HostPin::dir(&sockets, SOCKETS_GUEST)?)).await?;
         let common = self.common_args(runtime, req.paths.data_root().join("profiles"));
-        let built = harness_build(&common, &req.paths, &req.manifest, image)?;
+        let built = harness_build(&common, &req.paths, &req.manifest, image.image())?;
         let sid = req.paths.id();
         let prepared = Prepared {
             subject: Subject(sid.clone()),

@@ -1,6 +1,7 @@
 //! Launch and stop errors, and the reason codes of `sandbox.refuse`.
 
 use sally_core::audit::AuditError;
+use sally_core::image_contract::IMAGE_CONTRACT;
 use sally_core::model::ENGINE_COMMIT;
 
 use super::parts::PinError;
@@ -9,6 +10,7 @@ use crate::daemon::bundled::EngineCommit;
 use crate::egress::inject::CredentialsError;
 use crate::egress::net::EgressError;
 use crate::sandbox::dirs::DirError;
+use crate::sandbox::images::ContractFault;
 use crate::sandbox::inside::Mismatch;
 use crate::sandbox::mount_probe::Refused;
 use crate::sandbox::oci::facts::ImageConfig;
@@ -30,9 +32,6 @@ pub enum EngineFault {
     /// The lock names another one.
     #[error("images.lock: engine_commit is {}", .0.as_str())]
     LockOther(EngineCommit),
-    /// The image's config is not what `podman image inspect` prints.
-    #[error("the inference image's config cannot be read: {0}")]
-    Config(crate::sandbox::oci::Mismatch),
     /// The image has no such label.
     #[error("the inference image's label {ENGINE_LABEL} is missing")]
     LabelMissing,
@@ -139,6 +138,18 @@ pub enum LaunchError {
     /// GPU inference is refused until M3 (TODO(#116)): only CPU inference launches.
     #[error("gpu: GPU inference is not supported yet; only CPU inference launches")]
     GpuUnsupported,
+    /// A bundled image was built for another contract than this `sallyd`'s, or does not say which
+    /// ([`ContractFault`]).
+    #[error(
+        "{image}: {fault}, and this sallyd needs contract {IMAGE_CONTRACT}: run `make images`, \
+         then `make images-install`, then restart sallyd"
+    )]
+    ImageMismatch {
+        /// The reference.
+        image: String,
+        /// What its label says instead.
+        fault: ContractFault,
+    },
     /// `images.lock` or the inference image itself names another engine commit than the one the
     /// model checks were written for, or none.
     // TODO(#182): say how to build and install the right image.
@@ -218,6 +229,7 @@ impl LaunchError {
             | Self::Instance(_)
             | Self::NoSession(_)
             | Self::GpuUnsupported
+            | Self::ImageMismatch { .. }
             | Self::EngineMismatch(_)
             | Self::Pin(_)
             | Self::Command { .. }
@@ -260,6 +272,7 @@ impl LaunchError {
             Self::Harness(HarnessClaimError::Claimed(_)) => "overlap",
             Self::Instance(InstanceClaimError::Busy(_)) => "model-busy",
             Self::GpuUnsupported => "gpu-unsupported",
+            Self::ImageMismatch { .. } => "image-mismatch",
             Self::EngineMismatch(_) => "engine-mismatch",
             Self::Pin(_) => "mount-changed",
             Self::Command { .. } => "podman",
@@ -331,19 +344,16 @@ pub(super) fn known_engine(commit: Option<&EngineCommit>) -> Result<(), LaunchEr
 
 /// The engine of an inference image, by the image's own label ([`ENGINE_LABEL`]), is the one the
 /// model checks were written for, as its lock's is ([`known_engine`]): an image and a lock that do
-/// not belong together are refused. `config` is what `podman image inspect` printed with
-/// `IMAGE_FORMAT`. Anything but that commit is the same refusal, an unreadable config included.
-pub(super) fn labelled_engine(config: &[u8]) -> Result<(), LaunchError> {
-    let fault = match ImageConfig::parse(config) {
-        Err(e) => EngineFault::Config(e),
-        Ok(c) => match c.labels.as_ref().and_then(|l| l.get(ENGINE_LABEL)) {
-            None => EngineFault::LabelMissing,
-            Some(text) => match EngineCommit::parse(text) {
-                None => EngineFault::LabelMalformed,
-                Some(c) if c.as_str() == ENGINE_COMMIT => return Ok(()),
-                Some(c) => EngineFault::LabelOther(c),
-            },
-        },
+/// not belong together are refused. `config` is the one the contract check read before
+/// (`PresentImage::config`), which refuses one that cannot be read. Anything but that commit is
+/// the same refusal.
+pub(super) fn labelled_engine(config: &ImageConfig) -> Result<(), LaunchError> {
+    let label = config.labels.as_ref().and_then(|l| l.get(ENGINE_LABEL));
+    let fault = match label.map(|text| EngineCommit::parse(text)) {
+        None => EngineFault::LabelMissing,
+        Some(None) => EngineFault::LabelMalformed,
+        Some(Some(c)) if c.as_str() == ENGINE_COMMIT => return Ok(()),
+        Some(Some(c)) => EngineFault::LabelOther(c),
     };
     Err(LaunchError::EngineMismatch(fault))
 }
@@ -622,7 +632,7 @@ mod tests {
         }
         let labelled = |label: &str| {
             let config = json!({"Labels": {"other": "x", "sallyport.engine-commit": label}});
-            labelled_engine(config.to_string().as_bytes())
+            labelled_engine(&ImageConfig::parse(config.to_string().as_bytes()).unwrap())
         };
         let says = |what: &str| {
             format!(
@@ -661,15 +671,9 @@ mod tests {
             br#"{"Labels":null}"#,
             br#"{"Labels":{"a":"b"}}"#,
         ] {
-            let (f, text) = fault(labelled_engine(none));
+            let (f, text) = fault(labelled_engine(&ImageConfig::parse(none).unwrap()));
             assert_eq!(f, EngineFault::LabelMissing);
             assert_eq!(text, says("missing"));
-        }
-        for bad in [&b""[..], b"[]", br#"{"Labels":{"a":1}}"#] {
-            let (f, text) = fault(labelled_engine(bad));
-            assert!(matches!(f, EngineFault::Config(_)), "{f:?}");
-            let want = "the inference image's config cannot be read: ";
-            assert!(text.starts_with(want), "{text}");
         }
     }
 

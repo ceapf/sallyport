@@ -675,6 +675,7 @@ never on message text); the field path uses `a.b[0].c` form.
 | `bad-header` / `bad-format` | injection header/format invalid |
 | `mount-changed` | launch-time re-check: mount root replaced since validation; or replaced between its own check and the walk of its ancestors during validation |
 | `digest-mismatch` | launch refusal (`sandbox.refuse`): the pinned image is not in local storage, or the local image does not carry the pinned digest (`sallyd::sandbox::images`); images are never pulled |
+| `image-mismatch` | launch refusal (`sandbox.refuse`): an image that is a bundled default, or whose digest `images.lock` names, does not carry this `sallyd`'s contract number in its label `sallyport.contract`, or its config cannot be read; run `make images`, then `make images-install`, then restart `sallyd`. An image outside `images.lock` that a manifest names is not checked |
 | `no-default-image` | launch refusal (`sandbox.refuse`): the manifest names no `runtime.image` and `images.lock` names no bundled workspace image (no lock, or no `workspace` entry); nothing is reserved or created |
 | `storage-root` | launch refusal (`sandbox.refuse`): podman's graph root is not inside its data home, or its run root not inside its runtime directory, or a root or directory cannot be resolved or is unset (`sallyd::sandbox::storage`) |
 | `unacknowledged-risk` | an `acknowledge_*` flag is needed (§1.1) |
