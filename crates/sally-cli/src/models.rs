@@ -68,7 +68,8 @@ pub fn list(c: &mut Client, o: &mut Out<'_>) -> u8 {
 
 /// `sally models inspect <digest>`: the model, then every chat template (the named ones too),
 /// each with its key and SHA-256 and then its text, and last the digest over all of them. A text
-/// the reply had no room for is a line that says so, and makes the exit refused.
+/// the reply had no room for is a line that says so and makes the exit refused; the error stream
+/// says how many there are, where no template's text can stand.
 pub fn inspect(c: &mut Client, digest: &str, o: &mut Out<'_>) -> u8 {
     match call::<Inspection>(c, method::MODELS_INSPECT, json!({ "digest": digest })) {
         Ok(i) => {
@@ -82,7 +83,13 @@ pub fn inspect(c: &mut Client, digest: &str, o: &mut Out<'_>) -> u8 {
                 }
             }
             p.line(&["templates sha256 ", &i.templates_sha256]);
-            if i.templates.iter().any(|t| t.text.is_none()) {
+            let all = i.templates.len();
+            let missing = i.templates.iter().filter(|t| t.text.is_none()).count();
+            if missing > 0 {
+                let _ = writeln!(
+                    o.err,
+                    "sally: {missing} of {all} templates not shown: too long for one reply"
+                );
                 return EXIT_REFUSED;
             }
             p.code()

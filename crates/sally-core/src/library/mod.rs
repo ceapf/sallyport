@@ -217,11 +217,17 @@ impl Library {
     /// The first check that failed: [`LibraryError::Detect`] (name or magic),
     /// [`LibraryError::SourceNameNotAllowed`], [`LibraryError::SymlinkInImport`],
     /// [`LibraryError::NotRegularFile`], [`LibraryError::InsufficientDisk`],
-    /// [`LibraryError::SourceChanged`], [`LibraryError::Gguf`], [`LibraryError::HashMismatch`]
-    /// when `expected` is given and differs, [`LibraryError::BlobMismatch`] when a blob already
-    /// stored under the digest fails its checks, [`LibraryError::QuarantineBusy`],
-    /// [`LibraryError::NotRecorded`] when `gate` refuses, or an I/O or index error. A refusal
-    /// leaves no blob, no row and no quarantine directory.
+    /// [`LibraryError::QuarantineBusy`], [`LibraryError::SourceChanged`], [`LibraryError::Gguf`],
+    /// [`LibraryError::HashMismatch`] when `expected` is given and differs, or an I/O error. Only
+    /// the mismatch names the file's digest.
+    ///
+    /// Once every check has passed: [`LibraryError::NotRecorded`] when `gate` refuses, and for
+    /// anything else [`LibraryError::NotStored`], which names the digest and holds the reason: a
+    /// blob already stored under it that fails its checks ([`LibraryError::BlobMismatch`]), or an
+    /// I/O or index error. [`Library::promote`] answers those reasons as they are: its caller
+    /// knows the digest.
+    ///
+    /// A refusal leaves no blob, no row and no quarantine directory.
     ///
     /// `gate` is asked once, with the verified entry, before the blob is linked and the row
     /// inserted (see [`Gate`]).

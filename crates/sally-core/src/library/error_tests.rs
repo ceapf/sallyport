@@ -44,6 +44,11 @@ fn every_variant_has_its_code() {
             "hash_mismatch",
         ),
         (LibraryError::NotFound(digest()), "not_found"),
+        (LibraryError::NotRecorded(digest()), "not_recorded"),
+        (
+            LibraryError::NotStored(digest(), Box::new(LibraryError::BlobChanged)),
+            "blob_changed",
+        ),
         (LibraryError::BlobMismatch(digest()), "blob_mismatch"),
         (LibraryError::BlobChanged, "blob_changed"),
         (LibraryError::QuarantineChanged, "quarantine_changed"),
@@ -88,6 +93,15 @@ fn every_variant_has_its_code() {
     for (err, code) in cases {
         assert_eq!(err.code(), code, "{err}");
     }
+}
+
+/// An import that failed while it was stored reads as the error it holds, once: its text is that
+/// error's, and it names no source a chain would print again.
+#[test]
+fn a_failed_store_reads_as_its_reason_once() {
+    let e = LibraryError::NotStored(digest(), Box::new(LibraryError::BlobChanged));
+    assert_eq!(e.to_string(), LibraryError::BlobChanged.to_string());
+    assert!(std::error::Error::source(&e).is_none());
 }
 
 /// Messages name the operation or the library path, never file-chosen text.

@@ -276,10 +276,11 @@ async fn inspect_answers_the_row_and_its_templates() {
     );
 }
 
-/// The most templates the parser accepts, each at its longest: the reply stays under the
-/// client's frame cap. Every key and digest is in it, and the texts it has no room for are
-/// `null`; those it has are whole. Control: with one of them short, that one is sent though a
-/// longer one before it was not.
+/// The most templates the parser accepts, each at its longest and of a character the wire writes
+/// in six bytes: whole, they would pass the client's frame cap several times over. The reply
+/// keeps to its bound, counted as the wire writes it. Every key and digest is in it, and the
+/// texts it has no room for are `null`; those it has are whole. Control: with one of them short,
+/// that one is sent though a longer one before it was not.
 #[tokio::test]
 async fn inspect_leaves_out_the_texts_that_do_not_fit_and_keeps_every_key_and_digest() {
     use sally_core::model::gguf::{MAX_STRING_BYTES, MAX_TEMPLATES, TEMPLATE_KEY};
@@ -287,23 +288,28 @@ async fn inspect_leaves_out_the_texts_that_do_not_fit_and_keeps_every_key_and_di
     let mut w = f.connect();
     let long = |i: u64| {
         let mut t = format!("{i:02}");
-        t.extend(std::iter::repeat_n('x', MAX_STRING_BYTES as usize - 2));
+        t.extend(std::iter::repeat_n('\u{1}', MAX_STRING_BYTES as usize - 2));
         t
     };
     let mut keys: Vec<(String, String)> = (0..MAX_TEMPLATES)
         .map(|i| (format!("{TEMPLATE_KEY}.t{i:02}"), long(i)))
         .collect();
     keys.last_mut().unwrap().1 = "short".to_owned();
+    let wire = |v: &Value| serde_json::to_vec(v).unwrap().len();
+    let whole: usize = keys.iter().map(|(_, text)| wire(&json!(text))).sum();
+    assert!(whole > sally_proto::MAX_FRAME, "{whole}");
     let bytes = gguf_with("large", &keys);
     let path = source(&f, "m.gguf", &bytes);
     let r = w.call("models.import", json!({ "path": path })).await;
     assert!(r.get("result").is_some(), "{r}");
     let hex = sha(&bytes).as_hex().to_owned();
     let r = w.call("models.inspect", json!({ "digest": hex })).await;
-    let size = serde_json::to_vec(&r).unwrap().len();
-    assert!(size < sally_proto::MAX_FRAME, "{size}");
+    let size = wire(&r["result"]);
+    assert!(size <= REPLY_BYTES, "{size}");
+    assert!(wire(&r) < sally_proto::MAX_FRAME);
     let shown = r["result"]["templates"].as_array().unwrap();
     assert_eq!(shown.len(), keys.len());
+    assert_eq!(shown[0]["text"], json!(keys[0].1), "the first text, whole");
     let mut sent = 0;
     for (t, (key, text)) in shown.iter().zip(&keys) {
         assert_eq!(t["key"], json!(key));

@@ -57,10 +57,12 @@ pub enum LibraryError {
     /// recorded); nothing was changed.
     #[error("the change to model {0} could not be recorded; nothing was changed")]
     NotRecorded(Digest),
-    /// An import failed once the file's digest was known, for the reason it holds (whose code and
-    /// text are this error's too); no row was written. Its caller can name the digest.
+    /// An import failed while its file was being stored, after every check on the file passed; no
+    /// row was written. The reason is the error it holds, whose code and text are this one's, so
+    /// that error is not its `source` as well (a chain would print it twice). Its caller can name
+    /// the digest.
     #[error("{1}")]
-    NotStored(Digest, #[source] Box<LibraryError>),
+    NotStored(Digest, Box<LibraryError>),
     /// The model's blob is missing or no longer matches its row (type, owner, write bits, size).
     #[error("the blob of model {0} is missing or does not match the library index")]
     BlobMismatch(Digest),

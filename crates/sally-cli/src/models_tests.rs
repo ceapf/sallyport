@@ -110,7 +110,8 @@ fn inspect_prints_every_template_and_the_digest_over_them() {
 }
 
 /// A template whose text the reply left out is named with its digest and a line that says so,
-/// and the exit is refused: something was not shown.
+/// and the exit is refused: something was not shown. The error stream says how many, apart from
+/// the texts, which a file's author chose.
 #[test]
 fn inspect_names_a_text_it_did_not_get_and_is_refused() {
     let t = |key: &str, text: Value| json!({"key": key, "text": text, "sha256": "cd".repeat(32)});
@@ -125,6 +126,10 @@ fn inspect_names_a_text_it_did_not_get_and_is_refused() {
     );
     let (code, out, err) = run(&fake, |c, o| inspect(c, &digest(), o));
     assert_eq!(code, EXIT_REFUSED, "{err}");
+    assert_eq!(
+        err,
+        "sally: 1 of 2 templates not shown: too long for one reply\n"
+    );
     let lines: Vec<&str> = out.lines().skip(1).collect();
     let sha = "cd".repeat(32);
     assert_eq!(
