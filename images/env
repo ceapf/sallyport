@@ -1,0 +1,13 @@
+# The environment the workspace and harness images each declare, exactly, in this order
+# (images/build.sh read_env and check_image). No proxy, certificate or verification variable: the
+# reader refuses a name holding PROXY, CERT, CA_BUNDLE, CAINFO, CAPATH, CAFILE, TLS, SSL, VERIFY,
+# KEYLOG, INSECURE or TRUSTED in any case. Those parts are not complete: a variable that points at
+# a configuration file or carries options (CURL_HOME, NODE_OPTIONS, GIT_CONFIG_*) is not refused,
+# and whoever reviews an edit of this file judges it. Values are not scanned. Today these are the
+# pinned python base's five, unchanged; a changed base that declares others fails the build until
+# this list names them.
+PATH=/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LANG=C.UTF-8
+GPG_KEY=7169605F62C751356D054A26A821E680E5FA6305
+PYTHON_VERSION=3.12.16
+PYTHON_SHA256=b5796915dc45ff745cfb4e990a7e7c93d6f546328a102ce31448d69ebc37575c
