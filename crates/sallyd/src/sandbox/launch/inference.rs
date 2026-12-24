@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use sally_core::manifest::{AuditLevel, ByteSize, Cpus};
+use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration};
 use tokio::net::UnixStream;
 
 use super::error::cpu_only;
@@ -56,14 +56,18 @@ pub struct InferenceRequest {
     pub image: ImageRef,
     /// GPU passthrough: refused `gpu-unsupported` until M3 (TODO(#116)).
     pub gpu: bool,
-    /// `-ngl`.
+    /// Layers on the GPU: the argv builder refuses any but 0.
     pub gpu_layers: u32,
-    /// `-c`.
+    /// `-c`, at least 1.
     pub context: u32,
-    /// `--cpus`.
+    /// `--cpus`; the engine's threads follow from it.
     pub cpus: Cpus,
-    /// `--memory`; optional because mmap'd weights count as page cache.
-    pub memory: Option<ByteSize>,
+    /// `--memory`: at most three quarters of `host_memory`.
+    pub memory: ByteSize,
+    /// The host's total memory.
+    pub host_memory: ByteSize,
+    /// The session's `runtime.timeout`: the instance's conmon backstop follows from it.
+    pub timeout: Duration,
     /// The session's audit level.
     pub level: AuditLevel,
 }
@@ -138,6 +142,8 @@ impl Launcher {
             context: req.context,
             cpus: req.cpus,
             memory: req.memory,
+            host_memory: req.host_memory,
+            timeout: req.timeout,
         };
         let common = self.common_args(runtime, req.paths.data_root().join("profiles"));
         let built = inference_build(&common, &spec)?;

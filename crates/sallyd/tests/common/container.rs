@@ -10,12 +10,12 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sally_core::audit::{AuditError, NewEntry};
-use sally_core::manifest::{AuditLevel, ValidatedManifest};
+use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration, ValidatedManifest};
 use sallyd::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, HarnessRequest, ImageRef,
-    InferenceRequest, Installation, LaunchError, Launcher, LauncherParts, Podman, PodmanHost,
-    Running, ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions, UserIds, VerifiedModel,
-    WorkspaceRequest, resolve_podman,
+    InferenceRequest, InferenceSpec, Installation, LaunchError, Launcher, LauncherParts, ModelBind,
+    Podman, PodmanHost, Running, ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions,
+    UserIds, VerifiedModel, WorkspaceRequest, resolve_podman,
 };
 
 use sallyd::session::{Registry, RegistryParts};
@@ -34,6 +34,12 @@ const PREFIXES: [&str; 6] = [
     "sp-probe-h-",
     "sp-probe-infer-",
 ];
+/// What an instance of these tests gets, unless the test says otherwise, and the total memory of
+/// the host its launch is told of.
+pub const ENGINE_MEMORY: ByteSize = ByteSize::from_bytes(ByteSize::GIB);
+pub const HOST_MEMORY: ByteSize = ByteSize::from_bytes(16 * ByteSize::GIB);
+/// The `runtime.timeout` of an instance's session: the default one.
+const ENGINE_TIMEOUT: Duration = Duration::from_secs(7200);
 /// The red-team syscall probe inside the test image (`tests/redteam/probe/probe.c`).
 pub const PROBE: &str = "/usr/local/bin/sp-probe";
 
@@ -62,6 +68,23 @@ pub fn wrap_podman(at: &Path, real: &Path, body: impl FnOnce(&str, &str) -> Stri
     let bin = PathBuf::from(&at).join("podman");
     executable(&bin, body(&at, &real).as_bytes());
     bin
+}
+
+/// The spec of an instance `id` on the test image, serving `model`, with the limits above.
+#[allow(dead_code)] // Only the tests that build an inference argv themselves.
+pub fn engine_spec(id: &str, model: ModelBind) -> InferenceSpec {
+    InferenceSpec {
+        session: SessionId::parse(id).unwrap(),
+        model,
+        image: test_image(),
+        gpu: false,
+        gpu_layers: 0,
+        context: 512,
+        cpus: Cpus::from_millis(1000),
+        memory: ENGINE_MEMORY,
+        host_memory: HOST_MEMORY,
+        timeout: ENGINE_TIMEOUT,
+    }
 }
 
 /// Removes a test's directory when dropped.
@@ -962,6 +985,7 @@ impl Lx {
                 workspace: default_image,
                 ..Default::default()
             },
+            host_memory: HOST_MEMORY,
             oplog,
             approver: hub,
             // A supervisor panic shows as a missing stop in the test; nobody reads these.
@@ -1086,8 +1110,10 @@ impl Lx {
             gpu: false,
             gpu_layers: 0,
             context: 512,
-            cpus: sally_core::manifest::Cpus::from_millis(1000),
-            memory: None,
+            cpus: Cpus::from_millis(1000),
+            memory: ENGINE_MEMORY,
+            host_memory: HOST_MEMORY,
+            timeout: ENGINE_TIMEOUT,
             level: AuditLevel::default(),
         }
     }

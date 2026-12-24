@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sally_core::audit::{Actor, AuditError, NewEntry};
-use sally_core::manifest::{AuditLevel, Validated, ValidatedManifest};
+use sally_core::manifest::{AuditLevel, ByteSize, Validated, ValidatedManifest};
 use sally_proto::{ModelKind, SessionModel};
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -86,6 +86,8 @@ pub struct RegistryParts {
     /// The bundled images `images.lock` names. A manifest without `runtime.image` gets the
     /// workspace image; with none the launcher refuses it `no-default-image`.
     pub images: Bundled,
+    /// The host's total memory: an engine gets at most three quarters of it.
+    pub host_memory: ByteSize,
     /// The operational log.
     pub oplog: Oplog,
     /// Where every session's prompts go: the daemon's one [`Hub`](crate::approvals::hub::Hub).
@@ -473,6 +475,7 @@ impl Registry {
                 sid: sid.clone(),
                 paths: running.paths().clone(),
                 level,
+                timeout: v.runtime.timeout,
                 record: record.clone(),
                 ops: ops.clone(),
                 crash: crash.clone(),

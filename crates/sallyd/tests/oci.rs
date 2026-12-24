@@ -9,11 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sally_core::manifest::Cpus;
 use sallyd::sandbox::oci::intent::Built;
 use sallyd::sandbox::{
-    ImageRef, InferenceSpec, LaunchError, ScanLimits, SessionDirs, SessionId, harness_build,
-    inference_build, scan_mounts, workspace_build,
+    ImageRef, InferenceSpec, LaunchError, ScanLimits, SessionDirs, harness_build, inference_build,
+    scan_mounts, workspace_build,
 };
 
 mod common;
@@ -95,7 +94,7 @@ fn rt_sup_04_the_harness_config_passes_and_a_tampered_one_is_refused() {
     });
 }
 
-/// CPU inference: the real config passes (no hostname, no memory limit); `no_new_privs`
+/// CPU inference: the real config passes (no hostname); `no_new_privs`
 /// dropped is refused, and so is a GPU intent.
 #[test]
 fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
@@ -104,16 +103,8 @@ fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
         let (dir, _cleanup) = scratch("infer");
         let paths = x.paths("i-oci");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        let spec = InferenceSpec {
-            session: SessionId::parse(&format!("{}-i", x.scope)).unwrap(),
-            model: common::model::handed(&dir.join("data"), "oci").bind(),
-            image: test_image(),
-            gpu: false,
-            gpu_layers: 0,
-            context: 512,
-            cpus: Cpus::from_millis(1000),
-            memory: None,
-        };
+        let model = common::model::handed(&dir.join("data"), "oci");
+        let spec = engine_spec(&format!("{}-i", x.scope), model.bind());
         let built = inference_build(&x.common_args(&dirs), &spec).unwrap();
         let id = create_and_init(&x, built.argv.clone()).await;
         x.launcher.verify_config(&id, &built.intent).await.unwrap();
@@ -656,14 +647,8 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
         let paths = x.paths("md-i-c");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
         let spec = InferenceSpec {
-            session: SessionId::parse(&format!("{}-md-i-c", x.scope)).unwrap(),
-            model: x.model().bind(),
             image: image.clone(),
-            gpu: false,
-            gpu_layers: 0,
-            context: 512,
-            cpus: Cpus::from_millis(1000),
-            memory: None,
+            ..engine_spec(&format!("{}-md-i-c", x.scope), x.model().bind())
         };
         let built = inference_build(&x.common_args(&dirs), &spec).unwrap();
         let took = metadata_controls(&x, &built).await;

@@ -25,12 +25,11 @@
 //! still retrying or abandoned at its cap, the stop of a container nobody holds); shutdown
 //! waits for none of them. A container not confirmed gone, a session's or one the launcher is
 //! removing, or a panic, makes `sallyd` exit non-zero; so does a second
-//! signal during the shutdown, at once. A session's workspace or harness container that
+//! signal during the shutdown, at once. A session's container that
 //! `sallyd` cannot stop because it was killed outright is bounded by conmon's `--timeout`
 //! backstop (#92): it ends `runtime.timeout` + 300 s after its `podman init`;
 //! the next start's orphan sweep removes the workspace, harness and inference containers and
-//! probes still left. An inference container has no backstop yet (TODO(#134)); step 4 removes
-//! `sessions/` and `control.sock` in the runtime directory.
+//! probes still left; step 4 removes `sessions/` and `control.sock` in the runtime directory.
 
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -39,7 +38,7 @@ use std::sync::{Arc, Mutex};
 
 use sally_core::audit::{AuditError, AuditWriter, SystemClock};
 use sally_core::config::{Config, RUNTIME_PATH_FIELD, default_runtime_path};
-use sally_core::manifest::{AuditLevel, HostEnv, HostEnvError};
+use sally_core::manifest::{AuditLevel, ByteSize, HostEnv, HostEnvError};
 use sally_core::paths::{Paths, PathsError};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -494,6 +493,7 @@ async fn serve(
         // A manifest without `runtime.image` gets the lock's workspace image; with none it is
         // refused `no-default-image`.
         images: bundled,
+        host_memory: ByteSize::from_bytes(env.mem_bytes),
         oplog: log.clone(),
         approver: Arc::clone(&hub) as Arc<dyn Approver>,
         crash: crash.clone(),

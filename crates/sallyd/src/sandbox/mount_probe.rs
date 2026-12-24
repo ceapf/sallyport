@@ -3,7 +3,7 @@
 //! filesystem at or above a mount destination is followed while the runtime places them, and can
 //! make it create a directory inside an earlier mount's host folder. So before the real
 //! `podman create`, the launcher creates and inits a probe container of the same image, with the
-//! same checked argv minus every host-folder bind (and the GPU device flag), and walks every
+//! same checked argv minus every host-folder bind, and walks every
 //! destination of the launch inside the probe's root filesystem. A link at or above any of them
 //! refuses the launch; the probe is removed before the real container is created, and both must
 //! run the same image id.

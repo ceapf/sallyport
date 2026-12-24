@@ -176,9 +176,9 @@ policy (`Allowed`), an **allowlist**:
 - one spelling per option: `--flag value` for the options written that way below, `--flag=value`
   for the others, bare flags without a value; the other spelling is refused;
 - only the options below, each with its exact value or value shape (`--user` is the session's
-  ids, the seccomp profile is the role's file under the profiles directory, `--device` only
-  `nvidia.com/gpu=all` and only for inference, environment variables only the role's exact
-  name/value pairs plus `expose_env` placeholders); `--workdir /` (that value only, as two
+  ids, the seccomp profile is the role's file under the profiles directory, environment variables
+  only the role's exact name/value pairs plus `expose_env` placeholders); `--device` is refused in
+  every role, the GPU's too (#116); `--workdir /` (that value only, as two
   tokens), `--image-volume=ignore` and a bare `--no-healthcheck` are required, and every other
   health-check option is refused;
 - every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
@@ -260,20 +260,35 @@ for token with the one the builder writes for the role and network mode; the old
 ```
 In `run` mode the relay starts the image's harness command as its child, with no arguments,
 and exits with the child's status; a lost listener kills the child.
-**Inference** (GPU, one read-only model file):
+**Inference** (one read-only model file; no GPU before its design review, #116):
 ```
-  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> [--memory <m>b --memory-swap <m>b]
-  --init --env-host=false [--device nvidia.com/gpu=all]
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b
+  --init --env-host=false --timeout <runtime.timeout + 300>   # its session's (#92)
   -v <blobs>/sha256/<hex>:/models/model.gguf:ro,…
   --tmpfs /run/sallyport:rw,noexec,nosuid,nodev,size=65536   # llama-server creates infer.sock
   <inference image>@sha256:<digest>
   llama-server --host /run/sallyport/infer.sock -m /models/model.gguf
-               -ngl <n> -c <ctx> --jinja --no-webui -np 1 --log-disable
+               -ngl 0 -c <ctx> --jinja --no-webui -np 1 --log-disable
+               -t <threads> -tb <threads> --threads-http 4
+               --cache-ram 0 --ctx-checkpoints 0
+               --flash-attn on --batch-size 2048 --ubatch-size 512
 ```
-`-m` is always passed (without it llama-server boots as a multi-model router); `check_argv`
-accepts exactly this command with only the `-ngl`/`-c` numbers varying, so `--models-dir`,
-`--models-preset`, `--slot-save-path`, `--webui*`, `--path`, `--lora`, `-hf` and every other flag
-are refused (AMENDMENTS-01 §6.2). Each role has its own socket directory; no role can see
+`-m` is always passed (without it llama-server boots as a multi-model router). The policy names
+this launch's own memory, CPU and process limits, its context and the host's total memory:
+`check_argv` requires exactly those limits (`--memory` is never left out), refuses a memory limit
+above 75% of the host's total and a context of 0 (the engine reads it as the model's own), and
+compares the command token for token with the one for that context and CPU limit. So a layer on a
+GPU, `--models-dir`, `--models-preset`, `--slot-save-path`, `--webui*`, `--path`, `--lora`, `-hf`,
+a cache type and every other flag are refused (AMENDMENTS-01 §6.2).
+
+`--memory` is computed for exactly this command, so nothing that decides what the engine holds in
+memory is left to its default: one slot, no cache of earlier prompts (8 GiB by default), no
+context checkpoints (32 by default), flash attention on, and the engine's own default batch sizes
+written out. `<threads>` is `--cpus` rounded up, 1 to 48: by default the engine takes one thread
+per host CPU, for its work and again for HTTP, whatever `--cpus` says. It runs `-t` +
+`--threads-http` + 3 threads, which stays under the 64 of `--pids-limit`.
+
+Each role has its own socket directory; no role can see
 another's sockets. The inference role's is a tmpfs inside its container, not a host directory:
 `check_argv` requires exactly two `--tmpfs` there (`/tmp` and that one, with exactly those
 options), refuses that tmpfs in a workspace or harness argv, and refuses any `rw` bind in an
@@ -282,12 +297,13 @@ inference argv, even one the policy grants.
 `--timeout` (#92) is the bound on a session's container whose
 `sallyd` was killed outright: conmon kills the container `runtime.timeout` + 300 s after its own
 `podman init` (the clock starts at `init`, not `start`; PROBE_NOTES), frozen or not, and the
-`--rm` cleanup removes it, with no `sallyd`. The workspace and the harness each carry their
-session manifest's value; `check_argv` requires exactly that value, once, as two tokens, and
-refuses a policy without one or with one no longer than the grace (podman reads 0 as none). An
-inference container carries none yet: its launch is given no `runtime.timeout` (TODO(#134)).
+`--rm` cleanup removes it, with no `sallyd`. Every role's container carries its session
+manifest's value; `check_argv` requires exactly that value, once, as two tokens, and
+refuses a policy without one or with one no longer than the grace (podman reads 0 as none). Each
+clock is its own container's: an instance is initialised after its session's workspace, so it
+ends that much later.
 The value is not in the OCI config; the verifier (§3.5) compares podman's
-`.Config.Timeout` with it instead (0 for inference).
+`.Config.Timeout` with it instead.
 
 Podman configuration outside the argv (`containers.conf`, `mounts.conf`, OCI hooks,
 `CONTAINER_HOST`) is not covered by `check_argv`; hermetic podman (§3.5) controls it.
@@ -441,7 +457,7 @@ has removed it, below).
    session-stopped`), a failed launch drops it. Then **audit** `sandbox.launch` (SI-4: before
    anything is visible).
 6. The **mount-link probe** (RT-FS-02, `sandbox/mount_probe.rs`): a probe container of the same
-   image from the checked argv minus every `-v` bind and overlay and the GPU device flag
+   image from the checked argv minus every `-v` bind and overlay
    (its name recorded first), `create` and `init`, its pid and image id read, every mount
    destination of the launch walked inside its root filesystem with no link allowed, then
    removed and confirmed gone whatever the walk found. A link at or above a destination, or any
@@ -468,7 +484,7 @@ has removed it, below).
    own hard limit), cgroup limits with swap equal to memory, `cgroupsPath` in the systemd form only (doctor
    requires systemd), masked and read-only paths, annotations and hostname. Beside the config,
    podman's `.Config.Timeout` (read by the same `podman inspect`) must equal the argv's
-   `--timeout`, and 0 when it has none (#92), and its
+   `--timeout` (#92), and its
    `.Config.Healthcheck` (same inspect) must be exactly the disabled form `{"Test":["NONE"]}`
    that `--no-healthcheck` records, else the field named is `healthcheck`. On a difference the
    container is removed and `sandbox.config_mismatch` is audited
@@ -1385,8 +1401,7 @@ TODO(#28): the harness container (Task 13).
   then every session stops at once. A second signal meanwhile exits non-zero at once.
   A `sallyd` killed outright stops nothing; conmon's `--timeout` backstop (§3.3, #92) ends each
   session container `runtime.timeout` + 300 s after its `podman init`, and the next start's
-  orphan sweep removes the workspace, harness and inference containers and probes still left
-  (an inference container has no backstop yet, #134).
+  orphan sweep removes the workspace, harness and inference containers and probes still left.
   The start's stale-state step removes `sessions/` and `control.sock` in the runtime directory.
 - `start-failed`.
 - `relay-lost`: the workspace container ended on its own. Its entry is the relay, so whatever
@@ -1462,8 +1477,8 @@ further effect):
    running, which may get none (#96). A later round, begun after its container's own pause, does
    not delay the answer: it may still run when a shutdown is answered, and the exit cuts it. That
    exit is non-zero and names the session, and the next start's sweep removes what is left;
-   conmon's backstop also ends the workspace, but not the instance, which has none yet (#134). If
-   podman or the disk is stuck for both containers, only conmon's backstop ends the workspace.
+   conmon's backstop also ends each container. If
+   podman or the disk is stuck for both containers, only conmon's backstop ends them.
    The instance's side also ends an instance the supervisor was not handed (§3.5). Step 1 shut
    the door: a later launch for the session is refused `no-session`. A round, after the
    supervisor's own handle if it has one, waits at most 30 s for the work on the instance, which

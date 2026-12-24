@@ -55,6 +55,44 @@ fn the_image_build_places_and_checks_the_entry_the_launch_runs() {
     }
 }
 
+/// The engine computes with its CPU limit rounded up, at least 1 and at most 48 threads, and its
+/// threads (`-t`, the HTTP ones and 3 more) stay under its process limit whatever that is.
+#[test]
+fn the_engines_threads_follow_its_cpu_limit_and_stay_under_its_process_limit() {
+    for (millis, threads) in [
+        (0, 1),
+        (1, 1),
+        (1000, 1),
+        (1001, 2),
+        (4000, 4),
+        (47_001, 48),
+        (48_000, 48),
+        (48_001, 48),
+        (u32::MAX, 48),
+    ] {
+        assert_eq!(
+            engine_threads(Cpus::from_millis(millis)),
+            threads,
+            "{millis}"
+        );
+    }
+    let http: u32 = ENGINE_HTTP_THREADS.parse().unwrap();
+    assert_eq!((http, INFERENCE_PIDS), (4, 64));
+    let command = engine_command(512, Cpus::from_millis(2500));
+    for pair in [
+        ["-t", "3"],
+        ["-tb", "3"],
+        ["--threads-http", "4"],
+        ["-c", "512"],
+    ] {
+        assert!(
+            command.windows(2).any(|w| w == pair),
+            "{pair:?}: {command:?}"
+        );
+    }
+    assert!(ENGINE_THREADS_MAX + http + 3 < INFERENCE_PIDS);
+}
+
 /// The socket tmpfs's spelled-out value is the socket directory with exactly these options and
 /// [`SOCKETS_TMPFS_BYTES`] as its size, and nothing in it is `exec`.
 #[test]

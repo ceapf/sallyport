@@ -74,12 +74,11 @@ async fn written(x: &Lx, from: usize, event: &str, wanted: impl Fn(&Value) -> bo
     }
 }
 
-/// An instance request on `image`, under `memory`, for the session `tag` made live for it.
-fn request(x: &Lx, tag: &str, image: ImageRef, memory: Option<u64>) -> InferenceRequest {
+/// An instance request on `image`, for the session `tag` made live for it.
+fn request(x: &Lx, tag: &str, image: ImageRef) -> InferenceRequest {
     x.live_session(tag);
     let mut req = x.inference(x.model(), tag);
     req.image = image;
-    req.memory = memory.map(ByteSize::from_bytes);
     req
 }
 
@@ -120,11 +119,9 @@ fn a_memory_kill_in_a_running_engine_is_recorded_before_any_stop() {
     rt().block_on(async {
         let x = Lx::new();
         let image = engine_image(5, CHILD_BOMB);
-        let i = x
-            .launcher
-            .launch_inference(request(&x, "i-limit", image, Some(MEMORY)))
-            .await
-            .unwrap();
+        let mut req = request(&x, "i-limit", image);
+        req.memory = ByteSize::from_bytes(MEMORY);
+        let i = x.launcher.launch_inference(req).await.unwrap();
         let id = i.id().to_owned();
         let from = x.events.all().len();
         let limit = written(&x, from, "session.resource_limit", |a| {
@@ -152,11 +149,9 @@ fn an_engine_killed_at_its_memory_limit_ends_once_oom_or_killed() {
     rt().block_on(async {
         let x = Lx::new();
         let image = engine_image(5, MEMORY_BOMB);
-        let i = x
-            .launcher
-            .launch_inference(request(&x, "i-oom", image, Some(MEMORY)))
-            .await
-            .unwrap();
+        let mut req = request(&x, "i-oom", image);
+        req.memory = ByteSize::from_bytes(MEMORY);
+        let i = x.launcher.launch_inference(req).await.unwrap();
         let id = i.id().to_owned();
         let from = x.events.all().len();
         let unload = written(&x, from, UNLOAD_EVENT, |_| true).await;
@@ -187,7 +182,7 @@ fn an_engine_that_exits_by_itself_ends_once_exited_or_killed() {
         let image = engine_image(5, "exit 0");
         let i = x
             .launcher
-            .launch_inference(request(&x, "i-exit", image, None))
+            .launch_inference(request(&x, "i-exit", image))
             .await
             .unwrap();
         let from = x.events.all().len();

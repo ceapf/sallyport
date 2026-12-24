@@ -20,10 +20,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use sally_core::manifest::Cpus;
-use sallyd::sandbox::{
-    InferenceSpec, Running, SessionDirs, SessionId, harness_argv, inference_argv,
-};
+use sallyd::sandbox::{Running, SessionDirs, harness_argv, inference_argv};
 
 mod common;
 use common::container::*;
@@ -89,16 +86,7 @@ async fn start(x: &Lx, role: Role) -> Boxed {
         Role::Inference => {
             let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
             let model = common::model::handed(&x.f.root.join("data"), "roles");
-            let spec = InferenceSpec {
-                session: SessionId::parse(&format!("{}-{tag}", x.scope)).unwrap(),
-                model: model.bind(),
-                image: test_image(),
-                gpu: false,
-                gpu_layers: 0,
-                context: 512,
-                cpus: Cpus::from_millis(1000),
-                memory: None,
-            };
+            let spec = engine_spec(&format!("{}-{tag}", x.scope), model.bind());
             let argv = inference_argv(&x.common_args(&dirs), &spec).unwrap();
             (x.create_and_start(argv).await, None, None)
         }

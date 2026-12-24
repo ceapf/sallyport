@@ -55,6 +55,8 @@ label=disable
 8589934592b
 --init
 --env-host=false
+--timeout
+7500
 ghcr.io/sallyport/inference@sha256:0000000000000000000000000000000000000000000000000000000000000000
 llama-server
 --host
@@ -62,7 +64,7 @@ llama-server
 -m
 /models/model.gguf
 -ngl
-99
+0
 -c
 8192
 --jinja
@@ -70,3 +72,19 @@ llama-server
 -np
 1
 --log-disable
+-t
+4
+-tb
+4
+--threads-http
+4
+--cache-ram
+0
+--ctx-checkpoints
+0
+--flash-attn
+on
+--batch-size
+2048
+--ubatch-size
+512

@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use sally_core::manifest::{AuditLevel, ByteSize, Cpus};
+use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration as ManifestDuration};
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 
@@ -47,12 +47,12 @@ pub struct ModelStart {
     pub model: VerifiedModel,
     /// The inference image.
     pub image: ImageRef,
-    /// The engine's context, and the bound on a chat's token limit.
+    /// The engine's context, at least 1, and the bound on a chat's token limit.
     pub context: u32,
     /// The instance's `--cpus`.
     pub cpus: Cpus,
     /// The instance's `--memory`.
-    pub memory: Option<ByteSize>,
+    pub memory: ByteSize,
     /// The time limits and the reply's bound of the engine's backend.
     pub limits: Limits,
 }
@@ -62,6 +62,8 @@ pub(super) struct ModelSession {
     pub(super) sid: String,
     pub(super) paths: SessionPaths,
     pub(super) level: AuditLevel,
+    /// Its `runtime.timeout`: the instance's own backstop follows from it.
+    pub(super) timeout: ManifestDuration,
     /// The session's audit handle.
     pub(super) record: Recorder,
     /// Closed, then stopped, by the session's stop.
@@ -202,6 +204,8 @@ impl Registry {
                 context: m.context,
                 cpus: m.cpus,
                 memory: m.memory,
+                host_memory: self.p.host_memory,
+                timeout: s.timeout,
                 level: s.level,
             })
             .await

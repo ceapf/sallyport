@@ -10,11 +10,11 @@
 use std::path::PathBuf;
 
 use proptest::prelude::*;
-use sally_core::manifest::{ByteSize, Cpus, NetworkMode};
+use sally_core::manifest::{ByteSize, Cpus, Duration, NetworkMode};
 use sallyd::sandbox::{
-    Allowed, ArgvError, Grant, ImageRef, InferenceSpec, Installation, Role, SessionId, Source,
-    check_argv, harness_argv, harness_build, inference_argv, inference_build, workspace_argv,
-    workspace_build,
+    Allowed, ArgvError, EnginePolicy, Grant, ImageRef, InferenceSpec, Installation, Role,
+    SessionId, Source, check_argv, harness_argv, harness_build, inference_argv, inference_build,
+    workspace_argv, workspace_build,
 };
 
 mod common;
@@ -156,17 +156,13 @@ fn the_intent_records_exactly_what_the_argv_asks_for() {
     );
     assert_eq!(h.env.len(), 2);
     assert_eq!(h.timeout, Some(BACKSTOP));
-    let c = inference_build(&f.common, &inference(&f, false, None))
-        .unwrap()
-        .intent;
-    assert_eq!((c.hostname, c.memory, c.gpu), (None, None, false));
-    assert_eq!(c.timeout, None);
-    assert!(
-        inference_build(&f.common, &inference(&f, true, None))
-            .unwrap()
-            .intent
-            .gpu
+    let c = inference_build(&f.common, &inference(&f)).unwrap().intent;
+    assert_eq!(
+        (c.hostname, c.memory, c.gpu),
+        (None, Some(ENGINE_MEMORY), false)
     );
+    assert_eq!((c.pids, c.cpu_millis), (Some(64), Some(4000)));
+    assert_eq!(c.timeout, Some(BACKSTOP));
 }
 
 /// The CA variables are set exactly when the launcher writes the two CA files (`ca::wanted`),
@@ -207,43 +203,86 @@ fn snapshot_harness_default_and_custom_image() {
     assert!(a.contains(&format!("ghcr.io/x/h@sha256:{D2}")), "{a:?}");
 }
 
-fn inference(f: &Fx, gpu: bool, memory: Option<ByteSize>) -> InferenceSpec {
+/// The engine's memory limit in these tests, and the total memory of their host.
+const ENGINE_MEMORY: u64 = 8 << 30;
+const HOST_MEMORY: u64 = 16 << 30;
+
+fn inference(f: &Fx) -> InferenceSpec {
     let data = f.root.join("home/.local/share/sallyport");
     InferenceSpec {
         session: SessionId::parse("i-0001").unwrap(),
         model: common::model::handed(&data, "argv").bind(),
         image: image("inference", D0),
-        gpu,
-        gpu_layers: 99,
+        gpu: false,
+        gpu_layers: 0,
         context: 8192,
         cpus: Cpus::from_millis(4000),
-        memory,
+        memory: ByteSize::from_bytes(ENGINE_MEMORY),
+        host_memory: ByteSize::from_bytes(HOST_MEMORY),
+        timeout: Duration::parse("2h").unwrap(),
+    }
+}
+
+/// The policy [`inference`]'s launch checks its argv under, written out by hand; `wa` gives what
+/// is not the role's own.
+fn inference_policy(spec: &InferenceSpec, wa: &Allowed) -> Allowed {
+    Allowed {
+        role: Role::Inference,
+        sources: vec![Source {
+            path: spec.model.path().to_owned(),
+            guest: "/models/model.gguf".into(),
+            grant: Grant::Ro,
+        }],
+        scratch: None,
+        timeout: Some(BACKSTOP),
+        engine: Some(EnginePolicy {
+            memory: ENGINE_MEMORY,
+            host_memory: HOST_MEMORY,
+            pids: 64,
+            cpus: Cpus::from_millis(4000),
+            context: 8192,
+        }),
+        ..wa.clone()
     }
 }
 
 #[test]
-fn snapshot_inference_gpu_and_cpu() {
+fn snapshot_inference_cpu() {
     let f = Fx::new();
-    let a = inference_argv(
-        &f.common,
-        &inference(&f, true, Some(ByteSize::from_bytes(8 << 30))),
-    )
-    .unwrap();
-    insta::assert_snapshot!("inference-gpu", f.redact(&a));
-    let a = inference_argv(&f.common, &inference(&f, false, None)).unwrap();
+    let a = inference_argv(&f.common, &inference(&f)).unwrap();
     insta::assert_snapshot!("inference-cpu", f.redact(&a));
     assert!(!a.iter().any(|x| x.starts_with("--device")), "{a:?}");
 }
 
+/// No GPU before its design review: the builder refuses the device, and a model layer on one.
+/// Control: the same spec without either builds.
+#[test]
+fn the_inference_builder_refuses_a_gpu_and_any_layer_on_one() {
+    let f = Fx::new();
+    inference_argv(&f.common, &inference(&f)).unwrap();
+    for (gpu, gpu_layers) in [(true, 0), (false, 1), (false, 99), (true, 99)] {
+        let spec = InferenceSpec {
+            gpu,
+            gpu_layers,
+            ..inference(&f)
+        };
+        let r = inference_argv(&f.common, &spec);
+        assert!(
+            matches!(&r, Err(ArgvError::Forbidden(m)) if m.contains("no GPU")),
+            "gpu {gpu}, layers {gpu_layers}: {r:?}"
+        );
+    }
+}
+
 // ---- the mount-link probe's argv (RT-FS-02) -------------------------------------------------
 
-/// `real` with every `-v` and `--device` pair left out and `--name`'s value replaced by `probe`.
+/// `real` with every `-v` pair left out and `--name`'s value replaced by `probe`.
 fn without_binds(real: &[String], probe: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut it = real.iter();
     while let Some(t) = it.next() {
         match t.as_str() {
-            "-v" | "--device" => {
+            "-v" => {
                 it.next();
             }
             "--name" => {
@@ -293,23 +332,16 @@ fn snapshot_probe_harness_has_no_bind() {
 }
 
 #[test]
-fn snapshot_probe_inference_has_no_bind_and_no_gpu_device() {
+fn snapshot_probe_inference_has_no_bind() {
     let f = Fx::new();
-    let spec = inference(&f, true, Some(ByteSize::from_bytes(8 << 30)));
-    let b = inference_build(&f.common, &spec).unwrap();
+    let b = inference_build(&f.common, &inference(&f)).unwrap();
     assert_eq!(b.probe.name, "sp-probe-infer-i-0001");
     assert_eq!(b.probe.argv, without_binds(&b.argv, &b.probe.name));
-    assert!(b.argv.iter().any(|x| x == "--device"), "{:?}", b.argv);
-    assert!(
-        !b.probe.argv.iter().any(|x| x == "--device"),
-        "{:?}",
-        b.probe.argv
-    );
-    insta::assert_snapshot!("probe-inference-gpu", f.redact(&b.probe.argv));
+    insta::assert_snapshot!("probe-inference-cpu", f.redact(&b.probe.argv));
 }
 
 /// The probe argv passes the check only under its own policy, and that policy refuses a bind,
-/// an overlay source, a GPU device or the real container's name.
+/// an overlay source or the real container's name.
 #[test]
 fn the_probe_policy_takes_the_probe_argv_and_nothing_with_a_mount() {
     let f = Fx::new();
@@ -353,22 +385,17 @@ fn the_probe_policy_takes_the_probe_argv_and_nothing_with_a_mount() {
 #[test]
 fn an_inference_probe_policy_refuses_the_gpu_device() {
     let f = Fx::new();
-    let spec = inference(&f, true, None);
+    let spec = inference(&f);
     let b = inference_build(&f.common, &spec).unwrap();
-    let ia = Allowed {
-        role: Role::Inference,
-        sources: Vec::new(),
-        scratch: None,
-        timeout: None,
-        ..allowed(&f, Role::Inference, Grant::Ro)
-    }
-    .probe();
+    let ia = inference_policy(&spec, &allowed(&f, Role::Inference, Grant::Ro)).probe();
     check_argv(&b.probe.argv, &ia).unwrap();
     let with_device = with(&b.probe.argv, &["--device", "nvidia.com/gpu=all"]);
-    assert_forbidden(&with_device, &ia, "a GPU device in an inference probe");
-    let not_probe = Allowed { probe: false, ..ia };
-    check_argv(&with_device, &not_probe)
-        .expect_err("the name is the probe's, so the real policy refuses it");
+    assert_forbidden_by(
+        &with_device,
+        &ia,
+        "a GPU device in an inference probe",
+        NO_DEVICE,
+    );
 }
 
 // ---- invariants of every argv ---------------------------------------------------------------
@@ -386,7 +413,7 @@ fn every_argv(f: &Fx) -> Vec<Vec<String>> {
     vec![
         workspace_argv(&f.common, &f.paths, &v, &f.scan(&v), Some(&ws_image())).unwrap(),
         harness_argv(&f.common, &f.paths, &v, &image("harness", D0)).unwrap(),
-        inference_argv(&f.common, &inference(f, true, None)).unwrap(),
+        inference_argv(&f.common, &inference(f)).unwrap(),
     ]
 }
 
@@ -764,9 +791,11 @@ fn roles_never_share_a_socket_directory() {
     // The harness gets no mounts besides its sockets, and no proxy.
     assert_eq!(all[1].iter().filter(|x| *x == "-v").count(), 1);
     assert!(!all[1].iter().any(|x| x.contains("PROXY")), "{:?}", all[1]);
-    // Only inference gets the GPU.
-    assert!(!all[0].iter().any(|x| x.contains("nvidia")));
-    assert!(!all[1].iter().any(|x| x.contains("nvidia")));
+    // No role gets a device, the GPU included.
+    for a in &all {
+        assert!(!a.iter().any(|x| x.contains("nvidia")), "{a:?}");
+        assert!(!a.iter().any(|x| x.starts_with("--device")), "{a:?}");
+    }
 }
 
 #[test]
@@ -910,7 +939,7 @@ fn identifiers_and_images_are_validated() {
 #[test]
 fn inference_refuses_a_model_path_that_would_break_the_mount_syntax() {
     let f = Fx::new();
-    let mut spec = inference(&f, false, None);
+    let mut spec = inference(&f);
     spec.model = common::model::handed(&f.root.join("da:ta"), "colon").bind();
     assert!(matches!(
         inference_argv(&f.common, &spec),
@@ -951,6 +980,7 @@ fn allowed(f: &Fx, role: Role, project: Grant) -> Allowed {
         installation: f.common.installation.clone(),
         // The default runtime.timeout (2 h) plus the backstop grace (#92).
         timeout: Some(BACKSTOP),
+        engine: None,
         probe: false,
     }
 }
@@ -1050,6 +1080,7 @@ fn checker_refuses_every_forbidden_flag() {
 
 /// The row's tokens, each as it would be spliced in after `create`.
 const SUP01_TOKENS: &[&[&str]] = &[
+    &["--device", "nvidia.com/gpu=all"],
     &["--privileged"],
     &["--cap-add=SYS_ADMIN"],
     &["--cap-add", "NET_RAW"],
@@ -1073,17 +1104,16 @@ fn carries_a_sup01_token(a: &[String]) -> bool {
         let next = a.get(i + 1).map_or("", String::as_str);
         let (flag, value) = t.split_once('=').unwrap_or((t.as_str(), next));
         match flag {
-            "--privileged" | "--cap-add" => true,
+            "--privileged" | "--cap-add" | "--device" => true,
             "--network" | "--net" => bad_network(value),
             "--userns" => value == "host",
-            "--device" => !value.starts_with("nvidia.com/gpu="),
             _ => t.contains("seccomp=unconfined"),
         }
     })
 }
 
 /// Each role's product builder output with the policy its launch checks it under: a workspace
-/// with an `ro` mount, the harness, and inference with and without the GPU.
+/// with an `ro` mount, the harness, and inference.
 fn sup01_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
     let (ws, wa) = base(f);
     let h = harness_argv(&f.common, &f.paths, &f.load(""), &image("harness", D0)).unwrap();
@@ -1097,42 +1127,168 @@ fn sup01_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
         scratch: None,
         ..wa.clone()
     };
-    let mut out = vec![(ws, wa.clone()), (h, ha)];
-    for gpu in [true, false] {
-        out.push(sup01_inference(f, gpu, &wa));
-    }
-    out
+    let i = inference_and_policy(f, &wa);
+    vec![(ws, wa), (h, ha), i]
 }
 
-/// The inference argv (with or without the GPU) and the policy its launch checks it under.
-fn sup01_inference(f: &Fx, gpu: bool, wa: &Allowed) -> (Vec<String>, Allowed) {
-    let spec = inference(f, gpu, None);
-    let i = inference_argv(&f.common, &spec).unwrap();
-    let ia = Allowed {
-        role: Role::Inference,
-        sources: vec![Source {
-            path: spec.model.path().to_owned(),
-            guest: "/models/model.gguf".into(),
-            grant: Grant::Ro,
-        }],
-        scratch: None,
-        timeout: None,
-        ..wa.clone()
-    };
-    (i, ia)
+/// The inference argv and the policy its launch checks it under.
+fn inference_and_policy(f: &Fx, wa: &Allowed) -> (Vec<String>, Allowed) {
+    let spec = inference(f);
+    let a = inference_argv(&f.common, &spec).unwrap();
+    (a, inference_policy(&spec, wa))
 }
+
+/// Why [`check_argv`] refuses `--device`, whatever its value and in every role.
+const NO_DEVICE: &str = "podman option --device is not allowed here";
 
 /// The inference role's socket directory is a tmpfs inside the container, with exactly these
 /// options; the role binds nothing read-write.
 const SOCKET_TMPFS: &str = "/run/sallyport:rw,noexec,nosuid,nodev,size=65536";
 
-/// The CPU and GPU inference argvs and their policies.
-fn inference_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
-    let (_, wa) = base(f);
-    [true, false]
-        .into_iter()
-        .map(|gpu| sup01_inference(f, gpu, &wa))
-        .collect()
+/// The inference argv of these tests with its policy.
+fn inference_base(f: &Fx) -> (Vec<String>, Allowed) {
+    inference_and_policy(f, &allowed(f, Role::Inference, Grant::Ro))
+}
+
+/// An inference container's memory, CPU and process limits are this launch's own, by exact
+/// value, and none may be left out. Control: the builder's argv passes.
+#[test]
+fn an_inference_argv_carries_exactly_its_launchs_limits() {
+    let f = Fx::new();
+    let (a, ia) = inference_base(&f);
+    check_argv(&a, &ia).unwrap();
+    let memory = |b: u64| {
+        let v = format!("{b}b");
+        let a = replacing(&a, "--memory", &["--memory", &v]);
+        replacing(&a, "--memory-swap", &["--memory-swap", &v])
+    };
+    let must = |flag: &str, v: &str| format!("{flag} must be {v}");
+    let own_memory = must("--memory", &format!("{ENGINE_MEMORY}b"));
+    for other in [1, ENGINE_MEMORY - 1, ENGINE_MEMORY + 1, HOST_MEMORY] {
+        let what = format!("memory {other}");
+        assert_forbidden_by(&memory(other), &ia, &what, &own_memory);
+    }
+    for (flag, own, others) in [
+        ("--pids-limit", "64", ["63", "65", "0", "-1", "064"]),
+        ("--cpus", "4", ["3", "4.001", "5", "4.0", "0"]),
+    ] {
+        for other in others {
+            let swapped = replacing(&a, flag, &[flag, other]);
+            let what = format!("{flag} {other}");
+            assert_forbidden_by(&swapped, &ia, &what, &must(flag, own));
+        }
+    }
+    for flag in ["--memory", "--memory-swap", "--pids-limit", "--cpus"] {
+        let what = format!("without {flag}");
+        assert_forbidden(&replacing(&a, flag, &[]), &ia, &what);
+    }
+}
+
+/// The policy itself: an engine gets at most three quarters of the host's total memory and a
+/// context of at least 1, whatever the argv says; an inference policy names its engine's limits,
+/// and no other role's does. Control: exactly three quarters passes.
+#[test]
+fn an_engine_policy_out_of_its_bounds_is_refused() {
+    let f = Fx::new();
+    let share = HOST_MEMORY / 4 * 3;
+    let sized = |bytes: u64| {
+        let spec = InferenceSpec {
+            memory: ByteSize::from_bytes(bytes),
+            ..inference(&f)
+        };
+        inference_argv(&f.common, &spec)
+    };
+    sized(share).unwrap();
+    let r = sized(share + 1);
+    assert!(
+        matches!(&r, Err(ArgvError::Forbidden(m)) if m.contains("more than 75% of the host's")),
+        "{r:?}"
+    );
+    let r = inference_argv(
+        &f.common,
+        &InferenceSpec {
+            context: 0,
+            ..inference(&f)
+        },
+    );
+    assert!(
+        matches!(&r, Err(ArgvError::Forbidden(m)) if m.contains("context must be at least 1")),
+        "{r:?}"
+    );
+
+    let (a, ia) = inference_base(&f);
+    let engine = ia.engine.clone().unwrap();
+    let none = Allowed {
+        engine: None,
+        ..ia.clone()
+    };
+    assert_forbidden_by(
+        &a,
+        &none,
+        "an inference policy without limits",
+        "an inference policy must name its engine's limits",
+    );
+    for (a, mut policy) in sup01_argvs(&f) {
+        if policy.role != Role::Inference {
+            policy.engine = Some(engine.clone());
+            let what = format!("{:?} with an engine's limits", policy.role);
+            let why = "only an inference policy names an engine's limits";
+            assert_forbidden_by(&a, &policy, &what, why);
+        }
+    }
+}
+
+/// The engine's command is the fixed one for its launch's context and CPU limit, token for
+/// token: each token changed or left out, and any added, is refused. So `-ngl` above 0, another
+/// `-c` (0 included), other thread counts, the prompt cache, the context checkpoints, other
+/// batch sizes or a cache type never pass. Control: the builder's argv passes.
+#[test]
+fn an_engine_command_one_token_away_is_refused() {
+    let f = Fx::new();
+    let (a, ia) = inference_base(&f);
+    check_argv(&a, &ia).unwrap();
+    let at = a.iter().position(|x| x == "llama-server").unwrap();
+    let refused = |b: &[String], what: &str| {
+        let r = check_argv(b, &ia);
+        assert!(
+            matches!(&r, Err(ArgvError::Forbidden(m)) if m.starts_with("the Inference command must be")),
+            "{what}: {r:?}"
+        );
+    };
+    for i in at..a.len() {
+        let mut left_out = a.clone();
+        let gone = left_out.remove(i);
+        refused(&left_out, &format!("without {gone}"));
+        for other in ["0", "1", "99", "8193", "x"] {
+            if a[i] != other {
+                let mut changed = a.clone();
+                changed[i] = other.to_owned();
+                refused(&changed, &format!("{} -> {other}", a[i]));
+            }
+        }
+    }
+    for extra in [
+        vec!["--cache-type-k", "q8_0"],
+        vec!["-ngl", "99"],
+        vec!["--path", "/"],
+        vec!["--lora", "/x"],
+        vec!["--slot-save-path", "/tmp"],
+    ] {
+        let mut more = a.clone();
+        more.extend(extra.iter().map(|s| (*s).to_owned()));
+        refused(&more, &format!("{extra:?}"));
+    }
+    // The policy's own values: the same argv under another context or CPU limit.
+    let engine = ia.engine.clone().unwrap();
+    let context = EnginePolicy {
+        context: 4096,
+        ..engine
+    };
+    let policy = Allowed {
+        engine: Some(context),
+        ..ia.clone()
+    };
+    assert_forbidden(&a, &policy, "another context's command");
 }
 
 /// An inference argv carries exactly two tmpfs, `/tmp` as before and the socket directory's
@@ -1142,34 +1298,32 @@ fn inference_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
 #[test]
 fn an_inference_argv_has_exactly_the_socket_tmpfs() {
     let f = Fx::new();
-    for (a, policy) in inference_argvs(&f) {
-        check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {e}: {a:?}"));
-        let tmpfs: Vec<&str> = a
-            .windows(2)
-            .filter(|w| w[0] == "--tmpfs")
-            .map(|w| w[1].as_str())
-            .collect();
-        assert_eq!(tmpfs.len(), 2, "{a:?}");
-        assert!(tmpfs.contains(&SOCKET_TMPFS), "{a:?}");
-        assert!(
-            !a.windows(2).any(
-                |w| w[0] == "-v" && w[1].split(':').nth(2).is_some_and(|o| o.starts_with("rw"))
-            ),
-            "a read-write bind: {a:?}"
-        );
-        let without = without_pair(&a, "--tmpfs", SOCKET_TMPFS);
-        assert_forbidden(&without, &policy, "(1) no socket tmpfs");
-        for other in [
-            "/run/sallyport:rw,exec,nosuid,nodev,size=65536",
-            "/run/sallyport:rw,noexec,nosuid,nodev",
-            "/run/sallyport:rw,noexec,nosuid,nodev,size=65537",
-            "/run/sallyport:rw,noexec,nosuid,nodev,size=1",
-            "/run/other:rw,noexec,nosuid,nodev,size=65536",
-            "/run/sallyport/x:rw,noexec,nosuid,nodev,size=65536",
-        ] {
-            let swapped = with(&without, &["--tmpfs", other]);
-            assert_forbidden(&swapped, &policy, &format!("(2) {other}"));
-        }
+    let (a, policy) = inference_base(&f);
+    check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {e}: {a:?}"));
+    let tmpfs: Vec<&str> = a
+        .windows(2)
+        .filter(|w| w[0] == "--tmpfs")
+        .map(|w| w[1].as_str())
+        .collect();
+    assert_eq!(tmpfs.len(), 2, "{a:?}");
+    assert!(tmpfs.contains(&SOCKET_TMPFS), "{a:?}");
+    assert!(
+        !a.windows(2)
+            .any(|w| w[0] == "-v" && w[1].split(':').nth(2).is_some_and(|o| o.starts_with("rw"))),
+        "a read-write bind: {a:?}"
+    );
+    let without = without_pair(&a, "--tmpfs", SOCKET_TMPFS);
+    assert_forbidden(&without, &policy, "(1) no socket tmpfs");
+    for other in [
+        "/run/sallyport:rw,exec,nosuid,nodev,size=65536",
+        "/run/sallyport:rw,noexec,nosuid,nodev",
+        "/run/sallyport:rw,noexec,nosuid,nodev,size=65537",
+        "/run/sallyport:rw,noexec,nosuid,nodev,size=1",
+        "/run/other:rw,noexec,nosuid,nodev,size=65536",
+        "/run/sallyport/x:rw,noexec,nosuid,nodev,size=65536",
+    ] {
+        let swapped = with(&without, &["--tmpfs", other]);
+        assert_forbidden(&swapped, &policy, &format!("(2) {other}"));
     }
 }
 
@@ -1209,36 +1363,35 @@ fn rt_fs_26_an_inference_rw_bind_and_the_socket_tmpfs_elsewhere_are_refused() {
     let f = Fx::new();
     let dir = f.root.join("rw-dir");
     std::fs::create_dir_all(&dir).unwrap();
-    for (a, policy) in inference_argvs(&f) {
-        check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {e}: {a:?}"));
-        // Even a policy that grants the directory read-write: the role binds nothing so.
-        let mut granting = policy.clone();
-        granting.sources.push(Source {
-            path: dir.clone(),
-            guest: "/run/x".into(),
-            grant: Grant::Rw,
-        });
-        let ro = format!("{}:/run/x:ro,nosuid,nodev,bind", dir.display());
-        check_argv(&with(&a, &["-v", &ro]), &granting)
-            .unwrap_or_else(|e| panic!("control: the granted source read-only: {e}"));
-        let rw = format!("{}:/run/x:rw,nosuid,nodev,bind", dir.display());
-        assert_forbidden(&with(&a, &["-v", &rw]), &granting, "(3) a rw bind");
-        // The /tmp tmpfs twice is refused by its target.
-        let tmp = a
-            .windows(2)
-            .find(|w| w[0] == "--tmpfs" && w[1].starts_with("/tmp:"))
-            .map(|w| w[1].clone())
-            .unwrap();
-        assert_forbidden_by(
-            &with(
-                &without_pair(&a, "--tmpfs", SOCKET_TMPFS),
-                &["--tmpfs", &tmp],
-            ),
-            &policy,
-            "/tmp twice",
-            "--tmpfs /tmp appears twice",
-        );
-    }
+    let (a, policy) = inference_base(&f);
+    check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {e}: {a:?}"));
+    // Even a policy that grants the directory read-write: the role binds nothing so.
+    let mut granting = policy.clone();
+    granting.sources.push(Source {
+        path: dir.clone(),
+        guest: "/run/x".into(),
+        grant: Grant::Rw,
+    });
+    let ro = format!("{}:/run/x:ro,nosuid,nodev,bind", dir.display());
+    check_argv(&with(&a, &["-v", &ro]), &granting)
+        .unwrap_or_else(|e| panic!("control: the granted source read-only: {e}"));
+    let rw = format!("{}:/run/x:rw,nosuid,nodev,bind", dir.display());
+    assert_forbidden(&with(&a, &["-v", &rw]), &granting, "(3) a rw bind");
+    // The /tmp tmpfs twice is refused by its target.
+    let tmp = a
+        .windows(2)
+        .find(|w| w[0] == "--tmpfs" && w[1].starts_with("/tmp:"))
+        .map(|w| w[1].clone())
+        .unwrap();
+    assert_forbidden_by(
+        &with(
+            &without_pair(&a, "--tmpfs", SOCKET_TMPFS),
+            &["--tmpfs", &tmp],
+        ),
+        &policy,
+        "/tmp twice",
+        "--tmpfs /tmp appears twice",
+    );
     // (4) By the role rule's own reason, spliced in beside `/tmp` and in place of it (where
     // the count alone would pass it).
     let not_here = format!("--tmpfs {SOCKET_TMPFS} is not allowed here");
@@ -1326,8 +1479,8 @@ fn a_bind_and_a_tmpfs_never_share_a_path() {
 /// mount mode too, and `check_argv` refuses each token spliced into each role's argv. It also
 /// refuses, by the value rule's own reason (the two-token `--network bridge` by the form
 /// rule's), the builder's `--network`, `--userns` and seccomp values replaced in place (so the
-/// once-only rule cannot be what refuses them) and a `--device /dev/kvm` spliced into the CPU
-/// inference argv, which carries none; and the image by tag in place of its digest. Controls,
+/// once-only rule cannot be what refuses them) and a `--device`, `/dev/kvm` or the GPU, spliced
+/// into each argv, which carries none; and the image by tag in place of its digest. Controls,
 /// in-test: each argv passes `check_argv` under
 /// its role's policy before the splice, and the same scan finds each token once it is spliced
 /// in.
@@ -1337,9 +1490,10 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
     for a in every_argv(&f) {
         assert!(!carries_a_sup01_token(&a), "{a:?}");
     }
-    let mut cpu_inference = 0;
+    let mut roles = Vec::new();
     for (a, policy) in sup01_argvs(&f) {
         let role = policy.role;
+        roles.push(role);
         check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {role:?}: {e}: {a:?}"));
         assert!(!carries_a_sup01_token(&a), "{role:?}: {a:?}");
         for extra in SUP01_TOKENS {
@@ -1350,15 +1504,14 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
             );
             assert_forbidden(&spliced, &policy, &format!("{role:?} {extra:?}"));
         }
-        // The CPU inference argv carries no `--device` of its own, so only the device value
-        // rule can refuse one spliced in, never the once-only rule.
-        if role == Role::Inference && !a.iter().any(|t| t == "--device") {
-            cpu_inference += 1;
+        // No builder's argv carries a `--device`, so only the option list can refuse one spliced
+        // in, never the once-only rule: a device node, and the GPU.
+        for device in ["/dev/kvm", "nvidia.com/gpu=all"] {
             assert_forbidden_by(
-                &with(&a, &["--device", "/dev/kvm"]),
+                &with(&a, &["--device", device]),
                 &policy,
-                "CPU inference --device /dev/kvm",
-                "--device must be nvidia.com/gpu=all",
+                &format!("{role:?} --device {device}"),
+                NO_DEVICE,
             );
         }
         // The builder's own value replaced, not joined by a second flag: only the value rule
@@ -1421,13 +1574,13 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
         );
     }
     assert_eq!(
-        cpu_inference, 1,
-        "control: one CPU inference argv was checked"
+        roles,
+        [Role::Workspace, Role::Harness, Role::Inference],
+        "control: every role's argv was checked"
     );
 }
 
-/// No swap in any role: `--memory-swap` must equal `--memory`, and appears exactly when it
-/// does (an inference session without a memory limit carries neither).
+/// No swap in any role: `--memory-swap` must equal `--memory`, and neither may be left out.
 #[test]
 fn checker_requires_swap_equal_to_memory() {
     let f = Fx::new();
@@ -1468,33 +1621,32 @@ fn checker_requires_swap_equal_to_memory() {
         &allowed,
         "the = spelling",
     );
-    let spec = inference(&f, false, Some(ByteSize::from_bytes(2 << 30)));
-    let inf = inference_argv(&f.common, &spec).unwrap();
+    let neither = replacing(&replacing(&a, "--memory-swap", &[]), "--memory", &[]);
+    assert_forbidden_by(
+        &neither,
+        &allowed,
+        "neither",
+        "--memory must appear exactly once",
+    );
+    let (inf, ia) = inference_and_policy(&f, &allowed);
+    check_argv(&inf, &ia).unwrap();
     assert!(
         inf.windows(2)
-            .any(|w| w == ["--memory-swap", "2147483648b"]),
+            .any(|w| w == ["--memory-swap", "8589934592b"]),
         "{inf:?}"
     );
-    let spec = inference(&f, false, None);
-    let inf = inference_argv(&f.common, &spec).unwrap();
-    assert!(!inf.iter().any(|x| x.starts_with("--memory")), "{inf:?}");
-    let ia = Allowed {
-        role: Role::Inference,
-        sources: vec![Source {
-            path: spec.model.path().to_owned(),
-            guest: "/models/model.gguf".into(),
-            grant: Grant::Ro,
-        }],
-        scratch: None,
-        timeout: None,
-        ..allowed.clone()
-    };
-    // The control: the same argv without the swap flag is accepted.
-    check_argv(&inf, &ia).unwrap();
-    assert_forbidden(
-        &with(&inf, &["--memory-swap", "1b"]),
+    for swap in ["-1", "1b", "8589934593b", "17179869184b"] {
+        assert_forbidden(
+            &replacing(&inf, "--memory-swap", &["--memory-swap", swap]),
+            &ia,
+            &format!("inference swap {swap}"),
+        );
+    }
+    assert_forbidden_by(
+        &replacing(&replacing(&inf, "--memory-swap", &[]), "--memory", &[]),
         &ia,
-        "swap without memory",
+        "inference with neither",
+        "--memory must appear exactly once",
     );
     // Inference carries no hostname at all, not even the other roles' fixed one.
     assert_forbidden(
@@ -1980,9 +2132,9 @@ fn checker_requires_every_hardening_option_exactly_once() {
     }
 }
 
-/// RT-AG-16 (#92): the workspace and the harness carry exactly one
-/// `--timeout`, their manifest's `runtime.timeout` + 300 s in canonical digits, as two tokens;
-/// inference carries none; and an `Allowed` that does not fit its role is refused.
+/// RT-AG-16 (#92): every role's container carries exactly one `--timeout`, its session's
+/// `runtime.timeout` + 300 s in canonical digits, as two tokens; and an `Allowed` without a
+/// bound past the grace is refused.
 #[test]
 fn checker_holds_the_backstop_to_the_manifest_timeout() {
     let f = Fx::new();
@@ -2052,30 +2204,43 @@ fn checker_holds_the_backstop_to_the_manifest_timeout() {
     };
     assert_forbidden(&h, &ha_none, "harness with no timeout");
 
-    // Inference: never, and its policy may not name one.
-    let spec = inference(&f, false, None);
-    let inf = inference_argv(&f.common, &spec).unwrap();
-    assert!(!inf.iter().any(|x| x.starts_with("--timeout")), "{inf:?}");
-    let ia = Allowed {
-        role: Role::Inference,
-        sources: vec![Source {
-            path: spec.model.path().to_owned(),
-            guest: "/models/model.gguf".into(),
-            grant: Grant::Ro,
-        }],
-        scratch: None,
-        timeout: None,
-        ..allowed.clone()
-    };
+    // Inference: the same rule, for its session's timeout.
+    let (inf, ia) = inference_and_policy(&f, &allowed);
     check_argv(&inf, &ia).unwrap();
-    let with_t = with(&inf, &["--timeout", "7500"]);
-    assert_forbidden(&with_t, &ia, "inference --timeout");
-    let ia_some = Allowed {
-        timeout: Some(BACKSTOP),
+    assert!(
+        inf.windows(2).any(|w| w == ["--timeout", "7500"]),
+        "{inf:?}"
+    );
+    assert_forbidden_by(
+        &replacing(&inf, "--timeout", &[]),
+        &ia,
+        "inference missing",
+        "--timeout must appear exactly once",
+    );
+    for v in ["7499", "7501", "0"] {
+        let wrong = replacing(&inf, "--timeout", &["--timeout", v]);
+        let what = format!("inference value {v}");
+        assert_forbidden_by(&wrong, &ia, &what, "--timeout must be 7500");
+    }
+    let ia_none = Allowed {
+        timeout: None,
         ..ia.clone()
     };
-    assert_forbidden(&inf, &ia_some, "inference policy with a timeout");
-    assert_forbidden(&with_t, &ia_some, "inference with both");
+    assert_forbidden_by(
+        &inf,
+        &ia_none,
+        "inference with no timeout",
+        "a policy must name its --timeout",
+    );
+    let short = InferenceSpec {
+        timeout: Duration::parse("1m").unwrap(),
+        ..inference(&f)
+    };
+    let short = inference_argv(&f.common, &short).unwrap();
+    assert!(
+        short.windows(2).any(|w| w == ["--timeout", "360"]),
+        "{short:?}"
+    );
 }
 
 /// The workspace's and the harness's command after the image is the relay's, equal token for
@@ -2261,20 +2426,8 @@ fn checker_requires_each_roles_fixed_command_and_a_pinned_image() {
     ] {
         assert_forbidden(&with_tail(&tail), &allowed, &format!("{tail:?}"));
     }
-    // Inference: exactly the llama-server command, numbers aside.
-    let spec = inference(&f, true, None);
-    let inf = inference_argv(&f.common, &spec).unwrap();
-    let ia = Allowed {
-        role: Role::Inference,
-        sources: vec![Source {
-            path: spec.model.path().to_owned(),
-            guest: "/models/model.gguf".into(),
-            grant: Grant::Ro,
-        }],
-        scratch: None,
-        timeout: None,
-        ..allowed.clone()
-    };
+    // Inference: its own command is `an_engine_command_one_token_away_is_refused`'s.
+    let (inf, ia) = inference_and_policy(&f, &allowed);
     check_argv(&inf, &ia).unwrap();
     let cmd_at = inf.iter().position(|x| x == "llama-server").unwrap();
     // The checker decides by role first: the inference command, accepted just above for
@@ -2286,45 +2439,9 @@ fn checker_requires_each_roles_fixed_command_and_a_pinned_image() {
         &allowed,
         "the inference command for the workspace",
     );
-    let mutated: Vec<Vec<String>> = vec![
-        [inf.clone(), vec!["--path".into(), "/".into()]].concat(),
-        [inf.clone(), vec!["--lora".into(), "/x".into()]].concat(),
-        inf.iter().filter(|x| *x != "--no-webui").cloned().collect(),
-        // `-m` pointing elsewhere (the bind destination stays /models/model.gguf).
-        inf.iter()
-            .enumerate()
-            .map(|(k, x)| {
-                if k > cmd_at && x == "/models/model.gguf" {
-                    "/models/other.gguf".into()
-                } else {
-                    x.clone()
-                }
-            })
-            .collect(),
-        inf.iter()
-            .map(|x| if x == "99" { "-1".into() } else { x.clone() })
-            .collect(),
-    ];
-    for m in &mutated {
-        assert_forbidden(m, &ia, &format!("{:?}", &m[cmd_at..]));
-    }
-    // Optional options are still single: a second GPU device or memory limit is refused.
-    assert_forbidden(
-        &with(&inf, &["--device", "nvidia.com/gpu=all"]),
-        &ia,
-        "device twice",
-    );
-    assert_forbidden(
-        &with(&with(&inf, &["--memory", "1b"]), &["--memory", "2b"]),
-        &ia,
-        "memory twice",
-    );
-    // The GPU device: inference only, exact value.
-    assert_forbidden(
-        &replacing(&inf, "nvidia.com/gpu=all", &["nvidia.com/gpu=all:/dev/mem"]),
-        &ia,
-        "device with a path",
-    );
+    // A second memory limit is refused, the same value too.
+    let memory = format!("{ENGINE_MEMORY}b");
+    assert_forbidden(&with(&inf, &["--memory", &memory]), &ia, "memory twice");
 }
 
 #[test]

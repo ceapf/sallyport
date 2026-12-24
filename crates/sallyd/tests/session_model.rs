@@ -37,7 +37,7 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
         image: engine_image(mode),
         context: CONTEXT,
         cpus: Cpus::from_millis(1000),
-        memory: Some(ByteSize::from_bytes(ROOMY)),
+        memory: ByteSize::from_bytes(ROOMY),
         limits: Limits::default(),
     }
 }
@@ -107,7 +107,7 @@ fn rt_inf_04_an_engine_killed_at_its_memory_limit_ends_its_session_model_lost() 
         let x = Lx::new();
         let reg = registry(&x);
         let mut m = model(&x, "grow");
-        m.memory = Some(ByteSize::from_bytes(TIGHT));
+        m.memory = ByteSize::from_bytes(TIGHT);
         let s = start(&x, &reg, m).await.unwrap();
         assert_cut(&x, &s).await;
         until_ended(&x, &reg).await;

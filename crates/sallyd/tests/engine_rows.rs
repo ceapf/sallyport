@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sally_core::library::{Entry, Library};
-use sally_core::manifest::Cpus;
+use sally_core::manifest::{ByteSize, Cpus};
+use sally_core::model::fit::{engine_memory, shape_of};
+use sally_core::model::gguf;
 use sally_core::paths::Paths;
 use sallyd::daemon::bundled::read_lock;
 use sallyd::llm::engine::Limits;
@@ -63,16 +65,28 @@ fn model(x: &Lx, user: &Paths, digest: &str) -> VerifiedModel {
     VerifiedModel::handed(lib.hand_off(entry.digest(), None).unwrap())
 }
 
+/// What the engine needs for `model` and [`CONTEXT`], as the estimate says from its header: these
+/// rows also show that the estimate holds the engine.
+fn estimate(model: &VerifiedModel) -> ByteSize {
+    let file = std::fs::File::open(model.bind().path()).unwrap();
+    let len = file.metadata().unwrap().len();
+    let header = gguf::parse(std::io::BufReader::new(file), len).unwrap();
+    let bound = HOST_MEMORY.bytes() / 4 * 3;
+    let bytes = engine_memory(&shape_of(&header).unwrap(), CONTEXT, bound).unwrap();
+    ByteSize::from_bytes(bytes)
+}
+
 /// A session served the model by the bundled engine, which was waited for while it loaded.
 async fn served(x: &Lx) -> (Arc<Registry>, SessionInfo) {
     let digest = named();
     let user = Paths::from_env().unwrap();
+    let model = model(x, &user, &digest);
     let m = ModelStart {
         image: image(&user),
-        model: model(x, &user, &digest),
         context: CONTEXT,
         cpus: Cpus::from_millis(4000),
-        memory: None,
+        memory: estimate(&model),
+        model,
         limits: Limits {
             total: TOTAL,
             ..Limits::default()
