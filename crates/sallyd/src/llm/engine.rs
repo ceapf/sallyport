@@ -1,7 +1,7 @@
 //! The backend that asks an inference engine (ARCHITECTURE §4.4). The engine is untrusted: what
 //! it is sent is written from the checked chat ([`EngineRequest`]), and what it answers is read
 //! as hostile input ([`super::engine_wire`], [`super::engine_events`], [`super::engine_reply`]).
-//! No byte of either side reaches the other unparsed.
+//! No byte of either side reaches the other unparsed (RT-INF-08).
 //!
 //! One chat at a time is with the engine; the others wait here, each at most the total limit,
 //! and the place comes back once the chat's connection is closed. A chat that is dropped, or

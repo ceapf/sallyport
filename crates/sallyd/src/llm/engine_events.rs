@@ -1,6 +1,6 @@
 //! The lines of an inference engine's event stream (ARCHITECTURE §4.4), read as hostile input:
-//! bytes in, as they come off the connection; the data of one event out. Nothing here looks into
-//! the data ([`super::engine_reply`] does).
+//! bytes in, as they come off the connection; the data of one event out (RT-INF-08). Nothing here
+//! looks into the data ([`super::engine_reply`] does).
 //!
 //! Only `data` lines are taken; an event's lines are joined by a line feed, as the format says.
 //! Comment lines are skipped without being kept. Any other field is refused: the engine has no

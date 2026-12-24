@@ -1,5 +1,5 @@
 //! One HTTP exchange with an inference engine (ARCHITECTURE §4.4): one request, one connection.
-//! hyper frames it; the bounds are here. A reply's head is at most [`MAX_HEAD`] bytes, and every
+//! hyper frames it; the bounds are here (RT-INF-08). A reply's head is at most [`MAX_HEAD`] bytes, and every
 //! byte read off the connection counts toward the exchange's cap before anything is decoded:
 //! heads, chunk framing and body alike. The reads are plain reads, so a descriptor sent along is
 //! never received.

@@ -13,7 +13,8 @@
 //! `llm.request`, and only then is the backend called. `llm.response`
 //! (detail) follows the reply, like `egress.close`. A failed append closes the connection
 //! without a reply or a backend call (recorded `audit-failed` when the log takes it). A peer
-//! whose stream ends after its request is gone: its chat is cancelled, and recorded so.
+//! whose stream ends after its request is gone: its chat is cancelled, and recorded so
+//! (RT-INF-08).
 //!
 //! The backend is a constructor argument (Task 7 decision 2). Until M3 none is served in
 //! production: `llm.sock` stays unserved, and the scripted model ([`super::scripted`]) answers
