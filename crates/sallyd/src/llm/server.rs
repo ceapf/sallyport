@@ -116,18 +116,34 @@ pub enum BackendError {
     Lost,
 }
 
+/// What the harness is told of any failure but a busy model, and what `llm.response` says when the
+/// broker itself failed.
+pub(super) const BACKEND_ERROR: &str = "backend-error";
+/// What `llm.response` says when the engine gave a chat up, by a status or in its stream.
+pub(super) const ENGINE_ERROR: &str = "engine-error";
+
 impl BackendError {
+    /// What `llm.response` says, also of a stream that this cut.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Busy => "model-busy-wait",
+            Self::Status(_) => ENGINE_ERROR,
+            Self::Failed(reason) => reason,
+            Self::Lost => "model-lost",
+        }
+    }
+
     /// The status and the code the harness is sent, and what `llm.response` says beside them.
     fn answer(self) -> (u16, &'static str, Value) {
-        const FAILED: &str = "backend-error";
+        let reason = self.reason();
         match self {
-            Self::Busy => (503, "busy", json!({"reason": "model-busy-wait"})),
+            Self::Busy => (503, "busy", json!({"reason": reason})),
             Self::Status(s) => {
-                let summary = json!({"reason": "engine-error", "engine_status": s});
-                (502, FAILED, summary)
+                let summary = json!({"reason": reason, "engine_status": s});
+                (502, BACKEND_ERROR, summary)
             }
-            Self::Failed(reason) => (502, FAILED, json!({"reason": reason})),
-            Self::Lost => (502, FAILED, json!({"reason": "model-lost"})),
+            Self::Failed(_) | Self::Lost => (502, BACKEND_ERROR, json!({"reason": reason})),
         }
     }
 }
@@ -280,35 +296,13 @@ impl<B: Backend> Llm<B> {
         let gate = Gate::default();
         let closed = Arc::new(OnceLock::new());
         let io = Io::new(prefix, stream, gate.clone(), WRITE_STALL);
-        let (me, g, h, c) = (
-            Arc::clone(&self),
-            gate.clone(),
-            Arc::new(h),
-            Arc::clone(&closed),
-        );
         let (jobs, mut job) = mpsc::channel(1);
-        let svc = service_fn(move |req: hyper::Request<Incoming>| {
-            let (me, g, c) = (Arc::clone(&me), g.clone(), Arc::clone(&c));
+        let (me, g, c) = (Arc::clone(&self), gate.clone(), Arc::clone(&closed));
+        let svc = service_fn(move |req| {
             // Here and not in the future: hyper may see the end of the peer's stream, and drop
             // the future, before it is first polled.
-            let agreed = agrees(&h, &req);
-            let (reply, answered) = oneshot::channel();
-            if agreed && route == Route::Chat {
-                let body = req.into_body();
-                let _ = jobs.try_send(Job { body, reply });
-            }
-            async move {
-                let served = match route {
-                    _ if !agreed => Err(Closed("head-mismatch")),
-                    Route::Models => me.models(g).await,
-                    // The chat beside the connection always answers.
-                    Route::Chat => answered.await.unwrap_or(Err(Closed("http-error"))),
-                };
-                if let Err(Closed(why)) = served {
-                    let _ = c.set(why);
-                }
-                served
-            }
+            let begun = begin(route, &h, req, &jobs);
+            Arc::clone(&me).service(begun, g.clone(), Arc::clone(&c))
         });
         // On the chat route the end of the peer's stream means that the peer is gone: the shim
         // can only pass a client's close on as a half-close, so the two look the same here.
@@ -335,6 +329,25 @@ impl<B: Backend> Llm<B> {
             let reason = closed.get().copied().unwrap_or("http-error");
             let _ = self.deny(reason, None, None, None).await;
         }
+    }
+
+    /// hyper's service: the reply of what has `begun`; why there is none goes to `closed`.
+    async fn service(
+        self: Arc<Self>,
+        begun: Begun,
+        gate: Gate,
+        closed: Arc<OnceLock<&'static str>>,
+    ) -> Result<hyper::Response<Out>, Closed> {
+        let served = match begun {
+            Begun::Mismatch => Err(Closed("head-mismatch")),
+            Begun::Models => self.models(gate).await,
+            // The chat beside the connection always answers.
+            Begun::Chat(answered) => answered.await.unwrap_or(Err(Closed("http-error"))),
+        };
+        if let Err(Closed(why)) = served {
+            let _ = closed.set(why);
+        }
+        served
     }
 
     /// Answers `GET /v1/models`.
@@ -435,7 +448,7 @@ impl<B: Backend> Llm<B> {
                         .await?;
                     return Ok(reply::json_response(
                         502,
-                        reply::error_body("backend-error", None),
+                        reply::error_body(BACKEND_ERROR, None),
                     ));
                 };
                 let summary = json!({"bytes": out.len(), "sha256": sha256_hex(&out)});
@@ -548,6 +561,31 @@ impl<B: Backend> Server for Llm<B> {
     }
 }
 
+/// A request hyper has read, under way.
+enum Begun {
+    /// Not the request the broker checked.
+    Mismatch,
+    Models,
+    /// Answered by the chat beside the connection.
+    Chat(oneshot::Receiver<Result<hyper::Response<Out>, Closed>>),
+}
+
+/// Checks that `req` is the request with the head `h`, and hands a chat to `jobs`.
+fn begin(route: Route, h: &Head, req: hyper::Request<Incoming>, jobs: &mpsc::Sender<Job>) -> Begun {
+    match route {
+        _ if !agrees(h, &req) => Begun::Mismatch,
+        Route::Models => Begun::Models,
+        Route::Chat => {
+            let (reply, answered) = oneshot::channel();
+            let body = req.into_body();
+            // There is room for the one request of a connection. Were it refused, its sender
+            // would be gone with it, and the service would close the connection unanswered.
+            let _ = jobs.try_send(Job { body, reply });
+            Begun::Chat(answered)
+        }
+    }
+}
+
 /// Whether hyper read the request the broker checked: the same method, request-target and
 /// version, no `Transfer-Encoding`, and the same body length. Every allow or deny decision is
 /// made on the broker's parse ([`head::parse`]); hyper only serves it, so a request it reads any
@@ -614,7 +652,7 @@ async fn pump(mut rx: mpsc::Receiver<StreamItem>, tx: mpsc::Sender<Bytes>, recor
             Some(StreamItem::End) => break Ended::Done,
             Some(StreamItem::Cut(reason)) => break Ended::Cut(reason),
             // The backend's task ended without saying how.
-            None => break Ended::Cut("backend-error"),
+            None => break Ended::Cut(BACKEND_ERROR),
         };
         let e = reply::event(&v);
         if sent.saturating_add(e.len()) > MAX_RESPONSE {

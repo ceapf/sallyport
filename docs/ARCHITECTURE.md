@@ -1110,16 +1110,18 @@ nobody waits for any more closes its connection at once. What comes back is host
   written out (measured at most about 48 MiB, for a text that fills the cap:
   `crates/sallyd/tests/llm_engine_peak.rs`); no buffer is sized by the engine's
   `Content-Length`. One reply is read at a time, but finished ones can wait for slow clients: up
-  to three more of 16 MiB for each session.
+  to three more of 16 MiB for each session. A reply that fills the cap holds the daemon's one
+  thread for about 50 ms while it is checked, written out and hashed (measured, release build).
 - Only named members are read and written on; `object` and `model` are the broker's own. The
   harness gets its 200 only with the first checked chunk of a stream, and `[DONE]` only after the
   engine's own, which must follow a finish reason.
 - Times: 5 s to connect (a queue that is full is tried again every 250 ms), 300 s from there to a
   stream's first event, 120 s between two events while the engine is waited for (a comment is
   none), 1 800 s for a whole chat once it has the engine.
-- A chat fails alone when the engine answers another status (only its head is read), sends an
-  event that is an `error` object and nothing else, or makes a tool call whose id, name or number
-  the request check would refuse from a client that sends it back.
+- A chat fails alone when the engine answers another status (only its head is read, also when the
+  engine closed before it had the whole request), sends an event that is an `error` object and
+  nothing else, or makes a tool call whose id, name or number the request check would refuse from
+  a client that sends it back; more than 128 tool-call deltas in one event count as such.
 - Anything else loses the engine: a malformed answer, a bound or a time limit passed, a connection
   that ends early, no connection. It is told once, the chats that wait fail at once, and nothing
   connects again.
@@ -1899,7 +1901,10 @@ sallyport/
     it at once), with `reason` when it was cut; `{status: null, peer_gone: true}` when the peer
     was gone before anything was sent; `{status, reason}` before a backend failure is
     answered: 503 `model-busy-wait`, or 502 with `engine-error` (and its `engine_status`),
-    `bad-tool-call`, `model-lost` or `backend-error`.
+    `bad-tool-call`, `model-lost`, `request-not-written` (a chat passed the check and could not be
+    written for the engine) or `backend-error`. `status` is that of the reply prepared, which a
+    peer that leaves at that moment may not get. A whole chat under way when the server stops
+    has no `llm.response`; its `session.stop` follows.
 - **Approval rendering** (`approvals::render`; Task 10): the broker builds
   the text from the action itself. Printable ASCII is shown as is except `\` (`\\`); every other
   ASCII byte is `\xNN` and every other character `\u{…}`, so controls, ESC/CSI/OSC, bidi and

@@ -28,7 +28,9 @@ use super::engine_events::{Frame, Lines};
 use super::engine_reply::{self, Chunks, Event, Fault};
 use super::engine_wire::{self, Exchange, MAX_HEAD, WireFault};
 use super::request::EngineRequest;
-use super::server::{Backend, BackendError, MAX_RESPONSE, Reply, StreamItem};
+use super::server::{
+    BACKEND_ERROR, Backend, BackendError, ENGINE_ERROR, MAX_RESPONSE, Reply, StreamItem,
+};
 
 /// The engine's chat route.
 const CHAT: &str = "/v1/chat/completions";
@@ -40,14 +42,11 @@ const HEALTH_BODY: usize = 4 * 1024;
 /// Chunks held between the engine and the server.
 const BUFFER: usize = 16;
 
-/// What `llm.response` says of the broker's own fault.
-const BACKEND_ERROR: &str = "backend-error";
 /// The broker's own fault: that chat fails alone.
 const OWN_FAULT: BackendError = BackendError::Failed(BACKEND_ERROR);
-/// The engine gave this chat up in its stream.
-const ENGINE_ERROR: &str = "engine-error";
-/// What `llm.response` says of a stream cut by a loss.
-const MODEL_LOST: &str = "model-lost";
+/// The broker's own fault too, named apart: a chat that passed the check could not be written as
+/// a request, so the two disagree.
+const UNWRITTEN: BackendError = BackendError::Failed("request-not-written");
 
 /// Opens a checked connection to the engine's socket. Dropping the future gives it up.
 pub trait Dial: Send + Sync + 'static {
@@ -210,25 +209,22 @@ impl<D: Dial> Backend for Engine<D> {
     async fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
         let me = &self.0;
         let streamed = chat.stream;
-        let request = EngineRequest::from_chat(chat).map_err(|_| OWN_FAULT)?;
-        let request = serde_json::to_vec(&request).map_err(|_| OWN_FAULT)?;
-        let request = engine_wire::post(CHAT, request).map_err(|_| OWN_FAULT)?;
+        let request = EngineRequest::from_chat(chat).map_err(|_| UNWRITTEN)?;
+        let request = serde_json::to_vec(&request).map_err(|_| UNWRITTEN)?;
+        let request = engine_wire::post(CHAT, request).map_err(|_| UNWRITTEN)?;
+        // Held until a loss has been told, which closes the place for good: nobody who waits for
+        // it is let near a lost engine.
         let place = me.place().await?;
         let end = Instant::now() + me.limits.total;
-        let answer = async {
-            if streamed {
-                let mut stream = me.stream(request, end).await?;
-                // The harness has its 200 only once something was checked for it.
-                let first = stream.chunk().await?.ok_or(Loss::Malformed);
-                let first = first.map_err(Stopped::Lost)?;
-                let (tx, rx) = mpsc::channel(BUFFER);
-                tokio::spawn(Arc::clone(me).relay(place, stream, first, tx));
-                Ok(Reply::Stream(rx))
-            } else {
-                me.whole(request, end).await.map(Reply::Whole)
-            }
-        };
-        answer.await.map_err(|s| me.stopped(s))
+        if !streamed {
+            let whole = me.whole(request, end).await;
+            return whole.map(Reply::Whole).map_err(|s| me.stopped(s));
+        }
+        let begun = me.begun(request, end).await;
+        let (stream, first) = begun.map_err(|s| me.stopped(s))?;
+        let (tx, rx) = mpsc::channel(BUFFER);
+        tokio::spawn(Arc::clone(me).relay(place, stream, first, tx));
+        Ok(Reply::Stream(rx))
     }
 }
 
@@ -343,6 +339,19 @@ impl<D: Dial> Inner<D> {
         })
     }
 
+    /// A stream and its first chunk: the harness has its 200 only once something was checked for
+    /// it.
+    async fn begun(
+        &self,
+        request: Request<http_body_util::Full<Bytes>>,
+        end: Instant,
+    ) -> Result<(Stream<D::Stream>, Value), Stopped> {
+        let mut stream = self.stream(request, end).await?;
+        let first = stream.chunk().await?;
+        let first = first.ok_or(Stopped::Lost(Loss::Malformed))?;
+        Ok((stream, first))
+    }
+
     /// Passes a stream on, `next` first, until it ends or nobody reads it. The connection is
     /// closed, and the place given back, before the end is told.
     async fn relay(
@@ -370,12 +379,9 @@ impl<D: Dial> Inner<D> {
             }
         };
         drop(stream);
-        let last = match stopped.map(|s| self.stopped(s)) {
+        let last = match stopped {
             None => StreamItem::End,
-            Some(BackendError::Failed(reason)) => StreamItem::Cut(reason),
-            Some(BackendError::Lost) => StreamItem::Cut(MODEL_LOST),
-            // Neither comes from a stream that has begun.
-            Some(BackendError::Busy | BackendError::Status(_)) => StreamItem::Cut(BACKEND_ERROR),
+            Some(s) => StreamItem::Cut(self.stopped(s).reason()),
         };
         drop(place);
         let _ = tx.send(last).await;
