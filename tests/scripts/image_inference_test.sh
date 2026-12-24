@@ -176,23 +176,35 @@ differs "a program that needs libraries" \
 # A static program as the committed lists want it, but not the one the engine's build recorded: a
 # tag that another image holds, or a context changed while podman read it, would leave this.
 differs "another static program in the image" 'printf x >>"$b/llama-server"' \
-  "the engine in the image is not the one that was built"
+  "/usr/local/bin/llama-server in the image is not the file built into it"
 differs "a program that is no ELF file" 'printf "#!/bin/sh\n" >"$b/llama-server"' \
   "was not read as a position-independent program"
 differs "a cut ELF file" 'head -c 100 "$tmp/static" >"$b/llama-server"' \
   "was not read as a position-independent program"
 
-# The engine's own check, alone: a mount of the image it leaves behind refuses it.
+# The two checks after check_image, each alone: a mount of the image left behind refuses it.
 reset
 sha="$(_sha "$tmp/static")"
+engine_path=/usr/local/bin/llama-server
 alone() {
-  check_engine_image "$tmp/helper" "$name@$digest" "$src/inference" "$out/engine" "$sha" 2>"$tmp/err"
+  "$1" "$tmp/helper" "${@:2}" 2>"$tmp/err"
 }
-check "the engine's check alone passes" 'alone'
+paths_check=(check_engine_image "$name@$digest" "$src/inference" "$out/engine")
+bytes_check=(launched_bytes inference "$name@$digest" "$engine_path=$sha")
+check "the check of the paths passes" 'alone "${paths_check[@]}"'
+check "the check of the bytes passes" 'alone "${bytes_check[@]}"'
 printf '%s %s\n' "$name" "$image" >"$tmp/mounted"
-check "a mount the engine's check leaves behind is refused" \
-  '! alone && grep -q "an image mount remains" "$tmp/err"'
+check "a mount left by the check of the paths is refused" \
+  '! alone "${paths_check[@]}" && grep -q "an image mount remains" "$tmp/err"'
+check "a mount left by the check of the bytes is refused" \
+  '! alone "${bytes_check[@]}" && grep -q "an image mount remains" "$tmp/err"'
 : >"$tmp/mounted"
+check "a check of no file's bytes is refused" \
+  '! alone launched_bytes inference "$name@$digest" && grep -q "no file to compare" "$tmp/err"'
+check "a file with no hash to compare is refused" \
+  '! alone launched_bytes inference "$name@$digest" "$engine_path="'
+check "a file that is not there is refused" \
+  '! alone launched_bytes inference "$name@$digest" "/usr/local/bin/none=$sha"'
 
 # The engine that goes in is the one the engine's build recorded.
 differs "an engine that is not its record's" 'printf x >>"$out/engine/llama-server"' \
@@ -225,8 +237,9 @@ check "a program with a loader's header alone" \
 # A tool that fails is no answer: `none` is what the committed list holds.
 needed=" 0x0000000000000001 (NEEDED)  Shared library: [libx.so]"
 check "a search that fails is refused" \
-  '! (grep() { [[ "$*" != *NEEDED* ]] && command grep "$@" || return 2; } && needs "$needed")'
-check "a rewrite that fails is refused" '! (tr() { return 1; } && needs "$needed")'
+  '! (grep() { [[ "$*" != *NEEDED* ]] && command grep "$@" || return 2; } && needs "$needed") \
+     2>/dev/null'
+check "a rewrite that fails is refused" '! (tr() { return 1; } && needs "$needed") 2>/dev/null'
 printf '%s\n' "  Type:                              EXEC (Executable file)" \
   "Dynamic section at offset 0x1000 contains 2 entries:" >"$tmp/elf"
 check "a program that is not position-independent is refused" '! elf_needs "$tmp/elf" 2>/dev/null'

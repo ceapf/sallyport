@@ -214,16 +214,15 @@ elf_needs() {
   printf '%s\n' "$found"
 }
 
-# check_engine_image <helper> <ref> <committed> <dir> <sha256>: the inference image from outside,
-# running nothing from it, after check_image: every path in it, with its type, mode, owner and
-# link target, equals <committed>/files, what the engine would load equals <committed>/libs, and
-# the engine has the bytes the engine's build recorded (<sha256>), whether the image was built now
-# or found under its tag. What was read stays in <dir>. A byte of a name that is not printable is
-# shown as `?`. The list of libraries does not show what is linked into the program itself.
+# check_engine_image <helper> <ref> <committed> <dir>: the inference image from outside, running
+# nothing from it, after check_image: every path in it, with its type, mode, owner and link
+# target, equals <committed>/files, and what the engine would load equals <committed>/libs. What
+# was read stays in <dir>. A byte of a name that is not printable is shown as `?`. The list of
+# libraries does not show what is linked into the program itself.
 check_engine_image() (
   set -euo pipefail
-  local helper="$1" ref="$2" committed="$3" dir="$4" want="$5" mounted what got=""
-  for what in find readelf sha256sum; do
+  local helper="$1" ref="$2" committed="$3" dir="$4" mounted what
+  for what in find readelf; do
     if [[ ! -x "/usr/bin/$what" ]]; then
       echo "images: inference: the checks need /usr/bin/$what" >&2
       exit 1
@@ -242,7 +241,6 @@ check_engine_image() (
     [ -z "$l" ] || { echo "a link at $l" >&2; exit 1; }
     # A file readelf cannot read is judged by what it printed, not by its status.
     LC_ALL=C /usr/bin/readelf -W -h -l -d "$m$e" >"$d/.elf.tmp" 2>&1 || true
-    /usr/bin/sha256sum <"$m$e" >"$d/.sha.tmp"
   ' sh "$ref" "$dir" "$ENGINE_ENTRY")"; then
     echo "images: inference: the image was not read from outside" >&2
     exit 1
@@ -254,9 +252,4 @@ check_engine_image() (
   for what in files libs; do
     as_committed inference "$committed/$what" "$dir/$what" || exit 1
   done
-  read -r got what <"$dir/.sha.tmp" || exit 1
-  if [[ ! "$want" =~ ^[0-9a-f]{64}$ || "$got" != "$want" ]]; then
-    echo "images: inference: the engine in the image is not the one that was built" >&2
-    exit 1
-  fi
 )

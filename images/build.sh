@@ -45,12 +45,13 @@
 #          list in images/env, read strictly: no proxy, certificate or verification variable), and
 #          from outside under `podman unshare` no set-uid or set-gid entry (files and
 #          directories), no file capability, the entry (and in the harness image its command)
-#          in place, no mount left behind. The inference image differs: its entry is the engine,
-#          its variables are PATH alone, and it has a second label, the engine's commit. The
-#          engine that goes into its context is the one the engine's record names (engine_built),
-#          and three checks more read the finished image (check_engine_image): every path in it
-#          equals images/inference/files, what the engine would load at its start equals
-#          images/inference/libs (none), and the engine's bytes are the recorded ones.
+#          in place and, by its bytes, the file of the context (launched_bytes), no mount left
+#          behind. The inference image differs: its entry is the engine, its variables are PATH
+#          alone, and it has a second label, the engine's commit. The engine that goes into its
+#          context is the one the engine's record names (engine_built), and two checks more read
+#          the finished image (check_engine_image): every path in it equals
+#          images/inference/files, and what the engine would load at its start equals
+#          images/inference/libs (none).
 #          Only when every image passes, and every host tool's version reads as one line, does it
 #          write images.lock and, beside it, the record
 #          images.fetched: each base by its pinned reference and image ID, each pinned file,
@@ -72,8 +73,8 @@
 # context goes into a directory named by its key and is reused only when identical; a differing
 # one is refused by name. The key covers the context's inputs (bytes and modes), the pins,
 # images/contract and build_context's own text, so a changed build flag never reuses an older tag.
-# It does not cover the helper's generated containers.conf, its environment allowlist, podman or the runtime: a
-# tag of the same key is reused whatever those were when it was built, and the record's tool
+# It does not cover the helper's generated containers.conf, its environment allowlist, podman or
+# the runtime: a tag of the same key is reused whatever those were when it was built, and the record's tool
 # lines name this run's tools even for a reused tag (#437). Contexts and the helper's state
 # accumulate under target/images; clear it by hand. Tags are named by the same key and never
 # moved or removed.
@@ -631,6 +632,40 @@ check_image() (
   no_mount_left "$helper" "$img" "$mounted"
 )
 
+# launched_bytes <helper> <image> <ref> <path>=<sha256>...: each file the launch runs has, in the
+# finished image, the bytes hashed before its build, whether the image was built now or found
+# under its tag. After check_image, which judged each one's type, mode and path.
+launched_bytes() (
+  set -euo pipefail
+  local helper="$1" img="$2" ref="$3" mounted
+  shift 3
+  if [[ $# -eq 0 || ! -x /usr/bin/sha256sum ]]; then
+    echo "images: $img: no file to compare, or no /usr/bin/sha256sum" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
+  if ! mounted="$("$helper" unshare /bin/sh -c "$FIRST_LINK_SH"'
+    set -eu
+    r="$1"
+    shift
+    m="$(podman image mount "$r")"
+    trap "podman image umount \"$r\" >/dev/null" EXIT
+    printf "%s\n" "$m"
+    for w in "$@"; do
+      e="${w%=*}"
+      l="$(first_link "$m" "$e")"
+      [ -z "$l" ] || { echo "$e: a link at $l" >&2; exit 1; }
+      s="$(/usr/bin/sha256sum <"$m$e")"
+      [ "${s%% *}" = "${w##*=}" ] ||
+        { echo "$e in the image is not the file built into it" >&2; exit 1; }
+    done
+  ' sh "$ref" "$@")"; then
+    echo "images: $img: the files it runs were not found as built" >&2
+    exit 1
+  fi
+  no_mount_left "$helper" "$img" "$mounted"
+)
+
 # no_mount_left <helper> <image> <mount point>: after a script that mounted the image under
 # `podman unshare` and named its mount point, the one line on its stdout: that mount is gone.
 # Only this image's mount point counts: another image's (a parallel build's walk) is not ours. A
@@ -761,7 +796,8 @@ build_images() (
   local prefix="$9"
   shift 9
   local img line ctx key name tag digest lock=() rec=() i id contract mode file t sha
-  local entry envfile commit engine_sha="" tools=(/usr/bin/find /usr/sbin/getcap /usr/bin/python3)
+  local entry envfile commit engine_sha="" runs=()
+  local tools=(/usr/bin/find /usr/sbin/getcap /usr/bin/python3)
   # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
   retire_lock "$out" || exit 1
   read_pins "$pins" || exit 1
@@ -788,9 +824,15 @@ build_images() (
       line="$(engine_built "$out" "$ctx/llama-server")" || exit 1
       read -r commit engine_sha <<<"$line"
     fi
+    runs=()
     while read -r name mode file; do
       sha="$(_sha "$ctx/$name")" || exit 1
       rec+=("context $img $name $sha")
+      case "$name" in
+        sally-shim) runs+=("$ENTRY=$sha") ;;
+        harness) runs+=("$HARNESS_COMMAND=$sha") ;;
+        llama-server) runs+=("$ENGINE_ENTRY=$engine_sha") ;;
+      esac
     done < <(_sources "$src" "$img" "$entry" "$inputs")
     bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" "$img" "$src/bases" ||
       exit 1
@@ -811,14 +853,14 @@ build_images() (
       exit 1
     lock+=("$img=$name@$digest")
     if [[ "$img" == inference ]]; then
-      check_engine_image "$helper" "$name@$digest" "$src/inference" "$out/engine" "$engine_sha" ||
-        exit 1
+      check_engine_image "$helper" "$name@$digest" "$src/inference" "$out/engine" || exit 1
       lock+=("engine_commit=$commit")
       while IFS= read -r line; do
         rec+=("$line")
       done <"$out/engine/record" || exit 1
       tools+=(/usr/bin/readelf)
     fi
+    launched_bytes "$helper" "$img" "$name@$digest" "${runs[@]}" || exit 1
   done
   for line in "${lock[@]}"; do
     rec+=("lock $line")
