@@ -585,7 +585,8 @@ impl Registry {
 
     /// One round of the workspace's stop: `Launcher::stop`, at most [`STOP_ATTEMPTS`] attempts.
     /// The first round whose container the strict probe does not find gone writes
-    /// `sandbox.stop_failed`, whoever began the stop, before any reply; a round that failed with
+    /// `sandbox.stop_failed`, whoever began the stop, before any reply (the next such round, while
+    /// the log refuses it); a round that failed with
     /// the container gone writes none (RT-AUD-03). The closing session is listed with the
     /// container's name until the end of the round that confirms it gone, whichever that is.
     /// TODO(#157): after a round that failed only once the container was gone (the scratch

@@ -875,8 +875,8 @@ fn rt_aud_03_a_dropped_workspaces_refused_stop_failed_is_written_at_a_later_atte
 }
 
 /// RT-AUD-03, a dropped harness handle: as for a workspace, the launcher's own stop of a harness
-/// nobody holds tries a refused `sandbox.stop_failed` again until it is written once. Control:
-/// the workspace twin above, whose loop writes the entry with a log that takes it.
+/// nobody holds (a loop of its own) tries a refused `sandbox.stop_failed` again until it is
+/// written once. Control: in-test, the entry once the log takes it.
 #[test]
 fn rt_aud_03_a_dropped_harness_refused_stop_failed_is_written_at_a_later_attempt() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -907,7 +907,7 @@ fn rt_aud_03_a_dropped_harness_refused_stop_failed_is_written_at_a_later_attempt
 
 /// After a dropped handle of container `name` (session `id`) whose stop fails while the log
 /// refuses `sandbox.stop_failed`: the refusal's oplog line, then, with the log taking it again,
-/// exactly one entry naming the container, and still one two failed attempts later.
+/// exactly one entry naming the container, and still one after two more logged failed attempts.
 async fn refused_then_written_once(x: &Lx, id: &str, name: &str) {
     let failed = || attempts_of(&oplog_lines(x, "container stop failed", "container", name));
     // The attempt's own line comes before the append: wait for the refusal's.
@@ -927,11 +927,14 @@ async fn refused_then_written_once(x: &Lx, id: &str, name: &str) {
     .await;
     let entry = x.events.args("sandbox.stop_failed").unwrap();
     assert_eq!(entry["container"], name, "{entry}");
-    let last = failed().last().copied().unwrap_or(0);
-    settle(x, BOUND, || {
-        failed().last().copied().unwrap_or(0) >= last.saturating_add(2)
-    })
-    .await;
+    // An attempt logs its line before it could write: the one after the next is past both.
+    for _ in 0..2 {
+        let logged = failed().len();
+        until(x, "another failed attempt", BOUND, || {
+            failed().len() > logged
+        })
+        .await;
+    }
     assert!(exists(name), "the container is still there");
     assert_eq!(count(x, "sandbox.stop_failed"), 1, "{:?}", x.events.list());
 }
@@ -1029,6 +1032,52 @@ fn rt_aud_03_a_failed_starts_failed_stop_is_audited_once_while_the_container_is_
             );
             assert!(!exists(&s.container), "{ctl}{flags:?}: still there");
         }
+    });
+}
+
+/// RT-AUD-03, failed start: a `sandbox.stop_failed` the audit log refuses while a start that
+/// failed is undone is written at the stop's next failed round, once, counting the first round's
+/// tries. Meanwhile the session is listed closing with its container. Control:
+/// `rt_aud_03_a_failed_starts_failed_stop_is_audited_once_while_the_container_is_there`, its
+/// present leg (the entry at the first round, with a log that takes it).
+#[test]
+fn rt_aud_03_a_failed_starts_refused_stop_failed_is_written_at_a_later_round() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("closed-discard-refused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| rm_failing_podman(&dir, real), LONG);
+        let reg = logged_registry(&x);
+        let flags = &["fail-rm-ws"][..];
+        x.events
+            .fail(&["session.start", "session.stop", "sandbox.stop_failed"]);
+        {
+            let _flags = Flags::set(&dir, flags);
+            reg.start(Arc::new(x.f.validated(""))).await.unwrap_err();
+        }
+        let listed = reg.list();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let s = &listed[0];
+        assert_eq!(s.state, SessionState::Closing);
+        assert!(s.waiting_for.iter().eq([&s.container]), "{s:?}");
+        assert!(exists(&s.container), "the container is still there");
+        assert_eq!(count(&x, "sandbox.stop_failed"), 0, "{:?}", x.events.list());
+        assert_unwritten_logged(&x, &s.id);
+        x.events.fail(&[]);
+        for round in ["the next", "a later"] {
+            let again = stop_with(&reg, &dir, &s.id, flags).await;
+            assert!(matches!(again, Some(StopOutcome::Failed(_))), "{again:?}");
+            let entries = count(&x, "sandbox.stop_failed");
+            assert_eq!(entries, 1, "after {round} round: {:?}", x.events.list());
+        }
+        let entry = x.events.args("sandbox.stop_failed").unwrap();
+        assert_eq!(entry["container"], s.container, "{entry}");
+        assert_eq!(entry["attempts"], 6, "two rounds of three tries: {entry}");
+        let outcome = reg.stop(&s.id, StopReason::Request).await;
+        assert!(matches!(outcome, Some(StopOutcome::Stopped)), "{outcome:?}");
+        assert!(!exists(&s.container));
     });
 }
 

@@ -236,7 +236,8 @@ impl Registry {
     /// each attempt of the round failed to write is given up when the container is gone (the
     /// oplog names it), so the stop writes nothing of the instance after the session's last
     /// entry. With the container not found gone the handle comes back for the next round, and
-    /// the first such round writes `sandbox.stop_failed` (RT-AUD-03).
+    /// the first such round writes `sandbox.stop_failed`, the next one while the log refuses it
+    /// (RT-AUD-03).
     async fn stop_owned(
         &self,
         running: RoleRunning,

@@ -1585,8 +1585,10 @@ repeating; the loops for containers nobody holds pause the same way. Attempts ar
 capped. Their oplog warnings are bounded: a stop's failed attempts, counted over all its
 rounds, are logged up to the tenth, then only at each doubling of the count (20, 40, 80 and so
 on), each line carrying the count so far; a supervisor round writes its line only with a logged
-attempt, and the loops log "container stop failed" under the same rule. A started container
-always has an owner: a launch result sent but never received, or a handle dropped without a
+attempt, and the loops log "container stop failed" under the same rule. While the audit log
+refuses `sandbox.stop_failed`, each failed round also logs that the entry is not written, and
+the workspace's an existence probe without an answer: at most one of each a round. A started
+container always has an owner: a launch result sent but never received, or a handle dropped without a
 confirmed stop, is stopped by a launcher task until it is confirmed gone, its claims and slot
 held meanwhile (RT-AG-08b). A workspace's handle carries its session's operations: dropped or
 stopped, it admits no further one and tells those in flight to end, and the session's folders are

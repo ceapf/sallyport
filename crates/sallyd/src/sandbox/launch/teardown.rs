@@ -158,8 +158,8 @@ impl Launcher {
     /// until the container is confirmed gone, the pauses backed off and capped, the tries not
     /// (RT-AG-08b). Meanwhile the handle keeps its disk watchdog and egress policy, so the
     /// session stays bounded (RT-AG-09), and its id is among the unconfirmed containers. The
-    /// first failure with the container not confirmed gone is audited as `sandbox.stop_failed`
-    /// (RT-AUD-03); one with it gone is retried a bounded number of times, and then the claims are
+    /// first failure with the container not confirmed gone is audited as `sandbox.stop_failed`,
+    /// at a later one if the log refused it (RT-AUD-03); one with it gone is retried a bounded number of times, and then the claims are
     /// released and the scratch removed all the same ([`Self::release_gone`]). The id stays
     /// among the unconfirmed ones while that waits for an operation in flight (#157). Whichever
     /// way it ends, the socket directory goes last, once the id has left the unconfirmed ones: no
@@ -566,8 +566,8 @@ impl Launcher {
     /// handle), retried until the container is confirmed gone, the pauses backed off and
     /// capped (RT-AG-08b); its id is among the unconfirmed containers meanwhile, unless an earlier
     /// stop already removed the container. The first failure with the container not confirmed
-    /// gone is audited as `sandbox.stop_failed` (RT-AUD-03). A `sandbox.stop` it gave up writing is
-    /// an oplog line. TODO(#135): one loop with [`Self::stop_unreceived`].
+    /// gone is audited as `sandbox.stop_failed`, at a later one if the log refused it (RT-AUD-03).
+    /// A `sandbox.stop` it gave up writing is an oplog line. TODO(#135): one loop with [`Self::stop_unreceived`].
     pub(super) async fn stop_role_unreceived(&self, mut running: RoleRunning) {
         running.owner = Owner::Launcher;
         let (role, id) = (running.role, running.subject.id().as_str().to_owned());

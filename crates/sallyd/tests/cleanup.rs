@@ -836,7 +836,7 @@ fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_l
 /// `sandbox.refuse` (`launch-lost`, the panic message as its detail, cleanup "removed"; the
 /// launcher's own oplog lines never show that message: this fixture has no panic hook, and
 /// `sallyd`'s hook logs every panic's message, masked and capped, which
-/// `tests/daemon.rs` checks), removes the directories,
+/// `tests/panic_hook.rs` checks), removes the directories,
 /// frees the claim and releases the forms; nothing is left among the unconfirmed containers,
 /// and no task the launcher spawned panicked. Hand check: with the guard's hand-off removed
 /// the refusal never comes.

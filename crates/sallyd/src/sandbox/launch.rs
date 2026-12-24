@@ -805,7 +805,7 @@ impl Launcher {
         match self.audit(entry, level).await {
             Ok(()) => e,
             Err(a) => {
-                self.unaudited("sandbox.refuse", subject.id().as_str());
+                self.unaudited(e.event(), subject.id().as_str());
                 LaunchError::Unaudited {
                     original: Box::new(e),
                     audit: Box::new(a),

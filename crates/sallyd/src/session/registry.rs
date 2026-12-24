@@ -642,7 +642,7 @@ impl Registry {
         let this = Arc::clone(self);
         self.p.crash.spawn("session", async move {
             // Without an instance, its first round has just failed (and written its entry unless
-            // the container is gone): the next one comes at a request or after the first pause.
+            // the container is gone or the log refused it): the next one comes at a request or after the first pause.
             this.retry_stop(Stopping {
                 sid,
                 // It never served a call.
