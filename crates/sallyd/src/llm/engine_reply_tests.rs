@@ -80,6 +80,14 @@ fn a_null_member_is_left_out() {
     assert_eq!(stream(&[usage]), Ok(vec![Event::Nothing]));
 }
 
+/// The parser's own error for what is no object says what was expected.
+#[test]
+fn what_is_no_object_is_named_by_the_parser() {
+    let e = serde_json::from_str::<Answer>("[]").unwrap_err();
+    let want = "invalid type: sequence, expected an object without repeated keys";
+    assert!(e.to_string().starts_with(want), "{e}");
+}
+
 /// Each named member of another shape is malformed, and so is a reply without what a complete
 /// one has.
 #[test]
