@@ -908,8 +908,7 @@ async fn a_panic_in_a_shown_prompts_withdraw_is_a_crash_and_its_caller_goes_on()
 }
 
 /// RT-AG-15: the session's stop withdraws every shown prompt although each one's withdraw
-/// panics, and still waits for the decision's turn. Each panic is reported before the stop
-/// returns.
+/// panics, and still waits for the decision's turn. Each panic is reported once.
 #[tokio::test]
 async fn a_panic_at_one_prompt_keeps_the_stop_from_none_of_the_others() {
     let f = fx(5);
@@ -933,6 +932,26 @@ async fn a_panic_at_one_prompt_keeps_the_stop_from_none_of_the_others() {
         assert_eq!(crashes.try_recv().unwrap().task, "approval.withdraw");
     }
     assert!(crashes.try_recv().is_err(), "one report for each panic");
+    ha.abort();
+    hb.abort();
+}
+
+/// RT-AG-15: with no decision under way, the session's stop still returns only after every
+/// withdraw has ended: whoever waits for it finds the panic of each in the very poll that its
+/// wait ends in, so `session.crash` comes before `session.stop`.
+#[tokio::test]
+async fn the_stop_returns_after_the_report_of_every_withdraw() {
+    let f = fx(5);
+    let (_, ha) = asking(&f, shell(1, &["a"])).await;
+    let (_, hb) = asking(&f, shell(2, &["b"])).await;
+    poison_the_approver(&f);
+    let (desk, mut crashes) = (f.desk.clone(), f.crashes.into_inner().unwrap());
+    let stop = tokio::spawn(async move {
+        desk.stop().await;
+        [crashes.try_recv(), crashes.try_recv()].map(|c| c.map(|c| c.task))
+    });
+    assert_eq!(joined(stop).await, [Ok("approval.withdraw"); 2]);
+    assert_eq!(count(&f.sink, "approval.withdraw"), 2);
     ha.abort();
     hb.abort();
 }

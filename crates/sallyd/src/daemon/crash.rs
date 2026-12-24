@@ -457,6 +457,33 @@ mod tests {
         }
     }
 
+    /// What a task holds is let go before its caller has the value, so a caller that goes on at
+    /// once finds the slot free. What is held polls the caller's future as it is dropped.
+    #[tokio::test]
+    async fn what_is_held_is_let_go_before_the_value_is_given() {
+        type Caller = std::pin::Pin<Box<dyn Future<Output = Option<u8>> + Send>>;
+        type Shared = std::sync::Arc<std::sync::Mutex<Option<Caller>>>;
+        struct Polls(Shared, Option<tokio::sync::oneshot::Sender<bool>>);
+        impl Drop for Polls {
+            fn drop(&mut self) {
+                let mut caller = self.0.lock().unwrap();
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let early = caller.as_mut().unwrap().as_mut().poll(&mut cx).is_ready();
+                let _ = self.1.take().unwrap().send(early);
+            }
+        }
+        let (r, _crashes) = CrashReporter::channel();
+        let caller = Shared::default();
+        let (tx, early) = tokio::sync::oneshot::channel();
+        let held = Polls(caller.clone(), Some(tx));
+        // Its task runs only once this one waits.
+        *caller.lock().unwrap() = Some(Box::pin(r.run("t", held, async { 7 })));
+        let early = tokio::time::timeout(Duration::from_secs(5), early).await;
+        assert!(!early.unwrap().unwrap(), "the value came first");
+        let caller = caller.lock().unwrap().take().unwrap();
+        assert_eq!(caller.await, Some(7));
+    }
+
     /// The value of a task that ends reaches its follow-up and its caller, and a task whose
     /// caller went away runs to its end.
     #[tokio::test]

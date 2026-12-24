@@ -1553,8 +1553,7 @@ async fn a_driven_call_that_panics_is_reported_and_answers_unrecorded() {
     );
     let crash = crashed(&mut crashes).await;
     assert_eq!(crash.task, "agent.call");
-    // The slot moves into the call's task, so its unwinding frees it today; this pins that
-    // against a later change that holds the slot outside the task.
+    // The reporter lets the slot go after the report and before the answer.
     assert_eq!(agent.in_flight.available_permits(), MAX_IN_FLIGHT);
     // A caller that got its answer withdraws nothing: without the disarm after the answer,
     // the guard's drop would withdraw the call's prompt here (shown failing that way).
