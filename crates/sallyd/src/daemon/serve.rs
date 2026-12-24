@@ -1,6 +1,10 @@
 //! The daemon's life: start up in a fixed order, serve
 //! `control.sock`, and shut down.
 //!
+//! Before any of it, and before the log and its thread, `main` refuses root and set-id and makes
+//! sure that the process has `sallyd`'s allocator settings, starting itself again once if not
+//! (`process::with_allocator_settings`).
+//!
 //! 1. umask 077, no core dumps, not dumpable; then the panic hook that writes through the
 //!    oplog. 2. Refuse root and set-id. 3. Check `$XDG_RUNTIME_DIR`, then create, check and
 //!    `flock` its `sallyport/` directory for the process's life (one `sallyd` per user).

@@ -87,7 +87,7 @@ flowchart LR
 | `sallyd::rpc` | `control.sock` (trusted methods, §4.1) and per-session `agent.sock` (the MCP subset, §4.2); bounded NDJSON framing, duplicate-key-refusing JSON, per-session rate and connection caps, `SO_PEERCRED` UID check before a byte is read, an audit entry before every reply | **yes** |
 | `sallyd::llm` | Per-session `llm.sock` (§4.4): HTTP/1.1 through hyper; the broker reads and decides on the head itself and gates hyper's writes; strict body allowlist; the model backend is a constructor argument (M3 wires the engine) | **yes** |
 | `sallyd::session` | Lifecycle: validate → ensure inference loaded → create socket dir → launch agent → wire → monitor → teardown (always, even on panic — `Drop` guard) | yes |
-| `sallyd::daemon` | Startup (Task 12): umask 077, no core dumps, non-dumpable, refuse root and set-id, the `$XDG_RUNTIME_DIR/sallyport` fd checked and `flock`ed for life (one `sallyd` per user), `NOFILE` raised; the crash reporter that turns a session task's panic into `session.crash` | **yes** |
+| `sallyd::daemon` | Startup (Task 12): before the log and its thread, root and set-id refused, then `sallyd` starts itself again once, in place, with its allocator settings (`MALLOC_MMAP_THRESHOLD_=131072`, and none of `GLIBC_TUNABLES`, `MALLOC_MMAP_MAX_`, `MALLOC_TRIM_THRESHOLD_` and `MALLOC_TOP_PAD_`; `SALLYD_RESTARTED` marks it), unless it was started with them, and refuses to go on without them; then umask 077, no core dumps, non-dumpable, refuse root and set-id, the `$XDG_RUNTIME_DIR/sallyport` fd checked and `flock`ed for life (one `sallyd` per user), `NOFILE` raised; the crash reporter that turns a session task's panic into `session.crash` | **yes** |
 | `sallyd::oplog` | The operational log on stderr: in-tree, no `tracing` subscriber. Diagnostics only, after the audit entry; each value redacted, escaped (`sally-core::text`) and capped at 4 KiB, the line at 16 KiB; a bounded queue and a writer thread, so logging never blocks. Never manifests, argv, bodies, model output or environment | yes |
 | `sallyd::infer` | Pool of at most one loaded model (v1); start/stop inference container; forward OpenAI-compatible requests over `infer.sock`; validate request JSON (allowed fields, size caps); stream back | yes |
 | `sallyd::tools` | The built-in tools as the approvals `Executor` (§4.3, Task 11): `path` (guest path → mount + canonical rel), `args`, `fs` (openat2 beneath a checked root: the host pin for `brokered`/`ro`, the workspace's own view through the container init's `/proc/<pid>/root` for `rw`/`staged`), `tag` (destructive tagger), `shell` + `exec` (`podman exec` runner; finds, limits and kills the call's processes through pidfds), `procs`, and `fetch` (`fetch_url` the URL, `fetch` the checks and the reply, `fetch_client` one exchange through the session proxy's `Connector`, §7) | **yes** |
@@ -1126,11 +1126,9 @@ has an escape. A refused key is moved out of the tree, not copied, and gets its 
 the tree is gone. The shapes measured (`crates/sallyd/tests/llm_body_peak.rs`)
 are one-key objects beside numbers, objects of about a thousand short keys, and objects of twelve
 keys, the last two with such a string of about 3.7 MiB, also as a refused key: at most about
-18.4 MiB, in a fresh process and in one whose only earlier body was of 4 MiB and refused before the
-parse. After other bodies the next check can add more than 5 × 4 MiB: one shorter body that is no
-JSON can be enough, three whose trees were built are, and after many it is up to about 26 MiB. glibc
-then keeps large strings in its heap, among what earlier checks left. That levels off, and is one
-amount for the daemon (#473). A chat of 1 024
+18.8 MiB, in a fresh process and in one that has checked up to 49 bodies before. That rests on the
+allocator setting `sallyd` runs with (§2): without it what earlier chats left stays in the process,
+and the same shapes come to as much as 25 MiB, after three chats as after fifty. A chat of 1 024
 messages and 128 tools with ordinary schemas uses well under both counts. Such a chat has under five
 nodes to an object (a plain message three, a schema about three), so the object count is met first:
 by parallel tool calls on most messages, or by tool schemas of small objects near the 256 KiB that

@@ -1,11 +1,13 @@
 //! The daemon's startup steps that run before anything else exists: process
-//! hardening, the identity checks, and the single-instance lock on the runtime directory.
+//! hardening, the identity checks, the allocator's settings, and the single-instance lock on the
+//! runtime directory.
 //!
-//! The decisions are pure functions ([`check_ids`], [`check_state_dir`], [`nofile_target`]),
-//! unit-tested here with the lock. The calls that change this process for good (umask, limits,
-//! dumpable) are in `process.rs`: a test cannot make them without breaking the test process, so
-//! the `sallyd` binary's tests cover them.
+//! The decisions are pure functions ([`check_ids`], [`has_allocator_settings`],
+//! [`check_state_dir`], [`nofile_target`]), unit-tested here with the lock. The calls that change
+//! this process for good (umask, limits, dumpable, its restart) are in `process.rs`: a test cannot
+//! make them without breaking the test process, so the `sallyd` binary's tests cover them.
 
+use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
@@ -46,6 +48,18 @@ pub enum StartError {
     /// Another `sallyd` of this user holds the lock.
     #[error("sallyd is already running ({0} is locked)")]
     AlreadyRunning(String),
+    /// `sallyd` started itself again and its allocator settings are still not its own.
+    #[error("sallyd's allocator setting {0} is still wrong after its restart")]
+    Allocator(&'static str),
+    /// `sallyd` could not start itself again with its allocator settings.
+    #[error("{path}: sallyd could not start itself again with its allocator settings: {source}")]
+    Restart {
+        /// The binary it tried to start.
+        path: String,
+        /// Why that failed.
+        #[source]
+        source: std::io::Error,
+    },
     /// A hardening call failed.
     #[error("{what}: {source}")]
     Harden {
@@ -80,6 +94,42 @@ pub fn check_ids(uid: u32, euid: u32, gid: u32, egid: u32) -> Result<(), StartEr
         });
     }
     Ok(())
+}
+
+/// The setting `sallyd` runs with (glibc's own default, 128 KiB, but fixed): a larger block is
+/// mapped alone and goes back to the system when it is freed. Without it glibc raises the
+/// threshold to the largest block freed so far, and what chats leave behind stays in the process:
+/// the bound on the check of a chat's body (`llm::body::MAX_OBJECTS`, RT-INF-03) then does not
+/// hold once chats have been served.
+pub const MMAP_THRESHOLD: (&str, &str) = ("MALLOC_MMAP_THRESHOLD_", "131072");
+/// What would override or undo [`MMAP_THRESHOLD`]: never set in the `sallyd` that serves.
+pub const ALLOCATOR_OVERRIDES: [&str; 4] = [
+    "GLIBC_TUNABLES",
+    "MALLOC_MMAP_MAX_",
+    "MALLOC_TRIM_THRESHOLD_",
+    "MALLOC_TOP_PAD_",
+];
+/// Set in the environment `sallyd` starts itself again with, so that it does so once.
+pub const RESTARTED: &str = "SALLYD_RESTARTED";
+
+/// Whether this process has `sallyd`'s allocator settings (glibc reads them from the environment
+/// before `main`), or is to start itself again with them. `var` reads its environment.
+///
+/// # Errors
+/// [`StartError::Allocator`] when it has started itself again already and a setting is still
+/// wrong: starting again would never end.
+pub fn has_allocator_settings(var: impl Fn(&str) -> Option<OsString>) -> Result<bool, StartError> {
+    let (name, value) = MMAP_THRESHOLD;
+    let wrong = if var(name).is_none_or(|v| v != value) {
+        Some(name)
+    } else {
+        ALLOCATOR_OVERRIDES.into_iter().find(|v| var(v).is_some())
+    };
+    match wrong {
+        None => Ok(true),
+        Some(name) if var(RESTARTED).is_some() => Err(StartError::Allocator(name)),
+        Some(_) => Ok(false),
+    }
 }
 
 /// The opened state directory must be a directory owned by `euid` with mode exactly 0700.
@@ -164,6 +214,52 @@ mod tests {
         let e = check_ids(1000, 1000, 1000, 1001).unwrap_err();
         assert!(matches!(e, StartError::SetId { what: "gid", .. }), "{e}");
         assert!(e.to_string().contains("1000") && e.to_string().contains("1001"));
+    }
+
+    /// [`has_allocator_settings`] in the environment `env`.
+    fn allocator(env: &[(&str, &str)]) -> Result<bool, StartError> {
+        has_allocator_settings(|name| {
+            let found = env.iter().find(|(n, _)| *n == name);
+            found.map(|(_, v)| OsString::from(v))
+        })
+    }
+
+    #[test]
+    fn sallyd_starts_itself_again_until_its_allocator_settings_are_its_own() {
+        let threshold = ("MALLOC_MMAP_THRESHOLD_", "131072");
+        assert!(allocator(&[threshold]).unwrap());
+        // Another variable of the allocator's is not looked at.
+        assert!(allocator(&[threshold, ("MALLOC_ARENA_MAX", "1")]).unwrap());
+        for env in [
+            vec![],
+            vec![("MALLOC_MMAP_THRESHOLD_", "131073")],
+            vec![("MALLOC_MMAP_THRESHOLD_", "")],
+            vec![threshold, ("GLIBC_TUNABLES", "")],
+            vec![threshold, ("MALLOC_MMAP_MAX_", "0")],
+            vec![threshold, ("MALLOC_TRIM_THRESHOLD_", "1")],
+            vec![threshold, ("MALLOC_TOP_PAD_", "1")],
+        ] {
+            assert!(!allocator(&env).unwrap(), "{env:?}");
+        }
+    }
+
+    /// Once only: a `sallyd` that has started itself again goes on with its settings, or refuses
+    /// the start and names the one that is wrong.
+    #[test]
+    fn a_restarted_sallyd_with_a_wrong_setting_refuses_the_start() {
+        let threshold = ("MALLOC_MMAP_THRESHOLD_", "131072");
+        let again = (RESTARTED, "1");
+        assert!(allocator(&[threshold, again]).unwrap());
+        for (env, named) in [
+            (vec![again], "MALLOC_MMAP_THRESHOLD_"),
+            (
+                vec![threshold, again, ("GLIBC_TUNABLES", "x")],
+                "GLIBC_TUNABLES",
+            ),
+        ] {
+            let e = allocator(&env).unwrap_err();
+            assert!(matches!(e, StartError::Allocator(n) if n == named), "{e}");
+        }
     }
 
     #[test]

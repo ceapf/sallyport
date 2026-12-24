@@ -868,6 +868,39 @@ instance whose stand-in engine is the red-team probe's `listen` mode on
   it and the other allocator settings (`common::peak::ALLOCATOR_ENV`); RT-MDL-03 passes with it
   set in the parent. The others' effects are reasoned from glibc's documentation, not measured.
   (RT-MDL-03)
+- glibc raises its mapping threshold to the largest mapped block freed so far (up to 32 MiB), and
+  a process that has freed one of 4 MiB then keeps blocks up to that size in its heap. Measured on
+  glibc 2.39 (Ubuntu 24.04, WSL2, debug test binary) with the check of a chat body, KiB over a
+  fresh control, highest of three runs over nine shapes, with the default arenas: fresh 18,348;
+  after a 4 MiB body refused before the parse 18,748; after one of 3.5 MiB that is no JSON 21,896;
+  after three chats whose trees were built 22,412. With one arena (`MALLOC_ARENA_MAX=1`), as in
+  `sallyd`, whose checks run on its first thread: 18,704, 18,872, 21,900 and 22,296, and in two of
+  24 runs of the shapes with an escape near the string's end 25,464 and 25,556 after the chats.
+  With `MALLOC_MMAP_THRESHOLD_=131072` in the environment the threshold stays where it is: at most
+  18,716 in 1,080 runs with one arena, 30 for each shape and each of the four; 52 mixed chats in
+  one process left it 16 KiB larger than the first four did. Fifty mixed chats in one process, over
+  a control that only copies the bodies: with the setting 18,112 to 19,076 in 40 runs, and once
+  19,228 on a loaded machine; without it 24,784 to 25,088 in the same 40, and up to 25,608 in three
+  before them. `GLIBC_TUNABLES` with
+  `glibc.malloc.mmap_threshold=33554432` wins over the variable: 22,152 after the chats, 18,028
+  without it. In a program with file capabilities (a copy of `printenv` with
+  `cap_net_bind_service+ep`) the variable is gone from the environment; that a set-id program loses
+  it the same way is glibc's documentation, not measured. (RT-INF-03)
+- With that threshold a process that checks four large bodies round after round does not grow, but
+  glibc's per-thread cache can keep one tree's worth of heap once, by how the heap is laid out.
+  Resident KiB after each of eight rounds, one arena, the same test binary (a part of each refused
+  key is kept by a hand mutation):
+
+  | kept per round | per-thread cache off (`glibc.malloc.tcache_count=0`) | cache on |
+  |---|---|---|
+  | nothing | 30,516 in all eight | 34,656, then up to 34,668 |
+  | 64 KiB | 30,588, 23,652, then 64 more a round to 24,036 | 34,792, then about 68 more a round to 35,256 |
+  | the whole key | 34,284, 31,048, then about 3,760 more a round to 53,616 | 38,424, then about 3,760 more a round to 64,768 |
+
+  The step down of about 7 MiB after the first round is why the growth test compares its last round
+  with the lowest earlier one: against the first round 64 KiB kept each time would pass. Without the
+  threshold, and with the cache off, all eight are 19,420: less stays resident then, though a
+  check's peak is higher. (RT-INF-03)
 
 ## Fuzz crate on pinned stable
 
