@@ -336,17 +336,14 @@ impl Chunks {
             };
         }
         let usage = answer.usage.as_ref().is_some_and(|u| !u.is_empty());
-        let choices = match answer.choice()? {
-            None => json!([]),
-            Some(choice) => match self.choice(choice)? {
-                Some(c) => json!([c]),
-                None if usage => json!([]),
-                None => return Ok(Event::Nothing),
-            },
+        let choice = match answer.choice()? {
+            None => None,
+            Some(choice) => self.choice(choice)?,
         };
-        if !usage && choices == json!([]) {
+        if choice.is_none() && !usage {
             return Ok(Event::Nothing);
         }
+        let choices = Value::from_iter(choice);
         let chunk = answer.written("chat.completion.chunk", &self.model, choices)?;
         Ok(Event::Chunk(chunk))
     }
