@@ -3,9 +3,9 @@
 //! and what each refusal is called are `connect.rs`'s.
 //!
 //! An engine is asked four times a second while it loads, so each cause is written once before the
-//! engine was first reached and once after, whatever comes between: what an engine plants once it
-//! is served leaves its own trace, and one that listens and plants something in turns gets no more
-//! than two entries for each check. An entry that could not be written is tried twice more by the
+//! engine is ready and once after, whatever comes between: what an engine plants once it is served
+//! leaves its own trace, and one that listens and plants something in turns gets no more than two
+//! entries for each check. An entry that could not be written is tried twice more by the
 //! same attempt, since a served engine may never be asked again, and anew when the same check
 //! refuses again.
 
@@ -66,20 +66,23 @@ pub(crate) struct InstanceSocket {
 impl Dial for InstanceSocket {
     type Stream = UnixStream;
 
-    /// The first attempt that a check refuses answers once its entry is written, or was given up
-    /// ([`Refusals::write`]); a later one the same check refuses does not wait. The backend and
-    /// `infer.unload` say `connect` only, or `deadline` for an engine that never got ready.
+    /// The attempt that a check refuses answers once its entry is written, or was given up
+    /// ([`Refusals::write`]); it does not wait while another attempt writes the same entry, or once
+    /// that is written. The backend and `infer.unload` say `connect` only, or `deadline` for an
+    /// engine that never got ready.
     async fn dial(&self) -> Result<UnixStream, DialError> {
         match reach(self.proc_dir.clone(), self.ids).await {
-            Ok(s) => {
-                self.refusals.reached();
-                Ok(s)
-            }
+            Ok(s) => Ok(s),
             Err(e) => {
                 self.refusals.write(&e).await;
                 Err(DialError::from(&e))
             }
         }
+    }
+
+    /// What refuses from now on is written anew.
+    fn ready(&self) {
+        self.refusals.0.ready.store(true, Ordering::Relaxed);
     }
 }
 
@@ -94,12 +97,12 @@ struct Log {
     sessions: Arc<Sessions>,
     subject: Subject,
     level: AuditLevel,
-    /// Whether the engine was ever reached; never taken back.
-    reached: AtomicBool,
+    /// Whether the engine was ever ready; never taken back.
+    ready: AtomicBool,
     told: Mutex<HashMap<Key, Told>>,
 }
 
-/// A cause, and whether the engine had been reached before it.
+/// A cause, and whether the engine had been ready before it.
 type Key = (Cause, bool);
 
 /// What was written of a cause.
@@ -126,14 +129,9 @@ impl Refusals {
             sessions,
             subject,
             level,
-            reached: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             told: Mutex::default(),
         }))
-    }
-
-    /// The engine was reached: what refuses from now on is written anew.
-    fn reached(&self) {
-        self.0.reached.store(true, Ordering::Relaxed);
     }
 
     /// Writes what is still to be written of the failed connect `e`, and waits for it. The entry
@@ -143,7 +141,7 @@ impl Refusals {
         let Some(cause) = Cause::of(e) else {
             return;
         };
-        let key = (cause, self.0.reached.load(Ordering::Relaxed));
+        let key = (cause, self.0.ready.load(Ordering::Relaxed));
         let before = self.0.told().insert(key, Told::Whole);
         if before == Some(Told::Whole) {
             return;

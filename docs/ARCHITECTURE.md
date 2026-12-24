@@ -554,7 +554,7 @@ refusal audits the real role.
   `type` (no socket), `owner`, `peer`, or `open` (it could not be opened or read for another
   reason). The first attempt that met it answers the engine's backend once the entry is written.
   An engine is asked four times a second while it loads, so each check is one entry before the
-  engine is first reached and one after, however often it listens in between: at most ten for an
+  engine is ready and one after, however often it listens in between: at most ten for an
   instance. An entry that could not be written is tried twice more, 100 ms apart, before that
   attempt answers, and anew when the same check refuses again. If all three tries fail and nothing
   asks the engine again, the refusal is a line in the operations log and no entry; the engine is

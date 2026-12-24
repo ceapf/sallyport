@@ -55,6 +55,9 @@ pub trait Dial: Send + Sync + 'static {
 
     /// One attempt.
     fn dial(&self) -> impl Future<Output = Result<Self::Stream, DialError>> + Send;
+
+    /// Told once the engine has answered that it is ready, before anyone is served by it.
+    fn ready(&self) {}
 }
 
 /// Why there is no connection.
@@ -199,7 +202,10 @@ impl<D: Dial> Engine<D> {
         loop {
             let attempt = end.min(Instant::now() + limits.attempt);
             match timeout_at(attempt, self.0.probe()).await {
-                Ok(Ok(true)) => return Ok(()),
+                Ok(Ok(true)) => {
+                    self.0.dial.ready();
+                    return Ok(());
+                }
                 Ok(Err(loss)) => return Err(loss),
                 Ok(Ok(false)) | Err(_) => {}
             }

@@ -114,21 +114,36 @@ impl Rig {
     fn at_work(&self) -> bool {
         self.sessions.instance_state("s-1") == InstanceState::Working
     }
+
+    /// Waits until an entry is being written.
+    async fn until_at_work(&self) {
+        let begun = async {
+            while !self.at_work() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let counted = tokio::time::timeout(WAIT, begun).await;
+        assert!(counted.is_ok(), "the entry was never counted as work");
+    }
 }
 
 const REFUSED: &str = "instance socket not reached";
 const UNWRITTEN: &str = "audit entry not written";
 
 /// RT-INF-06: each check that refuses is one `infer.refuse` entry and one line before the engine
-/// was first reached and one of each after, however often it refuses and whatever comes between,
-/// further connections included. What stands there and is no refusal of a check is a line only, and
+/// was ready and one of each after, however often it refuses and whatever comes between,
+/// connections included: an engine that listens while it loads does not use up the entry of what
+/// it plants once it is served. What stands there and is no refusal of a check is a line only, and
 /// a socket nobody listens on is neither.
 #[tokio::test]
-async fn each_check_is_one_entry_before_the_first_connection_and_one_after() {
+async fn each_check_is_one_entry_before_the_engine_is_ready_and_one_after() {
     let r = Rig::new("once");
     let name = r.name();
-    // The third time adds nothing.
-    for _ in 0..3 {
+    for round in 0..4 {
+        if round == 2 {
+            assert_eq!(r.checks(), ["link", "type"]);
+            r.socket.ready();
+        }
         assert_eq!(r.dial().await, Err(DialError::Refused), "absent");
         symlink("/tmp", &name).unwrap();
         for _ in 0..3 {
@@ -161,8 +176,8 @@ async fn each_check_is_one_entry_before_the_first_connection_and_one_after() {
     assert_eq!(decision.as_deref(), Some("deny"));
     assert_eq!(args, json!({"role": "inference", "check": "link"}));
     assert!(debug.contains("session: Some(\"s-1\")"), "{debug}");
-    // Before: absent, a link, a file. After: a datagram socket, and the three again.
-    assert_eq!(r.logged(REFUSED), 7);
+    // Absent, a link, a file, a datagram socket: before and after.
+    assert_eq!(r.logged(REFUSED), 8);
     assert_eq!(r.logged("symlink"), 2);
     assert_eq!(r.logged(UNWRITTEN), 0);
     assert!(!r.at_work());
@@ -192,13 +207,7 @@ async fn an_attempt_given_up_leaves_its_entry_to_be_written_and_waited_for() {
     symlink("/tmp", r.name()).unwrap();
     let held = r.sink.held();
     let dial = r.dialling();
-    let begun = async {
-        while !r.at_work() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    let counted = tokio::time::timeout(WAIT, begun).await;
-    assert!(counted.is_ok(), "the entry was never counted as work");
+    r.until_at_work().await;
     dial.abort();
     assert!(dial.await.unwrap_err().is_cancelled());
     let settled = r.sessions.instance_settled("s-1");
@@ -220,13 +229,7 @@ async fn a_second_refusal_while_the_entry_is_written_adds_none() {
     symlink("/tmp", r.name()).unwrap();
     let held = r.sink.held();
     let first = r.dialling();
-    let begun = async {
-        while !r.at_work() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    let counted = tokio::time::timeout(WAIT, begun).await;
-    assert!(counted.is_ok(), "the entry was never counted as work");
+    r.until_at_work().await;
     assert_eq!(joined(r.dialling()).await, Err(DialError::Refused));
     assert!(r.sink.rows().is_empty() && !first.is_finished(), "control");
     drop(held);
@@ -259,6 +262,23 @@ async fn an_entry_is_tried_three_times_by_the_attempt_that_met_the_refusal() {
     assert_eq!(left(0), 7);
     assert_eq!(r.checks(), ["link"]);
     assert_eq!(r.logged(UNWRITTEN), 1);
+}
+
+/// RT-AUD-03: between two tries there is a pause, and the entry is still the instance's work.
+#[tokio::test]
+async fn an_entry_between_two_tries_is_waited_for() {
+    let r = Rig::new("pause");
+    symlink("/tmp", r.name()).unwrap();
+    let fail = &r.sink.fail_next;
+    fail.store(1, std::sync::atomic::Ordering::SeqCst);
+    let began = std::time::Instant::now();
+    let dial = r.dialling();
+    r.until_at_work().await;
+    let settled = tokio::time::timeout(WAIT, r.sessions.instance_settled("s-1")).await;
+    assert_eq!(settled.unwrap(), InstanceState::Clear);
+    assert_eq!(r.checks(), ["link"]);
+    assert!(began.elapsed() >= Duration::from_millis(100));
+    assert_eq!(joined(dial).await, Err(DialError::Refused));
 }
 
 /// An entry whose every try failed is tried again when the check refuses again, and written
