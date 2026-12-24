@@ -24,8 +24,8 @@ struct Run {
 }
 
 /// The engine of `images.lock`, asked for a remote model once in each way the script knows, on
-/// the harness's own container options (it may open sockets, which the inference container may
-/// not), with no network but its loopback, where a web server counts the connections.
+/// the harness's own container options (it may open network sockets, which the inference container
+/// may not), with no network but its loopback, where a web server counts the connections.
 fn runs() -> Vec<Run> {
     let engine = built_image("inference");
     let pins = include_str!("../../../images/pins");
@@ -60,22 +60,30 @@ fn runs() -> Vec<Run> {
         ];
         let (code, out) = exec_in(&container, &script);
         assert_eq!(code, 0, "{out}");
+        // One JSON object a run; a warning of podman's own is no run.
         out.lines()
+            .filter(|l| l.starts_with('{'))
             .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
             .collect()
     })
 }
 
-/// `--offline` keeps each download option of the engine that can run here from asking for its
-/// model. Controls: the same option without the flag connects. An https address, and the option
-/// that names a Docker model whatever the flag says, end with the engine's own word that it was
-/// built without TLS, before any connection.
+/// `--offline` keeps three download options of the engine (a model's address, a Hub repository, a
+/// projector's address) from asking for their model. It is measured for these and claimed for no
+/// other. Controls: the same option without the flag connects. An https address of the counting
+/// server ends the engine before any connection, with its own word that it was built without TLS.
+/// The option that names a Docker model ends by the same word; it names no address of that server,
+/// so there the count shows nothing and the words alone do.
 ///
-/// Not shown: `--hf-repo-draft`, which asks for nothing before a main model has loaded.
+/// This measures the engine, not a launch: a launch passes none of these options, and its
+/// container opens no such socket and has no network. Not run: `--hf-repo-draft`, which asks for
+/// nothing before a main model has loaded, the presets that name a model of their own
+/// (`--gpt-oss-20b-default` and the like), and the server's own TLS options (`--ssl-*`).
 #[test]
 #[ignore = "needs the built engine (make images first): runs on target/images/images.lock"]
 fn the_built_engine_asks_for_no_model_offline_and_speaks_no_tls() {
-    const ASKED: &str = "404";
+    const ASKED: &str = "status code: 404";
+    const ASKED_HUB: &str = "GET failed (404)";
     const NO_MODEL: &str = "exiting due to model loading error";
     const NO_TLS: &str = "failed to download model: HTTPS is not supported.";
     // The case, whether offline, whether it connects, and the engine's own words, which show that
@@ -83,7 +91,7 @@ fn the_built_engine_asks_for_no_model_offline_and_speaks_no_tls() {
     let expected = [
         ("model-url", false, true, ASKED),
         ("model-url", true, false, NO_MODEL),
-        ("hf-repo", false, true, ASKED),
+        ("hf-repo", false, true, ASKED_HUB),
         ("hf-repo", true, false, NO_MODEL),
         ("mmproj-url", false, true, ASKED),
         ("mmproj-url", true, false, NO_MODEL),

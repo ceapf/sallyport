@@ -150,7 +150,7 @@ COPY llama-server /usr/local/bin/llama-server
 "
 image=inference
 expect 0 "the inference image from nothing" "$scratch"
-expect 1 "the inference image from a pinned base" "${from}RUN true
+expect 1 "the inference image from a pinned base" "${from}COPY llama-server /llama-server
 "
 expect 1 "from nothing, with a step" "${scratch}RUN true
 "

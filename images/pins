@@ -5,7 +5,7 @@
 #   A base image, pulled by digest into the user's image store through the build helper. The
 #   digest is that of the multi-platform index; podman runs its linux/amd64 manifest, and the
 #   build's record (images.fetched) lists the reference as pulled. A FROM line must name
-#   exactly the reference images/bases sets for its image.
+#   exactly the reference images/bases sets for its image (the inference image starts from none).
 # file <name> https://<url> <sha256, 64 hex> <bytes> <image>
 #   A wheel, a distribution package from a dated snapshot at an exact version, or a tarball:
 #   downloaded by images/fetch.sh and hashed as an opaque file, never opened by the fetch. It is

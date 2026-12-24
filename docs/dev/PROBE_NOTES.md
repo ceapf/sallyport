@@ -408,11 +408,12 @@ storage read first, state re-checked before and after each call), unless it says
   with loopback alone, against a web server there that counts connections
   (`crates/sallyd/tests/engine_image.rs`): `-m <file> --model-url`, `--hf-repo` with `HF_ENDPOINT`
   set and `-m <file> --mmproj-url` each connect without `--offline` and do not with it.
-  `--model-url` without `-m` downloads nothing: the server starts as a router. An `https`
-  address ends the engine with "HTTPS is not supported", before any connection.
-  `--hf-repo-draft` asked for nothing either way, since the main model did not load first. The
-  flag is measured for the options named here and claimed for no other. For every one of them
-  the launch's fixed command, the socket filter (Unix sockets only) and `--network=none` hold.
+  An `https` address ends the engine with "HTTPS is not supported", before any connection. Two
+  results were taken by hand and are in no test: `--model-url` without `-m` downloads nothing (the
+  server starts as a router), and `--hf-repo-draft` asked for nothing either way, since the main
+  model did not load first. The flag is measured for the options named here and claimed for no
+  other. The launch's command names no model to download, and the socket filter (Unix sockets
+  only) and `--network=none` apply whatever the flag does.
 - The inference image (`FROM scratch`, one `COPY`) holds five paths: `/` (0555), `/usr`,
   `/usr/local`, `/usr/local/bin` and the engine (0755), all `0:0`, also when built under a umask
   of 077.

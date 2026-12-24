@@ -100,6 +100,17 @@ engine_outputs() (
   no_mount_left "$helper" engine "$mounted"
 )
 
+# as_committed <image> <committed file> <read file>: the two are the same bytes. Else the first
+# lines that differ go to stderr, cut, every byte that is not printable shown as `?`.
+as_committed() {
+  local at="images/${2#"${2%/*/*}/"}"
+  cmp -s -- "$2" "$3" && return 0
+  echo "images: $1: ${2##*/} differs from $at (< committed, > built):" >&2
+  { diff -a -- "$2" "$3" || true; } | head -n 20 | head -c 4096 |
+    LC_ALL=C tr -c '\n\040-\176' '?' >&2 || true
+  return 1
+}
+
 # build_engine <pins> <src> <out> <inputs> <helper> <mounts file> <model file> <repo> <tag prefix>:
 # compiles the engine and leaves it with its tables in <out>/engine/, and beside them the record:
 # the commit and the image, the files of the context and the outputs with their sha256. Every
@@ -143,12 +154,7 @@ build_engine() (
   fi
   engine_outputs "$helper" "$name@$digest" "$dir" || exit 1
   for t in "${ENGINE_TABLES[@]}"; do
-    if ! cmp -s -- "$src/engine/$t" "$dir/$t"; then
-      echo "images: engine: $t differs from images/engine/$t (< committed, > built):" >&2
-      { diff -a -- "$src/engine/$t" "$dir/$t" || true; } | head -n 20 | head -c 4096 |
-        LC_ALL=C tr -c '\n\040-\176' '?' >&2 || true
-      exit 1
-    fi
+    as_committed engine "$src/engine/$t" "$dir/$t" || exit 1
   done
   rec+=("engine $commit $name@$digest")
   while read -r name mode file; do
@@ -164,7 +170,7 @@ build_engine() (
 )
 
 # engine_built <out> <file>: <file> (the engine in the inference image's build context) is the one
-# the engine's build recorded; prints the commit it recorded with it.
+# the engine's build recorded; prints "<commit> <sha256>" as recorded.
 engine_built() {
   local record="$1/engine/record" kind name value commit="" sha="" got
   if [[ -f "$record" && ! -L "$record" ]]; then
@@ -180,37 +186,49 @@ engine_built() {
     echo "images: inference: $1/engine holds no engine with its record: build it first" >&2
     return 1
   fi
-  printf '%s' "$commit"
+  printf '%s %s' "$commit" "$sha"
 }
 
 # elf_needs <file>: over what readelf printed of a program's header, program headers and dynamic
 # section: what it would load at its start, one line each (a library, a search path, a loader),
-# or `none`. Refused unless it is position-independent and its dynamic section was read, so an
-# empty answer never stands for a program that could not be read.
+# or `none`. Refused unless it is position-independent, its dynamic section was read and the
+# search itself ran, so an empty answer never stands for a program that could not be read.
 elf_needs() {
-  local found
+  local found rc=0
+  local entries='NEEDED|RPATH|RUNPATH|AUXILIARY|FILTER|AUDIT|DEPAUDIT'
   if ! grep -Eq '^ *Type: +DYN \(Position-Independent Executable file\)$' "$1" ||
     ! grep -Eq '^Dynamic section at offset 0x[0-9a-f]+ contains [0-9]+ entr(y|ies):$' "$1"; then
     echo "images: inference: the engine was not read as a position-independent program" >&2
     return 1
   fi
-  found="$(grep -E '\((NEEDED|RPATH|RUNPATH|AUXILIARY|FILTER)\)|^ *INTERP |program interpreter' \
-    "$1" | tr -s ' ')" || found=none
+  found="$(grep -aE "\\(($entries)\\)|^ *INTERP |program interpreter" "$1")" || rc=$?
+  # grep ends 1 when it found nothing, and higher when it failed.
+  case "$rc" in
+    0) found="$(tr -s ' ' <<<"$found")" || rc=2 ;;
+    1) found=none rc=0 ;;
+  esac
+  if [[ "$rc" -ne 0 ]]; then
+    echo "images: inference: what the engine would load was not read" >&2
+    return 1
+  fi
   printf '%s\n' "$found"
 }
 
-# check_engine_image <helper> <ref> <committed> <dir>: the inference image from outside, running
-# nothing from it, after check_image: every path in it, with its type, mode, owner and link
-# target, equals <committed>/files, and what the engine would load equals <committed>/libs. What
-# was read stays in <dir>. A byte of a name that is not printable is shown as `?`. The list of
-# libraries does not show what is linked into the program itself.
+# check_engine_image <helper> <ref> <committed> <dir> <sha256>: the inference image from outside,
+# running nothing from it, after check_image: every path in it, with its type, mode, owner and
+# link target, equals <committed>/files, what the engine would load equals <committed>/libs, and
+# the engine has the bytes the engine's build recorded (<sha256>), whether the image was built now
+# or found under its tag. What was read stays in <dir>. A byte of a name that is not printable is
+# shown as `?`. The list of libraries does not show what is linked into the program itself.
 check_engine_image() (
   set -euo pipefail
-  local helper="$1" ref="$2" committed="$3" dir="$4" mounted what
-  if [[ ! -x /usr/bin/find || ! -x /usr/bin/readelf ]]; then
-    echo "images: inference: the checks need /usr/bin/find and /usr/bin/readelf" >&2
-    exit 1
-  fi
+  local helper="$1" ref="$2" committed="$3" dir="$4" want="$5" mounted what got=""
+  for what in find readelf sha256sum; do
+    if [[ ! -x "/usr/bin/$what" ]]; then
+      echo "images: inference: the checks need /usr/bin/$what" >&2
+      exit 1
+    fi
+  done
   # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
   if ! mounted="$("$helper" unshare /bin/sh -c "$FIRST_LINK_SH"'
     set -eu
@@ -224,6 +242,7 @@ check_engine_image() (
     [ -z "$l" ] || { echo "a link at $l" >&2; exit 1; }
     # A file readelf cannot read is judged by what it printed, not by its status.
     LC_ALL=C /usr/bin/readelf -W -h -l -d "$m$e" >"$d/.elf.tmp" 2>&1 || true
+    /usr/bin/sha256sum <"$m$e" >"$d/.sha.tmp"
   ' sh "$ref" "$dir" "$ENGINE_ENTRY")"; then
     echo "images: inference: the image was not read from outside" >&2
     exit 1
@@ -233,11 +252,11 @@ check_engine_image() (
     exit 1
   elf_needs "$dir/.elf.tmp" >"$dir/libs" || exit 1
   for what in files libs; do
-    if ! cmp -s -- "$committed/$what" "$dir/$what"; then
-      echo "images: inference: $what differs from images/inference/$what (< committed, > built):" >&2
-      { diff -a -- "$committed/$what" "$dir/$what" || true; } | head -n 20 | head -c 4096 |
-        LC_ALL=C tr -c '\n\040-\176' '?' >&2 || true
-      exit 1
-    fi
+    as_committed inference "$committed/$what" "$dir/$what" || exit 1
   done
+  read -r got what <"$dir/.sha.tmp" || exit 1
+  if [[ ! "$want" =~ ^[0-9a-f]{64}$ || "$got" != "$want" ]]; then
+    echo "images: inference: the engine in the image is not the one that was built" >&2
+    exit 1
+  fi
 )

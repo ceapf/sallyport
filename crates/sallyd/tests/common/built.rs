@@ -17,7 +17,8 @@ use std::process::Command;
 use sallyd::sandbox::ImageRef;
 
 use super::container::{
-    BASE, PROBE, SHIM, executable, image_run, podman, probe_binary, run_id, shim_binary,
+    BASE, PROBE, RemoveOnDrop, SHIM, executable, image_run, podman, probe_binary, run_id,
+    shim_binary,
 };
 use super::locks::lock;
 
@@ -68,7 +69,8 @@ pub fn client_image(key: &str) -> ImageRef {
         from("/lib/ld-musl-x86_64.so.1", CLIENTS[3]),
     );
     let probe = std::fs::read(repo().join("tests/redteam/probe/probe.c")).unwrap();
-    let image = derived_image(&text, &(probe, shim_binary()), |context| {
+    // Checked while the lock is held: one look at the image's layers at a time.
+    let (image, _held) = derived_image_held(&text, &(probe, shim_binary()), |context| {
         executable(&context.join("sally-shim"), shim_binary());
         probe_binary(&context.join("probe"));
     });
@@ -87,25 +89,36 @@ pub fn derived_image(
     inputs: &impl Hash,
     fill: impl FnOnce(&Path),
 ) -> ImageRef {
+    derived_image_held(containerfile, inputs, fill).0
+}
+
+/// [`derived_image`] and the test image's lock, still held: the caller must not take it again
+/// before it lets this one go.
+fn derived_image_held(
+    containerfile: &str,
+    inputs: &impl Hash,
+    fill: impl FnOnce(&Path),
+) -> (ImageRef, std::fs::File) {
     let contract = std::fs::read_to_string(repo().join("images/contract")).unwrap();
     let mut h = std::hash::DefaultHasher::new();
     (containerfile, &contract, inputs).hash(&mut h);
     let name = "localhost/sallyport-test";
     let tag = format!("{name}:{}-{:016x}", image_run(), h.finish());
-    let _held = lock("test-image", true);
+    let held = lock("test-image", true);
     if !podman(&["image", "exists", &tag]).status.success() {
         build(&tag, containerfile, contract.trim_end(), fill);
     }
     let digest = inspect(&tag, "{{.Digest}}");
-    ImageRef::parse(&format!("{name}@{digest}")).unwrap()
+    (ImageRef::parse(&format!("{name}@{digest}")).unwrap(), held)
 }
 
 /// One `build_context` of `images/build.sh`, as `make images` calls it.
 fn build(tag: &str, containerfile: &str, contract: &str, fill: impl FnOnce(&Path)) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("client-image-{}", std::process::id()));
+        .join(format!("derived-image-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _removed = RemoveOnDrop(dir.clone());
     std::fs::write(dir.join("Containerfile"), containerfile).unwrap();
     fill(&dir);
     let out = Command::new("bash")
@@ -117,10 +130,9 @@ fn build(tag: &str, containerfile: &str, contract: &str, fill: impl FnOnce(&Path
         .args([tag, contract])
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         out.status.success(),
-        "the client image: {}",
+        "the derived image: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }

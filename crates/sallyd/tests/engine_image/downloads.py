@@ -1,9 +1,12 @@
-"""Runs the built engine once with each option that names a remote model, against a web server on
-this container's own loopback (the container has no other network), with and without --offline.
-Prints one JSON object a run: the case, whether --offline was given, the engine's exit status, or
-null when it had to be stopped, how many connections the server accepted during the run, and the
-engine's output. The server answers 404 to everything. Run by tests/engine_image.rs."""
+"""Runs the built engine with options that name a remote model, against a web server on this
+container's own loopback (the container has no other network): three options without and with
+--offline, an https address without it, and a Docker model, which names no address of this
+server, with it. Prints one JSON object a run: the case, whether --offline was given, the engine's
+exit status, or null when it had to be stopped, how many connections the server accepted during
+the run, and the engine's output. The server answers 404 to everything. Run by
+tests/engine_image.rs."""
 
+import http.client
 import http.server
 import json
 import os
@@ -35,10 +38,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def accepted(server):
+    """The connections accepted so far. Connections are accepted in the order they came, so the
+    answer to one of our own, left out of the count, shows that every earlier one was counted."""
+    own = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=LIMIT_SECONDS)
+    own.request("GET", "/")
+    own.getresponse().read()
+    own.close()
+    server.accepted -= 1
+    return server.accepted
+
+
 def run(name, arguments, offline, server, endpoint):
     shutil.rmtree(HOME, ignore_errors=True)
     os.makedirs(HOME)
-    before = server.accepted
+    before = accepted(server)
     command = [ENGINE, "--host", f"{HOME}/infer.sock", *arguments]
     if offline:
         command.append("--offline")
@@ -61,7 +75,7 @@ def run(name, arguments, offline, server, endpoint):
                 "case": name,
                 "offline": offline,
                 "status": status,
-                "connections": server.accepted - before,
+                "connections": accepted(server) - before,
                 "output": output.decode(errors="replace")[-4096:],
             }
         ),

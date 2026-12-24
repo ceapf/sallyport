@@ -59,6 +59,7 @@ cp "$root/images/inference/"{Containerfile,env,libs} "$src/inference/"
 # The committed list, with this user in place of the image's root.
 sed "s/ 0:0 / $(id -u):$(id -g) /" "$root/images/inference/files" >"$src/inference/files"
 : >"$pins"
+: >"$tmp/mounted"
 
 # The helper and the podman inside `unshare`, as in image_engine_test.sh. The image's environment
 # and labels come from files; the build's arguments go to $tmp/build-argv.
@@ -82,7 +83,8 @@ cat >"$tmp/pbin/podman" <<EOF
 #!/bin/sh
 case "\$*" in
   "image mount $name@$digest") echo '$image' ;;
-  "image umount $name@$digest" | "image mount") ;;
+  "image umount $name@$digest") ;;
+  "image mount") cat '$tmp/mounted' ;;
   *) exit 98 ;;
 esac
 EOF
@@ -151,6 +153,10 @@ differs "one link more" 'ln -s llama-server "$b/ls"' "/usr/local/bin/ls -> llama
 differs "a name with a newline" ': >"$b/x${nl}y"' "/usr/local/bin/x?y"
 differs "a folder with another mode" 'chmod 775 "$b"' "d 775"
 differs "a set-uid file" ': >"$b/s" && chmod 4755 "$b/s"' "set-id entries"
+esc=$'\033'
+differs "a set-uid file with a control byte in its name" \
+  ': >"$b/s$esc" && chmod 4755 "$b/s$esc"' "set-id entries"
+check "the control byte is not repeated" '[[ "$err" != *"$esc"* ]]'
 differs "the engine at 0644" 'chmod 644 "$b/llama-server"' \
   "no executable entry at /usr/local/bin/llama-server"
 differs "no engine" 'rm "$b/llama-server"' "no executable entry at /usr/local/bin/llama-server"
@@ -165,12 +171,28 @@ differs "another commit in the label" \
      >"$tmp/labels"' "labels"
 
 # What the program needs, read by readelf from outside. The host's own shell is a dynamic program.
-differs "a program that needs libraries and a loader" \
-  'cp --remove-destination /bin/sh "$b/llama-server"' "libc.so"
+differs "a program that needs libraries" \
+  'cp --remove-destination /bin/sh "$b/llama-server" && chmod 755 "$b/llama-server"' "libc.so"
+# A static program as the committed lists want it, but not the one the engine's build recorded: a
+# tag that another image holds, or a context changed while podman read it, would leave this.
+differs "another static program in the image" 'printf x >>"$b/llama-server"' \
+  "the engine in the image is not the one that was built"
 differs "a program that is no ELF file" 'printf "#!/bin/sh\n" >"$b/llama-server"' \
   "was not read as a position-independent program"
 differs "a cut ELF file" 'head -c 100 "$tmp/static" >"$b/llama-server"' \
   "was not read as a position-independent program"
+
+# The engine's own check, alone: a mount of the image it leaves behind refuses it.
+reset
+sha="$(_sha "$tmp/static")"
+alone() {
+  check_engine_image "$tmp/helper" "$name@$digest" "$src/inference" "$out/engine" "$sha" 2>"$tmp/err"
+}
+check "the engine's check alone passes" 'alone'
+printf '%s %s\n' "$name" "$image" >"$tmp/mounted"
+check "a mount the engine's check leaves behind is refused" \
+  '! alone && grep -q "an image mount remains" "$tmp/err"'
+: >"$tmp/mounted"
 
 # The engine that goes in is the one the engine's build recorded.
 differs "an engine that is not its record's" 'printf x >>"$out/engine/llama-server"' \
@@ -184,7 +206,7 @@ inference || rc=$?
 check "an engine changed in the build context: refused ($err)" \
   '[ "$rc" -ne 0 ] && [[ "$err" == *"llama-server in $ctx differs from its source or pin"* ]]'
 
-# elf_needs over readelf's own words: each way a program can name something to load.
+# elf_needs over readelf's own words: each entry by which a program names something to load.
 needs() {
   printf '%s\n' "  Type:                              DYN (Position-Independent Executable file)" \
     "Dynamic section at offset 0x1000 contains 2 entries:" "$1" >"$tmp/elf"
@@ -192,12 +214,19 @@ needs() {
 }
 check "a program that names nothing: none" \
   '[ "$(needs " 0x0000000000000000 (NULL)               0x0")" = none ]'
-for tag in NEEDED RPATH RUNPATH AUXILIARY FILTER; do
+for tag in NEEDED RPATH RUNPATH AUXILIARY FILTER AUDIT DEPAUDIT; do
   check "a program with a $tag entry" \
     '[[ "$(needs " 0x000000000000000f ($tag)  Library: [/x]")" == *"($tag) Library: [/x]" ]]'
 done
 check "a program with a loader" \
   '[[ "$(needs "      [Requesting program interpreter: /lib/ld.so]")" == *"/lib/ld.so]" ]]'
+check "a program with a loader's header alone" \
+  '[[ "$(needs "  INTERP         0x000318 0x0000000000000318")" == *"INTERP 0x000318"* ]]'
+# A tool that fails is no answer: `none` is what the committed list holds.
+needed=" 0x0000000000000001 (NEEDED)  Shared library: [libx.so]"
+check "a search that fails is refused" \
+  '! (grep() { [[ "$*" != *NEEDED* ]] && command grep "$@" || return 2; } && needs "$needed")'
+check "a rewrite that fails is refused" '! (tr() { return 1; } && needs "$needed")'
 printf '%s\n' "  Type:                              EXEC (Executable file)" \
   "Dynamic section at offset 0x1000 contains 2 entries:" >"$tmp/elf"
 check "a program that is not position-independent is refused" '! elf_needs "$tmp/elf" 2>/dev/null'
