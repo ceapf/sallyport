@@ -317,6 +317,24 @@ async fn another_failed_write_is_the_exchange_s_failure() {
     }
 }
 
+/// A flush and a shutdown reach the stream itself, here one that buffers.
+#[tokio::test]
+async fn a_flush_and_a_shutdown_reach_the_stream() {
+    let (mut engine, broker) = duplex(64);
+    let mut counted = Counted {
+        inner: tokio::io::BufWriter::new(broker),
+        left: CAP,
+    };
+    counted.write_all(b"x").await.unwrap();
+    counted.flush().await.unwrap();
+    let limit = Duration::from_secs(5);
+    let flushed = tokio::time::timeout(limit, engine.read_u8()).await;
+    assert_eq!(flushed.expect("not flushed").unwrap(), b'x');
+    counted.shutdown().await.unwrap();
+    let ended = tokio::time::timeout(limit, engine.read(&mut [0; 1])).await;
+    assert_eq!(ended.expect("not shut down").unwrap(), 0);
+}
+
 /// A read is bounded, however much room hyper offers: that room is cleared before each one.
 #[tokio::test]
 async fn one_read_takes_no_more_than_its_share() {

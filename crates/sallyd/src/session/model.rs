@@ -4,12 +4,13 @@
 //! The session is listed and supervised first, so its stop reaches a start that still waits.
 //! Then, in this order: the instance is launched and handed to the supervisor (`instance.rs`);
 //! its engine is waited for until it is ready; `llm.sock` is bound (0600) beside `agent.sock`;
-//! and the supervisor is handed its server, which listens from then on. A supervisor that is
-//! ending its session takes nothing, so no chat is served after a stop began.
+//! and the supervisor is handed its server, which accepts from then on. A supervisor that is
+//! ending its session takes none, so a start that lost against a stop never serves a chat; a
+//! server it already has accepts until the stop shuts it down (`supervise.rs`, step 4).
 //!
 //! A step that fails ends the session `start-failed`. For an engine that never got ready,
 //! `infer.unload` says why; a session stopped meanwhile keeps the reason of that stop. The start
-//! answers once the session has ended.
+//! answers once the session has ended, or its stop has failed.
 //!
 //! From then on the loss of the engine ends the session `model-lost`: its backend told of one
 //! ([`Loss`]), or the engine ended by itself. Nothing starts another.
@@ -68,21 +69,34 @@ pub(super) struct ModelSession {
     pub(super) crash: CrashReporter,
 }
 
-/// A session's model server on its way to its supervisor: bound, and not listening yet.
+/// A session's model server on its way to its supervisor: its socket is bound, and nothing is
+/// accepted yet.
 pub(super) struct Serve {
     server: Arc<Llm<Engine<InstanceSocket>>>,
     listener: UnixListener,
     uid: u32,
     crash: CrashReporter,
     lost: mpsc::Receiver<Loss>,
-    /// Answered once it listens; dropped when the session is ending.
+    /// Answered once it is served; dropped when the session is ending.
     taken: oneshot::Sender<()>,
 }
 
-/// A session's model server, listening.
+/// A session's model server, accepting.
 pub(super) struct Serving {
-    pub(super) handle: Handle,
-    pub(super) lost: mpsc::Receiver<Loss>,
+    server: Arc<Llm<Engine<InstanceSocket>>>,
+    handle: Handle,
+    lost: mpsc::Receiver<Loss>,
+}
+
+impl Serving {
+    /// What the session's stop takes: the listener to shut down, and the loss that may still be
+    /// told. With `loss` the stop follows a loss, which the chats it cuts then name.
+    pub(super) fn ending(self, loss: Option<Loss>) -> (Handle, mpsc::Receiver<Loss>) {
+        if loss.is_some() {
+            self.server.engine_lost();
+        }
+        (self.handle, self.lost)
+    }
 }
 
 /// What a session's supervisor holds of its model.
@@ -95,10 +109,11 @@ pub(super) struct Model {
 }
 
 impl Model {
-    /// The supervisor takes the server, which listens from now on.
+    /// The supervisor takes the server, which accepts from now on.
     pub(super) fn serve(&mut self, s: Serve) {
         self.serving = Some(Serving {
-            handle: s.server.listen(s.listener, s.uid, s.crash),
+            handle: Arc::clone(&s.server).listen(s.listener, s.uid, s.crash),
+            server: s.server,
             lost: s.lost,
         });
         let _ = s.taken.send(());
@@ -140,7 +155,7 @@ impl From<StartError> for Failed {
 
 impl Registry {
     /// Starts the model of session `s`, listed and supervised, and answers once its `llm.sock` is
-    /// served; a failure is answered once the session has ended.
+    /// served; a failure is answered once the session has ended, or its stop has failed.
     pub(super) async fn start_model(
         &self,
         s: ModelSession,

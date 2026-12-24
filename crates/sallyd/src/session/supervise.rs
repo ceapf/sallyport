@@ -10,7 +10,7 @@
 //! 3. every pending approval is withdrawn (`approval.withdraw`, `session-stop`);
 //! 4. the stop signal: a running shell is killed, a write or delete that has not begun aborts;
 //!    the agent listener and the model's server shut down meanwhile, a chat under way with its
-//!    `llm.response`;
+//!    `llm.response` (within the listener's grace, after which it is aborted);
 //! 5. at most [`STOP_DRAIN`] for the operations in flight to end, each with its `tool.result`;
 //!    a panic reported meanwhile is audited `session.crash`. Then the engine's end,
 //!    `infer.unload`, for a session with an instance, with the reason of its loss if it was lost
@@ -343,8 +343,8 @@ impl Registry {
         ops.close();
         let state = self.p.launcher.shut_instances(&sid);
         let Model { instance, serving } = model;
-        let (server, mut lost) = serving.map(|s| (s.handle, s.lost)).unzip();
         let loss = why.loss();
+        let (server, mut lost) = serving.map(|s| s.ending(loss)).unzip();
         let mut instance = InstanceLeft::of(instance, state, &running);
         let containers = instance.iter().flat_map(InstanceLeft::containers);
         let containers = containers.chain([running.name().to_owned()]).collect();

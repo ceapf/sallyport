@@ -1157,9 +1157,8 @@ and, as its turn source, by driven sessions (§4.1); only the explicit `model` p
 `sessions.create` enables it, and it answers a driver, never a harness.
 
 **The engine** (`llm::engine`, the backend of a session's own instance). It reaches the instance
-by the checked connect of §3.5; the check that refused is named once in the operational log. No
-byte of either side
-reaches the other unparsed. To the engine goes one request per connection, with a fixed path and
+by the checked connect of §3.5; a check that refuses is named in the operational log, once
+between two connections that were made. No byte of either side reaches the other unparsed. To the engine goes one request per connection, with a fixed path and
 head (`Host: localhost`, `Connection: close`, and the JSON body's type and length), its body
 written from the checked chat's named members; `max_tokens` is always there. One chat at a time
 is with the engine; the others wait in the broker, at most 1 800 s, then `503 busy`. A chat that
@@ -1325,7 +1324,7 @@ The session registry (`sallyd::session`, Task 12) owns every live session.
    handed to the supervisor, which serves it from then on. A stop or a shutdown meanwhile ends
    the session for its own reason, and the start with it. An engine that is never ready ends
    the session `start-failed`, with the cause in `infer.unload`. The caller is answered once
-   the model is served, or once the session has ended.
+   the model is served, or once the session has ended or its stop has failed.
 
 A failed `session.start` append binds nothing, writes a best-effort `session.stop`
 (`start-failed`: the entry may have reached the log) and stops the workspace. Any failure after it
@@ -2021,9 +2020,13 @@ sallyport/
     answered: 503 `model-busy-wait`, or 502 with `engine-error` (and its `engine_status`),
     `bad-tool-call`, `model-lost`, `request-not-written` (a chat passed the check and could not be
     written for the engine) or `backend-error`. `status` is that of the reply prepared, which a
-    peer that leaves at that moment may not get. A chat under way when the server stops says
-    `reason: session-stop` (`status: null` when nothing was sent, else `cut: true`), before the
-    server's shutdown ends; a request cut before its `llm.request` leaves no entry.
+    peer that leaves at that moment may not get. A chat under way when the server stops is cut:
+    `reason: session-stop`, with `status: null` when nothing was sent, else `cut: true`. When the
+    server stops since the engine is lost, the reason is `model-lost`, and a chat that was sent
+    nothing gets its 502. An answer that was ready before the stop is still sent. All this ends
+    within the 2 s that the server's shutdown waits; a chat still there is aborted (one whose
+    entry takes longer to write, or whose client does not read). A request cut before its
+    `llm.request` leaves no entry.
 - **Approval rendering** (`approvals::render`; Task 10): the broker builds
   the text from the action itself. Printable ASCII is shown as is except `\` (`\\`); every other
   ASCII byte is `\xNN` and every other character `\u{…}`, so controls, ESC/CSI/OSC, bidi and
