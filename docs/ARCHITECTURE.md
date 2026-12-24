@@ -362,8 +362,8 @@ and the claims are held until `sallyd` exits.
    directory reached through a bind alias or a second mount of the same filesystem therefore
    still conflicts. No sandbox ever holds write access to an ancestor, a descendant or the same
    directory as another session's mount, so no live sandbox can swap what another session's
-   launch scan pinned. `Launcher::remove_orphans` removes `sp-ws-*`/`sp-h-*` containers (and
-   their mount-link probes, `sp-probe-ws-*`/`sp-probe-h-*`) a
+   launch scan pinned. `Launcher::remove_orphans` removes `sp-ws-*`/`sp-h-*`/`sp-infer-*` containers (and
+   their mount-link probes, `sp-probe-ws-*`/`sp-probe-h-*`/`sp-probe-infer-*`) a
    previous `sallyd` of this installation left running (audited `sandbox.orphan_removed` with
    the name, the full ID it removes by, and `sweep: startup`); `sallyd` calls it before it accepts the first launch, then every 60 s
    (`sweep: periodic`): a `podman create` a killed `sallyd` left running can make
@@ -376,7 +376,8 @@ and the claims are held until `sallyd` exits.
    synced), and never regenerated), has a session container's name and no live session owns it. One without the
    label (another daemon's, a test run's, or one made before the label existed) is never
    removed. The label is compared in `sandbox::orphans`, after podman's own label filter. A
-   launch reserves its id before it creates anything, so no sweep takes a launch in progress; a
+   workspace or harness launch reserves its id before it creates anything, so no sweep takes one
+   in progress (an inference launch holds no session's id yet, so a sweep can take it, #134); a
    container a stop removes during the sweep drops out of its second listing; a failed periodic
    sweep is an oplog line, retried at the next. The listing asks podman for one label only,
    `<full ID> <name> <installation label>`, each a JSON string, never the whole label set: a
