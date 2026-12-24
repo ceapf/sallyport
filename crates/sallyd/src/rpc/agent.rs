@@ -39,7 +39,7 @@ use sally_core::audit::{Actor, NewEntry};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::frame::{self, Frame};
@@ -90,7 +90,8 @@ struct WithdrawOnDrop<T: ToolHandler> {
     handler: Arc<T>,
     call: u64,
     armed: bool,
-    /// The session's reporter: a panic in the withdraw is a session crash (`agent.call`).
+    /// The session's reporter: a panic here is a session crash (`agent.call`). One inside the
+    /// prompt's withdraw the queue reports itself (`approval.withdraw`).
     crash: CrashReporter,
 }
 
@@ -343,6 +344,7 @@ impl<T: ToolHandler> Agent<T> {
         // awaited through its guard, so a teardown during the drain still aborts it. A call or
         // the writer that panics meanwhile is reported by the session's reporter at once (both
         // run through `CrashReporter::owned`), even if this task is aborted before it reaps them.
+        // A withdraw that panics is reported the same way, and the next prompt is still withdrawn.
         let open: Vec<u64> = lock(&conn.pending).values().map(|f| f.call).collect();
         for call in open {
             self.handler.withdraw(call, Withdraw::Closed).await;
@@ -383,17 +385,12 @@ impl<T: ToolHandler> Agent<T> {
             Err(Unadmitted::Unrecorded) => return Driven::Unrecorded,
         };
         let handler = Arc::clone(&self.handler);
-        let (tx, rx) = oneshot::channel();
-        // Through the reporter, so a panic is reported even after the caller went away. Its
-        // abort handle is not kept: a call its caller dropped still runs to its end (only its
-        // prompt is withdrawn), like a call on a closed connection.
-        self.crash.spawn(CALL_TASK, {
+        // Through the reporter, so a panic is reported even after the caller went away. A call
+        // its caller dropped still runs to its end (only its prompt is withdrawn), like a call
+        // on a closed connection.
+        let running = self.crash.run(CALL_TASK, slot, {
             let handler = Arc::clone(&handler);
-            async move {
-                let outcome = handler.call(call, name, arguments).await;
-                drop(slot);
-                let _ = tx.send(outcome);
-            }
+            async move { handler.call(call, name, arguments).await }
         });
         let mut away = WithdrawOnDrop {
             handler,
@@ -401,13 +398,10 @@ impl<T: ToolHandler> Agent<T> {
             armed: true,
             crash: self.crash.clone(),
         };
-        // A panicked call drops `tx`: reported, and answered as unrecorded.
-        let outcome = rx.await;
+        // A panicked call is reported, and answered as unrecorded.
+        let outcome = running.await.flatten();
         away.armed = false;
-        match outcome {
-            Ok(Some(o)) => Driven::Done(o),
-            Ok(None) | Err(_) => Driven::Unrecorded,
-        }
+        outcome.map_or(Driven::Unrecorded, Driven::Done)
     }
 
     /// A driven call refused for `reason`: its `rpc.deny`, then [`Driven::Denied`].

@@ -503,7 +503,7 @@ impl Registry {
             Live {
                 info: info.clone(),
                 desk: Some(desk.clone()),
-                crash: Some(crash.clone()),
+                crash: Some(crash),
                 driver,
                 line: Some(line),
                 requests: tx.clone(),
@@ -517,7 +517,6 @@ impl Registry {
             agent: handle,
             desk,
             exit,
-            crash,
             crashes,
             requests: rx,
             first,
@@ -566,6 +565,7 @@ impl Registry {
             Limits::from_manifest(&v.approvals),
             rec.clone(),
             Some(Arc::clone(&self.p.approver)),
+            crash.clone(),
         );
         let tools = Tools::new(Parts {
             builtin: v.tools.builtin.clone(),

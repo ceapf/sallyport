@@ -156,17 +156,18 @@ fn fx(timeout: Duration, max_pending: usize) -> Fx {
         max_pending,
     };
     let approver = std::sync::Arc::clone(&shown) as std::sync::Arc<dyn Approver>;
+    // Kept, so a test can read a call's panic as the daemon does (RT-AG-15).
+    let (crash, crashes) = crate::daemon::crash::CrashReporter::channel();
     let (gate, desk) = queue::new(
         "s-rt".to_owned(),
         policy,
         limits,
         rec.clone(),
         Some(approver),
+        crash.clone(),
     );
     let exec = std::sync::Arc::new(Recording::default());
     let handler = Gated::new(gate.clone(), std::sync::Arc::clone(&exec));
-    // Kept, so a test can read a call's panic as the daemon does (RT-AG-15).
-    let (crash, crashes) = crate::daemon::crash::CrashReporter::channel();
     let agent = std::sync::Arc::new(Agent::new(handler, rec, crash));
     Fx {
         agent,
@@ -700,7 +701,8 @@ async fn a_refusal_that_cannot_be_written_sends_no_reply() {
             timeout: Duration::from_secs(1),
             max_pending: 1,
         };
-        let (gate, _) = queue::new("s-rt".to_owned(), none, limits, rec, None);
+        let (crash, _) = crate::daemon::crash::CrashReporter::channel();
+        let (gate, _) = queue::new("s-rt".to_owned(), none, limits, rec, None, crash);
         Gated::new(gate, std::sync::Arc::clone(&exec))
     };
     let ls = || -> Map<String, Value> { [("cmd".to_owned(), json!(["ls"]))].into_iter().collect() };

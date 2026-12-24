@@ -325,8 +325,9 @@ impl Fx {
             max_pending: 5,
         };
         let approver = Arc::clone(&self.hub) as Arc<dyn Approver>;
+        let (crash, _) = crate::daemon::crash::CrashReporter::channel();
         let (gate, desk) =
-            crate::approvals::new(id.to_owned(), policy, limits, rec, Some(approver));
+            crate::approvals::new(id.to_owned(), policy, limits, rec, Some(approver), crash);
         self.gates.lock().unwrap().push(gate);
         self.fake.live.lock().unwrap().push((info(id), Some(desk)));
         sink

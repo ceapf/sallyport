@@ -251,8 +251,8 @@ fn read_stat(dir: &OwnedFd) -> Option<Stat> {
     procs::parse_stat(&text)
 }
 
-/// A dropped call's kill of its session ([`Inner::kill_call`]), run off the runtime.
-type SessionKill = Box<dyn FnOnce() + Send>;
+/// Starts a dropped call's kill of its session ([`Inner::kill_call`]) off the runtime.
+type SessionKill = Box<dyn FnOnce() -> tokio::task::JoinHandle<()> + Send>;
 
 /// What a dropped call kills: the started process at once through its pidfd, and the call's
 /// session off the runtime, as a task of the session's reporter.
@@ -276,9 +276,14 @@ impl KillOnDrop {
     fn kills(&mut self, inner: &Arc<Inner>, call: Option<Call>) {
         self.session = call.map(|c| {
             let inner = Arc::clone(inner);
-            Box::new(move || inner.kill_call(c)) as SessionKill
+            off_the_runtime(move || inner.kill_call(c))
         });
     }
+}
+
+/// `kill` as a [`SessionKill`]: started, it runs on the blocking pool.
+fn off_the_runtime(kill: impl FnOnce() + Send + 'static) -> SessionKill {
+    Box::new(move || tokio::task::spawn_blocking(kill))
 }
 
 impl Drop for KillOnDrop {
@@ -289,19 +294,40 @@ impl Drop for KillOnDrop {
         // Without a runtime (it is shutting down) nothing can run the kill; the container's
         // removal ends the rest.
         if let (Some(kill), Ok(_)) = (self.session.take(), tokio::runtime::Handle::try_current()) {
-            // Handed to the blocking pool here, so that it runs even if no task is polled again.
-            let killed = tokio::task::spawn_blocking(kill);
-            // A panic in it continues in this task (`joined`), which the session's reporter
-            // reports as `tool`, the run section's name.
-            self.crash.spawn("tool", async move {
-                let _ = super::joined(killed.await);
-            });
+            // Handed to the blocking pool here, so that it does not wait for a task to be polled.
+            hand_over(&self.crash, kill);
         }
     }
 }
 
-/// Aborts an output reader when dropped.
+/// Starts a dropped call's kill with `start`. A panic in the kill, or in `start` itself (tokio's
+/// when the host refuses the blocking pool a thread), continues in a task that the session's
+/// reporter reports as `tool`, the run section's name. Neither leaves the drop: one may run while
+/// its call's panic unwinds, and a second panic there would end `sallyd`.
+fn hand_over(crash: &CrashReporter, start: impl FnOnce() -> tokio::task::JoinHandle<()>) {
+    let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
+    crash.spawn("tool", async move {
+        match started {
+            Ok(killed) => {
+                let _ = super::joined(killed.await);
+            }
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    });
+}
+
+/// Aborts a pipe's task when dropped.
 struct Reader(tokio::task::JoinHandle<()>);
+
+impl Reader {
+    /// Ends the task now: a panic it has ended in continues here, and one still running is
+    /// aborted.
+    async fn end(mut self) {
+        if self.0.is_finished() {
+            let _ = super::joined((&mut self.0).await);
+        }
+    }
+}
 
 impl Drop for Reader {
     fn drop(&mut self) {
@@ -423,7 +449,7 @@ impl PodmanExec {
                 drop(gate);
                 kill(me, call).await;
                 let why = lost.err().flatten().unwrap_or("start-timeout");
-                pipes.halt();
+                pipes.abandon().await;
                 return out(Status::Killed(why));
             }
         };
@@ -521,13 +547,25 @@ impl Pipes {
         }
     }
 
-    /// Ends the pipe tasks once the client exited. The shell tool's readers get [`DRAIN_LIMIT`]
-    /// in all; an attached command's end at the end of their pipes, at [`DRAIN_LIMIT`] of a
-    /// pipe's idleness, or at a stop or disconnect; time waiting for room in the output queue
-    /// does not count. The input writer ends with the run: an input it has
-    /// not written is dropped unanswered, which its connection tells as `input-closed`. A panic in
-    /// one of them continues here, in the call's own task (RT-AG-15): output that stopped at a
-    /// panic is never answered as if it were whole.
+    /// Ends the pipe tasks of a command whose start was not seen: none is waited for. A panic one
+    /// of them has already ended in continues here, as in [`Self::drain`].
+    async fn abandon(self) {
+        let Self {
+            readers, writer, ..
+        } = self;
+        for task in readers.into_iter().flatten().chain(writer) {
+            task.end().await;
+        }
+    }
+
+    /// Ends the pipe tasks once the client exited. Each of the shell tool's readers gets
+    /// [`DRAIN_LIMIT`]; an attached command's end at the end of their pipes, at [`DRAIN_LIMIT`]
+    /// of a pipe's idleness, or at a stop or disconnect; time waiting for room in the output
+    /// queue does not count. The input writer ends with the run: one still writing is aborted,
+    /// and an input it has not written is dropped unanswered, which its connection tells as
+    /// `input-closed`. A panic in one of them continues here, in the call's own task (RT-AG-15),
+    /// so the writer's is told when the command ends: output that stopped at a panic is never
+    /// answered as if it were whole.
     async fn drain(self, ops: &Ops, disconnect: Option<watch::Receiver<bool>>) {
         let Self {
             readers,
@@ -535,10 +573,8 @@ impl Pipes {
             exited,
             halt,
         } = self;
-        if let Some(mut w) = writer
-            && w.0.is_finished()
-        {
-            let _ = super::joined((&mut w.0).await);
+        if let Some(w) = writer {
+            w.end().await;
         }
         let Some(exited) = exited else {
             for r in readers.into_iter().flatten() {
@@ -696,7 +732,7 @@ mod tests {
 
     /// A panic in a task that reads a command's output or writes its input continues in the task
     /// that ends them, for the shell tool and for an attached command. Control first: tasks that
-    /// end are waited for and nothing panics.
+    /// ended without one are joined and nothing panics.
     #[tokio::test]
     async fn a_panic_in_a_pipes_task_reaches_the_call() {
         for attached in [false, true] {
@@ -731,6 +767,79 @@ mod tests {
         }
     }
 
+    /// A command whose start was not seen: a pipe's task that has already panicked is not lost,
+    /// and one that still runs is aborted, not waited for. Control first: with no panic the
+    /// call goes on to its answer.
+    #[tokio::test]
+    async fn an_abandoned_commands_pipes_tell_a_panic_and_wait_for_nothing() {
+        for broken in [None, Some("reader"), Some("writer")] {
+            let (held, gone) = tokio::sync::oneshot::channel::<()>();
+            let running = super::Reader(tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            }));
+            let task = |name| {
+                super::Reader(tokio::spawn(async move {
+                    assert!(broken != Some(name), "the {name} panics");
+                }))
+            };
+            let (reader, writer) = (task("reader"), task("writer"));
+            while !(reader.0.is_finished() && writer.0.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+            let pipes = super::Pipes {
+                readers: [Some(running), Some(reader)],
+                writer: Some(writer),
+                exited: None,
+                halt: None,
+            };
+            let end = tokio::time::timeout(Duration::from_secs(5), tokio::spawn(pipes.abandon()));
+            let end = end.await.expect("nothing is waited for");
+            assert_eq!(end.is_err_and(|e| e.is_panic()), broken.is_some());
+            let aborted = tokio::time::timeout(Duration::from_secs(5), gone).await;
+            assert!(aborted.expect("aborted within 5 s").is_err());
+        }
+    }
+
+    /// A dropped call's kill is handed to the blocking pool by the drop itself: it runs though
+    /// this one-thread runtime polls no task afterwards.
+    #[tokio::test]
+    async fn a_dropped_calls_kill_needs_no_task_to_be_polled() {
+        let (crash, _crashes) = crate::daemon::crash::CrashReporter::channel();
+        let (ran, done) = std::sync::mpsc::channel();
+        let mut guard = super::KillOnDrop::armed_by(crash);
+        guard.session = Some(super::off_the_runtime(move || {
+            let _ = ran.send(());
+        }));
+        drop(guard);
+        // Blocks the runtime's only thread on purpose: nothing is awaited.
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("the kill ran while no task was polled");
+    }
+
+    /// The host refuses the kill its thread (tokio panics then) while the call's own panic
+    /// unwinds: the second panic stays inside the drop, where it would end the process, and both
+    /// are reported.
+    #[tokio::test]
+    async fn a_kill_that_cannot_start_while_its_call_panics_is_reported() {
+        let (crash, mut crashes) = crate::daemon::crash::CrashReporter::channel();
+        let mut guard = super::KillOnDrop::armed_by(crash.clone());
+        guard.session = Some(Box::new(|| panic!("no thread for the kill")));
+        crash.spawn("tool", async move {
+            let _guard = guard;
+            panic!("the call panics");
+        });
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            let c = tokio::time::timeout(Duration::from_secs(5), crashes.recv());
+            let c = c.await.expect("a report within 5 s").expect("a report");
+            assert_eq!(c.task, "tool");
+            told.push(c.payload);
+        }
+        told.sort();
+        assert_eq!(told, ["no thread for the kill", "the call panics"]);
+    }
+
     /// A dropped call's kill of its session runs off the runtime, its end watched by a task of
     /// the session's reporter: a panic in it is reported as `tool`. Control first: a kill that
     /// returns runs, on another thread than this runtime's one, and reports nothing.
@@ -739,7 +848,7 @@ mod tests {
         let (crash, mut crashes) = crate::daemon::crash::CrashReporter::channel();
         let (ran, done) = tokio::sync::oneshot::channel();
         let mut guard = super::KillOnDrop::armed_by(crash.clone());
-        guard.session = Some(Box::new(move || {
+        guard.session = Some(super::off_the_runtime(move || {
             let _ = ran.send(std::thread::current().id());
         }));
         drop(guard);
@@ -749,7 +858,7 @@ mod tests {
             .expect("control: the kill ran");
         assert_ne!(thread, std::thread::current().id(), "off the runtime");
         let mut guard = super::KillOnDrop::armed_by(crash);
-        guard.session = Some(Box::new(|| panic!("the kill panics")));
+        guard.session = Some(super::off_the_runtime(|| panic!("the kill panics")));
         drop(guard);
         let c = tokio::time::timeout(Duration::from_secs(5), crashes.recv())
             .await

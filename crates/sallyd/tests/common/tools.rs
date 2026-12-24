@@ -79,6 +79,7 @@ pub fn session(x: &Lx, v: &ValidatedManifest, r: &Running, timeout: Duration) ->
         AuditLevel::Full,
     );
     let shown = Arc::new(Shown::default());
+    let crash = CrashReporter::channel().0;
     let (gate, desk) = queue::new(
         r.paths().id().as_str().to_owned(),
         Policy::from_manifest(v),
@@ -88,9 +89,9 @@ pub fn session(x: &Lx, v: &ValidatedManifest, r: &Running, timeout: Duration) ->
         },
         rec.clone(),
         Some(Arc::clone(&shown) as Arc<dyn Approver>),
+        crash.clone(),
     );
     let ops = Ops::new();
-    let crash = CrashReporter::channel().0;
     let tools = Tools::new(Parts {
         builtin: v.manifest().tools.builtin.clone(),
         mounts: session_mounts(v, r),

@@ -698,19 +698,15 @@ impl<R: Runner> Executor for Tools<R> {
     /// The call enters the session's operations or is denied `session-stopping`; its run
     /// section, from `tool.run`/`tool.read` to `tool.result`, is a task of its own holding the
     /// operation, so a caller dropped meanwhile loses no effect and no entry, and the session's
-    /// stop waits for it.
+    /// stop waits for it. The operation ends only once a panic in the section is reported, so
+    /// that stop finds the crash (RT-AG-15).
     async fn run(&self, ticket: Ticket) -> Option<ToolOutcome> {
         let Some(op) = self.core.ops.enter() else {
             return self.core.stopping(ticket.bound()).await;
         };
         let core = Arc::clone(&self.core);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.crash.spawn("tool", async move {
-            let out = core.run(ticket).await;
-            drop(op);
-            let _ = tx.send(out);
-        });
-        rx.await.ok().flatten()
+        let section = async move { core.run(ticket).await };
+        self.crash.run("tool", op, section).await.flatten()
     }
 }
 
