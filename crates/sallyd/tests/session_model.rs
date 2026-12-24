@@ -34,7 +34,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 fn model(x: &Lx, mode: &str) -> ModelStart {
     ModelStart {
         model: x.model(),
-        image: engine_image(mode),
+        image: as_engine(engine_image(mode)),
         context: CONTEXT,
         cpus: Cpus::from_millis(1000),
         memory: ByteSize::from_bytes(ROOMY),

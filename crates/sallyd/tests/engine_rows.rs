@@ -6,8 +6,8 @@
 //! The image is the one that `images.lock` of the user's own state directory names, by digest;
 //! the model is named by its SHA-256, as `sally models list` shows it. Its file is copied out of
 //! the user's library, which is only read, and goes through the import and the hand-off of a
-//! library of the test's own. Without `MODEL`, or without the image in the lock, every test
-//! fails: none skips, and none falls back to the stand-in.
+//! library of the test's own. Without `MODEL`, or without the image and its engine's commit in the
+//! lock, every test fails: none skips, and none falls back to the stand-in.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -16,13 +16,12 @@ use std::time::Duration;
 
 use sally_core::library::{Entry, Library};
 use sally_core::manifest::{ByteSize, Cpus};
-use sally_core::model::ENGINE_COMMIT;
 use sally_core::model::fit::{engine_memory, shape_of};
 use sally_core::model::gguf;
 use sally_core::paths::Paths;
-use sallyd::daemon::bundled::{EngineCommit, read_lock};
+use sallyd::daemon::bundled::{EngineImage, read_lock};
 use sallyd::llm::engine::Limits;
-use sallyd::sandbox::{ImageRef, VerifiedModel};
+use sallyd::sandbox::VerifiedModel;
 use sallyd::session::{ModelStart, Registry, SessionInfo, StopOutcome, StopReason};
 
 mod common;
@@ -32,12 +31,10 @@ use common::served::*;
 /// How long the engine may work on one chat here.
 const TOTAL: Duration = Duration::from_secs(120);
 
-/// The bundled inference image, built from the engine commit the fixture's launcher is told of.
-fn image(user: &Paths) -> ImageRef {
+/// The bundled inference image, with the engine commit its lock names: the launch checks it.
+fn image(user: &Paths) -> EngineImage {
     let lock = read_lock(&user.state()).unwrap_or_else(|e| panic!("images.lock: {e:?}"));
-    let commit = lock.engine_commit.as_ref().map(EngineCommit::as_str);
-    assert_eq!(commit, Some(ENGINE_COMMIT), "images.lock: engine_commit");
-    let image = lock.inference;
+    let image = lock.engine();
     image.expect("images.lock names no inference image: build and install the images first")
 }
 

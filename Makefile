@@ -337,8 +337,8 @@ redteam:
 
 # What the stand-in engine stands for, asked of the bundled inference image and a real model:
 # MODEL is its SHA-256 in the user's library, as `sally models list` shows it. By hand only, one
-# leg at a time. Without MODEL, or without an inference image in the installed images.lock, every
-# leg fails: none is skipped.
+# leg at a time. Without MODEL, or without an inference image and its engine's commit in the
+# installed images.lock, every leg fails: none is skipped.
 engine-rows:
 	MODEL='$(MODEL)' $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
 	  --test engine_rows -j 1 --no-fail-fast --no-tests=fail

@@ -57,7 +57,6 @@ use super::types::{
     CheckedRuntime, ImageRef, Installation, ModelLease, Role, SessionPaths, UserIds,
 };
 use super::watchdog::{Target, WatchPlan, Watchdog, watch_plan};
-use crate::daemon::bundled::EngineCommit;
 use crate::daemon::crash::CrashReporter;
 use crate::oplog::Oplog;
 use crate::session::secrets::{Redactors, SessionRedacted};
@@ -373,9 +372,6 @@ pub struct WorkspaceRequest {
 
 /// Where a launcher's collaborators come from.
 pub struct LauncherParts {
-    /// The engine commit `images.lock` names: an inference launch is refused `engine-mismatch`
-    /// unless it is the one the model checks were written for.
-    pub engine_commit: Option<EngineCommit>,
     /// Hermetic podman.
     pub podman: Podman,
     /// The checked runtime.
@@ -424,7 +420,6 @@ pub struct LauncherParts {
 
 /// Launches and tears down sandboxes for one `sallyd`. Shared as `Arc<Launcher>`.
 pub struct Launcher {
-    engine_commit: Option<EngineCommit>,
     pub(super) podman: Podman,
     runtime: CheckedRuntime,
     pub(super) storage: StorageCheck,
@@ -495,7 +490,6 @@ impl Launcher {
     #[must_use]
     pub fn new(p: LauncherParts) -> Arc<Self> {
         Arc::new(Self {
-            engine_commit: p.engine_commit,
             podman: p.podman,
             runtime: p.runtime,
             storage: p.storage,

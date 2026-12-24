@@ -167,7 +167,9 @@ missing entry is no bundled image of that role. A bundled digest not in the loca
 the launch `digest-mismatch`; nothing is pulled. An inference launch is refused `engine-mismatch`
 unless `engine_commit` is there and is the commit that the model checks were written for
 (`sally_core::model::ENGINE_COMMIT`): another engine may read a file otherwise than the parser
-that passed it.
+that passed it. A launch takes no image alone, but one value that holds an image and the
+commit named beside it (`Bundled::engine`); outside the tests only the lock's reader makes a
+`Bundled`.
 
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,
@@ -536,12 +538,13 @@ refusal audits the real role.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim; the
   session layer stops the harness before the workspace (#133).
 - **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1), before any
-  podman command. An instance belongs to a live session and has its id: the request carries the session's directories, and the id is theirs. Its container is
-  `sp-infer-<id>`, its probe `sp-probe-infer-<id>`, and its entries are audited with the
-  session. The session's data directory and
-  `profiles/` must exist as private directories (`no-session`; never created): podman reads the
-  inference profile there at `create`. Its socket directory is a tmpfs inside its container, so
-  an instance makes no host directory. Then it claims the one **model slot**, refused
+  podman command of this launch (the session's workspace runs by then, and is stopped with the
+  session). An instance belongs to a live session and has its id: the request carries the
+  session's directories, and the id is theirs. Its container is `sp-infer-<id>`,
+  its probe `sp-probe-infer-<id>`, and its entries are audited with the session. The session's
+  data directory and `profiles/` must exist as private directories (`no-session`; never created):
+  podman reads the inference profile there at `create`. Its socket directory is a tmpfs inside its
+  container, so an instance makes no host directory. Then it claims the one **model slot**, refused
   `no-session` unless the session is live and `model-busy` while any instance holds it, naming
   the container it waits for (live check and claim under one lock, `Sessions::claim_instance`).
   The slot is freed only once the instance's containers are confirmed gone, by its stop or a
@@ -1184,10 +1187,10 @@ keys, the last two with such a string of about 3.7 MiB, also as a refused key: a
 allocator setting `sallyd` runs with (§2): without it what earlier chats left stays in the process,
 and the same shapes come to as much as 25 MiB, after three chats as after fifty. The body itself
 stands beside the check, and is freed before a refusal is written, since a refused key is copied
-for the entry and for the reply: twenty such chats through the whole server added at most about
-23 MiB, the body included, measured by hand (`docs/dev/PROBE_NOTES.md`). A chat of 1 024
-messages and 128 tools with ordinary schemas uses well under both counts. Such a chat has under five
-nodes to an object (a plain message three, a schema about three), so the object count is met first:
+for the entry and for the reply: with the setting, twenty such chats through the whole server
+added at most about 23 MiB, the body included, measured by hand (`docs/dev/PROBE_NOTES.md`). A
+chat of 1 024 messages and 128 tools with ordinary schemas uses well under both counts. Such a chat
+has under five nodes to an object (a plain message three, a schema about three), so the object count is met first:
 by parallel tool calls on most messages, or by tool schemas of small objects near the 256 KiB that
 one chat's schemas may have together. One schema alone reaches neither count, since it may hold
 4 096 values; ten with long lists of short values can meet the node count first (#449). Strict

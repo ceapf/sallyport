@@ -476,7 +476,8 @@ impl<B: Backend> Llm<B> {
             Ok(c) => c,
             Err(r) => {
                 // A refused key can be nearly as long as the body, and is copied for the entry and
-                // for the reply: never beside the body too.
+                // for the reply: never beside the body too. No test fails without this line; what
+                // it saves was measured by hand (docs/dev/PROBE_NOTES.md).
                 drop(bytes);
                 let (reason, field) = (r.reason.as_str(), Some(r.field.as_str()));
                 return Break(self.refused(gate, 400, reason, field).await);

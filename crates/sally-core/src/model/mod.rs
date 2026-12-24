@@ -17,6 +17,11 @@
 /// re-read at the new commit by the bump steps in docs/dev/PROBE_NOTES.md: the snapshots hold
 /// `TYPES`, the names in `KEYS` and the ids of the metadata value types (`model/gguf/meta.rs`),
 /// not `UNMODELLED` nor the value types in `KEYS`.
+///
+/// `sallyd` compares it at every inference launch with the engine commit `images.lock` names, and
+/// refuses the launch `engine-mismatch` unless they are the same.
+// TODO(#182): no inference image is built yet, and nothing holds the lock's commit to the image it
+// names.
 pub const ENGINE_COMMIT: &str = "a49db739fba21964e5a05c4d8c35e352b293242e";
 
 pub mod detect;

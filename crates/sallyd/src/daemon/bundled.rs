@@ -63,6 +63,41 @@ pub struct Bundled {
     pub engine_commit: Option<EngineCommit>,
 }
 
+impl Bundled {
+    /// The default CPU inference image with what this lock says of its engine; `None` without
+    /// that image.
+    #[must_use]
+    pub fn engine(&self) -> Option<EngineImage> {
+        self.inference.clone().map(|image| EngineImage {
+            image,
+            commit: self.engine_commit.clone(),
+        })
+    }
+}
+
+/// An inference image and the engine commit the same `images.lock` names for it. Only
+/// [`Bundled::engine`] makes one, and outside the tests every [`Bundled`] is read from one lock,
+/// so a launch is not given one image and the commit of another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineImage {
+    image: ImageRef,
+    commit: Option<EngineCommit>,
+}
+
+impl EngineImage {
+    /// The image.
+    #[must_use]
+    pub fn image(&self) -> &ImageRef {
+        &self.image
+    }
+
+    /// The engine commit it was built from; `None` when the lock names none.
+    #[must_use]
+    pub fn commit(&self) -> Option<&EngineCommit> {
+        self.commit.as_ref()
+    }
+}
+
 /// Why the lock's text was refused. Lines count from 1. A key the lock names wrongly is never
 /// echoed: the message names the line instead.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

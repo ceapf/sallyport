@@ -31,6 +31,7 @@ use super::error::{cpu_only, known_engine};
 use super::parts::{HostPin, Subject, instance_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
+use crate::daemon::bundled::EngineImage;
 use crate::sandbox::argv::{MODEL_GUEST, inference_build};
 use crate::sandbox::connect::ConnectError;
 use crate::sandbox::dirs::check_instance_dirs;
@@ -52,8 +53,8 @@ pub struct InferenceRequest {
     pub paths: SessionPaths,
     /// The model the library handed off for this load (SI-6), mounted read-only.
     pub model: VerifiedModel,
-    /// Inference image.
-    pub image: ImageRef,
+    /// The inference image, with the engine commit its lock names.
+    pub image: EngineImage,
     /// GPU passthrough: refused `gpu-unsupported` until M3 (TODO(#116)).
     pub gpu: bool,
     /// Layers on the GPU: the argv builder refuses any but 0.
@@ -79,8 +80,8 @@ impl Launcher {
     ///
     /// # Errors
     /// [`LaunchError`]: [`LaunchError::GpuUnsupported`] first for a GPU request, then
-    /// [`LaunchError::EngineMismatch`], then `no-session` for a session that is not live and `model-busy` while the model slot is
-    /// held; otherwise as for the harness.
+    /// [`LaunchError::EngineMismatch`], then `no-session` for a session that is not live and
+    /// `model-busy` while the model slot is held; otherwise as for the harness.
     pub async fn launch_inference(
         self: &Arc<Self>,
         req: InferenceRequest,
@@ -90,19 +91,20 @@ impl Launcher {
         self.spawn_role(Request::Inference(req), Some(work)).await
     }
 
-    /// Step 0: CPU only, an engine the model checks know, the session's directories checked, then the model slot claimed (only
-    /// while the session is live). The claim comes last, with no await after it, so a launch
-    /// task cut short here never holds the slot without the guard that frees it.
+    /// Step 0: CPU only, an engine the model checks know, the session's directories checked, then
+    /// the model slot claimed (only while the session is live). The claim comes last, with no
+    /// await after it, so a launch task cut short here never holds the slot without the guard
+    /// that frees it.
     pub(super) async fn admit_inference(
         &self,
         req: &InferenceRequest,
     ) -> Result<ImageRef, LaunchError> {
         cpu_only(req.gpu)?;
-        known_engine(self.engine_commit.as_ref())?;
+        known_engine(req.image.commit())?;
         let paths = req.paths.clone();
         blocking(move || check_instance_dirs(&paths).map_err(LaunchError::NoSession)).await?;
         self.sessions.claim_instance(req.paths.id().as_str())?;
-        Ok(req.image.clone())
+        Ok(req.image.image().clone())
     }
 
     /// `infer.load` for the model first (SI-4: before anything of the launch is made); then the

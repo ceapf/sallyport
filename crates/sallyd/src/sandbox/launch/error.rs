@@ -111,11 +111,12 @@ pub enum LaunchError {
     /// GPU inference is refused until M3 (TODO(#116)): only CPU inference launches.
     #[error("gpu: GPU inference is not supported yet; only CPU inference launches")]
     GpuUnsupported,
-    /// The bundled inference image was built from another engine commit than the one the model
-    /// checks were written for, or `images.lock` names none.
+    /// The inference image was built from another engine commit than the one the model checks were
+    /// written for, or its `images.lock` names none.
+    // TODO(#182): say how to build and install the right image once a build writes this line.
     #[error(
         "images.lock: engine_commit is {}, and this sallyd's model checks are for engine commit \
-         {ENGINE_COMMIT}; build and install the images of this version",
+         {ENGINE_COMMIT}",
         .0.as_ref().map_or("missing", EngineCommit::as_str)
     )]
     EngineMismatch(Option<EngineCommit>),
@@ -291,14 +292,14 @@ pub(super) fn cpu_only(gpu: bool) -> Result<(), LaunchError> {
     }
 }
 
-/// The engine whose image is bundled, by the commit `images.lock` names, is the one the model
-/// checks were written for ([`ENGINE_COMMIT`]): another may read a model file otherwise than the
-/// parser that passed it.
-pub(super) fn known_engine(bundled: Option<&EngineCommit>) -> Result<(), LaunchError> {
-    if bundled.is_some_and(|c| c.as_str() == ENGINE_COMMIT) {
+/// The engine of the image a launch was given, by the commit its `images.lock` names, is the one
+/// the model checks were written for ([`ENGINE_COMMIT`]): another may read a model file otherwise
+/// than the parser that passed it.
+pub(super) fn known_engine(commit: Option<&EngineCommit>) -> Result<(), LaunchError> {
+    if commit.is_some_and(|c| c.as_str() == ENGINE_COMMIT) {
         Ok(())
     } else {
-        Err(LaunchError::EngineMismatch(bundled.cloned()))
+        Err(LaunchError::EngineMismatch(commit.cloned()))
     }
 }
 

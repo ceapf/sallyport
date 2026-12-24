@@ -654,7 +654,7 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
         let took = metadata_controls(&x, &built).await;
         x.live_session("md-i");
         let mut req = x.inference(x.model(), "md-i");
-        req.image = image;
+        req.image = as_engine(image);
         let i = x.launcher.launch_inference(req).await.unwrap();
         assert_metadata_off(&x, i.container(), took).await;
         x.launcher.stop_role(i).await.unwrap();
@@ -680,7 +680,7 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
         x.live_session("brings");
         let launch = |image: ImageRef| {
             let mut req = x.inference(x.model(), "brings");
-            req.image = image;
+            req.image = as_engine(image);
             x.launcher.launch_inference(req)
         };
         let plain = launch(test_image()).await.unwrap();

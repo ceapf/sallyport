@@ -78,7 +78,7 @@ async fn written(x: &Lx, from: usize, event: &str, wanted: impl Fn(&Value) -> bo
 fn request(x: &Lx, tag: &str, image: ImageRef) -> InferenceRequest {
     x.live_session(tag);
     let mut req = x.inference(x.model(), tag);
-    req.image = image;
+    req.image = as_engine(image);
     req
 }
 

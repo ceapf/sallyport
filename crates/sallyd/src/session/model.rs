@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::instance::Message;
 use super::registry::{Registry, StartError};
 use super::types::StopReason;
+use crate::daemon::bundled::EngineImage;
 use crate::daemon::crash::CrashReporter;
 use crate::egress::net::bind;
 use crate::llm::engine::{Engine, Limits, Loss};
@@ -31,9 +32,7 @@ use crate::llm::schema::SchemaLimits;
 use crate::llm::server::{Llm, Settings};
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
-use crate::sandbox::{
-    ImageRef, InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, VerifiedModel,
-};
+use crate::sandbox::{InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, VerifiedModel};
 use crate::tools::ops::Ops;
 
 /// The session's model socket in its harness socket directory.
@@ -45,8 +44,8 @@ pub const LLM_SOCK: &str = "llm.sock";
 pub struct ModelStart {
     /// The model the library handed off for this load (SI-6).
     pub model: VerifiedModel,
-    /// The inference image.
-    pub image: ImageRef,
+    /// The inference image, with the engine commit its lock names.
+    pub image: EngineImage,
     /// The engine's context, at least 1, and the bound on a chat's token limit.
     pub context: u32,
     /// The instance's `--cpus`.

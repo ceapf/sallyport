@@ -43,7 +43,7 @@ fn listening_image(before: &str, handoff: bool) -> ImageRef {
 async fn instance(x: &Lx, tag: &str, image: ImageRef) -> RoleRunning {
     x.live_session(tag);
     let mut req = x.inference(x.model(), tag);
-    req.image = image;
+    req.image = as_engine(image);
     x.launcher.launch_inference(req).await.unwrap()
 }
 

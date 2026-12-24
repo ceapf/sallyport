@@ -143,7 +143,7 @@ fn asking(reg: &Arc<Registry>, s: &SessionInfo) -> tokio::task::JoinHandle<Optio
 async fn launch_on(x: &Lx, s: &SessionInfo, image: ImageRef) -> Result<RoleRunning, LaunchError> {
     let mut req = x.inference(x.model(), "unused");
     req.paths = x.session_paths(&s.id);
-    req.image = image;
+    req.image = as_engine(image);
     x.launcher.launch_inference(req).await
 }
 
