@@ -387,8 +387,8 @@ fn an_unaudited_session_start_binds_nothing_and_stops_the_workspace() {
 /// an untracked retry loop. It stays listed as closing (with no desk: its session never
 /// started); a stop request retries it, and shutdown counts it while it still fails and clears
 /// it once it stops. Its `session.closed` (`start-failed`) is written only then (#94).
-/// Here the stop fails after removal (the `sandbox.stop` append), which is reported as not
-/// confirmed gone (TODO(#157)); `tests/closed.rs` covers a container that really stays.
+/// Here the stop fails after removal (the `sandbox.stop` append), so it waits for no container;
+/// `tests/closed.rs` covers one that really stays.
 #[test]
 fn a_failed_starts_workspace_not_confirmed_gone_stays_listed_and_is_retried() {
     rt().block_on(async {

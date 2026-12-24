@@ -212,9 +212,9 @@ impl Launcher {
                 after_removal += 1;
             } else if !reported {
                 // Present or unknown: the rule of `Presence::audits_a_failed_stop`, as the
-                // supervisor's `report_workspace_stop_failed` applies it.
+                // supervisor applies it through `workspace_may_be_there`.
                 reported = true;
-                self.audit_workspace_stop_failed(&e.running, tries, &e.error)
+                self.report_workspace_stop_failed(&e.running, tries, &e.error)
                     .await;
             }
             running = e.running;
@@ -252,22 +252,11 @@ impl Launcher {
         Presence::of(&probe)
     }
 
-    /// [`Self::audit_workspace_stop_failed`] for a failed round of a session's stop (the
-    /// supervisor's, a failed start's discard) unless the probe says the container is gone:
-    /// whether the entry was written (RT-AUD-03).
-    pub(crate) async fn report_workspace_stop_failed(
-        &self,
-        r: &Running,
-        attempts: u32,
-        error: &LaunchError,
-    ) -> bool {
-        // Probed only until the entry is written: an unknown answer writes it, so its warning
-        // comes at most once per stop.
-        let due = self.presence(&r.name, true).await.audits_a_failed_stop();
-        if due {
-            self.audit_workspace_stop_failed(r, attempts, error).await;
-        }
-        due
+    /// Whether `r`'s container may still be there after a failed round of its session's stop (the
+    /// supervisor's, a failed start's discard): the strict probe says present or answers neither
+    /// way. `log`: an unknown answer is an oplog warning.
+    pub(crate) async fn workspace_may_be_there(&self, r: &Running, log: bool) -> bool {
+        self.presence(&r.name, log).await.audits_a_failed_stop()
     }
 
     /// Whether `r`'s container is gone after a failed [`Self::stop_role`]: removed by that stop
@@ -294,10 +283,15 @@ impl Launcher {
     }
 
     /// `sandbox.stop_failed` for a workspace stop that `attempts` tries could not confirm,
-    /// `error` the last one's, once per stop: through [`Self::report_workspace_stop_failed`]
-    /// (the supervisor, a failed start's discard), and from [`Self::stop_unreceived`] after its
-    /// own probe (RT-AUD-03).
-    async fn audit_workspace_stop_failed(&self, r: &Running, attempts: u32, error: &LaunchError) {
+    /// `error` the last one's, once per stop (RT-AUD-03). The caller has found that the container
+    /// may still be there: the supervisor and a failed start's discard through
+    /// [`Self::workspace_may_be_there`], [`Self::stop_unreceived`] by its own probe.
+    pub(crate) async fn report_workspace_stop_failed(
+        &self,
+        r: &Running,
+        attempts: u32,
+        error: &LaunchError,
+    ) {
         let subject = Subject(r.paths.id().clone());
         self.audit_stop_failed(&subject, Role::Workspace, &r.name, attempts, error, r.level)
             .await;

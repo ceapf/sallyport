@@ -605,9 +605,12 @@ impl Registry {
         // first, so its tries are all the tries so far.
         let tries = super::supervise::STOP_ATTEMPTS;
         let launcher = &self.p.launcher;
-        let reported = launcher
-            .report_workspace_stop_failed(&e.running, tries, &e.error)
-            .await;
+        let reported = launcher.workspace_may_be_there(&e.running, true).await;
+        if reported {
+            launcher
+                .report_workspace_stop_failed(&e.running, tries, &e.error)
+                .await;
+        }
         let left = WorkspaceLeft {
             running: Box::new(e.running),
             failed: 1,

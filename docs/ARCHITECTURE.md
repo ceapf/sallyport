@@ -1400,7 +1400,9 @@ session and the event), and the stop still answers stopped, since the session is
 removed and released. A closing session has none until its stop succeeds, nor
 does a shutdown that cannot confirm its container gone. A stop that failed only after the
 container was removed (the `sandbox.stop` append, the scratch removal) also has none until a
-retry succeeds; it is reported as not confirmed gone (TODO(#157)).
+retry succeeds. After the round that confirms the container gone, whichever it is, neither the
+listing nor a stop's answer names it; the oplog's lines and the error of a shutdown still say "not
+confirmed gone" (TODO(#157)).
 
 A file operation already inside its blocking call is never cut. What it can still do is bounded
 in data, not in time: a write writes its own content (at most one agent frame, 256 KiB) and never

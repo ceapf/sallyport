@@ -880,6 +880,122 @@ fn rt_aud_03_a_failed_starts_failed_stop_is_audited_once_while_the_container_is_
     });
 }
 
+/// A stop whose first round leaves the container there and whose next one removes it, then fails
+/// at the scratch removal: from then on the session is listed closing with nothing to wait for
+/// and the answer does not name the container, although `sandbox.stop_failed` was written in the
+/// earlier round; there is no second entry. A round between them whose probe answers neither way
+/// keeps the name: an unknown answer is never taken for gone.
+///
+/// Control: in-test, first: after the first round the same listing and the same answer name the
+/// container.
+#[test]
+fn a_container_gone_in_a_later_round_is_no_longer_waited_for() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("closed-later-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| rm_failing_podman(&dir, real), LONG);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        for (leg, flags, there) in [
+            ("control: there", &["fail-rm-ws"][..], true),
+            ("unknown", &["fail-rm-ws", "probe-unknown"][..], true),
+            ("gone", &["fail-unshare"][..], false),
+        ] {
+            let outcome = stop_with(&reg, &dir, &s.id, flags).await;
+            let Some(StopOutcome::Failed(why)) = outcome else {
+                panic!("{leg}: {outcome:?}");
+            };
+            assert_eq!(exists(&s.container), there, "{leg}");
+            assert_eq!(why.contains(&s.container), there, "{leg}: {why}");
+            let listed = reg.list();
+            assert_eq!(listed.len(), 1, "{leg}: {listed:?}");
+            assert_eq!(listed[0].state, SessionState::Closing, "{leg}");
+            let waits = if there { vec![&s.container] } else { vec![] };
+            assert!(listed[0].waiting_for.iter().eq(waits), "{leg}: {listed:?}");
+            assert_eq!(
+                count(&x, "sandbox.stop_failed"),
+                1,
+                "{leg}: one entry for the whole stop: {:?}",
+                x.events.list()
+            );
+        }
+        let outcome = reg.stop(&s.id, StopReason::Request).await;
+        assert!(matches!(outcome, Some(StopOutcome::Stopped)), "{outcome:?}");
+    });
+}
+
+/// A folder that lets nothing in it be removed while this lives.
+struct Unwritable(PathBuf);
+
+impl Unwritable {
+    fn set(&self, mode: u32) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode))
+    }
+
+    /// Makes `dir` with one file in it, then takes its write permission.
+    fn make(dir: PathBuf) -> Self {
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"").unwrap();
+        let made = Self(dir);
+        made.set(0o500).unwrap();
+        made
+    }
+}
+
+impl Drop for Unwritable {
+    fn drop(&mut self) {
+        let _ = self.set(0o700);
+    }
+}
+
+/// A session whose containers are gone but whose socket directory cannot be removed is not
+/// closed: its stop is answered failed, it is listed closing with nothing to wait for, and there
+/// is no `session.closed`. Once the directory can be removed the next request closes it, with one
+/// `session.closed`. The containers' own entry `sandbox.stop` is written once, and
+/// `sandbox.stop_failed` never.
+///
+/// Control: in-test: the same session, directory and probes, once the folder is writable again.
+#[test]
+fn a_socket_directory_that_cannot_be_removed_keeps_the_session_closing() {
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(Path::to_path_buf, LONG);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let sockets = x.xdg.join("sallyport/sessions").join(&s.id);
+        assert!(sockets.is_dir(), "control: the session has its directory");
+        {
+            let _stuck = Unwritable::make(sockets.join("stuck"));
+            let outcome = reg.stop(&s.id, StopReason::Request).await;
+            let Some(StopOutcome::Failed(why)) = outcome else {
+                panic!("the directory is still there: {outcome:?}");
+            };
+            assert!(why.contains("its containers are gone"), "{why}");
+            assert!(!exists(&s.container), "the container is gone");
+            assert!(sockets.is_dir(), "the directory is still there");
+            let listed = reg.list();
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert_eq!(listed[0].state, SessionState::Closing, "{listed:?}");
+            assert!(listed[0].waiting_for.is_empty(), "{listed:?}");
+            assert_eq!(count(&x, "session.closed"), 0, "{:?}", x.events.list());
+        }
+        let outcome = reg.stop(&s.id, StopReason::Request).await;
+        assert!(matches!(outcome, Some(StopOutcome::Stopped)), "{outcome:?}");
+        assert!(!sockets.exists(), "control: the directory is gone");
+        assert!(reg.list().is_empty(), "control: the session is not listed");
+        for (event, n) in [
+            ("session.closed", 1),
+            ("sandbox.stop", 1),
+            ("sandbox.stop_failed", 0),
+        ] {
+            assert_eq!(count(&x, event), n, "{event}: {:?}", x.events.list());
+        }
+    });
+}
+
 /// Pauses between a failed stop's rounds long enough that only requests drive them.
 const LONG: CleanupSchedule =
     CleanupSchedule::with_pauses([Duration::from_secs(600); CLEANUP_TRIES - 1]);

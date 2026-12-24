@@ -83,7 +83,8 @@ pub(super) const STOP_ATTEMPTS: u32 = 3;
 /// Pause between two attempts of a round, the workspace's and the instance's.
 pub(super) const STOP_RETRY: Duration = Duration::from_secs(2);
 
-/// A workspace its session's stop has not confirmed gone yet.
+/// A workspace whose stop has not succeeded yet: its container may be there, or only what follows
+/// the removal is left.
 pub(super) struct WorkspaceLeft {
     pub(super) running: Box<Running>,
     /// The stop's rounds that already failed.
@@ -112,9 +113,9 @@ pub(super) struct EndLeft {
 
 /// Where a stop still has to begin: a failed start's discard may have got past the workspace.
 pub(super) enum StopLeft {
-    /// The workspace is not confirmed gone.
+    /// The workspace's stop has not succeeded.
     Workspace(WorkspaceLeft),
-    /// It is; the session's end is not confirmed.
+    /// It has; the session's end is not confirmed.
     End(EndLeft),
 }
 
@@ -550,11 +551,12 @@ impl Registry {
 
     /// One round of the workspace's stop: `Launcher::stop`, at most [`STOP_ATTEMPTS`] attempts.
     /// The first round whose container the strict probe does not find gone writes
-    /// `sandbox.stop_failed`, whoever began the stop, before the state is set and before any
-    /// reply; a round that failed with the container gone writes none (RT-AUD-03).
-    /// TODO(#157): a stop that failed only after the container was removed (the scratch removal)
-    /// writes no `sandbox.stop_failed`, but its state, oplog line and reply still say not
-    /// confirmed gone, and its rounds are not bounded.
+    /// `sandbox.stop_failed`, whoever began the stop, before any reply; a round that failed with
+    /// the container gone writes none (RT-AUD-03). The closing session is listed with the
+    /// container's name until the end of the round that confirms it gone, whichever that is.
+    /// TODO(#157): after a round that failed only once the container was gone (the scratch
+    /// removal), the oplog's lines and a shutdown's error still say "not confirmed gone", and the
+    /// rounds are not bounded.
     async fn stop_workspace(
         &self,
         sid: &str,
@@ -571,22 +573,27 @@ impl Registry {
             Err(e) => e,
         };
         let StopError { running, error } = *e;
+        let launcher = &self.p.launcher;
+        let logs = logs_a_failed_round(before, STOP_ATTEMPTS);
         let mut reported = left.reported;
-        if !reported {
+        // Asked after every failed round, also once the entry is written: a later round can
+        // remove the container and fail after that. An unknown answer is logged with the round,
+        // and always when it writes the entry.
+        if !launcher
+            .workspace_may_be_there(&running, logs || !reported)
+            .await
+        {
+            self.containers_gone(sid, &name);
+        } else if !reported {
             // The stop's tries so far: a first entry written in a later round (an earlier one
             // failed with the container gone) counts them all.
             let tries = before.saturating_add(STOP_ATTEMPTS);
-            reported = self
-                .p
-                .launcher
+            launcher
                 .report_workspace_stop_failed(&running, tries, &error)
                 .await;
-            if !reported {
-                // The probe found it gone.
-                self.containers_gone(sid, &name);
-            }
+            reported = true;
         }
-        if logs_a_failed_round(before, STOP_ATTEMPTS) {
+        if logs {
             self.p.oplog.error(
                 LOG,
                 "session container not confirmed gone",
