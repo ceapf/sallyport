@@ -1,8 +1,9 @@
 //! The request an inference engine is sent (ARCHITECTURE §4.4), built from a chat that passed
 //! [`super::body::check`]. Every member is a field here, down to the leaves, so the engine's
-//! parser never meets a member or a type this module does not name; only the contents of the
-//! bounded schemas stay as the harness wrote them. A checked member this module does not know
-//! fails the build of the request: it is neither passed on nor dropped in silence.
+//! parser never meets a member or a type this module does not name; only inside the bounded
+//! schemas are the names and values the harness's own, written with each object's members in
+//! sorted order. A checked member this module does not know fails the build of the request: it is
+//! neither passed on nor dropped in silence.
 //!
 //! Not sent: `n` (the check admits only 1, the engine's default) and `max_completion_tokens`
 //! (its value is in `max_tokens`); `model` never leaves the check. Always sent: `max_tokens`,

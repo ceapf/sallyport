@@ -1152,6 +1152,9 @@ nested allowlist, duplicate keys refused:
 - The token limit: more than `model.context` is `400 token-limit`, `0` is `400 bad-value`;
   absent, the backend is given `model.context` as the bound (always explicit). The M3 fit
   estimator clamps further.
+- An engine's request (`llm::request`) is written from these members by name. Three are accepted
+  and not sent: `model`; `n`, which can only be 1; and `max_completion_tokens`, whose value goes
+  as `max_tokens`.
 
 Refusals are answered `{"error": {"message", "type", "param", "code"}}` (OpenAI's shape) after
 their `llm.deny` entry. **Bounds per session:** 4 connections; 5 requests read per second with a
