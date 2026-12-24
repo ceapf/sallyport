@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use sally_core::manifest::{ByteSize, Cpus};
 use sallyd::llm::engine::Limits;
+use sallyd::sandbox::UNLOAD_EVENT;
 use sallyd::session::{ModelStart, Registry, SessionInfo, StartError, StopOutcome, StopReason};
 use serde_json::{Value, json};
 
@@ -26,6 +27,8 @@ use common::served::*;
 const ROOMY: u64 = 1024 * 1024 * 1024;
 /// Below it.
 const TIGHT: u64 = 64 * 1024 * 1024;
+/// The shortest `runtime.timeout` a manifest can set.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A model start on the stand-in engine in `mode`.
 fn model(x: &Lx, mode: &str) -> ModelStart {
@@ -169,11 +172,49 @@ fn rt_inf_08_an_engine_that_is_never_ready_fails_the_start() {
     });
 }
 
-/// A stop reaches a start whose engine is still waited for: the session ends for the stop's own
-/// reason, long before the wait's limit, and the start is told. So does a shutdown, which does
-/// not wait for the start.
+/// RT-AG-09, a session whose engine is still waited for: `runtime.timeout` ends it as it ends any
+/// other session, long before the wait's own limit (300 s), and the start is told once the
+/// session is gone. Control: `rt_inf_08_an_engine_that_is_never_ready_fails_the_start`, the same
+/// engine at the wait's limit, which ends `deadline` and `start-failed`.
 #[test]
-fn a_session_is_stopped_while_its_engine_is_waited_for() {
+fn rt_ag_09_a_session_past_its_timeout_is_stopped_while_its_engine_is_waited_for() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let manifest = "runtime:\n  memory: 1GiB\n  timeout: 1m\n";
+        let validated = Arc::new(x.f.validated(manifest));
+        let began = Instant::now();
+        let started = reg.start_with_model(validated, model(&x, "never")).await;
+        let took = began.elapsed();
+        let e = started.unwrap_err();
+        assert!(matches!(e, StartError::Stopped), "{e}");
+        assert!(
+            took >= TIMEOUT && took < TIMEOUT * 2,
+            "ended after {took:?}"
+        );
+        assert!(reg.list().is_empty(), "ended before the answer");
+        let all = x.events.all();
+        let at = |event: &str| {
+            let found = all.iter().enumerate().filter(|(_, (e, _))| e == event);
+            let found: Vec<usize> = found.map(|(i, _)| i).collect();
+            assert_eq!(found.len(), 1, "{event}: {all:#?}");
+            found[0]
+        };
+        let timeout = at("session.timeout");
+        assert_eq!(all[timeout].1["timeout_secs"], TIMEOUT.as_secs());
+        assert!(timeout < at(UNLOAD_EVENT), "{all:#?}");
+        assert_story(&x, &[], &["stopped"], "timeout");
+        let next = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        assert_answers(&x, &next).await;
+        stop(&reg, &next).await;
+    });
+}
+
+/// RT-INF-08, a stop reaches a start whose engine is still waited for: the session ends for the
+/// stop's own reason, long before the wait's limit, and the start is told. So does a shutdown,
+/// which does not wait for the start.
+#[test]
+fn rt_inf_08_a_session_is_stopped_while_its_engine_is_waited_for() {
     rt().block_on(async {
         for reason in [StopReason::Request, StopReason::Shutdown] {
             let x = Lx::new();
