@@ -464,7 +464,7 @@ impl<S: SessionSet> Control<S> {
     /// `Ok(None)` without a model. Only a scripted model declared driven starts, in this task,
     /// and its script ends at its first content or fail turn ([`Script::driven`]). The parse
     /// runs off the runtime: a script is up to [`sally_proto::MAX_SCRIPT_BYTES`].
-    /// TODO(#53): `driven: false` waits for the `llm.sock` backend (Task 13).
+    /// TODO(#53): a model of the library, which a harness is served, is refused here.
     async fn script_of(&self, p: &CreateParams, client: Client) -> Result<Option<Script>, Done> {
         let Some(m) = &p.model else {
             return Ok(None);
