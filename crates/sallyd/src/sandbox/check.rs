@@ -458,7 +458,7 @@ fn cpus_ok(v: &str) -> bool {
 }
 
 /// Exactly `/tmp:rw,{exec|noexec},nosuid,nodev,size=<bytes>`, or, in the inference role only,
-/// exactly [`SOCKETS_TMPFS`]. Each target at most once ([`Seen::tmpfs`]).
+/// exactly [`SOCKETS_TMPFS`] (RT-FS-26). Each target at most once ([`Seen::tmpfs`]).
 fn tmpfs_ok(v: &str, role: Role) -> bool {
     if v == SOCKETS_TMPFS {
         return role == Role::Inference;
@@ -548,7 +548,7 @@ fn volume(v: &str, a: &Allowed, seen: &mut Seen) -> Result<(), ArgvError> {
     }
     let kind = match opts.split(',').collect::<Vec<_>>().as_slice() {
         ["ro", "nosuid", "nodev", "bind"] => Kind::Ro,
-        // The inference role binds nothing read-write (its socket directory is a tmpfs).
+        // RT-FS-26: the inference role binds nothing read-write (its socket directory is a tmpfs).
         ["rw", "nosuid", "nodev", "bind"] if a.role != Role::Inference => Kind::Rw,
         ["O", upper, work] if overlay_dirs_ok(upper, work, a, seen) => Kind::Overlay,
         _ => {

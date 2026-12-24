@@ -121,6 +121,8 @@ flowchart LR
   sessions/<id>/stage/<n>/{upper,work}   # staged mount n: kept for `sally session changes`;
                                          # sandbox::staged_changes lists upper/ (RT-FS-15)
   sessions/<id>/git/<k>/{upper,work}     # .git overlays of rw mounts: discarded at teardown
+  infer/<id>/                 # 0700, an inference instance's seccomp profiles; its socket is in a
+                              # tmpfs inside its container, never on the host
   podman/                     # 0700: hermetic podman (#11, §3.5)
   podman/containers.conf      #   generated at startup; CONTAINERS_CONF of every podman call
   podman/config/              #   empty; XDG_CONFIG_HOME of every podman call
@@ -134,7 +136,6 @@ flowchart LR
                               # default sandbox.runtime_path. Never the distro crun (AMENDMENTS-02 B5)
 $XDG_RUNTIME_DIR/sallyport/   # $XDG_RUNTIME_DIR must be ours and 0700 (checked at launch)
   control.sock                # 0600; CLI + UI
-  infer/<instance-id>/infer.sock   # created by llama-server inside Z2
   sessions/<session-id>/      # 0700, created fresh per session
   sessions/<session-id>/workspace/net.sock   # created by sallyd, workspace role only (proxy mode)
   sessions/<session-id>/harness/{llm,agent}.sock   # created by sallyd, harness role only
@@ -181,7 +182,9 @@ policy (`Allowed`), an **allowlist**:
   name/value pairs plus `expose_env` placeholders); `--workdir /` (that value only, as two
   tokens), `--image-volume=ignore` and a bare `--no-healthcheck` are required, and every other
   health-check option is refused;
-- every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included),
+- every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
+  `--tmpfs` once per target: `/tmp` in every role, and the socket directory besides it in the
+  inference role only), no bind and tmpfs at, above or below the same path,
   every hardening option exactly once, `--ulimit` as exactly `core=0`, `nofile=512:512` and
   `msgqueue=0:0`;
 - every `-v` source a declared source of that role at its declared guest path: `ro` grants only a
@@ -1441,8 +1444,9 @@ sallyport/
   that are unit-tested by snapshot (RT-SUP-01 also asserts that no builder's argv carries a
   forbidden flag; an unpinned image is refused at validation, RT-MAN-02). No REST API in v1.
 - **Unix socket bidirectionality with `--userns=keep-id`**: host UID == container UID, so
-  `llama-server` can create `infer.sock` in a bind-mounted dir and `sallyd` can connect, and vice
-  versa for `agent.sock`. Verify in M1 (V5).
+  `llama-server` can create `infer.sock` in its container's own tmpfs and `sallyd` can connect to
+  it, and a harness can connect to the `agent.sock` that `sallyd` makes in a bind-mounted
+  directory. Verify in M1 (V5).
 - **VRAM fit estimate** (GGUF metadata keys `general.architecture`, `<arch>.block_count`,
   `<arch>.embedding_length`, `<arch>.attention.head_count`, `<arch>.attention.head_count_kv`):
   `weights = file_size`; `kv = 2 * n_layer * ctx * n_head_kv * (n_embd / n_head) * 2 bytes` (f16
