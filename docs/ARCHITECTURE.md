@@ -552,10 +552,13 @@ refusal audits the real role.
 - What stands at an instance's socket name and is refused by a check is not connected to, and is
   an `infer.refuse {role, check}` entry, decision `deny`: `link` (at the name or on the way to it),
   `type` (no socket), `owner`, `peer`, or `open` (it could not be opened or read for another
-  reason). The attempt that met it answers the engine's backend once the entry is written. An
-  engine is asked four times a second while it loads, so each check is one entry for an instance,
-  also when the engine listens in between; one that could not be written is tried again when the
-  same check refuses again. No check refused, and a line in the operations log only: a name where
+  reason). The first attempt that met it answers the engine's backend once the entry is written.
+  An engine is asked four times a second while it loads, so each check is one entry before the
+  engine is first reached and one after, however often it listens in between: at most ten for an
+  instance. An entry that could not be written is tried twice more, 100 ms apart, before that
+  attempt answers, and anew when the same check refuses again. If all three tries fail and nothing
+  asks the engine again, the refusal is a line in the operations log and no entry; the engine is
+  not connected to either way. No check refused, and a line in the operations log only: a name where
   nothing stands, a connect the kernel refused (a socket of another kind, one the broker may not
   write to), and the broker's own fault, its want of descriptors or memory included. An entry
   being written counts as the instance's work, so it may follow `session.stop` and never

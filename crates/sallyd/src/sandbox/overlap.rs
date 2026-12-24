@@ -165,9 +165,9 @@ pub struct Sessions {
 }
 
 /// Work on one session's inference instance: its launch, a failed launch's cleanup, its handle, a
-/// launcher's stop, the entry of a refused connect. Counted from [`Sessions::instance_work`] until the last clone is dropped, a
-/// panic's unwinding included, so a session's stop waits for the work and its last entry and not
-/// for the model slot, which is freed before them.
+/// launcher's stop, the entry of a refused connect. Counted from [`Sessions::instance_work`] until
+/// the last clone is dropped, a panic's unwinding included, so a session's stop waits for the work
+/// and its last entry and not for the model slot, which is freed before them.
 #[derive(Debug)]
 pub(crate) struct InstanceWork {
     sessions: Arc<Sessions>,

@@ -163,7 +163,7 @@ fn refused(x: &Lx) -> Vec<Value> {
 }
 
 /// RT-INF-06 (a) and (b), through the engine's client: an engine that puts a link and then a file
-/// at its socket's name is not connected to, and each check that refused is one
+/// at its socket's name before it listens is not connected to, and each check that refused is one
 /// `infer.refuse` entry that names it, however often the start asks. Control: in-test, the same
 /// engine is reached once it listens there, and its chat is answered; and
 /// `rt_inf_08_a_start_waits_for_a_loading_engine`, a start that waits with no such entry.
@@ -193,7 +193,7 @@ fn rt_inf_06_a_stop_waits_for_the_entry_of_a_refused_socket() {
         let reg = registry(&x);
         let held = x.events.held(&["infer.refuse"]);
         let begun = tokio::spawn({
-            let (reg, m) = (Arc::clone(&reg), model(&x, "planted"));
+            let (reg, m) = (Arc::clone(&reg), model(&x, "linked"));
             let validated = Arc::new(x.f.validated(""));
             async move { reg.start_with_model(validated, m).await }
         });
@@ -218,7 +218,7 @@ fn rt_inf_06_a_stop_waits_for_the_entry_of_a_refused_socket() {
         assert_eq!(stop.await.unwrap(), Some(StopOutcome::Stopped));
         let e = begun.await.unwrap().unwrap_err();
         assert!(matches!(e, StartError::Stopped), "{e}");
-        assert_eq!(refused(&x)[0]["check"], "link");
+        assert_eq!(refused(&x), [json!({"role": "inference", "check": "link"})]);
         assert_eq!(x.events.list().last().unwrap(), "session.closed");
         x.assert_no_crash();
     });

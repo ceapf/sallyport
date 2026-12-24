@@ -38,15 +38,15 @@
 //! So after `session.stop` no tool, approval or rpc entry of the session is written, whatever
 //! its `in_flight`: a write in flight at the deadline lands before it or fails, and a failed
 //! write means no effect. Teardown entries (`sandbox.*`, the watchdog's, an `infer.refuse` that
-//! was being written, egress closes) follow it, and `session.closed` follows them, except entries of the egress and watchdog writers and
-//! of an instance's observer still outstanding at teardown (TODO(#156)): an append whose task was
-//! aborted while it waited for or ran its blocking write, and an `egress.response` started from
-//! a body's drop on a detached task (#72). Such an entry holds the sandbox's own request text
-//! (host, target), redacted with the session's own forms whenever it lands, plus counts
-//! and secret names; watchdog entries hold no sandbox text. A refused `session.closed` append is
-//! an oplog line, and the stop still answers `Stopped`. A shell is killed and a fetch's exchange
-//! dropped at the stop signal, so an operation still running past the
-//! bound is a file operation inside its blocking call, which is never cut: the stop then
+//! was being written, egress closes) follow it, and `session.closed` follows them, except entries of
+//! the egress and watchdog writers and of an instance's observer still outstanding at teardown
+//! (TODO(#156)): an append whose task was aborted while it waited for or ran its blocking write,
+//! and an `egress.response` started from a body's drop on a detached task (#72). Such an entry
+//! holds the sandbox's own request text (host, target), redacted with the session's own forms
+//! whenever it lands, plus counts and secret names; watchdog entries hold no sandbox text. A
+//! refused `session.closed` append is an oplog line, and the stop still answers `Stopped`. A shell
+//! is killed and a fetch's exchange dropped at the stop signal, so an operation still running past
+//! the bound is a file operation inside its blocking call, which is never cut: the stop then
 //! answers `Failed`, the session keeps its claims and its watchdog, and the
 //! supervisor removes the container by itself once the operation returns (its `tool.result` is
 //! refused by the seal). A container that cannot be confirmed gone keeps its session closing too,

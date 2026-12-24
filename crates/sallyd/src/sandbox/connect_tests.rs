@@ -56,6 +56,7 @@ fn a_refusal_is_told_to_the_backend_as_what_it_is() {
         (ConnectError::Open(Errno::MFILE), DialError::Broker),
         (ConnectError::Open(Errno::NFILE), DialError::Broker),
         (ConnectError::Open(Errno::NOMEM), DialError::Broker),
+        (ConnectError::Connect(Errno::MFILE), DialError::Broker),
     ] {
         assert_eq!(DialError::from(&e), told, "{e}");
     }

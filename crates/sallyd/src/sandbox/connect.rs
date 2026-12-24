@@ -71,8 +71,8 @@ impl From<&ConnectError> for DialError {
     /// memory is not the engine's doing.
     fn from(e: &ConnectError) -> Self {
         match e {
+            ConnectError::Open(e) | ConnectError::Connect(e) if exhausted(*e) => Self::Broker,
             ConnectError::Busy | ConnectError::Connect(_) => Self::NotNow,
-            ConnectError::Open(e) if exhausted(*e) => Self::Broker,
             ConnectError::Open(_)
             | ConnectError::NotSocket(_)
             | ConnectError::Owner { .. }

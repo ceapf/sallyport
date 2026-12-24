@@ -734,7 +734,8 @@ impl Launcher {
     }
 
     /// Resolves once no launch, cleanup, handle, launcher's stop or entry being written of session
-    /// `id`'s instance is left, with what is left then: nothing, or containers an abandoned cleanup gave up on.
+    /// `id`'s instance is left, with what is left then: nothing, or containers an abandoned
+    /// cleanup gave up on.
     pub(crate) async fn instance_settled(&self, id: &str) -> InstanceState {
         self.sessions.instance_settled(id).await
     }

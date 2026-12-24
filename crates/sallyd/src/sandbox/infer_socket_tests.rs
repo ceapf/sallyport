@@ -116,17 +116,19 @@ impl Rig {
     }
 }
 
-const REFUSED: &str = "instance socket refused";
+const REFUSED: &str = "instance socket not reached";
 const UNWRITTEN: &str = "audit entry not written";
 
-/// RT-INF-06: each check that refuses is one `infer.refuse` entry and one line, however often it
-/// refuses and whatever comes between, a connection included. What stands there and is no refusal
-/// of a check is a line only, and a socket nobody listens on is neither.
+/// RT-INF-06: each check that refuses is one `infer.refuse` entry and one line before the engine
+/// was first reached and one of each after, however often it refuses and whatever comes between,
+/// further connections included. What stands there and is no refusal of a check is a line only, and
+/// a socket nobody listens on is neither.
 #[tokio::test]
-async fn each_check_is_one_entry_for_an_instance() {
+async fn each_check_is_one_entry_before_the_first_connection_and_one_after() {
     let r = Rig::new("once");
     let name = r.name();
-    for _ in 0..2 {
+    // The third time adds nothing.
+    for _ in 0..3 {
         assert_eq!(r.dial().await, Err(DialError::Refused), "absent");
         symlink("/tmp", &name).unwrap();
         for _ in 0..3 {
@@ -148,7 +150,7 @@ async fn each_check_is_one_entry_for_an_instance() {
         drop(other);
         std::fs::remove_file(&name).unwrap();
     }
-    assert_eq!(r.checks(), ["link", "type"]);
+    assert_eq!(r.checks(), ["link", "type", "link", "type"]);
     let Row {
         event,
         decision,
@@ -159,9 +161,9 @@ async fn each_check_is_one_entry_for_an_instance() {
     assert_eq!(decision.as_deref(), Some("deny"));
     assert_eq!(args, json!({"role": "inference", "check": "link"}));
     assert!(debug.contains("session: Some(\"s-1\")"), "{debug}");
-    // Absent, a link, a file, a datagram socket.
-    assert_eq!(r.logged(REFUSED), 4);
-    assert_eq!(r.logged("symlink"), 1);
+    // Before: absent, a link, a file. After: a datagram socket, and the three again.
+    assert_eq!(r.logged(REFUSED), 7);
+    assert_eq!(r.logged("symlink"), 2);
     assert_eq!(r.logged(UNWRITTEN), 0);
     assert!(!r.at_work());
 }
@@ -210,7 +212,56 @@ async fn an_attempt_given_up_leaves_its_entry_to_be_written_and_waited_for() {
     assert_eq!(r.checks(), ["link"]);
 }
 
-/// An entry that could not be written is tried again when the check refuses again, and written
+/// A second attempt that the same check refuses while the first one's entry is being written
+/// writes no other, and does not wait for it.
+#[tokio::test]
+async fn a_second_refusal_while_the_entry_is_written_adds_none() {
+    let r = Rig::new("second");
+    symlink("/tmp", r.name()).unwrap();
+    let held = r.sink.held();
+    let first = r.dialling();
+    let begun = async {
+        while !r.at_work() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let counted = tokio::time::timeout(WAIT, begun).await;
+    assert!(counted.is_ok(), "the entry was never counted as work");
+    assert_eq!(joined(r.dialling()).await, Err(DialError::Refused));
+    assert!(r.sink.rows().is_empty() && !first.is_finished(), "control");
+    drop(held);
+    assert_eq!(joined(first).await, Err(DialError::Refused));
+    assert_eq!(r.checks(), ["link"]);
+    assert_eq!(r.logged(REFUSED), 1);
+}
+
+/// SI-4: an entry whose first tries failed is written by the attempt that met the refusal: an
+/// engine that is served may never be asked again. Control:
+/// `an_entry_that_failed_is_tried_again_at_the_next_refusal`, where every try fails.
+#[tokio::test]
+async fn an_entry_is_tried_three_times_by_the_attempt_that_met_the_refusal() {
+    let r = Rig::new("thrice");
+    symlink("/tmp", r.name()).unwrap();
+    let left = |n: usize| {
+        r.sink
+            .fail_next
+            .swap(n, std::sync::atomic::Ordering::SeqCst)
+    };
+    left(2);
+    assert_eq!(r.dial().await, Err(DialError::Refused));
+    assert_eq!(r.checks(), ["link"]);
+    assert_eq!((r.logged(REFUSED), r.logged(UNWRITTEN)), (1, 0));
+    // No more than three: of ten failures, seven are left.
+    std::fs::remove_file(r.name()).unwrap();
+    std::fs::write(r.name(), b"").unwrap();
+    left(10);
+    assert_eq!(r.dial().await, Err(DialError::Refused));
+    assert_eq!(left(0), 7);
+    assert_eq!(r.checks(), ["link"]);
+    assert_eq!(r.logged(UNWRITTEN), 1);
+}
+
+/// An entry whose every try failed is tried again when the check refuses again, and written
 /// once; the log says once that it was not. The connect is refused all the same.
 #[tokio::test]
 async fn an_entry_that_failed_is_tried_again_at_the_next_refusal() {

@@ -21,7 +21,7 @@ const LOADING: usize = 4;
 /// once the launch's last checks are over.
 const LINKED: Duration = Duration::from_secs(5);
 /// How long the file stands there after it: the broker looks four times a second by then.
-const FILED: Duration = Duration::from_secs(1);
+const FILED: Duration = Duration::from_secs(2);
 /// A stream's pause between two events.
 const PAUSE: Duration = Duration::from_millis(100);
 /// Events before a stream's end, or before what the mode does in its middle.
@@ -57,6 +57,8 @@ enum Mode {
     /// As `Valid`, once a link has stood at the socket's name for [`LINKED`] and then a file for
     /// [`FILED`].
     Planted,
+    /// Never listens: a link stands at the socket's name for as long as it runs.
+    Linked,
     /// Answers a chat with this status.
     Status(u16),
 }
@@ -72,6 +74,7 @@ fn mode(word: &str) -> io::Result<Mode> {
         "spin" => Mode::Spin,
         "silent" => Mode::Silent,
         "planted" => Mode::Planted,
+        "linked" => Mode::Linked,
         "400" => Mode::Status(400),
         "500" => Mode::Status(500),
         other => return Err(io::Error::other(format!("no such mode: {other:?}"))),
@@ -82,8 +85,15 @@ fn main() -> io::Result<()> {
     let mode = mode(std::fs::read_to_string(MODE)?.trim())?;
     let socket = std::env::args().skip_while(|a| a != "--host").nth(1);
     let socket = socket.ok_or_else(|| io::Error::other("no --host"))?;
-    if mode == Mode::Planted {
-        plant(&socket)?;
+    match mode {
+        Mode::Planted => plant(&socket)?,
+        Mode::Linked => {
+            std::os::unix::fs::symlink("/tmp", &socket)?;
+            loop {
+                std::thread::park();
+            }
+        }
+        _ => {}
     }
     let listener = UnixListener::bind(socket)?;
     let mut refusals = match mode {
