@@ -1,9 +1,11 @@
 //! Launch and stop errors, and the reason codes of `sandbox.refuse`.
 
 use sally_core::audit::AuditError;
+use sally_core::model::ENGINE_COMMIT;
 
 use super::parts::PinError;
 use super::{RoleRunning, Running};
+use crate::daemon::bundled::EngineCommit;
 use crate::egress::inject::CredentialsError;
 use crate::egress::net::EgressError;
 use crate::sandbox::dirs::DirError;
@@ -109,6 +111,14 @@ pub enum LaunchError {
     /// GPU inference is refused until M3 (TODO(#116)): only CPU inference launches.
     #[error("gpu: GPU inference is not supported yet; only CPU inference launches")]
     GpuUnsupported,
+    /// The bundled inference image was built from another engine commit than the one the model
+    /// checks were written for, or `images.lock` names none.
+    #[error(
+        "images.lock: engine_commit is {}, and this sallyd's model checks are for engine commit \
+         {ENGINE_COMMIT}; build and install the images of this version",
+        .0.as_ref().map_or("missing", EngineCommit::as_str)
+    )]
+    EngineMismatch(Option<EngineCommit>),
     /// A host object a harness or inference launch pinned changed before `podman init`.
     #[error("pinned path: {0}")]
     Pin(#[from] PinError),
@@ -183,6 +193,7 @@ impl LaunchError {
             | Self::Instance(_)
             | Self::NoSession(_)
             | Self::GpuUnsupported
+            | Self::EngineMismatch(_)
             | Self::Pin(_)
             | Self::Command { .. }
             | Self::Audit(_)
@@ -224,6 +235,7 @@ impl LaunchError {
             Self::Harness(HarnessClaimError::Claimed(_)) => "overlap",
             Self::Instance(InstanceClaimError::Busy(_)) => "model-busy",
             Self::GpuUnsupported => "gpu-unsupported",
+            Self::EngineMismatch(_) => "engine-mismatch",
             Self::Pin(_) => "mount-changed",
             Self::Command { .. } => "podman",
             Self::Audit(_) | Self::Unaudited { .. } => "audit",
@@ -276,6 +288,17 @@ pub(super) fn cpu_only(gpu: bool) -> Result<(), LaunchError> {
         Err(LaunchError::GpuUnsupported)
     } else {
         Ok(())
+    }
+}
+
+/// The engine whose image is bundled, by the commit `images.lock` names, is the one the model
+/// checks were written for ([`ENGINE_COMMIT`]): another may read a model file otherwise than the
+/// parser that passed it.
+pub(super) fn known_engine(bundled: Option<&EngineCommit>) -> Result<(), LaunchError> {
+    if bundled.is_some_and(|c| c.as_str() == ENGINE_COMMIT) {
+        Ok(())
+    } else {
+        Err(LaunchError::EngineMismatch(bundled.cloned()))
     }
 }
 
@@ -520,6 +543,21 @@ mod tests {
         assert!(matches!(cpu_only(true), Err(LaunchError::GpuUnsupported)));
         assert_eq!(LaunchError::GpuUnsupported.reason(), "gpu-unsupported");
         assert_eq!(LaunchError::GpuUnsupported.event(), "sandbox.refuse");
+        let lock = |commit: &str| {
+            let text = format!("engine_commit={commit}\n");
+            let lock = crate::daemon::bundled::parse_lock(text.as_bytes()).unwrap();
+            lock.engine_commit.unwrap()
+        };
+        assert!(known_engine(Some(&lock(ENGINE_COMMIT))).is_ok());
+        let other = "0".repeat(40);
+        for (bundled, named) in [(Some(lock(&other)), other.as_str()), (None, "missing")] {
+            let e = known_engine(bundled.as_ref()).unwrap_err();
+            assert_eq!(e.reason(), "engine-mismatch");
+            assert_eq!(e.event(), "sandbox.refuse");
+            let want = format!("engine_commit is {named}, and");
+            assert!(e.detail().contains(&want), "{e}");
+            assert!(e.detail().contains(ENGINE_COMMIT), "{e}");
+        }
         let pin = LaunchError::from(PinError {
             path: "/p".into(),
             msg: "moved".into(),

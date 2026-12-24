@@ -164,7 +164,10 @@ comment, each key once. `workspace`, `harness` and `inference` are
 `localhost/sallyport-<key>@sha256:<64 lowercase hex>`; `engine_commit` is 40 lowercase hex
 digits. An unknown key, a repeated key or a bad value refuses the start, naming the line. A
 missing entry is no bundled image of that role. A bundled digest not in the local store refuses
-the launch `digest-mismatch`; nothing is pulled.
+the launch `digest-mismatch`; nothing is pulled. An inference launch is refused `engine-mismatch`
+unless `engine_commit` is there and is the commit that the model checks were written for
+(`sally_core::model::ENGINE_COMMIT`): another engine may read a file otherwise than the parser
+that passed it.
 
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,
@@ -532,8 +535,8 @@ refusal audits the real role.
   compares it at `/run/sallyport` after `init`. `sp-h-<id>`, audited with the session.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim; the
   session layer stops the harness before the workspace (#133).
-- **CPU inference**: `gpu-unsupported` first (#116). An instance belongs to a live session and has
-  its id: the request carries the session's directories, and the id is theirs. Its container is
+- **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1), before any
+  podman command. An instance belongs to a live session and has its id: the request carries the session's directories, and the id is theirs. Its container is
   `sp-infer-<id>`, its probe `sp-probe-infer-<id>`, and its entries are audited with the
   session. The session's data directory and
   `profiles/` must exist as private directories (`no-session`; never created): podman reads the

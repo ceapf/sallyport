@@ -594,12 +594,15 @@ struct Knobs {
     cleanup: CleanupSchedule,
     /// The uid the trust roots file must have (`None`: the test's own).
     roots_owner: Option<u32>,
+    /// The engine commit the launcher is told `images.lock` names.
+    engine_commit: Option<&'static str>,
 }
 
 impl Knobs {
     const PRODUCTION: Self = Self {
         cleanup: CleanupSchedule::PRODUCTION,
         roots_owner: None,
+        engine_commit: Some(sally_core::model::ENGINE_COMMIT),
     };
 }
 
@@ -745,6 +748,28 @@ impl Lx {
         )
     }
 
+    /// [`with_podman`](Self::with_podman), with an `images.lock` that names `commit` as its
+    /// engine's, or none.
+    #[allow(dead_code)] // Only the test of that refusal changes it.
+    pub fn with_podman_and_engine(
+        wrap: impl FnOnce(&Path) -> PathBuf,
+        commit: Option<&'static str>,
+    ) -> Self {
+        let real = resolve_podman(None).unwrap().path().to_owned();
+        Self::build_as(
+            None,
+            None,
+            Some(wrap(&real)),
+            DiskFloor::default(),
+            Some(io_lock(false)),
+            None,
+            Knobs {
+                engine_commit: commit,
+                ..Knobs::PRODUCTION
+            },
+        )
+    }
+
     /// The next `sallyd` of this fixture's installation (same id, so the same label): a new
     /// launcher with no live sessions, as after a crash.
     #[allow(dead_code)] // Only the orphan tests play a second sallyd.
@@ -866,7 +891,14 @@ impl Lx {
             sallyd::sandbox::budget::MAX_LIVE_SESSIONS,
         ));
         let steps = super::steps::steps();
+        // As `sallyd` reads it.
+        let engine_commit = knobs.engine_commit.and_then(|c| {
+            let lock = format!("engine_commit={c}\n");
+            let lock = sallyd::daemon::bundled::parse_lock(lock.as_bytes()).unwrap();
+            lock.engine_commit
+        });
         let launcher = Launcher::new(LauncherParts {
+            engine_commit,
             podman: podman.clone(),
             runtime: runtime.clone(),
             storage,

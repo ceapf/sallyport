@@ -441,6 +441,7 @@ async fn serve(
         spawner,
     } = daemon_choices(nofile, dirs.paths.secrets_file());
     let launcher = Launcher::new(LauncherParts {
+        engine_commit: bundled.engine_commit.clone(),
         podman: podman.clone(),
         runtime,
         storage,

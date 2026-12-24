@@ -27,7 +27,7 @@ use std::sync::Arc;
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration};
 use tokio::net::UnixStream;
 
-use super::error::cpu_only;
+use super::error::{cpu_only, known_engine};
 use super::parts::{HostPin, Subject, instance_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
@@ -79,7 +79,7 @@ impl Launcher {
     ///
     /// # Errors
     /// [`LaunchError`]: [`LaunchError::GpuUnsupported`] first for a GPU request, then
-    /// `no-session` for a session that is not live and `model-busy` while the model slot is
+    /// [`LaunchError::EngineMismatch`], then `no-session` for a session that is not live and `model-busy` while the model slot is
     /// held; otherwise as for the harness.
     pub async fn launch_inference(
         self: &Arc<Self>,
@@ -90,7 +90,7 @@ impl Launcher {
         self.spawn_role(Request::Inference(req), Some(work)).await
     }
 
-    /// Step 0: CPU only, the session's directories checked, then the model slot claimed (only
+    /// Step 0: CPU only, an engine the model checks know, the session's directories checked, then the model slot claimed (only
     /// while the session is live). The claim comes last, with no await after it, so a launch
     /// task cut short here never holds the slot without the guard that frees it.
     pub(super) async fn admit_inference(
@@ -98,6 +98,7 @@ impl Launcher {
         req: &InferenceRequest,
     ) -> Result<ImageRef, LaunchError> {
         cpu_only(req.gpu)?;
+        known_engine(self.engine_commit.as_ref())?;
         let paths = req.paths.clone();
         blocking(move || check_instance_dirs(&paths).map_err(LaunchError::NoSession)).await?;
         self.sessions.claim_instance(req.paths.id().as_str())?;

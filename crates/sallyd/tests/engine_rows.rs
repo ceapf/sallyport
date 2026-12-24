@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use sally_core::library::{Entry, Library};
 use sally_core::manifest::{ByteSize, Cpus};
+use sally_core::model::ENGINE_COMMIT;
 use sally_core::model::fit::{engine_memory, shape_of};
 use sally_core::model::gguf;
 use sally_core::paths::Paths;
-use sallyd::daemon::bundled::read_lock;
+use sallyd::daemon::bundled::{EngineCommit, read_lock};
 use sallyd::llm::engine::Limits;
 use sallyd::sandbox::{ImageRef, VerifiedModel};
 use sallyd::session::{ModelStart, Registry, SessionInfo, StopOutcome, StopReason};
@@ -31,9 +32,11 @@ use common::served::*;
 /// How long the engine may work on one chat here.
 const TOTAL: Duration = Duration::from_secs(120);
 
-/// The bundled inference image.
+/// The bundled inference image, built from the engine commit the fixture's launcher is told of.
 fn image(user: &Paths) -> ImageRef {
     let lock = read_lock(&user.state()).unwrap_or_else(|e| panic!("images.lock: {e:?}"));
+    let commit = lock.engine_commit.as_ref().map(EngineCommit::as_str);
+    assert_eq!(commit, Some(ENGINE_COMMIT), "images.lock: engine_commit");
     let image = lock.inference;
     image.expect("images.lock names no inference image: build and install the images first")
 }

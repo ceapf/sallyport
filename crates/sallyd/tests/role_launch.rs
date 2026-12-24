@@ -554,6 +554,30 @@ fn an_instance_is_refused_for_a_gpu_first_then_outside_a_live_session() {
     });
 }
 
+/// An `images.lock` whose engine commit is not the one the model checks were written for, or that
+/// names none: an instance is refused `engine-mismatch` in a live session, audited, before any
+/// podman command. Control: the same launch with this version's commit runs, in every other
+/// inference test (`stopping_inference_removes_its_container_only_and_frees_the_slot`).
+#[test]
+fn an_instance_of_another_engine_commit_is_refused_with_nothing_made() {
+    rt().block_on(async {
+        for commit in [Some("0000000000000000000000000000000000000000"), None] {
+            let (dir, _cleanup) = scratch("i-engine");
+            let x = Lx::with_podman_and_engine(|real| logging_podman(&dir, real), commit);
+            x.live_session("i-engine");
+            let before = logged(&dir);
+            let req = x.inference(x.model(), "i-engine");
+            let e = x.launcher.launch_inference(req).await.unwrap_err();
+            assert!(matches!(e, LaunchError::EngineMismatch(_)), "{e:?}");
+            let (event, args, _) = last(&x);
+            assert_eq!(event, "sandbox.refuse");
+            assert_eq!(args["role"], "inference");
+            assert_eq!(args["reason"], "engine-mismatch");
+            assert_eq!(logged(&dir), before, "no podman command ran");
+        }
+    });
+}
+
 /// An inference instance uses its session's profiles and makes no host directory: its launch
 /// and its stop are entries of its session, and its stop removes the container only and frees
 /// the model slot, so the session's next instance launches.
