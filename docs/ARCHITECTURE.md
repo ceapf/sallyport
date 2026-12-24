@@ -1175,6 +1175,38 @@ one strict parser and a `Backend` over it, used by the llm server's tests
 and, as its turn source, by driven sessions (§4.1); only the explicit `model` param of
 `sessions.create` enables it, and it answers a driver, never a harness.
 
+**The engine** (`llm::engine`, a backend without a production caller yet). No byte of either side
+reaches the other unparsed. To the engine goes one request per connection, with a fixed path and
+head (`Host: localhost`, `Connection: close`, and the JSON body's type and length), its body
+written from the checked chat's named members; `max_tokens` is always there. One chat at a time
+is with the engine; the others wait in the broker, at most 1 800 s, then `503 busy`. A chat that
+nobody waits for any more closes its connection at once. What comes back is hostile input:
+
+- Bounds, on raw bytes as they are read: a head of 16 KiB and 64 lines, a reply of 16 MiB, head
+  and chunk framing included. A very long honest stream can reach that, since every chunk carries
+  framing. An event's data is at most 1 MiB; an event, and a whole reply, is held to 64 levels,
+  65 536 nodes and 8 192 objects before it is parsed. A 200 must mark its body's end: one
+  `Content-Length`, or `chunked` alone. A stream is `data` events and comments, nothing else.
+- Only named members are read and written on; `object` and `model` are the broker's own. The
+  harness gets its 200 only with the first checked chunk of a stream, and `[DONE]` only after the
+  engine's own, which must follow a finish reason.
+- Times: 5 s to connect (a queue that is full is tried again every 250 ms), 300 s from there to a
+  stream's first event, 120 s between two events while the engine is waited for (a comment is
+  none), 1 800 s for a whole chat once it has the engine.
+- A chat fails alone when the engine answers another status (only its head is read), sends an
+  event that is an `error` object and nothing else, or makes a tool call whose id, name or number
+  the request check would refuse from a client that sends it back.
+- Anything else loses the engine: a malformed answer, a bound or a time limit passed, a connection
+  that ends early, no connection. It is told once, the chats that wait fail at once, and nothing
+  connects again.
+- Before the first chat the engine is asked `GET /health` until it answers 200, for at most
+  300 s, 5 s an attempt and 250 ms between two. A refused connect, another status and an attempt
+  without an answer are tried again; malformed bytes, an early end and the instance's own end are
+  not.
+
+These numbers are settings of the backend (`Limits`) with these defaults; no session and no
+manifest names one.
+
 ## 5. Data flows
 
 ### 5.1 Pull a model from Hugging Face
