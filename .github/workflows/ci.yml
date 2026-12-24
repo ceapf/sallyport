@@ -137,7 +137,7 @@ jobs:
   # Fuzz smoke (required for merge): 60 s per target. Every crash becomes a regression test before
   # its fix merges. Nightly is pinned here only; the workspace stays on rust-toolchain.toml stable.
   # The limit is sized so a run ends within about two-thirds of it: 60 s per target, plus about
-  # 7 min of toolchain install, tool install and build (23 targets: about 30 min of 45). The job
+  # 7 min of toolchain install, tool install and build (24 targets: about 31 min of 45). The job
   # grows a minute per target; how it should scale is open in #408.
   fuzz:
     runs-on: ubuntu-24.04

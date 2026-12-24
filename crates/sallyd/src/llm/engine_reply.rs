@@ -1,9 +1,9 @@
 //! What an inference engine answers a chat with (ARCHITECTURE §4.4), read as hostile input
-//! (RT-INF-08): one whole reply, or the events of a stream. The bounds of [`WHOLE`] and [`EVENT`] hold on the raw
-//! bytes before anything is built ([`json::read_within`]). Only the members named here are read,
-//! down to the leaves, and what the harness is sent is written from them; every other member is
-//! skipped under the same strict rules and never logged or passed on. `object` and `model` are
-//! the broker's own. A `null` member counts as absent.
+//! (RT-INF-08): one whole reply, or the events of a stream. The bounds of [`WHOLE`] and [`EVENT`]
+//! hold on the raw bytes before anything is built ([`json::read_within`]). Only the members named
+//! here are read, down to the leaves, and what the harness is sent is written from them; every
+//! other member is skipped under the same strict rules and never logged or passed on. `object` and
+//! `model` are the broker's own. A `null` member counts as absent.
 //!
 //! Two things can be wrong with an answer ([`Fault`]). It is malformed: the engine is broken or
 //! hostile. Or it holds a tool call no client could send back, since [`super::body::check`] would

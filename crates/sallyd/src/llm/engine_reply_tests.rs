@@ -201,7 +201,7 @@ fn a_skipped_member_is_held_to_the_strict_rules() {
     }
 }
 
-/// `v` with a member `pad` of spaces around it, `len` bytes long in all.
+/// The text of `v`, followed by spaces up to `len` bytes.
 fn padded(v: &Value, len: usize) -> Vec<u8> {
     let mut text = serde_json::to_vec(v).unwrap();
     text.resize(len, b' ');

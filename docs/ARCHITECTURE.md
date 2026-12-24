@@ -1198,7 +1198,8 @@ nobody waits for any more closes its connection at once. What comes back is host
   thread for about 50 ms while it is checked, written out and hashed (measured, release build).
 - Only named members are read and written on; `object` and `model` are the broker's own. The
   harness gets its 200 only with the first checked chunk of a stream, and `[DONE]` only after the
-  engine's own, which must follow a finish reason.
+  engine's own, which must follow a finish reason. That is `stop`, `length` or `tool_calls`; any
+  other makes the answer malformed.
 - Times: 5 s to connect (a queue that is full is tried again every 250 ms), 300 s from there to a
   stream's first event, 120 s between two events while the engine is waited for (a comment is
   none), 1 800 s for a whole chat once it has the engine.
