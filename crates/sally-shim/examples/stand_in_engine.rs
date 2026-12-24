@@ -17,9 +17,11 @@ const MODE: &str = "/etc/stand-in-engine";
 const ASKED: &str = "/tmp/asked";
 /// Answers with 503 before the first 200, in mode `loading`.
 const LOADING: usize = 4;
-/// How long each thing stands at the socket's name in mode `planted`: the broker asks four times
-/// a second.
-const PLANTED: Duration = Duration::from_secs(2);
+/// How long the link stands at the socket's name in mode `planted`: the broker's first look comes
+/// once the launch's last checks are over.
+const LINKED: Duration = Duration::from_secs(5);
+/// How long the file stands there after it: the broker looks four times a second by then.
+const FILED: Duration = Duration::from_secs(1);
 /// A stream's pause between two events.
 const PAUSE: Duration = Duration::from_millis(100);
 /// Events before a stream's end, or before what the mode does in its middle.
@@ -52,8 +54,8 @@ enum Mode {
     Spin,
     /// Falls silent in the middle of a stream, until its client leaves.
     Silent,
-    /// As `Valid`, once a link and then a file have stood at the socket's name, each for
-    /// [`PLANTED`].
+    /// As `Valid`, once a link has stood at the socket's name for [`LINKED`] and then a file for
+    /// [`FILED`].
     Planted,
     /// Answers a chat with this status.
     Status(u16),
@@ -109,10 +111,10 @@ fn main() -> io::Result<()> {
 /// Puts a link and then a file at `socket`, and takes each away again.
 fn plant(socket: &str) -> io::Result<()> {
     std::os::unix::fs::symlink("/tmp", socket)?;
-    std::thread::sleep(PLANTED);
+    std::thread::sleep(LINKED);
     std::fs::remove_file(socket)?;
     std::fs::write(socket, b"")?;
-    std::thread::sleep(PLANTED);
+    std::thread::sleep(FILED);
     std::fs::remove_file(socket)
 }
 

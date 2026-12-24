@@ -1,0 +1,248 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::os::unix::fs::symlink;
+use std::os::unix::net::{UnixDatagram, UnixListener};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rustix::fs::{Mode, OFlags};
+use serde_json::json;
+
+use super::*;
+use crate::rpc::testkit::{Row, Sink, WAIT, joined};
+use crate::sandbox::overlap::InstanceState;
+use crate::sandbox::types::SessionId;
+
+/// A log kept in memory.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An instance's socket whose root is a directory of the test's, and what is written of it.
+struct Rig {
+    dir: PathBuf,
+    socket: Arc<InstanceSocket>,
+    sink: Arc<Sink>,
+    sessions: Arc<Sessions>,
+    oplog: Oplog,
+    lines: Lines,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Rig {
+    fn new(name: &str) -> Self {
+        // Short enough for a socket's path.
+        let dir = std::env::temp_dir().join(format!("sp-refuse-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = dir.join("root").join(INFER_SOCKET.trim_start_matches('/'));
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let fd = sally_core::fd::open(&dir, OFlags::PATH | OFlags::DIRECTORY, Mode::empty());
+        let (sink, lines) = (Arc::new(Sink::default()), Lines::default());
+        let (oplog, sessions) = (Oplog::new(lines.clone()), Arc::new(Sessions::new(1024, 4)));
+        let refusals = Refusals::of(
+            Arc::clone(&sink) as Arc<dyn AuditSink>,
+            oplog.clone(),
+            Arc::clone(&sessions),
+            Subject(SessionId::parse("s-1").unwrap()),
+            AuditLevel::Full,
+        );
+        let ids = UserIds {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let socket = Arc::new(InstanceSocket {
+            proc_dir: Some(Arc::new(fd.unwrap())),
+            ids,
+            refusals,
+        });
+        Self {
+            dir,
+            socket,
+            sink,
+            sessions,
+            oplog,
+            lines,
+        }
+    }
+
+    /// The socket's name.
+    fn name(&self) -> PathBuf {
+        self.dir
+            .join("root")
+            .join(INFER_SOCKET.trim_start_matches('/'))
+    }
+
+    async fn dial(&self) -> Result<(), DialError> {
+        self.socket.dial().await.map(drop)
+    }
+
+    /// A dial in a task of its own.
+    fn dialling(&self) -> tokio::task::JoinHandle<Result<(), DialError>> {
+        let socket = Arc::clone(&self.socket);
+        tokio::spawn(async move { socket.dial().await.map(drop) })
+    }
+
+    fn checks(&self) -> Vec<String> {
+        let rows = self.sink.rows();
+        rows.iter()
+            .map(|r| r.args["check"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// How many lines of the operations log hold `text`.
+    fn logged(&self, text: &str) -> usize {
+        assert!(self.oplog.flush(WAIT));
+        let log = String::from_utf8(self.lines.0.lock().unwrap().clone()).unwrap();
+        log.lines().filter(|l| l.contains(text)).count()
+    }
+
+    /// Whether work on the instance is counted, which its session's stop waits for.
+    fn at_work(&self) -> bool {
+        self.sessions.instance_state("s-1") == InstanceState::Working
+    }
+}
+
+const REFUSED: &str = "instance socket refused";
+const UNWRITTEN: &str = "audit entry not written";
+
+/// RT-INF-06: each check that refuses is one `infer.refuse` entry and one line, however often it
+/// refuses and whatever comes between, a connection included. What stands there and is no refusal
+/// of a check is a line only, and a socket nobody listens on is neither.
+#[tokio::test]
+async fn each_check_is_one_entry_for_an_instance() {
+    let r = Rig::new("once");
+    let name = r.name();
+    for _ in 0..2 {
+        assert_eq!(r.dial().await, Err(DialError::Refused), "absent");
+        symlink("/tmp", &name).unwrap();
+        for _ in 0..3 {
+            assert_eq!(r.dial().await, Err(DialError::Refused), "a link");
+        }
+        std::fs::remove_file(&name).unwrap();
+        std::fs::write(&name, b"").unwrap();
+        assert_eq!(r.dial().await, Err(DialError::Refused), "a file");
+        std::fs::remove_file(&name).unwrap();
+        // Control: the same way reaches a listener.
+        let listener = UnixListener::bind(&name).unwrap();
+        assert_eq!(r.dial().await, Ok(()), "control");
+        drop(listener);
+        assert_eq!(r.dial().await, Err(DialError::NotNow), "nobody listens");
+        std::fs::remove_file(&name).unwrap();
+        // Of another kind: the kernel refuses the connect.
+        let other = UnixDatagram::bind(&name).unwrap();
+        assert_eq!(r.dial().await, Err(DialError::NotNow), "a datagram socket");
+        drop(other);
+        std::fs::remove_file(&name).unwrap();
+    }
+    assert_eq!(r.checks(), ["link", "type"]);
+    let Row {
+        event,
+        decision,
+        args,
+        debug,
+    } = r.sink.rows().remove(0);
+    assert_eq!(event, REFUSE_EVENT);
+    assert_eq!(decision.as_deref(), Some("deny"));
+    assert_eq!(args, json!({"role": "inference", "check": "link"}));
+    assert!(debug.contains("session: Some(\"s-1\")"), "{debug}");
+    // Absent, a link, a file, a datagram socket.
+    assert_eq!(r.logged(REFUSED), 4);
+    assert_eq!(r.logged("symlink"), 1);
+    assert_eq!(r.logged(UNWRITTEN), 0);
+    assert!(!r.at_work());
+}
+
+/// SI-4: the attempt that met a refusal answers only once its entry is written.
+#[tokio::test]
+async fn the_entry_is_written_before_the_attempt_answers() {
+    let r = Rig::new("before");
+    symlink("/tmp", r.name()).unwrap();
+    let held = r.sink.held();
+    let mut dial = r.dialling();
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut dial).await;
+    assert!(early.is_err(), "answered before its entry was written");
+    assert!(r.sink.rows().is_empty());
+    drop(held);
+    assert_eq!(joined(dial).await, Err(DialError::Refused));
+    assert_eq!(r.checks(), ["link"]);
+}
+
+/// RT-AUD-03: an attempt given up does not cut its entry short, and the entry is counted as the
+/// instance's work until it is written, so nothing of it follows `session.closed`.
+#[tokio::test]
+async fn an_attempt_given_up_leaves_its_entry_to_be_written_and_waited_for() {
+    let r = Rig::new("given-up");
+    assert!(!r.at_work(), "control");
+    symlink("/tmp", r.name()).unwrap();
+    let held = r.sink.held();
+    let dial = r.dialling();
+    let begun = async {
+        while !r.at_work() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let counted = tokio::time::timeout(WAIT, begun).await;
+    assert!(counted.is_ok(), "the entry was never counted as work");
+    dial.abort();
+    assert!(dial.await.unwrap_err().is_cancelled());
+    let settled = r.sessions.instance_settled("s-1");
+    tokio::pin!(settled);
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut settled).await;
+    assert!(early.is_err(), "not waited for");
+    assert!(r.sink.rows().is_empty());
+    drop(held);
+    let settled = tokio::time::timeout(WAIT, settled).await;
+    assert_eq!(settled.unwrap(), InstanceState::Clear);
+    assert_eq!(r.checks(), ["link"]);
+}
+
+/// An entry that could not be written is tried again when the check refuses again, and written
+/// once; the log says once that it was not. The connect is refused all the same.
+#[tokio::test]
+async fn an_entry_that_failed_is_tried_again_at_the_next_refusal() {
+    let r = Rig::new("again");
+    symlink("/tmp", r.name()).unwrap();
+    r.sink.set_failing(true);
+    for _ in 0..3 {
+        assert_eq!(r.dial().await, Err(DialError::Refused));
+        assert!(!r.at_work());
+    }
+    assert!(r.sink.rows().is_empty());
+    assert_eq!((r.logged(REFUSED), r.logged(UNWRITTEN)), (1, 1));
+    r.sink.set_failing(false);
+    for _ in 0..3 {
+        assert_eq!(r.dial().await, Err(DialError::Refused));
+    }
+    assert_eq!(r.checks(), ["link"]);
+    assert_eq!((r.logged(REFUSED), r.logged(UNWRITTEN)), (1, 1));
+}
+
+/// A handle of no instance, and one whose `Debug` names its session and nothing of the launcher.
+#[tokio::test]
+async fn a_handle_of_no_instance_is_gone() {
+    let r = Rig::new("gone");
+    let shown = format!("{:?}", r.socket.refusals);
+    assert!(shown.contains("s-1"), "{shown}");
+    assert_eq!(
+        reach(None, r.socket.ids).await.unwrap_err(),
+        ConnectError::Gone
+    );
+    // Control: with its root and a listener there, the same call connects.
+    let _listener = UnixListener::bind(r.name()).unwrap();
+    let to = r.socket.proc_dir.clone();
+    assert!(reach(to, r.socket.ids).await.is_ok());
+}

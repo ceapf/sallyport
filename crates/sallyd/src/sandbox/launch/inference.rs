@@ -5,8 +5,9 @@
 //! theirs, and the launch is refused unless a session with it is live and not stopping. A
 //! session's stop ends the instance its supervisor was handed (`Registry::attach_instance`);
 //! until then the instance's handle alone does. The stop waits for an instance it was not handed
-//! (one still launching, a failed launch's cleanup, a handle someone else holds): all of them are
-//! counted (`InstanceWork`) until their last entry.
+//! (one still launching, a failed launch's cleanup, a handle someone else holds) and for the entry
+//! of a refused connect that is being written (`infer_socket.rs`): all of them are counted
+//! (`InstanceWork`) until their last entry.
 //!
 //! There is one model slot (`Sessions::claim_instance`). The launch claims it at admission,
 //! atomically with its session's liveness, and it is freed only once the instance's containers
@@ -23,19 +24,17 @@
 
 use std::sync::Arc;
 
-use rustix::fd::OwnedFd;
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus};
 use tokio::net::UnixStream;
 
 use super::error::cpu_only;
 use super::parts::{HostPin, Subject, instance_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
-use super::{LaunchError, Launcher, Progress, Stopper, blocking};
-use crate::llm::engine::{Dial, DialError};
-use crate::sandbox::argv::{INFER_SOCKET, MODEL_GUEST, inference_build};
-use crate::sandbox::connect::{Cause, ConnectError, Named, check, connect, instance_root};
+use super::{LaunchError, Launcher, Progress, blocking};
+use crate::sandbox::argv::{MODEL_GUEST, inference_build};
+use crate::sandbox::connect::ConnectError;
 use crate::sandbox::dirs::check_instance_dirs;
-use crate::sandbox::entries::{REFUSE_EVENT, socket_refused_entry};
+use crate::sandbox::infer_socket::{InstanceSocket, Refusals, reach};
 use crate::sandbox::types::{
     CheckedRuntime, ImageRef, InferenceSpec, SessionPaths, UserIds, VerifiedModel,
 };
@@ -178,93 +177,20 @@ impl Launcher {
     }
 }
 
-/// One connection to the socket of the instance whose init's `/proc/<pid>` is `proc_dir`
-/// ([`Launcher::connect_instance`]); without one there is no instance.
-async fn reach(proc_dir: Option<Arc<OwnedFd>>, ids: UserIds) -> Result<UnixStream, ConnectError> {
-    let proc_dir = proc_dir.ok_or(ConnectError::Gone)?;
-    let rel = INFER_SOCKET.trim_start_matches('/');
-    let s = tokio::task::spawn_blocking(move || {
-        let root = instance_root(&proc_dir)?;
-        connect(&check(&root, rel, ids)?)
-    })
-    .await
-    .map_err(|e| ConnectError::Task(crate::daemon::crash::join_text(&e).into()))??;
-    UnixStream::from_std(s)
-        .map_err(|e| ConnectError::Task(format!("the stream could not join the runtime: {e}")))
-}
-
-/// How the engine's backend reaches its instance: the connect of
-/// [`Launcher::connect_instance`], for as long as the instance runs. It holds nothing of the
-/// container: once the init has ended, every connect says so.
-#[derive(Debug)]
-pub(crate) struct InstanceSocket {
-    proc_dir: Option<Arc<OwnedFd>>,
-    ids: UserIds,
-    subject: Subject,
-    level: AuditLevel,
-    launcher: Stopper,
-    named: Named,
-}
-
-impl InstanceSocket {
-    /// Names `cause`, of the failed connect `e`: a line in the oplog, with the detail, and for a
-    /// check that refused what stands at the name its `infer.refuse` entry (RT-INF-06). The
-    /// entry is written in a task of its own, counted as the instance's work: a caller that
-    /// gives up does not cut it short, and the session's stop waits for it.
-    async fn name(&self, cause: Cause, e: &ConnectError) {
-        let launcher = Arc::clone(&self.launcher.0);
-        let session = self.subject.id().as_str();
-        let detail = e.to_string();
-        launcher.socket_refused(session, &detail);
-        let Cause::Refused(check) = cause else {
-            return;
-        };
-        let work = launcher.sessions.instance_work(session);
-        let entry = socket_refused_entry(&self.subject, check);
-        let (level, session) = (self.level, session.to_owned());
-        let written = tokio::spawn(async move {
-            if launcher.audit(entry, level).await.is_err() {
-                launcher.unaudited(REFUSE_EVENT, &session);
-            }
-            drop(work);
-        });
-        // The task holds no lock and nothing in it is expected to panic; the connect is refused
-        // either way.
-        let _ = written.await;
-    }
-}
-
 impl RoleRunning {
     /// The way to this instance's socket, for a peer with `ids`; a harness's is always gone.
     pub(crate) fn socket(&self, ids: UserIds) -> InstanceSocket {
+        let launcher = &self.launcher.0;
         InstanceSocket {
             proc_dir: self.proc_dir.clone(),
             ids,
-            subject: self.subject.clone(),
-            level: self.level,
-            launcher: Stopper(Arc::clone(&self.launcher.0)),
-            named: Named::default(),
-        }
-    }
-}
-
-impl Dial for InstanceSocket {
-    type Stream = UnixStream;
-
-    /// What refused is named before the backend is told ([`InstanceSocket::name`]); the backend
-    /// and `infer.unload` say `connect` only, or `deadline` for an engine that never got ready.
-    async fn dial(&self) -> Result<UnixStream, DialError> {
-        match reach(self.proc_dir.clone(), self.ids).await {
-            Ok(s) => {
-                self.named.connected();
-                Ok(s)
-            }
-            Err(e) => {
-                if let Some(cause) = self.named.first(&e) {
-                    self.name(cause, &e).await;
-                }
-                Err(DialError::from(&e))
-            }
+            refusals: Refusals::of(
+                Arc::clone(&launcher.audit),
+                launcher.oplog.clone(),
+                Arc::clone(&launcher.sessions),
+                self.subject.clone(),
+                self.level,
+            ),
         }
     }
 }

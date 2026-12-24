@@ -165,7 +165,7 @@ pub struct Sessions {
 }
 
 /// Work on one session's inference instance: its launch, a failed launch's cleanup, its handle, a
-/// launcher's stop. Counted from [`Sessions::instance_work`] until the last clone is dropped, a
+/// launcher's stop, the entry of a refused connect. Counted from [`Sessions::instance_work`] until the last clone is dropped, a
 /// panic's unwinding included, so a session's stop waits for the work and its last entry and not
 /// for the model slot, which is freed before them.
 #[derive(Debug)]
@@ -201,7 +201,7 @@ pub(crate) enum InstanceState {
     /// No work, and the session does not hold the model slot: no container of an instance of it
     /// is left, and no entry of one is still to come.
     Clear,
-    /// A launch, a cleanup, a handle or a launcher's stop is still there.
+    /// A launch, a cleanup, a handle, a launcher's stop or an entry being written is still there.
     Working,
     /// No work, but the session still holds the slot: a cleanup gave up on its containers.
     Left,

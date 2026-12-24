@@ -5,16 +5,15 @@
 //! connects through the broker's own descriptor link (`/proc/self/fd/<n>`) to the object
 //! checked, whatever the name names by then, and checks the peer's uid and gid. The engine runs
 //! under `--userns=keep-id`, so the expected id is the user's own (PROBE_NOTES, "The connect to
-//! an instance's socket"). RT-INF-06 tests both steps and the entry of a refusal.
+//! an instance's socket"). RT-INF-06 tests both steps. What is written of a refusal is
+//! `infer_socket.rs`'s.
 //!
 //! TODO(#448): two connect-time checks wait: the peer's cgroup, through the peer's pidfd only
 //! (`SO_PEERCRED`'s pid is the one recorded at `listen` and may be reused, so `/proc/<pid>` is
 //! never looked up), and that the socket's directory is still the instance's own tmpfs.
 
-use std::collections::HashSet;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -29,13 +28,16 @@ pub enum ConnectError {
     /// The instance's init is gone (its `/proc/<pid>/root` cannot be opened).
     #[error("the instance's container is gone")]
     Gone,
-    /// The name could not be opened or read beneath the root (a link, a component outside it,
-    /// absent), or the root itself could not be opened for a reason other than its end.
-    #[error("the instance's root, or infer.sock beneath it, could not be opened or read: {0}")]
+    /// The instance's root could not be opened for a reason other than its end: nothing beneath
+    /// it was looked at.
+    #[error("the instance's root could not be opened: {0}")]
+    Root(Errno),
+    /// The name could not be opened or read beneath the root (a link on the way to it, absent).
+    #[error("infer.sock beneath the instance's root could not be opened or read: {0}")]
     Open(Errno),
     /// The object is not a socket.
-    #[error("the object at the socket's name is a {0}, not a socket")]
-    NotSocket(&'static str),
+    #[error("the object at the socket's name is a {}, not a socket", kind(*.0))]
+    NotSocket(FileType),
     /// The socket is owned by another id.
     #[error("the socket is owned by uid {found}, not {expected}")]
     Owner {
@@ -65,18 +67,26 @@ pub enum ConnectError {
 
 impl From<&ConnectError> for DialError {
     /// What the engine's backend is told: an engine that is not accepting may accept later, and
-    /// a socket that is not the engine's is refused.
+    /// a socket that is not the engine's is refused. The broker's own want of descriptors or
+    /// memory is not the engine's doing.
     fn from(e: &ConnectError) -> Self {
         match e {
             ConnectError::Busy | ConnectError::Connect(_) => Self::NotNow,
+            ConnectError::Open(e) if exhausted(*e) => Self::Broker,
             ConnectError::Open(_)
             | ConnectError::NotSocket(_)
             | ConnectError::Owner { .. }
             | ConnectError::Peer { .. } => Self::Refused,
             ConnectError::Gone => Self::Gone,
-            ConnectError::Task(_) => Self::Broker,
+            ConnectError::Root(_) | ConnectError::Task(_) => Self::Broker,
         }
     }
+}
+
+/// Whether `e` is the broker's or the host's want of descriptors or memory, which says nothing of
+/// what was to be opened.
+fn exhausted(e: Errno) -> bool {
+    matches!(e, Errno::MFILE | Errno::NFILE | Errno::NOMEM)
 }
 
 /// A check that refused what stands at the socket's name, or who listens there (RT-INF-06).
@@ -115,46 +125,32 @@ pub(crate) enum Cause {
     Absent,
     /// A check refused what stands there.
     Refused(Check),
-    /// The broker's own fault.
+    /// The checks passed and the kernel refused the connect, for another reason than that nobody
+    /// listens (a socket of another kind, or one whose mode does not let the broker write).
+    Kernel,
+    /// The broker's own fault, or the host's.
     Broker,
 }
 
 impl Cause {
-    /// The cause of `e`; none for an engine that is gone or not accepting.
-    fn of(e: &ConnectError) -> Option<Self> {
+    /// The cause of `e`; none for an engine that is gone, not listening or not accepting.
+    pub(crate) fn of(e: &ConnectError) -> Option<Self> {
         Some(match e {
-            ConnectError::Busy | ConnectError::Connect(_) | ConnectError::Gone => return None,
+            ConnectError::Busy | ConnectError::Connect(Errno::CONNREFUSED) | ConnectError::Gone => {
+                return None;
+            }
+            ConnectError::Root(_) | ConnectError::Task(_) => Self::Broker,
+            ConnectError::Open(e) | ConnectError::Connect(e) if exhausted(*e) => Self::Broker,
+            ConnectError::Connect(_) => Self::Kernel,
             ConnectError::Open(Errno::NOENT) => Self::Absent,
-            ConnectError::Open(Errno::LOOP) | ConnectError::NotSocket(SYMLINK) => {
+            ConnectError::Open(Errno::LOOP) | ConnectError::NotSocket(FileType::Symlink) => {
                 Self::Refused(Check::Link)
             }
             ConnectError::Open(_) => Self::Refused(Check::Open),
             ConnectError::NotSocket(_) => Self::Refused(Check::Type),
             ConnectError::Owner { .. } => Self::Refused(Check::Owner),
             ConnectError::Peer { .. } => Self::Refused(Check::Peer),
-            ConnectError::Task(_) => Self::Broker,
         })
-    }
-}
-
-/// The causes named since the last connection: an engine is asked many times while it loads,
-/// and each cause is named once.
-#[derive(Debug, Default)]
-pub(crate) struct Named(Mutex<HashSet<Cause>>);
-
-impl Named {
-    /// The cause of `e`, if it is to be named now: it has one, which was not named yet.
-    pub(crate) fn first(&self, e: &ConnectError) -> Option<Cause> {
-        Cause::of(e).filter(|c| self.named().insert(*c))
-    }
-
-    /// A connection was made.
-    pub(crate) fn connected(&self) {
-        self.named().clear();
-    }
-
-    fn named(&self) -> MutexGuard<'_, HashSet<Cause>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -162,7 +158,7 @@ impl Named {
 /// fd: fails once that process is gone, even if its pid was reused.
 ///
 /// # Errors
-/// [`ConnectError::Gone`] when the process is gone (`ENOENT`, `ESRCH`); [`ConnectError::Open`]
+/// [`ConnectError::Gone`] when the process is gone (`ENOENT`, `ESRCH`); [`ConnectError::Root`]
 /// for any other failure (out of descriptors, say), which is not the instance's end.
 pub(crate) fn instance_root(proc_dir: &OwnedFd) -> Result<OwnedFd, ConnectError> {
     sally_core::fd::openat(
@@ -173,7 +169,7 @@ pub(crate) fn instance_root(proc_dir: &OwnedFd) -> Result<OwnedFd, ConnectError>
     )
     .map_err(|e| match e {
         Errno::NOENT | Errno::SRCH => ConnectError::Gone,
-        other => ConnectError::Open(other),
+        other => ConnectError::Root(other),
     })
 }
 
@@ -207,7 +203,7 @@ pub(crate) fn check(root: &OwnedFd, rel: &str, expect: Ids) -> Result<Checked, C
     let st = rustix::fs::fstat(&handle).map_err(ConnectError::Open)?;
     match FileType::from_raw_mode(st.st_mode) {
         FileType::Socket => {}
-        other => return Err(ConnectError::NotSocket(kind(other))),
+        other => return Err(ConnectError::NotSocket(other)),
     }
     if st.st_uid != expect.uid {
         return Err(ConnectError::Owner {
@@ -218,15 +214,12 @@ pub(crate) fn check(root: &OwnedFd, rel: &str, expect: Ids) -> Result<Checked, C
     Ok(Checked { handle, expect })
 }
 
-/// What a symbolic link is called in a refusal.
-const SYMLINK: &str = "symlink";
-
 /// What a file type is called in a refusal.
 fn kind(t: FileType) -> &'static str {
     match t {
         FileType::RegularFile => "regular file",
         FileType::Directory => "directory",
-        FileType::Symlink => SYMLINK,
+        FileType::Symlink => "symlink",
         FileType::Fifo => "fifo",
         FileType::CharacterDevice => "character device",
         FileType::BlockDevice => "block device",

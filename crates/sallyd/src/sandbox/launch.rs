@@ -76,7 +76,6 @@ pub use error::{LaunchError, RoleStopError, StopError};
 pub(crate) use error::{stderr_text, stdout_text};
 pub use harness::HarnessRequest;
 pub use inference::InferenceRequest;
-pub(crate) use inference::InstanceSocket;
 pub(crate) use parts::Subject;
 pub use parts::{
     CLEANUP_TRIES, CleanupSchedule, LaunchBody, LaunchSpawner, PinError, TokioSpawner,
@@ -662,16 +661,6 @@ impl Launcher {
         self.oplog.error(
             "sandbox",
             "instance end waiter failed",
-            &[("session", id), ("detail", detail)],
-        );
-    }
-
-    /// The oplog line for an inference instance's socket that the broker does not talk to, with
-    /// the connect's own words. The audit entry names the check only.
-    pub(super) fn socket_refused(&self, id: &str, detail: &str) {
-        self.oplog.warn(
-            "sandbox",
-            "instance socket refused",
             &[("session", id), ("detail", detail)],
         );
     }

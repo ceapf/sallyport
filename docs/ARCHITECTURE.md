@@ -550,12 +550,16 @@ refusal audits the real role.
   writes it. An engine that ends inside the launch's start grace has no observer yet: the launch
   fails with `sandbox.refuse`, and no `infer.unload` is written.
 - What stands at an instance's socket name and is refused by a check is not connected to, and is
-  an `infer.refuse {role, check}` entry, decision `deny`, before the engine's backend is told:
-  `link` (at the name or on the way to it), `type` (no socket), `owner`, `peer`, or `open` (it
-  could not be opened or read for another reason). While an engine loads it is asked four times a
-  second, so each check is one entry until a connection is made. A name where nothing stands is no
-  refusal: a line in the operations log, as is the broker's own fault. The session's stop waits for
-  an entry that is being written.
+  an `infer.refuse {role, check}` entry, decision `deny`: `link` (at the name or on the way to it),
+  `type` (no socket), `owner`, `peer`, or `open` (it could not be opened or read for another
+  reason). The attempt that met it answers the engine's backend once the entry is written. An
+  engine is asked four times a second while it loads, so each check is one entry for an instance,
+  also when the engine listens in between; one that could not be written is tried again when the
+  same check refuses again. No check refused, and a line in the operations log only: a name where
+  nothing stands, a connect the kernel refused (a socket of another kind, one the broker may not
+  write to), and the broker's own fault, its want of descriptors or memory included. An entry
+  being written counts as the instance's work, so it may follow `session.stop` and never
+  `session.closed`.
 - A session's supervisor owns its instance: `Registry::attach_instance` hands a live session the
   handle launched for its id, over the supervisor's own channel. An attach is not a stop request
   and moves no clock. It is refused, and the handle comes back, for a session that is gone or
@@ -1479,8 +1483,8 @@ So after `session.stop` nothing agent-originated of the session is written: no `
 `approval.*` or `rpc.*` entry, whatever its `in_flight`. `sandbox.exec` and
 `sandbox.exec_result` are entries of the session's handle too, so they never follow
 `session.stop` either. Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
-does), the watchdog's (`session.resource_limit`, `session.kill_failed`) and egress closes (#95,
-`session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
+does), the watchdog's (`session.resource_limit`, `session.kill_failed`), an `infer.refuse` that was
+being written, and egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
 session follows it (RT-AUD-03), except entries of the egress and watchdog writers and of an
 instance's observer still outstanding at teardown (TODO(#156)): (i) an append whose task was
 aborted while it waited for or ran its blocking write (`EgressHandle::shutdown` aborts after its

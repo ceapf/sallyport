@@ -125,7 +125,8 @@ impl Message {
 }
 
 /// The longest one round of a session's stop waits for work on its instance that is not the
-/// stop's own: a launch, a failed launch's cleanup, a handle someone else holds.
+/// stop's own: a launch, a failed launch's cleanup, a handle someone else holds, the entry of a
+/// refused connect.
 pub(super) const INSTANCE_WAIT: Duration = Duration::from_secs(30);
 
 /// What a session's stop has not confirmed gone yet of its inference instance.
@@ -221,7 +222,7 @@ impl Registry {
                 if logs_failed_stop_attempt(left.waits) {
                     self.p.oplog.warn(
                         LOG,
-                        "session instance still launching, cleaned up or held",
+                        "session instance still launching, cleaned up, held or being audited",
                         &[("session", sid), ("waits", &left.waits.to_string())],
                     );
                 }

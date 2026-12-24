@@ -46,18 +46,24 @@ fn a_refusal_is_told_to_the_backend_as_what_it_is() {
         (ConnectError::Busy, DialError::NotNow),
         (ConnectError::Connect(Errno::CONNREFUSED), DialError::NotNow),
         (ConnectError::Open(Errno::NOENT), DialError::Refused),
-        (ConnectError::NotSocket("fifo"), DialError::Refused),
+        (ConnectError::Open(Errno::LOOP), DialError::Refused),
+        (ConnectError::NotSocket(FileType::Fifo), DialError::Refused),
         (owner, DialError::Refused),
         (peer, DialError::Refused),
         (ConnectError::Gone, DialError::Gone),
         (task, DialError::Broker),
+        (ConnectError::Root(Errno::ACCESS), DialError::Broker),
+        (ConnectError::Open(Errno::MFILE), DialError::Broker),
+        (ConnectError::Open(Errno::NFILE), DialError::Broker),
+        (ConnectError::Open(Errno::NOMEM), DialError::Broker),
     ] {
         assert_eq!(DialError::from(&e), told, "{e}");
     }
 }
 
-/// RT-INF-06, what an entry says of a refusal: the check, by its own name. An absent socket and
-/// the broker's own fault refuse nothing that stands there.
+/// RT-INF-06, what an entry says of a refusal: the check, by its own name. An absent socket, a
+/// connect the kernel refused and the broker's own fault are no check's refusal, and an engine
+/// that only does not listen or accept yet has no cause at all.
 #[test]
 fn a_refusal_is_named_by_its_check() {
     let owner = ConnectError::Owner {
@@ -65,10 +71,10 @@ fn a_refusal_is_named_by_its_check() {
         expected: 2,
     };
     for (e, check) in [
-        (ConnectError::NotSocket(kind(FileType::Symlink)), "link"),
+        (ConnectError::NotSocket(FileType::Symlink), "link"),
         (ConnectError::Open(Errno::LOOP), "link"),
         (ConnectError::Open(Errno::ACCESS), "open"),
-        (ConnectError::NotSocket("fifo"), "type"),
+        (ConnectError::NotSocket(FileType::Fifo), "type"),
         (owner, "owner"),
         (ConnectError::Peer { uid: 1, gid: 2 }, "peer"),
     ] {
@@ -77,37 +83,21 @@ fn a_refusal_is_named_by_its_check() {
         };
         assert_eq!(c.as_str(), check, "{e}");
     }
-    let absent = ConnectError::Open(Errno::NOENT);
-    assert_eq!(Cause::of(&absent), Some(Cause::Absent));
-    let task = ConnectError::Task("panicked".into());
-    assert_eq!(Cause::of(&task), Some(Cause::Broker));
-}
-
-/// Each cause is named once, however often it comes; a connection that is made begins again.
-#[test]
-fn a_refusing_check_is_named_once_until_a_connection_is_made() {
-    let named = Named::default();
-    let absent = ConnectError::Open(Errno::NOENT);
-    let fifo = ConnectError::NotSocket("fifo");
-    assert_eq!(named.first(&absent), Some(Cause::Absent));
-    assert_eq!(named.first(&absent), None);
-    // A link is a refusal of its own, also after an absent socket.
-    let link = named.first(&ConnectError::Open(Errno::LOOP));
-    assert_eq!(link, Some(Cause::Refused(Check::Link)));
-    assert_eq!(named.first(&fifo), Some(Cause::Refused(Check::Type)));
-    // Another kind of file, refused by the same check.
-    assert_eq!(named.first(&ConnectError::NotSocket("directory")), None);
-    assert_eq!(named.first(&absent), None);
-    // Not refusals of the socket: a loading engine gives both many times.
-    assert_eq!(named.first(&ConnectError::Busy), None);
-    let refused = ConnectError::Connect(Errno::CONNREFUSED);
-    assert_eq!(named.first(&refused), None);
-    assert_eq!(named.first(&ConnectError::Gone), None);
-    // The broker's own fault is named.
-    let task = ConnectError::Task("panicked".into());
-    assert_eq!(named.first(&task), Some(Cause::Broker));
-    named.connected();
-    assert_eq!(named.first(&absent), Some(Cause::Absent));
+    for (e, cause) in [
+        (ConnectError::Open(Errno::NOENT), Some(Cause::Absent)),
+        (ConnectError::Connect(Errno::PROTOTYPE), Some(Cause::Kernel)),
+        (ConnectError::Task("panicked".into()), Some(Cause::Broker)),
+        (ConnectError::Root(Errno::ACCESS), Some(Cause::Broker)),
+        (ConnectError::Open(Errno::MFILE), Some(Cause::Broker)),
+        (ConnectError::Open(Errno::NFILE), Some(Cause::Broker)),
+        (ConnectError::Open(Errno::NOMEM), Some(Cause::Broker)),
+        (ConnectError::Connect(Errno::MFILE), Some(Cause::Broker)),
+        (ConnectError::Connect(Errno::CONNREFUSED), None),
+        (ConnectError::Busy, None),
+        (ConnectError::Gone, None),
+    ] {
+        assert_eq!(Cause::of(&e), cause, "{e}");
+    }
 }
 
 #[test]
@@ -179,7 +169,7 @@ fn a_link_to_a_socket_is_refused_and_nothing_connects() {
     std::os::unix::fs::symlink(&target, d.join("infer.sock")).unwrap();
     // The last component: the link itself is opened, and it is not a socket.
     let e = check(&dir_fd(&d), "infer.sock", me()).unwrap_err();
-    assert_eq!(e, ConnectError::NotSocket("symlink"));
+    assert_eq!(e, ConnectError::NotSocket(FileType::Symlink));
     // A middle component: the open itself refuses to follow it.
     std::os::unix::fs::symlink(&*outside, d.join("run")).unwrap();
     let e = check(&dir_fd(&d), "run/o.sock", me()).unwrap_err();
@@ -201,10 +191,24 @@ fn a_regular_file_and_a_fifo_are_refused() {
     )
     .unwrap();
     let root = dir_fd(&d);
-    for (name, kind) in [("file", "regular file"), ("fifo", "fifo")] {
+    for (name, found, said) in [
+        ("file", FileType::RegularFile, "a regular file, not"),
+        ("fifo", FileType::Fifo, "a fifo, not"),
+    ] {
         let e = check(&root, name, me()).unwrap_err();
-        assert_eq!(e, ConnectError::NotSocket(kind), "{name}");
+        assert_eq!(e, ConnectError::NotSocket(found), "{name}");
+        assert!(e.to_string().contains(said), "{e}");
     }
+}
+
+/// A root that cannot be opened for another reason than the instance's end is the broker's or the
+/// host's fault, not a refusal of what stands beneath it: here `root` is no directory.
+#[test]
+fn a_root_that_does_not_open_is_not_the_instances_end() {
+    let d = scratch("connect", "root");
+    std::fs::write(d.join("root"), b"").unwrap();
+    let e = instance_root(&dir_fd(&d)).unwrap_err();
+    assert_eq!(e, ConnectError::Root(Errno::NOTDIR));
 }
 
 /// RT-INF-06 (c), as a unit test: nothing outside the instance can make a socket in its tmpfs

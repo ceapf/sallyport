@@ -149,7 +149,17 @@ fn rt_inf_08_a_start_waits_for_a_loading_engine() {
         answers_whole_and_streamed(&x, &s).await;
         stop(&reg, &s).await;
         assert_story(&x, &["llm.response"; 2], &["stopped"], "request");
+        // An engine that only loads is no refusal (RT-INF-06's control).
+        assert_eq!(refused(&x), Vec::<Value>::new());
     });
+}
+
+/// The arguments of every `infer.refuse` entry, oldest first.
+fn refused(x: &Lx) -> Vec<Value> {
+    let all = x.events.all().into_iter();
+    all.filter(|(e, _)| e == "infer.refuse")
+        .map(|(_, args)| args)
+        .collect()
 }
 
 /// RT-INF-06 (a) and (b), through the engine's client: an engine that puts a link and then a file
@@ -165,12 +175,51 @@ fn rt_inf_06_a_refused_socket_is_an_entry_that_names_the_check() {
         let s = start(&x, &reg, model(&x, "planted")).await.unwrap();
         assert_answers(&x, &s).await;
         stop(&reg, &s).await;
-        let all = x.events.all();
-        let refused = all.iter().filter(|(e, _)| e == "infer.refuse");
-        let refused: Vec<_> = refused.map(|(_, a)| a.clone()).collect();
         let named = |check: &str| json!({"role": "inference", "check": check});
-        assert_eq!(refused, [named("link"), named("type")]);
+        assert_eq!(refused(&x), [named("link"), named("type")]);
         assert_story(&x, &["llm.response"], &["stopped"], "request");
+        x.assert_no_crash();
+    });
+}
+
+/// RT-INF-06 with RT-AUD-03: a session stopped while the entry of a refused socket is being
+/// written, by an attempt the stop gave up, waits for that entry although both containers are
+/// gone, and `session.closed` is still its last. Control: in-test, the stop ends once the entry
+/// is let through.
+#[test]
+fn rt_inf_06_a_stop_waits_for_the_entry_of_a_refused_socket() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let held = x.events.held(&["infer.refuse"]);
+        let begun = tokio::spawn({
+            let (reg, m) = (Arc::clone(&reg), model(&x, "planted"));
+            let validated = Arc::new(x.f.validated(""));
+            async move { reg.start_with_model(validated, m).await }
+        });
+        let count = |event: &str| x.events.list().iter().filter(|e| *e == event).count();
+        until(&x, "the instance", || count("sandbox.launch") == 2).await;
+        x.events.until_parked("infer.refuse", 1).await;
+        let id = reg.list()[0].id.clone();
+        let left = [format!("sp-infer-{id}"), format!("sp-ws-{id}")];
+        assert!(left.iter().all(|c| exists(c)), "control: {left:?}");
+        let mut stop = tokio::spawn({
+            let (reg, id) = (Arc::clone(&reg), id.clone());
+            async move { reg.stop(&id, StopReason::Request).await }
+        });
+        // Gone, not only stopping: what is left of the stop then takes no time of its own.
+        until(&x, "both ends", || !left.iter().any(|c| exists(c))).await;
+        assert_eq!(count("sandbox.stop"), 2);
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut stop).await;
+        assert!(early.is_err(), "the stop did not wait for the entry");
+        assert_eq!((count("session.closed"), reg.list().len()), (0, 1));
+        assert_eq!(refused(&x), Vec::<Value>::new());
+        drop(held);
+        assert_eq!(stop.await.unwrap(), Some(StopOutcome::Stopped));
+        let e = begun.await.unwrap().unwrap_err();
+        assert!(matches!(e, StartError::Stopped), "{e}");
+        assert_eq!(refused(&x)[0]["check"], "link");
+        assert_eq!(x.events.list().last().unwrap(), "session.closed");
         x.assert_no_crash();
     });
 }

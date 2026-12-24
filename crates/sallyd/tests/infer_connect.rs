@@ -15,7 +15,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
 use sallyd::sandbox::{ImageRef, RoleRunning};
 
 mod common;
@@ -343,7 +343,10 @@ fn rt_inf_06_a_link_at_the_socket_name_is_not_followed() {
             .connect_instance(&i, user_ids())
             .await
             .unwrap_err();
-        assert_eq!(e, sallyd::sandbox::ConnectError::NotSocket("symlink"));
+        assert_eq!(
+            e,
+            sallyd::sandbox::ConnectError::NotSocket(FileType::Symlink)
+        );
         let nothing = listener.accept().map(drop).unwrap_err();
         assert_eq!(nothing.kind(), std::io::ErrorKind::WouldBlock, "{nothing}");
         // Control: following the link reaches the outside listener.
@@ -368,7 +371,10 @@ fn rt_inf_06_a_regular_file_at_the_socket_name_is_refused() {
             .connect_instance(&i, user_ids())
             .await
             .unwrap_err();
-        assert_eq!(e, sallyd::sandbox::ConnectError::NotSocket("regular file"));
+        assert_eq!(
+            e,
+            sallyd::sandbox::ConnectError::NotSocket(FileType::RegularFile)
+        );
         reached_once_it_listens(&x, &i).await;
         x.launcher.stop_role(i).await.unwrap();
     });
@@ -399,7 +405,7 @@ fn rt_inf_06_a_fifo_at_the_socket_name_is_refused() {
             .connect_instance(&i, user_ids())
             .await
             .unwrap_err();
-        assert_eq!(e, sallyd::sandbox::ConnectError::NotSocket("fifo"));
+        assert_eq!(e, sallyd::sandbox::ConnectError::NotSocket(FileType::Fifo));
         reached_once_it_listens(&x, &i).await;
         x.launcher.stop_role(i).await.unwrap();
     });
