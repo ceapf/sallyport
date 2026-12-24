@@ -5,8 +5,8 @@
 //! block, the byte counts summed from the block structs in ggml/src/ggml-common.h. Ids whose
 //! support was removed upstream (4, 5, 31-33, 36-38) and every id past the last row are not
 //! types: a file that names one is refused. A type added upstream later is refused until this
-//! table gains it.
-// TODO(#182): once M3 pins the engine, a test compares this table with the pin's type_traits.
+//! table gains it. A test compares the table with what the pinned engine prints of its own
+//! (`images/engine/value-types`).
 #![deny(clippy::indexing_slicing)]
 
 /// Why [`GgmlType::bytes`] gave no size.

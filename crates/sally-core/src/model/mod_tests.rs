@@ -33,6 +33,33 @@ fn the_engine_commit_is_forty_lowercase_hex_digits() {
     );
 }
 
+/// The image build's copies of the engine's commit are the constant: the address it takes the
+/// engine's source from, and the first line of each snapshot of the engine. The build compares
+/// them too, but it does not run on every change: here a constant moved alone fails.
+#[test]
+fn the_pinned_engine_and_its_snapshots_are_at_the_constants_commit() {
+    let pins = include_str!("../../../../images/pins");
+    let addresses: Vec<&str> = pins
+        .lines()
+        .filter_map(|line| line.strip_prefix("file engine-source "))
+        .map(|rest| rest.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(
+        addresses,
+        [format!(
+            "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/{ENGINE_COMMIT}"
+        )]
+    );
+    for table in [
+        include_str!("../../../../images/engine/flags"),
+        include_str!("../../../../images/engine/key-names"),
+        include_str!("../../../../images/engine/value-types"),
+    ] {
+        // Its first line is checked in there; what follows is compared by the build.
+        assert!(snapshot(table).len() > 1, "a snapshot without its table");
+    }
+}
+
 /// A refusal code means one thing across the model module: the only code detect and the GGUF
 /// parser share is `magic_mismatch`, which means the same in both (the first bytes are not the
 /// format's magic).

@@ -563,8 +563,9 @@ const NOT_IN_THE_TABLE: &[&str] = &[
 
 /// Every key the table names is one the engine names, but for the literal entries, and every name
 /// of the engine's is in the table or in [`NOT_IN_THE_TABLE`], never both: a name that comes or
-/// goes with another engine fails here. The snapshot is the one the image build compares with
-/// the engine's source.
+/// goes with another engine fails here. The engine's names are those of its `LLM_KV_NAMES`, in
+/// the snapshot the image build compares with what the engine's own source gives; a key it reads
+/// by a literal outside that map is in no snapshot.
 #[test]
 fn the_table_covers_the_engines_own_key_names() {
     let engine: Vec<String> =

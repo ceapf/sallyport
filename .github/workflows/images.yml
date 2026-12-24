@@ -1,9 +1,10 @@
 name: images
 # The image build (`make images`) and the tests that run on what it builds: when images/, the relay,
-# those tests or what they share changes, and weekly so a moved base or a changed host tool shows
-# up. A change to sallyd or to a dependency alone waits for the weekly run. Not a required check.
-# Both path lists are the same; tests/scripts/image_job_rows_test.sh fails when one lacks a file with
-# a listed test, or the file that declares it as a module.
+# the file that names the engine's commit, those tests or what they share changes, and weekly so a
+# moved base or a changed host tool shows up. A change to sallyd or to a dependency alone waits for
+# the weekly run. Not a required check. Both path lists are the same;
+# tests/scripts/image_job_rows_test.sh fails when one lacks a file with a listed test, or the file
+# that declares it as a module.
 on:
   pull_request:
     paths:
@@ -14,6 +15,7 @@ on:
       - "tests/redteam/image-job-rows"
       - "tests/redteam/attacks/model_scripts/hello.jsonl"
       - "tests/redteam/probe/probe.c"
+      - "crates/sally-core/src/model/mod.rs"
       - "crates/sally-shim/**"
       - "crates/sallyd/tests/common/**"
       - "crates/sallyd/tests/egress.rs"
@@ -32,6 +34,7 @@ on:
       - "tests/redteam/image-job-rows"
       - "tests/redteam/attacks/model_scripts/hello.jsonl"
       - "tests/redteam/probe/probe.c"
+      - "crates/sally-core/src/model/mod.rs"
       - "crates/sally-shim/**"
       - "crates/sallyd/tests/common/**"
       - "crates/sallyd/tests/egress.rs"
@@ -83,7 +86,7 @@ jobs:
           mkdir -m 700 "$HOME/.local/share/sallyport"
           podman pull docker.io/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
       - run: make images
-      - run: cat target/images/images.lock target/images/images.fetched
+      - run: cat target/images/images.lock target/images/images.fetched target/images/engine/record
       # By exact selection, ignored ones included; a selection that matches nothing fails.
       - name: the build's tests
         run: >-

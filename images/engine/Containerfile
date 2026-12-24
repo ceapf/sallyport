@@ -1,0 +1,12 @@
+# The engine's build: llama.cpp's server compiled from the pinned source, with no network and no
+# capability (images/build.sh build_context). This image is a place to compile in. It is never
+# locked, installed or run; images/engine.sh reads its outputs in /opt/out from outside.
+#
+# CPU level: x86-64 with SSE4.2, AVX, AVX2, FMA, F16C and BMI2, each named ON in compile.sh. An
+# older processor ends the engine with an illegal instruction.
+FROM docker.io/library/buildpack-deps@sha256:9ee2912b56201d736f585ef31f2ded84cd003b072c500d771d754d02c7f66dcc
+COPY engine-source cmake compile.sh tables.cpp /opt/in/
+RUN bash /opt/in/compile.sh
+USER 65534:65534
+ENTRYPOINT []
+CMD []

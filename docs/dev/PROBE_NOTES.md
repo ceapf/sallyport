@@ -390,10 +390,20 @@ storage read first, state re-checked before and after each call), unless it says
   Mount flags on WSL2: the read-only paths `/proc/bus`, `/proc/fs`, `/proc/irq`, `/proc/sys` and
   `/proc/sysrq-trigger` are `ro,nosuid,nodev,noexec,relatime`, as is `/sys` (`/proc` and
   `/sys/fs/cgroup` are `rw`), the masks that are a `tmpfs` `ro,relatime`, the ones that are a
-  device file (`devtmpfs`) `ro,nosuid,relatime`. Neither host has `/proc/asound`, `/proc/sched_debug`,
-  `/proc/timer_stats` or `/sys/devices/virtual/powercap`, so the types the test expects for them
-  (`proc`, `devtmpfs`, `devtmpfs`, `tmpfs`) were not measured. `podman build` documents no
-  `unmask` option; `podman run` has one.
+  device file (`devtmpfs`) `ro,nosuid,relatime`. The read-only paths are `ro` on GitHub's runner
+  too: RT-SUP-07 asks for it and passes there. Neither host has `/proc/asound`,
+  `/proc/sched_debug`, `/proc/timer_stats` or `/sys/devices/virtual/powercap`, so the types the
+  test expects for them (`proc`, `devtmpfs`, `devtmpfs`, `tmpfs`) were not measured. `podman
+  build` documents no `unmask` option; `podman run` has one.
+- The engine's build (Dec 2026, llama.cpp a49db739, gcc 14.2 of buildpack-deps:trixie, CMake
+  3.31.10), confined as above. With every capability dropped a step cannot make a folder at the
+  image's root (`/` is 0555), so it works under `/opt`. Nothing in it asks for the network with
+  `LLAMA_BUILD_UI=OFF` and `LLAMA_USE_PREBUILT_UI=OFF`. `GGML_NATIVE=OFF` alone turns SSE4.2, AVX,
+  AVX2, FMA, F16C and BMI2 on only while `SOURCE_DATE_EPOCH` is unset (`ggml/CMakeLists.txt`
+  105-110 and 141-145), so each is named. The help text is byte for byte the same with another
+  `HOME`, on one CPU, and from gcc 13.3 on the host. `src/llama-arch.cpp` compiles as an include
+  of the table program, which needs `libllama.a` for its `format`. A `git archive` tarball names
+  its commit in a pax header, which `git get-tar-commit-id` reads from the first 1024 bytes.
 - A fresh `XDG_DATA_HOME` (a store podman has never used): `images`, `pull`, `build` and
   `image inspect` through the helper each leave `hooks/`, `config/` and `home/` of the state
   empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to
@@ -918,8 +928,10 @@ Read at llama.cpp commit a49db739fba21964e5a05c4d8c35e352b293242e (2026-11-17), 
 `ggml/include/ggml.h`, `ggml/src/ggml.c` (`type_traits`), `ggml/src/ggml-common.h` (block
 structs, each with a `static_assert` on its size), `ggml/include/gguf.h`, `ggml/src/gguf.cpp`
 (`gguf_init_from_reader`), `src/llama-model.cpp` (`load_hparams`, `llama_model_chat_template`),
-`src/llama-impl.cpp` (`gguf_data_to_str`, `gguf_kv_to_str`). No engine is pinned yet; M3
-reconciles the type table with the pin (#182).
+`src/llama-impl.cpp` (`gguf_data_to_str`, `gguf_kv_to_str`). The engine's source in `images/pins`
+is pinned at the same commit. The tensor types, the key names and the metadata value types are
+compared with what that engine prints of its own (`images/engine/`); the value type each key is
+read as, and the memory dispatch below, are held by their tests' `READ_AT` alone.
 - ggml types: 36 live ids, 0–43 without 4, 5, 31–33, 36–38 (removed; their `type_traits`
   entries are placeholders with block size 0). `GGML_TYPE_COUNT` = 44. Ids 40–43 (NVFP4, Q1_0,
   Q2_0, F8_E4M3) are the newest.
@@ -954,7 +966,12 @@ reconciles the type table with the pin (#182).
 - On every engine bump: re-read `type_traits` and the block structs, update `TYPES` in
   `gguf/types.rs` and its second writing `UPSTREAM` in `gguf/types_tests.rs`, then move that
   test's `READ_AT`. `sally_core::model::ENGINE_COMMIT` moves only once every table it lists has
-  been re-read (this one and the memory dispatch's below).
+  been re-read (this one and the memory dispatch's below), and in the same change as the pinned
+  source and the three snapshots in `images/engine/`: the image build and sally-core's tests both
+  fail while any of the five names another commit. The build refuses before it starts until all
+  five agree, so set the new commit in each first, the snapshots' first lines included; the build
+  then fails on what the new engine prints and leaves it in `target/images/engine/`. Read each
+  difference before it becomes the snapshot.
 
 ## llama.cpp typed metadata reads (for the key table)
 

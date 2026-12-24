@@ -83,7 +83,7 @@ fn the_table_equals_the_engines_own() {
             .into_iter()
             .filter_map(|line| line.strip_prefix("tensor "))
             .map(|line| {
-                // The name comes last: a removed type's holds spaces.
+                // The name comes last: some removed types' names hold spaces.
                 let cell: Vec<&str> = line.splitn(4, ' ').collect();
                 (
                     cell[0].parse().unwrap(),
@@ -94,7 +94,7 @@ fn the_table_equals_the_engines_own() {
             })
             .collect();
     let ids: Vec<u32> = engine.iter().map(|r| r.0).collect();
-    assert_eq!(ids, (0..44).collect::<Vec<u32>>(), "an id is missing");
+    assert_eq!(ids, (0..44).collect::<Vec<u32>>(), "an id came or went");
     for (id, name, block, _) in &engine {
         assert_eq!(GgmlType::from_id(*id).is_none(), *block == 0, "{id} {name}");
     }
