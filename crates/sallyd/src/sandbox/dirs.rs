@@ -45,7 +45,10 @@ pub fn open_sessions(data: &Path) -> Result<rustix::fd::OwnedFd, DirError> {
     root_dir(data)?;
     let dir = data.join("sessions");
     private(&dir, false)?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    // What the flags stop shows only in a race: the check above has just passed this name.
+    let flags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW);
     sally_core::fd::open(&dir, flags, Mode::empty()).or_else(|e| fail(&dir, e.to_string()))
 }
 
@@ -58,7 +61,10 @@ pub fn open_sessions(data: &Path) -> Result<rustix::fd::OwnedFd, DirError> {
 pub fn open_data_root(data: &Path) -> Result<rustix::fd::OwnedFd, DirError> {
     use rustix::fs::{Mode, OFlags};
     root_dir(data)?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    // As in `open_sessions`: what the flags stop shows only in a race.
+    let flags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW);
     sally_core::fd::open(data, flags, Mode::empty()).or_else(|e| fail(data, e.to_string()))
 }
 
