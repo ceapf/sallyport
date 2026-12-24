@@ -912,6 +912,24 @@ instance whose stand-in engine is the red-team probe's `listen` mode on
   with the lowest earlier one: against the first round 64 KiB kept each time would pass. Without the
   threshold, and with the cache off, all eight are 19,420: less stays resident then, though a
   check's peak is higher. (RT-INF-03)
+- The whole path of a chat, not its check alone, by hand (2026-12-24, glibc 2.39, WSL2, dev build):
+  a process with `sallyd`'s library, its restart for the allocator setting and its runtime, a
+  registry whose audit log is a file, and a session with a model whose engine is the stand-in in its
+  container; not the `sallyd` binary, which no control method can ask for such a session yet (#53).
+  Another process sent it twenty chats of the cap's size, one after another, in one fixed order: the
+  nine costly shapes twice, one long text and one of 1,000 turns. The peak (`VmHWM`) after them,
+  less what was resident (`VmRSS`) before the first, in KiB. The body itself, 4,096, is in it, so
+  the bound of 20,480 on the check allows 24,576 here.
+
+  | | with the setting | without |
+  |---|---|---|
+  | the body held until its refusal was answered | 24,456 to 25,004 in 3 runs | 35,324 |
+  | the same without the refused keys | 21,172 to 22,428 in 3 runs | 30,080 |
+  | the body freed before its refusal is written | 20,984 to 23,208 in 9 runs | 32,664 to 38,292 in 3 |
+
+  Resident memory did not grow over the last ten chats. Before the first the process held 27,364 to
+  27,656; an idle `sallyd` in a clean environment held 21,612. Reading the body into one buffer,
+  in place of collecting its pieces, changed nothing (24,688 to 25,720) and is not done. (RT-INF-03)
 
 ## Fuzz crate on pinned stable
 

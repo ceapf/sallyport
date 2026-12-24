@@ -475,6 +475,9 @@ impl<B: Backend> Llm<B> {
         let chat = match body::check(&bytes, self.settings.context, self.settings.schemas) {
             Ok(c) => c,
             Err(r) => {
+                // A refused key can be nearly as long as the body, and is copied for the entry and
+                // for the reply: never beside the body too.
+                drop(bytes);
                 let (reason, field) = (r.reason.as_str(), Some(r.field.as_str()));
                 return Break(self.refused(gate, 400, reason, field).await);
             }

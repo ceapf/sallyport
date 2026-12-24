@@ -1182,7 +1182,10 @@ are one-key objects beside numbers, objects of about a thousand short keys, and 
 keys, the last two with such a string of about 3.7 MiB, also as a refused key: at most about
 18.8 MiB, in a fresh process and in one that has checked up to 49 bodies before. That rests on the
 allocator setting `sallyd` runs with (§2): without it what earlier chats left stays in the process,
-and the same shapes come to as much as 25 MiB, after three chats as after fifty. A chat of 1 024
+and the same shapes come to as much as 25 MiB, after three chats as after fifty. The body itself
+stands beside the check, and is freed before a refusal is written, since a refused key is copied
+for the entry and for the reply: twenty such chats through the whole server added at most about
+23 MiB, the body included, measured by hand (`docs/dev/PROBE_NOTES.md`). A chat of 1 024
 messages and 128 tools with ordinary schemas uses well under both counts. Such a chat has under five
 nodes to an object (a plain message three, a schema about three), so the object count is met first:
 by parallel tool calls on most messages, or by tool schemas of small objects near the 256 KiB that
