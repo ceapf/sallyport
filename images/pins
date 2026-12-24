@@ -38,5 +38,7 @@ file engine-source https://codeload.github.com/ggml-org/llama.cpp/tar.gz/a49db73
 # CMake 3.31.10, Kitware's own binary. What vouches for it, checked on 24 Dec 2026: Kitware's list
 # of hashes (cmake-3.31.10-SHA-256.txt) holds this one, and its signature verifies with the subkey
 # C6C265324BBEBDC350B513D02D2CEF1034921684 of the key
-# CBA23971357C2E6590D9EFD3EC8FEF3A7BFB4EDA, the key Arch Linux's cmake package names as well.
+# CBA23971357C2E6590D9EFD3EC8FEF3A7BFB4EDA, the key Arch Linux's cmake package names as well. A
+# message of 9 May 2016 on Kitware's own list (cmake.org/pipermail/cmake/2016-May/063378.html) shows
+# both fingerprints whole, and cmake.org's download page names the subkey today.
 file cmake https://cmake.org/files/v3.31/cmake-3.31.10-linux-x86_64.tar.gz 3cb3dd247b6a1de2d0f4b20c6fd4326c9024e894cebc9dc8699758887e566ca7 55010952 engine
