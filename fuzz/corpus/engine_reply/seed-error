@@ -1,0 +1,2 @@
+{"choices":[{"index":0,"delta":{"content":"hi"}}]}
+{"error":{"code":500,"message":"x","type":"server_error"}}

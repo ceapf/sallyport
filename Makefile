@@ -181,8 +181,8 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs t
                        $(addprefix crates/sallyd/src/rpc/,agent.rs control.rs control_methods.rs frame.rs \
                        json.rs listen.rs mcp.rs message.rs rate.rs record.rs drive.rs attach.rs \
                        line.rs control_line.rs control_wire.rs control_models.rs) \
-                       $(addprefix crates/sallyd/src/llm/,body.rs head.rs io.rs reply.rs scripted.rs \
-                       server.rs) \
+                       $(addprefix crates/sallyd/src/llm/,body.rs engine.rs engine_events.rs engine_reply.rs \
+                       engine_wire.rs head.rs io.rs reply.rs request.rs schema.rs scripted.rs server.rs) \
                        $(addprefix crates/sallyd/src/approvals/,action.rs glob.rs handler.rs hub.rs \
                        policy.rs queue.rs queue/decide.rs queue/fields.rs queue/types.rs render.rs) \
                        $(addprefix crates/sallyd/src/tools/,args.rs path.rs tag.rs fs.rs shell.rs procs.rs \
@@ -238,7 +238,7 @@ zizmor:
 
 # Fuzz smoke: 60 s per target (needs nightly + cargo-fuzz; CI pins both).
 FUZZ_TARGETS := manifest secrets audit_line egress_head egress_hello egress_rewrite egress_redact \
-                jsonrpc_message llm_request tool_path tool_args proc_stat fetch_url cli_frame \
+                jsonrpc_message llm_request engine_reply tool_path tool_args proc_stat fetch_url cli_frame \
                 oci_config oci_facts model_script gguf hf host_tables mountinfo shown_line \
                 storage_roots
 FUZZ_SECS ?= 60
@@ -295,7 +295,7 @@ doctor:
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 371
+REDTEAM_COUNT := 388
 REDTEAM_LISTS := target/redteam-lists
 redteam:
 	@v=$$(podman info --format '{{.Host.CgroupsVersion}}'); \

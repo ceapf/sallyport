@@ -15,7 +15,22 @@ const CONTEXT: u64 = 4096;
 struct Fake {
     calls: AtomicUsize,
     seen: Mutex<Vec<Chat>>,
-    fail: bool,
+    fail: Option<BackendError>,
+    /// When not 0, a whole answer whose serialization is exactly this many bytes.
+    whole_bytes: usize,
+}
+
+/// A chat completion whose serialization is `bytes` long (its content padded).
+fn whole_of(bytes: usize) -> Value {
+    let with = |content: String| {
+        json!({"object": "chat.completion", "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+        ]})
+    };
+    let base = serde_json::to_vec(&with(String::new())).unwrap().len();
+    let v = with("x".repeat(bytes - base));
+    assert_eq!(serde_json::to_vec(&v).unwrap().len(), bytes);
+    v
 }
 
 impl Backend for Arc<Fake> {
@@ -23,8 +38,11 @@ impl Backend for Arc<Fake> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let stream = chat.stream;
         self.seen.lock().unwrap().push(chat);
-        if self.fail {
-            return Err(BackendError);
+        if let Some(e) = self.fail {
+            return Err(e);
+        }
+        if !stream && self.whole_bytes > 0 {
+            return Ok(Reply::Whole(whole_of(self.whole_bytes)));
         }
         if !stream {
             return Ok(Reply::Whole(
@@ -36,10 +54,10 @@ impl Backend for Arc<Fake> {
         let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
             for t in ["a", "b"] {
-                let _ = tx
-                    .send(json!({"choices": [{"delta": {"content": t}}]}))
-                    .await;
+                let event = json!({"choices": [{"delta": {"content": t}}]});
+                let _ = tx.send(StreamItem::Event(event)).await;
             }
+            let _ = tx.send(StreamItem::End).await;
         });
         Ok(Reply::Stream(rx))
     }
@@ -51,6 +69,7 @@ fn setup_with(fake: Fake) -> (Arc<Llm<Arc<Fake>>>, Arc<Fake>, Arc<Sink>) {
     let settings = Settings {
         model: "local-model".into(),
         context: CONTEXT,
+        schemas: SchemaLimits::default(),
     };
     (
         Arc::new(Llm::new(Arc::clone(&fake), rec, settings)),
@@ -252,6 +271,40 @@ async fn rt_inf_05_other_endpoints_and_parts_never_reach_the_backend() {
     assert_eq!(rows[base + 15].args["field"], json!("n"));
 }
 
+/// The server checks a chat's schemas against its own settings: a schema past them is answered
+/// 400 naming the member, recorded so, and never reaches the backend. Control: one within them
+/// does.
+#[tokio::test]
+async fn a_schema_past_the_servers_settings_is_refused_by_name() {
+    let fake = Arc::new(Fake::default());
+    let (sink, rec) = recorder("sess-a");
+    let settings = Settings {
+        model: "local-model".into(),
+        context: CONTEXT,
+        schemas: SchemaLimits {
+            bytes: 10,
+            ..SchemaLimits::default()
+        },
+    };
+    let llm = Arc::new(Llm::new(Arc::clone(&fake), rec, settings));
+    let taking = |schema: Value| {
+        let tool = json!({"type": "function", "function": {"name": "f", "parameters": schema}});
+        post(&chat(json!({ "tools": [tool] })))
+    };
+    let r = exchange(&llm, &taking(json!({"a": 1234}))).await;
+    assert_eq!(status(&r), 200, "control: {r}");
+    let r = exchange(&llm, &taking(json!({"a": 12345}))).await;
+    assert_eq!(status(&r), 400, "{r}");
+    let e = body(&r)["error"].clone();
+    assert_eq!(e["code"], "body-too-large");
+    assert_eq!(e["param"], "tools[0].function.parameters");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    let row = sink.rows().into_iter().find(|r| r.event == "llm.deny");
+    let args = row.expect("an llm.deny row").args;
+    assert_eq!(args["reason"], "body-too-large");
+    assert_eq!(args["field"], "tools[0].function.parameters");
+}
+
 /// RT-INF-03 on llm.sock: unknown fields, a huge token limit, a 10 MiB body, `n:
 /// 100`, `logit_bias` on 100k tokens; and a path-like `model`, which is dropped (Task 7
 /// decision 1) so the backend never sees it. Each refusal writes one `llm.deny` row, in order.
@@ -269,13 +322,21 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
         "control: backend calls"
     );
     let base = sink.rows().len();
-    // 100k tokens, about 1.2 MB: under the body cap, so it is refused for the member itself.
-    let bias: serde_json::Map<String, Value> =
-        (0..100_000).map(|t| (t.to_string(), json!(100))).collect();
+    // 100k tokens, about 1.2 MB: under the body cap, but over the node limit, so it is refused
+    // from its raw bytes before a tree is built. 1k tokens are under both, so they are refused
+    // for the member itself.
+    let bias = |n: u32| -> serde_json::Map<String, Value> {
+        (0..n).map(|t| (t.to_string(), json!(100))).collect()
+    };
     for (case, extra, code) in [
         (
             "logit_bias 100k",
-            json!({"logit_bias": bias}),
+            json!({"logit_bias": bias(100_000)}),
+            "too-many",
+        ),
+        (
+            "logit_bias 1k",
+            json!({"logit_bias": bias(1_000)}),
             "unknown-field",
         ),
         ("logprobs", json!({"logprobs": true}), "unknown-field"),
@@ -307,27 +368,29 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
     assert_eq!(status(&r), 413);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     let after: Vec<_> = sink.rows().into_iter().skip(base).collect();
-    let rows: Vec<(&str, &Value)> = after
+    let rows: Vec<(&str, &Value, &Value)> = after
         .iter()
         .filter(|r| r.event == "llm.deny")
         .map(|r| {
             (
                 r.args["reason"].as_str().unwrap_or_default(),
                 &r.args["status"],
+                &r.args["field"],
             )
         })
         .collect();
     assert_eq!(
         rows,
         [
-            ("unknown-field", &json!(400)),
-            ("unknown-field", &json!(400)),
-            ("token-limit", &json!(400)),
-            ("token-limit", &json!(400)),
-            ("n-must-be-1", &json!(400)),
-            ("body-too-large", &json!(413)),
+            ("too-many", &json!(400), &json!("")),
+            ("unknown-field", &json!(400), &json!("logit_bias")),
+            ("unknown-field", &json!(400), &json!("logprobs")),
+            ("token-limit", &json!(400), &json!("max_tokens")),
+            ("token-limit", &json!(400), &json!("max_tokens")),
+            ("n-must-be-1", &json!(400), &json!("n")),
+            ("body-too-large", &json!(413), &Value::Null),
         ],
-        "one llm.deny row per refusal, in order"
+        "one llm.deny row per refusal, in order, naming its field"
     );
     let r = exchange(
         &llm,
@@ -480,25 +543,131 @@ async fn exchange_closed(llm: &Arc<Llm<Arc<Fake>>>, raw: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A client that sends its whole request and then shuts its write side
-/// (the shim passes that on) gets the full reply, with its entries in order, on both routes.
+/// A client that sends its whole request and then shuts its write side (the shim passes that on)
+/// is still told the model, which takes no waiting.
 #[tokio::test]
 async fn a_half_closed_client_is_answered() {
-    let (llm, fake, sink) = setup();
+    let (llm, _, sink) = setup();
     let r = exchange_closed(&llm, b"GET /v1/models HTTP/1.1\r\n\r\n").await;
     assert_eq!(status(&r), 200, "{r}");
     assert_eq!(body(&r)["data"][0]["id"], json!("local-model"));
     assert_eq!(sink.events(), ["llm.request"]);
+}
+
+/// A backend that never finishes: a whole chat waits for ever, a stream gives one event. Its
+/// first message says that it was asked, and its channel closes once its work was dropped.
+struct Waits(mpsc::UnboundedSender<()>);
+
+impl Backend for Waits {
+    async fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
+        let working = self.0.clone();
+        working.send(()).unwrap();
+        if !chat.stream {
+            std::future::pending::<()>().await;
+        }
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let _ = tx.send(StreamItem::Event(json!({"n": 1}))).await;
+            tx.closed().await;
+            drop(working);
+        });
+        Ok(Reply::Stream(rx))
+    }
+}
+
+/// How a client leaves.
+#[derive(Debug, Clone, Copy)]
+enum Leaves {
+    /// It shuts its write side: all that the shim can pass on of a close.
+    HalfClosed,
+    Closed,
+}
+
+/// A client that leaves in the middle of a chat: the connection's `llm.response`.
+async fn left(stream: bool, how: Leaves) -> Value {
+    let (sink, rec) = recorder("sess-a");
+    let settings = Settings {
+        model: "local-model".into(),
+        context: CONTEXT,
+        schemas: SchemaLimits::default(),
+    };
+    let (tx, mut working) = mpsc::unbounded_channel();
+    let llm = Arc::new(Llm::new(Waits(tx), rec, settings));
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    let task = tokio::spawn(Arc::clone(&llm).serve_stream(server));
+    let raw = post(&chat(json!({"stream": stream})));
+    client.write_all(&raw).await.unwrap();
+    working.recv().await.unwrap();
+    if stream {
+        let mut got = Vec::new();
+        while !String::from_utf8_lossy(&got).contains("data: {\"n\":1}\n\n") {
+            got.push(client.read_u8().await.unwrap());
+        }
+    }
+    // Nothing ends by itself.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!task.is_finished());
+    assert_eq!(sink.events(), ["llm.request"]);
+    match how {
+        Leaves::HalfClosed => client.shutdown().await.unwrap(),
+        Leaves::Closed => drop(client),
+    }
+    let limit = Duration::from_secs(1);
+    let ended = tokio::time::timeout(limit, task).await;
+    ended.expect("the connection outlived its peer").unwrap();
+    // The server's own sender goes too, so that only the backend's work holds one.
+    drop(llm);
+    let dropped = tokio::time::timeout(limit, working.recv()).await;
+    assert_eq!(dropped.expect("the backend works on for nobody"), None);
+    tokio::time::timeout(limit, async {
+        while sink.events().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("no entry for a chat whose peer has gone");
+    assert_eq!(sink.events(), ["llm.request", "llm.response"]);
+    sink.last("llm.response")
+}
+
+/// The end of a client's stream after its request ends a chat: its backend's work is dropped at
+/// once, and one entry says that the peer has gone.
+#[tokio::test(start_paused = true)]
+async fn a_chat_whose_peer_has_gone_is_cancelled() {
+    for how in [Leaves::HalfClosed, Leaves::Closed] {
+        let whole = left(false, how).await;
+        assert_eq!(whole, json!({"peer_gone": true, "status": null}), "{how:?}");
+        let stream = left(true, how).await;
+        assert_eq!(stream["peer_gone"], json!(true), "{how:?}");
+        assert_eq!(stream["status"], json!(200));
+        assert_eq!(stream["events"], json!(1));
+        assert_eq!(stream["cut"], json!(false));
+    }
+}
+
+/// A chat whose peer shut its write side with the request is recorded and never answered.
+#[tokio::test]
+async fn a_chat_half_closed_from_the_start_is_recorded_and_not_answered() {
+    for stream in [false, true] {
+        let (llm, _, sink) = setup();
+        let r = exchange_closed(&llm, &post(&chat(json!({"stream": stream})))).await;
+        assert_eq!(r, "");
+        assert_eq!(sink.events(), ["llm.request", "llm.response"]);
+        let gone = json!({"peer_gone": true, "status": null});
+        assert_eq!(sink.last("llm.response"), gone);
+    }
+}
+
+/// An entry that cannot be written closes the connection, and the log says so when it can again,
+/// also when the peer has gone before.
+#[tokio::test]
+async fn a_refusal_that_reaches_nobody_keeps_its_reason() {
+    let (llm, fake, sink) = setup();
+    sink.fail_next.store(1, Ordering::SeqCst);
     let r = exchange_closed(&llm, &post(&chat(json!({})))).await;
-    assert_eq!(status(&r), 200, "{r}");
-    assert_eq!(body(&r)["choices"][0]["message"]["content"], json!("hi"));
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        sink.events(),
-        ["llm.request", "llm.request", "llm.response"]
-    );
-    let r = exchange_closed(&llm, &post(&chat(json!({"stream": true})))).await;
-    assert!(r.contains("data: [DONE]\n\n"), "{r}");
+    assert_eq!(r, "");
+    assert_eq!(denies(&sink), [("audit-failed".to_owned(), Value::Null)]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
 }
 
 /// A half-closed client whose body is cut short is refused `400 body-error` after its entry;
@@ -574,7 +743,7 @@ async fn a_slow_body_is_refused_after_its_timeout() {
 #[tokio::test]
 async fn a_backend_failure_is_a_recorded_502() {
     let (llm, _, sink) = setup_with(Fake {
-        fail: true,
+        fail: Some(BackendError::Failed("backend-error")),
         ..Fake::default()
     });
     let r = exchange(&llm, &post(&chat(json!({})))).await;
@@ -805,6 +974,48 @@ async fn a_request_hyper_reads_differently_is_closed_unanswered_and_recorded() {
     assert!(!sink.events().contains(&"llm.request".to_owned()));
 }
 
+/// Hands `replay` to hyper as the bytes of a request whose checked head is `GET /v1/models`, the
+/// client's write side kept open; answers what the client read.
+async fn through_hyper(llm: &Arc<Llm<Arc<Fake>>>, replay: &[u8]) -> Vec<u8> {
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    let checked_head = checked("GET", "/v1/models", None);
+    let task = tokio::spawn(Arc::clone(llm).hand_to_hyper(
+        server,
+        replay.to_vec(),
+        Route::Models,
+        checked_head,
+    ));
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut out))
+        .await
+        .expect("the connection stayed open")
+        .unwrap();
+    task.await.unwrap();
+    out
+}
+
+/// RT-INF-07: hyper's writes stay gated until the request has its entry. A replay hyper refuses
+/// and answers by itself (a malformed head, its own 400) reaches the peer as nothing, and is
+/// recorded as exactly one `llm.deny` `http-error`; the backend is never called. Control (first):
+/// a plain request handed over the same way is served, its entry written before the reply. That
+/// hyper does write its own 400 for this head, which the gate must drop, is pinned outside the
+/// test by `hyper_answers_a_malformed_head_without_calling_the_service` (`probe_tests.rs`).
+#[tokio::test]
+async fn rt_inf_07_a_request_hyper_answers_by_itself_is_closed_unanswered_and_recorded() {
+    let (llm, fake, sink) = setup();
+    let served = through_hyper(&llm, b"GET /v1/models HTTP/1.1\r\n\r\n").await;
+    let served = String::from_utf8_lossy(&served).into_owned();
+    assert_eq!(status(&served), 200, "control: {served}");
+    assert_eq!(sink.events(), ["llm.request"]);
+    assert!(denies(&sink).is_empty());
+
+    let out = through_hyper(&llm, b"GARBAGE\r\n\r\n").await;
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(denies(&sink), [("http-error".to_owned(), Value::Null)]);
+    assert_eq!(sink.events(), ["llm.request", "llm.deny"]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn the_reply_cap_is_16_mib_and_a_close_names_itself() {
     assert_eq!(MAX_RESPONSE, 16_777_216);
@@ -836,15 +1047,23 @@ async fn the_server_stop_ends_a_live_connection() {
     assert!(sink.rows().is_empty());
 }
 
-/// Streams events of the given encoded sizes through [`pump`]; the `llm.response` arguments and
-/// what reached the peer.
+/// Streams events of the given encoded sizes, then an end, through [`pump`]; the `llm.response`
+/// arguments and what reached the peer.
 async fn pumped(sizes: &[usize]) -> (Value, Vec<Bytes>) {
-    let (sink, rec) = recorder("sess-a");
-    let (events_tx, events_rx) = mpsc::channel(sizes.len());
-    for &n in sizes {
+    let events = sizes.iter().map(|&n| {
         let v = json!("x".repeat(n - 10));
         assert_eq!(reply::event(&v).len(), n);
-        events_tx.send(v).await.unwrap();
+        StreamItem::Event(v)
+    });
+    pumped_items(events.chain([StreamItem::End]).collect()).await
+}
+
+/// [`pumped`], of `items`, after which the backend's sender is dropped.
+async fn pumped_items(items: Vec<StreamItem>) -> (Value, Vec<Bytes>) {
+    let (sink, rec) = recorder("sess-a");
+    let (events_tx, events_rx) = mpsc::channel(items.len().max(1));
+    for i in items {
+        events_tx.send(i).await.unwrap();
     }
     drop(events_tx);
     let (tx, mut rx) = mpsc::channel(4);
@@ -857,8 +1076,86 @@ async fn pumped(sizes: &[usize]) -> (Value, Vec<Bytes>) {
     (sink.last("llm.response"), out)
 }
 
-/// A peer that goes away while the backend is idle ends the stream at once (rust review L5):
-/// the pump does not wait for the backend's next event, and records the peer as gone.
+/// Only an explicit end gives `[DONE]`: a stream whose backend went away without one, as a task
+/// that panicked does, and one cut by its backend are cut, and the log says why. Control: the
+/// same event, then an end.
+#[tokio::test]
+async fn a_stream_without_its_end_is_cut_and_never_done() {
+    let event = || StreamItem::Event(json!("x"));
+    let done = Bytes::from_static(reply::DONE);
+    let (resp, out) = pumped_items(vec![event(), StreamItem::End]).await;
+    assert_eq!(out.last(), Some(&done), "control");
+    assert_eq!((&resp["cut"], resp.get("reason")), (&json!(false), None));
+    for (items, reason) in [
+        (vec![event()], "backend-error"),
+        (vec![], "backend-error"),
+        (
+            vec![event(), StreamItem::Cut("bad-tool-call"), event()],
+            "bad-tool-call",
+        ),
+    ] {
+        let events = items
+            .iter()
+            .take_while(|i| matches!(i, StreamItem::Event(_)));
+        let events = events.count();
+        let (resp, out) = pumped_items(items).await;
+        assert!(!out.contains(&done), "{reason}");
+        assert_eq!(out.len(), events);
+        assert_eq!(resp["cut"], json!(true), "{resp}");
+        assert_eq!(resp["reason"], json!(reason));
+        assert_eq!(resp["peer_gone"], json!(false));
+    }
+    let (resp, _) = pumped(&[MAX_RESPONSE + 1]).await;
+    assert_eq!(resp["reason"], json!("over-cap"));
+}
+
+/// Each way a backend can fail: the harness learns only that it is busy or that the backend
+/// failed, and the log says which failure it was.
+#[tokio::test]
+async fn a_backends_failure_is_named_in_the_log_alone() {
+    let failed = "backend-error";
+    for (error, status_sent, code, logged) in [
+        (
+            BackendError::Busy,
+            503,
+            "busy",
+            json!({"reason": "model-busy-wait"}),
+        ),
+        (
+            BackendError::Status(500),
+            502,
+            failed,
+            json!({"reason": "engine-error", "engine_status": 500}),
+        ),
+        (
+            BackendError::Failed("bad-tool-call"),
+            502,
+            failed,
+            json!({"reason": "bad-tool-call"}),
+        ),
+        (
+            BackendError::Lost,
+            502,
+            failed,
+            json!({"reason": "model-lost"}),
+        ),
+    ] {
+        let (llm, _, sink) = setup_with(Fake {
+            fail: Some(error),
+            ..Fake::default()
+        });
+        let r = exchange(&llm, &post(&chat(json!({})))).await;
+        assert_eq!(status(&r), status_sent, "{error}");
+        let sent = json!({"message": code, "type": "server_error", "code": code, "param": null});
+        assert_eq!(body(&r), json!({"error": sent}));
+        let mut logged = logged;
+        logged["status"] = json!(status_sent);
+        assert_eq!(sink.last("llm.response"), logged);
+    }
+}
+
+/// A peer that goes away while the backend is idle ends the stream at once: the pump does not
+/// wait for the backend's next event, and records the peer as gone.
 #[tokio::test]
 async fn a_stream_ends_when_its_peer_is_gone() {
     let (sink, rec) = recorder("sess-a");
@@ -899,6 +1196,34 @@ async fn a_stream_of_exactly_the_cap_in_two_chunks_is_whole() {
         (json!(false), json!(MAX_RESPONSE))
     );
     assert_eq!(out.len(), 3);
+}
+
+/// A whole (non-streamed) reply is held to the same cap as a stream: one byte over is not sent;
+/// the peer gets `502 backend-error` and `llm.response` says the reply was over the cap.
+/// Control: a reply of exactly the cap is answered 200, whole.
+#[tokio::test]
+async fn a_whole_reply_one_byte_over_the_cap_is_not_sent() {
+    let (llm, _, sink) = setup_with(Fake {
+        whole_bytes: MAX_RESPONSE,
+        ..Fake::default()
+    });
+    let r = exchange(&llm, &post(&chat(json!({})))).await;
+    assert_eq!(status(&r), 200);
+    assert_eq!(sink.last("llm.response")["bytes"], json!(MAX_RESPONSE));
+    assert_eq!(body(&r)["choices"][0]["finish_reason"], json!("stop"));
+
+    let (llm, _, sink) = setup_with(Fake {
+        whole_bytes: MAX_RESPONSE + 1,
+        ..Fake::default()
+    });
+    let r = exchange(&llm, &post(&chat(json!({})))).await;
+    assert_eq!(status(&r), 502);
+    assert!(r.len() < 4096, "{} bytes sent", r.len());
+    assert_eq!(body(&r)["error"]["code"], json!("backend-error"));
+    assert_eq!(
+        sink.last("llm.response"),
+        json!({"status": 502, "reason": "over-cap", "cap": MAX_RESPONSE})
+    );
 }
 
 #[tokio::test]
@@ -973,7 +1298,8 @@ fn a_refused_key_filling_the_largest_body_is_masked_before_its_cut() {
     key.push_str(&"z".repeat(room - key.len()));
     let raw = format!("{open}{key}{close}");
     assert_eq!(raw.len(), body::MAX_BODY);
-    let r = body::check(raw.as_bytes(), 4096).expect_err("an unknown key is refused");
+    let r = body::check(raw.as_bytes(), 4096, SchemaLimits::default())
+        .expect_err("an unknown key is refused");
     // The field is the whole key, so it is under the body by the JSON around the key.
     assert!(
         r.field == key,

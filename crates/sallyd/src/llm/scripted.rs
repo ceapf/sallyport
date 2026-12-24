@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::body::Chat;
-use super::server::{Backend, BackendError, Reply};
+use super::server::{Backend, BackendError, Reply, StreamItem};
 use crate::rpc::json;
 use crate::rpc::message::{MAX_DEPTH, too_deep};
 
@@ -188,12 +188,20 @@ impl Script {
 pub struct Scripted {
     turns: Mutex<VecDeque<Turn>>,
     served: Mutex<usize>,
-    /// The first [`MAX_SEEN`] checked requests, in order (a test's view of what was asked).
+    /// Checked requests, in order (a test's view of what was asked): at most [`MAX_SEEN`] of
+    /// them and [`MAX_SEEN_BYTES`] of bodies. A request that does not fit in the bytes left is
+    /// skipped, so a later, smaller one may still be kept after it.
     pub seen: Mutex<Vec<Chat>>,
+    /// Serialized bytes of the bodies in `seen`.
+    kept: Mutex<usize>,
 }
 
 /// Requests [`Scripted::seen`] keeps at most; later ones are answered but not kept.
 pub const MAX_SEEN: usize = 64;
+
+/// Bytes of request bodies [`Scripted::seen`] keeps at most (serialized): one request at the
+/// body cap. A request that would pass it is answered but not kept.
+pub const MAX_SEEN_BYTES: usize = super::body::MAX_BODY;
 
 fn locked<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -218,9 +226,16 @@ impl Scripted {
     fn next(&self, chat: Chat) -> (usize, Option<Turn>, bool) {
         let stream = chat.stream;
         let mut seen = locked(&self.seen);
+        let mut kept = locked(&self.kept);
+        // Measured only while there is a place for it (the copy is transient, at most a body).
         if seen.len() < MAX_SEEN {
-            seen.push(chat);
+            let size = serde_json::to_vec(&chat.body).map_or(usize::MAX, |b| b.len());
+            if size <= MAX_SEEN_BYTES.saturating_sub(*kept) {
+                *kept = kept.saturating_add(size);
+                seen.push(chat);
+            }
         }
+        drop(kept);
         drop(seen);
         let mut served = locked(&self.served);
         *served += 1;
@@ -234,7 +249,7 @@ impl Scripted {
     pub fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
         let (request, turn, stream) = self.next(chat);
         let Some((mut msg, finish)) = turn.and_then(|t| message(request, &t)) else {
-            return Err(BackendError);
+            return Err(BackendError::Failed("backend-error"));
         };
         let id = format!("chatcmpl-scripted-{request}");
         if !stream {
@@ -255,14 +270,15 @@ impl Scripted {
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
             })
         };
-        let events = [
-            chunk(json!({"role": "assistant"}), Value::Null),
-            chunk(Value::Object(msg), Value::Null),
-            chunk(json!({}), json!(finish)),
+        let items = [
+            StreamItem::Event(chunk(json!({"role": "assistant"}), Value::Null)),
+            StreamItem::Event(chunk(Value::Object(msg), Value::Null)),
+            StreamItem::Event(chunk(json!({}), json!(finish))),
+            StreamItem::End,
         ];
-        let (tx, rx) = mpsc::channel(events.len());
-        for e in events {
-            // The channel holds every event: a full or closed channel cannot happen here.
+        let (tx, rx) = mpsc::channel(items.len());
+        for e in items {
+            // The channel holds every item: a full or closed channel cannot happen here.
             let _ = tx.try_send(e);
         }
         Ok(Reply::Stream(rx))
@@ -368,9 +384,10 @@ mod tests {
             panic!("not a stream")
         };
         let mut chunks = Vec::new();
-        while let Ok(c) = rx.try_recv() {
+        while let Ok(StreamItem::Event(c)) = rx.try_recv() {
             chunks.push(c);
         }
+        assert!(rx.try_recv().is_err(), "nothing follows the end");
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
         assert_eq!(chunks[1]["choices"][0]["delta"]["content"], "hi");
@@ -442,6 +459,43 @@ mod tests {
         }
         assert_eq!(b.seen.lock().unwrap().len(), MAX_SEEN);
         assert_eq!(b.left(), 0);
+    }
+
+    /// `seen` is bounded in bytes, not only in count: [`MAX_SEEN`] requests of 1 MiB each keep at
+    /// most [`MAX_SEEN_BYTES`] of bodies. Control: small requests are kept up to the count
+    /// (`the_backend_keeps_at_most_max_seen_requests`), and the first big one that fits is kept.
+    #[test]
+    fn the_backend_keeps_at_most_max_seen_bytes_of_requests() {
+        let b = backend(&"{\"fail\":true}\n".repeat(MAX_SEEN));
+        let big = || {
+            let mut c = chat(false);
+            c.body
+                .insert("pad".into(), Value::String("x".repeat(1 << 20)));
+            c
+        };
+        for _ in 0..MAX_SEEN {
+            let _ = b.complete(big());
+        }
+        let seen = b.seen.lock().unwrap();
+        let kept: usize = seen
+            .iter()
+            .map(|c| serde_json::to_vec(&c.body).unwrap().len())
+            .sum();
+        assert!(kept <= MAX_SEEN_BYTES, "{kept} bytes kept");
+        assert!(!seen.is_empty(), "the first request that fits is kept");
+        assert_eq!(b.left(), 0, "every request is still answered");
+        drop(seen);
+        // A body of exactly the cap is kept; after it, not even an empty body fits.
+        let b = backend(&"{\"fail\":true}\n".repeat(2));
+        let mut exact = chat(false);
+        let base = serde_json::to_vec(&json!({"pad": ""})).unwrap().len();
+        exact.body.insert(
+            "pad".into(),
+            Value::String("x".repeat(MAX_SEEN_BYTES - base)),
+        );
+        let _ = b.complete(exact);
+        let _ = b.complete(chat(false));
+        assert_eq!(b.seen.lock().unwrap().len(), 1);
     }
 
     #[test]

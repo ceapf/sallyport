@@ -1,0 +1,333 @@
+#![allow(clippy::unwrap_used)]
+
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+
+use super::*;
+use crate::llm::engine_testkit::request;
+
+/// The broker's end of a connection to an engine that writes `reply` once a request has begun,
+/// and the task that then holds the engine's end.
+fn engine_with(reply: &[u8]) -> (DuplexStream, tokio::task::JoinHandle<DuplexStream>) {
+    let (mut engine, broker) = duplex(1024 * 1024);
+    let reply = reply.to_vec();
+    let engine = tokio::spawn(async move {
+        engine.read_u8().await.unwrap();
+        engine.write_all(&reply).await.unwrap();
+        engine
+    });
+    (broker, engine)
+}
+
+/// What an engine that answers `reply` and closes gives: the status and the whole body.
+async fn answered(reply: &[u8], cap: usize) -> Result<(u16, Vec<u8>), WireFault> {
+    let (broker, engine) = engine_with(reply);
+    let closing = tokio::spawn(async move { engine.await.unwrap().shutdown().await });
+    let mut x = Exchange::begin(broker, get("/health").unwrap(), cap).await?;
+    closing.await.unwrap().unwrap();
+    let mut body = Vec::new();
+    while let Some(bytes) = x.next().await? {
+        body.extend_from_slice(&bytes);
+    }
+    Ok((x.status(), body))
+}
+
+const CAP: usize = 256 * 1024;
+
+async fn read(reply: &str) -> Result<(u16, Vec<u8>), WireFault> {
+    answered(reply.as_bytes(), CAP).await
+}
+
+#[tokio::test]
+async fn the_requests_bytes_are_fixed() {
+    for (sent, wanted) in [
+        (
+            get("/health").unwrap(),
+            "GET /health HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n",
+        ),
+        (
+            post("/v1/chat/completions", b"{\"a\":1}".to_vec()).unwrap(),
+            "POST /v1/chat/completions HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+             content-type: application/json\r\ncontent-length: 7\r\n\r\n{\"a\":1}",
+        ),
+    ] {
+        let (mut engine, broker) = duplex(4096);
+        let engine = async move {
+            let got = request(&mut engine).await;
+            engine
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            got
+        };
+        let (got, x) = tokio::join!(engine, Exchange::begin(broker, sent, CAP));
+        assert_eq!(got, wanted);
+        assert_eq!(x.unwrap().status(), 200);
+    }
+}
+
+#[tokio::test]
+async fn a_framed_reply_is_read_to_its_end() {
+    let length = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    assert_eq!(read(length).await, Ok((200, b"hello".to_vec())));
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n\
+                   2\r\nhe\r\n3\r\nllo\r\n0\r\nx-trailer: 1\r\n\r\n";
+    assert_eq!(read(chunked).await, Ok((200, b"hello".to_vec())));
+}
+
+#[tokio::test]
+async fn any_final_status_is_given() {
+    for (head, status) in [
+        ("503 Service Unavailable\r\nContent-Length: 2", 503),
+        ("400 Bad Request\r\nContent-Length: 2", 400),
+        // No body is read for these, so its end does not matter.
+        ("500 Oops", 500),
+        ("302 Found\r\nLocation: http://localhost/", 302),
+    ] {
+        let got = read(&format!("HTTP/1.1 {head}\r\n\r\n{{}}")).await;
+        assert_eq!(got.unwrap().0, status, "{head}");
+    }
+}
+
+#[tokio::test]
+async fn a_200_without_one_clear_end_is_malformed() {
+    for framing in [
+        "",
+        "Content-Length: 2\r\nContent-Length: 2\r\n",
+        "Content-Length: 2\r\nContent-Length: 3\r\n",
+        "Content-Length: x\r\n",
+        "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: gzip\r\n",
+        "Transfer-Encoding: gzip, chunked\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+    ] {
+        let got = read(&format!("HTTP/1.1 200 OK\r\n{framing}\r\n{{}}")).await;
+        assert_eq!(got, Err(WireFault::Malformed), "{framing:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_is_not_an_http_1_1_reply_is_malformed() {
+    for bad in [
+        "garbage\r\n\r\n",
+        "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nbad header\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+    ] {
+        assert_eq!(read(bad).await, Err(WireFault::Malformed), "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_ends_before_the_reply_is_an_early_end() {
+    for cut in [
+        "",
+        "HTTP/1.1 200 OK\r\nConte",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhell",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhell",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+    ] {
+        assert_eq!(read(cut).await, Err(WireFault::EarlyEnd), "{cut:?}");
+    }
+}
+
+/// A connection that breaks once its peer has gone.
+#[tokio::test]
+async fn a_connection_that_breaks_is_an_early_end() {
+    let (engine, broker) = duplex(16);
+    drop(engine);
+    let body = vec![b'x'; 4096];
+    let got = Exchange::begin(broker, post("/", body).unwrap(), CAP).await;
+    assert_eq!(got.err(), Some(WireFault::EarlyEnd));
+}
+
+/// A 200 whose head is `len` bytes.
+fn head_of(len: usize) -> String {
+    let start = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX: ";
+    let fill = "a".repeat(len - start.len() - 4);
+    format!("{start}{fill}\r\n\r\n")
+}
+
+#[tokio::test]
+async fn a_head_is_bounded_at_exactly_the_limit() {
+    assert_eq!(MAX_HEAD, 16384);
+    assert_eq!(read(&head_of(MAX_HEAD)).await, Ok((200, Vec::new())));
+    let past = read(&head_of(MAX_HEAD + 1)).await;
+    assert_eq!(past, Err(WireFault::Malformed));
+    // Refused at the bound, not once it has ended.
+    let endless = head_of(MAX_HEAD + 100);
+    let (broker, _engine) = engine_with(&endless.as_bytes()[..=MAX_HEAD]);
+    let got = Exchange::begin(broker, get("/").unwrap(), CAP);
+    let got = tokio::time::timeout(Duration::from_secs(10), got).await;
+    assert_eq!(got.unwrap().err(), Some(WireFault::Malformed));
+}
+
+#[tokio::test]
+async fn the_heads_lines_are_bounded() {
+    let with = |n: usize| {
+        let lines = "X: 1\r\n".repeat(n - 1);
+        format!("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n{lines}\r\n")
+    };
+    assert_eq!(read(&with(MAX_HEADERS)).await, Ok((200, Vec::new())));
+    let past = read(&with(MAX_HEADERS + 1)).await;
+    assert_eq!(past, Err(WireFault::Malformed));
+}
+
+#[tokio::test]
+async fn every_byte_counts_toward_the_cap() {
+    let replies = [
+        "HTTP/1.1 200 OK\r\nContent-Length: 300\r\n\r\n".to_owned() + &"x".repeat(300),
+        // One byte of body for each six read.
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_owned()
+            + &"1\r\nx\r\n".repeat(300)
+            + "0\r\n\r\n",
+    ];
+    for reply in replies {
+        let got = answered(reply.as_bytes(), reply.len()).await;
+        assert_eq!(got, Ok((200, vec![b'x'; 300])));
+        let past = answered(reply.as_bytes(), reply.len() - 1).await;
+        assert_eq!(past, Err(WireFault::Malformed));
+    }
+    // Informational replies are skipped, and counted.
+    let endless = "HTTP/1.1 100 Continue\r\n\r\n".repeat(1000);
+    let got = answered(endless.as_bytes(), 1000).await;
+    assert_eq!(got, Err(WireFault::Malformed));
+}
+
+#[tokio::test]
+async fn a_reply_may_come_before_the_request_is_read() {
+    let (mut engine, broker) = duplex(64);
+    let begun = tokio::spawn(async move {
+        let x = Exchange::begin(broker, post("/", vec![b'x'; 4096]).unwrap(), CAP).await;
+        x.map(|x| x.status())
+    });
+    engine.read_u8().await.unwrap();
+    engine
+        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(begun.await.unwrap(), Ok(400));
+}
+
+/// An engine that answers and closes just as the request is written: its answer can be read, and
+/// every write fails.
+struct Closing {
+    reply: &'static [u8],
+    written: bool,
+}
+
+impl AsyncRead for Closing {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        if !me.written {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        buf.put_slice(std::mem::take(&mut me.reply));
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Closing {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        self.get_mut().written = true;
+        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// What the engine said before it closed counts, not that the rest of the request had nowhere to
+/// go; an engine that said nothing ended early.
+#[tokio::test]
+async fn an_answer_given_before_the_connection_broke_is_read() {
+    for (reply, wanted) in [
+        (
+            &b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"[..],
+            Ok(400),
+        ),
+        (b"", Err(WireFault::EarlyEnd)),
+    ] {
+        let written = false;
+        let sent = post("/", vec![b'x'; 4096]).unwrap();
+        let got = Exchange::begin(Closing { reply, written }, sent, CAP).await;
+        assert_eq!(got.map(|x| x.status()), wanted);
+    }
+}
+
+/// A read is bounded, however much room hyper offers: that room is cleared before each one.
+#[tokio::test]
+async fn one_read_takes_no_more_than_its_share() {
+    let (mut engine, broker) = duplex(1024 * 1024);
+    engine.write_all(&vec![b'x'; 256 * 1024]).await.unwrap();
+    let mut counted = Counted {
+        inner: broker,
+        left: CAP,
+    };
+    let mut room = vec![0; 256 * 1024];
+    assert_eq!(counted.read(&mut room).await.unwrap(), 16 * 1024);
+    assert_eq!(counted.left, CAP - 16 * 1024);
+}
+
+/// Several slices go out in one write, so that hyper need not copy a body behind its head.
+#[tokio::test]
+async fn slices_are_written_together() {
+    let (mut engine, broker) = duplex(64);
+    let mut counted = Counted {
+        inner: broker,
+        left: CAP,
+    };
+    assert!(counted.is_write_vectored());
+    let slices = [io::IoSlice::new(b"head"), io::IoSlice::new(b"body")];
+    assert_eq!(counted.write_vectored(&slices).await.unwrap(), 8);
+    let mut got = [0; 8];
+    engine.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"headbody");
+    // As the stream says of itself.
+    let whole = Counted {
+        inner: Closing {
+            reply: b"",
+            written: false,
+        },
+        left: CAP,
+    };
+    assert!(!whole.is_write_vectored());
+}
+
+#[tokio::test]
+async fn an_engine_that_speaks_first_is_malformed() {
+    let (mut engine, broker) = duplex(4096);
+    engine
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    let got = Exchange::begin(broker, get("/").unwrap(), CAP).await;
+    assert_eq!(got.err(), Some(WireFault::Malformed));
+}
+
+#[tokio::test]
+async fn a_dropped_exchange_closes_its_connection() {
+    let (broker, engine) = engine_with(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe");
+    let mut x = Exchange::begin(broker, get("/").unwrap(), CAP)
+        .await
+        .unwrap();
+    assert_eq!(x.next().await.unwrap().unwrap(), "he");
+    let mut engine = engine.await.unwrap();
+    drop(x);
+    // No task has run since: the connection was the exchange's own.
+    assert!(engine.write_all(b"llo").await.is_err());
+}
