@@ -532,6 +532,60 @@ fn rt_ag_08b_an_instance_that_cannot_be_removed_does_not_hold_the_workspaces_sto
     });
 }
 
+/// After a stop of `s` that failed on its instance while the log refused `sandbox.stop_failed`:
+/// none is written and the oplog names the refused one. With the log working again a later
+/// round writes it, once, for `container`, counting the earlier rounds' attempts too.
+async fn written_at_a_later_round(x: &Lx, container: &str) {
+    assert_eq!(count(x, "sandbox.stop_failed"), 0, "{:#?}", x.events.all());
+    assert!(not_written(x, "sandbox.stop_failed"), "the oplog names it");
+    x.events.fail(&[]);
+    until(x, "the refused entry", BOUND, || {
+        count(x, "sandbox.stop_failed") > 0
+    })
+    .await;
+    let failed = x.events.args("sandbox.stop_failed").unwrap();
+    assert_eq!(failed["role"], "inference", "{failed}");
+    assert_eq!(failed["container"], container, "{failed}");
+    let attempts = failed["attempts"].as_u64().unwrap();
+    assert!(attempts > 3 && attempts.is_multiple_of(3), "{failed}");
+}
+
+/// RT-AUD-03: a `sandbox.stop_failed` of an instance that the audit log refuses is written at
+/// a later failed round of its session's stop, once however many rounds follow. Control:
+/// `rt_ag_08b_an_instance_that_cannot_be_removed_does_not_hold_the_workspaces_stop` (the entry
+/// at the first round, with a log that takes it).
+#[test]
+fn rt_aud_03_an_instances_refused_stop_failed_is_written_at_a_later_round() {
+    let (dir, _cleanup) = scratch("refused");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| keeping_podman(&dir, real), SHORT);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let i = launch(&x, &s).await;
+        let name = i.name().to_owned();
+        std::fs::write(dir.join("keep"), i.container()).unwrap();
+        reg.attach_instance(i).await.unwrap();
+        x.events.fail(&["sandbox.stop_failed"]);
+        let stopped = reg.stop(&s.id, StopReason::Request).await;
+        assert!(
+            matches!(stopped, Some(StopOutcome::Failed(_))),
+            "{stopped:?}"
+        );
+        assert!(exists(&name), "control: the instance is left");
+        written_at_a_later_round(&x, &name).await;
+        let again = reg.stop(&s.id, StopReason::Request).await;
+        assert!(matches!(again, Some(StopOutcome::Failed(_))), "{again:?}");
+        std::fs::remove_file(dir.join("keep")).unwrap();
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        let all = x.events.all();
+        assert_eq!(ends(&all), ORDER, "{all:#?}");
+        assert_eq!(count(&x, "sandbox.stop_failed"), 1, "{all:#?}");
+    });
+}
+
 /// RT-AG-08b: an instance whose removal hangs does not hold back the workspace, which is gone
 /// while that `podman rm` still waits. The stop is not answered before that round has ended.
 /// The entries come in the order of any stop, `session.closed` last.
@@ -1098,6 +1152,45 @@ fn rt_ag_08b_a_stop_removes_the_instance_an_abandoned_cleanup_left() {
 #[test]
 fn rt_ag_08b_a_stop_removes_the_probe_an_abandoned_cleanup_left() {
     a_stop_removes_what_an_abandoned_cleanup_left("sp-probe-infer-");
+}
+
+/// RT-AUD-03: a `sandbox.stop_failed` that the audit log refuses while a session's stop cannot
+/// remove what an abandoned launch cleanup left of its instance is written at a later failed
+/// round, once. Control: `rt_ag_08b_a_stop_removes_the_instance_an_abandoned_cleanup_left` (the
+/// entry at the first round, with a log that takes it).
+#[test]
+fn rt_aud_03_an_abandoned_instances_refused_stop_failed_is_written_at_a_later_round() {
+    let (dir, _cleanup) = scratch("abandoned-refused");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| launching_podman(&dir, real), SHORT);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        std::fs::write(dir.join("failcreate"), b"").unwrap();
+        std::fs::write(dir.join("rmfail"), "sp-infer-").unwrap();
+        assert!(launch_on(&x, &s, test_image()).await.is_err());
+        until(&x, "the abandoned cleanup", BOUND * 2, || {
+            count(&x, "sandbox.cleanup_abandoned") > 0
+        })
+        .await;
+        let [_, name, _] = all_three(&s);
+        assert!(exists(&name), "control: it is left");
+        x.events.fail(&["sandbox.stop_failed"]);
+        let stopped = reg.stop(&s.id, StopReason::Request).await;
+        assert!(
+            matches!(stopped, Some(StopOutcome::Failed(_))),
+            "{stopped:?}"
+        );
+        written_at_a_later_round(&x, &name).await;
+        let again = reg.stop(&s.id, StopReason::Request).await;
+        assert!(matches!(again, Some(StopOutcome::Failed(_))), "{again:?}");
+        std::fs::remove_file(dir.join("rmfail")).unwrap();
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        assert_closed_last(&x, &s);
+        assert_eq!(count(&x, "sandbox.stop_failed"), 1, "{:#?}", x.events.all());
+    });
 }
 
 /// RT-AG-08b: a session that is stopping gets no instance: a launch for it is refused

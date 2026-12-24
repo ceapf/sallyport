@@ -1577,7 +1577,8 @@ closing. A workspace keeps its claims and its disk watchdog until a later stop s
 instance keeps the model slot. A stop that
 cannot confirm its container gone writes one `sandbox.stop_failed` (writers: the supervisor, a
 discard, and both loops that stop a container nobody holds: a launch nobody received, a dropped
-handle), and only while the strict existence probe answers present or unknown, never absent;
+handle), and only while the strict existence probe answers present or unknown, never absent. One
+the audit log refuses is tried again at the stop's next failure until it is written;
 `sandbox.stop` is written once per stop, when it is confirmed (RT-AUD-03). The supervisor then
 retries by itself, with no request, pausing 2 s, then longer up to 60 s, the last pause
 repeating; the loops for containers nobody holds pause the same way. Attempts are never
