@@ -46,7 +46,7 @@ use crate::egress::net::{EgressError, EgressHandle, EgressStarter, NET_SOCK, Ses
 
 use super::argv::workspace_build;
 use super::budget::session_cost;
-use super::dirs::{SessionDirs, staged_indices};
+use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
 use super::oci::intent::Built;
 use super::overlap::{InstanceWork, Sessions, claims};
@@ -917,7 +917,7 @@ impl Launcher {
         .await
     }
 
-    /// Step 3. Records in `progress` whether directories were created, so a failure removes
+    /// Step 3. Records in `progress` which directories were created, so a failure removes
     /// them and never a stopped session's kept data.
     async fn dirs_and_argv(
         &self,
@@ -929,16 +929,10 @@ impl Launcher {
         let staged = staged_indices(&req.manifest);
         let overlays = scan.git().iter().map(|g| g.dirs().len()).sum();
         let (paths, xdg) = (req.paths.clone(), self.xdg_runtime_dir.clone());
-        let created =
-            blocking(move || Ok(SessionDirs::create(&paths, &xdg, &staged, overlays))).await?;
-        progress.dirs = match &created {
-            Ok(_) => vec![
-                req.paths.socket_root().to_owned(),
-                req.paths.data_root().to_owned(),
-            ],
-            Err(e) => e.created.clone(),
-        };
-        let dirs = created?;
+        let dirs = recorded(progress, move |made| {
+            SessionDirs::create_recorded(&paths, &xdg, &staged, overlays, made)
+        })
+        .await?;
         let common = self.common_args(runtime, dirs.profiles().to_owned());
         Ok(workspace_build(
             &common,
@@ -948,6 +942,19 @@ impl Launcher {
             req.default_image.as_ref(),
         )?)
     }
+}
+
+/// Runs `make`, which creates a session's directories, off the async runtime. Every directory
+/// it made is then `progress`'s to remove, also when it failed or panicked on the way.
+async fn recorded<T: Send + 'static>(
+    progress: &mut Progress,
+    make: impl FnOnce(&MadeDirs) -> Result<T, DirError> + Send + 'static,
+) -> Result<T, LaunchError> {
+    let made = MadeDirs::default();
+    let record = made.clone();
+    let done = blocking(move || Ok(make(&record)?)).await;
+    progress.dirs = made.list();
+    done
 }
 
 #[cfg(test)]

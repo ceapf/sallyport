@@ -7,7 +7,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
 use sallyd::sandbox::{
-    ChangeKind, PinKind, ScanError, ScanLimits, SessionDirs, check_runtime_dir, claims,
+    ChangeKind, MadeDirs, PinKind, ScanError, ScanLimits, SessionDirs, check_runtime_dir, claims,
     scan_mounts, staged_indices,
 };
 
@@ -337,13 +337,14 @@ fn the_runtime_dir_must_be_ours_and_private() {
     std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o755)).unwrap();
     let e = check_runtime_dir(&xdg).unwrap_err();
     assert!(e.to_string().contains("0700"), "{e}");
-    let e = SessionDirs::create(&f.paths, &xdg, &[], 0).unwrap_err();
-    assert!(!e.reused && e.created.is_empty(), "nothing created: {e:?}");
+    let made = MadeDirs::default();
+    let e = SessionDirs::create_recorded(&f.paths, &xdg, &[], 0, &made).unwrap_err();
+    assert!(!e.reused && made.list().is_empty(), "nothing made: {e:?}");
     // 6b re-review M-1: a stopped session's directory is reported as reused even when another
     // check would fail too, so cleanup never removes its kept data.
     std::fs::create_dir_all(f.paths.data_root().join("stage/0/upper")).unwrap();
-    let e = SessionDirs::create(&f.paths, &xdg, &[], 0).unwrap_err();
-    assert!(e.reused && e.created.is_empty(), "{e:?}");
+    let e = SessionDirs::create_recorded(&f.paths, &xdg, &[], 0, &made).unwrap_err();
+    assert!(e.reused && made.list().is_empty(), "{e:?}");
     std::fs::remove_dir_all(f.paths.data_root()).unwrap();
     std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
     check_runtime_dir(&xdg).unwrap();
@@ -360,8 +361,12 @@ fn a_pre_existing_session_directory_with_loose_permissions_is_refused() {
     let sessions = f.paths.data_root().parent().unwrap().to_owned();
     std::fs::create_dir_all(&sessions).unwrap();
     std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let e = SessionDirs::create(&f.paths, &xdg, &[], 0).unwrap_err();
+    let made = MadeDirs::default();
+    let e = SessionDirs::create_recorded(&f.paths, &xdg, &[], 0, &made).unwrap_err();
     assert!(e.to_string().contains("mode 0700"), "{e}");
+    // The socket directory came first: it is there, and it alone is the caller's to remove.
+    assert_eq!(made.list(), [f.paths.socket_root().to_owned()]);
+    assert!(f.paths.socket_root().is_dir());
 }
 
 // ---- the model blob (#10) -------------------------------------------------------------------
