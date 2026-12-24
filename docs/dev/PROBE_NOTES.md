@@ -417,6 +417,11 @@ storage read first, state re-checked before and after each call), unless it says
 - The inference image (`FROM scratch`, one `COPY`) holds five paths: `/` (0555), `/usr`,
   `/usr/local`, `/usr/local/bin` and the engine (0755), all `0:0`, also when built under a umask
   of 077.
+- An entry the init may not execute (the engine at 0644; Dec 2026, podman 4.9.3): `create`, `init`
+  and `start` exit 0, catatonit writes "failed to exec pid1: Permission denied" and the container
+  ends with status 1, not 126. The engine ends with 1 too on a file that is no model, so a status
+  alone does not say whether it ran. `podman start --attach` on the initialized container shows
+  both, also with `--log-driver=none`.
 - A fresh `XDG_DATA_HOME` (a store podman has never used): `images`, `pull`, `build` and
   `image inspect` through the helper each leave `hooks/`, `config/` and `home/` of the state
   empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to
