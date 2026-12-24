@@ -223,7 +223,8 @@ fn run_of(text: &str, v: &str) -> Option<String> {
 
 #[test]
 fn rt_sec_15_no_form_of_a_live_sessions_secret_reaches_a_log_from_another_session() {
-    let dir = scratch("cross");
+    // In memory: the two logs sync about 590 times, which on a slow disk took over 15 seconds.
+    let dir = crate::egress::scratch::scratch_in_memory("cross");
     let audit = shared(&dir.join("audit"));
     let control = shared(&dir.join("control"));
     let lines = Lines::default();
@@ -312,5 +313,4 @@ fn rt_sec_15_no_form_of_a_live_sessions_secret_reaches_a_log_from_another_sessio
         let leaked = every.iter().any(|v| run_of(l, v).is_some());
         assert!(leaked, "control: no run of Y's secret in {l}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

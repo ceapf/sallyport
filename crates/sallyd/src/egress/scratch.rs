@@ -1,6 +1,7 @@
-//! Test-only scratch directories under `target/`, removed when dropped.
+//! Test-only scratch directories, under `target/` or in memory, removed when dropped.
 #![allow(clippy::unwrap_used)]
 
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
 /// A fresh directory for one test; removed (with its contents) on drop.
@@ -33,5 +34,20 @@ pub(crate) fn scratch(group: &str, name: &str) -> Scratch {
         .join(format!("{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    Scratch(dir)
+}
+
+/// An empty directory in memory (`/dev/shm`), for a test whose many audit appends each wait for
+/// the disk and that proves nothing about durability. On a host without `/dev/shm`: `scratch`.
+/// A killed test leaves its `/dev/shm/sallyd-test-*` behind.
+pub(crate) fn scratch_in_memory(name: &str) -> Scratch {
+    let shm = Path::new("/dev/shm");
+    if !shm.is_dir() {
+        return scratch("in-memory-tests", name);
+    }
+    let dir = shm.join(format!("sallyd-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Not recursive: anyone may write to `/dev/shm`, so a name already taken fails.
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     Scratch(dir)
 }
