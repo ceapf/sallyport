@@ -12,7 +12,11 @@ trap 'rm -rf "$tmp"' EXIT
 
 fail=0
 ref="registry.example/base/img@sha256:$(printf 'a%.0s' {1..64})"
-printf 'base img %s\n' "$ref" >"$tmp/pins"
+other="registry.example/base/other@sha256:$(printf 'e%.0s' {1..64})"
+printf 'base python %s\nbase compiler %s\n' "$ref" "$other" >"$tmp/pins"
+# The image the check is told the file is for, and the committed list of each image's base.
+image=workspace
+bases="$root/images/bases"
 
 # expect <want exit> <label> <Containerfile text> [<pins file>]: the check's exit code matches;
 # a refusal names a line.
@@ -32,7 +36,7 @@ expect_bytes() {
 # expect_file <want exit> <label> <pins file>: checks the Containerfile already written.
 expect_file() {
   local want="$1" label="$2" pins="$3" rc=0 err
-  err="$(bash "$check" "$tmp/Containerfile" "$pins" 2>&1)" || rc=$?
+  err="$(bash "$check" "$tmp/Containerfile" "$pins" "$image" "$bases" 2>&1)" || rc=$?
   if [ "$rc" -ne "$want" ]; then
     echo "FAIL: $label: exit $rc, want $want: $err" >&2
     fail=1
@@ -75,13 +79,69 @@ expect 0 "a flag word later in RUN is the command's own" "${from}RUN echo --netw
 for f in "$root"/images/*/Containerfile; do
   if [ -e "$f" ]; then
     rc=0
-    err="$(bash "$check" "$f" "$root/images/pins" 2>&1)" || rc=$?
+    err="$(bash "$check" "$f" "$root/images/pins" "$(basename "$(dirname "$f")")" "$bases" 2>&1)" ||
+      rc=$?
     if [ "$rc" -ne 0 ]; then
       echo "FAIL: $f: $err" >&2
       fail=1
     fi
   fi
 done
+
+# Each image starts from its own base: the same two lines pass for one image and are refused for
+# the other.
+from_other="FROM $other
+RUN true
+"
+image=engine
+expect 0 "the engine's build from the compiler" "$from_other"
+expect 1 "the engine's build from another image's base" "${from}RUN true
+"
+image=harness
+expect 0 "the harness from its base" "${from}RUN true
+"
+expect 1 "the harness from the compiler" "$from_other"
+image=workspace
+expect 1 "the workspace from the compiler" "$from_other"
+
+# no_base <label> <text the error must hold> [<argument after the pins>...]: a file that passes
+# for the workspace is refused, for the reason named.
+no_base() {
+  local label="$1" text="$2" err
+  shift 2
+  printf '%s' "${from}RUN true"$'\n' >"$tmp/Containerfile"
+  if err="$(bash "$check" "$tmp/Containerfile" "$tmp/pins" "$@" 2>&1)"; then
+    echo "FAIL: $label: accepted" >&2
+    fail=1
+  elif [[ "$err" != *"$text"* ]]; then
+    echo "FAIL: $label: want '$text': $err" >&2
+    fail=1
+  fi
+}
+no_base "no image named" "usage: "
+no_base "an image named, but no list" "usage: " workspace
+no_base "an empty image name" "no base is set for the image ''" "" "$bases"
+no_base "an image with no base set" "no base is set for the image 'img'" img "$bases"
+no_base "a list that is not there" "not a regular file" workspace "$tmp/no-bases"
+# bases_line <label> <text the error must hold> <line>: a list with one line more than a good one.
+bases_line() {
+  printf 'workspace python\n%s\n' "$3" >"$tmp/bases"
+  no_base "bases: $1" "$2" workspace "$tmp/bases"
+}
+printf 'workspace python\n' >"$tmp/bases"
+if ! bash "$check" "$tmp/Containerfile" "$tmp/pins" workspace "$tmp/bases"; then
+  echo "FAIL: a list of one image is refused" >&2
+  fail=1
+fi
+bases_line "an image named twice" "'workspace' named twice" "workspace compiler"
+bases_line "an image with two bases" "bases:2: want: " "harness python compiler"
+bases_line "an image with no base" "bases:2: want: " "harness"
+bases_line "a leading space" "bases:2: want: " " harness python"
+bases_line "a base name in upper case" "bases:2: want: " "harness Python"
+bases_line "an image name that is a path" "bases:2: want: " "../harness python"
+printf 'workspace python3\n' >"$tmp/bases"
+no_base "a base the pins do not name" "'python3', the base of workspace, is not in the pins" \
+  workspace "$tmp/bases"
 
 # Network reach and parsing changes.
 expect 1 "ADD of a URL" "${from}ADD https://probe.invalid/f /f
@@ -193,7 +253,7 @@ pin "file sally-shim https://x.example/f $(printf 'c%.0s' {1..64}) 10 img" "the 
 printf 'base img %s\nfile img https://x.example/f %s 10 img\n' "$ref" \
   "$(printf 'c%.0s' {1..64})" >"$tmp/twice"
 expect 1 "pins: a name twice" "${from}" "$tmp/twice"
-printf 'base img %s\nfile f https://x.example/f %s 10 img\n' "$ref" \
+printf 'base python %s\nfile f https://x.example/f %s 10 img\n' "$ref" \
   "$(printf 'c%.0s' {1..64})" >"$tmp/both"
 expect 0 "pins: one of each kind" "${from}" "$tmp/both"
 

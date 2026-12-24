@@ -111,7 +111,8 @@ build_engine() (
   line="$(assemble "$pins" "$src" engine "" "$inputs" "$out")" || exit 1
   read -r ctx key <<<"$line"
   context_at_use "$pins" "$src" engine "" "$inputs" "$ctx" || exit 1
-  bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" || exit 1
+  bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" engine "$src/bases" ||
+    exit 1
   # The file names exactly one pinned base; an ONBUILD trigger in it would be a step of ours.
   for i in "${!PIN_BASE_REFS[@]}"; do
     if grep -Fxq -- "FROM ${PIN_BASE_REFS[$i]}" "$ctx/Containerfile"; then

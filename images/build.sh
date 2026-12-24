@@ -37,7 +37,8 @@
 #          assembles a build context from its images/<image> files, the static shim and the
 #          fetched files only; checks the whole context at use (exactly the named regular files,
 #          each mode and each byte, fetched files against the pins); runs
-#          images/check-containerfile.sh on the context's Containerfile; builds it confined
+#          images/check-containerfile.sh on the context's Containerfile, which may start from
+#          the one base images/bases sets for this image; builds it confined
 #          (build_context); then checks the image without running it: its config, its labels
 #          (exactly sallyport.contract, from images/contract), its environment (exactly the list
 #          in images/env, read strictly: no proxy, certificate or verification variable), and
@@ -756,7 +757,8 @@ build_images() (
       sha="$(_sha "$ctx/$name")" || exit 1
       rec+=("context $img $name $sha")
     done < <(_sources "$src" "$img" "$shim" "$inputs")
-    bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" || exit 1
+    bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" "$img" "$src/bases" ||
+      exit 1
     name="${repo//\{\}/$img}"
     tag="$name:$prefix$key"
     # TODO(#437): the key does not cover the helper's configuration, so a tag built under an

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# images/check-containerfile.sh <Containerfile> <pins>: the image build's Containerfile check.
-# images/build.sh runs it on the file in the assembled build context, the exact bytes podman
-# builds from, just before the build.
+# images/check-containerfile.sh <Containerfile> <pins> <image> <bases>: the image build's
+# Containerfile check. images/build.sh runs it on the file in the assembled build context, the
+# exact bytes podman builds from, just before the build.
 #
 # `--network=none` covers RUN steps only: podman itself fetches an `ADD <url>` on the host's
 # network, and a RUN flag could ask for another network (docs/dev/PROBE_NOTES.md, "Image
@@ -14,21 +14,22 @@
 #   comments included. Buildah joins a continuation with no space between the lines, so
 #   `RUN -\` then `-network=host` is one flag to it; there is no joining here to keep equal;
 # - no parser directive (escape, syntax, check);
-# - only these instructions, in any case: one FROM, first, naming a reference from the pins
-#   file exactly; RUN with no flag and no heredoc; COPY with no flag and no heredoc; ENV, LABEL,
-#   USER, WORKDIR, ENTRYPOINT, CMD.
+# - only these instructions, in any case: one FROM, first, naming exactly the pinned reference of
+#   the base that images/bases sets for this image, no other image's; RUN with no flag and no
+#   heredoc; COPY with no flag and no heredoc; ENV, LABEL, USER, WORKDIR, ENTRYPOINT, CMD.
 # Exit 0 when the file passes; else exit 1 and one line on stderr naming the line.
 export LC_ALL=C
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: check-containerfile.sh <Containerfile> <pins>" >&2
+if [[ $# -ne 4 ]]; then
+  echo "usage: check-containerfile.sh <Containerfile> <pins> <image> <bases>" >&2
   exit 2
 fi
 file="$1"
 # shellcheck source=images/lib.sh
 source "$(dirname "$0")/lib.sh"
 read_pins "$2"
+base="$(image_base "$4" "$3")"
 
 fail() {
   echo "check-containerfile: $file:$1: $2" >&2
@@ -68,11 +69,8 @@ check() {
     FROM)
       froms=$((froms + 1))
       [[ $froms -eq 1 ]] || fail "$at" "a second FROM"
-      local ref ok=0
-      for ref in "${PIN_BASE_REFS[@]}"; do
-        [[ "$rest" == "$ref" ]] && ok=1
-      done
-      [[ $ok -eq 1 ]] || fail "$at" "FROM must name a pinned base reference exactly"
+      [[ "$rest" == "$base" ]] ||
+        fail "$at" "FROM must name a pinned base reference exactly, the one of this image: $base"
       ;;
     RUN)
       [[ -n "$rest" ]] || fail "$at" "an empty RUN"

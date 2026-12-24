@@ -1,0 +1,6 @@
+# The one pinned base each image starts from: `<image> <base name>`, the name as in images/pins.
+# images/check-containerfile.sh refuses an image whose FROM line names any other base, and an image
+# with no line here. The compiler is for the engine's build alone, and that image never runs.
+workspace python
+harness python
+engine compiler

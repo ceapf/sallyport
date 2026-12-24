@@ -39,6 +39,7 @@ pins="$tmp/pins"
 sources() {
   mkdir -p "$src/engine"
   printf '1\n' >"$src/contract"
+  printf 'engine compiler\nworkspace python\n' >"$src/bases"
   printf 'FROM %s\nCOPY engine-source /opt/in/engine-source\nRUN true\n' "$base" \
     >"$src/engine/Containerfile"
   printf 'true\n' >"$src/engine/compile.sh"
@@ -266,6 +267,14 @@ unbuilt() {
 reset
 printf 'FROM registry.example/other:latest\n' >"$src/engine/Containerfile"
 unbuilt "a base that is not pinned" "FROM must name a pinned base reference exactly"
+# Pinned, but set for another image: the list decides which base the engine's build may name.
+reset
+printf 'base python registry.example/python@sha256:%s\n' "$(printf 'e%.0s' {1..64})" >>"$pins"
+printf 'engine python\nworkspace compiler\n' >"$src/bases"
+unbuilt "a base of another image" "the one of this image: registry.example/python@"
+reset
+printf 'workspace compiler\n' >"$src/bases"
+unbuilt "an engine with no base set" "no base is set for the image 'engine'"
 # Only the Containerfile check refuses this one, and only the search for the base the next.
 reset
 printf 'FROM %s\nRUN --network=none true\n' "$base" >"$src/engine/Containerfile"

@@ -123,6 +123,7 @@ impl Build {
             .unwrap();
         std::fs::write(root.join("src/contract"), CONTRACT_FILE).unwrap();
         std::fs::write(root.join("src/env"), BASE_ENV_FILE).unwrap();
+        std::fs::write(root.join("src/bases"), format!("{img} base\n")).unwrap();
         std::fs::write(
             root.join("config/sallyport/config.toml"),
             format!(

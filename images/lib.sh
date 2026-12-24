@@ -1,4 +1,5 @@
-# images/lib.sh: the pins file reader shared by the image build's scripts (sourced, not run).
+# images/lib.sh: the readers of images/pins and images/bases, shared by the image build's scripts
+# (sourced, not run).
 #
 # read_pins <file> fills, in file order:
 #   PIN_BASE_NAMES, PIN_BASE_REFS                          (base entries)
@@ -71,4 +72,48 @@ read_pins() {
         ;;
     esac
   done <"$file"
+}
+
+# image_base <bases file> <image>: prints the pinned reference that image starts from. The file
+# holds one `<image> <base name>` line for each image; any other line that is no comment and not
+# blank, an image named twice, an image with no line and a base the pins do not name each fail
+# (one line on stderr). Needs read_pins to have run.
+image_base() {
+  local file="$1" image="$2" n=0 i line base=""
+  local -a f
+  local -A seen=()
+  if [[ ! -f "$file" ]]; then
+    echo "bases: $file: not a regular file" >&2
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    [[ -z "$line" || "$line" == "#"* ]] && continue
+    read -r -a f <<<"$line"
+    if [[ ${#f[@]} -ne 2 || "$line" != "${f[0]} ${f[1]}" || ! "${f[0]}" =~ $PIN_NAME_RE ||
+      ! "${f[1]}" =~ $PIN_NAME_RE ]]; then
+      echo "bases: $file:$n: want: <image> <base name>" >&2
+      return 1
+    fi
+    if [[ -n "${seen[${f[0]}]:-}" ]]; then
+      echo "bases: $file:$n: '${f[0]}' named twice" >&2
+      return 1
+    fi
+    seen[${f[0]}]=1
+    if [[ "${f[0]}" == "$image" ]]; then
+      base="${f[1]}"
+    fi
+  done <"$file"
+  if [[ -z "$base" ]]; then
+    echo "bases: $file: no base is set for the image '$image'" >&2
+    return 1
+  fi
+  for i in "${!PIN_BASE_NAMES[@]}"; do
+    if [[ "${PIN_BASE_NAMES[$i]}" == "$base" ]]; then
+      printf '%s' "${PIN_BASE_REFS[$i]}"
+      return 0
+    fi
+  done
+  echo "bases: $file: '$base', the base of $image, is not in the pins" >&2
+  return 1
 }
