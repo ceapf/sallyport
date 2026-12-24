@@ -21,7 +21,10 @@ use super::startup::{
 /// After [`check_own_ids`], since glibc does not take its variables in a set-id program. Nor does
 /// it in a file with capabilities, which the ids do not show: glibc 2.39 removes them from the
 /// environment there (PROBE_NOTES), so such a `sallyd` starts itself again once and then refuses.
-/// Only 2.39 was measured (#474). Before `main` starts the log's thread, and before [`harden`], since a trace of a start cannot read the arguments of a non-dumpable
+/// Only 2.39 was measured (#474).
+///
+/// Before `main` starts the log's thread, so nothing of `sallyd` runs when the process is replaced.
+/// Before [`harden`], since a trace of a start cannot read the arguments of a non-dumpable
 /// process's `execve`, and RT-SUP-04 takes every such call for a podman of `sallyd`'s.
 ///
 /// The binary is the path that `/proc/self/exe` names: a `sallyd` started through the dynamic
@@ -62,8 +65,8 @@ pub fn with_allocator_settings() -> Result<(), StartError> {
 }
 
 /// The first hardening: umask 077, no core dumps, not dumpable. The first step of the `sallyd`
-/// that serves, before the runtime, secrets and the audit log exist; only the id check and
-/// [`with_allocator_settings`] come before it.
+/// that serves, before the runtime, secrets and the audit log exist; only the id check,
+/// [`with_allocator_settings`] and the operations log's thread come before it.
 ///
 /// # Errors
 /// [`StartError::Harden`] naming the call.

@@ -9,14 +9,14 @@
 //! sent with that string as a key that is refused, in the body itself, in a message and in a tool
 //! call, and with the escape near the string's end. Each is measured in child processes of its own
 //! (`common::peak`, sally-core's), by their peak resident memory: no allocator, no `unsafe`. They
-//! run with `sallyd`'s own allocator settings (`daemon::startup::MMAP_THRESHOLD`), without which
+//! run with `sallyd`'s own allocator setting (`daemon::startup::MMAP_THRESHOLD`), without which
 //! the bound does not hold: glibc then keeps what earlier bodies left. One child is fresh; the
 //! others have checked bodies before, as a daemon that serves chats has: one of the cap's size, or
 //! three whose tree was built. The body is written once into one buffer, so the control holds
 //! nothing the check could reuse. Each child asserts how its check ended, so a body refused earlier
 //! for another reason cannot pass for a bounded parse. Another child checks fifty bodies of mixed
-//! shapes, each within the bound, and goes over it without the settings; a last one checks bodies
-//! round after round, and must not grow.
+//! shapes, each within the bound, and goes over it when that setting is left out. A last one checks
+//! bodies round after round, and must not grow; it alone runs without glibc's per-thread cache too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]
@@ -369,8 +369,18 @@ const ROUND: [&str; 4] = ["late", "tail", "malformed", "twelve"];
 
 /// With [`peak::CHILD`] set to a number of rounds: checks the bodies of [`ROUND`] one after
 /// another, each a copy of one built before, and asserts that the last round leaves the process no
-/// larger than the first did, give or take 200 KiB: both marks follow the same body. Over the
-/// [`ROUNDS`] of the test that is 40 KiB for each chat of any one kind.
+/// larger than the round before it that left least, give or take 200 KiB: every mark follows the
+/// same body.
+///
+/// The lowest mark, since the heap can shrink by several MiB once, after the first round in every
+/// series measured, when something small is kept: the last mark against the first then hides what
+/// each round keeps. 64 KiB kept a round is 384 KiB over the [`ROUNDS`] after such a step; a step
+/// later than the fourth round could still hide it.
+///
+/// It runs with [`GROWTH_SETTINGS`], without glibc's per-thread cache. That cache can keep one
+/// tree's worth of heap, once, in the first or in the second round, by how the heap is laid out.
+/// `sallyd` does run with it; its bound under its own settings is held by
+/// [`fifty_mixed_chats_stay_in_the_bound_only_with_the_setting`].
 #[test]
 fn growth_child_of_the_chat_body_check() {
     const SLACK_KIB: u64 = 200;
@@ -379,7 +389,8 @@ fn growth_child_of_the_chat_body_check() {
     };
     let rounds: usize = batch.parse().expect("a number of rounds");
     let bodies = ROUND.map(|shape| (shape, body(shape)));
-    let mut marks = Vec::new();
+    // Its room is taken before the first round, so the list itself moves no mark.
+    let mut marks = Vec::with_capacity(rounds);
     for _ in 0..rounds {
         for (shape, bytes) in &bodies {
             check_body(shape, &bytes.clone());
@@ -387,22 +398,27 @@ fn growth_child_of_the_chat_body_check() {
         marks.push(peak::resident_kib());
     }
     println!("resident after each round, KiB: {marks:?}");
-    let [first, .., last] = marks[..] else {
-        panic!("{rounds} rounds have no first and last");
-    };
+    let (last, earlier) = marks.split_last().expect("a round");
+    let lowest = earlier.iter().min().expect("two rounds");
     assert!(
-        last <= first + SLACK_KIB,
+        *last <= lowest + SLACK_KIB,
         "the rounds left {marks:?} KiB resident"
     );
     peak::report();
 }
 
-/// How many rounds the growing child runs: 24 chats, five of each kind between the marks.
-const ROUNDS: usize = 6;
+/// How many rounds the growing child runs: 32 chats, 24 of them after the second round.
+const ROUNDS: usize = 8;
+/// The growing child's settings: [`SETTINGS`], and glibc's per-thread cache off.
+const GROWTH_SETTINGS: [(&str, &str); 3] = [
+    SETTINGS[0],
+    SETTINGS[1],
+    ("GLIBC_TUNABLES", "glibc.malloc.tcache_count=0"),
+];
 
 #[test]
-fn six_rounds_of_chats_leave_the_process_no_larger_than_the_first() {
-    peak::measure_with(GROWTH_CHILD, &ROUNDS.to_string(), &SETTINGS);
+fn eight_rounds_of_chats_leave_the_process_no_larger_than_any_earlier_round() {
+    peak::measure_with(GROWTH_CHILD, &ROUNDS.to_string(), &GROWTH_SETTINGS);
 }
 
 /// The entry of the child that serves many chats.
@@ -433,7 +449,7 @@ fn peak_child_of_fifty_mixed_chats() {
         return;
     };
     let checks = match batch.as_str() {
-        "copied" => false,
+        "copied" | "copied-unset" => false,
         "checked" | "checked-unset" => true,
         other => panic!("unknown batch {other}"),
     };
@@ -453,7 +469,8 @@ fn peak_child_of_fifty_mixed_chats() {
 
 /// Fifty chats of nine shapes, each at the limits, are each checked within 5 x [`MAX_BODY`] in one
 /// process that has `sallyd`'s allocator settings: the peak is the highest of the process's life.
-/// The same process without the setting goes over, so the bound rests on it (#473).
+/// The same process without the setting goes over, so the bound rests on it (#473). Each is compared
+/// with a process of the same settings that only copies the bodies.
 #[test]
 fn fifty_mixed_chats_stay_in_the_bound_only_with_the_setting() {
     let bound = u64::try_from(5 * MAX_BODY / 1024).unwrap();
@@ -461,7 +478,9 @@ fn fifty_mixed_chats_stay_in_the_bound_only_with_the_setting() {
         |batch: &str, env: &[(&str, &str)]| peak::measure_for(MIXED_CHILD, batch, env, MIXED_WAIT);
     let copied = measure("copied", &SETTINGS);
     let with = measure("checked", &SETTINGS).saturating_sub(copied);
-    let without = measure("checked-unset", &SETTINGS[1..]).saturating_sub(copied);
+    let unset = &SETTINGS[1..];
+    let copied = measure("copied-unset", unset);
+    let without = measure("checked-unset", unset).saturating_sub(copied);
     println!("fifty chats: added {with} KiB with the setting, {without} without, of {bound} KiB");
     assert!(
         with <= bound,

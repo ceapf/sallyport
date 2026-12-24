@@ -469,11 +469,13 @@ fn starts_with(vars: &[(&str, &str)]) -> Trace {
     }
 }
 
+/// How the names of the allocator's variables and of the mark of a restart begin.
+const ALLOCATOR_NAMES: [&str; 3] = ["MALLOC_", "GLIBC_TUNABLES", "SALLYD_RESTARTED"];
+
 /// The variables of the allocator in `env`, and the mark of a restart.
 fn allocator_vars(env: &[String]) -> Vec<&str> {
-    let ours = ["MALLOC_", "GLIBC_TUNABLES", "SALLYD_RESTARTED"];
     let mut vars: Vec<&str> = env.iter().map(String::as_str).collect();
-    vars.retain(|v| ours.iter().any(|o| v.starts_with(o)));
+    vars.retain(|v| ALLOCATOR_NAMES.iter().any(|o| v.starts_with(o)));
     vars.sort_unstable();
     vars
 }
@@ -483,7 +485,7 @@ fn allocator_vars(env: &[String]) -> Vec<&str> {
 /// them (RT-INF-03). It starts itself again for that, once, with its arguments and the rest of its
 /// environment kept, before it has started a thread, taken a lock or made a socket. Controls:
 /// in-test, one started with the settings does not start itself again, and the trace shows a thread
-/// or child and the lock once the restarted one goes on.
+/// or child, the lock and a bound socket once the restarted one goes on.
 #[test]
 fn sallyd_serves_with_its_own_allocator_settings() {
     let own = ["MALLOC_MMAP_THRESHOLD_=131072", "SALLYD_RESTARTED=1"];
@@ -502,7 +504,7 @@ fn sallyd_serves_with_its_own_allocator_settings() {
     });
     for (trace, before) in [(&plain, 0), (&set, hostile.len())] {
         assert_eq!(trace.before, [""; 0], "called before the restart");
-        for call in [&["clone", "clone3"][..], &["flock"]] {
+        for call in [&["clone", "clone3"][..], &["flock"], &["socket"], &["bind"]] {
             assert!(
                 call.iter().any(|c| trace.after.iter().any(|a| a == c)),
                 "control: no {call:?} after the restart in {:?}",
@@ -1946,12 +1948,14 @@ fn use_podman_wrapper(env: &Env, script: &str) {
 }
 
 /// The allocator settings `sallyd` runs with (RT-INF-03) stay its own: no podman call of a start
-/// and of a whole session has one of them in its environment, and neither does the first process of
-/// a container or a command run in it. `sallyd` is started with both variables set, so it holds
-/// them for certain. Controls, in-test: the calls that launch and run are among those read, and
-/// both environments in the container were printed.
+/// and of a whole session has one of them in its environment or its arguments, and neither has the
+/// first process of the session's workspace container or a command run in it. `sallyd` is started
+/// with both variables set, so it holds them for certain. Controls, in-test: the calls that launch
+/// and run are among those read, and both environments in the container were printed. The
+/// container's half fails only when an argument names a setting, or when podman holds one and
+/// passes its environment on.
 #[test]
-fn no_podman_call_and_no_container_gets_the_allocator_settings() {
+fn no_podman_call_and_no_workspace_container_gets_the_allocator_settings() {
     let env = Env::new();
     let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("bus");
     std::os::unix::fs::symlink(bus, env.root.join("run/bus")).unwrap();
@@ -2002,9 +2006,10 @@ fn no_podman_call_and_no_container_gets_the_allocator_settings() {
         "{}",
         String::from_utf8_lossy(&ended.stderr)
     );
+    // Anywhere in the text: an argument that names one counts too.
     let ours = |text: &str| {
-        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        allocator_vars(&lines).join(" ")
+        let held = ALLOCATOR_NAMES.into_iter().filter(|n| text.contains(n));
+        held.collect::<Vec<_>>().join(" ")
     };
     let printed = String::from_utf8(out).unwrap();
     let (first, run) = printed.split_once("between\n").expect("both environments");

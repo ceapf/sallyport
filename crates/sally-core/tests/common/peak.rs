@@ -109,38 +109,40 @@ pub fn report() {
 /// resident memory it reported, in KiB. Fails when `entry` is an `rt_` test, or when the child
 /// fails, reports nothing, or is still running after [`CHILD_WAIT`] (it is killed first).
 pub fn measure(entry: &str, batch: &str) -> u64 {
-    let child = run(child_entry(entry), batch, &[], &[], CHILD_WAIT);
-    let kib = reported(&child, REPORT, batch);
-    eprintln!("{MEASURED}{batch}: {kib} KiB");
-    kib
+    resident(&run(child_entry(entry), batch, &[], &[], CHILD_WAIT), batch)
 }
 
 /// [`measure`], with the child's allocator settings the caller's: it inherits none of
 /// [`ALLOCATOR_ENV`], and gets `env`.
 pub fn measure_with(entry: &str, batch: &str, env: &[(&str, &str)]) -> u64 {
     let child = run(child_entry(entry), batch, env, ALLOCATOR_ENV, CHILD_WAIT);
-    let kib = reported(&child, REPORT, batch);
-    eprintln!("{MEASURED}{batch}: {kib} KiB");
-    kib
+    resident(&child, batch)
 }
 
 /// [`measure_with`], for a child that may run as long as `wait` and says on its way how far it
-/// is: what it printed is printed again, so a failure of the caller's shows it.
+/// is: what it printed is printed again, but for its report, so a failure of the caller's shows it.
 pub fn measure_for(entry: &str, batch: &str, env: &[(&str, &str)], wait: Duration) -> u64 {
     let child = run(child_entry(entry), batch, env, ALLOCATOR_ENV, wait);
-    let kib = reported(&child, REPORT, batch);
-    println!("{}", child.out);
+    let said = |l: &&str| !l.contains(REPORT) && !l.contains(REPORT_ADDRESS);
+    child.out.lines().filter(said).for_each(|l| println!("{l}"));
+    resident(&child, batch)
+}
+
+/// The peak resident memory `child` reported for `batch`, in KiB.
+fn resident(child: &Child, batch: &str) -> u64 {
+    let kib = reported(child, REPORT, batch);
     eprintln!("{MEASURED}{batch}: {kib} KiB");
     kib
 }
 
 /// Allocator settings a measuring child of [`measure_with`], [`measure_for`] or [`measure_both`]
-/// never inherits: each would move what its meters see. `MALLOC_TOP_PAD_`, `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`,
-/// `MALLOC_MMAP_MAX_` and `GLIBC_TUNABLES` change when the heap grows, shrinks or maps, so a large
-/// pad or threshold gives every child room a parse's reservations hide in (address-space meter);
-/// `MALLOC_PERTURB_` makes glibc write what it hands out, so reserved memory turns resident (both
-/// meters, and the reserved control); `LD_PRELOAD` can replace the allocator altogether;
-/// `MALLOC_CHECK_` and `MALLOC_ARENA_TEST` change its bookkeeping and arenas.
+/// never inherits: each would move what its meters see. `MALLOC_TOP_PAD_`,
+/// `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`, `MALLOC_MMAP_MAX_` and `GLIBC_TUNABLES`
+/// change when the heap grows, shrinks or maps, so a large pad or threshold gives every child room
+/// a parse's reservations hide in (address-space meter); `MALLOC_PERTURB_` makes glibc write what
+/// it hands out, so reserved memory turns resident (both meters, and the reserved control);
+/// `LD_PRELOAD` can replace the allocator altogether; `MALLOC_CHECK_` and `MALLOC_ARENA_TEST`
+/// change its bookkeeping and arenas.
 // TODO(#433): RT-MAN-01's children take the same list when it reads both meters.
 pub const ALLOCATOR_ENV: &[&str] = &[
     "GLIBC_TUNABLES",
