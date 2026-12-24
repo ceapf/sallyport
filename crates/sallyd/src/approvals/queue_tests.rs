@@ -867,6 +867,31 @@ async fn a_withdraw_that_cannot_be_written_is_unrecorded() {
     assert_eq!(joined(h).await, Err(Refusal::Unrecorded));
 }
 
+/// A panic while a shown prompt is withdrawn reaches the task that withdraws, which the
+/// session's crash reporter watches. Control first: a withdraw that works ends as usual.
+#[tokio::test]
+async fn a_panic_in_a_shown_prompts_withdraw_reaches_its_caller() {
+    let f = fx(5);
+    for broken in [false, true] {
+        let call = f.gate.begin();
+        let (_, h) = asking(&f, shell(call, &["ls"])).await;
+        if broken {
+            // The approver's `closed` unwraps this lock.
+            let fake = Arc::clone(&f.fake);
+            let poisoner = std::thread::spawn(move || {
+                let _held = fake.closed.lock();
+                panic!("poison the approver");
+            });
+            assert!(poisoner.join().is_err());
+        }
+        let gate = f.gate.clone();
+        let task = tokio::spawn(async move { gate.withdraw(call, Withdraw::Cancel).await });
+        let ended = tokio::time::timeout(WAIT, task).await.unwrap();
+        assert_eq!(ended.is_err_and(|e| e.is_panic()), broken);
+        h.abort();
+    }
+}
+
 #[tokio::test]
 async fn a_withdraw_before_the_call_reaches_the_queue_keeps_it_from_being_shown() {
     let f = fx(5);

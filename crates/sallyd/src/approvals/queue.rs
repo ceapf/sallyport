@@ -333,7 +333,8 @@ impl Gate {
     /// `withdrawn`; a call not yet shown is never shown; a prompt a decision has taken is
     /// withdrawn by that decision once its entry is written, so for it this returns before the
     /// `approval.withdraw` is written (the decision writes it). Once it has taken the prompt it
-    /// finishes in its own task, so dropping this future loses no entry.
+    /// finishes in its own task, so dropping this future loses no entry; a panic there continues
+    /// in the caller, a task the session's reporter sees.
     pub async fn withdraw(&self, call: u64, why: Withdraw) {
         let taken = {
             let mut st = self.inner.state();
@@ -365,7 +366,7 @@ impl Gate {
             let answer = inner.withdrawn(&taken, why).await;
             inner.close(taken, answer);
         });
-        let _ = task.await;
+        let _ = crate::tools::joined(task.await);
     }
 
     /// A new call: its number, unique in the session, and live until [`forget`](Self::forget).

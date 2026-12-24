@@ -87,21 +87,27 @@ impl CrashReporter {
 
     /// [`Self::spawn`], owned by the future it returns: `fut` runs as `task`, so a panic in it is
     /// reported at once, whether or not anyone is still awaiting it. The returned future ends
-    /// when `fut` ends or panics, and dropping it, polled or not, aborts `fut` (no report). For a
-    /// task another set owns and aborts (a connection's calls), whose join result that set could
-    /// drop unread.
+    /// when `fut` ends, and after a panic only once that is reported: whoever waited for it finds
+    /// the report there (a session's stop writes `session.crash` before `session.stop`, RT-AG-15).
+    /// Dropping it, polled or not, aborts `fut` (no report). For a task another set owns and
+    /// aborts (a connection's calls), whose join result that set could drop unread.
     pub fn owned<F>(&self, task: &'static str, fut: F) -> impl Future<Output = ()> + Send + 'static
     where
         F: Future<Output = ()> + Send + 'static,
     {
         let (done, ended) = tokio::sync::oneshot::channel::<()>();
-        let guard = AbortOnDrop(self.spawn(task, async move {
-            fut.await;
+        let inner = tokio::spawn(fut);
+        let guard = AbortOnDrop(inner.abort_handle());
+        let me = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = inner.await {
+                me.joined(task, e);
+            }
             drop(done);
-        }));
+        });
         async move {
             let _guard = guard;
-            // Closed when `fut` ends, and when it panics (its task drops `done` then).
+            // Closed once `fut` has ended and its panic, if any, is reported.
             let _ = ended.await;
         }
     }
@@ -329,6 +335,17 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), owner)
             .await
             .expect("the owner ends once its task panicked");
+    }
+
+    /// Once an owner has ended, its task's panic is in the channel: a session's stop that waited
+    /// for it finds the crash.
+    #[tokio::test]
+    async fn an_owner_ends_only_after_its_tasks_panic_is_reported() {
+        let (r, mut rx) = CrashReporter::channel();
+        for round in 0..20 {
+            r.owned("agent.call", async { panic!("owned") }).await;
+            assert!(rx.try_recv().is_ok(), "round {round}: not reported yet");
+        }
     }
 
     /// Dropping an owner, polled or not, aborts its task: it ends unfinished and is no crash.

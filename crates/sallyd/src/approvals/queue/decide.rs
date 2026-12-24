@@ -71,6 +71,7 @@ impl Desk {
             drop(turn);
             result
         });
+        // TODO(#480): a panic in it is answered as unrecorded, not reported as a session crash.
         task.await.unwrap_or(Err(DecideError::Unrecorded))
     }
 }

@@ -289,10 +289,12 @@ impl Drop for KillOnDrop {
         // Without a runtime (it is shutting down) nothing can run the kill; the container's
         // removal ends the rest.
         if let (Some(kill), Ok(_)) = (self.session.take(), tokio::runtime::Handle::try_current()) {
-            // A panic in the blocking kill continues in this task (`joined`), which the session's
-            // reporter reports as `tool`, the run section's name.
+            // Handed to the blocking pool here, so that it runs even if no task is polled again.
+            let killed = tokio::task::spawn_blocking(kill);
+            // A panic in it continues in this task (`joined`), which the session's reporter
+            // reports as `tool`, the run section's name.
             self.crash.spawn("tool", async move {
-                let _ = super::joined(tokio::task::spawn_blocking(kill).await);
+                let _ = super::joined(killed.await);
             });
         }
     }
@@ -523,7 +525,9 @@ impl Pipes {
     /// in all; an attached command's end at the end of their pipes, at [`DRAIN_LIMIT`] of a
     /// pipe's idleness, or at a stop or disconnect; time waiting for room in the output queue
     /// does not count. The input writer ends with the run: an input it has
-    /// not written is dropped unanswered, which its connection tells as `input-closed`.
+    /// not written is dropped unanswered, which its connection tells as `input-closed`. A panic in
+    /// one of them continues here, in the call's own task (RT-AG-15): output that stopped at a
+    /// panic is never answered as if it were whole.
     async fn drain(self, ops: &Ops, disconnect: Option<watch::Receiver<bool>>) {
         let Self {
             readers,
@@ -531,12 +535,18 @@ impl Pipes {
             exited,
             halt,
         } = self;
-        drop(writer);
+        if let Some(mut w) = writer
+            && w.0.is_finished()
+        {
+            let _ = super::joined((&mut w.0).await);
+        }
         let Some(exited) = exited else {
             for r in readers.into_iter().flatten() {
                 // A process outside the call's reach may still hold the pipe: keep what was read.
                 let mut r = r;
-                let _ = tokio::time::timeout(DRAIN_LIMIT, &mut r.0).await;
+                if let Ok(end) = tokio::time::timeout(DRAIN_LIMIT, &mut r.0).await {
+                    let _ = super::joined(end);
+                }
             }
             return;
         };
@@ -544,7 +554,7 @@ impl Pipes {
         let all = async {
             for r in readers.into_iter().flatten() {
                 let mut r = r;
-                let _ = (&mut r.0).await;
+                let _ = super::joined((&mut r.0).await);
             }
         };
         tokio::pin!(all);
@@ -684,22 +694,60 @@ mod tests {
         assert!(rx.await.is_err(), "the panicked section gave a result");
     }
 
-    /// A dropped call's kill of its session runs off the runtime as a task of the session's
-    /// reporter: a panic in it is reported as `tool`. Control first: a kill that returns runs
-    /// and reports nothing.
+    /// A panic in a task that reads a command's output or writes its input continues in the task
+    /// that ends them, for the shell tool and for an attached command. Control first: tasks that
+    /// end are waited for and nothing panics.
+    #[tokio::test]
+    async fn a_panic_in_a_pipes_task_reaches_the_call() {
+        for attached in [false, true] {
+            for broken in [None, Some("reader"), Some("writer")] {
+                let task = |name| {
+                    let h = tokio::spawn(async move {
+                        assert!(broken != Some(name), "the {name} panics");
+                    });
+                    super::Reader(h)
+                };
+                let (reader, writer) = (task("reader"), task("writer"));
+                while !(reader.0.is_finished() && writer.0.is_finished()) {
+                    tokio::task::yield_now().await;
+                }
+                let pipes = super::Pipes {
+                    readers: [Some(reader), None],
+                    writer: Some(writer),
+                    exited: attached.then(|| super::watch::Sender::new(false)),
+                    halt: None,
+                };
+                let end = tokio::spawn(async move { pipes.drain(&super::Ops::new(), None).await });
+                let end = tokio::time::timeout(Duration::from_secs(5), end)
+                    .await
+                    .expect("the drain ends within 5 s");
+                let panicked = end.is_err_and(|e| e.is_panic());
+                assert_eq!(
+                    panicked,
+                    broken.is_some(),
+                    "{broken:?}, attached: {attached}"
+                );
+            }
+        }
+    }
+
+    /// A dropped call's kill of its session runs off the runtime, its end watched by a task of
+    /// the session's reporter: a panic in it is reported as `tool`. Control first: a kill that
+    /// returns runs, on another thread than this runtime's one, and reports nothing.
     #[tokio::test]
     async fn a_panic_in_a_dropped_calls_kill_is_a_crash() {
         let (crash, mut crashes) = crate::daemon::crash::CrashReporter::channel();
         let (ran, done) = tokio::sync::oneshot::channel();
         let mut guard = super::KillOnDrop::armed_by(crash.clone());
         guard.session = Some(Box::new(move || {
-            let _ = ran.send(());
+            let _ = ran.send(std::thread::current().id());
         }));
         drop(guard);
-        tokio::time::timeout(Duration::from_secs(5), done)
+        let thread = tokio::time::timeout(Duration::from_secs(5), done)
             .await
             .expect("control: the kill ran within 5 s")
             .expect("control: the kill ran");
+        assert_ne!(thread, std::thread::current().id(), "off the runtime");
         let mut guard = super::KillOnDrop::armed_by(crash);
         guard.session = Some(Box::new(|| panic!("the kill panics")));
         drop(guard);
