@@ -30,8 +30,8 @@
 #          record of its own, and from there into the inference image; the image it was compiled
 #          in has no lock line. A failure there ends the build.
 #          Then, for each pinned base: reads its raw config (the blob whose sha256 is the image
-#          ID, from `save`) and refuses an ONBUILD trigger in it, which would run as a step of the build that the Containerfile check never sees. Then
-#          for each image:
+#          ID, from `save`) and refuses an ONBUILD trigger in it, which would run as a step of
+#          the build that the Containerfile check never sees. Then for each image:
 #          re-checks the fetched-inputs folder and each input (regular file, not a link, 0600)
 #          and hashes each against images/pins at use, never against anything fetch wrote;
 #          assembles a build context from its images/<image> files, the static shim (in the
@@ -67,8 +67,8 @@
 # (retire_lock: renames, never a delete), so a fetch or build that fails leaves no images.lock
 # for the install to copy and no record. A run stopped before either starts (a failed shim or
 # helper build in `make images`, no build helper) moves nothing: the earlier lock stays. Each
-# context goes into a directory named by its key and is reused only when identical; a differing one is refused by
-# name. The key covers the context's inputs (bytes and modes), the pins, images/contract and
+# context goes into a directory named by its key and is reused only when identical; a differing
+# one is refused by name. The key covers the context's inputs (bytes and modes), the pins, images/contract and
 # build_context's own text, so a changed build flag never reuses an older tag. It does not cover
 # the helper's generated containers.conf, its environment allowlist, podman or the runtime: a
 # tag of the same key is reused whatever those were when it was built, and the record's tool
@@ -137,8 +137,9 @@ print("clean")
 # Compares an image's decoded environment and labels (argv[1], argv[2]: JSON from `image
 # inspect`) with the committed list (argv[3]: read_env's lines) and the contract (argv[4]), and
 # prints `equal` only when the environment is that list in that order and the labels are exactly
-# the contract label and, when the engine's commit is given (argv[5]), its label. The arrays are compared decoded, so a value holding a newline cannot pass
-# as two entries. Any exception refuses: nothing is printed.
+# the contract label and, when the engine's commit is given (argv[5]), its label. The arrays are
+# compared decoded, so a value holding a newline cannot pass as two entries. Any exception
+# refuses: nothing is printed.
 # shellcheck disable=SC2016 # Python source
 IMAGE_CONFIG_PY='
 import json, sys
@@ -570,8 +571,8 @@ check_image() (
     echo "images: $img: config: $cfg (want $want)" >&2
     exit 1
   fi
-  # The labels exactly the contract's (and the engine commit's), and the environment exactly the committed list, read
-  # strictly every build (read_env).
+  # The labels exactly the contract's (and the engine commit's), and the environment exactly the
+  # committed list, read strictly every build (read_env).
   # Every entry is a non-empty line, so the one newline the substitution strips is put back.
   list="$(read_env "$envfile")" || exit 1
   list+=$'\n'
@@ -650,8 +651,8 @@ no_mount_left() (
 
 # build_context <helper> <mounts file> <context> <tag> <contract> [<engine commit>]: the one podman
 # build of the chain, confined by its own flags (RT-SUP-07), never by the build tool's defaults,
-# besides the helper's private environment (no user configuration, no hooks directory, the configured runtime, a
-# cleared process environment) and its empty mounts file, given as the global
+# besides the helper's private environment (no user configuration, no hooks directory, the
+# configured runtime, a cleared process environment) and its empty mounts file, given as the global
 # --default-mounts-file. --network=none: no step reaches a network; --pull=never: a FROM not in
 # the store fails, nothing is pulled; --cap-drop=all: every step runs with no capability (the
 # committed list is empty: a step that needs one is the maintainer's decision, never a flag added

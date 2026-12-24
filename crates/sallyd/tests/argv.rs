@@ -274,6 +274,41 @@ fn the_inference_builder_refuses_a_gpu_and_any_layer_on_one() {
     }
 }
 
+/// The option names in the engine's own help text (`images/engine/flags`): on each line that
+/// starts with an option, the words before the first that is none.
+fn engine_options() -> Vec<&'static str> {
+    include_str!("../../../images/engine/flags")
+        .lines()
+        .filter(|l| l.starts_with('-'))
+        .flat_map(|l| {
+            l.split_whitespace()
+                .map(|w| w.trim_end_matches(','))
+                .take_while(|w| w.starts_with('-'))
+        })
+        .collect()
+}
+
+/// Every option of the fixed inference command is one the pinned engine names in its help text,
+/// so an engine that dropped or renamed one fails here and not at a launch.
+#[test]
+fn the_pinned_engine_knows_every_option_of_the_inference_command() {
+    let known = engine_options();
+    assert!(
+        known.contains(&"--model") && !known.contains(&"--no-such-option"),
+        "{known:?}"
+    );
+    let f = Fx::new();
+    let a = inference_argv(&f.common, &inference(&f)).unwrap();
+    let at = a.iter().position(|x| x == "llama-server").unwrap();
+    let (used, unknown): (Vec<&str>, Vec<&str>) = a[at + 1..]
+        .iter()
+        .map(String::as_str)
+        .filter(|w| w.starts_with('-'))
+        .partition(|w| known.contains(w));
+    assert!(!used.is_empty(), "{a:?}");
+    assert_eq!(unknown, Vec::<&str>::new(), "{a:?}");
+}
+
 // ---- the mount-link probe's argv (RT-FS-02) -------------------------------------------------
 
 /// `real` with every `-v` pair left out and `--name`'s value replaced by `probe`.
