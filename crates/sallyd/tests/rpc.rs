@@ -28,6 +28,7 @@ use serde_json::{Map, Value, json};
 
 mod common;
 use common::container::*;
+use common::served::sockets_are_exactly;
 use common::{mount, mounts};
 use sallyd::llm::scripted::{Script, Scripted, Turn};
 
@@ -175,25 +176,6 @@ fn meta() -> Value {
     })
 }
 
-/// RT-FS-10, from inside the harness: `/run/sallyport` lists exactly `want` (sorted), each a
-/// socket the harness's user owns with mode 0600 (exactly `agent.sock` for a
-/// registry session without a model, plus `llm.sock` only when the session has one). The ENOENT
-/// half of the row is `roles.rs` `rt_fs_10_broker_state_is_enoent_from_every_role`.
-async fn sockets_are_exactly(container: &str, want: &[&str]) {
-    let (code, out) = sh(container, "ls -A /run/sallyport").await;
-    assert_eq!(code, 0, "{out}");
-    let mut names: Vec<&str> = out.lines().collect();
-    names.sort_unstable();
-    assert_eq!(names, want);
-    let (_, modes) = sh(container, "stat -c '%F %a %u' /run/sallyport/*.sock").await;
-    let mode = format!("socket 600 {}", ids().uid);
-    assert_eq!(
-        modes.lines().collect::<Vec<_>>(),
-        vec![mode.as_str(); want.len()],
-        "{modes}"
-    );
-}
-
 /// A registry session (no model) whose tools grant `fs_list` over `~/code/myproject` (holding
 /// `hello.txt`), and a harness container mounting that session's harness directory, as the
 /// harness launcher will (Task 13). The registry binds `agent.sock`; this test binds nothing.
@@ -291,8 +273,8 @@ fn rt_fs_10_agent_sock_serves_the_harness_in_both_lifecycles() {
 
 /// llm.sock through the shim's listener (`127.0.0.1:8080`) with busybox `wget`, answered by the
 /// scripted mock model; the peer-UID check passes for the harness. This test binds both sockets
-/// itself: the session registry serves `llm.sock` only for a session with a model.
-// TODO(#61): through the registry once a session can have a model (Task 12 PR C, scripted).
+/// itself, so that the scripted model tells what reached it; the registry binds them in
+/// `session_model.rs`, `rt_fs_10_a_session_with_a_model_serves_its_harness_two_sockets`.
 #[test]
 fn rt_fs_10_llm_sock_serves_the_harness_through_the_shim() {
     rt().block_on(async {

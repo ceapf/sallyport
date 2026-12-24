@@ -1090,7 +1090,7 @@ impl Lx {
 
     /// A model (the stand-in `llama-server` never reads it) handed off from this fixture's
     /// library: a fresh hand-off for every call, as every load takes one.
-    #[allow(dead_code)] // Only the role launch tests launch inference.
+    #[allow(dead_code)] // Only the tests that launch an instance, or a session with a model.
     pub fn model(&self) -> VerifiedModel {
         super::model::handed(&self.f.root.join("data"), "container")
     }

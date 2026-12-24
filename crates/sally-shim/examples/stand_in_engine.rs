@@ -131,7 +131,11 @@ fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
         }
     }
     if !body.contains(r#""stream":true"#) {
-        let choice = r#"{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}"#;
+        let one = [r#""max_tokens":1,"#, r#""max_tokens":1}"#];
+        let one = one.iter().any(|m| body.contains(m));
+        let finish = if one { "length" } else { "stop" };
+        let message = r#"{"role":"assistant","content":"hello"}"#;
+        let choice = format!(r#"{{"index":0,"message":{message},"finish_reason":"{finish}"}}"#);
         return whole(conn, &format!(r#"{{"choices":[{choice}]}}"#));
     }
     conn.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;

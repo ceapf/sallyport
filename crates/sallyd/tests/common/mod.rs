@@ -15,6 +15,7 @@ pub mod intercept;
 pub mod locks;
 pub mod model;
 pub mod search;
+pub mod served;
 pub mod steps;
 pub mod tools;
 
