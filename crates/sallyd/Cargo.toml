@@ -11,6 +11,15 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Builds tests/engine_rows.rs, which needs the bundled engine and a model (`make engine-rows`).
+# It changes nothing in src/ (`make lint` checks that its name is not there).
+engine-rows = []
+
+[[test]]
+name = "engine_rows"
+required-features = ["engine-rows"]
+
 [dependencies]
 # Already in the tree through pem and serde-saphyr: strict canonical decode of fs_write's
 # `content_b64` and encode of fs_read results (Task 11; no new crate).

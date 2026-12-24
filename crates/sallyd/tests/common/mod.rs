@@ -17,6 +17,7 @@ pub mod locks;
 pub mod model;
 pub mod plant;
 pub mod search;
+pub mod served;
 pub mod steps;
 pub mod tools;
 

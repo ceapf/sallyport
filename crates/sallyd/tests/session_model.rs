@@ -4,173 +4,53 @@
 //! do to the start, the chat and the session, and the entries of each (RT-INF-04, and
 //! RT-INF-08's container legs).
 //!
-//! What the engine answers is the stand-in's: the bundled engine is not run here. No control
-//! method starts such a session yet. The fixture is `common::container`; these tests never skip.
+//! What the engine answers is the stand-in's: the bundled engine is not run here. A leg whose
+//! answer is the engine's own ("stand-in" in its test) has its body in `common::served`, which
+//! `tests/engine_rows.rs` runs with the bundled engine. No control method starts such a session
+//! yet. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sally_core::manifest::{ByteSize, Cpus};
 use sallyd::llm::engine::Limits;
-use sallyd::sandbox::{AuditSink, HarnessRequest, UNLOAD_EVENT};
-use sallyd::session::{
-    LLM_SOCK, ModelStart, Registry, SessionInfo, StartError, StopOutcome, StopReason,
-};
+use sallyd::session::{ModelStart, Registry, SessionInfo, StartError, StopOutcome, StopReason};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 
 mod common;
 use common::container::*;
-
-/// The longest a test waits for something that follows an event it saw.
-const BOUND: Duration = Duration::from_secs(60);
+use common::served::*;
 
 /// Above what the stand-in's `grow` mode takes (256 MiB).
 const ROOMY: u64 = 1024 * 1024 * 1024;
 /// Below it.
 const TIGHT: u64 = 64 * 1024 * 1024;
 
-fn registry(x: &Lx) -> Arc<Registry> {
-    x.registry_logged(
-        x.events.clone() as Arc<dyn AuditSink>,
-        Some(test_image()),
-        x.oplog.clone(),
-    )
-}
-
 /// A model start on the stand-in engine in `mode`.
 fn model(x: &Lx, mode: &str) -> ModelStart {
     ModelStart {
         model: x.model(),
         image: engine_image(mode),
-        context: 512,
+        context: CONTEXT,
         cpus: Cpus::from_millis(1000),
         memory: Some(ByteSize::from_bytes(ROOMY)),
         limits: Limits::default(),
     }
 }
 
-async fn start(x: &Lx, reg: &Arc<Registry>, m: ModelStart) -> Result<SessionInfo, StartError> {
-    reg.start_with_model(Arc::new(x.f.validated("")), m).await
+/// Stops session `s` at a request.
+async fn stop(reg: &Arc<Registry>, s: &SessionInfo) {
+    let stopped = reg.stop(&s.id, StopReason::Request).await;
+    assert_eq!(stopped, Some(StopOutcome::Stopped));
 }
 
-/// A chat, streamed or whole, whose one message says `text`.
-fn chat(text: &str, stream: bool) -> Value {
-    json!({"messages": [{"role": "user", "content": text}], "stream": stream})
-}
-
-/// A connection to session `s`'s `llm.sock` through an open fd of its directory (the fixture's
-/// paths are longer than `SUN_LEN`).
-async fn llm(x: &Lx, s: &SessionInfo) -> UnixStream {
-    let dir = std::fs::File::open(x.session_paths(&s.id).harness_sockets()).unwrap();
-    let short = Path::new("/proc/self/fd")
-        .join(std::os::fd::AsRawFd::as_raw_fd(&dir).to_string())
-        .join(LLM_SOCK);
-    UnixStream::connect(&short).await.unwrap()
-}
-
-/// Sends `body` as a chat on session `s`'s `llm.sock` and reads the whole answer.
-async fn ask(x: &Lx, s: &SessionInfo, body: &Value) -> String {
-    let mut c = llm(x, s).await;
-    let body = body.to_string();
-    let head = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    );
-    c.write_all(format!("{head}{body}").as_bytes())
-        .await
-        .unwrap();
-    let mut got = Vec::new();
-    // A cut answer may end in a reset.
-    let _ = c.read_to_end(&mut got).await;
-    String::from_utf8(got).unwrap()
-}
-
-#[track_caller]
-fn assert_status(got: &str, status: &str) {
-    let line = format!("HTTP/1.1 {status} ");
-    assert!(got.starts_with(&line), "{status}: {got}");
-}
-
-/// The control of every leg: a whole chat is answered on the same path.
-async fn assert_answers(x: &Lx, s: &SessionInfo) {
-    let got = ask(x, s, &chat("hi", false)).await;
+/// A streamed chat that the engine leaves in its middle: the harness has a part of it, and no
+/// `[DONE]`.
+async fn assert_cut(x: &Lx, s: &SessionInfo) {
+    let got = ask(x, s, &chat("hi", true)).await;
     assert_status(&got, "200");
-    assert!(got.contains(r#""content":"hello""#), "{got}");
-}
-
-/// Polls `done` every 50 ms until it holds; fails the test naming `what` after [`BOUND`].
-async fn until(x: &Lx, what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + BOUND;
-    while !done() {
-        x.assert_no_crash();
-        assert!(Instant::now() < end, "{what}: {:#?}", x.events.all());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn until_ended(x: &Lx, reg: &Registry) {
-    until(x, "the session's end", || reg.list().is_empty()).await;
-}
-
-/// Everything of a model's and a session's end, in order: the events with their reason, and a
-/// container's with its role.
-fn story(x: &Lx) -> Vec<String> {
-    let kept = [
-        "infer.load",
-        "llm.response",
-        UNLOAD_EVENT,
-        "session.start",
-        "session.stop",
-        "sandbox.stop",
-        "session.closed",
-    ];
-    let all = x.events.all();
-    let kept = all.iter().filter(|(e, _)| kept.contains(&e.as_str()));
-    kept.map(|(e, a)| {
-        let more = match e.as_str() {
-            "sandbox.stop" => a["role"].as_str(),
-            "session.closed" => None,
-            _ => a["reason"].as_str(),
-        };
-        more.map_or_else(|| e.clone(), |m| format!("{e} {m}"))
-    })
-    .collect()
-}
-
-/// The entries of a session that ended for `reason` with the engine's end `unload`, after the
-/// chats in `chats`; each once, and nothing after `session.closed`. An engine that ended by
-/// itself has its end written by its observer, which waits for no chat: that entry and the last
-/// chat's may stand in either order.
-#[track_caller]
-fn assert_story(x: &Lx, chats: &[&str], unload: &[&str], reason: &str) {
-    let mut got = story(x);
-    let by_itself = ["exited", "oom", "killed"].map(|r| format!("{UNLOAD_EVENT} {r}"));
-    if let Some(i) = got.iter().position(|e| by_itself.contains(e))
-        && got
-            .get(i + 1)
-            .is_some_and(|e| e.starts_with("llm.response"))
-    {
-        got.swap(i, i + 1);
-    }
-    let head = ["session.start", "infer.load"].map(str::to_owned);
-    let tail = [
-        format!("session.stop {reason}"),
-        "sandbox.stop inference".into(),
-        "sandbox.stop workspace".into(),
-        "session.closed".into(),
-    ];
-    let ends = unload.iter().map(|u| {
-        let chats = chats.iter().map(|c| (*c).to_owned());
-        let end = [format!("{UNLOAD_EVENT} {u}")];
-        let whole = head.iter().cloned().chain(chats).chain(end);
-        whole.chain(tail.clone()).collect::<Vec<_>>()
-    });
-    assert!(ends.clone().any(|w| w == got), "{got:#?}");
-    assert_eq!(x.events.all().last().unwrap().0, "session.closed");
+    assert!(got.contains("hello") && !got.contains("[DONE]"), "{got}");
 }
 
 /// The containers of session `s` are gone, and another session is served a model: the slot is
@@ -180,8 +60,7 @@ async fn assert_the_next_is_served(x: &Lx, reg: &Arc<Registry>, s: &SessionInfo)
     assert!(!exists(&s.container));
     let next = start(x, reg, model(x, "valid")).await.unwrap();
     assert_answers(x, &next).await;
-    let stopped = reg.stop(&next.id, StopReason::Request).await;
-    assert_eq!(stopped, Some(StopOutcome::Stopped));
+    stop(reg, &next).await;
     x.assert_no_crash();
 }
 
@@ -197,9 +76,7 @@ fn rt_inf_04_an_engine_that_exits_mid_stream_ends_its_session_model_lost() {
         let s = start(&x, &reg, model(&x, "exit")).await.unwrap();
         assert_answers(&x, &s).await;
         assert_eq!(reg.list().len(), 1);
-        let got = ask(&x, &s, &chat("hi", true)).await;
-        assert_status(&got, "200");
-        assert!(got.contains("hello") && !got.contains("[DONE]"), "{got}");
+        assert_cut(&x, &s).await;
         until_ended(&x, &reg).await;
         let chats = ["llm.response", "llm.response model-lost"];
         assert_story(&x, &chats, &["exited", "killed"], "model-lost");
@@ -221,8 +98,7 @@ fn rt_inf_04_an_engine_killed_at_its_memory_limit_ends_its_session_model_lost() 
             .unwrap();
         let got = ask(&control, &s, &chat("hi", true)).await;
         assert!(got.contains("[DONE]"), "{got}");
-        let stopped = reg.stop(&s.id, StopReason::Request).await;
-        assert_eq!(stopped, Some(StopOutcome::Stopped));
+        stop(&reg, &s).await;
         assert_story(&control, &["llm.response"], &["stopped"], "request");
 
         let x = Lx::new();
@@ -230,9 +106,7 @@ fn rt_inf_04_an_engine_killed_at_its_memory_limit_ends_its_session_model_lost() 
         let mut m = model(&x, "grow");
         m.memory = Some(ByteSize::from_bytes(TIGHT));
         let s = start(&x, &reg, m).await.unwrap();
-        let got = ask(&x, &s, &chat("hi", true)).await;
-        assert_status(&got, "200");
-        assert!(got.contains("hello") && !got.contains("[DONE]"), "{got}");
+        assert_cut(&x, &s).await;
         until_ended(&x, &reg).await;
         let chats = ["llm.response model-lost"];
         assert_story(&x, &chats, &["oom", "killed"], "model-lost");
@@ -248,18 +122,13 @@ fn rt_inf_04_an_engine_that_ends_between_chats_ends_its_session_model_lost() {
         let x = Lx::new();
         let reg = registry(&x);
         let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
-        assert_answers(&x, &s).await;
-        let killed = podman(&["kill", &format!("sp-infer-{}", s.id)]);
-        assert!(killed.status.success(), "{killed:?}");
-        until_ended(&x, &reg).await;
-        let ends = ["exited", "killed"];
-        assert_story(&x, &["llm.response"], &ends, "model-lost");
+        is_lost_between_chats(&x, &reg, &s).await;
     });
 }
 
-/// RT-INF-08, a loading engine in a container: it answers 503 for a while and then 200. The
-/// start waits for it, and the first chat is answered. `session.start` names the model by its
-/// digest, and so does the listing.
+/// RT-INF-08, a loading engine in a container (stand-in: it answers 503 for a while and then
+/// 200). The start waits for it, and the first chat is answered. `session.start` names the model
+/// by its digest, and so does the listing.
 #[test]
 fn rt_inf_08_a_start_waits_for_a_loading_engine() {
     rt().block_on(async {
@@ -274,10 +143,9 @@ fn rt_inf_08_a_start_waits_for_a_loading_engine() {
         assert!(began.elapsed() >= Duration::from_secs(1));
         assert_eq!(x.events.args("session.start").unwrap()["model"], named);
         assert_eq!(json!(reg.list()[0].model), named);
-        assert_answers(&x, &s).await;
-        let stopped = reg.stop(&s.id, StopReason::Request).await;
-        assert_eq!(stopped, Some(StopOutcome::Stopped));
-        assert_story(&x, &["llm.response"], &["stopped"], "request");
+        answers_whole_and_streamed(&x, &s).await;
+        stop(&reg, &s).await;
+        assert_story(&x, &["llm.response"; 2], &["stopped"], "request");
     });
 }
 
@@ -297,7 +165,7 @@ fn rt_inf_08_an_engine_that_is_never_ready_fails_the_start() {
         assert_story(&x, &[], &["deadline"], "start-failed");
         let next = start(&x, &reg, model(&x, "valid")).await.unwrap();
         assert_answers(&x, &next).await;
-        reg.stop(&next.id, StopReason::Request).await;
+        stop(&reg, &next).await;
     });
 }
 
@@ -351,9 +219,7 @@ fn rt_inf_08_an_engine_that_cuts_its_stream_and_runs_on_is_lost() {
         let s = start(&x, &reg, model(&x, "early")).await.unwrap();
         assert_answers(&x, &s).await;
         assert_eq!(reg.list().len(), 1);
-        let got = ask(&x, &s, &chat("hi", true)).await;
-        assert_status(&got, "200");
-        assert!(got.contains("hello") && !got.contains("[DONE]"), "{got}");
+        assert_cut(&x, &s).await;
         until_ended(&x, &reg).await;
         let chats = ["llm.response", "llm.response model-lost"];
         assert_story(&x, &chats, &["malformed"], "model-lost");
@@ -361,27 +227,22 @@ fn rt_inf_08_an_engine_that_cuts_its_stream_and_runs_on_is_lost() {
     });
 }
 
-/// RT-INF-08, an engine that works for ever on what a tool's schema holds: the chat's total limit
-/// passes, the session ends `model-lost` with the engine's end `deadline`, and the next session
-/// is served a model. Control: in-test, first, a chat without that text is answered.
+/// RT-INF-08, an engine that works for ever on what a tool's schema holds (stand-in: what such a
+/// schema costs it): the chat's total limit passes, the session ends `model-lost` with the
+/// engine's end `deadline`, and the next session is served a model. Control: in-test, first, a
+/// chat without that schema is answered.
 #[test]
 fn rt_inf_08_an_engine_that_spins_is_lost_at_the_total_limit() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
         let mut m = model(&x, "spin");
-        m.limits.total = Duration::from_secs(3);
+        let total = Duration::from_secs(3);
+        m.limits.total = total;
         let s = start(&x, &reg, m).await.unwrap();
         assert_answers(&x, &s).await;
-        let mut spin = chat("hi", false);
-        spin["tools"] = json!([{"type": "function", "function": {
-            "name": "f",
-            "parameters": {"type": "object", "description": "spin-on-this"},
-        }}]);
-        let began = Instant::now();
-        let got = ask(&x, &s, &spin).await;
+        let got = ends_a_costly_chat(&x, &s, total).await;
         assert_status(&got, "502");
-        assert!(began.elapsed() < Duration::from_secs(10));
         until_ended(&x, &reg).await;
         let chats = ["llm.response", "llm.response model-lost"];
         assert_story(&x, &chats, &["deadline"], "model-lost");
@@ -396,21 +257,14 @@ fn rt_inf_08_an_engine_that_spins_is_lost_at_the_total_limit() {
 #[test]
 fn rt_inf_08_a_chat_the_engine_refuses_leaves_the_session_running() {
     rt().block_on(async {
-        for status in [400, 500] {
+        let past: fn(bool) -> Value = past_the_context;
+        for (status, body) in [(400, past), (500, unknown_schema)] {
             let x = Lx::new();
             let reg = registry(&x);
-            let s = start(&x, &reg, model(&x, &status.to_string()))
-                .await
-                .unwrap();
-            for stream in [false, true] {
-                let got = ask(&x, &s, &chat("hi", stream)).await;
-                assert_status(&got, "502");
-                assert!(!got.contains("stand-in"), "{got}");
-                let entry = x.events.args("llm.response").unwrap();
-                assert_eq!(entry["engine_status"], status, "{entry}");
-            }
-            let stopped = reg.stop(&s.id, StopReason::Request).await;
-            assert_eq!(stopped, Some(StopOutcome::Stopped));
+            let m = model(&x, &status.to_string());
+            let s = start(&x, &reg, m).await.unwrap();
+            refuses(&x, &s, body, status).await;
+            stop(&reg, &s).await;
             let refused = ["llm.response engine-error"; 2];
             assert_story(&x, &refused, &["stopped"], "request");
         }
@@ -420,8 +274,7 @@ fn rt_inf_08_a_chat_the_engine_refuses_leaves_the_session_running() {
 /// RT-INF-08, a harness that leaves in the middle of a reply, through the real relay in its own
 /// container: the relay can only pass the close on as a half-close, and the chat ends all the
 /// same. The stand-in serves one connection at a time and says nothing more, so no failed write
-/// tells of the close; it answers the next chat at once: it saw its connection end. Control:
-/// in-test, the bytes of the stream that the harness got before it left.
+/// tells of the close; it answers the next chat at once: it saw its connection end.
 #[test]
 fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
     rt().block_on(async {
@@ -431,34 +284,49 @@ fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
         // Far past the harness's leaving: were that not seen, the engine would be lost here.
         m.limits.gap = Duration::from_secs(20);
         let s = start(&x, &reg, m).await.unwrap();
-        let request = HarnessRequest {
-            paths: x.session_paths(&s.id),
-            manifest: Arc::new(x.f.load("")),
-            default_image: Some(test_image()),
-        };
-        let h = x.launcher.launch_harness(request).await.unwrap();
-        let name = h.name().to_owned();
-        let body = chat("hi", true).to_string();
-        // `wget` is killed after 5 s, in the middle of the stream.
-        let script = format!(
-            "until {}; do sleep 0.1; done; timeout 5 wget -q -O - --header \
-             'Content-Type: application/json' --post-data '{body}' \
-             http://127.0.0.1:8080/v1/chat/completions; echo; echo left",
-            listening(8080)
-        );
-        let (_, got) = tokio::task::spawn_blocking(move || exec_in(&name, &["sh", "-c", &script]))
-            .await
-            .unwrap();
-        assert!(got.contains("hello") && got.contains("left"), "{got}");
-        let began = Instant::now();
-        assert_answers(&x, &s).await;
-        // The close and that chat, long before the gap would have ended the first.
-        assert!(began.elapsed() < Duration::from_secs(10));
-        let first = x.events.all();
-        let first = first.iter().find(|(e, _)| e == "llm.response").unwrap();
-        assert_eq!(first.1["peer_gone"], true, "{first:?}");
+        is_freed_by_a_harness_that_leaves(&x, &s, Duration::from_secs(10)).await;
+        stop(&reg, &s).await;
+    });
+}
+
+/// RT-FS-10, a session with a model as the registry serves it: its harness finds exactly
+/// `agent.sock` and `llm.sock`, each the user's own at 0600, and has a chat answered through the
+/// relay's `127.0.0.1:8080`. Control: a session without a model has `agent.sock` alone
+/// (`rpc.rs`, `rt_fs_10_agent_sock_serves_the_harness_in_both_lifecycles`).
+#[test]
+fn rt_fs_10_a_session_with_a_model_serves_its_harness_two_sockets() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let m = model(&x, "valid");
+        let digest = m.model.entry().digest().as_hex().to_owned();
+        let s = start(&x, &reg, m).await.unwrap();
+        let h = harness(&x, &s).await;
+        sockets_are_exactly(h.name(), &["agent.sock", "llm.sock"]).await;
+        let models = "wget -q -O - http://127.0.0.1:8080/v1/models";
+        let (code, out) = within(h.name(), models).await;
+        assert_eq!(code, 0, "{out}");
+        let models: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(models["data"][0]["id"], json!(digest));
+        let (code, out) = within(h.name(), &wget_chat(&chat("hi", false))).await;
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains(r#""content":"hello""#), "{out}");
         x.launcher.stop_role(h).await.unwrap();
-        let stopped = reg.stop(&s.id, StopReason::Request).await;
-        assert_eq!(stopped, Some(StopOutcome::Stopped));
+        stop(&reg, &s).await;
+    });
+}
+
+/// What `tests/engine_rows.rs` asks of the bundled engine, asked of the stand-in, so that these
+/// two bodies are run by CI: a limit of one token ends a chat with `length`, and an instance's
+/// processes are counted at their peak.
+#[test]
+fn the_token_limit_and_the_process_count_are_read() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        stops_at_the_token_limit(&x, &s).await;
+        stays_below_its_process_limit(&x, &s).await;
+        stop(&reg, &s).await;
     });
 }
