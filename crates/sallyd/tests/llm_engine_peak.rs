@@ -38,8 +38,8 @@ const USED: &str = "-used";
 /// its first and a test's thread would get an arena of its own.
 const SETTINGS: [(&str, &str); 2] = [MMAP_THRESHOLD, ("MALLOC_ARENA_MAX", "1")];
 /// What a reply may add to the control's peak: less than the 4 × [`MAX_RESPONSE`] that ARCHITECTURE
-/// allows. With [`SETTINGS`] a large buffer that grows is moved by the kernel and never copied; a
-/// reply written into one that grows, in a used process without them, adds about 65 000 KiB.
+/// allows, so that a reply written into a buffer that grows, and is copied as it does, fails here.
+/// It does so without [`SETTINGS`] only: with them the kernel moves such a buffer.
 const BOUND: usize = 7 * MAX_RESPONSE / 2;
 /// What the meter must see of a reply near the cap, which was held at least once.
 const SEEN: usize = MAX_RESPONSE / 2;
@@ -292,22 +292,26 @@ fn peak_child_of_one_engine_reply() {
 #[test]
 fn rt_inf_08_a_whole_reply_is_read_in_bounded_memory() {
     let [bound, seen] = [BOUND, SEEN].map(|bytes| u64::try_from(bytes / 1024).unwrap());
-    let measure = |batch: &str| peak::measure_with(CHILD, batch, &SETTINGS);
-    let control = measure("short");
-    for shape in ["text", "array", "keys", "escaped"] {
-        // Both against the fresh control, so what an earlier buffer left behind counts too.
-        for batch in [shape.to_owned(), format!("{shape}{USED}")] {
-            let added = measure(&batch).saturating_sub(control);
-            println!("{batch}: added {added} KiB of {bound} KiB");
-            // In a fresh process only: a used one could hold the reply where the buffer was.
-            assert!(
-                batch != shape || added >= seen,
-                "{batch}: only {added} KiB were seen"
-            );
-            assert!(
-                added <= bound,
-                "{batch}: {added} KiB over the control's {control} KiB; the bound is {bound} KiB"
-            );
+    // As `sallyd` runs, and with the allocator's own defaults, where a buffer that grows shows.
+    for (how, settings) in [("sallyd's", &SETTINGS[..]), ("no", &[])] {
+        let measure = |batch: &str| peak::measure_with(CHILD, batch, settings);
+        let control = measure("short");
+        for shape in ["text", "array", "keys", "escaped"] {
+            // Both against the fresh control, so what an earlier buffer left behind counts too.
+            for batch in [shape.to_owned(), format!("{shape}{USED}")] {
+                let added = measure(&batch).saturating_sub(control);
+                println!("{batch}, {how} settings: added {added} KiB of {bound} KiB");
+                // In a fresh process only: a used one could hold the reply where the buffer was.
+                assert!(
+                    batch != shape || added >= seen,
+                    "{batch}, {how} settings: only {added} KiB were seen"
+                );
+                assert!(
+                    added <= bound,
+                    "{batch}, {how} settings: {added} KiB over the control's {control} KiB; the \
+                     bound is {bound} KiB"
+                );
+            }
         }
     }
 }
