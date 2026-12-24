@@ -77,6 +77,11 @@ pub fn peak_kib() -> u64 {
     status_kib("VmHWM:")
 }
 
+/// The resident memory of this process now, in KiB (`VmRSS`).
+pub fn resident_kib() -> u64 {
+    status_kib("VmRSS:")
+}
+
 /// The peak address space of this process so far, in KiB (`VmPeak`).
 pub fn peak_address_kib() -> u64 {
     status_kib("VmPeak:")

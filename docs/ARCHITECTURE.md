@@ -1117,7 +1117,26 @@ the request has its entry, so anything it answers by itself is dropped and recor
 `http-error`.
 
 **The body** (≤ 4 MiB; a larger `Content-Length` is `413` before a byte is read; within 30 s,
-else `408`). Strict nested allowlist, duplicate keys refused:
+else `408`). Bounds first, on the raw bytes: the size, a depth of 64, at most 40 960 nodes
+(commas, `[` and `{` outside strings; about one per value) and at most 8 192 objects (`{`
+outside strings; an object costs far more than its node), else `400 too-many` before any tree
+is built. What the check adds then stays within 5 × 4 MiB, also when the body is refused after
+the parse: the tree, opaque `parameters` included, and the parser's own copy of a long string that
+has an escape. A refused key is moved out of the tree, not copied, and gets its path in front once
+the tree is gone. The shapes measured (`crates/sallyd/tests/llm_body_peak.rs`)
+are one-key objects beside numbers, objects of about a thousand short keys, and objects of twelve
+keys, the last two with such a string of about 3.7 MiB, also as a refused key: at most about
+18.4 MiB, in a fresh process and in one whose only earlier body was of 4 MiB and refused before the
+parse. After other bodies the next check can add more than 5 × 4 MiB: one shorter body that is no
+JSON can be enough, three whose trees were built are, and after many it is up to about 26 MiB. glibc
+then keeps large strings in its heap, among what earlier checks left. That levels off, and is one
+amount for the daemon (#473). A chat of 1 024
+messages and 128 tools with ordinary schemas uses well under both counts. Such a chat has under five
+nodes to an object (a plain message three, a schema about three), so the object count is met first:
+by parallel tool calls on most messages, or by tool schemas of small objects near the 256 KiB that
+one chat's schemas may have together. One schema alone reaches neither count, since it may hold
+4 096 values; ten with long lists of short values can meet the node count first (#449). Strict
+nested allowlist, duplicate keys refused:
 
 - Top level: `model` (ignored and dropped: the backend never sees it), `messages`, `tools`,
   `tool_choice`, `parallel_tool_calls`, `temperature`, `top_p`, `max_tokens` /
@@ -1126,24 +1145,79 @@ else `408`). Strict nested allowlist, duplicate keys refused:
 - Message content: text parts only (an image, audio or file part is `400 non-text-part`).
   `tool_calls` only on assistant messages, `tool_call_id` only on tool messages; tool and
   function names match `[A-Za-z0-9_-]{1,64}`. `parameters` and `json_schema` are opaque JSON
-  (#55).
+  objects (#55), each at most 64 KiB, 16 levels (its own object is the first) and 4 096 values,
+  and together at most 256 KiB in one chat; sizes are those of the broker's own serialisation.
+  Past a bound: `400 body-too-large`, `too-deep` or `too-many`, naming the member. The numbers
+  are settings of the server (`SchemaLimits`), with these defaults.
 - The token limit: more than `model.context` is `400 token-limit`, `0` is `400 bad-value`;
   absent, the backend is given `model.context` as the bound (always explicit). The M3 fit
   estimator clamps further.
+- An engine's request (`llm::request`) is written from these members by name. Three are accepted
+  and not sent: `model`; `n`, which can only be 1; and `max_completion_tokens`, whose value goes
+  as `max_tokens`.
 
 Refusals are answered `{"error": {"message", "type", "param", "code"}}` (OpenAI's shape) after
 their `llm.deny` entry. **Bounds per session:** 4 connections; 5 requests read per second with a
 burst of 10 (backpressure, as on `agent.sock`); a streamed reply is cut at 16 MiB (no
-`[DONE]`; `llm.response` says `cut: true`); a write stalled for 10 s fails the connection.
-A client that shuts its write side after its request is still answered (hyper's `half_close`
-on; the shim passes half-close on). The cost: a peer that disconnects during a whole
-(non-streamed) completion is noticed only at the first write, so the backend runs on with
-nobody listening, bounded by the connection cap and the rate; the M3 backend must stop such a
-completion (#60). The backend is a constructor argument:
+`[DONE]`; `llm.response` says `cut: true`), and a whole reply over 16 MiB is not sent (`502
+backend-error`; `llm.response` says `reason: over-cap`, its serialization stopped at the cap);
+`[DONE]` is sent only when the backend said that its stream is whole, so one that fails or
+panics midway is cut too; a backend that gives no answer is `502 backend-error`, or `503 busy`
+when the chat waited too long for its place, and the reason itself is in `llm.response` alone;
+a write stalled for 10 s fails the connection.
+On the chat route the end of the client's stream after its request means that the client is gone:
+through the shim, which passes a close on as a half-close, the two look the same. The chat is
+cancelled at once (the backend's work is dropped, a chat that waits for its place leaves the wait)
+and `llm.response` says `peer_gone`. A client that shuts its write side and then waits for a chat
+gets no reply; `GET /v1/models` is still answered to one, and a body cut short is still `400
+body-error`. A client that sends more bytes after its request and then closes may be noticed only
+at the first failed write or a time limit. The backend is a constructor argument:
 until M3 none is served in production (#53). The scripted model is `sallyd::llm::scripted`:
 one strict parser and a `Backend` over it, used by the llm server's tests
 and, as its turn source, by driven sessions (§4.1); only the explicit `model` param of
 `sessions.create` enables it, and it answers a driver, never a harness.
+
+**The engine** (`llm::engine`, a backend without a production caller yet). No byte of either side
+reaches the other unparsed. To the engine goes one request per connection, with a fixed path and
+head (`Host: localhost`, `Connection: close`, and the JSON body's type and length), its body
+written from the checked chat's named members; `max_tokens` is always there. One chat at a time
+is with the engine; the others wait in the broker, at most 1 800 s, then `503 busy`. A chat that
+nobody waits for any more closes its connection at once. What comes back is hostile input:
+
+- Bounds, on raw bytes as they are read: a head of 16 KiB and 64 lines, a reply of 16 MiB, head
+  and chunk framing included. A very long honest stream can reach that, since every chunk carries
+  framing. An event's data is at most 1 MiB; an event, and a whole reply, is held to 64 levels,
+  65 536 nodes and 8 192 objects before it is parsed. A 200 must mark its body's end: one
+  `Content-Length`, or `chunked` alone. A stream is `data` events and comments, nothing else.
+- One whole reply costs the broker at most 4 × 16 MiB of memory while it is read, checked and
+  written out (measured at most about 48 MiB, for a text that fills the cap, in a fresh process and
+  in one that has held a buffer of that size before: `crates/sallyd/tests/llm_engine_peak.rs`). It
+  is written into one buffer with room for the cap; no buffer is sized by the engine's
+  `Content-Length`. One reply is read at a time, but finished ones can wait for slow clients: up
+  to three more of 16 MiB for each session. A reply that fills the cap holds the daemon's one
+  thread for about 50 ms while it is checked, written out and hashed (measured, release build).
+- Only named members are read and written on; `object` and `model` are the broker's own. The
+  harness gets its 200 only with the first checked chunk of a stream, and `[DONE]` only after the
+  engine's own, which must follow a finish reason. That is `stop`, `length` or `tool_calls`; any
+  other makes the answer malformed.
+- Times: 5 s to connect (a queue that is full is tried again every 250 ms), 300 s from there to a
+  stream's first event, 120 s between two events while the engine is waited for (a comment is
+  none), 1 800 s for a whole chat once it has the engine.
+- A chat fails alone when the engine answers another status (only its head is read, also when the
+  engine closed before it had the whole request), sends an event that is an `error` object and
+  nothing else, or makes a tool call whose id, name or number the request check would refuse from
+  a client that sends it back; more than 128 tool-call deltas in one event count as such. So does
+  a reply within the bounds as the engine sent it, but over 16 MiB as the broker writes it.
+- Anything else loses the engine: a malformed answer, a bound or a time limit passed, a connection
+  that ends early, no connection. It is told once, the chats that wait fail at once, and nothing
+  connects again.
+- Before the first chat the engine is asked `GET /health` until it answers 200, for at most
+  300 s, 5 s an attempt and 250 ms between two. A refused connect, another status and an attempt
+  without an answer are tried again; malformed bytes, an early end and the instance's own end are
+  not.
+
+These numbers are settings of the backend (`Limits`) with these defaults; no session and no
+manifest names one.
 
 ## 5. Data flows
 
@@ -1951,14 +2025,19 @@ sallyport/
     the connection closes unanswered). Reasons: 400 `malformed`, `http-version`,
     `transfer-encoding`, `content-length`, `unexpected-body`, `unknown-field`, `bad-value`,
     `missing-field`, `too-many`, `too-deep`, `non-text-part`, `n-must-be-1`, `token-limit`,
-    `body-error`; 404 `not-found`; 408 `body-timeout`; 411 `length-required`; 413
-    `body-too-large`; 431 `head-too-large`; no reply: `head-timeout`, `incomplete-head`,
+    `body-too-large` (a schema, named by `field`), `body-error`; 404 `not-found`; 408
+    `body-timeout`; 411 `length-required`; 413 `body-too-large`; 431 `head-too-large`; no reply: `head-timeout`, `incomplete-head`,
     `http-error`, `head-mismatch`, `audit-failed` (an earlier entry of the request could not be
     written), `peer-uid` (`{reason, uid}`).
   - `llm.response` (detail): `{status, bytes, sha256}` before a whole reply; `{status, stream:
     true, events, bytes, sha256, cut, peer_gone}` after a stream ends (a peer that is gone ends
-    it at once); `{status: 502, reason:
-    "backend-error"}` before a backend failure is answered.
+    it at once), with `reason` when it was cut; `{status: null, peer_gone: true}` when the peer
+    was gone before anything was sent; `{status, reason}` before a backend failure is
+    answered: 503 `model-busy-wait`, or 502 with `engine-error` (and its `engine_status`),
+    `bad-tool-call`, `model-lost`, `request-not-written` (a chat passed the check and could not be
+    written for the engine) or `backend-error`. `status` is that of the reply prepared, which a
+    peer that leaves at that moment may not get. A chat under way when the server stops, whole
+    or streamed with no event yet, has no `llm.response`; its `session.stop` follows.
 - **Approval rendering** (`approvals::render`; Task 10): the broker builds
   the text from the action itself. Printable ASCII is shown as is except `\` (`\\`); every other
   ASCII byte is `\xNN` and every other character `\u{…}`, so controls, ESC/CSI/OSC, bidi and

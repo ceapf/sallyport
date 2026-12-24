@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use sally_core::manifest::AuditLevel;
 use sallyd::egress::net::bind;
+use sallyd::llm::schema::SchemaLimits;
 use sallyd::llm::server::{Llm, Settings};
 use sallyd::rpc::agent::{Agent, ToolHandler};
 use sallyd::rpc::listen::Handle;
@@ -121,6 +122,7 @@ fn serve_llm(
     let settings = Settings {
         model: "local-model".into(),
         context: 4096,
+        schemas: SchemaLimits::default(),
     };
     let llm = Arc::new(Llm::new(Arc::clone(&model), record, settings)).listen(
         bind(&sockets.join("llm.sock")).unwrap(),

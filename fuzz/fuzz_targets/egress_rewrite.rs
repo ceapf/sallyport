@@ -17,6 +17,8 @@ use libfuzzer_sys::fuzz_target;
 use sallyd::egress::authority::{self, Authority};
 use sallyd::egress::rewrite;
 
+mod oracle;
+
 const GRANT: &str = "authorization";
 
 fn headers(parsed: &[httparse::Header<'_>]) -> Option<HeaderMap> {
@@ -130,9 +132,12 @@ fuzz_target!(|data: &[u8]| {
     };
     check_request(data, &connect);
     check_response(data);
-    // The Host check on its own: never panics; an accepted value names the authority.
+    // The Host check on its own: never panics; an accepted value names the authority (the same
+    // host after normalization, and the port rule), never a longer name.
     if authority::host_header(data, &connect).is_ok() {
-        let text = String::from_utf8_lossy(data).to_ascii_lowercase();
-        assert!(text.starts_with(&connect.host), "accepted Host names another host");
+        assert!(
+            oracle::names_authority(data, &connect.host, connect.port),
+            "accepted Host names another authority"
+        );
     }
 });

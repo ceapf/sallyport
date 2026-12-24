@@ -1,0 +1,180 @@
+//! A stand-in for the inference engine in container tests: it takes the engine's fixed command
+//! line, listens on the socket that names, and answers one connection at a time, as an engine
+//! with one slot does. How it behaves is one word in the file [`MODE`] of the test's image,
+//! never the environment or the command line, which are the engine's own.
+//!
+//! An example, so that it is built like the shim (static, std only) and is no product binary:
+//! `make shim` does not build it and no shipped image holds it.
+#![forbid(unsafe_code)]
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
+
+/// The file that holds the mode.
+const MODE: &str = "/etc/stand-in-engine";
+/// Answers with 503 before the first 200, in mode `loading`.
+const LOADING: usize = 4;
+/// A stream's pause between two events.
+const PAUSE: Duration = Duration::from_millis(100);
+/// Events before a stream's end, or before what the mode does in its middle.
+const EVENTS: usize = 3;
+/// What the `grow` mode writes at a time.
+const BLOCK: usize = 1024 * 1024;
+/// In a request, it makes the `spin` mode work for ever.
+const MARKER: &str = "spin-on-this";
+
+const DONE: &str = "data: [DONE]\n\n";
+
+/// What it does with a chat.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Answers, whole or as a stream.
+    Valid,
+    /// As `Valid`, once it has answered 503 [`LOADING`] times.
+    Loading,
+    /// Never answers anything but 503.
+    Never,
+    /// Exits in the middle of a stream.
+    Exit,
+    /// Takes memory without end in the middle of a stream.
+    Grow,
+    /// Works for ever on a request that holds [`MARKER`]; answers others.
+    Spin,
+    /// Streams for ever, until its client leaves.
+    Endless,
+    /// Answers a chat with this status.
+    Status(u16),
+}
+
+fn mode(word: &str) -> io::Result<Mode> {
+    Ok(match word {
+        "valid" => Mode::Valid,
+        "loading" => Mode::Loading,
+        "never" => Mode::Never,
+        "exit" => Mode::Exit,
+        "grow" => Mode::Grow,
+        "spin" => Mode::Spin,
+        "endless" => Mode::Endless,
+        "400" => Mode::Status(400),
+        "500" => Mode::Status(500),
+        other => return Err(io::Error::other(format!("no such mode: {other:?}"))),
+    })
+}
+
+fn main() -> io::Result<()> {
+    let mode = mode(std::fs::read_to_string(MODE)?.trim())?;
+    let socket = std::env::args().skip_while(|a| a != "--host").nth(1);
+    let socket = socket.ok_or_else(|| io::Error::other("no --host"))?;
+    let listener = UnixListener::bind(socket)?;
+    let mut refusals = match mode {
+        Mode::Loading => LOADING,
+        Mode::Never => usize::MAX,
+        _ => 0,
+    };
+    for conn in listener.incoming() {
+        let mut conn = conn?;
+        let served = if refusals > 0 {
+            refusals = refusals.saturating_sub(1);
+            request(&mut conn).and_then(|_| status(&mut conn, 503))
+        } else {
+            serve(&mut conn, mode)
+        };
+        // A client that leaves is no reason to end.
+        if let Err(e) = served {
+            eprintln!("stand-in engine: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// One request: its head and its body.
+fn request(conn: &mut UnixStream) -> io::Result<(String, String)> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        conn.read_exact(&mut byte)?;
+        head.extend_from_slice(&byte);
+    }
+    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|n| n.trim().parse().ok());
+    let mut body = Vec::new();
+    conn.take(length.unwrap_or(0)).read_to_end(&mut body)?;
+    Ok((head, String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
+    let (head, body) = request(conn)?;
+    if head.starts_with("get /health ") {
+        return whole(conn, r#"{"status":"ok"}"#);
+    }
+    if !head.starts_with("post /v1/chat/completions ") {
+        return status(conn, 404);
+    }
+    if let Mode::Status(n) = mode {
+        return status(conn, n);
+    }
+    if mode == Mode::Spin && body.contains(MARKER) {
+        loop {
+            std::hint::spin_loop();
+        }
+    }
+    if !body.contains(r#""stream":true"#) {
+        let choice = r#"{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}"#;
+        return whole(conn, &format!(r#"{{"choices":[{choice}]}}"#));
+    }
+    conn.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+    let mut sent = 0;
+    while sent < EVENTS || mode == Mode::Endless {
+        event(conn, r#"{"content":"hello"}"#, "null")?;
+        std::thread::sleep(PAUSE);
+        sent = sent.saturating_add(1);
+    }
+    match mode {
+        Mode::Exit => std::process::exit(3),
+        Mode::Grow => grow(),
+        _ => {}
+    }
+    event(conn, "{}", r#""stop""#)?;
+    piece(conn, DONE)?;
+    conn.write_all(b"0\r\n\r\n")
+}
+
+/// Takes memory, and uses it, until the kernel ends this process.
+fn grow() {
+    let mut held = Vec::new();
+    loop {
+        held.push(std::hint::black_box(vec![1u8; BLOCK]));
+    }
+}
+
+fn event(conn: &mut UnixStream, delta: &str, finish: &str) -> io::Result<()> {
+    let choice = format!(r#"{{"index":0,"delta":{delta},"finish_reason":{finish}}}"#);
+    piece(conn, &format!("data: {{\"choices\":[{choice}]}}\n\n"))
+}
+
+/// One chunk of a chunked body.
+fn piece(conn: &mut UnixStream, text: &str) -> io::Result<()> {
+    write!(conn, "{:x}\r\n{text}\r\n", text.len())
+}
+
+fn whole(conn: &mut UnixStream, body: &str) -> io::Result<()> {
+    let length = body.len();
+    write!(
+        conn,
+        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}"
+    )
+}
+
+/// A status other than 200, with a body of its own.
+fn status(conn: &mut UnixStream, n: u16) -> io::Result<()> {
+    let body = r#"{"error":{"message":"from the stand-in engine"}}"#;
+    let length = body.len();
+    write!(
+        conn,
+        "HTTP/1.1 {n} Refused\r\nContent-Length: {length}\r\n\r\n{body}"
+    )
+}
