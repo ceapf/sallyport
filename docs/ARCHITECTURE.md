@@ -339,7 +339,7 @@ masked and read-only `/proc` and `/sys` paths, not the profile.
 ### 3.5 Launch (normative, Task 6b)
 `sallyd::sandbox::Launcher::launch_workspace`, in this order. The launch runs in its own task:
 a caller that goes away cannot interrupt it, and a launch whose caller has gone before the result
-is sent is stopped again; a result sent but never received is not (open, fix planned, #292). Any
+is sent is stopped again; so is one whose result is sent but never received (RT-AG-08b). Any
 failure audits `sandbox.refuse` (or `sandbox.mount_mismatch`) with a reason and the cleanup
 outcome. It removes the container by its name `sp-ws-<id>`, even when `create` printed no id,
 and removes only the directories this launch created: an id whose directories exist is refused

@@ -60,7 +60,7 @@ impl Launcher {
     /// harness still launching or stopping when its session is released can be swept: it is
     /// going either way, and whoever removes it, both confirm it gone. A container that a stop
     /// removes between the listing and the ownership check is no longer listed by the second
-    /// look, so it is neither audited nor removed (S7). Audits each removal before it.
+    /// look, so it is neither audited nor removed. Audits each removal before it.
     ///
     /// # Errors
     /// [`LaunchError`] if podman cannot list them, a listing line is malformed, or a removal's
