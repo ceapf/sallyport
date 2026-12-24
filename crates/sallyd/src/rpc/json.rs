@@ -4,9 +4,9 @@
 //!
 //! [`read_within`] is the way in that takes [`Bounds`]: the size, the depth and the counts are
 //! checked on the raw bytes, so nothing is built of an input past any of them. The harness's chat
-//! body goes through it, and an engine's reply (`llm/engine_reply.rs`). [`parse`] is for callers that bound
-//! their input themselves; a frame of `agent.sock` is one, its size and depth bounded and its
-//! values not counted (TODO(#464)).
+//! body goes through it, and an engine's reply (`llm/engine_reply.rs`). [`parse`] is for callers
+//! that bound their input themselves; a frame of `agent.sock` is one, its size and depth bounded
+//! and its values not counted (TODO(#464)).
 
 use std::collections::HashSet;
 use std::fmt;

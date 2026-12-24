@@ -4,8 +4,8 @@
 //!
 //! Only `data` lines are taken; an event's lines are joined by a line feed, as the format says.
 //! Comment lines are skipped without being kept. Any other field is refused: the engine has no
-//! use for one. An event's data is at most [`MAX_EVENT`] bytes, and no more than one such event
-//! is ever held.
+//! use for one. An event's data is at most [`MAX_EVENT`] bytes, and so is what a line adds to it:
+//! no more than the two together are ever held.
 #![deny(clippy::indexing_slicing)]
 
 use super::engine_reply::{Fault, MAX_EVENT};

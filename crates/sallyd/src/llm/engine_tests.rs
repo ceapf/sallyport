@@ -12,6 +12,9 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::llm::body;
+use crate::llm::engine_testkit::{
+    DONE, STREAMED, event, piece, request, says, sized, stops, whole,
+};
 use crate::llm::schema::SchemaLimits;
 
 /// Refuses as told, then connects; the engine's ends go to the test.
@@ -83,18 +86,8 @@ impl Rig {
     /// The next connection, once its whole request is in, and that request.
     async fn asked(&mut self) -> (DuplexStream, String) {
         let mut conn = self.conns.recv().await.unwrap();
-        let mut got = String::new();
-        loop {
-            got.push(char::from(conn.read_u8().await.unwrap()));
-            if let Some((head, body)) = got.split_once("\r\n\r\n") {
-                let length = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length: "));
-                if body.len() == length.map_or(0, |n| n.parse().unwrap()) {
-                    return (conn, got);
-                }
-            }
-        }
+        let got = request(&mut conn).await;
+        (conn, got)
     }
 
     /// Asks, and answers with `reply`; the engine's end stays open.
@@ -107,7 +100,7 @@ impl Rig {
 
     /// The control: an honest chat completes on the same path, and nothing was lost.
     async fn serves(&mut self) {
-        let (answer, _conn) = self.exchange(false, &whole()).await;
+        let (answer, _conn) = self.exchange(false, &whole("ok")).await;
         assert_eq!(text(answer), "ok");
         assert!(self.lost.try_recv().is_err(), "a loss was told");
     }
@@ -140,40 +133,6 @@ fn events_of(answer: Answer) -> mpsc::Receiver<StreamItem> {
         Reply::Stream(rx) => rx,
         Reply::Whole(v) => panic!("{v}"),
     }
-}
-
-fn sized(body: &str) -> String {
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-}
-
-/// An honest whole reply.
-fn whole() -> String {
-    let message = json!({"role": "assistant", "content": "ok"});
-    let choice = json!({"index": 0, "message": message, "finish_reason": "stop"});
-    sized(&json!({"choices": [choice]}).to_string())
-}
-
-const STREAMED: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-const DONE: &str = "e\r\ndata: [DONE]\n\n\r\n";
-
-fn piece(s: &str) -> String {
-    format!("{:x}\r\n{s}\r\n", s.len())
-}
-
-fn event(delta: &Value, finish: &Value) -> String {
-    let v = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
-    piece(&format!("data: {v}\n\n"))
-}
-
-fn says(s: &str) -> String {
-    event(&json!({"content": s}), &Value::Null)
-}
-
-fn stops() -> String {
-    event(&json!({}), &json!("stop"))
 }
 
 /// The content of the next chunk.
@@ -331,7 +290,7 @@ async fn a_stream_lost_in_the_middle_is_cut() {
 
 #[tokio::test(start_paused = true)]
 async fn a_connection_that_ends_early_loses_the_engine() {
-    let half = whole();
+    let half = whole("ok");
     let half = &half[..half.len() - 1];
     for (stream, reply) in [(false, half), (true, STREAMED), (true, "")] {
         let mut r = rig();
@@ -356,7 +315,7 @@ async fn a_connection_that_ends_early_loses_the_engine() {
 async fn a_replys_raw_bytes_are_bounded() {
     let streamed = [STREAMED, &says("a"), &stops(), DONE].concat();
     // A stream is whole at its mark: the line end that closes the mark's chunk is not needed.
-    for (stream, reply, unneeded) in [(false, whole(), 0), (true, streamed, 2)] {
+    for (stream, reply, unneeded) in [(false, whole("ok"), 0), (true, streamed, 2)] {
         for (short, kept) in [(0, true), (1, false)] {
             let limits = Limits {
                 reply: reply.len() - unneeded - short,
@@ -539,6 +498,20 @@ async fn the_brokers_own_fault_fails_that_chat_alone() {
     r.serves().await;
 }
 
+/// The check and the request's writer disagree: that chat fails, under a reason of its own, and
+/// the engine is not asked.
+#[tokio::test(start_paused = true)]
+async fn a_chat_that_cannot_be_written_fails_alone() {
+    let mut r = rig();
+    let mut unknown = chat(false);
+    unknown.body.insert("logit_bias".into(), json!({}));
+    let answer = r.engine.complete(unknown).await;
+    let wanted = BackendError::Failed("request-not-written");
+    assert_eq!(answer.err(), Some(wanted));
+    assert_eq!(r.dials.load(Ordering::SeqCst), 0);
+    r.serves().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_chat_at_a_time_is_with_the_engine() {
     let mut r = rig();
@@ -557,7 +530,7 @@ async fn one_chat_at_a_time_is_with_the_engine() {
         .unwrap();
     let (mut next, _) = r.asked().await;
     assert!(is_closed(&mut conn).await);
-    next.write_all(whole().as_bytes()).await.unwrap();
+    next.write_all(whole("ok").as_bytes()).await.unwrap();
     assert_eq!(text(second.await.unwrap()), "ok");
     assert_eq!([said(&mut rx).await, said(&mut rx).await], ["a", ""]);
     assert_eq!(rx.recv().await, Some(StreamItem::End));

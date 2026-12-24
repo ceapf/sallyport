@@ -148,8 +148,9 @@ async fn half_closed(half_close: bool) -> (String, bool) {
 }
 
 /// With `half_close` off (hyper's default), the read EOF drops the service future mid-way: a
-/// half-closed peer gets nothing and the service never finishes. With it on (what `llm.sock`
-/// sets), the service runs to its end and the peer gets the reply.
+/// half-closed peer gets nothing and the service never finishes: what `llm.sock` wants for a
+/// chat. With it on, as `llm.sock` sets it for the list of models only, the service runs to its
+/// end and the peer gets the reply.
 #[tokio::test(start_paused = true)]
 async fn half_close_decides_whether_a_half_closed_peer_is_served() {
     let (reply, finished) = half_closed(false).await;

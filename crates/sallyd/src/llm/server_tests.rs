@@ -1154,7 +1154,8 @@ async fn a_backends_failure_is_named_in_the_log_alone() {
     }
 }
 
-/// A peer that goes away while the backend is idle ends the stream at once: the pump does not wait for the backend's next event, and records the peer as gone.
+/// A peer that goes away while the backend is idle ends the stream at once: the pump does not
+/// wait for the backend's next event, and records the peer as gone.
 #[tokio::test]
 async fn a_stream_ends_when_its_peer_is_gone() {
     let (sink, rec) = recorder("sess-a");
