@@ -5,13 +5,15 @@
 //! Invariants: never panics; what is written holds only the members named for the harness, with
 //! the broker's own `object` and `model`; a whole reply's message is one the request check takes
 //! back; a stream begins at most 128 tool calls, each delta placed in one of them, and gives no
-//! choice after its finish reason.
+//! choice after its finish reason. As a raw event stream the bytes give the same events however
+//! they are cut, none past its bound.
 #![no_main]
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
 use sallyd::llm::body::{self, MAX_BODY, MAX_TOOLS};
-use sallyd::llm::engine_reply::{Chunks, Event, whole};
+use sallyd::llm::engine_events::{Frame, Lines};
+use sallyd::llm::engine_reply::{Chunks, Event, MAX_EVENT, whole};
 use sallyd::llm::schema::SchemaLimits;
 use serde_json::{Value, json};
 
@@ -39,7 +41,31 @@ fn choices<'a>(v: &'a Value, object: &str, inner: &str) -> &'a [Value] {
     choices
 }
 
+/// The events read from `data` in pieces of `piece` bytes, up to the first refusal, and whether
+/// there was one.
+fn frames(data: &[u8], piece: usize) -> (Vec<Frame>, bool) {
+    let mut lines = Lines::default();
+    let mut out = Vec::new();
+    for mut rest in data.chunks(piece) {
+        while !rest.is_empty() {
+            let Ok((taken, frame)) = lines.read(rest) else {
+                return (out, true);
+            };
+            assert!(taken > 0, "no progress");
+            assert!(frame.is_some() || taken == rest.len(), "bytes left unread");
+            out.extend(frame);
+            rest = &rest[taken..];
+        }
+    }
+    (out, false)
+}
+
 fuzz_target!(|data: &[u8]| {
+    let whole_read = frames(data, data.len().max(1));
+    for f in &whole_read.0 {
+        assert!(!matches!(f, Frame::Data(d) if d.len() > MAX_EVENT), "an event past its bound");
+    }
+    assert_eq!(frames(data, 1), whole_read, "the events depend on how the bytes were cut");
     if let Ok(v) = whole(data, MODEL) {
         let [choice] = choices(&v, "chat.completion", "message") else {
             panic!("a whole reply has one choice");
