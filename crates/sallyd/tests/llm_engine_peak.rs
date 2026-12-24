@@ -33,8 +33,11 @@ const TEST: &str = "rt_inf_08_a_whole_reply_is_read_in_bounded_memory";
 /// bytes before, as a daemon that has read a whole reply has: the allocator then places large
 /// buffers differently.
 const USED: &str = "-used";
-/// What a reply may add to the control's peak.
-const BOUND: usize = 4 * MAX_RESPONSE;
+/// What a reply may add to the control's peak: less than the 4 × [`MAX_RESPONSE`] that ARCHITECTURE
+/// allows, so that a reply written into a buffer that grows, and is copied as it does, fails here.
+const BOUND: usize = 7 * MAX_RESPONSE / 2;
+/// What the meter must see of a reply near the cap, which was held at least once.
+const SEEN: usize = MAX_RESPONSE / 2;
 
 /// Takes every entry and keeps none.
 struct NoLog;
@@ -283,15 +286,18 @@ fn peak_child_of_one_engine_reply() {
 
 #[test]
 fn rt_inf_08_a_whole_reply_is_read_in_bounded_memory() {
-    let bound = u64::try_from(BOUND / 1024).unwrap();
+    let [bound, seen] = [BOUND, SEEN].map(|bytes| u64::try_from(bytes / 1024).unwrap());
     let control = peak::measure(CHILD, "short");
     for shape in ["text", "array", "keys", "escaped"] {
-        // Both against the fresh control, so an earlier buffer can only add to the figure.
+        // Both against the fresh control, so what an earlier buffer left behind counts too.
         for batch in [shape.to_owned(), format!("{shape}{USED}")] {
             let added = peak::measure(CHILD, &batch).saturating_sub(control);
             println!("{batch}: added {added} KiB of {bound} KiB");
-            // A reply near the cap was held at least once: the meter sees it.
-            assert!(added >= bound / 8, "{batch}: only {added} KiB were seen");
+            // In a fresh process only: a used one could hold the reply where the buffer was.
+            assert!(
+                batch != shape || added >= seen,
+                "{batch}: only {added} KiB were seen"
+            );
             assert!(
                 added <= bound,
                 "{batch}: {added} KiB over the control's {control} KiB; the bound is {bound} KiB"
