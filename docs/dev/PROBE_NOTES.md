@@ -528,12 +528,22 @@ storage read first, state re-checked before and after each call), unless it says
   `hyper_never_reads_an_accepted_head_differently`)
 - With `half_close` off (the default), hyper calls the service for a complete request whose
   peer has already shut its write side, then drops the service future at the read EOF (a
-  service that waits never finishes) and the reply: the peer gets nothing. The shim passes a
-  client's half-close on, so `llm.sock` sets `half_close(true)`: then the
-  service runs to its end and the peer gets the reply, but a read EOF no longer cancels the
-  service, so a peer that is gone is noticed only at the first write (#60). (Task 7,
+  service that waits never finishes) and the reply: the peer gets nothing. With
+  `half_close(true)` the service runs to its end and the peer gets the reply, but a read EOF no
+  longer cancels the service, so a peer that is gone is noticed only at the first write. The
+  shim passes a client's close on as a half-close, so `llm.sock` leaves it off for chats, where
+  the EOF is the only sign that the client is gone, and on for `GET /v1/models`. (Task 7,
   `hyper_never_answers_a_half_closed_peer`,
   `half_close_decides_whether_a_half_closed_peer_is_served`)
+- With `half_close` off, a request whose EOF is already there is read whole and dropped in one
+  poll: the service is called, but the future it returns is dropped before its first poll. What
+  must happen for every request belongs in the call, not in the future. A body cut short is
+  another case: its reader gets an error, and the reply to that is still written. (hyper 1.12,
+  `a_chat_half_closed_from_the_start_is_recorded_and_not_answered`,
+  `a_half_closed_client_with_a_short_body_is_refused`)
+- hyper's HTTP/1 client refuses bytes that arrive before its request was sent; the error of the
+  request then carries the reason as its source. `max_header_size` bounds a response head
+  exactly, also one that never ends. (hyper 1.12, `llm/engine_wire_tests.rs`)
 - hyper writes the interim `100 Continue` for `Expect: 100-continue` when the service first
   polls the body. On `llm.sock` that is before the request's entry, so the gate drops it: a
   client that waits for the 100 sends its body after its own timeout (curl: 1 s) instead.

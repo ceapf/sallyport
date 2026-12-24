@@ -543,25 +543,131 @@ async fn exchange_closed(llm: &Arc<Llm<Arc<Fake>>>, raw: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A client that sends its whole request and then shuts its write side
-/// (the shim passes that on) gets the full reply, with its entries in order, on both routes.
+/// A client that sends its whole request and then shuts its write side (the shim passes that on)
+/// is still told the model, which takes no waiting.
 #[tokio::test]
 async fn a_half_closed_client_is_answered() {
-    let (llm, fake, sink) = setup();
+    let (llm, _, sink) = setup();
     let r = exchange_closed(&llm, b"GET /v1/models HTTP/1.1\r\n\r\n").await;
     assert_eq!(status(&r), 200, "{r}");
     assert_eq!(body(&r)["data"][0]["id"], json!("local-model"));
     assert_eq!(sink.events(), ["llm.request"]);
+}
+
+/// A backend that never finishes: a whole chat waits for ever, a stream gives one event. Its
+/// first message says that it was asked, and its channel closes once its work was dropped.
+struct Waits(mpsc::UnboundedSender<()>);
+
+impl Backend for Waits {
+    async fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
+        let working = self.0.clone();
+        working.send(()).unwrap();
+        if !chat.stream {
+            std::future::pending::<()>().await;
+        }
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let _ = tx.send(StreamItem::Event(json!({"n": 1}))).await;
+            tx.closed().await;
+            drop(working);
+        });
+        Ok(Reply::Stream(rx))
+    }
+}
+
+/// How a client leaves.
+#[derive(Debug, Clone, Copy)]
+enum Leaves {
+    /// It shuts its write side: all that the shim can pass on of a close.
+    HalfClosed,
+    Closed,
+}
+
+/// A client that leaves in the middle of a chat: the connection's `llm.response`.
+async fn left(stream: bool, how: Leaves) -> Value {
+    let (sink, rec) = recorder("sess-a");
+    let settings = Settings {
+        model: "local-model".into(),
+        context: CONTEXT,
+        schemas: SchemaLimits::default(),
+    };
+    let (tx, mut working) = mpsc::unbounded_channel();
+    let llm = Arc::new(Llm::new(Waits(tx), rec, settings));
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    let task = tokio::spawn(Arc::clone(&llm).serve_stream(server));
+    let raw = post(&chat(json!({"stream": stream})));
+    client.write_all(&raw).await.unwrap();
+    working.recv().await.unwrap();
+    if stream {
+        let mut got = Vec::new();
+        while !String::from_utf8_lossy(&got).contains("data: {\"n\":1}\n\n") {
+            got.push(client.read_u8().await.unwrap());
+        }
+    }
+    // Nothing ends by itself.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!task.is_finished());
+    assert_eq!(sink.events(), ["llm.request"]);
+    match how {
+        Leaves::HalfClosed => client.shutdown().await.unwrap(),
+        Leaves::Closed => drop(client),
+    }
+    let limit = Duration::from_secs(1);
+    let ended = tokio::time::timeout(limit, task).await;
+    ended.expect("the connection outlived its peer").unwrap();
+    // The server's own sender goes too, so that only the backend's work holds one.
+    drop(llm);
+    let dropped = tokio::time::timeout(limit, working.recv()).await;
+    assert_eq!(dropped.expect("the backend works on for nobody"), None);
+    tokio::time::timeout(limit, async {
+        while sink.events().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("no entry for a chat whose peer has gone");
+    assert_eq!(sink.events(), ["llm.request", "llm.response"]);
+    sink.last("llm.response")
+}
+
+/// The end of a client's stream after its request ends a chat: its backend's work is dropped at
+/// once, and one entry says that the peer has gone.
+#[tokio::test(start_paused = true)]
+async fn a_chat_whose_peer_has_gone_is_cancelled() {
+    for how in [Leaves::HalfClosed, Leaves::Closed] {
+        let whole = left(false, how).await;
+        assert_eq!(whole, json!({"peer_gone": true, "status": null}), "{how:?}");
+        let stream = left(true, how).await;
+        assert_eq!(stream["peer_gone"], json!(true), "{how:?}");
+        assert_eq!(stream["status"], json!(200));
+        assert_eq!(stream["events"], json!(1));
+        assert_eq!(stream["cut"], json!(false));
+    }
+}
+
+/// A chat whose peer shut its write side with the request is recorded and never answered.
+#[tokio::test]
+async fn a_chat_half_closed_from_the_start_is_recorded_and_not_answered() {
+    for stream in [false, true] {
+        let (llm, _, sink) = setup();
+        let r = exchange_closed(&llm, &post(&chat(json!({"stream": stream})))).await;
+        assert_eq!(r, "");
+        assert_eq!(sink.events(), ["llm.request", "llm.response"]);
+        let gone = json!({"peer_gone": true, "status": null});
+        assert_eq!(sink.last("llm.response"), gone);
+    }
+}
+
+/// An entry that cannot be written closes the connection, and the log says so when it can again,
+/// also when the peer has gone before.
+#[tokio::test]
+async fn a_refusal_that_reaches_nobody_keeps_its_reason() {
+    let (llm, fake, sink) = setup();
+    sink.fail_next.store(1, Ordering::SeqCst);
     let r = exchange_closed(&llm, &post(&chat(json!({})))).await;
-    assert_eq!(status(&r), 200, "{r}");
-    assert_eq!(body(&r)["choices"][0]["message"]["content"], json!("hi"));
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        sink.events(),
-        ["llm.request", "llm.request", "llm.response"]
-    );
-    let r = exchange_closed(&llm, &post(&chat(json!({"stream": true})))).await;
-    assert!(r.contains("data: [DONE]\n\n"), "{r}");
+    assert_eq!(r, "");
+    assert_eq!(denies(&sink), [("audit-failed".to_owned(), Value::Null)]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
 }
 
 /// A half-closed client whose body is cut short is refused `400 body-error` after its entry;

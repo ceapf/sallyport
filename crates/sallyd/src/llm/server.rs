@@ -8,11 +8,12 @@
 //! the service has written an entry, so a request hyper refuses by itself is closed unanswered
 //! and recorded `http-error` (RT-INF-07). Every decision is made on the broker's one parse: a
 //! request hyper reads differently ([`agrees`]) is closed unanswered and recorded
-//! `head-mismatch`. The service
-//! reads the body (at most [`body::MAX_BODY`], within [`BODY_TIMEOUT`]), checks it
-//! ([`body::check`]), records `llm.request`, and only then calls the backend. `llm.response`
+//! `head-mismatch`. A chat is served beside its connection: its body is read (at most
+//! [`body::MAX_BODY`], within [`BODY_TIMEOUT`]), checked ([`body::check`]) and recorded as
+//! `llm.request`, and only then is the backend called. `llm.response`
 //! (detail) follows the reply, like `egress.close`. A failed append closes the connection
-//! without a reply or a backend call (recorded `audit-failed` when the log takes it).
+//! without a reply or a backend call (recorded `audit-failed` when the log takes it). A peer
+//! whose stream ends after its request is gone: its chat is cancelled, and recorded so.
 //!
 //! The backend is a constructor argument (Task 7 decision 2). Until M3 none is served in
 //! production: `llm.sock` stays unserved, and the scripted model ([`super::scripted`]) answers
@@ -21,6 +22,7 @@
 
 use std::fmt::Write as _;
 use std::future::Future;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -34,7 +36,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::body::{self, Chat};
 use super::head::{self, Head, Parsed};
@@ -146,6 +148,12 @@ pub struct Settings {
 enum Route {
     Models,
     Chat,
+}
+
+/// A chat's body, and where its reply goes: a receiver that is gone means that the peer is.
+struct Job {
+    body: Incoming,
+    reply: oneshot::Sender<Result<hyper::Response<Out>, Closed>>,
 }
 
 /// The service closed the connection without a reply, and why: `audit-failed` (an entry could
@@ -278,13 +286,23 @@ impl<B: Backend> Llm<B> {
             Arc::new(h),
             Arc::clone(&closed),
         );
+        let (jobs, mut job) = mpsc::channel(1);
         let svc = service_fn(move |req: hyper::Request<Incoming>| {
-            let (me, g, h, c) = (Arc::clone(&me), g.clone(), Arc::clone(&h), Arc::clone(&c));
+            let (me, g, c) = (Arc::clone(&me), g.clone(), Arc::clone(&c));
+            // Here and not in the future: hyper may see the end of the peer's stream, and drop
+            // the future, before it is first polled.
+            let agreed = agrees(&h, &req);
+            let (reply, answered) = oneshot::channel();
+            if agreed && route == Route::Chat {
+                let body = req.into_body();
+                let _ = jobs.try_send(Job { body, reply });
+            }
             async move {
-                let served = if agrees(&h, &req) {
-                    me.request(req, route, g).await
-                } else {
-                    Err(Closed("head-mismatch"))
+                let served = match route {
+                    _ if !agreed => Err(Closed("head-mismatch")),
+                    Route::Models => me.models(g).await,
+                    // The chat beside the connection always answers.
+                    Route::Chat => answered.await.unwrap_or(Err(Closed("http-error"))),
                 };
                 if let Err(Closed(why)) = served {
                     let _ = c.set(why);
@@ -292,16 +310,25 @@ impl<B: Backend> Llm<B> {
                 served
             }
         });
-        // A peer that shuts its write side after its request is still answered (the shim passes
-        // half-close on). The write-stall limit and the connection cap
-        // bound a peer that never reads.
-        // TODO(#60): with this on, a read EOF no longer drops the service, so the M3 backend
-        // must stop a completion whose peer is gone.
-        let _ = http1::Builder::new()
+        // On the chat route the end of the peer's stream means that the peer is gone: the shim
+        // can only pass a client's close on as a half-close, so the two look the same here.
+        // hyper then drops the service, and with it the reply's receiver, which is how the chat
+        // beside the connection learns of it. The list of models is answered at once, also to a
+        // peer that shut its write side. The write-stall limit and the connection cap bound a
+        // peer that never reads.
+        let connection = http1::Builder::new()
             .keep_alive(false)
-            .half_close(true)
-            .serve_connection(TokioIo::new(io), svc)
-            .await;
+            .half_close(route == Route::Models)
+            .serve_connection(TokioIo::new(io), svc);
+        let chat = async {
+            // At most one, and none once the connection, which holds the sender, has ended.
+            if let Some(job) = job.recv().await
+                && let Err(Closed(why)) = self.complete(job, &gate).await
+            {
+                let _ = closed.set(why);
+            }
+        };
+        let _ = tokio::join!(connection, chat);
         if !gate.is_open() {
             // The service closed it (its reason), or hyper refused the request by itself
             // (`http-error`); any reply hyper wrote was dropped by the gate.
@@ -310,43 +337,64 @@ impl<B: Backend> Llm<B> {
         }
     }
 
-    async fn request(
+    /// Answers `GET /v1/models`.
+    async fn models(&self, gate: Gate) -> Result<hyper::Response<Out>, Closed> {
+        let entry = self
+            .record
+            .entry(Actor::Harness, "llm.request", Some("allow"))
+            .args(json!({"path": "/v1/models"}));
+        self.append(entry).await?;
+        gate.open();
+        Ok(reply::json_response(
+            200,
+            reply::models(&self.settings.model),
+        ))
+    }
+
+    /// Answers a chat, unless its peer is gone first: then the backend's work is dropped, and
+    /// `llm.response` says so. `Err` when the connection closes without a reply and nobody was
+    /// there to be told.
+    async fn complete(&self, job: Job, gate: &Gate) -> Result<(), Closed> {
+        let Job { body, mut reply } = job;
+        let served = match self.admit(body, gate).await {
+            Break(refused) => refused,
+            Continue(chat) => {
+                let answer = tokio::select! {
+                    biased;
+                    () = reply.closed() => None,
+                    answer = self.backend.complete(chat) => Some(answer),
+                };
+                let Some(answer) = answer else {
+                    let summary = json!({"peer_gone": true});
+                    return self.append(response(&self.record, None, summary)).await;
+                };
+                self.answer(answer).await
+            }
+        };
+        reply.send(served).or_else(|unsent| unsent.map(drop))
+    }
+
+    /// Reads a chat's body, checks it and records the request; `Break` is what to answer instead.
+    async fn admit(
         &self,
-        req: hyper::Request<Incoming>,
-        route: Route,
-        gate: Gate,
-    ) -> Result<hyper::Response<Out>, Closed> {
-        if route == Route::Models {
-            let entry = self
-                .record
-                .entry(Actor::Harness, "llm.request", Some("allow"))
-                .args(json!({"path": "/v1/models"}));
-            self.append(entry).await?;
-            gate.open();
-            return Ok(reply::json_response(
-                200,
-                reply::models(&self.settings.model),
-            ));
-        }
-        let collected = tokio::time::timeout(
-            BODY_TIMEOUT,
-            Limited::new(req.into_body(), body::MAX_BODY).collect(),
-        )
-        .await;
+        body: Incoming,
+        gate: &Gate,
+    ) -> ControlFlow<Result<hyper::Response<Out>, Closed>, Chat> {
+        let collected =
+            tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, body::MAX_BODY).collect()).await;
         // The head check already refused a Content-Length over the cap, and hyper reads exactly
         // that many bytes, so the limit is a second bound that a request never reaches: any
         // error here is a body cut short, `body-error`.
         let bytes = match collected {
-            Err(_) => return self.refused(&gate, 408, "body-timeout", None).await,
-            Ok(Err(_)) => return self.refused(&gate, 400, "body-error", None).await,
+            Err(_) => return Break(self.refused(gate, 408, "body-timeout", None).await),
+            Ok(Err(_)) => return Break(self.refused(gate, 400, "body-error", None).await),
             Ok(Ok(c)) => c.to_bytes(),
         };
         let chat = match body::check(&bytes, self.settings.context, self.settings.schemas) {
             Ok(c) => c,
             Err(r) => {
-                return self
-                    .refused(&gate, 400, r.reason.as_str(), Some(&r.field))
-                    .await;
+                let (reason, field) = (r.reason.as_str(), Some(r.field.as_str()));
+                return Break(self.refused(gate, 400, reason, field).await);
             }
         };
         let entry = self
@@ -360,31 +408,39 @@ impl<B: Backend> Llm<B> {
                 "sha256": sha256_hex(&bytes),
                 "max_tokens": chat.max_tokens,
             }));
-        self.append(entry).await?;
+        if let Err(closed) = self.append(entry).await {
+            return Break(Err(closed));
+        }
         gate.open();
-        self.answer(chat).await
+        Continue(chat)
     }
 
-    /// Calls the backend and builds the reply; `llm.response` records what was returned.
-    async fn answer(&self, chat: Chat) -> Result<hyper::Response<Out>, Closed> {
-        match self.backend.complete(chat).await {
+    /// The reply for the backend's `answer`; `llm.response` records what is returned.
+    async fn answer(
+        &self,
+        answer: Result<Reply, BackendError>,
+    ) -> Result<hyper::Response<Out>, Closed> {
+        match answer {
             Err(e) => {
                 let (status, code, summary) = e.answer();
-                self.append(response(&self.record, status, summary)).await?;
+                self.append(response(&self.record, Some(status), summary))
+                    .await?;
                 Ok(reply::json_response(status, reply::error_body(code, None)))
             }
             Ok(Reply::Whole(v)) => {
                 let Some(out) = serialized_within(&v, MAX_RESPONSE) else {
                     drop(v);
                     let summary = json!({"reason": "over-cap", "cap": MAX_RESPONSE});
-                    self.append(response(&self.record, 502, summary)).await?;
+                    self.append(response(&self.record, Some(502), summary))
+                        .await?;
                     return Ok(reply::json_response(
                         502,
                         reply::error_body("backend-error", None),
                     ));
                 };
                 let summary = json!({"bytes": out.len(), "sha256": sha256_hex(&out)});
-                self.append(response(&self.record, 200, summary)).await?;
+                self.append(response(&self.record, Some(200), summary))
+                    .await?;
                 Ok(reply::json_response(200, out))
             }
             Ok(Reply::Stream(rx)) => {
@@ -582,11 +638,11 @@ async fn pump(mut rx: mpsc::Receiver<StreamItem>, tx: mpsc::Sender<Bytes>, recor
     if let (Ended::Cut(reason), Some(o)) = (ended, summary.as_object_mut()) {
         o.insert("reason".into(), reason.into());
     }
-    let _ = record.append(response(&record, 200, summary)).await;
+    let _ = record.append(response(&record, Some(200), summary)).await;
 }
 
-/// `llm.response` (detail: dropped at `audit.level: actions`).
-fn response(record: &Recorder, status: u16, mut summary: Value) -> NewEntry {
+/// `llm.response` (detail: dropped at `audit.level: actions`). No status: nothing was sent.
+fn response(record: &Recorder, status: Option<u16>, mut summary: Value) -> NewEntry {
     if let Some(o) = summary.as_object_mut() {
         o.insert("status".into(), Value::from(status));
     }
