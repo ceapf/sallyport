@@ -29,8 +29,8 @@
 #          compared with the snapshots in images/engine. It goes to target/images/engine/ with a
 #          record of its own, and from there into the inference image; the image it was compiled
 #          in has no lock line. A failure there ends the build.
-#          Then, for each pinned base: reads its raw config (the blob whose sha256 is the image ID, from `save`) and refuses an ONBUILD trigger in it,
-#          which would run as a step of the build that the Containerfile check never sees. Then
+#          Then, for each pinned base: reads its raw config (the blob whose sha256 is the image
+#          ID, from `save`) and refuses an ONBUILD trigger in it, which would run as a step of the build that the Containerfile check never sees. Then
 #          for each image:
 #          re-checks the fetched-inputs folder and each input (regular file, not a link, 0600)
 #          and hashes each against images/pins at use, never against anything fetch wrote;
@@ -49,7 +49,8 @@
 #          (PATH alone), a second label, the engine's commit, and two checks more
 #          (check_engine_image): every path in it equals images/inference/files, and what the
 #          engine would load at its start equals images/inference/libs (none).
-#          Only when every image passes, and every host tool's version reads as one line, does it write images.lock and, beside it, the record
+#          Only when every image passes, and every host tool's version reads as one line, does it
+#          write images.lock and, beside it, the record
 #          images.fetched: each base by its pinned reference and image ID, each pinned file,
 #          every file of each context with the sha256 taken at use, the engine's own record, the
 #          lock's lines, and each host tool by the path that ran and its version. A developer
