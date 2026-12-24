@@ -430,8 +430,12 @@ impl Drop for Unhold<'_> {
     }
 }
 
+/// The longest [`Events::until_parked`] waits. A test may begin that wait before its container is
+/// launched, so it covers a whole launch on a loaded machine; it ends as soon as the entry waits.
+const PARKED_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl Events {
-    /// Waits until `n` appends of `event` are waiting in a hold; panics after 10 s.
+    /// Waits until `n` appends of `event` are waiting in a hold; panics after [`PARKED_BOUND`].
     #[allow(dead_code)] // Not every test binary that includes this module holds appends.
     pub async fn until_parked(&self, event: &str, n: usize) {
         self.until_parked_as(event, n, "hold").await;
@@ -441,7 +445,7 @@ impl Events {
     /// control's wait).
     #[allow(dead_code)] // Not every test binary that includes this module holds appends.
     pub async fn until_parked_as(&self, event: &str, n: usize, who: &str) {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let end = std::time::Instant::now() + PARKED_BOUND;
         loop {
             let now = self
                 .3
