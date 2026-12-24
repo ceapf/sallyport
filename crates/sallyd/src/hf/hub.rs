@@ -2,12 +2,16 @@
 //! roots read afresh), the repository's file list at its default branch, then the one file at
 //! the commit that list names.
 //!
-//! [`Puller`] is the seam the control method holds: dropping the future it answers ends the pull.
-//! Every connection closes with it; a step already on a blocking thread (one write, the hash of
-//! the finished file) runs to its own end and holds the partial's lock until then.
+//! [`Puller`] is the seam the control method holds: dropping the future it answers ends the pull,
+//! and every connection closes with it. A step already on a blocking thread runs to its own end:
+//! one write (it holds the partial's lock until then), one lookup of the system resolver. The
+//! check of the whole file is such a step too, and a long one, so the pull says when it has the
+//! whole file, and its holder then waits for the verdict in place of dropping it.
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use sally_core::hf::names::{RepoId, RepoPath, Revision};
 use sally_core::library::Entry;
@@ -30,12 +34,17 @@ pub trait Puller: Send + Sync + 'static {
     /// is given; it is dropped (wiped) with the pull. `gate` is asked before the blob is linked
     /// and the row inserted; a digest already stored changes nothing and does not ask it.
     /// Nothing is looked up or connected before the first poll.
+    ///
+    /// `whole` is set, during a poll, once the whole file is in its partial: nothing connects any
+    /// more, and only its check and its promote are left. Dropped from there on, the check would
+    /// run on with nobody to tell its verdict to.
     fn pull(
         &self,
         library: SharedLibrary,
         repo: RepoId,
         file: RepoPath,
         token: Option<Secret<String>>,
+        whole: Arc<AtomicBool>,
         gate: PullGate,
     ) -> Pulling;
 }
@@ -90,6 +99,7 @@ where
         repo: RepoId,
         file: RepoPath,
         token: Option<Secret<String>>,
+        whole: Arc<AtomicBool>,
         gate: PullGate,
     ) -> Pulling {
         let (resolver, dialer, own) =
@@ -102,7 +112,9 @@ where
             .await
             .map_err(|_| PullError::Task)??;
             let list = client.files(&repo, &Revision::main()).await?;
-            client.pull(&library, &repo, &list, &file, gate).await
+            client
+                .pull(&library, &repo, &list, &file, &whole, gate)
+                .await
         })
     }
 }

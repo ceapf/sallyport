@@ -12,10 +12,20 @@
 //! does not hold it, refuses the pull. Otherwise the store is not opened. `rpc.request` and
 //! `model.pull` say whether the pull was given it, never its value.
 //!
-//! The pull ends when its connection does, or when `sallyd` stops: its connections close, the
-//! partial stays for a resume, and its task writes `model.refuse` with reason [`STOPPED`]. The
-//! one exception is a pull whose gate was asked first ([`Turn`]): what follows is short and
-//! cannot be cut, so the pull runs to its end and no `model.refuse` follows a row.
+//! A digest the library holds already is answered from it: the list is asked for, nothing
+//! changes, and no `model.import` follows.
+//!
+//! The pull ends when its connection does, when the client sends anything more on it (nothing
+//! else would show that such a client has gone), or when `sallyd` stops: its connections close,
+//! the partial stays for a resume, and its task writes `model.refuse` with reason [`STOPPED`].
+//! Two steps are not cut, and hold the one place until they end:
+//! - the check of the whole file: its verdict is the pull's end (a mismatch is refused as one),
+//!   and a check that passes after the stop stores nothing ([`STOPPED`]);
+//! - what follows a gate that was asked before the stop ([`Turn`]): the pull runs to its end and
+//!   no `model.refuse` follows a row.
+//!
+//! Both can take seconds or, for the check of a large file, minutes. A `sallyd` that exits
+//! meanwhile leaves the log at `model.pull`, or at `model.import` with no row, as an import does.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,10 +41,10 @@ use sally_core::secrets::Secret;
 use sally_core::text::escape_capped;
 use sally_proto::{ErrorData, PullParams, method};
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncBufRead;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
-use super::control::{Control, closed};
+use super::control::Control;
 use super::control_methods::{DETAIL_CHARS, Done, SessionSet, refusal, value};
 use super::control_models::{IMPORT_EVENT, REFUSE_EVENT, change_args, model, named_by};
 use super::listen::until_true;
@@ -194,6 +204,8 @@ impl Pull {
         let mut args = Map::new();
         args.insert("method".into(), Value::from(method::MODELS_PULL));
         args.insert("reason".into(), Value::from(r.reason));
+        // Some reasons share a code: a denied address and host tables that cannot be read.
+        args.insert("detail".into(), Value::from(r.detail.as_str()));
         args.insert(
             "digest".into(),
             json!(r.digest.as_ref().map(Digest::as_hex)),
@@ -249,30 +261,43 @@ impl Pull {
         }
         let turn = Arc::new(Turn::default());
         let gate = self.gate(Arc::clone(&turn));
-        let mut pulling = puller.pull(library, repo, file, token, gate);
+        let whole = Arc::new(AtomicBool::new(false));
+        let mut pulling = puller.pull(library, repo, file, token, Arc::clone(&whole), gate);
+        // Whether the stop came before the gate, which then refuses.
+        let mut stopped = false;
         let ended = tokio::select! {
             // The stop first: a pull stopped already connects nothing.
             biased;
-            _ = stop => if turn.take() { None } else { Some(pulling.as_mut().await) },
+            _ = stop => {
+                stopped = turn.take();
+                // `whole` is set in a poll of `pulling`, so never between this and the drop.
+                if stopped && !whole.load(Ordering::SeqCst) {
+                    None
+                } else {
+                    Some(pulling.as_mut().await)
+                }
+            }
             r = &mut pulling => Some(r),
         };
-        // Its connections are closed before an entry says that it ended.
+        // The task of a connection still open is told to end by this drop, and ends at the
+        // yield: before an entry says that the pull ended.
         drop(pulling);
+        tokio::task::yield_now().await;
         match ended {
             Some(Ok(entry)) => Done::Ok(value(&model(&entry))),
-            Some(Err(PullError::Library(LibraryError::NotRecorded(_)))) => Done::Close,
-            Some(Err(e)) => self.refuse(e.into()).await,
-            None => {
+            Some(Err(PullError::Library(LibraryError::NotRecorded(_)))) if !stopped => Done::Close,
+            None | Some(Err(PullError::Library(LibraryError::NotRecorded(_)))) => {
                 let why = "the pull was stopped; the same call goes on from what was stored";
                 self.refuse(Refused::plain(STOPPED, why)).await
             }
+            Some(Err(e)) => self.refuse(e.into()).await,
         }
     }
 }
 
 impl<S: SessionSet> Control<S> {
-    /// `models.pull`. `reader` is the connection's, only watched for its end: that, or
-    /// `sallyd`'s stop, ends the pull, and the pull's last entry is awaited before this closes.
+    /// `models.pull`. `reader` is the connection's, only watched: its end, anything more on it, or
+    /// `sallyd`'s stop ends the pull, and the pull's last entry is awaited before this closes.
     /// Dropped, it ends the pull too, unawaited.
     pub(crate) async fn models_pull<R: AsyncBufRead + Unpin>(
         &self,
@@ -300,7 +325,8 @@ impl<S: SessionSet> Control<S> {
             biased;
             // A task that panicked answers nothing (its crash is reported).
             done = &mut ended => return done.unwrap_or(Done::Close),
-            () = closed(reader) => {}
+            // Bytes, the end or an error alike. Behind bytes left unread no close can be seen.
+            _ = reader.fill_buf() => {}
             () = until_true(self.stop.subscribe()) => {}
         }
         drop(stop);

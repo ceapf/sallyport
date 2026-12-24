@@ -326,7 +326,7 @@ pub(crate) enum Done {
 
 impl<S: SessionSet> Control<S> {
     /// Runs one admitted call (its `rpc.request` is written); `id` is its request id, for a
-    /// reply the serve loop sends later; `reader` is the connection's, only watched for its end.
+    /// reply the serve loop sends later; `reader` is the connection's, only watched.
     pub(crate) async fn run<R: AsyncBufRead + Unpin>(
         &self,
         call: Call,

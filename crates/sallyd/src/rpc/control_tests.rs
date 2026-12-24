@@ -242,6 +242,7 @@ impl Puller for NoHub {
         _: RepoId,
         _: RepoPath,
         _: Option<Secret<String>>,
+        _: Arc<std::sync::atomic::AtomicBool>,
         _: PullGate,
     ) -> Pulling {
         panic!("this fixture has no Hub");
@@ -360,6 +361,15 @@ impl Fx {
             w,
             next: 1,
             task,
+            wait: WAIT,
+        }
+    }
+
+    /// A connection whose replies may wait for the library to store a file.
+    fn connect_storing(&self) -> Wire {
+        Wire {
+            wait: STORE_WAIT,
+            ..self.connect()
         }
     }
 
@@ -378,7 +388,13 @@ struct Wire {
     w: WriteHalf<DuplexStream>,
     next: i64,
     task: tokio::task::JoinHandle<()>,
+    /// How long it waits for a frame.
+    wait: Duration,
 }
+
+/// [`WAIT`] for a reply that covers a store: the library syncs what it stores, which takes
+/// seconds on a busy disk. Still inside the mutation runs' 30 s per-test limit.
+const STORE_WAIT: Duration = Duration::from_secs(20);
 
 impl Wire {
     async fn send(&mut self, method: &str, params: Value) {
@@ -391,7 +407,7 @@ impl Wire {
     /// The next frame, `None` at the end of the stream.
     async fn frame(&mut self) -> Option<Value> {
         let mut l = String::new();
-        let n = tokio::time::timeout(WAIT, self.r.read_line(&mut l))
+        let n = tokio::time::timeout(self.wait, self.r.read_line(&mut l))
             .await
             .expect("no frame")
             .unwrap();

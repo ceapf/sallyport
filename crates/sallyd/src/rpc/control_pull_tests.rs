@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use sally_core::library::{Entry, LibraryError};
 
 use super::*;
+use crate::hf::PullError;
 use crate::hf::testkit::{Hub as MockHub, STALL, gguf, gguf_of, list_json, reply, sha};
 
 /// The bytes a pull gathers before it writes them to the partial.
@@ -95,7 +96,7 @@ async fn until(what: &str, cond: impl Fn() -> bool) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(WAIT, all).await.expect(what);
+    tokio::time::timeout(STORE_WAIT, all).await.expect(what);
 }
 
 /// Bytes of `sha`'s partial (0: none).
@@ -127,7 +128,7 @@ async fn a_pull_is_its_entry_before_the_hub_and_the_row() {
     });
     let f = on("pull", &hub);
     assert!(sink.set(Arc::clone(&f.sink)).is_ok());
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let r = w.call("models.pull", ask("q/m.gguf")).await;
     let hex = sha(&bytes).as_hex().to_owned();
     assert_eq!(r["result"]["digest"], json!(hex), "{r}");
@@ -164,7 +165,7 @@ async fn a_pull_whose_entry_fails_goes_no_further() {
         let hub = serving(vec![("m.gguf", gguf("entry"))]);
         let f = on(&format!("pull-entry-{failing}"), &hub);
         f.sink.fail_at.store(failing, SeqCst);
-        let mut w = f.connect();
+        let mut w = f.connect_storing();
         w.send("models.pull", ask("m.gguf")).await;
         w.ended().await;
         assert_eq!(f.events(), ["rpc.request", "model.pull"][..=before]);
@@ -174,6 +175,34 @@ async fn a_pull_whose_entry_fails_goes_no_further() {
         assert_eq!(names(&f, "downloads").len(), before, "{failing}");
     }
 }
+
+/// A digest the library holds already is answered from it: the list is the only request, and
+/// nothing changes, so no `model.import` follows `model.pull`.
+#[tokio::test]
+async fn a_pull_of_a_stored_digest_asks_only_for_the_list() {
+    let hub = serving(vec![("m.gguf", gguf("twice"))]);
+    let f = on("pull-again", &hub);
+    let mut w = f.connect_storing();
+    let first = w.call("models.pull", ask("m.gguf")).await;
+    assert!(first.get("result").is_some(), "{first}");
+    let (asked, before) = (hub.seen().len(), f.events().len());
+    let again = w.call("models.pull", ask("m.gguf")).await;
+    assert_eq!(again["result"], first["result"], "{again}");
+    let paths: Vec<String> = hub.seen()[asked..].iter().map(|s| s.path.clone()).collect();
+    assert_eq!(paths, ["/api/models/org/m/revision/main?blobs=true"]);
+    assert_eq!(f.events()[before..], ["rpc.request", "model.pull"]);
+    assert_eq!(listed(&f), 1);
+}
+
+/// The log of one pull that is stored and one that is refused after its `model.pull`.
+const STORED_THEN_REFUSED: [&str; 6] = [
+    "rpc.request",
+    "model.pull",
+    "model.import",
+    "rpc.request",
+    "model.pull",
+    "model.refuse",
+];
 
 /// A file whose bytes are not the ones the Hub lists is refused `hash_mismatch` with one
 /// `model.refuse` naming the digest it has; no row, no blob, and the partial is deleted. The
@@ -192,14 +221,18 @@ async fn rt_mdl_04_a_pull_of_other_bytes_than_listed_is_refused() {
         reply("200 OK", &[], body)
     });
     let f = on("pull-hash", &hub);
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let ok = w.call("models.pull", ask("good.gguf")).await;
     assert_eq!(ok["result"]["digest"], json!(sha(&good).as_hex()), "{ok}");
 
     let r = w.call("models.pull", ask("m.gguf")).await;
     assert_eq!(reason(&r), "hash_mismatch", "{r}");
+    assert_eq!(f.events(), STORED_THEN_REFUSED);
     let refuse = f.sink.last("model.refuse");
     assert_eq!(refuse["reason"], json!("hash_mismatch"));
+    assert_eq!(refuse["detail"], r["error"]["data"]["detail"]);
+    let detail = refuse["detail"].as_str().unwrap();
+    assert!(detail.contains(sha(&want).as_hex()), "{detail}");
     assert_eq!(refuse["method"], json!("models.pull"));
     assert_eq!(refuse["digest"], json!(sha(&got).as_hex()));
     assert_eq!(refuse["repository"], json!("org/m"));
@@ -218,11 +251,14 @@ async fn rt_mdl_04_a_pull_of_other_bytes_than_listed_is_refused() {
 async fn rt_mdl_09_a_pull_larger_than_the_free_space_is_refused_before_it_starts() {
     /// Room above the reserve: enough for the small file whatever else writes meanwhile.
     const ROOM: u64 = 1 << 30;
+    /// More than that room, and less than a disk these tests run on has free: refused for the
+    /// reserve, not for the disk.
+    const HUGE: u64 = 4 << 30;
     let small = gguf("small");
     let one = String::from_utf8(list_json(&[("small.gguf", &small)])).unwrap();
     let huge = format!(
         r#"{{"rfilename":"huge.gguf","size":{n},"lfs":{{"sha256":"{h}","size":{n}}}}},"#,
-        n = 1_u64 << 40,
+        n = HUGE,
         h = sha(b"huge").as_hex()
     );
     let list = one.replace("\"siblings\":[", &format!("\"siblings\":[{huge}"));
@@ -237,16 +273,18 @@ async fn rt_mdl_09_a_pull_larger_than_the_free_space_is_refused_before_it_starts
     });
     let free = |state: &Path| {
         let dir = std::fs::File::open(state).unwrap();
-        crate::sandbox::disk::space(&dir).unwrap().free - ROOM
+        let free = crate::sandbox::disk::space(&dir).unwrap().free;
+        free.saturating_sub(ROOM)
     };
     let f = fx_of("pull-disk", BTreeSet::new(), free, hub.puller());
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let ok = w.call("models.pull", ask("small.gguf")).await;
     assert_eq!(ok["result"]["digest"], json!(sha(&small).as_hex()), "{ok}");
     let before = hub.seen().len();
 
     let r = w.call("models.pull", ask("huge.gguf")).await;
     assert_eq!(reason(&r), "insufficient_disk", "{r}");
+    assert_eq!(f.events(), STORED_THEN_REFUSED);
     assert_eq!(
         f.sink.last("model.refuse")["reason"],
         json!("insufficient_disk")
@@ -269,7 +307,7 @@ async fn a_pull_whose_connection_closes_is_stopped_and_goes_on_later() {
     let hex = sha(&bytes).as_hex().to_owned();
     let hub = stalling(bytes);
     let f = on("pull-stop", &hub);
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     w.send("models.pull", ask("m.gguf")).await;
     until("no body bytes", || partial(&f, &hex) == BATCH as u64).await;
     assert_eq!(f.events(), ["rpc.request", "model.pull"]);
@@ -288,12 +326,30 @@ async fn a_pull_whose_connection_closes_is_stopped_and_goes_on_later() {
     assert_eq!(partial(&f, &hex), BATCH as u64);
     assert_eq!(listed(&f), 0);
 
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let r = w.call("models.pull", ask("m.gguf")).await;
     assert_eq!(r["result"]["digest"], json!(hex), "{r}");
     let last = hub.seen().last().unwrap().range.clone();
     assert_eq!(last, Some(format!("bytes={BATCH}-")));
     assert!(names(&f, "downloads").is_empty());
+}
+
+/// Anything a client sends while its pull runs ends the pull like a close does: `stopped`, no
+/// reply to either call, and the frame behind the pull is not served.
+#[tokio::test]
+async fn a_frame_behind_a_pull_ends_it() {
+    let bytes = gguf_of("behind", 2 * BATCH / 4);
+    let hex = sha(&bytes).as_hex().to_owned();
+    let hub = stalling(bytes);
+    let f = on("pull-behind", &hub);
+    let mut w = f.connect_storing();
+    w.send("models.pull", ask("m.gguf")).await;
+    until("no body bytes", || partial(&f, &hex) == BATCH as u64).await;
+    w.send("models.list", json!({})).await;
+    w.ended().await;
+    assert_eq!(f.events(), ["rpc.request", "model.pull", "model.refuse"]);
+    assert_eq!(f.sink.last("model.refuse")["reason"], json!("stopped"));
+    assert_eq!(partial(&f, &hex), BATCH as u64);
 }
 
 /// `sallyd`'s stop ends a pull the same way, and the connection ends only once the entry is
@@ -304,7 +360,7 @@ async fn a_stopping_daemon_ends_the_pull_and_waits_for_its_entry() {
     let hex = sha(&bytes).as_hex().to_owned();
     let hub = stalling(bytes);
     let f = on("pull-daemon", &hub);
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     w.send("models.pull", ask("m.gguf")).await;
     until("no body bytes", || partial(&f, &hex) == BATCH as u64).await;
     f.control.stop();
@@ -322,11 +378,11 @@ async fn one_pull_runs_at_a_time() {
     let hex = sha(&bytes).as_hex().to_owned();
     let hub = stalling(bytes);
     let f = on("pull-busy", &hub);
-    let mut first = f.connect();
+    let mut first = f.connect_storing();
     first.send("models.pull", ask("m.gguf")).await;
     until("no body bytes", || partial(&f, &hex) == BATCH as u64).await;
     let asked = hub.seen().len();
-    let mut second = f.connect();
+    let mut second = f.connect_storing();
     let r = second.call("models.pull", ask("m.gguf")).await;
     assert_eq!(reason(&r), "pull-busy", "{r}");
     let refuse = f.sink.last("model.refuse");
@@ -351,7 +407,7 @@ async fn one_pull_runs_at_a_time() {
 async fn a_name_that_is_not_pulled_is_refused_before_the_hub() {
     let hub = serving(vec![("m.gguf", gguf("names"))]);
     let f = on("pull-names", &hub);
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     for (repo, file, code) in [
         ("m", "m.gguf", "hf_repo_invalid"),
         ("org/m", "m.bin", "hf_path_invalid"),
@@ -402,7 +458,7 @@ fn auths(hub: &MockHub, from: usize) -> Vec<Option<String>> {
 async fn rt_mdl_11_a_pull_that_does_not_ask_carries_no_token() {
     let hub = serving(vec![("a.gguf", gguf("asks")), ("b.gguf", gguf("does not"))]);
     let f = storing("pull-token", &hub, &["HF_TOKEN"]);
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let value = stored("HF_TOKEN");
     let asked = w.call("models.pull", ask_with_token("a.gguf")).await;
     assert!(asked.get("result").is_some(), "control: {asked}");
@@ -419,9 +475,12 @@ async fn rt_mdl_11_a_pull_that_does_not_ask_carries_no_token() {
     for event in ["rpc.request", "model.pull"] {
         assert_eq!(f.sink.last(event)["token"], json!(false), "{event}");
     }
-    let events = f.events();
-    for event in &events {
-        assert!(!f.sink.last(event).to_string().contains(&value), "{event}");
+    // Every row, whole: the first pull's rows are not the last of their events.
+    let rows = f.rows();
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    for row in &rows {
+        assert!(!row.args.to_string().contains(&value), "{}", row.event);
+        assert!(!format!("{row:?}").contains(&value), "{}", row.event);
     }
     assert!(!format!("{asked}{plain}").contains(&value));
 }
@@ -434,7 +493,7 @@ async fn a_token_that_is_not_stored_refuses_the_pull_that_asks() {
     for (tag, others) in [("none", vec![]), ("other", vec!["GITHUB_TOKEN"])] {
         let hub = serving(vec![("m.gguf", gguf(tag))]);
         let f = storing(&format!("pull-token-{tag}"), &hub, &others);
-        let mut w = f.connect();
+        let mut w = f.connect_storing();
         let r = w.call("models.pull", ask_with_token("m.gguf")).await;
         assert_eq!(reason(&r), "secret-missing", "{tag}: {r}");
         assert_eq!(
@@ -474,7 +533,7 @@ async fn an_unreadable_store_refuses_only_a_pull_that_asks() {
         } else {
             corrupt(&f);
         }
-        let mut w = f.connect();
+        let mut w = f.connect_storing();
         let r = w.call("models.pull", ask_with_token("m.gguf")).await;
         assert_eq!(reason(&r), "secret-store", "{r}");
         let detail = r["error"]["data"]["detail"].as_str().unwrap();
@@ -489,13 +548,65 @@ async fn an_unreadable_store_refuses_only_a_pull_that_asks() {
     }
 }
 
-/// A Hub that only hands its gate out, and answers once `go` is set.
+/// The pull says that its file is whole after the last request and before the gate is asked: from
+/// there on it is not dropped.
+#[tokio::test]
+async fn a_pull_is_whole_between_its_last_request_and_its_gate() {
+    let whole = Arc::new(AtomicBool::new(false));
+    let at_request: Arc<StdMutex<Vec<bool>>> = Arc::default();
+    let bytes = gguf("whole");
+    let list = list_json(&[("m.gguf", &bytes)]);
+    let (seen_by, flag) = (Arc::clone(&at_request), Arc::clone(&whole));
+    let hub = MockHub::new(move |seen, _| {
+        seen_by.lock().unwrap().push(flag.load(SeqCst));
+        let body = if seen.path.starts_with("/api/") {
+            &list
+        } else {
+            &bytes
+        };
+        reply("200 OK", &[], body)
+    });
+    let f = on("pull-whole", &hub);
+    let at_gate = Arc::new(StdMutex::new(None));
+    let (told, flag) = (Arc::clone(&at_gate), Arc::clone(&whole));
+    let gate: PullGate = Box::new(move |_| {
+        *told.lock().unwrap() = Some(flag.load(SeqCst));
+        true
+    });
+    let repo = RepoId::parse("org/m").unwrap();
+    let file = RepoPath::parse("m.gguf").unwrap();
+    let lib = Arc::clone(&f.control.p.library);
+    let pulled = hub
+        .puller()
+        .pull(lib, repo, file, None, Arc::clone(&whole), gate)
+        .await;
+    assert!(pulled.is_ok(), "{pulled:?}");
+    assert_eq!(*at_request.lock().unwrap(), [false, false]);
+    assert_eq!(*at_gate.lock().unwrap(), Some(true));
+}
+
+/// A Hub that only hands its gate and its whole-file flag out, and answers once `go` is set.
 #[derive(Default)]
 struct HeldGate {
     gate: StdMutex<Option<PullGate>>,
+    whole: StdMutex<Option<Arc<AtomicBool>>>,
     go: Arc<AtomicBool>,
-    /// The entry it answers.
-    entry: Arc<StdMutex<Option<Entry>>>,
+    /// What it answers.
+    answer: Arc<StdMutex<Option<Result<Entry, PullError>>>>,
+}
+
+impl HeldGate {
+    /// The file is whole from now on: its final check runs.
+    fn file_is_whole(&self) {
+        let whole = self.whole.lock().unwrap();
+        whole.as_ref().unwrap().store(true, SeqCst);
+    }
+
+    /// Ends the pull with `r`.
+    fn end(&self, r: Result<Entry, PullError>) {
+        *self.answer.lock().unwrap() = Some(r);
+        self.go.store(true, SeqCst);
+    }
 }
 
 impl Puller for Arc<HeldGate> {
@@ -505,15 +616,17 @@ impl Puller for Arc<HeldGate> {
         _: RepoId,
         _: RepoPath,
         _: Option<Secret<String>>,
+        whole: Arc<AtomicBool>,
         gate: PullGate,
     ) -> Pulling {
+        *self.whole.lock().unwrap() = Some(whole);
         *self.gate.lock().unwrap() = Some(gate);
-        let (go, entry) = (Arc::clone(&self.go), Arc::clone(&self.entry));
+        let (go, answer) = (Arc::clone(&self.go), Arc::clone(&self.answer));
         Box::pin(async move {
             while !go.load(SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            Ok(entry.lock().unwrap().take().unwrap())
+            answer.lock().unwrap().take().unwrap()
         })
     }
 }
@@ -522,7 +635,7 @@ impl Puller for Arc<HeldGate> {
 async fn held(tag: &str) -> (Fx, Arc<HeldGate>, Wire, PullGate) {
     let hub = Arc::new(HeldGate::default());
     let f = fx_of(tag, BTreeSet::new(), |_| 0, Arc::new(Arc::clone(&hub)));
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     w.send("models.pull", ask("m.gguf")).await;
     until("no pull", || hub.gate.lock().unwrap().is_some()).await;
     let gate = hub.gate.lock().unwrap().take().unwrap();
@@ -545,15 +658,75 @@ async fn store(f: &Fx, gate: PullGate) -> Result<Entry, LibraryError> {
 async fn a_stop_after_the_gate_refuses_nothing() {
     let (f, hub, w, gate) = held("pull-gate-first").await;
     let entry = store(&f, gate).await.unwrap();
-    *hub.entry.lock().unwrap() = Some(entry);
     f.control.stop();
     // The connection waits for the pull's end.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!w.task.is_finished(), "a pull past its gate was cut");
-    hub.go.store(true, SeqCst);
+    hub.end(Ok(entry));
     w.ended().await;
     assert_eq!(f.events(), ["rpc.request", "model.pull", "model.import"]);
     assert_eq!(listed(&f), 1);
+}
+
+/// A pull stopped while its whole file is checked is refused for what the check finds, not as
+/// `stopped` (a mismatch deletes the partial, so the same call would not go on from it), and its
+/// place stays taken until then.
+#[tokio::test]
+async fn a_stop_during_the_final_check_waits_for_its_verdict() {
+    let (f, hub, w, _gate) = held("pull-check").await;
+    hub.file_is_whole();
+    drop(w);
+    // Long enough for the stop to be seen.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(f.events(), ["rpc.request", "model.pull"], "ended early");
+    let r = f.connect().call("models.pull", ask("other.gguf")).await;
+    assert_eq!(reason(&r), "pull-busy", "{r}");
+    let (expected, actual) = (sha(b"listed"), sha(b"sent"));
+    let hex = actual.as_hex().to_owned();
+    hub.end(Err(LibraryError::HashMismatch { expected, actual }.into()));
+    let refused = || f.sink.last("model.refuse")["reason"].clone();
+    until("no verdict", || refused() == json!("hash_mismatch")).await;
+    assert_eq!(f.sink.last("model.refuse")["digest"], json!(hex));
+    let events = f.events();
+    assert_eq!(events.len(), 5, "one refusal of each call: {events:?}");
+    until("the place stayed taken", || {
+        f.control.pulls.available_permits() == MAX_PULLS
+    })
+    .await;
+}
+
+/// A pull stopped while its whole file is checked stores nothing when the check passes: its gate
+/// refuses, and the end is `stopped`.
+#[tokio::test]
+async fn a_stop_during_a_check_that_passes_is_stopped() {
+    let (f, hub, w, gate) = held("pull-check-passes").await;
+    hub.file_is_whole();
+    f.control.stop();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!w.task.is_finished(), "a check was cut");
+    let err = store(&f, gate).await.unwrap_err();
+    assert!(matches!(err, LibraryError::NotRecorded(_)), "{err}");
+    hub.end(Err(err.into()));
+    w.ended().await;
+    assert_eq!(f.events(), ["rpc.request", "model.pull", "model.refuse"]);
+    assert_eq!(f.sink.last("model.refuse")["reason"], json!("stopped"));
+    assert_eq!(listed(&f), 0);
+}
+
+/// A pull whose `model.import` could not be written, and is stopped after that, closes with no
+/// `model.refuse`: a failed entry is not a stop.
+#[tokio::test]
+async fn a_stop_after_a_failed_entry_is_no_refusal() {
+    let (f, hub, w, gate) = held("pull-entry-stop").await;
+    hub.file_is_whole();
+    // The request's entry and `model.pull` are the first two appends.
+    f.sink.fail_at.store(3, SeqCst);
+    let err = store(&f, gate).await.unwrap_err();
+    f.control.stop();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    hub.end(Err(err.into()));
+    w.ended().await;
+    assert_eq!(f.events(), ["rpc.request", "model.pull"]);
 }
 
 /// A gate asked after the stop refuses the promote: no `model.import`, no row, no blob.
@@ -575,7 +748,7 @@ async fn a_gate_after_the_stop_stores_nothing() {
 async fn a_pull_that_panics_closes_its_connection() {
     let f = fx("pull-panic");
     for _ in 0..2 {
-        let mut w = f.connect();
+        let mut w = f.connect_storing();
         w.send("models.pull", ask("m.gguf")).await;
         w.ended().await;
     }

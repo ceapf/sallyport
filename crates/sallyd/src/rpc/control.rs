@@ -11,9 +11,9 @@
 //!
 //! A connection that called `approvals.watch` also receives `approval.*` notifications between
 //! its replies; the read in progress is kept across them, so none splits a frame. A watching
-//! connection should not also create or stop sessions: a watcher that falls `WATCH_QUEUE`
-//! notifications behind during a long request is dropped with its connection, and the reply
-//! is lost. TODO(#110): the M5 UI bridge watches on a connection of its own.
+//! connection should not also create or stop sessions, or pull a model: a watcher that falls
+//! `WATCH_QUEUE` notifications behind during a long request is dropped with its connection, and
+//! the reply is lost. TODO(#110): the M5 UI bridge watches on a connection of its own.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -70,8 +70,8 @@ pub struct ControlParts<S> {
     /// validation (`StoreNames`), and the Hub's token for each pull that asks for it, so a
     /// `sally secrets set|rm` counts from the next `sessions.create` or `models.pull` on.
     pub secrets: Arc<PathBuf>,
-    /// The daemon's crash reporter: the stop of a session whose bound connection closed runs
-    /// in a task of the daemon's.
+    /// The daemon's crash reporter: the stop of a session whose bound connection closed, and
+    /// each pull, run in a task of the daemon's.
     pub crash: CrashReporter,
     /// The model library, opened and swept at start: the `models.*` methods use it.
     pub library: crate::hf::SharedLibrary,
@@ -229,7 +229,7 @@ impl<S: SessionSet> Control<S> {
     }
 
     /// The reply to one frame (empty for none); `None` closes the connection. `reader` is the
-    /// connection's, only watched for its end while a drive step or a pull runs.
+    /// connection's, only watched while a drive step (for its end) or a pull (for anything) runs.
     async fn handle<R: AsyncBufRead + Unpin>(
         &self,
         frame: &[u8],
@@ -370,8 +370,7 @@ async fn next_event(attach: &mut Option<Attachment>) -> Event {
 /// Returns when `reader`'s peer closed (end of stream, a half-close included, or a read error);
 /// never while bytes wait unread: those are a next request, kept in the buffer for it, and a
 /// close behind them is seen at the next frame's read (a prompt the step waits on meanwhile
-/// ends at its timeout, a deny; a pull goes on to its own end or `sallyd`'s). Cancel-safe
-/// (`fill_buf`).
+/// ends at its timeout, a deny). Cancel-safe (`fill_buf`).
 pub(super) async fn closed<R: AsyncBufRead + Unpin>(reader: &mut R) {
     match reader.fill_buf().await {
         Ok([]) | Err(_) => {}

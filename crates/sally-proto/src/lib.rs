@@ -69,7 +69,9 @@ pub mod method {
     pub const MODELS_INSPECT: &str = "models.inspect";
     /// Remove one model from the library.
     pub const MODELS_REMOVE: &str = "models.remove";
-    /// Download one file of a Hugging Face repository into the library.
+    /// Download one file of a Hugging Face repository into the library. Answered when the
+    /// download ends; until then the client sends nothing more on this connection, or the pull
+    /// is stopped and the connection closed with no reply.
     pub const MODELS_PULL: &str = "models.pull";
     /// Every method, in the order above.
     pub const ALL: [&str; 15] = [

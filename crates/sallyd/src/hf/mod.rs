@@ -25,6 +25,7 @@ pub mod error;
 pub mod hub;
 mod wire;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -146,7 +147,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
     ///
     /// `gate` is the library's [`Gate`] for the promote: asked with the verified entry before the
     /// blob is linked and the row inserted. A digest already stored changes nothing and does not
-    /// ask it.
+    /// ask it. `whole` is set once nothing is left to fetch and the check begins.
     ///
     /// # Errors
     /// The first refusal or failure. A refusal whose bytes cannot be trusted deletes the
@@ -157,11 +158,15 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
         repo: &RepoId,
         list: &FileList,
         path: &RepoPath,
+        whole: &AtomicBool,
         gate: impl Gate + Send + 'static,
     ) -> Result<Entry, PullError> {
         match self.fetch_whole(lib, repo, list, path).await? {
             Fetched::Stored(entry) => Ok(entry),
-            Fetched::Whole(d) => Self::check_and_store(lib, d, gate).await,
+            Fetched::Whole(d) => {
+                whole.store(true, Ordering::SeqCst);
+                Self::check_and_store(lib, d, gate).await
+            }
         }
     }
 

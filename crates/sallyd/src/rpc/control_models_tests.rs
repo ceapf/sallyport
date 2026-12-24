@@ -43,7 +43,7 @@ async fn an_import_is_its_entry_then_the_row_list_answers() {
     let f = fx("models-import");
     let bytes = gguf("import");
     let path = source(&f, "m.gguf", &bytes);
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let r = w.call("models.import", json!({ "path": path })).await;
     let hex = sha(&bytes).as_hex().to_owned();
     assert_eq!(r["result"]["digest"], json!(hex), "{r}");
@@ -71,7 +71,7 @@ async fn an_import_whose_entry_fails_stores_nothing() {
     let path = source(&f, "m.gguf", &gguf("import-fail"));
     // The request entry is the first append, `model.import` the second.
     f.sink.fail_at.store(2, SeqCst);
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     w.send("models.import", json!({ "path": path })).await;
     w.ended().await;
     assert_eq!(f.events(), ["rpc.request"]);
@@ -124,7 +124,7 @@ async fn an_import_that_fails_past_its_entry_is_refused_naming_its_digest() {
 async fn a_second_import_of_listed_bytes_answers_the_row_and_refuses_nothing() {
     let f = fx("models-import-again");
     let bytes = gguf("again");
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let first = w
         .call(
             "models.import",
@@ -151,7 +151,7 @@ async fn a_second_import_of_listed_bytes_answers_the_row_and_refuses_nothing() {
 #[tokio::test]
 async fn a_refused_import_is_a_model_refuse_with_its_reason() {
     let f = fx("models-import-refuse");
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let good = gguf("refuse-control");
     let ok = w
         .call(
@@ -198,7 +198,7 @@ async fn a_refused_import_is_a_model_refuse_with_its_reason() {
 async fn a_remove_is_its_entry_then_the_row_and_blob_go() {
     let f = fx("models-remove");
     let bytes = gguf("remove");
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     w.call(
         "models.import",
         json!({ "path": source(&f, "m.gguf", &bytes) }),
@@ -219,7 +219,7 @@ async fn a_remove_is_its_entry_then_the_row_and_blob_go() {
 async fn a_remove_whose_entry_fails_leaves_row_and_blob() {
     let f = fx("models-remove-fail");
     let bytes = gguf("remove-fail");
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     w.call(
         "models.import",
         json!({ "path": source(&f, "m.gguf", &bytes) }),
@@ -243,7 +243,7 @@ async fn a_remove_whose_entry_fails_leaves_row_and_blob() {
 async fn a_model_in_use_is_refused_until_its_hand_off_is_gone() {
     let f = fx("models-in-use");
     let bytes = gguf("in-use");
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     w.call(
         "models.import",
         json!({ "path": source(&f, "m.gguf", &bytes) }),
@@ -278,7 +278,7 @@ async fn a_model_in_use_is_refused_until_its_hand_off_is_gone() {
 async fn an_unknown_digest_is_refused_not_found() {
     let f = fx("models-unknown");
     let hex = sha(b"absent").as_hex().to_owned();
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     for m in ["models.inspect", "models.remove"] {
         let r = w.call(m, json!({ "digest": hex })).await;
         assert_eq!(reason(&r), "not_found", "{m}");
@@ -294,7 +294,7 @@ async fn an_unknown_digest_is_refused_not_found() {
 async fn inspect_answers_the_row_and_its_templates() {
     let f = fx("models-inspect");
     let bytes = gguf("inspect");
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let imported = w
         .call(
             "models.import",
@@ -370,7 +370,7 @@ async fn a_poisoned_library_is_refused_unavailable() {
     })
     .join();
     assert!(poisoned.is_err());
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let r = w.call("models.list", json!({})).await;
     assert_eq!(reason(&r), "library_unavailable");
     assert_eq!(
@@ -389,7 +389,7 @@ async fn a_poisoned_library_is_refused_unavailable() {
 #[tokio::test]
 async fn library_params_are_checked_before_the_library() {
     let f = fx("models-params");
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     for (m, p) in [
         ("models.inspect", json!({ "digest": "A".repeat(64) })),
         ("models.remove", json!({ "digest": "ab" })),
