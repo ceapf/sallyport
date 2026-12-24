@@ -2033,8 +2033,8 @@ sallyport/
     answered: 503 `model-busy-wait`, or 502 with `engine-error` (and its `engine_status`),
     `bad-tool-call`, `model-lost`, `request-not-written` (a chat passed the check and could not be
     written for the engine) or `backend-error`. `status` is that of the reply prepared, which a
-    peer that leaves at that moment may not get. A whole chat under way when the server stops
-    has no `llm.response`; its `session.stop` follows.
+    peer that leaves at that moment may not get. A chat under way when the server stops, whole
+    or streamed with no event yet, has no `llm.response`; its `session.stop` follows.
 - **Approval rendering** (`approvals::render`; Task 10): the broker builds
   the text from the action itself. Printable ASCII is shown as is except `\` (`\\`); every other
   ASCII byte is `\xNN` and every other character `\u{…}`, so controls, ESC/CSI/OSC, bidi and
