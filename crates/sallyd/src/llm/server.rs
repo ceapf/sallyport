@@ -176,7 +176,8 @@ struct Job {
 }
 
 /// The service closed the connection without a reply, and why: `audit-failed` (an entry could
-/// not be written) or `head-mismatch` (hyper read another request than the broker checked).
+/// not be written), `head-mismatch` (hyper read another request than the broker checked),
+/// `session-stop` (the server stopped) or `http-error` (the chat's task ended without a reply).
 #[derive(Debug, Clone, Copy)]
 struct Closed(&'static str);
 

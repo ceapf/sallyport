@@ -6,10 +6,11 @@
 //! `manifest.warn`) → `launch_workspace` (overlap and fd budget reserved, `sandbox.launch`
 //! audited) → the init's exit watch → approvals, tools and the agent server built in memory → audit
 //! `session.start`, which names the model (`{kind: "none"}` without one) → bind `agent.sock`
-//! (0600) in the session's harness socket directory → listen. A failed append of what the validation accepted, or one whose task
-//! failed, launches nothing: the session's log keeps the entries written before it, with no
-//! `sandbox.launch` or `sandbox.refuse` after them, and the caller's error names the session and
-//! the entry (the control log's `session.refuse`, `start-failed`). A failed launch is the
+//! (0600) in the session's harness socket directory → listen. A failed append of what the
+//! validation accepted, or one whose task failed, launches nothing: the session's log keeps the
+//! entries written before it, with no `sandbox.launch` or `sandbox.refuse` after them, and the
+//! caller's error names the session and the entry (the control log's `session.refuse`,
+//! `start-failed`). A failed launch is the
 //! launcher's `sandbox.refuse` only; a failed `session.start` append binds nothing, writes a
 //! best-effort `session.stop` (`start-failed`: the entry may have reached the log) and stops the
 //! workspace; any failure after it ends the session with `start-failed`, and a start with a model
