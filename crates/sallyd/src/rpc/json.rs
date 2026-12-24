@@ -4,7 +4,7 @@
 //!
 //! [`read_within`] is the way in that takes [`Bounds`]: the size, the depth and the counts are
 //! checked on the raw bytes, so nothing is built of an input past any of them. The harness's chat
-//! body goes through it; an engine's reply will (TODO(#309)). [`parse`] is for callers that bound
+//! body goes through it, and an engine's reply (`llm/engine_reply.rs`). [`parse`] is for callers that bound
 //! their input themselves; a frame of `agent.sock` is one, its size and depth bounded and its
 //! values not counted (TODO(#464)).
 
@@ -145,8 +145,6 @@ pub fn count(bytes: &[u8]) -> Counts {
 /// A value read under the strict rules and not built: a repeated key in it, at any depth, is
 /// refused as in [`Strict`]. It holds the keys of the objects still open, and nothing after; the
 /// parser itself holds one string at a time, when that has an escape in it.
-// TODO(#309): the engine's reply reader is its caller.
-#[cfg_attr(not(test), expect(dead_code, reason = "no engine reply is read yet"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Skip;
 
@@ -156,7 +154,6 @@ impl<'de> Deserialize<'de> for Skip {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no engine reply is read yet"))]
 struct SkipVisitor;
 
 impl<'de> Visitor<'de> for SkipVisitor {

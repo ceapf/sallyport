@@ -512,23 +512,30 @@ fn function_type(o: &Map<String, Value>) -> Result<(), Fault> {
     }
 }
 
-/// A non-empty string of at most [`MAX_NAME_BYTES`].
+/// Whether `s` is a `model`, a message `name` or a call id: 1 to [`MAX_NAME_BYTES`] bytes.
+pub(super) fn is_name(s: &str) -> bool {
+    (1..=MAX_NAME_BYTES).contains(&s.len())
+}
+
+/// Whether `s` is a tool or function name: `[A-Za-z0-9_-]{1,64}`.
+pub(super) fn is_function_name(s: &str) -> bool {
+    (1..=MAX_FUNCTION_NAME).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// A string that [`is_name`].
 fn name(v: &Value, at: &str) -> Result<(), Fault> {
     match v.as_str() {
-        Some(s) if !s.is_empty() && s.len() <= MAX_NAME_BYTES => Ok(()),
+        Some(s) if is_name(s) => Ok(()),
         _ => Err(refuse(Reason::BadValue, at)),
     }
 }
 
-/// A tool or function name: `[A-Za-z0-9_-]{1,64}`.
+/// A string that [`is_function_name`].
 fn function_name(v: &Value, at: &str) -> Result<(), Fault> {
-    let ok = |s: &str| {
-        (1..=MAX_FUNCTION_NAME).contains(&s.len())
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    };
     match v.as_str() {
-        Some(s) if ok(s) => Ok(()),
+        Some(s) if is_function_name(s) => Ok(()),
         _ => Err(refuse(Reason::BadValue, at)),
     }
 }
