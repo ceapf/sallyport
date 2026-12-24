@@ -268,7 +268,7 @@ and exits with the child's status; a lost listener kills the child.
   --tmpfs /run/sallyport:rw,noexec,nosuid,nodev,size=65536   # llama-server creates infer.sock
   <inference image>@sha256:<digest>
   llama-server --host /run/sallyport/infer.sock -m /models/model.gguf
-               -ngl 0 -c <ctx> --jinja --no-webui -np 1 --log-disable
+               -ngl 0 -c <ctx> --jinja --no-webui --offline -np 1 --log-disable
                -t <threads> -tb <threads> --threads-http 4
                --cache-ram 0 --ctx-checkpoints 0
                --flash-attn on --batch-size 2048 --ubatch-size 512
@@ -282,6 +282,11 @@ that context and CPU limit. So a layer on a GPU, `--models-dir`, `--models-prese
 `--slot-save-path`, `--webui*`, `--path`, `--lora`, `-hf`, a cache type and every other flag are
 refused (AMENDMENTS-01 §6.2).
 
+The engine's HTTP client cannot be left out of its build (`docs/dev/PROBE_NOTES.md`). What stops a
+download is, in order: no flag, variable or config file for one passes; `--offline`, with which the
+options that download a model make no request; the seccomp filter, which allows Unix sockets only;
+and no network.
+
 `--memory` is computed for exactly this command, which writes out one slot, no cache of earlier
 prompts (8 GiB by default), no context checkpoints (32 by default), flash attention on, and the
 engine's own default batch sizes. It relies on the engine's defaults for the rest: a KV cache of
@@ -289,8 +294,9 @@ type f16, which the estimate counts, the model's file mapped and not read into m
 full-size cache for a model with a sliding window, and weights repacked for the CPU where the
 engine can. The engine also takes settings from its environment and from two config files it reads
 first, `/etc/llama.cpp/config.ini` and `/.config/llama.cpp/config.ini` (`HOME` is `/`): an image
-that declares a variable other than `PATH`, or holds either file, is refused before its container
-starts (§3.5, RT-SUP-03).
+that declares a variable other than `PATH`, or not the committed `PATH` (the engine is started by
+its bare name), or holds either file, is refused before its container starts (§3.5,
+RT-SUP-03).
 
 `<threads>` is `--cpus` rounded up, 1 to 48: by default the engine takes one thread per host CPU,
 for its work and again for HTTP, whatever `--cpus` says. It runs `-t` + `--threads-http` + 3
@@ -489,8 +495,9 @@ has removed it, below).
    keep-id map shape, the seccomp filter by content (the embedded profile converted for the
    native architecture), exactly the mounts with their options (each overlay's `lowerdir`
    included, parents before children), the args and environment as built plus the image's
-   `Env` (an inference image may declare `PATH` and nothing else: the engine takes settings from
-   its environment), the working directory `/` whatever the image declares (`--workdir /`), rlimits
+   `Env` (an inference image declares `PATH`, with one committed value, and nothing else: the
+   engine takes settings from its environment, and `PATH` picks its file),
+   the working directory `/` whatever the image declares (`--workdir /`), rlimits
    (exactly these four: CORE 0/0, NOFILE exactly 512/512, MSGQUEUE 0/0, NPROC within `sallyd`'s
    own hard limit), cgroup limits with swap equal to memory, `cgroupsPath` in the systemd form only (doctor
    requires systemd), masked and read-only paths, annotations and hostname. Beside the config,

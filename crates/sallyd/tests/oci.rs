@@ -664,8 +664,9 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
 /// RT-SUP-03, the engine's other sources of settings: an engine reads its environment and two
 /// config files before its command line, so an inference image that declares a variable of the
 /// engine's, or holds one of the files or a link in the place of one, is refused before its
-/// container starts, by the name. Control: in-test, first, the same image without them starts;
-/// and a workspace's image may bring all of them.
+/// container starts, by the name. So is one whose `PATH`, which picks the engine's file, is not
+/// the committed one. Control: in-test, first, the same image without them, whose `PATH` is its
+/// base's, starts; and a workspace's image may bring all of them.
 #[test]
 fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
     const SYSTEM: &str = "/etc/llama.cpp/config.ini";
@@ -685,13 +686,24 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
         let plain = launch(test_image()).await.unwrap();
         x.launcher.stop_role(plain).await.unwrap();
 
-        let env = "ENV LLAMA_ARG_CTX_SIZE=1\n";
-        let e = launch(image_with(env)).await.unwrap_err();
-        let LaunchError::ConfigMismatch(m) = &e else {
-            panic!("{e:?}")
-        };
-        assert_eq!(m.field, "process.env.LLAMA_ARG_CTX_SIZE");
-        x.assert_instance_gone("brings");
+        let setting = "ENV LLAMA_ARG_CTX_SIZE=1\n";
+        let path =
+            "ENV PATH=/brought:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n";
+        for (extra, name) in [(setting, "LLAMA_ARG_CTX_SIZE"), (path, "PATH")] {
+            let e = match launch(image_with(extra)).await {
+                Ok(i) => {
+                    x.launcher.stop_role(i).await.unwrap();
+                    panic!("{extra}: the engine started")
+                }
+                Err(e) => e,
+            };
+            let LaunchError::ConfigMismatch(m) = &e else {
+                panic!("{extra}: {e:?}")
+            };
+            assert_eq!(m.field, format!("process.env.{name}"));
+            assert!(!e.to_string().contains("/brought"), "{e}");
+            x.assert_instance_gone("brings");
+        }
 
         let link = format!("RUN mkdir -p /.config/llama.cpp && ln -s /etc/passwd {USER}\n");
         let held = "the image holds it";
@@ -721,7 +733,7 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
             x.assert_instance_gone("brings");
         }
 
-        let all = [env, &file(SYSTEM), &file(USER)].concat();
+        let all = [setting, path, &file(SYSTEM), &file(USER)].concat();
         let mut req = x.request(&x.f.load(""), "brings-ws");
         req.default_image = Some(image_with(&all));
         let ws = x.launcher.launch_workspace(req).await.unwrap();

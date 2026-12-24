@@ -1,7 +1,7 @@
 //! The engine in an inference container: its one fixed command, and what its image may not bring.
 //! The engine takes settings from its command line, its environment and its config files, so all
 //! three are held: [`check_argv`](super::check_argv) compares the command with
-//! [`engine_command`], the config verifier refuses an image that declares a variable off
+//! [`engine_command`], the config verifier refuses an image whose variables are not exactly
 //! [`IMAGE_ENV`], and the mount-link probe one that holds a file of [`barred_files`].
 
 use sally_core::manifest::Cpus;
@@ -17,9 +17,13 @@ const THREADS_MAX: u32 = 48;
 /// The engine's HTTP threads. By default it takes one per host CPU.
 const HTTP_THREADS: &str = "4";
 
-/// The variables an inference image may declare. The engine takes settings from its environment
-/// (`LLAMA_ARG_*`), so an image must not be able to add one.
-pub(super) const IMAGE_ENV: [&str; 1] = ["PATH"];
+/// The variables an inference image declares: these and no other, each with this value. The engine
+/// takes settings from its environment (`LLAMA_ARG_*`), so an image must not be able to add one;
+/// and it is started by its bare name, so `PATH` picks the file that runs.
+pub(super) const IMAGE_ENV: [(&str, &str); 1] = [(
+    "PATH",
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+)];
 
 /// The config files the engine reads before its environment and its command line, so that a key
 /// the command does not name would apply: the system's, and the user's below `HOME`. That is `/`
@@ -44,8 +48,9 @@ fn engine_threads(cpus: Cpus) -> u32 {
 
 /// The engine's whole command, for a context of `context` cells and a CPU limit of `cpus`. The
 /// builder emits it and [`check_argv`](super::check_argv) compares every token with it. It always
-/// passes `-m` and never a flag granting file or network reach. `--memory` is computed for
-/// exactly this command, so it writes out:
+/// passes `-m` and never a flag granting file or network reach. It passes `--offline`: the
+/// engine's HTTP client cannot be left out of its build, and with that flag its options that
+/// download a model make no request (PROBE_NOTES). `--memory` is computed for exactly this command, so it writes out:
 /// - no layer on a GPU, one slot, no cache of earlier prompts (`--cache-ram`, 8 GiB by default)
 ///   and no context checkpoints (32 by default);
 /// - flash attention on, and the engine's own default batch sizes: the compute buffers follow
@@ -68,6 +73,7 @@ pub(super) fn engine_command(context: u32, cpus: Cpus) -> Vec<String> {
         &context,
         "--jinja",
         "--no-webui",
+        "--offline",
         "-np",
         "1",
         "--log-disable",
@@ -145,6 +151,6 @@ mod tests {
         for role in [Role::Workspace, Role::Harness] {
             assert!(barred_files(role).is_empty(), "{role:?}");
         }
-        assert_eq!(IMAGE_ENV, ["PATH"]);
+        assert_eq!(IMAGE_ENV.map(|(name, _)| name), ["PATH"]);
     }
 }

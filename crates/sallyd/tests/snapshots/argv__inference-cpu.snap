@@ -71,6 +71,7 @@ llama-server
 8192
 --jinja
 --no-webui
+--offline
 -np
 1
 --log-disable

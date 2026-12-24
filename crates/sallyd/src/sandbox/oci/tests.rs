@@ -22,6 +22,10 @@ const R: &str = "/run/user/1000/containers";
 const OWN_NOFILE: u64 = 1_048_576;
 const OWN_NPROC: u64 = 224_902;
 const MEM: u64 = 8 * 1024 * 1024 * 1024;
+/// The `PATH` the fixture's image declares, as the `oci_config` fuzz target's does.
+const PATH: &str = "PATH=/usr/bin:/bin";
+/// The one an engine's image declares: the test images' base's.
+const ENGINE_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 fn id() -> String {
     "c".repeat(64)
@@ -42,7 +46,7 @@ fn facts() -> Facts {
             health: json!({"Test": ["NONE"]}),
         },
         image: ImageConfig {
-            env: Some(vec!["PATH=/usr/bin:/bin".into()]),
+            env: Some(vec![PATH.into()]),
             entrypoint: None,
             stop_signal: None,
         },
@@ -257,10 +261,11 @@ fn mounts(i: &Intent, f: &Facts) -> Vec<Value> {
 
 /// What Podman 4.9.3 writes for `i` (the probe's shape).
 fn good(i: &Intent, f: &Facts) -> Value {
-    let mut env = vec![
-        "PATH=/usr/bin:/bin".to_owned(),
-        "container=podman".to_owned(),
-    ];
+    // Of a variable declared twice podman takes the last.
+    let mut declared = f.image.env.iter().flatten();
+    let path = declared.rfind(|x| x.starts_with("PATH="));
+    let path = path.map_or(PATH, String::as_str).to_owned();
+    let mut env = vec![path, "container=podman".to_owned()];
     env.extend(i.env.iter().map(|(n, v)| format!("{n}={v}")));
     let host = i.hostname.clone().unwrap_or_else(|| id()[..12].to_owned());
     env.extend([format!("HOSTNAME={host}"), "HOME=/".to_owned()]);
@@ -423,6 +428,66 @@ fn an_engines_image_declares_no_variable_off_the_committed_list() {
         .unwrap()
         .push(json!("EXTRA=1"));
     check(&v, &intent(), &f).unwrap();
+}
+
+/// The engine is started by its bare name, so `PATH` picks the file that runs: an engine's image
+/// declares exactly the committed value. Another one is refused by the variable's name, though
+/// the config holds it as the image does, and it is not shown; so is one beside the committed
+/// one, in either order; so is an image without one, whether the config then has none or podman's
+/// default. Controls: the committed value passes, and a workspace's image may declare any, or
+/// none.
+#[test]
+fn an_engines_image_declares_the_committed_path_and_no_other() {
+    let (i, clean) = inference();
+    check(&good(&i, &clean), &i, &clean).unwrap();
+    let longer = format!("{ENGINE_PATH}:/evil-value");
+    let with = |i: &Intent, f: &Facts, declared: &[&str]| {
+        let mut f = f.clone();
+        f.image.env = Some(declared.iter().map(|&s| s.to_owned()).collect());
+        check(&good(i, &f), i, &f)
+    };
+    for env in [None, Some(Vec::new())] {
+        let without = |i: &Intent, f: &Facts, default: bool| {
+            let mut f = f.clone();
+            f.image.env.clone_from(&env);
+            let mut v = good(i, &f);
+            let set = v["process"]["env"].as_array_mut().unwrap();
+            set.retain(|x| !x.as_str().unwrap().starts_with("PATH="));
+            if default {
+                set.push(json!(ENGINE_PATH));
+            }
+            check(&v, i, &f)
+        };
+        for default in [false, true] {
+            let e = without(&i, &clean, default).unwrap_err();
+            assert_eq!(
+                (e.field.as_str(), e.why.as_str()),
+                ("process.env.PATH", "an engine's image must declare it"),
+                "{env:?}, podman's default: {default}"
+            );
+        }
+        without(&intent(), &facts(), false).unwrap();
+    }
+    for declared in [
+        &["PATH=/evil-value"][..],
+        &["PATH="],
+        &[PATH],
+        &[longer.as_str()],
+        &["PATH=/evil-value", ENGINE_PATH],
+        &[ENGINE_PATH, "PATH=/evil-value"],
+    ] {
+        let e = with(&i, &clean, declared).unwrap_err();
+        assert_eq!(
+            (e.field.as_str(), e.why.as_str()),
+            (
+                "process.env.PATH",
+                "not the one value an engine's image may declare"
+            ),
+            "{declared:?}"
+        );
+        assert!(!e.to_string().contains("evil-value"), "{e}");
+    }
+    with(&intent(), &facts(), &["PATH=/evil-value"]).unwrap();
 }
 
 /// RT-AG-16 (#92): podman's `.Config.Timeout` is exactly the argv's
@@ -662,7 +727,7 @@ fn the_environment_is_exactly_image_podman_and_argv_with_values_never_shown() {
     });
     // The image's own HOME and variables are kept; a bad image entry is refused.
     let mut f = facts();
-    f.image.env = Some(vec!["PATH=/usr/bin:/bin".into(), "HOME=/var/x".into()]);
+    f.image.env = Some(vec![PATH.into(), "HOME=/var/x".into()]);
     let mut v = good(&intent(), &f);
     let env = v["process"]["env"].as_array_mut().unwrap();
     env.retain(|x| x != "HOME=/");
@@ -679,10 +744,9 @@ fn the_environment_is_exactly_image_podman_and_argv_with_values_never_shown() {
 fn the_working_directory_is_the_launcher_s() {
     let below = "/workspace/p/made-at-init";
     let mut f = facts();
-    f.image = ImageConfig::parse(
-        format!(r#"{{"Env":["PATH=/usr/bin:/bin"],"WorkingDir":"{below}"}}"#).as_bytes(),
-    )
-    .unwrap();
+    f.image =
+        ImageConfig::parse(format!(r#"{{"Env":["{PATH}"],"WorkingDir":"{below}"}}"#).as_bytes())
+            .unwrap();
     refused_with("process.cwd", &intent(), &f, |v| {
         v["process"]["cwd"] = json!(below);
     });
@@ -1110,7 +1174,9 @@ fn inference() -> (Intent, Facts) {
         guest: "/models/model.gguf".into(),
         rw: false,
     }];
-    (i, facts())
+    let mut f = facts();
+    f.image.env = Some(vec![ENGINE_PATH.into()]);
+    (i, f)
 }
 
 /// The inference role's socket directory is its own tmpfs: the verifier wants

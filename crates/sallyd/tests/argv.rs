@@ -1290,6 +1290,29 @@ fn an_engine_policy_out_of_its_bounds_is_refused() {
     }
 }
 
+/// The engine starts offline: its HTTP client cannot be left out of its build, and with
+/// `--offline` it downloads no model. An argv without the token, or with it twice, is refused.
+/// Control: the builder's argv, which has it once.
+#[test]
+fn an_engine_that_is_not_started_offline_is_refused() {
+    let f = Fx::new();
+    let (a, ia) = inference_base(&f);
+    check_argv(&a, &ia).unwrap();
+    let is_offline = |x: &String| x == "--offline";
+    let mut without = a.clone();
+    without.retain(|x| !is_offline(x));
+    let mut twice = a.clone();
+    twice.push("--offline".to_owned());
+    for (b, what) in [(&without, "without it"), (&twice, "twice")] {
+        let r = check_argv(b, &ia);
+        assert!(
+            matches!(&r, Err(ArgvError::Forbidden(m)) if m.starts_with("the Inference command must be")),
+            "{what}: {r:?}"
+        );
+    }
+    assert_eq!(a.iter().filter(|x| is_offline(x)).count(), 1, "{a:?}");
+}
+
 /// The engine's command is the fixed one for its launch's context and CPU limit, token for
 /// token: each token changed or left out, and any added, is refused. So `-ngl` above 0, another
 /// `-c` (0 included), other thread counts, the prompt cache, the context checkpoints, other
