@@ -635,8 +635,8 @@ and confirms the container is gone (`podman container exists`). If it is not gon
 keeps its claims and the caller gets the handle back to retry. Otherwise teardown ends the
 watchdog and the proxy, waits for the session's last file operation (no bound), removes
 `git/` and `profiles/` through `podman unshare` (overlay work directories belong to the
-container's user namespace), removes the socket directory, keeps `stage/`, and releases the
-overlap claims. After a teardown that succeeded, the registry writes the session's last entry,
+container's user namespace), removes the socket directory (each is tried, whatever became of the
+others), keeps `stage/`, and releases the overlap claims. After a teardown that succeeded, the registry writes the session's last entry,
 `session.closed`, through `Launcher::close` (§5.4, #94).
 
 **Hermetic podman** (#11). Every podman process gets a cleared environment plus

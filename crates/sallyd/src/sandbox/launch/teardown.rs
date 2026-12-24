@@ -186,9 +186,9 @@ impl Launcher {
             // once, so no other workspace ever carries this name.
             if self.presence(&e.running.name, logs).await == Presence::Absent {
                 if after_removal >= STOP_RETRIES_AFTER_REMOVAL {
-                    // Gone: `stop` never got past asking, or it could not remove the scratch.
-                    // Nobody is told of what stays undone from here on, so the log is.
-                    e.running.owner = Owner::Ended;
+                    // Gone: `stop` never got past asking, could not remove the scratch, or could
+                    // not write its entry. Nobody is told of what stays undone from here on, so
+                    // the log is.
                     if let Err(error) = self.release_gone(&mut e.running).await {
                         self.oplog.error(
                             "sandbox",
@@ -199,6 +199,7 @@ impl Launcher {
                     if !e.running.stop_audited {
                         self.unaudited("sandbox.stop", &id);
                     }
+                    e.running.owner = Owner::Ended;
                     return self.cleanup_confirmed(Role::Workspace, &id);
                 }
                 after_removal += 1;
@@ -525,7 +526,7 @@ impl Launcher {
     /// capped (RT-AG-08b); its id is among the unconfirmed containers meanwhile, unless an earlier
     /// stop already removed the container. The first failure with the container not confirmed
     /// gone is audited as `sandbox.stop_failed` (RT-AUD-03). TODO(#135): one loop with
-    /// [`Self::stop_unreceived`].
+    /// [`Self::stop_unreceived`], which also logs an entry it gave up writing; this one does not.
     pub(super) async fn stop_role_unreceived(&self, mut running: RoleRunning) {
         running.owner = Owner::Launcher;
         let (role, id) = (running.role, running.subject.id().as_str().to_owned());
@@ -628,8 +629,10 @@ impl Launcher {
     }
 
     /// The exec gate of `session`, held, for its container's removal. No bound: a write in the
-    /// workspace's view that never returns keeps the container and the claims (fails closed),
-    /// and the log says what is waited for.
+    /// workspace's view that never returns keeps the container and the claims (fails closed). A
+    /// wait past [`STOP_DRAIN`] is a warning that says what is waited for, and no more: a disk
+    /// measurement holds the gate too, and a healthy one may take longer than that
+    /// (`stage::WALK_DEADLINE`).
     async fn hold_gate<'g>(
         &self,
         gate: &'g tokio::sync::Mutex<()>,
@@ -639,9 +642,9 @@ impl Launcher {
         if let Ok(held) = tokio::time::timeout(STOP_DRAIN, &mut lock).await {
             return held;
         }
-        self.oplog.error(
+        self.oplog.warn(
             "sandbox",
-            "a session's removal waits for the work in its container to end",
+            "a session's removal waits for a file operation or a disk measurement to end",
             &[("session", session)],
         );
         lock.await
@@ -689,7 +692,8 @@ impl Launcher {
     }
 
     /// Removes the session's scratch. Files in overlay work directories belong to the
-    /// container's user namespace, so removal runs through `podman unshare`.
+    /// container's user namespace, so removal runs through `podman unshare`. Every folder is
+    /// tried, whatever became of the one before it; the first error is the answer.
     async fn remove_dirs(&self, paths: &SessionPaths, keep_stage: bool) -> Result<(), LaunchError> {
         let data = paths.data_root().to_owned();
         let targets = blocking(move || {
@@ -700,19 +704,25 @@ impl Launcher {
             };
             Ok(all
                 .into_iter()
-                .filter(|t| std::fs::symlink_metadata(t).is_ok())
+                .filter(|t| {
+                    // Only a folder that is not there is passed over.
+                    let found = std::fs::symlink_metadata(t);
+                    !matches!(found, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                })
                 .collect::<Vec<_>>())
         })
         .await?;
+        let mut removed = Ok(());
         for t in &targets {
-            self.unshare_rm(t).await?;
+            removed = removed.and(self.unshare_rm(t).await);
         }
         let sockets = paths.socket_root().to_owned();
-        blocking(move || match std::fs::remove_dir_all(&sockets) {
+        let gone = blocking(move || match std::fs::remove_dir_all(&sockets) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(LaunchError::Internal(format!("{}: {e}", sockets.display()))),
         })
-        .await
+        .await;
+        removed.and(gone)
     }
 }

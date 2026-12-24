@@ -1465,11 +1465,12 @@ fn rt_ag_08b_a_stop_ends_the_operations_before_the_folder_is_released() {
 }
 
 /// A stop waits for the work that holds the session's exec gate before it removes the container,
-/// without a bound, and the log says so once. Controls: the container is still there while it
-/// waits, and a stop that finds the gate free writes no such line.
+/// without a bound, and the log says so once, as a warning. The line ends nothing: a while after
+/// it the container is still there and the stop still waits. Control: a stop that finds the gate
+/// free writes no such line.
 #[test]
 fn a_stop_that_waits_at_the_exec_gate_says_so() {
-    const LINE: &str = "a session's removal waits for the work in its container to end";
+    const LINE: &str = "a session's removal waits for a file operation or a disk measurement";
     rt().block_on(async {
         let x = Lx::new();
         let v = x.f.load("");
@@ -1487,13 +1488,17 @@ fn a_stop_that_waits_at_the_exec_gate_says_so() {
             x.oplog_text().contains(LINE)
         })
         .await;
+        // Longer than a removal takes: one begun after the line would show.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(exists(&name), "removed under the work that holds the gate");
         assert!(!stop.is_finished());
         drop(held);
         let _done = stop.await.unwrap().expect("the stop is confirmed");
         assert!(!exists(&name));
         let log = x.oplog_text();
-        assert_eq!(log.matches(LINE).count(), 1, "{log}");
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(LINE)).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains(" warn sandbox "), "{lines:?}");
     });
 }
 

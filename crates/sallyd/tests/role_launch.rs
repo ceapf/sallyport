@@ -34,6 +34,7 @@ fn absent_image() -> ImageRef {
 /// which run first, never swap. Armed with `rm`, it fails every `rm` until disarmed instead;
 /// while `<at>/rmfail` exists it fails every `rm` of the real container too, armed or not.
 /// While `<at>/existsfail` exists, every other `container exists` fails, the first one too.
+/// While `<at>/unsharefail` exists, a session's `git` folder cannot be removed (`unshare rm`).
 /// The verb is the first word after the global `--flag value` pairs.
 fn logging_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
@@ -56,6 +57,8 @@ fn logging_podman(at: &Path, real: &Path) -> PathBuf {
              if [ \"$v\" = container ] && [ -e '{at}/existsfail' ]; then\n\
              if [ -e '{at}/asked' ]; then rm -f '{at}/asked'; \
              else : >'{at}/asked'; exit 125; fi; fi\n\
+             if [ -e '{at}/unsharefail' ]; then case \"$*\" in *'unshare rm '*/git) \
+             exit 125 ;; esac; fi\n\
              '{real}' \"$@\"\nrc=$?\n\
              if [ $rc -eq 0 ] && [ \"$v\" = create ] && [ \"$when\" = create ]; then swap; fi\n\
              exit $rc\n"
@@ -741,14 +744,15 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folde
     let (dir, _cleanup) = scratch("ws-probe-gone");
     rt().block_on(async {
         let x = Lx::with_podman_and_cleanup(|real| logging_podman(&dir, real), short);
+        x.f.tree("code/myproject", &[".git"], &[]);
         let v =
             x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
         let ws = x.launch(&v, "w-gone").await.unwrap();
         let name = ws.name().to_owned();
         let e = x.launch(&v, "w-next").await.unwrap_err();
         assert!(matches!(e, LaunchError::Overlap(_)), "control: {e:?}");
-        let scratch = ws.paths().data_root().join("profiles");
-        assert!(scratch.exists(), "control: {scratch:?}");
+        let scratch = ["git", "profiles"].map(|d| ws.paths().data_root().join(d));
+        assert!(scratch.iter().all(|d| d.exists()), "control: {scratch:?}");
         std::fs::write(dir.join("existsfail"), b"").unwrap();
         x.events.fail(&["sandbox.stop"]);
         drop(ws);
@@ -761,7 +765,9 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folde
         x.events.fail(&[]);
         assert!(!exists(&name));
         assert_gave_up(&x);
-        assert!(!scratch.exists(), "left: {scratch:?}");
+        for d in &scratch {
+            assert!(!d.exists(), "left: {d:?}");
+        }
         let log = x.oplog_text();
         let unwritten = log
             .lines()
@@ -813,12 +819,53 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_waits_for_its_oper
     });
 }
 
-/// Asserts that a dropped workspace's stop of `x` gave up after its bounded tries: one failed and
-/// then three more, none of which got past asking. A stop that was confirmed logs fewer.
+/// A scratch folder that cannot be removed holds nothing else back: that stop still removes the
+/// others and releases the session's folder, and the log names once what is left. Control: both
+/// folders are there before the drop.
+#[test]
+fn a_dropped_workspace_whose_scratch_cannot_be_removed_still_releases_its_folders() {
+    use std::time::{Duration, Instant};
+    let short = sallyd::sandbox::CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+    let (dir, _cleanup) = scratch("ws-probe-left");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| logging_podman(&dir, real), short);
+        x.f.tree("code/myproject", &[".git"], &[]);
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let ws = x.launch(&v, "w-left").await.unwrap();
+        let name = ws.name().to_owned();
+        let [git, profiles] = ["git", "profiles"].map(|d| ws.paths().data_root().join(d));
+        assert!(git.exists() && profiles.exists(), "control");
+        for marker in ["existsfail", "unsharefail"] {
+            std::fs::write(dir.join(marker), b"").unwrap();
+        }
+        drop(ws);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !x.launcher.unconfirmed_containers().is_empty() || x.sessions.is_live(&id_of(&name)) {
+            assert!(Instant::now() < deadline, "the session was never released");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for marker in ["existsfail", "unsharefail"] {
+            std::fs::remove_file(dir.join(marker)).unwrap();
+        }
+        assert!(!exists(&name));
+        assert_gave_up(&x);
+        assert!(git.exists(), "the one that cannot be removed");
+        assert!(!profiles.exists(), "left: {profiles:?}");
+        let log = x.oplog_text();
+        let left = "a stopped session's scratch was not removed";
+        assert_eq!(log.matches(left).count(), 1, "{log}");
+        let next = x.launch(&v, "w-left-again").await.unwrap();
+        x.stop(next).await;
+    });
+}
+
+/// Asserts that a dropped workspace's stop of `x` gave up after its bounded tries: the fourth
+/// one failed too, the first and then three more. A stop that was confirmed has no fourth.
 fn assert_gave_up(x: &Lx) {
     let log = x.oplog_text();
-    let tries = log.lines().filter(|l| l.contains("container stop failed"));
-    assert_eq!(tries.count(), 4, "{log}");
+    let last = |l: &str| l.contains("container stop failed") && l.contains("attempt=\"4\"");
+    assert!(log.lines().any(last), "{log}");
 }
 
 /// The session id a workspace container's name carries.
