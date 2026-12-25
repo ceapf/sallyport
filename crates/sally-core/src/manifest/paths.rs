@@ -5,9 +5,14 @@
 //! *contains* a rule (is a strict ancestor of it). Two rules (`/` and `$HOME`) are "root only":
 //! the root itself is refused, and their descendants are fine. "Contains" refers to real
 //! directory nesting, not symlinks: a symlink inside a mount resolves inside the container's
-//! rootfs (RT-FS-03), so `~/code` with `~/code/.ssh -> ~/.ssh` is allowed.
+//! rootfs (RT-FS-03), so `~/code` with `~/code/.ssh -> ~/.ssh` is allowed. A link the other way,
+//! on the way *to* a rule's folder, decides where that folder is, and so do a part of its path
+//! that is missing and a folder the path leaves with `..`: a candidate that contains such a place
+//! is refused (RT-FS-05, RT-FS-19).
 #![deny(clippy::indexing_slicing)]
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -175,6 +180,87 @@ struct Rule {
     ids: Vec<DirId>,
     /// Subtree rules: identities of the existing real ancestors, each with its path.
     ancestors: Vec<(DirId, PathBuf)>,
+    /// Subtree rules: the places on the way to it that refuse a folder its forms do not
+    /// ([`places_on_the_way`]).
+    places: Vec<Place>,
+}
+
+impl Rule {
+    /// The reason as the end of a message: `: <reason>`, or nothing.
+    fn because(&self) -> String {
+        self.reason.map_or_else(String::new, |w| format!(": {w}"))
+    }
+}
+
+/// What stands at a [`Place`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceKind {
+    /// A link the path follows.
+    Link,
+    /// A folder the path enters and leaves with `..`: a link in its place leads the `..` to
+    /// another folder.
+    Climbed,
+    /// The part the walk stops at, missing or unreadable: what is made there is where the path
+    /// goes on.
+    Gap,
+}
+
+impl PlaceKind {
+    /// What a refusal calls it.
+    const fn said(self) -> &'static str {
+        match self {
+            Self::Link => "a link",
+            Self::Climbed => "a folder",
+            Self::Gap => "a missing or unreadable part",
+        }
+    }
+}
+
+/// A place on the way to a protected path (RT-FS-05, RT-FS-19). Whoever can replace what stands
+/// there decides where the path ends, so a mount that contains it is refused; a mount beside it,
+/// or of the place itself, is not.
+#[derive(Debug, Clone)]
+struct Place {
+    kind: PlaceKind,
+    /// The real folder holding it, and its name.
+    at: PathBuf,
+    /// Identities of the folders above it, each with how many levels up it is (1: the folder
+    /// holding it), but for those above an earlier place of the same rule, which has them.
+    above: Vec<(DirId, usize)>,
+}
+
+impl Place {
+    /// Whether `candidate` contains the place: it is the folder holding it, or lies above that.
+    fn is_below(&self, candidate: &Path) -> bool {
+        self.at.parent().is_some_and(|f| f.starts_with(candidate))
+    }
+
+    /// The folder above the place that has identity `id`, if one has.
+    fn folder_with(&self, id: DirId) -> Option<&Path> {
+        let (_, up) = self.above.iter().find(|(i, _)| *i == id)?;
+        self.at.ancestors().nth(*up)
+    }
+
+    /// Whether `rule` refuses every folder that contains the place already: the folder holding
+    /// it lies above, at or inside one of the rule's forms, or contains one of its places.
+    fn is_covered_by(&self, rule: &Rule) -> bool {
+        let refused = |folder| {
+            rule.forms.iter().any(|f| overlaps(f, folder))
+                || rule.places.iter().any(|p| p.is_below(folder))
+        };
+        rule.scope == Scope::Subtree && self.at.parent().is_some_and(refused)
+    }
+
+    /// What a refusal says of the place, on the way to `rule`: `<place>, a link on the way to
+    /// <label>` and the rule's reason.
+    fn on_the_way_to(&self, rule: &Rule) -> String {
+        let (at, what) = (self.at.display(), self.kind.said());
+        format!(
+            "{at}, {what} on the way to {}{}",
+            rule.label,
+            rule.because()
+        )
+    }
 }
 
 /// The effective mount denylist for one validation run.
@@ -292,13 +378,13 @@ impl Denylist {
 
     /// Appends a rule for each link's target, labelled with the link and carrying the reason of
     /// the folder that holds it, unless every form of the target is already at or inside a
-    /// subtree rule.
+    /// subtree rule and every place on the way to it is covered too.
     ///
     /// Coverage is checked against the rules that are not link rules, and a target already
     /// made a rule is skipped by its exact path, so the work grows linearly with the links.
     fn add_links(&mut self, links: Vec<Link>) {
         let fixed = self.rules.len();
-        let mut targets = std::collections::HashSet::new();
+        let mut targets = HashSet::new();
         for l in links {
             // Keyed by the target as the kernel reads it, not its normalized form: `s/../x`
             // through a linked `s` and a plain `x` normalize alike but resolve apart.
@@ -308,7 +394,11 @@ impl Denylist {
             let shown = normalize(&l.target);
             let label = format!("{}, which {} points to", shown.display(), l.link.display());
             let r = rule(&l.target, Scope::Subtree, Some(&label), Some(l.reason));
-            if !r.forms.iter().all(|f| self.covers(f, fixed)) {
+            let covered = r.forms.iter().all(|f| self.covers(f, fixed))
+                && r.places
+                    .iter()
+                    .all(|p| self.rules.iter().take(fixed).any(|k| p.is_covered_by(k)));
+            if !covered {
                 self.rules.push(r);
             }
         }
@@ -323,10 +413,33 @@ impl Denylist {
             .any(|r| r.forms.iter().any(|f| p.starts_with(f)))
     }
 
-    /// Returns why `candidate` (absolute, normalized) is refused, if it is.
+    /// Returns why `candidate` (absolute, normalized) is refused, if it is: by a rule's own
+    /// forms, or else because it contains a place on the way to one.
     pub(crate) fn refused(&self, candidate: &Path) -> Option<Refusal> {
+        self.refused_by_forms(candidate).or_else(|| {
+            let (r, p) = self
+                .on_the_way()
+                .find(|(_, place)| place.is_below(candidate))?;
+            Some(Refusal::by(r, format!("contains {}", p.on_the_way_to(r))))
+        })
+    }
+
+    /// Every place on the way to a rule, with its rule: the links of all rules first, then the
+    /// other places.
+    fn on_the_way(&self) -> impl Iterator<Item = (&Rule, &Place)> {
+        let all = || {
+            self.rules
+                .iter()
+                .flat_map(|r| r.places.iter().map(move |p| (r, p)))
+        };
+        let links = all().filter(|(_, p)| p.kind == PlaceKind::Link);
+        links.chain(all().filter(|(_, p)| p.kind != PlaceKind::Link))
+    }
+
+    /// Why `candidate` is refused by a rule's forms, if it is.
+    fn refused_by_forms(&self, candidate: &Path) -> Option<Refusal> {
         self.rules.iter().find_map(|r| {
-            let why = r.reason.map_or_else(String::new, |w| format!(": {w}"));
+            let why = r.because();
             let said = |why: String| Refusal::by(r, why);
             r.forms.iter().find_map(|f| match r.scope {
                 Scope::RootOnly if candidate == f => Some(said(format!("is {}{why}", r.label))),
@@ -343,26 +456,32 @@ impl Denylist {
     }
 
     /// Returns why a directory with identity `id` is refused, if it is: it is a rule's
-    /// directory, or an ancestor of a subtree rule's, under another path (a bind mount or a
-    /// second mount of the same filesystem; RT-FS-14). Aliases of directories *inside* a rule
-    /// are not detected: TODO(#28) (the same ancestry gap as the overlap rule's re-review M-2,
-    /// #17).
+    /// directory, or a folder above a subtree rule's or above a place on the way to one, under
+    /// another path (a bind mount or a second mount of the same filesystem; RT-FS-14). Aliases
+    /// of directories *inside* a rule are not detected: TODO(#28) (the same ancestry gap as the
+    /// overlap rule's re-review M-2, #17).
     pub(crate) fn refused_by_id(&self, id: DirId) -> Option<Refusal> {
-        let why = |r: &Rule| r.reason.map_or_else(String::new, |w| format!(": {w}"));
         let same = self.rules.iter().find(|r| r.ids.contains(&id));
         if let Some(r) = same {
-            let text = format!("is the same directory as {}{}", r.label, why(r));
+            let text = format!("is the same directory as {}{}", r.label, r.because());
             return Some(Refusal::by(r, text));
         }
-        self.rules.iter().find_map(|r| {
+        let alias = |a: &Path, what: String| {
+            format!(
+                "is the same directory as {}, which contains {what}",
+                a.display()
+            )
+        };
+        let above = self.rules.iter().find_map(|r| {
             let (_, a) = r.ancestors.iter().find(|(i, _)| *i == id)?;
-            let text = format!(
-                "is the same directory as {}, which contains {}{}",
-                a.display(),
-                r.label,
-                why(r)
-            );
-            Some(Refusal::by(r, text))
+            let what = format!("{}{}", r.label, r.because());
+            Some(Refusal::by(r, alias(a, what)))
+        });
+        above.or_else(|| {
+            self.on_the_way().find_map(|(r, p)| {
+                let a = p.folder_with(id)?;
+                Some(Refusal::by(r, alias(a, p.on_the_way_to(r))))
+            })
         })
     }
 }
@@ -496,8 +615,9 @@ fn scan_folders(env: &HostEnv, scan: &mut Scan) -> Result<(), Incomplete> {
     Ok(())
 }
 
-/// The most links of a configured binary's chain that are followed: the kernel's own limit
-/// (`MAXSYMLINKS`), past which it refuses to run the file.
+/// The most links that are followed, in a configured binary's chain ([`chain_folders`]) and on
+/// the way to a rule's path ([`way`]): the kernel's own limit (`MAXSYMLINKS`), past which it
+/// resolves no path.
 const MAX_HOPS: usize = 40;
 
 /// The rules for a binary `config.toml` names, each a subtree rule led by the setting (by the
@@ -525,12 +645,16 @@ fn binary_rules(b: &ConfiguredBinary) -> Vec<Rule> {
     let mut rules: Vec<Rule> = Vec::new();
     for f in chain_folders(&b.path).iter().chain(&b.held) {
         let r = make(f);
-        // A folder whose every form an earlier rule already has adds nothing.
-        if !r
+        // A folder whose every form an earlier rule already has adds nothing, if the places on
+        // the way to it are covered too.
+        let covered = r
             .forms
             .iter()
             .all(|x| rules.iter().any(|k| k.forms.contains(x)))
-        {
+            && r.places
+                .iter()
+                .all(|p| rules.iter().any(|k| p.is_covered_by(k)));
+        if !covered {
             rules.push(r);
         }
     }
@@ -593,8 +717,6 @@ fn subtree_rule(p: &Path, reason: &'static str) -> Rule {
 }
 
 fn rule(p: &Path, scope: Scope, label: Option<&str>, reason: Option<&'static str>) -> Rule {
-    // TODO(#28): a rule that is a dangling symlink contributes neither its target nor the
-    // target's ancestors.
     let lexical = normalize(p);
     let mut forms = vec![lexical.clone()];
     if let Ok(real) = std::fs::canonicalize(p)
@@ -606,7 +728,9 @@ fn rule(p: &Path, scope: Scope, label: Option<&str>, reason: Option<&'static str
     let mut ids: Vec<DirId> = forms.iter().filter_map(|f| dir_id(f)).collect();
     ids.dedup();
     let mut ancestors = Vec::new();
+    let mut places = Vec::new();
     if scope == Scope::Subtree {
+        places = places_on_the_way(p, &forms);
         // Ancestors of every form: the real one where the rule exists, the lexical one (whose
         // ancestors are resolved by `metadata`) where it does not yet.
         for a in forms.iter().flat_map(|f| f.ancestors().skip(1)) {
@@ -625,7 +749,100 @@ fn rule(p: &Path, scope: Scope, label: Option<&str>, reason: Option<&'static str
         reason,
         ids,
         ancestors,
+        places,
     }
+}
+
+/// The places on the way to `p` ([`way`]), the links first, that refuse a folder which neither
+/// one of the rule's `forms` nor an earlier place refuses: what contains a place held in a folder
+/// at or above a form contains that form, and what contains one held above another place
+/// contains that place.
+///
+/// Each folder's identity is read once, so a path that climbs a deep tree costs no more than its
+/// walk does.
+fn places_on_the_way(p: &Path, forms: &[PathBuf]) -> Vec<Place> {
+    let mut found = way(p);
+    found.sort_by_key(|(kind, _)| *kind != PlaceKind::Link);
+    let mut places = Vec::new();
+    // The folders above the places kept so far. With a folder, all above it are in here.
+    let mut seen = HashSet::new();
+    for (kind, at) in &found {
+        let refused = |f: &Path| seen.contains(f) || forms.iter().any(|x| x.starts_with(f));
+        if at.parent().is_none_or(refused) {
+            continue;
+        }
+        let levels = at.ancestors().enumerate().skip(1);
+        let above = levels
+            .take_while(|(_, folder)| seen.insert(*folder))
+            .filter_map(|(up, folder)| dir_id(folder).map(|id| (id, up)))
+            .collect();
+        places.push(Place {
+            kind: *kind,
+            at: at.clone(),
+            above,
+        });
+    }
+    places
+}
+
+/// The places that decide where `p` (absolute) ends, as the kernel resolves it: each link it
+/// follows, each folder it leaves with `..` (but `/`), and the part the walk stops at, if it
+/// does. Each is given once, in the order it is met, by the real folder holding it and its name.
+///
+/// A relative target starts at its link's real folder, and a `..` after a link climbs the real
+/// folder. The walk stops at a part that is missing or cannot be read (a real path too long to
+/// be read whole is one), and at the first link past [`MAX_HOPS`], which is kept: a folder in
+/// its place would make the path resolve again. A file left with `..` is climbed like a folder,
+/// though the kernel stops there: that keeps the file, and what comes after it.
+// TODO(#527): one budget for all the walks of a validation, and a passing read error reported.
+fn way(p: &Path) -> Vec<(PlaceKind, PathBuf)> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut keep = |kind, at: &Path| {
+        if seen.insert(at.to_owned()) {
+            found.push((kind, at.to_owned()));
+        }
+    };
+    // Only followed links count: a path of many `..` is walked to its end.
+    let mut hops = 0..MAX_HOPS;
+    // The real folder reached so far, and the parts left to walk from it, the next one last.
+    let mut at = PathBuf::from("/");
+    let mut rest = parts_last_first(p);
+    while let Some(part) = rest.pop() {
+        if part == "/" {
+            // An absolute target starts over.
+            at = PathBuf::from("/");
+        } else if part == ".." {
+            let left = at.clone();
+            if at.pop() {
+                keep(PlaceKind::Climbed, &left);
+            }
+        } else if part != "." {
+            let next = at.join(part);
+            match std::fs::read_link(&next) {
+                Ok(target) => {
+                    keep(PlaceKind::Link, &next);
+                    if hops.next().is_none() {
+                        break;
+                    }
+                    rest.extend(parts_last_first(&target));
+                }
+                // There, and not a link.
+                Err(e) if e.kind() == ErrorKind::InvalidInput => at = next,
+                Err(_) => {
+                    keep(PlaceKind::Gap, &next);
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The parts of `p`, the last one first: `/` for the root, `..` and a leading `.` as written.
+fn parts_last_first(p: &Path) -> Vec<OsString> {
+    let parts = p.components().rev();
+    parts.map(|c| c.as_os_str().to_owned()).collect()
 }
 
 /// Lexical normalization: drops `.`, resolves `..` textually. Used only for the *early*
@@ -1444,6 +1661,413 @@ mod tests {
         assert_eq!(chain_folders(&home.join("x/l")).len(), MAX_HOPS + 1);
         assert_eq!(MAX_HOPS, 40);
         assert_eq!(binary_rules(&binary(home.join("x/l"))).len(), 2);
+    }
+
+    fn sym(target: impl AsRef<Path>, link: &Path) {
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    use PlaceKind::{Climbed, Gap, Link as Hop};
+
+    /// The places on the way to `path` under `home` are `want`, given under `home` too.
+    #[track_caller]
+    fn assert_way(home: &Path, path: &str, want: &[(PlaceKind, &str)]) {
+        let want: Vec<_> = want.iter().map(|(k, p)| (*k, home.join(p))).collect();
+        assert_eq!(way(&home.join(path)), want, "{path}");
+    }
+
+    /// The walk gives each link by its own place, in order: a relative target starts at the
+    /// link's real folder, and a `..` after a link climbs the folder it leads to, which is a
+    /// place too, once however often it is left. A path with neither gives none, and nor does
+    /// climbing `/`.
+    #[test]
+    fn the_way_to_a_path_is_each_link_and_each_folder_left() {
+        let t = TmpHome::new("way");
+        let home = t.home();
+        assert_way(&home, "code/x", &[]);
+        assert_eq!(way(Path::new("/../..")), []);
+        for d in ["b/c", "deep/er"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        sym("../b/m", &home.join("a/l"));
+        sym("./c", &home.join("b/m"));
+        sym(home.join("deep/er"), &home.join("s"));
+        sym(home.join("code"), &home.join("deep/k"));
+        assert_way(&home, "a/l", &[(Hop, "a/l"), (Climbed, "a"), (Hop, "b/m")]);
+        assert_way(
+            &home,
+            "s/../k/x",
+            &[(Hop, "s"), (Climbed, "deep/er"), (Hop, "deep/k")],
+        );
+        // The folder of the second link is reached through the first.
+        let through = [
+            (Hop, "s"),
+            (Climbed, "deep/er"),
+            (Climbed, "deep"),
+            (Hop, "a/l"),
+            (Climbed, "a"),
+            (Hop, "b/m"),
+        ];
+        assert_way(&home, "s/../../a/l", &through);
+        assert_way(&home, "code/../code/../code/x", &[(Climbed, "code")]);
+    }
+
+    /// The walk ends at a part that is missing, or that cannot be read (one below a file), and
+    /// keeps it with the places before it, whatever comes after.
+    #[test]
+    fn the_way_ends_at_a_missing_or_unreadable_part_and_keeps_it() {
+        let t = TmpHome::new("wayend");
+        let home = t.home();
+        sym(home.join("nowhere/x"), &home.join("a/l"));
+        sym(home.join("code"), &home.join("s"));
+        std::fs::write(home.join("file"), "x").unwrap();
+        assert_way(&home, "a/l/y", &[(Hop, "a/l"), (Gap, "nowhere")]);
+        assert_way(&home, "gone/../s", &[(Gap, "gone")]);
+        assert_way(&home, "file/x/y", &[(Gap, "file/x")]);
+    }
+
+    /// [`MAX_HOPS`] links are followed, and the next one is kept and ends the walk. Only links
+    /// count: a link after more folders left than that is kept. A loop ends.
+    #[test]
+    fn the_way_ends_at_the_link_past_the_bound() {
+        let t = TmpHome::new("waybound");
+        let home = t.home();
+        // `c0 -> c1 -> … -> c41 -> code`: 42 links.
+        for i in 0..42 {
+            let next = if i == 41 {
+                "code".to_owned()
+            } else {
+                format!("c{}", i + 1)
+            };
+            sym(next, &home.join(format!("c{i}")));
+        }
+        let links = |from: usize, to: usize| (from..to).map(|i| (Hop, home.join(format!("c{i}"))));
+        assert_eq!(way(&home.join("c0")), links(0, 41).collect::<Vec<_>>());
+        assert_eq!(way(&home.join("c1/gone")), links(1, 42).collect::<Vec<_>>());
+        let whole: Vec<_> = links(2, 42)
+            .chain([(Gap, home.join("code/gone"))])
+            .collect();
+        assert_eq!(way(&home.join("c2/gone")), whole);
+
+        let mut path = home.clone();
+        let mut want = Vec::new();
+        for i in 0..=MAX_HOPS {
+            let left = home.join(format!("n{i}"));
+            std::fs::create_dir(&left).unwrap();
+            path.extend([format!("n{i}").as_str(), ".."]);
+            want.push((Climbed, left));
+        }
+        want.push((Hop, home.join("c41")));
+        assert_eq!(way(&path.join("c41")), want);
+
+        sym(home.join("y/l"), &home.join("x/l"));
+        sym(home.join("x/l"), &home.join("y/l"));
+        assert_way(&home, "x/l", &[(Hop, "x/l"), (Hop, "y/l")]);
+    }
+
+    /// With `p` in `filesystem.deny`, each of `folders` is refused because it contains `place`,
+    /// by path and by identity (RT-FS-14), and each of `free` is not. Twin: without the entry
+    /// all are free.
+    #[track_caller]
+    fn assert_contains(t: &TmpHome, place: &str, what: &str, folders: &[&str], free: &[&str]) {
+        let home = t.home();
+        let e = env(home.to_str().unwrap());
+        let without = fixed(&e, &[]);
+        let d = fixed(&e, &[home.join("p")]);
+        let way = format!(
+            "contains {}, {what} on the way to {}: {USER_DENY}",
+            home.join(place).display(),
+            home.join("p").display()
+        );
+        for rel in folders.iter().chain(free) {
+            let (folder, id) = (home.join(rel), t.id(&format!("home/{rel}")));
+            assert_eq!(without.refusal(&folder), None, "twin: {rel}");
+            assert_eq!(without.refusal_by_id(id), None, "twin: {rel}");
+            let refused = folders.contains(rel);
+            let by_id = format!("is the same directory as {}, which {way}", folder.display());
+            assert_eq!(d.refusal(&folder), refused.then(|| way.clone()), "{rel}");
+            assert_eq!(d.refusal_by_id(id), refused.then_some(by_id), "{rel}");
+        }
+    }
+
+    /// RT-FS-19: a rule keeps the links between its own path and the folder it ends in, not the
+    /// one whose folder a form refuses already. What contains such a link is refused; the folder
+    /// beside it is free. A rule for the home itself keeps none.
+    #[test]
+    fn a_folder_that_holds_a_link_on_the_way_to_a_rule_is_refused() {
+        let t = TmpHome::new("kept");
+        let home = t.home();
+        for d in ["mid/in", "mid/other", "real/p"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let hop = home.join("mid/in/p");
+        sym(home.join("real/p"), &hop);
+        sym(&hop, &home.join("p"));
+        let kept: Vec<PathBuf> = subtree_rule(&home.join("p"), USER_DENY)
+            .places
+            .into_iter()
+            .map(|p| p.at)
+            .collect();
+        assert_eq!(kept, [hop]);
+        assert!(root_rule(&home.join("p"), "x").places.is_empty());
+        assert_contains(&t, "mid/in/p", "a link", &["mid", "mid/in"], &["mid/other"]);
+    }
+
+    /// RT-FS-19: what contains the missing part a rule's path stops at is refused: who can make
+    /// that part decides what is there.
+    #[test]
+    fn a_folder_that_holds_a_missing_part_on_the_way_to_a_rule_is_refused() {
+        let t = TmpHome::new("gap");
+        std::fs::create_dir_all(t.home().join("mid/in/beside")).unwrap();
+        sym(t.home().join("mid/in/gone/p"), &t.home().join("p"));
+        assert_contains(
+            &t,
+            "mid/in/gone",
+            "a missing or unreadable part",
+            &["mid", "mid/in"],
+            &["mid/in/beside"],
+        );
+    }
+
+    /// RT-FS-19: what contains a folder a rule's path leaves with `..` is refused: a link in its
+    /// place leads the `..` elsewhere. The folder itself is free.
+    #[test]
+    fn a_folder_that_holds_one_left_on_the_way_to_a_rule_is_refused() {
+        let t = TmpHome::new("left");
+        for d in ["mid/in/sub/x", "real/p"] {
+            std::fs::create_dir_all(t.home().join(d)).unwrap();
+        }
+        sym("mid/in/sub/../../../real/p", &t.home().join("p"));
+        assert_contains(
+            &t,
+            "mid/in/sub",
+            "a folder",
+            &["mid", "mid/in"],
+            &["mid/in/sub", "mid/in/sub/x"],
+        );
+    }
+
+    /// RT-FS-19: a link's target that does not exist yet, spelled with `..` after a linked
+    /// folder, is protected where the kernel looks for it, and as text:
+    /// `~/.local/bin/t -> ~/s/../new/t` with `~/s -> ~/deep/er` and `~/deep/new -> n/new`.
+    #[test]
+    fn a_missing_target_spelled_through_a_linked_folder_is_protected() {
+        let t = TmpHome::new("unborn");
+        let home = t.home();
+        for d in ["deep/er", "deep/n", "new"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        sym("n/new", &home.join("deep/new"));
+        sym(home.join("deep/er"), &home.join("s"));
+        let e = env(home.to_str().unwrap());
+        for rel in ["deep/n", "new"] {
+            assert_eq!(deny(&e, &[]).refusal(&home.join(rel)), None, "twin: {rel}");
+        }
+        sym(home.join("s/../new/t"), &home.join(".local/bin/t"));
+        let d = deny(&e, &[]);
+        let target = format!(
+            "{}, which {} points to: {EXECUTED}",
+            home.join("new/t").display(),
+            home.join(".local/bin/t").display()
+        );
+        assert_eq!(
+            d.refusal(&home.join("deep/n")),
+            Some(format!(
+                "contains {}, a missing or unreadable part on the way to {target}",
+                home.join("deep/n/new").display()
+            ))
+        );
+        assert_eq!(
+            d.refusal(&home.join("new")),
+            Some(format!("contains {target}"))
+        );
+    }
+
+    /// The links of all rules answer before the other places, whatever the rules' order.
+    #[test]
+    fn a_link_is_named_before_a_missing_part_on_the_way_to_another_rule() {
+        let t = TmpHome::new("linksfirst");
+        let home = t.home();
+        std::fs::create_dir_all(home.join("real/q")).unwrap();
+        sym(home.join("real/q"), &home.join("mid/q"));
+        sym(home.join("mid/gone"), &home.join("p"));
+        sym(home.join("mid/q"), &home.join("q"));
+        let e = env(home.to_str().unwrap());
+        let d = fixed(&e, &[home.join("p"), home.join("q")]);
+        let link = format!(
+            "contains {}, a link on the way to {}: {USER_DENY}",
+            home.join("mid/q").display(),
+            home.join("q").display()
+        );
+        let mid = home.join("mid");
+        assert_eq!(d.refusal(&mid), Some(link.clone()));
+        assert_eq!(
+            d.refusal_by_id(t.id("home/mid")),
+            Some(format!(
+                "is the same directory as {}, which {link}",
+                mid.display()
+            ))
+        );
+    }
+
+    /// The rules' own forms answer before any link on the way, whatever the rules' order, so a
+    /// folder refused for both is named by the rule it contains.
+    #[test]
+    fn a_rule_s_own_path_is_named_before_a_link_on_the_way_to_another() {
+        let t = TmpHome::new("formsfirst");
+        let home = t.home();
+        for d in ["mid/own", "real/p"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        sym(home.join("real/p"), &home.join("mid/p"));
+        sym(home.join("mid/p"), &home.join("p"));
+        let e = env(home.to_str().unwrap());
+        let d = fixed(&e, &[home.join("p"), home.join("mid/own")]);
+        let own = format!("contains {}: {USER_DENY}", home.join("mid/own").display());
+        assert_eq!(d.refusal(&home.join("mid")), Some(own.clone()));
+        assert_eq!(
+            d.refusal_by_id(t.id("home/mid")),
+            Some(format!(
+                "is the same directory as {}, which {own}",
+                home.join("mid").display()
+            ))
+        );
+    }
+
+    /// A rule keeps the links first, and of the other places only one that refuses a folder no
+    /// earlier one does. Each folder above them is recorded once, with the first place it
+    /// contains: a path that climbs a deep tree has one place, and as many folders as the tree
+    /// is deep.
+    #[test]
+    fn a_rule_keeps_each_place_that_adds_a_folder_and_each_folder_once() {
+        let t = TmpHome::new("once-each");
+        let home = t.home();
+        let deep: PathBuf = std::iter::repeat_n("d", 30).collect();
+        for d in [PathBuf::from("mid/a/b"), "real/p".into(), deep.clone()] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        sym(home.join("real/p"), &home.join("mid/l"));
+        sym(home.join("mid/a/../l"), &home.join("q"));
+        let kept = |path: PathBuf| -> Vec<(PlaceKind, PathBuf, Vec<usize>)> {
+            let rule = subtree_rule(&home.join(path), USER_DENY);
+            let of = |p: Place| (p.kind, p.at, p.above.iter().map(|(_, up)| *up).collect());
+            rule.places.into_iter().map(of).collect()
+        };
+        // From the folder `mid` up to `/`: every folder above a place directly in it.
+        let all: Vec<usize> = (1..=home.join("mid").ancestors().count()).collect();
+        // The link comes after the folder on the path, and is the one kept of the two.
+        assert_eq!(kept("q".into()), [(Hop, home.join("mid/l"), all.clone())]);
+        // The second adds the folder `mid/a` only.
+        assert_eq!(
+            kept("mid/a/../a/b/../../../real/p".into()),
+            [
+                (Climbed, home.join("mid/a"), all),
+                (Climbed, home.join("mid/a/b"), vec![1])
+            ]
+        );
+        let up: PathBuf = std::iter::repeat_n("..", 30).collect();
+        let bottom = home.join(&deep);
+        let above = (1..bottom.ancestors().count()).collect();
+        assert_eq!(
+            kept(deep.join(up).join("real/p")),
+            [(Climbed, bottom, above)]
+        );
+    }
+
+    /// When a rule refuses every folder that contains a place: its folder lies above, at or
+    /// inside a form of a subtree rule, or contains a place of the rule. A root-only rule never
+    /// does.
+    #[test]
+    fn a_place_is_covered_by_a_rule_around_its_folder_or_with_a_place_below_it() {
+        let at = |p: &str| Place {
+            kind: Hop,
+            at: PathBuf::from(p),
+            above: Vec::new(),
+        };
+        let rule = subtree_rule(Path::new("/h/x"), USER_DENY);
+        for (link, covered) in [
+            ("/h/l", true),
+            ("/h/x/l", true),
+            ("/h/x/in/l", true),
+            ("/h/deep/l", false),
+        ] {
+            assert_eq!(at(link).is_covered_by(&rule), covered, "{link}");
+        }
+        assert!(!at("/h/l").is_covered_by(&root_rule(Path::new("/h"), "the home")));
+        let with = Rule {
+            places: vec![at("/h/deep/l")],
+            ..rule
+        };
+        assert!(at("/h/deep/l").is_covered_by(&with));
+        assert!(at("/h/deep/m").is_covered_by(&with));
+        assert!(!at("/h/deep/in/m").is_covered_by(&with));
+        let root_only = Rule {
+            scope: Scope::RootOnly,
+            ..with
+        };
+        assert!(!at("/h/deep/l").is_covered_by(&root_only));
+    }
+
+    /// RT-FS-05: a step of a binary's chain in a folder that is a rule already still adds its
+    /// own rule when it is reached through a link no rule covers: `x/crun` points to
+    /// `../s/../x/crun-1`, which reads as `x` and leads through `deep/x`. The same step once
+    /// more adds nothing.
+    #[test]
+    fn a_covered_folder_reached_through_an_uncovered_link_is_a_rule() {
+        let t = TmpHome::new("through");
+        let home = t.home();
+        for d in ["x", "deep/er"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join("x/crun-1"), "x").unwrap();
+        sym(home.join("deep/er"), &home.join("s"));
+        sym(home.join("x"), &home.join("deep/x"));
+        sym("../s/../x/crun-1", &home.join("x/crun"));
+        let mut b = binary(home.join("x/crun"));
+        assert_eq!(binary_rules(&b).len(), 2);
+        b.held = vec![home.join("x/../s/../x")];
+        assert_eq!(binary_rules(&b).len(), 2);
+        let mut e = env(home.to_str().unwrap());
+        assert_eq!(fixed(&e, &[]).refusal(&home.join("deep")), None, "twin");
+        e.configured_binaries = vec![b];
+        let said = fixed(&e, &[]).refusal(&home.join("deep")).unwrap();
+        let want = format!(
+            "sandbox.runtime_path: contains {}, a link on the way to ",
+            home.join("deep/x").display()
+        );
+        assert!(said.starts_with(&want), "{said}");
+    }
+
+    /// RT-FS-19: a link whose target lies in a rule adds no rule, unless its way there leads
+    /// through a link no rule covers: `~/.local/bin/x -> ~/priv/l -> ~/two/x -> ~/priv/key`.
+    #[test]
+    fn a_covered_target_reached_through_an_uncovered_link_is_a_rule() {
+        let t = TmpHome::new("target");
+        let home = t.home();
+        for d in ["priv", "two"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join("priv/key"), "x").unwrap();
+        let e = env(home.to_str().unwrap());
+        let deny_priv = [home.join("priv")];
+        let none = fixed(&e, &deny_priv).rules.len();
+        sym(home.join("priv/key"), &home.join(".local/bin/y"));
+        assert_eq!(deny(&e, &deny_priv).rules.len(), none);
+        assert_eq!(deny(&e, &deny_priv).refusal(&home.join("two")), None);
+        sym(home.join("priv/key"), &home.join("two/x"));
+        sym(home.join("two/x"), &home.join("priv/l"));
+        sym(home.join("priv/l"), &home.join(".local/bin/x"));
+        let d = deny(&e, &deny_priv);
+        assert_eq!(d.rules.len(), none + 1);
+        let said = d.refusal(&home.join("two")).unwrap();
+        let want = format!(
+            "contains {}, a link on the way to {}, which {} points to: ",
+            home.join("two/x").display(),
+            home.join("priv/l").display(),
+            home.join(".local/bin/x").display()
+        );
+        assert!(said.starts_with(&want), "{said}");
     }
 
     /// The kind is read only from the root that was identified: another directory's identity
