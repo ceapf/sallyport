@@ -14,7 +14,7 @@ use rustix::fs::{Mode, OFlags};
 use sally_core::manifest::{AuditLevel, BuiltinTool, ValidatedManifest};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::addr::HostNets;
@@ -25,6 +25,7 @@ use super::local::{ClientTls, Connector, LOCAL_QUEUE, Local, ORIGIN, Opened, Rea
 use super::policy::Policy;
 use super::roots::{BundleFiles, Roots, RootsError};
 use super::server::{Dialer, HostAddrs, Interception, Limits, Parts, Proxy, Resolver, until_true};
+use crate::daemon::crash::{CrashReporter, Owned};
 use crate::rpc::rate::Rate;
 use crate::sandbox::AuditSink;
 
@@ -229,8 +230,9 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 /// and every connection task.
 #[derive(Debug)]
 pub struct EgressHandle {
+    // Before `stop`: a dropped handle aborts the loop before the loop could see its sender gone.
+    task: Owned,
     stop: watch::Sender<bool>,
-    task: Option<JoinHandle<()>>,
     connector: Option<Local>,
 }
 
@@ -246,22 +248,12 @@ impl EgressHandle {
     }
 
     /// Stops accepting, ends every connection and waits up to [`STOP_GRACE`] for their
-    /// `egress.close` entries; then aborts what is left.
-    pub async fn shutdown(mut self) {
+    /// `egress.close` entries; then aborts what is left. A panic of a loop that ends in that time
+    /// is reported by then. Dropped while it waits, it aborts at once.
+    pub async fn shutdown(self) {
         self.stop.send_replace(true);
-        if let Some(mut task) = self.task.take()
-            && tokio::time::timeout(STOP_GRACE, &mut task).await.is_err()
-        {
-            task.abort();
-        }
-    }
-}
-
-impl Drop for EgressHandle {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        // The loop goes with the wait: past the grace, it is aborted here.
+        let _ = tokio::time::timeout(STOP_GRACE, self.task).await;
     }
 }
 
@@ -272,14 +264,18 @@ impl Drop for EgressHandle {
 /// unread and without an entry of its own; one `egress.shed` per [`SHED_INTERVAL`] says how many
 /// were, and a stop writes the count of an unfinished interval (an abort before that entry is
 /// written, past [`STOP_GRACE`] or on drop, loses it, as it does an `egress.close`). No
-/// broker-originated connections.
-pub fn serve<R, D, H>(listener: UnixListener, proxy: Arc<Proxy<R, D, H>>) -> EgressHandle
+/// broker-originated connections. A panic of the loop itself is reported to `crash`.
+pub fn serve<R, D, H>(
+    listener: UnixListener,
+    proxy: Arc<Proxy<R, D, H>>,
+    crash: &CrashReporter,
+) -> EgressHandle
 where
     R: Resolver,
     D: Dialer,
     H: HostAddrs,
 {
-    serve_with(listener, proxy, None)
+    serve_with(listener, proxy, None, crash)
 }
 
 /// [`serve`], and with `reach` the broker-originated connections of a [`Local`] connector
@@ -291,6 +287,7 @@ pub fn serve_with<R, D, H>(
     listener: UnixListener,
     proxy: Arc<Proxy<R, D, H>>,
     reach: Option<Reach>,
+    crash: &CrashReporter,
 ) -> EgressHandle
 where
     R: Resolver,
@@ -300,11 +297,9 @@ where
     let (stop, stopping) = watch::channel(false);
     let (tx, rx) = mpsc::channel::<Opened>(LOCAL_QUEUE);
     let connector = reach.map(|r| Local::new(tx, r));
-    // TODO(#480): a panic of the accept loop is not reported as a session crash.
-    let task = tokio::spawn(accept_loop(listener, proxy, rx, stopping));
     EgressHandle {
+        task: crash.owned(NET_SOCK, accept_loop(listener, proxy, rx, stopping)),
         stop,
-        task: Some(task),
         connector,
     }
 }
@@ -505,6 +500,8 @@ pub struct SessionEgress {
     pub level: AuditLevel,
     /// The audit log.
     pub audit: Arc<dyn AuditSink>,
+    /// Where a panic of the listener's accept loop is reported.
+    pub crash: CrashReporter,
     /// Whether the session gets a session CA ([`ca::wanted`]).
     pub ca: bool,
     /// `runtime.timeout`: the CA is valid this long plus [`ca::GRACE`].
@@ -525,7 +522,12 @@ pub struct SessionEgress {
 impl SessionEgress {
     /// The settings of a validated manifest.
     #[must_use]
-    pub fn from_manifest(v: &ValidatedManifest, session: &str, audit: Arc<dyn AuditSink>) -> Self {
+    pub fn from_manifest(
+        v: &ValidatedManifest,
+        session: &str,
+        audit: Arc<dyn AuditSink>,
+        crash: CrashReporter,
+    ) -> Self {
         let m = v.manifest();
         Self {
             policy: Policy::from_manifest(v),
@@ -537,6 +539,7 @@ impl SessionEgress {
             session: session.to_owned(),
             level: m.audit.level,
             audit,
+            crash,
             ca: ca::wanted(m),
             timeout: Duration::from_secs(m.runtime.timeout.as_secs()),
             grants: Spec::from_manifest(v),
@@ -669,7 +672,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> EgressStarter for Egress<R, D, H> {
             limits: Limits::of_session(s.max_connections, s.body_caps),
             interception: s.interception,
         });
-        Ok(serve_with(listener, Arc::new(proxy), reach))
+        Ok(serve_with(listener, Arc::new(proxy), reach, &s.crash))
     }
 }
 

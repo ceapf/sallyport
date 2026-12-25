@@ -78,7 +78,8 @@ fn session_settings_carry_the_ca_condition_and_the_timeout() {
     let names: std::collections::BTreeSet<String> = ["GITHUB_TOKEN".to_owned()].into();
     for (body, ca) in [(format!("{head}{grant}"), true), (head.to_owned(), false)] {
         let v = load(&body, &env, &names).unwrap().manifest;
-        let s = SessionEgress::from_manifest(&v, "s-x", Arc::new(Sink));
+        let crash = CrashReporter::channel().0;
+        let s = SessionEgress::from_manifest(&v, "s-x", Arc::new(Sink), crash);
         assert_eq!(s.ca, ca, "{body}");
         assert_eq!(s.ca, ca::wanted(v.manifest()));
         assert_eq!(s.timeout, Duration::from_secs(90 * 60));
@@ -203,6 +204,7 @@ fn session_of(ca: bool, specs: Vec<Spec>) -> SessionEgress {
         session: "s-ca".into(),
         level: AuditLevel::default(),
         audit: Arc::new(Sink),
+        crash: CrashReporter::channel().0,
         ca,
         timeout: Duration::from_secs(3600),
         grants: specs,

@@ -709,7 +709,8 @@ the stage task (`watchdog.rs`):
 
 **Freeze hygiene.**
 - A guard unpauses on every path except a kill, panics and cancellation included. If the unpause
-  fails, the container is removed.
+  fails, the container is removed; if it panics while the session runs, that is a crash of the
+  session.
 - A failed `unpause` after a walk kills the session (`unpause-failed`).
 - A failed `pause` kills it (`pause-failed`), unless the container is gone; then the watchdog
   ends.
@@ -1589,8 +1590,11 @@ TODO(#28): the harness container (Task 13).
 - `timeout`: `runtime.timeout`, counted from the workspace's `podman init`; `session.timeout` is
   audited first.
 - `crash`: a session task panicked, including a panic anywhere in a tool call, its prepare and
-  gate half included, and a panic in a tool call's blocking section; the oplog line comes first,
-  then `session.crash`.
+  gate half included, a panic in a tool call's blocking section, in the accept loop of any of the
+  session's sockets, in the relay of an engine's streamed reply and in the unpause that a cut
+  disk measurement leaves behind (not one in a connection of `net.sock`: #49); the oplog line
+  comes first, then `session.crash`. One in the end of `net.sock`'s loop, or in an unpause, that
+  comes only once the session's last entries are being written is an oplog line alone.
 - `shutdown`: SIGTERM, SIGINT, SIGHUP or SIGQUIT (handlers installed before startup work, so a
   signal during it is handled once `control.sock` is bound); `control.sock` is closed first,
   then every session stops at once. A second signal meanwhile exits non-zero at once.
