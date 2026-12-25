@@ -160,14 +160,13 @@ impl Pki {
             .signed_by(&leaf_key, &issuer)
             .unwrap();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![leaf.der().clone()], key)
-        .unwrap();
+        let server =
+            rustls::ServerConfig::builder_with_provider(sallyd::egress::server::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf.der().clone()], key)
+                .unwrap();
         Self {
             ca_pem: ca_cert.pem(),
             leaf: leaf.der().clone(),
@@ -536,13 +535,12 @@ pub fn fake_egress_owned(dir: &Path, owner: u32) -> Arc<FakeEgress> {
 /// A TLS client's first flight (one client hello) naming `name`, built at run time: what a
 /// spliced tunnel must see first (RT-NET-13).
 pub fn client_hello(name: &str) -> Vec<u8> {
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
+    let cfg =
+        rustls::ClientConfig::builder_with_provider(sallyd::egress::server::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(name.to_owned()).unwrap();
     let mut conn = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
     let mut out = Vec::new();

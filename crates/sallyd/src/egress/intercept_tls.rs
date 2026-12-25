@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -48,7 +49,7 @@ impl Interception {
     /// [`Self::new`]'s work, in a function cargo-mutants mutates (it leaves `new` alone; #87).
     fn build(tls: SessionTls, roots: Roots, credentials: Credentials) -> Result<Self, CaError> {
         hosts_match(&tls, &credentials)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crypto_provider();
         let upstream = upstream_client(&roots)?;
         let mut servers = Vec::with_capacity(tls.leaves.len());
         for leaf in &tls.leaves {
@@ -135,9 +136,17 @@ pub fn trusting(ca: &CertificateDer<'static>) -> Result<Arc<ClientConfig>, CaErr
     client(Arc::new(store))
 }
 
+/// The algorithms of every TLS connection `sallyd` speaks itself: ring's, as rustls orders them.
+/// `certified` names ring too, for a leaf's signer.
+/// TODO(#512): decide which provider these two use.
+#[must_use]
+#[expect(deprecated, reason = "ring has no post-quantum key exchange")]
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn client(store: Arc<RootCertStore>) -> Result<Arc<ClientConfig>, CaError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = ClientConfig::builder_with_provider(provider)
+    let mut cfg = ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(tls_error)?
         .with_root_certificates(store)
@@ -189,6 +198,28 @@ mod tests {
         let v = Validity::for_session(SystemTime::now(), Duration::from_secs(600)).unwrap();
         let hosts: Vec<String> = hosts.iter().map(|h| (*h).to_owned()).collect();
         SessionTls::mint(&hosts, v).unwrap()
+    }
+
+    /// The key exchange that THREAT_MODEL section 6 says a recording is open to: these groups, in
+    /// this order, none of them safe from a quantum computer. An update of rustls that changes
+    /// the list fails here, and the row is read again.
+    #[test]
+    fn the_key_exchange_groups_are_the_ones_the_threat_model_names() {
+        use rustls::NamedGroup;
+        let groups: Vec<NamedGroup> = crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::secp384r1,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1
+            ]
+        );
+        assert!(!groups.iter().any(NamedGroup::post_quantum_secure));
     }
 
     /// Every leaf host has a credential and every credential a leaf.

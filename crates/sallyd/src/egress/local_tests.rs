@@ -139,14 +139,13 @@ fn upstream_root_and_server(name: &str) -> (Roots, Arc<rustls::ServerConfig>) {
         .signed_by(&leaf_key, &issuer)
         .unwrap();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![leaf.der().clone()], key)
-    .unwrap();
+    let server =
+        rustls::ServerConfig::builder_with_provider(crate::egress::server::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.der().clone()], key)
+            .unwrap();
     let mut store = RootCertStore::empty();
     store.add(ca_cert.der().clone()).unwrap();
     let roots = Roots {

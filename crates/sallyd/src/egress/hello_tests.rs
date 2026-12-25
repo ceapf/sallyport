@@ -9,13 +9,12 @@ use super::*;
 const HOST: &str = "a.mock.test";
 
 fn config(sni: bool) -> Arc<rustls::ClientConfig> {
-    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
+    let mut cfg =
+        rustls::ClientConfig::builder_with_provider(crate::egress::server::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
     cfg.enable_sni = sni;
     Arc::new(cfg)
 }

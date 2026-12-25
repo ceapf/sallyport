@@ -210,7 +210,7 @@ fn run(tool: &str, cmd: &mut Command) -> Result<(), String> {
 fn webpki(ca: &CertificateDer<'static>, c: &Case) -> Result<(), String> {
     let mut roots = RootCertStore::empty();
     roots.add(ca.clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = sallyd::egress::server::crypto_provider();
     let v = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
         .build()
         .unwrap();

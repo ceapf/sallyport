@@ -37,7 +37,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "
 # Already in the tree through rustls and rcgen: HMAC-SHA-256 for the action digests
 # in the prompts and the audit log (#268; no new crate).
 ring = { version = "0.17.14", default-features = false }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 time = { version = "0.3.55", default-features = false }
 # `net`: SO_PEERCRED for the peer-UID check on every broker socket.
