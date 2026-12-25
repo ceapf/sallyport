@@ -27,6 +27,16 @@ pub fn not_stopped_cleanly(sessions: Vec<String>, cleanups: Vec<String>) -> Vec<
     all.into_iter().collect()
 }
 
+/// The crash that a shutdown ends with: the one that began it, or else one that was reported to
+/// `crashes` since, by a task that panicked in the stop itself. `None`: no crash.
+#[must_use]
+pub fn crash_of_the_stop(
+    began: Option<crash::Crash>,
+    crashes: &mut crash::CrashReceiver,
+) -> Option<crash::Crash> {
+    began.or_else(|| crashes.try_recv().ok())
+}
+
 /// The daemon's runtime: one scheduler thread, I/O and timers, and [`MAX_BLOCKING_THREADS`].
 ///
 /// # Errors
@@ -42,6 +52,22 @@ pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
 mod tests {
     use super::*;
     use crate::egress::net::MAX_LOOKUPS;
+
+    /// A panic that is reported during the stop fails a stop that a signal began; the crash that
+    /// began a stop stays the one that is named.
+    #[tokio::test]
+    async fn a_crash_reported_during_the_stop_counts() {
+        let (reporter, mut crashes) = crash::CrashReporter::channel();
+        let named = |c: Option<crash::Crash>| c.map(|c| c.task);
+        assert_eq!(named(crash_of_the_stop(None, &mut crashes)), None);
+        for task in ["first", "second"] {
+            let failed = tokio::spawn(async { panic!("bug") }).await;
+            reporter.joined(task, failed.unwrap_err());
+        }
+        let began = crashes.recv().await;
+        assert_eq!(named(crash_of_the_stop(began, &mut crashes)), Some("first"));
+        assert_eq!(named(crash_of_the_stop(None, &mut crashes)), Some("second"));
+    }
 
     #[test]
     fn the_blocking_pool_stays_well_above_the_lookup_cap() {

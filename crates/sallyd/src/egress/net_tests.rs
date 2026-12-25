@@ -1269,8 +1269,9 @@ impl Drop for Falls {
     }
 }
 
-/// A panic of the accept loop's own task is one crash, named after the socket, and it is
-/// reported before the shutdown returns. Control: a loop that ends as it should reports none.
+/// A panic of the accept loop's own task is one crash, named after the socket, and it is there
+/// once the shutdown has returned (that a report comes before its task's end is seen is a test of
+/// `daemon/crash.rs`). Control: a loop that ends as it should reports none.
 #[tokio::test]
 async fn a_panicking_accept_loop_is_reported_as_a_crash() {
     let dir = scratch("loop-panics");

@@ -577,7 +577,7 @@ async fn serve(
         return Err(DaemonError::Unconfirmed(unclean));
     }
     // A panic reported during the stop fails it too: the accept loop's own, for one.
-    match crashed.or_else(|| crashes.try_recv().ok()) {
+    match super::crash_of_the_stop(crashed, &mut crashes) {
         Some(c) => Err(DaemonError::Crash { task: c.task }),
         None => {
             log.info(LOG, "stopped", &[]);
