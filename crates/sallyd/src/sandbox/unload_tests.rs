@@ -211,6 +211,16 @@ fn an_entry_on_its_way_is_offered_again_only_once_refused() {
 }
 
 #[test]
+fn a_reason_is_kept_from_the_first_one_on_written_or_not() {
+    let mut once = Once::default();
+    assert!(!once.is_kept());
+    assert_eq!(once.keep(UnloadReason::Exited), Some(UnloadReason::Exited));
+    assert!(once.is_kept(), "its entry not written yet");
+    once.stands(Stand::Written);
+    assert!(once.is_kept());
+}
+
+#[test]
 fn a_stop_after_an_unwritten_end_writes_the_ends_reason() {
     let mut once = Once::default();
     assert_eq!(

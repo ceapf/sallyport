@@ -6,6 +6,7 @@
 //! is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,11 +45,25 @@ async fn with_harness(x: &Lx, reg: &Arc<Registry>, extra: &str) -> (SessionInfo,
     (s, name)
 }
 
-/// Ends the harness as it ends by itself: its entry goes, and its init with it.
-async fn ends_by_itself(x: &Lx, harness: &str) {
-    let entry = i32::try_from(relay_host_pid(x, harness).await).unwrap();
-    let entry = rustix::process::Pid::from_raw(entry).unwrap();
+/// The host's pid of a harness's entry, and its init's folder in `/proc`, there until the init ended.
+async fn entry_of(x: &Lx, harness: &str) -> (rustix::process::Pid, PathBuf) {
+    let entry = relay_host_pid(x, harness).await;
+    let stat = std::fs::read_to_string(format!("/proc/{entry}/stat")).unwrap();
+    let (_, rest) = stat.rsplit_once(") ").unwrap();
+    let init = PathBuf::from(format!("/proc/{}", rest.split(' ').nth(1).unwrap()));
+    assert!(init.exists(), "control: the init runs");
+    let entry = rustix::process::Pid::from_raw(i32::try_from(entry).unwrap()).unwrap();
+    (entry, init)
+}
+
+/// Ends a harness as it ends by itself: its `entry` goes, and its init with it.
+fn end_entry(entry: rustix::process::Pid) {
     rustix::process::kill_process(entry, rustix::process::Signal::KILL).unwrap();
+}
+
+/// [`end_entry`] of the container `harness`.
+async fn ends_by_itself(x: &Lx, harness: &str) {
+    end_entry(entry_of(x, harness).await.0);
 }
 
 /// The entries of `event` after the first `from`, their args.
@@ -152,8 +167,8 @@ fn rt_aud_03_a_harness_that_ends_by_itself_ends_its_session() {
 
 /// RT-AUD-03: a harness that still runs when its session's stop begins was ended by `sallyd`, also
 /// when it then exits by itself, as one whose sockets close may: its end is `stopped`. The drain is
-/// held open here by a call until the harness's container is gone, so only the stop's first step saw
-/// the harness run.
+/// held open here by a call until the harness has ended, so only the stop's first step saw it run.
+/// What ends it is looked up before the stop: nothing slow is done within the drain's 5 s.
 #[test]
 fn rt_aud_03_a_harness_that_exits_during_its_sessions_stop_is_stopped() {
     rt().block_on(async {
@@ -165,6 +180,7 @@ fn rt_aud_03_a_harness_that_exits_during_its_sessions_stop_is_stopped() {
             mounts(&[mount("~/code/myproject", "/workspace/p", "rw")])
         );
         let (s, harness) = with_harness(&x, &reg, &manifest).await;
+        let (entry, init) = entry_of(&x, &harness).await;
         let from = x.events.all().len();
         // A call whose result waits in the log keeps the drain open.
         let held = x.events.held(&["tool.result"]);
@@ -191,9 +207,9 @@ fn rt_aud_03_a_harness_that_exits_during_its_sessions_stop_is_stopped() {
             reg.list().iter().any(|l| l.state == SessionState::Closing)
         })
         .await;
-        ends_by_itself(&x, &harness).await;
+        end_entry(entry);
         // Inside the drain, which waits at most 5 s for the call.
-        until(&x, "the harness's own exit", || !exists(&harness)).await;
+        until(&x, "the harness's own exit", || !init.exists()).await;
         assert_eq!(entries(&x, from, HARNESS_EXIT_EVENT), Vec::<Value>::new());
         assert_eq!(entries(&x, from, "session.stop"), Vec::<Value>::new());
         drop(held);
@@ -210,7 +226,9 @@ fn rt_aud_03_a_harness_that_exits_during_its_sessions_stop_is_stopped() {
 
 /// RT-AG-09, RT-AUD-03: a harness that loses a process to its memory limit has an entry of that
 /// (`session.resource_limit`, role `harness`) and runs on, its session too. If it then ends by
-/// itself, its end is `oom`; if its session is stopped instead, `stopped`.
+/// itself, its end is `oom`; if its session is stopped instead, `stopped`. That stop comes at once
+/// after the kill, whose entry is written all the same, by whichever reading comes first: the
+/// observer's next one, its one at the harness's end, or the stop's last one.
 #[test]
 fn rt_ag_09_a_harness_that_lost_a_process_to_its_memory_limit_ends_oom_or_stopped() {
     rt().block_on(async {
@@ -224,24 +242,25 @@ fn rt_ag_09_a_harness_that_lost_a_process_to_its_memory_limit_ends_oom_or_stoppe
             let bomb = "awk 'BEGIN { s = \"x\"; while (1) s = s s }'";
             let (code, out) = exec_in_container(&x, &harness, bomb).await;
             assert_ne!(code, 0, "control: it was killed: {out}");
-            until(&x, "the memory kill's entry", || {
-                !entries(&x, from, "session.resource_limit").is_empty()
-            })
-            .await;
-            let limit = &entries(&x, from, "session.resource_limit")[0];
-            assert_eq!(limit["role"], "harness", "{limit}");
-            assert_eq!(limit["reason"], "oom-kill", "{limit}");
-            // Past one more reading.
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            assert!(exists(&harness) && exists(&s.container), "it runs on");
-            assert_eq!(entries(&x, from, "session.stop"), Vec::<Value>::new());
             if by_itself {
+                until(&x, "the memory kill's entry", || {
+                    !entries(&x, from, "session.resource_limit").is_empty()
+                })
+                .await;
+                // Past one more reading.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert!(exists(&harness) && exists(&s.container), "it runs on");
+                assert_eq!(entries(&x, from, "session.stop"), Vec::<Value>::new());
                 ends_by_itself(&x, &harness).await;
             } else {
                 let stopped = reg.stop(&s.id, StopReason::Request).await;
                 assert_eq!(stopped, Some(StopOutcome::Stopped));
             }
             let all = closed(&x, from).await;
+            let limits = entries(&x, from, "session.resource_limit");
+            assert_eq!(limits.len(), 1, "{all:#?}");
+            assert_eq!(limits[0]["role"], "harness", "{all:#?}");
+            assert_eq!(limits[0]["reason"], "oom-kill", "{all:#?}");
             let exits = entries(&x, from, HARNESS_EXIT_EVENT);
             assert_eq!(exits.len(), 1, "{all:#?}");
             assert_eq!(exits[0]["reason"], exit, "{all:#?}");
@@ -250,9 +269,9 @@ fn rt_ag_09_a_harness_that_lost_a_process_to_its_memory_limit_ends_oom_or_stoppe
     });
 }
 
-/// RT-AUD-03: a harness its session's supervisor was never handed is ended by that session's stop
-/// all the same. It exits once the stop has begun, and the launcher's stop of the handle writes its
-/// end, `stopped`: after `session.stop`, and before `session.closed`.
+/// RT-AUD-03: a harness its session's supervisor was never handed counts as ended by that session's
+/// stop all the same: it still ran when the stop began. It exits after that, and the launcher's stop
+/// of the handle writes its end, `stopped`: after `session.stop`, and before `session.closed`.
 #[test]
 fn rt_aud_03_a_harness_never_handed_over_is_stopped_before_session_closed() {
     rt().block_on(async {
@@ -283,8 +302,8 @@ fn rt_aud_03_a_harness_never_handed_over_is_stopped_before_session_closed() {
 }
 
 /// RT-AUD-03: a `harness.exit` refused before the seal does not hold `session.stop` back; the
-/// harness's stop writes it afterwards, once, with the reason of the first try, and
-/// `session.closed` is still the last entry.
+/// harness's stop writes it afterwards, once, and `session.closed` is still the last entry. (That the
+/// reason is the first try's is a unit test, `sandbox/unload_tests.rs`.)
 #[test]
 fn rt_aud_03_a_harness_exit_refused_before_the_seal_is_written_before_session_closed() {
     rt().block_on(async {

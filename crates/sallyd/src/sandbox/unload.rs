@@ -170,6 +170,11 @@ impl<R: Copy> Once<R> {
         Some(*self.first.get_or_insert(reason))
     }
 
+    /// Whether a reason is kept, its entry written or not: no other is taken any more.
+    pub(super) fn is_kept(&self) -> bool {
+        self.first.is_some()
+    }
+
     /// The entry that was handed over, while it has not ended.
     pub(super) fn on_its_way(&self) -> Option<Entrusted> {
         match &self.entry {
