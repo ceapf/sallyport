@@ -1467,6 +1467,7 @@ impl Lx {
                 );
                 argv.drain(at..at + 2);
             }
+            LeaveOut::GitShields { guest } => remove_binds_below(&mut argv, guest),
             LeaveOut::Probe => {}
         }
         argv
@@ -1531,6 +1532,9 @@ pub enum LeaveOut<'a> {
     /// The message-queue limit: `--ulimit msgqueue=0:0` is removed, so podman's inherited limit
     /// applies.
     Msgqueue,
+    /// The git shields of the mount at `guest` (RT-FS-12): every bind and overlay below it is
+    /// removed.
+    GitShields { guest: &'a str },
     /// The mount-link probe (RT-FS-02): the argv is unedited. Running it outside the
     /// launcher leaves out every launcher-side check, and of those only the probe runs before
     /// `init`, so it is the one defence left out of what the runtime does at `init`.
@@ -1562,6 +1566,25 @@ fn ulimit_at(argv: &[String], kind: &str) -> usize {
         .collect();
     assert_eq!(at.len(), 1, "exactly one --ulimit {kind}… in {argv:?}");
     at[0]
+}
+
+/// Removes every `-v` of `argv` whose guest path lies strictly below `guest`; panics when there
+/// is none, so a control never runs with everything in place.
+fn remove_binds_below(argv: &mut Vec<String>, guest: &str) {
+    let below = format!("{guest}/");
+    let at: Vec<usize> = argv
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| {
+            let to = w[1].split(':').nth(1).unwrap_or_default();
+            w[0] == "-v" && to.starts_with(&below)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!at.is_empty(), "no -v below {guest} in {argv:?}");
+    for i in at.into_iter().rev() {
+        argv.drain(i..i + 2);
+    }
 }
 
 /// The token after `argv[at]` (a two-token flag's value); panics, naming `what`, when the

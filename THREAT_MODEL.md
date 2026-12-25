@@ -453,7 +453,7 @@ G4 Run attacker code outside any sandbox
 │                                                    refused, G2); root-owned binaries are not
 │                                                    affected; §6]
 └─ Plant files a host tool will execute, in a granted mount
-   ├─ `.git` hooks, config, `commondir`             [shielded; brokered writes `protected-path` → RT-FS-12]
+   ├─ `.git` hooks, config, `commondir`             [shielded; brokered writes, and a writable mount of git metadata itself, `protected-path` → RT-FS-12]
    ├─ Other files in an `rw` mount: working-tree hooks, editor and build files, a `.git` made
    │  after the launch scan, a git directory under another name, a `.git` symlink
    │                                                [RESIDUAL: `[direct-write]`, use `staged`; §6]

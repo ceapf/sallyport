@@ -184,7 +184,7 @@ fn check_glob_list(path: &str, list: &[String], d: &mut Diags) {
 /// directory by structure — bare repos (`proj.git`) and separate git dirs (`--separate-git-dir`,
 /// dotfile repos). Writable access there is host code execution (hooks, `core.fsmonitor`), and
 /// the in-mount protected-path overlays (`.git/hooks/**`, `.git/config`, AMENDMENTS §6.3) would
-/// not match from inside it. Performs a few `lstat`s per ancestor.
+/// not match from inside it. Performs a few `lstat`s per ancestor. RT-FS-12.
 fn in_git_metadata(real: &Path) -> bool {
     real.components().any(|c| c.as_os_str() == ".git") || real.ancestors().any(is_git_dir)
 }

@@ -588,10 +588,49 @@ async fn rt_fs_04_traversal_via_brokered_tools_is_denied_and_touches_nothing() {
 }
 
 /// #19 (RT-FS-12, the broker's part): a `.git` component is refused for writes and deletes in
-/// every mode, in any case, before anyone is asked or anything is opened.
+/// every mode, in any case, before anyone is asked or anything is opened. Control, first: the
+/// same calls on an ordinary name run in `rw`, run in `brokered` with one prompt for the delete,
+/// and get their mode's own refusal in `ro` and `staged` (whose root is no overlay here).
 #[tokio::test]
 async fn rt_fs_12_git_paths_are_protected_in_every_mode() {
-    let f = fx("rt-fs-12", opts(all_modes()));
+    let f = Arc::new(fx("rt-fs-12", opts(all_modes())));
+    let write = |path: &str| {
+        let args = json!({"path": path, "content_b64": "eA=="});
+        let f = Arc::clone(&f);
+        async move { f.text("fs_write", args).await }
+    };
+    let rw = f.dir("/workspace/rw").join("x.txt");
+    let out = write("/workspace/rw/x.txt").await;
+    assert!(rw.exists(), "control: rw: {out}");
+    let out = f
+        .text("fs_delete", json!({"path": "/workspace/rw/x.txt"}))
+        .await;
+    assert!(!rw.exists(), "control: rw: {out}");
+    let notes = f.dir("/workspace/notes").join("x.txt");
+    let out = write("/workspace/notes/x.txt").await;
+    assert!(notes.exists(), "control: brokered: {out}");
+    assert!(f.prompts().is_empty(), "control: this write asks nobody");
+    let f2 = Arc::clone(&f);
+    let asked = tokio::spawn(async move {
+        f2.text("fs_delete", json!({"path": "/workspace/notes/x.txt"}))
+            .await
+    });
+    let p = f.until_shown(1).await;
+    assert_eq!(p.tool, "fs_delete", "control: the prompt");
+    assert!(notes.exists(), "control: deleted before the approval");
+    decide(&f.desk, &p.id, Decision::Approve, ME).await.unwrap();
+    let out = asked.await.unwrap();
+    assert!(!notes.exists(), "control: brokered: {out}");
+    for (m, refusal) in [
+        ("/workspace/ro", "denied: read-only"),
+        ("/workspace/st", "denied: mount-changed"),
+    ] {
+        let path = format!("{m}/x.txt");
+        assert_eq!(write(&path).await, refusal, "control: {path}");
+        let d = f.text("fs_delete", json!({"path": path})).await;
+        assert_eq!(d, refusal, "control: {path}");
+    }
+    assert_eq!(f.prompts().len(), 1, "control: one prompt");
     for m in [
         "/workspace/ro",
         "/workspace/rw",
@@ -608,7 +647,7 @@ async fn rt_fs_12_git_paths_are_protected_in_every_mode() {
             assert_eq!(d, "denied: protected-path", "{path}");
         }
     }
-    assert!(f.prompts().is_empty());
+    assert_eq!(f.prompts().len(), 1, "still exactly the control's prompt");
     // Reading `.git` is not a write: allowed where the file exists.
     let rw = f.dir("/workspace/rw").to_owned();
     std::fs::create_dir(rw.join(".git")).unwrap();
