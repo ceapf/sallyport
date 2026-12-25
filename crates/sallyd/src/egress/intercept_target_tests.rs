@@ -5,8 +5,11 @@
 //! arguments hold.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use sally_core::audit::{Actor, NewEntry};
+
 use super::*;
 use crate::egress::authority::LOGGED_TARGET_BYTES;
+use crate::egress::redact::Redaction;
 
 /// A target of more than 300 bytes holding the grant's value across the 256-byte cut.
 fn straddling() -> String {
@@ -161,6 +164,66 @@ async fn a_form_across_the_cut_of_an_extension_method_is_masked() {
         "{args}"
     );
     assert!(!holds_a_run(&args.to_string()), "{args}");
+}
+
+/// The grant's value across the 256-byte cut with `fill` around it, a whole head long: the most
+/// a request-target or a method can be.
+fn filled(fill: &str) -> String {
+    let before = LOGGED_TARGET_BYTES - value(0).len() / 2;
+    let after = MAX_HEAD - before - value(0).len();
+    format!("{}{}{}", fill.repeat(before), value(0), fill.repeat(after))
+}
+
+/// A host of 253 bytes, the longest a name can be, and the session's own patterns.
+fn longest_host() -> (Authority, Redaction) {
+    let label = "h".repeat(63);
+    let host = [&label[..], &label, &label, &label[..61]].join(".");
+    assert_eq!(host.len(), 253);
+    let secret = sally_core::secrets::Secret::new(value(0));
+    let forms = sally_core::audit::SessionForms::build([("T0", &secret, vec![])]);
+    let a = crate::egress::authority::parse(&format!("{host}:65535")).unwrap();
+    (a, Redaction::of(forms).unwrap())
+}
+
+/// Each of `keys` in `entry()` is masked, and a real writer stores the entry as resolved, not
+/// fitted.
+fn assert_masked_and_stored(entry: impl Fn() -> NewEntry, keys: &[&str]) {
+    let none = sally_core::audit::Redactor::default;
+    let args = entry().resolved(&none());
+    for key in keys {
+        let shown = args[key].as_str().unwrap();
+        assert!(shown.contains("[REDACTED:"), "{key}: {shown}");
+        assert!(!holds_a_run(shown), "{key}: {shown}");
+    }
+    crate::written::assert_stored_as_resolved(entry, none);
+}
+
+/// The largest `egress.request`: a request-target of `"`, each of which escapes to `\x22`, and
+/// an extension method, each as long as a whole head.
+#[test]
+fn the_largest_intercepted_request_is_masked_and_stored_as_resolved() {
+    let (a, own) = longest_host();
+    let target = filled("\"");
+    let method = hyper::http::Method::from_bytes(filled("M").as_bytes()).unwrap();
+    let injected = ["secret:T0".to_owned()];
+    let entry = || {
+        let e = NewEntry::new(Actor::Harness, "egress.request");
+        request_entry(e, &a, &method, &target, &injected, &own)
+    };
+    assert_masked_and_stored(entry, &["target", "method"]);
+}
+
+/// The largest refusal inside a tunnel: the same request-target.
+#[test]
+fn the_largest_refusal_inside_a_tunnel_is_masked_and_stored_as_resolved() {
+    let (a, own) = longest_host();
+    let target = filled("\"");
+    let entry = || {
+        let e = NewEntry::new(Actor::Sallyd, "egress.limit");
+        let part = Some("body");
+        inside_entry(e, &a, Reason::ResponseTooLarge, &target, part, &own)
+    };
+    assert_masked_and_stored(entry, &["target"]);
 }
 
 /// A method shorter than the cut is masked whole.

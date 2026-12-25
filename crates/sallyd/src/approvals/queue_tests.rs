@@ -1824,6 +1824,29 @@ fn a_refused_calls_tool_name_is_masked_before_its_cut() {
     );
 }
 
+/// The largest refused call: a tool name whose bytes each escape to `\xNN`, holding a form at its
+/// start, is stored by a real writer as resolved, not fitted. At the longest name the parser lets
+/// through and at a whole frame: the entry's size is held by the builder's own cut.
+#[test]
+fn the_largest_refused_call_is_stored_as_resolved() {
+    for bytes in [crate::rpc::mcp::MAX_TOOL_NAME, crate::rpc::agent::MAX_FRAME] {
+        let tool = format!("{FORM}{}", "\u{1}".repeat(bytes - FORM.len()));
+        let entry = || {
+            call_denied(
+                NewEntry::new(Actor::Sallyd, "tool.deny"),
+                u64::MAX,
+                &tool,
+                "x",
+            )
+        };
+        let got = entry().resolved(&form_redactor());
+        let shown = got["tool"].as_str().expect("the tool is logged");
+        assert_no_form(shown);
+        assert!(shown.contains("[REDACTED:Y]"), "{shown}");
+        crate::written::assert_stored_as_resolved(entry, form_redactor);
+    }
+}
+
 #[test]
 fn limits_come_from_the_manifest_and_decisions_have_wire_names() {
     let a = Approvals {

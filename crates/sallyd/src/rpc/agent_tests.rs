@@ -1221,6 +1221,54 @@ fn the_worst_case_call_entry_with_a_form_in_every_key_is_masked_and_bounded() {
     );
 }
 
+/// The largest `rpc.deny`: a string id whose bytes each escape to `\xNN`, with a form of a live
+/// session's secret across the 64-byte cut, and a method holding the form. Both are masked whole
+/// before their cut and escape, and a real writer stores the entry as resolved, not fitted. At
+/// the largest id and method the parser lets through, and at a whole frame each: the entry's
+/// size is held by the builder's own cut, not by the parser's bounds.
+#[test]
+fn the_largest_deny_entry_is_masked_and_stored_as_resolved() {
+    use crate::rpc::message::{MAX_ID_BYTES, MAX_METHOD_BYTES};
+    let value = "q\"u\\o\x01te-secret-value-0123456789";
+    let r = sally_core::audit::Redactor::new([("Y", value)]);
+    let spelt = sally_core::text::hex_capped(value.as_bytes(), usize::MAX).0;
+    let lead = "\u{1}".repeat(40);
+    for (id_bytes, method_bytes) in [(MAX_ID_BYTES, MAX_METHOD_BYTES), (MAX_FRAME, MAX_FRAME)] {
+        let filled = |head: &str, bytes: usize| {
+            format!(
+                "{head}{value}{}",
+                "\u{1}".repeat(bytes - head.len() - value.len())
+            )
+        };
+        let id = Id::Str(filled(&lead, id_bytes));
+        let method = filled("", method_bytes);
+        let entry = || {
+            let e = NewEntry::new(Actor::Sallyd, "rpc.deny");
+            deny_entry(e, Some(&id), Some(&method), "method-not-found")
+        };
+        let args = entry().resolved(&r);
+        assert_eq!(args["reason"], json!("method-not-found"));
+        for key in ["id", "method"] {
+            let shown = args[key].as_str().expect("a text");
+            assert!(shown.contains("[REDACTED:Y]"), "{key}: {shown}");
+            // Declared in its style: a control byte is shown escaped, never raw.
+            assert!(shown.contains("\\x01"), "{key}: {shown:?}");
+            assert!(!shown.contains('\u{1}'), "{key}: {shown:?}");
+            for w in value
+                .as_bytes()
+                .windows(8)
+                .chain(spelt.as_bytes().windows(8))
+            {
+                let w = std::str::from_utf8(w).unwrap();
+                assert!(!shown.contains(w), "{key}: {w:?} in {shown:?}");
+            }
+        }
+        crate::written::assert_stored_as_resolved(entry, || {
+            sally_core::audit::Redactor::new([("Y", value)])
+        });
+    }
+}
+
 /// Session teardown drops in-flight calls. A dropped handle aborts a
 /// blocked call at once and frees its slot; an orderly shutdown waits STOP_GRACE first.
 #[tokio::test(start_paused = true)]
