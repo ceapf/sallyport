@@ -343,9 +343,9 @@ async fn reached_once_it_listens(x: &Lx, i: &RoleRunning) {
 
 /// RT-INF-06 (a): a link at the socket's name naming, by absolute path, a socket the test
 /// listens on outside the container is not followed: the connect is refused and the listener
-/// gets nothing. Control: in-test, a connect that follows links (the name through
-/// `/proc/<pid>/root`) reaches that listener; and the launcher's connect reaches the engine
-/// once it listens.
+/// gets nothing. Control: in-test, first, a connect that follows links (the name through
+/// `/proc/<pid>/root`) reaches that listener; and, last, the launcher's connect reaches the
+/// engine once it listens.
 #[test]
 fn rt_inf_06_a_link_at_the_socket_name_is_not_followed() {
     rt().block_on(async {
@@ -354,8 +354,12 @@ fn rt_inf_06_a_link_at_the_socket_name_is_not_followed() {
         let outside = x.xdg.join("inf06.sock").display().to_string();
         assert!(!outside.contains([' ', '\'', '"', '\\']), "{outside:?}");
         let listener = std::os::unix::net::UnixListener::bind(&outside).unwrap();
-        listener.set_nonblocking(true).unwrap();
         let (i, _root) = planted(&x, "i-link", &format!("ln -s {outside} /{SOCK}")).await;
+        // Control, first: following the link reaches the outside listener.
+        let following = format!("/proc/{}/root/{SOCK}", i.init_pid());
+        let _c = UnixStream::connect(&following).unwrap();
+        drop(listener.accept().unwrap());
+        listener.set_nonblocking(true).unwrap();
         let e = x
             .launcher
             .connect_instance(&i, user_ids())
@@ -367,11 +371,6 @@ fn rt_inf_06_a_link_at_the_socket_name_is_not_followed() {
         );
         let nothing = listener.accept().map(drop).unwrap_err();
         assert_eq!(nothing.kind(), std::io::ErrorKind::WouldBlock, "{nothing}");
-        // Control: following the link reaches the outside listener.
-        let following = format!("/proc/{}/root/{SOCK}", i.init_pid());
-        let _c = UnixStream::connect(&following).unwrap();
-        listener.set_nonblocking(false).unwrap();
-        drop(listener.accept().unwrap());
         reached_once_it_listens(&x, &i).await;
         x.launcher.stop_role(i).await.unwrap();
     });

@@ -317,18 +317,34 @@ fn rt_inf_06_a_listener_whose_queue_is_full_is_refused_at_once() {
     t.join().unwrap();
 }
 
+/// RT-INF-06 (h), as a unit test: the peer check at the connect. The listener stays open with the
+/// test's own ids; an expected uid off by one, then an expected gid off by one, are each refused.
+/// Control: in-test, first, the same checked socket connects with the listener's own ids.
 #[test]
-fn a_peer_other_than_the_expected_id_is_refused() {
+fn rt_inf_06_a_peer_with_another_id_is_refused() {
     let d = scratch("connect", "peer");
-    let _t = answering(&d.join("infer.sock"), b'1');
+    let _l = UnixListener::bind(d.join("infer.sock")).unwrap();
     let mut checked = check(&dir_fd(&d), "infer.sock", me()).unwrap();
-    checked.expect.gid = me().gid.wrapping_add(1);
-    let e = connect(&checked).unwrap_err();
-    assert_eq!(
-        e,
-        ConnectError::Peer {
+    assert!(connect(&checked).is_ok(), "control");
+    let off_by_one = [
+        Ids {
+            uid: me().uid.wrapping_add(1),
+            gid: me().gid,
+        },
+        Ids {
             uid: me().uid,
-            gid: me().gid
-        }
-    );
+            gid: me().gid.wrapping_add(1),
+        },
+    ];
+    for expect in off_by_one {
+        checked.expect = expect;
+        let e = connect(&checked).expect_err(&format!("{expect:?} was expected"));
+        assert_eq!(
+            e,
+            ConnectError::Peer {
+                uid: me().uid,
+                gid: me().gid
+            }
+        );
+    }
 }
