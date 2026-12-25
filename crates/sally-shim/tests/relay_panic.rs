@@ -108,11 +108,10 @@ fn a_panic_in_a_listener_thread_ends_the_child_first() {
         variant(&["run", "--listen", &listen, "--", "/bin/sleep", "60"]),
         addr,
     );
-    let child = only_child(shim.child.0.id());
+    let mut child = KillOnDrop::of(only_child(shim.child.0.id()));
     let _c = connect(addr);
     let status = exit_of(&mut shim);
-    let child_gone = gone(child);
-    assert!(child_gone, "the relay exited and left its child running");
+    assert!(child.gone(), "the relay exited and left its child running");
     assert_eq!(status.code(), Some(70), "{status:?}");
     shim.expect_line("sally-shim: a thread panicked; the command was ended; exiting");
 }
@@ -144,7 +143,7 @@ fn a_panic_with_stderr_closed_still_ends_the_child_first_inside_the_bound() {
     });
     let (line, read_end) = rx.recv_timeout(T).unwrap();
     assert_eq!(line, format!("sally-shim: listening on {addr}\n"));
-    let child = KillOnDrop(only_child(shim.0.id()));
+    let mut child = KillOnDrop::of(only_child(shim.0.id()));
     drop(read_end);
     let fd2 = std::fs::read_link(format!("/proc/{}/fd/2", shim.0.id())).unwrap();
     assert!(
@@ -165,20 +164,34 @@ fn a_panic_with_stderr_closed_still_ends_the_child_first_inside_the_bound() {
         );
         thread::sleep(Duration::from_millis(20));
     };
-    let child_gone = gone(child.0);
-    assert!(child_gone, "the relay exited and left its child running");
+    assert!(child.gone(), "the relay exited and left its child running");
     assert_eq!(status.code(), Some(70), "{status:?}");
 }
 
-/// Kills a pid when dropped, so a failing test leaves no child of the variant running.
-struct KillOnDrop(u32);
+/// Kills a pid when dropped, so a failing test leaves no child of the variant running. Once the
+/// pid was seen gone it is never signalled: another process may have it by then.
+struct KillOnDrop(Option<u32>);
+
+impl KillOnDrop {
+    fn of(pid: u32) -> Self {
+        Self(Some(pid))
+    }
+
+    /// Whether the pid is gone ([`gone`]); if so, nothing is killed any more.
+    fn gone(&mut self) -> bool {
+        self.0 = self.0.filter(|pid| !gone(*pid));
+        self.0.is_none()
+    }
+}
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-9", &self.0.to_string()])
-            .stderr(Stdio::null())
-            .status();
+        if let Some(pid) = self.0 {
+            let _ = Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
