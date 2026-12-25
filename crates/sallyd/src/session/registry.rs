@@ -73,7 +73,7 @@ use crate::tools::{self, FetchParts, Parts, Tools};
 
 /// The session's tool socket in its harness socket directory.
 pub const AGENT_SOCK: &str = "agent.sock";
-/// Messages (stop requests, the attach of an instance or a harness, its model's server) queued per
+/// Messages (stop requests, the attach of an instance or a harness, its servers) queued per
 /// session.
 const REQUESTS: usize = 16;
 /// The oplog component.

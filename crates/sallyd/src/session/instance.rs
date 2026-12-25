@@ -4,7 +4,7 @@
 //!
 //! The supervisor's channel carries stop requests, attaches and what the start of the session's
 //! model tells it (`model.rs`). Only the supervisor's first wait takes an instance, a harness or
-//! the model's server; every other place that reads the channel refuses them
+//! the session's servers; every other place that reads the channel refuses them
 //! ([`Message::request`]), and none counts as a stop request.
 //!
 //! The handle has one owner at every step: the caller, the message in the channel, then the

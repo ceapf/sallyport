@@ -273,6 +273,8 @@ impl Registry {
         };
         let stop = self.stop(&sid, reason).await;
         let stop = stop.unwrap_or(StopOutcome::Stopped);
+        // A failed step is answered with its own error, also when that stop failed: the session
+        // then stays listed, with its `sandbox.stop_failed` or the oplog's line on its supervisor.
         Err(error.unwrap_or_else(|| ended(reason, sid, stop)))
     }
 
