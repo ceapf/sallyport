@@ -129,13 +129,13 @@ async fn sleeping(container: &str) -> bool {
     out.contains(SLEEP[1])
 }
 
-/// What the RT-CLI-01 commands print on stderr: plain text, so stderr is compared by equality
-/// against a stream that carries something (the allowed case), never only checked for absence.
+/// What the RT-CLI-01 commands print last on stderr: plain text, which arrives as it is (the
+/// allowed case).
 const STDERR_MARK: &str = "cli01-stderr\n";
-/// Writes the hostile `$1` to [`RAW_FILE`] in the session's `rw` mount, prints it on stdout,
-/// then [`STDERR_MARK`] on stderr.
-const STDERR_SCRIPT: &str =
-    "printf \"$1\" > /workspace/p/raw; printf \"$1\"; echo cli01-stderr >&2";
+/// Writes the hostile `$1` to [`RAW_FILE`] in the session's `rw` mount, prints it on stdout and
+/// on stderr, then [`STDERR_MARK`] on stderr.
+const STDERR_SCRIPT: &str = "printf \"$1\" > /workspace/p/raw; printf \"$1\"; \
+                             printf \"$1\" >&2; echo cli01-stderr >&2";
 /// The file [`STDERR_SCRIPT`] writes, relative to the mount's host folder.
 const RAW_FILE: &str = "raw";
 
@@ -160,10 +160,10 @@ fn raw_bytes_fail_the_probe(host_dir: &std::path::Path) {
 }
 
 /// RT-CLI-01, the notification half: every terminal control the command prints reaches the
-/// client as printable text. The defence: `sallyd`'s per-stream `StreamEscaper`
-/// (`tools/pipe.rs`); without it the raw bytes (or their lossy UTF-8) arrive and the text
-/// comparison fails. Control, in-test (first): [`raw_bytes_fail_the_probe`]. Allowed case: the
-/// command's plain stderr line arrives on stderr exactly, and nothing else.
+/// client as printable text, on stdout and on stderr. The defence: `sallyd`'s per-stream
+/// `StreamEscaper` (`tools/pipe.rs`); without it the raw bytes (or their lossy UTF-8) arrive and
+/// the text comparison fails. Control, in-test (first): [`raw_bytes_fail_the_probe`]. Allowed
+/// case: the command's plain stderr line arrives after them exactly, and nothing else.
 #[test]
 fn rt_cli_01_terminal_controls_reach_the_client_escaped() {
     rt().block_on(async {
@@ -178,7 +178,10 @@ fn rt_cli_01_terminal_controls_reach_the_client_escaped() {
         assert_eq!(reply["result"], json!({"exit_code": 0}), "{reply}");
         raw_bytes_fail_the_probe(&c.x.f.root.join("home/code/cli01"));
         assert_eq!(joined(&notes, "stdout"), HOSTILE_ESCAPED);
-        assert_eq!(joined(&notes, "stderr"), STDERR_MARK);
+        assert_eq!(
+            joined(&notes, "stderr"),
+            format!("{HOSTILE_ESCAPED}{STDERR_MARK}")
+        );
         for n in &notes {
             let t = n["text"].as_str().unwrap();
             assert!(printable(t.as_bytes()), "{t:?}");
@@ -187,18 +190,22 @@ fn rt_cli_01_terminal_controls_reach_the_client_escaped() {
         let all = c.x.events.all();
         assert_eq!(all[result].1["exit_code"], 0);
         assert_eq!(all[result].1["stdout_bytes"], HOSTILE_RAW_LEN);
+        assert_eq!(
+            all[result].1["stderr_bytes"],
+            HOSTILE_RAW_LEN + STDERR_MARK.len() as u64
+        );
         w.call("sessions.stop", json!({"id": id})).await;
     });
 }
 
 /// RT-CLI-01, the CLI half: `sally sandbox run` over a real `control.sock` prints exactly the
-/// escaped text, on stderr exactly the command's own plain line (the allowed case) and nothing
-/// of its own, and exits with the command's code. The defence: the `StreamEscaper` (as above);
+/// escaped text on stdout, on stderr exactly that text and then the command's own plain line (the
+/// allowed case), and exits with the command's code. The defence: the `StreamEscaper` (as above);
 /// without it the CLI's clean-check (`run::show`, through `clean::text`) still escapes, but
 /// differently (`\u{fffd}`, `\x0a`), adds its not-clean line on stderr and exits 1, so the
 /// stdout, stderr and code assertions all fail. The clean-check, the second layer, has its own
 /// tests in sally-cli (`run_tests.rs`). Control, in-test (first): [`raw_bytes_fail_the_probe`],
-/// and the printed text passes the same probe.
+/// and the text printed on each stream passes the same probe.
 #[test]
 fn rt_cli_01_sally_sandbox_run_prints_the_escaped_text() {
     let c = cx();
@@ -229,12 +236,13 @@ fn rt_cli_01_sally_sandbox_run_prints_the_escaped_text() {
     };
     raw_bytes_fail_the_probe(&c.x.f.root.join("home/code/cli01b"));
     assert!(printable(&out), "{out:?}");
+    assert!(printable(&err), "{err:?}");
     let (out, err) = (
         String::from_utf8(out).unwrap(),
         String::from_utf8(err).unwrap(),
     );
     assert_eq!((code, out.as_str()), (3, HOSTILE_ESCAPED), "{err}");
-    assert_eq!(err, STDERR_MARK);
+    assert_eq!(err, format!("{HOSTILE_ESCAPED}{STDERR_MARK}"));
     drop(client);
     served.stop();
     // The run stopped its session; the request is the CLI's own `sessions.stop`.
