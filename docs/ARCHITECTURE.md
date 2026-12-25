@@ -6,7 +6,7 @@
 |---|---|---|
 | Broker, sandbox orchestration, model validation, proxies, CLI | **Rust** (`tokio`, `hyper` 1.x + `rustls`, `rustix` for `openat2`, `rusqlite`, `serde`, `schemars`, `clap`, `tracing`; `sallyd`'s own log is the in-tree `sallyd::oplog`, §2.1) | Memory safety exactly where untrusted bytes are parsed. `#![forbid(unsafe_code)]` in every crate. |
 | Desktop shell + UI | **Tauri v2** + React + TypeScript (Vite) | Kept. The Rust side of Tauri is a *thin client* of `sallyd`; the webview gets no fs/shell plugins. |
-| Inference | **llama.cpp `llama-server`** in our own CUDA image | Kept. Pinned commit, built with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`, CUDA 12.9. Prebuilt images lack sm_120. |
+| Inference | **llama.cpp `llama-server`** in our own image, for the CPU today | Kept. Pinned commit. A CUDA image is not built; it waits for its design review (#116): `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`, CUDA 12.9, since prebuilt images lack sm_120. |
 | Sandboxing | **Podman rootless + crun**, GPU via CDI | See THREAT_MODEL §6 for why not gVisor/microVM on WSL2 in v1. |
 | Reference harness | **Python 3.12** | One program on the stock `openai` and `mcp` packages. Runs inside Z3; language has no security weight; maximizes moddability. |
 | Training sidecar | **deferred to v2** | Not in v1 at all. |
@@ -1717,7 +1717,7 @@ sallyport/
 ├── Makefile                         # dev, test, redteam, redteam-gpu, images, lint
 ├── crates/
 │   ├── sally-core/                  # manifest, model parsers, audit, secrets, hf, library (no I/O side effects beyond fs)
-│   ├── sallyd/                      # daemon: rpc, session, sandbox, infer, tools, approvals, egress
+│   ├── sallyd/                      # daemon: rpc, session, sandbox, llm, hf, tools, approvals, egress
 │   ├── sally-cli/                   # `sally`
 │   ├── sally-shim/                  # static musl binary, std only
 │   └── sally-proto/                 # shared types + ts-rs export
@@ -1759,6 +1759,7 @@ sallyport/
 │   └── reports/M*.md                # one for each milestone, written at its end
 └── .github/workflows/
     ├── ci.yml                       # every PR: rust, coverage, deny, fuzz, zizmor, doctor-syntax, redteam (rootless podman on ubuntu-24.04)
+    ├── images.yml                   # `make images` and the tests on what it builds; not required
     └── nightly.yml                  # the mutation runs and a loaded repeat that reports only (§8)
 ```
 
@@ -1795,11 +1796,12 @@ sallyport/
   (`<arch>.attention.key_length`, `.value_length`) and the one it states for sliding-window
   layers (`.key_length_swa`, `.value_length_swa`), charged on every layer. Read besides:
   `general.architecture`, `<arch>.block_count`, `<arch>.embedding_length`,
-  `<arch>.attention.head_count` and `.head_count_kv` (`head_count` when missing). Everything it
-  cannot answer is the refusal `model-unfit`: a missing key, a key that is an array (#412) or of
-  another type, a zero, an overflow, an answer above the caller's bound, and the 40
-  architectures whose memory is not this formula's, by name (#413). An estimate for a GPU, with
-  part of the layers on it, is not built.
+  `<arch>.attention.head_count` and `.head_count_kv` (`head_count` when missing), and
+  `<arch>.context_length`: the context given is the smaller of the manifest's and this one, never
+  lowered further to make a model fit. Everything it cannot answer is the refusal `model-unfit`:
+  a missing key, a key that is an array (#412) or of another type, a zero, an overflow, an answer
+  above the caller's bound, and the 40 architectures whose memory is not this formula's, by name
+  (#413). An estimate for a GPU, with part of the layers on it, is not built.
 - **The engine commit** (`sally-core::model::ENGINE_COMMIT`). The tensor type table
   (`model::gguf::types`), the key types (`model::gguf::keys`) and the refused architectures
   (`model::fit`) were read at this llama.cpp commit, and the pinned source of the image build is
@@ -1825,7 +1827,7 @@ sallyport/
   interpreted); never read tensor data. A NUL in any string or string-array element is refused
   (`string_has_nul`), scanned in place and never held: the engine reads strings as C strings.
   After the last metadata entry, and before the tensor infos, each key the engine's loader knows
-  must hold a type the loader reads it as (`wrong_key_type`; the table in `model::gguf::keys`, written for
+  must hold a type the loader reads it as for some architecture (`wrong_key_type`; the table in `model::gguf::keys`, written for
   the one engine commit `model::ENGINE_COMMIT` names, as are the tensor type table and the memory
   estimate's), and token scores and token types must each be exactly as long as the token list
   (`token_array_length`). Kept: scalars, UTF-8 strings ≤ 1 KiB and,
@@ -2394,8 +2396,8 @@ sallyport/
   Text the sandbox chose, and any text that can carry it (podman's and the kernel's messages,
   a panic payload), is never cut or escaped by the code that builds an entry (open, fix planned:
   several control-socket refusal entries still escape and cut their text first, #293; they carry
-  no sandbox-chosen text today). A validation error never repeats manifest text that failed its
-  own check. The entry
+  no sandbox-chosen text today). A validation error never repeats, as written, manifest text
+  that failed its own check; a refused mount host can be shown as the folder it resolves to. The entry
   declares it beside its args (`NewEntry::text`, `texts` and `pieces`; sally-core
   `audit::declared`), raw, with a style from sally-core
   `text::Style`: `Hex` and `HexCounted` (a byte cap, `\xNN` for everything outside printable
