@@ -9,8 +9,9 @@
 //! waits for one it was not: a launch, its cleanup and a handle someone else holds are counted
 //! (`RoleWork`) until their last entry. What an abandoned cleanup left, the stop removes by name
 //! ([`Launcher::take_over`]). A session that is stopping takes no harness: its claim is refused,
-//! and a launch already past that is refused before its `podman start`. TODO(#133): no session's
-//! start launches a harness yet.
+//! and a launch already past that is refused before its `podman start` (one past that look too
+//! starts, and is stopped once its handle is refused and dropped). TODO(#133): no session's start
+//! launches a harness yet.
 
 use std::sync::Arc;
 
