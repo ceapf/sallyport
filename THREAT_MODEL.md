@@ -173,7 +173,8 @@ G1 Obtain GITHUB_TOKEN value from inside Z3
 │                                                   [OPEN, fix planned, #268 (digest part): an approval entry's action
 │                                                    digest is taken over the text before masking,
 │                                                    for a reader of the log or an export, not Z3; §6]
-└─ Define my own secret in the manifest             [manifests reference names only → RT-SEC-08]
+└─ Define my own secret in the manifest             [manifests reference names only; a value that fails
+                                                     its own check is not echoed by the error → RT-SEC-08]
 ```
 
 The Hub token (A2) travels on a connection `sallyd` opens itself, for a pull the user asks for
