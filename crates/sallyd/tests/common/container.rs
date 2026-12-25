@@ -1180,15 +1180,19 @@ impl Lx {
         oplog: sallyd::oplog::Oplog,
         hub: Arc<sallyd::approvals::hub::Hub>,
     ) -> Arc<Registry> {
-        self.registry_of(audit, default_image, test_image(), oplog, hub)
+        let images = Bundled {
+            workspace: default_image,
+            harness: Some(test_image()),
+            ..Default::default()
+        };
+        self.registry_with(audit, images, oplog, hub)
     }
 
-    /// [`registry_hub`](Self::registry_hub) with `harness` as the image of a session's harness.
-    pub fn registry_of(
+    /// [`registry_hub`](Self::registry_hub) whose default images are `images`.
+    pub fn registry_with(
         &self,
         audit: Arc<dyn AuditSink>,
-        default_image: Option<ImageRef>,
-        harness: ImageRef,
+        images: Bundled,
         oplog: sallyd::oplog::Oplog,
         hub: Arc<sallyd::approvals::hub::Hub>,
     ) -> Arc<Registry> {
@@ -1199,11 +1203,7 @@ impl Lx {
             ids: ids(),
             sockets: self.xdg.join("sallyport"),
             data: self.f.root.join("home/.local/share/sallyport"),
-            images: Bundled {
-                workspace: default_image,
-                harness: Some(harness),
-                ..Default::default()
-            },
+            images,
             host_memory: HOST_MEMORY,
             oplog,
             approver: hub,

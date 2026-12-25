@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sallyd::approvals::hub::Hub;
+use sallyd::daemon::bundled::Bundled;
 use sallyd::sandbox::{AuditSink, HarnessRequest, ImageRef, RoleRunning, UNLOAD_EVENT};
 use sallyd::session::{LLM_SOCK, ModelStart, Registry, SessionInfo, StartError};
 use serde_json::{Value, json};
@@ -40,10 +41,14 @@ pub fn registry(x: &Lx) -> Arc<Registry> {
 
 /// [`registry`] with `harness` as the image of a session's harness.
 pub fn registry_with(x: &Lx, harness: ImageRef) -> Arc<Registry> {
-    x.registry_of(
+    let images = Bundled {
+        workspace: Some(test_image()),
+        harness: Some(harness),
+        ..Default::default()
+    };
+    x.registry_with(
         x.events.clone() as Arc<dyn AuditSink>,
-        Some(test_image()),
-        harness,
+        images,
         x.oplog.clone(),
         Arc::new(Hub::default()),
     )
