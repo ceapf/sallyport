@@ -59,6 +59,11 @@ pub const WRITE_STALL: Duration = Duration::from_secs(10);
 pub const RATE: u32 = 5;
 /// Requests read back to back per session at most.
 pub const BURST: u32 = 10;
+/// Longest path of a refused member that `llm.deny` holds, in raw bytes, prefix included. The
+/// writer masks a text whole under its one lock, and a refused key can be nearly as long as the
+/// body, so of a longer path the entry gives the length only.
+pub const MAX_LOGGED_FIELD: usize = 64 * 1024;
+const _: () = assert!(MAX_LOGGED_FIELD <= crate::rpc::agent::MAX_FRAME);
 /// Bytes of one reply body at most: a longer stream is cut, and a longer whole reply is not sent
 /// (`502 backend-error`, `llm.response` reason `over-cap`; RT-INF-08). The end mark of a whole
 /// stream, 14 bytes, comes on top.
@@ -437,9 +442,9 @@ impl<B: Backend> Llm<B> {
         let chat = match body::check(&bytes, self.settings.context, self.settings.schemas) {
             Ok(c) => c,
             Err(r) => {
-                // A refused key can be nearly as long as the body, and is copied for the entry and
-                // for the reply: never beside the body too. No test fails without this line; what
-                // it saves was measured by hand (docs/dev/PROBE_NOTES.md).
+                // A refused key can be nearly as long as the body, and is copied for the reply (for
+                // the entry only up to `MAX_LOGGED_FIELD`): never beside the body too. No test fails
+                // without this line; what it saves was measured by hand (docs/dev/PROBE_NOTES.md).
                 drop(bytes);
                 let (reason, field) = (r.reason.as_str(), Some(r.field.as_str()));
                 return Break(self.refused(gate, 400, reason, field).await);
@@ -706,7 +711,10 @@ impl std::io::Write for Capped {
 }
 
 /// The `llm.deny` entry. The harness chose the request's method and path and the field:
-/// declared raw, so the writer masks them whole before it cuts and escapes them.
+/// declared raw, so the writer masks them whole before it cuts and escapes them. A field over
+/// [`MAX_LOGGED_FIELD`] is not given to the writer, whole or in part (a cut before the mask could
+/// split a secret): `field_withheld` is its raw length, a key of its own because a client could
+/// name a member after any text put in its place.
 fn deny_entry(
     e: NewEntry,
     reason: &str,
@@ -714,15 +722,20 @@ fn deny_entry(
     request: Option<(&str, &str)>,
     field: Option<&str>,
 ) -> NewEntry {
-    let mut e = e.args(json!({"reason": reason, "status": status}));
+    let mut args = json!({"reason": reason, "status": status});
+    let withheld = field.map(str::len).filter(|n| *n > MAX_LOGGED_FIELD);
+    if let (Some(n), Some(o)) = (withheld, args.as_object_mut()) {
+        o.insert("field_withheld".into(), Value::from(n));
+    }
+    let mut e = e.args(args);
     if let Some((method, path)) = request {
         e = e
             .text("method", method, SHORT_STYLE)
             .text("path", path, SHORT_STYLE);
     }
     match field {
-        Some(f) => e.text("field", f, SHORT_STYLE),
-        None => e,
+        Some(f) if withheld.is_none() => e.text("field", f, SHORT_STYLE),
+        _ => e,
     }
 }
 

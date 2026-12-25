@@ -2294,8 +2294,9 @@ sallyport/
     `{path, stream, messages, bytes, sha256, max_tokens}` (the bound the backend was given). A
     chat of `sessions.chat` has actor `driver`, `method` in place of `path`, and, as its
     `llm.deny` and `llm.response` too, `driven: true` and `client`, with no `status` (§4.1).
-  - `llm.deny` (decision `deny`): `{reason, status, method?, path?, field?}` (`status` null when
-    the connection closes unanswered). Reasons: 400 `malformed`, `http-version`,
+  - `llm.deny` (decision `deny`): `{reason, status, method?, path?, field?, field_withheld?}`
+    (`status` null when the connection closes unanswered; `field_withheld`, the path's length in
+    bytes, stands in place of a `field` over 64 KiB). Reasons: 400 `malformed`, `http-version`,
     `transfer-encoding`, `content-length`, `unexpected-body`, `unknown-field`, `bad-value`,
     `missing-field`, `too-many`, `too-deep`, `non-text-part`, `n-must-be-1`, `token-limit`,
     `body-too-large` (a schema, named by `field`), `body-error`; 404 `not-found`; 408
@@ -2522,8 +2523,10 @@ sallyport/
   masked text was cut; the method is masked, then cut to 256 bytes, and the entry does not say
   it was cut (by design). Text a builder puts in plain args uncut and unescaped (an `egress.allow`
   host, lower-cased only) needs no declaration: the writer's whole-args pass masks it.
-  A panic payload, and a failed podman command's stderr, is held whole up to 64 KiB or
-  withheld whole, never cut before the logs mask it. A path the launch scan names
+  A panic payload, a failed podman command's stderr, and the path of a chat request's refused
+  member (`llm.deny`'s `field`) is held whole up to 64 KiB or withheld whole, never cut before
+  the logs mask it; of the path the entry then gives the length (`field_withheld`), and the
+  client is still told the whole of it. A path the launch scan names
   in a refusal is shown raw, never Debug-escaped; a detail in the plain style escapes
   nothing itself, so it can hold DEL, C1 controls and bidi overrides that the audit line's
   JSON encoding leaves as they are: a viewer of the audit escapes them for display. A failed
