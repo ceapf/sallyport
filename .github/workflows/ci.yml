@@ -162,7 +162,7 @@ jobs:
           if-no-files-found: ignore
   doctor-syntax:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -187,3 +187,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash scripts/check-trailers.sh "$BASE_SHA" "$HEAD_SHA"
+      # The reference harness: its tests, lint and type check, with the wheels its image holds. Here
+      # and not in a job of its own, because a job the ruleset does not name blocks no merge. It is
+      # the last step: it runs third-party packages, by hash, and no step after it reads the tree.
+      # The other steps took 74 s on 25 Dec 2026; this one waits two minutes in one test.
+      - run: make test-harness

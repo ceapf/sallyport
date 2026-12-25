@@ -454,7 +454,17 @@ storage read first, state re-checked before and after each call), unless it says
   digest, then `COPY --from=<the pinned alpine base>` and `COPY`, through the helper with the
   build's flags: `RootFS.Layers` is the built image's list and one more, and `.Config` is byte for
   byte the same. `podman image diff <derived> <built>` lists `A` for each added file and `C` for
-  each folder on the way to it, and `C` for a file replaced.
+  each folder on the way to it. A file put in another's place is one line, `C` and its path, with
+  no folder: replacing changes none of them.
+- `COPY wheel-* <folder>/` (Dec 2026, podman 4.9.3) copies every file of the context the pattern
+  names. With `--layers=false` a file one step copies and a later step removes is in no layer.
+- Python wheels unpacked with `python3 -I -m zipfile -e` and no installer (Dec 2026, the 31 of
+  `images/pins`): importing `mcp` 2.3.0 and `openai` 3.66.0 takes 0.75 s on the host. The build
+  sets every file's time to zero, so bytecode that records its source's time never matches;
+  `compileall --invalidation-mode unchecked-hash` makes bytecode that is not compared.
+- `mcp` 2.3.0 puts no time limit on a request unless it is given one: `ClientSession` takes
+  `read_timeout_seconds=None` (`mcp/client/session.py:408`) and passes a limit on only when there
+  is one (`:572-578`). `initialize()` asks for 2025-11-25. Read them again when the pin moves.
 - The python base has no `nc`, `wget` or `kill` file (`kill` is only dash's builtin, which
   `podman exec` cannot run). Alpine's busybox runs on it once its loader is at
   `/usr/lib/ld-musl-x86_64.so.1` (`/lib` is a link to `usr/lib` there); a copy named `nc` is `nc`.

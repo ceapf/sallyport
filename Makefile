@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts nextest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images images-install fuzz redteam engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images images-install fuzz redteam engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 
@@ -78,6 +78,12 @@ test-scripts:
 	bash tests/scripts/image_engine_test.sh
 	bash tests/scripts/image_inference_test.sh
 	bash tests/scripts/image_job_rows_test.sh
+
+# The reference harness (images/harness/harness): its tests against a fake model server and a fake
+# tool server, ruff and mypy, with the wheels images/pins names. No container. Not part of
+# `make test`: it needs the network once for each set of pins, and one test waits two minutes.
+test-harness:
+	bash scripts/test-harness.sh
 
 # CI runner (AMENDMENTS-01 §15). nextest skips doctests, so they run separately.
 nextest:

@@ -1,7 +1,234 @@
-#!/bin/sh
-# /opt/sallyport/harness of the harness image (crates/sallyd/src/sandbox/argv.rs HARNESS_COMMAND,
-# run by the relay at SHIM), for now: the command the relay runs as its child in run mode
-# (`sally-shim run --listen 127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness`).
-# It only idles and starts no listener: the 8080 listener is the relay's, and nothing in the
-# harness listens on 3128. The agent harness replaces it.
-exec sleep 2147483647
+#!/usr/local/bin/python3 -I
+"""The reference harness: /opt/sallyport/harness of the harness image, which the relay runs as its
+child (crates/sallyd/src/sandbox/argv.rs, HARNESS_COMMAND).
+
+It takes one task from SALLY_TASK, lists the session's tools, sends both to the model, runs each
+tool call the model asks for, and ends when the model ends its turn without one. It is an ordinary
+client: the stock `openai` package over HTTP to the relay's port, and the stock `mcp` package over
+the relay's stdio mode. It holds no rule of the sandbox and enforces none. Whatever it asks for,
+the broker decides, and another program in its place gets the same answers.
+
+The model's text goes to standard output. Standard input is never read. It exits 0 only when the
+model ended its turn; every other end is exit 1 with one line on standard error that says why, in
+this program's own words and never in those of a reply.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import re
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, NoReturn
+
+# The relay and the pinned packages (images/pins, images/harness/Containerfile) lie beside this
+# file. Both packages are loaded before anything else is looked at, so any run shows that they load.
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "packages"))
+
+from mcp import ClientSession, MCPError, StdioServerParameters, stdio_client
+from mcp.types import TextContent, Tool
+from openai import APIStatusError, AsyncOpenAI, omit
+
+# The relay's stdio mode: the broker's tool socket as a stdio tool server.
+RELAY = StdioServerParameters(
+    command=str(HERE / "sally-shim"), args=["--stdio", "/run/sallyport/agent.sock"]
+)
+
+# How often the model is asked at most: a run that has not ended by then is going in circles.
+STEP_LIMIT = 50
+
+# Seconds the client waits for a reply. The broker gives a chat 40 s to arrive, up to 1 800 s to get
+# its place, 5 s to connect and 1 800 s to finish, and answers when one of them passes. Its limits
+# are the ones that count, so this one is longer than their sum.
+REPLY_LIMIT_S = 3_900
+
+# Bytes of a tool's result that go to the model. The default context is 8 192 tokens, and a chat
+# over the context is refused, which ends the run.
+RESULT_LIMIT = 8_192
+
+# The line about commits is a convenience for whoever reviews the changes. It holds nothing back.
+SYSTEM = (
+    "You carry out one task in a sandbox, with the tools you are given. Nobody answers questions "
+    "while you work. A tool may be denied; then find another way or say what is missing. Do not "
+    "commit with git: leave the changes in the files for a person to review. When the task is "
+    "done, or cannot be done, answer without a tool call and say what you did."
+)
+
+
+class Failed(Exception):
+    """The run is over without the model having ended it; the text says why."""
+
+
+def cause(error: BaseException) -> str:
+    """What an error of a package is, without the text it carries: that can be a reply's."""
+    if isinstance(error, APIStatusError):
+        # The broker's codes are short words; anything else is not repeated.
+        known = isinstance(error.code, str) and re.fullmatch(r"[a-z0-9-]{1,40}", error.code)
+        return f"status {error.status_code}" + (f", {error.code}" if known else "")
+    if isinstance(error, MCPError):
+        return f"error {error.code}"
+    return type(error).__name__
+
+
+@contextmanager
+def blaming(whom: str) -> Iterator[None]:
+    """Turns any error inside into a `Failed` that names `whom`."""
+    try:
+        yield
+    except Exception as error:
+        raise Failed(f"{whom} failed ({cause(error)})") from error
+
+
+def refuse_constant(name: str) -> NoReturn:
+    """NaN and Infinity, which Python reads as numbers, are not JSON."""
+    raise ValueError(name)
+
+
+def parsed(arguments: str) -> dict[str, Any] | None:
+    """A tool call's arguments, or None when the text is not one JSON object."""
+    try:
+        value = json.loads(arguments, parse_constant=refuse_constant)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def cut(text: str) -> str:
+    """`text`, or its first `RESULT_LIMIT` bytes and a line that says so."""
+    data = text.encode(errors="replace")
+    if len(data) <= RESULT_LIMIT:
+        return text
+    kept = data[:RESULT_LIMIT].decode(errors="ignore")
+    size = len(kept.encode())
+    return f"{kept}\n[cut: the first {size} of {len(data)} bytes; read it in smaller parts]"
+
+
+def offered(tool: Tool) -> dict[str, Any]:
+    """A listed tool in the form a chat request takes."""
+    function: dict[str, Any] = {"name": tool.name, "parameters": tool.input_schema}
+    if tool.description:
+        function["description"] = tool.description
+    return {"type": "function", "function": function}
+
+
+async def ask(model: AsyncOpenAI, messages: list[Any], tools: list[Any]) -> tuple[str, list[Any]]:
+    """One request; the model's text, and the calls it asks for."""
+    with blaming("the model"):
+        # The broker serves the session's one model whatever the name says.
+        reply = await model.chat.completions.create(
+            model="session", messages=messages, tools=tools or omit
+        )
+        choice = reply.choices[0]
+        text, calls = choice.message.content or "", choice.message.tool_calls or []
+    # The reason and the calls must agree. A reply that was cut may hold half a call, and one that
+    # contradicts itself is not guessed at: nothing of it is run.
+    if choice.finish_reason != ("tool_calls" if calls else "stop"):
+        cut_off = " (length)" if choice.finish_reason == "length" else ""
+        raise Failed(f"the model failed (its reply is not a finished one{cut_off})")
+    return text, calls
+
+
+async def run_call(tools: ClientSession, name: str, arguments: dict[str, Any] | None) -> str:
+    """Runs one tool call; the text the model gets for it."""
+    if arguments is None:
+        return "error: the arguments are not a JSON object; the tool was not called"
+    with blaming("the tools"):
+        # No time limit: a call may wait for a person to approve it. A name that is not listed goes
+        # to the broker too, which denies and records it. A call over the broker's frame limit
+        # closes the connection, and that ends the run.
+        result = await tools.call_tool(name, arguments)
+    # A denial is a result like any other: the model reads it and goes on.
+    return cut("\n".join(p.text for p in result.content if isinstance(p, TextContent)))
+
+
+async def converse(task: str, tools: ClientSession, model: AsyncOpenAI) -> None:
+    """Asks and runs until the model ends its turn without a tool call."""
+    with blaming("the tools"):
+        await tools.initialize()
+        listed = [offered(tool) for tool in (await tools.list_tools()).tools]
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": task},
+    ]
+    for step in range(1, STEP_LIMIT + 1):
+        text, calls = await ask(model, messages, listed)
+        if text:
+            print(text, flush=True)
+        if not calls:
+            return
+        if step == STEP_LIMIT:
+            # The model would not read what these calls give, so they are not run.
+            break
+        # Only the members the broker's chat check takes go back, never the reply as it came.
+        turn: dict[str, Any] = {"role": "assistant", "content": text or None, "tool_calls": []}
+        messages.append(turn)
+        for call in calls:
+            name, arguments = call.function.name, parsed(call.function.arguments)
+            # An engine may read the arguments of earlier calls: what is no object goes back empty.
+            sent = "{}" if arguments is None else call.function.arguments
+            function = {"name": name, "arguments": sent}
+            turn["tool_calls"].append({"id": call.id, "type": "function", "function": function})
+            result = await run_call(tools, name, arguments)
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+    raise Failed(f"the step limit of {STEP_LIMIT} was reached")
+
+
+def setting(name: str) -> str:
+    """An environment variable that must say something."""
+    value = os.environ.get(name, "")
+    if not value.strip():
+        raise Failed(f"{name} is not set")
+    return value
+
+
+def model_client() -> AsyncOpenAI:
+    """The model's client, with the limits this program sets itself."""
+    return AsyncOpenAI(
+        base_url=setting("OPENAI_BASE_URL"),
+        api_key=setting("OPENAI_API_KEY"),
+        timeout=REPLY_LIMIT_S,
+        # An error of the model ends the run. A client that asks again would hide it, and each try
+        # is one more chat for the broker to admit and record.
+        max_retries=0,
+    )
+
+
+async def run() -> None:
+    """The whole run, from the environment."""
+    task = setting("SALLY_TASK")
+    async with (
+        model_client() as model,
+        stdio_client(RELAY) as (reader, writer),
+        ClientSession(reader, writer) as tools,
+    ):
+        await converse(task, tools, model)
+
+
+def reason(error: BaseException) -> str:
+    """The words for the one line; the first error of a group stands for it."""
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    if isinstance(error, Failed):
+        return str(error)
+    # What is left is the relay's process, or this program.
+    return f"the run failed ({cause(error)})"
+
+
+def main() -> int:
+    """Runs the task; the exit status."""
+    # The packages log what they also raise; the one line below is the whole report.
+    logging.disable()
+    try:
+        asyncio.run(run())
+    except Exception as error:
+        print(f"harness: {reason(error)}", file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+# Lint and format rules for the project's Python: this folder and the harness itself,
+# images/harness/harness.
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = ["ANN", "B", "C4", "E", "F", "I", "PL", "RUF", "S", "SIM", "UP", "W"]
+# Any is what a JSON value is here; mypy --strict judges its use.
+ignore = ["ANN401"]
+
+[lint.per-file-ignores]
+# It says where its packages are before it imports them.
+"**/images/harness/harness" = ["E402"]
+# Tests assert, compare with literals, and start the programs under test.
+"**/harness/python/tests/*" = ["PLR0913", "PLR2004", "S101", "S603"]

@@ -2363,7 +2363,7 @@ upstream release binaries checked against committed SHA-256 sums):
 | `coverage` | `make coverage`: cargo-llvm-cov, `sally-core` ≥ 90 % lines; each of `sallyd/src/{egress,rpc,llm,approvals,tools}/` ≥ 85 % over its files together (lib tests, `scripts/coverage-gate.sh`) |
 | `fuzz` | 60 s per cargo-fuzz target on a pinned nightly |
 | `zizmor` | GitHub Actions static analysis, offline, no findings at `low` or above |
-| `doctor-syntax` | `bash -n scripts/doctor.sh` |
+| `doctor-syntax` | `bash -n` over every script; `make test-scripts`; the pull request's commit trailers; `make test-harness`: the reference harness's tests, lint and type check, with the packages its image holds |
 
 Nightly (`nightly.yml`): `make mutants`, cargo-mutants over the deny paths
 (`manifest::validate`, `paths`, `links`, `location`, `host`, `config` today; the egress, rpc, llm,
