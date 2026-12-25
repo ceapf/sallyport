@@ -482,6 +482,7 @@ fn forms(raw: &str) -> Vec<Form> {
                 .filter(|p| p.len() >= MIN_BASE64_PATTERN)
                 && !out.iter().any(|o| o.expose() == p)
             {
+                // TODO(#514): one that holds `/` or `+` is not found where that is escaped.
                 out.push(Form {
                     text: Secret::new(p.to_owned()),
                     value: false,

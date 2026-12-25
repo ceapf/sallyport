@@ -203,6 +203,10 @@ fn the_dearest_values_stay_bounded_and_right() {
                 .push(&borders, secret, &unit, &mut found)
                 .expect("no more readings than are kept");
         }
+        // The most for the largest value, 8 KiB: each of the 4 states of a place stores at most one
+        // run, over the 6 × (8192 + 8) places a state can reach back and the 1024 between two
+        // looks for dead runs. That is 200 896 runs of 24 bytes, in a buffer that doubles to
+        // 262 144 of them: 6 MiB.
         let held = search.trail.nodes.capacity() * size_of::<Node>();
         assert!(held <= 8 * 1024 * 1024, "{held} bytes of paths");
     }

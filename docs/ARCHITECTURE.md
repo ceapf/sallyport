@@ -2469,14 +2469,15 @@ sallyport/
     the digits in either case, or as its short escape (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`,
     `\t`), in any mix within one occurrence. The two families are not mixed with each other;
   - its base64 in both alphabets at all three alignments, trimmed to the characters that do not
-    depend on neighbouring bytes, so the base64 of any string containing the secret is caught;
-    a base64 form under 12 characters is left out.
+    depend on neighbouring bytes, so the base64 of any string containing the secret is caught
+    as it is, none of its own characters escaped (#514); a base64 form under 12 characters is
+    left out.
 
   Matches become `[REDACTED:NAME]`. The token proxy's response redaction uses the same forms
   (held per session in `SessionForms`) plus, per grant, each rendered header value and, for a
-  `{basic}` grant, its blob padded and unpadded (which skip the 12-character floor), with a
-  same-length filler and no name (Tasks 9a-3, 9b). What the forms do not cover is THREAT_MODEL
-  §6 (encodings, gaps of the redaction forms).
+  `{basic}` grant, its blob padded and unpadded (which skip the 12-character floor) as it is,
+  none of its own characters escaped (#514), with a same-length filler and no name (Tasks 9a-3,
+  9b). What the forms do not cover is THREAT_MODEL §6 (encodings, gaps of the redaction forms).
 
   The spellings are not listed and compared one by one. One search per family
   (`sally-core::audit::spelling`) reads the text in every way it can be read at once: a `\` or a
@@ -2486,7 +2487,11 @@ sallyport/
   bytes they take. More than one state lives at a byte only where the text can be read in several
   ways that all match the value, which takes a value that itself looks like escaped text, or that
   begins as the digits of an escape do (`344444`), and a text built from such escapes. At most
-  4 are kept (`spelling::KEPT`). A text that needs more is refused, because what is left unread
+  4 are kept (`spelling::KEPT`). A search also keeps where the bytes of its live states began: at
+  most 6 MiB for the largest value, for one family and one open response, given back when the
+  response ends. So one value takes at most 12 MiB in a response, and 384 MiB over the default 32
+  connections; only a value that looks like escaped text comes near it. There is no bound over a
+  session. A text that needs more states than are kept is refused, because what is left unread
   could hold the value: a log text becomes `[REDACTED:too-many-readings]` (its entry stays), a
   response header refuses the response (`upstream-echoed-secret`), and a response body ends
   there, what was held back wiped, its `egress.response` saying `too-many-readings`. A value with
