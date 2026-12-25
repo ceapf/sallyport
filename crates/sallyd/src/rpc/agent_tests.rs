@@ -10,20 +10,7 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::daemon::crash::CrashReceiver;
 use crate::rpc::mcp::{META_CAPABILITIES, META_VERSION, MODERN};
-use crate::rpc::testkit::{Sink, recorder};
-
-/// Waits until `counter` reaches `n`; panics after 10 s of wall time. A call that is never
-/// dispatched (say every append fails) fails the test instead of spinning for ever.
-async fn reach(counter: &AtomicUsize, n: usize) {
-    let end = std::time::Instant::now() + Duration::from_secs(10);
-    while counter.load(Ordering::SeqCst) < n {
-        assert!(
-            std::time::Instant::now() < end,
-            "the counter never reached {n}"
-        );
-        tokio::task::yield_now().await;
-    }
-}
+use crate::rpc::testkit::{Sink, reach, recorder};
 
 /// A handler that answers `echo` at once and holds `block` until released.
 #[derive(Default)]
@@ -137,10 +124,10 @@ impl Client {
         (n > 0).then(|| serde_json::from_str(&line).unwrap())
     }
 
-    /// Whether a reply arrives within 200 ms.
+    /// Whether nothing arrives for 200 ms: not one byte, nor the connection's end. What arrived
+    /// stays to be read.
     async fn quiet(&mut self) -> bool {
-        let mut line = String::new();
-        tokio::time::timeout(Duration::from_millis(200), self.r.read_line(&mut line))
+        tokio::time::timeout(Duration::from_millis(200), self.r.fill_buf())
             .await
             .is_err()
     }
@@ -893,7 +880,8 @@ async fn a_failed_append_means_no_dispatch_and_no_reply() {
 
 /// RT-AUD-02 (rewritten): a flood of denied requests is slowed, not dropped: the
 /// server reads at most BURST frames at once and RATE per second after, so the audit log of one
-/// session grows by at most that, and every refusal still has its entry before its reply.
+/// session grows by at most that, and every refusal has an entry of its own. That the entry comes
+/// before the reply is `rt_aud_02_no_reply_leaves_agent_sock_before_its_entry`'s.
 #[tokio::test(start_paused = true)]
 async fn rt_aud_02_a_request_flood_is_read_at_the_session_rate() {
     // The bounds below come from RATE and BURST, so they hold for any rate: pin the row's numbers.
@@ -927,6 +915,56 @@ async fn rt_aud_02_a_request_flood_is_read_at_the_session_rate() {
         denies(&sink).len(),
         n as usize,
         "every refusal has its own entry"
+    );
+}
+
+/// RT-AUD-02, the order on agent.sock: while a request's audit write is held, no byte of its
+/// reply arrives, the connection stays open and no row is there, for each way the server answers;
+/// once the write is released the reply arrives and its entry is there.
+///
+/// Control, in-test (first, for each): the same frame with nothing held is answered on the same
+/// connection. Real time: paused time does not advance while an append blocks, so the wait for
+/// silence would never end.
+#[tokio::test]
+async fn rt_aud_02_no_reply_leaves_agent_sock_before_its_entry() {
+    let (agent, _, sink) = setup();
+    let frame = |v: &Value| serde_json::to_vec(v).unwrap();
+    let note = req(1, "audit.note", json!({"text": "x"}));
+    let list = req(2, "tools/list", json!({}));
+    let mut early = Vec::new();
+    for (case, raw, id, event) in [
+        ("a malformed frame", b"{".to_vec(), Value::Null, "rpc.deny"),
+        ("audit.note", frame(&note), json!(1), "rpc.deny"),
+        ("tools/list", frame(&list), json!(2), "rpc.request"),
+        (
+            "tools/call",
+            frame(&call(3, "echo")),
+            json!(3),
+            "rpc.request",
+        ),
+    ] {
+        let mut c = start(&agent);
+        c.raw(&raw).await;
+        let r = c.recv().await.expect("control: closed");
+        assert_eq!(r["id"], id, "control: {case}: {r}");
+        let rows = sink.rows().len();
+        let waiting = sink.waiting.load(Ordering::SeqCst);
+        let held = sink.held();
+        c.raw(&raw).await;
+        reach(&sink.waiting, waiting + 1).await;
+        if !c.quiet().await {
+            early.push(case);
+            continue;
+        }
+        assert_eq!(sink.rows().len(), rows, "{case}: a row from a held write");
+        drop(held);
+        let r = c.recv().await.expect("closed");
+        assert_eq!(r["id"], id, "{case}: {r}");
+        assert_eq!(sink.events()[rows..], [event], "{case}");
+    }
+    assert!(
+        early.is_empty(),
+        "answered before their entry was written: {early:?}"
     );
 }
 

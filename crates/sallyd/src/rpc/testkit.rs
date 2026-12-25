@@ -1,7 +1,9 @@
 //! Test doubles shared by the socket servers' unit tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::AuditLevel;
@@ -30,6 +32,19 @@ pub async fn joined<T>(h: tokio::task::JoinHandle<T>) -> T {
         .unwrap()
 }
 
+/// Waits until `counter` reaches `n`; panics after 10 s of wall time. A call that is never
+/// dispatched (say every append fails) fails the test instead of spinning for ever.
+pub async fn reach(counter: &AtomicUsize, n: usize) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while counter.load(Ordering::SeqCst) < n {
+        assert!(
+            std::time::Instant::now() < end,
+            "the counter never reached {n}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
 /// One recorded entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
@@ -54,6 +69,8 @@ pub struct Sink {
     pub fail_at: std::sync::atomic::AtomicUsize,
     /// Appends attempted so far.
     attempts: std::sync::atomic::AtomicUsize,
+    /// Appends that found the sink held, each counted once.
+    pub waiting: std::sync::atomic::AtomicUsize,
     /// While set, appends wait (an audit write that takes a while).
     held: Mutex<bool>,
     unheld: std::sync::Condvar,
@@ -75,6 +92,9 @@ impl AuditSink for Sink {
             .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
             .is_ok();
         let mut held = self.held.lock().unwrap();
+        if *held {
+            self.waiting.fetch_add(1, SeqCst);
+        }
         while *held {
             held = self.unheld.wait(held).unwrap();
         }

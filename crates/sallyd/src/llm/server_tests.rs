@@ -6,7 +6,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::rpc::testkit::{Sink, recorder};
+use crate::rpc::testkit::{Sink, reach, recorder};
 
 const CONTEXT: u64 = 4096;
 
@@ -1013,6 +1013,75 @@ async fn rt_aud_02_a_flood_of_bad_heads_is_read_at_the_session_rate() {
         "{took:?}"
     );
     assert_eq!(denies(&sink).len(), n as usize);
+}
+
+/// RT-AUD-02, the order on llm.sock: while a request's audit write is held, no byte of its reply
+/// arrives, the connection stays open and no row is there, for each way the server answers; once
+/// the write is released the reply arrives and its entry is there. One connection a request: the
+/// server ends each after its reply.
+///
+/// Control, in-test (first, for each): the same request with nothing held is answered. Real time:
+/// paused time does not advance while an append blocks, so the wait for silence would never end.
+#[tokio::test]
+async fn rt_aud_02_no_reply_leaves_llm_sock_before_its_entry() {
+    let (llm, _, sink) = setup();
+    let mut early = Vec::new();
+    for (case, raw, code, events) in [
+        (
+            "a malformed head",
+            b"GARBAGE\r\n\r\n".to_vec(),
+            400,
+            &["llm.deny"][..],
+        ),
+        (
+            "GET /v1/models",
+            b"GET /v1/models HTTP/1.1\r\n\r\n".to_vec(),
+            200,
+            &["llm.request"],
+        ),
+        (
+            "a chat with n 2",
+            post(&chat(json!({"n": 2}))),
+            400,
+            &["llm.deny"],
+        ),
+        (
+            "a valid chat",
+            post(&chat(json!({}))),
+            200,
+            &["llm.request", "llm.response"],
+        ),
+    ] {
+        let r = exchange(&llm, &raw).await;
+        assert_eq!(status(&r), code, "control: {case}: {r}");
+        let rows = sink.rows().len();
+        let waiting = sink.waiting.load(Ordering::SeqCst);
+        let held = sink.held();
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let task = tokio::spawn(Arc::clone(&llm).serve_stream(server));
+        client.write_all(&raw).await.unwrap();
+        reach(&sink.waiting, waiting + 1).await;
+        let mut first = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_millis(200), client.read(&mut first)).await;
+        if read.is_ok() {
+            early.push(case);
+            continue;
+        }
+        assert_eq!(sink.rows().len(), rows, "{case}: a row from a held write");
+        drop(held);
+        let mut got = String::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_string(&mut got))
+            .await
+            .expect("no end of reply")
+            .unwrap();
+        assert_eq!(status(&got), code, "{case}: {got}");
+        assert_eq!(sink.events()[rows..], *events, "{case}");
+        task.await.unwrap();
+    }
+    assert!(
+        early.is_empty(),
+        "answered before their entry was written: {early:?}"
+    );
 }
 
 #[tokio::test]
