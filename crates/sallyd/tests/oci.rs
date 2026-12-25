@@ -944,6 +944,7 @@ fn rt_sup_04_a_config_altered_between_create_and_start_is_refused() {
             Some("sandbox.config_mismatch")
         );
         let args = x.events.args("sandbox.config_mismatch").unwrap();
+        assert_eq!(args["role"], "workspace");
         assert_eq!(args["reason"], "config-mismatch");
         let detail = args["detail"].as_str().unwrap();
         assert!(detail.contains("process.capabilities"), "{detail}");
