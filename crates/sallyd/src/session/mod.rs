@@ -6,6 +6,7 @@ pub mod byte_rate;
 pub mod exit;
 pub mod lookup;
 pub mod secrets;
+pub mod taking;
 pub mod types;
 
 mod cause;
