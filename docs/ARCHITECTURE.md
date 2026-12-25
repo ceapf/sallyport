@@ -277,7 +277,7 @@ for token with the one the builder writes for the role and network mode; the old
   --hostname sandbox
   --env OPENAI_BASE_URL=http://127.0.0.1:8080/v1 --env OPENAI_API_KEY=sallyport
   --env SALLY_TASK                   # the name alone; podman's own environment has the value
-  -v $XDG_RUNTIME_DIR/sallyport/sessions/<id>/harness:/run/sallyport:ro,…                 # llm.sock, agent.sock (connect only)
+  -v $XDG_RUNTIME_DIR/sallyport/sessions/<id>/harness:/run/sallyport:ro,…                 # llm.sock, agent.sock, out.sock (connect only)
   <harness.image or bundled harness image>@sha256:<digest> /opt/sallyport/sally-shim run
       --listen 127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness
 ```
@@ -290,6 +290,16 @@ requires the name once for the harness and refuses it with a value, for another 
 mount-link probe, and any other variable named alone. A podman that has no value for it leaves it
 out and says nothing, so the config check compares the container's with the session's, byte for
 byte, before `podman start`, and names only the variable.
+
+The harness's output does not go through podman, whose log driver stays `none`. Before it listens
+or starts the command, the relay in `run` mode opens three connections to
+`/run/sallyport/out.sock`, a path fixed in the binary, and names each by its first byte: `1` is the
+command's standard output, `2` its standard error, and `r` carries a report. Without them it ends
+with status 1 and starts nothing. The command holds the first two as its descriptors 1 and 2, and
+its standard input is empty. They are sockets, so opening `/dev/stdout` or `/dev/stderr` by path
+fails in a harness; writing to the descriptors works. Once the command is reaped, the report says
+how it ended: `e` and its status byte, `s` and the signal's, or `l` when a listener was lost and
+the relay ended it. The relay's own lines never travel on these connections.
 **Inference** (one read-only model file; no GPU before its design review, #116):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b
@@ -595,7 +605,7 @@ refusal audits the real role.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim, which
   is held until then, also once the workspace is gone. The session layer begins the harness's
   stop before the others' (§5.4). The one caller is the start of a session that was asked for with
-  a harness, once its engine is ready and both sockets are served (§5.4, step 8).
+  a harness, once its engine is ready and its sockets are bound (§5.4, step 8).
 - **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1): for the
   commit in `images.lock` before any podman command of this launch, for the image's own label
   once the image is found and before `create`, after its contract label (`image-mismatch`; both
@@ -637,15 +647,33 @@ refusal audits the real role.
 - A harness's end is one entry, `harness.exit {role, reason}`, before `session.stop`. The reasons
   are a closed list. `stopped`: the harness still ran at the first step of its session's stop, or
   of a kill by the watchdog, whatever its counters say and also if it exits by itself after that.
-  Otherwise it ended by itself: `oom` when a memory kill was counted since its launch, else
-  `unknown`. A memory kill that no reading saw before the cgroup went, or whose reading takes
-  longer than 5 s, is `unknown`. Its observer keeps the reason of the end it sees; the session's
+  Otherwise it ended by itself: `oom` when a memory kill was counted since its launch, else what
+  its entry reported (§3.3): `done` for status 0, `failed` for another, `killed` for a signal,
+  `relay` for a lost listener. Without a report, or with one of another form, it is `unknown`. The
+  report is the sandbox's own word, and nothing is decided by it. A memory kill that no reading
+  saw before the cgroup went, or whose reading takes longer than 5 s, is what the report says of
+  it, `killed` as a rule. A harness of a session's own start also has `stdout_bytes` and
+  `stderr_bytes`, what was read of each stream, and `output_cut: true` when it ended by itself and
+  a stream was not read to its end. Its observer keeps the reason of the end it sees; the session's
   stop writes the entry, and `stop_role` a refused one. The end of a harness that its session was
   not handed can follow `session.stop`, never `session.closed`. The launch hands a pidfd of the
   init in as its last step before `podman start`, in one step with the look whether the session
   is stopping: a harness that started can be killed without podman, and one that comes after a
   stop or a kill began never starts. A harness that ends inside the launch's start grace has no
   observer yet: the launch fails with `sandbox.refuse`, and no `harness.exit` is written.
+- A harness's output is read by one task of its session (`session/channel.rs`), whose panic ends
+  the session as a crash. Once the harness is launched it accepts exactly three connections on
+  `out.sock`, each from the user's own uid and each with another of the three names as its first
+  byte, and then closes the listener; the socket's file stays, and a fourth connection is refused
+  by the kernel, or closed unread if it was waiting. An unknown or repeated name, another uid
+  (`rpc.deny {reason: peer-uid}` too), or not all three within 10 s fails the start. Until then a
+  harness's end is not its session's, but its start's to tell. The two streams are read in turn,
+  at most 16 KiB at a time and 256 KiB a second together with a burst of as much
+  (`session/byte_rate.rs`), so a harness that prints faster waits on its own socket and `sallyd`
+  holds one chunk of each stream. No line is put together, and none is cut for its length. When
+  the harness has ended by itself the rate no longer applies: what the kernel still holds is read
+  at once, at most 256 KiB of a stream and for 500 ms in all, before `harness.exit` is written.
+  When `sallyd` ends it, reading ends with the drain. The text is counted and dropped.
 - An instance's observer also writes the engine's end, `infer.unload {role, reason}`, once.
   The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
   `malformed`, `connect` (the last three are losses the engine's backend tells of, §4.4). A
@@ -1612,17 +1640,19 @@ refused `host-memory`, with nothing made (RT-INF-09).
    it (a driven one binds nothing). The session is listed and supervised from here.
 7. For a session started with a model of the library: its instance is launched (§3.5) and
    handed to the supervisor; its engine is waited for until it is ready (§4.4); then `agent.sock`
-   and `llm.sock` are bound (0600), in this order, and handed to the supervisor in one message,
-   so neither accepts before both are bound and it has taken them. A stop or a shutdown meanwhile
+   and `llm.sock` are bound (0600), in this order, then `out.sock` for one started with a harness,
+   and handed to the supervisor in one message, so none accepts before all are bound and it has
+   taken them. A stop or a shutdown meanwhile
    ends the session for its own reason, and the start with it. An engine that is never ready ends
    the session `start-failed`, with the cause in `infer.unload`; so does a socket that cannot be
    bound.
 8. For one started with a harness too: once the supervisor has taken the sockets the start looks
    for a reason to end once more (below) and whether a stop, or a kill by the watchdog (then the
    session may end `start-failed` instead of `relay-lost`), has begun; then the harness is
-   launched (§3.5) and handed to the supervisor. A launch that fails ends the session
-   `start-failed`. Once the supervisor has the harness, its end is the session's
-   (`harness-exit`), not the start's.
+   launched (§3.5) and handed to the supervisor, and its three output connections are waited for.
+   A launch that fails, or a harness without them, ends the session `start-failed`. Once the
+   supervisor has the harness and they are taken, its end is the session's (`harness-exit`), not
+   the start's.
 
 The caller is answered after the last of these steps its session has, or once the session has
 ended or its stop has failed.
@@ -1654,7 +1684,7 @@ start is answered.
   read yet: then no harness is launched, and none is refused. One whose launch is under way is
   refused right before its `podman start` (§3.5). One past that look runs until its launch ends:
   its supervisor then takes it no more, and it is stopped (`harness.exit` says `stopped`). By then
-  the session's operations are closed and its two sockets are being shut down.
+  the session's operations are closed and its sockets are being shut down.
 
 **Stop reasons:**
 - `request`: a client asked.

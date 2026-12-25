@@ -846,6 +846,16 @@ kernel (the first CI run shows it), not under load.
   ends: the workspace session `relay-lost` in 9.6 to 9.8 s, the harness container gone in 10.5
   to 11.2 s. A `podman wait` started before the exit printed 70 every time, under `--rm`.
 
+## What a Unix socket holds unread (a harness's output)
+
+Measured 2026-12-25 on the development host (kernel 6.18.58, `net.core.wmem_default` 212,992): bytes
+that one end of a stream pair takes before a write would block, by the size of each write.
+- 278 bytes in writes of 1, 27,800 of 100, 180,224 of 4 KiB, 212,992 of 16 KiB, 233,152 of 64 KiB:
+  the buffer counts what each write costs the kernel, and the last write may go past it. So what is
+  left of a stream when its writer has ended is less than the 256 KiB that is read of it then.
+- A process can raise its own socket's buffer up to twice `net.core.wmem_max`, so a harness that
+  means to can leave more; `harness.exit` then says `output_cut`. Not measured.
+
 ## A variable named alone in `podman create` (a harness's task)
 
 Probed 2026-12-25 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun), with a
