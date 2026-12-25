@@ -1,10 +1,11 @@
 //! One session's life after its start.
 //!
 //! The supervisor waits for the first reason (a request, the timeout, a crash, the container's
-//! exit, the loss of the engine of a served model), meanwhile taking the session's inference
-//! instance and its harness when it is handed them (`instance.rs`; an attach moves no clock) and
-//! its model's server (`model.rs`), and ends the session once:
-//! 1. the session's operations close, at once: a call arriving from now on is denied
+//! exit, the harness's, the loss of the engine of a served model), meanwhile taking the session's
+//! inference instance and its harness when it is handed them (`instance.rs`; an attach moves no
+//! clock) and its model's server (`model.rs`), and ends the session once:
+//! 1. a harness that still runs is marked as ended by this stop, before anything can end it; then
+//!    the session's operations close, at once: a call arriving from now on is denied
 //!    `session-stopping`, and nothing new starts;
 //! 2. `session.timeout` (timeout) or `session.crash` (crash);
 //! 3. every pending approval is withdrawn (`approval.withdraw`, `session-stop`);
@@ -12,9 +13,10 @@
 //!    the agent listener and the model's server shut down meanwhile, a chat under way with its
 //!    `llm.response` (within the listener's grace, after which it is aborted);
 //! 5. at most [`STOP_DRAIN`] for the operations in flight to end, each with its `tool.result`;
-//!    a panic reported meanwhile is audited `session.crash`. Then the engine's end,
-//!    `infer.unload`, for a session with an instance, with the reason of its loss if it was lost
-//!    (a refused entry is an oplog line, and the instance's stop writes it);
+//!    a panic reported meanwhile is audited `session.crash`. Then, for the containers the session
+//!    was handed, the harness's end, `harness.exit`, and the engine's, `infer.unload`, with the
+//!    reason of its loss if it was lost (a refused entry is an oplog line, and that container's
+//!    stop writes it);
 //! 6. the seal: the session's audit handle stops admitting writes, those in
 //!    flight get what is left of the same deadline, then the one `session.stop {reason,
 //!    in_flight}` is written, and every later write of the handle fails (an oplog line names
@@ -22,9 +24,9 @@
 //! 7. the containers, each in rounds of its own of a bounded number of attempts, until every one
 //!    is confirmed gone (`retry_stop`, `rounds.rs`). The stops begin in order, the harness's, the
 //!    instance's, the workspace's, and none waits for another to end: one try at the harness's
-//!    entry (`sandbox.stop`) and one at the instance's (`infer.unload` if unwritten,
-//!    `sandbox.stop`) come first, so theirs precede the workspace's; then all removals run side by
-//!    side, the workspace's once no operation past the drain runs;
+//!    entries (`harness.exit` if unwritten, `sandbox.stop`) and one at the instance's
+//!    (`infer.unload` if unwritten, `sandbox.stop`) come first, so theirs precede the workspace's;
+//!    then all removals run side by side, the workspace's once no operation past the drain runs;
 //! 8. once they succeeded, the session's end (`Launcher::confirm`, in rounds too: nothing of an
 //!    instance or a harness left, the socket directory removed; its `Confirmed` token): `session.closed
 //!    {reason}`, the session's last entry, then its secrets leave the logs' redactors

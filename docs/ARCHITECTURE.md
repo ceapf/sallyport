@@ -1674,9 +1674,9 @@ further effect):
    no effect and no reply. A refused write is an oplog line naming only the session and the
    event. `session.stop` has no other writer (the best-effort `start-failed` one included).
 7. The containers. The stops begin in order, the harness's, the instance's, the workspace's, and
-   none waits for another to end. First one try at the harness's entry (`sandbox.stop`), then one
-   at the instance's (`infer.unload` if it is still unwritten, then its `sandbox.stop`; a refused
-   one is written by its next attempt), so that their `sandbox.stop` come before the workspace's.
+   none waits for another to end. First one try at the harness's entries (`harness.exit` if it is
+   still unwritten, then its `sandbox.stop`), then one at the instance's (`infer.unload` likewise,
+   then its `sandbox.stop`; a refused one is written by its next attempt), so that their `sandbox.stop` come before the workspace's.
    Then each container has its own rounds
    of up to 3 attempts (`stop_role`, `Launcher::stop`), with its own count, pauses and
    `sandbox.stop_failed`: a `podman rm` that fails or hangs holds back only its own container.
