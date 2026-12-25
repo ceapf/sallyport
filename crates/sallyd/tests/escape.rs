@@ -508,7 +508,8 @@ const FS07_NODES: [(&str, &str); 3] = [
 /// the seccomp default (the kernel never returns it for `mknod`, so the profile refused).
 /// Control (analogue, #122), asserted first: the same
 /// paths are writable. The profile refuses every `mknod`, so no node of any kind is a success
-/// analogue; leaving the defence out would need a profile change or `--cap-add`.
+/// analogue; leaving the defence out would need a profile change (no rule names `mknod`, so a
+/// capability alone changes nothing).
 #[test]
 fn rt_fs_07_device_nodes_cannot_be_created() {
     rt().block_on(async {
