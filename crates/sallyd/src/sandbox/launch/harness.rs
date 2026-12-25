@@ -12,6 +12,11 @@
 //! and a launch already past that is refused before its `podman start` (one past that look too
 //! starts, and is stopped once its handle is refused and dropped). TODO(#133): no session's start
 //! launches a harness yet.
+//!
+//! Right before that `podman start` the launch hands the session the harness's pidfd, so the
+//! disk watchdog's kill finds every harness that may run. From its start an observer
+//! (`harness_observer.rs`) records what its limits cost it and writes its end, `harness.exit`,
+//! once; one that ends by itself ends its session.
 
 use std::sync::Arc;
 
