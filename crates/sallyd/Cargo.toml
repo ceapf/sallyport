@@ -33,6 +33,9 @@ hyper = { version = "1.12.0", default-features = false, features = ["http1", "cl
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 pem = { version = "4.0.0", default-features = false, features = ["std"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "zeroize"] }
+# Already in the tree through rustls and rcgen: HMAC-SHA-256 for the action digests
+# in the prompts and the audit log (#268; no new crate).
+ring = { version = "0.17.14", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 time = { version = "0.3.55", default-features = false }

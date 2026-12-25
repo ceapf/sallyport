@@ -99,7 +99,7 @@ fn rt_ag_02_the_real_shell_runs_an_approved_command_once_and_nothing_else() {
         assert!(host.join("x").exists());
         assert_eq!(runs(), 1);
         let run = x.events.args("tool.run").unwrap();
-        assert_eq!(run["action_sha256"], p.digest.as_str());
+        assert_eq!(run["action_mac"], p.digest.as_str());
         assert_eq!(run["approval"], p.id.as_str());
         // A replayed decision is refused; an identical call asks again under a new id.
         assert!(

@@ -2,13 +2,19 @@
 //!
 //! A tool handler builds an [`Action`] from what will run: the argv as it is passed to
 //! `podman exec`, resolved paths, a write's content, a fetch's method, URL, headers and body, an
-//! MCP call's arguments. An approval binds the [`digest`](Bound::digest) of the action together
-//! with the session and the broker's call number, and the digest covers every byte that runs
-//! also where the prompt shows only a size and hash. The executor runs
-//! the [`Ticket`](super::Ticket)'s copy, never the harness's arguments.
+//! MCP call's arguments. An approval binds the digest of the action together with the session
+//! and the broker's call number, and the digest covers every byte that runs also where the
+//! prompt shows only a size and hash. The executor runs the [`Ticket`](super::Ticket)'s copy,
+//! never the harness's arguments.
+//!
+//! The digest itself never leaves this module. The prompt and the audit carry it under the
+//! session's [`ActionKey`], so that value confirms no guess of what an action held (RT-SEC-07).
+//! TODO(#505): a [`Payload`]'s own SHA-256 is still logged as it is.
 
+use ring::hmac;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 /// Bytes that run (a write's content, a fetch body, MCP arguments), with their SHA-256. `Debug`
 /// shows the length and hash only, never the bytes.
@@ -222,13 +228,87 @@ pub struct Bound {
 }
 
 impl Bound {
-    /// SHA-256 (hex) over the canonical session, call and action: what an approval binds.
-    #[must_use]
-    pub fn digest(&self) -> String {
+    /// SHA-256 (hex) over the canonical session, call and action: every byte an approval binds.
+    /// Private, so nothing can show or log it: over an action that holds a secret it would
+    /// confirm a guess of that secret. What leaves this module is its [`ActionKey::mac`].
+    fn digest(&self) -> String {
         let body = json!({
             "session": self.session, "call": self.call, "action": self.action.canonical(),
         });
         hex(&Sha256::digest(body.to_string().as_bytes()))
+    }
+}
+
+/// Bytes of an [`ActionKey`]: HMAC-SHA-256's output length.
+const KEY_BYTES: usize = 32;
+
+/// The key of one session's action digests (#268): drawn at the session's start, held only by
+/// its approvals ([`queue::new`](super::queue::new)) and freed with them. Never shown, logged,
+/// serialized or cloned, so nobody can recompute a logged value from a guessed action. Freed,
+/// not wiped: ring's key has no wiping drop.
+pub struct ActionKey(hmac::Key);
+
+impl ActionKey {
+    /// A fresh key from getrandom(2).
+    ///
+    /// # Errors
+    /// The getrandom error, or a short read.
+    pub fn fresh() -> std::io::Result<Self> {
+        Self::drawn(|buf| rustix::rand::getrandom(buf, rustix::rand::GetRandomFlags::empty()))
+    }
+
+    /// A key from `fill`, which must fill the whole buffer; this buffer is wiped.
+    fn drawn(
+        fill: impl FnOnce(&mut [u8; KEY_BYTES]) -> Result<usize, rustix::io::Errno>,
+    ) -> std::io::Result<Self> {
+        let mut bytes = Zeroizing::new([0u8; KEY_BYTES]);
+        if fill(&mut bytes)? != KEY_BYTES {
+            return Err(std::io::Error::other("getrandom returned a short read"));
+        }
+        Ok(Self(hmac::Key::new(hmac::HMAC_SHA256, bytes.as_slice())))
+    }
+
+    /// A key made of `byte`, repeated (tests that compare a digest across runs).
+    #[cfg(test)]
+    pub(crate) fn repeated(byte: u8) -> Self {
+        Self(hmac::Key::new(hmac::HMAC_SHA256, &[byte; KEY_BYTES]))
+    }
+
+    /// The keyed digest of `b`: HMAC-SHA-256 over its digest, so it differs with every byte an
+    /// approval binds. The prompt and the call's entries carry this one value.
+    #[must_use]
+    pub fn mac(&self, b: &Bound) -> ActionMac {
+        self.over(&b.digest())
+    }
+
+    /// [`ActionKey::mac`] of the action whose digest (hex) is `digest`.
+    fn over(&self, digest: &str) -> ActionMac {
+        ActionMac(hex(hmac::sign(&self.0, digest.as_bytes()).as_ref()))
+    }
+
+    /// The value logged for the action whose digest someone else worked out (tests).
+    #[cfg(test)]
+    pub(crate) fn over_guess(&self, digest: &str) -> ActionMac {
+        self.over(digest)
+    }
+}
+
+impl std::fmt::Debug for ActionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ActionKey([REDACTED])")
+    }
+}
+
+/// The keyed digest of one bound action, as lower-case hex: a prompt's `digest` and the
+/// `action_mac` of the call's entries. Only an [`ActionKey`] makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionMac(String);
+
+impl ActionMac {
+    /// The hex text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -303,6 +383,87 @@ mod tests {
         for v in variants {
             assert_ne!(v.digest(), base.digest(), "{v:?}");
         }
+    }
+
+    fn key(byte: u8) -> ActionKey {
+        ActionKey::repeated(byte)
+    }
+
+    /// The digest is the plain SHA-256 of the canonical JSON: what a reader of a log could
+    /// compute from a guess, and so what no entry may hold.
+    #[test]
+    fn the_digest_is_the_sha256_of_the_canonical_json() {
+        let whole = r#"{"action":{"argv":["ls"],"cwd":"/workspace/p","tool":"shell"},"call":7,"session":"s1"}"#;
+        assert_eq!(
+            bound(shell(&["ls"])).digest(),
+            hex(&Sha256::digest(whole.as_bytes()))
+        );
+    }
+
+    /// HMAC-SHA-256 under the key drawn. The known answer is RFC 4231's test case 1 (a key of
+    /// 20 bytes, zero-padded as HMAC pads it).
+    #[test]
+    fn the_keyed_digest_is_hmac_sha256_under_the_drawn_key() {
+        let rfc = ActionKey::drawn(|buf| {
+            buf[..20].fill(0x0b);
+            Ok(buf.len())
+        });
+        assert_eq!(
+            rfc.unwrap().over("Hi There").as_str(),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        let b = bound(shell(&["touch", "x"]));
+        assert_eq!(key(1).mac(&b), key(1).over(&b.digest()));
+    }
+
+    /// The bind still differs on any changed byte, under one key; the same action under another
+    /// session's key is another value, and neither is the plain digest.
+    #[test]
+    fn the_keyed_digest_differs_with_every_bound_byte_and_with_the_key() {
+        let base = bound(shell(&["touch", "x"]));
+        let k = key(1);
+        assert_eq!(k.mac(&base), k.mac(&base.clone()));
+        let mut other_session = base.clone();
+        other_session.session = "s2".to_owned();
+        let mut other_call = base.clone();
+        other_call.call = 8;
+        for v in [
+            other_session,
+            other_call,
+            bound(shell(&["touch", "y"])),
+            bound(shell(&["touch", "x", ""])),
+            bound(Action::FsDelete {
+                target: target("x"),
+            }),
+        ] {
+            assert_ne!(k.mac(&v), k.mac(&base), "{v:?}");
+        }
+        assert_ne!(key(2).mac(&base), k.mac(&base));
+        assert_ne!(k.mac(&base).as_str(), base.digest());
+        assert_eq!(k.mac(&base).as_str().len(), 64);
+    }
+
+    /// Two draws give two keys; a failed or short draw gives none.
+    #[test]
+    fn a_key_is_drawn_whole_or_not_at_all() {
+        let b = bound(shell(&["ls"]));
+        let (x, y) = (ActionKey::fresh().unwrap(), ActionKey::fresh().unwrap());
+        assert_ne!(x.mac(&b), y.mac(&b));
+        let short = ActionKey::drawn(|buf| Ok(buf.len() - 1));
+        assert_eq!(
+            short.unwrap_err().to_string(),
+            "getrandom returned a short read"
+        );
+        let failed = ActionKey::drawn(|_| Err(rustix::io::Errno::NOSYS));
+        assert_eq!(
+            failed.unwrap_err().raw_os_error(),
+            Some(rustix::io::Errno::NOSYS.raw_os_error())
+        );
+    }
+
+    #[test]
+    fn a_key_shows_nothing_in_debug() {
+        assert_eq!(format!("{:?}", key(1)), "ActionKey([REDACTED])");
     }
 
     #[test]

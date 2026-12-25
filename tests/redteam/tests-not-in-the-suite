@@ -2,13 +2,6 @@
 # have a clause in their row and only lack their name there. One name a line, in byte order. Write
 # a test's full name in its row and take it off this list in the same change:
 # scripts/suite_names.py fails on a name in both places, in neither, or with no test.
-rt_ag_02_a_a_call_nobody_answers_times_out_and_never_runs
-rt_ag_02_b_a_denied_call_never_runs
-rt_ag_02_c_a_cancel_during_preparation_keeps_the_call_from_ever_being_shown
-rt_ag_02_c_a_close_during_preparation_keeps_the_call_from_ever_being_shown
-rt_ag_02_c_an_approval_runs_once_and_is_never_reused
-rt_ag_02_d_other_arguments_under_the_same_id_never_run_as_the_approved_ones
-rt_ag_02_the_real_shell_runs_an_approved_command_once_and_nothing_else
 rt_ag_07_the_row_commands_are_tagged_and_ls_is_not
 rt_ag_08b_a_late_orphan_is_swept_while_a_live_session_and_foreign_containers_stay
 rt_ag_08b_overlapping_sessions_are_refused_while_the_first_is_live

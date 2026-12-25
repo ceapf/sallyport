@@ -441,7 +441,8 @@ pub struct Prompt {
     pub session: String,
     /// The broker's call number.
     pub call: u64,
-    /// The digest an approve must name.
+    /// The digest an approve must name, under the session's key: the `action_mac` of the call's
+    /// audit entries.
     pub digest: String,
     /// The action text, escaped ASCII from the request, runs of one unit marked (`\{N}`),
     /// cut at the broker's bound with an explicit tail when `truncated`. A client shows it apart

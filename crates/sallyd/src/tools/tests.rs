@@ -16,6 +16,7 @@ use serde_json::json;
 use super::shell::Captured;
 use super::*;
 use crate::approvals::Gated;
+use crate::approvals::action::ActionKey;
 use crate::approvals::policy::{MountRule, Policy};
 use crate::approvals::queue::tests::decide;
 use crate::approvals::queue::{self, Approver, Client, Decision, Desk, Limits};
@@ -303,6 +304,7 @@ pub(crate) fn fx(name: &str, o: Opts) -> Fx {
     let (crash, crashes) = crate::daemon::crash::CrashReporter::channel();
     let (gate, desk) = queue::new(
         "s-tools".to_owned(),
+        ActionKey::fresh().unwrap(),
         policy,
         limits,
         rec.clone(),
@@ -669,7 +671,7 @@ async fn rt_ag_05_brokered_writes_wait_for_approval() {
     assert_eq!(std::fs::read(notes.join("a.md")).unwrap(), b"hi");
     let run = f.sink.last("tool.run");
     assert_eq!(run["approval"], p.id.as_str());
-    assert_eq!(run["action_sha256"], p.digest.as_str());
+    assert_eq!(run["action_mac"], p.digest.as_str());
     assert_eq!(run["mode"], "brokered");
     // Outside the glob, no prompt.
     let out = f
@@ -1206,7 +1208,7 @@ async fn shell_runs_the_ticket_in_its_cwd_after_its_entry() {
         r["stdout"],
         json!({"bytes": 4, "kept": 4, "sha256": sha256(b"out\n"), "cut": false})
     );
-    assert_eq!(r["action_sha256"], rows[at - 1].args["action_sha256"]);
+    assert_eq!(r["action_mac"], rows[at - 1].args["action_mac"]);
     // The default cwd is the first mount's root.
     f.call("shell", json!({"cmd": ["pwd"]})).await.unwrap();
     assert_eq!(f.ran.lock().unwrap()[1].1, "/workspace/ro");
@@ -1567,7 +1569,7 @@ async fn a_write_parked_at_the_exec_gate_aborts_at_the_stop() {
         ),
         (Some("aborted"), Some("session-stop"), Some("fs_write"))
     );
-    assert!(r["action_sha256"].is_string() && r["call"].is_u64(), "{r}");
+    assert!(r["action_mac"].is_string() && r["call"].is_u64(), "{r}");
     drop(held);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!rw.join("x").exists(), "an aborted write landed");
@@ -1637,7 +1639,7 @@ async fn a_fetch_in_flight_at_the_stop_ends_killed_inside_the_drain() {
         ),
         (Some("killed"), Some("session-stop"), Some("fetch"))
     );
-    assert!(r["action_sha256"].is_string() && r["call"].is_u64(), "{r}");
+    assert!(r["action_mac"].is_string() && r["call"].is_u64(), "{r}");
     let mut far = stall.0.lock().unwrap().pop().unwrap();
     let mut got = Vec::new();
     let read = tokio::time::timeout(
@@ -1734,12 +1736,12 @@ async fn a_fetch_whose_credentials_changed_since_its_prompt_sends_nothing() {
         ),
         (Some("failed"), Some("credentials-changed"), Some("fetch"))
     );
-    assert!(r["action_sha256"].is_string() && r["call"].is_u64(), "{r}");
+    assert!(r["action_mac"].is_string() && r["call"].is_u64(), "{r}");
     let ev = f.sink.events();
     let run = ev.iter().position(|e| e == "tool.run");
     let result = ev.iter().position(|e| e == "tool.result");
     assert!(run.is_some() && run < result, "{ev:?}");
-    assert_eq!(f.sink.last("tool.run")["action_sha256"], r["action_sha256"]);
+    assert_eq!(f.sink.last("tool.run")["action_mac"], r["action_mac"]);
 }
 
 /// Allow, the control of the test above: the same credentials at prepare and at run, and the
@@ -1866,6 +1868,7 @@ async fn a_panicking_run_is_reported_and_ends_its_operation() {
     let (_sink, rec) = recorder("s-boom");
     let (gate, _desk) = queue::new(
         "s-boom".to_owned(),
+        ActionKey::fresh().unwrap(),
         Policy {
             builtin: vec![BuiltinTool::Shell],
             shell: ShellPolicy::Allow,
@@ -1949,7 +1952,8 @@ async fn a_panicking_run_ends_its_connection_without_a_reply() {
         max_pending: 8,
     };
     let id = "s-boom".to_owned();
-    let (gate, _desk) = queue::new(id, policy, limits, rec.clone(), None, crash.clone());
+    let key = ActionKey::fresh().unwrap();
+    let (gate, _desk) = queue::new(id, key, policy, limits, rec.clone(), None, crash.clone());
     let tools = Tools::new(Parts {
         builtin: vec![BuiltinTool::Shell],
         mounts: vec![],

@@ -101,7 +101,8 @@ fn fx_with(max_pending: usize, approver: bool) -> Fx {
     };
     let a = approver.then(|| Arc::clone(&fake) as Arc<dyn Approver>);
     let (crash, crashes) = CrashReporter::channel();
-    let (gate, desk) = new("s-1".to_owned(), policy(), limits, rec.clone(), a, crash);
+    let (id, key) = ("s-1".to_owned(), ActionKey::fresh().unwrap());
+    let (gate, desk) = new(id, key, policy(), limits, rec.clone(), a, crash);
     Fx {
         gate,
         desk,
@@ -152,6 +153,18 @@ fn get(call: u64) -> Bound {
             body: Payload::new(vec![]),
         },
     }
+}
+
+/// The keyed digest `f`'s session shows and logs for `b`.
+fn mac_of(f: &Fx, b: &Bound) -> String {
+    f.gate.key().mac(b).as_str().to_owned()
+}
+
+/// Queues `b` as [`Gate::admit`] does, before its entry is written and its prompt shown.
+fn queued(f: &Fx, b: &Bound) -> Result<(String, oneshot::Receiver<Answer>), NotQueued> {
+    let mac = f.gate.key().mac(b);
+    let fields = Fields::of(b, &mac);
+    f.gate.inner.queue(b, &mac, fields, None, vec![])
 }
 
 /// Polls until `cond` holds (paused time moves 1 ms per poll).
@@ -216,7 +229,7 @@ async fn a_policy_denial_is_audited_before_it_is_returned() {
     assert_eq!(args["code"], "read-only");
     assert_eq!(args["call"], 2);
     assert_eq!(args["tool"], "fs_write");
-    assert_eq!(args["action_sha256"], b.digest());
+    assert_eq!(args["action_mac"], mac_of(&f, &b));
     f.sink.set_failing(true);
     assert_eq!(f.gate.admit(b, None, None).await, Err(Refusal::Unrecorded));
 }
@@ -277,7 +290,7 @@ async fn rt_ag_20_an_approve_with_another_digest_is_refused_and_leaves_the_promp
     assert_eq!(last.args["id"], id.as_str());
     assert_eq!(last.args["client"], json!({"uid": 1000, "pid": 42}));
     assert_eq!(f.desk.list().len(), 1, "still pending");
-    let digest = b.digest();
+    let digest = mac_of(&f, &b);
     let right = f
         .desk
         .decide(&id, Decision::Approve, ME, seen(&digest, false))
@@ -307,7 +320,7 @@ async fn rt_ag_20_a_cut_prompt_is_approved_only_after_its_full_text_was_shown() 
     let b = shell(1, &["echo", &long]);
     let (id, h) = asking(&f, b.clone()).await;
     assert!(f.desk.list()[0].truncated);
-    let digest = b.digest();
+    let digest = mac_of(&f, &b);
     let r = f
         .desk
         .decide(&id, Decision::Approve, ME, seen(&digest, false))
@@ -353,7 +366,7 @@ async fn rt_ag_20_a_prompt_whose_full_text_is_over_the_wire_cap_is_deny_only() {
     let b = shell(1, &["echo", &huge]);
     let (id, h) = asking(&f, b.clone()).await;
     assert!(f.desk.list()[0].full_on_wire().is_none());
-    let digest = b.digest();
+    let digest = mac_of(&f, &b);
     let r = f
         .desk
         .decide(&id, Decision::Approve, ME, seen(&digest, true))
@@ -372,10 +385,10 @@ async fn approve_once_runs_the_askers_own_copy_and_the_id_is_single_use() {
     // The entry precedes the prompt; the prompt binds the digest.
     let pending = f.sink.last("tool.pending");
     assert_eq!(pending["id"], id.as_str());
-    assert_eq!(pending["action_sha256"], b.digest());
+    assert_eq!(pending["action_mac"], mac_of(&f, &b));
     let listed = f.desk.list();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].digest, b.digest());
+    assert_eq!(listed[0].digest, mac_of(&f, &b));
     decide(&f.desk, &id, Decision::Approve, ME).await.unwrap();
     let t = joined(h).await.unwrap();
     assert_eq!(t.bound(), &b);
@@ -383,7 +396,7 @@ async fn approve_once_runs_the_askers_own_copy_and_the_id_is_single_use() {
     let d = f.sink.last("approval.decide");
     assert_eq!(d["id"], id.as_str());
     assert_eq!(d["client"], json!({"uid": 1000, "pid": 42}));
-    assert_eq!(d["action_sha256"], b.digest());
+    assert_eq!(d["action_mac"], mac_of(&f, &b));
     // Replay: the id is gone, and the refusal is audited.
     let again = decide(&f.desk, &id, Decision::Approve, ME).await;
     assert_eq!(again, Err(DecideError::UnknownId));
@@ -1038,7 +1051,7 @@ async fn a_withdraw_for_a_call_that_ended_or_never_began_is_not_kept() {
 async fn a_withdraw_on_a_queued_prompt_keeps_its_first_cause() {
     let f = fx(5);
     let b = shell(5, &["ls"]);
-    let Ok((id, _rx)) = f.gate.inner.queue(&b, Fields::of(&b), None, vec![]) else {
+    let Ok((id, _rx)) = queued(&f, &b) else {
         panic!("not queued");
     };
     f.gate.withdraw(5, Withdraw::Cancel).await;
@@ -1162,7 +1175,7 @@ async fn after_the_seal_a_decide_or_withdraw_writes_nothing_and_runs_nothing() {
 async fn a_prompt_not_yet_shown_at_the_stop_is_never_shown() {
     let f = fx(5);
     let b = shell(5, &["ls"]);
-    let Ok((id, _rx)) = f.gate.inner.queue(&b, Fields::of(&b), None, vec![]) else {
+    let Ok((id, _rx)) = queued(&f, &b) else {
         panic!("not queued");
     };
     f.desk.stop().await;
@@ -1185,7 +1198,7 @@ async fn a_prompt_not_yet_shown_at_the_stop_is_never_shown() {
 async fn a_withdraw_before_the_prompt_is_shown_keeps_its_reason() {
     let f = fx(5);
     let b = shell(5, &["ls"]);
-    let Ok((id, _rx)) = f.gate.inner.queue(&b, Fields::of(&b), None, vec![]) else {
+    let Ok((id, _rx)) = queued(&f, &b) else {
         panic!("not queued");
     };
     f.gate.withdraw(5, Withdraw::Closed).await;
@@ -1205,7 +1218,7 @@ async fn a_withdraw_before_the_prompt_is_shown_keeps_its_reason() {
 async fn a_latch_set_while_the_entry_is_written_denies_the_prompt() {
     let f = fx(5);
     let b = shell(5, &["ls"]);
-    let Ok((id, _rx)) = f.gate.inner.queue(&b, Fields::of(&b), None, vec![]) else {
+    let Ok((id, _rx)) = queued(&f, &b) else {
         panic!("not queued");
     };
     f.gate.inner.state().latched = true;
@@ -1269,7 +1282,7 @@ async fn a_decision_takes_the_prompt_it_names() {
 async fn a_prompt_leaving_unshown_keeps_the_rest_in_order() {
     let f = fx(5);
     let x9 = shell(9, &["ls"]);
-    let Ok((x, _rx)) = f.gate.inner.queue(&x9, Fields::of(&x9), None, vec![]) else {
+    let Ok((x, _rx)) = queued(&f, &x9) else {
         panic!("not queued");
     };
     let (a, _ha) = asking(&f, shell(1, &["ls"])).await;
@@ -1713,8 +1726,12 @@ fn masked_by_hand(action: &Action) -> String {
     render::cut(&sally_core::audit::assembled(&pieces), AUDIT_ACTION_CHARS).0
 }
 
+/// The key of the entries built here without a gate.
+static KEY: std::sync::LazyLock<ActionKey> =
+    std::sync::LazyLock::new(|| ActionKey::fresh().unwrap());
+
 fn audited(b: &Bound, r: &sally_core::audit::Redactor) -> Value {
-    Fields::of(b)
+    Fields::of(b, &KEY.mac(b))
         .on(NewEntry::new(Actor::Harness, "tool.pending"))
         .resolved(r)
 }
@@ -1768,7 +1785,7 @@ fn an_action_with_no_form_is_audited_as_its_cut_action_text() {
         assert_eq!(got["action"], json!(want), "call {call}");
         assert_eq!(got["tool"], json!(escape(b.action.tool().as_bytes())));
         assert_eq!(got["call"], json!(call));
-        assert_eq!(got["action_sha256"], json!(b.digest()));
+        assert_eq!(got["action_mac"], json!(KEY.mac(&b).as_str()));
     }
 }
 
@@ -1798,7 +1815,7 @@ fn a_frame_sized_piece_is_masked_whole_and_cut_once() {
         assert_eq!(shown, masked_by_hand(&action));
         let b = on_call(1, action);
         crate::written::assert_stored_as_resolved(
-            || Fields::of(&b).on(NewEntry::new(Actor::Harness, "tool.pending")),
+            || Fields::of(&b, &KEY.mac(&b)).on(NewEntry::new(Actor::Harness, "tool.pending")),
             form_redactor,
         );
     }

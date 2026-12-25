@@ -13,7 +13,7 @@ use sally_core::manifest::{ApproveGlobs, BuiltinTool, FetchWrites, MountMode, Sh
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 
-use super::action::{Action, Bound, Payload};
+use super::action::{Action, ActionKey, Bound, Payload};
 use super::handler::{Executor, Gated, Prepared};
 use super::policy::{MountRule, Policy};
 use super::queue::tests::decide;
@@ -160,6 +160,7 @@ fn fx(timeout: Duration, max_pending: usize) -> Fx {
     let (crash, crashes) = crate::daemon::crash::CrashReporter::channel();
     let (gate, desk) = queue::new(
         "s-rt".to_owned(),
+        ActionKey::fresh().unwrap(),
         policy,
         limits,
         rec.clone(),
@@ -514,10 +515,11 @@ async fn rt_ag_02_d_other_arguments_under_the_same_id_never_run_as_the_approved_
     assert_eq!(text(&b.recv().await), "denied: denied");
     decide(&f.desk, &twin.id, Decision::Deny, ME).await.unwrap();
     assert_eq!(text(&c.recv().await), "denied: denied");
-    // What ran is exactly what was approved: the executed digest is the approved one.
+    // What ran is exactly what was approved: the keyed digest of what the executor was given is
+    // the one its prompt showed.
     let ran = ran(&f);
     assert_eq!(ran.len(), 1);
-    assert_eq!(ran[0].digest(), approved.digest);
+    assert_eq!(f.gate.key().mac(&ran[0]).as_str(), approved.digest);
     let decided: Vec<Value> = f
         .sink
         .rows()
@@ -526,7 +528,7 @@ async fn rt_ag_02_d_other_arguments_under_the_same_id_never_run_as_the_approved_
         .map(|r| r.args)
         .collect();
     assert_eq!(decided.len(), 1);
-    assert_eq!(decided[0]["action_sha256"], approved.digest.as_str());
+    assert_eq!(decided[0]["action_mac"], approved.digest.as_str());
 }
 
 /// RT-AG-03 through the socket: 1 000 `shell` calls as fast as `agent.sock` reads them.
@@ -702,7 +704,8 @@ async fn a_refusal_that_cannot_be_written_sends_no_reply() {
             max_pending: 1,
         };
         let (crash, _) = crate::daemon::crash::CrashReporter::channel();
-        let (gate, _) = queue::new("s-rt".to_owned(), none, limits, rec, None, crash);
+        let key = ActionKey::fresh().unwrap();
+        let (gate, _) = queue::new("s-rt".to_owned(), key, none, limits, rec, None, crash);
         Gated::new(gate, std::sync::Arc::clone(&exec))
     };
     let ls = || -> Map<String, Value> { [("cmd".to_owned(), json!(["ls"]))].into_iter().collect() };
