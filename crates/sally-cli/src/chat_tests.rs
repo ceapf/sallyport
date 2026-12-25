@@ -470,7 +470,7 @@ fn a_reply_that_is_not_whole_is_never_a_success() {
 }
 
 /// A frame that is not this chat's ends it, unshown: another notification, another session's
-/// text, a result that is none.
+/// text, the reply to another call, a result that is none.
 #[test]
 fn a_stray_frame_ends_the_chat() {
     let mut elsewhere = text("theirs");
@@ -478,9 +478,11 @@ fn a_stray_frame_ends_the_chat() {
     let mut output = text("theirs");
     output["method"] = json!("session.output");
     let done = json!({"finish": "stop"});
+    let another = json!({"jsonrpc": "2.0", "id": 999, "result": done});
     for reply in [
         (vec![text("a"), elsewhere], Ok(done.clone())),
-        (vec![text("a"), output], Ok(done)),
+        (vec![text("a"), output], Ok(done.clone())),
+        (vec![text("a"), another], Ok(done)),
         (vec![text("a")], Ok(json!({"finish": "maybe"}))),
     ] {
         let r = replied("c-stray", None, reply, None);
