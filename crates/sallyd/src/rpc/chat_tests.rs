@@ -77,6 +77,12 @@ fn a_chat_is_admitted_with_a_prompt_within_its_bounds() {
     }
 }
 
+/// The door says what it is and shows nothing it holds.
+#[tokio::test]
+async fn the_doors_debug_form_is_its_name() {
+    assert_eq!(format!("{:?}", fx().host), "HostChat { .. }");
+}
+
 /// A second chat is refused while one runs, and the place is free once the first one's end was
 /// read. The chat is an operation of the session for as long.
 #[tokio::test]
