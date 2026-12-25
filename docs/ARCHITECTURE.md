@@ -2022,7 +2022,7 @@ sallyport/
     `{secret: "secret:NAME", bytes}` for each secret whose forms covered emitted bytes of the
     header values and body together (a byte two secrets cover counts for both), `[]` when none;
     `redacted_bytes` is the filler bytes in all; `end` is `complete`, the tunnel's end for a cut
-    (`limit`, `upstream-closed`, `error`) or `dropped`. It is appended before the body's end
+    (`limit`, `upstream-closed`, `error`), `too-many-readings` (§7 Redaction) or `dropped`. It is appended before the body's end
     reaches the client (before the head, for a body known empty: HEAD, 204, 304); a failed append
     withholds that end and the tunnel ends `error`. A body dropped before its end (client gone,
     idle, session stop) still gets its entry, from a task, with the counts so far; it may land
@@ -2173,8 +2173,8 @@ sallyport/
     secret, `{basic}` takes RFC 7617's padded standard base64 of `basic_user:secret`
     (`sally-core::audit::basic_credential`); the pairing of placeholder and `basic_user` is
     checked again here, behind the validator. `Credentials` holds each grant's rendered header
-    value as a `Secret` and the redaction of every form of every session secret (sally-core's
-    `secret_forms`, as the audit redactor, plus each rendered value and, for `{basic}`, the blob
+    value as a `Secret` and the redaction of every form of every session secret (those §7
+    Redaction lists, as the audit redactor, plus each rendered value and, for `{basic}`, the blob
     padded and unpadded); it has one constructor and
     `Interception::new` refuses leaves and credentials naming different hosts. Each request builds
     a sensitive `HeaderValue`; everything drops with the session's proxy. Every response on every
@@ -2186,9 +2186,12 @@ sallyport/
     every one occurs is refused `secret-filler`), so lengths and framing never change and no form
     survives (decisions 2 and 7, the last read literally). The forms are sally-core's
     `SessionForms`, built once and read in place. A form in a header name or its `: ` is
-    also looked for in any ASCII case. The redactor holds back the last `longest form − 1` bytes
-    until more arrive or the response completes (decision 3): a streamed response lags by that
-    much; a cut or failed response drops them, wiped. Spliced hosts are never scanned (they never
+    also looked for in any ASCII case, a capital written as an escape included. The redactor
+    holds back the last `longest − 1` bytes until more arrive or the response completes
+    (decision 3), where `longest` is the most bytes a form takes: six times the longest value
+    (`\u00XX` for each byte), or a rendered value or blob if that is longer. A streamed response
+    lags by that much: 239 bytes for a value of 40, 48 KiB for the largest the store takes. A cut
+    or failed response drops them, wiped. Spliced hosts are never scanned (they never
     get a secret).
   - Limits: 100 headers either way. Head size, exact: a request head (request line and blank
     line included) passes iff it is at most 7168 bytes (7 KiB) and is refused from 7169 (431,
@@ -2457,14 +2460,13 @@ sallyport/
   crash between the first entry and its head, or a log cut to its first entry and its head
   removed), fails unless `--allow-empty`.
 - **Redaction** (`sally-core::audit::Redactor`). This is the one full list of the forms; other
-  documents point here. The forms of a secret (`sally-core::audit::secret_forms`):
+  documents point here. The forms of a secret (`sally-core::audit::SessionForms`):
   - the raw value;
-  - its percent-encodings: all-upper or all-lower hex digits within one occurrence, the
-    unreserved characters kept plus one of three keep-sets (none, `/`, `!'()*`), a space as
-    `%20` or `+` (twelve spellings, each kept once);
-  - the one JSON-string spelling `serde_json` writes: short escapes for `"`, `\` and the
-    control characters that have one, other control characters as lower-case `\u00XX`, every
-    other character as itself;
+  - every spelling of it in a URL or a form: each byte as itself or as `%XX`, the digits in
+    either case, a space also as `+`, in any mix within one occurrence;
+  - every spelling of it in a JSON string (RFC 8259 §7): each byte as itself, as `\u00XX` with
+    the digits in either case, or as its short escape (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`,
+    `\t`), in any mix within one occurrence. The two families are not mixed with each other;
   - its base64 in both alphabets at all three alignments, trimmed to the characters that do not
     depend on neighbouring bytes, so the base64 of any string containing the secret is caught;
     a base64 form under 12 characters is left out.
@@ -2473,7 +2475,21 @@ sallyport/
   (held per session in `SessionForms`) plus, per grant, each rendered header value and, for a
   `{basic}` grant, its blob padded and unpadded (which skip the 12-character floor), with a
   same-length filler and no name (Tasks 9a-3, 9b). What the forms do not cover is THREAT_MODEL
-  §6 (encodings, gaps of the redaction forms, #249).
+  §6 (encodings, gaps of the redaction forms).
+
+  The spellings are not listed and compared one by one. One search per family
+  (`sally-core::audit::spelling`) reads the text in every way it can be read at once: a `\` or a
+  `%` is itself and may begin an escape, a `+` is itself and a space. It is a prefix-function
+  search (Knuth-Morris-Pratt) whose states each stand for a beginning of the value that ends at
+  the byte just read; it finds every occurrence, overlapping ones included, and covers exactly the
+  bytes they take. More than one state lives at a byte only where the text can be read in several
+  ways that all match the value, which takes a value that itself looks like escaped text. At most
+  4 are kept (`spelling::KEPT`). A text that needs more is refused, because what is left unread
+  could hold the value: a log text becomes `[REDACTED:too-many-readings]` (its entry stays), a
+  response header refuses the response (`upstream-echoed-secret`), and a response body ends
+  there, what was held back wiped, its `egress.response` saying `too-many-readings`. A value with
+  a run of eight or more backslashes has even its honest echo, as it is or in a JSON string,
+  refused; runs of `%`, `+` or digits pass.
   Text the sandbox chose, and any text that can carry it (podman's and the kernel's messages,
   a panic payload), is never cut or escaped by the code that builds an entry (open, fix planned:
   several control-socket refusal entries still escape and cut their text first, #293; they carry
@@ -2501,8 +2517,8 @@ sallyport/
   carried set together, every hit located in the original text and overlapping hits merged, so
   no earlier pass can eat part of a form of another live session's secret (RT-SEC-15). The
   search finds every occurrence of a form, those that overlap one of the same form included (a
-  value whose start repeats at its end), in time linear in the text plus the form
-  (`redact_str`). `target_bytes` is the raw length and `target_cut` says whether the
+  value whose start repeats at its end), in one pass over the text per form and family
+  (`redact_str`; its cost is below). `target_bytes` is the raw length and `target_cut` says whether the
   masked text was cut; the method is masked, then cut to 256 bytes, and the entry does not say
   it was cut (by design). Text a builder puts in plain args uncut and unescaped (an `egress.allow`
   host, lower-cased only) needs no declaration: the writer's whole-args pass masks it.

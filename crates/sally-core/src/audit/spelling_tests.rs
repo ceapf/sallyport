@@ -109,6 +109,73 @@ fn a_long_value_of_one_byte_is_one_range_in_every_spelling() {
     }
 }
 
+/// The pairs of a value and a text that cost the search most, of all that a search over pairs
+/// found: short and long values that look like escaped text, each on text built against it. The
+/// bytes covered are the reference's (for a value of the same shape and at most 256 bytes, since
+/// the reference is slow), and over a long text the paths kept stay within 8 MiB. A search that
+/// walks its paths at each byte, or that keeps a run per state and byte, fails here on time or on
+/// size.
+#[test]
+fn the_dearest_values_stay_bounded_and_right() {
+    // A value of `len` bytes, and the text before it with the whole value after that, each byte
+    // spelled as `how` says in turn.
+    let pair = |(prefix, unit, suffix): (&str, &str, &str), before: &str, how: &[u32], len| {
+        let mid = len - prefix.len() - suffix.len();
+        let unit: String = unit.chars().cycle().take(mid).collect();
+        let secret = format!("{prefix}{unit}{suffix}").into_bytes();
+        let mut text = before.as_bytes().to_vec();
+        if !how.is_empty() {
+            for (byte, how) in secret.iter().zip(how.iter().cycle()) {
+                spell(Family::Json, &[*byte], *how, &mut text);
+            }
+        }
+        (secret, text)
+    };
+    for (shape, len, before, how) in [
+        (
+            (r"\\\\\\", r#"\"/"\/""#, r#""c"#),
+            64,
+            r"u\\\\\\\\\\\\",
+            &[][..],
+        ),
+        (
+            ("", r#""5/\"#, r"\"),
+            4096,
+            r#""\u0035\/\"\u0035\/\"\u0035\/\\u0022\u0035\/\u005c"#,
+            &[0, 1, 1],
+        ),
+        (
+            (r"\\", r"\5\\\\\\", "\"u"),
+            8192,
+            r"\/5\\/\u05c\\\\\u005c\u0035\u005c\u/005c\\\u005c\u005c\\",
+            &[1, 0],
+        ),
+    ] {
+        let (secret, unit) = pair(shape, before, how, len.min(256));
+        let short = unit.repeat(2048 / unit.len() + 1);
+        let got = searched::<KEPT>(Family::Json, &secret, &short, &[4096]);
+        let want = reference(Family::Json, &secret, &short).0;
+        assert!(
+            how.is_empty() || want.contains(&true),
+            "{len}: nothing to find"
+        );
+        assert!(got == Ok(want), "{len}");
+
+        let (secret, unit) = pair(shape, before, how, len);
+        let secret = secret.as_slice();
+        let borders = Borders::of(secret);
+        let mut search = Search::<KEPT>::of(Family::Json);
+        for _ in 0..512 * 1024 / unit.len() {
+            let mut found = Vec::new();
+            search
+                .push(&borders, secret, &unit, &mut found)
+                .expect("no more readings than are kept");
+        }
+        let held = search.trail.nodes.capacity() * size_of::<Node>();
+        assert!(held <= 8 * 1024 * 1024, "{held} bytes of paths");
+    }
+}
+
 fn case() -> impl Strategy<Value = (Family, Vec<u8>, Vec<u8>)> {
     let family = prop_oneof![
         (Just(Family::Percent), Just(&b"%2534+ "[..])),
