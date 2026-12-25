@@ -435,9 +435,9 @@ fn rt_inf_08_an_engine_that_is_never_ready_fails_the_start() {
 }
 
 /// A podman whose `create` of a container whose name begins with `prefix` fails after the real
-/// one made it. Otherwise the real one.
+/// one made it (`<at>/made` says that it did). Otherwise the real one.
 fn failing_podman(at: &Path, real: &Path, prefix: &str) -> PathBuf {
-    wrap_podman(at, real, |_, real| {
+    wrap_podman(at, real, |at, real| {
         format!(
             "#!/bin/sh\nv=; skip=\nfor a; do\n\
              if [ -n \"$skip\" ]; then skip=; continue; fi\n\
@@ -445,6 +445,7 @@ fn failing_podman(at: &Path, real: &Path, prefix: &str) -> PathBuf {
              done\n\
              case \"$v $*\" in create*\" {prefix}\"*)\n\
              '{real}' \"$@\" || exit $?\n\
+             : > '{at}/made'\n\
              exit 125 ;;\n\
              esac\n\
              exec '{real}' \"$@\"\n"
@@ -495,11 +496,15 @@ fn a_start_that_fails_at_each_step_has_one_sequence_of_entries() {
             let mut m = model(&x, "never");
             m.limits.ready = Duration::from_secs(2);
             let e = start(&x, &reg, m).await.unwrap_err();
-            let named = match step {
-                "readiness" => matches!(e, StartError::Engine { .. }),
-                _ => matches!(e, StartError::Launch(_)),
-            };
-            assert!(named, "{step}: {e}");
+            let created = dir.join("made").exists();
+            if step == "readiness" {
+                assert!(matches!(e, StartError::Engine { .. }) && !created, "{e}");
+            } else {
+                assert!(matches!(e, StartError::Launch(_)) && created, "{step}: {e}");
+                let refused = x.events.args("sandbox.refuse").unwrap();
+                assert_eq!(refused["reason"], "podman", "{step}");
+                assert_eq!(refused["cleanup"], "removed", "{step}");
+            }
             assert!(reg.list().is_empty() && !x.listed(), "{step}");
             assert_eq!(x.events.list(), whole, "{step}");
             for event in ["session.stop", "session.closed"] {

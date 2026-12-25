@@ -174,9 +174,9 @@ impl Registry {
             () = left.told() => {}
             r = &mut starting => return r,
         }
-        // Not dropped: the instance it launches is stopped by whoever holds its handle. No test
-        // tells this wait from none: the session's stop waits for a launch under way by itself,
-        // and what a dropped launch made is removed by the launch's own guard.
+        // Not dropped: the start is answered only once its launch has ended, also when the stop
+        // gave up its own wait for that launch (`INSTANCE_WAIT`), a case no test has. Dropped, the
+        // launch would go on in its own task, and the handle nobody took would be stopped.
         let (stop, _) = tokio::join!(self.stop(&sid, StopReason::Disconnect), starting);
         let stop = stop.unwrap_or(StopOutcome::Stopped);
         Err(ended(StopReason::Disconnect, sid, stop))

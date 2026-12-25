@@ -161,7 +161,8 @@ async fn sh(r: &Running, script: &str) -> (i32, String) {
     let c = r.container().to_owned();
     let run = tokio::task::spawn_blocking(move || exec_in(&c, &["sh", "-c", &script]));
     let end = Instant::now() + Duration::from_secs(30);
-    while !run.is_finished() && Instant::now() < end {
+    while !run.is_finished() {
+        assert!(Instant::now() < end, "{begun} never came");
         let (c, begun) = (r.container().to_owned(), begun.clone());
         let seen = tokio::task::spawn_blocking(move || exec_in(&c, &["test", "-e", &begun]).0);
         if seen.await.unwrap() == 0 {
@@ -178,7 +179,7 @@ async fn sh(r: &Running, script: &str) -> (i32, String) {
 #[test]
 fn a_script_begun_during_a_walk_starts_after_it() {
     rt().block_on(async {
-        let x = Lx::with_floor(DiskFloor::default());
+        let x = Lx::new();
         let v =
             x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
         let r = x.launch(&v, "paused").await.unwrap();
