@@ -375,6 +375,38 @@ fn message_roles_and_members_are_allowlisted() {
     deny(&v, Reason::BadValue, "messages[1].role");
 }
 
+/// Members that the stock `openai` client writes into a message it was not sent them in (its
+/// streaming helper, its `parse`, a message dumped with its unset members), as null: each is
+/// refused, by its name. Control: first, the same message without them passes.
+#[test]
+fn what_a_client_adds_to_a_message_of_its_own_is_refused_by_name() {
+    let call =
+        || json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}});
+    let turn = || json!({"role": "assistant", "content": "x", "tool_calls": [call()]});
+    assert!(run(&msg(turn())).is_ok(), "control");
+    for (member, reason) in [
+        ("refusal", Reason::UnknownField),
+        ("annotations", Reason::UnknownField),
+        ("audio", Reason::UnknownField),
+        ("function_call", Reason::UnknownField),
+        ("parsed", Reason::UnknownField),
+        ("tool_calls", Reason::BadValue),
+        ("name", Reason::BadValue),
+    ] {
+        let mut m = turn();
+        m[member] = Value::Null;
+        deny(&msg(m), reason, &format!("messages[0].{member}"));
+    }
+    let mut m = turn();
+    m["tool_calls"][0]["index"] = json!(0);
+    let field = "messages[0].tool_calls[0].index";
+    deny(&msg(m), Reason::UnknownField, field);
+    let mut m = turn();
+    m["tool_calls"][0]["function"]["parsed_arguments"] = Value::Null;
+    let field = "messages[0].tool_calls[0].function.parsed_arguments";
+    deny(&msg(m), Reason::UnknownField, field);
+}
+
 #[test]
 fn content_is_text_only() {
     let parts = |p: Value| msg(json!({"role": "user", "content": p}));
