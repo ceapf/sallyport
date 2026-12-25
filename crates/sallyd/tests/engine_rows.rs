@@ -159,7 +159,8 @@ fn a_harness_that_leaves_frees_the_engine() {
         let x = Lx::new();
         let (reg, s) = served(&x).await;
         // When the bundled engine saw its connection end is not read: it says so nowhere.
-        let _ = is_freed_by_a_harness_that_leaves(&x, &s, Duration::from_secs(20)).await;
+        let next = Duration::from_secs(20);
+        let _ = is_freed_by_a_harness_that_leaves(&x, &s, test_image(), next).await;
         stop(&reg, &s).await;
     });
 }

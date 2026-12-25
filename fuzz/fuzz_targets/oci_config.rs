@@ -62,6 +62,7 @@ fn fixture() -> (Intent, Facts) {
             env: Some(vec!["PATH=/usr/bin:/bin".into()]),
             entrypoint: None,
             stop_signal: None,
+            labels: None,
         },
         init: "/usr/bin/catatonit".into(),
         arch: "x86_64",

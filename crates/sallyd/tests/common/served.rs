@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sallyd::sandbox::{AuditSink, HarnessRequest, RoleRunning, UNLOAD_EVENT};
+use sallyd::sandbox::{AuditSink, HarnessRequest, ImageRef, RoleRunning, UNLOAD_EVENT};
 use sallyd::session::{LLM_SOCK, ModelStart, Registry, SessionInfo, StartError};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -171,12 +171,12 @@ pub fn assert_story(x: &Lx, chats: &[&str], unload: &[&str], reason: &str) {
     assert_eq!(x.events.all().last().unwrap().0, "session.closed");
 }
 
-/// A harness container of session `s`, whose relay listens for `llm.sock` on port 8080.
-pub async fn harness(x: &Lx, s: &SessionInfo) -> RoleRunning {
+/// A harness container of session `s` on `image`, whose relay listens for `llm.sock` on port 8080.
+pub async fn harness(x: &Lx, s: &SessionInfo, image: ImageRef) -> RoleRunning {
     let request = HarnessRequest {
         paths: x.session_paths(&s.id),
         manifest: Arc::new(x.f.load("")),
-        default_image: Some(test_image()),
+        default_image: Some(image),
     };
     let h = x.launcher.launch_harness(request).await.unwrap();
     let ready = format!(
@@ -268,16 +268,17 @@ pub async fn refuses(x: &Lx, s: &SessionInfo, body: fn(bool) -> Value, status: u
     }
 }
 
-/// Leg: a harness that leaves in the middle of a long reply, through the relay in its own
-/// container, frees the engine: the next chat is answered inside `next`. Control: the harness
+/// Leg: a harness on `image` that leaves in the middle of a long reply, through the relay in its
+/// own container, frees the engine: the next chat is answered inside `next`. Control: the harness
 /// had a part of the stream before it left. When its client began and when it had left, on the
 /// kernel's clock ([`uptime`]); it stays [`STAYS`] seconds.
 pub async fn is_freed_by_a_harness_that_leaves(
     x: &Lx,
     s: &SessionInfo,
+    image: ImageRef,
     next: Duration,
 ) -> (f64, f64) {
-    let h = harness(x, s).await;
+    let h = harness(x, s, image).await;
     let long = chat("Count from one to one thousand, in words.", true);
     // Killed in the middle of the stream.
     let script = format!(

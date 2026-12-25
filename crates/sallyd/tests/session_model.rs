@@ -15,11 +15,12 @@ use std::time::{Duration, Instant};
 
 use sally_core::manifest::{ByteSize, Cpus};
 use sallyd::llm::engine::Limits;
-use sallyd::sandbox::UNLOAD_EVENT;
+use sallyd::sandbox::{ImageRef, UNLOAD_EVENT};
 use sallyd::session::{ModelStart, Registry, SessionInfo, StartError, StopOutcome, StopReason};
 use serde_json::{Value, json};
 
 mod common;
+use common::built::client_image;
 use common::container::*;
 use common::served::*;
 
@@ -531,6 +532,19 @@ fn rt_inf_08_a_chat_the_engine_refuses_leaves_the_session_running() {
 /// ended.
 #[test]
 fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
+    leaves_through_the_relay(test_image());
+}
+
+/// The image job: the same leg with the harness on the built image with the clients added. The
+/// engine is the stand-in: no inference image is built yet (#182).
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_harness_that_leaves_frees_the_engine() {
+    leaves_through_the_relay(client_image("harness"));
+}
+
+/// RT-INF-08's assertions on a harness on `image` that leaves.
+fn leaves_through_the_relay(image: ImageRef) {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
@@ -539,7 +553,7 @@ fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
         m.limits.gap = Duration::from_secs(20);
         let s = start(&x, &reg, m).await.unwrap();
         let next = Duration::from_secs(10);
-        let (began, left) = is_freed_by_a_harness_that_leaves(&x, &s, next).await;
+        let (began, left) = is_freed_by_a_harness_that_leaves(&x, &s, image, next).await;
         let ended = ["cat", "/tmp/ended"];
         let (code, ended) = exec_in(&format!("sp-infer-{}", s.id), &ended);
         assert_eq!(code, 0, "{ended}");
@@ -562,13 +576,25 @@ fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
 /// (`rpc.rs`, `rt_fs_10_agent_sock_serves_the_harness_in_both_lifecycles`).
 #[test]
 fn rt_fs_10_a_session_with_a_model_serves_its_harness_two_sockets() {
+    has_two_sockets(test_image());
+}
+
+/// The image job: the same with the harness on the built image with the clients added.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_harness_has_a_chat_on_its_two_sockets() {
+    has_two_sockets(client_image("harness"));
+}
+
+/// RT-FS-10's assertions on the harness, on `image`, of a session with a model.
+fn has_two_sockets(image: ImageRef) {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
         let m = model(&x, "valid");
         let digest = m.model.entry().digest().as_hex().to_owned();
         let s = start(&x, &reg, m).await.unwrap();
-        let h = harness(&x, &s).await;
+        let h = harness(&x, &s, image).await;
         sockets_are_exactly(h.name(), &["agent.sock", "llm.sock"]).await;
         let models = "wget -q -O - http://127.0.0.1:8080/v1/models";
         let (code, out) = within(h.name(), models).await;

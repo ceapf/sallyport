@@ -4,6 +4,8 @@
 # scripts/image-job-rows.sh checks the rows and the tests against the suite and the tree, builds the
 # job's selection from this file and fails a run in which anything else, or less, ran.
 RT-FS-09 the_built_workspace_image_passes_the_entry_checks the_built_harness_image_launches_its_entry
+RT-FS-10 the_built_harness_has_a_chat_on_its_two_sockets
+RT-INF-08 the_built_harness_that_leaves_frees_the_engine
 RT-NET-03 the_built_image_reaches_no_host_off_the_list
 RT-NET-09 the_built_image_is_held_to_the_proxy_limits
 RT-NET-10 the_built_image_gets_the_same_answers_past_the_relay the_built_image_ends_its_session_when_the_relay_is_killed
