@@ -12,11 +12,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::os::unix::fs::MetadataExt as _;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use sallyd::sandbox::{DiskFloor, LaunchError, Running};
+use sallyd::sandbox::{DiskFloor, LaunchError, RoleRunning, Running};
+use sallyd::session::SessionInfo;
 use serde_json::json;
 
 mod common;
@@ -66,6 +68,12 @@ fn floor_below_free(margin: u64) -> Lx {
 
 /// [`floor_below_free`], with the floor's bytes.
 fn floor_and_launcher(margin: u64) -> (u64, Lx) {
+    floor_and(margin, Lx::with_floor)
+}
+
+/// A floor `margin` bytes below the current free space, as [`floor_below_free`], and the launcher
+/// `make` builds with it.
+fn floor_and(margin: u64, make: impl FnOnce(DiskFloor) -> Lx) -> (u64, Lx) {
     let free = free_now();
     assert!(
         free >= margin + 8192 * MIB,
@@ -74,7 +82,7 @@ fn floor_and_launcher(margin: u64) -> (u64, Lx) {
         free / MIB
     );
     let floor = free - margin;
-    let x = Lx::with_floor(DiskFloor {
+    let x = make(DiskFloor {
         min_bytes: floor,
         percent: 0,
     });
@@ -465,6 +473,209 @@ fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesy
             "{a}"
         );
         x.stop(r).await;
+    });
+}
+
+/// A podman whose `kill` waits while `<at>/holdkill` exists (`<at>/killing` says that one began to),
+/// and whose `create` of a harness (its probe's not) waits after the real one while `<at>/park`
+/// does (`<at>/parked`). Otherwise the real one; `<at>/started` says that it was asked for a
+/// `start`.
+fn holding_podman(at: &std::path::Path, real: &std::path::Path) -> std::path::PathBuf {
+    wrap_podman(at, real, |at, real| {
+        format!(
+            "#!/bin/sh\nv=; skip=\nfor a; do\n\
+             if [ -n \"$skip\" ]; then skip=; continue; fi\n\
+             case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
+             done\n\
+             [ \"$v\" = start ] && : > '{at}/started'\n\
+             if [ \"$v\" = kill ]; then\n\
+             [ -e '{at}/holdkill' ] && : > '{at}/killing'\n\
+             while [ -e '{at}/holdkill' ]; do sleep 0.1; done\n\
+             fi\n\
+             case \"$v $*\" in create*\" sp-h-\"*)\n\
+             '{real}' \"$@\" || exit $?\n\
+             [ -e '{at}/park' ] && : > '{at}/parked'\n\
+             while [ -e '{at}/park' ]; do sleep 0.1; done\n\
+             exit 0 ;;\n\
+             esac\n\
+             exec '{real}' \"$@\"\n"
+        )
+    })
+}
+
+/// A scratch folder for [`holding_podman`], removed when the guard drops.
+fn holding(name: &str) -> (std::path::PathBuf, RemoveOnDrop) {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("disk-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    (dir.clone(), RemoveOnDrop(dir))
+}
+
+/// The harness of session `s`, launched.
+async fn launch_harness(x: &Lx, s: &SessionInfo) -> Result<RoleRunning, LaunchError> {
+    let mut req = x.harness(&x.f.load(""), "unused");
+    req.paths = x.session_paths(&s.id);
+    x.launcher.launch_harness(req).await
+}
+
+/// Holds the free space below `floor` with `fill` until `done`, at most 20 s; whether it was.
+async fn held_below_until(fill: &Fill, floor: u64, mut done: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !done() && Instant::now() < until {
+        fill.down_to(floor - HOLD);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    done()
+}
+
+/// The session's entries of its harness's calls.
+fn calls(x: &Lx) -> usize {
+    let all = x.events.list();
+    all.iter().filter(|e| e.starts_with("tool.")).count()
+}
+
+/// A harness writes entries of its session with every call, refused ones too, so a floor kill ends
+/// it as well, and first: with the workspace's `podman kill` held, the harness is gone within 20 s
+/// and no call of its is recorded any more. Its end is `stopped` and the session's `relay-lost`, as
+/// a floor kill without a harness ends it. Control, first, in-test: until the floor is crossed its
+/// calls go on being recorded.
+#[test]
+fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
+    let Some(_serial) = floor_serial("rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace")
+    else {
+        return;
+    };
+    let (dir, _cleanup) = holding("harness-first");
+    rt().block_on(async {
+        let (floor, x) = floor_and(START_ROOM, |floor| {
+            Lx::with_floor_and_podman(floor, |real| holding_podman(&dir, real))
+        });
+        x.f.tree("code/myproject", &[], &[]);
+        let reg = x.registry(x.events.clone(), Some(test_image()));
+        let manifest = format!("{}tools:\n  builtin: [fs_list]\n", writes_no_host_folder());
+        let s = reg.start(Arc::new(x.f.validated(&manifest))).await.unwrap();
+        let h = launch_harness(&x, &s).await.unwrap();
+        let harness = h.name().to_owned();
+        reg.attach_harness(h).await.unwrap();
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+            "name": "fs_list", "arguments": {"path": "/workspace/p"},
+        }});
+        let looping = format!(
+            "while :; do printf '%s\\n' '{call}' | {SHIM} --stdio /run/sallyport/agent.sock; done"
+        );
+        let looping = {
+            let name = harness.clone();
+            std::thread::spawn(move || exec_in(&name, &["sh", "-c", &looping]))
+        };
+        let end = Instant::now() + Duration::from_secs(30);
+        while calls(&x) < 5 {
+            assert!(Instant::now() < end, "control: {:#?}", x.events.all());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let before = calls(&x);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(calls(&x) > before, "control: its calls go on");
+        assert!(x.events.args("session.resource_limit").is_none());
+
+        std::fs::write(dir.join("holdkill"), b"").unwrap();
+        let fill = Fill::at(x.audit_dir.join("fill"));
+        let killing = held_below_until(&fill, floor, || dir.join("killing").exists()).await;
+        assert!(killing, "no kill in 20 s below the floor");
+        let gone = gone_within(&harness, Duration::from_secs(20)).await;
+        assert!(gone, "the harness is there: {:#?}", x.events.all());
+        // What it had sent by then may still be recorded.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let last = calls(&x);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            calls(&x),
+            last,
+            "a call after its end: {:#?}",
+            x.events.all()
+        );
+        assert!(exists(&s.container), "control: that kill is still held");
+        assert!(x.events.args("session.stop").is_none(), "it still runs");
+        std::fs::remove_file(dir.join("holdkill")).unwrap();
+        assert!(gone_within(&s.container, Duration::from_secs(20)).await);
+        let end = Instant::now() + Duration::from_secs(60);
+        while x.events.args("session.closed").is_none() {
+            assert!(Instant::now() < end, "{:#?}", x.events.all());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let limit = x.events.args("session.resource_limit").unwrap();
+        assert_eq!(limit["reason"], "disk-floor", "{limit}");
+        let exit = x.events.args("harness.exit").unwrap();
+        assert_eq!(exit["reason"], "stopped", "{exit}");
+        assert_eq!(
+            x.events.args("session.stop").unwrap()["reason"],
+            "relay-lost"
+        );
+        let _ = looping.join();
+    });
+}
+
+/// A floor kill that comes while the session's harness is launching leaves none: the launch is
+/// refused `no-session` before its `podman start`, by the kill alone (the session's stop has not
+/// begun, since the workspace's `podman kill` is held). Control, first, in-test: a harness of the
+/// same session is started before.
+#[test]
+fn rt_ag_09_a_floor_kill_during_a_harness_launch_starts_none() {
+    let Some(_serial) = floor_serial("rt_ag_09_a_floor_kill_during_a_harness_launch_starts_none")
+    else {
+        return;
+    };
+    let (dir, _cleanup) = holding("harness-launching");
+    rt().block_on(async {
+        let (floor, x) = floor_and(START_ROOM, |floor| {
+            Lx::with_floor_and_podman(floor, |real| holding_podman(&dir, real))
+        });
+        let x = Arc::new(x);
+        x.f.tree("code/myproject", &[], &[]);
+        let reg = x.registry(x.events.clone(), Some(test_image()));
+        let v = x.f.validated(&writes_no_host_folder());
+        let s = reg.start(Arc::new(v)).await.unwrap();
+        let started = dir.join("started");
+        std::fs::remove_file(&started).unwrap();
+        let h = launch_harness(&x, &s).await.unwrap();
+        assert!(started.exists(), "control: a launch asks for a start");
+        x.launcher.stop_role(h).await.unwrap();
+        std::fs::remove_file(&started).unwrap();
+
+        std::fs::write(dir.join("park"), b"").unwrap();
+        let launching = {
+            let (x, s) = (Arc::clone(&x), s.clone());
+            tokio::spawn(async move { launch_harness(&x, &s).await.map(drop) })
+        };
+        let end = Instant::now() + Duration::from_secs(60);
+        while !dir.join("parked").exists() {
+            assert!(Instant::now() < end, "the launch never got that far");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        std::fs::write(dir.join("holdkill"), b"").unwrap();
+        let fill = Fill::at(x.audit_dir.join("fill"));
+        let killing = held_below_until(&fill, floor, || dir.join("killing").exists()).await;
+        assert!(killing, "no kill in 20 s below the floor");
+        std::fs::remove_file(dir.join("park")).unwrap();
+        let e = launching.await.unwrap().unwrap_err();
+        assert!(!started.exists(), "it was started: {e}");
+        let refusal = x.events.args("sandbox.refuse").unwrap();
+        assert_eq!(refusal["reason"], "no-session", "{e}: {refusal}");
+        assert!(x.events.args("session.stop").is_none(), "control: no stop");
+        std::fs::remove_file(dir.join("holdkill")).unwrap();
+        assert!(gone_within(&s.container, Duration::from_secs(20)).await);
+        let end = Instant::now() + Duration::from_secs(60);
+        while x.events.args("session.closed").is_none() {
+            assert!(Instant::now() < end, "{:#?}", x.events.all());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for name in [format!("sp-h-{}", s.id), format!("sp-probe-h-{}", s.id)] {
+            assert!(!exists(&name), "{name} is left");
+        }
     });
 }
 

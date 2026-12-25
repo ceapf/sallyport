@@ -856,6 +856,13 @@ impl Lx {
         Self::build(None, None, None, floor, None)
     }
 
+    /// [`with_floor`](Self::with_floor), with a wrapper as in [`with_podman`](Self::with_podman).
+    #[allow(dead_code)] // Only the floor kills of a session with a harness hold podman.
+    pub fn with_floor_and_podman(floor: DiskFloor, wrap: impl FnOnce(&Path) -> PathBuf) -> Self {
+        let real = resolve_podman(None).unwrap().path().to_owned();
+        Self::build(None, None, Some(wrap(&real)), floor, None)
+    }
+
     /// The egress starter requires the trust roots file to be owned by `owner` instead of the
     /// test's own uid (RT-SEC-16's owner case).
     #[allow(dead_code)] // Only RT-SEC-16 changes the required owner.
