@@ -51,10 +51,10 @@ use crate::sandbox::{DiskFloor, UserIds, disk};
 
 /// `OVERLAYFS_SUPER_MAGIC` (`linux/magic.h`).
 const OVERLAYFS_MAGIC: i64 = 0x794c_7630;
-/// Most entries one `fs_list` returns.
+/// Most entries one `fs_list` returns (RT-FS-23).
 pub const MAX_ENTRIES: usize = 1000;
 /// Most directory entries one `fs_list` reads, listed or not (`.` and `..` included).
-/// Ten times [`MAX_ENTRIES`].
+/// Ten times [`MAX_ENTRIES`] (RT-FS-23).
 pub const MAX_SCANNED: usize = 10_000;
 /// Mode a new file is created with (the broker's umask may narrow it).
 pub const NEW_FILE_MODE: u32 = 0o644;
