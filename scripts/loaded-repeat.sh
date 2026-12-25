@@ -7,10 +7,9 @@
 #   <count> times while the load is alive. Each repeat is one scripts/test-run.sh invocation of the whole
 #   bombs binary, so the fork-bomb test keeps its in-process neighbours of a suite run.
 # - A repeat passes only when the command exits 0, its log says "test result: ok. <tests> passed"
-#   (`tests` below: every test of the bombs binary but the image job's ran) and holds the fork-bomb test's
-#   diagnostic line. Anything else, a time-out included, is red. A red
-#   is never re-run or dropped: every repeat is a line in <results dir>/results.txt. Each line
-#   also gives the test's memory.peak, memory.events max (the memory limit was hit) and oom_kill;
+#   (`tests` below: every test of the bombs binary but the image job's ran) and holds the
+#   fork-bomb test's diagnostic line. Anything else, a time-out included, is red. A red is never
+#   re-run or dropped: every repeat is a line in <results dir>/results.txt. Each line also gives the test's memory.peak, memory.events max (the memory limit was hit) and oom_kill;
 #   the totals count the runs that hit the limit and the runs with an OOM kill, and give the
 #   highest peak. None of these gates: a pass that hit the limit is reported, not failed.
 # - A repeat counts toward <count> only when the load was alive at its start and its end; the
@@ -51,7 +50,8 @@ load_cmd="${LOADED_REPEAT_LOAD:-make test}"
 run_cmd="${LOADED_REPEAT_RUN:-bash scripts/test-run.sh cargo test -p sallyd --test bombs -- --nocapture}"
 fork=rt_ag_09_a_fork_bomb_is_held_by_the_pids_limit
 # The number of tests in crates/sallyd/tests/bombs.rs, less those of the image job (ignored here).
-# A change to that number changes this one in the same commit; tests/scripts/loaded_repeat_test.sh fails while the two differ.
+# A change to that number changes this one in the same commit;
+# tests/scripts/loaded_repeat_test.sh fails while the two differ.
 tests=7
 prefix='rt_ag_09 fork-bomb figures:'
 for v in "$limit" "$start_limit" "$kill_after"; do

@@ -414,9 +414,9 @@ G4 Run attacker code outside any sandbox
 │                                                    finished image no set-id file or directory and no file
 │                                                    capability, and each file of ours that a launch starts
 │                                                    (the relay, the harness's command, the engine) is, by its
-│                                                    bytes, the one built into it; the harness's packages are checked as
-│                                                    wheels before the build and not compared in the finished
-│                                                    image; what the base brings, Python included, is held by
+│                                                    bytes, the one built into it; the harness's packages
+│                                                    are checked as wheels before the build and not
+│                                                    compared in the finished image; what the base brings, Python included, is held by
 │                                                    the base's digest only; RESIDUAL; §6]
 ├─ Metadata of any sandbox image (harness, `runtime.image`, inference) that Podman acts on
 │  outside the container (a health check, declared volumes)
@@ -634,6 +634,8 @@ G6 Hide what happened
 │                                                    session's egress entries carry its own
 │                                                    patterns, masked in the writer's one pass
 │                                                    → RT-SEC-07 (post-release clause), RT-SEC-15;
+│                                                    a manifest value that fails its own check is
+│                                                    not echoed by the error → RT-SEC-08;
 │                                                    OPEN (#293): text escaped or cut before the
 │                                                    mask;
 │                                                    OPEN, fix planned: the panic hook logs a
