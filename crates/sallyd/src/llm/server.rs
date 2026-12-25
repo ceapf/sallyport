@@ -20,10 +20,8 @@
 //! served its engine's ([`super::engine`], `session/model.rs`); the scripted model
 //! ([`super::scripted`]) answers a driven session's driver, never a harness.
 
-use std::fmt::Write as _;
 use std::future::Future;
 use std::ops::ControlFlow::{self, Break, Continue};
-use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -33,14 +31,14 @@ use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use sally_core::audit::{Actor, Detail, NewEntry};
+use sally_core::audit::{Actor, NewEntry};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::body::{self, Chat};
+use super::chat::{self, Asked, Door, SESSION_STOP, sha256_hex};
 use super::head::{self, Head, Parsed};
 use super::io::{Gate, Io};
 use super::reply::{self, Out};
@@ -62,7 +60,8 @@ pub const RATE: u32 = 5;
 /// Requests read back to back per session at most.
 pub const BURST: u32 = 10;
 /// Bytes of one reply body at most: a longer stream is cut, and a longer whole reply is not sent
-/// (`502 backend-error`, `llm.response` reason `over-cap`; RT-INF-08).
+/// (`502 backend-error`, `llm.response` reason `over-cap`; RT-INF-08). The end mark of a whole
+/// stream, 14 bytes, comes on top.
 pub const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 /// Events buffered between the backend and the peer.
 const STREAM_BUFFER: usize = 16;
@@ -182,9 +181,6 @@ struct Closed(&'static str);
 
 /// An entry could not be written.
 const AUDIT_FAILED: Closed = Closed("audit-failed");
-/// What `llm.response` says of a chat that was under way when the server stopped.
-const SESSION_STOP: &str = "session-stop";
-
 impl std::fmt::Display for Closed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "closed: {}", self.0)
@@ -195,22 +191,13 @@ impl std::error::Error for Closed {}
 
 /// One session's `llm.sock` server.
 pub struct Llm<B> {
-    backend: Arc<B>,
-    record: Recorder,
+    pub(super) backend: Arc<B>,
+    door: Door,
     settings: Settings,
     rate: Mutex<Rate>,
-    stop: watch::Sender<bool>,
+    pub(super) stop: watch::Sender<bool>,
     /// Whether the stop comes since the engine was lost.
-    lost: AtomicBool,
-}
-
-/// What came first of a chat that was asked of the backend.
-enum Asked {
-    Answered(Result<Reply, BackendError>),
-    /// Its peer is gone.
-    Gone,
-    /// The server was stopped.
-    Stopped,
+    pub(super) lost: AtomicBool,
 }
 
 impl<B: Backend> Llm<B> {
@@ -219,7 +206,7 @@ impl<B: Backend> Llm<B> {
     pub fn new(backend: B, record: Recorder, settings: Settings) -> Self {
         Self {
             backend: Arc::new(backend),
-            record,
+            door: Door::socket(record),
             settings,
             rate: Mutex::new(Rate::new(RATE, BURST)),
             stop: watch::Sender::new(false),
@@ -263,16 +250,6 @@ impl<B: Backend> Llm<B> {
     /// Whether the server has been stopped.
     fn stopped(&self) -> bool {
         *self.stop.borrow()
-    }
-
-    /// Resolves once the server is stopped, with what a stream it cuts then says.
-    async fn cut(&self) -> &'static str {
-        until_true(self.stop.subscribe()).await;
-        if self.lost.load(Ordering::SeqCst) {
-            BackendError::Lost.reason()
-        } else {
-            SESSION_STOP
-        }
     }
 
     /// Reads a request's head and checks it: what was read, its route and the head. `None` once a
@@ -391,8 +368,8 @@ impl<B: Backend> Llm<B> {
 
     /// Answers `GET /v1/models`.
     async fn models(&self, gate: Gate) -> Result<hyper::Response<Out>, Closed> {
-        let entry = self
-            .record
+        let record = self.door.record();
+        let entry = record
             .entry(Actor::Harness, "llm.request", Some("allow"))
             .args(json!({"path": "/v1/models"}));
         self.append(entry).await?;
@@ -410,46 +387,31 @@ impl<B: Backend> Llm<B> {
         let Job { body, mut reply } = job;
         let served = match self.admit(body, gate).await {
             Break(refused) => refused,
-            Continue(chat) => match self.ask(chat, &mut reply).await {
+            Continue(chat) => match self.ask(chat, reply.closed()).await {
                 Asked::Answered(Ok(Reply::Stream(rx))) => {
                     let (tx, out) = mpsc::channel(STREAM_BUFFER);
                     // Unsent, `out` is gone with it, and the pump records that.
                     let _ = reply.send(Ok(reply::stream_response(out)));
-                    pump(rx, tx, self.record.clone(), self.cut()).await;
+                    pump(rx, tx, &self.door, self.cut()).await;
                     return Ok(());
                 }
                 Asked::Answered(Ok(Reply::Whole(v))) => self.answer(Ok(v)).await,
                 Asked::Answered(Err(e)) => self.answer(Err(e)).await,
                 Asked::Gone => {
                     let summary = json!({"peer_gone": true});
-                    return self.append(response(&self.record, None, summary)).await;
+                    return self.append(self.door.response(None, summary)).await;
                 }
                 Asked::Stopped if self.lost.load(Ordering::SeqCst) => {
                     self.answer(Err(BackendError::Lost)).await
                 }
                 Asked::Stopped => {
                     let summary = json!({"reason": SESSION_STOP});
-                    let entry = self.append(response(&self.record, None, summary)).await;
+                    let entry = self.append(self.door.response(None, summary)).await;
                     entry.and(Err(Closed(SESSION_STOP)))
                 }
             },
         };
         reply.send(served).or_else(|unsent| unsent.map(drop))
-    }
-
-    /// Asks the backend, whose work is dropped when its peer is gone or the server stops first.
-    async fn ask(
-        &self,
-        chat: Chat,
-        reply: &mut oneshot::Sender<Result<hyper::Response<Out>, Closed>>,
-    ) -> Asked {
-        tokio::select! {
-            biased;
-            () = reply.closed() => Asked::Gone,
-            // Before the stop: a chat that waited has the backend's word on a loss by then.
-            answer = self.backend.complete(chat) => Asked::Answered(answer),
-            () = until_true(self.stop.subscribe()) => Asked::Stopped,
-        }
     }
 
     /// Reads a chat's body, checks it and records the request; `Break` is what to answer instead.
@@ -483,18 +445,7 @@ impl<B: Backend> Llm<B> {
                 return Break(self.refused(gate, 400, reason, field).await);
             }
         };
-        let entry = self
-            .record
-            .entry(Actor::Harness, "llm.request", Some("allow"))
-            .args(json!({
-                "path": "/v1/chat/completions",
-                "stream": chat.stream,
-                "messages": chat.messages,
-                "bytes": bytes.len(),
-                "sha256": sha256_hex(&bytes),
-                "max_tokens": chat.max_tokens,
-            }));
-        if let Err(closed) = self.append(entry).await {
+        if let Err(closed) = self.append(self.door.request(&chat, &bytes)).await {
             return Break(Err(closed));
         }
         gate.open();
@@ -509,7 +460,7 @@ impl<B: Backend> Llm<B> {
         match answer {
             Err(e) => {
                 let (status, code, summary) = e.answer();
-                self.append(response(&self.record, Some(status), summary))
+                self.append(self.door.response(Some(status), summary))
                     .await?;
                 Ok(reply::json_response(status, reply::error_body(code, None)))
             }
@@ -517,16 +468,14 @@ impl<B: Backend> Llm<B> {
                 let Some(out) = serialized_within(&v, MAX_RESPONSE) else {
                     drop(v);
                     let summary = json!({"reason": "over-cap", "cap": MAX_RESPONSE});
-                    self.append(response(&self.record, Some(502), summary))
-                        .await?;
+                    self.append(self.door.response(Some(502), summary)).await?;
                     return Ok(reply::json_response(
                         502,
                         reply::error_body(BACKEND_ERROR, None),
                     ));
                 };
                 let summary = json!({"bytes": out.len(), "sha256": sha256_hex(&out)});
-                self.append(response(&self.record, Some(200), summary))
-                    .await?;
+                self.append(self.door.response(Some(200), summary)).await?;
                 Ok(reply::json_response(200, out))
             }
         }
@@ -579,15 +528,16 @@ impl<B: Backend> Llm<B> {
         h: Option<&Head>,
         field: Option<&str>,
     ) -> bool {
-        let e = self.record.entry(Actor::Sallyd, "llm.deny", Some("deny"));
+        let record = self.door.record();
+        let e = record.entry(Actor::Sallyd, "llm.deny", Some("deny"));
         let request = h.map(|h| (h.method.as_str(), h.path.as_str()));
-        self.record
+        record
             .append(deny_entry(e, reason, status, request, field))
             .await
     }
 
     async fn append(&self, entry: NewEntry) -> Result<(), Closed> {
-        if self.record.append(entry).await {
+        if self.door.record().append(entry).await {
             Ok(())
         } else {
             Err(AUDIT_FAILED)
@@ -617,11 +567,11 @@ impl<B: Backend> Server for Llm<B> {
     }
 
     async fn refuse_peer(self: Arc<Self>, uid: Option<u32>) {
-        let entry = self
-            .record
+        let record = self.door.record();
+        let entry = record
             .entry(Actor::Sallyd, "llm.deny", Some("deny"))
             .args(json!({"reason": "peer-uid", "uid": uid}));
-        let _ = self.record.append(entry).await;
+        let _ = record.append(entry).await;
     }
 
     fn stop(&self) {
@@ -709,90 +659,16 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) -> O
     }
 }
 
-/// How a pumped stream ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ended {
-    /// Whole: `[DONE]` goes out.
-    Done,
-    /// Cut, for this reason.
-    Cut(&'static str),
-    /// Nobody reads it any more.
-    PeerGone,
-}
-
-/// Forwards a backend stream as server-sent events (cut at [`MAX_RESPONSE`]), then records
-/// `llm.response`. `[DONE]` is sent for [`StreamItem::End`] alone. `stopped` resolves once the
-/// server is stopped, with the reason its stream is then cut for.
+/// Sends a backend's stream to the harness as server-sent events ([`chat::pump`]), `[DONE]` after
+/// a whole one alone.
 async fn pump(
-    mut rx: mpsc::Receiver<StreamItem>,
+    rx: mpsc::Receiver<StreamItem>,
     tx: mpsc::Sender<Bytes>,
-    record: Recorder,
+    door: &Door,
     stopped: impl Future<Output = &'static str>,
 ) {
-    let (mut hash, mut sent, mut events) = (Sha256::new(), 0usize, 0usize);
-    let mut stopped = pin!(stopped);
-    let ended = loop {
-        // A peer that is gone, or the stop, ends the stream at once, not at the backend's next
-        // event. What the backend has said comes first.
-        let item = tokio::select! {
-            biased;
-            v = rx.recv() => v,
-            reason = &mut stopped => break Ended::Cut(reason),
-            () = tx.closed() => break Ended::PeerGone,
-        };
-        let v = match item {
-            Some(StreamItem::Event(v)) => v,
-            Some(StreamItem::End) => break Ended::Done,
-            Some(StreamItem::Cut(reason)) => break Ended::Cut(reason),
-            // The backend's task ended without saying how.
-            None => break Ended::Cut(BACKEND_ERROR),
-        };
-        let e = reply::event(&v);
-        if sent.saturating_add(e.len()) > MAX_RESPONSE {
-            break Ended::Cut("over-cap");
-        }
-        // The stop first: neither a backend that always has a next event nor a peer that reads
-        // none holds it up.
-        tokio::select! {
-            biased;
-            reason = &mut stopped => break Ended::Cut(reason),
-            passed = tx.send(e.clone()) => if passed.is_err() {
-                break Ended::PeerGone;
-            },
-        }
-        // Only what was passed on.
-        hash.update(&e);
-        sent = sent.saturating_add(e.len());
-        events = events.saturating_add(1);
-    };
-    let ended = match ended {
-        Ended::Done => tokio::select! {
-            biased;
-            _ = tx.send(Bytes::from_static(reply::DONE)) => Ended::Done,
-            reason = &mut stopped => Ended::Cut(reason),
-        },
-        other => other,
-    };
-    drop((tx, rx));
-    let mut summary = json!({
-        "stream": true, "events": events, "bytes": sent, "sha256": hex(&hash.finalize()),
-        "cut": matches!(ended, Ended::Cut(_)), "peer_gone": ended == Ended::PeerGone,
-    });
-    if let (Ended::Cut(reason), Some(o)) = (ended, summary.as_object_mut()) {
-        o.insert("reason".into(), reason.into());
-    }
-    let _ = record.append(response(&record, Some(200), summary)).await;
-}
-
-/// `llm.response` (detail: dropped at `audit.level: actions`). No status: nothing was sent.
-fn response(record: &Recorder, status: Option<u16>, mut summary: Value) -> NewEntry {
-    if let Some(o) = summary.as_object_mut() {
-        o.insert("status".into(), Value::from(status));
-    }
-    record
-        .entry(Actor::Sallyd, "llm.response", None)
-        .args(summary)
-        .detail(Detail::Full)
+    let done = Some(Bytes::from_static(reply::DONE));
+    chat::pump(rx, tx, |_, sent| sent, done, door, stopped).await;
 }
 
 /// `v` serialized, or `None` when that is more than `cap` bytes: the writer refuses the byte
@@ -828,20 +704,6 @@ impl std::io::Write for Capped {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex(&Sha256::digest(data))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(
-        String::with_capacity(bytes.len().saturating_mul(2)),
-        |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        },
-    )
 }
 
 /// The `llm.deny` entry. The harness chose the request's method and path and the field:

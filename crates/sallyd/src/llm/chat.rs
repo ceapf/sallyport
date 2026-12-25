@@ -1,0 +1,198 @@
+//! A chat with a session's model once it is read, whichever door it came by: its entries, the
+//! question put to the backend, and the reply passed on as it streams.
+//!
+//! A [`Door`] fixes what the entries of its chats say of where they came from. `llm.sock` is one
+//! (`server.rs`); its chats are the harness's.
+
+use std::fmt::Write as _;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::Ordering;
+
+use hyper::body::Bytes;
+use sally_core::audit::{Actor, Detail, NewEntry};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+
+use super::body::Chat;
+use super::reply;
+use super::server::{BACKEND_ERROR, Backend, BackendError, Llm, MAX_RESPONSE, Reply, StreamItem};
+use crate::rpc::listen::until_true;
+use crate::rpc::record::Recorder;
+
+/// What a stream that the server's stop cuts is recorded as, unless the engine was lost.
+pub(super) const SESSION_STOP: &str = "session-stop";
+
+/// Where chats come from, as their entries say it.
+#[derive(Debug, Clone)]
+pub(super) struct Door {
+    record: Recorder,
+    /// What `llm.request` says of it.
+    asked: Map<String, Value>,
+}
+
+impl Door {
+    /// `llm.sock`, whose entries go to `record`.
+    pub(super) fn socket(record: Recorder) -> Self {
+        let mut asked = Map::new();
+        asked.insert("path".into(), Value::from("/v1/chat/completions"));
+        Self { record, asked }
+    }
+
+    /// Where its entries go.
+    pub(super) const fn record(&self) -> &Recorder {
+        &self.record
+    }
+
+    /// `llm.request` for `chat`, which was read from `bytes`.
+    pub(super) fn request(&self, chat: &Chat, bytes: &[u8]) -> NewEntry {
+        let mut args = self.asked.clone();
+        args.insert("stream".into(), Value::from(chat.stream));
+        args.insert("messages".into(), Value::from(chat.messages));
+        args.insert("bytes".into(), Value::from(bytes.len()));
+        args.insert("sha256".into(), Value::from(sha256_hex(bytes)));
+        args.insert("max_tokens".into(), Value::from(chat.max_tokens));
+        self.record
+            .entry(Actor::Harness, "llm.request", Some("allow"))
+            .args(Value::Object(args))
+    }
+
+    /// `llm.response` (detail: dropped at `audit.level: actions`). No status: nothing was sent.
+    pub(super) fn response(&self, status: Option<u16>, mut summary: Value) -> NewEntry {
+        if let Some(o) = summary.as_object_mut() {
+            o.insert("status".into(), Value::from(status));
+        }
+        self.record
+            .entry(Actor::Sallyd, "llm.response", None)
+            .args(summary)
+            .detail(Detail::Full)
+    }
+}
+
+/// What came first of a chat that was asked of the backend.
+pub(super) enum Asked {
+    Answered(Result<Reply, BackendError>),
+    /// Its peer is gone.
+    Gone,
+    /// The server was stopped.
+    Stopped,
+}
+
+impl<B: Backend> Llm<B> {
+    /// Asks the backend, whose work is dropped when the server stops first, or once `gone`
+    /// resolves: nobody waits for the answer any more.
+    pub(super) async fn ask(&self, chat: Chat, gone: impl Future<Output = ()>) -> Asked {
+        tokio::select! {
+            biased;
+            () = gone => Asked::Gone,
+            // Before the stop: a chat that waited has the backend's word on a loss by then.
+            answer = self.backend.complete(chat) => Asked::Answered(answer),
+            () = until_true(self.stop.subscribe()) => Asked::Stopped,
+        }
+    }
+
+    /// Resolves once the server is stopped, with what a stream it cuts then says.
+    pub(super) async fn cut(&self) -> &'static str {
+        until_true(self.stop.subscribe()).await;
+        if self.lost.load(Ordering::SeqCst) {
+            BackendError::Lost.reason()
+        } else {
+            SESSION_STOP
+        }
+    }
+}
+
+/// How a pumped stream ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// Whole.
+    Done,
+    /// Cut, for this reason.
+    Cut(&'static str),
+    /// Nobody reads it any more.
+    PeerGone,
+}
+
+/// Passes a backend's stream on to `tx`, each event as `passed` makes it of the event and of its
+/// server-sent form (cut at [`MAX_RESPONSE`] of that form), then records `llm.response`. `done`
+/// follows [`StreamItem::End`] alone. `stopped` resolves once the server is stopped, with the
+/// reason its stream is then cut for.
+pub(super) async fn pump<T>(
+    mut rx: mpsc::Receiver<StreamItem>,
+    tx: mpsc::Sender<T>,
+    passed: impl Fn(Value, Bytes) -> T,
+    done: Option<T>,
+    door: &Door,
+    stopped: impl Future<Output = &'static str>,
+) -> Ended {
+    let (mut hash, mut sent, mut events) = (Sha256::new(), 0usize, 0usize);
+    let mut stopped = pin!(stopped);
+    let ended = loop {
+        // A peer that is gone, or the stop, ends the stream at once, not at the backend's next
+        // event. What the backend has said comes first.
+        let item = tokio::select! {
+            biased;
+            v = rx.recv() => v,
+            reason = &mut stopped => break Ended::Cut(reason),
+            () = tx.closed() => break Ended::PeerGone,
+        };
+        let v = match item {
+            Some(StreamItem::Event(v)) => v,
+            Some(StreamItem::End) => break Ended::Done,
+            Some(StreamItem::Cut(reason)) => break Ended::Cut(reason),
+            // The backend's task ended without saying how.
+            None => break Ended::Cut(BACKEND_ERROR),
+        };
+        let e = reply::event(&v);
+        if sent.saturating_add(e.len()) > MAX_RESPONSE {
+            break Ended::Cut("over-cap");
+        }
+        // The stop first: neither a backend that always has a next event nor a peer that reads
+        // none holds it up.
+        tokio::select! {
+            biased;
+            reason = &mut stopped => break Ended::Cut(reason),
+            taken = tx.send(passed(v, e.clone())) => if taken.is_err() {
+                break Ended::PeerGone;
+            },
+        }
+        // Only what was passed on.
+        hash.update(&e);
+        sent = sent.saturating_add(e.len());
+        events = events.saturating_add(1);
+    };
+    let ended = match (ended, done) {
+        (Ended::Done, Some(done)) => tokio::select! {
+            biased;
+            _ = tx.send(done) => Ended::Done,
+            reason = &mut stopped => Ended::Cut(reason),
+        },
+        (other, _) => other,
+    };
+    drop((tx, rx));
+    let mut summary = json!({
+        "stream": true, "events": events, "bytes": sent, "sha256": hex(&hash.finalize()),
+        "cut": matches!(ended, Ended::Cut(_)), "peer_gone": ended == Ended::PeerGone,
+    });
+    if let (Ended::Cut(reason), Some(o)) = (ended, summary.as_object_mut()) {
+        o.insert("reason".into(), reason.into());
+    }
+    let _ = door.record.append(door.response(Some(200), summary)).await;
+    ended
+}
+
+/// The SHA-256 of `data`, in lowercase hex.
+pub(super) fn sha256_hex(data: &[u8]) -> String {
+    hex(&Sha256::digest(data))
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(
+        String::with_capacity(bytes.len().saturating_mul(2)),
+        |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        },
+    )
+}
