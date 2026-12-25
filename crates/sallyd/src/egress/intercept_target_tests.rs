@@ -166,8 +166,8 @@ async fn a_form_across_the_cut_of_an_extension_method_is_masked() {
     assert!(!holds_a_run(&args.to_string()), "{args}");
 }
 
-/// The grant's value across the 256-byte cut with `fill` around it, a whole head long: the most
-/// a request-target or a method can be.
+/// The grant's value across the 256-byte cut with `fill` around it, `MAX_HEAD` bytes in all: more
+/// than a request-target or a method can be, since a request head has at most `MAX_REQUEST_HEAD`.
 fn filled(fill: &str) -> String {
     let before = LOGGED_TARGET_BYTES - value(0).len() / 2;
     let after = MAX_HEAD - before - value(0).len();
