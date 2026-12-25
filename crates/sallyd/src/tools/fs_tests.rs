@@ -249,17 +249,54 @@ fn the_read_and_list_checks_resolve_as_the_effects_do() {
     assert_eq!(check_list(&root, "dlink"), Err(FsError::Escapes));
 }
 
+/// An `IN_OPEN` watch on one object. The kernel sends no open event for an `O_PATH` fd, so it
+/// sees only a real open.
+struct Opens(OwnedFd);
+
+impl Opens {
+    fn of(p: &Path) -> Self {
+        use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
+        #[allow(clippy::disallowed_methods)] // CLOEXEC is passed: the lint's reason does not apply
+        let watch = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+        add_watch(&watch, p, WatchFlags::OPEN).unwrap();
+        Self(watch)
+    }
+
+    /// Whether it was opened since the last look.
+    fn seen(&self) -> bool {
+        let mut buf = [0u8; 4096];
+        match rustix::io::read(&self.0, &mut buf) {
+            Ok(n) => n > 0,
+            Err(Errno::AGAIN) => false,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// RT-FS-21, reads: a directory and a FIFO are refused and never opened. Control, first: an
+/// allowed read, and the test's own open of each of the two, are seen by the same watch.
 #[test]
 fn rt_fs_21_only_regular_files_are_read() {
     let (m, _) = mount("read-kind");
     std::fs::create_dir(m.join("d")).unwrap();
     mkfifo(&m.join("fifo"));
-    let root = host(&m).open(me()).unwrap();
-    assert_eq!(read(&root, "d", 0, 1), Err(FsError::NotAFile));
-    // Opened non-blocking: a FIFO with no writer never hangs the broker.
-    assert_eq!(read(&root, "fifo", 0, 1), Err(FsError::NotAFile));
-    assert_eq!(read(&root, "missing", 0, 1), Err(FsError::NotFound));
     std::fs::write(m.join("file"), b"x").unwrap();
+    let root = host(&m).open(me()).unwrap();
+    let file = Opens::of(&m.join("file"));
+    read(&root, "file", 0, 1).unwrap();
+    assert!(file.seen(), "control: an allowed read opens its file");
+    let (dir, fifo) = (Opens::of(&m.join("d")), Opens::of(&m.join("fifo")));
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+    for (name, watch) in [("d", &dir), ("fifo", &fifo)] {
+        drop(fd::open(m.join(name).as_path(), flags, Mode::empty()).unwrap());
+        assert!(watch.seen(), "control: the test's own open of {name}");
+    }
+    assert_eq!(read(&root, "d", 0, 1), Err(FsError::NotAFile));
+    // Typed on the `O_PATH` fd and never opened: a FIFO with no writer never hangs the broker.
+    assert_eq!(read(&root, "fifo", 0, 1), Err(FsError::NotAFile));
+    assert!(!dir.seen(), "a refused directory was opened");
+    assert!(!fifo.seen(), "a refused FIFO was opened");
+    assert_eq!(read(&root, "missing", 0, 1), Err(FsError::NotFound));
     assert_eq!(read(&root, "file/x", 0, 1), Err(FsError::NotADir));
 }
 
@@ -498,7 +535,9 @@ fn rt_fs_21_a_write_creates_or_replaces_a_regular_file_only() {
         .mode()
         & 0o777;
     assert_eq!(mode & !0o644, 0, "{mode:o}");
+    let new = Opens::of(&m.join("new"));
     write(&root, "new", b"hi", true).unwrap();
+    assert!(new.seen(), "control: an allowed write opens its file");
     assert_eq!(std::fs::read(m.join("new")).unwrap(), b"hi");
     write(&root, "new", b"", true).unwrap();
     assert_eq!(std::fs::read(m.join("new")).unwrap(), b"");
@@ -506,8 +545,16 @@ fn rt_fs_21_a_write_creates_or_replaces_a_regular_file_only() {
     assert_eq!(check_write(&root, "d", true), Err(FsError::NotAFile));
     assert_eq!(write(&root, "d", b"x", true), Err(FsError::NotAFile));
     mkfifo(&m.join("fifo"));
+    // With a reader there, an open for writing would succeed.
+    let fifo = Opens::of(&m.join("fifo"));
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+    let reader = fd::open(m.join("fifo").as_path(), flags, Mode::empty()).unwrap();
+    assert!(fifo.seen(), "control: the reader's own open");
     assert_eq!(check_write(&root, "fifo", true), Err(FsError::NotAFile));
     assert_eq!(write(&root, "fifo", b"x", true), Err(FsError::NotAFile));
+    assert!(!fifo.seen(), "a refused FIFO was opened");
+    let mut got = [0u8; 8];
+    assert_eq!(rustix::io::read(&reader, &mut got), Ok(0), "it was written");
     assert_eq!(check_write(&root, "nodir/f", true), Err(FsError::NotFound));
     assert_eq!(write(&root, "nodir/f", b"x", true), Err(FsError::NotFound));
     write(&root, "d/f", b"x", false).unwrap();
@@ -835,25 +882,14 @@ fn rt_fs_18_writes_creates_and_deletes_need_the_sandboxs_write_bits() {
 }
 
 /// Security re-review MEDIUM-1: a refused file is never opened for I/O (opening a device with the
-/// broker's groups can already act). The kernel sends no open event for an `O_PATH` fd, so an
-/// `IN_OPEN` watch sees only a real open.
+/// broker's groups can already act), by an [`Opens`] watch.
 #[test]
 fn rt_fs_18_a_refused_file_is_never_opened() {
-    use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
     let (m, _) = mount("dac-open");
     std::fs::write(m.join("f"), b"x").unwrap();
     chmod(&m.join("f"), 0o600);
-    #[allow(clippy::disallowed_methods)] // CLOEXEC is passed: the lint's reason does not apply
-    let watch = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
-    add_watch(&watch, m.join("f").as_path(), WatchFlags::OPEN).unwrap();
-    let opened = || {
-        let mut buf = [0u8; 4096];
-        match rustix::io::read(&watch, &mut buf) {
-            Ok(n) => n > 0,
-            Err(Errno::AGAIN) => false,
-            Err(e) => panic!("{e}"),
-        }
-    };
+    let watch = Opens::of(&m.join("f"));
+    let opened = || watch.seen();
     for src in [host(&m), bind(&m)] {
         let as_other = src.open(other()).unwrap();
         assert_eq!(read(&as_other, "f", 0, 1), Err(FsError::Permission));
