@@ -2560,14 +2560,18 @@ fn refused_naming(f: &Fixture, host: &str, mode: &str, named: &str) {
     refused_saying(f, host, mode, &format!("contains {named} points to: "));
 }
 
-/// A mount of `host` is refused `denylisted`, with a message that starts with `want`. A message
-/// past the diagnostic cap (300 characters, MANIFEST_SPEC §4; a long fixture root) is checked
-/// up to its cut.
+/// A mount of `host` is refused `denylisted`, with a message that begins with `want`.
 #[track_caller]
 fn refused_saying(f: &Fixture, host: &str, mode: &str, want: &str) {
     let r = f.load(&mount(host, mode));
     assert_rejects(&r, "filesystem.mounts[0].host", Code::Denylisted);
-    let msg = &r.as_ref().unwrap_err().errors[0].message;
+    begins_with(&r.as_ref().unwrap_err().errors[0].message, want);
+}
+
+/// A refusal's message begins with `want`. One past the diagnostic cap (300 characters,
+/// MANIFEST_SPEC §4; a long fixture root) is checked up to its cut.
+#[track_caller]
+fn begins_with(msg: &str, want: &str) {
     let shown = msg
         .strip_suffix("...")
         .filter(|_| msg.chars().count() == 300);
@@ -2635,6 +2639,16 @@ fn rt_fs_19_an_incomplete_denylist_refuses_a_mount() {
     std::fs::create_dir_all(&shut.0).unwrap();
     std::fs::set_permissions(&shut.0, std::fs::Permissions::from_mode(0o111)).unwrap();
     refused(&f, "could not be read for links out of protected folders");
+    // The message says why, not only that.
+    let e = f.load(&body).unwrap_err();
+    begins_with(
+        &e.errors[0].message,
+        &format!(
+            "the denylist could not be completed: {:?} could not be read for links out of \
+             protected folders: it can be entered but not listed",
+            shut.0.display().to_string()
+        ),
+    );
     drop(shut);
     twin_ok(&f, &body);
 }
@@ -2685,6 +2699,7 @@ fn rt_fs_19_a_link_out_of_a_protected_folder_protects_its_target() {
     // A manifest validated before the link is refused by the library's re-check after it.
     let e = before.recheck_mounts(&f.env).unwrap_err();
     assert_eq!(e.errors[0].code, Code::Denylisted, "{e:#?}");
+    begins_with(&e.errors[0].message, &format!("contains {t} points to: "));
     // A config folder linked out (stow), even read-only.
     let gh = link(&f, ".config/gh", "dotfiles/gh");
     refused_naming(&f, "~/dotfiles", "ro", &gh);
