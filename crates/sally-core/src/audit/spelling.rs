@@ -296,17 +296,17 @@ impl Trail {
         false
     }
 
-    /// Whether each of the newest `k` bytes of `a` begins no later than the same byte of `b`. The
-    /// walk is bounded: a "no" where "yes" is right keeps a state too many and loses nothing.
+    /// Of two paths that end at one place, whether each of the newest `k` bytes of `a` begins no
+    /// later than the same byte of `b`. The walk is bounded: a "no" where "yes" is right keeps a state too many and loses nothing.
     fn no_later(&self, mut a: Run, mut b: Run, mut k: u64) -> bool {
         for _ in 0..RUNS_COMPARED {
             if a == b {
                 return true;
             }
             let n = a.count.min(b.count).min(k);
-            // Within n bytes both step evenly, so the first and the last settle those between.
-            if n == 0 || a.end - a.step > b.end - b.step || a.end - a.step * n > b.end - b.step * n
-            {
+            // The two end at one place at first, and later `a` ends no later than `b`. Within `n`
+            // bytes both step evenly, so the oldest of them settles the others.
+            if n == 0 || a.end - a.step * n > b.end - b.step * n {
                 return false;
             }
             k -= n;
