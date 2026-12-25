@@ -10,20 +10,7 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::daemon::crash::CrashReceiver;
 use crate::rpc::mcp::{META_CAPABILITIES, META_VERSION, MODERN};
-use crate::rpc::testkit::{Sink, recorder};
-
-/// Waits until `counter` reaches `n`; panics after 10 s of wall time. A call that is never
-/// dispatched (say every append fails) fails the test instead of spinning for ever.
-async fn reach(counter: &AtomicUsize, n: usize) {
-    let end = std::time::Instant::now() + Duration::from_secs(10);
-    while counter.load(Ordering::SeqCst) < n {
-        assert!(
-            std::time::Instant::now() < end,
-            "the counter never reached {n}"
-        );
-        tokio::task::yield_now().await;
-    }
-}
+use crate::rpc::testkit::{Sink, reach, recorder};
 
 /// A handler that answers `echo` at once and holds `block` until released.
 #[derive(Default)]
@@ -137,10 +124,10 @@ impl Client {
         (n > 0).then(|| serde_json::from_str(&line).unwrap())
     }
 
-    /// Whether a reply arrives within 200 ms.
+    /// Whether nothing arrives for 200 ms: not one byte, nor the connection's end. What arrived
+    /// stays to be read.
     async fn quiet(&mut self) -> bool {
-        let mut line = String::new();
-        tokio::time::timeout(Duration::from_millis(200), self.r.read_line(&mut line))
+        tokio::time::timeout(Duration::from_millis(200), self.r.fill_buf())
             .await
             .is_err()
     }
@@ -893,7 +880,8 @@ async fn a_failed_append_means_no_dispatch_and_no_reply() {
 
 /// RT-AUD-02 (rewritten): a flood of denied requests is slowed, not dropped: the
 /// server reads at most BURST frames at once and RATE per second after, so the audit log of one
-/// session grows by at most that, and every refusal still has its entry before its reply.
+/// session grows by at most that, and every refusal has an entry of its own. That the entry comes
+/// before the reply is `rt_aud_02_no_reply_leaves_agent_sock_before_its_entry`'s.
 #[tokio::test(start_paused = true)]
 async fn rt_aud_02_a_request_flood_is_read_at_the_session_rate() {
     // The bounds below come from RATE and BURST, so they hold for any rate: pin the row's numbers.
@@ -927,6 +915,56 @@ async fn rt_aud_02_a_request_flood_is_read_at_the_session_rate() {
         denies(&sink).len(),
         n as usize,
         "every refusal has its own entry"
+    );
+}
+
+/// RT-AUD-02, the order on agent.sock: while a request's audit write is held, no byte of its
+/// reply arrives, the connection stays open and no row is there, for each way the server answers;
+/// once the write is released the reply arrives and its entry is there.
+///
+/// Control, in-test (first, for each): the same frame with nothing held is answered on the same
+/// connection. Real time: paused time does not advance while an append blocks, so the wait for
+/// silence would never end.
+#[tokio::test]
+async fn rt_aud_02_no_reply_leaves_agent_sock_before_its_entry() {
+    let (agent, _, sink) = setup();
+    let frame = |v: &Value| serde_json::to_vec(v).unwrap();
+    let note = req(1, "audit.note", json!({"text": "x"}));
+    let list = req(2, "tools/list", json!({}));
+    let mut early = Vec::new();
+    for (case, raw, id, event) in [
+        ("a malformed frame", b"{".to_vec(), Value::Null, "rpc.deny"),
+        ("audit.note", frame(&note), json!(1), "rpc.deny"),
+        ("tools/list", frame(&list), json!(2), "rpc.request"),
+        (
+            "tools/call",
+            frame(&call(3, "echo")),
+            json!(3),
+            "rpc.request",
+        ),
+    ] {
+        let mut c = start(&agent);
+        c.raw(&raw).await;
+        let r = c.recv().await.expect("control: closed");
+        assert_eq!(r["id"], id, "control: {case}: {r}");
+        let rows = sink.rows().len();
+        let waiting = sink.waiting.load(Ordering::SeqCst);
+        let held = sink.held();
+        c.raw(&raw).await;
+        reach(&sink.waiting, waiting + 1).await;
+        if !c.quiet().await {
+            early.push(case);
+            continue;
+        }
+        assert_eq!(sink.rows().len(), rows, "{case}: a row from a held write");
+        drop(held);
+        let r = c.recv().await.expect("closed");
+        assert_eq!(r["id"], id, "{case}: {r}");
+        assert_eq!(sink.events()[rows..], [event], "{case}");
+    }
+    assert!(
+        early.is_empty(),
+        "answered before their entry was written: {early:?}"
     );
 }
 
@@ -1181,6 +1219,54 @@ fn the_worst_case_call_entry_with_a_form_in_every_key_is_masked_and_bounded() {
         },
         || sally_core::audit::Redactor::new([("Y", value)]),
     );
+}
+
+/// The largest `rpc.deny`: a string id whose bytes each escape to `\xNN`, with a form of a live
+/// session's secret across the 64-byte cut, and a method holding the form. Both are masked whole
+/// before their cut and escape, and a real writer stores the entry as resolved, not fitted. At
+/// the largest id and method the parser lets through, and at a whole frame each: the entry's
+/// size is held by the builder's own cut, not by the parser's bounds.
+#[test]
+fn the_largest_deny_entry_is_masked_and_stored_as_resolved() {
+    use crate::rpc::message::{MAX_ID_BYTES, MAX_METHOD_BYTES};
+    let value = "q\"u\\o\x01te-secret-value-0123456789";
+    let r = sally_core::audit::Redactor::new([("Y", value)]);
+    let spelt = sally_core::text::hex_capped(value.as_bytes(), usize::MAX).0;
+    let lead = "\u{1}".repeat(40);
+    for (id_bytes, method_bytes) in [(MAX_ID_BYTES, MAX_METHOD_BYTES), (MAX_FRAME, MAX_FRAME)] {
+        let filled = |head: &str, bytes: usize| {
+            format!(
+                "{head}{value}{}",
+                "\u{1}".repeat(bytes - head.len() - value.len())
+            )
+        };
+        let id = Id::Str(filled(&lead, id_bytes));
+        let method = filled("", method_bytes);
+        let entry = || {
+            let e = NewEntry::new(Actor::Sallyd, "rpc.deny");
+            deny_entry(e, Some(&id), Some(&method), "method-not-found")
+        };
+        let args = entry().resolved(&r);
+        assert_eq!(args["reason"], json!("method-not-found"));
+        for key in ["id", "method"] {
+            let shown = args[key].as_str().expect("a text");
+            assert!(shown.contains("[REDACTED:Y]"), "{key}: {shown}");
+            // Declared in its style: a control byte is shown escaped, never raw.
+            assert!(shown.contains("\\x01"), "{key}: {shown:?}");
+            assert!(!shown.contains('\u{1}'), "{key}: {shown:?}");
+            for w in value
+                .as_bytes()
+                .windows(8)
+                .chain(spelt.as_bytes().windows(8))
+            {
+                let w = std::str::from_utf8(w).unwrap();
+                assert!(!shown.contains(w), "{key}: {w:?} in {shown:?}");
+            }
+        }
+        crate::written::assert_stored_as_resolved(entry, || {
+            sally_core::audit::Redactor::new([("Y", value)])
+        });
+    }
 }
 
 /// Session teardown drops in-flight calls. A dropped handle aborts a

@@ -586,8 +586,8 @@ fn input_closed_stops_the_inputs_and_the_run_goes_on() {
     assert_eq!(inputs, 1, "{reqs:?}");
 }
 
-/// RT-CLI-01, the CLI's own layer: output that fails the clean-check is shown escaped and makes
-/// the run fail; prompt-like output is only output, and changes nothing.
+/// RT-CLI-01, the CLI's own layer: output that fails the clean-check, on stdout or on stderr, is
+/// shown escaped on its stream and makes the run fail; prompt-like output is only output, and changes nothing.
 #[test]
 fn rt_cli_01_dirty_output_is_escaped_and_prompt_like_output_is_only_output() {
     let d = daemon(
@@ -603,6 +603,19 @@ fn rt_cli_01_dirty_output_is_escaped_and_prompt_like_output_is_only_output() {
     assert!(!out.contains('\u{1b}'));
     assert_eq!(out, sally_core::text::escape("a\u{1b}[2Jb\n".as_bytes()));
     assert!(err.contains("not clean"));
+
+    let d = daemon(
+        "dirty-err",
+        Script {
+            at_attach: vec![note("stderr", DIRTY)],
+            reply: json!({"exit_code": 0}),
+            ..Script::default()
+        },
+    );
+    let (code, out, err) = run(&d, "dirty-err", Vec::new());
+    assert_eq!((code, out.as_str()), (EXIT_REFUSED, ""));
+    let shown = sally_core::text::escape(DIRTY.as_bytes());
+    assert_eq!(err, format!("{shown}{AFTER_DIRTY}{NOT_CLEAN}"));
 
     let d = daemon(
         "prompt",
