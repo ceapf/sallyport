@@ -147,6 +147,8 @@ fn string_len<R: Read>(r: &mut Reader<R>, i: u64) -> Result<u64, GgufError> {
     Ok(len)
 }
 
+/// One string value: a NUL anywhere in it is refused (RT-MDL-03), a long one is counted and not
+/// kept.
 fn read_string<R: Read>(r: &mut Reader<R>, i: u64, template: bool) -> Result<Value, GgufError> {
     let len = string_len(r, i)?;
     if template {
@@ -186,7 +188,7 @@ const fn element_bytes(t: ValueType) -> Option<u64> {
 }
 
 /// An array: its type and length are kept; fixed-size elements are skipped unread, strings by
-/// their checked lengths, each scanned in place for a NUL.
+/// their checked lengths, each scanned in place for a NUL (RT-MDL-03).
 fn read_array<R: Read>(r: &mut Reader<R>, i: u64) -> Result<Value, GgufError> {
     let elem = value_type(i, r.u32()?)?;
     let len = r.u64()?;

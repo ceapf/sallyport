@@ -154,7 +154,7 @@ fn a_valid_sibling_grant_is_still_named() {
 }
 
 /// exposure.rs: a valid name whose host fails its check is not named either, and the
-/// host is not echoed in the warning. (The host's own check error still echoes it: #195.)
+/// host is not echoed in the warning.
 #[test]
 fn a_grant_with_a_malformed_host_is_not_named_in_the_warning() {
     let f = Fixture::new();

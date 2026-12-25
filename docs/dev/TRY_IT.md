@@ -153,7 +153,8 @@ Turn 2 waits. Terminal 2 shows the exact command and asks:
 
 ```text
 approval ap-<…> (session <id>, call 1)
-  action: run ["touch" "/workspace/p/hello"] in "/workspace/p"
+  action:
+  | run ["touch" "/workspace/p/hello"] in "/workspace/p"
   digest: <…>
 approve, deny or deny-all?
 ```
@@ -187,7 +188,7 @@ message's size and hash, never its text. `sally audit verify` checks the whole h
 ## 8. Line mode: run one command
 
 `sally sandbox run` starts a session of a manifest, runs one command in its workspace, relays
-your stdin to it and its output to you, then stops the session. No script and no approver are
+its output to you (and with `--stdin` your stdin to it), then stops the session. No script and no approver are
 involved: you typed the command. The session lives as long as the connection: Ctrl-C, or a
 closed terminal, kills the command and stops the session (reason `disconnect`).
 
@@ -203,11 +204,12 @@ hello
 exit: 0
 ```
 
-Stdin reaches the command as UTF-8 text, and its exit code is yours. Piped input is not a
+With `--stdin`, stdin reaches the command as UTF-8 text; without it the command's stdin is empty.
+Its exit code is yours. Piped input is not a
 terminal, so this launch takes the hash `sally manifest summary m.yaml` printed:
 
 ```sh
-printf 'one\ntwo\n' | sally sandbox run --manifest m.yaml --accept-manifest <hex> -- sh -c 'cat; exit 3'
+printf 'one\ntwo\n' | sally sandbox run --stdin --manifest m.yaml --accept-manifest <hex> -- sh -c 'cat; exit 3'
 echo "exit: $?"
 ```
 

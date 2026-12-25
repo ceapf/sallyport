@@ -6,9 +6,9 @@
 |---|---|---|
 | Broker, sandbox orchestration, model validation, proxies, CLI | **Rust** (`tokio`, `hyper` 1.x + `rustls`, `rustix` for `openat2`, `rusqlite`, `serde`, `schemars`, `clap`, `tracing`; `sallyd`'s own log is the in-tree `sallyd::oplog`, §2.1) | Memory safety exactly where untrusted bytes are parsed. `#![forbid(unsafe_code)]` in every crate. |
 | Desktop shell + UI | **Tauri v2** + React + TypeScript (Vite) | Kept. The Rust side of Tauri is a *thin client* of `sallyd`; the webview gets no fs/shell plugins. |
-| Inference | **llama.cpp `llama-server`** in our own CUDA image | Kept. Pinned commit, built with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`, CUDA 12.9. Prebuilt images lack sm_120. |
+| Inference | **llama.cpp `llama-server`** in our own image, for the CPU today | Kept. Pinned commit. A CUDA image is not built; it waits for its design review (#116): `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`, CUDA 12.9, since prebuilt images lack sm_120. |
 | Sandboxing | **Podman rootless + crun**, GPU via CDI | See THREAT_MODEL §6 for why not gVisor/microVM on WSL2 in v1. |
-| Reference harness + SDK | **Python 3.12** | Runs inside Z3; language has no security weight; maximizes moddability. |
+| Reference harness | **Python 3.12** | One program on the stock `openai` and `mcp` packages. Runs inside Z3; language has no security weight; maximizes moddability. |
 | Training sidecar | **deferred to v2** | Not in v1 at all. |
 
 **Two deliberate deviations from the original requirements:**
@@ -37,8 +37,8 @@ flowchart LR
             rpc["rpc: control.sock + per-session agent.sock<br/>JSON-RPC 2.0 / NDJSON"]
             sess["session manager"]
             man["manifest loader + validator"]
-            sbx["sandbox driver (podman CLI)<br/>profiles: inference / agent"]
-            infer["infer router<br/>→ llama-server over infer.sock"]
+            sbx["sandbox driver (podman CLI)<br/>roles: workspace / harness / inference"]
+            llm["llm: per-session llm.sock<br/>checked chat → llama-server over infer.sock"]
             tools["tool router<br/>fs.* (openat2) · fetch · shell (podman exec)"]
             appr["approval queue"]
             egress["egress proxy + token proxy<br/>(hyper + rustls)"]
@@ -48,23 +48,30 @@ flowchart LR
             audit["audit writer (hash chain)"]
         end
     end
-    subgraph z2["Z2 inference container"]
+    subgraph z2["Z2 inference container (one session's)"]
         ls["llama-server --host /run/sallyport/infer.sock"]
     end
-    subgraph z3["Z3 agent container"]
-        harness["harness (Python SDK)"]
+    subgraph z3h["Z3 harness container"]
+        harness["harness (Python)"]
         mcp["MCP stdio servers"]
+        hshim["sally-shim :8080 → llm.sock"]
+    end
+    subgraph z3w["Z3 workspace container"]
+        ws["commands the broker runs"]
         shim["sally-shim :3128 → net.sock"]
     end
     tauri --> rpc
     cli --> rpc
     rpc --> sess
-    sess --> man & sbx & infer & tools & appr & egress & audit
-    sbx -. podman run .-> z2 & z3
-    infer <--> ls
-    harness <--> rpc
+    sess --> man & sbx & llm & tools & appr & egress & audit
+    sbx -. podman create, init, start .-> z2 & z3h & z3w
+    llm <--> ls
+    harness <-->|agent.sock| rpc
     harness --> mcp
-    harness -. HTTP_PROXY .-> shim
+    harness --> hshim
+    hshim --> llm
+    tools -. podman exec .-> ws
+    ws -. HTTP_PROXY .-> shim
     shim --> egress
     tools --> appr
     egress --> secrets
@@ -82,14 +89,13 @@ flowchart LR
 | `sally-core::secrets` | Load/store 0600 TOML; `Secret` newtype with redacted `Debug`, `zeroize` on drop; name-only references everywhere else | **yes** |
 | `sally-core::hf` | The HF Hub client's decisions, with no socket: names validated and encoded, the bounded parse of a repository's file list (path, size, LFS sha256 at one commit), each hop's request (host, path, range, whether it carries the token), the decision on each response head (redirect, bounded wait, body, refusal) and the resume rules. Search and the Range fetch of a GGUF header come later (#214) | no (but handles untrusted bytes → bounded, fuzzed) |
 | `sally-core::library` | SQLite index of blobs; content-addressed store; immutability (`chmod 0444`). The SQLite is the bundled one this crate pins; the database is only an index, and the blob directory decides what a model's bytes are. Bytes enter `blobs/` two ways, both ending in one tail (read-only, linked, then the row), and only a file the library created is ever linked: import runs the whole SI-6 chain on its own copy; a download is a partial the library creates and locks, which verify checks against the publisher's SHA-256 before anything else reads it, then magic and parse, without the library's lock; promote takes only a verified download | yes |
-| `sallyd::hf` | The HF client's transport: one lookup on the host, answers the egress proxy's address filter refuses (loopback/private/link-local/own/connected networks) refused, a pinned address dialled on 443, TLS verified against the anchors of a checked CA bundle (`egress::roots::BundleFiles`, the client's only constructor argument for them; production: the system bundle owned by root); requests exactly as `sally-core::hf` plans them, the token only on a hop to `huggingface.co` itself, never again once a redirect chain has left it; the file list from `huggingface.co` only; file bytes only into the library's download. No production caller yet (#209) | yes |
-| `sallyd::sandbox` | Build `podman run` argv from manifest + profile; mount prep (realpath re-check, socket dirs); launch/exec/kill/wait; image digest check | **yes** |
+| `sallyd::hf` | The HF client's transport: one lookup on the host, answers the egress proxy's address filter refuses (loopback/private/link-local/own/connected networks) refused, a pinned address dialled on 443, TLS verified against the anchors of a checked CA bundle (`egress::roots::BundleFiles`, the client's only constructor argument for them; production: the system bundle owned by root); requests exactly as `sally-core::hf` plans them, the token only on a hop to `huggingface.co` itself, never again once a redirect chain has left it; the file list from `huggingface.co` only; file bytes only into the library's download. Its one caller is `models.pull` (`hf::hub`: a client of its own for each pull) | yes |
+| `sallyd::sandbox` | Build and check each role's `podman create` argv from manifest + profile; mount prep (realpath re-check, socket dirs); launch/exec/kill/wait; image digest check; the engine's fixed command and what its image may not bring (`engine`), the one model slot and the instance's launch (`launch::inference`), the checked connect to its socket (`connect`, `infer_socket`) and its one end entry (`unload`) | **yes** |
 | `sallyd::rpc` | `control.sock` (trusted methods, §4.1) and per-session `agent.sock` (the MCP subset, §4.2); bounded NDJSON framing, duplicate-key-refusing JSON, per-session rate and connection caps, `SO_PEERCRED` UID check before a byte is read, an audit entry before every reply | **yes** |
-| `sallyd::llm` | Per-session `llm.sock` (§4.4): HTTP/1.1 through hyper; the broker reads and decides on the head itself and gates hyper's writes; strict body allowlist; the model backend is a constructor argument (M3 wires the engine) | **yes** |
-| `sallyd::session` | Lifecycle: validate → ensure inference loaded → create socket dir → launch agent → wire → monitor → teardown (always, even on panic — `Drop` guard) | yes |
+| `sallyd::llm` | Per-session `llm.sock` (§4.4): HTTP/1.1 through hyper; the broker reads and decides on the head itself and gates hyper's writes; strict body allowlist; the model backend is a constructor argument: for a session started with a model, its own instance's engine (`engine`), which gets a request written from the checked chat (`request`) and whose answer is parsed as hostile input (`engine_wire`, `engine_events`, `engine_reply`) | **yes** |
+| `sallyd::session` | Lifecycle (§5.4): launch the workspace → bind `agent.sock` → list and supervise → for a session with a model, launch its instance, wait until its engine is ready and serve `llm.sock` → stop (every container keeps an owner that stops it, also after a panic). An instance belongs to one session, carries its id and ends with it | yes |
 | `sallyd::daemon` | Startup (Task 12): before the log and its thread, root and set-id refused, then `sallyd` starts itself again once, in place, with its allocator settings (`MALLOC_MMAP_THRESHOLD_=131072`, and none of `GLIBC_TUNABLES`, `MALLOC_MMAP_MAX_`, `MALLOC_TRIM_THRESHOLD_` and `MALLOC_TOP_PAD_`; `SALLYD_RESTARTED` marks it), unless it was started with them, and refuses to go on without them; then umask 077, no core dumps, non-dumpable, refuse root and set-id, the `$XDG_RUNTIME_DIR/sallyport` fd checked and `flock`ed for life (one `sallyd` per user), `NOFILE` raised; the crash reporter that turns a session task's panic into `session.crash` | **yes** |
 | `sallyd::oplog` | The operational log on stderr: in-tree, no `tracing` subscriber. Diagnostics only, after the audit entry; each value redacted, escaped (`sally-core::text`) and capped at 4 KiB, the line at 16 KiB; a bounded queue and a writer thread, so logging never blocks. Never manifests, argv, bodies, model output or environment | yes |
-| `sallyd::infer` | Pool of at most one loaded model (v1); start/stop inference container; forward OpenAI-compatible requests over `infer.sock`; validate request JSON (allowed fields, size caps); stream back | yes |
 | `sallyd::tools` | The built-in tools as the approvals `Executor` (§4.3, Task 11): `path` (guest path → mount + canonical rel), `args`, `fs` (openat2 beneath a checked root: the host pin for `brokered`/`ro`, the workspace's own view through the container init's `/proc/<pid>/root` for `rw`/`staged`), `tag` (destructive tagger), `shell` + `exec` (`podman exec` runner; finds, limits and kills the call's processes through pidfds), `procs`, and `fetch` (`fetch_url` the URL, `fetch` the checks and the reply, `fetch_client` one exchange through the session proxy's `Connector`, §7) | **yes** |
 | `sallyd::approvals` | Queue, canonicalization, rendering sanitization, single-use IDs, timeout, flood control, notifications to UI/CLI | **yes** |
 | `sallyd::egress::{server,policy,addr,net,…}` | Accept streams from `net.sock`; parse the request head (bounded, CONNECT only in v1); policy decision; host addresses → resolve → filter → pinned connect; CONNECT splice for every allowed host without a secret grant, opened only by a client hello naming the `CONNECT` host (`hello`, `splice`). A grant host's tunnel is intercepted: the proxy terminates TLS with a session-CA leaf, injects the grant's header and redacts every response (`intercept`, `rewrite`, `inject`, `redact`; Tasks 9a, 9b; §7) | **yes** |
@@ -126,7 +132,7 @@ flowchart LR
   podman/containers.conf      #   generated at startup; CONTAINERS_CONF of every podman call
   podman/config/              #   empty; XDG_CONFIG_HOME of every podman call
   podman/home/                #   empty; HOME of every podman call (Task 14)
-  podman/hooks/               #   empty; --hooks-dir of every podman call
+  podman/hooks/               #   empty; --hooks-dir of every `podman create`
   podman/mounts.conf          #   empty; --default-mounts-file of create, init and start
   images.lock                 # a trusted file (below): the bundled images by digest and the
                               # engine commit; put here by `make images-install`, read at start
@@ -304,10 +310,17 @@ The engine's HTTP client cannot be left out of its build (`docs/dev/PROBE_NOTES.
 download is, in order: no flag, variable or config file for one passes; `--offline`, with which
 three download options, measured, make no request (`--model-url`, `--hf-repo`, `--mmproj-url`; it
 does not stop every one); the seccomp filter, which allows Unix sockets only; and no network.
+The engine is built without TLS, so an `https` download fails.
 
-`--memory` is computed for exactly this command, which writes out one slot, no cache of earlier
-prompts (8 GiB by default), no context checkpoints (32 by default), flash attention on, and the
-engine's own default batch sizes. It relies on the engine's defaults for the rest: a KV cache of
+The CPU image holds the engine as one static executable and nothing else, each path, variable,
+label and library compared with a committed list by the build. The engine is compiled for x86-64
+processors with SSE4.2, AVX, AVX2, FMA, F16C and BMI2, each named in the build; on a processor
+without one of them it ends with an illegal instruction, and nothing checks for them yet (#481).
+
+`--memory` is the estimate of §7, taken from the hand-off's own parse of the model file. It holds
+for exactly this command, which writes out one slot, no cache of earlier prompts (8 GiB by
+default), no context checkpoints (32 by default), flash attention on, and the engine's own
+default batch sizes. It relies on the engine's defaults for the rest: a KV cache of
 type f16, which the estimate counts, the model's file mapped and not read into memory, no
 full-size cache for a model with a sliding window, and weights repacked for the CPU where the
 engine can. The engine also takes settings from its environment and from two config files it reads
@@ -528,7 +541,7 @@ has removed it, below).
    that `--no-healthcheck` records, else the field named is `healthcheck`. On a difference the
    container is removed and `sandbox.config_mismatch` is audited
    with the first differing field (never a value of the environment or the command). GPU
-   inference is refused until M3 (#116); an image with an entrypoint until #117.
+   inference is refused until its design review (#116); an image with an entrypoint until #117.
 8. `podman start`, then the **running check** (Task 6c): after a 250 ms grace, `podman inspect`
    must report the container running as the pid checked in step 7. `start` succeeds even when
    the entry point exits at once, and a container that exited is already gone (`--rm`). Either
@@ -750,8 +763,9 @@ the OCI config verifier found it. It also gets:
   `registries.conf` are not read either.
 - `--hooks-dir` naming the empty hooks directory and `--default-mounts-file` naming the empty
   mounts file in the checked `create` argv, and the same mounts file as a global flag before
-  the verb on `init` and `start` (`Podman::spec_args`), which keep every `mounts.conf` and the
-  hook directories out. The `default_mounts_file` key of `containers.conf` is ignored on 4.9.3
+  the verb on `init` and `start` (`Podman::spec_args`), which keep every `mounts.conf` out. What
+  keeps the user's and the system's hook directories out on `init` is the `containers.conf` above,
+  since only `create` carries `--hooks-dir`. The `default_mounts_file` key of `containers.conf` is ignored on 4.9.3
   (probed). FIPS mode (`/etc/system-fips`) is not switched off by the flag; such hosts are
   refused by the verifier (#121).
 
@@ -823,24 +837,25 @@ audit rule). The
 CLI checks the other way too: before it sends a byte to `control.sock` it requires the socket's
 peer to be its own uid, and it reads replies under the same 1 MiB cap
 (`sally_proto::MAX_FRAME`; a longer frame is fatal). The peer check has unit tests only
-(sally-cli `only_this_users_socket_is_spoken_to`); a red-team leg is planned (no issue yet).
+(sally-cli `only_this_users_socket_is_spoken_to`, and on a real socket
+`a_socket_of_another_uid_is_refused_before_a_byte_is_sent`); a red-team leg is planned (no issue yet).
 
 ### 4.1 `control.sock` — trusted clients (CLI, Tauri)
 
 | Method | Purpose |
 |---|---|
-| `doctor.run` | environment checks (returns the V1–V9 table results) |
-| `manifests.list` / `manifests.get` / `manifests.validate` / `manifests.save` / `manifests.summary` | manifest CRUD + plain-English summary |
-| `models.list` / `models.inspect` / `models.import` (path) / `models.remove` / `models.fit` (model, ctx) | library |
-| `hf.search` (query, filters) / `hf.files` (repo, revision) / `hf.pull` (repo, file) → job id | Hugging Face |
-| `jobs.list` / `jobs.cancel`; notification `job.progress` | long-running work |
-| `infer.load` (model) / `infer.unload` / `infer.status` | inference lifecycle |
-| `chat.complete` (session-less chat using the loaded model; same body as `infer.complete`) | Chat screen |
+| `doctor.run` | environment checks (returns the V1–V9 table results); not built |
+| `manifests.list` / `manifests.get` / `manifests.validate` / `manifests.save` / `manifests.summary` | manifest CRUD + plain-English summary; not built |
+| `models.list` / `models.inspect` / `models.import` (path) / `models.remove` / `models.pull` (repo, file, use_token; answers when the pull ends, §5.1) / `models.fit` (model, ctx; not built) | library |
+| `hf.search` (query, filters) / `hf.files` (repo, revision) | Hugging Face; not built |
+| `jobs.list` / `jobs.cancel`; notification `job.progress` | long-running work; not built (#467) |
+| `infer.load` (model) / `infer.unload` / `infer.status` | inference lifecycle; not built |
+| `chat.complete` (session-less chat using the loaded model; same body as `infer.complete`) | Chat screen; not built |
 | `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `lifetime?: "connection"`; task: PR C) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
-| `ui.send` (session, text) — user → harness; notification `ui.message` — harness → user | chat with an agent |
+| `ui.send` (session, text) — user → harness; notification `ui.message` — harness → user | chat with an agent; not built |
 | `approvals.list` / `approvals.watch` / `approvals.decide` (id, approve\|deny\|deny_all_session, digest, full_shown?); notification `approval.requested` / `approval.flood` / `approval.closed` | gate |
-| `secrets.set` (name, value) / `secrets.list` (names only) / `secrets.remove` | store; values are write-only |
-| `audit.tail` (filter, follow) / `audit.verify` | log |
+| `secrets.set` (name, value) / `secrets.list` (names only) / `secrets.remove` | store; values are write-only; not built (the CLI writes the store itself) |
+| `audit.tail` (filter, follow) / `audit.verify` | log; not built (the CLI reads the log itself) |
 
 In M1 the CLI runs `doctor` (host facts only; container checks are #119), `manifest
 validate|summary` (an advisory verdict: `sallyd` validates again at `sessions.create`; at
@@ -857,15 +872,17 @@ comes from a no-echo prompt (at most 4094 bytes; Ctrl-C cancels it) or piped std
 or the environment (the argv refusal has binary-level tests, no `rt_` test: sally-cli `tests/secrets_argv.rs`
 `set_with_a_value_argument_is_refused_without_echo`,
 `set_after_a_double_dash_is_refused_without_echo`,
-`set_with_an_unknown_option_is_refused_without_echo`; a red-team leg is planned, no issue yet; no
+`set_with_an_unknown_option_is_refused_without_echo`,
+`a_value_on_the_command_line_never_reaches_an_existing_store`; a red-team leg is planned, no issue yet; no
 test names the environment); every secrets command turns core dumps off first. A command line that does
 not parse is refused with a fixed message that repeats no argument; a secrets
 line adds the shell-history warning. `audit verify` exits 0 verified, 1 failed verification (a
 log with no entries, or one entry and no head, too, unless `--allow-empty`), 2 unreadable. The
 `doctor.*`, `manifests.*`, `secrets.*` and `audit.*` methods above stay for the UI.
 
-Task 12 serves ten of them (`sally_proto::method::ALL`: `sessions.create`, `.list`, `.stop`,
-`.changes`, `.drive`, `.attach`, `.input`, `approvals.list`, `.decide`, `.watch`); every other method is `-32601` and
+`sallyd` serves fifteen of them (`sally_proto::method::ALL`: `sessions.create`, `.list`, `.stop`,
+`.changes`, `.drive`, `.attach`, `.input`, `approvals.list`, `.decide`, `.watch`, `models.import`,
+`.list`, `.inspect`, `.remove`, `.pull`); every other method is `-32601` and
 recorded `rpc.deny {socket: control}`, and no control method resolves on the session socket's
 table (a unit test holds that). Params are strict (unknown fields, a `model` other than the
 two below, `task` before PR C, a `client` in decide, a malformed session id: `-32602`).
@@ -1065,7 +1082,7 @@ Every session's prompts go to the daemon's one hub; a client is *attached* while
 connection that called `approvals.watch` is open (the watch attaches first, then lists what is
 pending). A watcher that falls 64 notifications behind, or whose write blocks for 10 s, is
 dropped with its connection, so a watching connection should not also create or stop sessions
-(TODO(#110)). The CLI holds at most nine frames unread (`FRAME_QUEUE` 8, plus one in hand):
+(TODO(#110)). The CLI holds at most nine frames unread (`FRAME_QUEUE` 8, plus one in hand; `while_nothing_is_taken_the_client_holds_nine_frames`):
 an approver that does not
 read is dropped that way, and its prompts end `no-approver` or by timeout (TODO(#112)). `approvals.decide`
 finds the session holding the id; none is `unknown-id` (`approval.decide refuse`). An approve
@@ -1257,8 +1274,7 @@ nested allowlist, duplicate keys refused:
   Past a bound: `400 body-too-large`, `too-deep` or `too-many`, naming the member. The numbers
   are settings of the server (`SchemaLimits`), with these defaults.
 - The token limit: more than `model.context` is `400 token-limit`, `0` is `400 bad-value`;
-  absent, the backend is given `model.context` as the bound (always explicit). The M3 fit
-  estimator clamps further.
+  absent, the backend is given `model.context` as the bound (always explicit).
 - An engine's request (`llm::request`) is written from these members by name. Three are accepted
   and not sent: `model`; `n`, which can only be 1; and `max_completion_tokens`, whose value goes
   as `max_tokens`.
@@ -1334,16 +1350,15 @@ manifest names one.
 ### 5.1 Pull a model from Hugging Face
 ```mermaid
 sequenceDiagram
-    participant UI
+    participant U as user (CLI)
     participant D as sallyd
     participant HF as Hugging Face
     participant LIB as library
-    UI->>D: hf.files(repo)
-    D->>HF: GET /api/models/{repo}/revision/{rev}?blobs=true (token from store, huggingface.co only; a redirect of it off huggingface.co refused)
+    U->>D: models.pull(repo, file, use_token) over control.sock
+    D->>D: names checked; one pull at a time (else pull-busy); use_token: HF_TOKEN read from the store now
+    D->>D: audit model.pull {repository, file, token: whether it has one}
+    D->>HF: GET /api/models/{repo}/revision/main?blobs=true (a token goes to huggingface.co only; a redirect of the list off huggingface.co refused)
     HF-->>D: sha (commit), siblings[] {rfilename, size, lfs.sha256}
-    D->>HF: GET resolve/{commit}/{file} Range: 0-4194303 (GGUF header only, #214)
-    D-->>UI: quants with sizes, metadata, fit badge (VRAM/RAM estimate)
-    UI->>D: hf.pull(repo, file)
     D->>LIB: lfs.sha256 already stored (row + blob passing its checks)? answer it, no request
     D->>LIB: ext allowlist and name check; free disk ≥ rest + ceil(size/20) + reserve
     LIB-->>D: downloads/<sha256>.part (created or resumed; flock-ed, the lock bound to the name)
@@ -1353,10 +1368,12 @@ sequenceDiagram
     D->>LIB: promote the verified file (the tail only)
     alt any check fails
         LIB->>LIB: delete the partial (a short one is kept to resume)
-        D-->>UI: error with reason; audit model.refuse(reason) (#209)
+        D->>D: audit model.refuse(reason)
+        D-->>U: error with reason
     else ok
+        LIB->>D: the gate: audit model.import (not written: nothing changes, no reply)
         LIB->>LIB: chmod 0444, link → blobs/sha256/<hex> (the linked inode must be the verified one), insert row, unlink the partial
-        D-->>UI: job.done; audit model.import (#209)
+        D-->>U: the stored model's row
     end
 ```
 
@@ -1365,8 +1382,14 @@ and the strict parse follow on the matched file. Verification runs on the partia
 descriptor without the library's lock; only a `Verified` download (made by verify alone) reaches
 promote, which runs the tail shared with import under the lock. The tail links by name: a blob
 it created that is not the verified inode is removed and refused (`blob_changed`), and the name
-is left as found. Disk admission is a check, not a reservation: concurrent pulls can overshoot
-it by the batches in flight. An import of a local file keeps its order
+is left as found. Disk admission is a check, not a reservation. A pull checks
+again before each write, so by itself it passes the reserve by at most the batch in flight. An
+import checks once, before its copy, and other programs not at all, so together they can go below
+the reserve by more. A pull reads the default branch's list only, and shows no sizes, quants or
+fit first (#214). It ends when its client leaves or sends anything more on that connection (it
+then gets no reply), or when `sallyd` stops; once the whole file is there, the stop waits for its
+check. The partial stays for a resume while this `sallyd` runs; the next start's sweep removes it
+(#467). An import of a local file keeps its order
 (magic during the copy, parse, then the digest). Bounds (constants in `sally-core::hf` and
 `sallyd::hf`): file list 8 MiB and 10 000 files; path 1024 bytes, segments 255; file size 1 byte
 to 1 TiB; 3 redirects, 3 rate-limit retries waiting at most 60 s each (5 s without a
@@ -1694,20 +1717,22 @@ sallyport/
 ├── Makefile                         # dev, test, redteam, redteam-gpu, images, lint
 ├── crates/
 │   ├── sally-core/                  # manifest, model parsers, audit, secrets, hf, library (no I/O side effects beyond fs)
-│   ├── sallyd/                      # daemon: rpc, session, sandbox, infer, tools, approvals, egress
+│   ├── sallyd/                      # daemon: rpc, session, sandbox, llm, hf, tools, approvals, egress
 │   ├── sally-cli/                   # `sally`
 │   ├── sally-shim/                  # static musl binary, std only
 │   └── sally-proto/                 # shared types + ts-rs export
 ├── harness/
-│   └── python/
-│       ├── sallyport_sdk/           # Session, chat(), tools, ui
-│       ├── reference_harness/       # ReAct loop
-│       └── tests/
+│   └── python/                      # the reference harness's tests and their settings (make test-harness)
+│       └── tests/                   # against a fake model server and a fake tool server
 ├── images/
-│   ├── inference/Containerfile      # pinned llama.cpp commit, CUDA 12.9, arch 86;89;120
-│   ├── inference-cpu/Containerfile  # CI + non-NVIDIA
-│   ├── harness-python/Containerfile # python:3.12-slim@sha256, non-root, SDK, sally-shim
-│   └── build.sh                     # builds, records digests into images/digests.lock
+│   ├── build.sh  engine.sh  lib.sh  # `make images`: fetch, build and check; writes images.lock
+│   ├── fetch.sh                     # downloads one pinned file, opens nothing
+│   ├── check-containerfile.sh       # what a Containerfile may hold
+│   ├── pins  bases                  # every network input by content; the base each image starts from
+│   ├── contract  env                # the images' contract number; the variables they may declare
+│   ├── workspace/  harness/         # python:3.12-slim by digest, non-root, sally-shim; the harness's command
+│   ├── engine/                      # compiles llama.cpp for the CPU; its flags, key names and types
+│   └── inference/                   # that engine and nothing else; its paths, variables, libraries
 ├── profiles/                        # embedded in sallyd; derived by scripts/gen_seccomp.py
 │   ├── seccomp-workspace.json
 │   ├── seccomp-harness.json
@@ -1734,6 +1759,7 @@ sallyport/
 │   └── reports/M*.md                # one for each milestone, written at its end
 └── .github/workflows/
     ├── ci.yml                       # every PR: rust, coverage, deny, fuzz, zizmor, doctor-syntax, redteam (rootless podman on ubuntu-24.04)
+    ├── images.yml                   # `make images` and the tests on what it builds; not required
     └── nightly.yml                  # the mutation runs and a loaded repeat that reports only (§8)
 ```
 
@@ -1761,14 +1787,26 @@ sallyport/
   `llama-server` can create `infer.sock` in its container's own tmpfs and `sallyd` can connect to
   it, and a harness can connect to the `agent.sock` that `sallyd` makes in a bind-mounted
   directory. Verify in M1 (V5).
-- **VRAM fit estimate** (GGUF metadata keys `general.architecture`, `<arch>.block_count`,
-  `<arch>.embedding_length`, `<arch>.attention.head_count`, `<arch>.attention.head_count_kv`):
-  `weights = file_size`; `kv = 2 * n_layer * ctx * n_head_kv * (n_embd / n_head) * 2 bytes` (f16
-  cache); `overhead ≈ 600 MiB` (CUDA context + compute buffers); fits if
-  `weights + kv + overhead ≤ 0.92 * VRAM`. Partial offload: `gpu_layers = floor((0.92*VRAM - kv -
-  overhead) / (weights / n_layer))`. RAM check: `weights + kv ≤ 0.8 * free RAM` for CPU fallback.
-  Show three states: **Fits on GPU** / **Partial (N of L layers)** / **CPU only** / **Won't fit**.
-  Calibrate against real llama-server VRAM readings in M3 and adjust the constant.
+- **Memory estimate** (`sally-core::model::fit`; not calibrated, #411; computed for
+  each session with a model of the library, not at an import). What an engine needs to hold a model with a given context, in host memory:
+  `file_size + cache + 1 GiB`, with `cache = block_count * cells * head_count_kv * (k + v) * 2
+  bytes` (an f16 cache, one sequence or a unified cache) and `cells` the context rounded up to a
+  multiple of 256, as the engine pads it. `k` and `v` are each the largest of the head size
+  (`embedding_length / head_count`, rounded up), the row the file states
+  (`<arch>.attention.key_length`, `.value_length`) and the one it states for sliding-window
+  layers (`.key_length_swa`, `.value_length_swa`), charged on every layer. Read besides:
+  `general.architecture`, `<arch>.block_count`, `<arch>.embedding_length`,
+  `<arch>.attention.head_count` and `.head_count_kv` (`head_count` when missing), and
+  `<arch>.context_length`: the context given is the smaller of the manifest's and this one, never
+  lowered further to make a model fit. Everything it cannot answer is the refusal `model-unfit`:
+  a missing key, a key that is an array (#412) or of another type, a zero, an overflow, an answer
+  above the caller's bound, and the 40 architectures whose memory is not this formula's, by name
+  (#413). An estimate for a GPU, with part of the layers on it, is not built.
+- **The engine commit** (`sally-core::model::ENGINE_COMMIT`). The tensor type table
+  (`model::gguf::types`), the key types (`model::gguf::keys`) and the refused architectures
+  (`model::fit`) were read at this llama.cpp commit, and the pinned source of the image build is
+  the same one; the build and a test in sally-core compare them. Moving the pin means reading
+  each table again first (`docs/dev/PROBE_NOTES.md` has the steps).
 - **GGUF strict parser limits** (`sally-core::model::gguf`; detect first: one path component
   without `/` or NUL, extension exactly `gguf`, from the name alone before any open, then the
   magic): magic `GGUF`, version ∈ {2,3} (one layout; a byte-swapped file is a bad version),
@@ -1781,16 +1819,22 @@ sallyport/
   first dim a whole number of blocks, ggml type in the table copied from llama.cpp (removed ids
   refused). Every tensor's `data_start + offset + nbytes ≤ file_len` (checked first), then the
   tensors lie back to back: the first at offset 0, each next at the previous end rounded up to
-  the alignment (llama.cpp's layout; it implies aligned and non-overlapping); bytes after the
-  last tensor are open (#183). Each file-stated length is checked against its own limit, then the
-  header cap, then the bytes left in the file, before any read or allocation. Parse header +
-  tensor infos only, forward from a reader through one 64 KiB buffer (read-ahead never
-  interpreted); never read tensor data. Kept: scalars, UTF-8 strings ≤ 1 KiB without NUL, the
-  chat templates (`tokenizer.chat_template` and `tokenizer.chat_template.<name>`, at most 16,
-  each a string, UTF-8, no NUL, else refused: the engine reads them as C strings, turns a scalar
-  into template text and drops an array) whole; longer strings and
-  arrays as type and length only. `split.count` must be absent or a u16 of 0 or 1: a multi-file
-  model makes the engine open sibling files that never passed SI-6, so it is refused. The reader
+  the alignment (llama.cpp's layout; it implies aligned and non-overlapping), and the file ends
+  where the last tensor ends or at that end rounded up to the alignment (`trailing_bytes`
+  otherwise). Padding is accepted whatever it holds, and is not read. Each file-stated length is
+  checked against its own limit, then the header cap, then the bytes left in the file, before any
+  read or allocation. Parse header + tensor infos only, forward from a reader through one 64 KiB buffer (read-ahead never
+  interpreted); never read tensor data. A NUL in any string or string-array element is refused
+  (`string_has_nul`), scanned in place and never held: the engine reads strings as C strings.
+  After the last metadata entry, and before the tensor infos, each key the engine's loader knows
+  must hold a type the loader reads it as for some architecture (`wrong_key_type`; the table in `model::gguf::keys`, written for
+  the one engine commit `model::ENGINE_COMMIT` names, as are the tensor type table and the memory
+  estimate's), and token scores and token types must each be exactly as long as the token list
+  (`token_array_length`). Kept: scalars, UTF-8 strings ≤ 1 KiB and,
+  whole, the chat templates (`tokenizer.chat_template` and `tokenizer.chat_template.<name>`, at
+  most 16, each a string, UTF-8, no NUL, else refused: the engine turns a scalar into template
+  text and drops an array); longer strings and arrays as type and length only.
+  `split.count` must be absent or a u16 of 0 or 1: a multi-file model makes the engine open sibling files that never passed SI-6, so it is refused. The reader
   starts at the file's first byte, and `file_len` is the length of the object it yields; a parse
   against an advertised length (the §5.1 header preview, whose 4 MiB range is too small for large
   vocabularies, #184) is a preview, not the SI-6 check.
@@ -2232,16 +2276,15 @@ sallyport/
   typed-ahead input is discarded before each one. Only after the last page is `approve` offered.
   The terminal's size is read again after every line typed: when it changed since the screen was
   printed, only a deny is taken, and the prompt starts again at its first page. A screen the
-  terminal does not take denies the prompt. After the last page, and above every
-  question asked again, the CLI prints the approval line, the first and the last rows of the
-  whole action that fit, how many rows it left out between them, the risk and the digest again,
-  so both ends of the action are in the last screen before the question. A prompt can only be
-  denied when the action does not fit and fewer than 4 rows of either end do, when the
-  terminal's size is not known or is under 40 columns (laid out at 80x24 then, with a line
-  saying why), or when a field fails the CLI's clean-check (shown escaped). `sally approvals`,
-  which asks nothing, prints a prompt whole, on a terminal with that block after one that is
-  taller than the screen. The audit's action text is not marked: it keeps
-  every run whole and is cut at its own bound.
+  terminal does not take denies the prompt. After the last page, and above every question asked
+  again, the CLI prints the approval line, the first and the last rows of the whole action that
+  fit, how many rows it left out between them, the risk and the digest again, so both ends of the
+  action are in the last screen before the question. A prompt can only be denied when the action
+  does not fit and fewer than 4 rows of either end do, when the terminal's size is not known or is
+  under 40 columns (laid out at 80x24 then, with a line saying why), or when a field fails the
+  CLI's clean-check (shown escaped). `sally approvals`, which asks nothing, prints a prompt whole,
+  on a terminal with that block after one that is taller than the screen. The audit's action text
+  is not marked: it keeps every run whole and is cut at its own bound.
 - **Approval events** (Task 10; each before the effect, the prompt or the reply it covers; a
   failed append runs nothing and answers nothing). Action fields are `{call, tool, action
   (≤ 1 024 chars), action_sha256}`, where `action_sha256` is the digest the approval binds
@@ -2263,10 +2306,9 @@ sallyport/
     taken, while its `approval.decide` is written, is written right after it, and the asker is
     denied `withdrawn` whatever the decision (no ticket); an approve whose call was withdrawn
     while it was recorded is answered `withdrawn`: the call was denied; once the decision has
-    settled the call,
-    in the lock section just before it answers, nothing is kept for the call and a later
-    withdraw writes nothing, even one that lands before the answer is delivered (a cancel never
-    drops a running call). The session's stop withdraws every pending prompt, and every decision
+    settled the call, in the lock section just before it answers, nothing is kept for the call
+    and a later withdraw writes nothing, even one that lands before the answer is delivered (a
+    cancel never drops a running call). The session's stop withdraws every pending prompt, and every decision
     in flight as above, before its `session.stop`, and from then on no call queues
     (`approval.deny session-stopping`). A wait dropped by teardown leaves the queue at once with
     no entry; since the stop withdraws first, that is only a crash's path. Only live calls
@@ -2353,10 +2395,9 @@ sallyport/
   §6 (encodings, gaps of the redaction forms, #249).
   Text the sandbox chose, and any text that can carry it (podman's and the kernel's messages,
   a panic payload), is never cut or escaped by the code that builds an entry (open, fix planned:
-  several control-socket refusal entries still escape and cut their text first, #293, and
-  validation errors still repeat some manifest values, #195; the refusal texts carry no
-  sandbox-chosen text today, and a manifest a session wrote reaches `sallyd` only after the
-  CLI's own validation and the user's consent). The entry
+  several control-socket refusal entries still escape and cut their text first, #293; they carry
+  no sandbox-chosen text today). A validation error never repeats, as written, manifest text
+  that failed its own check; a refused mount host can be shown as the folder it resolves to. The entry
   declares it beside its args (`NewEntry::text`, `texts` and `pieces`; sally-core
   `audit::declared`), raw, with a style from sally-core
   `text::Style`: `Hex` and `HexCounted` (a byte cap, `\xNN` for everything outside printable
@@ -2366,10 +2407,12 @@ sallyport/
   action text, whose broker words are literals and whose request-chosen values are raw
   pieces; the prompt shows the pieces assembled, unmasked (SI-5), and the entry masks each raw
   piece whole, then escapes, assembles and cuts the text at `AUDIT_ACTION_CHARS`. The writer
-  resolves an entry under its lock (`NewEntry::resolved`): it masks each declared text whole
+  builds an entry's args under its lock (`audit::fit`): it masks each declared text whole
   with every live session's forms, then cuts and escapes it, inserts it into the args, and
-  then redacts the whole args as before; the writer and every test sink obtain args from
-  `resolved` and nothing else. So no cut or escape can split or rewrite a form of any live
+  then redacts the whole args as before. `NewEntry::resolved` gives these args before the fit.
+  At or under the cap the writer stores exactly them; over it, the same masked texts cut lower.
+  A test sink that calls `resolved` sees the args before the fit, so a test about a long text
+  reads the stored entry through a real writer (`written.rs` in sallyd). So no cut or escape can split or rewrite a form of any live
   session's secret, whichever session's entry holds it (RT-SEC-15). An entry may also carry
   its own session's patterns (`NewEntry::redacted`): an egress builder attaches them
   (`authority::with_target`), so a late entry stays masked after the release (below). They

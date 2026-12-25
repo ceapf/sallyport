@@ -301,10 +301,10 @@ fn pages_on(p: &Prompt, refusal: Option<&str>, (columns, rows): (usize, usize)) 
 }
 
 /// The block printed directly above a question asked again, and above the first one after a
-/// prompt's pages: the approval, the whole action (a cut prompt's full text)
-/// or its first and last rows that fit with the count of those left out between them, the risk
-/// and the digest. Deny-only when the action does not fit and fewer than [`MIN_END_ROWS`] rows of
-/// either end do, when its text fails the clean-check, or when the size cannot be used.
+/// prompt's pages: the approval, the whole action (a cut prompt's full text) or its first and last
+/// rows that fit with the count of those left out between them, the risk and the digest. Deny-only
+/// when the action does not fit and fewer than [`MIN_END_ROWS`] rows of either end do, when its
+/// text fails the clean-check, or when the size cannot be used.
 #[must_use]
 pub(crate) fn again(p: &Prompt, size: Size) -> Layout {
     let (screen, refusal) = screen(size);

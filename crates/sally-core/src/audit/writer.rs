@@ -115,18 +115,18 @@ impl NewEntry {
     }
 
     /// The arguments as given, **before redaction** (they are redacted when written). Declared
-    /// texts are not in them: [`Self::resolved`] gives the args as they are written. For audit
+    /// texts are not in them: [`Self::resolved`] gives the args before the fit. For audit
     /// sinks and tests; never log or display them (CONTRIBUTING.md: no secret values in logs).
     #[must_use]
     pub fn arguments(&self) -> &Value {
         &self.args
     }
 
-    /// The args as the writer writes them: each declared text masked
+    /// The args before the fit: each declared text masked
     /// whole by `redactor` and the patterns the entry carries ([`Self::redacted`]) in one pass,
     /// then cut and escaped in its style and put under its key, then the whole redacted by the
-    /// same set. The writer calls it under its lock with the live sessions' redactor; a test sink
-    /// calls it with [`Redactor::default`] to record what a writer with no secrets would write
+    /// same set. The writer stores these args at or under `MAX_ARGS_BYTES`, and fits them over it; a
+    /// test sink calls it with [`Redactor::default`] to record what a writer with no secrets would write
     /// (the entry's own patterns still apply). A declared key wins over an arg of the same name,
     /// but the writer refuses such an entry before this runs.
     #[must_use]

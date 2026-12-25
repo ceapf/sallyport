@@ -14,8 +14,8 @@
 //! Every llama.cpp line reference here, and the list of refused architectures, was read at
 //! [`ENGINE_COMMIT`](super::ENGINE_COMMIT).
 //!
-//! - The cache term is ARCHITECTURE §7's key-value cache, extended by the row lengths the model
-//!   file may state. §7 takes each head's key and value rows as `embedding_length / head_count`;
+//! - The cache term covers the row lengths the model file may state. Each head's key and value
+//!   rows are `embedding_length / head_count`, but
 //!   the engine takes `<arch>.attention.key_length` and `.value_length` instead when the file
 //!   states them (src/llama-model.cpp 1626-1630, with the per-layer rows of
 //!   src/llama-hparams.cpp 156-166 that src/llama-kv-cache.cpp 209-234 allocates).
@@ -24,9 +24,8 @@
 //!   at src/llama-arch.cpp 295-296 and 325-326). Here `k` and `v` are each the largest of the
 //!   stated length, the stated sliding-window length and the head size, charged on every layer
 //!   for the whole context (a sliding-window layer's cache is never larger:
-//!   src/llama-kv-cache-iswa.cpp 69-80), so the cache is never below §7's and equals it when the
-//!   file states none of them.
-//! - Our own, not §7's: the head size is rounded up (`embedding_length / head_count`, rounded
+//!   src/llama-kv-cache-iswa.cpp 69-80), so the cache is never below what these rows need.
+//! - Our own, not the engine's: the head size is rounded up (`embedding_length / head_count`, rounded
 //!   up), the fixed margin is [`MARGIN_BYTES`], and every refusal is `model-unfit`.
 //!
 //! The inputs are the model author's numbers, so nothing about them is trusted: the arithmetic

@@ -217,7 +217,7 @@ elf_needs() {
 # nothing from it, after check_image: every path in it, with its type, mode, owner and link
 # target, equals <committed>/files, and what the engine would load equals <committed>/libs. What
 # was read stays in <dir>. A byte of a name that is not printable is shown as `?`. The list of
-# libraries does not show what is linked into the program itself.
+# libraries does not show what is linked into the program itself. RT-SUP-03, the image build's part.
 check_engine_image() (
   set -euo pipefail
   local helper="$1" ref="$2" committed="$3" dir="$4" mounted what

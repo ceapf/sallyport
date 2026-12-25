@@ -85,18 +85,47 @@ impl Env {
     }
 
     /// `child`, a `sallyd` of this environment, once `control.sock` exists.
-    fn serving(&self, mut child: Guard) -> Guard {
+    fn serving(&self, child: Guard) -> Guard {
+        self.served_or_ended(child)
+            .unwrap_or_else(|(status, stderr)| panic!("sallyd exited {status}: {stderr}"))
+    }
+
+    /// `child`, a `sallyd` of this environment, once `control.sock` exists; or how it ended, and
+    /// its stderr, when it ended first.
+    fn served_or_ended(
+        &self,
+        mut child: Guard,
+    ) -> Result<Guard, (std::process::ExitStatus, String)> {
         let sock = self.state().join("control.sock");
         let end = Instant::now() + Duration::from_secs(60);
         while !sock.exists() {
             if let Some(status) = child.try_wait() {
-                panic!("sallyd exited {status}: {}", child.stderr());
+                return Err((status, child.stderr()));
             }
             assert!(Instant::now() < end, "control.sock never appeared");
             std::thread::sleep(Duration::from_millis(50));
         }
-        child
+        Ok(child)
     }
+
+    /// `sallyd`'s data folder, made as `sallyd` makes it (0700).
+    fn make_data_folder(&self) -> PathBuf {
+        let data = self.root.join("data/sallyport");
+        make_folder(&data);
+        data
+    }
+}
+
+/// The folder `path`, new, 0700.
+fn make_folder(path: &Path) {
+    std::fs::create_dir(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// The file `path` holding `text`, 0600, as the install step leaves `images.lock`.
+fn write_lock(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 /// A child process (`sallyd`, or strace running it) that a failed assertion cannot leak: on drop
@@ -630,53 +659,170 @@ fn a_loose_state_directory_refuses_start() {
     assert!(!env.state().join("control.sock").exists());
 }
 
-/// `images.lock` is read at start through the reader of trusted files: a lock with an unknown
-/// key, and a lock group or others can write, each refuse the start with the file and the check
-/// named, and nothing is bound. Control: the same folder with a good lock (0600) starts.
+/// `images.lock` is read at start through the reader of trusted files. A lock another could have
+/// changed (its mode, its links, its folder) and a malformed one each refuse the start, each
+/// fault alone in an environment of its own: the error names the file or the folder and the
+/// check, and nothing is bound. No well-formed lock is as long as the bound, so the case of the
+/// size, and that of the FIFO, which holds no text, rest on the check that is named. The size is
+/// checked at two places (before and after the read) and the digits at two (the lock's parser and
+/// the image reference's): each of those cases holds the two together. Control, first: the user's
+/// own lock at 0600 starts `sallyd`.
 #[test]
-fn a_bad_images_lock_refuses_start() {
-    let env = Env::new();
-    let data = env.root.join("data/sallyport");
-    std::fs::create_dir(&data).unwrap();
-    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let lock = data.join("images.lock");
-    let good = format!(
-        "workspace=localhost/sallyport-workspace@sha256:{}\n",
-        "a".repeat(64)
-    );
-    for (text, mode, why) in [
-        (format!("{good}shim=x\n"), 0o600, "line 2: unknown key"),
-        (good.clone(), 0o620, "is writable by group or others"),
-    ] {
-        std::fs::write(&lock, &text).unwrap();
-        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(mode)).unwrap();
-        let out = env.sallyd().output().unwrap();
-        assert!(!out.status.success(), "{why}");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            err.contains(&format!("{}: {why}", lock.display())),
-            "{why}: {err}"
-        );
-        assert!(!env.state().join("control.sock").exists(), "{why}");
+fn rt_sup_09_a_bad_images_lock_refuses_start() {
+    /// `sallyport-<role>` with a digest of `digits`, as one line of the lock.
+    fn line(key: &str, role: &str, digits: &str) -> String {
+        format!("{key}=localhost/sallyport-{role}@sha256:{digits}\n")
     }
-    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut daemon = env.start();
+    let good = line("workspace", "workspace", &"a".repeat(64));
+
+    let env = Env::new();
+    write_lock(&env.make_data_folder().join("images.lock"), &good);
+    let mut daemon = env
+        .served_or_ended(Guard::spawn(env.sallyd()))
+        .unwrap_or_else(|(status, stderr)| panic!("control: sallyd exited {status}: {stderr}"));
     terminate(&mut daemon);
     let out = daemon.finish();
     assert!(
         out.status.success(),
-        "{}",
+        "control: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // `sallyd`'s start in `env` is refused, with the lock's path and `why`.
+    let refused = |fault: &str, env: &Env, why: &str| {
+        let lock = env.root.join("data/sallyport/images.lock");
+        let Err((status, stderr)) = env.served_or_ended(Guard::spawn(env.sallyd())) else {
+            panic!("{fault}: sallyd started");
+        };
+        assert!(!status.success(), "{fault}: {status}");
+        assert!(
+            stderr.contains(&format!("{}: {why}", lock.display())),
+            "{fault}: {stderr}"
+        );
+        assert!(!env.state().join("control.sock").exists(), "{fault}");
+    };
+
+    let bad_image = "line 1: workspace is not \
+                     localhost/sallyport-workspace@sha256:<64 lowercase hex>";
+    for (fault, text, mode, why) in [
+        (
+            "writable by group",
+            good.clone(),
+            0o620,
+            "is writable by group or others",
+        ),
+        (
+            "one byte past the bound",
+            "a".repeat(4097),
+            0o600,
+            "is larger than 4096 bytes",
+        ),
+        (
+            "an unknown key",
+            format!("{good}shim=x\n"),
+            0o600,
+            "line 2: unknown key",
+        ),
+        (
+            "a key twice",
+            good.repeat(2),
+            0o600,
+            "line 2: workspace given twice",
+        ),
+        (
+            "another role's image",
+            line("workspace", "harness", &"a".repeat(64)),
+            0o600,
+            bad_image,
+        ),
+        (
+            "a digest of 63 digits",
+            line("workspace", "workspace", &"a".repeat(63)),
+            0o600,
+            bad_image,
+        ),
+        (
+            "a digest in upper case",
+            line("workspace", "workspace", &"A".repeat(64)),
+            0o600,
+            bad_image,
+        ),
+    ] {
+        let env = Env::new();
+        let lock = env.make_data_folder().join("images.lock");
+        write_lock(&lock, &text);
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(mode)).unwrap();
+        refused(fault, &env, why);
+    }
+
+    let env = Env::new();
+    let lock = env.make_data_folder().join("images.lock");
+    write_lock(&lock, &good);
+    std::fs::hard_link(&lock, env.root.join("second-name")).unwrap();
+    refused("a second hard link", &env, "has more than one hard link");
+
+    let env = Env::new();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        env.make_data_folder().join("images.lock").as_path(),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    refused("a FIFO in the lock's place", &env, "not a regular file");
+
+    let env = Env::new();
+    let target = env.root.join("elsewhere");
+    write_lock(&target, &good);
+    std::os::unix::fs::symlink(&target, env.make_data_folder().join("images.lock")).unwrap();
+    refused(
+        "a link in the lock's place",
+        &env,
+        "a symlink is not followed",
+    );
+
+    let env = Env::new();
+    let real = env.root.join("elsewhere");
+    make_folder(&real);
+    write_lock(&real.join("images.lock"), &good);
+    let folder = env.root.join("data/sallyport");
+    std::os::unix::fs::symlink(&real, &folder).unwrap();
+    refused(
+        "a link in the folder's place",
+        &env,
+        &format!("{}: a symlink is not followed", folder.display()),
+    );
+
+    for (fault, with_lock) in [
+        ("a folder writable by group", true),
+        ("a folder writable by group, with no lock", false),
+    ] {
+        let env = Env::new();
+        let folder = env.make_data_folder();
+        if with_lock {
+            write_lock(&folder.join("images.lock"), &good);
+        }
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o770)).unwrap();
+        refused(
+            fault,
+            &env,
+            &format!(
+                "{}: folder is writable by group or others",
+                folder.display()
+            ),
+        );
+    }
 }
 
-/// The launch's default workspace image is the lock's, through the running daemon. With no
-/// lock, a manifest that names no image is refused `no-default-image`: a missing lock is never
-/// a default. With a lock whose workspace digest is not in the local store, the same manifest
-/// gets past the default and is refused `digest-mismatch`, the image check before create. That
-/// no pull happens rests on `--pull=never` in the argv (its own tests), not on this one.
+/// The launch's default workspace image is the lock's, through the running daemon. Control,
+/// first: with a lock whose workspace digest is not in the local store, a manifest that names no
+/// image gets past the default and is refused `digest-mismatch`, the image check before create.
+/// With the lock removed `sallyd` still starts, and the same manifest is refused
+/// `no-default-image`: a missing lock is never a default. That no pull happens rests on
+/// `--pull=never` in the argv (its own tests), not on this one.
 #[test]
-fn the_lock_names_the_default_workspace_image_and_an_absent_digest_is_refused() {
+fn rt_sup_09_the_lock_names_the_default_workspace_image_and_an_absent_digest_is_refused() {
     let env = Env::new();
     let manifest = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
     let refused = |env: &Env| {
@@ -696,20 +842,17 @@ fn the_lock_names_the_default_workspace_image_and_an_absent_digest_is_refused() 
             other => panic!("{other:?}"),
         }
     };
-    assert_eq!(refused(&env), "no-default-image");
-    let data = env.root.join("data/sallyport");
-    std::fs::create_dir_all(&data).unwrap();
-    let lock = data.join("images.lock");
-    std::fs::write(
+    let lock = env.make_data_folder().join("images.lock");
+    write_lock(
         &lock,
-        format!(
+        &format!(
             "workspace=localhost/sallyport-workspace@sha256:{}\n",
             "f".repeat(64)
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(refused(&env), "digest-mismatch");
+    );
+    assert_eq!(refused(&env), "digest-mismatch", "control");
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(refused(&env), "no-default-image");
 }
 
 /// A trace line that could be (or prepare) an outbound connection: an IP socket, a connect to a

@@ -582,7 +582,7 @@ check_image() (
   set -euo pipefail
   local helper="$1" img="$2" ref="$3" contract="$4" envfile="$5" commit="${6:-}" cfg want mounted
   local list env labels verdict
-  # RT-SUP-05's image facts: no entrypoint, no health check, no volume, the non-root user.
+  # No health check and no volume (RT-SUP-05); no entrypoint and the non-root user (no row yet).
   cfg="$("$helper" image inspect --format \
     'entrypoint={{json .Config.Entrypoint}} health={{json .Config.Healthcheck}} volumes={{len .Config.Volumes}} user={{.Config.User}}' \
     "$ref")" || exit 1
@@ -649,6 +649,7 @@ check_image() (
 # starts (_launched) has, in the finished image, the bytes hashed before its build, whether the
 # image was built now or found under its tag. What the base brings, a script's interpreter
 # included, is not compared. After check_image, which judged each one's type, mode and path.
+# RT-SUP-03 for the engine, the image build's part.
 launched_bytes() (
   set -euo pipefail
   local helper="$1" img="$2" ref="$3" mounted
