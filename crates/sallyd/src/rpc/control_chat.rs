@@ -72,6 +72,10 @@ impl<S: SessionSet> Control<S> {
         if l.stopping() {
             return refuse(crate::tools::STOPPING).await;
         }
+        // Before the door is looked for: a session that still starts has none yet either.
+        if self.p.sessions.has_harness(c.id.as_str()) {
+            return refuse("has-harness").await;
+        }
         let Some(host) = self.p.sessions.chat(c.id.as_str()) else {
             return refuse("no-model").await;
         };

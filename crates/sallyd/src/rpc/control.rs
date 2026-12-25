@@ -46,6 +46,7 @@ use crate::approvals::queue::who;
 use crate::daemon::bundled::EngineImage;
 use crate::daemon::crash::CrashReporter;
 use crate::hf::hub::Puller;
+use crate::sandbox::ImageRef;
 
 pub use super::mcp::CONTROL_METHODS;
 
@@ -84,6 +85,9 @@ pub struct ControlParts<S> {
     /// The inference image a session's model runs in, as `images.lock` names it with its engine's
     /// commit; without one a create with a model of the library is refused.
     pub engine: Option<EngineImage>,
+    /// The harness image `images.lock` names, for a manifest that names none; without either a
+    /// create that asks for a harness is refused.
+    pub harness: Option<ImageRef>,
 }
 
 /// The control socket's server.
