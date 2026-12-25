@@ -1547,6 +1547,103 @@ fn partially_encoded_and_json_escaped_secrets_are_redacted() {
     assert!(!args.to_string().contains("word-with-quotes"));
 }
 
+/// `value` with each byte written as itself, or as `spell` writes it, as the bits of `choice` say.
+fn spelled(value: &str, choice: usize, spell: impl Fn(u8, usize) -> String) -> String {
+    value
+        .bytes()
+        .enumerate()
+        .map(|(i, b)| match (choice >> (i % 13)) & 3 {
+            0 => char::from(b).to_string(),
+            how => spell(b, how),
+        })
+        .collect()
+}
+
+fn in_json(b: u8, how: usize) -> String {
+    match (b, how) {
+        (b'"' | b'\\' | b'/', 1) => format!("\\{}", char::from(b)),
+        (_, 2) => format!("\\u{b:04x}"),
+        _ => format!("\\u{b:04X}"),
+    }
+}
+
+fn in_a_url(b: u8, how: usize) -> String {
+    match (b, how) {
+        (b' ', 1) => "+".to_owned(),
+        (_, 2) => format!("%{b:02x}"),
+        _ => format!("%{b:02X}"),
+    }
+}
+
+/// A value is found however its bytes are written in a JSON string or a URL, also where no
+/// encoder would write them so: `/` as `\/`, `+` and `=` as `\u002B` and `\u003d`, `~` as `%7E`,
+/// and any mix within one occurrence.
+#[test]
+fn a_value_is_found_in_every_spelling_of_its_bytes() {
+    let value = "a/b+c=d~e f\"g\\h_0123456789";
+    let r = Redactor::new([("V", value)]);
+    for text in [
+        "a\\/b\\u002Bc\\u003dd~e f\\\"g\\\\h_0123456789",
+        "a/b+c=d%7Ee f\"g\\h_0123456789",
+        "%61%2F%62%2b%63%3D%64%7e%65+%66%22%67%5C%68%5f0123456789",
+    ] {
+        assert_eq!(
+            r.redact_str(&format!("<{text}>")),
+            "<[REDACTED:V]>",
+            "{text}"
+        );
+    }
+    for choice in 0..1 << 14 {
+        for text in [
+            spelled(value, choice, in_json),
+            spelled(value, choice, in_a_url),
+        ] {
+            assert_eq!(
+                r.redact_str(&format!("<{text}>")),
+                "<[REDACTED:V]>",
+                "{text}"
+            );
+        }
+    }
+}
+
+/// A `\`, a `%` and a `+` are read both ways: as themselves and as what they stand for.
+#[test]
+fn an_escape_is_read_as_itself_too() {
+    for (value, text) in [
+        ("a\\nb-0123", "<a\\nb-0123> <a\\\\nb-0123>"),
+        ("a%41b-0123", "<a%41b-0123> <a%2541b-0123>"),
+        ("a+b c-0123", "<a+b c-0123> <a+b+c-0123> <a%2Bb%20c-0123>"),
+    ] {
+        let want = text
+            .split(' ')
+            .filter(|p| p.starts_with('<'))
+            .map(|_| "<[REDACTED:V]>")
+            .collect::<Vec<_>>()
+            .join(" ");
+        let r = Redactor::new([("V", value)]);
+        assert_eq!(r.redact_str(text), want, "{value}");
+    }
+}
+
+/// A text that can be read in more ways than the search keeps goes whole, and says so: what the
+/// search left unread could hold the value. Its entry stays. A value has to look like escaped
+/// text for this; another value's search is not touched by it.
+#[test]
+fn a_text_with_too_many_readings_goes_whole() {
+    let r = Redactor::new([("V", format!("3{}", "4".repeat(40)).as_str())]);
+    let few = "%34".repeat(3);
+    assert_eq!(r.redact_str(&few), few);
+    let many = format!("before {} after", "%34".repeat(40));
+    assert_eq!(r.redact_str(&many), "[REDACTED:too-many-readings]");
+    assert_eq!(
+        r.redact_value(&json!({ "a": many, "b": "kept" })),
+        json!({ "a": "[REDACTED:too-many-readings]", "b": "kept" })
+    );
+    let plain = Redactor::new([("P", "correct-horse-battery")]);
+    assert_eq!(plain.redact_str(&many), many);
+}
+
 /// Task 9a-3: the token proxy redacts exactly the audit redactor's forms.
 #[test]
 fn secret_forms_are_the_forms_the_redactor_replaces_each_once() {
@@ -1567,7 +1664,7 @@ fn secret_forms_are_the_forms_the_redactor_replaces_each_once() {
         "pa+ss%2bword/with%3dspecial%26chars",
         "pa ss+word/with=special&chars",
     ] {
-        assert!(forms.iter().any(|f| f == expected), "{expected}");
+        assert_eq!(r.redact_str(expected), "[REDACTED:PW]", "{expected}");
     }
     // Base64 forms of both alphabets: "~~~" is "fn5+" in the standard one, "fn5-" URL-safe.
     let tildes = sally_core::audit::secret_forms("~~~~~~~~~~~~~~~~~~");
