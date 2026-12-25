@@ -4,7 +4,7 @@
 //! tokenizer arrays and precision flags it reads directly. A key that holds another type is
 //! refused: the engine would refuse it at load, or, where the read is optional, take its default
 //! in the key's place without a word. Keys not in the table pass; keys with their own refusal
-//! (`general.alignment`, `split.count`, the chat templates) are not in it.
+//! (`general.alignment`, `split.count`, the chat templates) are not in it. Red-team: RT-MDL-03.
 //!
 //! How the getters take types (loader lines 134-530): `get_key` the scalar of exactly its type
 //! (the pooling enums as a `uint32_t`); `get_arr` an array only, into a vector of 32-bit ints

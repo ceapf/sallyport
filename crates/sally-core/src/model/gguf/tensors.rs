@@ -115,7 +115,7 @@ pub(super) fn place(
     }
     // The file ends where the last tensor ends, or at that end rounded up to the alignment
     // (`expected` now holds it, counted from the data section); anything else is refused. The
-    // bounds loop proved data_end <= file_len.
+    // bounds loop proved data_end <= file_len. RT-MDL-03.
     let padded_end = data_start.checked_add(expected);
     if file_len != data_end && padded_end != Some(file_len) {
         return Err(GgufError::TrailingBytes(file_len.saturating_sub(data_end)));

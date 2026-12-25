@@ -23,8 +23,8 @@
 //!   read and judged as the daemon judges them at start (RT-SUP-06), and the state is
 //!   re-checked again after that read. A root outside its directory stops the call before
 //!   anything is written to the store.
-//! - The call itself is [`Podman::command`]: the allowlisted environment, the private state
-//!   directory as its working directory, no stdin; its stdout and stderr are the caller's.
+//! - The call itself is [`Podman::command`]: the allowlisted environment (RT-SUP-04), the private
+//!   state directory as its working directory, no stdin; its stdout and stderr are the caller's.
 //! - After the call, the state is re-checked once more: an entry podman left in `hooks/`,
 //!   `config/` or `home/` fails the call, whatever podman's own exit said. Nothing here
 //!   cleans it.

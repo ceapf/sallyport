@@ -1030,7 +1030,7 @@ read as, and the memory dispatch below, are held by their tests' `READ_AT` alone
 - On every engine bump: re-read `type_traits` and the block structs, update `TYPES` in
   `gguf/types.rs` and its second writing `UPSTREAM` in `gguf/types_tests.rs`, then move that
   test's `READ_AT`. `sally_core::model::ENGINE_COMMIT` moves only once every table it lists has
-  been re-read (this one and the memory dispatch's below), and in the same change as the pinned
+  been re-read (this one, the memory dispatch's and the key table's), and in the same change as the pinned
   source and the three snapshots in `images/engine/`: the image build and sally-core's tests both
   fail while any of the five names another commit. The build refuses before it starts until all
   five agree, so set the new commit in each first, the snapshots' first lines included; the build
@@ -1131,8 +1131,8 @@ Read at the same commit a49db739 (2026-12-06) for `sally_core::model::fit`.
   key-value head), both refused. gemma3n.cpp and gemma4.cpp only remove cache layers.
 - On every engine bump: re-read the row lengths, the cell padding, `create_memory`, the two
   predicates and the `src/models/` grep above, update `UNMODELLED` in `fit.rs` (#413) and the
-  module doc's line references, then move `READ_AT` in `fit_tests.rs`. With the GGUF read
-  path's bump step above also done, move `sally_core::model::ENGINE_COMMIT`. The dated readings
+  module doc's line references, then move `READ_AT` in `fit_tests.rs`. With the bump
+  steps of the GGUF read path and of the key table also done, move `sally_core::model::ENGINE_COMMIT`. The dated readings
   in this file keep the commit they were read at.
 
 ## llama.cpp's HTTP client and `--offline` (for the inference command)
