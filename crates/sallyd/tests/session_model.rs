@@ -32,6 +32,9 @@ const ROOMY: u64 = 1024 * 1024 * 1024;
 const TIGHT: u64 = 64 * 1024 * 1024;
 /// The shortest `runtime.timeout` a manifest can set.
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// One acknowledged risk, which a session's start records before its launch.
+const RISKY_SHELL: &str = "tools:\n  builtin: [shell]\n  shell: allow\n  \
+                           destructive_requires_approval: false\n  acknowledge_unapproved: [shell]\n";
 
 /// A model start on the stand-in engine in `mode`.
 fn model(x: &Lx, mode: &str) -> ModelStart {
@@ -122,34 +125,49 @@ fn rt_inf_04_an_engine_killed_at_its_memory_limit_ends_its_session_model_lost() 
 
 /// RT-INF-09, a session whose containers' memory limits together pass 75% of the host's memory:
 /// refused before anything of it is made, no container and no entry, though its workspace and its
-/// engine are each within the share. The smaller workspace and the engine alone are exactly at
-/// it: the harness's 1 GiB, always counted, is what passes it. Control: in-test, first, the same
-/// engine limit beside a workspace smaller by that 1 GiB is served, and its containers are listed.
+/// engine are each within the share, and though its manifest has a risk to record. The smaller
+/// workspace and the engine alone are exactly at
+/// it: the harness's 1 GiB, always counted, is what passes it. Control: in-test, first, on the
+/// same fixture and registry, the same engine limit beside a workspace smaller by that 1 GiB is
+/// served: its containers are listed, and its entries, the risk's among them, are recorded.
 #[test]
 fn rt_inf_09_a_model_past_the_hosts_share_is_refused_with_nothing_made() {
     rt().block_on(async {
-        let control = Lx::new();
-        let reg = registry(&control);
-        let half = ByteSize::from_bytes(HOST_MEMORY.bytes() / 2);
-        let begin = |x: &Lx, reg: &Arc<Registry>, workspace: &str| {
-            let mut m = model(x, "valid");
-            m.memory = half;
-            let v = x.f.validated(&format!("runtime:\n  memory: {workspace}\n"));
-            let reg = Arc::clone(reg);
-            async move { reg.start_with_model(Arc::new(v), m).await }
-        };
-        let s = begin(&control, &reg, "3GiB").await.unwrap();
-        assert!(control.listed(), "control: its containers are listed");
-        assert_answers(&control, &s).await;
-        stop(&reg, &s).await;
-
         let x = Lx::new();
         let reg = registry(&x);
+        let half = ByteSize::from_bytes(HOST_MEMORY.bytes() / 2);
+        let begin = |workspace: &str| {
+            let mut m = model(&x, "valid");
+            m.memory = half;
+            let manifest = format!("runtime:\n  memory: {workspace}\n{RISKY_SHELL}");
+            let v = x.f.validated(&manifest);
+            let reg = Arc::clone(&reg);
+            async move { reg.start_with_model(Arc::new(v), m).await }
+        };
+        let s = begin("3GiB").await.unwrap();
+        assert!(x.listed(), "control: its containers are listed");
+        assert_answers(&x, &s).await;
+        let entries = x.events.list();
+        for made in [
+            "manifest.acknowledged_risk",
+            "sandbox.launch",
+            "session.start",
+        ] {
+            assert!(
+                entries.iter().any(|e| e == made),
+                "control: {made}: {entries:?}"
+            );
+        }
+        stop(&reg, &s).await;
+        assert!(!x.listed(), "control: nothing is left of it");
+        let before = x.events.list();
+        assert_eq!(before.last().unwrap(), "session.closed", "control");
+
         for workspace in ["12GiB", "4GiB"] {
-            let e = begin(&x, &reg, workspace).await.unwrap_err();
+            let e = begin(workspace).await.unwrap_err();
             assert!(matches!(e, StartError::HostMemory(_)), "{workspace}: {e}");
             assert!(!x.listed(), "{workspace}: a container was made");
-            assert!(x.events.list().is_empty(), "{:?}", x.events.list());
+            assert_eq!(x.events.list(), before, "{workspace}: an entry was written");
             assert!(reg.list().is_empty());
         }
     });
