@@ -223,8 +223,8 @@ fn the_built_in_manifest_grants_nothing() {
     assert!(m.tools.builtin.is_empty() && m.tools.mcp.is_empty());
     assert_eq!(
         recap(&v.manifest, 0),
-        "Recap: 0 lines above; writable mounts 0, allowed host rules 0, credential grants 0, \
-         tools that run unasked 0."
+        "Recap: 0 lines above; writable mounts 0 of 0, allowed host rules 0, credential grants 0, \
+         MCP servers started at launch 0, tools that run unasked 0."
     );
     let shown = summary(&v.manifest);
     for limit in ["512", "64"] {

@@ -142,8 +142,8 @@ fn the_block_is_the_summary_then_the_warnings_then_the_acknowledged_risks() {
     assert_eq!(
         lines.last().unwrap(),
         &format!(
-            "Recap: {} lines above; writable mounts 0, allowed host rules 0, credential grants \
-             0, tools that run unasked 1.",
+            "Recap: {} lines above; writable mounts 0 of 0, allowed host rules 0, credential \
+             grants 0, MCP servers started at launch 0, tools that run unasked 1.",
             lines.len() - 1
         )
     );

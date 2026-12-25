@@ -1,6 +1,7 @@
 //! The recap line a launch shows last, just above its question (RT-MAN-05): how many lines are
-//! above it and four counts, digits the only text that varies. Each count has a counted and a
-//! not-counted case for every rule it follows.
+//! above it and what the manifest grants, in numbers; all that varies is its digits and the fixed
+//! words for hosts that are wide open. Each count has a counted and a not-counted case for every
+//! rule it follows.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -18,21 +19,27 @@ fn recap_of(f: &Fixture, body: &str, above: usize) -> String {
     recap(&v, above)
 }
 
-/// The four counts of `body`'s recap: writable mounts, allowed host rules, credential grants,
-/// tools that run unasked.
+/// Every number of `body`'s recap after the lines above it, in order: writable mounts, mounts,
+/// allowed host rules, credential grants, MCP servers started at launch, tools that run unasked.
 #[track_caller]
-fn counts(f: &Fixture, body: &str) -> [usize; 4] {
+fn numbers(f: &Fixture, body: &str) -> [usize; 6] {
     let line = recap_of(f, body, 0);
     let rest = line
         .strip_prefix("Recap: 0 lines above; writable mounts ")
-        .and_then(|r| r.strip_suffix('.'))
         .unwrap_or_else(|| panic!("{line}"));
-    let mut out = [0; 4];
-    for (i, part) in rest.split(", ").enumerate() {
-        let n = part.rsplit(' ').next().unwrap();
-        *out.get_mut(i).unwrap() = n.parse().unwrap();
-    }
-    out
+    let found: Vec<usize> = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|n| !n.is_empty())
+        .map(|n| n.parse().unwrap())
+        .collect();
+    found.try_into().unwrap_or_else(|_| panic!("{line}"))
+}
+
+/// Four of them: writable mounts, allowed host rules, credential grants, tools that run unasked.
+#[track_caller]
+fn counts(f: &Fixture, body: &str) -> [usize; 4] {
+    let [writable, _, hosts, grants, _, unasked] = numbers(f, body);
+    [writable, hosts, grants, unasked]
 }
 
 fn mount(host: &str, guest: &str, mode: &str) -> String {
@@ -68,8 +75,8 @@ fn the_recap_has_one_fixed_form() {
     let f = Fixture::new();
     assert_eq!(
         recap_of(&f, "", 17),
-        "Recap: 17 lines above; writable mounts 0, allowed host rules 0, credential grants 0, \
-         tools that run unasked 0."
+        "Recap: 17 lines above; writable mounts 0 of 0, allowed host rules 0, credential grants 0, \
+         MCP servers started at launch 0, tools that run unasked 0."
     );
 }
 
@@ -95,7 +102,8 @@ fn writable_mounts_count_rw_staged_and_brokered_with_a_write_tool() {
         mount("~/code/other", "/workspace/o", "staged"),
         mount("~/Documents/research", "/workspace/r", "ro"),
     ]);
-    assert_eq!(counts(&f, &all)[0], 2);
+    // Every mount is counted, the one that cannot change too.
+    assert_eq!(numbers(&f, &all)[..2], [2, 3]);
 }
 
 #[test]
@@ -103,13 +111,13 @@ fn allowed_host_rules_count_each_rule_of_a_reachable_network() {
     let f = Fixture::new();
     assert_eq!(counts(&f, "")[1], 0);
     assert_eq!(counts(&f, "network:\n  mode: proxy\n")[1], 0);
-    assert_eq!(
-        counts(
-            &f,
-            "network:\n  mode: proxy\n  allow:\n    - host: \"*\"\n  \
-             acknowledge_unrestricted_egress: true\n"
-        )[1],
-        1
+    // Listed, but with no network: nothing is allowed, whatever the pattern.
+    let unreachable = "network:\n  mode: none\n  allow:\n    - host: \"*\"\n  \
+                       acknowledge_unrestricted_egress: true\n";
+    assert!(
+        recap_of(&f, unreachable, 0).contains(", allowed host rules 0, "),
+        "{}",
+        recap_of(&f, unreachable, 0)
     );
     assert_eq!(
         counts(
@@ -147,6 +155,10 @@ fn credential_grants_count_each_grant_even_of_one_secret() {
 fn shell_runs_unasked_only_under_allow() {
     let f = Fixture::new();
     assert_eq!(counts(&f, &tools("shell"))[3], 0);
+    assert_eq!(
+        counts(&f, &format!("{}  shell: approve\n", tools("shell")))[3],
+        0
+    );
     assert_eq!(
         counts(&f, &format!("{}  shell: allow\n", tools("shell")))[3],
         1
@@ -240,8 +252,9 @@ fn an_mcp_server_runs_unasked_under_approve_never() {
              {{name: b, command: [b], approve: never}}\n"
         )
     };
-    assert_eq!(counts(&f, &servers("always"))[3], 1);
-    assert_eq!(counts(&f, &servers("never"))[3], 2);
+    // Both start at launch, whatever their calls need.
+    assert_eq!(numbers(&f, &servers("always"))[4..], [2, 1]);
+    assert_eq!(numbers(&f, &servers("never"))[4..], [2, 2]);
 }
 
 #[test]
@@ -263,5 +276,5 @@ tools:
     - {name: a, command: [a], approve: never}
 ";
     // Six built-in tools and the server; one writable mount, one host rule, no grant.
-    assert_eq!(counts(&f, body), [1, 1, 0, 7]);
+    assert_eq!(numbers(&f, body), [1, 1, 1, 0, 1, 7]);
 }

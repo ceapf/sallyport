@@ -172,18 +172,22 @@ it only reports). In order:
   included), of a direction control (the bidirectional embedding, override and isolate
   controls U+202A to U+202E and U+2066 to U+2069) or of a byte that is not UTF-8, or an escape
   no escaper writes, refuses the launch (exit 1), naming the line and why. Warnings and acknowledged risks decide only which
-  lines follow the summary. The last line, just above the question, is the recap, digits the
-  only text that varies:
-  `Recap: N lines above; writable mounts A, allowed host rules B, credential grants C, tools that
-  run unasked D.` `N` counts the lines written above it (not terminal rows). `A` counts each `rw`
-  and `staged` mount and each `brokered` one when `fs_write` or `fs_delete` is granted; `B` each
-  validated `network.allow` rule; `C` each `secrets` entry; `D` each granted tool the broker runs
-  some call of with no question (`shell` under `allow`; `fetch`; `fs_read` and `fs_list` with a
+  lines follow the summary. The last line, just above the question, is the recap, whose
+  digits vary and nothing else but the hosts, as said below:
+  `Recap: N lines above; writable mounts A of B, allowed host rules C, credential grants D, MCP
+  servers started at launch E, tools that run unasked F.` `N` counts the lines written above it
+  (not terminal rows). `B` counts every mount; `A` each `rw` and `staged` one and each `brokered`
+  one when `fs_write` or `fs_delete` is granted; `C` each validated `network.allow` rule; `D` each
+  `secrets` entry; `E` each `tools.mcp` entry, whatever its `approve` says, since its command
+  starts at launch (from M4 on) with no question but the launch's own; `F` each granted tool the
+  broker runs some call of with no question (`shell` under `allow`; `fetch`; `fs_read` and `fs_list` with a
   mount; `fs_write` and `fs_delete` with an `rw` or `staged` mount, or a `brokered` one whose
-  list for that operation lacks `**`) and each MCP server with `approve: never`. A server's
-  command is not counted: it starts at launch, which the question asks about, and its own line
-  shows it (#381). No manifest text can start a line, so the recap is genuine by its place.
-  `sally manifest summary` prints none.
+  list for that operation lacks `**`) and each MCP server with `approve: never`. When a rule
+  allows every public hostname (`host: "*"`) the recap says `allowed hosts: any public hostname`
+  in place of `allowed host rules C`; otherwise, when a rule's wildcard needs the same
+  acknowledgement (HostRule, below), it says
+  `allowed host rules C (some cover hosts anyone can register)`. No manifest text can start a
+  line, so the recap is genuine by its place. `sally manifest summary` prints none.
 - **Consent.** Every launch from a manifest needs it, whatever its warnings. A given
   `--accept-manifest <sha256>` is the consent, on a terminal too, in place of a typed `yes`: it
   must be the SHA-256 of the exact text read. A malformed value fails (exit 2) before anything

@@ -25,7 +25,7 @@ use super::types::{
     Approvals, AuditLevel, BuiltinTool, FetchWrites, Manifest, McpApproval, McpServer, MountMode,
     Network, NetworkMode, Runtime, ShellPolicy,
 };
-use super::validate::{ResolvedMount, ValidatedManifest, data_can_leave};
+use super::validate::{EgressRule, ResolvedMount, ValidatedManifest, data_can_leave};
 use crate::text;
 
 /// Files a host may execute that an `rw` mount cannot protect: `.git` folders found at launch are
@@ -88,37 +88,57 @@ pub fn summary(v: &ValidatedManifest) -> String {
 /// The recap a launch shows as the last line of its block, just above its question
 /// (RT-MAN-05), so a reader whose earlier lines scrolled away still sees how much there was:
 /// `lines_above` (every line of the block written above it, counted as written lines, not
-/// terminal rows) and four counts. It holds no manifest text, and its nouns never change form,
-/// so only its digits vary. A genuine recap is the last line before the question; no manifest
-/// text can start a line of the block.
+/// terminal rows) and what the manifest grants, in numbers. It holds no manifest text, and its
+/// nouns never change form, so only its digits vary, and the hosts, in two more fixed forms, when
+/// a rule is wide open. A genuine recap is the last line before the question; no manifest text can
+/// start a line of the block.
 ///
-/// - writable mounts: each `rw` and `staged` mount, and each `brokered` mount when `fs_write` or
-///   `fs_delete` is granted (approval asked or not), as the mount lines say;
-/// - allowed host rules: each validated egress rule (none under `network.mode: none`);
+/// - writable mounts, of all mounts: each `rw` and `staged` mount, and each `brokered` mount when
+///   `fs_write` or `fs_delete` is granted (approval asked or not), as the mount lines say;
+/// - allowed host rules: each validated egress rule (none under `network.mode: none`); with a `*`
+///   rule among them, "any public hostname" in place of a number, which would read as one host;
+///   with none, but a pattern that needs the same acknowledgement as `*`
+///   ([`HostPattern::is_effectively_unrestricted`]), the number and "(some cover hosts anyone can
+///   register)";
 /// - credential grants: each `secrets` entry (one secret toward two hosts is two);
+/// - MCP servers started at launch: each `tools.mcp` entry, whatever its calls need, since its
+///   command starts (from M4 on) with no question but the one below;
 /// - tools that run unasked: each granted tool the broker runs at least one kind of call of with
 ///   no question, as sallyd's approval policy decides it: `shell` under `shell: allow`; `fetch`
 ///   (GET and HEAD never ask); `fs_read` and `fs_list` when a mount exists; `fs_write` and
 ///   `fs_delete` when a mount is `rw` or `staged`, or `brokered` with that operation's list
 ///   holding no `**` (a list that asks for every path by another spelling, such as `**/**`, is
-///   counted as unasked: an over-count); and each MCP server with `approve: never`. A server's
-///   command is not counted: it starts at launch, which the question below asks about, and its
-///   own line shows it.
+///   counted as unasked: an over-count); and each MCP server with `approve: never`.
 ///
-/// sallyd's approval policy tests (`approvals/policy.rs`) hold this count against the policy
+/// sallyd's approval policy tests (`approvals/policy.rs`) hold the last count against the policy
 /// itself. The launch asserts the recap is the last line (RT-MAN-03 tests in sally-cli's
 /// `tests/consent.rs`: before the create on stderr, and just above the question on a terminal).
 #[must_use]
 pub fn recap(v: &ValidatedManifest, lines_above: usize) -> String {
     let m = v.manifest();
     format!(
-        "Recap: {lines_above} lines above; writable mounts {}, allowed host rules {}, credential \
-         grants {}, tools that run unasked {}.",
+        "Recap: {lines_above} lines above; writable mounts {} of {}, {}, credential grants {}, \
+         MCP servers started at launch {}, tools that run unasked {}.",
         writable_mounts(m, v.mounts()),
-        v.egress().len(),
+        v.mounts().len(),
+        allowed_hosts(v.egress()),
         m.secrets.len(),
+        m.tools.mcp.len(),
         unasked_tools(m, v.mounts())
     )
+}
+
+/// The recap's allowed hosts: how many rules, and whether some cover hosts anyone can register;
+/// or that one of them allows every public hostname.
+fn allowed_hosts(egress: &[EgressRule]) -> String {
+    let rules = egress.len();
+    if egress.iter().any(|r| r.host == HostPattern::Any) {
+        "allowed hosts: any public hostname".to_owned()
+    } else if egress.iter().any(|r| r.host.is_effectively_unrestricted()) {
+        format!("allowed host rules {rules} (some cover hosts anyone can register)")
+    } else {
+        format!("allowed host rules {rules}")
+    }
 }
 
 /// The recap's writable mounts: those whose line says their content can change.
@@ -147,7 +167,6 @@ fn unasked_change(mounts: &[ResolvedMount], globs: fn(&ResolvedMount) -> &[Strin
 }
 
 /// The recap's tools that run unasked (see [`recap`]).
-// TODO(#381): MCP servers started at launch under `approve: always` have no count.
 fn unasked_tools(m: &Manifest, mounts: &[ResolvedMount]) -> usize {
     let mounted = !mounts.is_empty();
     let builtin = m.tools.builtin.iter().filter(|t| match t {
