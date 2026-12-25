@@ -392,7 +392,8 @@ fn a_shutdown_ends_a_start_whose_engine_is_waited_for() {
         let stopping = Instant::now();
         serving.abort();
         assert!(serving.await.unwrap_err().is_cancelled());
-        assert_eq!(c.reg.shutdown().await, Vec::<String>::new());
+        let left = tokio::time::timeout(ENDS, c.reg.shutdown()).await;
+        assert_eq!(left.expect("still stopping"), Vec::<String>::new());
         assert_ended(&c, stopping, "shutdown");
         c.x.assert_no_crash();
     });
@@ -420,7 +421,8 @@ fn a_start_that_ends_at_the_workspaces_launch_loads_no_engine() {
                 });
                 tokio::time::sleep(SEEN).await;
                 drop(held);
-                assert_eq!(stopping.await.unwrap(), Vec::<String>::new());
+                let left = tokio::time::timeout(ENDS, stopping).await;
+                assert_eq!(left.expect("still stopping").unwrap(), Vec::<String>::new());
             } else {
                 let left = tokio::spawn(leaves(w));
                 tokio::time::sleep(SEEN).await;

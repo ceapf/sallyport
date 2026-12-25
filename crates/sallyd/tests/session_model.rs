@@ -10,6 +10,7 @@
 //! `tests/control/library_model.rs`. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -430,6 +431,84 @@ fn rt_inf_08_an_engine_that_is_never_ready_fails_the_start() {
         let next = start(&x, &reg, model(&x, "valid")).await.unwrap();
         assert_answers(&x, &next).await;
         stop(&reg, &next).await;
+    });
+}
+
+/// A podman whose `create` of a container whose name begins with `prefix` fails after the real
+/// one made it. Otherwise the real one.
+fn failing_podman(at: &Path, real: &Path, prefix: &str) -> PathBuf {
+    wrap_podman(at, real, |_, real| {
+        format!(
+            "#!/bin/sh\nv=; skip=\nfor a; do\n\
+             if [ -n \"$skip\" ]; then skip=; continue; fi\n\
+             case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
+             done\n\
+             case \"$v $*\" in create*\" {prefix}\"*)\n\
+             '{real}' \"$@\" || exit $?\n\
+             exit 125 ;;\n\
+             esac\n\
+             exec '{real}' \"$@\"\n"
+        )
+    })
+}
+
+/// A start with a model whose workspace, whose instance and whose wait for the engine fail in
+/// turn: the log of each is one sequence, whole, with no entry of a chat, and `session.closed` is
+/// the last of a session that began. Nothing of the session is left.
+#[test]
+fn a_start_that_fails_at_each_step_has_one_sequence_of_entries() {
+    // Refused by the launcher: no session began, so none is closed.
+    const WORKSPACE: &[&str] = &["sandbox.launch", "sandbox.refuse"];
+    const INSTANCE: &[&str] = &[
+        "sandbox.launch",
+        "session.start",
+        "infer.load",
+        "sandbox.launch",
+        "sandbox.refuse",
+        "session.stop",
+        "sandbox.stop",
+        "session.closed",
+    ];
+    const READY: &[&str] = &[
+        "sandbox.launch",
+        "session.start",
+        "infer.load",
+        "sandbox.launch",
+        "infer.unload",
+        "session.stop",
+        "sandbox.stop",
+        "sandbox.stop",
+        "session.closed",
+    ];
+    rt().block_on(async {
+        for (step, prefix, whole) in [
+            ("workspace", "sp-ws-", WORKSPACE),
+            ("instance", "sp-infer-", INSTANCE),
+            ("readiness", "sp-none-", READY),
+        ] {
+            let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("session-model-{step}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let _cleanup = RemoveOnDrop(dir.clone());
+            let x = Lx::with_podman(|real| failing_podman(&dir, real, prefix));
+            let reg = registry(&x);
+            let mut m = model(&x, "never");
+            m.limits.ready = Duration::from_secs(2);
+            let e = start(&x, &reg, m).await.unwrap_err();
+            let named = match step {
+                "readiness" => matches!(e, StartError::Engine { .. }),
+                _ => matches!(e, StartError::Launch(_)),
+            };
+            assert!(named, "{step}: {e}");
+            assert!(reg.list().is_empty() && !x.listed(), "{step}");
+            assert_eq!(x.events.list(), whole, "{step}");
+            for event in ["session.stop", "session.closed"] {
+                if let Some(args) = x.events.args(event) {
+                    assert_eq!(args["reason"], "start-failed", "{step}: {event}");
+                }
+            }
+            x.assert_no_crash();
+        }
     });
 }
 
