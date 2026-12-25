@@ -5,7 +5,7 @@ use std::os::unix::fs::MetadataExt;
 
 use super::*;
 use crate::library::SourceName;
-use crate::library::testkit::{TmpRoot, allow, chmod, gguf, sha};
+use crate::library::testkit::{TmpRoot, allow, chmod, gguf, sha, sized};
 use crate::model::gguf::build::Gguf;
 
 /// A library under `root` with one imported model of `bytes`.
@@ -254,7 +254,7 @@ fn a_blob_a_tightened_rule_no_longer_accepts_is_refused() {
 #[test]
 fn the_hand_off_refuses_templates_other_than_the_ones_shown() {
     let root = TmpRoot::new("handoff-templates");
-    let bytes = Gguf::valid()
+    let bytes = sized(Gguf::valid())
         .kv_str("tokenizer.chat_template", b"{{ messages }}")
         .bytes();
     let (mut lib, entry) = with(&root, &bytes);
@@ -268,6 +268,26 @@ fn the_hand_off_refuses_templates_other_than_the_ones_shown() {
         "{e:?}"
     );
     assert_eq!(e.code(), "templates_mismatch");
+}
+
+/// The hand-off answers what an engine needs, from its own parse of the blob. A model whose
+/// header does not say it is imported, and refused here `model-unfit`, with its loan given back.
+#[test]
+fn a_hand_off_says_what_an_engine_needs_or_is_refused() {
+    let root = TmpRoot::new("handoff-needs");
+    let bytes = gguf("a");
+    let (mut lib, entry) = with(&root, &bytes);
+    let h = lib.hand_off(entry.digest(), None).unwrap();
+    let header = gguf::parse(&bytes[..], entry.size()).unwrap();
+    assert_eq!(h.needs(), &EngineNeeds::of(&header).unwrap());
+    assert_eq!(h.needs().size(8_192, u64::MAX).unwrap().context, 4_096);
+
+    let source = root.source("unsized.gguf", &Gguf::valid().bytes());
+    let unsized_model = lib.import_file(&source, None, allow).unwrap();
+    let e = lib.hand_off(unsized_model.digest(), None).unwrap_err();
+    assert!(matches!(&e, LibraryError::Unfit(_)), "{e:?}");
+    assert_eq!(e.code(), "model-unfit");
+    assert!(lib.remove(unsized_model.digest(), allow).is_ok());
 }
 
 /// A digest with no row is not found.

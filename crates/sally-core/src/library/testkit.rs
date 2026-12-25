@@ -84,9 +84,21 @@ fn remove_tree(path: &Path) {
     }
 }
 
-/// A small valid GGUF file; `tag` changes its bytes (and so its digest).
+/// A small valid GGUF file that says what an engine needs; `tag` changes its bytes (and so its
+/// digest).
 pub(crate) fn gguf(tag: &str) -> Vec<u8> {
-    Gguf::valid().kv_str("general.name", tag.as_bytes()).bytes()
+    sized(Gguf::valid())
+        .kv_str("general.name", tag.as_bytes())
+        .bytes()
+}
+
+/// `file` with the numbers an engine is sized by: 2 layers, 8 wide, 2 heads, trained with a
+/// context of 4 096.
+pub(crate) fn sized(file: Gguf) -> Gguf {
+    file.kv_u32("llama.block_count", 2)
+        .kv_u32("llama.embedding_length", 8)
+        .kv_u32("llama.attention.head_count", 2)
+        .kv_u32("llama.context_length", 4_096)
 }
 
 /// A gate that lets every change through, for tests about something else.

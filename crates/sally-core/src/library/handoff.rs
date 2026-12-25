@@ -25,6 +25,7 @@ use rustix::io::Errno;
 
 use super::{Entry, Library, LibraryError, RESOLVE, blob, templates};
 use crate::model::detect::Format;
+use crate::model::fit::EngineNeeds;
 use crate::model::gguf;
 use crate::model::hash::Digest;
 
@@ -34,6 +35,7 @@ use crate::model::hash::Digest;
 pub struct HandOff {
     entry: Entry,
     templates: Digest,
+    needs: EngineNeeds,
     /// The descriptor every check ran on, never read again: kept open for the pin.
     _file: File,
     dev: u64,
@@ -55,6 +57,12 @@ impl HandOff {
     #[must_use]
     pub const fn templates_digest(&self) -> &Digest {
         &self.templates
+    }
+
+    /// What an engine needs for the model, from this hand-off's own parse.
+    #[must_use]
+    pub const fn needs(&self) -> &EngineNeeds {
+        &self.needs
     }
 
     /// The blob's path, for a read-only bind. The bind resolves this name again, so whoever binds
@@ -92,7 +100,8 @@ impl PendingHandOff {
     /// [`LibraryError::BlobLinked`] for a blob with other than one name;
     /// [`LibraryError::BlobHashMismatch`] for bytes that are not the name's;
     /// [`LibraryError::Gguf`] for a header the parser refuses today;
-    /// [`LibraryError::TemplatesMismatch`]; or an I/O error. The loan ends with the refusal.
+    /// [`LibraryError::TemplatesMismatch`]; [`LibraryError::Unfit`] for a header that does not say
+    /// what an engine needs; or an I/O error. The loan ends with the refusal.
     pub fn check(self, templates: Option<&Digest>) -> Result<HandOff, LibraryError> {
         self.check_until(templates, &AtomicBool::new(false))
     }
@@ -103,7 +112,6 @@ impl PendingHandOff {
     /// # Errors
     /// As [`check`](Self::check), and [`LibraryError::Stopped`] once `stop` is set. The loan ends
     /// with it too.
-    // TODO(#53): no control method starts a session with a model, so nothing sets a stop yet.
     pub fn check_until(
         mut self,
         templates: Option<&Digest>,
@@ -113,6 +121,7 @@ impl PendingHandOff {
         Ok(HandOff {
             entry: self.entry,
             templates: checked.templates,
+            needs: checked.needs,
             _file: self.file,
             dev: checked.dev,
             ino: checked.ino,
@@ -126,6 +135,7 @@ impl PendingHandOff {
 #[derive(Debug)]
 pub(super) struct Checked {
     pub(super) templates: Digest,
+    pub(super) needs: EngineNeeds,
     pub(super) dev: u64,
     pub(super) ino: u64,
 }
@@ -210,6 +220,7 @@ pub(super) fn check(
         return Err(LibraryError::TemplatesMismatch(digest.clone()));
     }
     Ok(Checked {
+        needs: EngineNeeds::of(&header)?,
         templates: got,
         dev: st.st_dev,
         ino: st.st_ino,

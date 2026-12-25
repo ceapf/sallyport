@@ -329,6 +329,69 @@ fn the_bound_is_inclusive() {
     );
 }
 
+/// What an engine needs, read from [`llama`] with a training context of `context`.
+fn needs(context: u32) -> EngineNeeds {
+    let file = llama().kv_u32("llama.context_length", context);
+    EngineNeeds::of(&file.parse().unwrap()).unwrap()
+}
+
+/// The context is the wanted one, lowered to the model's own when that is smaller, and the
+/// memory is the estimate at that same context.
+#[test]
+fn an_engine_is_sized_at_the_wanted_context_or_the_models_smaller_one() {
+    let n = needs(4_096);
+    for (wanted, context) in [
+        (1, 1),
+        (2_048, 2_048),
+        (4_096, 4_096),
+        (4_097, 4_096),
+        (u32::MAX, 4_096),
+    ] {
+        let size = n.size(wanted, BOUND).unwrap();
+        assert_eq!(size.context, context, "{wanted}");
+        assert_eq!(
+            Ok(size.memory),
+            engine_memory(&n.shape, context, BOUND),
+            "{wanted}"
+        );
+    }
+    assert_eq!(n.size(0, BOUND), Err(ModelUnfit::Zero("context")));
+}
+
+/// An engine over the bound is refused: its context is never lowered to make it fit.
+#[test]
+fn an_engine_over_the_bound_is_refused_and_not_made_smaller() {
+    let n = needs(4_096);
+    let estimate = n.size(4_096, u64::MAX).unwrap().memory;
+    assert_eq!(n.size(4_096, estimate).unwrap().context, 4_096);
+    let bound = estimate - 1;
+    assert_eq!(
+        n.size(4_096, bound),
+        Err(ModelUnfit::AboveBound { estimate, bound })
+    );
+    assert!(n.size(256, bound).is_ok(), "control: a smaller one fits");
+}
+
+/// A model that does not say what context it was trained with, or says 0, fits no engine; nor
+/// does one whose shape cannot be read.
+#[test]
+fn a_model_without_a_training_context_or_a_shape_is_unfit() {
+    let of = |file: Gguf| EngineNeeds::of(&file.parse().unwrap());
+    let missing = |key: &str| ModelUnfit::Key {
+        key: key.to_owned(),
+        problem: KeyProblem::Missing,
+    };
+    assert_eq!(of(llama()), Err(missing("llama.context_length")));
+    assert_eq!(
+        of(llama().kv_u32("llama.context_length", 0)),
+        Err(ModelUnfit::Zero("context_length"))
+    );
+    assert_eq!(
+        of(Gguf::valid().kv_u32("llama.context_length", 4_096)),
+        Err(missing("llama.attention.head_count"))
+    );
+}
+
 #[test]
 fn the_refusal_is_model_unfit() {
     assert_eq!(ModelUnfit::CODE, "model-unfit");
@@ -590,6 +653,8 @@ fn near_misses_of_a_refused_name_are_read() {
         (&b"qwen35 "[..], KeyProblem::Type("printable name")),
         (b"\x1b]0;x\x07", KeyProblem::Type("printable name")),
         (b"mamba\nx", KeyProblem::Type("printable name")),
+        // One byte longer than any name a refusal may quote.
+        (&[b'a'; 65], KeyProblem::Type("printable name")),
     ] {
         let file = Gguf::empty()
             .kv_str("general.architecture", name)
@@ -611,6 +676,7 @@ fn near_misses_of_a_refused_name_are_read() {
         "Nanbeige",
         "granite-switch",
         "granite_switch",
+        &"a".repeat(64),
     ] {
         let file = of_arch(arch);
         assert_eq!(
