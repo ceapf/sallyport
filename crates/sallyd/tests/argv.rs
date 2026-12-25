@@ -1027,8 +1027,8 @@ fn allowed(f: &Fx, role: Role, project: Grant) -> Allowed {
     }
 }
 
-/// `--timeout` of a manifest with the default `runtime.timeout`: 2 h + 300 s.
-const BACKSTOP: u64 = 7500;
+/// `--timeout` of a manifest with the default `runtime.timeout`: 2 h + 689 s.
+const BACKSTOP: u64 = 7889;
 
 fn with(a: &[String], extra: &[&str]) -> Vec<String> {
     // Insert just after `create`, where podman reads options.
@@ -2259,22 +2259,22 @@ fn checker_requires_every_hardening_option_exactly_once() {
 }
 
 /// RT-AG-16 (#92): every role's container carries exactly one `--timeout`, its session's
-/// `runtime.timeout` + 300 s in canonical digits, as two tokens; and an `Allowed` without a
+/// `runtime.timeout` + 689 s in canonical digits, as two tokens; and an `Allowed` without a
 /// bound past the grace is refused.
 #[test]
 fn checker_holds_the_backstop_to_the_manifest_timeout() {
     let f = Fx::new();
     let (a, allowed) = base(&f);
     check_argv(&a, &allowed).unwrap();
-    assert!(a.windows(2).any(|w| w == ["--timeout", "7500"]), "{a:?}");
-    for v in ["7499", "7501", "07500", "+7500", "7500s", "0", ""] {
+    assert!(a.windows(2).any(|w| w == ["--timeout", "7889"]), "{a:?}");
+    for v in ["7888", "7890", "07889", "+7889", "7889s", "0", ""] {
         let bad = replacing(&a, "--timeout", &["--timeout", v]);
         assert_forbidden(&bad, &allowed, &format!("value {v:?}"));
     }
     assert_forbidden(&replacing(&a, "--timeout", &[]), &allowed, "missing");
-    let eq = replacing(&a, "--timeout", &["--timeout=7500"]);
+    let eq = replacing(&a, "--timeout", &["--timeout=7889"]);
     assert_forbidden(&eq, &allowed, "= form");
-    assert_forbidden(&with(&a, &["--timeout", "7500"]), &allowed, "twice");
+    assert_forbidden(&with(&a, &["--timeout", "7889"]), &allowed, "twice");
 
     // Another runtime.timeout gives another exact value.
     let v = f.load(&format!(
@@ -2283,14 +2283,14 @@ fn checker_holds_the_backstop_to_the_manifest_timeout() {
     ));
     let short = workspace_argv(&f.common, &f.paths, &v, &f.scan(&v), Some(&ws_image())).unwrap();
     assert!(
-        short.windows(2).any(|w| w == ["--timeout", "360"]),
+        short.windows(2).any(|w| w == ["--timeout", "749"]),
         "{short:?}"
     );
     let at = |t: u64| Allowed {
         timeout: Some(t),
         ..allowed.clone()
     };
-    check_argv(&short, &at(360)).unwrap();
+    check_argv(&short, &at(749)).unwrap();
     assert_forbidden(&short, &allowed, "the default manifest's value");
 
     // The policy itself: a workspace without a bound, or one podman reads as none or as no
@@ -2301,12 +2301,12 @@ fn checker_holds_the_backstop_to_the_manifest_timeout() {
     };
     assert_forbidden(&a, &none, "workspace with no timeout");
     assert_forbidden(&replacing(&a, "--timeout", &[]), &none, "neither");
-    for t in [0, 1, 300] {
+    for t in [0, 1, 689] {
         let argv = replacing(&a, "--timeout", &["--timeout", &t.to_string()]);
         assert_forbidden(&argv, &at(t), &format!("Some({t})"));
     }
-    let argv = replacing(&a, "--timeout", &["--timeout", "301"]);
-    check_argv(&argv, &at(301)).unwrap();
+    let argv = replacing(&a, "--timeout", &["--timeout", "690"]);
+    check_argv(&argv, &at(690)).unwrap();
 
     // Harness: the same rule.
     let h = harness_argv(&f.common, &f.paths, &f.load(""), &image("harness", D0)).unwrap();
@@ -2322,7 +2322,7 @@ fn checker_holds_the_backstop_to_the_manifest_timeout() {
     };
     check_argv(&h, &ha).unwrap();
     assert_forbidden(&replacing(&h, "--timeout", &[]), &ha, "harness missing");
-    let wrong = replacing(&h, "--timeout", &["--timeout", "7501"]);
+    let wrong = replacing(&h, "--timeout", &["--timeout", "7890"]);
     assert_forbidden(&wrong, &ha, "harness wrong value");
     let ha_none = Allowed {
         timeout: None,
@@ -2334,7 +2334,7 @@ fn checker_holds_the_backstop_to_the_manifest_timeout() {
     let (inf, ia) = inference_and_policy(&f, &allowed);
     check_argv(&inf, &ia).unwrap();
     assert!(
-        inf.windows(2).any(|w| w == ["--timeout", "7500"]),
+        inf.windows(2).any(|w| w == ["--timeout", "7889"]),
         "{inf:?}"
     );
     assert_forbidden_by(
@@ -2343,10 +2343,10 @@ fn checker_holds_the_backstop_to_the_manifest_timeout() {
         "inference missing",
         "--timeout must appear exactly once",
     );
-    for v in ["7499", "7501", "0"] {
+    for v in ["7888", "7890", "0"] {
         let wrong = replacing(&inf, "--timeout", &["--timeout", v]);
         let what = format!("inference value {v}");
-        assert_forbidden_by(&wrong, &ia, &what, "--timeout must be 7500");
+        assert_forbidden_by(&wrong, &ia, &what, "--timeout must be 7889");
     }
     let ia_none = Allowed {
         timeout: None,
@@ -2364,7 +2364,7 @@ fn checker_holds_the_backstop_to_the_manifest_timeout() {
     };
     let short = inference_argv(&f.common, &short).unwrap();
     assert!(
-        short.windows(2).any(|w| w == ["--timeout", "360"]),
+        short.windows(2).any(|w| w == ["--timeout", "749"]),
         "{short:?}"
     );
 }

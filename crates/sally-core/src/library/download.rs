@@ -383,7 +383,7 @@ pub(super) fn promote(
 /// The SHA-256 of the file's first `size` bytes, read from byte 0. The caller has checked the
 /// length; a file that shrank meanwhile is incomplete.
 fn hash_from_start(file: &mut File, size: u64) -> Result<Digest, LibraryError> {
-    let (digest, have) = super::blob::hash_prefix(file, size, "read the download")?;
+    let (digest, have) = super::blob::hash_prefix(file, size, "read the download", || false)?;
     if have != size {
         return Err(LibraryError::DownloadIncomplete { have, size });
     }

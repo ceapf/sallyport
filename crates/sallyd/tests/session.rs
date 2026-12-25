@@ -13,7 +13,9 @@ use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::AuditLevel;
 use sallyd::approvals::hub::{Hub, Note};
 use sallyd::sandbox::{AuditSink, LaunchError};
-use sallyd::session::{AGENT_SOCK, Registry, SessionState, StartError, StopOutcome, StopReason};
+use sallyd::session::{
+    AGENT_SOCK, ChatSource, ClientLeft, Registry, SessionState, StartError, StopOutcome, StopReason,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -493,7 +495,10 @@ fn a_bind_failure_ends_the_session_start_failed() {
         }));
         let v = Arc::new(r.x.f.validated(""));
         let e = r.reg.start(v).await.unwrap_err();
-        assert!(matches!(e, StartError::Socket(_)), "{e}");
+        assert!(
+            matches!(&e, StartError::Socket { id, .. } if id.starts_with(&r.x.scope)),
+            "{e}"
+        );
         assert!(r.reg.list().is_empty());
         assert_eq!(
             session_events(&r.x),
@@ -678,16 +683,30 @@ fn a_panicking_session_task_ends_only_its_session() {
 }
 
 /// RT-AG-09, the live `runtime.timeout` stop (1m, the least the manifest allows):
-/// `session.timeout` before `session.stop timeout`, and the container is gone. Control: the
-/// same session with a 10m timeout, started alongside, is still running at that moment.
+/// `session.timeout` before `session.stop timeout`, and the container is gone. The time counts
+/// from the workspace's `podman init`, not from the start's answer. Control: the same session
+/// with a 10m timeout, started alongside, is still running at that moment.
 #[test]
 fn rt_ag_09_a_session_past_its_timeout_is_stopped() {
     rt().block_on(async {
         let r = registry();
         let long = Arc::new(r.x.f.validated("runtime:\n  timeout: 10m\n"));
         let control = r.reg.start(long).await.unwrap();
+        // A slow start is inside the session's time: 20 s of its minute pass before it is answered.
+        *r.sink.hook.lock().unwrap() = Some(Box::new(|_| {
+            std::thread::sleep(Duration::from_secs(20));
+            Ok(())
+        }));
         let v = Arc::new(r.x.f.validated("runtime:\n  timeout: 1m\n"));
         let info = r.reg.start(v).await.unwrap();
+        let answered = std::time::Instant::now();
+        until("session.timeout", Duration::from_secs(90), || {
+            r.x.events.args("session.timeout").is_some()
+        })
+        .await;
+        let after = answered.elapsed();
+        // About 40 s; a clock that began at the answer would give 60 s.
+        assert!(after < Duration::from_secs(50), "after {after:?}");
         until("the timeout", Duration::from_secs(90), || {
             r.reg.list().iter().all(|s| s.id != info.id)
         })
@@ -709,6 +728,160 @@ fn rt_ag_09_a_session_past_its_timeout_is_stopped() {
             r.reg.stop(&control.id, StopReason::Request).await,
             Some(StopOutcome::Stopped)
         );
+    });
+}
+
+/// One clock: `runtime.timeout` counts from the workspace's `podman init`, so a start that takes
+/// longer ends `timeout` when it gets to its supervisor, with no socket bound and nothing served.
+#[test]
+fn a_start_longer_than_the_sessions_time_ends_timeout() {
+    rt().block_on(async {
+        let r = registry();
+        // The least the manifest allows, and a little more: `init` came before `session.start`.
+        *r.sink.hook.lock().unwrap() = Some(Box::new(|_| {
+            std::thread::sleep(Duration::from_secs(61));
+            Ok(())
+        }));
+        let v = Arc::new(r.x.f.validated("runtime:\n  timeout: 1m\n"));
+        let e = r.reg.start(v).await.unwrap_err();
+        assert!(matches!(e, StartError::Stopped { .. }), "{e}");
+        assert!(r.reg.list().is_empty() && !r.x.listed());
+        assert_eq!(
+            session_events(&r.x),
+            [
+                "sandbox.launch",
+                "session.start",
+                "session.timeout",
+                "session.stop",
+                "sandbox.stop",
+                "session.closed"
+            ]
+        );
+        assert_eq!(stops(&r.x), ["timeout"]);
+        assert_eq!(closes(&r.x), ["timeout"]);
+    });
+}
+
+/// A client that left before its start began, or while the start recorded what the validation
+/// accepted, gets nothing launched: no sandbox entry, no container, nothing listed. The second
+/// had a session, which the refusal names. Control: the same manifest whose client stays starts.
+#[test]
+fn a_client_that_left_before_the_launch_gets_nothing_launched() {
+    rt().block_on(async {
+        let r = registry();
+        let left = ClientLeft::default();
+        left.tell();
+        let v = Arc::new(r.x.f.validated(RISKY_SHELL));
+        let e = r.reg.start_watched(v, ChatSource::None, left).await;
+        let e = e.unwrap_err();
+        assert!(matches!(e, StartError::Unwanted { id: None }), "{e}");
+        assert_eq!(r.x.events.list(), Vec::<String>::new());
+
+        let left = ClientLeft::default();
+        let held = r.x.events.held(&["manifest.warn"]);
+        let begun = tokio::spawn({
+            let (reg, told) = (Arc::clone(&r.reg), left.clone());
+            let v = Arc::new(r.x.f.validated(RISKY_SHELL));
+            async move { reg.start_watched(v, ChatSource::None, told).await }
+        });
+        r.x.events.until_parked("manifest.warn", 1).await;
+        left.tell();
+        drop(held);
+        let e = begun.await.unwrap().unwrap_err();
+        let StartError::Unwanted { id: Some(id) } = &e else {
+            panic!("{e}");
+        };
+        let named = format!("{id:?}");
+        let debug = r.sink.debug.lock().unwrap().clone();
+        assert!(debug.iter().all(|d| d.contains(&named)), "{id}: {debug:?}");
+        assert_eq!(
+            r.x.events.list(),
+            ["manifest.acknowledged_risk", "manifest.warn"]
+        );
+        assert!(r.reg.list().is_empty() && !r.x.listed());
+
+        let v = Arc::new(r.x.f.validated(RISKY_SHELL));
+        let stays = ClientLeft::default();
+        let info = r
+            .reg
+            .start_watched(v, ChatSource::None, stays)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.reg.stop(&info.id, StopReason::Request).await,
+            Some(StopOutcome::Stopped)
+        );
+    });
+}
+
+/// `sallyd` stops while a start records what the validation accepted: nothing is launched, the
+/// shutdown waits for that, and the operational log says why the session's log goes no further.
+#[test]
+fn a_shutdown_before_the_launch_launches_nothing() {
+    rt().block_on(async {
+        let r = registry();
+        let held = r.x.events.held(&["manifest.warn"]);
+        let begun = tokio::spawn({
+            let reg = Arc::clone(&r.reg);
+            let v = Arc::new(r.x.f.validated(RISKY_SHELL));
+            async move { reg.start(v).await }
+        });
+        r.x.events.until_parked("manifest.warn", 1).await;
+        let reg = Arc::clone(&r.reg);
+        let mut stopping = tokio::spawn(async move { reg.shutdown().await });
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut stopping).await;
+        assert!(early.is_err(), "the shutdown did not wait");
+        drop(held);
+        assert_eq!(stopping.await.unwrap(), Vec::<String>::new());
+        let e = begun.await.unwrap().unwrap_err();
+        let StartError::Stopped { id } = &e else {
+            panic!("{e}");
+        };
+        assert_eq!(
+            r.x.events.list(),
+            ["manifest.acknowledged_risk", "manifest.warn"]
+        );
+        assert!(!r.x.listed());
+        r.until_logged("session not launched").await;
+        let log = String::from_utf8_lossy(&r.log.0.lock().unwrap()).into_owned();
+        let line = log.lines().find(|l| l.contains("session not launched"));
+        let line = line.unwrap();
+        assert!(line.contains(id) && line.contains("shutdown"), "{line}");
+    });
+}
+
+/// A client that leaves while `session.start` is written: nothing is served, and the session
+/// ends at once, `disconnect`, before the start is answered.
+#[test]
+fn a_client_that_leaves_at_the_session_start_ends_its_session() {
+    rt().block_on(async {
+        let r = registry();
+        let left = ClientLeft::default();
+        let told = left.clone();
+        *r.sink.hook.lock().unwrap() = Some(Box::new(move |_| {
+            told.tell();
+            Ok(())
+        }));
+        let v = Arc::new(r.x.f.validated(""));
+        let e = r.reg.start_watched(v, ChatSource::None, left).await;
+        let e = e.unwrap_err();
+        assert!(
+            matches!(&e, StartError::Left { stop, .. } if *stop == StopOutcome::Stopped),
+            "{e}"
+        );
+        assert!(r.reg.list().is_empty() && !r.x.listed());
+        assert_eq!(
+            session_events(&r.x),
+            [
+                "sandbox.launch",
+                "session.start",
+                "session.stop",
+                "sandbox.stop",
+                "session.closed"
+            ]
+        );
+        assert_eq!(stops(&r.x), ["disconnect"]);
+        assert_eq!(closes(&r.x), ["disconnect"]);
     });
 }
 

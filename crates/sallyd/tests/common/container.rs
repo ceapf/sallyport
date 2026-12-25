@@ -1357,7 +1357,7 @@ impl Lx {
     }
 
     /// RT-AG-16 (#92): the product-built workspace argv for `v` and session
-    /// `tag`, checked to carry exactly one `--timeout` of `runtime.timeout` + 300 s, with that
+    /// `tag`, checked to carry exactly one `--timeout` of `runtime.timeout` + 689 s, with that
     /// value replaced by `secs` (a short stand-in), created and started by hermetic podman with
     /// no `sallyd` at all; the container id.
     #[allow(dead_code)] // Only the launch tests run the backstop.
@@ -1388,7 +1388,7 @@ impl Lx {
     /// `argv`, checked to carry the backstop of `timeout`, started with it at `secs`.
     async fn backstop(&self, mut argv: Vec<String>, timeout: Duration, secs: u64) -> String {
         let at = only_flag(&argv, "--timeout", "--timeout");
-        let want = timeout.as_secs() + 300;
+        let want = timeout.as_secs() + 689;
         let got = value_after(&argv, at, "the product backstop");
         assert_eq!(got, want.to_string(), "the product backstop");
         argv[at + 1] = secs.to_string();

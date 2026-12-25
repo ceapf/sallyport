@@ -54,7 +54,7 @@ label=disable
 --init
 --env-host=false
 --timeout
-7500
+7889
 --hostname
 sandbox
 ghcr.io/sallyport/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111

@@ -102,8 +102,11 @@ pub(crate) struct Conn {
     /// The command it attached, while it runs.
     pub(crate) attach: Option<Attachment>,
     /// The sessions it created bound to it (`lifetime: "connection"`), stopped when it ends.
-    /// Declared last: dropped after the attach.
+    /// Declared last but one: dropped after the attach.
     pub(crate) bound: Vec<Bound>,
+    /// The session, not bound, that the create reply about to be written names: let go once it is
+    /// written, stopped if it cannot be.
+    pub(crate) unanswered: Option<String>,
 }
 
 impl Conn {
@@ -163,6 +166,7 @@ impl<S: SessionSet> Control<S> {
             seats: Vec::new(),
             attach: None,
             bound: Vec::new(),
+            unanswered: None,
         };
         self.serve_conn(stream, &mut conn).await;
         if let Some(a) = conn.attach.take() {
@@ -222,14 +226,19 @@ impl<S: SessionSet> Control<S> {
                 }
                 Ok(Frame::Eof) | Err(_) => break,
             };
-            if !reply.is_empty() && !write(&mut w, &reply).await {
+            let written = reply.is_empty() || write(&mut w, &reply).await;
+            let unanswered = conn.unanswered.take();
+            if !written {
+                // Nobody was given its id: it ends with the connection.
+                conn.bound.extend(unanswered.map(|id| self.bind(&id)));
                 break;
             }
         }
     }
 
     /// The reply to one frame (empty for none); `None` closes the connection. `reader` is the
-    /// connection's, only watched while a drive step (for its end) or a pull (for anything) runs.
+    /// connection's, only watched while a create or a drive step (for its end) or a pull (for
+    /// anything) runs.
     async fn handle<R: AsyncBufRead + Unpin>(
         &self,
         frame: &[u8],

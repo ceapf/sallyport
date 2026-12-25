@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use sally_core::manifest::{ByteSize, Cpus};
 use sallyd::llm::engine::Limits;
 use sallyd::sandbox::{ImageRef, UNLOAD_EVENT};
-use sallyd::session::{ModelStart, Registry, SessionInfo, StartError, StopOutcome, StopReason};
+use sallyd::session::{
+    ChatSource, ClientLeft, ModelStart, Registry, SessionInfo, StartError, StopOutcome, StopReason,
+};
 use serde_json::{Value, json};
 
 mod common;
@@ -161,7 +163,7 @@ fn rt_ag_16_an_instance_has_its_own_sessions_backstop() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
-        for (timeout, backstop) in [("7m", "720"), ("31m", "2160")] {
+        for (timeout, backstop) in [("7m", "1109"), ("31m", "2549")] {
             let v = x.f.validated(&format!("runtime:\n  timeout: {timeout}\n"));
             let started = reg.start_with_model(Arc::new(v), model(&x, "valid")).await;
             let s = started.unwrap();
@@ -357,7 +359,7 @@ fn rt_inf_06_a_stop_waits_for_the_entry_of_a_refused_socket() {
         drop(held);
         assert_eq!(stop.await.unwrap(), Some(StopOutcome::Stopped));
         let e = begun.await.unwrap().unwrap_err();
-        assert!(matches!(e, StartError::Stopped), "{e}");
+        assert!(matches!(e, StartError::Stopped { .. }), "{e}");
         assert_eq!(refused(&x), [json!({"role": "inference", "check": "link"})]);
         assert_eq!(x.events.list().last().unwrap(), "session.closed");
         x.assert_no_crash();
@@ -375,7 +377,7 @@ fn rt_inf_08_an_engine_that_is_never_ready_fails_the_start() {
         let mut m = model(&x, "never");
         m.limits.ready = Duration::from_secs(2);
         let e = start(&x, &reg, m).await.unwrap_err();
-        assert!(matches!(e, StartError::Engine(_)), "{e}");
+        assert!(matches!(e, StartError::Engine { .. }), "{e}");
         assert!(reg.list().is_empty(), "ended before the answer");
         assert_story(&x, &[], &["deadline"], "start-failed");
         let next = start(&x, &reg, model(&x, "valid")).await.unwrap();
@@ -399,7 +401,7 @@ fn rt_ag_09_a_session_past_its_timeout_is_stopped_while_its_engine_is_waited_for
         let started = reg.start_with_model(validated, model(&x, "never")).await;
         let took = began.elapsed();
         let e = started.unwrap_err();
-        assert!(matches!(e, StartError::Stopped), "{e}");
+        assert!(matches!(e, StartError::Stopped { .. }), "{e}");
         assert!(
             took >= TIMEOUT && took < TIMEOUT * 2,
             "ended after {took:?}"
@@ -454,9 +456,127 @@ fn rt_inf_08_a_session_is_stopped_while_its_engine_is_waited_for() {
                 assert_eq!(stopped, Some(StopOutcome::Stopped));
             }
             let e = begun.await.unwrap().unwrap_err();
-            assert!(matches!(e, StartError::Stopped), "{e}");
+            assert!(
+                matches!(&e, StartError::Stopped { id: named } if *named == id),
+                "{e}"
+            );
             assert_story(&x, &[], &["stopped"], reason.as_str());
         }
+    });
+}
+
+/// A start on `reg` with an engine that is never ready, and its client's signal.
+fn begin_watched(
+    x: &Lx,
+    reg: &Arc<Registry>,
+) -> (
+    ClientLeft,
+    tokio::task::JoinHandle<Result<SessionInfo, StartError>>,
+) {
+    let left = ClientLeft::default();
+    let source = ChatSource::Model(Box::new(model(x, "never")));
+    let validated = Arc::new(x.f.validated(""));
+    let (reg, told) = (Arc::clone(reg), left.clone());
+    let begun = tokio::spawn(async move { reg.start_watched(validated, source, told).await });
+    (left, begun)
+}
+
+/// A client that leaves while the engine is waited for ends the session, `disconnect`, long
+/// before the wait's limit, and the start is told once it is gone. The next session is served.
+#[test]
+fn a_client_that_leaves_ends_a_session_whose_engine_is_waited_for() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let (left, begun) = begin_watched(&x, &reg);
+        let launched = || {
+            let all = x.events.list();
+            all.iter().filter(|e| *e == "sandbox.launch").count() == 2 && !reg.list().is_empty()
+        };
+        until(&x, "the instance", launched).await;
+        let id = reg.list()[0].id.clone();
+        let asked = ["test", "-e", "/tmp/asked"];
+        let instance = format!("sp-infer-{id}");
+        until(&x, "the engine", || exec_in(&instance, &asked).0 == 0).await;
+        left.tell();
+        let e = begun.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&e, StartError::Left { id: named, stop: StopOutcome::Stopped } if *named == id),
+            "{e:?}"
+        );
+        assert!(reg.list().is_empty() && !x.listed(), "gone at the answer");
+        assert_story(&x, &[], &["stopped"], "disconnect");
+        let next = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        assert_answers(&x, &next).await;
+        stop(&reg, &next).await;
+    });
+}
+
+/// A client that leaves while the instance launches: the launch is not cut, the start is answered
+/// once it and the session's stop have both ended, and nothing of the instance is left. The
+/// session's stop waits for the launch by itself; that the start waits for it too is not shown.
+#[test]
+fn a_client_that_leaves_during_the_engines_launch_leaves_no_instance() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let held = x.events.held(&["infer.load"]);
+        let (left, mut begun) = begin_watched(&x, &reg);
+        x.events.until_parked("infer.load", 1).await;
+        left.tell();
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut begun).await;
+        assert!(early.is_err(), "answered while the instance launched");
+        drop(held);
+        let e = begun.await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                e,
+                StartError::Left {
+                    stop: StopOutcome::Stopped,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(reg.list().is_empty() && !x.listed(), "gone at the answer");
+        for event in ["session.stop", "session.closed"] {
+            assert_eq!(x.events.args(event).unwrap()["reason"], "disconnect");
+        }
+        assert_eq!(x.events.list().last().unwrap(), "session.closed");
+        let next = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        assert_answers(&x, &next).await;
+        stop(&reg, &next).await;
+    });
+}
+
+/// A client that leaves while `session.start` is written, after the workspace's launch: the
+/// session ends, `disconnect`, and no engine is launched for it.
+#[test]
+fn a_client_that_leaves_before_the_engines_launch_gets_none() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let held = x.events.held(&["session.start"]);
+        let (left, begun) = begin_watched(&x, &reg);
+        x.events.until_parked("session.start", 1).await;
+        left.tell();
+        drop(held);
+        let e = begun.await.unwrap().unwrap_err();
+        assert!(matches!(e, StartError::Left { .. }), "{e:?}");
+        assert_eq!(
+            x.events.list(),
+            [
+                "sandbox.launch",
+                "session.start",
+                "session.stop",
+                "sandbox.stop",
+                "session.closed"
+            ]
+        );
+        for event in ["session.stop", "session.closed"] {
+            assert_eq!(x.events.args(event).unwrap()["reason"], "disconnect");
+        }
+        assert!(!x.listed());
     });
 }
 

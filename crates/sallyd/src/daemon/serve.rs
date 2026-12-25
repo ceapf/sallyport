@@ -27,7 +27,7 @@
 //! removing, or a panic, makes `sallyd` exit non-zero; so does a second
 //! signal during the shutdown, at once. A session's container that
 //! `sallyd` cannot stop because it was killed outright is bounded by conmon's `--timeout`
-//! backstop (#92): it ends `runtime.timeout` + 300 s after its `podman init`;
+//! backstop (#92): it ends `runtime.timeout` + 689 s after its `podman init`;
 //! the next start's orphan sweep removes the workspace, harness and inference containers and
 //! probes still left; step 4 removes `sessions/` and `control.sock` in the runtime directory.
 

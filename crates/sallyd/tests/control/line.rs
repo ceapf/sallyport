@@ -26,7 +26,7 @@ const SLEEP: [&str; 2] = ["sleep", "4123456"];
 
 impl Wire {
     /// Sends a request and returns its id; the reply is read with [`Wire::until_reply`].
-    async fn send(&mut self, method: &str, params: Value) -> i64 {
+    pub(super) async fn send(&mut self, method: &str, params: Value) -> i64 {
         let id = self.next;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.next += 1;

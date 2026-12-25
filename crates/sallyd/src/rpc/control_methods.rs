@@ -42,7 +42,7 @@ use crate::approvals::queue::who;
 use crate::approvals::{Client, Desk, Seen};
 use crate::llm::scripted::Script;
 use crate::sandbox::{ChangesError, LaunchError, SessionId, session_changes};
-use crate::session::{SessionInfo, StartError, StopOutcome};
+use crate::session::{ClientLeft, SessionInfo, StartError, StopOutcome, StopReason};
 use crate::tools::shell::Streamer;
 
 /// `sessions.list`, `sessions.changes` and `approvals.list` per second, daemon-wide.
@@ -74,19 +74,21 @@ pub trait SessionSet: Clone + Send + Sync + 'static {
     fn list(&self) -> Vec<SessionInfo>;
     /// Session `id`'s line mode.
     fn line(&self, id: &str) -> Option<Arc<Line<Self::Exec>>>;
-    /// Stops session `id` because the connection it was bound to closed: reason `disconnect`;
-    /// `None`: no such session (already stopped).
+    /// Stops session `id` because the connection it was bound to closed, or its create could not
+    /// be answered: reason `disconnect`; `None`: no such session (already stopped).
     fn stop_disconnected(&self, id: &str) -> impl Future<Output = Option<StopOutcome>> + Send;
     /// Session `id`'s approvals desk.
     fn desk(&self, id: &str) -> Option<Desk>;
     /// Session `id`'s drive handle: only a session declared driven at start has one.
     fn driver(&self, id: &str) -> Option<Arc<Driver>>;
     /// Starts a session from the validator's whole verdict `validated` (the manifest with its
-    /// warnings, so none can be dropped by omission); with a `script`, declared driven.
+    /// warnings, so none can be dropped by omission); with a `script`, declared driven. Told
+    /// through `left` that its client left, the start ends its session.
     fn start(
         &self,
         validated: Arc<Validated>,
         script: Option<Script>,
+        left: ClientLeft,
     ) -> impl Future<Output = Result<SessionInfo, StartError>> + Send;
     /// Stops session `id` (a client's request); `None`: no such session.
     fn stop(&self, id: &str) -> impl Future<Output = Option<StopOutcome>> + Send;
@@ -344,7 +346,7 @@ impl<S: SessionSet> Control<S> {
                 .await;
         }
         match call {
-            Call::Create(p) => self.create(p, conn).await,
+            Call::Create(p) => self.create_watched(p, conn, reader).await,
             Call::Attach(a) => self.attach(a, conn, id).await,
             Call::Input(i) => self.input(i, conn, id).await,
             Call::List => {
@@ -355,8 +357,8 @@ impl<S: SessionSet> Control<S> {
             Call::Changes(id) => self.changes(id, conn.client).await,
             // A drive step can wait long (on a prompt): if its driver goes away meanwhile, the
             // step is dropped, which withdraws that prompt, and the connection closes, leaving
-            // the seat gone. A pull watches the reader itself; the other methods are not
-            // drop-safe and run to their end.
+            // the seat gone. A create and a pull watch the reader themselves; the other methods
+            // are not drop-safe and run to their end.
             Call::Drive(id) => tokio::select! {
                 biased;
                 d = self.drive(id, conn) => d,
@@ -531,7 +533,9 @@ impl<S: SessionSet> Control<S> {
             .await
     }
 
-    async fn create(&self, p: CreateParams, conn: &mut Conn) -> Done {
+    /// `sessions.create`, whose client's end is told through `left`
+    /// ([`create_watched`](Self::create_watched)).
+    pub(super) async fn create(&self, p: CreateParams, conn: &mut Conn, left: &ClientLeft) -> Done {
         let client = conn.client;
         let bound = p.lifetime == Some(Lifetime::Connection);
         let script = match self.script_of(&p, client).await {
@@ -564,15 +568,22 @@ impl<S: SessionSet> Control<S> {
             }
             None => return Done::Close,
         };
-        match self.p.sessions.start(Arc::new(validated), script).await {
+        let starting = self
+            .p
+            .sessions
+            .start(Arc::new(validated), script, left.clone());
+        match starting.await {
             Ok(info) => {
                 // Bound before the reply is written: a connection gone by then stops it at
-                // once.
-                if bound {
+                // once. A client that left as the start succeeded was never given its id.
+                if bound || left.at().is_some() {
                     conn.bound.push(self.bind(&info.id));
+                } else {
+                    conn.unanswered = Some(info.id.clone());
                 }
                 Done::Ok(value(&session(&info)))
             }
+            Err(StartError::Left { id, stop }) => self.left_while_starting(&id, stop).await,
             // Its `sandbox.refuse` could not be written: no reply without an entry.
             Err(StartError::Launch(LaunchError::Unaudited { .. })) => Done::Close,
             // The launch task ended without a result: the launcher's entry comes later, if at
@@ -593,6 +604,9 @@ impl<S: SessionSet> Control<S> {
                 });
                 if let (Some(id), Some(a)) = (refused_start_id(&e), args.as_object_mut()) {
                     a.insert("id".to_owned(), json!(id));
+                }
+                if let (StartError::Unwanted { .. }, Some(a)) = (&e, args.as_object_mut()) {
+                    a.insert("cause".to_owned(), json!(StopReason::Disconnect.as_str()));
                 }
                 let data = refusal(reason, Some(detail), Vec::new());
                 self.refuse(Actor::Sallyd, "session.refuse", args, data)
@@ -738,25 +752,28 @@ impl<S: SessionSet> Control<S> {
     }
 }
 
-/// The session a refused start had minted, when its `session.refuse` names it: a start whose
-/// entry append, or that append's task, failed. Its log holds the records of what was accepted
-/// and no launch entry after them, so this refusal is their ending. Listed in full so a new
-/// kind of failure must say.
-// TODO(#259): `Socket`, `Exited` and the failures of a model's start also come after the id
-// exists; their session's own log ends itself, but the refusal does not name it.
+/// The session a refused start had minted, which its `session.refuse` names. With nothing
+/// launched, the session's log holds the records of what was accepted and no launch entry after
+/// them, so this refusal is their ending (at `sallyd`'s stop the create may be gone, and then
+/// the operational log has it); else that log ends itself. Listed in full so a new kind of
+/// failure must say. A launch refusal has the launcher's entry, which names it. `Paths` and
+/// `Task` name none: the first left no log, the second lost its id with the start's task.
 fn refused_start_id(e: &StartError) -> Option<&str> {
     match e {
-        StartError::Audit { id, .. } | StartError::Join { id, .. } => Some(id),
+        StartError::Audit { id, .. }
+        | StartError::Join { id, .. }
+        | StartError::Exited { id, .. }
+        | StartError::Socket { id, .. }
+        | StartError::Engine { id, .. }
+        | StartError::ModelSocket { id, .. }
+        | StartError::Stopped { id }
+        | StartError::Left { id, .. } => Some(id),
+        StartError::Unwanted { id } => id.as_deref(),
         StartError::ShuttingDown
         | StartError::HostMemory(_)
         | StartError::Id(_)
         | StartError::Paths(_)
         | StartError::Launch(_)
-        | StartError::Exited(_)
-        | StartError::Socket(_)
-        | StartError::Engine(_)
-        | StartError::ModelSocket(_)
-        | StartError::Stopped
         | StartError::Task(_) => None,
     }
 }
@@ -770,12 +787,14 @@ fn start_reason(e: &StartError) -> &'static str {
         StartError::Launch(l) => l.reason(),
         StartError::Id(_)
         | StartError::Paths(_)
-        | StartError::Exited(_)
+        | StartError::Exited { .. }
         | StartError::Audit { .. }
-        | StartError::Socket(_)
-        | StartError::Engine(_)
-        | StartError::ModelSocket(_)
-        | StartError::Stopped
+        | StartError::Socket { .. }
+        | StartError::Engine { .. }
+        | StartError::ModelSocket { .. }
+        | StartError::Stopped { .. }
+        | StartError::Unwanted { .. }
+        | StartError::Left { .. }
         | StartError::Join { .. }
         | StartError::Task(_) => "start-failed",
     }

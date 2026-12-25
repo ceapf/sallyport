@@ -17,6 +17,7 @@
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use rustix::fs::{Mode, OFlags};
@@ -92,8 +93,23 @@ impl PendingHandOff {
     /// [`LibraryError::BlobHashMismatch`] for bytes that are not the name's;
     /// [`LibraryError::Gguf`] for a header the parser refuses today;
     /// [`LibraryError::TemplatesMismatch`]; or an I/O error. The loan ends with the refusal.
-    pub fn check(mut self, templates: Option<&Digest>) -> Result<HandOff, LibraryError> {
-        let checked = check(&mut self.file, &self.entry, templates)?;
+    pub fn check(self, templates: Option<&Digest>) -> Result<HandOff, LibraryError> {
+        self.check_until(templates, &AtomicBool::new(false))
+    }
+
+    /// [`check`](Self::check) that another thread can end by setting `stop`, which is looked at
+    /// before each block the hash reads.
+    ///
+    /// # Errors
+    /// As [`check`](Self::check), and [`LibraryError::Stopped`] once `stop` is set. The loan ends
+    /// with it too.
+    // TODO(#53): no control method starts a session with a model, so nothing sets a stop yet.
+    pub fn check_until(
+        mut self,
+        templates: Option<&Digest>,
+        stop: &AtomicBool,
+    ) -> Result<HandOff, LibraryError> {
+        let checked = check(&mut self.file, &self.entry, templates, stop)?;
         Ok(HandOff {
             entry: self.entry,
             templates: checked.templates,
@@ -155,11 +171,13 @@ fn lend(loans: &mut std::collections::BTreeMap<Digest, Weak<()>>, digest: &Diges
     loan
 }
 
-/// Every check of the module docs on `file`, taken as `entry`'s blob, in order.
+/// Every check of the module docs on `file`, taken as `entry`'s blob, in order. `stop` ends the
+/// hash.
 pub(super) fn check(
     file: &mut File,
     entry: &Entry,
     templates: Option<&Digest>,
+    stop: &AtomicBool,
 ) -> Result<Checked, LibraryError> {
     let digest = &entry.digest;
     let st = rustix::fs::fstat(&*file).map_err(|e| LibraryError::io("stat the blob", e))?;
@@ -177,7 +195,8 @@ pub(super) fn check(
         });
     }
     // A file that ends early hashes what it holds, which is not its name.
-    let (hashed, _) = blob::hash_prefix(file, entry.size, "read the blob")?;
+    let stopped = || stop.load(Ordering::SeqCst);
+    let (hashed, _) = blob::hash_prefix(file, entry.size, "read the blob", stopped)?;
     if hashed != *digest {
         return Err(LibraryError::BlobHashMismatch(digest.clone()));
     }

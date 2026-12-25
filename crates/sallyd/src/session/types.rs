@@ -13,20 +13,23 @@ pub(crate) const ID_BYTES: usize = 8;
 pub enum StopReason {
     /// A client asked (`sessions.stop`).
     Request,
-    /// `runtime.timeout` ran out; `session.timeout` is audited before the kill.
+    /// `runtime.timeout` ran out, counted from the workspace's `podman init`; `session.timeout`
+    /// is audited before the kill.
     Timeout,
     /// A session task panicked; `session.crash` is audited first.
     Crash,
     /// `sallyd` is shutting down (SIGTERM, SIGINT).
     Shutdown,
-    /// Something after `session.start` failed (the socket bind, the listener).
+    /// Something of the start failed once the workspace was launched (the exit watch, the
+    /// `session.start` entry, the socket bind, the model's engine).
     StartFailed,
     /// The workspace container ended on its own. Its entry is the relay, so its exit is the
     /// relay's, in every network mode; no exit status is read as evidence (under `--rm` it
     /// cannot be read without a second wait, and a status chosen in the sandbox is no proof).
     /// RT-NET-10 (`rt_net_10_a_killed_relay_ends_the_session_relay_lost`).
     RelayLost,
-    /// The control connection the session was bound to closed (`lifetime: "connection"`).
+    /// The control connection the session was bound to closed (`lifetime: "connection"`), or the
+    /// one that created it closed before the create was answered.
     Disconnect,
     /// The engine of the session's model ended, or its backend lost it; `infer.unload` says how.
     /// It is not started again. RT-INF-04.

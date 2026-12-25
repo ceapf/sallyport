@@ -196,14 +196,14 @@ fn rt_fs_26_a_mount_swapped_during_init_is_a_mismatch() {
     });
 }
 
-/// The short stand-in for `runtime.timeout` + 300 s in RT-AG-16, in seconds: long enough for
+/// The short stand-in for `runtime.timeout` + 689 s in RT-AG-16, in seconds: long enough for
 /// every container to be started and probed, under a parallel test run, well before it.
 const BACKSTOP_STAND_IN: u64 = 30;
 
 /// RT-AG-16 (#92): with no `sallyd` at all, conmon ends a session's
 /// workspace container at its `--timeout`, whether it runs or is frozen with `podman pause`
 /// (as the disk watchdog freezes one), and the `--rm` cleanup then removes it. The helper
-/// asserts the product argv carries exactly `runtime.timeout` + 300 s before a short stand-in
+/// asserts the product argv carries exactly `runtime.timeout` + 689 s before a short stand-in
 /// replaces the value; every container is created, initialised and started in the product's
 /// order. Controls: the same product argv with `--timeout` left out (`LeaveOut::Timeout`), one
 /// running and one frozen, started first, are still listed once older than the stand-in.
@@ -270,7 +270,7 @@ fn rt_ag_16_conmon_ends_a_session_container_with_no_sallyd() {
 
 /// RT-AG-16, the inference leg: with no `sallyd` at all, conmon ends a session's instance at its
 /// own `--timeout` too, and the `--rm` cleanup removes it. The helper asserts the product argv
-/// carries exactly its session's `runtime.timeout` + 300 s before a short stand-in replaces the
+/// carries exactly its session's `runtime.timeout` + 689 s before a short stand-in replaces the
 /// value. Control: the same product argv with `--timeout` left out, started first, is still
 /// listed once older than the stand-in.
 #[test]

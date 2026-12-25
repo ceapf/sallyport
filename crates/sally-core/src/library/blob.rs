@@ -94,17 +94,22 @@ pub(super) fn in_place(blobs: &OwnedFd, entry: &Entry) -> Result<bool, LibraryEr
 }
 
 /// The SHA-256 of `file`'s first `size` bytes, read from byte 0, and how many bytes it read
-/// (fewer than `size` when the file ends early). `op` names the read in an I/O error.
+/// (fewer than `size` when the file ends early). `op` names the read in an I/O error. `stop` is
+/// asked before each block of [`HASH_BUFFER`] bytes: once it says so, [`LibraryError::Stopped`].
 pub(super) fn hash_prefix(
     file: &mut File,
     size: u64,
     op: &'static str,
+    stop: impl Fn() -> bool,
 ) -> Result<(Digest, u64), LibraryError> {
     let read_err = |e| LibraryError::io(op, e);
     file.seek(SeekFrom::Start(0)).map_err(read_err)?;
     let mut reader = BufReader::with_capacity(HASH_BUFFER, (&*file).take(size));
     let mut hasher = Hasher::default();
     loop {
+        if stop() {
+            return Err(LibraryError::Stopped);
+        }
         let chunk = reader.fill_buf().map_err(read_err)?;
         if chunk.is_empty() {
             break;
