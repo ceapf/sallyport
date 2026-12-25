@@ -396,13 +396,10 @@ impl Stream {
             .zip(&mut self.pending)
             .zip(redaction.forms.secrets().zip(&redaction.borders))
         {
-            let before = ranges.len();
             for ((finder, form), borders) in finders.iter_mut().zip(forms).zip(borders) {
                 finder.push(borders, form.expose().as_bytes(), piece, ranges)?;
             }
-            if ranges.len() > before {
-                merge(ranges);
-            }
+            merge(ranges);
         }
         Ok(())
     }

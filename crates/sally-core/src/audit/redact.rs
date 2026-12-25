@@ -558,6 +558,26 @@ mod tests {
         assert_eq!(occurrences("éaéaé", "éaé"), [0, 3]);
     }
 
+    /// Every needle of up to five of two letters in every text of nine: the places a comparison at
+    /// each start finds.
+    #[test]
+    fn occurrences_are_those_a_plain_comparison_finds() {
+        let words = |len: usize| {
+            (0..1u32 << len).map(move |bits| {
+                (0..len)
+                    .map(|i| if bits >> i & 1 == 0 { 'a' } else { 'b' })
+                    .collect::<String>()
+            })
+        };
+        for needle in (1..=5).flat_map(words) {
+            for text in words(9) {
+                let plain = |at: &usize| text[*at..].starts_with(&needle);
+                let want: Vec<usize> = (0..text.len()).filter(plain).collect();
+                assert_eq!(occurrences(&text, &needle), want, "{needle} in {text}");
+            }
+        }
+    }
+
     fn s(v: &str) -> Secret<String> {
         Secret::new(v.to_owned())
     }
@@ -602,6 +622,30 @@ mod tests {
         want.push("Token x".into());
         assert_eq!(got[0].1, want);
         assert_eq!(got[1], ("B".to_owned(), vec!["b-value".to_owned()]));
+    }
+
+    /// Only a value is looked for in every spelling: its base64 and the extras are not, and a text
+    /// that is a value of its name in one place and an extra in another is.
+    #[test]
+    fn session_forms_say_which_text_is_a_value() {
+        let (value, other) = (s("a value/with space"), s("Token x"));
+        let f = SessionForms::build([
+            ("A", &value, vec![s("Token x"), s("a value/with space")]),
+            ("A", &other, vec![]),
+            ("B", &value, vec![s("Token x")]),
+        ]);
+        let values: Vec<(&str, Vec<&str>)> = f
+            .secrets()
+            .map(|(name, forms)| {
+                let values = forms.iter().filter(|x| x.is_value());
+                (name, values.map(|x| x.expose().as_str()).collect())
+            })
+            .collect();
+        let want = [
+            ("A", vec!["a value/with space", "Token x"]),
+            ("B", vec!["a value/with space"]),
+        ];
+        assert_eq!(values, want);
     }
 
     /// On the same value, `from_forms` replaces everything `new` does (raw,
