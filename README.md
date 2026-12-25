@@ -36,8 +36,8 @@ sandbox, approvals answered on a terminal, and a hash-chained audit log (`sally 
 There is no published sandbox image yet, so today that path is exercised by the test suite,
 which builds its own image.
 
-A session can be started with a model imported into Sallyport's library, over `sallyd`'s control
-socket; no command does it yet. There is an agent harness and an image for it, but no session
+`sally chat` asks a model imported into Sallyport's library one prompt, in a session of its own.
+There is an agent harness and an image for it, but no session
 starts one yet. There is no installer and no UI.
 
 ## How it has been checked
