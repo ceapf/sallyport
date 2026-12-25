@@ -8,7 +8,7 @@ use sally_core::audit::{NewEntry, Piece};
 use serde_json::{Value, json};
 
 use super::Client;
-use crate::approvals::action::Bound;
+use crate::approvals::action::{ActionMac, Bound};
 use crate::approvals::render;
 use crate::rpc::record::SHORT_STYLE;
 
@@ -18,22 +18,22 @@ pub const AUDIT_ACTION_CHARS: usize = 1024;
 
 /// The bounded action fields of an audit entry, from a bound
 /// action; the tools' own entries (`tool.run`, `tool.read`, `tool.result`) start from them too.
-/// The call and the digest are plain args; the tool's name and the action are declared texts,
+/// The call and the keyed digest are plain args; the tool's name and the action are declared texts,
 /// kept raw until the writer masks every raw part whole, then cuts and escapes the name in
 /// [`SHORT_STYLE`] and escapes, assembles and cuts the action at [`AUDIT_ACTION_CHARS`].
 #[derive(Clone)]
 pub(crate) struct Fields {
-    /// The plain args (`call`, `action_sha256`); a caller adds its own beside them.
+    /// The plain args (`call`, `action_mac`); a caller adds its own beside them.
     pub(crate) args: Value,
     tool: Arc<str>,
     pieces: Vec<Piece>,
 }
 
 impl Fields {
-    /// The fields of `b`.
-    pub(crate) fn of(b: &Bound) -> Self {
+    /// The fields of `b`, whose keyed digest is `mac`.
+    pub(crate) fn of(b: &Bound, mac: &ActionMac) -> Self {
         Self {
-            args: json!({"call": b.call, "action_sha256": b.digest()}),
+            args: json!({"call": b.call, "action_mac": mac.as_str()}),
             tool: Arc::from(b.action.tool()),
             pieces: render::action_pieces(&b.action),
         }

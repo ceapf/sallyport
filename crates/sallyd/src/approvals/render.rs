@@ -27,7 +27,7 @@ use std::sync::Arc;
 use sally_core::audit::Piece;
 use sha2::{Digest, Sha256};
 
-use super::action::{Action, Bound, Target, hex};
+use super::action::{Action, ActionMac, Bound, Target, hex};
 
 /// Characters of action text shown before the cut.
 pub const ACTION_CHARS: usize = 2000;
@@ -55,7 +55,10 @@ pub struct Prompt {
     pub truncated: bool,
     /// The whole action text, for a client that reveals it.
     pub full: String,
-    /// The digest the approval binds ([`Bound::digest`]).
+    /// The keyed digest of what the approval binds ([`ActionKey::mac`]): an approve names it, and
+    /// the call's audit entries carry it as `action_mac`.
+    ///
+    /// [`ActionKey::mac`]: super::action::ActionKey::mac
     pub digest: String,
     /// The agent's note, escaped, one line, cut at [`NOTE_CHARS`]: untrusted text.
     pub note: Option<String>,
@@ -65,23 +68,25 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    /// The prompt for `bound` under approval `id`.
+    /// The prompt for `bound`, whose keyed digest is `mac`, under approval `id`.
     #[must_use]
     pub fn new(
         id: String,
         bound: &Bound,
+        mac: &ActionMac,
         note: Option<&str>,
         risk_tags: Vec<&'static str>,
     ) -> Self {
-        Self::for_bound(id, bound, note, risk_tags)
+        Self::for_bound(id, bound, mac, note, risk_tags)
     }
 
     /// [`Prompt::new`]: the action text cut to its bound, the escaped tool and note, and the
-    /// bound request's digest.
+    /// bound request's keyed digest.
     #[must_use]
     pub fn for_bound(
         id: String,
         bound: &Bound,
+        mac: &ActionMac,
         note: Option<&str>,
         risk_tags: Vec<&'static str>,
     ) -> Self {
@@ -95,7 +100,7 @@ impl Prompt {
             action,
             truncated,
             full,
-            digest: bound.digest(),
+            digest: mac.as_str().to_owned(),
             note: note.map(note_text),
             risk_tags,
         }
@@ -303,7 +308,7 @@ pub(crate) fn cut(text: &str, max: usize) -> (String, bool) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::super::action::Payload;
+    use super::super::action::{ActionKey, Payload};
     use super::*;
 
     fn bound(action: Action) -> Bound {
@@ -330,7 +335,10 @@ mod tests {
     }
 
     fn prompt(action: Action, note: Option<&str>) -> Prompt {
-        Prompt::new("ap-1".to_owned(), &bound(action), note, vec![])
+        let b = bound(action);
+        // One key for every run: a snapshot below holds the digest.
+        let mac = ActionKey::repeated(7).mac(&b);
+        Prompt::new("ap-1".to_owned(), &b, &mac, note, vec![])
     }
 
     #[test]
@@ -592,10 +600,11 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_carries_the_bound_digest_and_its_identity() {
+    fn the_prompt_carries_the_keyed_digest_and_its_identity() {
         let b = bound(shell(&["ls"]));
-        let p = Prompt::for_bound("ap-9".to_owned(), &b, None, vec!["destructive"]);
-        assert_eq!(p.digest, b.digest());
+        let mac = ActionKey::fresh().unwrap().mac(&b);
+        let p = Prompt::for_bound("ap-9".to_owned(), &b, &mac, None, vec!["destructive"]);
+        assert_eq!(p.digest, mac.as_str());
         assert_eq!((&p.action, p.truncated), (&action_text(&b.action), false));
         assert_eq!(p.full, p.action);
         assert!(p.note.is_none());

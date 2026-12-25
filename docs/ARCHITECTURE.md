@@ -1408,7 +1408,7 @@ sequenceDiagram
     D-->>U: approval.requested {id, action (escaped), digest, risk_tags}
     U->>D: approvals.decide(id, approve) over control.sock
     D->>D: id taken once ✓ → audit approval.decide {client} → ticket = the broker's own copy
-    D->>D: audit tool.run (the ticket's action and digest)
+    D->>D: audit tool.run (the ticket's action and keyed digest)
     D->>C: podman exec … rm -rf build/ (from the ticket)
     C-->>D: exit code, stdout/err (capped)
     D->>D: kill what the call left in its session → audit tool.result {exit, sizes, sha256}
@@ -2287,8 +2287,14 @@ sallyport/
   is not marked: it keeps every run whole and is cut at its own bound.
 - **Approval events** (Task 10; each before the effect, the prompt or the reply it covers; a
   failed append runs nothing and answers nothing). Action fields are `{call, tool, action
-  (≤ 1 024 chars), action_sha256}`, where `action_sha256` is the digest the approval binds
-  (session, call number and every byte that runs):
+  (≤ 1 024 chars), action_mac}`. The approval binds a SHA-256 over the session, the call number
+  and every byte that runs; `action_mac` is that digest under the session's key (HMAC-SHA-256),
+  and is the prompt's `digest`. The key is 32 bytes from getrandom(2), drawn before anything of
+  the session is made (no key: no session), held only by the session's approvals and freed with
+  them. So the prompt and the entries of one call can be compared with each other, while
+  `action_mac` confirms no guess of what the action held (RT-SEC-07); the plain hashes of whole
+  contents in the same entries still can (TODO(#505)). Entries written before the key existed
+  have the plain digest, `action_sha256`:
   - `tool.pending` (harness, `pending`): action fields, `id`, `risk_tags` (the prompt's tags,
     `[]` when untagged), `note_bytes`/`note_sha256` (never the note; a fetch has no note: the
     credentials it carries are in its action).
@@ -2332,7 +2338,7 @@ sallyport/
   - `tool.run` (harness, `allow`), before the effect and before any blocking section: action
     fields, `approval` (the id, or null when the policy needed none); for files `mode`, and for a
     write `bytes` and `sha256`. The command and paths are in `action`, escaped and bounded.
-  - `tool.result` (sallyd), after it: `{call, tool, action_sha256}` and `outcome` (`ok`,
+  - `tool.result` (sallyd), after it: `{call, tool, action_mac}` and `outcome` (`ok`,
     `failed` with `code`, or `aborted` with `reason: session-stop` for a write or delete the
     session's stop kept from beginning) for files; for `shell` `exit` or `killed` (`timeout`,
     `start-timeout`, `session-stop`), `stdout`/`stderr` `{bytes, kept, sha256 (of the kept

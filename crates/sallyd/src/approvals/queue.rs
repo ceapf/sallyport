@@ -9,9 +9,11 @@
 //!   code (Task 12 wires `approvals.list`/`approvals.decide` on `control.sock`, with the client
 //!   taken from `SO_PEERCRED`). Nothing the harness reaches can decide.
 //! - **What is approved.** A prompt binds the [`Bound`] digest: session, the broker's call
-//!   number and every byte that runs. An approval yields a [`Ticket`] holding the asker's own
-//!   copy of that action; the executor runs the ticket and nothing else. Ids are 128-bit random,
-//!   single use: deciding removes the entry under the lock, so a second decide is `unknown-id`.
+//!   number and every byte that runs. The prompt and the entries carry it under the session's
+//!   [`ActionKey`], which lives in the shared state here and goes with it. An approval yields a
+//!   [`Ticket`] holding the asker's own copy of that action; the executor runs the ticket and
+//!   nothing else. Ids are 128-bit random, single use: deciding removes the entry under the
+//!   lock, so a second decide is `unknown-id`.
 //! - **Default deny.** No approver attached, a timeout, a dropped wait, a withdrawn call: deny.
 //!   A withdraw that arrives before the call reaches the queue is kept until the call ends, so
 //!   the call is never shown. One that arrives once a decision has taken the prompt, while its
@@ -45,7 +47,7 @@ use sally_core::audit::{Actor, NewEntry};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use super::action::{Bound, hex};
+use super::action::{ActionKey, ActionMac, Bound, hex};
 use super::policy::{Need, Policy};
 use super::render::Prompt;
 use crate::daemon::crash::CrashReporter;
@@ -74,6 +76,7 @@ const ID_ATTEMPTS: usize = 3;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Ticket {
     bound: Bound,
+    mac: ActionMac,
     approval: Option<String>,
 }
 
@@ -88,6 +91,13 @@ impl Ticket {
     #[must_use]
     pub fn action(&self) -> &super::action::Action {
         &self.bound.action
+    }
+
+    /// The action's keyed digest, for the entries of its run: the one its prompt showed, if a
+    /// human was asked.
+    #[must_use]
+    pub fn mac(&self) -> &ActionMac {
+        &self.mac
     }
 
     /// The approval id, when a human approved it (`None`: the policy needs no approval).
@@ -139,6 +149,8 @@ struct Inner {
     limits: Limits,
     record: Recorder,
     session: String,
+    /// The session's: every action digest shown or logged is made with it here.
+    key: ActionKey,
     approver: Option<Arc<dyn Approver>>,
     /// The session's: a withdraw and a decision finish in tasks of its own.
     crash: CrashReporter,
@@ -173,21 +185,24 @@ pub struct Desk {
 
 /// A session's approvals: the gate for its tool handler and the desk for its host clients.
 /// `crash` is the session's reporter: a panic while a prompt is withdrawn or decided ends it.
+/// `key` is the session's own, drawn for it: it lives here only and goes with the two halves.
 #[must_use]
 pub fn new(
     session: String,
+    key: ActionKey,
     policy: Policy,
     limits: Limits,
     record: Recorder,
     approver: Option<Arc<dyn Approver>>,
     crash: CrashReporter,
 ) -> (Gate, Desk) {
-    halves(session, policy, limits, record, approver, crash)
+    halves(session, key, policy, limits, record, approver, crash)
 }
 
 /// [`new`]'s work: both halves over one shared state, the rate bucket sized by [`burst`].
 fn halves(
     session: String,
+    key: ActionKey,
     policy: Policy,
     limits: Limits,
     record: Recorder,
@@ -199,6 +214,7 @@ fn halves(
         limits,
         record,
         session,
+        key,
         approver,
         crash,
         state: Mutex::new(State {
@@ -246,13 +262,15 @@ impl Gate {
         note: Option<&str>,
         destructive: Option<bool>,
     ) -> Result<Ticket, Refusal> {
+        let mac = self.inner.key.mac(&bound);
         match self.inner.policy.need(&bound.action, destructive) {
             Need::Run => Ok(Ticket {
                 bound,
+                mac,
                 approval: None,
             }),
             Need::Deny(code) => {
-                let mut f = Fields::of(&bound);
+                let mut f = Fields::of(&bound, &mac);
                 add(&mut f.args, "code", Value::from(code));
                 let entry = self.inner.denial(Actor::Sallyd, "tool.deny");
                 Err(self.inner.refused(f.on(entry), code).await)
@@ -263,20 +281,23 @@ impl Gate {
                 } else {
                     Vec::new()
                 };
-                self.ask(bound, note, tags).await
+                self.ask(bound, mac, note, tags).await
             }
         }
     }
 
+    /// Asks for `bound`, whose keyed digest is `mac`: the prompt, the entries and the ticket
+    /// carry that one value.
     async fn ask(
         &self,
         bound: Bound,
+        mac: ActionMac,
         note: Option<&str>,
         tags: Vec<&'static str>,
     ) -> Result<Ticket, Refusal> {
         let inner = &self.inner;
-        let mut f = Fields::of(&bound);
-        let (id, rx) = match inner.queue(&bound, f.clone(), note, tags.clone()) {
+        let mut f = Fields::of(&bound, &mac);
+        let (id, rx) = match inner.queue(&bound, &mac, f.clone(), note, tags.clone()) {
             Ok(q) => q,
             Err(NotQueued::Withdrawn(why)) => {
                 return Err(inner.withdrawn_before_shown(bound.call, None, why).await);
@@ -316,6 +337,7 @@ impl Gate {
         match answer {
             Answer::Approve => Ok(Ticket {
                 bound,
+                mac,
                 approval: Some(id),
             }),
             Answer::Deny(code) => Err(Refusal::Denied(code)),
@@ -392,6 +414,12 @@ impl Gate {
         // own panic unwinding, or the supervisor's own panic (it drops the listener and closes
         // the operations, so no ticket runs) ends a call whose decision is still being written.
         st.taken.remove(&call);
+    }
+
+    /// The session's key, to work out what an entry or a prompt must carry (tests).
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> &ActionKey {
+        &self.inner.key
     }
 
     /// How many calls are live and how many withdraws are kept, before or after a decision took
@@ -484,6 +512,7 @@ impl Inner {
     fn queue(
         &self,
         bound: &Bound,
+        mac: &ActionMac,
         fields: Fields,
         note: Option<&str>,
         tags: Vec<&'static str>,
@@ -512,7 +541,7 @@ impl Inner {
         let Some(id) = new_id() else {
             return Err(NotQueued::Deny("id-unavailable", false));
         };
-        let prompt = Arc::new(Prompt::new(id.clone(), bound, note, tags));
+        let prompt = Arc::new(Prompt::new(id.clone(), bound, mac, note, tags));
         let (tx, rx) = oneshot::channel();
         st.pending.push(Entry {
             id: id.clone(),

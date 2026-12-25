@@ -326,6 +326,7 @@ fn refused_start_id(e: &StartError) -> Option<&str> {
         StartError::ShuttingDown
         | StartError::HostMemory(_)
         | StartError::Id(_)
+        | StartError::Key(_)
         | StartError::Paths(_)
         | StartError::Launch(_)
         | StartError::Task(_) => None,
@@ -340,6 +341,7 @@ fn start_reason(e: &StartError) -> &'static str {
         StartError::HostMemory(_) => "host-memory",
         StartError::Launch(l) => l.reason(),
         StartError::Id(_)
+        | StartError::Key(_)
         | StartError::Paths(_)
         | StartError::Exited { .. }
         | StartError::Audit { .. }

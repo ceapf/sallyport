@@ -11,7 +11,7 @@ use sally_core::secrets::Secret;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, DuplexStream, ReadHalf, WriteHalf, split};
 
 use super::*;
-use crate::approvals::action::{Action, Bound};
+use crate::approvals::action::{Action, ActionKey, Bound};
 use crate::approvals::policy::Policy;
 use crate::approvals::render::{ACTION_CHARS, FULL_WIRE_BYTES, NOTE_CHARS, Prompt};
 use crate::approvals::{Approver, Desk, Gate, Limits};
@@ -371,8 +371,16 @@ impl Fx {
         };
         let approver = Arc::clone(&self.hub) as Arc<dyn Approver>;
         let (crash, _) = crate::daemon::crash::CrashReporter::channel();
-        let (gate, desk) =
-            crate::approvals::new(id.to_owned(), policy, limits, rec, Some(approver), crash);
+        let key = ActionKey::fresh().unwrap();
+        let (gate, desk) = crate::approvals::new(
+            id.to_owned(),
+            key,
+            policy,
+            limits,
+            rec,
+            Some(approver),
+            crash,
+        );
         self.gates.lock().unwrap().push(gate);
         self.fake.live.lock().unwrap().push((info(id), Some(desk)));
         sink
@@ -1072,6 +1080,10 @@ async fn another_start_failure_is_refused_and_recorded() {
         (StartError::HostMemory(over), "host-memory"),
         (
             StartError::Id(std::io::Error::other("no entropy")),
+            "start-failed",
+        ),
+        (
+            StartError::Key(std::io::Error::other("no entropy")),
             "start-failed",
         ),
     ] {

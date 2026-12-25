@@ -47,6 +47,7 @@ use super::rounds::why;
 use super::supervise::{EndLeft, StopLeft, Stopping, Supervised, WorkspaceLeft};
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
+use crate::approvals::action::ActionKey;
 use crate::approvals::policy::Policy;
 use crate::approvals::queue::{self, Approver, Desk, Limits};
 use crate::daemon::bundled::Bundled;
@@ -150,6 +151,9 @@ pub enum StartError {
     /// No session id could be drawn.
     #[error("session id: {0}")]
     Id(#[source] io::Error),
+    /// No key for the session's action digests could be drawn; nothing of it was made.
+    #[error("action key: {0}")]
+    Key(#[source] io::Error),
     /// The session's paths could not be formed.
     #[error("session paths: {0}")]
     Paths(#[source] ArgvError),
@@ -465,6 +469,7 @@ impl Registry {
         }
         let id = fresh_id(&self.p.scope).map_err(StartError::Id)?;
         let sid = id.as_str().to_owned();
+        let key = ActionKey::fresh().map_err(StartError::Key)?;
         let paths =
             SessionPaths::new(id, &self.p.sockets, &self.p.data).map_err(StartError::Paths)?;
         // What the validation accepted, recorded before anything is launched (SI-4): a failed
@@ -522,7 +527,7 @@ impl Registry {
         } else {
             record
         };
-        let (agent, desk) = self.agent(&manifest, &running, &record, &ops, &crash);
+        let (agent, desk) = self.agent(key, &manifest, &running, &record, &ops, &crash);
         // Line mode: the shell tool's runner, its default directory, the session's one audit
         // handle and operations.
         let line = Line::build(LineParts {
@@ -634,9 +639,11 @@ impl Registry {
         Ok(info)
     }
 
-    /// The session's agent server and approvals desk, built in memory.
+    /// The session's agent server and approvals desk, built in memory; `key` goes to the
+    /// approvals, its one holder.
     fn agent(
         &self,
+        key: ActionKey,
         manifest: &Arc<ValidatedManifest>,
         running: &Running,
         rec: &Recorder,
@@ -647,6 +654,7 @@ impl Registry {
         let sid = running.paths().id().as_str();
         let (gate, desk) = queue::new(
             sid.to_owned(),
+            key,
             Policy::from_manifest(manifest),
             Limits::from_manifest(&v.approvals),
             rec.clone(),

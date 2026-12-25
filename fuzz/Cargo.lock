@@ -894,6 +894,7 @@ dependencies = [
  "hyper-util",
  "pem",
  "rcgen",
+ "ring",
  "rustix",
  "rustls",
  "rustls-pki-types",

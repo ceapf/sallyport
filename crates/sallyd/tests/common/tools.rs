@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use sally_core::manifest::{AuditLevel, ValidatedManifest};
 use sallyd::approvals::Gated;
+use sallyd::approvals::action::ActionKey;
 use sallyd::approvals::policy::Policy;
 use sallyd::approvals::queue::{self, Approver, Desk, Limits, Seen};
 use sallyd::approvals::render::Prompt;
@@ -82,6 +83,7 @@ pub fn session(x: &Lx, v: &ValidatedManifest, r: &Running, timeout: Duration) ->
     let crash = CrashReporter::channel().0;
     let (gate, desk) = queue::new(
         r.paths().id().as_str().to_owned(),
+        ActionKey::fresh().unwrap(),
         Policy::from_manifest(v),
         Limits {
             timeout,

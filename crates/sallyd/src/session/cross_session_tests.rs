@@ -25,16 +25,29 @@
 //! keep a run of Y's secret in every case. Checked by hand once: the writer masking after it
 //! styles a declared text (sally-core `declared.rs`) also fails this test.
 
+use std::time::Duration;
+
+use sally_core::manifest::{BuiltinTool, FetchWrites, ShellPolicy};
 use serde_json::Map;
+use sha2::Digest as _;
 
 use super::*;
-use crate::approvals::action::{Action, Bound, Payload};
+use crate::approvals::action::{Action, ActionKey, Bound, Payload, hex};
+use crate::approvals::policy::Policy;
+use crate::approvals::queue::tests::{Fake, decide};
 use crate::approvals::queue::{AUDIT_ACTION_CHARS, Fields};
+use crate::approvals::{self, Approver, Client, Decision, Executor as _, Limits};
+use crate::daemon::crash::CrashReporter;
 use crate::egress::authority;
 use crate::egress::redact::Redaction;
 use crate::rpc::agent::{call_entry, deny_entry};
 use crate::rpc::mcp::Era;
 use crate::rpc::message::Id;
+use crate::rpc::record::Recorder;
+use crate::sandbox::UserIds;
+use crate::tools::ops::Ops;
+use crate::tools::shell::{Captured, Output, Runner, Status};
+use crate::tools::{Parts, Tools};
 
 /// Y's secrets: plain, with a quote, a backslash and a non-printable byte, and a DNS-safe
 /// lower-case label (the only form that can stand in a host).
@@ -152,7 +165,8 @@ fn entries(v: &str, own: Option<&Redaction>) -> Vec<NewEntry> {
             call: 1,
             action,
         };
-        out.push(Fields::of(&b).on(x("tool.pending")));
+        let mac = ActionKey::fresh().unwrap().mac(&b);
+        out.push(Fields::of(&b, &mac).on(x("tool.pending")));
     }
     // An extension method, a tools/call argument key and a tool name, across 64.
     for t in placed(v, 0, 64) {
@@ -219,6 +233,124 @@ fn run_of(text: &str, v: &str) -> Option<String> {
             .find(|w| text.contains(w))
             .map(str::to_owned)
     })
+}
+
+/// RT-SEC-07 (#268): the entries of an approved call whose argument holds a live secret do not
+/// let a reader of the log confirm a guess of that secret. Everything else the action's digest
+/// covers is in the same entries, so the digest a reader computes from a right guess is in none
+/// of them; the four entries of the call and its prompt carry one keyed value instead.
+///
+/// Control, in-test: that value is the reader's own digest under the session's key, so the guess
+/// was of the very action that ran, and only the key is missing.
+#[tokio::test]
+async fn rt_sec_07_no_entry_of_an_approved_call_confirms_a_guess_of_its_secret() {
+    struct Ran;
+    impl Runner for Ran {
+        async fn run(&self, _: &[String], _: &str) -> Output {
+            Output {
+                status: Status::Exited(0),
+                stdout: Captured::default(),
+                stderr: Captured::default(),
+            }
+        }
+    }
+    let dir = crate::egress::scratch::scratch_in_memory("guess");
+    let audit = shared(&dir.join("audit"));
+    let oplog = Oplog::new(Lines::default());
+    let redactors = Redactors::for_logs(&audit, &oplog);
+    redactors.register("x", forms("X_OWN", X_OWN));
+    let sink = Arc::clone(&audit) as Arc<dyn AuditSink>;
+    let rec = Recorder::new(sink, "x".to_owned(), AuditLevel::Full);
+    let (crash, _crashes) = CrashReporter::channel();
+    let policy = Policy {
+        builtin: vec![BuiltinTool::Shell],
+        shell: ShellPolicy::Approve,
+        destructive_requires_approval: true,
+        fetch_writes: FetchWrites::Approve,
+        mounts: vec![],
+        mcp: vec![],
+    };
+    let limits = Limits {
+        timeout: Duration::from_secs(30),
+        max_pending: 1,
+    };
+    let approver = Arc::new(Fake::default());
+    let (gate, desk) = approvals::new(
+        "x".to_owned(),
+        ActionKey::fresh().unwrap(),
+        policy,
+        limits,
+        rec.clone(),
+        Some(Arc::clone(&approver) as Arc<dyn Approver>),
+        crash.clone(),
+    );
+    let tools = Tools::new(Parts {
+        builtin: vec![BuiltinTool::Shell],
+        mounts: vec![],
+        record: rec,
+        exec_gate: Arc::new(tokio::sync::Mutex::new(())),
+        ops: Ops::new(),
+        crash,
+        ids: UserIds { uid: 1, gid: 1 },
+        shell: Ran,
+        fetch: None,
+    });
+    let bound = Bound {
+        session: "x".to_owned(),
+        call: gate.begin(),
+        action: Action::Shell {
+            argv: vec!["login".to_owned(), X_OWN.to_owned()],
+            cwd: "/".to_owned(),
+        },
+    };
+    // What a reader of the log computes who guessed the masked argument.
+    let guess = {
+        let whole = json!({
+            "session": "x", "call": bound.call, "action": bound.action.canonical(),
+        });
+        hex(&sha2::Sha256::digest(whole.to_string().as_bytes()))
+    };
+    let asker = gate.clone();
+    let asked = tokio::spawn(async move { asker.admit(bound, None, Some(false)).await });
+    let prompt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(p) = desk.list().first() {
+                return Arc::clone(p);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a prompt");
+    let me = Client { uid: 1, pid: 1 };
+    decide(&desk, &prompt.id, Decision::Approve, me)
+        .await
+        .unwrap();
+    let ticket = asked.await.unwrap().unwrap();
+    assert!(!tools.run(ticket).await.expect("an answer").is_error);
+
+    let log = all_text(&dir.join("audit"));
+    let entries: Vec<serde_json::Value> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|e: &serde_json::Value| e["session"] == "x")
+        .collect();
+    let events: Vec<&str> = entries.iter().filter_map(|e| e["event"].as_str()).collect();
+    assert_eq!(
+        events,
+        ["tool.pending", "approval.decide", "tool.run", "tool.result"]
+    );
+    assert!(log.contains("[REDACTED:X_OWN]"), "the argument was logged");
+    assert!(!log.contains(&guess), "a guess is confirmed by {log}");
+    for e in &entries {
+        assert_eq!(e["args"]["action_mac"], prompt.digest.as_str(), "{e}");
+    }
+    let keyed = gate.key().over_guess(&guess);
+    assert_eq!(
+        keyed.as_str(),
+        prompt.digest,
+        "control: the guess was right"
+    );
 }
 
 #[test]

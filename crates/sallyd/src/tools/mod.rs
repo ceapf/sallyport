@@ -248,6 +248,13 @@ fn add(v: &mut Value, key: &str, value: Value) {
     }
 }
 
+/// What every `tool.result` starts from: the call, the tool and the keyed digest its `tool.run`
+/// carries.
+fn result_args(t: &Ticket) -> Value {
+    let b = t.bound();
+    json!({"call": b.call, "tool": b.action.tool(), "action_mac": t.mac().as_str()})
+}
+
 fn sha256(b: &[u8]) -> String {
     hex(&Sha256::digest(b))
 }
@@ -327,7 +334,7 @@ impl<R: Runner> Core<R> {
 
     async fn run_read(
         &self,
-        b: &Bound,
+        ticket: &Ticket,
         m: &Mount,
         t: &Target,
         offset: u64,
@@ -335,7 +342,7 @@ impl<R: Runner> Core<R> {
     ) -> Option<ToolOutcome> {
         let rel = t.rel.clone();
         let res = on_root(&m.root, self.ids, move |r| fs::read(r, &rel, offset, len)).await;
-        let mut f = Fields::of(b);
+        let mut f = Fields::of(ticket.bound(), ticket.mac());
         add(&mut f.args, "mode", Value::from(mode_str(m.mode)));
         add(&mut f.args, "offset", Value::from(offset));
         add(&mut f.args, "len", Value::from(len));
@@ -366,10 +373,10 @@ impl<R: Runner> Core<R> {
             .then_some(out)
     }
 
-    async fn run_list(&self, b: &Bound, m: &Mount, t: &Target) -> Option<ToolOutcome> {
+    async fn run_list(&self, ticket: &Ticket, m: &Mount, t: &Target) -> Option<ToolOutcome> {
         let rel = t.rel.clone();
         let res = on_root(&m.root, self.ids, move |r| fs::list(r, &rel)).await;
-        let mut f = Fields::of(b);
+        let mut f = Fields::of(ticket.bound(), ticket.mac());
         add(&mut f.args, "mode", Value::from(mode_str(m.mode)));
         let out = match res {
             Ok(l) => {
@@ -410,7 +417,7 @@ impl<R: Runner> Core<R> {
         content: Option<&Payload>,
     ) -> Option<ToolOutcome> {
         let b = ticket.bound();
-        let mut f = Fields::of(b);
+        let mut f = Fields::of(b, ticket.mac());
         add(
             &mut f.args,
             "approval",
@@ -436,13 +443,13 @@ impl<R: Runner> Core<R> {
         } else {
             tokio::select! {
                 biased;
-                () = self.ops.stopped() => return self.aborted(b).await,
+                () = self.ops.stopped() => return self.aborted(ticket).await,
                 g = Arc::clone(&self.gate).lock_owned() => Some(g),
             }
         };
         // The last point before the effect: once it begins it runs to its end.
         if self.ops.is_closed() {
-            return self.aborted(b).await;
+            return self.aborted(ticket).await;
         }
         let rel = t.rel.clone();
         let res = match content {
@@ -462,7 +469,7 @@ impl<R: Runner> Core<R> {
                 .await
             }
         };
-        let mut r = json!({"call": b.call, "tool": b.action.tool(), "action_sha256": b.digest()});
+        let mut r = result_args(ticket);
         let out = match res {
             Ok(()) => {
                 add(&mut r, "outcome", Value::from("ok"));
@@ -485,11 +492,10 @@ impl<R: Runner> Core<R> {
     }
 
     /// The `tool.result` of a write or delete the session's stop kept from beginning.
-    async fn aborted(&self, b: &Bound) -> Option<ToolOutcome> {
-        let r = json!({
-            "call": b.call, "tool": b.action.tool(), "action_sha256": b.digest(),
-            "outcome": "aborted", "reason": ops::SESSION_STOP,
-        });
+    async fn aborted(&self, ticket: &Ticket) -> Option<ToolOutcome> {
+        let mut r = result_args(ticket);
+        add(&mut r, "outcome", Value::from("aborted"));
+        add(&mut r, "reason", Value::from(ops::SESSION_STOP));
         self.record(Actor::Sallyd, "tool.result", None, r)
             .await
             .then(|| failed(STOPPING))
@@ -507,8 +513,7 @@ impl<R: Runner> Core<R> {
     }
 
     async fn run_shell(&self, ticket: &Ticket, argv: &[String], cwd: &str) -> Option<ToolOutcome> {
-        let b = ticket.bound();
-        let mut f = Fields::of(b);
+        let mut f = Fields::of(ticket.bound(), ticket.mac());
         add(
             &mut f.args,
             "approval",
@@ -521,7 +526,7 @@ impl<R: Runner> Core<R> {
             return None;
         }
         let o = self.shell.run(argv, cwd).await;
-        let mut r = json!({"call": b.call, "tool": "shell", "action_sha256": b.digest()});
+        let mut r = result_args(ticket);
         for (name, c) in [("stdout", &o.stdout), ("stderr", &o.stderr)] {
             add(
                 &mut r,
@@ -592,7 +597,7 @@ impl<R: Runner> Core<R> {
         let (Some(f), Ok(u)) = (self.fetch.as_ref(), fetch_url::parse(url)) else {
             return Some(failed("tool_unavailable"));
         };
-        let mut e = Fields::of(b);
+        let mut e = Fields::of(b, ticket.mac());
         add(
             &mut e.args,
             "approval",
@@ -632,7 +637,7 @@ impl<R: Runner> Core<R> {
         } else {
             Some(Err(CREDENTIALS_CHANGED))
         };
-        let mut r = json!({"call": b.call, "tool": "fetch", "action_sha256": b.digest()});
+        let mut r = result_args(ticket);
         let out = match got {
             None => {
                 add(&mut r, "outcome", Value::from("killed"));
@@ -797,8 +802,10 @@ impl<R: Runner> Core<R> {
             return Some(failed("unknown-mount"));
         };
         match &b.action {
-            Action::FsRead { offset, len, .. } => self.run_read(b, m, target, *offset, *len).await,
-            Action::FsList { .. } => self.run_list(b, m, target).await,
+            Action::FsRead { offset, len, .. } => {
+                self.run_read(&ticket, m, target, *offset, *len).await
+            }
+            Action::FsList { .. } => self.run_list(&ticket, m, target).await,
             Action::FsWrite { content, .. } => {
                 self.run_file(&ticket, m, target, Some(content)).await
             }
