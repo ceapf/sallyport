@@ -7,7 +7,8 @@
 # the invoking shell's PATH, as make finds cargo, and the record names sha256sum and tar by the
 # path this shell found; the walk's find and getcap (inside `podman unshare`, under the helper's
 # environment) and the base check's python3 (under `env -i`) are absolute paths, since no shell
-# PATH reaches them.
+# PATH reaches them. The other tools of a script inside `podman unshare` (stat, cp, mv, ...) are
+# found on the helper's own PATH.
 #
 # Every podman call runs through the build helper (crates/sallyd/examples/build_podman.rs):
 # sallyd's own hermetic podman setup, in a state directory of this checkout (never sallyd's),
@@ -23,15 +24,21 @@
 #          directory joined with image-inputs (INPUTS_DIR; 0700, each file 0600). The state
 #          directory must already exist (start sallyd once); fetch creates only that folder. Runs
 #          and opens nothing it fetched: files are hashed as opaque bytes.
-# build    No network. First, for each pinned base: reads its raw config (the blob whose sha256
-#          is the image ID, from `save`) and refuses an ONBUILD trigger in it, which would run as
-#          a step of the build that the Containerfile check never sees. Then for each image:
+# build    No network. First the engine (images/engine.sh): llama.cpp's server compiled from its
+#          pinned source in the same confined build step, read out of that image from outside and
+#          compared with the snapshots in images/engine. It goes to target/images/engine/ with a
+#          record of its own; no image holds it yet, and its build image has no lock line. A
+#          failure there ends the build. Then, for each pinned base: reads its raw config (the
+#          blob whose sha256 is the image ID, from `save`) and refuses an ONBUILD trigger in it,
+#          which would run as a step of the build that the Containerfile check never sees. Then
+#          for each image:
 #          re-checks the fetched-inputs folder and each input (regular file, not a link, 0600)
 #          and hashes each against images/pins at use, never against anything fetch wrote;
 #          assembles a build context from its images/<image> files, the static shim and the
 #          fetched files only; checks the whole context at use (exactly the named regular files,
 #          each mode and each byte, fetched files against the pins); runs
-#          images/check-containerfile.sh on the context's Containerfile; builds it confined
+#          images/check-containerfile.sh on the context's Containerfile, which may start from
+#          the one base images/bases sets for this image; builds it confined
 #          (build_context); then checks the image without running it: its config, its labels
 #          (exactly sallyport.contract, from images/contract), its environment (exactly the list
 #          in images/env, read strictly: no proxy, certificate or verification variable), and
@@ -48,9 +55,9 @@
 # Output: target/images/. Nothing is deleted there; fetch and the install unlink only their own
 # temporary file, and podman_tools removes the fresh HOME it made for one call (outside this
 # folder). A fetch or a build that starts first moves an earlier images.lock to
-# images.lock.previous and the record images.fetched to images.fetched.previous (retire_lock:
-# renames, never a delete), so a fetch or build that fails leaves no images.lock for the install
-# to copy and no record. A run stopped before either starts (a failed shim or helper build in
+# images.lock.previous and the records images.fetched and engine/record to their .previous names
+# (retire_lock: renames, never a delete), so a fetch or build that fails leaves no images.lock
+# for the install to copy and no record. A run stopped before either starts (a failed shim or helper build in
 # `make images`, no build helper) moves nothing: the earlier lock stays. Each context goes into a
 # directory named by its key and is reused only when identical; a differing one is refused by
 # name. The key covers the context's inputs (bytes and modes), the pins, images/contract and
@@ -66,6 +73,8 @@ IMAGES_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$IMAGES_SRC/lib.sh"
 # shellcheck source=images/fetch.sh
 source "$IMAGES_SRC/fetch.sh"
+# shellcheck source=images/engine.sh
+source "$IMAGES_SRC/engine.sh"
 
 # The entry the launch argv runs, the relay, in every image (crates/sallyd/src/sandbox/argv.rs
 # SHIM; a test compares them).
@@ -143,6 +152,26 @@ if env != want:
 if labels != {"sallyport.contract": sys.argv[4]}:
     raise ValueError("labels " + repr(labels))
 print("equal")
+'
+
+# Shell text for the scripts that read a mounted image from outside: first_link <mount> <path>
+# prints the first component of the image's <path> that is a link, or nothing. From outside, an
+# absolute link would be followed onto the host.
+# shellcheck disable=SC2016 # expanded by the shell inside podman unshare
+FIRST_LINK_SH='
+first_link() {
+  at="$1"
+  rest="${2#/}"
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    at="$at/$part"
+    if [ "$rest" = "$part" ]; then rest=""; else rest="${rest#*/}"; fi
+    if [ -L "$at" ]; then
+      printf "%s" "${at#"$1"}"
+      return 0
+    fi
+  done
+}
 '
 
 # sha256 of one file, hex only; fails, printing nothing, unless sha256sum gave 64 hex digits. Every
@@ -267,15 +296,16 @@ read_env() (
   fi
 )
 
-# retire_lock <out>: moves an earlier <out>/images.lock (or a link of that name) to
+# retire_lock <out> [<record>]: moves an earlier <out>/images.lock (or a link of that name) to
 # <out>/images.lock.previous, then the record <out>/images.fetched to images.fetched.previous,
-# each replacing an earlier one there; renames, never a delete. The lock moves first: a failure
-# between the two leaves a record without a lock, never a lock without its record. The first
-# step of a fetch and of a build, so a run that fails leaves no images.lock for the install and
-# no record to read as the current build's.
+# then the record named, if any (the engine's, by the fetch and the engine's build: the images'
+# build runs after it), each replacing an earlier one there; renames, never a delete. The lock
+# moves first: a failure between them leaves a record without a lock, never a lock without its
+# record. The first step of a fetch and of a build, so a run that fails leaves no images.lock for
+# the install and no record to read as the current build's.
 retire_lock() {
   local out="$1" f
-  for f in images.lock images.fetched; do
+  for f in images.lock images.fetched ${2:+"$2"}; do
     if [[ -e "$out/$f" || -L "$out/$f" ]]; then
       mv -f -T -- "$out/$f" "$out/$f.previous" || return 1
     fi
@@ -289,7 +319,7 @@ fetch_inputs() (
   set -euo pipefail
   local pins="$1" out="$2" state="$3" helper="$4" curl="$5" max="$6" timeout="$7" i ref got
   local inputs="$state/$INPUTS_DIR"
-  retire_lock "$out" || exit 1
+  retire_lock "$out" engine/record || exit 1
   read_pins "$pins" || exit 1
   _state_dir_ok "$state" || exit 1
   if [[ ! -e "$inputs" && ! -L "$inputs" ]]; then
@@ -321,16 +351,37 @@ _has_command() {
 }
 
 # _sources <src> <image> <shim> <inputs>: "name mode source" lines, what the context holds and
-# nothing else. Needs read_pins to have run.
+# nothing else: of the pinned files, those pinned for this image. The engine's build (engine.sh)
+# holds its build step and its table program, and no relay: nothing of its image ever starts.
+# Needs read_pins to have run.
 _sources() {
   local src="$1" img="$2" shim="$3" inputs="$4" i
   printf 'Containerfile 644 %s\n' "$src/$img/Containerfile"
-  printf 'sally-shim 755 %s\n' "$shim"
+  if [[ "$img" == engine ]]; then
+    printf 'compile.sh 644 %s\n' "$src/$img/compile.sh"
+    printf 'tables.cpp 644 %s\n' "$src/$img/tables.cpp"
+  else
+    printf 'sally-shim 755 %s\n' "$shim"
+  fi
   if _has_command "$img"; then
     printf 'harness 755 %s\n' "$src/$img/harness"
   fi
   for i in "${!PIN_FILE_NAMES[@]}"; do
+    [[ "${PIN_FILE_IMAGES[$i]}" == "$img" ]] || continue
     printf '%s 644 %s\n' "${PIN_FILE_NAMES[$i]}" "$inputs/${PIN_FILE_NAMES[$i]}"
+  done
+}
+
+# _files_used <src>: every pinned file names an image that <src> holds a Containerfile for: one
+# that names another would be fetched and reach no context. Needs read_pins to have run.
+_files_used() {
+  local i
+  for i in "${!PIN_FILE_NAMES[@]}"; do
+    if [[ ! -f "$1/${PIN_FILE_IMAGES[$i]}/Containerfile" ]]; then
+      echo "images: ${PIN_FILE_NAMES[$i]} is pinned for the image ${PIN_FILE_IMAGES[$i]}, which" \
+        "has no Containerfile" >&2
+      return 1
+    fi
   done
 }
 
@@ -494,7 +545,7 @@ check_base() (
 # listed (another image's mount is not its own).
 check_image() (
   set -euo pipefail
-  local helper="$1" img="$2" ref="$3" contract="$4" envfile="$5" cfg want left mounted line
+  local helper="$1" img="$2" ref="$3" contract="$4" envfile="$5" cfg want mounted
   local list env labels verdict
   # RT-SUP-05's image facts: no entrypoint, no health check, no volume, the non-root user.
   cfg="$("$helper" image inspect --format \
@@ -531,24 +582,17 @@ check_image() (
   fi
   # The walk prints the image's mount point, its one line on stdout.
   # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
-  if ! mounted="$("$helper" unshare /bin/sh -c '
+  if ! mounted="$("$helper" unshare /bin/sh -c "$FIRST_LINK_SH"'
     set -eu
     r="$1"
     shift
     m="$(podman image mount "$r")"
     trap "podman image umount \"$r\" >/dev/null" EXIT
     printf "%s\n" "$m"
-    # For each path the launch runs: no link on any component, since from outside an absolute
-    # link would be followed onto the host. Then an executable regular file.
+    # For each path the launch runs: no link on any component, then an executable regular file.
     for e in "$@"; do
-      p="$m"
-      rest="${e#/}"
-      while [ -n "$rest" ]; do
-        c="${rest%%/*}"
-        p="$p/$c"
-        if [ "$rest" = "$c" ]; then rest=""; else rest="${rest#*/}"; fi
-        [ ! -L "$p" ] || { echo "no executable entry at $e: a link at ${p#"$m"}" >&2; exit 1; }
-      done
+      l="$(first_link "$m" "$e")"
+      [ -z "$l" ] || { echo "no executable entry at $e: a link at $l" >&2; exit 1; }
       [ -f "$m$e" ] && [ -x "$m$e" ] || { echo "no executable entry at $e" >&2; exit 1; }
     done
     # RT-FS-08, the image clause: no set-uid or set-gid entry, files and directories.
@@ -562,14 +606,22 @@ check_image() (
     echo "images: $img: the walk from outside failed" >&2
     exit 1
   fi
+  no_mount_left "$helper" "$img" "$mounted"
+)
+
+# no_mount_left <helper> <image> <mount point>: after a script that mounted the image under
+# `podman unshare` and named its mount point, the one line on its stdout: that mount is gone.
+# Only this image's mount point counts: another image's (a parallel build's walk) is not ours. A
+# mount point is the image's top layer's, so a parallel walk of an image sharing that layer still
+# fails this check (fail-closed). Each listed line ends with a space and its mount point; matched
+# literally.
+no_mount_left() (
+  set -euo pipefail
+  local helper="$1" img="$2" mounted="$3" left line
   if [[ "$mounted" != /* || "$mounted" == *$'\n'* ]]; then
     echo "images: $img: the walk named no mount point: $mounted" >&2
     exit 1
   fi
-  # Only this image's mount point counts: another image's (a parallel build's walk) is not ours.
-  # A mount point is the image's top layer's, so a parallel walk of an image sharing that layer
-  # still fails this check (fail-closed). Each listed line ends with a space and its mount
-  # point; matched literally.
   left="$("$helper" unshare podman image mount)" || exit 1
   while IFS= read -r line; do
     if [[ "$line" == *" $mounted" ]]; then
@@ -686,6 +738,7 @@ build_images() (
   # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
   retire_lock "$out" || exit 1
   read_pins "$pins" || exit 1
+  _files_used "$src" || exit 1
   contract="$(read_contract "$src/contract")" || exit 1
   read_env "$src/env" >/dev/null || exit 1
   # Every pinned base, before anything is assembled, on every call.
@@ -704,7 +757,8 @@ build_images() (
       sha="$(_sha "$ctx/$name")" || exit 1
       rec+=("context $img $name $sha")
     done < <(_sources "$src" "$img" "$shim" "$inputs")
-    bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" || exit 1
+    bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" "$img" "$src/bases" ||
+      exit 1
     name="${repo//\{\}/$img}"
     tag="$name:$prefix$key"
     # TODO(#437): the key does not cover the helper's configuration, so a tag built under an
@@ -836,18 +890,16 @@ main() {
   printf '#!/usr/bin/env bash\nexec %q %q "$@"\n' "$helper_bin" "$pstate" >"$h.tmp"
   chmod 755 "$h.tmp"
   mv -f -T -- "$h.tmp" "$h"
-  case "${1:-all}" in
-    fetch) fetch_inputs "$IMAGES_SRC/pins" "$out" "$state" "$h" "$FETCH_CURL" \
-      "$FETCH_MAX_BYTES" "$FETCH_TIMEOUT" ;;
-    build) build_images "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" \
-      "$pstate/mounts.conf" "$shim" 'localhost/sallyport-{}' '' workspace harness ;;
-    all)
-      fetch_inputs "$IMAGES_SRC/pins" "$out" "$state" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
-        "$FETCH_TIMEOUT"
-      build_images "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" \
-        "$pstate/mounts.conf" "$shim" 'localhost/sallyport-{}' '' workspace harness
-      ;;
-  esac
+  if [[ "${1:-all}" != build ]]; then
+    fetch_inputs "$IMAGES_SRC/pins" "$out" "$state" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
+      "$FETCH_TIMEOUT"
+  fi
+  if [[ "${1:-all}" != fetch ]]; then
+    build_engine "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" "$pstate/mounts.conf" \
+      "$root/crates/sally-core/src/model/mod.rs" 'localhost/sallyport-{}' ''
+    build_images "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" \
+      "$pstate/mounts.conf" "$shim" 'localhost/sallyport-{}' '' workspace harness
+  fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

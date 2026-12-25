@@ -1,0 +1,58 @@
+# engine commit a49db739fba21964e5a05c4d8c35e352b293242e
+tensor 0 1 4 f32
+tensor 1 1 2 f16
+tensor 2 32 18 q4_0
+tensor 3 32 20 q4_1
+tensor 4 0 0 REMOVED
+tensor 5 0 0 REMOVED
+tensor 6 32 22 q5_0
+tensor 7 32 24 q5_1
+tensor 8 32 34 q8_0
+tensor 9 32 36 q8_1
+tensor 10 256 84 q2_K
+tensor 11 256 110 q3_K
+tensor 12 256 144 q4_K
+tensor 13 256 176 q5_K
+tensor 14 256 210 q6_K
+tensor 15 256 292 q8_K
+tensor 16 256 66 iq2_xxs
+tensor 17 256 74 iq2_xs
+tensor 18 256 98 iq3_xxs
+tensor 19 256 50 iq1_s
+tensor 20 32 18 iq4_nl
+tensor 21 256 110 iq3_s
+tensor 22 256 82 iq2_s
+tensor 23 256 136 iq4_xs
+tensor 24 1 1 i8
+tensor 25 1 2 i16
+tensor 26 1 4 i32
+tensor 27 1 8 i64
+tensor 28 1 8 f64
+tensor 29 256 56 iq1_m
+tensor 30 1 2 bf16
+tensor 31 0 0 TYPE_Q4_0_4_4 REMOVED, use Q4_0 with runtime repacking
+tensor 32 0 0 TYPE_Q4_0_4_8 REMOVED, use Q4_0 with runtime repacking
+tensor 33 0 0 TYPE_Q4_0_8_8 REMOVED, use Q4_0 with runtime repacking
+tensor 34 256 54 tq1_0
+tensor 35 256 66 tq2_0
+tensor 36 0 0 TYPE_IQ4_NL_4_4 REMOVED, use IQ4_NL with runtime repacking
+tensor 37 0 0 TYPE_IQ4_NL_4_8 REMOVED, use IQ4_NL with runtime repacking
+tensor 38 0 0 TYPE_IQ4_NL_8_8 REMOVED, use IQ4_NL with runtime repacking
+tensor 39 32 17 mxfp4
+tensor 40 64 36 nvfp4
+tensor 41 128 18 q1_0
+tensor 42 64 18 q2_0
+tensor 43 1 1 f8_e4m3
+metadata 0 u8
+metadata 1 i8
+metadata 2 u16
+metadata 3 i16
+metadata 4 u32
+metadata 5 i32
+metadata 6 f32
+metadata 7 bool
+metadata 8 str
+metadata 9 arr
+metadata 10 u64
+metadata 11 i64
+metadata 12 f64

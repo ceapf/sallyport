@@ -4,18 +4,41 @@
 # base <name> <registry>/<repository>@sha256:<64 hex>
 #   A base image, pulled by digest into the user's image store through the build helper. The
 #   digest is that of the multi-platform index; podman runs its linux/amd64 manifest, and the
-#   build's record (images.fetched) lists the reference as pulled. Every FROM line must name
-#   one of these references exactly.
-# file <name> https://<url> <sha256, 64 hex> <bytes>
+#   build's record (images.fetched) lists the reference as pulled. A FROM line must name
+#   exactly the reference images/bases sets for its image.
+# file <name> https://<url> <sha256, 64 hex> <bytes> <image>
 #   A wheel, a distribution package from a dated snapshot at an exact version, or a tarball:
-#   downloaded by images/fetch.sh and hashed as an opaque file, never opened by the fetch.
+#   downloaded by images/fetch.sh and hashed as an opaque file, never opened by the fetch. It is
+#   copied into the build context of the image it names (images/<image>/) and into no other.
 #
 # One entry per line, fields separated by spaces. A name appears once. Any other line fails.
 #
-# No file entries yet: neither image needs a wheel or a package today, and an input with no
-# purpose is still a supply-chain input. The first pull request that adds one runs the image job
-# on the wire, the fetcher's first real download.
+# An input with no purpose is still a supply-chain input: neither the workspace nor the harness
+# image needs a wheel or a package today, so neither has a file here.
 
 # python:3.12-slim (Python 3.12.16, Debian), index digest; its linux/amd64 manifest is
 # sha256:05a994d2344eb364cc186910f4fc8786a38215f39f00d0acc25bff33a08f4177.
 base python docker.io/library/python@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+
+# The engine's build (images/engine): its compiler, its source and its build tool. That image never
+# runs, and images/bases gives its base to no other. The engine is one static executable, so the C
+# and C++ libraries it links from this base are inside it: a fix to them reaches the engine only
+# when this pin moves.
+# buildpack-deps:trixie (gcc 14.2, make, git), Docker's official image, index digest; its
+# linux/amd64 manifest is
+# sha256:12b4d0a69e0002629fb1cafcbee44d46724901150c1c48730c80a7c3fc301032. What vouches for it: the
+# registry alone, read on 24 Dec 2026.
+base compiler docker.io/library/buildpack-deps@sha256:9ee2912b56201d736f585ef31f2ded84cd003b072c500d771d754d02c7f66dcc
+# llama.cpp at the commit sally-core's model tables were read at (model/mod.rs ENGINE_COMMIT); the
+# archive's own header names it too. What vouches for it, checked on 24 Dec 2026: all 4199 files of
+# the archive have the paths, modes and git blob ids of that commit's tree, read from a clone.
+# GitHub does not promise that an archive's bytes stay the same: a hash that stops matching is
+# compared with the commit in that way again, never just replaced by the new one.
+file engine-source https://codeload.github.com/ggml-org/llama.cpp/tar.gz/a49db739fba21964e5a05c4d8c35e352b293242e a1a495b5c1b963bbfb95d6ed83eac9fc37c41d4a2e49d63f9e7bcd9a522d9a61 39192834 engine
+# CMake 3.31.10, Kitware's own binary. What vouches for it, checked on 24 Dec 2026: Kitware's list
+# of hashes (cmake-3.31.10-SHA-256.txt) holds this one, and its signature verifies with the subkey
+# C6C265324BBEBDC350B513D02D2CEF1034921684 of the key
+# CBA23971357C2E6590D9EFD3EC8FEF3A7BFB4EDA, the key Arch Linux's cmake package names as well. A
+# message of 9 May 2016 on Kitware's own list (cmake.org/pipermail/cmake/2016-May/063378.html) shows
+# both fingerprints whole, and cmake.org's download page names the subkey today.
+file cmake https://cmake.org/files/v3.31/cmake-3.31.10-linux-x86_64.tar.gz 3cb3dd247b6a1de2d0f4b20c6fd4326c9024e894cebc9dc8699758887e566ca7 55010952 engine

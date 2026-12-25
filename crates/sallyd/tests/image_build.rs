@@ -123,6 +123,7 @@ impl Build {
             .unwrap();
         std::fs::write(root.join("src/contract"), CONTRACT_FILE).unwrap();
         std::fs::write(root.join("src/env"), BASE_ENV_FILE).unwrap();
+        std::fs::write(root.join("src/bases"), format!("{img} base\n")).unwrap();
         std::fs::write(
             root.join("config/sallyport/config.toml"),
             format!(
@@ -335,7 +336,7 @@ fn payload_pin(body: &[u8]) -> (String, String) {
         .map(|x| format!("{x:02x}"))
         .collect();
     let line = format!(
-        "file payload https://files.example/payload {sha} {}\n",
+        "file payload https://files.example/payload {sha} {} img\n",
         body.len()
     );
     (sha, line)
@@ -1212,8 +1213,8 @@ const CANNED_DEV: &str = "Inter-|   Receive |  Transmit\n face |bytes packets|by
 /// control, is what the hard rules forbid: the canned table with one route and a second
 /// interface fails the same route clauses. For podman's masked and read-only paths, `podman
 /// build` 4.9.3 documents no option that takes one away: the confined step's own table with one
-/// line changed fails the mounts clause. The control shows no planted `containers.conf` variable and no hook run on
-/// podman 4.9.3, so neither is a clause here.
+/// line changed fails the mounts clause. The control shows no planted `containers.conf` variable
+/// and no hook run on podman 4.9.3, so neither is a clause here.
 #[test]
 fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hostile_configuration() {
     assert_kernel_paths_agree();
