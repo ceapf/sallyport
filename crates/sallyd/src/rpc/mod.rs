@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod attach;
 pub mod control;
+mod control_create;
 pub mod control_line;
 pub mod control_methods;
 pub mod control_models;

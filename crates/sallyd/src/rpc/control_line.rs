@@ -17,24 +17,25 @@
 //!
 //! Until its create reply every session belongs to its connection: nobody was answered its id,
 //! though `sessions.list` may show it already. A connection that ends first ends the start, and
-//! with it the session, `disconnect`; so does a reply that cannot be written. Once the reply is
-//! written, a session created without `lifetime` outlives the connection.
+//! with it the session, `disconnect` (`control_create.rs`); so does a reply that cannot be
+//! written. Once the reply is written, a session created without `lifetime` outlives the
+//! connection.
 
 use sally_core::audit::Actor;
-use sally_proto::{CreateParams, Output, method, notification};
+use sally_proto::{Output, method, notification};
 use serde_json::json;
-use tokio::io::{AsyncBufRead, AsyncWrite};
+use tokio::io::AsyncWrite;
 use tokio::sync::oneshot;
 
 use super::agent::{line, success};
 use super::attach::{self, Ended, InputState};
-use super::control::{Conn, Control, closed, refused, write};
+use super::control::{Conn, Control, refused, write};
 use super::control_methods::{AttachCall, Done, InputCall, SessionSet, refusal_entry, value};
 use super::line::{NotStarted, Running};
 use super::message::Id;
 use super::record::Recorder;
 use crate::sandbox::SessionId;
-use crate::session::{ClientLeft, StopOutcome};
+use crate::session::StopOutcome;
 use crate::tools::shell::{Chunk, Input};
 
 /// A connection's attached command.
@@ -268,38 +269,6 @@ impl<S: SessionSet> Control<S> {
         write(w, &reply).await
     }
 
-    /// `sessions.create`, its connection watched from here to the reply: `reader` is the
-    /// connection's. Its end, a half-close included, is told to the start, which ends the session;
-    /// the create is not dropped but waited for, and this closes the connection. Dropped (at
-    /// `sallyd`'s stop), it tells the start nothing. A client that sends another request behind
-    /// its create hides its own end until the reply ([`closed`]).
-    pub(crate) async fn create_watched<R: AsyncBufRead + Unpin>(
-        &self,
-        p: CreateParams,
-        conn: &mut Conn,
-        reader: &mut R,
-    ) -> Done {
-        let left = ClientLeft::default();
-        let creating = self.create(p, conn, &left);
-        tokio::pin!(creating);
-        tokio::select! {
-            biased;
-            done = &mut creating => return done,
-            () = closed(reader) => left.tell(),
-        }
-        let _ = creating.await;
-        Done::Close
-    }
-
-    /// The client of a create left while session `id` started, whose log says how it ended: no
-    /// reply, and an entry here only when its stop failed.
-    pub(crate) async fn left_while_starting(&self, id: &str, stop: StopOutcome) -> Done {
-        if let StopOutcome::Failed(why) = stop {
-            not_stopped(&self.p.record, id, &why).await;
-        }
-        Done::Close
-    }
-
     /// The guard that stops session `id` when its connection ends.
     pub(crate) fn bind(&self, id: &str) -> Bound {
         let sessions = self.p.sessions.clone();
@@ -317,7 +286,7 @@ impl<S: SessionSet> Control<S> {
 }
 
 /// The control log's entry for session `id`, whose client is gone and whose stop failed.
-async fn not_stopped(record: &Recorder, id: &str, why: &str) {
+pub(super) async fn not_stopped(record: &Recorder, id: &str, why: &str) {
     let args = json!({"id": id, "reason": "stop-failed", "cause": "disconnect"});
     let entry = record.entry(Actor::Sallyd, "session.refuse", Some("refuse"));
     let _ = record
