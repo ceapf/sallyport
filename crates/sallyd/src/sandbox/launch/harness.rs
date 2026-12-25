@@ -1,23 +1,28 @@
 //! The harness launch (#123): into a live session only, beside its
 //! workspace. The harness binds only its own socket directory, which the session's workspace
 //! launch made, and creates nothing; its claim on the session's harness keeps a second launch
-//! from creating, or cleaning up, a container of the same name.
+//! from creating, or cleaning up, a container of the same name. The claim is held until the
+//! harness's containers are confirmed gone, also once the workspace's stop has released the
+//! session: its id stays live for the harness alone, so no orphan sweep takes it.
 //!
-//! The session layer stops the harness before the workspace: the workspace's stop releases the
-//! session, and with it the harness claim, while the harness would still run. TODO(#133): the
-//! session layer launches and stops no harness yet.
+//! The session's stop ends the harness its supervisor was handed (`Registry::attach_harness`) and
+//! waits for one it was not: a launch, its cleanup and a handle someone else holds are counted
+//! (`RoleWork`) until their last entry. What an abandoned cleanup left, the stop removes by name
+//! ([`Launcher::take_over`]). A session that is stopping takes no harness: its claim is refused,
+//! and a launch already past that is refused before its `podman start`. TODO(#133): no session's
+//! start launches a harness yet.
 
 use std::sync::Arc;
 
 use sally_core::manifest::ValidatedManifest;
 
-use super::parts::{HostPin, Subject};
+use super::parts::{HostPin, Subject, role_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, blocking};
 use crate::sandbox::argv::{SOCKETS_GUEST, harness_build};
 use crate::sandbox::dirs::check_harness_dirs;
 use crate::sandbox::images::Chosen;
-use crate::sandbox::types::{CheckedRuntime, ImageRef, SessionPaths};
+use crate::sandbox::types::{CheckedRuntime, ImageRef, Role, SessionPaths};
 
 /// What a harness launch needs.
 #[derive(Debug, Clone)]
@@ -46,11 +51,15 @@ impl Launcher {
         self: &Arc<Self>,
         req: HarnessRequest,
     ) -> Result<RoleRunning, LaunchError> {
-        self.spawn_role(Request::Harness(req), None).await
+        // Counted before the task exists: a stop of the session from here on waits for it.
+        let work = self
+            .sessions
+            .role_work(Role::Harness, req.paths.id().as_str());
+        self.spawn_role(Request::Harness(req), work).await
     }
 
     /// Step 0: the image, the session's directories checked, then the session's harness claimed
-    /// (only while it is live). The claim comes last, with no await after it, so a launch task
+    /// (only while it is live and not stopping). The claim comes last, with no await after it, so a launch task
     /// cut short here never holds it without the guard that frees it (RT-AG-08b).
     pub(super) async fn admit_harness(&self, req: &HarnessRequest) -> Result<Chosen, LaunchError> {
         let image = req.image()?;
@@ -73,11 +82,11 @@ impl Launcher {
         let common = self.common_args(runtime, req.paths.data_root().join("profiles"));
         let built = harness_build(&common, &req.paths, &req.manifest, image.image())?;
         let sid = req.paths.id();
+        let [_, name] = role_containers(Role::Harness, sid.as_str());
         let prepared = Prepared {
             subject: Subject(sid.clone()),
             level: req.manifest.manifest().audit.level,
-            // TODO(#135): one container-name function for every role.
-            name: format!("sp-h-{}", sid.as_str()),
+            name,
             launch_args: vec![("image", present.as_str().into())],
             image: present,
             built,

@@ -103,11 +103,13 @@ impl Serving {
     }
 }
 
-/// What a session's supervisor holds of its model.
+/// What a session's supervisor holds of its model, and of the harness that asks it.
 #[derive(Default)]
 pub(super) struct Model {
     /// The session's inference instance.
     pub(super) instance: Option<RoleRunning>,
+    /// The session's harness.
+    pub(super) harness: Option<RoleRunning>,
     /// Its server, once the engine was ready.
     pub(super) serving: Option<Serving>,
 }

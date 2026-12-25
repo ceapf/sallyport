@@ -47,13 +47,13 @@ impl Subject {
     }
 }
 
-/// The two containers a launch of session `id`'s inference instance makes, in the order they are
-/// removed: the mount-link probe, then the instance.
+/// The two containers a launch of session `id`'s `role` makes, in the order they are removed: the
+/// mount-link probe, then the role's own.
 #[must_use]
-pub(crate) fn instance_containers(id: &str) -> [String; 2] {
+pub(crate) fn role_containers(role: Role, id: &str) -> [String; 2] {
     [
-        format!("{}{id}", probe_prefix(Role::Inference)),
-        format!("{}{id}", container_prefix(Role::Inference)),
+        format!("{}{id}", probe_prefix(role)),
+        format!("{}{id}", container_prefix(role)),
     ]
 }
 
@@ -1145,10 +1145,14 @@ mod tests {
     }
 
     #[test]
-    fn an_instances_containers_are_its_probe_then_itself() {
+    fn a_roles_containers_are_its_probe_then_itself() {
         assert_eq!(
-            instance_containers("s-1"),
+            role_containers(Role::Inference, "s-1"),
             ["sp-probe-infer-s-1", "sp-infer-s-1"]
+        );
+        assert_eq!(
+            role_containers(Role::Harness, "s-1"),
+            ["sp-probe-h-s-1", "sp-h-s-1"]
         );
     }
 
