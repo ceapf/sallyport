@@ -2,8 +2,8 @@
 
 > **Status: pre-alpha. Not ready for use. No security guarantees yet.**
 > The security core and a minimal command line are built and tested (milestone M1 of 6, exited
-> 24 November 2026). No model runs in Sallyport yet, nothing is released, and the interfaces
-> will change. Do not rely on Sallyport to contain anything today.
+> 24 November 2026). Nothing is released, and the interfaces will change. Do not rely on
+> Sallyport to contain anything today.
 
 Sallyport is a desktop suite for running local LLMs and agent harnesses inside rootless Podman
 sandboxes. A strict permission manifest says what each session may touch (folders, hosts,
@@ -36,8 +36,9 @@ sandbox, approvals answered on a terminal, and a hash-chained audit log (`sally 
 There is no published sandbox image yet, so today that path is exercised by the test suite,
 which builds its own image.
 
-There is an agent harness and an image for it, but no session starts one yet. There is no model, no
-installer and no UI.
+A session can be started with a model imported into Sallyport's library, over `sallyd`'s control
+socket; no command does it yet. There is an agent harness and an image for it, but no session
+starts one yet. There is no installer and no UI.
 
 ## How it has been checked
 
