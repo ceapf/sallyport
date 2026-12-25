@@ -321,7 +321,8 @@ async fn a_response_whose_entry_fails_never_completes() {
 async fn a_client_that_drops_a_redacted_body_still_gets_it_recorded() {
     let r = echoing(Arc::new(|req: &str| {
         let token = token(req);
-        let pad = "z".repeat(80);
+        // As much as the stream holds back: six bytes for each of the secret's.
+        let pad = "z".repeat(6 * value(0).len());
         let pauses = PAUSE.repeat(30);
         Some(format!(
             "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n{token}{pad}{pauses}rest"

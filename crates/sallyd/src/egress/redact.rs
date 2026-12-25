@@ -3,8 +3,13 @@
 //!
 //! Every byte covered by an occurrence of any form of any of the session's secrets is replaced
 //! by the session's filler byte, and nothing else: the output has the input's length, so framing
-//! and `Content-Length` never change (decision 2). Occurrences are found in the *original* bytes
+//! and `Content-Length` never change (decision 2). A value is found in every spelling of its bytes
+//! in a JSON string or a URL ([`sally_core::audit::spelling`]), its base64 and the rendered header
+//! values as they are. Occurrences are found in the *original* bytes
 //! and their union is replaced, so overlapping forms of two secrets are both removed whole.
+//!
+//! A response that can be read in more ways than the search keeps ([`TooMany`]) is refused: what
+//! the search left unread could hold the value.
 //!
 //! The filler is the first of [`FILLERS`] that occurs in no form of the session;
 //! a session where every candidate occurs is refused ([`RedactionError::NoFiller`]). So no form
@@ -18,9 +23,8 @@
 //! arrived of, and at least one, so a body's end always waits for its report; it emits a byte
 //! only once no later occurrence can cover it. Its output is the
 //! same for every split of the same input ([`Redaction::bytes`] is the one-shot form). Each push
-//! scans only the windows that end in the new piece: an occurrence wholly inside the bytes held
-//! before was marked by an earlier push. The bytes it holds may be part of a secret: they are
-//! wiped when the stream drops, and a growing buffer wipes the one it replaces.
+//! reads only the new piece: every search keeps where it stands. The bytes it holds may be part of
+//! a secret: they are wiped when the stream drops, and a growing buffer wipes the one it replaces.
 //!
 //! A stream also counts, per secret, the emitted bytes that any occurrence of that secret's forms
 //! covers, and the emitted filler bytes in all ([`Tally`]); the response's `egress.response`
@@ -36,7 +40,8 @@ use std::task::{Context, Poll, ready};
 
 use hyper::body::{Body, Bytes, Frame, SizeHint};
 use hyper::http::header::{HeaderMap, HeaderValue};
-use sally_core::audit::{Redactor, SessionForms};
+use sally_core::audit::spelling::{Borders, FAMILIES, Finder, TooMany};
+use sally_core::audit::{Form, Redactor, SessionForms};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::meter::BoxError;
@@ -46,9 +51,16 @@ use super::meter::BoxError;
 /// percent-encoding, JSON escaping, a `{basic}` blob's padded standard base64) produces one
 /// unless the raw value holds it.
 pub const FILLERS: [u8; 8] = *b"*#~^|!$@";
-/// The longest form a redaction accepts: a store value is at most 8 KiB, its longest form (the
-/// percent-encoding) three times that, and the injected header value adds its format's text.
-pub const MAX_FORM: usize = 32 * 1024;
+/// The longest occurrence a redaction accepts: a store value is at most 8 KiB, and its longest
+/// spelling (`\u00XX` for each byte) six times that.
+pub const MAX_FORM: usize = 48 * 1024;
+
+/// The most text bytes an occurrence of `form` takes.
+fn longest_of(form: &Form) -> usize {
+    let spelled = FAMILIES.iter().map(|f| f.longest()).max().unwrap_or(1);
+    let each = if form.is_value() { spelled } else { 1 };
+    form.expose().len().saturating_mul(each)
+}
 
 /// A form longer than [`MAX_FORM`]; names the secret, never the form.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -71,11 +83,33 @@ pub enum RedactionError {
 /// Built once per session; shared by every tunnel's streams.
 pub struct Redaction {
     forms: Arc<SessionForms>,
+    /// The borders of each secret's forms, in the order of `forms`.
+    borders: Vec<Vec<Borders>>,
+    /// Every form in lower case, for the names of headers.
+    lowered: Vec<Lowered>,
     filler: u8,
     longest: usize,
     /// The same forms as `[REDACTED:NAME]` patterns, carried by the session's audit entries for
     /// the text the sandbox chose.
     audit: Arc<Redactor>,
+}
+
+/// A form in lower case; wiped on drop.
+struct Lowered {
+    text: Zeroizing<Vec<u8>>,
+    borders: Borders,
+    value: bool,
+}
+
+impl Lowered {
+    fn of(form: &Form) -> Self {
+        let text = Zeroizing::new(form.expose().as_bytes().to_ascii_lowercase());
+        Self {
+            borders: Borders::of(&text),
+            text,
+            value: form.is_value(),
+        }
+    }
 }
 
 impl fmt::Debug for Redaction {
@@ -99,7 +133,7 @@ impl Redaction {
         let mut longest = 0;
         for (name, list) in forms.secrets() {
             for form in list {
-                let len = form.expose().len();
+                let len = longest_of(form);
                 if len > MAX_FORM {
                     return Err(TooLong(name.to_owned()).into());
                 }
@@ -107,8 +141,17 @@ impl Redaction {
             }
         }
         let filler = filler_for(&forms).ok_or(RedactionError::NoFiller)?;
+        let borders = |f: &Form| Borders::of(f.expose().as_bytes());
         Ok(Self {
             audit: Arc::new(Redactor::from_forms([Arc::clone(&forms)])),
+            borders: forms
+                .secrets()
+                .map(|(_, list)| list.iter().map(borders).collect())
+                .collect(),
+            lowered: forms
+                .secrets()
+                .flat_map(|(_, list)| list.iter().map(Lowered::of))
+                .collect(),
             forms,
             filler,
             longest,
@@ -142,31 +185,39 @@ impl Redaction {
     }
 
     /// `data` with every covered byte replaced.
-    #[must_use]
-    pub fn bytes(self: &Arc<Self>, data: &[u8]) -> Vec<u8> {
-        self.scan(data).bytes
+    ///
+    /// # Errors
+    /// [`TooMany`] as for [`Stream::push`].
+    pub fn bytes(self: &Arc<Self>, data: &[u8]) -> Result<Vec<u8>, TooMany> {
+        self.scan(data).map(|s| s.bytes)
     }
 
     /// `data` redacted, with the offset of its first covered byte and what was redacted.
-    #[must_use]
-    pub fn scan(self: &Arc<Self>, data: &[u8]) -> Scan {
+    ///
+    /// # Errors
+    /// [`TooMany`] as for [`Stream::push`].
+    pub fn scan(self: &Arc<Self>, data: &[u8]) -> Result<Scan, TooMany> {
         let mut s = self.stream();
-        let mut bytes = s.push(data);
+        let mut bytes = s.push(data)?;
         bytes.extend(s.finish());
-        Scan {
+        Ok(Scan {
             bytes,
             first: s.first_covered(),
             tally: s.tally().clone(),
-        }
+        })
     }
 
     /// A stream over one body.
     #[must_use]
     pub fn stream(self: &Arc<Self>) -> Stream {
         Stream {
+            finders: self
+                .forms
+                .secrets()
+                .map(|(_, list)| list.iter().map(|f| Finder::of(f.is_value())).collect())
+                .collect(),
             redaction: Arc::clone(self),
             held: Zeroizing::new(Vec::new()),
-            covered: Vec::new(),
             pending: Vec::new(),
             base: 0,
             first: None,
@@ -259,10 +310,10 @@ impl Tally {
 /// One body's redaction, fed in pieces.
 pub struct Stream {
     redaction: Arc<Redaction>,
+    /// The search for each secret's forms, in the order of the redaction's.
+    finders: Vec<Vec<Finder>>,
     /// Bytes not yet emitted, as received; wiped on drop.
     held: Zeroizing<Vec<u8>>,
-    /// Per held byte: whether an occurrence covers it.
-    covered: Vec<bool>,
     /// Per secret: the stream ranges `[start, end)` its occurrences cover and that are not yet
     /// emitted, sorted and merged.
     pending: Vec<Vec<(u64, u64)>>,
@@ -285,16 +336,20 @@ impl fmt::Debug for Stream {
 
 impl Stream {
     /// Takes the next piece; returns the bytes no later occurrence can cover, redacted.
-    #[must_use]
-    pub fn push(&mut self, piece: &[u8]) -> Vec<u8> {
-        let before = self.held.len();
+    ///
+    /// # Errors
+    /// [`TooMany`] when the body can be read in more ways than the search for a value keeps, and
+    /// at every later piece. What was held is discarded ([`Self::discard`]), and `piece` with it.
+    pub fn push(&mut self, piece: &[u8]) -> Result<Vec<u8>, TooMany> {
+        if let Err(e) = self.search(piece) {
+            self.discard();
+            return Err(e);
+        }
         append_wiped(&mut self.held, piece);
-        self.covered.resize(self.held.len(), false);
-        self.mark(before);
         // At least one byte stays back, so a body's end always passes through `finish` and its
         // report, even when the longest form is one byte (re-review L2).
         let keep = self.redaction.longest.saturating_sub(1).max(1);
-        self.emit(self.held.len().saturating_sub(keep))
+        Ok(self.emit(self.held.len().saturating_sub(keep)))
     }
 
     /// The end of the body: everything still held, redacted.
@@ -325,93 +380,78 @@ impl Stream {
     /// is emitted.
     pub fn discard(&mut self) {
         self.held.zeroize();
-        self.covered.clear();
         self.pending.clear();
     }
 
-    /// Marks every byte that an occurrence lying wholly inside `held` and ending after its first
-    /// `before` bytes covers (the others were marked by earlier pushes), and records the
-    /// occurrence's range for its secret.
-    // TODO(#362): the window scan costs the piece's length times the form's per form, bounded by
-    // the response cap, not the frame cap; move to the audit writer's linear search.
-    fn mark(&mut self, before: usize) {
-        let redaction = Arc::clone(&self.redaction);
-        for (secret, (_, forms)) in redaction.forms.secrets().enumerate() {
-            for form in forms {
-                let needle = form.expose().as_bytes();
-                if needle.is_empty() {
-                    continue;
-                }
-                let from = before.saturating_sub(needle.len().saturating_sub(1));
-                let Some(tail) = self.held.get(from..) else {
-                    continue;
-                };
-                let mut found = Vec::new();
-                for (j, window) in tail.windows(needle.len()).enumerate() {
-                    if window == needle {
-                        found.push(from.saturating_add(j));
-                    }
-                }
-                for start in found {
-                    self.cover(secret, start, needle.len());
-                }
+    /// Reads `piece` for every form, and keeps the ranges each secret's occurrences cover.
+    fn search(&mut self, piece: &[u8]) -> Result<(), TooMany> {
+        let redaction = &self.redaction;
+        self.pending.resize_with(self.finders.len(), Vec::new);
+        for ((finders, ranges), ((_, forms), borders)) in self
+            .finders
+            .iter_mut()
+            .zip(&mut self.pending)
+            .zip(redaction.forms.secrets().zip(&redaction.borders))
+        {
+            let before = ranges.len();
+            for ((finder, form), borders) in finders.iter_mut().zip(forms).zip(borders) {
+                finder.push(borders, form.expose().as_bytes(), piece, ranges)?;
+            }
+            if ranges.len() > before {
+                merge(ranges);
             }
         }
-    }
-
-    /// An occurrence of `secret` covers `len` held bytes from `start`.
-    fn cover(&mut self, secret: usize, start: usize, len: usize) {
-        for c in self.covered.iter_mut().skip(start).take(len) {
-            *c = true;
-        }
-        if self.pending.len() <= secret {
-            self.pending.resize_with(secret.saturating_add(1), Vec::new);
-        }
-        let at = self.base.saturating_add(as_u64(start));
-        let range = (at, at.saturating_add(as_u64(len)));
-        if let Some(ranges) = self.pending.get_mut(secret) {
-            ranges.push(range);
-            ranges.sort_unstable();
-            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-            for &(s, e) in ranges.iter() {
-                match merged.last_mut() {
-                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
-                    _ => merged.push((s, e)),
-                }
-            }
-            *ranges = merged;
-        }
+        Ok(())
     }
 
     /// Emits the first `n` held bytes, covered ones as the filler, and counts them.
     fn emit(&mut self, n: usize) -> Vec<u8> {
-        let filler = self.redaction.filler;
         let mut out = Vec::with_capacity(n);
-        for (i, (byte, covered)) in self.held.iter().zip(&self.covered).take(n).enumerate() {
-            if *covered {
-                self.first
-                    .get_or_insert(self.base.saturating_add(as_u64(i)));
-                self.tally.total = self.tally.total.saturating_add(1);
-                out.push(filler);
-            } else {
-                out.push(*byte);
-            }
-        }
-        let end = self.base.saturating_add(as_u64(n));
+        out.extend(self.held.drain(..n));
+        let (base, end) = (self.base, self.base.saturating_add(as_u64(n)));
+        // The covered part of what goes out, whichever secrets cover it.
+        let mut covered = Vec::new();
         for (secret, ranges) in self.pending.iter_mut().enumerate() {
             let mut emitted = 0u64;
             ranges.retain_mut(|(s, e)| {
-                emitted = emitted.saturating_add((*e).min(end).saturating_sub(*s));
-                *s = (*s).max(end);
+                if *s < end {
+                    let to = (*e).min(end);
+                    covered.push((*s, to));
+                    emitted = emitted.saturating_add(to.saturating_sub(*s));
+                    *s = end;
+                }
                 *e > end
             });
             self.tally.count(secret, emitted);
         }
-        self.held.drain(..n);
-        self.covered.drain(..n);
+        merge(&mut covered);
+        for (s, e) in covered {
+            self.first.get_or_insert(s);
+            self.tally.total = self.tally.total.saturating_add(e.saturating_sub(s));
+            if let Some(bytes) = out.get_mut(as_usize(s, base)..as_usize(e, base)) {
+                bytes.fill(self.redaction.filler);
+            }
+        }
         self.base = end;
         out
     }
+}
+
+/// Sorts `ranges` and joins those that overlap or touch.
+fn merge(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        let joins = next.0 <= last.1;
+        if joins {
+            last.1 = last.1.max(next.1);
+        }
+        joins
+    });
+}
+
+/// The offset of `at` in a buffer that begins at `base`.
+fn as_usize(at: u64, base: u64) -> usize {
+    usize::try_from(at.saturating_sub(base)).unwrap_or(usize::MAX)
 }
 
 fn as_u64(n: usize) -> u64 {
@@ -425,6 +465,9 @@ pub enum Ending {
     Complete,
     /// The body failed or was cut at its cap; what was held is discarded.
     Cut,
+    /// The body can be read in more ways than the search for a value keeps ([`TooMany`]); what
+    /// was held is discarded.
+    TooMany,
     /// The body was dropped before it ended (the client went away, the tunnel timed out or the
     /// session stopped).
     Dropped,
@@ -436,8 +479,8 @@ pub type Report = Pin<Box<dyn Future<Output = bool> + Send>>;
 /// Told once when a [`Redacted`] body ends or is dropped, with what it redacted (the
 /// response's `egress.response` entry).
 pub trait OnRedacted: Send + Sync + 'static {
-    /// The body ended `how`, having redacted `tally`. For [`Ending::Complete`] and
-    /// [`Ending::Cut`] the returned work finishes before the end reaches the client, and a
+    /// The body ended `how`, having redacted `tally`. For every end but
+    /// [`Ending::Dropped`] the returned work finishes before the end reaches the client, and a
     /// `false` turns the end into an error. For [`Ending::Dropped`] there is nobody to wait: the
     /// returned work is dropped, so an implementation spawns what must still happen.
     fn ended(&self, how: Ending, tally: Tally) -> Option<Report>;
@@ -601,9 +644,17 @@ where
                     let Ok(data) = frame.into_data() else {
                         continue;
                     };
-                    let out = this.stream.push(&data);
-                    if !out.is_empty() {
-                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out)))));
+                    match this.stream.push(&data) {
+                        Ok(out) if out.is_empty() => {}
+                        Ok(out) => {
+                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out)))));
+                        }
+                        Err(e) => {
+                            let tail = Tail::Error(Box::new(e));
+                            if let Some(now) = this.report(Ending::TooMany, tail) {
+                                return Poll::Ready(now);
+                            }
+                        }
                     }
                 }
                 Some(Err(e)) => {
@@ -686,7 +737,7 @@ pub fn headers(r: &Arc<Redaction>, headers: &HeaderMap) -> Result<(HeaderMap, Ta
         if in_lead_any_case(r, &line, lead) {
             return Err(Echoed);
         }
-        let scan = r.scan(&line);
+        let scan = r.scan(&line).map_err(|TooMany| Echoed)?;
         let v = match scan.first {
             None => value.clone(),
             Some(first) => redacted_value(&scan.bytes, first, lead)?,
@@ -709,13 +760,18 @@ fn redacted_value(line: &[u8], first: u64, lead: usize) -> Result<HeaderValue, E
 }
 
 /// Whether a form occurs in `line`, ignoring ASCII case, starting within its first `lead`
-/// bytes (the name and the separator). Held through a session by RT-SEC-06's header-name leg.
+/// bytes (the name and the separator); so does a line that can be read in too many ways. Held
+/// through a session by RT-SEC-06's header-name leg.
 fn in_lead_any_case(r: &Redaction, line: &[u8], lead: usize) -> bool {
-    r.forms.secrets().flat_map(|(_, list)| list).any(|form| {
-        let needle = form.expose().as_bytes();
-        line.windows(needle.len().max(1))
-            .take(lead)
-            .any(|w| !needle.is_empty() && w.eq_ignore_ascii_case(needle))
+    // No occurrence that starts later matters, and none is longer than the longest.
+    let reach = lead.saturating_add(r.longest).min(line.len());
+    let line = Zeroizing::new(line.get(..reach).unwrap_or(line).to_ascii_lowercase());
+    r.lowered.iter().any(|form| {
+        let mut found = Vec::new();
+        Finder::of(form.value)
+            .push(&form.borders, &form.text, &line, &mut found)
+            .is_err()
+            || found.iter().any(|(start, _)| *start < as_u64(lead))
     })
 }
 

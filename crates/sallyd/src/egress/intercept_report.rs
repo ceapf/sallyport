@@ -47,6 +47,7 @@ impl ResponseReport {
         let end = match how {
             Ending::Complete => "complete",
             Ending::Cut => self.state.end().map_or("error", End::as_str),
+            Ending::TooMany => "too-many-readings",
             Ending::Dropped => "dropped",
         };
         let entry = response_entry(

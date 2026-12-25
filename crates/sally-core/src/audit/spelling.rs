@@ -738,6 +738,82 @@ impl Covered {
     }
 }
 
+/// The search for one of the texts a redaction looks for ([`super::Form`]), over a text that
+/// arrives in pieces: a value in every family's spellings, any other text as it is.
+pub struct Finder(Kind);
+
+enum Kind {
+    Spelled(Box<[Search<KEPT>; 2]>),
+    /// How many bytes of the needle the text ends with, and the bytes read.
+    AsItIs {
+        k: u32,
+        pos: u64,
+    },
+}
+
+impl Finder {
+    /// A search at the beginning of a text, for a value or not.
+    #[must_use]
+    pub fn of(value: bool) -> Self {
+        Self(if value {
+            Kind::Spelled(Box::new(FAMILIES.map(Search::of)))
+        } else {
+            Kind::AsItIs { k: 0, pos: 0 }
+        })
+    }
+
+    /// Reads the next `piece` for `needle`, whose borders are `borders` (the same for every
+    /// piece), and adds to `found` the ranges the occurrences that end in it cover, as
+    /// [`Search::push`] gives them; those of one family come after those of the other.
+    ///
+    /// # Errors
+    /// [`TooMany`] as for [`Search::push`]; never for a text looked for as it is.
+    pub fn push(
+        &mut self,
+        borders: &Borders,
+        needle: &[u8],
+        piece: &[u8],
+        found: &mut Vec<(u64, u64)>,
+    ) -> Result<(), TooMany> {
+        match &mut self.0 {
+            Kind::Spelled(searches) => {
+                for search in searches.iter_mut() {
+                    let mut mine = Vec::new();
+                    search.push(borders, needle, piece, &mut mine)?;
+                    found.append(&mut mine);
+                }
+            }
+            Kind::AsItIs { k, pos } => {
+                let Some(first) = needle.first() else {
+                    return Ok(());
+                };
+                let mut covered = Covered { first: 0, last: 0 };
+                let mut mine = Vec::new();
+                let mut rest = piece;
+                while !rest.is_empty() {
+                    if *k == 0 {
+                        let n = rest.iter().position(|b| b == first).unwrap_or(rest.len());
+                        rest = rest.get(n..).unwrap_or_default();
+                        *pos += n as u64;
+                    }
+                    let Some((byte, later)) = rest.split_first() else {
+                        break;
+                    };
+                    *pos += 1;
+                    *k = borders.after(needle, *k, *byte);
+                    if *k == borders.len {
+                        covered.add(&mut mine, *pos - u64::from(borders.len), *pos);
+                        *k = borders.whole;
+                    }
+                    rest = later;
+                }
+                found.append(&mut mine);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[path = "spelling_tests.rs"]
 mod tests;

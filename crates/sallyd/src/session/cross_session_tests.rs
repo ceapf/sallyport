@@ -210,8 +210,30 @@ fn shared(dir: &Path) -> Arc<SharedAudit> {
 /// text format's escape.
 fn spellings(v: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for f in sally_core::audit::secret_forms(v) {
-        let f = f.expose();
+    // The value as encoders write it in a URL (three sets of characters kept, a space as `%20` or
+    // `+`, both cases of the digits) and in a JSON string, computed here.
+    let each = |f: &dyn Fn(char) -> String| v.chars().map(f).collect::<String>();
+    let mut forms: Vec<String> = sally_core::audit::secret_forms(v)
+        .iter()
+        .map(|f| f.expose().clone())
+        .collect();
+    for keep in ["", "/", "!'()*"] {
+        for (space, upper) in [("%20", true), ("%20", false), ("+", true), ("+", false)] {
+            forms.push(each(&|c| match c {
+                ' ' => space.to_owned(),
+                c if c.is_ascii_alphanumeric() || "-._~".contains(c) || keep.contains(c) => {
+                    c.to_string()
+                }
+                c if upper => format!("%{:02X}", u32::from(c)),
+                c => format!("%{:02x}", u32::from(c)),
+            }));
+        }
+    }
+    forms.push(each(&|c| match c {
+        '"' | '\\' => format!("\\{c}"),
+        c => c.to_string(),
+    }));
+    for f in &forms {
         out.push(f.to_owned());
         out.push(sally_core::text::escape_backslash_quoted(f.as_bytes()));
         out.push(sally_core::text::hex_capped(f.as_bytes(), usize::MAX).0);

@@ -21,6 +21,19 @@ fn redaction(secrets: &[(&str, &[&str])]) -> Arc<Redaction> {
     Arc::new(Redaction::of(session(secrets)).unwrap())
 }
 
+/// [`Redaction::scan`], [`Redaction::bytes`] and [`Stream::push`] of what is not refused.
+fn scan(r: &Arc<Redaction>, data: &[u8]) -> Scan {
+    r.scan(data).unwrap()
+}
+
+fn bytes(r: &Arc<Redaction>, data: &[u8]) -> Vec<u8> {
+    r.bytes(data).unwrap()
+}
+
+fn push(s: &mut Stream, piece: &[u8]) -> Vec<u8> {
+    s.push(piece).unwrap()
+}
+
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
@@ -49,15 +62,15 @@ fn the_audit_redactor_masks_every_form_by_name() {
 #[test]
 fn a_raw_value_becomes_filler_of_the_same_length() {
     let r = redaction(&[("GITHUB_TOKEN", &[TOKEN])]);
-    let out = r.bytes(format!("x={TOKEN};").as_bytes());
+    let out = bytes(&r, format!("x={TOKEN};").as_bytes());
     assert_eq!(text(&out), format!("x={};", star(TOKEN.len())));
 }
 
 #[test]
 fn bytes_outside_every_occurrence_are_untouched() {
     let r = redaction(&[("A", &["secret"])]);
-    assert_eq!(r.bytes(b"no match, s3cret"), b"no match, s3cret");
-    assert_eq!(text(&r.bytes(b"secretsecret!")), format!("{}!", star(12)));
+    assert_eq!(bytes(&r, b"no match, s3cret"), b"no match, s3cret");
+    assert_eq!(text(&bytes(&r, b"secretsecret!")), format!("{}!", star(12)));
 }
 
 /// The union of overlapping occurrences of two secrets goes, and each secret counts the bytes its
@@ -65,7 +78,7 @@ fn bytes_outside_every_occurrence_are_untouched() {
 #[test]
 fn overlapping_forms_of_two_secrets_are_both_removed_whole_and_each_counted() {
     let r = redaction(&[("A", &["abcdefgh"]), ("B", &["efghijklmnop"])]);
-    let s = r.scan(b"<abcdefghijklmnop>");
+    let s = scan(&r, b"<abcdefghijklmnop>");
     assert_eq!(text(&s.bytes), format!("<{}>", star(16)));
     assert_eq!(s.first, Some(1));
     assert_eq!(s.tally.total(), 16);
@@ -75,9 +88,9 @@ fn overlapping_forms_of_two_secrets_are_both_removed_whole_and_each_counted() {
 #[test]
 fn a_secret_with_nothing_covered_is_not_named() {
     let r = redaction(&[("A", &["aaaaaa"]), ("B", &["bbbbbb"])]);
-    let s = r.scan(b"-bbbbbb-");
+    let s = scan(&r, b"-bbbbbb-");
     assert_eq!(r.named(&s.tally), [("B".into(), 6)]);
-    assert_eq!(r.named(&r.scan(b"none").tally), []);
+    assert_eq!(r.named(&scan(&r, b"none").tally), []);
 }
 
 #[test]
@@ -114,7 +127,7 @@ fn the_filler_is_the_first_candidate_no_form_holds() {
     assert_eq!(redaction(&[("A", &["plain"])]).filler(), b'*');
     let r = redaction(&[("A", &["x*y#"]), ("B", &["~^|!$q"])]);
     assert_eq!(r.filler(), b'@');
-    assert_eq!(text(&r.bytes(b"-x*y#-")), "-@@@@-");
+    assert_eq!(text(&bytes(&r, b"-x*y#-")), "-@@@@-");
     assert_eq!(
         Redaction::of(session(&[("A", &["*#~^|!$@"])])).unwrap_err(),
         RedactionError::NoFiller
@@ -172,8 +185,8 @@ fn a_stream_holds_back_one_byte_less_than_the_longest_form() {
     let r = redaction(&[("A", &["0123456789"]), ("B", &["abc"])]);
     assert_eq!(r.longest(), 10);
     let mut s = r.stream();
-    assert_eq!(s.push(b"xxxxxxxxxxxx"), b"xxx");
-    assert_eq!(s.push(b"y"), b"x");
+    assert_eq!(push(&mut s, b"xxxxxxxxxxxx"), b"xxx");
+    assert_eq!(push(&mut s, b"y"), b"x");
     assert_eq!(s.finish(), b"xxxxxxxxy");
     assert_eq!(s.finish(), b"");
 }
@@ -183,7 +196,7 @@ fn a_stream_holds_back_one_byte_less_than_the_longest_form() {
 fn a_stream_always_holds_back_its_last_byte() {
     for r in [redaction(&[("A", &[""])]), redaction(&[("A", &["q"])])] {
         let mut s = r.stream();
-        assert_eq!(s.push(b"abc"), b"ab");
+        assert_eq!(push(&mut s, b"abc"), b"ab");
         assert_eq!(s.finish(), b"c");
     }
 }
@@ -194,7 +207,7 @@ fn a_stream_always_holds_back_its_last_byte() {
 fn pending_ranges_merge_when_they_touch_and_empty_at_the_end() {
     let r = redaction(&[("A", &["ab", "xxxxxxxx"])]);
     let mut s = r.stream();
-    assert_eq!(s.push(b"abab"), b"");
+    assert_eq!(push(&mut s, b"abab"), b"");
     assert_eq!(s.pending, [vec![(0, 4)]]);
     assert_eq!(s.finish(), b"****");
     assert!(s.pending.iter().all(Vec::is_empty), "{:?}", s.pending);
@@ -204,7 +217,7 @@ fn pending_ranges_merge_when_they_touch_and_empty_at_the_end() {
 fn a_stream_debug_shows_its_state_never_a_held_byte() {
     let r = redaction(&[("A", &["abcdefgh"])]);
     let mut s = r.stream();
-    let _ = s.push(b"abcdefg");
+    let _ = push(&mut s, b"abcdefg");
     let d = format!("{s:?}");
     assert!(d.contains("held") && d.contains('7'), "{d}");
     assert!(!d.contains("abcdefg"), "{d}");
@@ -214,11 +227,11 @@ fn a_stream_debug_shows_its_state_never_a_held_byte() {
 fn an_occurrence_split_across_every_boundary_is_redacted() {
     let r = redaction(&[("GITHUB_TOKEN", &[TOKEN])]);
     let input = format!("head {TOKEN} tail");
-    let whole = r.scan(input.as_bytes());
+    let whole = scan(&r, input.as_bytes());
     for cut in 0..=input.len() {
         let mut s = r.stream();
-        let mut out = s.push(&input.as_bytes()[..cut]);
-        out.extend(s.push(&input.as_bytes()[cut..]));
+        let mut out = push(&mut s, &input.as_bytes()[..cut]);
+        out.extend(push(&mut s, &input.as_bytes()[cut..]));
         out.extend(s.finish());
         assert_eq!(out, whole.bytes, "cut at {cut}");
         assert_eq!(s.tally(), &whole.tally, "cut at {cut}");
@@ -231,7 +244,7 @@ fn an_occurrence_split_across_every_boundary_is_redacted() {
 fn a_tally_counts_emitted_bytes_only() {
     let r = redaction(&[("A", &["0123456789"])]);
     let mut s = r.stream();
-    let out = s.push(b"0123456789abc");
+    let out = push(&mut s, b"0123456789abc");
     assert_eq!(out, b"****");
     assert_eq!(
         (s.tally().total(), r.named(s.tally())),
@@ -265,11 +278,11 @@ fn tallies_are_equal_only_when_every_count_and_the_total_are() {
 fn a_scan_reports_the_first_covered_byte() {
     let r = redaction(&[("A", &["*secret"])]);
     assert_eq!(r.filler(), b'#');
-    assert_eq!(r.scan(b"ab*secret").first, Some(2));
-    assert_eq!(r.scan(b"nothing here").first, None);
+    assert_eq!(scan(&r, b"ab*secret").first, Some(2));
+    assert_eq!(scan(&r, b"nothing here").first, None);
     let mut s = r.stream();
-    let _ = s.push(b"0123456789");
-    let _ = s.push(b"*secret");
+    let _ = push(&mut s, b"0123456789");
+    let _ = push(&mut s, b"*secret");
     let _ = s.finish();
     assert_eq!(s.first_covered(), Some(10));
 }
@@ -332,7 +345,7 @@ fn body(
     on: &Arc<Rec>,
 ) -> Redacted<Frames> {
     let mut seed = Tally::default();
-    seed.add(&r.scan(b"").tally);
+    seed.add(&scan(&r, b"").tally);
     Redacted::new(
         Frames(frames),
         r,
@@ -525,7 +538,7 @@ fn a_redacted_body_of_held_bytes_only_ends_with_them() {
 fn a_discarded_stream_holds_nothing() {
     let r = redaction(&[("A", &["0123456789"])]);
     let mut s = r.stream();
-    let _ = s.push(b"01234");
+    let _ = push(&mut s, b"01234");
     assert_eq!(s.held(), 5);
     s.discard();
     assert_eq!(s.held(), 0);
@@ -636,7 +649,7 @@ fn reference(
                 }
             }
         }
-        counts.push(mine.iter().filter(|c| **c).count() as u64);
+        counts.extend([mine.iter().filter(|c| **c).count() as u64]);
         for (c, m) in covered.iter_mut().zip(&mine) {
             *c |= *m;
         }
@@ -699,6 +712,10 @@ fn b1_case() -> impl Strategy<Value = (String, Vec<String>, Vec<u8>, Vec<usize>)
                 body.extend_from_slice(f.expose().as_bytes());
                 body.extend_from_slice(b" | ");
             }
+            for f in spellings(&secret) {
+                body.extend_from_slice(f.as_bytes());
+                body.extend_from_slice(b" | ");
+            }
             let encoded: Vec<String> = [
                 base64::engine::general_purpose::STANDARD,
                 base64::engine::general_purpose::URL_SAFE,
@@ -714,16 +731,46 @@ fn b1_case() -> impl Strategy<Value = (String, Vec<String>, Vec<u8>, Vec<usize>)
         })
 }
 
+/// `secret` as encoders write it, computed here: three sets of characters kept, a space as `%20`
+/// or `+`, both cases of the digits; a JSON string's own escapes; and every byte escaped.
+fn spellings(secret: &str) -> Vec<String> {
+    let each = |f: &dyn Fn(u8) -> String| secret.bytes().map(f).collect::<String>();
+    let mut out = Vec::new();
+    for keep in ["", "/", "!'()*"] {
+        for (space, upper) in [("%20", true), ("%20", false), ("+", true), ("+", false)] {
+            out.push(each(&|b| match char::from(b) {
+                ' ' => space.to_owned(),
+                c if c.is_ascii_alphanumeric() || "-._~".contains(c) || keep.contains(c) => {
+                    c.to_string()
+                }
+                _ if upper => format!("%{b:02X}"),
+                _ => format!("%{b:02x}"),
+            }));
+        }
+    }
+    out.push(each(&|b| match b {
+        b'"' | b'\\' => format!("\\{}", char::from(b)),
+        _ => char::from(b).to_string(),
+    }));
+    out.push(each(&|b| match b {
+        b'"' | b'\\' | b'/' => format!("\\{}", char::from(b)),
+        b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+        _ => format!("\\u{b:04X}"),
+    }));
+    out.push(each(&|b| format!("%{b:02x}")));
+    out
+}
+
 fn split_run(r: &Arc<Redaction>, body: &[u8], cuts: &[usize]) -> (Vec<u8>, Tally) {
     let mut s = r.stream();
     let mut out = Vec::new();
     let mut rest = body;
     for c in cuts {
         let (piece, tail) = rest.split_at((*c).min(rest.len()));
-        out.extend(s.push(piece));
+        out.extend(push(&mut s, piece));
         rest = tail;
     }
-    out.extend(s.push(rest));
+    out.extend(push(&mut s, rest));
     out.extend(s.finish());
     (out, s.tally().clone())
 }
@@ -745,9 +792,12 @@ proptest! {
         };
         let (out, _) = split_run(&r, &body, &cuts);
         prop_assert_eq!(out.len(), body.len());
-        prop_assert_eq!(&out, &r.bytes(&body));
+        prop_assert_eq!(&out, &bytes(&r,&body));
         for f in sally_core::audit::secret_forms(&secret) {
             prop_assert!(!occurs(&out, f.expose().as_bytes()));
+        }
+        for f in spellings(&secret) {
+            prop_assert!(!occurs(&out, f.as_bytes()), "{f} survived");
         }
         for e in &encoded {
             prop_assert!(!occurs(&out, e.as_bytes()), "{e} survived");
@@ -777,7 +827,7 @@ proptest! {
         };
         prop_assert!(!all.contains(&r.filler()));
         let (out, tally) = split_run(&r, &body, &cuts);
-        let whole = r.scan(&body);
+        let whole = scan(&r,&body);
         prop_assert_eq!(&out, &whole.bytes);
         prop_assert_eq!(&tally, &whole.tally);
         let plain: Vec<(String, Vec<Vec<u8>>)> = secrets

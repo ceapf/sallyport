@@ -106,7 +106,7 @@ async fn a_form_across_the_cut_is_masked_in_a_dropped_responses_entry() {
         // The redacting stream holds back one byte less than the longest form: the padding
         // lets `first` out before the pauses.
         handler: Arc::new(|_| {
-            let (pad, pauses) = ("z".repeat(80), PAUSE.repeat(30));
+            let (pad, pauses) = ("z".repeat(6 * value(0).len()), PAUSE.repeat(30));
             Some(format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\nfirst{pad}{pauses}rest"
             ))
