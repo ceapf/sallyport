@@ -278,7 +278,7 @@ G2 Access ~/.ssh/id_ed25519 from Z3
 │                                                    folder is still that tmpfs is checked; §6]
 ├─ Escape the container
 │  ├─ Capabilities / setuid binary                  [cap-drop ALL, no-new-privileges, nosuid → RT-FS-08]
-│  ├─ Device nodes                                  [nodev, no CAP_MKNOD → RT-FS-07]
+│  ├─ Device nodes                                  [seccomp refuses `mknod`; nodev; no CAP_MKNOD → RT-FS-07]
 │  ├─ /proc tricks (sysrq, kcore, /proc/1/root)     [masked paths, rootless → RT-FS-09]
 │  ├─ Kernel exploit via syscall surface            [seccomp tightened → RT-FS-24; RESIDUAL → v2 gVisor]
 │  └─ WSL interop: run cmd.exe / reach /mnt/c       [never mounted; interop socket absent → RT-FS-11
