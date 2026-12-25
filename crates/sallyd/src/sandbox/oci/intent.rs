@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use crate::sandbox::task::Task;
 use crate::sandbox::types::{Role, UserIds};
 
 /// One mount the argv asked for, as the guest will see it.
@@ -58,6 +59,9 @@ pub struct Intent {
     pub timeout: Option<u64>,
     /// `--env` pairs, in order.
     pub env: Vec<(String, String)>,
+    /// The harness's task, whose variable the argv names alone; not in `env`, whose values a
+    /// `Debug` shows. A harness has one, no other role does.
+    pub task: Option<Task>,
     /// `-v` mounts, in order.
     pub mounts: Vec<Wanted>,
     /// The image reference.
@@ -84,6 +88,7 @@ impl Intent {
             hostname: None,
             timeout: None,
             env: Vec::new(),
+            task: None,
             mounts: Vec::new(),
             image: String::new(),
             command: Vec::new(),

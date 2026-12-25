@@ -2,8 +2,10 @@
 //! entries only as a size and a value under the session's key. The calls go through the production
 //! gate and tools, the chats through the model's server and the turn through the driver, all into
 //! a real audit writer; the fetch goes through the rig's proxy, whose own entries go to the rig's
-//! sink and are searched the same way. The entries made before a session has its key, and those
-//! of its harness's requests (`rpc.request`), are not made here.
+//! sink and are searched the same way. `session.start` is the one the registry writes, with a
+//! harness's task. The entries made before a session has its key (the create's `rpc.request` has a
+//! task's size alone, `rpc/control_engine_tests.rs`), and those of its harness's requests
+//! (`rpc.request`), are not made here.
 
 use sally_core::manifest::AuditLevel;
 use serde_json::Map;
@@ -17,7 +19,8 @@ use crate::llm::server::Reply;
 use crate::rpc::drive::{Driver, Stepped};
 use crate::rpc::record::Recorder;
 use crate::rpc::testkit::{FakeModel, event, llm_of};
-use crate::sandbox::{AuditSink, SharedAudit};
+use crate::sandbox::{AuditSink, SharedAudit, Task};
+use crate::session::accepted::started;
 use crate::tools::ops::Ops;
 use crate::tools::tests::{Fx, ME, fx, opts_all_modes};
 
@@ -34,6 +37,7 @@ const SENT: &str = "{\"pin\":4821}";
 const ANSWERED: &str = "pin 4821 accepted";
 const NOTE: &str = "the user told me the pin, 4821";
 const SAID: &str = "Your pin is 4821.";
+const TASK: &str = "open the front door, the pin is 4821";
 
 /// What a reader of the log works out from a guess of a content.
 fn plain(content: &[u8]) -> String {
@@ -90,7 +94,7 @@ fn digests(key: &str, v: &Value, out: &mut Vec<(String, String)>) {
 /// RT-SEC-07 (#505): no entry of these calls, chats and turns lets a reader of the log confirm a
 /// guess of a content that is known but for a short secret: an approved write, a refused one, a
 /// piece of a file, a listing, a command's output, a fetch's body and answer, the agent's note, a
-/// whole and a streamed chat, and a driven turn. The SHA-256 of each content, guessed right, is
+/// whole and a streamed chat, a driven turn, and the task of the session's harness. The SHA-256 of each content, guessed right, is
 /// nowhere in the entries, the proxy's included, and the only digests in their args are
 /// `action_mac` and the exact value of one of these contents under the session's key.
 ///
@@ -109,6 +113,9 @@ async fn rt_sec_07_no_entry_of_a_session_confirms_a_guess_of_a_content() {
         ContentKey::fresh().unwrap(),
         AuditLevel::Full,
     );
+    let task = Task::parse(TASK).unwrap();
+    let begun = started(&rec, "m", "sp-1", &json!({"kind": "library"}), Some(&task));
+    assert!(rec.append(begun).await);
     let r = rig(super::Opts {
         handler: Arc::new(|_| {
             Some(format!(
@@ -225,6 +232,7 @@ async fn rt_sec_07_no_entry_of_a_session_confirms_a_guess_of_a_content() {
         ("a streamed chat", says(true)),
         ("its events", streamed),
         ("a driven turn", SAID.to_owned()),
+        ("a harness's task", TASK.to_owned()),
     ];
     let mut confirmed = Vec::new();
     for (what, content) in &contents {
@@ -244,7 +252,7 @@ async fn rt_sec_07_no_entry_of_a_session_confirms_a_guess_of_a_content() {
         for (key, value) in found {
             let named = match key.as_str() {
                 "action_mac" => value.len() == 64,
-                "content_mac" | "note_mac" => keyed.iter().any(|(_, k)| *k == value),
+                "content_mac" | "note_mac" | "task_mac" => keyed.iter().any(|(_, k)| *k == value),
                 _ => false,
             };
             if !named {

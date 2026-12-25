@@ -276,14 +276,20 @@ for token with the one the builder writes for the role and network mode; the old
   --init --env-host=false --timeout <runtime.timeout + 689>   # the session's manifest (#92)
   --hostname sandbox
   --env OPENAI_BASE_URL=http://127.0.0.1:8080/v1 --env OPENAI_API_KEY=sallyport
+  --env SALLY_TASK                                            # the name alone; podman's own environment has the value
   -v $XDG_RUNTIME_DIR/sallyport/sessions/<id>/harness:/run/sallyport:ro,…                 # llm.sock, agent.sock (connect only)
   <harness.image or bundled harness image>@sha256:<digest> /opt/sallyport/sally-shim run
       --listen 127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness
 ```
 In `run` mode the relay starts the image's harness command as its child, with no arguments,
 and exits with the child's status; a lost listener kills the child. The bundled image's command is
-the reference harness (`images/harness/harness`). It takes its task from `SALLY_TASK`, which no
-launch sets yet, and without one it ends at once with status 1.
+the reference harness (`images/harness/harness`). It takes its task from `SALLY_TASK`, and without
+one it ends at once with status 1. The task's text is in no argv: the `create` names the variable
+alone, and that one podman has the value in its environment, which is otherwise fixed. `check_argv`
+requires the name once for the harness and refuses it with a value, for another role and for the
+mount-link probe, and any other variable named alone. A podman that has no value for it leaves it
+out and says nothing, so the config check compares the container's with the session's, byte for
+byte, before `podman start`, and names only the variable.
 **Inference** (one read-only model file; no GPU before its design review, #116):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b
@@ -983,14 +989,15 @@ request is `-32000` with `data`
   is then the `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
   context, templates, cpus, memory}`; the reply and `sessions.list` show the first four. The
   session is started as §5.4, step 7, says.
-- `sessions.create` with a `harness`, an object without members: the session gets a harness too
-  (§5.4, step 8). It takes no member yet; what the harness is to do comes with a required one,
-  `task` (TODO(#133)), after which `{}` is refused. Absent, or `null`, the session has none: the
-  manifest's `harness.image` only picks the image. Any other value, an array included, and a
-  `harness` without a model of the library (beside a script, or no `model`) are not admitted
-  (`-32602`). With neither a `harness.image` nor a harness image in `images.lock` it is
-  `no-default-image`, a `session.refuse` before the model's file is read. `rpc.request` and
-  `session.start` then carry `harness: true`.
+- `sessions.create` with a `harness: {task}`: the session gets a harness too (§5.4, step 8), and
+  `task` is what it is to do, 1 byte to 64 KiB of text (`sally_proto::MAX_TASK_BYTES`) without a
+  NUL. Absent, or `null`, the session has none: the manifest's `harness.image` only picks the
+  image. Any other value, an array or a further member included, and a `harness` without a model of
+  the library (beside a script, or no `model`) or without `lifetime: "connection"` are not admitted
+  (`-32602`): a harness runs only while the client that asked for it is there. With neither a
+  `harness.image` nor a harness image in `images.lock` it is `no-default-image`, a
+  `session.refuse` before the model's file is read. `rpc.request` and `session.start` then carry
+  `harness: true` and `task_bytes`, and `session.start` a `task_mac`, never the text.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
@@ -1597,8 +1604,8 @@ refused `host-memory`, with nothing made (RT-INF-09).
 4. Approvals, tools and the agent server are built in memory.
 5. Audit `session.start` (`model: {kind: "none"}`; `{kind: "library", driven: false, sha256,
    context, templates, cpus, memory}`, the digests of the model and of its chat templates and its
-   engine's limits, for a session started with a model; and `harness: true` for one started with
-   a harness).
+   engine's limits, for a session started with a model; and `harness: true, task_bytes,
+   task_mac` for one started with a harness).
 6. A session without a model binds `agent.sock` (0600) in its harness socket directory and serves
    it (a driven one binds nothing). The session is listed and supervised from here.
 7. For a session started with a model of the library: its instance is launched (§3.5) and
@@ -2368,8 +2375,8 @@ sallyport/
   production passes these. Doctor V17 applies the same checks. The file checks through a
   session launch: RT-SEC-16 (`rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch`).
 - **Contents in the log** (#505). An entry never holds a file's bytes, a fetch's body, a command's
-  output, a model's text or an agent's note. It gives the size and `content_mac` (`note_mac` for
-  the note): HMAC-SHA-256 of the whole content under a key of the session's own. An MCP call's
+  output, a model's text, an agent's note or a harness's task. It gives the size and `content_mac`
+  (`note_mac` for the note, `task_mac` for the task): HMAC-SHA-256 of the whole content under a key of the session's own. An MCP call's
   arguments have the same value, but their text is in the entry too, in the action text: masked,
   and cut with it. So entries of one session can be compared (the bytes read in one call are the
   bytes sent in another), and from these fields nobody with the log can test a guess of a content
@@ -2408,8 +2415,9 @@ sallyport/
   - `rpc.request` on `control.sock` (actor `user`, no decision): `{socket: "control", method,
     client: {uid, pid}}`, before the request's effect; `sessions.create` adds `manifest_bytes`
     and `manifest_sha256` (never the text), with a script `script_bytes` and `script_sha256`,
-    with a model of the library `digest` and `templates`, and `harness: true` when one is asked
-    for; `sessions.stop`, `sessions.changes` and `sessions.drive` add `id`.
+    with a model of the library `digest` and `templates`, and `harness: true` and `task_bytes` when
+    one is asked for (there is no session yet whose key could name the task); `sessions.stop`,
+    `sessions.changes` and `sessions.drive` add `id`.
   - `drive.turn` (actor `driver`, decision `allow`, in the session's log): `{turn, kind, calls}`
     and for a message `content_bytes`, `content_mac`; written before the turn's first call.
   - `manifest.refuse` (actor `sallyd`, decision `refuse`): `{error}`, the validator's errors,

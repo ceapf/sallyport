@@ -26,6 +26,7 @@ use super::argv::{
 use super::budget::{HOST_SHARE_PERCENT, within_host_share};
 use super::engine::engine_command;
 use super::mount_probe::probe_prefix;
+use super::task::TASK_VAR;
 use super::types::{
     ArgvError, INSTALLATION_LABEL, ImageRef, Installation, Role, UserIds, WORKDIR, msgqueue_ulimit,
     nofile_ulimit,
@@ -214,6 +215,11 @@ pub fn check_argv(args: &[String], allowed: &Allowed) -> Result<(), ArgvError> {
         check_option(flag, value.as_deref(), allowed, &mut seen)?;
     }
     require(&seen, allowed.role)?;
+    // Silently dropped by podman if it has none, so its name is held here and its value by the
+    // OCI config verifier.
+    if allowed.role == Role::Harness && !allowed.probe && !seen.env.contains(TASK_VAR) {
+        return forbid(format!("--env {TASK_VAR} is required"));
+    }
     check_tail(args.get(image_at..).unwrap_or_default(), allowed)
 }
 
@@ -460,7 +466,7 @@ fn check_option(
             }
             ok(tmpfs_ok(v, a.role))
         }
-        ("--env", Some(v)) => env(v, a.role, seen),
+        ("--env", Some(v)) => env(v, a, seen),
         ("-v", Some(v)) => volume(v, a, seen),
         _ => forbid(format!("podman option {flag} is not allowed here")),
     }
@@ -552,9 +558,20 @@ fn security_opt(v: &str, a: &Allowed) -> Result<(), ArgvError> {
 
 /// Each role's variables, as exact name/value pairs; the workspace may also carry token-style
 /// names set to the public placeholder (`secrets[].expose_env`, validated by the manifest).
-fn env(v: &str, role: Role, seen: &mut Seen) -> Result<(), ArgvError> {
+///
+/// One variable is named alone, the harness's task ([`TASK_VAR`]): podman takes its value from its
+/// own environment. Any other name alone would copy podman's own variable in, and a task with its
+/// value would show it in the process list; both are refused, and so is a task for a probe.
+fn env(v: &str, a: &Allowed, seen: &mut Seen) -> Result<(), ArgvError> {
+    let role = a.role;
     let Some((name, value)) = v.split_once('=') else {
-        return forbid(format!("--env {v} is not NAME=value"));
+        if v != TASK_VAR || role != Role::Harness || a.probe {
+            return forbid(format!("--env {v} is not NAME=value"));
+        }
+        if !seen.env.insert(v.to_owned()) {
+            return forbid(format!("--env {v} appears twice"));
+        }
+        return Ok(());
     };
     if !seen.env.insert(name.to_owned()) {
         return forbid(format!("--env {name} appears twice"));

@@ -71,6 +71,7 @@ async fn hands(x: &Lx, images: Images) -> Hands {
         paths: x.session_paths(&info.id),
         manifest: Arc::new(v.clone()),
         default_image: Some(images.harness.clone()),
+        task: task(),
     };
     let harness = x.launcher.launch_harness(req).await.unwrap();
     Hands {
@@ -101,7 +102,7 @@ async fn harness_control(x: &Lx, h: &Hands, tag: &str, leave_out: LeaveOut<'_>) 
     let paths = x.paths(tag);
     let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
     let common = x.common_args(&dirs);
-    let argv = harness_argv(&common, &paths, &h.v, &h.images.harness).unwrap();
+    let argv = harness_argv(&common, &paths, &h.v, &h.images.harness, &task()).unwrap();
     x.control(argv, leave_out).await
 }
 

@@ -8,6 +8,7 @@ use super::facts::Facts;
 use super::intent::Intent;
 use super::{Mismatch, ensure};
 use crate::sandbox::engine::IMAGE_ENV;
+use crate::sandbox::task::TASK_VAR;
 use crate::sandbox::types::{MSGQUEUE_LIMIT, NOFILE_LIMIT, Role, WORKDIR};
 
 /// `--init`: podman runs the checked catatonit at this path, then the command.
@@ -91,7 +92,7 @@ fn check_engine_env(name: &str, value: &str) -> Result<(), Mismatch> {
 }
 
 /// What the environment must be: the image's `Env`, then `container=podman`, then the argv's
-/// `--env` pairs, then `HOSTNAME` and `HOME` (the image's `HOME` if it sets one, else `/`). An
+/// `--env` pairs, then the harness's task, then `HOSTNAME` and `HOME` (the image's `HOME` if it sets one, else `/`). An
 /// inference image declares exactly what [`IMAGE_ENV`] holds, name and value.
 fn wanted_env<'a>(
     i: &'a Intent,
@@ -118,6 +119,16 @@ fn wanted_env<'a>(
     want.insert("container", "podman");
     for (n, v) in &i.env {
         want.insert(n.as_str(), v.as_str());
+    }
+    // Podman drops a variable it was named alone and does not have, and says nothing: a harness
+    // without its task ends here.
+    ensure(
+        i.task.is_some() == (i.role == Role::Harness),
+        "process.env.SALLY_TASK",
+        "a harness has a task and no other role does",
+    )?;
+    if let Some(task) = &i.task {
+        want.insert(TASK_VAR, task.text());
     }
     want.insert("HOSTNAME", hostname);
     want.insert("HOME", home);

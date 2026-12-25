@@ -47,7 +47,8 @@ use crate::rpc::chat::HostChat;
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
 use crate::sandbox::{
-    HarnessRequest, InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, VerifiedModel,
+    HarnessRequest, InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, Task,
+    VerifiedModel,
 };
 use crate::tools::ops::Ops;
 
@@ -69,9 +70,10 @@ pub struct ModelStart {
     pub cpus: Cpus,
     /// The time limits and the reply's bound of the engine's backend.
     pub limits: Limits,
-    /// Whether the session gets a harness, which then asks this model alone. Here, so that no
-    /// session without a model of the library has one: the memory sum counts it with the model's.
-    pub harness: bool,
+    /// The task of the session's harness, which then asks this model alone; `None`: the session
+    /// gets none. Here, so that no session without a model of the library has one: the memory sum
+    /// counts it with the model's.
+    pub harness: Option<Task>,
 }
 
 /// What the start of a session's model takes from the session.
@@ -306,10 +308,11 @@ impl Registry {
         if ops.is_closed() {
             return Err(stopped().into());
         }
-        let harness = m.harness.then(|| HarnessRequest {
+        let harness = m.harness.clone().map(|task| HarnessRequest {
             paths: s.paths.clone(),
             manifest: Arc::clone(&s.manifest),
             default_image: self.p.images.harness.clone(),
+            task,
         });
         let ready = self.engine_ready(&s, m).await?;
         self.serve_sockets(s, ready, harness.is_none()).await?;
