@@ -36,6 +36,9 @@ const LONGEST: u64 = 6;
 const PLACES: usize = 8;
 /// No length to try next.
 const NONE: u32 = u32::MAX;
+/// The bytes of a secret that are searched for at most: one below [`NONE`], so that no length reads
+/// as "none" and one more than a length still fits.
+const LONGEST_SECRET: u32 = 0xffff_fffe;
 /// No run before this one.
 const ROOT: u64 = u64::MAX;
 /// Not looked up yet.
@@ -82,8 +85,8 @@ impl Family {
     }
 
     /// The way to read the end of the text that is not its last byte standing for itself: how many
-    /// bytes it takes and the byte it stands for. `tail` holds the last eight bytes, the newest
-    /// lowest.
+    /// bytes it takes and the byte it stands for. `tail` holds the last eight bytes read one by
+    /// one, the newest lowest.
     #[inline]
     fn escape(self, tail: u64) -> Option<(u8, u8)> {
         let [.., f, e, d, c, b, a] = tail.to_be_bytes();
@@ -217,7 +220,8 @@ impl Trail {
             node.parent = back(parent);
             node.depth = p.depth.wrapping_add(count);
             let near = before(parent, p.jump);
-            // Of one rank with the run before it, which has a jump, so this one has one too.
+            // `near` is a run only when `p` has a jump, so `p.rank` is at least 1; `j` has the same
+            // rank, so its `jump` is not 0.
             (node.jump, node.rank) = match self.get(near) {
                 Some(j) if j.rank == p.rank => (back(before(near, j.jump)), p.rank + 1),
                 _ => (node.parent, 1),
@@ -412,15 +416,16 @@ impl<const N: usize> Place<N> {
             }
             let (long, short) = match x.k.cmp(&y.k) {
                 Ordering::Equal => {
-                    if !x.alike(y, x.k) {
-                        let first = match x.begins(trail).cmp(&y.begins(trail)) {
-                            Ordering::Less => true,
-                            Ordering::Equal => trail.earlier(x.run(pos), y.run(pos), x.k.into()),
-                            Ordering::Greater => false,
-                        };
-                        if first {
-                            *y = x;
-                        }
+                    if x.alike(y, x.k) {
+                        return true;
+                    }
+                    let first = match x.begins(trail).cmp(&y.begins(trail)) {
+                        Ordering::Less => true,
+                        Ordering::Equal => trail.earlier(x.run(pos), y.run(pos), x.k.into()),
+                        Ordering::Greater => false,
+                    };
+                    if first {
+                        *y = x;
                     }
                     return true;
                 }
@@ -478,8 +483,8 @@ impl Borders {
     /// The borders of `secret`, in time linear in its length.
     #[must_use]
     pub fn of(secret: &[u8]) -> Self {
-        // No secret is that long: a stored value has at most 8 KiB.
-        let len = u32::try_from(secret.len()).unwrap_or(0xffff_fffe);
+        // No secret is that long: a stored value has at most 8 KiB, its longest form 48 KiB.
+        let len = u32::try_from(secret.len()).unwrap_or(LONGEST_SECRET);
         let table = || Zeroizing::new(vec![NONE; secret.len() + 1]);
         let (mut longest, mut next) = (table(), table());
         set(&mut longest, 0, 0);
@@ -651,7 +656,8 @@ impl<const N: usize> Search<N> {
             return Ok(());
         };
         let intro = self.family.intro();
-        // Only a text byte that begins the secret, or an escape, or can be a space, can begin a match.
+        // A match begins at one of these bytes only. A `+` is a space in one family; that the
+        // search stops at it in the other too only costs time.
         let begins = |b: &u8| *b == first || *b == intro || *b == b'+';
         while !self.refused {
             if self.live == 0 && self.quiet >= LONGEST {
@@ -733,7 +739,9 @@ impl<const N: usize> Search<N> {
                 }
                 (1, y.stored)
             } else {
-                // A run of as many bytes as the secret has holds all that is ever asked for.
+                // Counted no further than the secret is long: more is never asked for, and in a body
+                // of over 4 GiB of one byte the count would overflow. What lies between a run cut
+                // short so and its `parent` is not recorded.
                 ((y.count + 1).min(t.len), y.parent)
             };
             let begin = if k > y.k { y.begin } else { UNKNOWN };

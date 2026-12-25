@@ -330,8 +330,45 @@ fn states_of_one_run_each_are_compared_without_a_walk() {
     assert!(!state(9, 2).alike(&state(4, 2), 5));
 }
 
-/// Two things that only cost time: the search skips again from the sixth byte after one that can
-/// begin an escape, and a state that never fell back knows where it began without a walk.
+/// A run is counted no further than the secret is long, however long the text goes on in one
+/// spelling: the count of a body of one byte cannot overflow.
+#[test]
+fn a_run_is_counted_no_further_than_the_secret_is_long() {
+    for unit in ["/", "\\/", "\\u002f"] {
+        let secret = b"////";
+        let borders = Borders::of(secret);
+        let mut search = Search::<KEPT>::of(Family::Json);
+        let mut found = Vec::new();
+        let text = unit.repeat(64);
+        search
+            .push(&borders, secret, text.as_bytes(), &mut found)
+            .unwrap();
+        let states = search.places.iter_mut().flat_map(Place::live_mut);
+        let counts: Vec<u32> = states.map(|s| s.count).collect();
+        assert_eq!(counts.iter().max(), Some(&4), "{unit}: {counts:?}");
+    }
+}
+
+/// The longest length of a secret is one below the mark for "no length".
+#[test]
+fn no_length_of_a_secret_reads_as_none() {
+    assert_eq!(LONGEST_SECRET + 1, NONE);
+}
+
+/// Four stretches of two paths are compared, and a fifth is not: each byte of one path begins
+/// earlier than the other's, which is said of the newest four only.
+#[test]
+fn four_stretches_of_two_paths_are_compared() {
+    let mut trail = an_empty_trail(100);
+    let long = path(&mut trail, ROOT, &[2, 3, 2, 3, 2, 3]);
+    let short = path(&mut trail, ROOT, &[1, 2, 1, 2, 1, 2]);
+    let told = [1, 2, 3, 4, 5].map(|k| trail.no_later(long, short, k));
+    assert_eq!(told, [true, true, true, true, false]);
+    assert!(!trail.no_later(short, long, 1));
+}
+
+/// Two things that only cost time: the search skips again once six bytes were read after one that
+/// can begin an escape, and a state that never fell back knows where it began without a walk.
 #[test]
 fn a_search_skips_and_remembers_where_a_state_began() {
     let secret = b"abcdefgh";
@@ -374,16 +411,21 @@ fn a_new_beginning_is_refused_when_there_is_no_room() {
 }
 
 /// The runs of a long secret are kept for as long as its beginning can be asked for: here the last
-/// bytes make it begin later than it first seemed, in a text of more than 4096 runs.
+/// bytes make it begin later than it first seemed, in a text of more than 4096 runs, and in one
+/// that takes nearly six bytes for each of the secret's, the most there can be.
 #[test]
 fn the_beginning_of_a_long_secret_is_found_across_all_its_runs() {
-    let secret = ["ab".repeat(2047), "ac".to_owned()].concat();
-    let text = format!("zz{}a\\u0063zz", "a\\u0062".repeat(2050));
-    let borders = Borders::of(secret.as_bytes());
-    let found = occurrences_of(Family::Json, &borders, secret.as_bytes(), text.as_bytes());
-    // Two characters, then three of the pairs that are not the secret's, seven characters each.
-    let whole = 2 + 3 * 7..text.len() - 2;
-    assert_eq!(found.unwrap().as_slice(), std::slice::from_ref(&whole));
+    for (escaped, times) in [(1, 2047), (7, 1024)] {
+        let part = format!("a{}", "b".repeat(escaped));
+        let spelled = format!("a{}", "\\u0062".repeat(escaped));
+        let secret = [part.repeat(times), "ac".to_owned()].concat();
+        let text = format!("zz{}a\\u0063zz", spelled.repeat(times + 3));
+        let borders = Borders::of(secret.as_bytes());
+        let found = occurrences_of(Family::Json, &borders, secret.as_bytes(), text.as_bytes());
+        // Two characters, then three of the parts that are not the secret's.
+        let whole = 2 + 3 * spelled.len()..text.len() - 2;
+        assert_eq!(found.unwrap().as_slice(), std::slice::from_ref(&whole));
+    }
 }
 
 /// The search of one text a redaction looks for: a value in both families' spellings, any other

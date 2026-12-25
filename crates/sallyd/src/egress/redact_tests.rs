@@ -286,6 +286,14 @@ fn a_scan_reports_the_first_covered_byte() {
     let _ = push(&mut s, b"*secret");
     let _ = s.finish();
     assert_eq!(s.first_covered(), Some(10));
+
+    // An occurrence that is still held whole is not reported yet.
+    let r = redaction(&[("A", &["*secret"]), ("B", &["xy"])]);
+    let mut s = r.stream();
+    assert_eq!(push(&mut s, b"0123456789xy"), b"012345");
+    assert_eq!(s.first_covered(), None);
+    let _ = s.finish();
+    assert_eq!(s.first_covered(), Some(10));
 }
 
 /// A body over a vector of frames, with a size hint of what is left.
