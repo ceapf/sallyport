@@ -10,7 +10,7 @@ use std::path::Path;
 use sallyd::sandbox::Running;
 
 mod common;
-use common::built::built_image;
+use common::built::{built_image, idle_harness_image};
 use common::container::*;
 use common::*;
 
@@ -661,10 +661,36 @@ fn the_built_workspace_image_passes_the_entry_checks() {
     });
 }
 
-/// The image job: a harness launched from the built harness image through the launcher's
-/// harness path (its read-only root, user and working directory are the argv tests' to pin) is
-/// running, with the init as PID 1 running the entry. A failed assertion leaves the containers
-/// to the run's sweep (`scripts/test-run.sh`).
+/// The image job: the locked harness image itself, launched through the launcher's harness path
+/// with no task, runs its own command: that loads both of its packages under the launch's limits,
+/// finds no SALLY_TASK, says so in one line and ends with status 1, and the relay with it. The
+/// relay ends with 1 as well when it cannot start its command, so the line is what tells.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_harness_image_runs_its_own_command() {
+    rt().block_on(async {
+        let (status, output) = ended("harness", async |x: Lx| {
+            x.live_session("bc");
+            let mut req = x.harness(&x.f.load(""), "bc");
+            req.default_image = Some(built_image("harness"));
+            x.launcher.launch_harness(req).await
+        })
+        .await;
+        assert_eq!(status, 1, "{output}");
+        // The relay and podman's log may write lines of their own; there is no other beside them.
+        let said: Vec<&str> = output
+            .lines()
+            .filter(|l| !l.starts_with("sally-shim: ") && !l.starts_with("time=\""))
+            .collect();
+        assert_eq!(said, ["harness: SALLY_TASK is not set"], "{output}");
+    });
+}
+
+/// The image job: a harness launched from the built harness image, its command replaced by one
+/// that idles, through the launcher's harness path (its read-only root, user and working directory
+/// are the argv tests' to pin) is running, with the init as PID 1 running the entry. The command
+/// this looks at is that stand-in; `the_built_harness_image_runs_its_own_command` runs the shipped
+/// one. A failed assertion leaves the containers to the run's sweep (`scripts/test-run.sh`).
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_harness_image_launches_its_entry() {
@@ -673,7 +699,7 @@ fn the_built_harness_image_launches_its_entry() {
         let v = x.f.load("");
         let ws = x.launch(&v, "bh").await.unwrap();
         let mut req = x.harness(&v, "bh");
-        req.default_image = Some(built_image("harness"));
+        req.default_image = Some(idle_harness_image());
         let h = x.launcher.launch_harness(req).await.unwrap();
         let out = podman(&[
             "exec",
@@ -696,8 +722,9 @@ fn the_built_harness_image_launches_its_entry() {
              127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness",
             "PID 1 is the container's init running the relay"
         );
-        // The line is the launch's; the image's part: its command is there, a regular file the
-        // session's user can execute.
+        // The line is the launch's. The file here is the stand-in, put where the image's command
+        // was: that the shipped one is a regular file the session's user can execute is the
+        // build's own check (`image_build.rs`), and the test above runs it.
         let cmd = podman(&[
             "exec",
             h.name(),

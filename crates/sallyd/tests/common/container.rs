@@ -71,6 +71,47 @@ pub fn wrap_podman(at: &Path, real: &Path, body: impl FnOnce(&str, &str) -> Stri
     bin
 }
 
+/// A podman whose `start` (`<flag> <mounts file> start <container>`, the launcher's one) also
+/// attaches to the container until its end, for at most a minute, and leaves what it wrote in
+/// `<at>/output` and its exit status in `<at>/status`: an ended container is removed at once, and
+/// can be asked for neither after that. Otherwise the real one.
+fn attaching_podman(at: &Path, real: &Path) -> PathBuf {
+    wrap_podman(at, real, |at, real| {
+        format!(
+            "#!/bin/sh\nif [ \"$3\" = start ] && [ $# -eq 4 ]; then\n\
+             timeout 60 '{real}' \"$1\" \"$2\" start --attach \"$4\" >'{at}/output' 2>&1\n\
+             echo $? >'{at}/status'\n\
+             exit 0\nfi\n\
+             exec '{real}' \"$@\"\n"
+        )
+    })
+}
+
+/// The exit status and the output of the one container that `launch` starts, which ends by itself
+/// at once: every check of the launch passes, it is started, and the launcher's look after that
+/// finds it ended.
+#[allow(dead_code)] // Only the image job's tests read what an ended command wrote.
+pub async fn ended<T>(
+    tag: &str,
+    launch: impl AsyncFnOnce(Lx) -> Result<T, LaunchError>,
+) -> (i32, String) {
+    let at = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("ended-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&at);
+    std::fs::create_dir_all(&at).unwrap();
+    let _removed = RemoveOnDrop(at.clone());
+    let x = Lx::with_podman(|real| attaching_podman(&at, real));
+    match launch(x).await {
+        Ok(_) => panic!("{tag}: the container is still running"),
+        Err(e) => assert!(matches!(e, LaunchError::NotRunning(_)), "{tag}: {e:?}"),
+    }
+    let read = |name: &str| std::fs::read_to_string(at.join(name)).unwrap();
+    let status = read("status").trim().parse().unwrap();
+    // `timeout`'s own status, which says that the container did not end.
+    assert_ne!(status, 124, "{tag}: still running after a minute");
+    (status, read("output"))
+}
+
 /// The spec of an instance `id` on the test image, serving `model`, with the limits above.
 #[allow(dead_code)] // Only the tests that build an inference argv themselves.
 pub fn engine_spec(id: &str, model: ModelBind) -> InferenceSpec {
@@ -265,8 +306,8 @@ fn containerfile(entry: Entry, extra: &str) -> String {
     )
 }
 
-/// The `llama-server` stand-in: it idles.
-const STAND_IN: &str = "#!/bin/sh\nexec sleep 2147483647\n";
+/// The stand-in for `llama-server` and for the harness's command: it idles.
+pub const STAND_IN: &str = "#!/bin/sh\nexec sleep 2147483647\n";
 
 /// Every image carries the relay at [`SHIM`] (for the tests' own `--stdio` use) and, unless
 /// `entry` says otherwise, at [`ENTRY_PATH`]; the idle stand-in at [`HARNESS_PATH`] and as

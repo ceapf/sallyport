@@ -267,7 +267,9 @@ for token with the one the builder writes for the role and network mode; the old
       --listen 127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness
 ```
 In `run` mode the relay starts the image's harness command as its child, with no arguments,
-and exits with the child's status; a lost listener kills the child.
+and exits with the child's status; a lost listener kills the child. The bundled image's command is
+the reference harness (`images/harness/harness`). It takes its task from `SALLY_TASK`, which no
+launch sets yet, and without one it ends at once with status 1.
 **Inference** (one read-only model file; no GPU before its design review, #116):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b
@@ -1062,7 +1064,7 @@ hand-written in `sallyd::rpc`; no MCP SDK crate is in the TCB.
 | `notifications/initialized` | legacy only: ignored (recorded `rpc.request`) |
 | `ping` | legacy only: empty result |
 | `tools/list` | the session's tools with their JSON schemas; never a cursor (one is `-32602`) |
-| `tools/call` (`name`, `arguments`) | recorded `rpc.request` (the tool and the arguments' shape, never their values), then dispatched with the broker's call number (unique in the session; the harness's id is only display text) to the gated handler: the executor (Task 11) builds the action that will run, the approvals gate admits it (policy; a prompt bound to the action's digest), and the executor runs only the resulting ticket, writing its effect entry first (#62). Blocks until executed, denied or timed out (`approvals.timeout`); a denial is `isError: true` with text `denied: <code>`; a call whose entry could not be written gets no reply. Approval never round-trips through the sandbox |
+| `tools/call` (`name`, `arguments`) | recorded `rpc.request` (the tool and the arguments' shape, never their values), then dispatched with the broker's call number (unique in the session; the harness's id is only display text) to the gated handler: the executor (Task 11) builds the action that will run, the approvals gate admits it (policy; a prompt bound to the action's digest), and the executor runs only the resulting ticket, writing its effect entry first (#62). Blocks until executed, denied or timed out (`approvals.timeout`); a denial is `isError: true` with text `denied: <code>`; a call whose entry could not be written gets no reply, and its connection stays open, so a client without a time limit waits until the session stops (TODO(#501)). Approval never round-trips through the sandbox |
 | `notifications/cancelled` (`requestId`, `reason?`) | both lifecycles: suppresses the reply of a matching in-flight call (recorded `rpc.cancel` first) and withdraws a prompt it waits on (`approval.withdraw`); a closed connection withdraws its calls' prompts the same way. The handler is never dropped by a cancel or a closed connection, and the call keeps its slot until its reply has been written or dropped (a writer that gives up, and session teardown, drop queued replies); session teardown aborts it (after `STOP_GRACE`, 2 s, or at once when the listener handle is dropped), so a handler is safe to drop at any await (#62) |
 
 Everything else → `-32601` + `rpc.deny`: resources, prompts, sampling, elicitation, roots,
@@ -2363,7 +2365,7 @@ upstream release binaries checked against committed SHA-256 sums):
 | `coverage` | `make coverage`: cargo-llvm-cov, `sally-core` ≥ 90 % lines; each of `sallyd/src/{egress,rpc,llm,approvals,tools}/` ≥ 85 % over its files together (lib tests, `scripts/coverage-gate.sh`) |
 | `fuzz` | 60 s per cargo-fuzz target on a pinned nightly |
 | `zizmor` | GitHub Actions static analysis, offline, no findings at `low` or above |
-| `doctor-syntax` | `bash -n scripts/doctor.sh` |
+| `doctor-syntax` | `bash -n` over every script; `make test-scripts`; the pull request's commit trailers; `make test-harness`: the reference harness's tests, lint and type check, with the packages its image holds |
 
 Nightly (`nightly.yml`): `make mutants`, cargo-mutants over the deny paths
 (`manifest::validate`, `paths`, `links`, `location`, `host`, `config` today; the egress, rpc, llm,

@@ -40,8 +40,9 @@ maintainer's decision.
 - Pure core, thin shell: policy decisions are pure functions over `Manifest` + request → `Decision` enum, unit-tested without containers.
 - Public API docs on every `pub` item in `sally-core`. Tests next to code (`#[cfg(test)]`) plus `tests/` for integration.
 
-**Python** (3.12, `harness/python`)
-- `ruff` (lint + format), `mypy --strict`, `pytest`. No `pickle`, no `eval`, no `subprocess` with `shell=True`. Type-annotated public API. The SDK depends on stdlib only.
+**Python** (3.12: the reference harness, `images/harness/harness`, and its tests, `harness/python`)
+- `ruff` (lint + format), `mypy --strict`, `pytest`, all through `make test-harness`, which needs the network once and takes over two minutes; it is not part of `make test`. It runs third-party packages and tools as you, outside any sandbox. No `pickle`, no `eval`, no `subprocess` with `shell=True`. Type-annotated public API. The harness uses the stock `openai` and `mcp` packages and no client code of ours.
+- Its packages are the wheels `images/pins` names, and the tools those of `harness/python/requirements-dev.txt`, both by hash. A pin moves to a release at least two weeks old, with everything it needs, and only after a look at a database of advisories.
 
 **TypeScript/React** (`app/`)
 - `strict: true`, ESLint (typescript-eslint recommended-type-checked), Prettier, Vitest. No `dangerouslySetInnerHTML`. No `any` without an eslint-disable comment explaining why. Types for RPC come from `sally-proto` via `ts-rs` — never hand-write them.

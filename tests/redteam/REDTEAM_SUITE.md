@@ -45,14 +45,20 @@ exception: `make redteam` fails when the ignored `rt_` tests are anything but ex
   `tls/verify.py` that check the interception CA's certificates (`crates/sallyd/tests/session_ca.rs`).
 - **On the built images.** The images workflow runs every row that names the relay a second time,
   on what `make images` built. `tests/redteam/image-job-rows` lists the rows and their tests,
-  which call the same functions as the rows' `rt_` tests and are ignored everywhere else (one of
-  RT-FS-09's two has checks of its own: that the harness image launches its entry).
-  RT-FS-09's run on the built images themselves. The others run on an image derived from each
-  (`crates/sallyd/tests/common/built.rs`): the built image by its digest and one layer that adds
-  the clients the probes call (busybox's `nc`, `wget` and `kill`, a relay the test builds from the
-  tree and the syscall probe), checked to change nothing else before a test uses it. So they show
-  the built images' layers, not the exact digests that ship. A row's tests that start no container,
-  or drive `net.sock` from the host only, are not in the list.
+  which call the same functions as the rows' `rt_` tests and are ignored everywhere else (two of
+  RT-FS-09's three have checks of their own: that the harness image launches its entry, and that it
+  runs its own command).
+  Two of RT-FS-09's run on the built images themselves: the workspace's, and the harness's own
+  command, launched with no task, which it reports before it ends. The others run on an image
+  derived from each (`crates/sallyd/tests/common/built.rs`): the built image by its digest and one
+  layer that adds the clients the probes call (busybox's `nc`, `wget` and `kill`, a relay the test
+  builds from the tree and the syscall probe), checked to change nothing else before a test uses it.
+  The harness's has one layer more below that one, checked in the same way, in which its command
+  is replaced by one that idles; the test of its entry runs on that layer alone. So they show the
+  built images' layers, not the exact digests that ship, and the harness's rows judge its mounts,
+  sockets and relay beside a command that does nothing: that nothing listens on port 3128, for
+  one, is not shown with the shipped command. A row's tests that start no container, or drive
+  `net.sock` from the host only, are not in the list.
 - Not built: the separate harness crate (`tests/redteam/harness/`), the fixture manifest files
   (`fixtures/manifests/`), attack scripts other than the model scripts, and a stand-alone mock
   upstream (`mock_upstream/`) that an earlier version of this section described.

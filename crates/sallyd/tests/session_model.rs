@@ -535,8 +535,9 @@ fn rt_inf_08_a_harness_that_leaves_through_the_relay_frees_the_engine() {
     leaves_through_the_relay(test_image());
 }
 
-/// The image job: the same leg with the harness on the built image with the clients added. The
-/// engine is the stand-in: no inference image is built yet (#182).
+/// The image job: the same leg with the harness on the built image, the clients added and the
+/// harness's command replaced by one that idles. The engine is the stand-in: the built one would
+/// need a model to load (#482).
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_harness_that_leaves_frees_the_engine() {
@@ -579,7 +580,8 @@ fn rt_fs_10_a_session_with_a_model_serves_its_harness_two_sockets() {
     has_two_sockets(test_image());
 }
 
-/// The image job: the same with the harness on the built image with the clients added.
+/// The image job: the same with the harness on the built image, the clients added and the harness's
+/// command replaced by one that idles.
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_harness_has_a_chat_on_its_two_sockets() {

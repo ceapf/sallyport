@@ -7,7 +7,8 @@
 //! or is a link, a harness command that is missing, not executable or a link, each config
 //! difference, and a mount of the walked image left behind (another image's mount does not). The
 //! image job runs the same functions on the real images. An image derived for that job's tests
-//! (`common/built.rs`) that adds anything but its clients is refused.
+//! (`common/built.rs`) is refused when it adds anything but its clients, and the idle harness image
+//! when it changes anything but the harness's command.
 //!
 //! The build's helper here is a wrapper that re-executes this test binary into
 //! `sallyd::daemon::helper::run` (the function the example's `main` calls, rebuilt with the
@@ -24,6 +25,7 @@ use std::process::Command;
 use common::container::{BASE, docker_image_with, executable, image_run, podman, test_runtime};
 use common::locks::lock;
 use common::plant::{Hostile, Plant, assert_plain, hostile_home};
+use sallyd::sandbox::ImageRef;
 use sallyd::sandbox::oci::linux::{MASKED, READONLY};
 
 /// The re-executed helper: the file holding its NUL-separated arguments.
@@ -1433,6 +1435,65 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
     assert_eq!(builds, [want]);
 }
 
+/// `lines` on top of `from`, by the build the derived images use (`common/built.rs`). The lines may
+/// copy `client`, a file with bytes of its own, so that over another file it is a change.
+fn derived_over(b: &Build, from: &ImageRef, lines: &str) -> ImageRef {
+    let file = format!("FROM {}\n{lines}", from.as_str());
+    let (key, _) = payload_pin(file.as_bytes());
+    let ctx = b.root.join(format!("client-{key}"));
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::write(ctx.join("Containerfile"), &file).unwrap();
+    executable(&ctx.join("client"), key.as_bytes());
+    let tag = format!("{REPO}:{}-{}", image_run(), &key[..16]);
+    let p = |p: &Path| p.display().to_string();
+    let args = [
+        p(&b.root.join("bin/helper")),
+        p(&b.root.join("state/mounts.conf")),
+        p(&ctx),
+        tag.clone(),
+        CONTRACT.to_owned(),
+    ];
+    let out = b.script("build_context", &args.each_ref().map(String::as_str));
+    assert!(out.status.success(), "{lines}: {}", text(&out));
+    let digest = podman(&["image", "inspect", "--format", "{{.Digest}}", &tag]);
+    ImageRef::parse(&format!("{REPO}@{}", text(&digest).trim())).unwrap()
+}
+
+/// The check that keeps the idle harness image (`common/built.rs`) a stand-in for the built one:
+/// one more layer, in which the harness's command is another file and nothing else differs. Shown
+/// first to pass on such an image; then another file replaced, the command and one file more, the
+/// command removed, nothing changed, a changed config and a second layer each fail it, alone.
+#[test]
+fn an_idle_harness_image_that_changes_more_than_the_command_is_refused() {
+    use common::built::only_the_command_replaced;
+    const COMMAND: &str = "COPY client /opt/sallyport/harness\n";
+    const RELAY: &str = "COPY client /opt/sallyport/sally-shim\n";
+    let b = Build::image("idle", "harness", BASE, "", "");
+    let out = b.build();
+    assert!(out.status.success(), "{}", text(&out));
+    let lock = b.lock().unwrap();
+    let built = ImageRef::parse(lock.trim().strip_prefix("harness=").unwrap()).unwrap();
+    let good = derived_over(&b, &built, COMMAND);
+    only_the_command_replaced(&built, &good).unwrap();
+
+    let both = format!("{COMMAND}{RELAY}");
+    let config = format!("{COMMAND}ENV EXTRA=1\n");
+    let removed = "USER 0:0\nRUN rm /opt/sallyport/harness\nUSER 65534:65534\n";
+    for (lines, want) in [
+        (RELAY, "paths: "),
+        (&both, "paths: "),
+        (removed, "paths: "),
+        ("RUN true\n", "paths: "),
+        (&config, "config: "),
+    ] {
+        let e = only_the_command_replaced(&built, &derived_over(&b, &built, lines)).unwrap_err();
+        assert!(e.starts_with(want), "{lines}: {e}");
+    }
+    let twice = derived_over(&b, &good, COMMAND);
+    let e = only_the_command_replaced(&built, &twice).unwrap_err();
+    assert!(e.starts_with("layers: "), "{e}");
+}
+
 /// The check that keeps a client image (`common/built.rs`) a stand-in for the image it is derived
 /// from: one more layer, holding the named files alone. Shown first to pass on such an image;
 /// then a path beside the named ones, a replaced file, a removed file, a changed config, a name
@@ -1441,35 +1502,14 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
 #[test]
 fn a_client_image_that_changes_anything_else_is_refused() {
     use common::built::only_clients_added;
-    use sallyd::sandbox::ImageRef;
     const CLIENT: &str = "/usr/local/bin/client";
     let b = Build::new("client", BASE, "", "");
     let out = b.build();
     assert!(out.status.success(), "{}", text(&out));
     let lock = b.lock().unwrap();
     let built = ImageRef::parse(lock.trim().strip_prefix("img=").unwrap()).unwrap();
-    // `lines` on top of `from`, by the build the client images use.
     let derive = |from: &ImageRef, lines: &str| {
-        let file = format!("FROM {}\nCOPY client {CLIENT}\n{lines}", from.as_str());
-        let (key, _) = payload_pin(file.as_bytes());
-        let ctx = b.root.join(format!("client-{key}"));
-        std::fs::create_dir_all(&ctx).unwrap();
-        std::fs::write(ctx.join("Containerfile"), &file).unwrap();
-        // Its own bytes, so a file copied over another of the image is a change.
-        executable(&ctx.join("client"), key.as_bytes());
-        let tag = format!("{REPO}:{}-{}", image_run(), &key[..16]);
-        let p = |p: &Path| p.display().to_string();
-        let args = [
-            p(&b.root.join("bin/helper")),
-            p(&b.root.join("state/mounts.conf")),
-            p(&ctx),
-            tag.clone(),
-            CONTRACT.to_owned(),
-        ];
-        let out = b.script("build_context", &args.each_ref().map(String::as_str));
-        assert!(out.status.success(), "{lines}: {}", text(&out));
-        let digest = podman(&["image", "inspect", "--format", "{{.Digest}}", &tag]);
-        ImageRef::parse(&format!("{REPO}@{}", text(&digest).trim())).unwrap()
+        derived_over(&b, from, &format!("COPY client {CLIENT}\n{lines}"))
     };
     let good = derive(&built, "");
     only_clients_added(&built, &good, &[CLIENT]).unwrap();

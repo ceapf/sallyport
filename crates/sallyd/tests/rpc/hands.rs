@@ -28,7 +28,8 @@ impl Images {
         }
     }
 
-    /// The image job: the built images, each with the clients added.
+    /// The image job: the built images, each with the clients added, and the harness's command
+    /// replaced by one that idles.
     fn built() -> Self {
         Self {
             workspace: client_image("workspace"),
@@ -332,7 +333,7 @@ fn rt_ag_11_the_harness_has_no_hands() {
 }
 
 /// The image job: RT-AG-11's assertions, its controls included, on the built images with the
-/// clients added.
+/// clients added and the harness's command replaced by one that idles.
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_harness_has_no_hands() {
@@ -508,7 +509,7 @@ fn rt_ag_12_the_workspace_cannot_reach_the_harness_sockets() {
 }
 
 /// The image job: RT-AG-12's assertions, its controls included, on the built images with the
-/// clients added.
+/// clients added and the harness's command replaced by one that idles.
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_workspace_reaches_no_harness_socket() {

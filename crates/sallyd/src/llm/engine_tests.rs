@@ -170,6 +170,27 @@ fn the_limits_are_the_ruled_values() {
     assert_eq!((l.reply, HEALTH_BODY), (16 * 1024 * 1024, 4096));
 }
 
+/// The reference harness's client waits longer than a chat can take here, so that these limits are
+/// the ones that end one: the request's head and body arriving, the wait for the engine's one
+/// place, the connect, and the chat itself. The sum is an upper bound (the chat's clock starts
+/// before the connect), and what is left over covers a wait for the session's rate limit.
+#[test]
+fn the_reference_harness_waits_longer_than_a_chat_can_take() {
+    use crate::llm::server::{BODY_TIMEOUT, HEAD_TIMEOUT};
+    let program = include_str!("../../../../images/harness/harness");
+    let set: Vec<&str> = program
+        .lines()
+        .filter_map(|l| l.strip_prefix("REPLY_LIMIT_S = "))
+        .collect();
+    let [waits] = set[..] else {
+        panic!("REPLY_LIMIT_S is set {} times", set.len());
+    };
+    let waits = Duration::from_secs(waits.replace('_', "").parse().unwrap());
+    let l = Limits::default();
+    let longest = HEAD_TIMEOUT + BODY_TIMEOUT + l.total + l.connect + l.total;
+    assert!(waits > longest, "{waits:?} is not over {longest:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_chat_is_sent_as_the_brokers_own_request() {
     for stream in [false, true] {

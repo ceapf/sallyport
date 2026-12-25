@@ -13,8 +13,8 @@
 #
 # One entry per line, fields separated by spaces. A name appears once. Any other line fails.
 #
-# An input with no purpose is still a supply-chain input: neither the workspace nor the harness
-# image needs a wheel or a package today, so neither has a file here.
+# An input with no purpose is still a supply-chain input: the workspace image needs no wheel or
+# package today, so it has no file here.
 
 # python:3.12-slim (Python 3.12.16, Debian), index digest; its linux/amd64 manifest is
 # sha256:05a994d2344eb364cc186910f4fc8786a38215f39f00d0acc25bff33a08f4177.
@@ -42,3 +42,41 @@ file engine-source https://codeload.github.com/ggml-org/llama.cpp/tar.gz/a49db73
 # message of 9 May 2016 on Kitware's own list (cmake.org/pipermail/cmake/2016-May/063378.html) shows
 # both fingerprints whole, and cmake.org's download page names the subkey today.
 file cmake https://cmake.org/files/v3.31/cmake-3.31.10-linux-x86_64.tar.gz 3cb3dd247b6a1de2d0f4b20c6fd4326c9024e894cebc9dc8699758887e566ca7 55010952 engine
+
+# The harness's packages (images/harness): openai and mcp, and what those two need on Python 3.12,
+# linux x86_64, without extras; nothing else (harness/python/tests/test_wheels.py). Each is the
+# newest release uploaded before 11 Dec 2026, two weeks before it was pinned, that the others
+# accept. What vouches for them: the registry alone (PyPI, read on 25 Dec 2026). None had a known
+# advisory in the OSV database that day.
+# TODO(#497): nothing asks again whether an advisory applies to one of them.
+file wheel-annotated-types https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0 13427 harness
+file wheel-anyio https://files.pythonhosted.org/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026 134521 harness
+file wheel-attrs https://files.pythonhosted.org/packages/64/b4/17d4b0b2a2dc85a6df63d1157e028ed19f90d4cd97c36717afef2bc2f395/attrs-26.1.0-py3-none-any.whl c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309 67548 harness
+file wheel-cffi https://files.pythonhosted.org/packages/b1/db/dceb9dd5b231e1da801793f8acc9f3c52a7e1afe40bb1aae37e02b0faad5/cffi-2.1.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf 221822 harness
+file wheel-click https://files.pythonhosted.org/packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl 8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37 126163 harness
+file wheel-cryptography https://files.pythonhosted.org/packages/80/8f/a699c0a3342b6768ea37952b741634fc60bf541ded9da81ab92daba1f41a/cryptography-51.0.1-cp311-abi3-manylinux_2_28_x86_64.whl da039a0be9bf0d9f45d9993dc73335791f254049fb0acedf83b8af86d6dd99d4 4923092 harness
+file wheel-h11 https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl 63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86 37515 harness
+file wheel-httpcore2 https://files.pythonhosted.org/packages/3a/99/f09b0debe5548a1c72bda118309d664b281d463670d7afc54094e21784ab/httpcore2-2.18.1-py3-none-any.whl 7efa2a2bb6ee1c499859276252e65083b7ac434f9781a96c9a6d7178b9eec252 87299 harness
+file wheel-httpx2 https://files.pythonhosted.org/packages/ec/bc/be583006efe6a5bd50d64d3bbbea90d2bd42a5541868eda4d13359e17d18/httpx2-2.18.1-py3-none-any.whl 72412b3d2491b60287ed0d261b197e3b1b884212a2054925cc486a8f3d878372 99428 harness
+file wheel-idna https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl 31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4 70668 harness
+file wheel-jiter https://files.pythonhosted.org/packages/8c/41/22f74631763c50a6ec76fec1e6a9557ffba181fe5048135520284a5746f3/jiter-0.19.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 0956b5f58b804221dfb929c120e6d4032138fed20c1cc0ef683a2d1326255e46 338071 harness
+file wheel-jsonschema https://files.pythonhosted.org/packages/69/90/f63fb5873511e014207a475e2bb4e8b2e570d655b00ac19a9a0ca0a385ee/jsonschema-4.26.0-py3-none-any.whl d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce 90630 harness
+file wheel-jsonschema-specifications https://files.pythonhosted.org/packages/41/45/1a4ed80516f02155c51f51e8cedb3c1902296743db0bbc66608a0db2814f/jsonschema_specifications-2025.9.1-py3-none-any.whl 98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe 18437 harness
+file wheel-mcp https://files.pythonhosted.org/packages/20/d7/4a2878f128df729db3ca04e71bfce26405cc2e0c9ebe19c592feeb4c61b9/mcp-2.3.0-py3-none-any.whl dd0c44c089d16453e8ae31a3877a0054d7a2314caaa81f5e0541b9b1734b2377 368664 harness
+file wheel-mcp-types https://files.pythonhosted.org/packages/ce/48/32583066b155bb5d4507e7887dc88ee23118cc4de8e2a12870c49719e2a8/mcp_types-2.3.0-py3-none-any.whl 968efdbdaedfab06adae40d378a34395f1090c5921d4be3c9cde283aaf76d91d 69108 harness
+file wheel-openai https://files.pythonhosted.org/packages/48/5b/4e59853072e27be02f6b5f8f4b0a5e0cec5ef3505b385358f77e2137d243/openai-3.66.0-py3-none-any.whl 8c7436cd737cc08dc33f6154f284065ebed17643ece9558982efa908fb76e794 2511728 harness
+file wheel-opentelemetry-api https://files.pythonhosted.org/packages/f1/f0/20152aa78eaed1f3546b5ab5694084370244c562f930f74c4ad8a31170dd/opentelemetry_api-1.46.1-py3-none-any.whl d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5 65371 harness
+file wheel-pycparser https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e 62600 harness
+file wheel-pydantic https://files.pythonhosted.org/packages/8a/8c/824a686c4ba815ddb0722f9e66272088bccd4e1ae1d2f7015375e4a4fc7f/pydantic-2.14.4-py3-none-any.whl 653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc 494865 harness
+file wheel-pydantic-core https://files.pythonhosted.org/packages/be/5b/897bf2e3cc5f65dc01507d90323c13cab659c0432cc3c70b353e5be40f2f/pydantic_core-2.50.5-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d 2264846 harness
+file wheel-pyjwt https://files.pythonhosted.org/packages/50/ca/44de4e75f8aadc457f0634be3b542815078ded46dca30efb960edeecad6e/pyjwt-2.15.1-py3-none-any.whl 42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193 33860 harness
+file wheel-python-multipart https://files.pythonhosted.org/packages/f5/0e/090c52b122d8ec5fa37942c1410fea9cf04ce98bca0c84dde7f0aa11594d/python_multipart-0.0.34-py3-none-any.whl ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91 32585 harness
+file wheel-referencing https://files.pythonhosted.org/packages/2c/58/ca301544e1fa93ed4f80d724bf5b194f6e4b945841c5bfd555878eea9fcb/referencing-0.37.0-py3-none-any.whl 381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231 26766 harness
+file wheel-rpds-py https://files.pythonhosted.org/packages/1d/6d/b26eb1e75395925b3a142ed351cbed2ec8212f5c9d937aee3df32c701baa/rpds_py-2026.9.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl addeda51556dac7c1a2f14cda62db8b621cd12afba3091d03a96c72932387eab 371261 harness
+file wheel-sniffio https://files.pythonhosted.org/packages/e9/44/75a9c9421471a6c4805dbf2356f7c181a29c1879239abab1ea2cc8f38b40/sniffio-1.3.1-py3-none-any.whl 2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2 10235 harness
+file wheel-sse-starlette https://files.pythonhosted.org/packages/78/4d/6b0380b7dbb965b84c3368c0bfd85aa6ba1b9b825e9b8f42b8643efbab11/sse_starlette-3.7.1-py3-none-any.whl c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f 18969 harness
+file wheel-starlette https://files.pythonhosted.org/packages/88/2e/947cfe02def9371c07cd5bf5b6b61c829e9aecb9904db02a66cfafbc1eec/starlette-1.10.0-py3-none-any.whl 478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4 80571 harness
+file wheel-truststore https://files.pythonhosted.org/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl 9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c 19017 harness
+file wheel-typing-extensions https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl 481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 45571 harness
+file wheel-typing-inspection https://files.pythonhosted.org/packages/de/0c/ea2544850a7c135e15033a5c7a8e7211136184b7ae63e2239d557c2b3019/typing_inspection-0.4.5-py3-none-any.whl bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39 14874 harness
+file wheel-uvicorn https://files.pythonhosted.org/packages/89/03/e02c59c64b5e225d7a277e10586ac3e60ddb3c9ee839ce201313520d914a/uvicorn-0.56.0-py3-none-any.whl 978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d 88595 harness

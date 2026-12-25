@@ -9,6 +9,13 @@
 //! image. It is built by the image build's own `build_context`, through the helper and the mounts
 //! file `make images` left beside the lock, so with the flags of the images themselves. It is
 //! tagged as a test image of this run, never written to a lock, and nothing ships it.
+//!
+//! The harness's client image has one layer more below the clients: the harness's command, which
+//! ends at once in a session that gives it no task, is replaced by one that idles, and
+//! [`only_the_command_replaced`] checks that this layer changes nothing else. So these rows judge
+//! the image's relay, sockets and mounts beside a command that does nothing. The shipped command
+//! runs in the test of the locked image itself (`tests/escape.rs`). TODO(#499): these rows beside
+//! the shipped command, in a session that gives it a task.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -17,8 +24,8 @@ use std::process::Command;
 use sallyd::sandbox::ImageRef;
 
 use super::container::{
-    BASE, PROBE, RemoveOnDrop, SHIM, executable, image_run, podman, probe_binary, run_id,
-    shim_binary,
+    BASE, HARNESS_PATH, PROBE, RemoveOnDrop, SHIM, STAND_IN, executable, image_run, podman,
+    probe_binary, run_id, shim_binary,
 };
 use super::locks::lock;
 
@@ -56,9 +63,28 @@ pub fn built_image(key: &str) -> ImageRef {
     ImageRef::parse(value).unwrap()
 }
 
-/// The client image of [`built_image`]`(key)`, built once per run and checked at every call.
+/// The built harness image with its command replaced by one that idles ([`STAND_IN`]), built once
+/// per run and checked at every call: the command itself ends at once in a session that gives it
+/// no task, and the relay and the container with it.
+pub fn idle_harness_image() -> ImageRef {
+    let built = built_image("harness");
+    let text = format!("FROM {}\nCOPY harness {HARNESS_PATH}\n", built.as_str());
+    let (image, _held) = derived_image_held(&text, &STAND_IN, |context| {
+        executable(&context.join("harness"), STAND_IN.as_bytes());
+    });
+    if let Err(e) = only_the_command_replaced(&built, &image) {
+        panic!("the idle harness image: {e}");
+    }
+    image
+}
+
+/// The client image of [`built_image`]`(key)`, or for the harness of [`idle_harness_image`], built
+/// once per run and checked at every call.
 pub fn client_image(key: &str) -> ImageRef {
-    let built = built_image(key);
+    let built = match key {
+        "harness" => idle_harness_image(),
+        _ => built_image(key),
+    };
     let from = |path: &str, to: &str| format!("COPY --from={BASE} {path} {to}\n");
     let text = format!(
         "FROM {}\n{}{}{}{}COPY sally-shim {SHIM}\nCOPY probe {PROBE}\n",
@@ -157,29 +183,7 @@ pub fn only_clients_added(
     client: &ImageRef,
     files: &[&str],
 ) -> Result<(), String> {
-    let layers = |i: &ImageRef| -> Vec<String> {
-        serde_json::from_str(&inspect(i.as_str(), "{{json .RootFS.Layers}}")).unwrap()
-    };
-    let (below, all) = (layers(built), layers(client));
-    if all.len() != below.len() + 1 || !all.starts_with(&below) {
-        return Err(format!("layers: {all:?}, over {below:?}"));
-    }
-    let config = |i: &ImageRef| inspect(i.as_str(), "{{json .Config}}");
-    let (want, got) = (config(built), config(client));
-    if got != want {
-        return Err(format!("config: {got}, of an image with {want}"));
-    }
-    let out = podman(&["image", "diff", client.as_str(), built.as_str()]);
-    assert!(
-        out.status.success(),
-        "image diff: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let mut diff: Vec<String> = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let (config, diff) = one_layer_more(built, client)?;
     let mut expected: Vec<String> = files.iter().map(|f| format!("A {f}")).collect();
     for f in files {
         let folders = Path::new(f).ancestors().skip(1);
@@ -191,11 +195,53 @@ pub fn only_clients_added(
     }
     expected.sort_unstable();
     expected.dedup();
-    diff.sort_unstable();
     if diff != expected {
         return Err(format!("paths: {diff:?}, expected {expected:?}"));
     }
-    shadows_nothing(built, &want, files)
+    shadows_nothing(built, &config, files)
+}
+
+/// Whether `idle` is `built` plus exactly one layer that changes the harness's command and nothing
+/// else: the same layers below it, the same config, and in podman's own diff of the two the
+/// command as a changed file and no other path, its folders included (a file put in another's place
+/// changes none of them, where an added one does).
+pub fn only_the_command_replaced(built: &ImageRef, idle: &ImageRef) -> Result<(), String> {
+    let (_, diff) = one_layer_more(built, idle)?;
+    let expected = [format!("C {HARNESS_PATH}")];
+    if diff != expected {
+        return Err(format!("paths: {diff:?}, expected {expected:?}"));
+    }
+    Ok(())
+}
+
+/// The config the two images share and podman's own diff of them, sorted; or why `above` is not
+/// `below` plus exactly one layer with the config unchanged.
+fn one_layer_more(below: &ImageRef, above: &ImageRef) -> Result<(String, Vec<String>), String> {
+    let layers = |i: &ImageRef| -> Vec<String> {
+        serde_json::from_str(&inspect(i.as_str(), "{{json .RootFS.Layers}}")).unwrap()
+    };
+    let (under, all) = (layers(below), layers(above));
+    if all.len() != under.len() + 1 || !all.starts_with(&under) {
+        return Err(format!("layers: {all:?}, over {under:?}"));
+    }
+    let config = |i: &ImageRef| inspect(i.as_str(), "{{json .Config}}");
+    let (want, got) = (config(below), config(above));
+    if got != want {
+        return Err(format!("config: {got}, of an image with {want}"));
+    }
+    let out = podman(&["image", "diff", above.as_str(), below.as_str()]);
+    assert!(
+        out.status.success(),
+        "image diff: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut diff: Vec<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    diff.sort_unstable();
+    Ok((want, diff))
 }
 
 /// No folder of `config`'s `PATH` holds one of `files`' names in `built`, a dangling link

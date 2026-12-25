@@ -5,10 +5,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sallyd::daemon::bundled::{EngineImage, parse_lock};
-use sallyd::sandbox::{LaunchError, SessionDirs, harness_argv};
+use sallyd::sandbox::{SessionDirs, harness_argv};
 
 mod common;
 use common::built::{built_image, derived_image};
@@ -114,49 +114,24 @@ fn the_built_engine_asks_for_no_model_offline_and_speaks_no_tls() {
     }
 }
 
-/// A podman whose `start` (`<flag> <mounts file> start <container>`, the launcher's one) also
-/// attaches to the container until its end, for at most a minute, and leaves what it wrote in
-/// `<at>/output` and its exit status in `<at>/status`: an ended container is removed at once, and
-/// can be asked for neither after that. Otherwise the real one.
-fn attaching_podman(at: &Path, real: &Path) -> PathBuf {
-    wrap_podman(at, real, |at, real| {
-        format!(
-            "#!/bin/sh\nif [ \"$3\" = start ] && [ $# -eq 4 ]; then\n\
-             timeout 60 '{real}' \"$1\" \"$2\" start --attach \"$4\" >'{at}/output' 2>&1\n\
-             echo $? >'{at}/status'\n\
-             exit 0\nfi\n\
-             exec '{real}' \"$@\"\n"
-        )
-    })
-}
-
 /// The exit status and the output of the container that a launch of an instance on `image`
 /// started, with a model file that is none.
-fn ended(tag: &str, image: EngineImage) -> (i32, String) {
-    let at = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("engine-image-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&at);
-    std::fs::create_dir_all(&at).unwrap();
-    let _removed = RemoveOnDrop(at.clone());
-    rt().block_on(async {
-        let x = Lx::with_podman(|real| attaching_podman(&at, real));
+fn ended_engine(tag: &str, image: EngineImage) -> (i32, String) {
+    rt().block_on(ended(tag, async |x: Lx| {
         x.live_session(tag);
         let mut req = x.inference(x.model(), tag);
         req.image = image;
-        // Every check passed and it was started; the launcher's look after that finds its end.
-        let e = x.launcher.launch_inference(req).await.unwrap_err();
-        assert!(matches!(e, LaunchError::NotRunning(_)), "{tag}: {e:?}");
-        let read = |name: &str| std::fs::read_to_string(at.join(name)).unwrap();
-        (read("status").trim().parse().unwrap(), read("output"))
-    })
+        x.launcher.launch_inference(req).await
+    }))
 }
 
 /// The built inference image, as `sallyd` reads it from the lock the build wrote, started by the
 /// launcher with every check a launch makes, the engine commit of the lock and of the image's
-/// label included: the engine runs, says so, and ends by its own failure on a file that is no
-/// model. Control: the same image with the engine at 0644 passes the same checks up to the start,
-/// and there the container's init may not run it. Both end with status 1, the init's own for that
-/// and the engine's, so what each wrote tells them apart.
+/// label included: the engine's own code runs and says so. It is given a file that is no model;
+/// that it read the file, or took every option before it, is not shown (#482). Control: the same
+/// image with the engine at 0644 passes the same checks up to the start, and there the
+/// container's init may not run it. Both end with status 1, the init's own for that and the
+/// engine's, so what each wrote tells them apart.
 #[test]
 #[ignore = "needs the built engine (make images first): runs on target/images/images.lock"]
 fn the_built_engine_is_what_a_launch_runs() {
@@ -181,11 +156,11 @@ fn the_built_engine_is_what_a_launch_runs() {
         std::fs::copy(&engine, &to).unwrap();
         std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o644)).unwrap();
     });
-    let (status, output) = ended("mode", as_engine(twin));
+    let (status, output) = ended_engine("mode", as_engine(twin));
     assert_eq!(status, 1, "{output}");
     assert!(output.contains(NOT_RUN), "{output}");
     assert!(!output.contains(ENGINE_SAYS), "{output}");
-    let (status, output) = ended("built", built);
+    let (status, output) = ended_engine("built", built);
     assert_eq!(status, 1, "{output}");
     assert!(output.contains(ENGINE_SAYS), "{output}");
     assert!(!output.contains(NOT_RUN), "{output}");
