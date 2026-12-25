@@ -2497,6 +2497,13 @@ sallyport/
   there, what was held back wiped, its `egress.response` saying `too-many-readings`. A value with
   a run of eight or more backslashes has even its honest echo, as it is or in a JSON string,
   refused; runs of `%`, `+` or digits pass.
+  What the redaction of a response costs does not grow with the body: 3 to 6 ns a byte for one
+  secret with all its forms, on ordinary text or JSON (0.2 to 0.4 s of work for 64 MiB, the
+  default `network.max_response_bytes`, and 1 to 2 minutes, spread over the transfer, for the
+  16 GiB a manifest may set), and 22 ns where the body is the value over and over. A body built
+  against a value that looks like escaped text costs up to 95 ns a byte (6.4 s for 64 MiB), at
+  most 9 ms in one poll (#362). It is the dearest pair that a long search found, not a proven
+  bound. The cost adds up over a session's grants.
   Text the sandbox chose, and any text that can carry it (podman's and the kernel's messages,
   a panic payload), is never cut or escaped by the code that builds an entry (open, fix planned:
   several control-socket refusal entries still escape and cut their text first, #293; they carry
@@ -2540,14 +2547,17 @@ sallyport/
   daemon-chosen constant (`crash::join_text`): tokio's own text escapes the panic
   message, so the payload is only in the oplog's panic line. The operational log masks a value
   before it escapes and caps it; its callers pass values raw. The work under the writer's lock
-  for one entry is bounded by the largest declared text: an `llm.deny` field, a
-  refused key's path, under `llm::body::MAX_BODY` (4 MiB raw), masked whole and then cut at 64
-  bytes; it costs one mask per refused request, at most the LLM server's rate per session
-  (`llm::server::RATE`, 5 per second, burst 10, taken before any refusal), measured at 0.05 s
-  for the body check and the resolve together in a debug build. The lock is the daemon's one
-  writer, so several sessions each at that rate add up. A tool call's texts are under
-  the tool-call frame cap (256 KiB raw) and are escaped and hashed whole; #174 streams the
-  escape and the digest.
+  for one entry is bounded by the largest declared text, a tool call's: under the tool-call frame
+  cap (256 KiB raw), masked whole, and escaped and hashed whole (#174 streams the escape and the
+  digest). Measured in a release build, for one secret: an entry of a whole frame takes 1 to 4 ms
+  for an ordinary value of 40 bytes, 6 ms for 8 KiB of one repeated byte, and at most 20 ms for a
+  value that itself looks like escaped text, on the text built against it that a long search found
+  to cost most. One session sends at most 20 frames a second (burst 40; `rpc::agent::RATE`), so
+  entries of that last kind take up to half a second of the lock in a second, and a burst 0.9 s;
+  an approved action is masked again in each entry that holds it (`tool.pending`,
+  `approval.decide`, `tool.run`). An `llm.deny` field takes at most 6 ms, 5 a second. The lock is
+  the daemon's one writer, so the cost adds up over the live secrets, the entries and the
+  sessions.
   Redaction covers forms only: text that is not a form of a secret (a value the sandbox
   transformed, a CONNECT host it logs lower-cased, #160) is not redacted anywhere. A store
   value under 16 bytes is stored and reported short (`SHORT_SECRET_BYTES`: its base64 forms are
