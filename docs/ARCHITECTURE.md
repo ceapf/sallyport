@@ -461,10 +461,11 @@ has removed it, below).
      must still be the validated `st_dev:st_ino` (RT-FS-06).
    - A Unix socket anywhere refuses the launch (`socket-in-mount`, RT-FS-13), in every mode and
      inside `.git` (git's fsmonitor socket): `connect` works on a read-only mount.
-   - The walk never enters another filesystem mount, and never shields a mount point of any
-     kind, directory or bind-mounted file. Non-recursive binds and overlays hide nested mounts
-     from the sandbox (RT-FS-16). `statx` must report `STATX_MNT_ID` (kernel ≥ 5.8), or the
-     scan refuses rather than walk blind.
+   - Another filesystem's mount point, a directory or a bind-mounted file, refuses the launch
+     (`mount-beneath`, RT-FS-16), in every mode: a non-recursive bind hides the nested mount from
+     the sandbox but shows the folder it covers, which the walk cannot see, and Podman refuses an
+     overlay over one. `statx` must report `STATX_MNT_ID` (kernel ≥ 5.8), or the scan refuses
+     rather than walk blind.
    - In an `rw` mount, every `.git` directory and `.git` file is recorded, sorted, together with
      the identity of each of them and of every directory between it and the root. A `.git`
      symlink is neither shielded nor followed.
