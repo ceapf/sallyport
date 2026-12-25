@@ -20,14 +20,18 @@
 //!   through the handler (#54). Its in-flight slot is held until its reply has been
 //!   written or dropped, so the replies the broker holds for a session are at most
 //!   [`MAX_IN_FLIGHT`], however many connections it has and whether or not they read
-//!   (RT-AG-17). A call whose handler could not write an entry gets no reply. Session
-//!   teardown does drop calls: after [`listen::STOP_GRACE`] (`Handle::shutdown`) or at once (the
+//!   (RT-AG-17). Session teardown does drop calls: after [`listen::STOP_GRACE`] (`Handle::shutdown`) or at once (the
 //!   `Handle` dropped). Teardown ends each connection's writer too:
 //!   nothing more is written to the peer (a line in mid-write is cut short, then the stream
 //!   ends), and every queued reply and its slot are dropped.
-//! - Finished calls are reaped as they end (RT-AG-17). A call whose task panics is reported to
-//!   the session's crash reporter as `agent.call` at once (the session then stops); its id and
-//!   slot are released and its connection stays open until the session's stop. The connection's
+//! - A call that ends with no answer gets no reply, and its connection ends with no word of why:
+//!   an entry of it could not be written, or its run section panicked, or the task that writes
+//!   its prompt's decision or withdraw did. No more frames are read; the other calls on the
+//!   connection run to their end first, a prompt one waits on withdrawn, and are answered.
+//! - Finished calls are reaped as they end (RT-AG-17). A call whose own task panics (in its
+//!   preparation or the gate) is reported to the session's crash reporter as `agent.call` at
+//!   once (the session then stops); its id and slot are released and its connection stays open
+//!   until the session's stop. The connection's
 //!   writer is the reporter's too, so the session's stop finds its panic before its last entry
 //!   (RT-AG-15). So is the withdraw of a driven call that is dropped, but the stop does not wait
 //!   for it: a panic there can come after `session.stop` (`approvals/queue.rs`).
@@ -35,6 +39,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,8 +79,9 @@ pub enum Driven {
     /// Refused before the handler, with the `rpc.deny` reason.
     Denied(&'static str),
     /// No answer exists: an entry could not be written (before the effect, nothing ran; when
-    /// the call's result entry failed, the effect happened and its answer is withheld), or the
-    /// call's task panicked (reported as `agent.call`).
+    /// the call's result entry failed, the effect happened and its answer is withheld), or a task
+    /// of the call panicked (reported as `agent.call`, its run section as `tool`, a prompt's
+    /// decision or withdraw under its own name).
     Unrecorded,
 }
 
@@ -148,8 +154,10 @@ pub trait ToolHandler: Send + Sync + 'static {
     /// Runs one call. `call` is the number [`begin`](Self::begin) gave it. It must write
     /// its own effect entry (each tool's fields, ARCHITECTURE §4.3) before the effect or the
     /// denial reply, at every `audit.level`: the `rpc.request` entry carries no argument values.
-    /// `None` means an entry could not be written, and no reply is sent: before the effect,
-    /// nothing ran; when the result entry fails, the effect happened and its reply is withheld.
+    /// `None` means that there is no answer: no reply is sent, and the connection that sent the
+    /// call ends, its other prompts withdrawn. Either an entry could not be written (before the
+    /// effect, nothing ran; when the result entry fails, the effect happened and its reply is
+    /// withheld), or a section of the call that runs as a task of its own panicked.
     ///
     /// A cancel or a closed connection never drops a call; it is told through
     /// [`withdraw`](Self::withdraw). Session teardown does drop calls: after
@@ -246,6 +254,9 @@ struct Conn {
     legacy: bool,
     /// `tools/call` ids in flight.
     pending: Arc<Mutex<HashMap<Id, InFlight>>>,
+    /// One of its calls ended with no answer, so the connection ends. Set by the call's task,
+    /// whose join wakes the reader.
+    unanswered: Arc<AtomicBool>,
     out: mpsc::Sender<Out>,
     tasks: JoinSet<()>,
 }
@@ -256,6 +267,7 @@ impl Conn {
         Self {
             legacy: false,
             pending: Arc::default(),
+            unanswered: Arc::default(),
             out,
             tasks: JoinSet::new(),
         }
@@ -307,8 +319,9 @@ impl<T: ToolHandler> Agent<T> {
         tokio::pin!(stopped);
         // One frame, then a token before it is handled: a connection idle on its read holds no
         // token, and nothing past this one frame is read until the rate allows it. The future
-        // owns the reader and is replaced only once it has completed, never dropped for a reap:
-        // a frame half read, or read and waiting for its token, would be lost.
+        // owns the reader and is replaced only once it has completed, never dropped for a reap
+        // that leaves the connection open: a frame half read, or read and waiting for its token,
+        // would be lost. When the connection ends, such a frame goes with it, with no effect.
         let next = move |mut reader: BufReader<R>| async move {
             let f = frame::read(&mut reader, MAX_FRAME).await;
             self.throttle().await;
@@ -320,7 +333,14 @@ impl<T: ToolHandler> Agent<T> {
                 biased;
                 () = &mut stopped => return,
                 // Its panic, if any, was reported by its own task (`CrashReporter::owned`).
-                Some(_) = conn.tasks.join_next(), if !conn.tasks.is_empty() => continue,
+                Some(_) = conn.tasks.join_next(), if !conn.tasks.is_empty() => {
+                    // No reply comes, and a client that waits for one learns it only by the end
+                    // of the stream, as after a request whose entry failed (SI-4).
+                    if conn.unanswered.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    continue;
+                }
                 got = &mut frame => got,
             };
             let keep = match got {
@@ -341,9 +361,9 @@ impl<T: ToolHandler> Agent<T> {
 
     /// Ends a connection whose frames are done.
     async fn close(&self, conn: Conn, mut writer: Writer) {
-        // Dispatched calls run to their end, though the peer is gone (only
-        // session teardown aborts them), but a prompt one waits on is withdrawn: nobody is
-        // left to receive its result. Then the writer drains and closes,
+        // Dispatched calls run to their end (only session teardown aborts them), and are answered
+        // if the peer still reads, but a prompt one waits on is withdrawn: the connection waits
+        // for no person. Then the writer drains and closes,
         // awaited through its guard, so a teardown during the drain still aborts it. A call or
         // the writer that panics meanwhile is reported by the session's reporter at once (both
         // run through `CrashReporter::owned`), even if this task is aborted before it reaps them.
@@ -546,17 +566,21 @@ impl<T: ToolHandler> Agent<T> {
         };
         let pending = Pending::insert(&conn.pending, id.clone(), call);
         let (handler, out) = (Arc::clone(&self.handler), conn.out.clone());
+        let unanswered = Arc::clone(&conn.unanswered);
         // On the session's reporter, so a panic is reported at once, even while the connection
         // waits in its close or is aborted before it reaps the call; the set still owns the
         // task, and aborting or dropping it aborts the call.
         conn.tasks.spawn(self.crash.owned(CALL_TASK, async move {
             let outcome = handler.call(call, name, arguments).await;
             let cancelled = pending.take();
-            // `None`: an entry could not be written, so nothing is answered (nothing ran, or
-            // the effect happened and its result entry failed).
+            // `None`: there is no answer (`ToolHandler::call`), and `frames` ends the connection.
             // The slot leaves with the reply and is released once it is written; with no
             // reply, or a writer gone, it is released here.
-            if let (false, Some(outcome)) = (cancelled, outcome) {
+            let Some(outcome) = outcome else {
+                unanswered.store(true, Ordering::SeqCst);
+                return;
+            };
+            if !cancelled {
                 let line = success(&id, mcp::tools_call_result(era, &outcome));
                 let slot = Some(slot);
                 let _ = out.send(Out { line, slot }).await;
@@ -772,8 +796,7 @@ pub(crate) fn failure(id: Option<&Id>, error: Value) -> Vec<u8> {
     line(&json!({"jsonrpc": "2.0", "id": id, "error": error}))
 }
 
-/// `v` serialized on one line (JSON escapes every newline inside strings), plus `\n`.
-/// `v` as one newline-terminated frame.
+/// `v` as one newline-terminated frame (JSON escapes every newline inside strings).
 pub(crate) fn line(v: &Value) -> Vec<u8> {
     let mut b = serde_json::to_vec(v).unwrap_or_default();
     b.push(b'\n');

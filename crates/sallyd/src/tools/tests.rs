@@ -1920,6 +1920,81 @@ async fn a_panicking_run_is_reported_and_ends_its_operation() {
     assert!(crate::rpc::testkit::joined(run).await, "no reply");
 }
 
+/// The same panic met over `agent.sock`: the call has no answer, so its connection ends without a
+/// byte, and the crash that stops the session is reported by then. Control, first: on the same
+/// connection a run that returns is answered, twice.
+#[tokio::test]
+async fn a_panicking_run_ends_its_connection_without_a_reply() {
+    use crate::rpc::mcp::{META_CAPABILITIES, META_VERSION, MODERN};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    struct BoomOn;
+    impl Runner for BoomOn {
+        async fn run(&self, argv: &[String], _: &str) -> Output {
+            assert_ne!(argv, ["boom"], "runner");
+            ok_output()
+        }
+    }
+    let (crash, mut crashes) = crate::daemon::crash::CrashReporter::channel();
+    let (_sink, rec) = recorder("s-boom");
+    let policy = Policy {
+        builtin: vec![BuiltinTool::Shell],
+        shell: ShellPolicy::Allow,
+        destructive_requires_approval: false,
+        fetch_writes: FetchWrites::Approve,
+        mounts: vec![],
+        mcp: vec![],
+    };
+    let limits = Limits {
+        timeout: Duration::from_secs(30),
+        max_pending: 8,
+    };
+    let id = "s-boom".to_owned();
+    let (gate, _desk) = queue::new(id, policy, limits, rec.clone(), None, crash.clone());
+    let tools = Tools::new(Parts {
+        builtin: vec![BuiltinTool::Shell],
+        mounts: vec![],
+        record: rec.clone(),
+        exec_gate: Arc::new(tokio::sync::Mutex::new(())),
+        ops: Ops::new(),
+        crash: crash.clone(),
+        ids: UserIds { uid: 1, gid: 1 },
+        shell: BoomOn,
+        fetch: None,
+    });
+    let agent = Arc::new(crate::rpc::agent::Agent::new(
+        Gated::new(gate, tools),
+        rec,
+        crash,
+    ));
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let served = tokio::spawn(agent.serve_stream(server));
+    let (r, mut w) = tokio::io::split(client);
+    let mut lines = tokio::io::BufReader::new(r).lines();
+    for (id, cmd, answered) in [(1, "ls", true), (2, "ls", true), (3, "boom", false)] {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "shell", "arguments": {"cmd": [cmd]},
+            "_meta": {META_VERSION: MODERN, META_CAPABILITIES: {}},
+        }});
+        w.write_all(format!("{call}\n").as_bytes()).await.unwrap();
+        let line = tokio::time::timeout(WAIT, lines.next_line())
+            .await
+            .expect("neither a reply nor the end of the stream")
+            .unwrap();
+        assert_eq!(line.is_some(), answered, "{cmd}: {line:?}");
+        if let Some(line) = line {
+            let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        }
+    }
+    let c = crashes
+        .try_recv()
+        .expect("reported by the end of the stream");
+    assert_eq!(c.task, "tool");
+    assert!(c.payload.contains("runner"), "{}", c.payload);
+    crate::rpc::testkit::joined(served).await;
+}
+
 /// RT-AG-15 (a panic is a `session.crash`): a panic in a file tool's blocking section continues in
 /// the calling task. Inside a run section's task (`tool`) it is reported as a crash with its
 /// payload, which ends the session, and the task gives no result: never an I/O error. No input

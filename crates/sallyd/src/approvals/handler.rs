@@ -50,8 +50,10 @@ pub trait Executor: Send + Sync + 'static {
         name: &str,
         arguments: &Map<String, Value>,
     ) -> impl Future<Output = Result<Prepared, &'static str>> + Send;
-    /// Runs the ticket's action and writes its effect entry first (#62). `None`: an entry could
-    /// not be written and nothing ran.
+    /// Runs the ticket's action and writes its effect entry first (#62). `None`: there is no
+    /// answer. An entry could not be written (before the effect, nothing ran; when the result's
+    /// entry fails, the effect has happened and its answer is withheld), or the run section
+    /// panicked, before the effect or after it.
     fn run(&self, ticket: Ticket) -> impl Future<Output = Option<ToolOutcome>> + Send;
 }
 
