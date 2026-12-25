@@ -503,7 +503,8 @@ environment (passwd entry only if `$HOME` is unset or relative).
     refuse a mount the CLI's own check accepted, never the reverse;
   - the Podman storage dirs (rootless graphroot and `/var/lib/containers/storage`) and, in
     `sallyd`, the graph and run roots its podman reported at start (the CLI keeps the two
-    defaults); and every `filesystem.deny` entry.
+    defaults); and every `filesystem.deny` entry. An entry with `..` is matched as text and as
+    the kernel resolves it, which climbs from where a linked folder leads.
 
   **Windows drives (WSL).** On WSL a mount root that lies on a filesystem of type `9p` or
   `virtiofs` is refused `denylisted` wherever it is mounted, not only under `/mnt`: Windows
@@ -529,6 +530,16 @@ environment (passwd entry only if `$HOME` is unset or relative).
   contain protected data. "Each home" is `$HOME` **and** the passwd home when they differ, so a
   wrapper that sets `HOME=/tmp/x` does not unprotect the real one.
 
+**The way to a rule's folder.** A rule's path may lead through links. Each of them decides where
+it ends, so a mount that contains one is refused too; a mount beside one is not. With
+`~/bin -> ~/m1/bin -> ~/dot/bin` a mount of `~/m1` "contains /home/u/m1/bin, a link on the way to
+/home/u/bin", with the rule's reason. Two other places decide it as well: the part where the path
+stops because it is missing or cannot be read ("a missing or unreadable part on the way to": who
+can make it decides what is there), and a folder the path leaves with `..` ("a folder on the way
+to": a link in its place leads the `..` elsewhere). As the kernel does, at most 40 links are
+followed; the next one is protected and ends the walk. This holds for every subtree rule, the
+targets of links below included.
+
 **Links out of protected folders.** A symlink inside a protected folder makes its target part of
 what the host runs or loads (`~/.local/bin/t -> ~/tools/t/bin/t`, a stow `~/.config/gh ->
 ~/dotfiles/gh`), so its target becomes a subtree rule too: "contains /home/u/tools/t/bin/t, which
@@ -546,7 +557,8 @@ as the kernel resolves it, and also matches where that resolves: through a stow-
 `~/.local/bin -> ~/dotfiles/bin` holding `t -> ../tools/t` the rule is `~/dotfiles/tools/t`, both
 hops of `~/.bashrc -> ~/df/bashrc -> /data/x/bashrc` are protected, and a dangling link protects
 its target before it exists. A link whose target is already inside a built-in, environment or
-`filesystem.deny` rule adds nothing.
+`filesystem.deny` rule adds nothing, unless its way there leads through a place that no such rule
+protects.
 Reading is bounded: at most 65 536 entries per validation, counted across all folders. Past that,
 with more than 256 `$PATH` or 32 `$GOPATH` folders, or when a folder cannot be read (one that is
 gone, not a folder, or that the user can neither list nor enter is skipped; one the user can
@@ -567,7 +579,8 @@ root written that way is still refused `is-symlink`. A candidate that contains a
 symlinks inside a mount resolve inside the container rootfs, which is the point of RT-FS-03.
 
 Rules also match by identity (RT-FS-14). Each rule records the `st_dev`/`st_ino` of its directory
-and, for a subtree rule, of every existing ancestor. A mount root with one of those identities is
+and, for a subtree rule, of every existing ancestor and of every folder above a place on the way
+to it. A mount root with one of those identities is
 `denylisted` whatever its path: a bind alias (or a second mount of the same filesystem) of
 `~/.ssh` "is the same directory as" it, and an alias of `~/.local` or of the home's parent
 "contains" a protected folder. An alias of a directory *inside* a protected folder is not
@@ -711,9 +724,8 @@ See `manifests/examples/`:
   access. Mount a folder the user owns, or one whose mode bits grant the access directly.
 - **Links out of protected folders are read when the session is validated, to depth 2 (§2).** A
   link made later, one deeper than depth 2, one inside a linked folder, a non-dot entry of a home,
-  a link in a `$PATH` folder outside the homes (`/usr/local/bin/x -> ~/code/x`), the middle
-  hops of a chain longer than two, and a not-yet-existing target spelled with `..` after a
-  linked component (only its textual form is protected) are not followed (THREAT_MODEL §6).
+  and a link in a `$PATH` folder outside the homes (`/usr/local/bin/x -> ~/code/x`) are not
+  followed (THREAT_MODEL §6).
 - **A large protected folder can refuse every manifest with mounts.** A listed folder, or one of
   its subfolders, holding tens of thousands of entries (a cache subfolder with a file per item)
   can take the scan past the 65 536 entries it reads; validation then fails `denylist-incomplete`

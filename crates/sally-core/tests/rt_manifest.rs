@@ -1080,6 +1080,59 @@ fn rt_fs_05_a_cut_refusal_still_names_the_setting() {
     }
 }
 
+/// RT-FS-05: a binary's path can lead through links, and each decides which file runs. A folder
+/// that holds one is refused, led by the setting: `~/mid` for `~/tools/crun` with
+/// `~/tools -> ~/mid/t -> ~/real/t`, and `~/w` for `~/a/t/crun` with `~/a -> ~/w/x` and
+/// `~/w/x/t -> ~/real2/t`. Controls, in-test: with no setting both load; `~/real/t`, where the
+/// binary lies, is refused naming the setting; a folder beside the link loads; and with a home
+/// that is itself a link, a project under it still loads.
+#[test]
+fn rt_fs_05_a_folder_holding_a_link_on_the_way_to_a_binary_is_refused() {
+    let mut f = Fixture::new();
+    let home = f.home().to_owned();
+    for d in ["mid/other", "real/t", "w/x", "real2/t"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    for file in ["real/t/crun", "real2/t/crun"] {
+        std::fs::write(home.join(file), "x").unwrap();
+    }
+    link(&f, "mid/t", "real/t");
+    link(&f, "tools", "mid/t");
+    link(&f, "w/x/t", "real2/t");
+    link(&f, "a", "w/x");
+    let binary = |path| {
+        vec![ConfiguredBinary {
+            path,
+            setting: "sandbox.runtime_path",
+            held: Vec::new(),
+            default: false,
+        }]
+    };
+    let real_home = std::fs::canonicalize(&home).unwrap();
+    for (path, host, hop) in [
+        ("tools/crun", "~/mid", "mid/t"),
+        ("a/t/crun", "~/w", "w/x/t"),
+    ] {
+        f.env.configured_binaries = Vec::new();
+        twin_ok(&f, &mount(host, "rw"));
+        f.env.configured_binaries = binary(home.join(path));
+        let want = format!(
+            "sandbox.runtime_path: contains {}, a link on the way to ",
+            real_home.join(hop).display()
+        );
+        refused_saying(&f, host, "rw", &want);
+    }
+    f.env.configured_binaries = binary(home.join("tools/crun"));
+    refused_saying(&f, "~/real/t", "rw", "sandbox.runtime_path: ");
+    twin_ok(&f, &mount("~/mid/other", "rw"));
+    // With a home that is a link, a project under it still loads.
+    let linked = f.root.join("linked-home");
+    std::os::unix::fs::symlink(&home, &linked).unwrap();
+    f.env.home = linked.clone();
+    f.env.configured_binaries = binary(linked.join("tools/crun"));
+    twin_ok(&f, &mount("~/code/myproject", "rw"));
+}
+
 // ---- RT-FS-11: a root on a refused filesystem kind (Windows drives on WSL) -----------------------
 
 /// The production reader (the type the mount table gives the identified root's mount id)
@@ -2501,21 +2554,26 @@ fn link(f: &Fixture, link: &str, target: &str) -> String {
 }
 
 /// A mount of `host` is refused `denylisted`, and the message says it contains the link's
-/// target, naming the link: "<host> contains <target>, which <link> points to: …". A message
+/// target, naming the link: "<host> contains <target>, which <link> points to: …".
+#[track_caller]
+fn refused_naming(f: &Fixture, host: &str, mode: &str, named: &str) {
+    refused_saying(f, host, mode, &format!("contains {named} points to: "));
+}
+
+/// A mount of `host` is refused `denylisted`, with a message that starts with `want`. A message
 /// past the diagnostic cap (300 characters, MANIFEST_SPEC §4; a long fixture root) is checked
 /// up to its cut.
 #[track_caller]
-fn refused_naming(f: &Fixture, host: &str, mode: &str, named: &str) {
+fn refused_saying(f: &Fixture, host: &str, mode: &str, want: &str) {
     let r = f.load(&mount(host, mode));
     assert_rejects(&r, "filesystem.mounts[0].host", Code::Denylisted);
     let msg = &r.as_ref().unwrap_err().errors[0].message;
-    let want = format!("contains {named} points to: ");
     let shown = msg
         .strip_suffix("...")
         .filter(|_| msg.chars().count() == 300);
     match shown {
-        Some(head) => assert!(want.starts_with(head) || head.starts_with(&want), "{msg}"),
-        None => assert!(msg.starts_with(&want), "{msg}"),
+        Some(head) => assert!(want.starts_with(head) || head.starts_with(want), "{msg}"),
+        None => assert!(msg.starts_with(want), "{msg}"),
     }
 }
 
@@ -2660,5 +2718,87 @@ fn rt_fs_19_a_link_out_of_a_protected_folder_protects_its_target() {
     link(&f, ".local/bin/k", ".ssh/key");
     for host in ["~/code/myproject", "~/tools/u"] {
         twin_ok(&f, &mount(host, "rw"));
+    }
+}
+
+/// RT-FS-19: a protected folder, or a link in one, can lead through more than one link. The
+/// folder holding a link between the first path and the last is refused, naming that link: a
+/// built-in folder (`~/bin -> ~/m1/bin -> ~/dot/bin`), one a variable names (`CARGO_HOME`,
+/// `~/cg -> ~/m2/cg -> ~/dot/cg`), and a link in a protected folder
+/// (`~/.local/bin/x -> ~/one/x -> ~/two/x -> ~/three/x`). Control: each mount loads before the
+/// links and the variable exist.
+#[test]
+fn rt_fs_19_a_folder_holding_a_link_between_two_others_is_refused() {
+    let mut f = Fixture::new();
+    let home = f.home().to_owned();
+    for d in ["m1", "m2", "dot/bin", "dot/cg", "one", "two", "three"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    std::fs::write(home.join("three/x"), "").unwrap();
+    let cases = [("~/m1", "m1/bin"), ("~/m2", "m2/cg"), ("~/two", "two/x")];
+    for (host, _) in cases {
+        twin_ok(&f, &mount(host, "rw"));
+    }
+    link(&f, "m1/bin", "dot/bin");
+    link(&f, "bin", "m1/bin");
+    link(&f, "m2/cg", "dot/cg");
+    link(&f, "cg", "m2/cg");
+    link(&f, "two/x", "three/x");
+    link(&f, "one/x", "two/x");
+    link(&f, ".local/bin/x", "one/x");
+    f.env.env_dirs = vec![EnvDir {
+        path: home.join("cg"),
+        var: "CARGO_HOME",
+    }];
+    let real_home = std::fs::canonicalize(&home).unwrap();
+    for (host, hop) in cases {
+        let hop = real_home.join(hop);
+        let want = format!("contains {}, a link on the way to ", hop.display());
+        refused_saying(&f, host, "rw", &want);
+    }
+}
+
+/// RT-FS-19: two more places decide where a path ends. A part that does not exist yet: who can
+/// make it decides what is there (`~/bin -> ~/m1/bin -> ~/dot/bin` with no `~/dot/bin`, a
+/// dangling `~/go/bin -> ~/gobin/b`, a `CARGO_HOME` that is a dangling link). And a folder the
+/// path enters and climbs out of with `..`: a link in its place leads the `..` elsewhere
+/// (`~/.local/bin/x -> ~/work/sub/../../tools/x`). The folder holding such a place is refused,
+/// naming the place. Controls, in-test: each mount loads before the links and the variable
+/// exist; after, a folder beside the missing part loads, and so does the folder climbed out of.
+#[test]
+fn rt_fs_19_a_folder_holding_a_missing_part_or_a_climbed_folder_is_refused() {
+    let mut f = Fixture::new();
+    let home = f.home().to_owned();
+    for d in ["m1", "dot/other", "gobin", "ch", "work/sub", "tools"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    std::fs::write(home.join("tools/x"), "").unwrap();
+    let missing = "a missing or unreadable part";
+    let cases = [
+        ("~/dot", "dot/bin", missing),
+        ("~/gobin", "gobin/b", missing),
+        ("~/ch", "ch/cg", missing),
+        ("~/work", "work/sub", "a folder"),
+    ];
+    for (host, ..) in cases {
+        twin_ok(&f, &mount(host, "rw"));
+    }
+    link(&f, "m1/bin", "dot/bin");
+    link(&f, "bin", "m1/bin");
+    link(&f, "go/bin", "gobin/b");
+    link(&f, "cg", "ch/cg");
+    link(&f, ".local/bin/x", "work/sub/../../tools/x");
+    f.env.env_dirs = vec![EnvDir {
+        path: home.join("cg"),
+        var: "CARGO_HOME",
+    }];
+    let real_home = std::fs::canonicalize(&home).unwrap();
+    for (host, place, what) in cases {
+        let place = real_home.join(place);
+        let want = format!("contains {}, {what} on the way to ", place.display());
+        refused_saying(&f, host, "rw", &want);
+    }
+    for beside in ["~/dot/other", "~/work/sub"] {
+        twin_ok(&f, &mount(beside, "rw"));
     }
 }
