@@ -141,7 +141,7 @@ pub enum LaunchError {
     GpuUnsupported,
     /// `images.lock` or the inference image itself names another engine commit than the one the
     /// model checks were written for, or none.
-    // TODO(#182): say how to build and install the right image once a build writes both.
+    // TODO(#182): say how to build and install the right image.
     #[error("{0}, and this sallyd's model checks are for engine commit {ENGINE_COMMIT}")]
     EngineMismatch(EngineFault),
     /// A host object a harness or inference launch pinned changed before `podman init`.

@@ -7,7 +7,8 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use sallyd::sandbox::{ImageRef, LaunchError, SessionDirs, harness_argv};
+use sallyd::daemon::bundled::{EngineImage, parse_lock};
+use sallyd::sandbox::{LaunchError, SessionDirs, harness_argv};
 
 mod common;
 use common::built::{built_image, derived_image};
@@ -131,7 +132,7 @@ fn attaching_podman(at: &Path, real: &Path) -> PathBuf {
 
 /// The exit status and the output of the container that a launch of an instance on `image`
 /// started, with a model file that is none.
-fn ended(tag: &str, image: ImageRef) -> (i32, String) {
+fn ended(tag: &str, image: EngineImage) -> (i32, String) {
     let at = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("engine-image-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&at);
@@ -150,11 +151,12 @@ fn ended(tag: &str, image: ImageRef) -> (i32, String) {
     })
 }
 
-/// The built inference image, started by the launcher with every check a launch makes: the engine
-/// runs, says so, and ends by its own failure on a file that is no model. Control: the same image
-/// with the engine at 0644 passes the same checks up to the start, and there the container's init
-/// may not run it. Both end with status 1, the init's own for that and the engine's, so what each
-/// wrote tells them apart.
+/// The built inference image, as `sallyd` reads it from the lock the build wrote, started by the
+/// launcher with every check a launch makes, the engine commit of the lock and of the image's
+/// label included: the engine runs, says so, and ends by its own failure on a file that is no
+/// model. Control: the same image with the engine at 0644 passes the same checks up to the start,
+/// and there the container's init may not run it. Both end with status 1, the init's own for that
+/// and the engine's, so what each wrote tells them apart.
 #[test]
 #[ignore = "needs the built engine (make images first): runs on target/images/images.lock"]
 fn the_built_engine_is_what_a_launch_runs() {
@@ -162,16 +164,24 @@ fn the_built_engine_is_what_a_launch_runs() {
     // without a GPU, which it prints though its log is off.
     const NOT_RUN: &str = "failed to exec pid1: Permission denied";
     const ENGINE_SAYS: &str = "llama.cpp was compiled without GPU support";
-    let built = built_image("inference");
+    let image = built_image("inference");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lock = std::fs::read(root.join("target/images/images.lock")).unwrap();
+    let built = parse_lock(&lock).unwrap().engine().unwrap();
+    assert_eq!(built.image(), &image);
     let engine = root.join("target/images/engine/llama-server");
-    let text = include_str!("../../../images/inference/Containerfile");
-    let twin = derived_image(text, &(built.as_str(), 0o644), |context| {
+    // The build gives the label on its command line, which `derived_image` does not take.
+    let text = format!(
+        "{}LABEL sallyport.engine-commit={}\n",
+        include_str!("../../../images/inference/Containerfile"),
+        sally_core::model::ENGINE_COMMIT
+    );
+    let twin = derived_image(&text, &(image.as_str(), 0o644), |context| {
         let to = context.join("llama-server");
         std::fs::copy(&engine, &to).unwrap();
         std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o644)).unwrap();
     });
-    let (status, output) = ended("mode", twin);
+    let (status, output) = ended("mode", as_engine(twin));
     assert_eq!(status, 1, "{output}");
     assert!(output.contains(NOT_RUN), "{output}");
     assert!(!output.contains(ENGINE_SAYS), "{output}");

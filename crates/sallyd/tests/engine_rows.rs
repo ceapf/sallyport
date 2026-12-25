@@ -1,5 +1,5 @@
 //! What the stand-in engine stands for, asked of the bundled engine itself, with a model:
-//! `make engine-rows MODEL=<digest>`. By hand only: CI has neither the model nor, yet, the image.
+//! `make engine-rows MODEL=<digest>`. By hand only: CI has no model.
 //! The legs' bodies are `common::served`'s, which `tests/session_model.rs` runs with the
 //! stand-in. This is the only test code that loads a real model file.
 //!
