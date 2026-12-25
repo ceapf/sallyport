@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use sally_core::config::ConfigError;
 
 use super::binaries::{PodmanSource, ResolvedPodman, check_podman, first_root_owned};
+use super::task::{TASK_VAR, Task};
 use super::types::CheckedRuntime;
 
 /// Directories podman and its helpers (`conmon`, `newuidmap`) may be found in. Root-owned on
@@ -414,6 +415,16 @@ impl Podman {
             .kill_on_drop(true);
         c
     }
+
+    /// [`command`](Self::command) for the `create` of a container with `task`: the one podman
+    /// whose environment has one more variable, the one that the argv names alone. `None` is
+    /// [`command`](Self::command).
+    #[must_use]
+    pub fn create_with(&self, task: Option<&Task>) -> tokio::process::Command {
+        let mut c = self.command();
+        c.envs(task.map(|t| (TASK_VAR, t.text())));
+        c
+    }
 }
 
 /// Creates `dir` 0700 if missing; it must be a directory (not a symlink) owned by the current
@@ -652,6 +663,29 @@ pub(crate) mod tests {
             Some((Some("XDG_DATA_HOME"), Some("/d")))
         );
         assert!(!with_data.iter().any(|(_, v)| v == "/home/u"));
+    }
+
+    /// The `create` of a container with a task has one variable more than every other podman, the
+    /// task; without one it is every other podman.
+    #[test]
+    fn a_task_is_one_variable_more_for_its_create() {
+        let s = Scratch::new("create-with");
+        let p = podman_at(&s.0);
+        let vars = |c: tokio::process::Command| -> Vec<(OsString, Option<OsString>)> {
+            let of = |(k, v): (&std::ffi::OsStr, Option<&std::ffi::OsStr>)| {
+                (k.to_owned(), v.map(ToOwned::to_owned))
+            };
+            c.as_std().get_envs().map(of).collect()
+        };
+        let plain = vars(p.command());
+        assert_eq!(plain.len(), p.environment().len());
+        assert!(!plain.iter().any(|(k, _)| k == "SALLY_TASK"));
+        assert_eq!(vars(p.create_with(None)), plain);
+        let task = Task::parse("two\nwords").unwrap();
+        let given = vars(p.create_with(Some(&task)));
+        let (more, rest): (Vec<_>, Vec<_>) = given.into_iter().partition(|v| !plain.contains(v));
+        assert_eq!(more, [("SALLY_TASK".into(), Some("two\nwords".into()))]);
+        assert_eq!(rest, plain);
     }
 
     /// The helpers' candidate lists, as paths, in their order.

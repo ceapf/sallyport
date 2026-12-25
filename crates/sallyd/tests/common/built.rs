@@ -64,8 +64,8 @@ pub fn built_image(key: &str) -> ImageRef {
 }
 
 /// The built harness image with its command replaced by one that idles ([`STAND_IN`]), built once
-/// per run and checked at every call: the command itself ends at once in a session that gives it
-/// no task, and the relay and the container with it.
+/// per run and checked at every call: the command itself ends when its task has, or cannot begin,
+/// and the relay and the container with it.
 pub fn idle_harness_image() -> ImageRef {
     let built = built_image("harness");
     let text = format!("FROM {}\nCOPY harness {HARNESS_PATH}\n", built.as_str());

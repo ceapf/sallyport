@@ -23,8 +23,16 @@ pub mod tools;
 
 use sallyd::sandbox::{
     CheckedRuntime, CommonArgs, ImageRef, Installation, LaunchScan, ScanLimits, SessionId,
-    SessionPaths, UserIds, scan_mounts,
+    SessionPaths, Task, UserIds, scan_mounts,
 };
+
+/// The text of [`task`]: in no other string of a test, so that one that holds it shows it.
+pub const TASK_TEXT: &str = "sort the pears\nthen \"count\" them \u{e9}";
+
+/// The task of a harness whose test is not about it.
+pub fn task() -> Task {
+    Task::parse(TASK_TEXT).unwrap()
+}
 
 /// The staged changes of the session at `paths`, as `sessions.changes` lists them: from the
 /// `sessions/` data directory and the session id alone, live or stopped.

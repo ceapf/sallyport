@@ -147,14 +147,14 @@ fn the_intent_records_exactly_what_the_argv_asks_for() {
             ("/run/sallyport", Some(false)),
         ]
     );
-    let h = harness_build(&f.common, &f.paths, &v, &image("harness", D0))
+    let h = harness_build(&f.common, &f.paths, &v, &image("harness", D0), &task())
         .unwrap()
         .intent;
     assert_eq!(
         (h.role, h.cpu_millis, h.memory),
         (Role::Harness, Some(1000), Some(1 << 30))
     );
-    assert_eq!(h.env.len(), 2);
+    assert_eq!((h.env.len(), h.task), (2, Some(task())));
     assert_eq!(h.timeout, Some(BACKSTOP));
     let c = inference_build(&f.common, &inference(&f)).unwrap().intent;
     assert_eq!(
@@ -196,10 +196,10 @@ fn ca_variables_follow_the_session_ca_condition_and_name_its_files() {
 fn snapshot_harness_default_and_custom_image() {
     let f = Fx::new();
     let v = f.load("");
-    let a = harness_argv(&f.common, &f.paths, &v, &image("harness", D0)).unwrap();
+    let a = harness_argv(&f.common, &f.paths, &v, &image("harness", D0), &task()).unwrap();
     insta::assert_snapshot!("harness-default", f.redact(&a));
     let v = f.load(&format!("harness:\n  image: ghcr.io/x/h@sha256:{D2}\n"));
-    let a = harness_argv(&f.common, &f.paths, &v, &image("harness", D0)).unwrap();
+    let a = harness_argv(&f.common, &f.paths, &v, &image("harness", D0), &task()).unwrap();
     assert!(a.contains(&format!("ghcr.io/x/h@sha256:{D2}")), "{a:?}");
 }
 
@@ -337,6 +337,15 @@ fn without_binds(real: &[String], probe: &str) -> Vec<String> {
     out
 }
 
+/// `argv` without the pair that names the harness's task, which it holds once.
+fn without_task(argv: &[String]) -> Vec<String> {
+    let at = argv.iter().position(|t| t == "SALLY_TASK").unwrap();
+    assert_eq!(argv[at - 1], "--env");
+    let out = [&argv[..at - 1], &argv[at + 1..]].concat();
+    assert!(!out.iter().any(|t| t.contains("SALLY_TASK")), "{out:?}");
+    out
+}
+
 #[test]
 fn snapshot_probe_workspace_has_no_bind_or_overlay() {
     let f = Fx::new();
@@ -364,12 +373,13 @@ fn snapshot_probe_workspace_has_no_bind_or_overlay() {
 fn snapshot_probe_harness_has_no_bind() {
     let f = Fx::new();
     let v = f.load("");
-    let b = harness_build(&f.common, &f.paths, &v, &image("harness", D0)).unwrap();
+    let b = harness_build(&f.common, &f.paths, &v, &image("harness", D0), &task()).unwrap();
     assert_eq!(
         b.probe.name,
         format!("sp-probe-h-{}", f.paths.id().as_str())
     );
-    assert_eq!(b.probe.argv, without_binds(&b.argv, &b.probe.name));
+    let bare = without_task(&b.argv);
+    assert_eq!(b.probe.argv, without_binds(&bare, &b.probe.name));
     insta::assert_snapshot!("probe-harness", f.redact(&b.probe.argv));
 }
 
@@ -454,7 +464,7 @@ fn every_argv(f: &Fx) -> Vec<Vec<String>> {
     ));
     vec![
         workspace_argv(&f.common, &f.paths, &v, &f.scan(&v), Some(&ws_image())).unwrap(),
-        harness_argv(&f.common, &f.paths, &v, &image("harness", D0)).unwrap(),
+        harness_argv(&f.common, &f.paths, &v, &image("harness", D0), &task()).unwrap(),
         inference_argv(&f.common, &inference(f)).unwrap(),
     ]
 }
@@ -1158,7 +1168,14 @@ fn carries_a_sup01_token(a: &[String]) -> bool {
 /// with an `ro` mount, the harness, and inference.
 fn sup01_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
     let (ws, wa) = base(f);
-    let h = harness_argv(&f.common, &f.paths, &f.load(""), &image("harness", D0)).unwrap();
+    let h = harness_argv(
+        &f.common,
+        &f.paths,
+        &f.load(""),
+        &image("harness", D0),
+        &task(),
+    )
+    .unwrap();
     let ha = Allowed {
         role: Role::Harness,
         sources: vec![Source {
@@ -2048,8 +2065,15 @@ fn checker_allows_only_each_roles_environment() {
         ],
     );
     assert_forbidden(&twice, &allowed, "duplicate env");
-    // Harness: exactly its two pairs.
-    let h = harness_argv(&f.common, &f.paths, &f.load(""), &image("harness", D0)).unwrap();
+    // Harness: exactly its two pairs and its task's name.
+    let h = harness_argv(
+        &f.common,
+        &f.paths,
+        &f.load(""),
+        &image("harness", D0),
+        &task(),
+    )
+    .unwrap();
     let ha = Allowed {
         role: Role::Harness,
         sources: vec![Source {
@@ -2075,6 +2099,61 @@ fn checker_allows_only_each_roles_environment() {
         &ha,
         "harness base url",
     );
+}
+
+/// RT-SUP-01: a harness's argv names its task's variable alone, once, and holds none of its text.
+/// Without it, with it twice, or with any value, the right one included, the argv is refused; so
+/// is the name alone in another role's argv and in the probe's, and any other name alone, which
+/// would copy podman's own variable in. Control: in-test, the builder's argv and its probe's pass.
+#[test]
+fn rt_sup_01_a_harnesss_argv_names_its_task_alone() {
+    let f = Fx::new();
+    let b = harness_build(
+        &f.common,
+        &f.paths,
+        &f.load(""),
+        &image("harness", D0),
+        &task(),
+    )
+    .unwrap();
+    let ha = Allowed {
+        role: Role::Harness,
+        sources: vec![Source {
+            path: f.paths.harness_sockets(),
+            guest: "/run/sallyport".into(),
+            grant: Grant::Ro,
+        }],
+        ..base(&f).1
+    };
+    check_argv(&b.argv, &ha).expect("control");
+    check_argv(&b.probe.argv, &ha.probe()).expect("control");
+    let shown = format!("{:?} {b:?}", b.argv);
+    assert!(!shown.contains("pears"), "{shown}");
+
+    let bare = without_task(&b.argv);
+    assert_forbidden(&bare, &ha, "no task");
+    assert_forbidden(&with(&b.argv, &["--env", "SALLY_TASK"]), &ha, "twice");
+    for value in [TASK_TEXT, "", "other"] {
+        let pair = format!("SALLY_TASK={value}");
+        let set = replacing(&b.argv, "SALLY_TASK", &[&pair]);
+        assert_forbidden(&set, &ha, "a value instead of the name");
+        assert_forbidden(&with(&b.argv, &["--env", &pair]), &ha, "a value beside it");
+        assert_forbidden(&with(&bare, &["--env", &pair]), &ha, "a value alone");
+    }
+    for name in ["HOME", "SALLY_TASKS", "sally_task", "OPENAI_API_KEY", ""] {
+        assert_forbidden(&with(&b.argv, &["--env", name]), &ha, name);
+    }
+    let probe = with(&b.probe.argv, &["--env", "SALLY_TASK"]);
+    assert_forbidden(&probe, &ha.probe(), "the probe's");
+
+    let (ws, of_ws) = base(&f);
+    let (inf, of_inf) = inference_base(&f);
+    check_argv(&inf, &of_inf).expect("control");
+    for (argv, allowed) in [(ws, of_ws), (inf, of_inf)] {
+        for v in ["SALLY_TASK", "SALLY_TASK=t"] {
+            assert_forbidden(&with(&argv, &["--env", v]), &allowed, v);
+        }
+    }
 }
 
 #[test]
@@ -2380,7 +2459,14 @@ fn checker_holds_the_backstop_to_the_manifest_timeout() {
     check_argv(&argv, &at(690)).unwrap();
 
     // Harness: the same rule.
-    let h = harness_argv(&f.common, &f.paths, &f.load(""), &image("harness", D0)).unwrap();
+    let h = harness_argv(
+        &f.common,
+        &f.paths,
+        &f.load(""),
+        &image("harness", D0),
+        &task(),
+    )
+    .unwrap();
     let ha = Allowed {
         role: Role::Harness,
         sources: vec![Source {
@@ -2507,7 +2593,7 @@ fn checker_compares_the_relays_command_token_for_token() {
 
     // Harness: the relay runs the harness command with the model listener, in either mode.
     let hi = image("harness", D0);
-    let h = harness_argv(&f.common, &f.paths, &f.load(""), &hi).unwrap();
+    let h = harness_argv(&f.common, &f.paths, &f.load(""), &hi, &task()).unwrap();
     let ha = Allowed {
         role: Role::Harness,
         sources: vec![Source {

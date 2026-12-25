@@ -24,6 +24,7 @@ use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
 
 use super::check::container_prefix;
 use super::oci::facts::is_clean;
+use super::task::TASK_VAR;
 use super::types::Role;
 
 /// What a destination is in the probe's root filesystem.
@@ -143,8 +144,8 @@ pub fn probe_name(name: &str, role: Role) -> Option<String> {
         .map(|id| format!("{}{id}", probe_prefix(role)))
 }
 
-/// The probe argv: the real container's `args` with every `-v` pair left out and the `--name`
-/// value replaced by `probe`; from the `image` token on, unchanged.
+/// The probe argv: the real container's `args` with every `-v` pair and the harness's task left
+/// out and the `--name` value replaced by `probe`; from the `image` token on, unchanged.
 #[must_use]
 pub fn probe_argv(args: &[String], probe: &str, image: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
@@ -154,6 +155,11 @@ pub fn probe_argv(args: &[String], probe: &str, image: &str) -> Vec<String> {
             "-v" => {
                 it.next();
             }
+            // The probe never runs its command: it gets no task.
+            "--env" => match it.next() {
+                Some(v) if v == TASK_VAR => {}
+                v => out.extend([Some(tok), v].into_iter().flatten().cloned()),
+            },
             "--name" => {
                 it.next();
                 out.extend(["--name".to_owned(), probe.to_owned()]);

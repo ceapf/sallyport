@@ -79,7 +79,8 @@ fn rt_sup_04_the_harness_config_passes_and_a_tampered_one_is_refused() {
         let v = x.f.load("");
         let paths = x.paths("h-oci");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        let built = harness_build(&x.common_args(&dirs), &paths, &v, &test_image()).unwrap();
+        let built =
+            harness_build(&x.common_args(&dirs), &paths, &v, &test_image(), &task()).unwrap();
         let id = create_and_init(&x, built.argv).await;
         x.launcher.verify_config(&id, &built.intent).await.unwrap();
         tamper(
@@ -625,7 +626,7 @@ fn rt_sup_05_the_harness_image_health_check_and_volume_are_off() {
         let image = metadata_image();
         let paths = x.paths("md-h-c");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        let built = harness_build(&x.common_args(&dirs), &paths, &v, &image).unwrap();
+        let built = harness_build(&x.common_args(&dirs), &paths, &v, &image, &task()).unwrap();
         let took = metadata_controls(&x, &built).await;
         let ws = x.launch(&v, "md-h").await.unwrap();
         let mut req = x.harness(&v, "md-h");
@@ -1201,7 +1202,7 @@ async fn unguarded_case(x: &Lx, tag: &str, h: &Hostile) -> String {
     let v = x.f.load("");
     let paths = x.paths(tag);
     let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-    let built = harness_build(&x.common_args(&dirs), &paths, &v, &test_image()).unwrap();
+    let built = harness_build(&x.common_args(&dirs), &paths, &v, &test_image(), &task()).unwrap();
     let argv = without_hooks_dir(&built.argv, &x.podman.hooks_dir());
     let env = without_private_config(x.podman.environment());
     let runtime = x.runtime.path().display().to_string();
@@ -1286,7 +1287,7 @@ async fn raw_case(x: &Lx, dir: &Path, tag: &str, home: Option<&Path>, flag: bool
     let v = x.f.load("");
     let paths = x.paths(tag);
     let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-    let built = harness_build(&x.common_args(&dirs), &paths, &v, &test_image()).unwrap();
+    let built = harness_build(&x.common_args(&dirs), &paths, &v, &test_image(), &task()).unwrap();
     let id = x
         .hermetic(&built.argv)
         .await

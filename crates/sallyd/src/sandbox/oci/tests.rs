@@ -13,6 +13,7 @@ use super::intent::{Intent, Wanted};
 use super::{Mismatch, seccomp, verify};
 use crate::sandbox::profile;
 use crate::sandbox::storage::StorageRoots;
+use crate::sandbox::task::Task;
 use crate::sandbox::types::{Role, UserIds};
 
 const G: &str = "/h/.local/share/containers/storage";
@@ -260,6 +261,15 @@ fn mounts(i: &Intent, f: &Facts) -> Vec<Value> {
     out
 }
 
+/// [`intent`] for a harness, with its task.
+fn harness() -> Intent {
+    Intent {
+        role: Role::Harness,
+        task: Task::parse("sort the pears"),
+        ..intent()
+    }
+}
+
 /// What Podman 4.9.3 writes for `i` (the probe's shape).
 fn good(i: &Intent, f: &Facts) -> Value {
     // Of a variable declared twice podman takes the last.
@@ -268,6 +278,7 @@ fn good(i: &Intent, f: &Facts) -> Value {
     let path = path.map_or(PATH, String::as_str).to_owned();
     let mut env = vec![path, "container=podman".to_owned()];
     env.extend(i.env.iter().map(|(n, v)| format!("{n}={v}")));
+    env.extend(i.task.iter().map(|t| format!("SALLY_TASK={}", t.text())));
     let host = i.hostname.clone().unwrap_or_else(|| id()[..12].to_owned());
     env.extend([format!("HOSTNAME={host}"), "HOME=/".to_owned()]);
     let mut args = vec!["/run/podman-init".to_owned(), "--".to_owned()];
@@ -358,8 +369,7 @@ fn mount_mut<'a>(v: &'a mut Value, dest: &str) -> &'a mut Value {
 fn the_config_podman_writes_for_each_role_passes() {
     let f = facts();
     check(&good(&intent(), &f), &intent(), &f).unwrap();
-    let mut h = intent();
-    h.role = Role::Harness;
+    let h = harness();
     check(&good(&h, &f), &h, &f).unwrap();
     let (inf, fi) = inference();
     check(&good(&inf, &fi), &inf, &fi).unwrap();
@@ -670,6 +680,56 @@ fn the_command_is_exactly_the_built_one_after_init() {
     assert!(e.why.contains("entrypoint"), "{e}");
     f.image.entrypoint = Some(Vec::new());
     check(&good(&intent(), &f), &intent(), &f).unwrap();
+}
+
+/// A harness's config holds its session's task, byte for byte and once, whatever its image
+/// declares: podman, named the variable alone, leaves it out in silence when it has none itself.
+/// No refusal says a word of the text. An intent with a task for another role, or without one for
+/// a harness, is refused too. Control: the config with the task passes, and so does the same
+/// workspace without one.
+#[test]
+fn a_harnesss_task_is_its_sessions_and_is_never_shown() {
+    const FIELD: &str = "process.env.SALLY_TASK";
+    let (h, mut f) = (harness(), facts());
+    check(&good(&h, &f), &h, &f).expect("control");
+    let set = |values: &'static [&'static str]| {
+        move |v: &mut Value| {
+            let env = v["process"]["env"].as_array_mut().unwrap();
+            env.retain(|x| !x.as_str().unwrap().starts_with("SALLY_TASK="));
+            env.extend(values.iter().map(|t| json!(format!("SALLY_TASK={t}"))));
+        }
+    };
+    for (values, why) in [
+        (&[][..], "missing"),
+        (&[""], "not the value intended"),
+        (&["sort the peaRs"], "not the value intended"),
+        (&["sort the pears "], "not the value intended"),
+        (&["sort the pears", "sort the pears"], "set twice"),
+    ] {
+        let e = refused_with(FIELD, &h, &f, set(values));
+        assert_eq!(e.why, why, "{values:?}");
+        assert!(!format!("{e} {e:?}").contains("sort"), "{e}");
+    }
+    let image = f.image.env.get_or_insert_default();
+    image.push("SALLY_TASK=the image's".into());
+    check(&good(&h, &f), &h, &f).expect("control: the session's, not the image's");
+    let e = refused_with(FIELD, &h, &f, set(&["the image's"]));
+    assert_eq!(e.why, "not the value intended");
+
+    let f = facts();
+    check(&good(&intent(), &f), &intent(), &f).expect("control");
+    let bare = Intent {
+        task: None,
+        ..harness()
+    };
+    let given = Intent {
+        task: h.task,
+        ..intent()
+    };
+    for i in [bare, given] {
+        let e = check(&good(&i, &f), &i, &f).unwrap_err();
+        assert_eq!(e.field, FIELD, "{e}");
+    }
 }
 
 #[test]
@@ -1215,8 +1275,7 @@ fn the_socket_tmpfs_is_wanted_exactly_when_the_argv_mounts_it() {
         m["type"] = json!("bind");
         m["source"] = json!("/r/infer/i");
     });
-    let mut h = intent();
-    h.role = Role::Harness;
+    let h = harness();
     let f = facts();
     refused_with(field, &h, &f, |v| {
         let m = mount_mut(v, "/run/sallyport");
@@ -1224,9 +1283,8 @@ fn the_socket_tmpfs_is_wanted_exactly_when_the_argv_mounts_it() {
         m["source"] = json!("tmpfs");
     });
     // An intent of another role that asks for the socket tmpfs is a bug, refused as one.
-    for role in [Role::Workspace, Role::Harness] {
-        let mut other = intent();
-        other.role = role;
+    for mut other in [intent(), harness()] {
+        let role = other.role;
         other.sockets_tmpfs = true;
         other.mounts.retain(|m| match m {
             Wanted::Bind { guest, .. } | Wanted::Overlay { guest, .. } => guest != "/run/sallyport",

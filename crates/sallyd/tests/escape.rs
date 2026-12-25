@@ -954,9 +954,10 @@ fn the_built_workspace_image_passes_the_entry_checks() {
 }
 
 /// The image job: the locked harness image itself, launched through the launcher's harness path
-/// with no task, runs its own command: that loads both of its packages under the launch's limits,
-/// finds no SALLY_TASK, says so in one line and ends with status 1, and the relay with it. The
-/// relay ends with 1 as well when it cannot start its command, so the line is what tells.
+/// with a task and no socket in its folder, runs its own command: that loads both of its packages
+/// under the launch's limits, takes its task, finds no tools, says so in one line and ends with
+/// status 1, and the relay with it. The relay ends with 1 as well when it cannot start its
+/// command, so the line is what tells.
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_harness_image_runs_its_own_command() {
@@ -974,7 +975,11 @@ fn the_built_harness_image_runs_its_own_command() {
             .lines()
             .filter(|l| !l.starts_with("sally-shim: ") && !l.starts_with("time=\""))
             .collect();
-        assert_eq!(said, ["harness: SALLY_TASK is not set"], "{output}");
+        assert_eq!(said.len(), 1, "{output}");
+        assert!(
+            said[0].starts_with("harness: the tools failed ("),
+            "{output}"
+        );
     });
 }
 

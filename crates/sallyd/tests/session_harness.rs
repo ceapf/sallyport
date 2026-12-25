@@ -49,7 +49,7 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
         },
         cpus: Cpus::from_millis(1000),
         limits: Limits::default(),
-        harness: true,
+        harness: Some(common::task()),
     }
 }
 
@@ -314,7 +314,7 @@ fn rt_fs_10_a_session_started_with_a_harness_serves_it_two_sockets() {
         let control = Lx::new();
         let reg = registry(&control);
         let mut m = model(&control, "valid");
-        m.harness = false;
+        m.harness = None;
         let s = start(&control, &reg, m).await.unwrap();
         assert!(!exists(&harness_of(&s.id)), "control");
         assert!(!reg.has_harness(&s.id) && reg.chat(&s.id).is_some());
@@ -355,7 +355,7 @@ fn rt_fs_10_no_socket_is_there_while_the_engine_is_waited_for() {
         for harness in [true, false] {
             let n = count(&x, "sandbox.launch inference") + 1;
             let mut m = model(&x, "never");
-            m.harness = harness;
+            m.harness = m.harness.filter(|_| harness);
             let v = Arc::new(x.f.validated(""));
             let begun = tokio::spawn({
                 let reg = Arc::clone(&reg);

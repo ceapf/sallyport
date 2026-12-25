@@ -16,7 +16,7 @@ use sallyd::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, HarnessRequest, ImageRef,
     InferenceRequest, InferenceSpec, Installation, LaunchError, Launcher, LauncherParts, ModelBind,
     Podman, PodmanHost, Running, ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions,
-    UserIds, VerifiedModel, WorkspaceRequest, resolve_podman,
+    TASK_VAR, UserIds, VerifiedModel, WorkspaceRequest, resolve_podman,
 };
 
 use sallyd::session::{Registry, RegistryParts};
@@ -1221,6 +1221,7 @@ impl Lx {
             paths: self.paths(tag),
             manifest: Arc::new(v.clone()),
             default_image: Some(test_image()),
+            task: super::task(),
         }
     }
 
@@ -1310,9 +1311,12 @@ impl Lx {
         id
     }
 
-    /// Runs hermetic podman with `args` (as the launcher would); stdout on success.
+    /// Runs hermetic podman with `args` (as the launcher would, so with [`super::task`] where a
+    /// harness's argv names it); stdout on success.
     pub async fn hermetic(&self, args: &[String]) -> String {
-        let out = self.podman.command().args(args).output().await.unwrap();
+        let task = args.iter().any(|a| a == TASK_VAR).then(super::task);
+        let mut podman = self.podman.create_with(task.as_ref());
+        let out = podman.args(args).output().await.unwrap();
         assert!(
             out.status.success(),
             "podman {}: {}",

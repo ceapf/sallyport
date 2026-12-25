@@ -42,6 +42,9 @@ pub const MAX_OUTPUT_CHUNK: usize = 16 * 1024;
 /// Bytes of one `sessions.chat` prompt at most; at least one.
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 
+/// Bytes of a harness's task at most; at least one.
+pub const MAX_TASK_BYTES: usize = 64 * 1024;
+
 /// Bytes of a model's text, before escaping, in one `session.reply` at most.
 pub const MAX_REPLY_CHUNK: usize = 16 * 1024;
 
@@ -128,18 +131,37 @@ pub struct CreateParams {
     /// What the session lives as long as; absent: until it is stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<Lifetime>,
-    /// The session's harness, which needs a model of the library; absent (or null) means none. The
-    /// manifest's `harness.image` only picks its image.
+    /// The session's harness, which needs a model of the library and the lifetime
+    /// [`Lifetime::Connection`]; absent (or null) means none. The manifest's `harness.image` only
+    /// picks its image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<HarnessParams>,
 }
 
-/// The harness of a `sessions.create`, an object without members. What the harness is to do is not
-/// in it: TODO(#133), a required member `task`, after which `{}` is refused. The type reads an empty
-/// array too, as serde does for a struct; `sallyd` refuses one before it reads the type.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The harness of a `sessions.create`. The type reads an array of its members too, as serde does
+/// for a struct; `sallyd` refuses one before it reads the type. Its `Debug` has the task's size, not
+/// its text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HarnessParams {}
+pub struct HarnessParams {
+    /// What the harness is to do, one that [`is_task`] takes: the container's `SALLY_TASK`.
+    pub task: String,
+}
+
+impl std::fmt::Debug for HarnessParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarnessParams")
+            .field("task_bytes", &self.task.len())
+            .finish()
+    }
+}
+
+/// Whether `task` is one that a harness is given: 1 to [`MAX_TASK_BYTES`] bytes, none a NUL (it is
+/// an environment variable's value).
+#[must_use]
+pub fn is_task(task: &str) -> bool {
+    (1..=MAX_TASK_BYTES).contains(&task.len()) && !task.contains('\0')
+}
 
 /// A session's lifetime other than the default one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -985,20 +1007,53 @@ mod tests {
         );
     }
 
-    /// A create without a harness has nothing of one on the wire; the one asked for is an object
-    /// that takes no member.
+    /// A task's bound is in bytes, whatever its characters take, and one byte over is none.
     #[test]
-    fn create_params_ask_for_a_harness_by_an_empty_object() {
+    fn a_task_has_bounds() {
+        assert_eq!(MAX_TASK_BYTES, 64 * 1024);
+        let most = "x".repeat(MAX_TASK_BYTES);
+        let wide = "\u{e9}".repeat(MAX_TASK_BYTES / 2);
+        for good in ["x", " ", "two\nlines", most.as_str(), wide.as_str()] {
+            assert!(is_task(good), "{}", good.len());
+        }
+        let over = format!("{wide}x");
+        for bad in ["", "\0", "a\0b", over.as_str()] {
+            assert!(!is_task(bad), "{}", bad.len());
+        }
+    }
+
+    /// The task's text is in no debug output of a create.
+    #[test]
+    fn a_create_hides_its_task_from_debug_output() {
+        let p: CreateParams =
+            from_value(json!({"manifest": "x", "harness": {"task": "words"}})).unwrap();
+        let shown = format!("{p:?}");
+        assert!(shown.contains("task_bytes: 5"), "{shown}");
+        assert!(!shown.contains("words"), "{shown}");
+    }
+
+    /// A create without a harness has nothing of one on the wire; the one asked for is an object
+    /// with its task and no other member.
+    #[test]
+    fn create_params_ask_for_a_harness_by_its_task() {
         let bare: CreateParams = from_value(json!({"manifest": "x"})).unwrap();
         assert_eq!(bare.harness, None);
         assert_eq!(to_value(&bare).unwrap(), json!({"manifest": "x"}));
         let null: CreateParams = from_value(json!({"manifest": "x", "harness": null})).unwrap();
         assert_eq!(null, bare);
-        let asked = json!({"manifest": "x", "harness": {}});
+        let asked = json!({"manifest": "x", "harness": {"task": "t"}});
         let p: CreateParams = from_value(asked.clone()).unwrap();
-        assert_eq!(p.harness, Some(HarnessParams {}));
+        assert_eq!(p.harness, Some(HarnessParams { task: "t".into() }));
         assert_eq!(to_value(&p).unwrap(), asked);
-        for bad in [json!({"x": 1}), json!(true), json!("x"), json!([1])] {
+        for bad in [
+            json!({}),
+            json!({"task": null}),
+            json!({"task": 1}),
+            json!({"task": "t", "x": 1}),
+            json!(true),
+            json!("x"),
+            json!([1]),
+        ] {
             let p = json!({"manifest": "x", "harness": bad});
             assert!(from_value::<CreateParams>(p.clone()).is_err(), "{p}");
         }

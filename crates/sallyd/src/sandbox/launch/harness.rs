@@ -29,6 +29,7 @@ use super::{LaunchError, Launcher, blocking};
 use crate::sandbox::argv::{SOCKETS_GUEST, harness_build};
 use crate::sandbox::dirs::check_harness_dirs;
 use crate::sandbox::images::Chosen;
+use crate::sandbox::task::Task;
 use crate::sandbox::types::{CheckedRuntime, ImageRef, Role, SessionPaths};
 
 /// What a harness launch needs.
@@ -41,6 +42,8 @@ pub struct HarnessRequest {
     /// The bundled harness image, used when the manifest names none. `None` while no bundled
     /// image is installed: such a launch is refused `no-default-image` first (TODO(#88)).
     pub default_image: Option<ImageRef>,
+    /// What the harness is to do.
+    pub task: Task,
 }
 
 impl Launcher {
@@ -87,7 +90,7 @@ impl Launcher {
         let sockets = req.paths.harness_sockets();
         let pin = blocking(move || Ok(HostPin::dir(&sockets, SOCKETS_GUEST)?)).await?;
         let common = self.common_args(runtime, req.paths.data_root().join("profiles"));
-        let built = harness_build(&common, &req.paths, &req.manifest, image.image())?;
+        let built = harness_build(&common, &req.paths, &req.manifest, image.image(), &req.task)?;
         let sid = req.paths.id();
         let [_, name] = role_containers(Role::Harness, sid.as_str());
         let prepared = Prepared {

@@ -61,6 +61,8 @@ sandbox
 OPENAI_BASE_URL=http://127.0.0.1:8080/v1
 --env
 OPENAI_API_KEY=sallyport
+--env
+SALLY_TASK
 -v
 $ROOT/run/sallyport/sessions/s-0001/harness:/run/sallyport:ro,nosuid,nodev,bind
 ghcr.io/sallyport/harness@sha256:0000000000000000000000000000000000000000000000000000000000000000

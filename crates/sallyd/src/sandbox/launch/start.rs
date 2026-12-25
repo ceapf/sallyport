@@ -770,9 +770,7 @@ impl Launcher {
         let probe_image = self.probe(&built).await?;
         progress.probe = None;
         progress.container = Some(name);
-        let out = self
-            .run("create", built.argv.into_iter().map(OsString::from))
-            .await?;
+        let out = self.create(built.argv, built.intent.task.as_ref()).await?;
         let container = container_id(&out)?;
         self.same_image(&container, &probe_image).await?;
         blocking(move || match recheck {

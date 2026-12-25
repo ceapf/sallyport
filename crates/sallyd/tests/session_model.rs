@@ -49,7 +49,7 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
         },
         cpus: Cpus::from_millis(1000),
         limits: Limits::default(),
-        harness: false,
+        harness: None,
     }
 }
 
@@ -211,7 +211,7 @@ fn rt_ag_16_an_instance_has_its_own_sessions_backstop() {
         for (timeout, backstop) in [("7m", "1109"), ("31m", "2549")] {
             let v = x.f.validated(&format!("runtime:\n  timeout: {timeout}\n"));
             let mut m = model(&x, "valid");
-            m.harness = true;
+            m.harness = Some(common::task());
             let s = reg.start_with_model(Arc::new(v), m).await.unwrap();
             let [engine, harness] = ["infer", "h"].map(|role| format!("sp-{role}-{}", s.id));
             for name in [engine, harness, s.container.clone()] {

@@ -35,6 +35,7 @@ mod profiles;
 mod scan;
 mod stage;
 pub mod storage;
+mod task;
 mod types;
 mod unload;
 mod watchdog;
@@ -73,6 +74,7 @@ pub use overlap::{
 pub use podman::{PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost};
 pub use profiles::profile;
 pub use scan::{GitScan, LaunchScan, Pin, PinKind, ScanError, ScanLimits, scan_mounts};
+pub use task::{TASK_VAR, Task};
 pub use types::{
     ArgvError, CheckedRuntime, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec,
     Installation, ModelBind, ModelLease, OverlayDirs, Role, SessionId, SessionPaths, UserIds,

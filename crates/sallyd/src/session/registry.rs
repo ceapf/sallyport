@@ -567,14 +567,15 @@ impl Registry {
             crash: crash.clone(),
             cwd: tools::default_cwd(&tools::exec::session_mounts(&manifest, &running)),
         });
-        let harness = model.as_ref().is_some_and(|m| m.harness);
+        let task = model.as_ref().and_then(|m| m.harness.as_ref());
+        let harness = task.is_some();
         let mut args = json!({
             "manifest": v.name,
             "container": running.name(),
             "model": recorded,
         });
-        if let (true, Some(a)) = (harness, args.as_object_mut()) {
-            a.insert("harness".to_owned(), json!(true));
+        if let (Some(task), Some(a)) = (task, args.as_object_mut()) {
+            task.record(a);
         }
         let begun = NewEntry::new(Actor::Sallyd, "session.start")
             .session(&sid)

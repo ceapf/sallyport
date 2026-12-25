@@ -331,6 +331,28 @@ fn the_probe_argv_leaves_out_every_bind_and_takes_the_probe_name() {
     );
 }
 
+/// The probe's argv has every variable of the real one but the harness's task, which is dropped by
+/// its whole name alone and only among the options.
+#[test]
+fn the_probe_argv_leaves_the_task_out() {
+    let args = strings(&[
+        "create",
+        "--env",
+        "SALLY_TASK",
+        "--env",
+        "SALLY_TASKS",
+        "--env",
+        "A=SALLY_TASK",
+        "img@sha256:x",
+        "--env",
+        "SALLY_TASK",
+    ]);
+    let want = [&args[..1], &args[3..]].concat();
+    assert_eq!(probe_argv(&args, "sp-probe-h-1", "img@sha256:x"), want);
+    let cut = strings(&["create", "--env"]);
+    assert_eq!(probe_argv(&cut, "sp-probe-h-1", "img@sha256:x"), cut);
+}
+
 const ID: &str = "3ab194ff0123456789abcdef0123456789abcdef0123456789abcdef01234567";
 
 #[test]

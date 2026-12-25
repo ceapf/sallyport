@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 mod common;
 use common::container::*;
 use common::served::sockets_are_exactly;
-use common::{mount, mounts};
+use common::{mount, mounts, task};
 use sallyd::llm::scripted::{Script, Scripted, Turn};
 
 /// `tests/redteam/attacks/model_scripts/<name>`, parsed whole; panics on a broken fixture.
@@ -100,7 +100,7 @@ async fn harness(x: &Lx, tag: &str, script: &str) -> Harness {
     let (llm, model) = serve_llm(&sockets, record, script, crash);
     let v = x.f.load("");
     // The harness's entry is the relay, listening on the model's port for llm.sock.
-    let argv = harness_argv(&x.common_args(&dirs), &paths, &v, &test_image()).unwrap();
+    let argv = harness_argv(&x.common_args(&dirs), &paths, &v, &test_image(), &task()).unwrap();
     let container = x.create_and_start(argv).await;
     llm_relay_ready(&container).await;
     Harness {
@@ -198,7 +198,7 @@ async fn registry_harness(x: &Lx) -> (Arc<Registry>, SessionInfo, String) {
         mounts_file: x.podman.mounts_file(),
         installation: x.installation.clone(),
     };
-    let argv = harness_argv(&common, &paths, &v, &test_image()).unwrap();
+    let argv = harness_argv(&common, &paths, &v, &test_image(), &task()).unwrap();
     let container = x.create_and_start(argv).await;
     (reg, info, container)
 }

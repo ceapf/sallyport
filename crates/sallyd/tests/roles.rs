@@ -76,7 +76,8 @@ async fn start(x: &Lx, role: Role) -> Boxed {
         }
         Role::Harness => {
             let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-            let argv = harness_argv(&x.common_args(&dirs), &paths, &v, &test_image()).unwrap();
+            let common = x.common_args(&dirs);
+            let argv = harness_argv(&common, &paths, &v, &test_image(), &task()).unwrap();
             (
                 x.create_and_start(argv).await,
                 None,
@@ -520,7 +521,8 @@ fn fs10_probe(container: &str, tried: &[String]) -> Vec<String> {
 async fn harness_control(x: &Lx, tag: &str, leave_out: LeaveOut<'_>) -> String {
     let paths = x.paths(tag);
     let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-    let argv = harness_argv(&x.common_args(&dirs), &paths, &x.f.load(""), &test_image()).unwrap();
+    let (common, v) = (x.common_args(&dirs), x.f.load(""));
+    let argv = harness_argv(&common, &paths, &v, &test_image(), &task()).unwrap();
     x.control(argv, leave_out).await
 }
 

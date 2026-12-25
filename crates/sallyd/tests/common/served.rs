@@ -177,6 +177,7 @@ pub async fn harness(x: &Lx, s: &SessionInfo, image: ImageRef) -> RoleRunning {
         paths: x.session_paths(&s.id),
         manifest: Arc::new(x.f.load("")),
         default_image: Some(image),
+        task: super::task(),
     };
     let h = x.launcher.launch_harness(request).await.unwrap();
     let ready = format!(

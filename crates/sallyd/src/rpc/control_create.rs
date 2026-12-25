@@ -25,7 +25,7 @@ use crate::approvals::Client;
 use crate::approvals::action::hex;
 use crate::approvals::queue::who;
 use crate::llm::scripted::Script;
-use crate::sandbox::{LaunchError, SessionId};
+use crate::sandbox::{LaunchError, SessionId, Task};
 use crate::session::{ChatSource, ClientLeft, StartError, StopOutcome, StopReason};
 
 /// `sessions.create`, admitted.
@@ -55,8 +55,8 @@ pub enum ModelCall {
         digest: Digest,
         /// The SHA-256 of the chat templates its user was shown.
         templates: Digest,
-        /// Whether a harness is started with it. No other session can have one.
-        harness: bool,
+        /// The task of the harness that is started with it. No other session can have one.
+        harness: Option<Task>,
     },
 }
 
@@ -66,18 +66,26 @@ impl CreateCall {
     /// # Errors
     /// [`NotAdmitted::InvalidParams`] for any other params, a `model` or a `harness` given as an
     /// array of its members (serde would take one), a digest that is not 64 lowercase hex digits,
-    /// or a `harness` without a model of the library.
+    /// a `harness` whose task [`is_task`](sally_proto::is_task) refuses, one without a model of
+    /// the library, or one in a session not bound to its connection.
     pub fn admit(params: Map<String, Value>) -> Result<Self, NotAdmitted> {
         let array = |member: &str| params.get(member).is_some_and(Value::is_array);
         if array("model") || array("harness") {
             return Err(NotAdmitted::InvalidParams);
         }
         let p: CreateParams = params_of(params)?;
-        let harness = p.harness.is_some();
+        let harness = match p.harness {
+            None => None,
+            // Bound, so that a harness runs only while its client is there.
+            Some(h) if p.lifetime == Some(Lifetime::Connection) => {
+                Some(Task::parse(&h.task).ok_or(NotAdmitted::InvalidParams)?)
+            }
+            Some(_) => return Err(NotAdmitted::InvalidParams),
+        };
         let digest = |hex: &str| Digest::parse(hex).map_err(|_| NotAdmitted::InvalidParams);
         let model = match p.model {
             // A driven session serves the harness no socket, and one without a model no chat.
-            None | Some(ModelParams::Scripted { .. }) if harness => {
+            None | Some(ModelParams::Scripted { .. }) if harness.is_some() => {
                 return Err(NotAdmitted::InvalidParams);
             }
             None => None,
@@ -101,8 +109,8 @@ impl CreateCall {
     }
 
     /// What `rpc.request` records: the manifest's size and hash, and a script's, never a text;
-    /// the two hashes of a library's model, and that a harness is asked for with it; and the
-    /// lifetime, when one is given.
+    /// the two hashes of a library's model, and that a harness is asked for with it, with its
+    /// task's size and hash; and the lifetime, when one is given.
     pub(crate) fn request_args(&self, m: &mut Map<String, Value>) {
         let sha = |text: &str| Value::from(hex(&Sha256::digest(text.as_bytes())));
         m.insert("manifest_bytes".into(), Value::from(self.manifest.len()));
@@ -120,8 +128,8 @@ impl CreateCall {
             }) => {
                 m.insert("digest".into(), Value::from(digest.as_hex()));
                 m.insert("templates".into(), Value::from(templates.as_hex()));
-                if *harness {
-                    m.insert("harness".into(), Value::from(true));
+                if let Some(task) = harness {
+                    task.record(m);
                 }
             }
         }

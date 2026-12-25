@@ -6,8 +6,11 @@ use std::os::unix::fs::PermissionsExt as _;
 use sally_core::library::{Entry, LibraryError};
 use sally_core::model::hash::Digest;
 
+use sally_proto::MAX_TASK_BYTES;
+
 use super::*;
 use crate::hf::testkit::{gguf, gguf_of, gguf_sized, sha};
+use crate::sandbox::Task;
 
 /// Bytes of a model whose hash takes long enough for a client to leave during it. Twice as many
 /// bring the tests that store one near the mutation runs' slow limit on a busy machine.
@@ -188,50 +191,89 @@ async fn a_create_with_a_model_needs_an_inference_image() {
     assert_eq!(f.events(), ["rpc.request", "session.refuse"]);
 }
 
-/// `create` of model `m`, with `harness` as its member of that name.
+/// `create` of model `m` bound to its connection, with `harness` as its member of that name.
 fn with_harness(m: &(Digest, Digest), harness: Value) -> Value {
     let mut p = create(m, "any", "");
     p["harness"] = harness;
+    p["lifetime"] = json!("connection");
     p
 }
 
-/// A create asks for a harness by an empty object: any member in it, an array (which serde takes
-/// for one) and every other value are not admitted. The request says that one was asked for, and
-/// the start is given it with the model. Control: absent, or `null`, asks for none, and the request
-/// then says nothing of it.
+/// A create asks for a harness by its task: without one, with one that is empty, holds a NUL or is
+/// a byte too long, with another member, as an array (which serde takes for the object) or as any
+/// other value it is not admitted, and nothing of it is recorded or started. The request says that
+/// one was asked for and the task's size and hash, and the start is given it with the model.
+/// Control: absent, or `null`, asks for none, and the request then says nothing of it.
 #[tokio::test]
-async fn a_harness_is_asked_for_by_an_empty_object() {
+async fn a_harness_is_asked_for_by_its_task() {
     let f = fx("engine-harness");
     let m = stored(&f, &gguf("harness"));
     let mut w = f.connect_storing();
+    let most = "\u{e9}".repeat(MAX_TASK_BYTES / 2);
     let bad = [
         json!([]),
-        json!([[]]),
+        json!(["t"]),
         json!(true),
         json!("x"),
         json!(1),
-        json!({"x": 1}),
-        json!({"task": "t"}),
+        json!({}),
+        json!({"task": null}),
+        json!({"task": ""}),
+        json!({"task": "a\0b"}),
+        json!({"task": format!("{most}x")}),
+        json!({"task": "t", "x": 1}),
     ];
-    for harness in &bad {
+    for (i, harness) in bad.iter().enumerate() {
         let p = with_harness(&m, harness.clone());
         let r = w.call("sessions.create", p).await;
-        assert_eq!(r["error"]["code"], json!(-32602), "{harness}: {r}");
+        assert_eq!(r["error"]["code"], json!(-32602), "{i}: {r}");
     }
     assert_eq!(f.events(), vec!["rpc.deny"; bad.len()]);
     assert!(f.fake.models.lock().unwrap().is_empty());
 
-    for (p, asked) in [
-        (with_harness(&m, json!({})), true),
-        (with_harness(&m, json!(null)), false),
-        (create(&m, "any", ""), false),
-    ] {
-        let r = w.call("sessions.create", p.clone()).await;
-        assert_eq!(r["result"]["id"], json!("s-new"), "{p}: {r}");
+    for (i, (p, asked)) in [
+        (with_harness(&m, json!({"task": "words"})), Some("words")),
+        (with_harness(&m, json!({"task": most})), Some(most.as_str())),
+        (with_harness(&m, json!(null)), None),
+        (create(&m, "any", ""), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = w.call("sessions.create", p).await;
+        assert_eq!(r["result"]["id"], json!("s-new"), "{i}: {r}");
         let start = f.fake.models.lock().unwrap().pop().unwrap();
-        assert_eq!(start.harness, asked, "{p}");
-        let said = f.sink.last("rpc.request").get("harness").cloned();
-        assert_eq!(said, asked.then_some(json!(true)), "{p}");
+        assert_eq!(start.harness.as_ref().map(Task::text), asked, "{i}");
+        let said = f.sink.last("rpc.request");
+        let of = |member: &str| said.get(member).cloned();
+        let sha = asked.map(|t| json!(sha(t.as_bytes()).as_hex()));
+        assert_eq!(of("harness"), asked.map(|_| json!(true)), "{i}");
+        assert_eq!(of("task_bytes"), asked.map(|t| json!(t.len())), "{i}");
+        assert_eq!(of("task_sha256"), sha, "{i}");
+        assert!(!said.to_string().contains("words"), "{i}");
+    }
+}
+
+/// A create with a harness that is not bound to its connection is not admitted: nobody would be
+/// there for what the harness says. Control: the same create bound is started, and so is the
+/// unbound one without its harness.
+#[tokio::test]
+async fn a_harness_needs_a_session_bound_to_its_connection() {
+    let f = fx("engine-harness-bound");
+    let m = stored(&f, &gguf("harness"));
+    let mut w = f.connect_storing();
+    let bound = with_harness(&m, json!({"task": "t"}));
+    let mut unbound = bound.clone();
+    unbound.as_object_mut().unwrap().remove("lifetime");
+    let r = w.call("sessions.create", unbound.clone()).await;
+    assert_eq!(r["error"]["code"], json!(-32602), "{r}");
+    assert_eq!(f.events(), ["rpc.deny"]);
+    assert!(f.fake.models.lock().unwrap().is_empty());
+
+    unbound.as_object_mut().unwrap().remove("harness");
+    for p in [bound, unbound] {
+        let r = w.call("sessions.create", p).await;
+        assert_eq!(r["result"]["id"], json!("s-new"), "control: {r}");
     }
 }
 
@@ -251,7 +293,10 @@ async fn a_harness_beside_no_model_of_the_library_is_not_admitted() {
         (scripted(true), None),
         (scripted(false), Some("scripted-not-driven")),
     ] {
-        let mut p = json!({"manifest": MANIFEST, "model": model, "harness": {}});
+        let mut p = json!({
+            "manifest": MANIFEST, "model": model, "harness": {"task": "t"},
+            "lifetime": "connection",
+        });
         let r = w.call("sessions.create", p.clone()).await;
         assert_eq!(r["error"]["code"], json!(-32602), "{model}: {r}");
         assert_eq!(f.events().last().unwrap(), "rpc.deny", "{model}");
@@ -275,18 +320,19 @@ async fn a_create_with_a_harness_needs_a_harness_image() {
     let mut f = fx("engine-harness-image");
     let m = (sha(b"absent"), sha(b"templates"));
     let own = format!("harness:\n  image: ghcr.io/x/h@sha256:{}\n", "c".repeat(64));
-    let mut named = with_harness(&m, json!({}));
+    let mut named = with_harness(&m, json!({"task": "t"}));
     let text = format!("{}{own}", named["manifest"].as_str().unwrap());
     named["manifest"] = json!(text);
 
     let bundled = fx("engine-harness-bundled");
     let mut w = bundled.connect();
-    let r = w.call("sessions.create", with_harness(&m, json!({}))).await;
+    let asked = || with_harness(&m, json!({"task": "t"}));
+    let r = w.call("sessions.create", asked()).await;
     assert_eq!(reason(&r), "not_found", "control: {r}");
 
     Arc::get_mut(&mut f.control).unwrap().p.harness = None;
     let mut w = f.connect();
-    let r = w.call("sessions.create", with_harness(&m, json!({}))).await;
+    let r = w.call("sessions.create", asked()).await;
     assert_eq!(reason(&r), "no-default-image", "{r}");
     assert_eq!(f.events(), ["rpc.request", "session.refuse"]);
     for p in [named, create(&m, "any", "")] {
