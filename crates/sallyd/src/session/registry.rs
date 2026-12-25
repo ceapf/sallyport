@@ -787,9 +787,9 @@ impl Registry {
         failed
     }
 
-    /// The first round of [`Self::discard`]'s stop, of a session with its workspace alone. `None`: the
-    /// workspace is gone and the session closed. Else what is left, and the containers it waits
-    /// for.
+    /// The first round of [`Self::discard`]'s stop, of a session with its workspace alone. `None`:
+    /// the workspace is gone and the session closed. Else what is left, and the containers it
+    /// waits for.
     async fn discard_round(
         &self,
         running: Running,

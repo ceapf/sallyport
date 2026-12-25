@@ -443,9 +443,8 @@ impl Launcher {
     /// append is the `unaudited` line), then the forms released. No unclaim: the claim stays (a
     /// workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's: its
     /// session's harness claim and live id, until that session's stop has removed the container;
-    /// an instance's: the model slot and its
-    /// session's live id, until that session's stop has removed the container; RT-AG-08b), and
-    /// the id stays among the unconfirmed containers.
+    /// an instance's: the model slot and its session's live id, until that session's stop has
+    /// removed the container; RT-AG-08b), and the id stays among the unconfirmed containers.
     async fn abandon(&self, held: &Held, p: &Progress, attempts: u32, last: &LaunchError) {
         let subject = &held.subject;
         let left = Made {

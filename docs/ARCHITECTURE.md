@@ -1681,7 +1681,7 @@ further effect):
    The harness's side and the instance's also end one the supervisor was not handed (§3.5). Step 1
    shut the door: a later launch for the session is refused `no-session`, and so is a harness's
    already under way, before its `podman start` (one that got past that look starts, is waited
-   for, and is stopped when its handle comes). A round, after the
+   for, and is stopped once its handle is refused and dropped). A round, after the
    supervisor's own handle if it has one, waits at most 30 s for the work on its role, which
    removes its containers and writes its last entry itself; a round that ends before it does
    counts as failed, and the next one starts when the work ends, at the latest after its pause.
