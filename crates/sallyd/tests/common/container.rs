@@ -235,24 +235,51 @@ pub const ENTRY_PATH: &str = "/opt/sallyport/sally-shim";
 /// The harness command the relay runs as its child; in the test images, an idle stand-in.
 pub const HARNESS_PATH: &str = "/opt/sallyport/harness";
 
-/// As [`build`], with the engine's label ([`labelled`]) and `extra` appended to the Containerfile
-/// and, when `format` is set, built in that image format instead of the default OCI one (all are
-/// part of the input key).
+/// As [`build`], with a bundled image's labels ([`labelled`]) and `extra` appended to the
+/// Containerfile and, when `format` is set, built in that image format instead of the default OCI
+/// one (all are part of the input key).
 fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (String, String) {
     build_of(name, entry, &labelled(extra), format, &[])
 }
 
-/// `extra` behind the label an inference image carries, with the engine commit of the model
-/// checks. Every test image has it but [`unlabelled_image`]; `extra` may set it again.
+/// `extra` behind the labels a bundled image carries: this tree's contract number and, as an
+/// inference image, the engine commit of the model checks. Every test image has both but the two
+/// below; `extra` may set them again.
 fn labelled(extra: &str) -> String {
     let commit = sally_core::model::ENGINE_COMMIT;
-    format!("LABEL sallyport.engine-commit={commit}\n{extra}")
+    format!(
+        "{}LABEL sallyport.engine-commit={commit}\n{extra}",
+        contract_label()
+    )
+}
+
+/// The Containerfile line of a bundled image's contract label, with this tree's number. A test
+/// image whose `extra` begins another stage sets it again there: the last stage has only its own.
+pub fn contract_label() -> String {
+    let n = sally_core::image_contract::IMAGE_CONTRACT;
+    format!("LABEL sallyport.contract={n}\n")
 }
 
 /// As [`test_image`], without the label that names its engine commit.
 #[allow(dead_code)] // Only the test of an inference image's label.
-pub fn unlabelled_image() -> ImageRef {
-    let (_, pinned) = build_of("sallyport-test", Entry::Relay, "", None, &[]);
+pub fn image_without_engine_label() -> ImageRef {
+    unlabelled(&contract_label())
+}
+
+/// As [`test_image`], with neither label.
+#[allow(dead_code)] // Only the tests of a bundled image's contract.
+pub fn image_without_labels() -> ImageRef {
+    unlabelled("")
+}
+
+/// The tag of [`image_without_labels`].
+#[allow(dead_code)] // Only the daemon's test of a bundled image's contract.
+pub fn image_without_labels_tag() -> String {
+    build_of("sallyport-test", Entry::Relay, "", None, &[]).0
+}
+
+fn unlabelled(extra: &str) -> ImageRef {
+    let (_, pinned) = build_of("sallyport-test", Entry::Relay, extra, None, &[]);
     ImageRef::parse(&pinned).unwrap()
 }
 
@@ -645,18 +672,26 @@ impl Swapped {
 }
 
 /// What a fixture's launcher varies from production.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Knobs {
     /// The failed-launch cleanup's pauses.
     cleanup: CleanupSchedule,
     /// The uid the trust roots file must have (`None`: the test's own).
     roots_owner: Option<u32>,
+    /// What the launcher is told `images.lock` names (nothing, as without a lock).
+    bundled: Bundled,
 }
 
 impl Knobs {
     const PRODUCTION: Self = Self {
         cleanup: CleanupSchedule::PRODUCTION,
         roots_owner: None,
+        bundled: Bundled {
+            workspace: None,
+            harness: None,
+            inference: None,
+            engine_commit: None,
+        },
     };
 }
 
@@ -774,6 +809,25 @@ impl Lx {
             None,
             Knobs {
                 cleanup,
+                ..Knobs::PRODUCTION
+            },
+        )
+    }
+
+    /// [`with_podman`](Self::with_podman), with a launcher that is told `bundled` is what
+    /// `images.lock` names.
+    #[allow(dead_code)] // Only the tests of a bundled image's contract have a lock.
+    pub fn with_podman_and_lock(wrap: impl FnOnce(&Path) -> PathBuf, bundled: Bundled) -> Self {
+        let real = resolve_podman(None).unwrap().path().to_owned();
+        Self::build_as(
+            None,
+            None,
+            Some(wrap(&real)),
+            DiskFloor::default(),
+            Some(io_lock(false)),
+            None,
+            Knobs {
+                bundled,
                 ..Knobs::PRODUCTION
             },
         )
@@ -957,6 +1011,7 @@ impl Lx {
             // launcher's lines too (`session.closed` not audited, for one).
             oplog: oplog.clone(),
             installation: installation.clone(),
+            bundled: knobs.bundled,
             crash,
             cleanup: knobs.cleanup,
             spawner: steps.clone(),

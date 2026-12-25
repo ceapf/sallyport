@@ -390,12 +390,13 @@ fn rt_fs_02_an_image_link_at_or_above_a_mount_creates_nothing() {
 
         // Built in a second stage: the build keeps `/etc/hostname` mounted, so a plain `RUN`
         // cannot replace it.
-        let hostname = image_with(
+        let hostname = image_with(&format!(
             "RUN mkdir /r && for d in bin etc home lib media mnt opt root sbin srv usr var; \
              do cp -a /$d /r/; done && mkdir -p /r/proc /r/sys /r/dev /r/run /r/tmp \
              /r/workspace/a && rm -f /r/etc/hostname \
-             && ln -s /workspace/a/hostname /r/etc/hostname\nFROM scratch\nCOPY --from=0 /r/ /\n",
-        );
+             && ln -s /workspace/a/hostname /r/etc/hostname\nFROM scratch\nCOPY --from=0 /r/ /\n{}",
+            contract_label()
+        ));
         let v = two_mounts(&x, ("/workspace/a", "rw"), "/workspace/b/c");
         refused_at(&x, &dirs, (&v, &hostname, "hostname"), "/etc/hostname").await;
     });

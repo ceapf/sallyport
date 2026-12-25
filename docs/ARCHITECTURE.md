@@ -171,8 +171,16 @@ that passed it. A launch takes no image alone, but one value that holds an image
 commit named beside it (`Bundled::engine`); outside the tests only the lock's reader makes a
 `Bundled`. The image must name the same commit itself, as 40 lowercase hex digits in its label
 `sallyport.engine-commit`, read by digest from the local store: a lock and an image that do not
-belong together are refused `engine-mismatch` too, and so is an image without the label. The label
-is the word of whoever built the image. It finds a mix-up, not a forged image.
+belong together are refused `engine-mismatch` too, and so is an image without the label.
+
+Every bundled image must also carry this `sallyd`'s contract number, exactly, in its label
+`sallyport.contract` (`images/contract`, `sally_core::image_contract::IMAGE_CONTRACT`), else the
+launch is refused `image-mismatch`, whose text says what to run. Checked are an image taken as a
+role's bundled default, an inference image, and any image of which `images.lock` names a digest,
+whatever name, role and digest it has in the manifest (podman can list two for one image). An
+image that a manifest names is not checked when the lock names none of its digests: it brings its
+own entry. Both labels are the word of whoever built the image. They find a mix-up, not a forged
+image.
 
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,
@@ -467,12 +475,14 @@ has removed it, below).
 4. **Session directories** (#10). `sessions/<id>` is created fresh and 0700 under both roots,
    along with the role socket directories, `profiles/` (with the embedded profiles written
    0600), and the overlay upper and work directories, each 0700. `$XDG_RUNTIME_DIR` must be
-   owned by the user and 0700. Then the **image check** (`images.rs`, RT-SUP-01/02): hermetic
-   `podman image exists` must find the pinned reference and `image inspect` must list the pinned
-   digest among its `RepoDigests` (exactly one JSON list of strings; anything else is refused).
-   Otherwise the launch is refused `digest-mismatch`; a podman error is refused as `podman`. The
+   owned by the user and 0700. Before any of them is made comes the **image check** (`images.rs`,
+   RT-SUP-01/02/08): hermetic `podman image exists` must find the pinned reference and `image
+   inspect` must list the pinned digest among its `RepoDigests` (exactly one JSON list of
+   strings; anything else is refused). Otherwise the launch is refused `digest-mismatch`; a podman error is refused as `podman`. The
    check exists for the clear reason only: enforcement is the digest reference plus
-   `--pull=never` at `podman create`, so nothing depends on the gap between the two.
+   `--pull=never` at `podman create`, so nothing depends on the gap between the two. A bundled
+   image's contract label is read there too, by digest (§3.1): `image-mismatch`, also when the
+   image's config cannot be read or is over 64 KiB.
 5. **Argv** (§3.2), then, with `network.mode: proxy` only, the **egress listener** (Task 8):
    `sessions/<id>/workspace/net.sock` is bound 0600 (through `/proc/self/fd` of the opened
    directory, so no path length can exceed `sun_path`) and served by the session's proxy. A bind
@@ -544,7 +554,8 @@ refusal audits the real role.
   session layer stops the harness before the workspace (#133).
 - **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1): for the
   commit in `images.lock` before any podman command of this launch, for the image's own label
-  once the image is found and before `create` (the session's workspace runs by then, and is
+  once the image is found and before `create`, after its contract label (`image-mismatch`; both
+  from one read of the image's config) (the session's workspace runs by then, and is
   stopped with the session). An instance belongs to a live session and has its id: the request carries the
   session's directories, and the id is theirs. Its container is `sp-infer-<id>`,
   its probe `sp-probe-infer-<id>`, and its entries are audited with the session. The session's
@@ -568,7 +579,7 @@ refusal audits the real role.
   templates digest; the pin is that descriptor's identity. A request consumes its model, so
   every load has a hand-off of its own. The launch writes `infer.load {image, engine_commit,
   digest, templates, size, format}` before anything else of it (`engine_commit` is the lock's),
-  then checks the image's label, pins the blob, re-checks and compares it like the harness's
+  then checks the image's labels, pins the blob, re-checks and compares it like the harness's
   socket directory. The launch, then the instance, holds the model's lease
   until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library

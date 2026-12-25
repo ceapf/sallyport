@@ -79,6 +79,16 @@ impl Bundled {
             commit: self.engine_commit.clone(),
         })
     }
+
+    /// Whether one of the three image entries has `digest`, whatever its role here: the digest
+    /// is the image, the name is only where it was found.
+    pub(crate) fn names(&self, digest: &str) -> bool {
+        [&self.workspace, &self.harness, &self.inference]
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.as_str().rsplit_once('@'))
+            .any(|(_, d)| d == digest)
+    }
 }
 
 /// An inference image and the engine commit the same `images.lock` names for it. Only

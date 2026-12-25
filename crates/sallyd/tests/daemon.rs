@@ -1716,7 +1716,11 @@ fn rt_fs_05_the_daemon_refuses_a_mount_of_the_folder_of_the_runtime_it_runs() {
 /// The test image, loaded into `env`'s private podman store (the one `sallyd` uses there), as
 /// `localhost/<name>@sha256:…` with the digest that store gives it.
 fn load_test_image(env: &Env) -> String {
-    let tag = common::container::test_image_tag();
+    load_image(env, common::container::test_image_tag())
+}
+
+/// The image `tag` in `env`'s private store, as [`load_test_image`] says.
+fn load_image(env: &Env, tag: &str) -> String {
     let archive = env.root.join("test-image.tar");
     let saved = podman(&[
         "save",
@@ -1731,21 +1735,71 @@ fn load_test_image(env: &Env) -> String {
         "{}",
         String::from_utf8_lossy(&saved.stderr)
     );
-    let private = |args: &[&str]| {
-        let mut c = Command::new("podman");
-        c.args(args);
-        let out = env.command(c).stdout(Stdio::piped()).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    };
-    private(&["load", "-q", "-i", archive.to_str().unwrap()]);
-    let digest = private(&["image", "inspect", "--format", "{{.Digest}}", tag]);
+    private_podman(env, &["load", "-q", "-i", archive.to_str().unwrap()]);
+    let inspect = ["image", "inspect", "--format", "{{.Digest}}", tag];
+    let digest = private_podman(env, &inspect);
     let name = tag.split_once(':').unwrap().0;
     format!("{name}@{}", digest.trim())
+}
+
+/// What `podman args` prints with `env`'s private store.
+fn private_podman(env: &Env, args: &[&str]) -> String {
+    let mut c = Command::new("podman");
+    c.args(args);
+    let out = env.command(c).stdout(Stdio::piped()).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The running daemon hands its launches the lock it read: an image without the contract label is
+/// refused `image-mismatch` as the lock's default, and by a manifest that names its digest under
+/// another name (RT-SUP-08 has the roles). Control: without a lock the same manifest starts its
+/// session, so nothing but the lock refuses it.
+#[test]
+fn the_daemon_checks_the_contract_of_an_image_its_lock_names() {
+    let env = Env::new();
+    let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("bus");
+    std::os::unix::fs::symlink(bus, env.root.join("run/bus")).unwrap();
+    let tag = common::container::image_without_labels_tag();
+    let image = load_image(&env, &tag);
+    let bundled = "localhost/sallyport-workspace";
+    private_podman(&env, &["tag", &tag, &format!("{bundled}:test")]);
+    let default = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
+    let named = plain_manifest(&image);
+    // Each manifest's refusal, or `None` for a session that started, from one daemon.
+    let outcomes = |manifests: &[&str]| -> Vec<Option<String>> {
+        let mut d = env.start();
+        let mut c = sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
+        let create = |m: &&str| match c.call("sessions.create", serde_json::json!({"manifest": m}))
+        {
+            Ok(_) => None,
+            Err(sally_cli::client::Error::Refused(d)) => Some(d.reason),
+            Err(other) => panic!("{other:?}"),
+        };
+        let out = manifests.iter().map(create).collect();
+        drop(c);
+        terminate(&mut d);
+        let ended = d.finish();
+        assert!(
+            ended.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ended.stderr)
+        );
+        out
+    };
+    assert_eq!(outcomes(&[&named]), [None], "control: no lock, no check");
+    let data = env.root.join("data/sallyport");
+    std::fs::create_dir_all(&data).unwrap();
+    let lock = data.join("images.lock");
+    let digest = image.split_once('@').unwrap().1;
+    std::fs::write(&lock, format!("workspace={bundled}@{digest}\n")).unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let refused = Some("image-mismatch".to_owned());
+    assert_eq!(outcomes(&[default, &named]), [refused.clone(), refused]);
 }
 
 /// #99: `serve` reads the secrets store `sally secrets` writes, at the path the

@@ -172,8 +172,9 @@ pub struct ImageConfig {
     /// The stop signal, as the image names it.
     #[serde(rename = "StopSignal", default)]
     pub stop_signal: Option<String>,
-    /// The image's labels, by name. None reaches the OCI config: an inference launch reads the
-    /// engine commit there (`launch/error.rs`).
+    /// The image's labels, by name. None reaches the OCI config: a bundled image's launch reads
+    /// the contract number there (`images.rs`), an inference launch the engine commit as well
+    /// (`launch/error.rs`).
     #[serde(rename = "Labels", default)]
     pub labels: Option<BTreeMap<String, String>>,
 }

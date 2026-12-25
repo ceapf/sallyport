@@ -458,6 +458,7 @@ async fn serve(
         redactors,
         oplog: log.clone(),
         installation,
+        bundled: bundled.clone(),
         crash: crash.clone(),
         cleanup,
         spawner,

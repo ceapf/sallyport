@@ -48,6 +48,7 @@ use super::argv::workspace_build;
 use super::budget::session_cost;
 use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
+use super::images::Chosen;
 use super::oci::intent::Built;
 use super::overlap::{InstanceWork, Sessions, claims};
 use super::podman::Podman;
@@ -57,6 +58,7 @@ use super::types::{
     CheckedRuntime, ImageRef, Installation, ModelLease, Role, SessionPaths, UserIds,
 };
 use super::watchdog::{Target, WatchPlan, Watchdog, watch_plan};
+use crate::daemon::bundled::Bundled;
 use crate::daemon::crash::CrashReporter;
 use crate::oplog::Oplog;
 use crate::session::secrets::{Redactors, SessionRedacted};
@@ -409,6 +411,9 @@ pub struct LauncherParts {
     /// This installation's id (`daemon::install`): the label of every container this launcher
     /// creates, and the only one its orphan sweeps remove.
     pub installation: Installation,
+    /// What `images.lock` names, the same value the session registry takes its default images
+    /// from: an image whose digest is in it must carry this `sallyd`'s contract number.
+    pub bundled: Bundled,
     /// The daemon's crash reporter: a failed launch's cleanup retried in its own task, and the
     /// stop of a container whose handle was dropped (task `sandbox.stop`), report a panic
     /// there, which stops the daemon. Not a session's: a refused session has no reporter left.
@@ -437,6 +442,7 @@ pub struct Launcher {
     redactors: Arc<Redactors>,
     oplog: Oplog,
     pub(super) installation: Installation,
+    pub(super) bundled: Bundled,
     crash: CrashReporter,
     cleanup: CleanupSchedule,
     spawner: Arc<dyn LaunchSpawner>,
@@ -507,6 +513,7 @@ impl Launcher {
             redactors: p.redactors,
             oplog: p.oplog,
             installation: p.installation,
+            bundled: p.bundled,
             crash: p.crash,
             cleanup: p.cleanup,
             spawner: p.spawner,
@@ -765,7 +772,7 @@ impl Launcher {
 
     /// The workspace's step 0 and step 1: the image, before anything is
     /// reserved or created; then the session's mounts and descriptors, reserved.
-    async fn admit_workspace(&self, req: &WorkspaceRequest) -> Result<ImageRef, LaunchError> {
+    async fn admit_workspace(&self, req: &WorkspaceRequest) -> Result<Chosen, LaunchError> {
         let image = req.image()?;
         let v = Arc::clone(&req.manifest);
         let fds = session_cost(req.manifest.manifest().network.max_connections);
@@ -819,7 +826,7 @@ impl Launcher {
     async fn prepare_workspace(
         &self,
         req: &WorkspaceRequest,
-        image: &ImageRef,
+        image: &Chosen,
         runtime: CheckedRuntime,
         progress: &mut Progress,
     ) -> Result<(Prepared, Extra), LaunchError> {

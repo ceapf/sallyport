@@ -300,6 +300,7 @@ where
     let (stop, stopping) = watch::channel(false);
     let (tx, rx) = mpsc::channel::<Opened>(LOCAL_QUEUE);
     let connector = reach.map(|r| Local::new(tx, r));
+    // TODO(#480): a panic of the accept loop is not reported as a session crash.
     let task = tokio::spawn(accept_loop(listener, proxy, rx, stopping));
     EgressHandle {
         stop,
