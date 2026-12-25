@@ -359,6 +359,36 @@ fn filesystem_deny_extends_denylist() {
     assert_rejects(&f.load(body), "filesystem.deny[0]", Code::InvalidValue);
 }
 
+/// An entry with `..` is a rule in both of its readings (MANIFEST_SPEC §2). `~/s/../x`, with
+/// `~/s -> ~/deep/er`, is `~/deep/x` for the kernel and `~/x` as text, a link to `~/real/x`; the
+/// text's reading holds when the kernel has none (`~/gone/../x`). Twin: with no entry both
+/// folders load.
+#[test]
+fn a_filesystem_deny_entry_is_refused_as_text_and_as_the_kernel_reads_it() {
+    let f = Fixture::new();
+    let home = f.home();
+    for d in ["deep/er", "deep/x", "real/x"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    std::os::unix::fs::symlink(home.join("deep/er"), home.join("s")).unwrap();
+    std::os::unix::fs::symlink(home.join("real/x"), home.join("x")).unwrap();
+    for (entry, host, refused) in [
+        ("~/s/../x", "~/deep/x", true),
+        ("~/s/../x", "~/real/x", true),
+        ("~/gone/../x", "~/real/x", true),
+        ("~/gone/../x", "~/deep/x", false),
+    ] {
+        let body = mount(host, "/workspace/p", "rw");
+        assert_ok(&f.load(&body));
+        let r = f.load(&format!("{body}  deny: [\"{entry}\"]\n"));
+        if refused {
+            assert_rejects(&r, "filesystem.mounts[0].host", Code::Denylisted);
+        } else {
+            assert_ok(&r);
+        }
+    }
+}
+
 #[test]
 fn mounts_must_not_overlap() {
     let f = Fixture::new();
