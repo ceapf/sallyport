@@ -491,7 +491,7 @@ storage read first, state re-checked before and after each call), unless it says
 - `pids.peak` is not on every kernel; fall back to `pids.current`. (6c-2 review)
 - The removed system calls answered, unfiltered, with all arguments 0, on Linux 6.18.58: `bpf`
   EINVAL, `open_by_handle_at` EFAULT, `userfaultfd` 1 ok (`unprivileged_userfaultfd`), `mount`
-  EFAULT, `io_uring_setup` EFAULT, `keyctl` EINVAL. An older kernel may answer EPERM for
+  EFAULT, `io_uring_setup` EFAULT, `keyctl` EINVAL, `ptrace` ok (request 0, `PTRACE_TRACEME`). An older kernel may answer EPERM for
   `open_by_handle_at` and `bpf`. (RT-FS-24)
 - WSL: `/proc/sys/fs/binfmt_misc/WSLInterop` (flags `PF`, interpreter `/init`) marks interop;
   the host's `cmd.exe` is `/mnt/c/Windows/System32/cmd.exe`. (6c-2a, FS-11)

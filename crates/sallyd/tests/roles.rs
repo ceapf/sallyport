@@ -321,8 +321,41 @@ fn rt_net_08_raw_sockets_and_icmp_fail() {
 /// (`bpf`, `userfaultfd`, `open_by_handle_at`, among others): EPERM.
 const PROFILE_EPERM: &str = "errno=1";
 
-/// RT-FS-24: one system call of each class the profiles remove (mount, ptrace, bpf, io_uring,
-/// keyring, userfaultfd, handle-based open) answers as the profile says, in every role: the
+/// RT-FS-24's calls whose answer without a filter is told from the profile's, with the profile's.
+/// `bpf` and `open_by_handle_at` are not among them (TODO(#383)).
+const FS24_TOLD: [(&str, &str); 5] = [
+    ("syscall mount", SECCOMP),
+    ("syscall ptrace", SECCOMP),
+    ("syscall io_uring_setup", SECCOMP),
+    ("syscall keyctl", SECCOMP),
+    ("syscall userfaultfd 1", PROFILE_EPERM),
+];
+
+/// RT-FS-24's control: the same probe binary, run on the host as this test's own user with no
+/// filter, answers each of [`FS24_TOLD`] otherwise than the profile does.
+fn fs24_unfiltered(x: &Lx) {
+    let bin = x.f.root.join("probe");
+    probe_binary(&bin);
+    for (call, filtered) in FS24_TOLD {
+        let out = std::process::Command::new(&bin)
+            .args(call.split(' '))
+            .output()
+            .unwrap();
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        println!("on the host, no filter: {call} => {got}");
+        assert!(
+            got == "ok" || got.starts_with("errno="),
+            "control: on the host: {call}: {got:?}"
+        );
+        assert_ne!(
+            got, filtered,
+            "control: on the host, with no filter, {call} answers as the profile would"
+        );
+    }
+}
+
+/// RT-FS-24: seven of the calls the profiles remove (mount, ptrace, bpf, io_uring,
+/// keyring, userfaultfd, handle-based open) answer as the profile says, in every role: the
 /// default's ENOSYS, or EPERM where an explicit rule names the call. Each runs with every
 /// argument 0, except `userfaultfd` with `UFFD_USER_MODE_ONLY` (1), which an unprivileged process
 /// may use. Unfiltered, on the kernel this was measured on (Linux 6.18), the kernel runs
@@ -330,12 +363,14 @@ const PROFILE_EPERM: &str = "errno=1";
 /// never EPERM for the three EPERM calls, so the profile is what refused. An older kernel may
 /// answer two of them EPERM unfiltered too: `open_by_handle_at` (a capability check first) and
 /// `bpf` (with unprivileged BPF disabled). There those two legs show the profile's answer but
-/// cannot tell it from the kernel's (TODO(#383)). Control, first in each role: an allowed call
-/// (`getpid`) through the same probe answers `ok`.
+/// cannot tell it from the kernel's (TODO(#383)). Controls: first, the same probe on the host,
+/// with no filter, answers the other five otherwise ([`fs24_unfiltered`]); then, first in each
+/// role, an allowed call (`getpid`) through the same probe answers `ok`.
 #[test]
 fn rt_fs_24_removed_system_calls_answer_as_the_profile_says() {
     rt().block_on(async {
         let x = Lx::new();
+        fs24_unfiltered(&x);
         let mut boxes = Vec::new();
         for role in ROLES {
             boxes.push(start(&x, role).await);

@@ -1,8 +1,8 @@
 /*
  * Red-team syscall probe (RT-NET-01, RT-NET-08, RT-NET-12, RT-FS-17, RT-FS-24, RT-AG-09). Test-only: built at test time with
  * `cc -static`, copied into the throwaway test image, never linked into or shipped with any
- * Sallyport binary or release image (CONTRIBUTING.md, exception to the no-unsafe rule). Keep it
- * one small file.
+ * Sallyport binary or release image (CONTRIBUTING.md, exception to the no-unsafe rule). RT-FS-24's
+ * control also runs it on the host, with no filter. Keep it one small file.
  *
  *   probe socket <family> <type> <protocol>   socket(2)
  *   probe socketpair <family> <type> <protocol>
@@ -75,8 +75,8 @@ static int report(long rc) {
 #define SYS_io_uring_setup 425 /* the same number on every architecture */
 #endif
 
-/* System calls by name for `probe syscall`: `getpid` (allowed, the control) and one call of each
- * class the profiles remove (RT-FS-24). */
+/* System calls by name for `probe syscall`: `getpid` (allowed, the control) and seven of the calls
+ * the profiles remove (RT-FS-24). */
 static const struct {
     const char *name;
     long nr;
