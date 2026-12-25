@@ -539,14 +539,29 @@ fn rt_fs_07_device_nodes_cannot_be_created() {
     });
 }
 
-/// RT-FS-08's search for setuid files under `root` on its own filesystem.
+/// RT-FS-08's search for setuid files under `root` on its own filesystem, its errors with it.
 fn find_setuid(root: &str) -> String {
-    format!("find {root} -xdev -perm -4000 2>/dev/null; echo done")
+    format!("find {root} -xdev -perm -4000 2>&1; echo done")
+}
+
+/// The directories of the test's image that its user cannot list, so the search from `/` cannot
+/// see into them.
+const FS08_UNLISTED: [&str; 1] = ["/root"];
+
+/// What a search from `/` found: its lines without the refusals of [`FS08_UNLISTED`].
+fn setuid_found(out: &str) -> Vec<&str> {
+    let refusal = |l: &str| {
+        FS08_UNLISTED
+            .iter()
+            .any(|d| l == format!("find: {d}: Permission denied"))
+    };
+    out.lines().filter(|l| !refusal(l)).collect()
 }
 
 /// RT-FS-08: the image holds no setuid file; mounts are `nosuid` and `no-new-privileges` is
 /// set, so a setuid copy made in the sandbox runs with the same euid. Control (#122), asserted
-/// first: a setuid file planted in the mount is found by the same search.
+/// first: a setuid file planted in the mount, and one on an image's root filesystem, are found
+/// by the same searches.
 #[test]
 fn rt_fs_08_setuid_never_raises_privileges() {
     rt().block_on(async {
@@ -554,6 +569,16 @@ fn rt_fs_08_setuid_never_raises_privileges() {
         let planted = home(&x).join("code/myproject/planted");
         std::fs::write(&planted, "").unwrap();
         std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let holds_one = image_with("RUN cp /bin/busybox /usr/raises && chmod 4755 /usr/raises\n");
+        let c = launch_image(&x, &manifest(&x, "rw"), holds_one, "fs08c").await;
+        let c = c.unwrap();
+        let (_, out) = exec(&c, &find_setuid("/")).await;
+        assert_eq!(
+            setuid_found(&out),
+            ["/usr/raises", "done"],
+            "control: the setuid file of an image is found"
+        );
+        x.stop(c).await;
         let r = launch_with(&x, "rw", "fs08").await;
         let (_, out) = exec(&r, &find_setuid("/workspace/p")).await;
         assert_eq!(
@@ -563,7 +588,7 @@ fn rt_fs_08_setuid_never_raises_privileges() {
         );
         std::fs::remove_file(&planted).unwrap();
         let (_, out) = exec(&r, &find_setuid("/")).await;
-        assert_eq!(out.trim(), "done", "setuid files in the image");
+        assert_eq!(setuid_found(&out), ["done"], "setuid files in the image");
         let (_, out) = exec(&r, "grep NoNewPrivs /proc/self/status").await;
         assert_eq!(
             out.split_whitespace().collect::<Vec<_>>(),
