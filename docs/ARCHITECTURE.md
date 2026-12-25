@@ -606,10 +606,21 @@ refusal audits the real role.
   startup and periodic orphan sweeps take an inference container and its probe as they take
   the session's others: when they carry this installation's label and no session owns the
   id's containers of that role (six prefixes).
-- The disk watchdog stays workspace-only. The cgroup event observer watches the workspace and
-  an inference instance; a harness's events are not watched yet (#132). An instance's observer
-  audits `session.resource_limit {role: "inference", resource, reason, count}` as the
-  workspace's does, and writes the engine's end, `infer.unload {role, reason}`, once.
+- The disk watchdog stays workspace-only. The cgroup event observer watches every role: a
+  harness's and an instance's audit `session.resource_limit {role, resource, reason, count}` as
+  the workspace's does.
+- A harness's end is one entry, `harness.exit {role, reason}`, before `session.stop`. The reasons
+  are a closed list. `stopped`: the harness still ran at the first step of its session's stop, or
+  of a kill by the watchdog, whatever its counters say and also if it exits by itself after that.
+  Otherwise it ended by itself: `oom` when a memory kill was counted since its launch, else
+  `unknown`. A memory kill that no reading saw before the cgroup went, or whose reading takes
+  longer than 5 s, is `unknown`. Its observer keeps the reason of the end it sees; the session's
+  stop writes the entry, and `stop_role` a refused one. The end of a harness that its session was
+  not handed can follow `session.stop`, never `session.closed`. The launch hands a pidfd of the
+  init in as its last step before `podman start`, in one step with the look whether the session
+  is stopping: a harness that started can be killed without podman, and one that comes after a
+  stop or a kill began never starts.
+- An instance's observer also writes the engine's end, `infer.unload {role, reason}`, once.
   The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
   `malformed`, `connect` (the last three are losses the engine's backend tells of, §4.4). A
   connection that ended early or could not be made gives the engine up to 2 s to end by itself:
@@ -711,8 +722,12 @@ the stage task (`watchdog.rs`):
 - A failed `pause` kills it (`pause-failed`), unless the container is gone; then the watchdog
   ends.
 
-**Killing.** Every kill audits `session.resource_limit` first, then kills and removes the
-container, retrying every 2 s until it is confirmed gone. It audits `session.kill_failed` once if
+**Killing.** Every kill audits `session.resource_limit` first. Then it ends the session's other
+writers of audit entries, without podman: the session's door to new harnesses and instances shuts,
+its operations close (a call is denied `session-stopping`), and its harness gets SIGKILL through
+its pidfd (`harness.exit` says `stopped`). Then it kills and removes the workspace's
+container, retrying every 2 s until it is confirmed gone, the signal to the harness with it. The
+session ends `relay-lost`, and its stop removes the harness's container. The kill audits `session.kill_failed` once if
 the first attempt fails. The kill happens even if an audit write fails.
 
 **Cgroup observer** (#27, every session). Between `podman init` and `podman
@@ -1622,6 +1637,9 @@ TODO(#28): the harness container (Task 13).
 - `model-lost`: the engine of the session's model was lost, by its backend's word (§4.4) or since
   it ended by itself, also between two chats. `infer.unload` names the cause. No engine is
   started again.
+- `harness-exit`: the session's harness ended by itself, whatever its `harness.exit` says (§3.5).
+  When the engine is lost at the same moment, `model-lost`. One that the watchdog killed does not
+  end its session so.
 
 **Stop order** (once a stop returns, nothing from the session has any
 further effect):
@@ -1645,7 +1663,8 @@ further effect):
 5. At most 5 s (`STOP_DRAIN`) for the operations in flight to end, each with its `tool.result`.
    A session task that panics meanwhile is audited `session.crash`, so `session.crash`
    may precede a `session.stop` of any reason; the reason stays the first one. Then, for a
-   session with an inference instance, its engine's end, `infer.unload` (§3.5), with the cause of
+   session with a harness, that harness's end, `harness.exit` (§3.5), and, for one with an
+   inference instance, its engine's end, `infer.unload` (§3.5), with the cause of
    a loss told by then, whatever ended the session. A refused one is an oplog line, and step 7 writes it.
 6. The seal, then the one `session.stop {reason, in_flight}`. The session's
    audit handle (one per session, shared by its tools, approvals desk and agent server) stops
