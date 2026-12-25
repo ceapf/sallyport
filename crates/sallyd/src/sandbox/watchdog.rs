@@ -295,6 +295,7 @@ struct Shared {
     wake: tokio::sync::Notify,
     stage: Option<(StageWatch, Mutex<Account>)>,
     observed: Observed,
+    crash: CrashReporter,
 }
 
 impl Shared {
@@ -366,8 +367,8 @@ impl std::fmt::Debug for Watchdog {
 
 impl Watchdog {
     /// Starts the watchdog of a started session: the observer and the floor always, the
-    /// `stage_size` walk when the plan has stage areas. A panic in any task is reported to
-    /// `crash` as `watchdog`.
+    /// `stage_size` walk when the plan has stage areas. A panic in any task, or in the unpause a
+    /// cut walk leaves behind, is reported to `crash` as `watchdog`.
     pub(super) fn spawn(
         launcher: &Arc<Launcher>,
         target: Target,
@@ -391,6 +392,7 @@ impl Watchdog {
                 (watch, Mutex::new(account))
             }),
             observed,
+            crash: crash.clone(),
         });
         let mut tasks = vec![
             crash.spawn("watchdog", events_task(Arc::clone(&shared))),
@@ -506,6 +508,7 @@ async fn floor_task(s: Arc<Shared>, watched: Arc<Vec<Watched>>) {
 struct Paused {
     launcher: Arc<Launcher>,
     container: String,
+    crash: CrashReporter,
     armed: bool,
 }
 
@@ -516,7 +519,8 @@ enum PauseError {
 }
 
 impl Paused {
-    async fn pause(launcher: &Arc<Launcher>, container: &str) -> Result<Self, PauseError> {
+    async fn pause(s: &Shared) -> Result<Self, PauseError> {
+        let (launcher, container) = (&s.launcher, s.target.container.as_str());
         match launcher
             .run("pause", ["pause".into(), container.into()])
             .await
@@ -524,6 +528,7 @@ impl Paused {
             Ok(_) => Ok(Self {
                 launcher: Arc::clone(launcher),
                 container: container.to_owned(),
+                crash: s.crash.clone(),
                 armed: true,
             }),
             Err(e) => match launcher.container_exists(container).await {
@@ -552,17 +557,14 @@ impl Paused {
 
 impl Drop for Paused {
     /// Any other way out (a panic, a cancelled task): unpause in the background, and remove the
-    /// container if that fails.
+    /// container if that fails. A panic in that is reported as the watchdog's.
     fn drop(&mut self) {
-        if !self.armed {
+        // With no runtime left there is nothing to spawn on.
+        if !self.armed || tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         let (launcher, container) = (Arc::clone(&self.launcher), self.container.clone());
-        // TODO(#480): a panic in it is not reported as a session crash.
-        rt.spawn(async move {
+        self.crash.spawn("watchdog", async move {
             let args = ["unpause".into(), container.as_str().into()];
             if launcher.run("unpause", args).await.is_err() {
                 let _ = launcher.remove_container(&container).await;
@@ -590,7 +592,7 @@ async fn stage_task(s: Arc<Shared>) {
         };
         // Released before any kill, so `stop` (which takes the gate) never waits on a kill loop.
         let gate = s.target.exec_gate.lock().await;
-        let paused = match Paused::pause(&s.launcher, &s.target.container).await {
+        let paused = match Paused::pause(&s).await {
             Ok(p) => p,
             Err(PauseError::Gone) => {
                 s.ended.store(true, Ordering::Relaxed);

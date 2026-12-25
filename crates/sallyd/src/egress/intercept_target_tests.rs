@@ -171,7 +171,8 @@ async fn a_stop_waits_for_the_entry_of_a_response_it_cut() {
     });
     let sock = std::env::temp_dir().join(format!("sp-open-{}.sock", std::process::id()));
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-    let handle = serve(listener, Arc::clone(&r.proxy));
+    let crash = crate::daemon::crash::CrashReporter::channel().0;
+    let handle = serve(listener, Arc::clone(&r.proxy), &crash);
     let c = tokio::net::UnixStream::connect(&sock).await.unwrap();
     let (head, tls) = bounded("the tunnel", r.tunnel(c, &format!("{HOST}:443"))).await;
     let mut tls = tls.unwrap_or_else(|| panic!("not opened: {head}"));

@@ -2,15 +2,19 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::VecDeque;
+use std::io;
+use std::pin::Pin;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::daemon::crash::CrashReceiver;
 use crate::llm::body;
 use crate::llm::engine_testkit::{
     DONE, STREAMED, event, piece, request, says, sized, stops, whole,
@@ -26,12 +30,49 @@ struct Door {
     /// How many dials there had been each time it was told that the engine is ready.
     readied: Mutex<Vec<usize>>,
     conns: mpsc::UnboundedSender<DuplexStream>,
+    /// Whether a read of any connection panics.
+    breaks: Arc<AtomicBool>,
+}
+
+/// The broker's end of a connection.
+struct Line {
+    line: DuplexStream,
+    breaks: Arc<AtomicBool>,
+}
+
+impl AsyncRead for Line {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        assert!(!self.breaks.load(Ordering::SeqCst), "reader bug");
+        Pin::new(&mut self.line).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Line {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.line).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.line).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.line).poll_shutdown(cx)
+    }
 }
 
 impl Dial for Door {
-    type Stream = DuplexStream;
+    type Stream = Line;
 
-    async fn dial(&self) -> Result<DuplexStream, DialError> {
+    async fn dial(&self) -> Result<Line, DialError> {
         self.dials.fetch_add(1, Ordering::SeqCst);
         let next = self.refusals.lock().unwrap().pop_front().or(self.always);
         if let Some(refusal) = next {
@@ -39,7 +80,10 @@ impl Dial for Door {
         }
         let (engine, broker) = duplex(1024 * 1024);
         self.conns.send(engine).unwrap();
-        Ok(broker)
+        Ok(Line {
+            line: broker,
+            breaks: Arc::clone(&self.breaks),
+        })
     }
 
     fn ready(&self) {
@@ -53,24 +97,31 @@ struct Rig {
     lost: mpsc::Receiver<Loss>,
     conns: UnboundedReceiver<DuplexStream>,
     dials: Arc<AtomicUsize>,
+    breaks: Arc<AtomicBool>,
+    crashes: CrashReceiver,
 }
 
 fn rig_with(limits: Limits, refusals: &[DialError], always: Option<DialError>) -> Rig {
     let (tx, conns) = mpsc::unbounded_channel();
     let dials = Arc::new(AtomicUsize::new(0));
+    let breaks = Arc::new(AtomicBool::new(false));
+    let (crash, crashes) = CrashReporter::channel();
     let door = Door {
         refusals: Mutex::new(refusals.iter().copied().collect()),
         always,
         dials: Arc::clone(&dials),
         readied: Mutex::default(),
         conns: tx,
+        breaks: Arc::clone(&breaks),
     };
-    let (engine, lost) = Engine::begin(door, "m".to_owned(), limits);
+    let (engine, lost) = Engine::begin(door, "m".to_owned(), limits, crash);
     Rig {
         engine: Arc::new(engine),
         lost,
         conns,
         dials,
+        breaks,
+        crashes,
     }
 }
 
@@ -228,6 +279,46 @@ async fn a_stream_is_passed_on_and_ends_when_the_engine_says_so() {
     // Closed at the engine's mark, whatever the engine still sends.
     assert!(is_closed(&mut conn).await);
     r.serves().await;
+}
+
+/// A panic while a stream is passed on is one crash, reported before the stream's reader sees it
+/// end; the stream ends without its last item, its connection is closed, the engine is not lost
+/// and its place is free again. Control: the same chat without the panic ends whole, and nothing
+/// is reported. The reader looks for the report in the very poll its wait ends in, and is parked
+/// before the panic, so a report made after the end would be missed.
+#[tokio::test(start_paused = true)]
+async fn a_panic_while_a_stream_is_passed_on_is_a_crash() {
+    for breaks in [false, true] {
+        let mut r = rig();
+        let begun = [STREAMED, &says("a")].concat();
+        let (answer, mut conn) = r.exchange(true, &begun).await;
+        let mut rx = events_of(answer);
+        assert_eq!(said(&mut rx).await, "a");
+        let mut crashes = r.crashes;
+        let reader = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Some(StreamItem::Event(_)) => {}
+                    last => return (last, crashes.try_recv().ok(), crashes),
+                }
+            }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        r.breaks.store(breaks, Ordering::SeqCst);
+        let rest = [stops(), DONE.to_owned()].concat();
+        conn.write_all(rest.as_bytes()).await.unwrap();
+        let (last, told, crashes) = reader.await.unwrap();
+        assert_eq!(last, (!breaks).then_some(StreamItem::End));
+        let wanted = breaks.then(|| ("engine.reply", "reader bug".to_owned()));
+        assert_eq!(told.map(|c| (c.task, c.payload)), wanted);
+        assert!(is_closed(&mut conn).await);
+        r.breaks.store(false, Ordering::SeqCst);
+        r.crashes = crashes;
+        r.serves().await;
+        assert!(r.crashes.try_recv().is_err(), "a second report");
+    }
 }
 
 #[tokio::test(start_paused = true)]

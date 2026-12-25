@@ -14,7 +14,7 @@ use rustix::fs::{Mode, OFlags};
 use sally_core::manifest::{AuditLevel, BuiltinTool, ValidatedManifest};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::addr::HostNets;
@@ -25,6 +25,7 @@ use super::local::{ClientTls, Connector, LOCAL_QUEUE, Local, ORIGIN, Opened, Rea
 use super::policy::Policy;
 use super::roots::{BundleFiles, Roots, RootsError};
 use super::server::{Dialer, HostAddrs, Interception, Limits, Parts, Proxy, Resolver, until_true};
+use crate::daemon::crash::{CrashReporter, Owned};
 use crate::rpc::rate::Rate;
 use crate::sandbox::AuditSink;
 use crate::sandbox::audit_place::Place;
@@ -236,7 +237,7 @@ pub struct EgressHandle {
     /// its own drop, which comes before `stop`'s.
     cut: watch::Sender<bool>,
     stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Owned,
     connector: Option<Local>,
     /// The proxy's place, where its entries wait for the audit log.
     place: Place,
@@ -258,7 +259,8 @@ impl EgressHandle {
     /// that has ended and every entry asked for by then is written or refused. Returns how many
     /// still wait after that, or are being written: they stay asked for, and are written later
     /// if the log takes them before the daemon exits (#156). What an aborted connection had not
-    /// asked for yet, its `egress.close` for one, is lost and not counted.
+    /// asked for yet, its `egress.close` for one, is lost and not counted. A panic of the loop, if
+    /// it ends in that time, is reported by then. Dropped while it waits, it aborts at once.
     #[must_use]
     pub async fn shutdown(mut self) -> usize {
         self.stop.send_replace(true);
@@ -269,8 +271,9 @@ impl EgressHandle {
         let settled = async {
             if !ended {
                 // Each connection has ended then, so none asks for an entry behind the last one.
-                // (Not so after a panic of the accept task, #480: it is not waited for here.)
-                let _ = task.await;
+                // (Not so after a panic of the accept task: its connections are aborted with it,
+                // and nobody waits for them.)
+                task.await;
             }
             last = 1;
             self.place.run(|| ()).await
@@ -289,14 +292,18 @@ impl EgressHandle {
 /// unread and without an entry of its own; one `egress.shed` per [`SHED_INTERVAL`] says how many
 /// were, and a stop writes the count of an unfinished interval (an abort before that entry is
 /// asked for, past [`STOP_GRACE`] or on drop, loses it, as it does an `egress.close`). No
-/// broker-originated connections.
-pub fn serve<R, D, H>(listener: UnixListener, proxy: Arc<Proxy<R, D, H>>) -> EgressHandle
+/// broker-originated connections. A panic of the loop itself is reported to `crash`.
+pub fn serve<R, D, H>(
+    listener: UnixListener,
+    proxy: Arc<Proxy<R, D, H>>,
+    crash: &CrashReporter,
+) -> EgressHandle
 where
     R: Resolver,
     D: Dialer,
     H: HostAddrs,
 {
-    serve_with(listener, proxy, None)
+    serve_with(listener, proxy, None, crash)
 }
 
 /// [`serve`], and with `reach` the broker-originated connections of a [`Local`] connector
@@ -308,6 +315,7 @@ pub fn serve_with<R, D, H>(
     listener: UnixListener,
     proxy: Arc<Proxy<R, D, H>>,
     reach: Option<Reach>,
+    crash: &CrashReporter,
 ) -> EgressHandle
 where
     R: Resolver,
@@ -319,12 +327,13 @@ where
     let (tx, rx) = mpsc::channel::<Opened>(LOCAL_QUEUE);
     let connector = reach.map(|r| Local::new(tx, r));
     let place = proxy.place.clone();
-    // TODO(#480): a panic of the accept loop is not reported as a session crash.
-    let task = tokio::spawn(accept_task(listener, proxy, rx, stopping, cutting));
     EgressHandle {
         stop,
         cut,
-        task,
+        task: crash.owned(
+            NET_SOCK,
+            accept_task(listener, proxy, rx, stopping, cutting),
+        ),
         connector,
         place,
     }
@@ -551,6 +560,8 @@ pub struct SessionEgress {
     pub level: AuditLevel,
     /// The audit log.
     pub audit: Arc<dyn AuditSink>,
+    /// Where a panic of the listener's accept loop is reported.
+    pub crash: CrashReporter,
     /// Whether the session gets a session CA ([`ca::wanted`]).
     pub ca: bool,
     /// `runtime.timeout`: the CA is valid this long plus [`ca::GRACE`].
@@ -571,7 +582,12 @@ pub struct SessionEgress {
 impl SessionEgress {
     /// The settings of a validated manifest.
     #[must_use]
-    pub fn from_manifest(v: &ValidatedManifest, session: &str, audit: Arc<dyn AuditSink>) -> Self {
+    pub fn from_manifest(
+        v: &ValidatedManifest,
+        session: &str,
+        audit: Arc<dyn AuditSink>,
+        crash: CrashReporter,
+    ) -> Self {
         let m = v.manifest();
         Self {
             policy: Policy::from_manifest(v),
@@ -583,6 +599,7 @@ impl SessionEgress {
             session: session.to_owned(),
             level: m.audit.level,
             audit,
+            crash,
             ca: ca::wanted(m),
             timeout: Duration::from_secs(m.runtime.timeout.as_secs()),
             grants: Spec::from_manifest(v),
@@ -715,7 +732,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> EgressStarter for Egress<R, D, H> {
             limits: Limits::of_session(s.max_connections, s.body_caps),
             interception: s.interception,
         });
-        Ok(serve_with(listener, Arc::new(proxy), reach))
+        Ok(serve_with(listener, Arc::new(proxy), reach, &s.crash))
     }
 }
 
