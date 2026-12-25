@@ -1,0 +1,5 @@
+d 555 0:0 /
+d 755 0:0 /usr
+d 755 0:0 /usr/local
+d 755 0:0 /usr/local/bin
+f 755 0:0 /usr/local/bin/llama-server

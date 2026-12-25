@@ -90,12 +90,16 @@ fresh() {
   local line
   line="$(assemble "$pins" "$src" img "$tmp/shim" "$inputs" "$out")"
   ctx="${line% *}"
-  context_at_use "$pins" "$src" img "$tmp/shim" "$inputs" "$ctx"
+  held="$(context_at_use "$pins" "$src" img "$tmp/shim" "$inputs" "$ctx")"
 }
 
 fresh
 check "the context holds the named files" \
   '[ "$(cd "$ctx" && ls | tr "\n" " ")" = "Containerfile sally-shim w " ]'
+check "the context check names each file with the hash it compared" \
+  '[ "$held" = "Containerfile $(_sha "$ctx/Containerfile")
+sally-shim $(_sha "$ctx/sally-shim")
+w $(_sha "$ctx/w")" ]'
 check "the entry is 0755" '[ "$(stat -c %a "$ctx/sally-shim")" = 755 ]'
 # The harness image's context also holds its command, 0755, and not the file pinned for img.
 mkdir -p "$src/harness"
@@ -104,7 +108,7 @@ printf '#!/bin/sh\nexec sleep 1\n' >"$src/harness/harness"
 hline="$(assemble "$pins" "$src" harness "$tmp/shim" "$inputs" "$out")"
 hctx="${hline% *}"
 check "the harness context holds its command and no other image's file" \
-  'context_at_use "$pins" "$src" harness "$tmp/shim" "$inputs" "$hctx" &&
+  'context_at_use "$pins" "$src" harness "$tmp/shim" "$inputs" "$hctx" >/dev/null &&
    [ "$(cd "$hctx" && ls | tr "\n" " ")" = "Containerfile harness sally-shim " ]'
 check "the harness command is 0755" '[ "$(stat -c %a "$hctx/harness")" = 755 ]'
 # The same inputs give the same directory, reused as it is.
@@ -315,6 +319,7 @@ d="$tmp/state"
 mkdir -m 700 "$d"
 lock="$tmp/images.lock"
 good="workspace=localhost/sallyport-workspace@sha256:$(printf 'b%.0s' {1..64})
+inference=localhost/sallyport-inference@sha256:$(printf 'b%.0s' {1..64})
 engine_commit=$(printf 'c%.0s' {1..40})"
 printf '%s\n' "$good" >"$lock"
 install_lock "$lock" "$d" >/dev/null

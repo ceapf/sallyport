@@ -17,7 +17,8 @@ use std::process::Command;
 use sallyd::sandbox::ImageRef;
 
 use super::container::{
-    BASE, PROBE, SHIM, executable, image_run, podman, probe_binary, run_id, shim_binary,
+    BASE, PROBE, RemoveOnDrop, SHIM, executable, image_run, podman, probe_binary, run_id,
+    shim_binary,
 };
 use super::locks::lock;
 
@@ -67,33 +68,59 @@ pub fn client_image(key: &str) -> ImageRef {
         from("/bin/busybox", CLIENTS[2]),
         from("/lib/ld-musl-x86_64.so.1", CLIENTS[3]),
     );
-    let contract = std::fs::read_to_string(repo().join("images/contract")).unwrap();
-    let mut h = std::hash::DefaultHasher::new();
     let probe = std::fs::read(repo().join("tests/redteam/probe/probe.c")).unwrap();
-    (&text, &contract, probe, shim_binary()).hash(&mut h);
-    let name = "localhost/sallyport-test";
-    let tag = format!("{name}:{}-{:016x}", image_run(), h.finish());
-    let _held = lock("test-image", true);
-    if !podman(&["image", "exists", &tag]).status.success() {
-        build(&tag, &text, contract.trim_end());
-    }
-    let digest = inspect(&tag, "{{.Digest}}");
-    let image = ImageRef::parse(&format!("{name}@{digest}")).unwrap();
+    // Checked while the lock is held: one look at the image's layers at a time.
+    let (image, _held) = derived_image_held(&text, &(probe, shim_binary()), |context| {
+        executable(&context.join("sally-shim"), shim_binary());
+        probe_binary(&context.join("probe"));
+    });
     if let Err(e) = only_clients_added(&built, &image, &CLIENTS) {
         panic!("the client image of {key}: {e}");
     }
     image
 }
 
+/// An image of this run built from `containerfile` and what `fill` puts into its context
+/// (`inputs`: what decides those files, so a changed one is built again), by the image build's own
+/// `build_context`; built once per run. It is a test image: never in a lock, untagged with the
+/// run's others.
+pub fn derived_image(
+    containerfile: &str,
+    inputs: &impl Hash,
+    fill: impl FnOnce(&Path),
+) -> ImageRef {
+    derived_image_held(containerfile, inputs, fill).0
+}
+
+/// [`derived_image`] and the test image's lock, still held: the caller must not take it again
+/// before it lets this one go.
+fn derived_image_held(
+    containerfile: &str,
+    inputs: &impl Hash,
+    fill: impl FnOnce(&Path),
+) -> (ImageRef, std::fs::File) {
+    let contract = std::fs::read_to_string(repo().join("images/contract")).unwrap();
+    let mut h = std::hash::DefaultHasher::new();
+    (containerfile, &contract, inputs).hash(&mut h);
+    let name = "localhost/sallyport-test";
+    let tag = format!("{name}:{}-{:016x}", image_run(), h.finish());
+    let held = lock("test-image", true);
+    if !podman(&["image", "exists", &tag]).status.success() {
+        build(&tag, containerfile, contract.trim_end(), fill);
+    }
+    let digest = inspect(&tag, "{{.Digest}}");
+    (ImageRef::parse(&format!("{name}@{digest}")).unwrap(), held)
+}
+
 /// One `build_context` of `images/build.sh`, as `make images` calls it.
-fn build(tag: &str, containerfile: &str, contract: &str) {
+fn build(tag: &str, containerfile: &str, contract: &str, fill: impl FnOnce(&Path)) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("client-image-{}", std::process::id()));
+        .join(format!("derived-image-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _removed = RemoveOnDrop(dir.clone());
     std::fs::write(dir.join("Containerfile"), containerfile).unwrap();
-    executable(&dir.join("sally-shim"), shim_binary());
-    probe_binary(&dir.join("probe"));
+    fill(&dir);
     let out = Command::new("bash")
         .args(["-c", "source \"$1\" && shift && build_context \"$@\"", "sh"])
         .arg(repo().join("images/build.sh"))
@@ -103,10 +130,9 @@ fn build(tag: &str, containerfile: &str, contract: &str) {
         .args([tag, contract])
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         out.status.success(),
-        "the client image: {}",
+        "the derived image: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }

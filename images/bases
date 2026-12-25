@@ -4,3 +4,5 @@
 workspace python
 harness python
 engine compiler
+# From nothing: the inference image holds the engine alone. No other image may say this.
+inference scratch

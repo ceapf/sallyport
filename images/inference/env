@@ -1,0 +1,3 @@
+# The inference image's whole environment, in order, as images/build.sh compares it (read_env). The
+# engine takes settings from its environment (LLAMA_ARG_*), so nothing but PATH may be here.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

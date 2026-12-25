@@ -17,8 +17,11 @@ on:
       - "tests/redteam/probe/probe.c"
       - "crates/sally-core/src/model/mod.rs"
       - "crates/sally-shim/**"
+      - "crates/sallyd/examples/build_podman.rs"
       - "crates/sallyd/tests/common/**"
       - "crates/sallyd/tests/egress.rs"
+      - "crates/sallyd/tests/engine_image.rs"
+      - "crates/sallyd/tests/engine_image/**"
       - "crates/sallyd/tests/escape.rs"
       - "crates/sallyd/tests/intercept.rs"
       - "crates/sallyd/tests/rpc.rs"
@@ -37,8 +40,11 @@ on:
       - "tests/redteam/probe/probe.c"
       - "crates/sally-core/src/model/mod.rs"
       - "crates/sally-shim/**"
+      - "crates/sallyd/examples/build_podman.rs"
       - "crates/sallyd/tests/common/**"
       - "crates/sallyd/tests/egress.rs"
+      - "crates/sallyd/tests/engine_image.rs"
+      - "crates/sallyd/tests/engine_image/**"
       - "crates/sallyd/tests/escape.rs"
       - "crates/sallyd/tests/intercept.rs"
       - "crates/sallyd/tests/rpc.rs"
@@ -95,6 +101,12 @@ jobs:
           bash scripts/test-run.sh cargo nextest run --locked -p sallyd --run-ignored all
           --no-tests=fail -E 'binary(image_build) - test(=image_helper_inner)
           | binary(build_helper)'
+      # The engine just built: asked for remote models in a container with no network, and started
+      # by the launcher from its image.
+      - name: the engine's own tests
+        run: >-
+          bash scripts/test-run.sh cargo nextest run --locked -p sallyd --run-ignored all
+          --no-tests=fail -E 'binary(engine_image)'
       # The red-team rows that name the relay, on the images just built. The selection is the
       # committed list, and the step fails unless exactly the listed tests ran and passed.
       - name: the relay's red-team rows on the built images

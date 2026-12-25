@@ -39,8 +39,10 @@ read_pins() {
       echo "pins: $file:$n: bad name '$name'" >&2
       return 1
     fi
-    # The build context's own files (Containerfile cannot match the name form).
-    if [[ "$name" == harness || "$name" == sally-shim ]]; then
+    # The build context's own files (Containerfile cannot match the name form), and the word
+    # images/bases has for no base at all.
+    if [[ "$name" == harness || "$name" == sally-shim || "$name" == llama-server ||
+      "$name" == scratch ]]; then
       echo "pins: $file:$n: '$name' is reserved" >&2
       return 1
     fi
@@ -77,7 +79,8 @@ read_pins() {
 # image_base <bases file> <image>: prints the pinned reference that image starts from. The file
 # holds one `<image> <base name>` line for each image; any other line that is no comment and not
 # blank, an image named twice, an image with no line and a base the pins do not name each fail
-# (one line on stderr). Needs read_pins to have run.
+# (one line on stderr). `scratch` is no pinned base: it says that the image starts from nothing,
+# which the inference image alone may. Needs read_pins to have run.
 image_base() {
   local file="$1" image="$2" n=0 i line base=""
   local -a f
@@ -107,6 +110,14 @@ image_base() {
   if [[ -z "$base" ]]; then
     echo "bases: $file: no base is set for the image '$image'" >&2
     return 1
+  fi
+  if [[ "$base" == scratch ]]; then
+    if [[ "$image" != inference ]]; then
+      echo "bases: $file: only the inference image starts from nothing, not $image" >&2
+      return 1
+    fi
+    printf 'scratch'
+    return 0
   fi
   for i in "${!PIN_BASE_NAMES[@]}"; do
     if [[ "${PIN_BASE_NAMES[$i]}" == "$base" ]]; then

@@ -404,6 +404,24 @@ storage read first, state re-checked before and after each call), unless it says
   `HOME`, on one CPU, and from gcc 13.3 on the host. `src/llama-arch.cpp` compiles as an include
   of the table program, which needs `libllama.a` for its `format`. A `git archive` tarball names
   its commit in a pax header, which `git get-tar-commit-id` reads from the first 1024 bytes.
+- The built engine's download options (Dec 2026, same commit, built without TLS), in a container
+  with loopback alone, against a web server there that counts connections
+  (`crates/sallyd/tests/engine_image.rs`): `-m <file> --model-url`, `--hf-repo` with `HF_ENDPOINT`
+  set and `-m <file> --mmproj-url` each connect without `--offline` and do not with it.
+  An `https` address ends the engine with "HTTPS is not supported", before any connection. Two
+  results were taken by hand and are in no test: `--model-url` without `-m` downloads nothing (the
+  server starts as a router), and `--hf-repo-draft` asked for nothing either way, since the main
+  model did not load first. The flag is measured for the options named here and claimed for no
+  other. The launch's command names no model to download, and the socket filter (Unix sockets
+  only) and `--network=none` apply whatever the flag does.
+- The inference image (`FROM scratch`, one `COPY`) holds five paths: `/` (0555), `/usr`,
+  `/usr/local`, `/usr/local/bin` and the engine (0755), all `0:0`, also when built under a umask
+  of 077.
+- An entry the init may not execute (the engine at 0644; Dec 2026, podman 4.9.3): `create`, `init`
+  and `start` exit 0, catatonit writes "failed to exec pid1: Permission denied" and the container
+  ends with status 1, not 126. The engine ends with 1 too on a file that is no model, so a status
+  alone does not say whether it ran. `podman start --attach` on the initialized container shows
+  both, also with `--log-driver=none`.
 - A fresh `XDG_DATA_HOME` (a store podman has never used): `images`, `pull`, `build` and
   `image inspect` through the helper each leave `hooks/`, `config/` and `home/` of the state
   empty. A scratch store under `target/` is removed with `podman unshare` (its files belong to

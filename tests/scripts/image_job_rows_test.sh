@@ -221,8 +221,9 @@ for text in 'scripts/image-job-rows.sh filter tests/redteam/image-job-rows' \
     fail=1
   fi
 done
-# The job runs, on a pull request and on main, when a file that holds a listed test changes, or the
-# file that declares that one as its module (a test in a subfolder uses its parent's helpers).
+# The job runs, on a pull request and on main, when a file changes that holds a listed test or one
+# on the built engine, or the file that declares that one as its module (a test in a subfolder uses
+# its parent's helpers).
 tests="$root/crates/sallyd/tests"
 needed=()
 while read -r file; do
@@ -237,7 +238,7 @@ while read -r file; do
   while read -r parent; do
     [ -z "$parent" ] || needed+=("$parent")
   done <<<"$parents"
-done < <(grep -rl '^ *#\[ignore = "image job only' "$tests" | sort)
+done < <(grep -rlE '^ *#\[ignore = "(image job only|needs the built engine)' "$tests" | sort)
 while read -r file; do
   n="$(grep -cFx -- "      - \"${file#"$root/"}\"" "$wf")" || true
   if [ "$n" -ne 2 ]; then

@@ -16,7 +16,9 @@
 # - no parser directive (escape, syntax, check);
 # - only these instructions, in any case: one FROM, first, naming exactly the pinned reference of
 #   the base that images/bases sets for this image, no other image's; RUN with no flag and no
-#   heredoc; COPY with no flag and no heredoc; ENV, LABEL, USER, WORKDIR, ENTRYPOINT, CMD.
+#   heredoc; COPY with no flag and no heredoc; ENV, LABEL, USER, WORKDIR, ENTRYPOINT, CMD. The
+#   image named `inference`, and no other, starts from nothing (`FROM scratch`): it holds the
+#   engine alone, and then no RUN is allowed.
 # Exit 0 when the file passes; else exit 1 and one line on stderr naming the line.
 export LC_ALL=C
 set -euo pipefail
@@ -73,6 +75,7 @@ check() {
         fail "$at" "FROM must name a pinned base reference exactly, the one of this image: $base"
       ;;
     RUN)
+      [[ "$base" != scratch ]] || fail "$at" "a RUN in an image that starts from nothing"
       [[ -n "$rest" ]] || fail "$at" "an empty RUN"
       first="${rest%%[[:space:]]*}"
       [[ "$first" != --* ]] || fail "$at" "a flag on RUN ($first)"

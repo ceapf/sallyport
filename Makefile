@@ -58,8 +58,8 @@ test: test-scripts shim-check
 # Shell-script tests (doctor's --redact filter, the commit trailer check, the mutation and
 # coverage gates, the mutation lists' path check, the nightly's shard matrix, the test-run sweep,
 # the CI disk check, the loaded repeat's verdicts, the image build's Containerfile check and pins
-# reader, its fetcher, its context checks and lock install, its engine build, and the image job's
-# rows).
+# reader, its fetcher, its context checks and lock install, its engine build, its checks of the
+# inference image, and the image job's rows).
 test-scripts:
 	bash tests/scripts/redact_test.sh
 	bash tests/scripts/check_trailers_test.sh
@@ -76,6 +76,7 @@ test-scripts:
 	bash tests/scripts/image_fetch_test.sh
 	bash tests/scripts/image_build_test.sh
 	bash tests/scripts/image_engine_test.sh
+	bash tests/scripts/image_inference_test.sh
 	bash tests/scripts/image_job_rows_test.sh
 
 # CI runner (AMENDMENTS-01 §15). nextest skips doctests, so they run separately.
@@ -263,9 +264,9 @@ fuzz:
 shim:
 	$(CARGO) build --release -p sally-shim --target $(MUSL)
 
-# The workspace and harness images (images/build.sh: fetch with the network, then build without
-# it, through the build helper), and before them the engine, compiled from its pinned source and
-# compared with images/engine's snapshots: target/images/engine/, used by no image yet. Writes
+# The workspace, harness and inference images (images/build.sh: fetch with the network, then build
+# without it, through the build helper), and before them the engine the last one holds, compiled
+# from its pinned source and compared with images/engine's snapshots. Writes
 # target/images/images.lock and images.fetched; installs nothing, so a running sallyd keeps what
 # it uses. A fetch or build first moves an earlier images.lock and both records (images.fetched,
 # engine/record) to their .previous names, so one that fails leaves no lock; a run that stops

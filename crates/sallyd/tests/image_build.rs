@@ -646,6 +646,31 @@ fn a_harness_command_that_is_not_an_executable_file_fails_the_check() {
     }
 }
 
+/// The relay, and the harness's command, are compared with the build context's own in the finished
+/// image: one that is still an executable regular file at its path, but holds a byte more, is
+/// refused and no lock is written. An image found under its tag is judged the same way: every
+/// check reads the finished image. Control: the harness image as it is builds
+/// ([`a_harness_command_that_is_not_an_executable_file_fails_the_check`]).
+#[test]
+fn a_launched_file_that_is_not_the_one_built_in_fails_the_check() {
+    for (tag, img, path) in [
+        ("bytes-relay", "img", "/opt/sallyport/sally-shim"),
+        ("bytes-cmd", "harness", "/opt/sallyport/harness"),
+    ] {
+        let b = Build::image(tag, img, BASE, "", &format!("RUN echo >> {path}\n"));
+        let out = b.build();
+        let t = text(&out);
+        assert!(!out.status.success(), "{tag}: {t}");
+        assert!(
+            t.contains(&format!(
+                "{path} in the image is not the file built into it"
+            )),
+            "{tag}: {t}"
+        );
+        assert_eq!(b.lock(), None, "{tag}");
+    }
+}
+
 /// A mount of `image` in the pause namespace, held until drop.
 struct Mounted(String);
 

@@ -21,8 +21,8 @@
 /// `sallyd` compares it at every inference launch with the engine commit `images.lock` names and
 /// with the one in the image's own label, and refuses the launch `engine-mismatch` unless all
 /// three are the same.
-/// The label is the word of whoever built the image.
-// TODO(#182): no image build writes that label yet.
+/// The label is the word of whoever built the image; the image build writes it, and the lock's
+/// line, from this constant's commit.
 pub const ENGINE_COMMIT: &str = "a49db739fba21964e5a05c4d8c35e352b293242e";
 
 pub mod detect;
