@@ -285,7 +285,7 @@ async fn a_stream_is_passed_on_and_ends_when_the_engine_says_so() {
 /// end; the stream ends without its last item, its connection is closed, the engine is not lost
 /// and its place is free again. Control: the same chat without the panic ends whole, and nothing
 /// is reported. The reader looks for the report in the very poll its wait ends in, and is parked
-/// before the panic, so a report made after the end would be missed.
+/// before the panic, so a report made in a later poll than the end would be missed.
 #[tokio::test(start_paused = true)]
 async fn a_panic_while_a_stream_is_passed_on_is_a_crash() {
     for breaks in [false, true] {
