@@ -21,6 +21,9 @@
 //!    `yes` typed after the question, with typed-ahead input discarded (if it cannot be, nothing
 //!    is read: 1). Off a terminal, a launch with no flag is refused (1).
 //!
+//! `sally chat` starts a session too, from a manifest of its own ([`own_launch`]): steps 4 and 6,
+//! with the model it names among the lines, and only ever on a terminal.
+//!
 //! TODO(#255): the summary shown comes from this validation, under the CLI's own host facts;
 //! `sallyd` launches from its own.
 
@@ -122,6 +125,40 @@ pub fn launch_text(manifest: &Path, g: Gate<'_, '_>, err: &mut dyn Write) -> Res
     }
 }
 
+/// The consent of a launch of `text`, a manifest of `sally`'s own that is in no file: the same
+/// block, with `besides` among its lines, and the same question, on `terminal`. There is no hash
+/// to give in its place: `--accept-manifest` names a manifest's text, and nothing of `besides`.
+/// Each of `besides` is held to the check by itself, so a third party's text among them that is
+/// broken into rows is broken between its escapes ([`crate::marked::rows_of`]).
+///
+/// # Errors
+/// The exit code, its reason on `err`: 1 for any answer but `yes`, or a line that cannot be shown
+/// (nothing is asked then); as [`validated_text`] for a manifest this host refuses.
+pub fn own_launch(
+    text: &str,
+    besides: &[String],
+    files: Files<'_>,
+    terminal: &mut Tty<'_>,
+    err: &mut dyn Write,
+) -> Result<(), u8> {
+    let (v, _) = validated_text(text, files, err)?;
+    let lines = block_with(&v, besides).map_err(|dirty| {
+        let _ = writeln!(
+            err,
+            "sally: this launch names what cannot be shown, first: {dirty}; not started"
+        );
+        EXIT_REFUSED
+    })?;
+    for l in &lines {
+        let _ = writeln!(terminal.output, "{l}");
+    }
+    if asked_yes(terminal) {
+        return Ok(());
+    }
+    let _ = writeln!(err, "sally: not started");
+    Err(EXIT_REFUSED)
+}
+
 /// What a launch does once its block is shown ([`decide`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -219,11 +256,17 @@ pub fn besides_summary(v: &Validated) -> Vec<String> {
 /// printable ASCII, or the escape it holds of a refused character. Such a manifest starts
 /// nothing, and `sally manifest summary` prints no hash for it.
 pub fn block(v: &Validated) -> Result<Vec<String>, String> {
+    block_with(v, &[])
+}
+
+/// [`block`] with the lines `more`, each held to the same check, above its last.
+fn block_with(v: &Validated, more: &[String]) -> Result<Vec<String>, String> {
     let s = summary(&v.manifest);
     let mut lines: Vec<String> = s
         .lines()
         .map(ToOwned::to_owned)
         .chain(besides_summary(v))
+        .chain(more.iter().cloned())
         .collect();
     lines.push(recap(&v.manifest, lines.len()));
     lines.iter().map(|l| shown(l)).collect()

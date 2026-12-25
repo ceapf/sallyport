@@ -1085,7 +1085,8 @@ request is `-32000` with `data`
     text came. It has no entry of its own in the control log: the session's `llm.response` says
     why, except where the engine's stream was whole and the session's stop came before the client
     had taken the last of the text: then `llm.response` says that the reply is whole, and the
-    client is told `session-stop`, since it has not all of it. That entry is detail: with
+    client is told `session-stop` (`model-lost` when the engine's loss stopped the session), since
+    it has not all of it. That entry is detail: with
     `audit.level: actions` it is not written, for this chat as for any other. A chat refused before
     its `llm.request` is a `session.refuse` in the control log.
   - Its entries in the session's log are those of a chat, marked: `driven: true` and `client:
@@ -1109,8 +1110,9 @@ request is `-32000` with `data`
     are the ones it showed. Its manifest is built in: 1 CPU, 512 MiB, 64 pids, 1 h, a context of
     8192 (it says so when the model's is lower), and no mount, network, secret or tool.
     Every row of the reply on its standard output starts with `  | `, which starts none of
-    `sally`'s own lines, and on a terminal long lines are broken so that each row has it (a
-    terminal narrower than 40 columns is refused; what is left is in THREAT_MODEL §6). It exits
+    `sally`'s own lines, and on a terminal long lines are broken so that each row has it, as the
+    model's name above the question is (a terminal narrower than 40 columns is refused, the one
+    asked on too; what is left is in THREAT_MODEL §6). It exits
     0 only for a clean reply that `sallyd` gave as a result and whose session stopped. A reply that
     ended at the token limit, or in a call of a tool, is such a result: it exits 0, and stderr says
     how it ended, as it does for a reply with no text. One that is not whole is said and never

@@ -8,11 +8,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use sally_cli::approve::{Tty, on_terminal, terminal_size};
+use sally_cli::approve::{Size, Tty, on_terminal, terminal_size};
 use sally_cli::client::{Client, socket_path};
 use sally_cli::commands::{self, Out, failed};
 use sally_cli::{
-    EXIT_FAILED, EXIT_OK, clean, consent, doctor, drive, local, models, run, secrets, usage,
+    EXIT_FAILED, EXIT_OK, EXIT_REFUSED, chat, clean, consent, doctor, drive, local, models, run,
+    secrets, usage,
 };
 use sally_core::paths::Paths;
 
@@ -63,6 +64,17 @@ enum Cmd {
     Models {
         #[command(subcommand)]
         cmd: ModelsCmd,
+    },
+    /// Ask a model of the library one prompt, in a session of its own with nothing in it: no
+    /// folder, no network, no tool. It asks for consent on this terminal first. Every row of the
+    /// reply starts with a mark; a line without it is sally's own. The session stops when the
+    /// reply ends or this command is interrupted.
+    Chat {
+        /// The model: its name as `sally models list` shows it, or its SHA-256.
+        #[arg(long)]
+        model: String,
+        /// The prompt.
+        prompt: String,
     },
 }
 
@@ -228,6 +240,7 @@ enum Remote {
     Approvals,
     Approve,
     Models(ModelsCmd),
+    Chat { model: String, prompt: String },
 }
 
 fn main() -> ExitCode {
@@ -306,6 +319,7 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
         Cmd::Approvals => return Err(Remote::Approvals),
         Cmd::Approve => return Err(Remote::Approve),
         Cmd::Models { cmd } => return Err(Remote::Models(cmd)),
+        Cmd::Chat { model, prompt } => return Err(Remote::Chat { model, prompt }),
     })
 }
 
@@ -338,6 +352,32 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
                 return EXIT_FAILED;
             }
         },
+        // As for a launch, stdin must be a terminal too; and a chat has no other consent.
+        Remote::Chat { ref prompt, .. } => {
+            let mut o = Out {
+                out: &mut stdout,
+                err: &mut stderr,
+            };
+            if let Err(code) = chat::check_prompt(prompt, &mut o) {
+                return code;
+            }
+            // Its launch validates a manifest, as `gated` does for the others.
+            if let Err(e) = secrets::harden() {
+                let _ = writeln!(stderr, "sally: core dumps could not be turned off: {e}");
+                return EXIT_FAILED;
+            }
+            let asks = rustix::termios::isatty(std::io::stdin());
+            match asks.then(open_tty).and_then(Result::ok) {
+                Some(t) => Some(t),
+                None => {
+                    let _ = writeln!(
+                        stderr,
+                        "sally: a chat asks for consent on a terminal, and there is none; not started"
+                    );
+                    return EXIT_REFUSED;
+                }
+            }
+        }
         Remote::Session(_) | Remote::Sandbox(_) | Remote::Approvals | Remote::Models(_) => None,
     };
     // A launch's gate runs before the daemon is contacted: what it sends is the text it checked.
@@ -414,8 +454,57 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
             ModelsCmd::Rm { digest } => models::rm(&mut client, &digest, &mut o),
         },
         (Remote::Approve, Some(tty)) => on_terminal(&tty, &mut client, o.err),
-        (Remote::Approve, None) => EXIT_FAILED,
+        (Remote::Chat { model, prompt }, Some(tty)) => {
+            let (store, config) = (paths.secrets_file(), paths.config_file());
+            let mut size = || terminal_size(std::io::stdout());
+            let on_tty = rustix::termios::isatty(std::io::stdout());
+            let size: Option<&mut dyn FnMut() -> Size> = on_tty.then_some(&mut size);
+            let asked = asking(&tty, |terminal| {
+                let ask = chat::Ask {
+                    model: &model,
+                    prompt: &prompt,
+                    files: local::Files {
+                        store: &store,
+                        config: &config,
+                    },
+                    terminal,
+                    size,
+                };
+                chat::chat(&mut client, ask, &mut o)
+            });
+            asked.unwrap_or_else(|| no_question(&mut stderr))
+        }
+        (Remote::Approve | Remote::Chat { .. }, None) => EXIT_FAILED,
     }
+}
+
+/// Says that the terminal cannot be used for the question a launch asks.
+fn no_question(err: &mut dyn std::io::Write) -> u8 {
+    let _ = writeln!(
+        err,
+        "sally: the terminal (/dev/tty) could not be opened for the question"
+    );
+    EXIT_FAILED
+}
+
+/// `with` given `tty` to ask on; `None` when it cannot be opened for both ways.
+fn asking<T>(tty: &std::fs::File, with: impl FnOnce(&mut Tty<'_>) -> T) -> Option<T> {
+    let (Ok(r), Ok(mut w)) = (tty.try_clone(), tty.try_clone()) else {
+        return None;
+    };
+    // One byte at a time, as `approve` reads: nothing typed ahead waits where tcflush cannot
+    // reach it.
+    let mut input = BufReader::with_capacity(1, r);
+    let mut flush = || {
+        rustix::termios::tcflush(tty, rustix::termios::QueueSelector::IFlush).map_err(Into::into)
+    };
+    let mut size = || terminal_size(tty);
+    Some(with(&mut Tty {
+        input: &mut input,
+        output: &mut w,
+        flush: &mut flush,
+        size: &mut size,
+    }))
 }
 
 /// The launch gate for the manifest named `manifest` ([`consent::launch_text`]): core dumps off
@@ -446,32 +535,15 @@ fn gated(
         };
         return consent::launch_text(manifest, g, err);
     };
-    let (Ok(r), Ok(mut w)) = (tty.try_clone(), tty.try_clone()) else {
-        let _ = writeln!(
-            err,
-            "sally: the terminal (/dev/tty) could not be opened for the question"
-        );
-        return Err(EXIT_FAILED);
-    };
-    // One byte at a time, as `approve` reads: nothing typed ahead waits where tcflush cannot
-    // reach it.
-    let mut input = BufReader::with_capacity(1, r);
-    let mut flush = || {
-        rustix::termios::tcflush(&tty, rustix::termios::QueueSelector::IFlush).map_err(Into::into)
-    };
-    let mut size = || terminal_size(&tty);
-    let mut t = Tty {
-        input: &mut input,
-        output: &mut w,
-        flush: &mut flush,
-        size: &mut size,
-    };
-    let g = consent::Gate {
-        files,
-        accept,
-        terminal: Some(&mut t),
-    };
-    consent::launch_text(manifest, g, err)
+    let asked = asking(&tty, |t| {
+        let g = consent::Gate {
+            files,
+            accept,
+            terminal: Some(t),
+        };
+        consent::launch_text(manifest, g, err)
+    });
+    asked.unwrap_or_else(|| Err(no_question(err)))
 }
 
 /// The secret's value: a prompt with echo off when stdin is a terminal, else piped stdin.

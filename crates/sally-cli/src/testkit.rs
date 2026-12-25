@@ -21,6 +21,11 @@ pub(crate) struct Fake {
 const FAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) fn daemon(tag: &str, replies: Vec<Result<Value, Value>>) -> Fake {
+    noting(tag, replies.into_iter().map(|r| (vec![], r)).collect())
+}
+
+/// [`daemon`], each reply after the notifications beside it.
+pub(crate) fn noting(tag: &str, replies: Vec<(Vec<Value>, Result<Value, Value>)>) -> Fake {
     let path = std::env::temp_dir().join(format!("sp-cli-d-{tag}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
@@ -30,7 +35,7 @@ pub(crate) fn daemon(tag: &str, replies: Vec<Result<Value, Value>>) -> Fake {
         let mut w = s.try_clone().unwrap();
         let mut r = BufReader::new(s);
         let mut seen = Vec::new();
-        for reply in replies {
+        for (notes, reply) in replies {
             let mut line = String::new();
             if r.read_line(&mut line).unwrap() == 0 {
                 break;
@@ -41,7 +46,14 @@ pub(crate) fn daemon(tag: &str, replies: Vec<Result<Value, Value>>) -> Fake {
                 Err(error) => json!({"jsonrpc": "2.0", "id": req["id"], "error": error}),
             };
             seen.push(req);
-            writeln!(w, "{body}").unwrap();
+            // In one write: a client that leaves at a note it refuses may be gone before the
+            // rest, which is no fault of its test.
+            let mut said: String = notes.iter().map(|n| format!("{n}\n")).collect();
+            said.push_str(&format!("{body}\n"));
+            match w.write_all(said.as_bytes()) {
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                written => written.unwrap(),
+            }
         }
         seen
     });

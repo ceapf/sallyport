@@ -199,6 +199,12 @@ it only reports). In order:
   for that text; the consent is then the only defence, so a `yes` given without re-reading the
   summary launches the rewrite. A hash that ships with a manifest (a script, a README line)
   launches it with no question; the summary is still printed; none planned.
+- **A chat.** `sally chat` starts a session from a manifest of its own, which grants nothing: no
+  mount, network, secret or tool. It needs the same consent, by the same block and the same
+  question, with the model's name, its SHA-256 and that of its chat templates among the lines,
+  above the recap and counted by it; one of them that cannot be shown refuses the launch. The
+  consent is a typed `yes` only: without a terminal there is no chat, and `--accept-manifest` is
+  not offered, since its hash names a manifest's text and not the model.
 
 `sally manifest summary` ends with the line `sha256 <hex>`, the hash a launch's
 `--accept-manifest` names. Its stderr carries the warnings and acknowledged risks a launch shows,
