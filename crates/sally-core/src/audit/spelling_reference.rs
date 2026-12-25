@@ -6,7 +6,7 @@ use super::Family;
 
 /// The ways to read the end of `tail`: how many bytes, and as which byte. Written from RFC 8259
 /// §7, RFC 3986 §2.1 and the form encoding's `+`.
-fn readings(family: Family, tail: &[u8]) -> Vec<(usize, u8)> {
+pub fn readings(family: Family, tail: &[u8]) -> Vec<(usize, u8)> {
     let hex = |d: &[u8]| {
         let text = std::str::from_utf8(d).ok()?;
         let digits = text.bytes().all(|b| b.is_ascii_hexdigit());

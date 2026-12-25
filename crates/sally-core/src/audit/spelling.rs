@@ -24,6 +24,7 @@
 //! left unread can hold the secret, so the caller must not let it out.
 #![deny(clippy::indexing_slicing)]
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -88,7 +89,7 @@ impl Family {
         let [.., f, e, d, c, b, a] = tail.to_be_bytes();
         match self {
             Self::Percent if a == b'+' => Some((1, b' ')),
-            Self::Percent if c == b'%' => Some((3, hex(b)? << 4 | hex(a)?)),
+            Self::Percent if c == b'%' => Some((3, two_digits(b, a)?)),
             Self::Percent => None,
             Self::Json if b == b'\\' => {
                 let byte = match a {
@@ -103,7 +104,7 @@ impl Family {
                 Some((2, byte))
             }
             Self::Json if [f, e, d, c] == *b"\\u00" => {
-                let byte = hex(b)? << 4 | hex(a)?;
+                let byte = two_digits(b, a)?;
                 byte.is_ascii().then_some((6, byte))
             }
             Self::Json => None,
@@ -118,6 +119,11 @@ const fn hex(digit: u8) -> Option<u8> {
         b'A'..=b'F' => Some(digit - b'A' + 10),
         _ => None,
     }
+}
+
+/// The byte that two hexadecimal digits name.
+fn two_digits(high: u8, low: u8) -> Option<u8> {
+    Some(hex(high)? * 16 + hex(low)?)
 }
 
 /// `count` bytes read one after the other, each from `step` text bytes, the newest ending at
@@ -211,10 +217,9 @@ impl Trail {
             node.parent = back(parent);
             node.depth = p.depth.wrapping_add(count);
             let near = before(parent, p.jump);
+            // Of one rank with the run before it, which has a jump, so this one has one too.
             (node.jump, node.rank) = match self.get(near) {
-                Some(j) if j.rank == p.rank && j.jump > 0 => {
-                    (back(before(near, j.jump)), p.rank + 1)
-                }
+                Some(j) if j.rank == p.rank => (back(before(near, j.jump)), p.rank + 1),
                 _ => (node.parent, 1),
             };
         }
@@ -229,22 +234,30 @@ impl Trail {
         if k <= run.count {
             return run.end - run.step * k;
         }
+        // `newer` bytes, fewer than `k`, were read after the run `id`.
         let (mut id, mut newer) = (run.parent, run.count);
-        let Some(mut n) = self.get(id) else {
-            return 0;
-        };
-        // `newer` bytes were read after the run `id`, which is `n`.
-        while k > newer + u64::from(n.count) {
-            let far = before(id, n.jump);
-            let near = before(id, n.parent);
-            let skipped = |j: &Node| newer + u64::from(n.depth.wrapping_sub(j.depth));
-            (id, newer, n) = match (self.get(far), self.get(near)) {
-                (Some(j), _) if skipped(j) < k => (far, skipped(j), j),
-                (_, Some(p)) => (near, skipped(p), p),
-                _ => return 0,
-            };
+        while let Some(n) = self.get(id) {
+            if k <= newer + u64::from(n.count) {
+                return self.end(n) - u64::from(n.step) * (k - newer);
+            }
+            (id, newer) = self.further(id, n, newer, k);
         }
-        self.end(n) - u64::from(n.step) * (k - newer).min(u64::from(n.count))
+        0
+    }
+
+    /// The next run to look at for the `k`th newest byte, which is not in the run `id` (`n`) nor in
+    /// the `newer` bytes after it, and the bytes read after that run: the one `jump` names while
+    /// they are fewer than `k`, or the one before.
+    #[inline]
+    fn further(&self, id: u64, n: &Node, newer: u64, k: u64) -> (u64, u64) {
+        let far = before(id, n.jump);
+        if let Some(j) = self.get(far) {
+            let skipped = newer + u64::from(n.depth.wrapping_sub(j.depth));
+            if skipped < k {
+                return (far, skipped);
+            }
+        }
+        (before(id, n.parent), newer + u64::from(n.count))
     }
 
     /// The path that ends with `run`, without its newest `n` bytes (at most `run`'s own).
@@ -269,10 +282,11 @@ impl Trail {
             if n == 0 {
                 break;
             }
-            if a.step != b.step {
-                return a.step > b.step;
+            match a.step.cmp(&b.step) {
+                Ordering::Greater => return true,
+                Ordering::Less => return false,
+                Ordering::Equal => k -= n,
             }
-            k -= n;
             (a, b) = (self.back(a, n), self.back(b, n));
         }
         false
@@ -396,16 +410,23 @@ impl<const N: usize> Place<N> {
             if i >= among.min(self.len) {
                 break;
             }
-            if x.k == y.k {
-                if !x.alike(y, x.k) {
-                    let (a, b) = (x.begins(trail), y.begins(trail));
-                    if a < b || (a == b && trail.earlier(x.run(pos), y.run(pos), u64::from(x.k))) {
-                        *y = x;
+            let (long, short) = match x.k.cmp(&y.k) {
+                Ordering::Equal => {
+                    if !x.alike(y, x.k) {
+                        let first = match x.begins(trail).cmp(&y.begins(trail)) {
+                            Ordering::Less => true,
+                            Ordering::Equal => trail.earlier(x.run(pos), y.run(pos), x.k.into()),
+                            Ordering::Greater => false,
+                        };
+                        if first {
+                            *y = x;
+                        }
                     }
+                    return true;
                 }
-                return true;
-            }
-            let (long, short) = if x.k > y.k { (&x, &*y) } else { (&*y, &x) };
+                Ordering::Greater => (&x, &*y),
+                Ordering::Less => (&*y, &x),
+            };
             if t.is_border(short.k, long.k)
                 && (long.alike(short, short.k)
                     || trail.no_later(long.run(pos), short.run(pos), u64::from(short.k)))
@@ -457,7 +478,8 @@ impl Borders {
     /// The borders of `secret`, in time linear in its length.
     #[must_use]
     pub fn of(secret: &[u8]) -> Self {
-        let len = u32::try_from(secret.len()).unwrap_or(NONE - 1);
+        // No secret is that long: a stored value has at most 8 KiB.
+        let len = u32::try_from(secret.len()).unwrap_or(0xffff_fffe);
         let table = || Zeroizing::new(vec![NONE; secret.len() + 1]);
         let (mut longest, mut next) = (table(), table());
         set(&mut longest, 0, 0);
@@ -567,7 +589,7 @@ pub struct Search<const N: usize> {
     /// The states in all `places`.
     live: usize,
     trail: Trail,
-    /// The last eight bytes, the newest lowest; wiped on drop.
+    /// The last eight bytes read one by one, the newest lowest; wiped on drop.
     tail: Zeroizing<u64>,
     /// The bytes read since the last one that can begin an escape.
     quiet: u64,
@@ -629,18 +651,14 @@ impl<const N: usize> Search<N> {
             return Ok(());
         };
         let intro = self.family.intro();
-        // Only a text byte that begins the secret, or an escape, can begin a match.
-        let plus = self.family == Family::Percent && first == b' ';
-        let begins = |b: &u8| *b == first || *b == intro || (plus && *b == b'+');
+        // Only a text byte that begins the secret, or an escape, or can be a space, can begin a match.
+        let begins = |b: &u8| *b == first || *b == intro || *b == b'+';
         while !self.refused {
             if self.live == 0 && self.quiet >= LONGEST {
+                // `tail` goes without them: no escape holds one of them, or a byte before them.
                 let n = piece.iter().position(begins).unwrap_or(piece.len());
-                let (skipped, rest) = piece.split_at(n);
-                for b in skipped.iter().skip(n.saturating_sub(PLACES)) {
-                    *self.tail = *self.tail << 8 | u64::from(*b);
-                }
                 self.trail.pos += n as u64;
-                piece = rest;
+                piece = piece.get(n..).unwrap_or_default();
             }
             let Some((byte, rest)) = piece.split_first() else {
                 return Ok(());
@@ -654,7 +672,7 @@ impl<const N: usize> Search<N> {
     #[inline]
     fn byte(&mut self, t: &Borders, secret: &[u8], byte: u8, found: &mut Vec<(u64, u64)>) {
         self.trail.pos += 1;
-        *self.tail = *self.tail << 8 | u64::from(byte);
+        *self.tail = (*self.tail << 8) + u64::from(byte);
         self.quiet = if byte == self.family.intro() {
             0
         } else {
@@ -666,9 +684,7 @@ impl<const N: usize> Search<N> {
             p.len = 0;
         }
         self.read(t, secret, here, (1, byte), found);
-        if (self.quiet < LONGEST || byte == b'+')
-            && let Some((len, read)) = self.family.escape(*self.tail)
-        {
+        if let Some((len, read)) = self.family.escape(*self.tail) {
             let read = if self.folded {
                 read.to_ascii_lowercase()
             } else {
@@ -709,9 +725,6 @@ impl<const N: usize> Search<N> {
                 continue;
             }
             went_on = true;
-            if k <= y.k || k == t.len {
-                among = N;
-            }
             let (count, parent) = if k == 1 {
                 (1, ROOT)
             } else if y.step != len {
@@ -719,17 +732,11 @@ impl<const N: usize> Search<N> {
                     y.stored = self.trail.push(last, (y.count, y.step), y.parent);
                 }
                 (1, y.stored)
-            } else if y.count + 1 < t.len {
-                (y.count + 1, y.parent)
             } else {
-                // The run alone holds all that is ever asked for.
-                (t.len, ROOT)
+                // A run of as many bytes as the secret has holds all that is ever asked for.
+                ((y.count + 1).min(t.len), y.parent)
             };
-            let begin = match k {
-                1 => last,
-                _ if k > y.k => y.begin,
-                _ => UNKNOWN,
-            };
+            let begin = if k > y.k { y.begin } else { UNKNOWN };
             let mut x = State {
                 count,
                 parent,
@@ -750,6 +757,9 @@ impl<const N: usize> Search<N> {
                 x.begin = UNKNOWN;
                 x.hit = pos;
                 x.since = 0;
+            }
+            if x.k <= y.k {
+                among = N;
             }
             self.refused |= !new.keep(t, &self.trail, among, x);
         }

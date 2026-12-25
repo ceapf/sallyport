@@ -7,7 +7,7 @@ use super::*;
 
 #[path = "spelling_reference.rs"]
 mod slow;
-use slow::{plain, reference, spell};
+use slow::{plain, readings, reference, spell};
 
 /// What the search covers when `text` arrives in pieces of the lengths `cuts` gives in turn.
 fn searched<const N: usize>(
@@ -209,6 +209,307 @@ fn the_dearest_values_stay_bounded_and_right() {
         // 262 144 of them: 6 MiB.
         let held = search.trail.nodes.capacity() * size_of::<Node>();
         assert!(held <= 8 * 1024 * 1024, "{held} bytes of paths");
+    }
+}
+
+/// Every end of a text that could be an escape is read as the reference reads it: each short escape,
+/// every pair of characters where two digits stand, and none else.
+#[test]
+fn every_escape_is_read_as_the_reference_reads_it() {
+    for family in FAMILIES {
+        for before in [&b"-----\\"[..], b"--\\u00", b"--\\u01", b"-----%"] {
+            for pair in 0..=u16::MAX {
+                let mut tail = before.to_vec();
+                tail.extend(pair.to_be_bytes());
+                let newest = u64::from_be_bytes(*tail.last_chunk().unwrap());
+                let want = readings(family, &tail).get(1).map(|(n, b)| (*n as u8, *b));
+                assert_eq!(family.escape(newest), want, "{family:?}, {tail:?}");
+            }
+        }
+    }
+    assert_eq!(readings(Family::Json, b"\\n").get(1), Some(&(2, b'\n')));
+    assert_eq!(readings(Family::Percent, b"%2f").get(1), Some(&(3, b'/')));
+}
+
+/// Stores the path that reads bytes of the lengths `steps`, the newest last, up to where the trail
+/// is, after the run `parent`: all its runs but the newest, which it gives back.
+fn path(trail: &mut Trail, mut parent: u64, steps: &[u8]) -> Run {
+    let mut end = trail.pos - steps.iter().map(|s| u64::from(*s)).sum::<u64>();
+    let mut run = NO_RUN;
+    for same in steps.chunk_by(|a, b| a == b) {
+        if run != NO_RUN {
+            parent = trail.push(run.end, (run.count as u32, run.step as u8), parent);
+        }
+        let (count, step) = (same.len() as u64, u64::from(same[0]));
+        end += count * step;
+        run = Run {
+            end,
+            count,
+            parent,
+            step,
+        };
+    }
+    run
+}
+
+fn an_empty_trail(pos: u64) -> Trail {
+    Trail {
+        nodes: VecDeque::new(),
+        base: 0,
+        pos,
+    }
+}
+
+/// Each run's `jump` goes back 2^rank - 1 runs, in the order that makes every walk short.
+#[test]
+fn a_run_names_a_run_further_back() {
+    let mut trail = an_empty_trail(100);
+    let mut parent = ROOT;
+    for i in 0..16 {
+        parent = trail.push(i + 1, (1, 1), parent);
+    }
+    let jumps: Vec<u32> = trail.nodes.iter().map(|n| n.jump).collect();
+    assert_eq!(jumps, [0, 1, 1, 3, 1, 1, 3, 7, 1, 1, 3, 1, 1, 3, 7, 15]);
+    for n in &trail.nodes {
+        assert_eq!(n.jump, (1 << n.rank) - 1);
+    }
+}
+
+/// The beginning of any byte of a path of 5000 runs is found in at most 36 looks (three times the
+/// logarithm of that number), each at a run that `k` reaches past.
+#[test]
+fn a_long_path_is_walked_in_few_looks() {
+    let steps = [1, 2].repeat(2500);
+    let mut trail = an_empty_trail(10_000);
+    let run = path(&mut trail, ROOT, &steps);
+    for k in 2..=steps.len() as u64 {
+        let (mut id, mut newer, mut looks) = (run.parent, run.count, 0);
+        while let Some(n) = trail.get(id).filter(|n| k > newer + u64::from(n.count)) {
+            (id, newer) = trail.further(id, n, newer, k);
+            assert!(newer < k, "{newer} bytes read past the {k}th");
+            looks += 1;
+        }
+        assert!(looks <= 36, "{looks} looks for the {k}th byte");
+    }
+}
+
+/// Runs are dropped only when there are many, now and then, and only those that ended before the
+/// oldest place asked for; what is left keeps its number.
+#[test]
+fn old_runs_are_dropped_now_and_then() {
+    let now = 4 * RUNS_KEPT as u64;
+    for (have, pos, alive, left) in [
+        (RUNS_KEPT, now, true, RUNS_KEPT),
+        (RUNS_KEPT + 1, now + 1, true, RUNS_KEPT + 1),
+        (RUNS_KEPT + 1, now, true, RUNS_KEPT + 1 - 99),
+        (3, now + 1, false, 0),
+    ] {
+        let mut trail = an_empty_trail(pos);
+        for i in 0..have as u64 {
+            trail.push(i + 1, (1, 1), ROOT);
+        }
+        trail.forget(alive, 100);
+        assert_eq!(trail.nodes.len(), left, "{have} runs at {pos}");
+        assert_eq!(trail.base, (have - left) as u64);
+        let last = trail.get(have as u64 - 1).map(|n| trail.end(n));
+        assert_eq!(last, (left > 0).then_some(have as u64));
+    }
+}
+
+/// Two states lie alike without a walk only when one run of the same step holds all that is asked.
+#[test]
+fn states_of_one_run_each_are_compared_without_a_walk() {
+    let state = |count, step| State {
+        count,
+        step,
+        ..DEAD
+    };
+    assert!(state(5, 2).alike(&state(9, 2), 5));
+    assert!(!state(5, 2).alike(&state(9, 1), 5));
+    assert!(!state(4, 2).alike(&state(9, 2), 5));
+    assert!(!state(9, 2).alike(&state(4, 2), 5));
+}
+
+/// Two things that only cost time: the search skips again from the sixth byte after one that can
+/// begin an escape, and a state that never fell back knows where it began without a walk.
+#[test]
+fn a_search_skips_and_remembers_where_a_state_began() {
+    let secret = b"abcdefgh";
+    let borders = Borders::of(secret);
+    let mut search = Search::<KEPT>::of(Family::Json);
+    let mut found = Vec::new();
+    let mut quiet = |text: &[u8]| {
+        search.push(&borders, secret, text, &mut found).unwrap();
+        search.quiet
+    };
+    assert_eq!([quiet(b"zz\\"), quiet(b"zzz"), quiet(b"zzz")], [0, 3, 6]);
+    assert_eq!(quiet(b"zzzz"), 6, "read one by one");
+
+    let mut search = Search::<KEPT>::of(Family::Json);
+    search.push(&borders, secret, b"zz", &mut found).unwrap();
+    for (piece, k) in [(&b"a"[..], 1), (b"\\u0062", 2), (b"cd", 4)] {
+        search.push(&borders, secret, piece, &mut found).unwrap();
+        let states = search.places.iter_mut().flat_map(Place::live_mut);
+        let newest = states.max_by_key(|s| s.k).map(|s| (s.k, s.begin));
+        assert_eq!(newest, Some((k, 2)));
+    }
+    assert!(!search.trail.nodes.is_empty());
+    search
+        .push(&borders, secret, b"zzzzzzzz", &mut found)
+        .unwrap();
+    assert_eq!((search.live, search.trail.nodes.len()), (0, 0));
+    assert!(found.is_empty());
+}
+
+/// A state that begins at a place counts against the bound like one that goes on: `%33` is a `3`,
+/// and its digits are two.
+#[test]
+fn a_new_beginning_is_refused_when_there_is_no_room() {
+    let (secret, text) = (b"334", b"%33");
+    assert_eq!(reference(Family::Percent, secret, text).1, 2);
+    let got = searched::<1>(Family::Percent, secret, text, &[1]);
+    assert_eq!(got, Err(TooMany));
+    let got = searched::<2>(Family::Percent, secret, text, &[1]);
+    assert_eq!(got, Ok(vec![false; 3]));
+}
+
+/// The runs of a long secret are kept for as long as its beginning can be asked for: here the last
+/// bytes make it begin later than it first seemed, in a text of more than 4096 runs.
+#[test]
+fn the_beginning_of_a_long_secret_is_found_across_all_its_runs() {
+    let secret = ["ab".repeat(2047), "ac".to_owned()].concat();
+    let text = format!("zz{}a\\u0063zz", "a\\u0062".repeat(2050));
+    let borders = Borders::of(secret.as_bytes());
+    let found = occurrences_of(Family::Json, &borders, secret.as_bytes(), text.as_bytes());
+    // Two characters, then three of the pairs that are not the secret's, seven characters each.
+    let whole = 2 + 3 * 7..text.len() - 2;
+    assert_eq!(found.unwrap().as_slice(), std::slice::from_ref(&whole));
+}
+
+/// The search of one text a redaction looks for: a value in both families' spellings, any other
+/// text only as it is, with the same places for every split.
+#[test]
+fn a_finder_gives_the_places_of_one_text() {
+    let needle = b"a/a";
+    let text = br"--a/a/a-a\/a-a%2Fa--a/a";
+    for (value, want) in [
+        (false, vec![2..7, 20..23]),
+        (true, vec![2..7, 8..12, 13..18, 20..23]),
+    ] {
+        let mut marks = vec![false; text.len()];
+        for range in want {
+            marks[range].fill(true);
+        }
+        for cut in 1..=text.len() {
+            let borders = Borders::of(needle);
+            let mut finder = Finder::of(value);
+            let mut covered = vec![false; text.len()];
+            for piece in text.chunks(cut) {
+                let mut found = Vec::new();
+                finder.push(&borders, needle, piece, &mut found).unwrap();
+                for (from, to) in found {
+                    covered[from as usize..to as usize].fill(true);
+                }
+            }
+            assert_eq!(covered, marks, "a value: {value}, by {cut}");
+        }
+    }
+}
+
+/// An occurrence that must begin in the range covered last is joined to it without a walk: its
+/// beginning is given as a byte of that range.
+#[test]
+fn an_occurrence_in_the_range_covered_last_is_joined_to_it() {
+    let trail = an_empty_trail(102);
+    let covered = |first, last| Covered { first, last };
+    let start = |covered: Covered, mut x: State| covered.start(&mut x, 4, Family::Json, &trail);
+    let fresh = State { begin: 90, ..DEAD };
+    // The last four bytes take 4 to 24 text bytes: all in 78..102, and past 98 at the least.
+    assert_eq!(start(covered(78, 99), fresh), 98);
+    assert_eq!(start(covered(79, 99), fresh), 90, "it can begin before");
+    assert_eq!(start(covered(78, 98), fresh), 90, "it can begin after");
+    // The path's own last match ended three bytes ago, inside this one.
+    let again = |since| State {
+        hit: 97,
+        since,
+        ..fresh
+    };
+    assert_eq!(start(covered(79, 97), again(3)), 96);
+    assert_eq!(start(covered(79, 97), again(4)), 90, "it only touches");
+}
+
+/// The lengths of the bytes of a path, in runs.
+fn steps(runs: std::ops::Range<usize>) -> impl Strategy<Value = Vec<u8>> {
+    let run = (proptest::sample::select(&[1u8, 2, 3, 6][..]), 1usize..4);
+    proptest::collection::vec(run, runs)
+        .prop_map(|runs| runs.iter().flat_map(|(s, n)| vec![*s; *n]).collect())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// What is asked of two paths that end at one place and may share their older runs: where a
+    /// byte begins, a path without its newest bytes, and the two comparisons, each against the
+    /// places of all bytes written out.
+    #[test]
+    fn paths_are_compared_byte_by_byte(
+        shared in steps(0..6),
+        mut a in steps(1..5),
+        mut b in steps(1..5),
+    ) {
+        // Both take as many text bytes, so the shared runs end at one place.
+        let sum = |s: &[u8]| s.iter().map(|x| usize::from(*x)).sum::<usize>();
+        let most = sum(&a).max(sum(&b));
+        for p in [&mut a, &mut b] {
+            let short = most - sum(p);
+            p.splice(0..0, vec![1; short]);
+        }
+        let mut trail = an_empty_trail(1000);
+        let mut parent = ROOT;
+        if !shared.is_empty() {
+            let run = path(&mut trail, ROOT, &shared);
+            parent = trail.push(run.end, (run.count as u32, run.step as u8), run.parent);
+        }
+        trail.pos += most as u64;
+        let paths = [&a, &b].map(|p| (path(&mut trail, parent, p), [&shared[..], p].concat()));
+        // Where each byte begins, the newest first.
+        let places = paths.each_ref().map(|(_, steps)| {
+            let mut at = trail.pos;
+            let back = |s: &u8| { at -= u64::from(*s); at };
+            steps.iter().rev().map(back).collect::<Vec<u64>>()
+        });
+        for ((run, _), places) in paths.iter().zip(&places) {
+            for (i, want) in places.iter().enumerate() {
+                prop_assert_eq!(trail.start(*run, i as u64 + 1), *want);
+            }
+            prop_assert_eq!(trail.start(*run, places.len() as u64 + 1), 0);
+            for n in 1..=run.count {
+                let rest = trail.back(*run, n);
+                let older = &places[n as usize..];
+                prop_assert_eq!(rest.end, if older.is_empty() { 0 } else { places[n as usize - 1] });
+                prop_assert!(n == run.count || rest.count == run.count - n);
+                if let Some(want) = older.first() {
+                    prop_assert_eq!(trail.start(rest, 1), *want);
+                }
+            }
+        }
+        let [(x, _), (y, _)] = paths;
+        for k in 1..=places[0].len().min(places[1].len()) {
+            let pairs = || places[0].iter().zip(&places[1]).take(k);
+            let first = pairs().find(|(a, b)| a != b);
+            prop_assert_eq!(trail.earlier(x, y, k as u64), first.is_some_and(|(a, b)| a < b));
+            // How many stretches the first k bytes fall into, each of one step on either path.
+            let step = |i: usize| paths.each_ref().map(|(_, s)| s[s.len() - 1 - i]);
+            let stretches = 1 + (1..k).filter(|i| step(*i) != step(i - 1)).count();
+            let want = pairs().all(|(a, b)| a <= b);
+            let got = trail.no_later(x, y, k as u64);
+            prop_assert!(want || !got, "{} bytes", k);
+            // Runs that follow each other with one step are two to the walk: at most one such place
+            // on each path, where the shared runs begin.
+            if stretches + 2 <= RUNS_COMPARED as usize {
+                prop_assert_eq!(got, want, "{} bytes", k);
+            }
+        }
     }
 }
 
