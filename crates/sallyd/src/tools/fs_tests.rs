@@ -592,7 +592,19 @@ fn a_write_never_follows_a_symlink_out() {
 fn rt_fs_22_a_symlink_target_escapes_and_a_lost_create_race_is_refused() {
     let (m, _) = mount("guards");
     std::os::unix::fs::symlink("x", m.join("l")).unwrap();
-    std::fs::write(m.join("f"), b"").unwrap();
+    std::fs::write(m.join("f"), b"old").unwrap();
+    // The create itself, on a name that is there already.
+    let root = host(&m).open(me()).unwrap();
+    let dir = root.dir("").unwrap();
+    let mode = Mode::from_raw_mode(NEW_FILE_MODE);
+    let create = |name: &str| root.step(&dir, name, write_new(), mode).map(drop);
+    assert_eq!(create("absent"), Ok(()), "control: an absent name is made");
+    assert!(m.join("absent").exists(), "control: an absent name is made");
+    assert_eq!(create("f"), Err(FsError::Io(Errno::EXIST)));
+    assert_eq!(std::fs::read(m.join("f")).unwrap(), b"old");
+    assert_eq!(create("l"), Err(FsError::Io(Errno::EXIST)));
+    assert_eq!(std::fs::read_link(m.join("l")).unwrap(), Path::new("x"));
+    assert!(!m.join("x").exists(), "the link's target was made");
     let st = |p: &str| rustix::fs::lstat(m.join(p).as_path()).unwrap();
     assert_eq!(kind_ok(&st("l"), false), Err(FsError::Escapes));
     assert_eq!(kind_ok(&st("."), false), Err(FsError::NotAFile));
@@ -634,6 +646,13 @@ fn rt_fs_22_a_directory_swapped_for_a_symlink_after_prepare_is_refused_at_run() 
     let src = host(&m);
     check_write(&src.open(me()).unwrap(), "d/f", true).unwrap();
     check_delete(&src.open(me()).unwrap(), "d/f").unwrap();
+    // Control: before the swap the same write, and a delete of a file beside it, run.
+    std::fs::write(m.join("d/beside"), b"x").unwrap();
+    let root = src.open(me()).unwrap();
+    write(&root, "d/f", b"new", true).expect("control: the write before the swap");
+    delete(&root, "d/beside").expect("control: the delete before the swap");
+    assert_eq!(std::fs::read(m.join("d/f")).unwrap(), b"new", "control");
+    assert!(!m.join("d/beside").exists(), "control");
     std::fs::rename(m.join("d"), m.join("d-moved")).unwrap();
     std::fs::write(out.join("f"), b"outside f").unwrap();
     std::os::unix::fs::symlink(&out, m.join("d")).unwrap();
