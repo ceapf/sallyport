@@ -470,15 +470,18 @@ fn store_refuses_a_name_that_is_not_its_file() {
 }
 
 /// A blob found under the digest is used only if it passes inspect's checks; otherwise the
-/// import is refused, the found file is left exactly as it was, and no row is written.
+/// import is refused, the found file is left exactly as it was, and no row is written. Nothing
+/// could change, so the gate is not asked, whether the digest is listed or not. Control: with
+/// the bad blob gone, the same import asks its gate.
 #[test]
-fn a_found_blob_that_fails_its_checks_is_refused() {
+fn a_found_blob_that_fails_its_checks_is_refused_before_the_gate() {
     let bytes = gguf("found");
     let digest = sha(&bytes);
     let mut longer = bytes.clone();
     longer.push(0);
     type Place<'a> = &'a dyn Fn(&std::path::Path);
-    let cases: [(&str, Place); 3] = [
+    let cases: [(&str, Place); 4] = [
+        ("dangling link", &|p| symlink("nowhere", p).unwrap()),
         ("writable", &|p| {
             std::fs::write(p, &bytes).unwrap();
             chmod(p, 0o644);
@@ -492,14 +495,24 @@ fn a_found_blob_that_fails_its_checks_is_refused() {
             chmod(p, 0o700);
         }),
     ];
-    for (what, place) in cases {
+    for (what, place, listed) in cases
+        .into_iter()
+        .flat_map(|(w, p)| [(w, p, false), (w, p, true)])
+    {
         let root = TmpRoot::new("imp-found");
         let mut lib = Library::open(root.path(), 0).unwrap();
         let blob = root.blobs().join(digest.as_hex());
+        let source = root.source("m.gguf", &bytes);
+        if listed {
+            lib.import_file(&source, None, allow).unwrap();
+            std::fs::remove_file(&blob).unwrap();
+        }
+        let rows = lib.list().unwrap();
+        assert_eq!(rows.len(), usize::from(listed), "{what}");
         place(&blob);
         let before = std::fs::symlink_metadata(&blob).unwrap();
-        let source = root.source("m.gguf", &bytes);
-        let err = lib.import_file(&source, None, allow).unwrap_err();
+        let unasked = |e: &Entry| panic!("{what}: asked for a change that cannot happen: {e:?}");
+        let err = lib.import_file(&source, None, unasked).unwrap_err();
         assert_eq!(err.code(), "blob_mismatch", "{what}");
         let after = std::fs::symlink_metadata(&blob).unwrap();
         assert_eq!(
@@ -507,8 +520,15 @@ fn a_found_blob_that_fails_its_checks_is_refused() {
             (before.ino(), before.mode(), before.len()),
             "{what}"
         );
-        assert!(lib.list().unwrap().is_empty(), "{what}");
+        assert_eq!(lib.list().unwrap(), rows, "{what}");
         assert!(names(&root.quarantine()).is_empty(), "{what}");
+        if before.is_dir() {
+            std::fs::remove_dir(&blob).unwrap();
+        } else {
+            std::fs::remove_file(&blob).unwrap();
+        }
+        let err = lib.import_file(&source, None, refuse).unwrap_err();
+        assert_eq!(err.code(), "not_recorded", "control: {what}");
     }
 }
 

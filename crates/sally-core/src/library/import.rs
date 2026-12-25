@@ -16,7 +16,8 @@
 //!    hash before anything else reads the file.
 //! 6. The copy made 0444 and synced, then linked into `blobs/sha256/<hex>` without replacing
 //!    a blob already there. A blob found there is used only if it passes inspect's checks
-//!    against this import's size; otherwise the import is refused and the blob left as found.
+//!    against this import's size; otherwise the import is refused, before its gate is asked,
+//!    and the blob left as found.
 //! 7. The row, then the quarantine directory removed.
 //!
 //! Any refusal removes the quarantine directory and leaves no blob and no row. The row is the
@@ -113,11 +114,12 @@ pub(super) fn store(
     // A digest listed already is answered by the row found here, read before anything changes,
     // so no read-back after the insert can turn a listed model into a refusal.
     let listed = lib.index.get(&entry.digest)?;
-    // Listed with its blob in place: nothing would change, so nothing is recorded and the gate
-    // is not asked (as a pull of a stored digest asks none). A listed digest whose blob is
-    // missing or fails its checks goes on: restoring a missing blob is a change.
-    if let Some(stored) = &listed
-        && blob::open_checked(&lib.dirs.blobs, stored).is_ok()
+    // A blob in place that fails its checks refuses here: it is never changed, so nothing could
+    // change and the gate is not asked. Listed with its blob in place: nothing would change
+    // either (as a pull of a stored digest asks none). A listed digest whose blob is missing
+    // goes on, since restoring it is a change; so does a blob without a row.
+    if blob::in_place(&lib.dirs.blobs, &entry)?
+        && let Some(stored) = &listed
     {
         return Ok(stored.clone());
     }
