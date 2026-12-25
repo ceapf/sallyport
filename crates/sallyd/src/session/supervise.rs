@@ -4,9 +4,9 @@
 //! exit, the harness's, the loss of the engine of a served model), meanwhile taking the session's
 //! inference instance and its harness when it is handed them (`instance.rs`; an attach moves no
 //! clock) and its model's server (`model.rs`), and ends the session once:
-//! 1. a harness that still runs is marked as ended by this stop, before anything can end it; then
-//!    the session's operations close, at once: a call arriving from now on is denied
-//!    `session-stopping`, and nothing new starts;
+//! 1. the session's door shuts to new instances and harnesses, and a harness that still runs is
+//!    marked as ended by this stop, before anything can end it; then the session's operations
+//!    close: a call arriving from now on is denied `session-stopping`, and nothing new starts;
 //! 2. `session.timeout` (timeout) or `session.crash` (crash);
 //! 3. every pending approval is withdrawn (`approval.withdraw`, `session-stop`);
 //! 4. the stop signal: a running shell is killed, a write or delete that has not begun aborts;
@@ -33,16 +33,16 @@
 //!    (`Launcher::close`, #94); only then is it removed from the live set and are the stops
 //!    answered.
 //!
-//! Step 1 also shuts the session's door to new instances and harnesses and lists it closing, with
-//! the containers it waits for. One the supervisor was not handed (still launching, cleaned
-//! up, or held by someone else) is waited for in step 7, on its role's side (`instance.rs`).
+//! Step 1 also lists the session closing, with the containers it waits for. One the supervisor was
+//! not handed (still launching, cleaned up, or held by someone else) is waited for in step 7, on
+//! its role's side (`instance.rs`).
 //!
 //! So after `session.stop` no tool, approval or rpc entry of the session is written, whatever
 //! its `in_flight`: a write in flight at the deadline lands before it or fails, and a failed
 //! write means no effect. Teardown entries (`sandbox.*`, the watchdog's, an `infer.refuse` that
 //! was being written, egress closes) follow it, and `session.closed` follows them, except entries of
-//! the egress and watchdog writers and of an instance's observer still outstanding at teardown
-//! (TODO(#156)): an append whose task was aborted while it waited for or ran its blocking write,
+//! the egress and watchdog writers and of an instance's or a harness's observer still outstanding
+//! at teardown (TODO(#156)): an append whose task was aborted while it waited for or ran its blocking write,
 //! and an `egress.response` started from a body's drop on a detached task (#72). Such an entry
 //! holds the sandbox's own request text (host, target), redacted with the session's own forms
 //! whenever it lands, plus counts and secret names; watchdog entries hold no sandbox text. A
@@ -349,8 +349,8 @@ impl Registry {
             Some(r) => Why::Other(r),
             None => Why::first(&mut requests, deadline, &mut crashes, &exit, &mut model).await,
         };
-        // 1. Before any await. The harness first: one that still runs now is ended by this stop,
-        // also if it exits in the drain because its sockets close.
+        // 1. Before any await. The door and the harness first: none starts from now on, and one that
+        // still runs is ended by this stop, also if it exits in the drain because its sockets close.
         self.p.launcher.harness_stopping(&sid);
         ops.close();
         let state = self.p.launcher.shut(&sid);
@@ -821,8 +821,9 @@ mod tests {
     /// reading in each of its [`STOP_ATTEMPTS`], the same pauses, and one [`INSTANCE_WAIT`] for
     /// work on it that is not the stop's own.
     ///
-    /// A harness that had ended by itself is waited for once before any removal begins, at most
-    /// [`EVENTS_TIMEOUT`], for its observer's reading at that end; one that `sallyd` ends needs
+    /// A harness that had ended by itself is waited for once in all, before any removal begins, at
+    /// most [`EVENTS_TIMEOUT`], for its observer's reading at that end
+    /// (`HarnessObserver::stopping`); one that `sallyd` ends needs
     /// none. Its stop has a last reading in each of its [`STOP_ATTEMPTS`] (up to two
     /// [`EVENTS_TIMEOUT`] reads: its own, and one of its observer's before the lock), and the same
     /// pauses and [`INSTANCE_WAIT`].

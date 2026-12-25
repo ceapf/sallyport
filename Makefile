@@ -187,6 +187,7 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs t
                        overlap.rs scan.rs images.rs changes.rs cgroup.rs dirs.rs podman.rs binaries.rs \
                        disk.rs stage.rs engine.rs mount_probe.rs entries.rs storage.rs hermetic.rs \
                        launch/error.rs launch/parts.rs launch/unconfirmed.rs budget.rs orphans.rs unload.rs \
+                       harness_exit.rs \
                        connect.rs infer_socket.rs oci/mod.rs oci/config.rs oci/facts.rs \
                        oci/intent.rs oci/linux.rs oci/mounts.rs oci/process.rs oci/seccomp.rs) \
                        $(addprefix crates/sallyd/src/daemon/,mod.rs crash.rs startup.rs stale.rs install.rs bundled.rs \

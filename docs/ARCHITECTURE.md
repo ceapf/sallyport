@@ -619,7 +619,8 @@ refusal audits the real role.
   not handed can follow `session.stop`, never `session.closed`. The launch hands a pidfd of the
   init in as its last step before `podman start`, in one step with the look whether the session
   is stopping: a harness that started can be killed without podman, and one that comes after a
-  stop or a kill began never starts.
+  stop or a kill began never starts. A harness that ends inside the launch's start grace has no
+  observer yet: the launch fails with `sandbox.refuse`, and no `harness.exit` is written.
 - An instance's observer also writes the engine's end, `infer.unload {role, reason}`, once.
   The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
   `malformed`, `connect` (the last three are losses the engine's backend tells of, §4.4). A
@@ -725,10 +726,11 @@ the stage task (`watchdog.rs`):
 **Killing.** Every kill audits `session.resource_limit` first. Then it ends the session's other
 writers of audit entries, without podman: the session's door to new harnesses and instances shuts,
 its operations close (a call is denied `session-stopping`), and its harness gets SIGKILL through
-its pidfd (`harness.exit` says `stopped`). Then it kills and removes the workspace's
+its pidfd (`harness.exit` says `stopped`). What the harness had sent by then is still read, at the
+listener's rate, and recorded (THREAT_MODEL §6). Then it kills and removes the workspace's
 container, retrying every 2 s until it is confirmed gone, the signal to the harness with it. The
-session ends `relay-lost`, and its stop removes the harness's container. The kill audits `session.kill_failed` once if
-the first attempt fails. The kill happens even if an audit write fails.
+session ends `relay-lost`, and its stop removes the harness's container. The kill audits
+`session.kill_failed` once if the first attempt fails. The kill happens even if an audit write fails.
 
 **Cgroup observer** (#27, every session). Between `podman init` and `podman
 start` (step 7), the launcher reads the init's `0::` line of `/proc/<pid>/cgroup` through the
@@ -1676,9 +1678,9 @@ further effect):
 7. The containers. The stops begin in order, the harness's, the instance's, the workspace's, and
    none waits for another to end. First one try at the harness's entries (`harness.exit` if it is
    still unwritten, then its `sandbox.stop`), then one at the instance's (`infer.unload` likewise,
-   then its `sandbox.stop`; a refused one is written by its next attempt), so that their `sandbox.stop` come before the workspace's.
-   Then each container has its own rounds
-   of up to 3 attempts (`stop_role`, `Launcher::stop`), with its own count, pauses and
+   then its `sandbox.stop`; a refused one is written by its next attempt), so that their
+   `sandbox.stop` come before the workspace's. Then each container has its own rounds of up to 3
+   attempts (`stop_role`, `Launcher::stop`), with its own count, pauses and
    `sandbox.stop_failed`: a `podman rm` that fails or hangs holds back only its own container.
    The workspace's rounds wait for the operations still running past the drain; the others' do
    not, so such an operation does not hold the model slot. A stop request ends every pause; one

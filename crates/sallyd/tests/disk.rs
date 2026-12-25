@@ -11,7 +11,10 @@
 //! the wrapper re-runs it once and exits 6 if it still cannot run. Outside the wrapper it fails.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -535,11 +538,31 @@ fn calls(x: &Lx) -> usize {
     all.iter().filter(|e| e.starts_with("tool.")).count()
 }
 
+/// The reply to one line on session `s`'s `agent.sock`, sent from the host.
+async fn call_from_the_host(x: &Lx, s: &SessionInfo, call: &serde_json::Value) -> String {
+    // Through its folder's descriptor: the socket's own path is too long for an address.
+    let dir = std::fs::File::open(x.session_paths(&s.id).harness_sockets()).unwrap();
+    let line = format!("{call}\n");
+    let reply = tokio::task::spawn_blocking(move || {
+        let short = format!("/proc/self/fd/{}/agent.sock", dir.as_raw_fd());
+        let mut conn = UnixStream::connect(short).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        conn.write_all(line.as_bytes()).unwrap();
+        let mut reply = String::new();
+        BufReader::new(conn).read_line(&mut reply).unwrap();
+        reply
+    });
+    reply.await.unwrap()
+}
+
 /// A harness writes entries of its session with every call, refused ones too, so a floor kill ends
 /// it as well, and first: with the workspace's `podman kill` held, the harness is gone within 20 s
-/// and no call of its is recorded any more. Its end is `stopped` and the session's `relay-lost`, as
-/// a floor kill without a harness ends it. Control, first, in-test: until the floor is crossed its
-/// calls go on being recorded.
+/// and no call of its is recorded any more. The session's operations are closed by then too: a call
+/// that still arrives, here from the host, is denied `session-stopping`. The harness's end is
+/// `stopped` and the session's `relay-lost`, as a floor kill without a harness ends it. Control,
+/// first, in-test: until the floor is crossed its calls go on being recorded, and the host's is
+/// answered.
 #[test]
 fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
     let Some(_serial) = floor_serial("rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace")
@@ -580,6 +603,8 @@ fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
         let before = calls(&x);
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(calls(&x) > before, "control: its calls go on");
+        let answered = call_from_the_host(&x, &s, &call).await;
+        assert!(!answered.is_empty() && !answered.contains("session-stopping"));
         assert!(x.events.args("session.resource_limit").is_none());
 
         std::fs::write(dir.join("holdkill"), b"").unwrap();
@@ -598,6 +623,8 @@ fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
             "a call after its end: {:#?}",
             x.events.all()
         );
+        let denied = call_from_the_host(&x, &s, &call).await;
+        assert!(denied.contains("session-stopping"), "{denied}");
         assert!(exists(&s.container), "control: that kill is still held");
         assert!(x.events.args("session.stop").is_none(), "it still runs");
         std::fs::remove_file(dir.join("holdkill")).unwrap();

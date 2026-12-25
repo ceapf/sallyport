@@ -3,8 +3,8 @@
 //! reason of the end it sees and says that there was one, which ends the session unless `sallyd`
 //! ended the harness; the stop writes the one `harness.exit`, before the session's `session.stop`.
 //!
-//! The reading at the end is the observer's. A stop that finds the harness ended waits for it, at
-//! most [`EVENTS_TIMEOUT`], and reads nothing itself; an end whose reading takes longer is
+//! The reading at the end is the observer's. A stop that finds the harness ended waits for it,
+//! once and at most [`EVENTS_TIMEOUT`], and reads nothing itself; an end whose reading takes longer is
 //! `unknown`. A harness that still ran when the stop began needs no reading.
 
 use std::sync::Arc;
@@ -83,8 +83,13 @@ impl HarnessObserver {
         let reason = if s.init.stopped() {
             HarnessExit::Stopped
         } else {
-            let _ = tokio::time::timeout(EVENTS_TIMEOUT, s.over.wait()).await;
-            // Unless the observer has kept another.
+            // Once at most, whatever the observer does: this try keeps a reason, and a later one
+            // finds it. Not under the lock, which the end takes to keep its own.
+            let kept = s.once.lock().await.is_kept();
+            if !kept {
+                let _ = tokio::time::timeout(EVENTS_TIMEOUT, s.over.wait()).await;
+            }
+            // Unless another is kept.
             HarnessExit::Unknown
         };
         let mut once = s.once.lock().await;

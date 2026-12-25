@@ -168,6 +168,11 @@ impl<R: Copy> Once<R> {
         Some(*self.first.get_or_insert(reason))
     }
 
+    /// Whether a reason is kept, its entry written or not: no other is taken any more.
+    pub(super) fn is_kept(&self) -> bool {
+        self.first.is_some()
+    }
+
     /// The entry was written: nothing is kept again.
     pub(super) fn written(&mut self) {
         self.done = true;

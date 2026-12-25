@@ -8,10 +8,10 @@
 //! its role's: the engine's is below, the harness's in `harness_observer.rs`.
 //!
 //! An instance's observer also writes the engine's end, `infer.unload`, once (`unload.rs`). The
-//! reason is `oom` when the reading at the end,
-//! or the last one before it, counts a memory kill since launch; otherwise `exited`
-//! when the reading came before the cgroup went, `killed` when it did not. Whether it does is a
-//! race with the cgroup's removal (PROBE_NOTES, "An inference instance's end").
+//! reason is `oom` when the reading at the end, or the last one before it, counts a memory kill
+//! since launch; otherwise `exited` when the reading came before the cgroup went, `killed` when it
+//! did not. Whether it does is a race with the cgroup's removal (PROBE_NOTES, "An inference
+//! instance's end").
 //!
 //! A stop takes the write-once lock, reads the counters once more and writes `stopped` if
 //! nothing was written and the engine was still running (its init had not ended and its cgroup

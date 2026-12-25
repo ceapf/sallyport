@@ -279,8 +279,8 @@ impl RoleRunning {
 
     /// Ends the handle of a container confirmed gone whose last entries could not be written:
     /// its drop stops nothing, so no stop writes a late entry of it. A `sandbox.stop` never
-    /// written is an oplog line here; each refused `infer.unload` was one when it was refused. A
-    /// handle whose container may be there is dropped as any other.
+    /// written is an oplog line here; each refused `infer.unload` or `harness.exit` was one when it
+    /// was refused. A handle whose container may be there is dropped as any other.
     pub(crate) fn give_up_entries(mut self) {
         if !self.removed {
             return;
@@ -698,7 +698,7 @@ impl Launcher {
         );
         match self.start_prepared(prepared, progress).await {
             Ok(started) => {
-                let launched = finish(extra, started, name, subject, level, role, self).await?;
+                let launched = finish(extra, started, name, subject, level, role, self)?;
                 // The model's lease leaves the launch's progress only for the built handle.
                 Ok(launched.holding(progress.lease.take(), progress.work.clone()))
             }
@@ -951,7 +951,7 @@ impl Extra {
 /// The handle of a started container, held by the caller: from here on a drop stops it
 /// (RT-AG-08b). An `Err` here comes back through the one cleanup path. A workspace's `Running`
 /// carries the launcher's free-space floor for the file tools.
-async fn finish(
+fn finish(
     extra: Extra,
     started: Started,
     name: String,

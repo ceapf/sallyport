@@ -730,16 +730,17 @@ impl Launcher {
         self.sessions.shut(id)
     }
 
-    /// Session `id`'s stop begins, its first step: a harness that still runs is ended by `sallyd`,
-    /// whatever ends it from now on (`harness.exit` says `stopped`). It touches no container and
-    /// does not wait. Also for a harness its supervisor was not handed.
+    /// Session `id`'s stop begins, its first step: its door shuts, as [`Self::shut`] does, and a
+    /// harness that still runs is ended by `sallyd`, whatever ends it from now on (`harness.exit`
+    /// says `stopped`). In that order, so that none starts unmarked in between. It touches no
+    /// container and does not wait. Also for a harness its supervisor was not handed.
     pub(crate) fn harness_stopping(&self, id: &str) {
-        if let Some(harness) = self.sessions.harness_init(id) {
+        if let Some(harness) = self.sessions.shut_harness(id) {
             harness.stopping();
         }
     }
 
-    /// As [`Self::shut`], for the session's watchdog, with the init of the session's harness: one
+    /// As [`Self::shut`], with the init of the session's harness, for the session's watchdog: one
     /// still launching never starts, any other is the caller's to kill.
     pub(in crate::sandbox) fn shut_harness(&self, id: &str) -> Option<Arc<HarnessInit>> {
         self.sessions.shut_harness(id)

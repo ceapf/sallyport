@@ -447,7 +447,8 @@ impl Sessions {
     }
 
     /// The init of `id`'s harness, once it was handed in and until the claim is freed.
-    pub(super) fn harness_init(&self, id: &str) -> Option<Arc<HarnessInit>> {
+    #[cfg(test)]
+    fn harness_init(&self, id: &str) -> Option<Arc<HarnessInit>> {
         self.lock().harness_init(id)
     }
 
