@@ -147,12 +147,52 @@ async fn gone_within(container: &str, limit: Duration) -> bool {
 }
 
 /// `sh -c <script>` in the container, on the blocking pool: the watchdog runs on this test's
-/// runtime and must keep running while the exec blocks.
-async fn sh(container: &str, script: String) -> (i32, String) {
-    let c = container.to_owned();
-    tokio::task::spawn_blocking(move || exec_in(&c, &["sh", "-c", &script]))
-        .await
-        .unwrap()
+/// runtime and must keep running while the exec blocks. It starts as the product's own exec does,
+/// with the session's exec gate held until the script runs: a walk, which other programs' writes
+/// can begin at any moment, pauses the container, and podman starts nothing in a paused one
+/// (#517). From then on the gate is free, and walks go on beside the script.
+async fn sh(r: &Running, script: &str) -> (i32, String) {
+    static STARTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let begun = format!("/tmp/begun-{n}");
+    let script = format!("echo > {begun}; {script}");
+    let gate = r.exec_gate();
+    let held = gate.lock().await;
+    let c = r.container().to_owned();
+    let run = tokio::task::spawn_blocking(move || exec_in(&c, &["sh", "-c", &script]));
+    let end = Instant::now() + Duration::from_secs(30);
+    while !run.is_finished() && Instant::now() < end {
+        let (c, begun) = (r.container().to_owned(), begun.clone());
+        let seen = tokio::task::spawn_blocking(move || exec_in(&c, &["test", "-e", &begun]).0);
+        if seen.await.unwrap() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(held);
+    run.await.unwrap()
+}
+
+/// [`sh`] waits for a walk to end: with the gate held and the container paused, as the watchdog
+/// has them for a walk, the script starts once both are let go.
+#[test]
+fn a_script_begun_during_a_walk_starts_after_it() {
+    rt().block_on(async {
+        let x = Lx::with_floor(DiskFloor::default());
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let r = x.launch(&v, "paused").await.unwrap();
+        let gate = r.exec_gate();
+        let held = gate.lock().await;
+        assert!(podman(&["pause", r.container()]).status.success());
+        let mut run = Box::pin(sh(&r, "echo ran"));
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut run).await;
+        assert!(early.is_err(), "it did not wait: {early:?}");
+        assert!(podman(&["unpause", r.container()]).status.success());
+        drop(held);
+        assert_eq!(run.await, (0, "ran\n".to_owned()));
+        x.stop(r).await;
+    });
 }
 
 /// Writes zeros at full speed until the session is killed (the exec then returns). Capped at
@@ -161,7 +201,7 @@ async fn sh(container: &str, script: String) -> (i32, String) {
 async fn write_until_killed(r: &Running, path: &str, room: u64) {
     let count = 2 * room / MIB;
     let script = format!("dd if=/dev/zero of={path} bs=1M count={count} 2>/dev/null; sleep 30");
-    let _ = sh(r.container(), script).await;
+    let _ = sh(r, &script).await;
 }
 
 /// The floor kills an `rw` writer: mounts that had no limit at all before.
@@ -496,8 +536,8 @@ fn rt_ag_09_rename_churn_does_not_evade_stage_size() {
              mv d2/f$i d1/f$i; done; done) & \
              for fd in 3 4 5 6; do dd if=/dev/zero bs=1M count=24 2>/dev/null >&$fd; done; \
              sleep 30";
-        let (_, out) = sh(r.container(), script.to_owned()).await;
-        let du = sh(r.container(), "du -sk /workspace/o".to_owned()).await;
+        let (_, out) = sh(&r, script).await;
+        let du = sh(&r, "du -sk /workspace/o").await;
         assert!(
             gone_within(r.container(), Duration::from_secs(20)).await,
             "not killed: exec {out:?}, du {du:?}, events {:?}, args {:?}",
@@ -555,7 +595,7 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         let busy = x.launch(&tree, "busy").await.unwrap();
         let script = "cd /workspace/o; for d in $(seq 1 100); do mkdir t$d; \
              (cd t$d; seq 1 2000 | xargs touch); done";
-        let (code, out) = sh(busy.container(), script.to_owned()).await;
+        let (code, out) = sh(&busy, script).await;
         assert_eq!(code, 0, "{out}");
         let rw =
             x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
