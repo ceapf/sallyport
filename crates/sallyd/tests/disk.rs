@@ -4,14 +4,17 @@
 //! The floor is a launcher setting (`DiskFloor`), the same one `sallyd`'s configuration sets, so
 //! these tests run on whatever filesystem holds the target directory. The writer tests place the
 //! floor 2 GiB below its current free space; after the launch a host file takes that room down to
-//! a few hundred MiB, so a full-speed writer crosses the floor quickly. There is no test-only path
-//! in the launcher. The fixture is `common::container`; these tests never skip.
+//! a few hundred MiB, so a full-speed writer crosses the floor quickly. While the writer runs the
+//! same file takes back what other processes free (`common::fill`), and stops short of the floor.
+//! There is no test-only path in the launcher. The fixture is `common::container`; these tests
+//! never skip.
 //! A floor writer test whose disk-free lock never came free has not run: under
 //! `scripts/test-run.sh` it lists itself and returns, so its first-pass PASS is not a verdict;
 //! the wrapper re-runs it once and exits 6 if it still cannot run. Outside the wrapper it fails.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::os::unix::fs::MetadataExt as _;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -21,6 +24,7 @@ use serde_json::json;
 
 mod common;
 use common::container::*;
+use common::fill::{Fill, Held, free_now, take_back};
 use common::tools::session;
 use common::*;
 
@@ -49,12 +53,6 @@ fn serial() -> std::fs::File {
 fn floor_serial(name: &str) -> Option<(std::fs::File, std::fs::File)> {
     let disk = disk_free_lock(name)?;
     Some((disk, serial()))
-}
-
-/// Bytes available to unprivileged users on the filesystem of the test fixtures.
-fn free_now() -> u64 {
-    let s = rustix::fs::statvfs(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    s.f_bavail * s.f_frsize
 }
 
 /// A launcher whose floor sits `margin` bytes below the current free space. Fails (never skips)
@@ -90,39 +88,32 @@ const START_ROOM: u64 = 2048 * MIB;
 /// How far below the floor a [`Fill`] holds the free space, once a test wants it crossed.
 const HOLD: u64 = 64 * MIB;
 
-/// A host file that takes free space, so that a test's room above the floor does not depend on
-/// what other processes freed or took since the floor was set. Removed at the end, also when the
-/// test fails.
-struct Fill {
-    path: std::path::PathBuf,
-    file: std::fs::File,
-}
+/// How far above the floor the host file stops while a container writes at full speed. The writer
+/// makes the rest of the way, so the host file never makes the crossing.
+const WRITER_STRETCH: u64 = 64 * MIB;
 
-impl Fill {
-    fn at(path: std::path::PathBuf) -> Fill {
-        let file = std::fs::File::create(&path).unwrap();
-        Fill { path, file }
-    }
-
-    /// Grows the file until at most `free` bytes are available. It never shrinks.
-    fn down_to(&self, free: u64) {
-        let above = free_now().saturating_sub(free);
-        if above > 0 {
-            let end = self.file.metadata().unwrap().len();
-            let flags = rustix::fs::FallocateFlags::empty();
-            rustix::fs::fallocate(&self.file, flags, end, above).unwrap();
-        }
-    }
-
-    fn dev(&self) -> u64 {
-        self.file.metadata().unwrap().dev()
-    }
-}
-
-impl Drop for Fill {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+/// One look of a [`Held`] takes back what others freed and nothing else.
+#[test]
+fn a_held_level_takes_back_only_what_others_freed() {
+    // Room for 1000 above a stop of 100: the sum of free space and written bytes starts at 1000.
+    let look = |lowest, written, free| take_back(lowest, written, free, written, 100);
+    // The writer's own growth takes nothing.
+    assert_eq!(look(1000, 0, 1000), (1000, 0));
+    assert_eq!(look(1000, 300, 700), (1000, 0));
+    // Freed more slowly than the writer writes: the free space falls, and 50 are still taken back.
+    assert_eq!(look(1000, 300, 750), (1000, 50));
+    // Taken by others, then freed again: the sum's lowest is what counts.
+    assert_eq!(look(1000, 300, 600), (900, 0));
+    assert_eq!(look(900, 300, 700), (900, 100));
+    // It stops at the stop, and below it takes nothing.
+    assert_eq!(look(1000, 880, 150), (1000, 30));
+    assert_eq!(look(1000, 960, 120), (1000, 20));
+    assert_eq!(look(1000, 990, 90), (1000, 0));
+    // The writer adds 50 between the two readings of its files, before or after the free space is
+    // read: what is taken can be less than what was freed, never more.
+    assert_eq!(take_back(1000, 300, 650, 350, 100), (1000, 0));
+    assert_eq!(take_back(1000, 300, 700, 350, 100), (1000, 0));
+    assert_eq!(take_back(1000, 300, 720, 350, 100), (1000, 20));
 }
 
 /// Whether the container is gone within 20 s while `fill` holds the free space below `floor`.
@@ -196,13 +187,31 @@ fn a_script_begun_during_a_walk_starts_after_it() {
     });
 }
 
-/// Writes zeros at full speed until the session is killed (the exec then returns). Capped at
-/// twice the room above the floor, so a broken watchdog fails the test instead of filling the
-/// disk.
-async fn write_until_killed(r: &Running, path: &str, room: u64) {
+/// Writes zeros at full speed to `path` in the container (`host` on the host), from `room` bytes
+/// above the floor, until the session is killed (the exec then returns), and waits until its
+/// container is gone. Capped at twice the room, so a broken watchdog fails the test instead of
+/// filling the disk. Meanwhile `hog` takes back what other processes free, so neither the cap nor
+/// a `stage_size` above the room is reached first; it stops [`WRITER_STRETCH`] above the floor,
+/// and at least that much must be the writer's: the host file does not make the crossing. Known
+/// limit: near the floor nothing is taken back, so if others free space faster than the writer
+/// writes until it reaches its cap, the floor is not crossed and the test is red.
+async fn write_until_killed(
+    r: &Running,
+    (path, host): (&str, PathBuf),
+    hog: Fill,
+    floor: u64,
+    room: u64,
+) {
+    let (code, out) = sh(r, &format!(": > {path}")).await;
+    assert_eq!(code, 0, "{out}");
+    let mut held = Held::start(hog, &[host], Some(floor + room), floor + WRITER_STRETCH);
     let count = 2 * room / MIB;
     let script = format!("dd if=/dev/zero of={path} bs=1M count={count} 2>/dev/null; sleep 30");
     let _ = sh(r, &script).await;
+    let gone = gone_within(r.container(), Duration::from_secs(20)).await;
+    let saw = held.end();
+    assert!(gone, "not killed: {saw:?}");
+    assert!(saw.written >= WRITER_STRETCH, "crossing: {saw:?}");
 }
 
 /// The floor kills an `rw` writer: mounts that had no limit at all before.
@@ -220,8 +229,8 @@ fn rt_ag_09_a_full_speed_writer_in_an_rw_mount_is_stopped_by_the_floor() {
         let r = x.launch(&v, "rw-fill").await.unwrap();
         let hog = Fill::at(x.f.root.join("hog"));
         hog.down_to(floor + 512 * MIB);
-        write_until_killed(&r, "/workspace/p/fill", 512 * MIB).await;
-        assert!(gone_within(r.container(), Duration::from_secs(20)).await);
+        let fill = x.f.root.join("home/code/myproject/fill");
+        write_until_killed(&r, ("/workspace/p/fill", fill), hog, floor, 512 * MIB).await;
         let a = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(a["reason"], "disk-floor", "{a}");
         assert_eq!(a["filesystem"], "filesystem.mounts[0]", "{a}");
@@ -354,8 +363,8 @@ fn rt_ag_09_a_full_speed_writer_in_a_staged_mount_is_stopped_by_the_floor() {
             "the host's own write is not the session's"
         );
         hog.down_to(floor + 512 * MIB);
-        write_until_killed(&r, "/workspace/o/fill", 512 * MIB).await;
-        assert!(gone_within(r.container(), Duration::from_secs(20)).await);
+        let fill = r.paths().stage(0).upper.join("fill");
+        write_until_killed(&r, ("/workspace/o/fill", fill), hog, floor, 512 * MIB).await;
         let a = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(a["reason"], "disk-floor", "{a}");
         assert_eq!(a["filesystem"], "state", "{a}");
@@ -503,6 +512,8 @@ fn a_launch_that_writes_no_host_folder_is_refused_below_the_floor_on_the_audit_f
 /// meets an entry that vanished between its listing and its `stat`: the verdict is
 /// `stage-size`, never `unmeasurable`. A race that rarely fires cannot show a walk that is
 /// not frozen, so the host also watches the container's cgroup: it must be seen frozen.
+/// The session's own growth has to wake the walk. Space that other processes free would hide it
+/// (THREAT_MODEL §6, a known gap of `stage_size`), so a host file takes that back ([`Held`]).
 #[test]
 fn rt_ag_09_rename_churn_does_not_evade_stage_size() {
     let _serial = serial();
@@ -537,11 +548,20 @@ fn rt_ag_09_rename_churn_does_not_evade_stage_size() {
              mv d2/f$i d1/f$i; done; done) & \
              for fd in 3 4 5 6; do dd if=/dev/zero bs=1M count=24 2>/dev/null >&$fd; done; \
              sleep 30";
+        // The same four files, empty and open on the host before the data comes.
+        let made = "cd /workspace/o; mkdir -p d1 d2; for i in 1 2 3 4; do : > d1/f$i; done";
+        let (code, out) = sh(&r, made).await;
+        assert_eq!(code, 0, "{out}");
+        let upper = r.paths().stage(0).upper;
+        let files = [1, 2, 3, 4].map(|i| upper.join(format!("d1/f{i}")));
+        let mut held = Held::start(Fill::at(x.f.root.join("hog")), &files, None, 0);
         let (_, out) = sh(&r, script).await;
         let du = sh(&r, "du -sk /workspace/o").await;
+        let gone = gone_within(r.container(), Duration::from_secs(20)).await;
+        let saw = held.end();
         assert!(
-            gone_within(r.container(), Duration::from_secs(20)).await,
-            "not killed: exec {out:?}, du {du:?}, events {:?}, args {:?}",
+            gone,
+            "not killed: exec {out:?}, du {du:?}, {saw:?}, events {:?}, args {:?}",
             x.events.list(),
             x.events.args("session.resource_limit")
         );
@@ -604,8 +624,8 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         let hog = Fill::at(x.f.root.join("hog"));
         hog.down_to(floor + 768 * MIB);
         let started = Instant::now();
-        write_until_killed(&writer, "/workspace/p/fill", 768 * MIB).await;
-        assert!(gone_within(writer.container(), Duration::from_secs(20)).await);
+        let fill = x.f.root.join("home/code/myproject/fill");
+        write_until_killed(&writer, ("/workspace/p/fill", fill), hog, floor, 768 * MIB).await;
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "the floor reacted within its poll"

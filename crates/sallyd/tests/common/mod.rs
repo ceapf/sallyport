@@ -11,6 +11,7 @@ use sally_core::manifest::{HostEnv, Validated, ValidatedManifest, load};
 pub mod built;
 pub mod container;
 pub mod egress;
+pub mod fill;
 pub mod forms;
 pub mod intercept;
 pub mod locks;
