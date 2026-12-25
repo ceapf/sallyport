@@ -217,12 +217,25 @@ fn run_bounded(x: (Client, SyncSender<Frame>), lines: &[&str], hook: Option<(usi
 
 /// [`run_bounded`] on a terminal whose typed-ahead input can be discarded (`flush_ok`) or not.
 fn run_flushing(
-    (mut c, queue): (Client, SyncSender<Frame>),
+    x: (Client, SyncSender<Frame>),
     lines: &[&str],
     hook: Option<(usize, Hook)>,
     flush_ok: bool,
 ) -> Run {
+    run_sized(x, lines, hook, flush_ok, &[SCREEN_SIZE])
+}
+
+/// [`run_flushing`] on a terminal that is `sizes` in turn, one for each time it is asked, and
+/// stays at the last.
+fn run_sized(
+    (mut c, queue): (Client, SyncSender<Frame>),
+    lines: &[&str],
+    hook: Option<(usize, Hook)>,
+    flush_ok: bool,
+    sizes: &[Size],
+) -> Run {
     let lines: VecDeque<String> = lines.iter().map(|l| format!("{l}\n")).collect();
+    let mut sizes: VecDeque<Size> = sizes.iter().copied().collect();
     let (done, result) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let script = Script {
@@ -241,7 +254,13 @@ fn run_flushing(
                 Err(std::io::Error::other("tcflush failed"))
             }
         };
-        let mut size = || SCREEN_SIZE;
+        let mut size = || {
+            let now = *sizes.front().unwrap();
+            if sizes.len() > 1 {
+                sizes.pop_front();
+            }
+            now
+        };
         let code = {
             let mut tty = Tty {
                 input: &mut input,
@@ -739,7 +758,8 @@ fn echoed(shown: &str, typed: &[&str]) -> String {
 }
 
 /// For every question `shown` asks: whether it offers approve, and whether `marker` is in the
-/// rows above it on the last screen (the question's own row is the screen's last).
+/// rows above it on the last screen (the question's own row is the screen's last), the gutter
+/// taken off each row: a marker may cross a row's edge.
 fn questions(shown: &str, marker: &str) -> Vec<(bool, bool)> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -756,9 +776,13 @@ fn questions(shown: &str, marker: &str) -> Vec<(bool, bool)> {
         let rows = screen_rows(shown.get(..start).unwrap_or_default());
         // The last row is the partial one the question is printed on.
         let above = rows.len().saturating_sub(SCREEN.1);
-        let seen = rows
-            .get(above..rows.len().saturating_sub(1))
-            .is_some_and(|r| r.concat().contains(marker));
+        let last = rows.get(above..rows.len().saturating_sub(1));
+        let text: String = last
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.strip_prefix(GUTTER).unwrap_or(r))
+            .collect();
+        let seen = text.contains(marker);
         out.push((approvable, seen));
         from = at + DENY_QUESTION.len();
     }
@@ -777,8 +801,8 @@ fn unrun_padding() -> String {
 }
 
 /// RT-AG-04, the padded case (#290), as the CLI shows it: a cut prompt whose full text is about
-/// 100 KiB keeps its command in the last screen of 80 columns and 24 rows before every question,
-/// a question asked again included, or the prompt can only be denied.
+/// 100 KiB keeps its command in the last screen of 80 columns and 24 rows before every question
+/// that offers approve, a question asked again included. No page offers it.
 #[test]
 fn rt_ag_04_a_padded_prompt_keeps_its_command_above_every_question() {
     let marker = "marker-cmd";
@@ -814,10 +838,16 @@ fn rt_ag_04_a_padded_prompt_keeps_its_command_above_every_question() {
     p["truncated"] = json!(true);
     p["action"] = json!(format!("{cut}... (+{} bytes)", full.len() - cut.len()));
     p["full"] = json!(full);
+    let (typed, pages) = through_the_pages(&p, &typed);
     let f = daemon("padded", vec![p], 1);
     let r = run_with(&f, &typed, None);
     let asked = questions(&echoed(&r.shown, &typed), marker);
-    assert_eq!(asked.len(), 4, "asked, then asked again three times");
+    assert_eq!(
+        asked.len(),
+        pages + 4,
+        "every page, then asked, then asked again three times"
+    );
+    assert_eq!(asked[pages..], [(true, true); 4], "after the last page");
     for (approvable, seen) in asked {
         let tail: String = r
             .shown
@@ -833,6 +863,385 @@ fn rt_ag_04_a_padded_prompt_keeps_its_command_above_every_question() {
             "approvable, and the last screen before the question does not hold the command: ...{tail}"
         );
     }
+}
+
+/// Enter for every page `p` has on the test's screen, then `typed`; and the number of pages.
+fn through_the_pages<'a>(p: &Value, typed: &[&'a str]) -> (Vec<&'a str>, usize) {
+    let p: Prompt = serde_json::from_value(p.clone()).unwrap();
+    let pages = layout(&p, Some(SCREEN_SIZE)).pages.len();
+    assert!(pages > 1, "taller than the screen");
+    let enters = std::iter::repeat_n("", pages);
+    (enters.chain(typed.iter().copied()).collect(), pages)
+}
+
+/// RT-AG-04, the padding before the command, as the CLI shows it: a command at the end of a cut
+/// prompt's full text of about 100 KiB is in the last screen of 80 columns and 24 rows before
+/// every question that offers approve, a question asked again included. No page offers it.
+///
+/// Control, in-test (first): the unpadded twin through the same `approve()`.
+#[test]
+fn rt_ag_04_a_command_after_padding_is_above_every_question() {
+    let marker = "marker-cmd";
+    let typed = ["maybe", "maybe", "maybe", "deny"];
+    let mut plain = prompt("p0");
+    plain["action"] = json!(format!("run [\"w0 w1 w2\" \"{marker}\"]"));
+    let f = daemon("after-control", vec![plain], 1);
+    let r = run_with(&f, &typed, None);
+    let asked = questions(&echoed(&r.shown, &typed), marker);
+    assert_eq!(asked, [(true, true); 4], "control:\n{}", r.shown);
+
+    let full = format!(
+        "run [\"echo\" \"{}\" \"{marker}\"] in \"/workspace/p\"",
+        unrun_padding()
+    );
+    let cut: String = full.chars().take(2000).collect();
+    let mut p = prompt("p1");
+    p["truncated"] = json!(true);
+    p["action"] = json!(format!("{cut}... (+{} bytes)", full.len() - cut.len()));
+    p["full"] = json!(full);
+    let (typed, pages) = through_the_pages(&p, &typed);
+    let f = daemon("after", vec![p], 1);
+    let r = run_with(&f, &typed, None);
+    let asked = questions(&echoed(&r.shown, &typed), marker);
+    let (on_pages, after) = asked.split_at(pages);
+    assert!(on_pages.iter().all(|(approvable, _)| !approvable));
+    assert_eq!(after, [(true, true); 4], "(approvable, the command above)");
+}
+
+/// For every question `shown` asks, the guttered rows above it on the last screen of 80 columns
+/// and 24 rows, joined without the gutter.
+fn screens(shown: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = shown.get(from..).and_then(|s| s.find(DENY_QUESTION)) {
+        let at = from + at;
+        let rows = screen_rows(shown.get(..at).unwrap_or_default());
+        // The last row is the question's own.
+        let above = rows.len().saturating_sub(SCREEN.1);
+        out.push(
+            rows[above..rows.len() - 1]
+                .iter()
+                .filter_map(|r| r.strip_prefix(GUTTER))
+                .collect(),
+        );
+        from = at + DENY_QUESTION.len();
+    }
+    out
+}
+
+/// A prompt whose action is cut, with a full text of 60 rows at 80 columns: with its header, its
+/// label and its digest, three screens of 24 rows. `marker` is in the full text's middle.
+fn three_screens(id: &str, marker: &str) -> (Value, String) {
+    let half: String = unrun_padding().chars().take(2_200).collect();
+    let full = format!("run [\"echo\" \"{half}\" \"{marker}\" \"{half}\"] in \"/workspace/p\"");
+    let mut p = prompt(id);
+    p["truncated"] = json!(true);
+    p["action"] = json!(full.chars().take(2_000).collect::<String>() + "... (+2500 bytes)");
+    p["full"] = json!(full);
+    (p, full)
+}
+
+/// RT-AG-04, the padding on both sides of the command, as the CLI shows it: an action of three
+/// screens is shown in pages, `approve` typed on one of them does not approve, and every row of
+/// the action was on a page before approve is offered, the command in its middle included.
+///
+/// Control, in-test (first): the unpadded twin through the same `approve()` is approvable at once
+/// with its command above the question.
+#[test]
+fn rt_ag_04_a_command_in_the_middle_is_on_a_page_before_approve_is_offered() {
+    let marker = "marker-cmd";
+    let mut plain = prompt("p0");
+    plain["action"] = json!(format!("run [\"echo\" \"{marker}\" \"w0\"]"));
+    let f = daemon("middle-control", vec![plain], 1);
+    let r = run_with(&f, &["approve"], None);
+    let asked = questions(&echoed(&r.shown, &["approve"]), marker);
+    assert_eq!(asked, [(true, true)], "control:\n{}", r.shown);
+    assert_eq!(f.decides()[0]["decision"], "approve", "control");
+
+    let (p, full) = three_screens("p1", marker);
+    let typed = ["approve", "", "", "", "approve"];
+    let f = daemon("middle", vec![p], 1);
+    let r = run_with(&f, &typed, None);
+    let shown = echoed(&r.shown, &typed);
+    let asked = questions(&shown, marker);
+    let offered: Vec<bool> = asked.iter().map(|(approvable, _)| *approvable).collect();
+    assert_eq!(
+        offered,
+        [false, false, false, false, true],
+        "approve is offered after the third page only, the first one shown twice:\n{shown}"
+    );
+    let seen = screens(&shown);
+    assert_eq!(seen[0], seen[1], "the page `approve` was typed on, again");
+    assert_eq!(
+        seen[1..4].concat(),
+        full,
+        "every row of the action was on a page"
+    );
+    assert!(
+        !seen[4].contains(marker),
+        "the command is off the last screen, so only a page showed it"
+    );
+    assert_eq!(r.flushes, 5, "typed-ahead input is discarded at every page");
+    assert_eq!(
+        f.decides(),
+        [json!({"id": "p1", "decision": "approve", "digest": "d-p1", "full_shown": true})],
+        "one decision, the last answer's"
+    );
+}
+
+const PAGE_QUESTION: &str = "Enter, deny or deny-all? ";
+
+/// Anything but Enter, `deny` or `deny-all` shows the same page again, and only Enter goes on.
+#[test]
+fn a_page_goes_on_at_enter_alone() {
+    let (p, _) = three_screens("p1", "marker-cmd");
+    let f = daemon("page-stays", vec![p], 1);
+    let typed = ["approve", "next", "y", "  ", "deny"];
+    let r = run_with(&f, &typed, None);
+    assert_eq!(r.shown.matches(", rows 1 to 22 of 64, ").count(), 4);
+    assert_eq!(r.shown.matches(", rows 23 to 44 of 64, ").count(), 1);
+    assert_eq!(r.shown.matches(PAGE_QUESTION).count(), 5, "{}", r.shown);
+    assert!(!r.shown.contains(APPROVE_QUESTION), "{}", r.shown);
+    assert_eq!(f.decides()[0]["decision"], "deny");
+}
+
+/// `deny` and `deny-all` answer on any page, for the prompt on screen.
+#[test]
+fn a_page_can_be_denied() {
+    for (tag, typed, decision) in [
+        ("page-deny", &["deny"][..], "deny"),
+        ("page-deny-all", &["", "deny-all"], "deny_all_session"),
+    ] {
+        let (p, _) = three_screens("p1", "marker-cmd");
+        let f = daemon(tag, vec![p], 1);
+        let r = run_with(&f, typed, None);
+        assert_eq!(
+            f.decides(),
+            [json!({"id": "p1", "decision": decision, "digest": "d-p1", "full_shown": false})],
+            "{tag}: {}",
+            r.shown
+        );
+        assert_eq!(r.flushes, typed.len(), "{tag}");
+    }
+}
+
+/// On a page as at the question: the terminal closing, or typed-ahead input that cannot be
+/// discarded, denies the prompt on screen and exits non-zero.
+#[test]
+fn no_input_on_a_page_denies() {
+    for (tag, typed, flush_ok, flushes) in [
+        ("page-eof", &[""][..], true, 2),
+        ("page-noflush", &["", "", "", "approve"], false, 1),
+    ] {
+        let (p, _) = three_screens("p1", "marker-cmd");
+        let f = daemon(tag, vec![p], 9);
+        let r = run_flushing(client(&f), typed, None, flush_ok);
+        assert_eq!(r.code, EXIT_REFUSED, "{tag}");
+        assert_eq!(f.decides().len(), 1, "{tag}");
+        assert_eq!(f.decides()[0]["decision"], "deny", "{tag}");
+        assert!(r.shown.contains("denied p1"), "{tag}: {}", r.shown);
+        assert_eq!(r.flushes, flushes, "{tag}");
+    }
+}
+
+/// A terminal that takes `left` screens (each ends with a flush), then fails every write. Its
+/// flush fails with the last of them when `at_flush`, and never otherwise, as a file's does not.
+struct Failing {
+    left: usize,
+    at_flush: bool,
+}
+
+impl Write for Failing {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Err(std::io::Error::other("the terminal takes nothing"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.left = self.left.saturating_sub(1);
+        if self.at_flush && self.left == 0 {
+            return Err(std::io::Error::other("the terminal takes nothing"));
+        }
+        Ok(())
+    }
+}
+
+/// A screen the terminal did not take was not shown: nothing typed under it is used, and the
+/// prompt is denied. Control: the same terminal while it still takes them.
+#[test]
+fn a_screen_the_terminal_does_not_take_denies() {
+    for (tag, left, at_flush, decision, code) in [
+        ("write-ok", 9, false, "approve", EXIT_FAILED),
+        ("write-first", 0, false, "deny", EXIT_REFUSED),
+        ("write-page", 2, false, "deny", EXIT_REFUSED),
+        ("write-question", 3, false, "deny", EXIT_REFUSED),
+        ("flush-first", 1, true, "deny", EXIT_REFUSED),
+        ("flush-page", 3, true, "deny", EXIT_REFUSED),
+    ] {
+        let (p, _) = three_screens("p1", "marker-cmd");
+        let f = daemon(tag, vec![p], 1);
+        let (mut c, _queue) = client(&f);
+        let mut input = std::io::Cursor::new("\n\n\napprove\n");
+        let (mut output, mut err) = (Failing { left, at_flush }, Vec::new());
+        let (mut flush, mut size) = (|| Ok(()), || SCREEN_SIZE);
+        let mut tty = Tty {
+            input: &mut input,
+            output: &mut output,
+            flush: &mut flush,
+            size: &mut size,
+        };
+        assert_eq!(approve(&mut c, &mut tty, &mut err), code, "{tag}");
+        assert_eq!(f.decides().len(), 1, "{tag}");
+        assert_eq!(f.decides()[0]["decision"], decision, "{tag}");
+        drop(c);
+    }
+}
+
+/// A prompt that closes while one of its pages is on screen is told so, and what was typed is
+/// used for no prompt.
+#[test]
+fn a_prompt_that_closes_on_a_page_is_left() {
+    let (p, _) = three_screens("p1", "marker-cmd");
+    let f = daemon("page-closed", vec![p], 1);
+    let hook: Hook = Box::new(|q| {
+        q.send(queued(&note("approval.closed", json!({"id": "p1"}))))
+            .unwrap();
+        q.send(queued(&note("approval.requested", prompt("p2"))))
+            .unwrap();
+    });
+    let r = run_with(&f, &["", "deny", "deny"], Some((1, hook)));
+    assert_eq!(r.shown.matches(PAGE_QUESTION).count(), 2, "{}", r.shown);
+    assert!(
+        r.shown.contains("that prompt closed meanwhile"),
+        "{}",
+        r.shown
+    );
+    assert_eq!(
+        f.decides(),
+        [json!({"id": "p2", "decision": "deny", "digest": "d-p2", "full_shown": false})]
+    );
+}
+
+/// How many pages of `shown` say that their first row is `from`.
+fn pages_from(shown: &str, from: usize) -> usize {
+    shown.matches(&format!(", rows {from} to ")).count()
+}
+
+/// A terminal whose size changed since the last screen starts again at page one, laid out for its
+/// new size, from a later page and from the question alike.
+#[test]
+fn a_changed_size_starts_again_at_the_first_page() {
+    let small = Size {
+        columns: 60,
+        rows: 24,
+    };
+    // Pages one and two at 80 columns, then 60: page one again. Two answers are left for it.
+    let (p, _) = three_screens("p1", "marker-cmd");
+    let f = daemon("resize-page", vec![p], 1);
+    let sizes = [SCREEN_SIZE, SCREEN_SIZE, small];
+    let r = run_sized(client(&f), &["", "", "approve", "deny"], None, true, &sizes);
+    assert_eq!(pages_from(&r.shown, 1), 3, "{}", r.shown);
+    assert_eq!(pages_from(&r.shown, 23), 1, "{}", r.shown);
+    assert!(!r.shown.contains(APPROVE_QUESTION), "{}", r.shown);
+    let last = r.shown.rsplit(PAGE_QUESTION).nth(1).unwrap();
+    assert!(
+        last.lines()
+            .filter(|l| l.starts_with(GUTTER))
+            .all(|l| l.len() < 60),
+        "laid out for 60 columns: {last}"
+    );
+    assert_eq!(f.decides()[0]["decision"], "deny");
+    // After the last page, the size of the question's own screen: the question is not reached.
+    let (p, _) = three_screens("p1", "marker-cmd");
+    let f = daemon("resize-last", vec![p], 1);
+    let sizes = [SCREEN_SIZE, SCREEN_SIZE, SCREEN_SIZE, small];
+    let r = run_sized(
+        client(&f),
+        &["", "", "", "approve", "deny"],
+        None,
+        true,
+        &sizes,
+    );
+    assert!(!r.shown.contains(APPROVE_QUESTION), "{}", r.shown);
+    assert_eq!(f.decides()[0]["decision"], "deny");
+    // Asked, not answered, then narrower: a prompt that fitted has pages now.
+    let mut fits = prompt("p1");
+    fits["action"] = json!(unrun_padding().chars().take(1_400).collect::<String>());
+    let f = daemon("resize-asked", vec![fits], 1);
+    let r = run_sized(
+        client(&f),
+        &["maybe", "approve", "deny"],
+        None,
+        true,
+        &[SCREEN_SIZE, small],
+    );
+    assert_eq!(r.shown.matches(APPROVE_QUESTION).count(), 1, "{}", r.shown);
+    assert_eq!(pages_from(&r.shown, 1), 2, "{}", r.shown);
+    assert_eq!(f.decides()[0]["decision"], "deny");
+}
+
+/// An `approve` typed at a question whose terminal has changed its size since is not taken: the
+/// prompt starts again, laid out for the new size, and says why. `deny` is taken as it is.
+#[test]
+fn an_approve_on_a_changed_size_starts_again() {
+    let small = Size {
+        columns: 80,
+        rows: 12,
+    };
+    let mut fits = prompt("p1");
+    fits["action"] = json!(unrun_padding().chars().take(1_400).collect::<String>());
+    for (tag, typed, starts) in [
+        ("resize-approve", &["approve", "deny"][..], 1),
+        ("resize-deny", &["deny"], 0),
+    ] {
+        let f = daemon(tag, vec![fits.clone()], 1);
+        let sizes = [SCREEN_SIZE, small];
+        let r = run_sized(client(&f), typed, None, true, &sizes);
+        assert_eq!(r.shown.matches(APPROVE_QUESTION).count(), 1, "{tag}");
+        assert_eq!(pages_from(&r.shown, 1), starts, "{tag}: {}", r.shown);
+        let told = "the terminal's size changed: shown again from the start\n";
+        assert_eq!(r.shown.matches(told).count(), starts, "{tag}");
+        assert_eq!(
+            f.decides(),
+            [json!({"id": "p1", "decision": "deny", "digest": "d-p1", "full_shown": false})],
+            "{tag}"
+        );
+    }
+}
+
+/// A prompt that could only be denied on one screen stays so on the next.
+#[test]
+fn a_changed_size_does_not_offer_approve_again() {
+    let f = daemon("resize-deny-only", vec![prompt("p1")], 1);
+    let narrow = Size {
+        columns: 39,
+        rows: 24,
+    };
+    let r = run_sized(
+        client(&f),
+        &["approve", "approve", "deny"],
+        None,
+        true,
+        &[narrow, SCREEN_SIZE],
+    );
+    assert!(!r.shown.contains(APPROVE_QUESTION), "{}", r.shown);
+    assert_eq!(f.decides()[0]["decision"], "deny");
+}
+
+/// A long prompt that can only be denied has its pages too, and then offers no approve.
+#[test]
+fn a_deny_only_prompt_is_shown_in_pages() {
+    let (mut p, _) = three_screens("p1", "marker-cmd");
+    p["full_unavailable"] = json!(true);
+    let (typed, pages) = through_the_pages(&p, &["approve", "deny"]);
+    let f = daemon("page-deny-only", vec![p], 1);
+    let r = run_with(&f, &typed, None);
+    assert_eq!(r.shown.matches(PAGE_QUESTION).count(), pages, "{}", r.shown);
+    assert_eq!(r.shown.matches(DENY_QUESTION).count(), pages + 2);
+    assert!(!r.shown.contains(APPROVE_QUESTION), "{}", r.shown);
+    assert_eq!(f.decides()[0]["decision"], "deny");
 }
 
 /// Reads what the terminal shows from `controller` until it holds `count` questions; panics

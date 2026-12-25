@@ -663,11 +663,19 @@ mod tests {
             // escape again, so the escapes below are the broker's (a client that shows the
             // fields as they come, as the M5 UI will, gets the same text).
             assert!(!laid.dirty, "{name}: a field reached the client unescaped");
+            assert_eq!(
+                laid.pages.is_empty(),
+                name != "padding-50k-no-run" && name != "escape-across-the-cut",
+                "{name}: pages are for what is taller than the screen"
+            );
             let text = laid.shown;
-            // One logical line per field: no raw control character survives.
-            assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{name}");
-            // All ASCII, the cut's tail included (a client's clean-check passes it).
-            assert!(text.is_ascii(), "{name}");
+            for shown in laid.pages.iter().chain([&text]) {
+                // One logical line per field: no raw control character survives.
+                let raw = shown.chars().any(|c| c.is_control() && c != '\n');
+                assert!(!raw, "{name}");
+                // All ASCII, the cut's tail included (a client's clean-check passes it).
+                assert!(shown.is_ascii(), "{name}");
+            }
             // A quote in an argument stays inside its argument.
             assert!(!p.action.contains("x\"]"), "{name}");
             // A cut never splits an escape.
@@ -732,7 +740,9 @@ mod tests {
         sally_cli::approve::layout(&crate::rpc::control_wire::prompt(p), Some(size))
     }
 
-    /// What the CLI prints for `p` before its question, and whether approve is offered.
+    /// `p` as the CLI prints it whole, and whether approve is offered. A prompt taller than the
+    /// screen ends with the block that the approver prints between its last page and the question
+    /// (sally-cli's layout test `the_pages_hold_every_row_once` holds the two together).
     fn before_the_question(p: &Prompt) -> (String, bool) {
         let l = laid_out(p);
         (l.shown, !l.deny_only)
@@ -751,6 +761,58 @@ mod tests {
         let above = rows.len().saturating_sub(SCREEN.1);
         rows.get(above..rows.len().saturating_sub(1))
             .is_some_and(|r| r.concat().contains(marker))
+    }
+
+    /// Whether each of `markers` is in the last screen before the question, as
+    /// [`in_the_last_screen`], with the gutter taken off each row first: a marker may cross a
+    /// row's edge.
+    fn all_in_the_last_screen(shown: &str, markers: &[&str]) -> bool {
+        let rows = screen_rows(shown);
+        let above = rows.len().saturating_sub(SCREEN.1);
+        let last = rows.get(above..rows.len().saturating_sub(1));
+        let text: String = last
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.strip_prefix(sally_cli::approve::GUTTER).unwrap_or(r))
+            .collect();
+        markers.iter().all(|m| text.contains(m))
+    }
+
+    /// RT-AG-04, the padding before the command: a command at the end of a long action, not cut
+    /// or cut with its full text sent, is in the last screen of 80 columns and 24 rows before the
+    /// question, and so is one at its start beside it; the prompt stays approvable.
+    ///
+    /// Control, in-test (first): the unpadded twin through the same prompt and layout.
+    #[test]
+    fn rt_ag_04_a_command_after_padding_is_in_the_last_screen() {
+        let (first, last) = ("first-marker-cmd", "last-marker-cmd");
+        let (plain, approvable) = before_the_question(&prompt(shell(&["echo", last]), None));
+        assert!(
+            approvable && all_in_the_last_screen(&plain, &[last]),
+            "control: the unpadded twin:\n{plain}"
+        );
+        let tall = prompt(shell(&["echo", &unrun(1_900), last]), None);
+        assert!(!tall.truncated, "taller than the screen, and not cut");
+        let cut = prompt(shell(&["echo", &unrun(50 * 1024), last]), None);
+        assert!(cut.truncated && cut.full_on_wire().is_some());
+        let both = prompt(shell(&[first, &unrun(50 * 1024), last]), None);
+        assert!(both.truncated && both.full_on_wire().is_some());
+        let mut missed = Vec::new();
+        for (name, p, markers) in [
+            ("tall", tall, &[last][..]),
+            ("cut", cut, &[last]),
+            ("cut, a marker at each end", both, &[first, last]),
+        ] {
+            let (shown, approvable) = before_the_question(&p);
+            assert!(approvable, "{name}: deny-only");
+            if !all_in_the_last_screen(&shown, markers) {
+                missed.push(name);
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "approvable, and the command is not above the question: {missed:?}"
+        );
     }
 
     /// RT-AG-04, the padded case (#290): a command followed by about 100 KiB of padding keeps its

@@ -746,7 +746,8 @@ impl<S: SessionSet> Control<S> {
             Ok(()) => Done::Ok(json!({})),
             // The desk audited it, except `audit-failed` (its entry could not be written): the
             // one reply without an entry, by the maintainer's Task 11 rule. Nothing was
-            // approved and a `deny_all_session` latch stays.
+            // approved and a `deny_all_session` latch stays. An approve answered `withdrawn` has
+            // its `approval.decide` and the `approval.withdraw` that overtook it.
             Err(e) => Done::Refused(refusal(&e.to_string(), None, Vec::new())),
         }
     }

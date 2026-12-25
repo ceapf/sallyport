@@ -1053,7 +1053,8 @@ finds the session holding the id; none is `unknown-id` (`approval.decide refuse`
 must carry the digest of the prompt the client showed (`digest-mismatch`) and, for a cut prompt,
 `full_shown` (`full-text-not-shown`); refused, the prompt stays pending. A cut prompt whose full
 text is over 256 KiB is sent `full_unavailable` and can only be denied (TODO(#108)).
-`approve` runs that one action once. `deny_all_session` needs a pending id (a stale one is
+`approve` runs that one action once; an approve whose call was withdrawn while it was recorded
+is answered `withdrawn`: the call was denied. `deny_all_session` needs a pending id (a stale one is
 `unknown-id` and sets nothing); it denies that request and every pending one, each with its own
 entry, and latches the session: every later prompt is denied `session-denied` unasked, while
 actions that need no approval still run. It cannot be undone. There is no "allow for this
@@ -2204,14 +2205,23 @@ sallyport/
   the left edge, and every row of request text (the note, then the action, then a cut action's
   full text) is printed behind a gutter (`  | `), wrapped by the CLI to the terminal's width
   (one column to spare), never inside an escape or a marked run, so no row of request text
-  starts where a broker line does. When the prompt is taller than the screen, and above every
-  question asked again, the CLI prints the approval line, the first rows of the action that fit,
-  how many rows it left out, the risk and the digest again, so the start of the action is in
-  the last screen before the question. A prompt can only be denied when fewer than 4 rows of the
-  action's start fit, when the terminal's size is not known or is under 40 columns (laid out at
-  80x24 then, with a line saying why), or when a field fails the CLI's clean-check (shown
-  escaped). The audit's action text is not marked: it keeps every run whole and is cut at its
-  own bound.
+  starts where a broker line does. A prompt taller than the screen is shown in pages, a cut
+  action's full text in the cut action's place; each page names the approval, the prompt's rows it
+  holds, of how many, and the row the action starts at. Below a page, an empty or blank line goes
+  on, `deny` and `deny-all` answer, and anything else, `approve` too, shows the page again;
+  typed-ahead input is discarded before each one. Only after the last page is `approve` offered.
+  The terminal's size is read again after every line typed: when it changed since the screen was
+  printed, only a deny is taken, and the prompt starts again at its first page. A screen the
+  terminal does not take denies the prompt. After the last page, and above every
+  question asked again, the CLI prints the approval line, the first and the last rows of the
+  whole action that fit, how many rows it left out between them, the risk and the digest again,
+  so both ends of the action are in the last screen before the question. A prompt can only be
+  denied when the action does not fit and fewer than 4 rows of either end do, when the
+  terminal's size is not known or is under 40 columns (laid out at 80x24 then, with a line
+  saying why), or when a field fails the CLI's clean-check (shown escaped). `sally approvals`,
+  which asks nothing, prints a prompt whole, on a terminal with that block after one that is
+  taller than the screen. The audit's action text is not marked: it keeps
+  every run whole and is cut at its own bound.
 - **Approval events** (Task 10; each before the effect, the prompt or the reply it covers; a
   failed append runs nothing and answers nothing). Action fields are `{call, tool, action
   (≤ 1 024 chars), action_sha256}`, where `action_sha256` is the digest the approval binds
@@ -2231,7 +2241,9 @@ sallyport/
     is null when the cancel or close came before the call reached the queue (it is kept until
     the call ends, so that call is never shown). A withdraw that reaches a prompt a decision has
     taken, while its `approval.decide` is written, is written right after it, and the asker is
-    denied `withdrawn` whatever the decision (no ticket); once the decision has settled the call,
+    denied `withdrawn` whatever the decision (no ticket); an approve whose call was withdrawn
+    while it was recorded is answered `withdrawn`: the call was denied; once the decision has
+    settled the call,
     in the lock section just before it answers, nothing is kept for the call and a later
     withdraw writes nothing, even one that lands before the answer is delivered (a cancel never
     drops a running call). The session's stop withdraws every pending prompt, and every decision

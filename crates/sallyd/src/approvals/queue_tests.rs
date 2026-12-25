@@ -542,7 +542,9 @@ async fn a_decision_whose_caller_is_dropped_still_completes() {
 
 /// From a security review: a withdraw that arrives once a decision has taken the prompt, while
 /// its `approval.decide` is still being written, is recorded and wins over the approval: the
-/// asker is denied `withdrawn`, no ticket is issued, and no cause is kept for the call.
+/// asker is denied `withdrawn`, no ticket is issued, the deciding client is told `Withdrawn`, and
+/// no cause is kept for the call. Control: an approve nothing overtook is told `Ok`, and its asker
+/// gets its ticket (`an_approve_being_written_at_the_seal_lands_before_session_stop`).
 #[tokio::test]
 async fn a_withdraw_while_an_approval_is_written_is_recorded_and_denies() {
     let f = fx(5);
@@ -553,7 +555,7 @@ async fn a_withdraw_while_an_approval_is_written_is_recorded_and_denies() {
     // A second cause changes nothing: the first is the one recorded.
     f.gate.withdraw(call, Withdraw::Closed).await;
     drop(held);
-    assert_eq!(joined(approve).await, Ok(()));
+    assert_eq!(joined(approve).await, Err(DecideError::Withdrawn));
     assert_eq!(joined(h).await, Err(Refusal::Denied("withdrawn")));
     let w = f.sink.last("approval.withdraw");
     assert_eq!(
@@ -715,7 +717,7 @@ async fn a_cancel_before_the_stop_keeps_its_cause_on_a_decision_in_flight() {
     let stop = tokio::spawn(async move { desk.stop().await });
     drop(held);
     joined(stop).await;
-    assert_eq!(joined(approve).await, Ok(()));
+    assert_eq!(joined(approve).await, Err(DecideError::Withdrawn));
     assert_eq!(joined(h).await, Err(Refusal::Denied("withdrawn")));
     let w = f.sink.last("approval.withdraw");
     assert_eq!(
@@ -749,7 +751,7 @@ async fn a_stop_during_an_approval_being_written_withdraws_it_first() {
         1,
         "written before the stop returned"
     );
-    assert_eq!(joined(approve).await, Ok(()));
+    assert_eq!(joined(approve).await, Err(DecideError::Withdrawn));
     assert_eq!(joined(h).await, Err(Refusal::Denied("withdrawn")));
     let w = f.sink.last("approval.withdraw");
     assert_eq!(
@@ -1865,4 +1867,5 @@ fn limits_come_from_the_manifest_and_decisions_have_wire_names() {
     assert_eq!(Decision::DenyAllSession.as_str(), "deny_all_session");
     assert_eq!(DecideError::UnknownId.to_string(), "unknown-id");
     assert_eq!(DecideError::Unrecorded.to_string(), "audit-failed");
+    assert_eq!(DecideError::Withdrawn.to_string(), "withdrawn");
 }

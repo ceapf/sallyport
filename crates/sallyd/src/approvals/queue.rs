@@ -388,8 +388,9 @@ impl Gate {
         st.live.remove(&call);
         st.withdrawn.remove(&call);
         // A cause marked on a taken call is dropped here unwritten; its asker is gone, so no
-        // ticket follows. Only the listener's shutdown, after `Desk::stop` returned, or the
-        // call's own panic unwinding ends a call whose decision is still being written.
+        // ticket follows. Only the listener's shutdown, after `Desk::stop` returned, the call's
+        // own panic unwinding, or the supervisor's own panic (it drops the listener and closes
+        // the operations, so no ticket runs) ends a call whose decision is still being written.
         st.taken.remove(&call);
     }
 

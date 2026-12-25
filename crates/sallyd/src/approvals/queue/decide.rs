@@ -20,6 +20,17 @@ enum How<'a> {
     Via(&'a str),
 }
 
+/// How [`Inner::settle`] ended a taken call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// The asker got the decision's answer.
+    Answered,
+    /// A withdraw reached the call first: recorded, and its asker got `withdrawn`.
+    Withdrawn,
+    /// An entry could not be written.
+    Unrecorded,
+}
+
 impl Desk {
     /// Answers prompt `id` for `client`. The entry is written before the asker learns the
     /// answer; a `deny_all_session` latches before its entry is written and stays latched if
@@ -37,7 +48,9 @@ impl Desk {
     ///
     /// # Errors
     /// `UnknownId`, `DigestMismatch` or `FullTextNotShown` (each audited); `Unrecorded` if an
-    /// entry failed, the decision's or a withdraw's.
+    /// entry failed, the decision's or a withdraw's; `Withdrawn` for an approve whose call was
+    /// withdrawn while it was recorded (both entries are written, and the call was denied). A
+    /// deny overtaken so is `Ok`: the call is denied either way.
     pub async fn decide(
         &self,
         id: &str,
@@ -135,18 +148,17 @@ impl Inner {
             Decision::Approve => Answer::Approve,
             Decision::Deny | Decision::DenyAllSession => Answer::Deny("denied"),
         };
-        let mut result = if self.settle(first, written, answer).await {
-            Ok(())
-        } else {
-            Err(DecideError::Unrecorded)
+        let mut result = match self.settle(first, written, answer).await {
+            Settled::Unrecorded => Err(DecideError::Unrecorded),
+            // The call was denied, so the client is not told that its approve was taken.
+            Settled::Withdrawn if d == Decision::Approve => Err(DecideError::Withdrawn),
+            Settled::Withdrawn | Settled::Answered => Ok(()),
         };
         // TODO(#487): a panic at one of these leaves the ones after it without their entry.
         for e in rest {
             let written = self.decided(&e, d, client, How::Via(&via)).await;
-            if !self
-                .settle(e, written, Answer::Deny("session-denied"))
-                .await
-            {
+            let answer = Answer::Deny("session-denied");
+            if self.settle(e, written, answer).await == Settled::Unrecorded {
                 result = Err(DecideError::Unrecorded);
             }
         }
@@ -160,23 +172,23 @@ impl Inner {
     /// cause the call stops being taken or live, so nothing is kept for it and a withdraw from
     /// then on has no effect, even one that lands before the answer is delivered. (A taken call
     /// never has a withdraw kept in `withdrawn`: `queue` refuses such a call, and `withdraw`
-    /// never keeps one for a pending or taken call.) Whether every entry was written.
-    async fn settle(&self, e: Entry, written: bool, answer: Answer) -> bool {
+    /// never keeps one for a pending or taken call.)
+    async fn settle(&self, e: Entry, written: bool, answer: Answer) -> Settled {
         let cause = {
             let mut st = self.state();
             st.live.remove(&e.call);
             st.taken.remove(&e.call).flatten()
         };
-        let (answer, ok) = match (written, cause) {
-            (false, _) => (Answer::Unrecorded, false),
-            (true, None) => (answer, true),
+        let (answer, settled) = match (written, cause) {
+            (false, _) => (Answer::Unrecorded, Settled::Unrecorded),
+            (true, None) => (answer, Settled::Answered),
             (true, Some(why)) => match self.withdrawn(&e, why).await {
-                Answer::Withdrawn => (Answer::Withdrawn, true),
-                other => (other, false),
+                Answer::Withdrawn => (Answer::Withdrawn, Settled::Withdrawn),
+                other => (other, Settled::Unrecorded),
             },
         };
         self.close(e, answer);
-        ok
+        settled
     }
 
     /// Writes one `approval.decide` entry, with the risk tags its prompt was shown with; whether

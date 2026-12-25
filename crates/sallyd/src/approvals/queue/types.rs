@@ -97,6 +97,9 @@ pub enum DecideError {
     /// The decision could not be audited, so it was not taken (an approval becomes a refusal).
     #[error("audit-failed")]
     Unrecorded,
+    /// The call of an approve was withdrawn while the approve was recorded: the call was denied.
+    #[error("withdrawn")]
+    Withdrawn,
     /// An approve named another digest than the prompt's: it was not for this action. The
     /// prompt stays pending.
     #[error("digest-mismatch")]
