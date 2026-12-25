@@ -109,10 +109,12 @@ clean MYPYPATH="$root/harness/python/tests" "$tools/bin/python" -I -m mypy --str
 tests() {
   local log="$1" rc=0 at
   shift
-  at="$(mktemp -d "$work/.run.XXXXXX")"
+  # pytest empties the folder it is given, so without one of its own nothing runs: `set -e` does not
+  # hold in a function called before `||`.
+  at="$(mktemp -d "$work/.run.XXXXXX")" || return 1
   clean HARNESS_WHEELS="$work/wheels" HARNESS_PACKAGES="$packages" \
     HARNESS_PYTHON="$work/bare/bin/python" "$tools/bin/python" -m pytest -q -rs \
-    -p no:cacheprovider --basetemp="$at/tmp" harness/python/tests "$@" >"$log" 2>&1 || rc=$?
+    -p no:cacheprovider --basetemp="${at:?}/tmp" harness/python/tests "$@" >"$log" 2>&1 || rc=$?
   cat "$log"
   # A test that was skipped did not run, and pytest itself fails when it selected none.
   if grep -qE '[0-9]+ (skipped|xfailed|xpassed)' "$log"; then
