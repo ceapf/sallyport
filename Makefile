@@ -281,7 +281,7 @@ zizmor:
 FUZZ_TARGETS := manifest secrets audit_line egress_head egress_hello egress_rewrite egress_redact \
                 jsonrpc_message llm_request engine_reply tool_path tool_args proc_stat fetch_url cli_frame \
                 oci_config oci_facts model_script gguf hf host_tables mountinfo shown_line \
-                storage_roots
+                storage_roots spelling
 FUZZ_SECS ?= 60
 CARGO_FUZZ_TOOLCHAIN ?= +nightly
 fuzz:
