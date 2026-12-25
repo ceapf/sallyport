@@ -755,7 +755,10 @@ fn a_start_longer_than_the_sessions_time_ends_timeout() {
                 "session.stop",
                 "sandbox.stop",
                 "session.closed"
-            ]
+            ],
+            // On a loaded machine the watchdog may end the session first: say what it saw.
+            "session.resource_limit: {:?}",
+            r.x.events.args("session.resource_limit")
         );
         assert_eq!(stops(&r.x), ["timeout"]);
         assert_eq!(closes(&r.x), ["timeout"]);

@@ -1827,16 +1827,17 @@ sallyport/
   interpreted); never read tensor data. A NUL in any string or string-array element is refused
   (`string_has_nul`), scanned in place and never held: the engine reads strings as C strings.
   After the last metadata entry, and before the tensor infos, each key the engine's loader knows
-  must hold a type the loader reads it as for some architecture (`wrong_key_type`; the table in `model::gguf::keys`, written for
-  the one engine commit `model::ENGINE_COMMIT` names, as are the tensor type table and the memory
-  estimate's), and token scores and token types must each be exactly as long as the token list
-  (`token_array_length`). Kept: scalars, UTF-8 strings ≤ 1 KiB and,
-  whole, the chat templates (`tokenizer.chat_template` and `tokenizer.chat_template.<name>`, at
+  must hold a type the loader reads it as for some architecture (`wrong_key_type`; the table in
+  `model::gguf::keys`, written for the one engine commit `model::ENGINE_COMMIT` names, as are the
+  tensor type table and the memory estimate's), and token scores and token types must each be
+  exactly as long as the token list (`token_array_length`). Kept: scalars, UTF-8 strings ≤ 1 KiB
+  and, whole, the chat templates (`tokenizer.chat_template` and `tokenizer.chat_template.<name>`, at
   most 16, each a string, UTF-8, no NUL, else refused: the engine turns a scalar into template
   text and drops an array); longer strings and arrays as type and length only.
-  `split.count` must be absent or a u16 of 0 or 1: a multi-file model makes the engine open sibling files that never passed SI-6, so it is refused. The reader
-  starts at the file's first byte, and `file_len` is the length of the object it yields; a parse
-  against an advertised length (the §5.1 header preview, whose 4 MiB range is too small for large
+  `split.count` must be absent or a u16 of 0 or 1: a multi-file model makes the engine open
+  sibling files that never passed SI-6, so it is refused. The reader starts at
+  the file's first byte, and `file_len` is the length of the object it yields; a parse against
+  an advertised length (the §5.1 header preview, whose 4 MiB range is too small for large
   vocabularies, #184) is a preview, not the SI-6 check.
 - **Safetensors strict check**: `header_len ≤ 100 MiB` and `8 + header_len ≤ file_len`; header is
   a JSON object; each entry has known `dtype`, `shape` (`checked_mul`), `data_offsets` ascending,
@@ -2133,14 +2134,15 @@ sallyport/
     Body caps are `network.max_request_bytes`/`max_response_bytes`, payload bytes per message
     after chunk decoding (at the cap passes): a declared request length over the cap is 413 with
     nothing sent upstream, a chunked one crossing it is audited (`egress.limit
-    request-too-large`, once), then aborted (413 if no response head was forwarded); a declared response length (as hyper decoded it; none for HEAD, 204, 304) over
-    the cap is 502, a streamed one crossing it is
-    audited, then cut without a final chunk. The response cap counts upstream bytes before
-    redaction. hyper's head timer is `limits.head` (10 s) for every wait for a head, so an
-    intercepted tunnel's keep-alive idle is 10 s (accepted for v1; revisit in #64): it ends `idle-timeout` with no entry when no
-    plaintext byte arrived since the handshake or the last response, and `egress.limit
-    head-timeout` (end `limit`) when a head had started. The 300 s idle limit applies only
-    within an exchange (request body, response wait, response body).
+    request-too-large`, once), then aborted (413 if no response head was forwarded); a declared
+    response length (as hyper decoded it; none for HEAD, 204, 304) over the cap is 502, a
+    streamed one crossing it is audited, then cut without a final chunk. The response cap counts
+    upstream bytes before redaction. hyper's head timer is `limits.head` (10 s) for
+    every wait for a head, so an intercepted tunnel's keep-alive idle is 10 s (accepted for v1;
+    revisit in #64): it ends `idle-timeout` with no entry when no plaintext byte arrived since
+    the handshake or the last response, and `egress.limit head-timeout` (end `limit`) when a
+    head had started. The 300 s idle limit applies only within an exchange (request body,
+    response wait, response body).
 - **Session CA** (Task 9a-1, `egress::ca`). Made at launch for a session in proxy
   mode with at least one secret grant (`ca::wanted`, the same condition that sets the CA
   variables in the workspace argv). ECDSA P-256; `basicConstraints` CA:true, pathlen 0;

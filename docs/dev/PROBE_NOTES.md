@@ -395,7 +395,16 @@ storage read first, state re-checked before and after each call), unless it says
   too: RT-SUP-07 asks for it and passes there. Neither host has `/proc/asound`,
   `/proc/sched_debug`, `/proc/timer_stats` or `/sys/devices/virtual/powercap`, so the types the
   test expects for them (`proc`, `devtmpfs`, `devtmpfs`, `tmpfs`) were not measured. `podman
-  build` documents no `unmask` option; `podman run` has one.
+  build` documents no `unmask` option; `podman run` has one. The rest was measured on WSL2 (25 Dec
+  2026): the step's `/proc/self/cgroup` reads `0::/`, with the helper's configuration and with
+  podman's own, `/proc/self/ns/cgroup` is another than the caller's, and `/sys/fs/cgroup` is
+  mounted from `/`: a cgroup namespace of its own, so the `rw` mount holds the step's cgroup and
+  nothing above it. Its `cgroup.procs` lists the step's process 1 alone, so the cgroup is not
+  shared with the caller. What masks a file is `/null` of the host's `devtmpfs`. What masks a
+  folder depends on the runtime: crun 1.14.1 mounts an empty `tmpfs` (`size=0k`), crun 1.30.1
+  binds one empty folder of its state folder (root `/crun/.empty-directory`, on the `tmpfs` of the
+  user's runtime directory). The read-only paths of `/proc` have the device number of the step's
+  own `/proc`, and each mount's parent is the mount its path lies in.
 - The engine's build (Dec 2026, llama.cpp a49db739, gcc 14.2 of buildpack-deps:trixie, CMake
   3.31.10), confined as above. With every capability dropped a step cannot make a folder at the
   image's root (`/` is 0555), so it works under `/opt`. Nothing in it asks for the network with

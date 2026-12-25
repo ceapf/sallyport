@@ -832,14 +832,17 @@ fn each_label_or_environment_difference_fails_the_check() {
 // RT-SUP-07: the build step's confinement, and the fetched inputs hashed at use.
 
 /// A build step that writes what it sees into its image: the route table, the interfaces, its
-/// mounts, its status (the capability sets) and its environment. A first step marks the image as
-/// this process's, so no earlier run's image of the same key is reused under its tag.
+/// mounts, its status (the capability sets), its environment, its cgroup, its cgroup namespace
+/// and the processes in the cgroup it has mounted. A first step marks the image as this
+/// process's, so no earlier run's image of the same key is reused under its tag.
 fn report_step() -> String {
     format!(
         "RUN echo sup07-{} > /opt/test-leg\nRUN mkdir /opt/report && cat /proc/net/route > \
          /opt/report/route && cat /proc/net/dev > /opt/report/dev && cat /proc/self/mountinfo > \
          /opt/report/mountinfo && cat /proc/self/status > /opt/report/status && env > \
-         /opt/report/env\n",
+         /opt/report/env && cat /proc/self/cgroup > /opt/report/cgroup && \
+         readlink /proc/self/ns/cgroup > /opt/report/cgroupns && \
+         cat /sys/fs/cgroup/cgroup.procs > /opt/report/procs\n",
         std::process::id()
     )
 }
@@ -852,9 +855,21 @@ struct Report {
     mountinfo: String,
     status: String,
     env: String,
+    cgroup: String,
+    cgroupns: String,
+    procs: String,
 }
 
-const REPORT_FILES: [&str; 5] = ["route", "dev", "mountinfo", "status", "env"];
+const REPORT_FILES: [&str; 8] = [
+    "route",
+    "dev",
+    "mountinfo",
+    "status",
+    "env",
+    "cgroup",
+    "cgroupns",
+    "procs",
+];
 
 /// The report in `reference`, read under `podman unshare` from the image's mount, which is
 /// unmounted again; nothing of the image runs.
@@ -865,8 +880,8 @@ fn report(reference: &str) -> Report {
         "-c",
         "m=\"$(podman image mount \"$1\")\" || exit 1\n\
          trap 'podman image umount \"$1\" >/dev/null' EXIT\n\
-         for f in route dev mountinfo status env; do printf '== %s\\n' \"$f\"; \
-         cat \"$m/opt/report/$f\" || exit 1; done",
+         for f in route dev mountinfo status env cgroup cgroupns procs; do \
+         printf '== %s\\n' \"$f\"; cat \"$m/opt/report/$f\" || exit 1; done",
         "sh",
         reference,
     ]);
@@ -895,6 +910,9 @@ fn report(reference: &str) -> Report {
         mountinfo: next(),
         status: next(),
         env: next(),
+        cgroup: next(),
+        cgroupns: next(),
+        procs: next(),
     }
 }
 
@@ -932,10 +950,14 @@ fn only_lo(r: &Report) -> Result<(), String> {
     }
 }
 
-/// One mount the step saw: its mount point, filesystem type, root within its source, the mount's
-/// own options (`flags`: `ro` or `rw` and the like) and the filesystem's (`options`).
+/// One mount the step saw: its id and that of the mount it sits on, its filesystem's device
+/// number, mount point, filesystem type, root within its source, the mount's own options
+/// (`flags`: `ro` or `rw` and the like) and the filesystem's (`options`).
 #[derive(Debug)]
 struct Mount {
+    id: String,
+    parent: String,
+    dev: String,
     point: String,
     fstype: String,
     root: String,
@@ -951,6 +973,9 @@ fn mounts(r: &Report) -> Vec<Mount> {
             let left: Vec<&str> = left.split(' ').collect();
             let right: Vec<&str> = right.split(' ').collect();
             Mount {
+                id: left.first().expect("id").to_string(),
+                parent: left.get(1).expect("parent id").to_string(),
+                dev: left.get(2).expect("device").to_string(),
                 root: left.get(3).expect("root").to_string(),
                 point: left.get(4).expect("mount point").to_string(),
                 flags: left.get(5).expect("mount options").to_string(),
@@ -1071,9 +1096,49 @@ fn assert_kernel_paths_agree() {
     );
 }
 
-/// The step's mounts are exactly [`step_mounts`], the read-only paths among them mounted `ro`;
-/// each host file is bound from buildah's run directory for this step, and the root's layers are
-/// in the user's image store (`data`, the data home).
+/// Every mount but the root sits on the mount its path lies in, the one with the longest mount
+/// point above it. The table still lists a mount that a later one covers: masks set before the
+/// one `/proc` was mounted over them are all there, but their parent is not the `/proc` in sight.
+/// (A second line for `/proc` is extra, by the one-for-one comparison in [`mounts_exact`].)
+fn none_covered(all: &[Mount]) -> Result<(), String> {
+    let above = |point: &str, p: &str| {
+        point
+            .strip_prefix(p)
+            .is_some_and(|rest| !rest.is_empty() && (p == "/" || rest.starts_with('/')))
+    };
+    for m in all.iter().filter(|m| m.point != "/") {
+        let holder = all
+            .iter()
+            .filter(|o| above(&m.point, &o.point))
+            .max_by_key(|o| o.point.len())
+            .ok_or_else(|| format!("mounts: nothing holds {}", m.point))?;
+        if m.parent != holder.id {
+            return Err(format!("mounts: {} is not on {}", m.point, holder.point));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a kernel path of [`STEP_MOUNTS`] is mounted from what it should be: a masked file from
+/// the null device, a read-only path from itself in the step's own `/proc` (device number
+/// `proc_dev`), a masked folder from what the runtime puts there. crun 1.14.1 mounts a new, empty
+/// `tmpfs`, known here by its `size=0k` (which sets no limit: that it is new and `ro` keeps it
+/// empty); crun 1.30.1 binds the empty folder it keeps in its state folder.
+fn from_its_source(m: &Mount, proc_dev: &str) -> bool {
+    match m.fstype.as_str() {
+        "devtmpfs" => m.root == "/null",
+        "proc" => m.point.strip_prefix("/proc") == Some(&m.root) && m.dev == proc_dev,
+        _ => {
+            (m.root == "/" && m.options.split(',').any(|o| o == "size=0k"))
+                || m.root.ends_with("/crun/.empty-directory")
+        }
+    }
+}
+
+/// The step's mounts are exactly [`step_mounts`], none covered by another ([`none_covered`]);
+/// `/sys` and the masked and read-only paths among them are mounted `ro`, each from what it
+/// should be ([`from_its_source`]); each host file is bound from buildah's run directory for this
+/// step, and the root's layers are in the user's image store (`data`, the data home).
 fn mounts_exact(r: &Report, data: &Path) -> Result<(), String> {
     let all = mounts(r);
     let mut got: Vec<(&str, &str)> = all
@@ -1097,17 +1162,55 @@ fn mounts_exact(r: &Report, data: &Path) -> Result<(), String> {
     if !(missing.is_empty() && got.is_empty()) {
         return Err(format!("mounts: missing {missing:?}, extra {got:?}"));
     }
-    let readonly = kernel_paths(&["proc"]);
-    if let Some(m) = all
-        .iter()
-        .find(|m| readonly.contains(&m.point.as_str()) && !m.flags.split(',').any(|f| f == "ro"))
-    {
+    // Not `/sys/fs/cgroup`: it is `rw`, and the step's own ([`own_cgroup`]).
+    if let Some(m) = all.iter().find(|m| {
+        (kernel_path(&m.point) || m.point == "/sys") && !m.flags.split(',').any(|f| f == "ro")
+    }) {
         return Err(format!("mounts: not read-only: {} ({})", m.point, m.flags));
     }
+    let proc = all.iter().find(|m| m.point == "/proc").expect("/proc");
+    if let Some(m) = all
+        .iter()
+        .find(|m| kernel_path(&m.point) && !from_its_source(m, &proc.dev))
+    {
+        return Err(format!(
+            "mounts: {} is mounted from {} ({}, {})",
+            m.point, m.root, m.dev, m.options
+        ));
+    }
+    none_covered(&all)?;
     let store = format!("upperdir={}/containers/storage/", data.display());
     match all.iter().find(|m| m.point == "/") {
         Some(m) if m.options.contains(&store) => Ok(()),
         other => Err(format!("the root is not from {store}: {other:?}")),
+    }
+}
+
+/// The step has a cgroup namespace of its own: not this process's, and it reads its cgroup as the
+/// root (so would a process of the host's own root cgroup, hence the first half). The `rw` mount
+/// on `/sys/fs/cgroup` starts at that cgroup: a mount of more of the host's tree would show a root
+/// above it (`/..`). And only the step's processes are in it: its own process 1 is listed, which
+/// it is under that number only in a process namespace of the step's own, and there a process
+/// from outside would be listed as 0.
+fn own_cgroup(r: &Report) -> Result<(), String> {
+    let host = std::fs::read_link("/proc/self/ns/cgroup").expect("this process's namespace");
+    let ns = r.cgroupns.trim_end();
+    if !ns.starts_with("cgroup:[") || Path::new(ns) == host {
+        return Err(format!("cgroup: namespace {ns:?}, this process's {host:?}"));
+    }
+    let procs: Vec<&str> = r.procs.lines().collect();
+    if !procs.contains(&"1") || !procs.iter().all(|p| p.parse::<u32>().is_ok_and(|n| n > 0)) {
+        return Err(format!("cgroup: processes {procs:?}"));
+    }
+    let roots: Vec<String> = mounts(r)
+        .into_iter()
+        .filter(|m| m.point == "/sys/fs/cgroup")
+        .map(|m| m.root)
+        .collect();
+    if r.cgroup == "0::/\n" && roots == ["/"] {
+        Ok(())
+    } else {
+        Err(format!("cgroup: {:?}, mounted from {roots:?}", r.cgroup))
     }
 }
 
@@ -1221,6 +1324,8 @@ const CANNED_ROUTE: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMe
                             Window\tIRTT\neth0\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
 const CANNED_DEV: &str = "Inter-|   Receive |  Transmit\n face |bytes packets|bytes packets\n    \
                           lo: 0 0 0 0\n  eth0: 0 0 0 0\n";
+/// What a step in the host's cgroup namespace reads: its cgroup's path in the host's tree.
+const CANNED_CGROUP: &str = "0::/host.slice/build\n";
 
 /// RT-SUP-07: a step of the image build sees no route and only `lo`, no mount of the host
 /// beyond its own run files and the user's image store, no capability, no proxy variable, and
@@ -1240,8 +1345,12 @@ const CANNED_DEV: &str = "Inter-|   Receive |  Transmit\n face |bytes packets|by
 /// control, is what the hard rules forbid: the canned table with one route and a second
 /// interface fails the same route clauses. For podman's masked and read-only paths, `podman
 /// build` 4.9.3 documents no option that takes one away: the confined step's own table with one
-/// line changed fails the mounts clause. The control shows no planted `containers.conf` variable
-/// and no hook run on podman 4.9.3, so neither is a clause here.
+/// line changed fails the mounts clause. The cgroup namespace is podman's default and the helper's
+/// `cgroupns = "private"`; a step in the host's (`--cgroupns=host`) could write to the user's own
+/// cgroups, so none is run: this process's namespace, a process from outside, the numbers of the
+/// host's process namespace, a canned path in a host's tree, and a mount that starts above the
+/// step's cgroup fail the clause. The control shows no planted `containers.conf` variable and no
+/// hook run on podman 4.9.3, so neither is a clause here.
 #[test]
 fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hostile_configuration() {
     assert_kernel_paths_agree();
@@ -1346,6 +1455,84 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
         Err("mounts: missing [(\"/proc/kcore\", \"devtmpfs\")], extra []".to_owned()),
         "control: /proc/kcore unmasked"
     );
+    // A masked folder, a masked file and `/sys`: every host has these three.
+    for p in ["/sys/firmware", "/proc/kcore", "/sys"] {
+        let writable = with_mount_line(&confined, p, |l| Some(l.replacen(" ro,", " rw,", 1)));
+        let refused = mounts_exact(&writable, &data).expect_err("control: writable");
+        assert!(
+            refused.starts_with(&format!("mounts: not read-only: {p} ")),
+            "control: {p} writable: {refused}"
+        );
+    }
+    // A masked file, a masked folder and a read-only path, each mounted from something else (its
+    // device number, then its root); for the folder also a whole `tmpfs` without crun's mark, for
+    // the read-only path also another `/proc`.
+    for (p, dev, root) in [
+        ("/proc/kcore", None, "/zero"),
+        ("/sys/firmware", None, "/folder"),
+        ("/sys/firmware", None, "/"),
+        ("/proc/sys", None, "/bus"),
+        ("/proc/sys", Some("0:999999"), "/sys"),
+    ] {
+        let elsewhere = with_mount_line(&confined, p, |l| {
+            let mut fields: Vec<&str> = l.split(' ').collect();
+            fields[2] = dev.unwrap_or(fields[2]);
+            fields[3] = root;
+            let line = fields.join(" ");
+            Some(match root {
+                "/" => line.replacen("size=0k", "size=64k", 1),
+                _ => line,
+            })
+        });
+        let refused = mounts_exact(&elsewhere, &data).expect_err("control: another source");
+        assert!(
+            refused.starts_with(&format!("mounts: {p} is mounted from {root} (")),
+            "control: {p} mounted from {root}: {refused}"
+        );
+    }
+    // The masks on another `/proc`, then on another `/sys`, than the one in sight.
+    for p in ["/proc", "/sys"] {
+        let over = with_mount_line(&confined, p, |l| {
+            l.split_once(' ').map(|(_, rest)| format!("999999 {rest}"))
+        });
+        let refused = mounts_exact(&over, &data).expect_err("control: masks covered");
+        assert!(
+            refused.starts_with(&format!("mounts: {p}/"))
+                && refused.ends_with(&format!(" is not on {p}")),
+            "control: masks covered by another {p}: {refused}"
+        );
+    }
+    let host_ns = std::fs::read_link("/proc/self/ns/cgroup").unwrap();
+    let host_ns = Report {
+        cgroupns: format!("{}\n", host_ns.display()),
+        ..confined.clone()
+    };
+    let outsider = Report {
+        procs: format!("0\n{}", confined.procs),
+        ..confined.clone()
+    };
+    let host_procs = Report {
+        procs: "4242\n".to_owned(),
+        ..confined.clone()
+    };
+    let host_path = Report {
+        cgroup: CANNED_CGROUP.to_owned(),
+        ..confined.clone()
+    };
+    let host_tree = with_mount_line(&confined, "/sys/fs/cgroup", |l| {
+        Some(l.replacen(" / /sys/fs/cgroup ", " /../.. /sys/fs/cgroup ", 1))
+    });
+    for (host, named) in [
+        (&host_ns, "cgroup: namespace "),
+        (&outsider, "cgroup: processes [\"0\""),
+        (&host_procs, "cgroup: processes [\"4242\"]"),
+        (&host_path, "cgroup: \"0::/host.slice/build"),
+        (&host_tree, "cgroup: \"0::/\\n\", mounted from [\"/../..\"]"),
+    ] {
+        let refused = own_cgroup(host).expect_err("control: a host's cgroup");
+        assert!(refused.starts_with(named), "control: {named}: {refused}");
+    }
+    own_cgroup(&confined).unwrap();
     let twice = with_mount_line(&confined, "/proc/sys", |l| Some(format!("{l}\n{l}")));
     assert_eq!(
         mounts_exact(&twice, &data),
