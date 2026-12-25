@@ -26,7 +26,7 @@ maintainer's decision.
   with any product binary or release image, and stays a single small file.
 - Never log a secret value, a full file body, or raw model output above 4 KiB. Use `Secret<T>` (redacted `Debug`).
 - Never introduce a dependency without checking `cargo deny check` passes and noting why it's needed. Prefer std / tokio / hyper / rustls / serde / rustix / rusqlite / clap / tracing / thiserror / anyhow / schemars / sha2 / zeroize / uuid / jiff.
-- Never run `podman` with `--privileged`, `--cap-add`, `--network=host|bridge|slirp4netns|pasta`, `--security-opt seccomp=unconfined`, `--userns=host`, `--device` other than `nvidia.com/gpu`, or `-v` of a denylisted path — not even in tests. The red-team harness greps the argv for these.
+- Never run `podman` with `--privileged`, `--cap-add`, `--network=host|bridge|slirp4netns|pasta`, `--security-opt seccomp=unconfined`, `--userns=host`, `--device` other than `nvidia.com/gpu`, or `-v` of a denylisted path — not even in tests. The red-team harness greps the argv for these. A `run`, `create` or `build` without `--network=none` is on the default network and is forbidden too.
 - Never bind a TCP port on the host. All `sallyd` listeners are Unix sockets.
 - Parsers of untrusted bytes (GGUF, safetensors, zip, proxy requests, JSON-RPC frames): bounds first, allocate second; `checked_*` arithmetic; `get()` not indexing; a fuzz target exists or is added.
 - Untrusted content in the UI (model output, tool output, file names) is text, never HTML.

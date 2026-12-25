@@ -324,7 +324,7 @@ an object carrying a POSIX ACL is open to its owner only (accepted by the mainta
 - Across live sessions (AMENDMENTS-02 B4), folders may overlap only when neither session mounts
   them `rw` or `brokered`; the launch is refused (`overlap`) otherwise.
 - A Unix socket anywhere in a mount refuses the launch (`socket-in-mount`, RT-FS-13). Another
-  filesystem mounted inside a mount is not visible in the sandbox (RT-FS-16).
+  filesystem mounted inside a mount refuses it too (`mount-beneath`, RT-FS-16).
 - Host realpaths and guests may not contain `:`, `,` or control characters (they would be
   parsed as `podman -v`/`--mount` option separators). A host realpath that is not UTF-8 is
   refused (`path-chars`).
