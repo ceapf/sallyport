@@ -128,7 +128,17 @@ pub struct CreateParams {
     /// What the session lives as long as; absent: until it is stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<Lifetime>,
+    /// The session's harness, which needs a model of the library; absent (or null) means none. The
+    /// manifest's `harness.image` only picks its image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessParams>,
 }
+
+/// The harness of a `sessions.create`, an object without members. What the harness is to do is not
+/// in it: TODO(#133), a required member `task`, after which `{}` is refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessParams {}
 
 /// A session's lifetime other than the default one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -972,6 +982,25 @@ mod tests {
         assert!(
             from_value::<CreateParams>(json!({"manifest": "x", "lifetime": "forever"})).is_err()
         );
+    }
+
+    /// A create without a harness has nothing of one on the wire; the one asked for is an object
+    /// that takes no member.
+    #[test]
+    fn create_params_ask_for_a_harness_by_an_empty_object() {
+        let bare: CreateParams = from_value(json!({"manifest": "x"})).unwrap();
+        assert_eq!(bare.harness, None);
+        assert_eq!(to_value(&bare).unwrap(), json!({"manifest": "x"}));
+        let null: CreateParams = from_value(json!({"manifest": "x", "harness": null})).unwrap();
+        assert_eq!(null, bare);
+        let asked = json!({"manifest": "x", "harness": {}});
+        let p: CreateParams = from_value(asked.clone()).unwrap();
+        assert_eq!(p.harness, Some(HarnessParams {}));
+        assert_eq!(to_value(&p).unwrap(), asked);
+        for bad in [json!({"x": 1}), json!(true), json!("x"), json!([1])] {
+            let p = json!({"manifest": "x", "harness": bad});
+            assert!(from_value::<CreateParams>(p.clone()).is_err(), "{p}");
+        }
     }
 
     #[test]

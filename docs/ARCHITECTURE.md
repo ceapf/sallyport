@@ -93,7 +93,7 @@ flowchart LR
 | `sallyd::sandbox` | Build and check each role's `podman create` argv from manifest + profile; mount prep (realpath re-check, socket dirs); launch/exec/kill/wait; image digest check; the engine's fixed command and what its image may not bring (`engine`), the one model slot and the instance's launch (`launch::inference`), the checked connect to its socket (`connect`, `infer_socket`) and its one end entry (`unload`) | **yes** |
 | `sallyd::rpc` | `control.sock` (trusted methods, §4.1) and per-session `agent.sock` (the MCP subset, §4.2); bounded NDJSON framing, duplicate-key-refusing JSON, per-session rate and connection caps, `SO_PEERCRED` UID check before a byte is read, an audit entry before every reply | **yes** |
 | `sallyd::llm` | Per-session `llm.sock` (§4.4): HTTP/1.1 through hyper; the broker reads and decides on the head itself and gates hyper's writes; strict body allowlist; the model backend is a constructor argument: for a session started with a model, its own instance's engine (`engine`), which gets a request written from the checked chat (`request`) and whose answer is parsed as hostile input (`engine_wire`, `engine_events`, `engine_reply`) | **yes** |
-| `sallyd::session` | Lifecycle (§5.4): launch the workspace → bind `agent.sock` → list and supervise → for a session with a model, launch its instance, wait until its engine is ready and serve `llm.sock` → stop (every container keeps an owner that stops it, also after a panic). An instance belongs to one session, carries its id and ends with it | yes |
+| `sallyd::session` | Lifecycle (§5.4): launch the workspace → list and supervise → for a session with a model, launch its instance and wait until its engine is ready → bind and serve `agent.sock`, and `llm.sock` with a model → for one with a harness, launch it → stop (every container keeps an owner that stops it, also after a panic). An instance belongs to one session, carries its id and ends with it | yes |
 | `sallyd::daemon` | Startup (Task 12): before the log and its thread, root and set-id refused, then `sallyd` starts itself again once, in place, with its allocator settings (`MALLOC_MMAP_THRESHOLD_=131072`, and none of `GLIBC_TUNABLES`, `MALLOC_MMAP_MAX_`, `MALLOC_TRIM_THRESHOLD_` and `MALLOC_TOP_PAD_`; `SALLYD_RESTARTED` marks it), unless it was started with them, and refuses to go on without them; then umask 077, no core dumps, non-dumpable, refuse root and set-id, the `$XDG_RUNTIME_DIR/sallyport` fd checked and `flock`ed for life (one `sallyd` per user), `NOFILE` raised; the crash reporter that turns a session task's panic into `session.crash` | **yes** |
 | `sallyd::oplog` | The operational log on stderr: in-tree, no `tracing` subscriber. Diagnostics only, after the audit entry; each value redacted, escaped (`sally-core::text`) and capped at 4 KiB, the line at 16 KiB; a bounded queue and a writer thread, so logging never blocks. Never manifests, argv, bodies, model output or environment | yes |
 | `sallyd::tools` | The built-in tools as the approvals `Executor` (§4.3, Task 11): `path` (guest path → mount + canonical rel), `args`, `fs` (openat2 beneath a checked root: the host pin for `brokered`/`ro`, the workspace's own view through the container init's `/proc/<pid>/root` for `rw`/`staged`), `tag` (destructive tagger), `shell` + `exec` (`podman exec` runner; finds, limits and kills the call's processes through pidfds), `procs`, and `fetch` (`fetch_url` the URL, `fetch` the checks and the reply, `fetch_client` one exchange through the session proxy's `Connector`, §7) | **yes** |
@@ -570,7 +570,8 @@ refusal audits the real role.
   refused `no-session` and nothing of it runs. `sp-h-<id>`, audited with the session.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim, which
   is held until then, also once the workspace is gone. The session layer begins the harness's
-  stop before the others' (§5.4); no session's start launches a harness yet (#133).
+  stop before the others' (§5.4). The one caller is the start of a session with a model of the
+  library, once its engine is ready and both sockets are served (§5.4, step 8).
 - **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1): for the
   commit in `images.lock` before any podman command of this launch, for the image's own label
   once the image is found and before `create`, after its contract label (`image-mismatch`; both
@@ -876,7 +877,7 @@ peer to be its own uid, and it reads replies under the same 1 MiB cap
 | `jobs.list` / `jobs.cancel`; notification `job.progress` | long-running work; not built (#467) |
 | `infer.load` (model) / `infer.unload` / `infer.status` | inference lifecycle; not built |
 | `sessions.chat` (id, prompt); notification `session.reply` | one chat with a session's model |
-| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `lifetime?: "connection"`; task: PR C) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
+| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `harness?: {}`, with a model of the library only; `lifetime?: "connection"`; task: PR C) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
 | `ui.send` (session, text) — user → harness; notification `ui.message` — harness → user | chat with an agent; not built |
 | `approvals.list` / `approvals.watch` / `approvals.decide` (id, approve\|deny\|deny_all_session, digest, full_shown?); notification `approval.requested` / `approval.flood` / `approval.closed` | gate |
 | `secrets.set` (name, value) / `secrets.list` (names only) / `secrets.remove` | store; values are write-only; not built (the CLI writes the store itself) |
@@ -958,8 +959,16 @@ request is `-32000` with `data`
   hash stops when the create ends for any reason: a client that leaves during it is one
   `session.refuse` `start-failed`, cause `disconnect`, unless a check still found a fault, which
   is then the `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
-  context, cpus, memory}`; the reply and `sessions.list` show the first four. The session is
-  started as §5.4, step 7, says.
+  context, templates, cpus, memory}`; the reply and `sessions.list` show the first four. The
+  session is started as §5.4, step 7, says.
+- `sessions.create` with a `harness`, an object without members: the session gets a harness too
+  (§5.4, step 8). It takes no member yet; what the harness is to do comes with a required one,
+  `task` (TODO(#133)), after which `{}` is refused. Absent, or `null`, the session has none: the
+  manifest's `harness.image` only picks the image. Any other value, an array included, and a
+  `harness` without a model of the library (beside a script, or no `model`) are not admitted
+  (`-32602`). With neither a `harness.image` nor a harness image in `images.lock` it is
+  `no-default-image`, a `session.refuse` before the model's file is read. `rpc.request` and
+  `session.start` then carry `harness: true`.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
@@ -1092,8 +1101,10 @@ request is `-32000` with `data`
     one rate, the same check, `llm.request`, the one place at the engine. It takes none of that
     socket's connections.
   - One chat of the host's runs in a session at a time; another is `chat-running`, on any
-    connection. A session without a model of the library, or whose engine is not served yet, is
-    `no-model`; an unknown one is `unknown-session`, a stopping one `session-stopping`. A watching
+    connection. An unknown session is `unknown-session`, a stopping one `session-stopping`; one
+    created with a harness is `has-harness`, also while it starts: its model is the harness's
+    alone, and no door of the host's is made to it. One without a model of the library, or whose
+    engine is not served yet, is `no-model`. These are looked at in this order. A watching
     connection is refused `chat-watching`, one in a drive seat `driver-seat`, an attached one
     `attached`. While its chat runs a connection is served nothing: every admitted method is
     refused `chatting`, and the chat goes on. Each refusal is a `session.refuse` in the control
@@ -1560,17 +1571,26 @@ refused `host-memory`, with nothing made (RT-INF-09).
 3. The container's init is watched for exit.
 4. Approvals, tools and the agent server are built in memory.
 5. Audit `session.start` (`model: {kind: "none"}`; `{kind: "library", driven: false, sha256,
-   context, cpus, memory}`, the model's digest and its engine's limits, for a session started
-   with a model).
-6. Bind `agent.sock` (0600) in the session's harness socket directory and serve it. The session
-   is listed and supervised from here.
+   context, templates, cpus, memory}`, the digests of the model and of its chat templates and its
+   engine's limits, for a session started with a model; and `harness: true` for one started with
+   a harness).
+6. A session without a model binds `agent.sock` (0600) in its harness socket directory and serves
+   it (a driven one binds nothing). The session is listed and supervised from here.
 7. For a session started with a model of the library: its instance is launched (§3.5) and
-   handed to the supervisor; its engine is waited for until it is ready (§4.4); `llm.sock` is
-   bound (0600) beside `agent.sock` and handed to the supervisor, which serves it from
-   then on. A stop or a shutdown meanwhile ends the session for its own reason, and the start
-   with it. An engine that is never ready ends the session `start-failed`, with the cause in
-   `infer.unload`. The caller is answered once the model is served, or once the session has
-   ended or its stop has failed.
+   handed to the supervisor; its engine is waited for until it is ready (§4.4); then `agent.sock`
+   and `llm.sock` are bound (0600), in this order, and handed to the supervisor in one message,
+   so neither accepts before both are bound and it has taken them. A stop or a shutdown meanwhile
+   ends the session for its own reason, and the start with it. An engine that is never ready ends
+   the session `start-failed`, with the cause in `infer.unload`; so does a socket that cannot be
+   bound.
+8. For one started with a harness too: once the supervisor has taken the sockets the start looks
+   for a reason to end once more (below) and whether a stop has begun; then the harness is
+   launched (§3.5) and handed to the supervisor. A launch that fails ends the session
+   `start-failed`. Once the supervisor has the harness, its end is the session's
+   (`harness-exit`), not the start's.
+
+The caller is answered after the last of these steps its session has, or once the session has
+ended or its stop has failed.
 
 A failed `session.start` append binds nothing, writes a best-effort `session.stop`
 (`start-failed`: the entry may have reached the log) and stops the workspace. Any failure after it
@@ -1594,9 +1614,10 @@ start is answered.
   `session.timeout` is written.
 - After `session.start`: nothing is bound, and the supervisor ends the session at once.
 - From step 7 on, the session's supervisor: a client that leaves makes it stop, `disconnect`, and
-  the start is answered once that stop and the launch of the instance have both ended.
-
-TODO(#28): the harness container (Task 13).
+  the start is answered once that stop and the launch under way have both ended.
+- Right before the harness's launch the start looks itself too, for what its supervisor has not
+  read yet: then no harness is launched, and none is refused. One whose launch is under way is
+  refused before its `podman start` (§3.5).
 
 **Stop reasons:**
 - `request`: a client asked.
@@ -2293,8 +2314,9 @@ sallyport/
     also `invalid-params`.
   - `rpc.request` on `control.sock` (actor `user`, no decision): `{socket: "control", method,
     client: {uid, pid}}`, before the request's effect; `sessions.create` adds `manifest_bytes`
-    and `manifest_sha256` (never the text), and with a model `script_bytes` and
-    `script_sha256`; `sessions.stop`, `sessions.changes` and `sessions.drive` add `id`.
+    and `manifest_sha256` (never the text), with a script `script_bytes` and `script_sha256`,
+    with a model of the library `digest` and `templates`, and `harness: true` when one is asked
+    for; `sessions.stop`, `sessions.changes` and `sessions.drive` add `id`.
   - `drive.turn` (actor `driver`, decision `allow`, in the session's log): `{turn, kind, calls}`
     and for a message `content_bytes`, `content_sha256`; written before the turn's first call.
   - `manifest.refuse` (actor `sallyd`, decision `refuse`): `{error}`, the validator's errors,

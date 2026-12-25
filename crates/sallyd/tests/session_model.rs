@@ -49,6 +49,7 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
         },
         cpus: Cpus::from_millis(1000),
         limits: Limits::default(),
+        harness: false,
     }
 }
 
@@ -200,8 +201,8 @@ fn rt_inf_02_the_engines_folder_holds_only_its_socket() {
 }
 
 /// RT-AG-16, an engine's backstop is its own session's: the instance that a session starts has
-/// the `--timeout` of that session's manifest and no fixed one, as its workspace has. Control:
-/// in-test, a session with another `runtime.timeout` gives both its containers another.
+/// the `--timeout` of that session's manifest and no fixed one, as its workspace has, and its
+/// harness. Control: in-test, a session with another `runtime.timeout` gives its containers another.
 #[test]
 fn rt_ag_16_an_instance_has_its_own_sessions_backstop() {
     rt().block_on(async {
@@ -209,9 +210,11 @@ fn rt_ag_16_an_instance_has_its_own_sessions_backstop() {
         let reg = registry(&x);
         for (timeout, backstop) in [("7m", "1109"), ("31m", "2549")] {
             let v = x.f.validated(&format!("runtime:\n  timeout: {timeout}\n"));
-            let started = reg.start_with_model(Arc::new(v), model(&x, "valid")).await;
-            let s = started.unwrap();
-            for name in [format!("sp-infer-{}", s.id), s.container.clone()] {
+            let mut m = model(&x, "valid");
+            m.harness = true;
+            let s = reg.start_with_model(Arc::new(v), m).await.unwrap();
+            let [engine, harness] = ["infer", "h"].map(|role| format!("sp-{role}-{}", s.id));
+            for name in [engine, harness, s.container.clone()] {
                 let inspect = ["inspect", "--format", "{{.Config.Timeout}}", &name];
                 let got = x.hermetic(&inspect.map(str::to_owned)).await;
                 assert_eq!(got.trim(), backstop, "{timeout}: {name}");
@@ -318,7 +321,8 @@ fn rt_inf_04_an_engine_that_ends_between_chats_ends_its_session_model_lost() {
 
 /// RT-INF-08, a loading engine in a container (stand-in: it answers 503 for a while and then
 /// 200). The start waits for it, and the first chat is answered. The listing names the model by
-/// its digest, with its context; `session.start` has the engine's limits too.
+/// its digest, with its context; `session.start` has the engine's limits too, and the digest of the
+/// chat templates that `infer.load` has. Nothing says that there is a harness.
 #[test]
 fn rt_inf_08_a_start_waits_for_a_loading_engine() {
     rt().block_on(async {
@@ -329,13 +333,18 @@ fn rt_inf_08_a_start_waits_for_a_loading_engine() {
         let shown =
             json!({"kind": "library", "driven": false, "sha256": digest, "context": CONTEXT});
         let mut recorded = shown.clone();
+        recorded["templates"] = json!(m.model.templates_digest().as_hex());
         recorded["cpus"] = json!(1);
         recorded["memory"] = json!(ROOMY);
         let began = Instant::now();
         let s = start(&x, &reg, m).await.unwrap();
         // Four 503s with a pause of 250 ms after each.
         assert!(began.elapsed() >= Duration::from_secs(1));
-        assert_eq!(x.events.args("session.start").unwrap()["model"], recorded);
+        let begun = x.events.args("session.start").unwrap();
+        assert_eq!(begun["model"], recorded);
+        assert!(begun.get("harness").is_none(), "{begun}");
+        let loaded = x.events.args("infer.load").unwrap();
+        assert_eq!(loaded["templates"], recorded["templates"]);
         assert_eq!(json!(reg.list()[0].model), shown);
         answers_whole_and_streamed(&x, &s).await;
         stop(&reg, &s).await;

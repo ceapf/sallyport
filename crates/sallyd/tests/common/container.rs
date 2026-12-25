@@ -1120,6 +1120,7 @@ impl Lx {
             data: self.f.root.join("home/.local/share/sallyport"),
             images: Bundled {
                 workspace: default_image,
+                harness: Some(test_image()),
                 ..Default::default()
             },
             host_memory: HOST_MEMORY,

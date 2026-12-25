@@ -103,6 +103,61 @@ fn a_host_chats_with_the_sessions_model() {
     });
 }
 
+/// The model of a session created with a harness is the harness's alone: a chat from the host is
+/// refused `has-harness`, once while the session starts and once while its harness runs, and
+/// nothing is asked of the engine. The request and `session.start` say that a harness was asked
+/// for, and it runs. Control: in-test, first, the same create without `harness` is chatted with.
+#[test]
+fn a_session_with_a_harness_is_refused_the_hosts_chat() {
+    rt().block_on(async {
+        let c = engines("valid");
+        let mut w = c.connect();
+        let model = stored(&c, &mut w, &gguf("harness")).await;
+        let r = w.call("sessions.create", params(&model, false, "1h")).await;
+        let id = r["result"]["id"].as_str().expect("created").to_owned();
+        assert!(!exists(&format!("sp-h-{id}")), "control");
+        let first = chat(&mut w, &id).await;
+        let (text, _) = rest(&mut w, first).await;
+        assert_eq!(text, "hellohellohello", "control");
+        w.call("sessions.stop", json!({"id": id})).await;
+        assert_eq!(all(&c, "llm.request").len(), 1, "control");
+
+        let mut p = params(&model, false, "1h");
+        p["harness"] = json!({});
+        let held = c.x.events.held(&["infer.load"]);
+        let mut creating = Box::pin(w.call("sessions.create", p));
+        tokio::select! {
+            r = &mut creating => panic!("{r}"),
+            () = c.x.events.until_parked("infer.load", 1) => {}
+        }
+        let id = c.reg.list()[0].id.clone();
+        let mut other = c.connect();
+        let r = chat(&mut other, &id).await;
+        assert_eq!(r["error"]["data"]["reason"], "has-harness", "{r}");
+        drop(held);
+        let r = creating.await;
+        assert_eq!(r["result"]["id"], json!(id), "{r}");
+        assert!(exists(&format!("sp-h-{id}")));
+        let r = chat(&mut other, &id).await;
+        assert_eq!(r["error"]["data"]["reason"], "has-harness", "{r}");
+        assert_eq!(all(&c, "llm.request").len(), 1);
+
+        let asked = all(&c, "rpc.request").into_iter();
+        let creates: Vec<Value> = asked
+            .filter(|a| a["method"] == "sessions.create")
+            .map(|a| a["harness"].clone())
+            .collect();
+        assert_eq!(creates, [json!(null), json!(true)]);
+        let began = all(&c, "session.start").into_iter();
+        let began: Vec<Value> = began.map(|a| a["harness"].clone()).collect();
+        assert_eq!(began, [json!(null), json!(true)]);
+        let r = other.call("sessions.stop", json!({"id": id})).await;
+        assert!(r.get("error").is_none(), "{r}");
+        assert!(!c.x.listed());
+        c.x.assert_no_crash();
+    });
+}
+
 /// A stop from another connection cuts a chat whose engine is silent, whose client is told so, and
 /// the chat's one `llm.response` stands before `session.stop`. Meanwhile a second chat of the
 /// session is refused.

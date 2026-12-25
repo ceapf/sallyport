@@ -159,6 +159,7 @@ pub(super) struct Supervised {
     /// The workspace, with the session's operations ([`Running::ops`]): should this supervisor
     /// panic, dropping it closes them and hands the container to the launcher.
     pub(super) running: Running,
+    /// The listener of `agent.sock`; a session with a model gets it with its model's server.
     pub(super) agent: Option<Handle>,
     pub(super) desk: Desk,
     pub(super) exit: Exit,
@@ -344,7 +345,10 @@ impl Registry {
             first,
         } = s;
         let ops = running.ops();
-        let mut model = Model::default();
+        let mut model = Model {
+            agent,
+            ..Model::default()
+        };
         let why = match first {
             Some(r) => Why::Other(r),
             None => Why::first(&mut requests, deadline, &mut crashes, &exit, &mut model).await,
@@ -355,6 +359,7 @@ impl Registry {
         ops.close();
         let state = self.p.launcher.shut(&sid);
         let Model {
+            agent,
             instance,
             harness,
             serving,

@@ -188,6 +188,114 @@ async fn a_create_with_a_model_needs_an_inference_image() {
     assert_eq!(f.events(), ["rpc.request", "session.refuse"]);
 }
 
+/// `create` of model `m`, with `harness` as its member of that name.
+fn with_harness(m: &(Digest, Digest), harness: Value) -> Value {
+    let mut p = create(m, "any", "");
+    p["harness"] = harness;
+    p
+}
+
+/// A create asks for a harness by an empty object: any member in it, an array (which serde takes
+/// for one) and every other value are not admitted. The request says that one was asked for, and
+/// the start is given it with the model. Control: absent, or `null`, asks for none, and the request
+/// then says nothing of it.
+#[tokio::test]
+async fn a_harness_is_asked_for_by_an_empty_object() {
+    let f = fx("engine-harness");
+    let m = stored(&f, &gguf("harness"));
+    let mut w = f.connect_storing();
+    let bad = [
+        json!([]),
+        json!([[]]),
+        json!(true),
+        json!("x"),
+        json!(1),
+        json!({"x": 1}),
+        json!({"task": "t"}),
+    ];
+    for harness in &bad {
+        let p = with_harness(&m, harness.clone());
+        let r = w.call("sessions.create", p).await;
+        assert_eq!(r["error"]["code"], json!(-32602), "{harness}: {r}");
+    }
+    assert_eq!(f.events(), vec!["rpc.deny"; bad.len()]);
+    assert!(f.fake.models.lock().unwrap().is_empty());
+
+    for (p, asked) in [
+        (with_harness(&m, json!({})), true),
+        (with_harness(&m, json!(null)), false),
+        (create(&m, "any", ""), false),
+    ] {
+        let r = w.call("sessions.create", p.clone()).await;
+        assert_eq!(r["result"]["id"], json!("s-new"), "{p}: {r}");
+        let start = f.fake.models.lock().unwrap().pop().unwrap();
+        assert_eq!(start.harness, asked, "{p}");
+        let said = f.sink.last("rpc.request").get("harness").cloned();
+        assert_eq!(said, asked.then_some(json!(true)), "{p}");
+    }
+}
+
+/// A harness needs a model of the library: beside a script, driven or not, or no model, it is not
+/// admitted, and nothing is started. Control: each of these is, or is refused for its own reason,
+/// without the harness.
+#[tokio::test]
+async fn a_harness_beside_no_model_of_the_library_is_not_admitted() {
+    let f = fx("engine-harness-alone");
+    let mut w = f.connect();
+    let scripted = |driven| {
+        let script = "{\"content\": \"hi\"}\n";
+        json!({"kind": "scripted", "script": script, "driven": driven})
+    };
+    for (model, alone) in [
+        (json!(null), None),
+        (scripted(true), None),
+        (scripted(false), Some("scripted-not-driven")),
+    ] {
+        let mut p = json!({"manifest": MANIFEST, "model": model, "harness": {}});
+        let r = w.call("sessions.create", p.clone()).await;
+        assert_eq!(r["error"]["code"], json!(-32602), "{model}: {r}");
+        assert_eq!(f.events().last().unwrap(), "rpc.deny", "{model}");
+        assert!(f.fake.started.lock().unwrap().is_empty(), "{model}");
+
+        p.as_object_mut().unwrap().remove("harness");
+        let r = w.call("sessions.create", p).await;
+        match alone {
+            None => assert_eq!(r["result"]["id"], json!("s-new"), "control: {r}"),
+            Some(why) => assert_eq!(reason(&r), why, "control: {r}"),
+        }
+        f.fake.started.lock().unwrap().clear();
+    }
+}
+
+/// A harness no image is there for, neither the manifest's nor the bundled one, is refused before
+/// the model is hashed, which the library does not even have here. Control: with either image, and
+/// without the harness, the library is asked.
+#[tokio::test]
+async fn a_create_with_a_harness_needs_a_harness_image() {
+    let mut f = fx("engine-harness-image");
+    let m = (sha(b"absent"), sha(b"templates"));
+    let own = format!("harness:\n  image: ghcr.io/x/h@sha256:{}\n", "c".repeat(64));
+    let mut named = with_harness(&m, json!({}));
+    let text = format!("{}{own}", named["manifest"].as_str().unwrap());
+    named["manifest"] = json!(text);
+
+    let bundled = fx("engine-harness-bundled");
+    let mut w = bundled.connect();
+    let r = w.call("sessions.create", with_harness(&m, json!({}))).await;
+    assert_eq!(reason(&r), "not_found", "control: {r}");
+
+    Arc::get_mut(&mut f.control).unwrap().p.harness = None;
+    let mut w = f.connect();
+    let r = w.call("sessions.create", with_harness(&m, json!({}))).await;
+    assert_eq!(reason(&r), "no-default-image", "{r}");
+    assert_eq!(f.events(), ["rpc.request", "session.refuse"]);
+    for p in [named, create(&m, "any", "")] {
+        let r = w.call("sessions.create", p).await;
+        assert_eq!(reason(&r), "not_found", "control: {r}");
+    }
+    assert!(f.fake.started.lock().unwrap().is_empty());
+}
+
 /// Every refusal of the hand-off is one `model.refuse` naming the check, the model asked for and
 /// the client: no session entry, no start, and no use of the model left.
 #[tokio::test]

@@ -165,7 +165,22 @@ async fn a_chat_that_may_not_start_is_refused() {
     refused(&r, "s-9", "unknown-session");
     let r = w.call("sessions.chat", chat("s-2")).await;
     refused(&r, "s-2", "no-model");
-    assert!(own.events().is_empty());
+    // Whether its model is served yet or not. One that stops says that first.
+    f.fake
+        .harnessed
+        .lock()
+        .unwrap()
+        .extend(["s-1", "s-2", "s-3"].map(str::to_owned));
+    for id in ["s-1", "s-2"] {
+        let r = w.call("sessions.chat", chat(id)).await;
+        refused(&r, id, "has-harness");
+    }
+    let (_, _, stopping) = lined(&f, "s-3", Mode::Deaf);
+    stopping.close();
+    let r = w.call("sessions.chat", chat("s-3")).await;
+    refused(&r, "s-3", "session-stopping");
+    f.fake.harnessed.lock().unwrap().clear();
+    assert!(own.events().is_empty() && s.sink.events().is_empty());
 
     let mut watching = f.connect();
     watching.call("approvals.watch", json!({})).await;

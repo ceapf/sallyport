@@ -63,6 +63,8 @@ struct Fake {
     lines: StdMutex<std::collections::HashMap<String, Arc<Line<Arc<FakeExec>>>>>,
     /// The host's doors to the models of the sessions among `live` that have one.
     chats: StdMutex<std::collections::HashMap<String, Arc<HostChat<Arc<FakeModel>>>>>,
+    /// The sessions with a harness.
+    harnessed: StdMutex<Vec<String>>,
     /// The sessions stopped because their bound connection closed.
     disconnected: StdMutex<Vec<String>>,
     /// The session logs of the sessions with a line mode, by id.
@@ -105,6 +107,10 @@ impl SessionSet for Arc<Fake> {
 
     fn chat(&self, id: &str) -> Option<Arc<HostChat<Arc<FakeModel>>>> {
         self.chats.lock().unwrap().get(id).cloned()
+    }
+
+    fn has_harness(&self, id: &str) -> bool {
+        self.harnessed.lock().unwrap().iter().any(|h| h == id)
     }
 
     fn driver(&self, id: &str) -> Option<Arc<Driver>> {
@@ -292,6 +298,10 @@ impl Puller for NoHub {
 const ENGINE: &str = "localhost/sallyport-inference@sha256:\
     abababababababababababababababababababababababababababababababab";
 
+/// The harness image of every fixture, as [`ENGINE`].
+const HARNESS: &str = "localhost/sallyport-harness@sha256:\
+    cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
 /// [`ENGINE`] as an `images.lock` names it.
 fn engine() -> Option<crate::daemon::bundled::EngineImage> {
     crate::daemon::bundled::Bundled {
@@ -328,6 +338,7 @@ fn fx_of(
         library: Arc::new(std::sync::Mutex::new(library)),
         puller,
         engine: engine(),
+        harness: Some(crate::sandbox::ImageRef::parse(HARNESS).unwrap()),
     }));
     Fx {
         control,

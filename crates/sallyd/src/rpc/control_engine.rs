@@ -1,7 +1,8 @@
 //! The engine of a create that names a model of the library: what the manifest may ask of it, the
 //! model handed off for it, and its size.
 //!
-//! The manifest's `model` is looked at first, for the file is hashed whole and can be large. Then
+//! The manifest's `model` is looked at first, and whether there is an image for the engine and for
+//! a harness asked for: the file is hashed whole and can be large. Then
 //! the library hands the model off (SI-6): its row and blob under the library's lock, every check
 //! without it. A refusal there is one `model.refuse` naming the library's own reason; no session
 //! exists yet, and nothing of one is recorded. The engine's context and memory are one answer,
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sally_core::library::{HandOff, LibraryError};
-use sally_core::manifest::{Cpus, GpuLayers, Model};
+use sally_core::manifest::{Cpus, GpuLayers, Manifest, Model};
 use sally_core::model::hash::Digest;
 use sally_proto::method;
 use tokio::sync::Semaphore;
@@ -132,17 +133,32 @@ fn unless_left<T>(handed: Result<T, Failed>, gone: bool) -> Option<Result<T, Fai
     }
 }
 
+/// What a create asks an engine for, admitted and validated.
+pub(super) struct EngineAsked<'a> {
+    /// The model.
+    pub(super) digest: &'a Digest,
+    /// The chat templates its user was shown.
+    pub(super) templates: Digest,
+    /// Whether a harness is started with it.
+    pub(super) harness: bool,
+    pub(super) manifest: &'a Manifest,
+}
+
 impl<S: SessionSet> Control<S> {
-    /// The engine for the model `digest` with these `templates`, under the manifest's `m`; else
-    /// the create's refusal, recorded.
+    /// The engine for what `asked` names; else the create's refusal, recorded.
     pub(super) async fn engine_of(
         &self,
-        digest: &Digest,
-        templates: Digest,
-        m: &Model,
+        asked: EngineAsked<'_>,
         client: Client,
         left: &ClientLeft,
     ) -> Result<ModelStart, Done> {
+        let EngineAsked {
+            digest,
+            templates,
+            harness,
+            manifest,
+        } = asked;
+        let m = &manifest.model;
         if let Some((reason, detail)) = unserved(m, digest) {
             return Err(self.refuse_create(reason, detail, client).await);
         }
@@ -150,6 +166,12 @@ impl<S: SessionSet> Control<S> {
             let detail = "images.lock names no inference image: build and install the images";
             return Err(self.refuse_create("no-default-image", detail, client).await);
         };
+        // The launcher's own check comes after the hash and the engine's loading: minutes.
+        if harness && manifest.harness.is_none() && self.p.harness.is_none() {
+            let detail = "the manifest names no harness.image and images.lock no harness image: \
+                          build and install the images";
+            return Err(self.refuse_create("no-default-image", detail, client).await);
+        }
         let places = Arc::clone(&self.hand_offs);
         let handed = hand_off(&self.p.library, places, digest, templates, left).await;
         // Its loan is given back first: the model can be removed once the refusal is recorded.
@@ -168,6 +190,7 @@ impl<S: SessionSet> Control<S> {
                 size,
                 cpus: engine_cpus(self.p.env.nproc),
                 limits: Limits::default(),
+                harness,
             }),
             Err(f) => {
                 let method = method::SESSIONS_CREATE;

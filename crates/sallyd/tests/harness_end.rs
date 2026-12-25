@@ -2,8 +2,9 @@
 //! it does to the session (`harness-exit`). What `sallyd` ended is `stopped`; an end of its own is
 //! `oom` after a counted memory kill, else `unknown`.
 //!
-//! These tests launch the harness and hand it over themselves: no session's start does. The fixture
-//! is `common::container`; these tests never skip.
+//! These tests launch the harness and hand it over themselves, into sessions most of which have no
+//! model; `tests/session_harness.rs` has the harness of a session's own start. The fixture is
+//! `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;

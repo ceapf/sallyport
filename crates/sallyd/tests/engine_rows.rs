@@ -80,6 +80,7 @@ async fn served(x: &Lx) -> (Arc<Registry>, SessionInfo) {
             total: TOTAL,
             ..Limits::default()
         },
+        harness: false,
     };
     let reg = registry(x);
     let s = start(x, &reg, m).await.unwrap();

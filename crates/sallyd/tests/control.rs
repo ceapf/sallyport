@@ -95,6 +95,8 @@ fn control(
         // No test here pulls: nothing is looked up before a pull.
         puller: Arc::new(sallyd::hf::hub::SystemHub::system()),
         engine,
+        // The registry's own (`Lx::registry_logged`).
+        harness: Some(test_image()),
     }))
 }
 

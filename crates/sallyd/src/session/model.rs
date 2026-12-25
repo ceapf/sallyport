@@ -3,29 +3,38 @@
 //!
 //! The session is listed and supervised first, so its stop reaches a start that still waits.
 //! Then, in this order: the instance is launched and handed to the supervisor (`instance.rs`);
-//! its engine is waited for until it is ready; `llm.sock` is bound (0600) beside `agent.sock`;
-//! and the supervisor is handed its server, which accepts from then on. A supervisor that is
-//! ending its session takes none, so a start that lost against a stop never serves a chat; a
-//! server it already has accepts until the stop shuts it down (`supervise.rs`, step 4). Once it
-//! is taken, the host may chat with the same server, past its socket (`rpc/chat.rs`).
+//! its engine is waited for until it is ready; `agent.sock`, then `llm.sock` are bound (0600), and
+//! the supervisor is handed both in one message: both accept from then on, neither before. A
+//! supervisor that is ending its session takes neither, so a start that lost against a stop never
+//! serves a call or a chat; what it already has accepts until the stop shuts it down
+//! (`supervise.rs`, step 4). Then the harness, if the session was asked for with one: it is launched
+//! and handed to the supervisor as the instance was, so its sockets are there before it is. Without
+//! one the host may chat with the same server, past its socket (`rpc/chat.rs`).
+//!
+//! Right before the harness's launch the start looks once more whether its client left, `sallyd`
+//! stops or the session's time ran out, and whether a stop has begun: then there is no launch.
 //!
 //! A step that fails ends the session `start-failed`. For an engine that never got ready,
 //! `infer.unload` says why; a session stopped meanwhile keeps the reason of that stop. The start
-//! answers once the session has ended, or its stop has failed.
+//! answers once the session has ended, or its stop has failed. A harness that ends once the
+//! supervisor has it fails no start: the session ends, `harness-exit`.
 //!
 //! From then on the loss of the engine ends the session `model-lost`: its backend told of one
 //! ([`Loss`]), or the engine ended by itself. Nothing starts another.
 
 use std::sync::Arc;
 
-use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration as ManifestDuration};
+use sally_core::manifest::{
+    AuditLevel, ByteSize, Cpus, Duration as ManifestDuration, ValidatedManifest,
+};
 use sally_core::model::fit::EngineSize;
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use super::cause::ClientLeft;
 use super::instance::Message;
-use super::registry::{Registry, StartError, StopOutcome, ended};
+use super::registry::{AGENT_SOCK, Registry, SessionAgent, StartError, StopOutcome, ended};
 use super::types::StopReason;
 use crate::daemon::bundled::EngineImage;
 use crate::daemon::crash::CrashReporter;
@@ -36,7 +45,9 @@ use crate::llm::server::{Llm, Settings};
 use crate::rpc::chat::HostChat;
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
-use crate::sandbox::{InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, VerifiedModel};
+use crate::sandbox::{
+    HarnessRequest, InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, VerifiedModel,
+};
 use crate::tools::ops::Ops;
 
 /// The session's model socket in its harness socket directory.
@@ -57,15 +68,24 @@ pub struct ModelStart {
     pub cpus: Cpus,
     /// The time limits and the reply's bound of the engine's backend.
     pub limits: Limits,
+    /// Whether the session gets a harness, which then asks this model alone. Here, so that no
+    /// session without a model of the library has one: the memory sum counts it with the model's.
+    pub harness: bool,
 }
 
 /// What the start of a session's model takes from the session.
 pub(super) struct ModelSession {
     pub(super) sid: String,
     pub(super) paths: SessionPaths,
+    /// The harness's image and resources.
+    pub(super) manifest: Arc<ValidatedManifest>,
     pub(super) level: AuditLevel,
     /// Its `runtime.timeout`: the instance's own backstop follows from it.
     pub(super) timeout: ManifestDuration,
+    /// When that time runs out.
+    pub(super) deadline: Instant,
+    /// The session's tool server, not listening yet.
+    pub(super) agent: Arc<SessionAgent>,
     /// The session's audit handle.
     pub(super) record: Recorder,
     /// Closed, then stopped, by the session's stop.
@@ -73,11 +93,13 @@ pub(super) struct ModelSession {
     pub(super) crash: CrashReporter,
 }
 
-/// A session's model server on its way to its supervisor: its socket is bound, and nothing is
-/// accepted yet.
+/// The two servers of a session with a model on their way to its supervisor: both sockets are
+/// bound, and neither accepts yet.
 pub(super) struct Serve {
+    agent: Arc<SessionAgent>,
+    agent_sock: UnixListener,
     server: Arc<Llm<Engine<InstanceSocket>>>,
-    listener: UnixListener,
+    llm_sock: UnixListener,
     uid: u32,
     crash: CrashReporter,
     lost: mpsc::Receiver<Loss>,
@@ -106,6 +128,9 @@ impl Serving {
 /// What a session's supervisor holds of its model, and of the harness that asks it.
 #[derive(Default)]
 pub(super) struct Model {
+    /// The listener of `agent.sock`: from the start for a session without a model, else with
+    /// `serving`; none for a driven session.
+    pub(super) agent: Option<Handle>,
     /// The session's inference instance.
     pub(super) instance: Option<RoleRunning>,
     /// The session's harness.
@@ -115,10 +140,11 @@ pub(super) struct Model {
 }
 
 impl Model {
-    /// The supervisor takes the server, which accepts from now on.
+    /// The supervisor takes both servers, which accept from now on.
     pub(super) fn serve(&mut self, s: Serve) {
+        self.agent = Some(s.agent.listen(s.agent_sock, s.uid));
         self.serving = Some(Serving {
-            handle: Arc::clone(&s.server).listen(s.listener, s.uid, s.crash),
+            handle: Arc::clone(&s.server).listen(s.llm_sock, s.uid, s.crash),
             server: s.server,
             lost: s.lost,
         });
@@ -133,6 +159,7 @@ impl Model {
             instance,
             harness,
             serving,
+            agent: _,
         } = self;
         let lost = async {
             let (Some(s), Some(i)) = (serving, instance) else {
@@ -173,24 +200,35 @@ pub(super) fn told(lost: Option<&mut mpsc::Receiver<Loss>>) -> Option<Loss> {
     lost?.try_recv().ok()
 }
 
-/// A start of a model that failed.
-struct Failed {
+/// Why the start of a session's model did not get to its end.
+enum Failed {
     /// The engine never got ready, for this reason.
-    loss: Option<Loss>,
-    error: StartError,
+    Unready(Loss),
+    /// The session has to end for this reason, which its supervisor may not know of yet.
+    Ends(StopReason),
+    /// A step failed, or the session is ending already.
+    Step(StartError),
 }
 
 impl From<StartError> for Failed {
     fn from(error: StartError) -> Self {
-        Self { loss: None, error }
+        Self::Step(error)
     }
 }
 
+/// A session's engine that is ready, on its way to its server.
+struct Ready {
+    engine: Engine<InstanceSocket>,
+    lost: mpsc::Receiver<Loss>,
+    settings: Settings,
+}
+
 impl Registry {
-    /// Starts the model of session `s`, listed and supervised, and answers once its `llm.sock` is
-    /// served; a failure is answered once the session has ended, or its stop has failed. When its
-    /// client leaves meanwhile (`left`) its supervisor is asked to stop, `disconnect`, and the
-    /// start is answered once both ended.
+    /// Starts the model of session `s`, listed and supervised, and answers once its two sockets
+    /// are served and its supervisor has the harness, if one was asked for; a failure is answered
+    /// once the session has ended, or its stop has failed. When its client leaves meanwhile
+    /// (`left`) its supervisor is asked to stop, `disconnect`, and the start is answered once both
+    /// ended.
     pub(super) async fn start_model(
         &self,
         s: ModelSession,
@@ -198,7 +236,7 @@ impl Registry {
         left: &ClientLeft,
     ) -> Result<(), StartError> {
         let sid = s.sid.clone();
-        let starting = self.serve_or_end(s, m);
+        let starting = self.serve_or_end(s, m, left);
         tokio::pin!(starting);
         tokio::select! {
             biased;
@@ -214,43 +252,88 @@ impl Registry {
     }
 
     /// [`Self::start_model`] of a client that stays.
-    async fn serve_or_end(&self, s: ModelSession, m: ModelStart) -> Result<(), StartError> {
+    async fn serve_or_end(
+        &self,
+        s: ModelSession,
+        m: ModelStart,
+        left: &ClientLeft,
+    ) -> Result<(), StartError> {
         let sid = s.sid.clone();
-        let Err(Failed { loss, error }) = self.bring_up(s, m).await else {
+        let Err(failed) = self.bring_up(s, m, left).await else {
             return Ok(());
         };
+        let mut stop = StopOutcome::Stopped;
         if let Some(requests) = self.requests(&sid) {
             let (reply, done) = oneshot::channel();
-            let end = match loss {
-                Some(loss) => Message::Unready(loss, reply),
-                None => Message::Stop((StopReason::StartFailed, Some(reply))),
+            let end = match &failed {
+                Failed::Unready(loss) => Message::Unready(*loss, reply),
+                Failed::Ends(reason) => Message::Stop((*reason, Some(reply))),
+                Failed::Step(_) => Message::Stop((StopReason::StartFailed, Some(reply))),
             };
             let sent = requests.send(end).await;
             // Not held through the wait: see `attach_instance`.
             drop(requests);
-            if sent.is_ok() {
-                let _ = done.await;
+            if sent.is_ok()
+                && let Ok(outcome) = done.await
+            {
+                stop = outcome;
             }
         }
-        Err(error)
+        Err(match failed {
+            Failed::Unready(loss) => StartError::Engine { id: sid, loss },
+            Failed::Ends(reason) => ended(reason, sid, stop),
+            Failed::Step(error) => error,
+        })
     }
 
-    async fn bring_up(&self, s: ModelSession, m: ModelStart) -> Result<(), Failed> {
-        let ids = self.p.ids;
-        // Its digest, not the name its file had when it was imported.
-        let name = m.model.entry().digest().as_hex().to_owned();
-        let socket = s.paths.harness_sockets().join(LLM_SOCK);
-        let sid = s.sid;
+    /// The instance, the two sockets, then the harness if one was asked for.
+    async fn bring_up(
+        &self,
+        s: ModelSession,
+        m: ModelStart,
+        left: &ClientLeft,
+    ) -> Result<(), Failed> {
+        let (sid, ops, deadline) = (s.sid.clone(), s.ops.clone(), s.deadline);
         let stopped = || StartError::Stopped { id: sid.clone() };
         // A session that has ended gets no launch: its refusal would follow the last entry.
-        if s.ops.is_closed() {
+        if ops.is_closed() {
             return Err(stopped().into());
         }
+        let harness = m.harness.then(|| HarnessRequest {
+            paths: s.paths.clone(),
+            manifest: Arc::clone(&s.manifest),
+            default_image: self.p.images.harness.clone(),
+        });
+        let ready = self.engine_ready(&s, m).await?;
+        self.serve_sockets(s, ready, harness.is_none()).await?;
+        let Some(harness) = harness else {
+            return Ok(());
+        };
+        // An end the supervisor has not read yet, by its cause; and one it has, by the operations.
+        // Later, the launch itself is refused (`Sessions::claim_harness`, and before its start).
+        if let Some(reason) = self.cause(left, Some(deadline)) {
+            return Err(Failed::Ends(reason));
+        }
+        if ops.is_closed() {
+            return Err(stopped().into());
+        }
+        let harness = self.p.launcher.launch_harness(harness).await;
+        let harness = harness.map_err(StartError::Launch)?;
+        // Refused as an instance is. Once taken, its end is the session's, not the start's.
+        self.attach_harness(harness).await.map_err(|_| stopped())?;
+        Ok(())
+    }
+
+    /// The session's instance launched and handed to its supervisor, and its engine ready.
+    async fn engine_ready(&self, s: &ModelSession, m: ModelStart) -> Result<Ready, Failed> {
+        // Its digest, not the name its file had when it was imported.
+        let name = m.model.entry().digest().as_hex().to_owned();
+        let stopped = || StartError::Stopped { id: s.sid.clone() };
         let instance = self
             .p
             .launcher
             .launch_inference(InferenceRequest {
-                paths: s.paths,
+                paths: s.paths.clone(),
                 model: m.model,
                 image: m.image,
                 gpu: false,
@@ -264,7 +347,7 @@ impl Registry {
             })
             .await
             .map_err(StartError::Launch)?;
-        let socket_of = instance.socket(ids);
+        let socket_of = instance.socket(self.p.ids);
         let (engine, lost) = Engine::begin(socket_of, name.clone(), m.limits, s.crash.clone());
         // Refused: the session is ending. The handle comes back, and its drop stops the instance.
         self.attach_instance(instance)
@@ -275,31 +358,51 @@ impl Registry {
             () = s.ops.stopped() => return Err(stopped().into()),
             ready = engine.ready() => ready,
         };
-        ready.map_err(|loss| Failed {
-            loss: Some(loss),
-            error: StartError::Engine {
-                id: sid.clone(),
-                loss,
-            },
-        })?;
-        let listener = bind(&socket).map_err(|source| StartError::ModelSocket {
-            id: sid.clone(),
-            source,
-        })?;
+        ready.map_err(Failed::Unready)?;
         let settings = Settings {
             model: name,
             context: m.size.context.into(),
             schemas: SchemaLimits::default(),
         };
-        let server = Arc::new(Llm::new(engine, s.record.clone(), settings));
-        let chat = HostChat::build(Arc::clone(&server), s.record, s.ops, s.crash.clone());
+        Ok(Ready {
+            engine,
+            lost,
+            settings,
+        })
+    }
+
+    /// `agent.sock` and `llm.sock` bound, in this order, and served by the supervisor: from one
+    /// message, so neither accepts without the other. With `chats` the host may chat with the
+    /// model too.
+    async fn serve_sockets(
+        &self,
+        s: ModelSession,
+        ready: Ready,
+        chats: bool,
+    ) -> Result<(), StartError> {
+        let sid = s.sid;
+        let stopped = || StartError::Stopped { id: sid.clone() };
+        let sockets = s.paths.harness_sockets();
+        let agent_sock = bind(&sockets.join(AGENT_SOCK)).map_err(|source| StartError::Socket {
+            id: sid.clone(),
+            source,
+        })?;
+        let llm_sock = bind(&sockets.join(LLM_SOCK)).map_err(|source| StartError::ModelSocket {
+            id: sid.clone(),
+            source,
+        })?;
+        let server = Arc::new(Llm::new(ready.engine, s.record.clone(), ready.settings));
+        let chat =
+            chats.then(|| HostChat::build(Arc::clone(&server), s.record, s.ops, s.crash.clone()));
         let (taken, served) = oneshot::channel();
         let serve = Message::Serve(Box::new(Serve {
+            agent: s.agent,
+            agent_sock,
             server,
-            listener,
-            uid: ids.uid,
+            llm_sock,
+            uid: self.p.ids.uid,
             crash: s.crash,
-            lost,
+            lost: ready.lost,
             taken,
         }));
         let requests = self.requests(&sid).ok_or_else(stopped)?;
@@ -309,7 +412,9 @@ impl Registry {
         served.await.map_err(|_| stopped())?;
         // Before the start is answered: whoever is told the session's id can chat with it. Had its
         // stop begun meanwhile, its operations are closed, and a chat is refused by that.
-        self.opens_chat(&sid, chat);
+        if let Some(chat) = chat {
+            self.opens_chat(&sid, chat);
+        }
         Ok(())
     }
 }
