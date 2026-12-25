@@ -348,6 +348,8 @@ fn rt_fs_25_a_container_root_needs_the_live_init_and_the_pinned_guest_root() {
         ino,
     };
     assert_eq!(other.open(me()).err(), Some(FsError::MountChanged));
+    // With the mount's own pin, so that only the missing path can refuse it.
+    let (dev, ino) = pin(&m);
     let missing = RootSource::Bind {
         proc_dir: proc_dir(std::process::id()),
         guest: m.join("nope").display().to_string(),
@@ -358,7 +360,6 @@ fn rt_fs_25_a_container_root_needs_the_live_init_and_the_pinned_guest_root() {
     // A guest root reached through a symlink is refused.
     let link = m.parent().unwrap().join("bind-link");
     std::os::unix::fs::symlink(&m, &link).unwrap();
-    let (dev, ino) = pin(&m);
     let via_link = RootSource::Bind {
         proc_dir: proc_dir(std::process::id()),
         guest: link.display().to_string(),
