@@ -278,7 +278,7 @@ fn rt_inf_09_a_cpu_spin_in_the_engines_container_stays_in_its_limit() {
 }
 
 /// RT-INF-04, an engine that ends while no chat is with it: its session does not run on without
-/// a model. Control: in-test, first, a chat it answers.
+/// a model, and another session is then served one. Control: in-test, first, a chat it answers.
 #[test]
 fn rt_inf_04_an_engine_that_ends_between_chats_ends_its_session_model_lost() {
     rt().block_on(async {
@@ -286,6 +286,7 @@ fn rt_inf_04_an_engine_that_ends_between_chats_ends_its_session_model_lost() {
         let reg = registry(&x);
         let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
         is_lost_between_chats(&x, &reg, &s).await;
+        assert_the_next_is_served(&x, &reg, &s).await;
     });
 }
 
