@@ -966,9 +966,13 @@ instance whose stand-in engine is the red-team probe's `listen` mode on
 
   The same twenty chats to the `sallyd` binary (2026-12-25, dev build): started in a clean
   environment with folders and an image store of its own, the model imported and the session
-  created over `control.sock`. 21,232 to 22,420 KiB in 9 runs, so within the 24,576. Idle it held
-  22,440 to 23,156, and with the session 27,668 to 28,248 before the first chat. The process
-  cannot be dumped, so `/proc/<pid>/environ` is closed to the user too; `status` is not.
+  created over `control.sock`. 21,232 to 22,420 KiB in 9 runs with the body, so within the 24,576
+  for the whole path; 17,136 to 18,324 without it (the body's 4,096 taken off, not measured
+  apart), beside the 20,480 for the check alone, which `tests/llm_body_peak.rs` holds. Idle it held
+  22,440 to 23,156, and with the session 27,668 to 28,248 before the first chat. `VmRSS` did not
+  climb over the last ten chats in the three runs whose logs were kept. The chats came one at a
+  time: what a session's other connections hold meanwhile, up to about one body or request each,
+  is not in these figures. The process cannot be dumped, so `/proc/<pid>/environ` is closed to the user too; `status` is not.
   A private `XDG_RUNTIME_DIR` needs a link to the user's `bus`: without one podman falls back to
   cgroupfs, and the launch is refused `config-mismatch`.
 
