@@ -9,13 +9,12 @@
 
 mod common;
 
-use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::path::Path;
+use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
+use common::terminal::{Home, OnTerminal, QUESTION};
 use common::{Fake, result, stderr, stdout};
 use serde_json::json;
 
@@ -27,12 +26,6 @@ const RISKY: &str = "tools:\n  builtin: [shell]\n  shell: allow\n  \
 
 /// What the launch shows for [`RISKY`]'s acknowledgement.
 const ACKNOWLEDGED: &str = "acknowledged: tools.acknowledge_unapproved: shell";
-
-/// The question asked on a terminal.
-const QUESTION: &str = "Start a session with this manifest? Type yes to start: ";
-
-/// How long a step may take before the test gives up on it.
-const WAIT: Duration = Duration::from_secs(20);
 
 /// The two launch commands.
 #[derive(Clone, Copy, Debug)]
@@ -54,45 +47,6 @@ impl Launch {
             a.extend(["--".to_owned(), "true".to_owned()]);
         }
         a
-    }
-}
-
-/// A home folder for the binary, holding the folder `p` the manifests mount. It lives under the
-/// build's own temporary folder: a mount under `/tmp` or `$XDG_RUNTIME_DIR` is denylisted.
-struct Home(PathBuf);
-
-impl Home {
-    fn new(tag: &str) -> Self {
-        let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("sc-h-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("p")).unwrap();
-        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Self(d)
-    }
-
-    fn join(&self, rel: &str) -> PathBuf {
-        self.0.join(rel)
-    }
-
-    fn write(&self, rel: &str, text: &str) -> PathBuf {
-        let p = self.join(rel);
-        std::fs::write(&p, text).unwrap();
-        p
-    }
-
-    /// `c` with this home's `$HOME` and XDG folders.
-    fn apply<'c>(&self, c: &'c mut Command) -> &'c mut Command {
-        c.env("HOME", &self.0)
-            .env("XDG_CONFIG_HOME", self.0.join(".config"))
-            .env("XDG_DATA_HOME", self.0.join(".local/share"))
-            .env("XDG_STATE_HOME", self.0.join(".local/state"))
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -576,112 +530,16 @@ fn rt_man_03_sandbox_run_off_a_terminal_needs_the_hash_of_the_text_it_sends() {
 
 // ---- on a terminal: a typed yes ---------------------------------------------------------------
 
-/// A pseudo-terminal: (controller, terminal).
-fn pty() -> (std::fs::File, std::fs::File) {
-    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-    use std::os::unix::fs::OpenOptionsExt;
-    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-    grantpt(&controller).unwrap();
-    unlockpt(&controller).unwrap();
-    let name = ptsname(&controller, Vec::new()).unwrap();
-    let terminal = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(rustix::fs::OFlags::NOCTTY.bits().cast_signed())
-        .open(name.to_str().unwrap())
-        .unwrap();
-    (std::fs::File::from(controller), terminal)
-}
-
-/// A launch whose stdin is a terminal that is also its controlling terminal (`setsid --ctty`),
-/// with `typed_ahead` already waiting in the terminal's input before it starts.
-struct OnTerminal {
-    child: Child,
-    controller: std::fs::File,
-    screen: Arc<Mutex<Vec<u8>>>,
-    /// Copies the terminal's output into `screen`; it ends once the launch's end closes the
-    /// terminal's last descriptor.
-    reader: std::thread::JoinHandle<()>,
-}
-
-impl OnTerminal {
-    fn spawn(f: &Fake, h: &Home, l: Launch, manifest: &Path, extra: &[&str], ahead: &str) -> Self {
-        let (mut controller, terminal) = pty();
-        controller.write_all(ahead.as_bytes()).unwrap();
-        let mut c = Command::new("setsid");
-        c.arg("--ctty")
-            .arg("--wait")
-            .arg(env!("CARGO_BIN_EXE_sally"))
-            .args(l.args(manifest, extra))
-            .env("XDG_RUNTIME_DIR", &f.runtime)
-            .stdin(terminal)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = h.apply(&mut c).spawn().unwrap();
-        let screen: Arc<Mutex<Vec<u8>>> = Arc::default();
-        let (mut reader, shown) = (controller.try_clone().unwrap(), Arc::clone(&screen));
-        let copier = std::thread::spawn(move || {
-            let mut buf = [0u8; 512];
-            while let Ok(n @ 1..) = reader.read(&mut buf) {
-                shown.lock().unwrap().extend_from_slice(&buf[..n]);
-            }
-        });
-        Self {
-            child,
-            controller,
-            screen,
-            reader: copier,
-        }
-    }
-
-    /// What the terminal showed so far.
-    fn screen(&self) -> String {
-        String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned()
-    }
-
-    /// Waits until the question is on the terminal.
-    fn asked(&self) -> String {
-        let end = Instant::now() + WAIT;
-        loop {
-            let s = self.screen();
-            if s.contains(QUESTION) {
-                return s;
-            }
-            assert!(Instant::now() < end, "no question on the terminal: {s:?}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn answer(&mut self, line: &str) {
-        self.controller.write_all(line.as_bytes()).unwrap();
-    }
-
-    /// The exit code and stderr, once the launch ends.
-    fn end(self) -> (Option<i32>, String) {
-        let (code, err, _) = self.end_seen();
-        (code, err)
-    }
-
-    /// [`end`](Self::end), and what the terminal showed by then.
-    fn end_seen(mut self) -> (Option<i32>, String, String) {
-        let end = Instant::now() + WAIT;
-        while self.child.try_wait().unwrap().is_none() {
-            if Instant::now() >= end {
-                let _ = self.child.kill();
-                panic!("the launch did not end: {:?}", self.screen());
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        // Everything the launch wrote is on the screen once the copier has seen the terminal
-        // close (bounded: a copier still running after the wait leaves the screen as read).
-        let end = Instant::now() + WAIT;
-        while !self.reader.is_finished() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let screen = self.screen();
-        let o = self.child.wait_with_output().unwrap();
-        (o.status.code(), stderr(&o), screen)
-    }
+/// The launch `l` of `manifest` on a terminal, with `ahead` typed before it starts.
+fn on_terminal(
+    f: &Fake,
+    h: &Home,
+    l: Launch,
+    manifest: &Path,
+    extra: &[&str],
+    ahead: &str,
+) -> OnTerminal {
+    OnTerminal::spawn(f, h, &l.args(manifest, extra), ahead, None)
 }
 
 fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
@@ -691,7 +549,7 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
     let m = h.write("m.yaml", &text);
     let (summary, hash) = reviewed(&f, &h, &m);
     // A yes typed ahead is discarded; the answer given after the question decides.
-    let mut t = OnTerminal::spawn(&f, &h, l, &m, &[], "yes\n");
+    let mut t = on_terminal(&f, &h, l, &m, &[], "yes\n");
     let screen = t.asked();
     assert!(
         screen.contains(summary.lines().next().unwrap()),
@@ -709,7 +567,7 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
     assert!(err.contains("not started"), "{l:?}: {err}");
     assert!(f.methods().is_empty(), "{l:?}: {:?}", f.methods());
     // The end of input refuses.
-    let mut t = OnTerminal::spawn(&f, &h, l, &m, &[], "");
+    let mut t = on_terminal(&f, &h, l, &m, &[], "");
     t.asked();
     t.answer("\x04");
     let (code, err) = t.end();
@@ -718,7 +576,7 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
     // A hash of another text refuses on a terminal too, and nothing is asked.
     let other = h.write("other.yaml", HEAD);
     let (_, wrong) = reviewed(&f, &h, &other);
-    let t = OnTerminal::spawn(&f, &h, l, &m, &["--accept-manifest", &wrong], "");
+    let t = on_terminal(&f, &h, l, &m, &["--accept-manifest", &wrong], "");
     let (code, err, screen) = t.end_seen();
     assert_eq!(code, Some(1), "{l:?}: {err}");
     assert!(
@@ -729,7 +587,7 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
     assert!(f.methods().is_empty(), "{l:?}: {:?}", f.methods());
     // The right hash replaces the yes: nothing is asked, the block is on stderr, and the text
     // is sent.
-    let t = OnTerminal::spawn(&f, &h, l, &m, &["--accept-manifest", &hash], "");
+    let t = on_terminal(&f, &h, l, &m, &["--accept-manifest", &hash], "");
     let (_, err, screen) = t.end_seen();
     assert_eq!(created(&f), std::slice::from_ref(&text), "{l:?}: {err}");
     assert!(err.contains(ACKNOWLEDGED), "{l:?}: {err}");
@@ -744,7 +602,7 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
     );
     let via = h.write("via.yaml", &linked);
     let (_, via_hash) = reviewed(&f, &h, &via);
-    let t = OnTerminal::spawn(&f, &h, l, &via, &["--accept-manifest", &via_hash], "");
+    let t = on_terminal(&f, &h, l, &via, &["--accept-manifest", &via_hash], "");
     let (code, err, screen) = t.end_seen();
     assert_eq!(code, Some(1), "{l:?}: {err}");
     assert!(
@@ -758,13 +616,13 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
         "{l:?}: nothing more sent"
     );
     // Control: yes, typed after the question, starts and sends the text shown.
-    let mut t = OnTerminal::spawn(&f, &h, l, &m, &[], "");
+    let mut t = on_terminal(&f, &h, l, &m, &[], "");
     t.asked();
     t.answer("yes\n");
     let (_, err) = t.end();
     assert_eq!(created(&f), [text.clone(), text.clone()], "{l:?}: {err}");
     // A manifest with no warning is asked too.
-    let mut t = OnTerminal::spawn(&f, &h, l, &other, &[], "");
+    let mut t = on_terminal(&f, &h, l, &other, &[], "");
     let screen = t.asked();
     assert!(screen.contains("This agent:"), "{l:?}: {screen:?}");
     t.answer("yes\n");
