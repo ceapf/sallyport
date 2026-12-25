@@ -305,18 +305,44 @@ async fn a_schema_past_the_servers_settings_is_refused_by_name() {
     assert_eq!(args["field"], "tools[0].function.parameters");
 }
 
+/// A schema whose serialization is exactly `bytes` long.
+fn schema_of(bytes: usize) -> Value {
+    let v = json!({"a": "x".repeat(bytes - r#"{"a":""}"#.len())});
+    assert_eq!(v.to_string().len(), bytes);
+    v
+}
+
+/// The members of a chat with one tool, `name`, that takes `parameters`.
+fn one_tool(name: &str, parameters: Value) -> Value {
+    json!({"tools": [tool(name, parameters)]})
+}
+
+fn tool(name: &str, parameters: Value) -> Value {
+    json!({"type": "function", "function": {"name": name, "parameters": parameters}})
+}
+
+/// The members of a chat whose reply is held to `schema`.
+fn held_to(schema: Value) -> Value {
+    json!({"response_format": {"type": "json_schema", "json_schema": schema}})
+}
+
 /// RT-INF-03 on llm.sock: unknown fields, a huge token limit, a 10 MiB body, `n:
-/// 100`, `logit_bias` on 100k tokens; and a path-like `model`, which is dropped (Task 7
+/// 100`, `logit_bias` on 100k tokens; a tool's `parameters` and a `json_schema` one byte past
+/// 65,536 each, 8,193 objects, 1,025 messages, 129 tools, five stop sequences, a tool's name with
+/// a `/`, a repeated key; and a path-like `model`, which is dropped (Task 7
 /// decision 1): its name is in nothing the check hands on, neither the chat the backend gets nor
 /// the request's entries. Each refusal writes one `llm.deny` row, in order.
 ///
-/// In-test control (first): one valid chat on the same server reaches the backend, so
+/// In-test control (first): one valid chat on the same server, with a tool's `parameters` and a
+/// `json_schema` of exactly 65,536 bytes each, reaches the backend, so
 /// `fake.calls` is 1, and it is still exactly 1 after the refusals. For the name: the same search
 /// finds the request's own message in the chat and its path in the entries.
 #[tokio::test]
 async fn rt_inf_03_request_validation_on_llm_sock() {
     let (llm, fake, sink) = setup();
-    let r = exchange(&llm, &post(&chat(json!({})))).await;
+    let mut full = one_tool("f", schema_of(65_536));
+    full["response_format"] = held_to(schema_of(65_536))["response_format"].clone();
+    let r = exchange(&llm, &post(&chat(full))).await;
     assert_eq!(status(&r), 200, "control: {r}");
     assert_eq!(
         fake.calls.load(Ordering::SeqCst),
@@ -353,6 +379,33 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
             "token-limit",
         ),
         ("n 100", json!({"n": 100}), "n-must-be-1"),
+        (
+            "parameters 65,537",
+            one_tool("f", schema_of(65_537)),
+            "body-too-large",
+        ),
+        (
+            "json_schema 65,537",
+            held_to(schema_of(65_537)),
+            "body-too-large",
+        ),
+        (
+            "8,193 objects",
+            one_tool("f", json!({"a": vec![json!({"b": 1}); 8_193]})),
+            "too-many",
+        ),
+        (
+            "1,025 messages",
+            json!({"messages": vec![json!({"role": "user", "content": "hi"}); 1_025]}),
+            "too-many",
+        ),
+        (
+            "129 tools",
+            json!({"tools": vec![tool("f", json!({})); 129]}),
+            "too-many",
+        ),
+        ("five stops", json!({"stop": vec!["x"; 5]}), "too-many"),
+        ("a tool named a/b", one_tool("a/b", json!({})), "bad-value"),
     ] {
         let r = exchange(&llm, &post(&chat(extra))).await;
         assert_eq!(
@@ -361,6 +414,14 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
             "{case}"
         );
     }
+    // The same key twice, as text: no JSON value can hold it.
+    let twice = r#"{"messages":[{"role":"user","content":"hi"}],"n":1,"n":1}"#;
+    let r = exchange(&llm, &post(twice)).await;
+    assert_eq!(
+        (status(&r), body(&r)["error"]["code"].clone()),
+        (400, json!("malformed")),
+        "a repeated key"
+    );
     // 10 MiB: refused from its Content-Length, before a byte of it is read.
     let big = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
@@ -390,6 +451,22 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
             ("token-limit", &json!(400), &json!("max_tokens")),
             ("token-limit", &json!(400), &json!("max_tokens")),
             ("n-must-be-1", &json!(400), &json!("n")),
+            (
+                "body-too-large",
+                &json!(400),
+                &json!("tools[0].function.parameters")
+            ),
+            (
+                "body-too-large",
+                &json!(400),
+                &json!("response_format.json_schema")
+            ),
+            ("too-many", &json!(400), &json!("")),
+            ("too-many", &json!(400), &json!("messages")),
+            ("too-many", &json!(400), &json!("tools")),
+            ("too-many", &json!(400), &json!("stop")),
+            ("bad-value", &json!(400), &json!("tools[0].function.name")),
+            ("malformed", &json!(400), &json!("")),
             ("body-too-large", &json!(413), &Value::Null),
         ],
         "one llm.deny row per refusal, in order, naming its field"
@@ -1218,39 +1295,56 @@ fn hyper_must_read_the_request_the_broker_checked() {
     assert!(!agrees(&authority, &hyper_req("GET", "x:80", &[], "")));
 }
 
+/// RT-INF-07: hyper reads another request than the head the broker checked: nothing is answered,
+/// one `llm.deny` `head-mismatch` is recorded, and the backend is not called; for the list of
+/// models, and for a chat whose request-target has a query the checked head has not. Control
+/// (first): the same chat, read alike, is served by the backend.
 #[tokio::test]
-async fn a_request_hyper_reads_differently_is_closed_unanswered_and_recorded() {
-    // Force a disagreement: the broker checked one head, the replayed bytes hold another.
+async fn rt_inf_07_a_request_hyper_reads_differently_is_closed_unanswered_and_recorded() {
     let (llm, fake, sink) = setup();
-    let (mut client, server) = tokio::io::duplex(1 << 16);
-    let checked_head = checked("GET", "/v1/models", None);
-    let replay = b"GET /v1/models?x HTTP/1.1\r\n\r\n".to_vec();
-    let task =
-        tokio::spawn(Arc::clone(&llm).hand_to_hyper(server, replay, Route::Models, checked_head));
-    // The client keeps its write side open: the mismatch alone must close the connection.
-    let mut out = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut out))
-        .await
-        .expect("the connection stayed open")
-        .unwrap();
-    task.await.unwrap();
+    let b = chat(json!({}));
+    let served = through_hyper(&llm, Route::Chat, chat_head(&b), &post(&b)).await;
+    let served = String::from_utf8_lossy(&served).into_owned();
+    assert_eq!(status(&served), 200, "control: {served}");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "control");
+    let before = sink.events();
+    assert_eq!(before, ["llm.request", "llm.response"], "control");
+
+    // The broker checked one head, the replayed bytes hold another. The client keeps its write
+    // side open: the mismatch alone must close the connection.
+    let mismatch = ("head-mismatch".to_owned(), Value::Null);
+    let models = checked("GET", "/v1/models", None);
+    let replay = b"GET /v1/models?x HTTP/1.1\r\n\r\n";
+    let out = through_hyper(&llm, Route::Models, models, replay).await;
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
-    assert_eq!(denies(&sink), [("head-mismatch".to_owned(), Value::Null)]);
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
-    assert!(!sink.events().contains(&"llm.request".to_owned()));
+    assert_eq!(denies(&sink), std::slice::from_ref(&mismatch));
+
+    let replay = String::from_utf8(post(&b)).unwrap();
+    let replay = replay.replacen("/completions", "/completions?x", 1);
+    let out = through_hyper(&llm, Route::Chat, chat_head(&b), replay.as_bytes()).await;
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(denies(&sink), [mismatch.clone(), mismatch]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.events()[before.len()..], ["llm.deny", "llm.deny"]);
 }
 
-/// Hands `replay` to hyper as the bytes of a request whose checked head is `GET /v1/models`, the
-/// client's write side kept open; answers what the client read.
-async fn through_hyper(llm: &Arc<Llm<Arc<Fake>>>, replay: &[u8]) -> Vec<u8> {
+/// The checked head of a chat with body `b`.
+fn chat_head(b: &str) -> Head {
+    let length = u64::try_from(b.len()).unwrap();
+    checked("POST", "/v1/chat/completions", Some(length))
+}
+
+/// Hands `replay` to hyper on `route` as the bytes of a request whose checked head is
+/// `checked_head`, the client's write side kept open; answers what the client read.
+async fn through_hyper(
+    llm: &Arc<Llm<Arc<Fake>>>,
+    route: Route,
+    checked_head: Head,
+    replay: &[u8],
+) -> Vec<u8> {
     let (mut client, server) = tokio::io::duplex(1 << 16);
-    let checked_head = checked("GET", "/v1/models", None);
-    let task = tokio::spawn(Arc::clone(llm).hand_to_hyper(
-        server,
-        replay.to_vec(),
-        Route::Models,
-        checked_head,
-    ));
+    let task =
+        tokio::spawn(Arc::clone(llm).hand_to_hyper(server, replay.to_vec(), route, checked_head));
     let mut out = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut out))
         .await
@@ -1262,24 +1356,45 @@ async fn through_hyper(llm: &Arc<Llm<Arc<Fake>>>, replay: &[u8]) -> Vec<u8> {
 
 /// RT-INF-07: hyper's writes stay gated until the request has its entry. A replay hyper refuses
 /// and answers by itself (a malformed head, its own 400) reaches the peer as nothing, and is
-/// recorded as exactly one `llm.deny` `http-error`; the backend is never called. Control (first):
-/// a plain request handed over the same way is served, its entry written before the reply. That
+/// recorded as exactly one `llm.deny` `http-error`; the backend is never called, also when the
+/// malformed head comes with a whole chat on the chat route. Controls (first): an honest chat and
+/// a plain request handed over the same way are each served 200, the chat by the backend. That
 /// hyper does write its own 400 for this head, which the gate must drop, is pinned outside the
 /// test by `hyper_answers_a_malformed_head_without_calling_the_service` (`probe_tests.rs`).
 #[tokio::test]
 async fn rt_inf_07_a_request_hyper_answers_by_itself_is_closed_unanswered_and_recorded() {
     let (llm, fake, sink) = setup();
-    let served = through_hyper(&llm, b"GET /v1/models HTTP/1.1\r\n\r\n").await;
+    let b = chat(json!({}));
+    let served = through_hyper(&llm, Route::Chat, chat_head(&b), &post(&b)).await;
     let served = String::from_utf8_lossy(&served).into_owned();
     assert_eq!(status(&served), 200, "control: {served}");
-    assert_eq!(sink.events(), ["llm.request"]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "control");
+    let chatted = sink.events().len();
+
+    let models = || checked("GET", "/v1/models", None);
+    let plain = b"GET /v1/models HTTP/1.1\r\n\r\n";
+    let served = through_hyper(&llm, Route::Models, models(), plain).await;
+    let served = String::from_utf8_lossy(&served).into_owned();
+    assert_eq!(status(&served), 200, "control: {served}");
+    assert_eq!(sink.events()[chatted..], ["llm.request"]);
     assert!(denies(&sink).is_empty());
 
-    let out = through_hyper(&llm, b"GARBAGE\r\n\r\n").await;
+    let refused = ("http-error".to_owned(), Value::Null);
+    let out = through_hyper(&llm, Route::Models, models(), b"GARBAGE\r\n\r\n").await;
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
-    assert_eq!(denies(&sink), [("http-error".to_owned(), Value::Null)]);
-    assert_eq!(sink.events(), ["llm.request", "llm.deny"]);
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(denies(&sink), std::slice::from_ref(&refused));
+    assert_eq!(sink.events()[chatted..], ["llm.request", "llm.deny"]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+
+    let garbage = format!("GARBAGE\r\nContent-Length: {}\r\n\r\n{b}", b.len());
+    let out = through_hyper(&llm, Route::Chat, chat_head(&b), garbage.as_bytes()).await;
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(denies(&sink), [refused.clone(), refused]);
+    assert_eq!(
+        sink.events()[chatted..],
+        ["llm.request", "llm.deny", "llm.deny"]
+    );
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]

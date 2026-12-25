@@ -32,6 +32,9 @@ const ROOMY: u64 = 1024 * 1024 * 1024;
 const TIGHT: u64 = 64 * 1024 * 1024;
 /// The shortest `runtime.timeout` a manifest can set.
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// One acknowledged risk, which a session's start records before its launch.
+const RISKY_SHELL: &str = "tools:\n  builtin: [shell]\n  shell: allow\n  \
+                           destructive_requires_approval: false\n  acknowledge_unapproved: [shell]\n";
 
 /// A model start on the stand-in engine in `mode`.
 fn model(x: &Lx, mode: &str) -> ModelStart {
@@ -122,36 +125,71 @@ fn rt_inf_04_an_engine_killed_at_its_memory_limit_ends_its_session_model_lost() 
 
 /// RT-INF-09, a session whose containers' memory limits together pass 75% of the host's memory:
 /// refused before anything of it is made, no container and no entry, though its workspace and its
-/// engine are each within the share. The smaller workspace and the engine alone are exactly at
-/// it: the harness's 1 GiB, always counted, is what passes it. Control: in-test, first, the same
-/// engine limit beside a workspace smaller by that 1 GiB is served, and its containers are listed.
+/// engine are each within the share, and though its manifest has a risk to record. The smaller
+/// workspace and the engine alone are exactly at
+/// it: the harness's 1 GiB, always counted, is what passes it. Control: in-test, first, on the
+/// same fixture and registry, the same engine limit beside a workspace smaller by that 1 GiB is
+/// served: its containers are listed, and its entries, the risk's among them, are recorded.
 #[test]
 fn rt_inf_09_a_model_past_the_hosts_share_is_refused_with_nothing_made() {
     rt().block_on(async {
-        let control = Lx::new();
-        let reg = registry(&control);
-        let half = ByteSize::from_bytes(HOST_MEMORY.bytes() / 2);
-        let begin = |x: &Lx, reg: &Arc<Registry>, workspace: &str| {
-            let mut m = model(x, "valid");
-            m.memory = half;
-            let v = x.f.validated(&format!("runtime:\n  memory: {workspace}\n"));
-            let reg = Arc::clone(reg);
-            async move { reg.start_with_model(Arc::new(v), m).await }
-        };
-        let s = begin(&control, &reg, "3GiB").await.unwrap();
-        assert!(control.listed(), "control: its containers are listed");
-        assert_answers(&control, &s).await;
-        stop(&reg, &s).await;
-
         let x = Lx::new();
         let reg = registry(&x);
+        let half = ByteSize::from_bytes(HOST_MEMORY.bytes() / 2);
+        let begin = |workspace: &str| {
+            let mut m = model(&x, "valid");
+            m.memory = half;
+            let manifest = format!("runtime:\n  memory: {workspace}\n{RISKY_SHELL}");
+            let v = x.f.validated(&manifest);
+            let reg = Arc::clone(&reg);
+            async move { reg.start_with_model(Arc::new(v), m).await }
+        };
+        let s = begin("3GiB").await.unwrap();
+        assert!(x.listed(), "control: its containers are listed");
+        assert_answers(&x, &s).await;
+        let entries = x.events.list();
+        for made in [
+            "manifest.acknowledged_risk",
+            "sandbox.launch",
+            "session.start",
+        ] {
+            assert!(
+                entries.iter().any(|e| e == made),
+                "control: {made}: {entries:?}"
+            );
+        }
+        stop(&reg, &s).await;
+        assert!(!x.listed(), "control: nothing is left of it");
+        let before = x.events.list();
+        assert_eq!(before.last().unwrap(), "session.closed", "control");
+
         for workspace in ["12GiB", "4GiB"] {
-            let e = begin(&x, &reg, workspace).await.unwrap_err();
+            let e = begin(workspace).await.unwrap_err();
             assert!(matches!(e, StartError::HostMemory(_)), "{workspace}: {e}");
             assert!(!x.listed(), "{workspace}: a container was made");
-            assert!(x.events.list().is_empty(), "{:?}", x.events.list());
+            assert_eq!(x.events.list(), before, "{workspace}: an entry was written");
             assert!(reg.list().is_empty());
         }
+    });
+}
+
+/// RT-INF-02, with an engine that serves: `/run/sallyport` in its container holds `infer.sock`
+/// alone. Control: in-test, first, the same `ls` shows a second file while there is one.
+#[test]
+fn rt_inf_02_the_engines_folder_holds_only_its_socket() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        assert_answers(&x, &s).await;
+        let ls = "ls -A /run/sallyport";
+        let with_a_second = format!("echo s > /run/sallyport/second && {ls}");
+        let (code, out) = inside(&s, &with_a_second).await;
+        let names: Vec<&str> = out.split_whitespace().collect();
+        assert_eq!((code, names), (0, vec!["infer.sock", "second"]), "control");
+        let (code, out) = inside(&s, &format!("rm /run/sallyport/second && {ls}")).await;
+        assert_eq!((code, out.trim()), (0, "infer.sock"));
+        stop(&reg, &s).await;
     });
 }
 
@@ -260,7 +298,7 @@ fn rt_inf_09_a_cpu_spin_in_the_engines_container_stays_in_its_limit() {
 }
 
 /// RT-INF-04, an engine that ends while no chat is with it: its session does not run on without
-/// a model. Control: in-test, first, a chat it answers.
+/// a model, and another session is then served one. Control: in-test, first, a chat it answers.
 #[test]
 fn rt_inf_04_an_engine_that_ends_between_chats_ends_its_session_model_lost() {
     rt().block_on(async {
@@ -268,6 +306,7 @@ fn rt_inf_04_an_engine_that_ends_between_chats_ends_its_session_model_lost() {
         let reg = registry(&x);
         let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
         is_lost_between_chats(&x, &reg, &s).await;
+        assert_the_next_is_served(&x, &reg, &s).await;
     });
 }
 
@@ -366,7 +405,8 @@ fn rt_inf_06_a_stop_waits_for_the_entry_of_a_refused_socket() {
     });
 }
 
-/// RT-INF-08, an engine that is never ready: the start fails inside its limit, the engine's end
+/// RT-INF-08, an engine that is never ready: the start fails at its limit, 2 s here, and within
+/// [`BOUND`] after it; the engine's end
 /// says `deadline`, and the session ends `start-failed`, before the caller is answered. Control:
 /// `rt_inf_08_a_start_waits_for_a_loading_engine`, on the same path.
 #[test]
@@ -375,9 +415,13 @@ fn rt_inf_08_an_engine_that_is_never_ready_fails_the_start() {
         let x = Lx::new();
         let reg = registry(&x);
         let mut m = model(&x, "never");
-        m.limits.ready = Duration::from_secs(2);
+        let limit = Duration::from_secs(2);
+        m.limits.ready = limit;
+        let began = Instant::now();
         let e = start(&x, &reg, m).await.unwrap_err();
+        let took = began.elapsed();
         assert!(matches!(e, StartError::Engine { .. }), "{e}");
+        assert!(took >= limit && took < limit + BOUND, "{took:?}");
         assert!(reg.list().is_empty(), "ended before the answer");
         assert_story(&x, &[], &["deadline"], "start-failed");
         let next = start(&x, &reg, model(&x, "valid")).await.unwrap();
@@ -425,8 +469,8 @@ fn rt_ag_09_a_session_past_its_timeout_is_stopped_while_its_engine_is_waited_for
 }
 
 /// RT-INF-08, a stop reaches a start whose engine is still waited for: the session ends for the
-/// stop's own reason, long before the wait's limit, and the start is told. So does a shutdown,
-/// which does not wait for the start.
+/// stop's own reason, and the start is told within [`BOUND`] of the stop, where the wait's own
+/// limit is 300 s. So does a shutdown, which does not wait for the start.
 #[test]
 fn rt_inf_08_a_session_is_stopped_while_its_engine_is_waited_for() {
     rt().block_on(async {
@@ -449,6 +493,7 @@ fn rt_inf_08_a_session_is_stopped_while_its_engine_is_waited_for() {
             let asked = ["test", "-e", "/tmp/asked"];
             let instance = format!("sp-infer-{id}");
             until(&x, "the engine", || exec_in(&instance, &asked).0 == 0).await;
+            let asked_to_stop = Instant::now();
             if reason == StopReason::Shutdown {
                 assert_eq!(reg.shutdown().await, Vec::<String>::new());
             } else {
@@ -456,10 +501,12 @@ fn rt_inf_08_a_session_is_stopped_while_its_engine_is_waited_for() {
                 assert_eq!(stopped, Some(StopOutcome::Stopped));
             }
             let e = begun.await.unwrap().unwrap_err();
+            let took = asked_to_stop.elapsed();
             assert!(
                 matches!(&e, StartError::Stopped { id: named } if *named == id),
                 "{e}"
             );
+            assert!(took < BOUND, "{reason:?}: {took:?}");
             assert_story(&x, &[], &["stopped"], reason.as_str());
         }
     });

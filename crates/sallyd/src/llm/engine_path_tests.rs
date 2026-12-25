@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::llm::engine_reply::MAX_REPLY_NODES;
 use crate::llm::engine_testkit::{
-    DONE, STREAMED, answer, piece, request, says, sized, stops, whole,
+    DONE, STREAMED, answer, event, piece, request, says, sized, stops, whole,
 };
 use crate::llm::schema::SchemaLimits;
 use crate::llm::server::{Llm, Settings};
@@ -335,6 +335,113 @@ async fn rt_inf_08_an_event_with_a_repeated_key_loses_the_engine() {
     let (got, entry) = path.exchange(true, reply.as_bytes()).await;
     is_cut(&got, &entry, 1);
     path.is_lost(Loss::Malformed).await;
+}
+
+/// RT-INF-08: a 200 whose end is not marked by one `Content-Length` or by `chunked` alone, an
+/// HTTP/1.0 reply and a 101 are each refused at the head: the harness gets the fixed 502, and the
+/// engine is lost.
+#[tokio::test(start_paused = true)]
+async fn rt_inf_08_a_reply_without_one_clear_end_loses_the_engine() {
+    let body = answer("ok", &json!({})).to_string();
+    let length = format!("Content-Length: {}\r\n", body.len());
+    let chunked = "Transfer-Encoding: chunked\r\n";
+    let in_chunks = format!("{}0\r\n\r\n", piece(&body));
+    for (case, reply) in [
+        ("no length", format!("HTTP/1.1 200 OK\r\n\r\n{body}")),
+        (
+            "two equal lengths",
+            format!("HTTP/1.1 200 OK\r\n{length}{length}\r\n{body}"),
+        ),
+        (
+            "a length and chunked",
+            format!("HTTP/1.1 200 OK\r\n{length}{chunked}\r\n{in_chunks}"),
+        ),
+        ("HTTP/1.0", format!("HTTP/1.0 200 OK\r\n{length}\r\n{body}")),
+        (
+            "a 101",
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n".into(),
+        ),
+    ] {
+        println!("{case}");
+        let mut path = path().await;
+        let (got, entry) = path.exchange(false, reply.as_bytes()).await;
+        is_the_fixed_502(&got);
+        assert_eq!(entry, lost_entry(), "{case}");
+        path.is_lost(Loss::Malformed).await;
+    }
+}
+
+/// RT-INF-08: an answer that is not the one a chat asks for loses the engine: a second choice and
+/// an unknown finish reason, whole and streamed, and an event with a field other than `data`.
+/// Whole, the harness gets the fixed 502; streamed, the one honest event before it and a cut.
+#[tokio::test(start_paused = true)]
+async fn rt_inf_08_an_answer_of_another_shape_loses_the_engine() {
+    let mut two = answer("ok", &json!({}));
+    let mut second = two["choices"][0].clone();
+    second["index"] = json!(1);
+    two["choices"].as_array_mut().unwrap().push(second);
+    let mut unknown = answer("ok", &json!({}));
+    unknown["choices"][0]["finish_reason"] = json!("done");
+    for (case, reply) in [("two choices", two), ("finish", unknown)] {
+        println!("whole: {case}");
+        let mut path = path().await;
+        let reply = sized(&reply.to_string());
+        let (got, entry) = path.exchange(false, reply.as_bytes()).await;
+        is_the_fixed_502(&got);
+        assert_eq!(entry, lost_entry(), "{case}");
+        path.is_lost(Loss::Malformed).await;
+    }
+
+    let choice = |index: u8| json!({"index": index, "delta": {"content": "b"}});
+    let one = json!({"choices": [choice(0)]});
+    let two = json!({"choices": [choice(0), choice(1)]});
+    for (case, bad) in [
+        ("two choices", piece(&format!("data: {two}\n\n"))),
+        ("finish", event(&json!({}), &json!("done"))),
+        ("an id line", piece(&format!("id: 1\ndata: {one}\n\n"))),
+    ] {
+        println!("streamed: {case}");
+        let mut path = path().await;
+        let reply = [STREAMED, &says("a"), &bad, &ends()].concat();
+        let (got, entry) = path.exchange(true, reply.as_bytes()).await;
+        is_cut(&got, &entry, 1);
+        path.is_lost(Loss::Malformed).await;
+    }
+}
+
+/// RT-INF-08: a tool call that the request check would refuse when the harness sends it back (a
+/// function named `a/b`) fails its chat alone, whole and streamed: none of the call reaches the
+/// harness, `llm.response` says `bad-tool-call`, and the next chat is served.
+#[tokio::test(start_paused = true)]
+async fn rt_inf_08_a_tool_call_the_request_check_refuses_fails_that_chat_alone() {
+    let function = json!({"name": "a/b", "arguments": "{\"of-the-call\":1}"});
+    let call = json!({"index": 0, "id": "c1", "type": "function", "function": function});
+    let calls = json!({"tool_calls": [call]});
+    let none_of_it = |got: &str| {
+        for held in ["a/b", "of-the-call", "c1", "[DONE]"] {
+            assert!(!got.contains(held), "{held}: {got}");
+        }
+    };
+
+    let mut path = path().await;
+    let mut said = answer("ok", &json!({}));
+    said["choices"][0]["finish_reason"] = json!("tool_calls");
+    said["choices"][0]["message"]["tool_calls"] = calls["tool_calls"].clone();
+    let reply = sized(&said.to_string());
+    let (got, entry) = path.exchange(false, reply.as_bytes()).await;
+    is_the_fixed_502(&got);
+    none_of_it(&got);
+    assert_eq!(entry, json!({"reason": "bad-tool-call", "status": 502}));
+    path.serves().await;
+
+    let reply = [STREAMED, &says("a"), &event(&calls, &Value::Null), &ends()].concat();
+    let (got, entry) = path.exchange(true, reply.as_bytes()).await;
+    assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+    none_of_it(&got);
+    assert_eq!(got.matches("data: ").count(), 1, "{got}");
+    let ended = [&entry["reason"], &entry["cut"], &entry["events"]];
+    assert_eq!(ended, [&json!("bad-tool-call"), &json!(true), &json!(1)]);
+    path.serves().await;
 }
 
 #[tokio::test(start_paused = true)]

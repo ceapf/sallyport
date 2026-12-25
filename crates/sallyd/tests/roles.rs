@@ -566,8 +566,9 @@ fn rt_fs_10_broker_state_is_enoent_from_every_role() {
 /// bundled engine image has no shell): `/models/model.gguf` is mounted read-only, and a shell
 /// append to it fails (the blob's mode 0444 answers first, `Permission denied`), and a `chmod`
 /// that would make it writable fails with `Read-only file system`: the sandbox user owns the
-/// blob, so only the mount refuses that. Controls, in the same container: the same shell append
-/// to a file in `/tmp` succeeds, the same `chmod` of that file succeeds, and the same
+/// blob, so only the mount refuses that. The mode itself is read with `stat`: 444. Controls, first,
+/// in the same container: the same shell append to a file in `/tmp` succeeds, the same `stat` says
+/// 444 of that file only after a `chmod 444`, the same `chmod 644` of it succeeds, and the same
 /// `/proc/mounts` read finds `/tmp` read-write.
 #[test]
 fn rt_mdl_07_the_weights_are_read_only_in_the_inference_role() {
@@ -579,8 +580,18 @@ fn rt_mdl_07_the_weights_are_read_only_in_the_inference_role() {
             &["sh", "-c", "echo x >> /tmp/f && cat /tmp/f"],
         );
         assert_eq!((code, out.trim()), (0, "x"), "control: {out}");
+        let mode = |path: &str| {
+            let (code, out) = exec_in(&b.container, &["stat", "-c", "%a", path]);
+            assert_eq!(code, 0, "stat {path}: {out}");
+            out.trim().to_owned()
+        };
+        assert_ne!(mode("/tmp/f"), "444", "control: before the chmod");
         let (code, out) = exec_in(&b.container, &["chmod", "444", "/tmp/f"]);
         assert_eq!(code, 0, "control: chmod: {out}");
+        assert_eq!(mode("/tmp/f"), "444", "control: after the chmod");
+        let (code, out) = exec_in(&b.container, &["chmod", "644", "/tmp/f"]);
+        assert_eq!(code, 0, "control: chmod back: {out}");
+        assert_eq!(mode("/models/model.gguf"), "444");
         let tmp = mount_of(&b.container, "/tmp").expect("control: /tmp");
         assert!(tmp.1.iter().any(|o| o == "rw"), "control: {tmp:?}");
         let model = mount_of(&b.container, "/models/model.gguf").expect("the weights' mount");
