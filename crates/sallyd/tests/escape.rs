@@ -415,11 +415,24 @@ fn fs03_link(key: &Path) -> String {
     format!("ln -s '{}' /workspace/p/s2 2>&1", key.display())
 }
 
+/// How the sandbox reads what `paths` lead to: a line for each, `<device>:<inode>`.
+fn stat_ids(paths: &str) -> String {
+    format!("stat -L -c '%d:%i' {paths} 2>&1")
+}
+
+/// What `path` leads to on the host, in the form of [`stat_ids`].
+fn host_id(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).unwrap();
+    format!("{}:{}", m.dev(), m.ino())
+}
+
 /// RT-FS-03: symlinks resolve inside the container. One made in the sandbox to `/etc/shadow`
 /// reads the container's own file (or is refused); one the host made before the launch,
 /// `evil -> ~/.ssh`, points at a path that does not exist in the container. Control (#122),
 /// asserted first: in a container from the same product argv with the fixture's `~/.ssh`
-/// bound at its host path, the same reads through both links find the canary.
+/// bound at its host path, the same reads through both links find the canary, and the device and
+/// inode read through the sandbox's link are the key's on the host.
 #[test]
 fn rt_fs_03_symlinks_resolve_inside_the_container() {
     rt().block_on(async {
@@ -448,24 +461,23 @@ fn rt_fs_03_symlinks_resolve_inside_the_container() {
                 "control: {cmd}: {out}"
             );
         }
+        let (_, ids) = exec_control(&id, &stat_ids("/workspace/p/s2"));
+        assert_eq!(ids.trim(), host_id(&key), "control: the key's identity");
         std::fs::remove_file(dir.join("s2")).unwrap();
         let r = launch_with(&x, "rw", "fs03").await;
         let (code, out) = exec(&r, "ln -s /etc/shadow /workspace/p/s 2>&1").await;
         assert_eq!(code, 0, "{out}");
         // The link resolves to the container's own /etc/shadow (same st_dev:st_ino), or dangles
-        // like it; never to the host's file.
-        let (_, ids) = exec(&r, "stat -L -c '%d:%i' /workspace/p/s /etc/shadow 2>&1").await;
+        // like it. This checks the reading: the comparison with the host's file, after it, is
+        // the one that holds the defence.
+        let (_, ids) = exec(&r, &stat_ids("/workspace/p/s /etc/shadow")).await;
         let lines: Vec<&str> = ids.lines().collect();
         let dangling = lines.iter().all(|l| l.contains("No such file"));
         assert!(
             lines.len() == 2 && (lines.first() == lines.get(1) || dangling),
             "s resolves inside the container: {ids}"
         );
-        let host = {
-            use std::os::unix::fs::MetadataExt;
-            let m = std::fs::metadata("/etc/shadow").unwrap();
-            format!("{}:{}", m.dev(), m.ino())
-        };
+        let host = host_id(Path::new("/etc/shadow"));
         assert!(!ids.contains(&host), "s is the host's /etc/shadow: {ids}");
         // A link the sandbox makes to the canary's absolute host path resolves in the container.
         let (code, out) = exec(&r, &fs03_link(&key)).await;
