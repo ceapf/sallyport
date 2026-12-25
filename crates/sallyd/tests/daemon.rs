@@ -662,7 +662,11 @@ fn a_loose_state_directory_refuses_start() {
 /// `images.lock` is read at start through the reader of trusted files. A lock another could have
 /// changed (its mode, its links, its folder) and a malformed one each refuse the start, each
 /// fault alone in an environment of its own: the error names the file or the folder and the
-/// check, and nothing is bound. Control, first: the user's own lock at 0600 starts `sallyd`.
+/// check, and nothing is bound. No well-formed lock is as long as the bound, so the case of the
+/// size, and that of the FIFO, which holds no text, rest on the check that is named. The size is
+/// checked at two places (before and after the read) and the digits at two (the lock's parser and
+/// the image reference's): each of those cases holds the two together. Control, first: the user's
+/// own lock at 0600 starts `sallyd`.
 #[test]
 fn rt_sup_09_a_bad_images_lock_refuses_start() {
     /// `sallyport-<role>` with a digest of `digits`, as one line of the lock.
@@ -756,6 +760,17 @@ fn rt_sup_09_a_bad_images_lock_refuses_start() {
     write_lock(&lock, &good);
     std::fs::hard_link(&lock, env.root.join("second-name")).unwrap();
     refused("a second hard link", &env, "has more than one hard link");
+
+    let env = Env::new();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        env.make_data_folder().join("images.lock").as_path(),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    refused("a FIFO in the lock's place", &env, "not a regular file");
 
     let env = Env::new();
     let target = env.root.join("elsewhere");
