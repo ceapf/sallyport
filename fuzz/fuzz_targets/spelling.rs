@@ -15,16 +15,20 @@ use sally_core::audit::spelling::{Borders, Family, KEPT, Search, TooMany};
 
 #[path = "../../crates/sally-core/src/audit/spelling_reference.rs"]
 mod slow;
-use slow::{reference, spell};
+use slow::{plain, reference, spell};
 
 /// The letters a secret and the text between its spellings are made of, per kind of case.
-const LETTERS: [(Family, &[u8]); 6] = [
+const LETTERS: [(Family, &[u8]); 9] = [
     (Family::Percent, b"%2534+ "),
     (Family::Percent, b"%23xB"),
     (Family::Percent, b""),
     (Family::Json, b"\\u005cC"),
     (Family::Json, b"\\\"/n"),
     (Family::Json, b""),
+    (Family::Percent, b"xy"),
+    (Family::Json, b"xy"),
+    // An escape that spells a character of an escape: `\u0030`, `\u0033`, `\u0075`.
+    (Family::Json, b"\\u0375"),
 ];
 
 /// `b` as one of `letters`, or as it is when there are none.
@@ -69,7 +73,10 @@ fn held_to<const N: usize>(family: Family, secret: &[u8], text: &[u8], seed: u8)
     let whole = searched::<N>(family, secret, text, None);
     match &whole {
         Ok(got) => assert_eq!(got, &want, "not what the reference covers"),
-        Err(TooMany) => assert!(most > N, "refused with {most} beginnings, bound {N}"),
+        Err(TooMany) => {
+            assert!(most > N, "refused with {most} beginnings, bound {N}");
+            assert!(!plain(family, secret), "refused for a plain secret");
+        }
     }
     assert_eq!(searched::<N>(family, secret, text, Some(seed)), whole, "the split matters");
 }

@@ -29,7 +29,9 @@
 //! A stream also counts, per secret, the emitted bytes that any occurrence of that secret's forms
 //! covers, and the emitted filler bytes in all ([`Tally`]); the response's `egress.response`
 //! entry carries them, names and counts only. Its memory for this is bounded by
-//! the bytes it holds, never by the body's length.
+//! the bytes it holds, never by the body's length. So is a search's, which keeps how the bytes it
+//! may still need were read: next to nothing for an ordinary value, and up to about 6 MiB for one
+//! of 8 KiB that itself looks like escaped text (ARCHITECTURE §7).
 #![deny(clippy::indexing_slicing)]
 
 use std::fmt;
@@ -62,15 +64,15 @@ fn longest_of(form: &Form) -> usize {
     form.expose().len().saturating_mul(each)
 }
 
-/// A form longer than [`MAX_FORM`]; names the secret, never the form.
+/// A form whose longest spelling is longer than [`MAX_FORM`]; names the secret, never the form.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("secret {0}: a form is longer than {MAX_FORM} bytes")]
+#[error("secret {0}: a form can be spelled in more than {MAX_FORM} bytes")]
 pub struct TooLong(pub String);
 
 /// Why a session's forms cannot be redacted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RedactionError {
-    /// A form is longer than [`MAX_FORM`].
+    /// A form's longest spelling is longer than [`MAX_FORM`].
     #[error(transparent)]
     TooLong(#[from] TooLong),
     /// Every filler candidate occurs in some form: no filler could be told from
@@ -127,7 +129,7 @@ impl Redaction {
     /// The redaction of `forms`, with the first filler candidate none of them holds.
     ///
     /// # Errors
-    /// [`RedactionError::TooLong`] when a form is longer than [`MAX_FORM`] (checked first);
+    /// [`RedactionError::TooLong`] when a form's longest spelling passes [`MAX_FORM`] (checked first);
     /// [`RedactionError::NoFiller`] when every candidate occurs in a form.
     pub fn of(forms: Arc<SessionForms>) -> Result<Self, RedactionError> {
         let mut longest = 0;
@@ -178,7 +180,8 @@ impl Redaction {
         self.filler
     }
 
-    /// The longest form, in bytes: a stream holds back one byte less (at least one).
+    /// The most bytes an occurrence of a form takes: a stream holds back one byte less (at least
+    /// one).
     #[cfg(test)]
     pub(crate) const fn longest(&self) -> usize {
         self.longest

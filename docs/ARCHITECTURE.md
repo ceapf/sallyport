@@ -2484,7 +2484,8 @@ sallyport/
   search (Knuth-Morris-Pratt) whose states each stand for a beginning of the value that ends at
   the byte just read; it finds every occurrence, overlapping ones included, and covers exactly the
   bytes they take. More than one state lives at a byte only where the text can be read in several
-  ways that all match the value, which takes a value that itself looks like escaped text. At most
+  ways that all match the value, which takes a value that itself looks like escaped text, or that
+  begins as the digits of an escape do (`344444`), and a text built from such escapes. At most
   4 are kept (`spelling::KEPT`). A text that needs more is refused, because what is left unread
   could hold the value: a log text becomes `[REDACTED:too-many-readings]` (its entry stays), a
   response header refuses the response (`upstream-echoed-secret`), and a response body ends
@@ -2524,7 +2525,7 @@ sallyport/
   it was cut (by design). Text a builder puts in plain args uncut and unescaped (an `egress.allow`
   host, lower-cased only) needs no declaration: the writer's whole-args pass masks it.
   A panic payload, a failed podman command's stderr, and the path of a chat request's refused
-  member (`llm.deny`'s `field`) is held whole up to 64 KiB or withheld whole, never cut before
+  member (`llm.deny`'s `field`) are held whole up to 64 KiB or withheld whole, never cut before
   the logs mask it; of the path the entry then gives the length (`field_withheld`), and the
   client is still told the whole of it. A path the launch scan names
   in a refusal is shown raw, never Debug-escaped; a detail in the plain style escapes

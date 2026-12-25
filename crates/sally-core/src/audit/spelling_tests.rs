@@ -7,7 +7,7 @@ use super::*;
 
 #[path = "spelling_reference.rs"]
 mod slow;
-use slow::{reference, spell};
+use slow::{plain, reference, spell};
 
 /// What the search covers when `text` arrives in pieces of the lengths `cuts` gives in turn.
 fn searched<const N: usize>(
@@ -82,6 +82,38 @@ fn the_bound_is_met_and_not_passed() {
         assert!(found.is_empty());
         let later = search.push(&borders, secret.as_bytes(), b"plain", &mut found);
         assert_eq!(later.is_ok(), fits, "{n}, later");
+    }
+}
+
+/// A body can be longer than 4 GiB, and a run keeps the low half of where it ends: the ranges are
+/// right wherever in the text that half comes round.
+#[test]
+fn an_occurrence_across_the_first_4_gib_is_covered_whole() {
+    let secret = br#"a/b-c"d e/f"#;
+    let borders = Borders::of(secret);
+    for family in FAMILIES {
+        let mut text = Vec::new();
+        for how in [0x1b1b_1b1b, 0, 0xe4e4_e4e4, 0x5555_5555, 0x3131_3131] {
+            text.extend(b"--");
+            spell(family, secret, how, &mut text);
+        }
+        let want = reference(family, secret, &text).0;
+        assert!(want.contains(&true) && want.contains(&false));
+        for before in 0..=text.len() {
+            let first = (1 << 32) - before as u64;
+            let mut search = Search::<KEPT>::of(family);
+            search.trail.pos = first;
+            let mut covered = vec![false; text.len()];
+            for piece in text.chunks(7) {
+                let mut found = Vec::new();
+                search.push(&borders, secret, piece, &mut found).unwrap();
+                for (from, to) in found {
+                    let at = |n: u64| usize::try_from(n - first).unwrap();
+                    covered[at(from)..at(to)].fill(true);
+                }
+            }
+            assert_eq!(covered, want, "{family:?}, {before} bytes before 4 GiB");
+        }
     }
 }
 
@@ -178,14 +210,18 @@ fn the_dearest_values_stay_bounded_and_right() {
 
 fn case() -> impl Strategy<Value = (Family, Vec<u8>, Vec<u8>)> {
     let family = prop_oneof![
-        (Just(Family::Percent), Just(&b"%2534+ "[..])),
-        (Just(Family::Percent), Just(&b"%23x"[..])),
-        (Just(Family::Json), Just(&b"\\u005c"[..])),
-        (Just(Family::Json), Just(&b"\\\"/n"[..])),
+        (Just(Family::Percent), Just(&b"%2534+ "[..]), Just(8)),
+        (Just(Family::Percent), Just(&b"%23x"[..]), Just(8)),
+        (Just(Family::Json), Just(&b"\\u005c"[..]), Just(8)),
+        (Just(Family::Json), Just(&b"\\\"/n"[..]), Just(8)),
+        (Just(Family::Percent), Just(&b"xyx"[..]), Just(8)),
+        (Just(Family::Json), Just(&b"xyx"[..]), Just(8)),
+        // An escape that spells a character of an escape: `\u0030`, `\u0033`, `\u0075`.
+        (Just(Family::Json), Just(&b"\\u0375"[..]), Just(24)),
     ];
-    family.prop_flat_map(|(family, letters)| {
-        let secret = proptest::collection::vec(proptest::sample::select(letters), 1..8);
-        let parts = proptest::collection::vec((0u8..5, 0usize..8, any::<u32>()), 1..10);
+    family.prop_flat_map(|(family, letters, most)| {
+        let secret = proptest::collection::vec(proptest::sample::select(letters), 1..most);
+        let parts = proptest::collection::vec((0u8..5, 0..most, any::<u32>()), 1..10);
         (secret, parts).prop_map(move |(secret, parts)| {
             let mut text = Vec::new();
             for (kind, n, how) in parts {
@@ -206,18 +242,22 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
     /// Whatever the split, the search covers what the reference covers and nothing else, and it
-    /// refuses only where more beginnings of the secret end at one place than it keeps.
+    /// refuses only where more beginnings of the secret end at one place than it keeps, and never
+    /// for a secret without an escape's characters, however often it repeats itself.
     #[test]
     fn the_search_covers_what_the_reference_covers(
         (family, secret, text) in case(),
         cuts in proptest::collection::vec(1usize..9, 1..4),
     ) {
         let (want, most) = reference(family, &secret, &text);
-        prop_assert_eq!(searched::<16>(family, &secret, &text, &cuts), Ok(want.clone()));
+        prop_assert_eq!(searched::<32>(family, &secret, &text, &cuts), Ok(want.clone()));
         let few = searched::<2>(family, &secret, &text, &cuts);
         match &few {
             Ok(got) => prop_assert_eq!(got, &want),
-            Err(TooMany) => prop_assert!(most > 2, "refused with {}", most),
+            Err(TooMany) => {
+                prop_assert!(most > 2, "refused with {}", most);
+                prop_assert!(!plain(family, &secret), "refused for a plain secret");
+            }
         }
         let whole = searched::<2>(family, &secret, &text, &[text.len()]);
         prop_assert_eq!(few, whole, "the split changes the outcome");

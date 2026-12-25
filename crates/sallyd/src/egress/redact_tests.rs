@@ -520,7 +520,11 @@ fn a_failed_report_of_too_many_readings_errors_as_one() {
 }
 
 /// A header line at the bound passes; one past it refuses the response, near the name and past
-/// what the search of the name reads. Controls: `headers`' own scan, and `in_lead_any_case`.
+/// what the search of the name reads. Control: `headers`' own scan.
+///
+/// A line that has too many readings only when an escaped capital is read as its small letter
+/// refuses the response near the name, where any case counts, and passes further on. Control:
+/// `in_lead_any_case` taking a refusal for an echo.
 #[test]
 fn a_header_line_with_too_many_readings_is_refused() {
     let far = "x".repeat(200);
@@ -532,6 +536,13 @@ fn a_header_line_with_too_many_readings_is_refused() {
         let over = header_map(&[("x-echo", &format!("{pad}{over}"))]);
         assert_eq!(headers(&r, &over), Err(Echoed), "{}", pad.len());
     }
+
+    let r = values(&[("A", &format!("41{}", "a".repeat(20)))]);
+    let folded = "%41".repeat(KEPT + 1);
+    let near = header_map(&[("x-echo", &folded)]);
+    assert_eq!(headers(&r, &near), Err(Echoed));
+    let away = header_map(&[("x-echo", &format!("{far}{folded}"))]);
+    assert_eq!(headers(&r, &away).unwrap().0, away);
 }
 
 /// The largest value the store takes, over a long body of its bytes in each spelling: all of it
@@ -902,7 +913,7 @@ proptest! {
         };
         let (out, _) = split_run(&r, &body, &cuts);
         prop_assert_eq!(out.len(), body.len());
-        prop_assert_eq!(&out, &bytes(&r,&body));
+        prop_assert_eq!(&out, &bytes(&r, &body));
         for f in sally_core::audit::secret_forms(&secret) {
             prop_assert!(!occurs(&out, f.expose().as_bytes()));
         }
@@ -937,7 +948,7 @@ proptest! {
         };
         prop_assert!(!all.contains(&r.filler()));
         let (out, tally) = split_run(&r, &body, &cuts);
-        let whole = scan(&r,&body);
+        let whole = scan(&r, &body);
         prop_assert_eq!(&out, &whole.bytes);
         prop_assert_eq!(&tally, &whole.tally);
         let plain: Vec<(String, Vec<Vec<u8>>)> = secrets

@@ -30,10 +30,14 @@ mod slow;
 
 /// The store's value rules: printable ASCII, no leading or trailing space.
 fn secret_from(bytes: &[u8]) -> String {
-    let mut s: String = bytes
+    let all: String = bytes
         .iter()
-        .map(|b| char::from(0x21 + b % 94))
+        .map(|b| match b {
+            0xf0.. => ' ',
+            _ => char::from(0x21 + b % 94),
+        })
         .collect();
+    let mut s = all.trim().to_owned();
     if s.is_empty() {
         s.push('x');
     }
@@ -142,6 +146,8 @@ fuzz_target!(|data: &[u8]| {
     match whole {
         Err(_) => {
             assert!(most > KEPT, "refused with {most} beginnings at one place");
+            let plain = FAMILIES.iter().all(|f| slow::plain(*f, secret.as_bytes()));
+            assert!(!plain, "refused for a value without an escape's characters");
             assert!(out.len() < body.len(), "a refused body went out whole");
         }
         Ok(whole) => {

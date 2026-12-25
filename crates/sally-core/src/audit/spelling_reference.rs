@@ -74,6 +74,18 @@ pub fn reference(family: Family, secret: &[u8], text: &[u8]) -> (Vec<bool>, usiz
     (covered, partial.iter().map(count).max().unwrap_or(0))
 }
 
+/// Whether no byte of `secret` can stand in an escape of `family`: then the text of an escape never
+/// matches beside what it stands for, and no search may refuse a text for this secret.
+pub fn plain(family: Family, secret: &[u8]) -> bool {
+    let escapes: &[u8] = match family {
+        Family::Percent => b"%+ ",
+        Family::Json => b"\\\"/bfnrtu",
+    };
+    !secret
+        .iter()
+        .any(|b| b.is_ascii_hexdigit() || escapes.contains(b))
+}
+
 /// Writes `bytes` to `out`, two bits of `how` choosing each byte's spelling (the same bits again
 /// after sixteen bytes).
 pub fn spell(family: Family, bytes: &[u8], how: u32, out: &mut Vec<u8>) {

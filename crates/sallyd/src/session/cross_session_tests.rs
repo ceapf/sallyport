@@ -231,6 +231,7 @@ fn spellings(v: &str) -> Vec<String> {
     }
     forms.push(each(&|c| match c {
         '"' | '\\' => format!("\\{c}"),
+        c if c.is_ascii_control() => format!("\\u{:04x}", u32::from(c)),
         c => c.to_string(),
     }));
     for f in &forms {

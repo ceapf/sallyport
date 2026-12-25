@@ -10,7 +10,7 @@
 //! "the last `k` bytes read are the secret's first `k`". Where a text byte can be read in two ways
 //! (it stands for itself, and it ends an escape; a `+` is itself and a space) a state goes on in
 //! both. So several states can live at one place, but only while the secret matches several
-//! readings of the same text, which takes a secret that itself looks like escaped text.
+//! readings of the same text, which takes a secret that holds an escape's own characters.
 //!
 //! Spellings differ in length, so a state also keeps where each of its bytes began: its path, as
 //! [`Run`]s of bytes equally long. Two rules keep the states few, and neither loses a match:
@@ -45,7 +45,8 @@ const RUNS_COMPARED: u32 = 4;
 const RUNS_KEPT: usize = 1024;
 
 /// The states a [`Search`] keeps at one place, in the redaction of what a sandbox receives and of
-/// the logs. Only a value that itself looks like escaped text can reach more.
+/// the logs. Only a value that itself looks like escaped text, or that begins as the digits of an
+/// escape do (`344444`), can reach more, and only on a text built from such escapes.
 pub const KEPT: usize = 4;
 
 /// Every family, in the order searched.
@@ -174,7 +175,8 @@ impl Trail {
         self.nodes.get(i)
     }
 
-    /// Where `n` ends: no run is kept for as long as its low half takes to come round.
+    /// Where `n` ends, for a run that a state still needs: it ended less than 2^32 bytes ago. One
+    /// kept longer (few runs are never looked through) seems newer than it is, and only stays.
     #[allow(clippy::cast_possible_truncation)]
     fn end(&self, n: &Node) -> u64 {
         self.pos - u64::from((self.pos as u32).wrapping_sub(n.end))
@@ -220,14 +222,16 @@ impl Trail {
         id
     }
 
-    /// Where the newest `k` bytes of the path that ends with `run` begin.
+    /// Where the newest `k` bytes of the path that ends with `run` begin. Every run a state needs is
+    /// kept; were one missing, the answer is the text's beginning, so that too much is covered and
+    /// never too little.
     fn start(&self, run: Run, k: u64) -> u64 {
         if k <= run.count {
             return run.end - run.step * k;
         }
         let (mut id, mut newer) = (run.parent, run.count);
         let Some(mut n) = self.get(id) else {
-            return run.end - run.step * run.count;
+            return 0;
         };
         // `newer` bytes were read after the run `id`, which is `n`.
         while k > newer + u64::from(n.count) {
@@ -237,7 +241,7 @@ impl Trail {
             (id, newer, n) = match (self.get(far), self.get(near)) {
                 (Some(j), _) if skipped(j) < k => (far, skipped(j), j),
                 (_, Some(p)) => (near, skipped(p), p),
-                _ => break,
+                _ => return 0,
             };
         }
         self.end(n) - u64::from(n.step) * (k - newer).min(u64::from(n.count))
@@ -255,20 +259,17 @@ impl Trail {
         self.run(run.parent).unwrap_or(NO_RUN)
     }
 
-    /// Of two paths whose newest `k` bytes are the same and begin at one place, whether `a` is the
-    /// one to keep, not `b`. Two paths that follow each other for many runs cost as many steps, but
-    /// each had to store its own first, and only one of them is left after this.
+    /// Of two paths that end at one place, whose newest `k` bytes are the same and begin at one
+    /// place, whether `a` is the one to keep, not `b`: the one whose newest byte that differs is
+    /// the longer, so began earlier. Two paths that follow each other for many runs cost as many
+    /// steps, but each had to store its own first, and only one of them is left after this.
     fn earlier(&self, mut a: Run, mut b: Run, mut k: u64) -> bool {
         while a != b {
             let n = a.count.min(b.count).min(k);
             if n == 0 {
                 break;
             }
-            let (x, y) = (a.end - a.step, b.end - b.step);
-            if x != y {
-                return x < y;
-            }
-            if n > 1 && a.step != b.step {
+            if a.step != b.step {
                 return a.step > b.step;
             }
             k -= n;
@@ -543,7 +544,7 @@ pub struct TooMany;
 ///
 /// # Errors
 /// [`TooMany`] when a place would keep more than [`KEPT`] states.
-pub fn occurrences_of(
+pub(crate) fn occurrences_of(
     family: Family,
     borders: &Borders,
     secret: &[u8],
@@ -693,6 +694,7 @@ impl<const N: usize> Search<N> {
     ) {
         let from = (here + PLACES - usize::from(len)) % PLACES;
         let Ok([old, new]) = self.places.get_disjoint_mut([from, here]) else {
+            self.refused = true;
             return;
         };
         // States of one place that all go on by the same reading are to each other as they were:
