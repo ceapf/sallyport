@@ -6,18 +6,19 @@
 //! and every connection closes with it. A step already on a blocking thread runs to its own end:
 //! one write (it holds the partial's lock until then), one lookup of the system resolver. The
 //! check of the whole file is such a step too, and a long one, so the pull says when it has the
-//! whole file, and its holder then waits for the verdict in place of dropping it.
+//! whole file, and its holder then waits for the verdict in place of dropping it. So is the wait
+//! for the library, as long as whatever holds it: it is not waited for, and keeps the pull's
+//! place ([`Underway`]).
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use sally_core::hf::names::{RepoId, RepoPath, Revision};
 use sally_core::library::Entry;
 use sally_core::secrets::Secret;
 
-use super::{HfClient, PullError, SharedLibrary};
+use super::{HfClient, PullError, SharedLibrary, Underway};
 use crate::egress::net::{ProcHostAddrs, SystemResolver, TcpDialer};
 use crate::egress::roots::BundleFiles;
 use crate::egress::server::{Dialer, HostAddrs, Resolver};
@@ -35,16 +36,16 @@ pub trait Puller: Send + Sync + 'static {
     /// and the row inserted; a digest already stored changes nothing and does not ask it.
     /// Nothing is looked up or connected before the first poll.
     ///
-    /// `whole` is set, during a poll, once the whole file is in its partial: nothing connects any
-    /// more, and only its check and its promote are left. Dropped from there on, the check would
-    /// run on with nobody to tell its verdict to.
+    /// `underway` is told, during a poll, that the whole file is in its partial. Dropped from
+    /// there on, the check would run on with nobody to tell its verdict to. A wait for the
+    /// library that stays behind on a thread when this is dropped keeps a share of it.
     fn pull(
         &self,
         library: SharedLibrary,
         repo: RepoId,
         file: RepoPath,
         token: Option<Secret<String>>,
-        whole: Arc<AtomicBool>,
+        underway: Arc<Underway>,
         gate: PullGate,
     ) -> Pulling;
 }
@@ -99,7 +100,7 @@ where
         repo: RepoId,
         file: RepoPath,
         token: Option<Secret<String>>,
-        whole: Arc<AtomicBool>,
+        underway: Arc<Underway>,
         gate: PullGate,
     ) -> Pulling {
         let (resolver, dialer, own) =
@@ -113,7 +114,7 @@ where
             .map_err(|_| PullError::Task)??;
             let list = client.files(&repo, &Revision::main()).await?;
             client
-                .pull(&library, &repo, &list, &file, &whole, gate)
+                .pull(&library, &repo, &list, &file, &underway, gate)
                 .await
         })
     }

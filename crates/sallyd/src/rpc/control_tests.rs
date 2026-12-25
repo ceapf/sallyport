@@ -260,7 +260,7 @@ impl Puller for NoHub {
         _: RepoId,
         _: RepoPath,
         _: Option<Secret<String>>,
-        _: Arc<std::sync::atomic::AtomicBool>,
+        _: Arc<crate::hf::Underway>,
         _: PullGate,
     ) -> Pulling {
         panic!("this fixture has no Hub");
@@ -398,6 +398,24 @@ impl Fx {
 
     fn events(&self) -> Vec<String> {
         self.sink.events()
+    }
+}
+
+/// Holds the fixture's library, as a long import does, until the answer is called.
+fn hold_library(f: &Fx) -> impl FnOnce() + use<> {
+    let library = Arc::clone(&f.control.p.library);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (taken, holding) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = library.lock().unwrap();
+        taken.send(()).unwrap();
+        // An end without a release, as a failed test's, frees it too.
+        let _ = released.recv();
+    });
+    holding.recv().unwrap();
+    move || {
+        drop(release);
+        holder.join().unwrap();
     }
 }
 

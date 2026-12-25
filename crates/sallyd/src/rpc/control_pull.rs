@@ -20,7 +20,10 @@
 //! else would show that such a client has gone), or when `sallyd` stops: its connections close,
 //! the partial stays for a resume, and its task writes `model.refuse` with reason [`STOPPED`]
 //! (also when the stop falls into the delete of a partial the Hub's answer has just spoiled).
-//! Two steps are not cut, and hold the one place until they end:
+//! A pull that waits for the library then, which an import may hold for minutes, is not waited
+//! for, but it has the one place until that wait has ended ([`Underway`]).
+//!
+//! Two steps are not cut, and hold the place until they end:
 //! - the check of the whole file: its verdict is the pull's end (a mismatch is refused as one),
 //!   and a check that passes after the stop stores nothing ([`STOPPED`], unless an import has
 //!   stored the digest meanwhile: then nothing changes and no entry follows, as above; or
@@ -57,7 +60,7 @@ use crate::approvals::Client;
 use crate::approvals::queue::who;
 use crate::egress::inject::{SecretSource as _, StoreFile};
 use crate::hf::hub::{PullGate, Puller};
-use crate::hf::{PullError, SharedLibrary};
+use crate::hf::{PullError, SharedLibrary, Underway};
 
 /// The audit event of a pull, written before its first lookup or connection.
 pub const PULL_EVENT: &str = "model.pull";
@@ -244,13 +247,15 @@ impl Pull {
         })
     }
 
-    /// The pull from its first entry to its last. `stop` resolves when it must end, its sender
-    /// gone included.
+    /// The pull from its first entry to its last. `underway` holds its place, given back by the
+    /// time this answers unless a wait for the library was left behind. `stop` resolves when the
+    /// pull must end, its sender gone included.
     async fn run(
         self,
         puller: Arc<dyn Puller>,
         library: SharedLibrary,
         (repo, file): (RepoId, RepoPath),
+        underway: Arc<Underway>,
         stop: oneshot::Receiver<()>,
     ) -> Done {
         let token = match &self.store {
@@ -265,8 +270,7 @@ impl Pull {
         }
         let turn = Arc::new(Turn::default());
         let gate = self.gate(Arc::clone(&turn));
-        let whole = Arc::new(AtomicBool::new(false));
-        let mut pulling = puller.pull(library, repo, file, token, Arc::clone(&whole), gate);
+        let mut pulling = puller.pull(library, repo, file, token, Arc::clone(&underway), gate);
         // Whether the stop came before the gate, which then refuses.
         let mut stopped = false;
         let ended = tokio::select! {
@@ -274,8 +278,8 @@ impl Pull {
             biased;
             _ = stop => {
                 stopped = turn.take();
-                // `whole` is set in a poll of `pulling`, so never between this and the drop.
-                if stopped && !whole.load(Ordering::SeqCst) {
+                // It gets whole in a poll of `pulling`, so never between this and the drop.
+                if stopped && !underway.is_whole() {
                     None
                 } else {
                     Some(pulling.as_mut().await)
@@ -320,8 +324,8 @@ impl<S: SessionSet> Control<S> {
             Err(e) => return pull.refuse(PullError::from(e).into()).await,
         };
         let Ok(place) = Arc::clone(&self.pulls).try_acquire_owned() else {
-            let why = "another pull is running, or a stopped one still checks its whole file; one \
-                       runs at a time";
+            let why = "another pull is running, or a stopped one still waits for the library or \
+                       checks its whole file; one runs at a time";
             return pull.refuse(Refused::plain(PULL_BUSY, why)).await;
         };
         let (stop, stopping) = oneshot::channel();
@@ -339,7 +343,8 @@ impl<S: SessionSet> Control<S> {
         Done::Close
     }
 
-    /// Runs `pull` in its own task, which holds `place` until its last entry is written.
+    /// Runs `pull` in its own task, which holds `place` until its last entry is written, or longer
+    /// ([`Pull::run`]).
     fn spawn_pull(
         &self,
         pull: Pull,
@@ -349,10 +354,11 @@ impl<S: SessionSet> Control<S> {
     ) -> oneshot::Receiver<Done> {
         let (tell, ended) = oneshot::channel();
         let (puller, library) = (Arc::clone(&self.p.puller), Arc::clone(&self.p.library));
+        let underway = Arc::new(Underway::holding(place));
         self.p.crash.spawn(TASK, async move {
-            let done = pull.run(puller, library, names, stop).await;
-            // Before the answer: a client told that its pull ended may ask for the next.
-            drop(place);
+            // The place goes before the answer: a client told that its pull ended may ask for
+            // the next.
+            let done = pull.run(puller, library, names, underway, stop).await;
             let _ = tell.send(done);
         });
         ended
