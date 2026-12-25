@@ -2500,7 +2500,7 @@ sallyport/
   What the redaction of a response costs does not grow with the body: 3 to 7 ns a byte for one
   secret with all its forms, on ordinary text or JSON (0.2 to 0.5 s of work for 64 MiB, the
   default `network.max_response_bytes`, and 1 to 2 minutes, spread over the transfer, for the
-  16 GiB a manifest may set), and 22 to 28 ns where the body is the value over and over. A body
+  16 GiB a manifest may set), and 22 to 31 ns where the body is the value over and over. A body
   built against a value that looks like escaped text costs up to 95 ns a byte (6.4 s for 64 MiB),
   at most 9 ms in one poll (#362). It is the dearest pair that a long search found, not a proven
   bound. The cost adds up over a session's grants.
