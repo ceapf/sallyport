@@ -3,10 +3,10 @@
 # for the pre-build, the load and the repeat (no cargo, no podman). The script's test count is
 # the number of tests in crates/sallyd/tests/bombs.rs, less the image job's. A repeat passes only
 # on exit 0 with that many passed and the fork-bomb test's diagnostic line; one red still runs
-# every repeat and fails the run; a repeat without the load at its start and end is not counted; a time-out is red;
-# a load pass that failed in the fork-bomb test fails the run; the load is stopped at the end,
-# also when its process group comes late, and a load that never gets one ends the run. podman
-# and setsid are stubs on PATH. Runs via `make test-scripts`.
+# every repeat and fails the run; a repeat without the load at its start and end is not counted;
+# a time-out is red; a load pass that failed in the fork-bomb test fails the run; the load is
+# stopped at the end, also when its process group comes late, and a load that never gets one ends
+# the run. podman and setsid are stubs on PATH. Runs via `make test-scripts`.
 set -euo pipefail
 
 # Each case sets the LOADED_REPEAT_* settings it needs; none comes from the caller. The nightly's

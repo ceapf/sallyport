@@ -9,8 +9,9 @@
 # - A repeat passes only when the command exits 0, its log says "test result: ok. <tests> passed"
 #   (`tests` below: every test of the bombs binary but the image job's ran) and holds the
 #   fork-bomb test's diagnostic line. Anything else, a time-out included, is red. A red is never
-#   re-run or dropped: every repeat is a line in <results dir>/results.txt. Each line also gives the test's memory.peak, memory.events max (the memory limit was hit) and oom_kill;
-#   the totals count the runs that hit the limit and the runs with an OOM kill, and give the
+#   re-run or dropped: every repeat is a line in <results dir>/results.txt. Each line also gives
+#   the test's memory.peak, memory.events max (the memory limit was hit) and oom_kill; the totals
+#   count the runs that hit the limit and the runs with an OOM kill, and give the
 #   highest peak. None of these gates: a pass that hit the limit is reported, not failed.
 # - A repeat counts toward <count> only when the load was alive at its start and its end; the
 #   others are kept and marked unloaded (a red in one is still red). When the load ends, it is

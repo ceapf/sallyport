@@ -549,6 +549,10 @@ pub(crate) mod tests {
         for line in [
             "volumes = []",
             "devices = []",
+            "cgroupns = \"private\"",
+            "ipcns = \"private\"",
+            "pidns = \"private\"",
+            "utsns = \"private\"",
             "default_capabilities = []",
             "env = []",
             "mounts = []",
