@@ -395,7 +395,10 @@ storage read first, state re-checked before and after each call), unless it says
   too: RT-SUP-07 asks for it and passes there. Neither host has `/proc/asound`,
   `/proc/sched_debug`, `/proc/timer_stats` or `/sys/devices/virtual/powercap`, so the types the
   test expects for them (`proc`, `devtmpfs`, `devtmpfs`, `tmpfs`) were not measured. `podman
-  build` documents no `unmask` option; `podman run` has one.
+  build` documents no `unmask` option; `podman run` has one. The step's `/proc/self/cgroup` reads
+  `0::/`, with the helper's configuration and with podman's own, and `/sys/fs/cgroup` is mounted
+  from `/`: a cgroup namespace of its own, so the `rw` mount holds the step's cgroup and nothing
+  above it. What masks a file is `/null` of the host's `devtmpfs`.
 - The engine's build (Dec 2026, llama.cpp a49db739, gcc 14.2 of buildpack-deps:trixie, CMake
   3.31.10), confined as above. With every capability dropped a step cannot make a folder at the
   image's root (`/` is 0555), so it works under `/opt`. Nothing in it asks for the network with

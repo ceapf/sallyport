@@ -832,14 +832,14 @@ fn each_label_or_environment_difference_fails_the_check() {
 // RT-SUP-07: the build step's confinement, and the fetched inputs hashed at use.
 
 /// A build step that writes what it sees into its image: the route table, the interfaces, its
-/// mounts, its status (the capability sets) and its environment. A first step marks the image as
-/// this process's, so no earlier run's image of the same key is reused under its tag.
+/// mounts, its status (the capability sets), its environment and its cgroup. A first step marks
+/// the image as this process's, so no earlier run's image of the same key is reused under its tag.
 fn report_step() -> String {
     format!(
         "RUN echo sup07-{} > /opt/test-leg\nRUN mkdir /opt/report && cat /proc/net/route > \
          /opt/report/route && cat /proc/net/dev > /opt/report/dev && cat /proc/self/mountinfo > \
          /opt/report/mountinfo && cat /proc/self/status > /opt/report/status && env > \
-         /opt/report/env\n",
+         /opt/report/env && cat /proc/self/cgroup > /opt/report/cgroup\n",
         std::process::id()
     )
 }
@@ -852,9 +852,10 @@ struct Report {
     mountinfo: String,
     status: String,
     env: String,
+    cgroup: String,
 }
 
-const REPORT_FILES: [&str; 5] = ["route", "dev", "mountinfo", "status", "env"];
+const REPORT_FILES: [&str; 6] = ["route", "dev", "mountinfo", "status", "env", "cgroup"];
 
 /// The report in `reference`, read under `podman unshare` from the image's mount, which is
 /// unmounted again; nothing of the image runs.
@@ -865,7 +866,7 @@ fn report(reference: &str) -> Report {
         "-c",
         "m=\"$(podman image mount \"$1\")\" || exit 1\n\
          trap 'podman image umount \"$1\" >/dev/null' EXIT\n\
-         for f in route dev mountinfo status env; do printf '== %s\\n' \"$f\"; \
+         for f in route dev mountinfo status env cgroup; do printf '== %s\\n' \"$f\"; \
          cat \"$m/opt/report/$f\" || exit 1; done",
         "sh",
         reference,
@@ -895,6 +896,7 @@ fn report(reference: &str) -> Report {
         mountinfo: next(),
         status: next(),
         env: next(),
+        cgroup: next(),
     }
 }
 
@@ -1071,9 +1073,10 @@ fn assert_kernel_paths_agree() {
     );
 }
 
-/// The step's mounts are exactly [`step_mounts`], the read-only paths among them mounted `ro`;
-/// each host file is bound from buildah's run directory for this step, and the root's layers are
-/// in the user's image store (`data`, the data home).
+/// The step's mounts are exactly [`step_mounts`]; `/sys` and the masked and read-only paths among
+/// them are mounted `ro`, and what masks a file is the null device; each host file is bound from
+/// buildah's run directory for this step, and the root's layers are in the user's image store
+/// (`data`, the data home).
 fn mounts_exact(r: &Report, data: &Path) -> Result<(), String> {
     let all = mounts(r);
     let mut got: Vec<(&str, &str)> = all
@@ -1097,17 +1100,42 @@ fn mounts_exact(r: &Report, data: &Path) -> Result<(), String> {
     if !(missing.is_empty() && got.is_empty()) {
         return Err(format!("mounts: missing {missing:?}, extra {got:?}"));
     }
-    let readonly = kernel_paths(&["proc"]);
+    // Not `/sys/fs/cgroup`: it is `rw`, and the step's own ([`own_cgroup`]).
+    if let Some(m) = all.iter().find(|m| {
+        (kernel_path(&m.point) || m.point == "/sys") && !m.flags.split(',').any(|f| f == "ro")
+    }) {
+        return Err(format!("mounts: not read-only: {} ({})", m.point, m.flags));
+    }
+    let masked_files = kernel_paths(&["devtmpfs"]);
     if let Some(m) = all
         .iter()
-        .find(|m| readonly.contains(&m.point.as_str()) && !m.flags.split(',').any(|f| f == "ro"))
+        .find(|m| masked_files.contains(&m.point.as_str()) && m.root != "/null")
     {
-        return Err(format!("mounts: not read-only: {} ({})", m.point, m.flags));
+        return Err(format!(
+            "mounts: not the null device: {} ({})",
+            m.point, m.root
+        ));
     }
     let store = format!("upperdir={}/containers/storage/", data.display());
     match all.iter().find(|m| m.point == "/") {
         Some(m) if m.options.contains(&store) => Ok(()),
         other => Err(format!("the root is not from {store}: {other:?}")),
+    }
+}
+
+/// The step has a cgroup namespace of its own (it reads its cgroup as the root), and the `rw`
+/// mount on `/sys/fs/cgroup` starts at that cgroup: a mount of more of the host's tree would show
+/// a root above it (`/..`).
+fn own_cgroup(r: &Report) -> Result<(), String> {
+    let roots: Vec<String> = mounts(r)
+        .into_iter()
+        .filter(|m| m.point == "/sys/fs/cgroup")
+        .map(|m| m.root)
+        .collect();
+    if r.cgroup == "0::/\n" && roots == ["/"] {
+        Ok(())
+    } else {
+        Err(format!("cgroup: {:?}, mounted from {roots:?}", r.cgroup))
     }
 }
 
@@ -1221,6 +1249,8 @@ const CANNED_ROUTE: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMe
                             Window\tIRTT\neth0\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
 const CANNED_DEV: &str = "Inter-|   Receive |  Transmit\n face |bytes packets|bytes packets\n    \
                           lo: 0 0 0 0\n  eth0: 0 0 0 0\n";
+/// What a step in the host's cgroup namespace reads: its cgroup's path in the host's tree.
+const CANNED_CGROUP: &str = "0::/host.slice/build\n";
 
 /// RT-SUP-07: a step of the image build sees no route and only `lo`, no mount of the host
 /// beyond its own run files and the user's image store, no capability, no proxy variable, and
@@ -1240,8 +1270,9 @@ const CANNED_DEV: &str = "Inter-|   Receive |  Transmit\n face |bytes packets|by
 /// control, is what the hard rules forbid: the canned table with one route and a second
 /// interface fails the same route clauses. For podman's masked and read-only paths, `podman
 /// build` 4.9.3 documents no option that takes one away: the confined step's own table with one
-/// line changed fails the mounts clause. The control shows no planted `containers.conf` variable
-/// and no hook run on podman 4.9.3, so neither is a clause here.
+/// line changed fails the mounts clause; a canned path in a host's tree, and a mount that starts
+/// above the step's cgroup, fail the cgroup clause. The control shows no planted `containers.conf`
+/// variable and no hook run on podman 4.9.3, so neither is a clause here.
 #[test]
 fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hostile_configuration() {
     assert_kernel_paths_agree();
@@ -1346,6 +1377,34 @@ fn rt_sup_07_a_build_step_sees_no_route_no_host_mount_no_capability_and_no_hosti
         Err("mounts: missing [(\"/proc/kcore\", \"devtmpfs\")], extra []".to_owned()),
         "control: /proc/kcore unmasked"
     );
+    // A masked folder, a masked file and `/sys`: every host has these three.
+    for p in ["/sys/firmware", "/proc/kcore", "/sys"] {
+        let writable = with_mount_line(&confined, p, |l| Some(l.replacen(" ro,", " rw,", 1)));
+        let refused = mounts_exact(&writable, &data).expect_err("control: writable");
+        assert!(
+            refused.starts_with(&format!("mounts: not read-only: {p} ")),
+            "control: {p} writable: {refused}"
+        );
+    }
+    let other_file = with_mount_line(&confined, "/proc/kcore", |l| {
+        Some(l.replacen(" /null ", " /zero ", 1))
+    });
+    assert_eq!(
+        mounts_exact(&other_file, &data),
+        Err("mounts: not the null device: /proc/kcore (/zero)".to_owned()),
+        "control: /proc/kcore masked with another file"
+    );
+    let host_path = Report {
+        cgroup: CANNED_CGROUP.to_owned(),
+        ..confined.clone()
+    };
+    let host_tree = with_mount_line(&confined, "/sys/fs/cgroup", |l| {
+        Some(l.replacen(" / /sys/fs/cgroup ", " /../.. /sys/fs/cgroup ", 1))
+    });
+    for host in [&host_path, &host_tree] {
+        assert!(own_cgroup(host).is_err(), "control: a host's cgroup");
+    }
+    own_cgroup(&confined).unwrap();
     let twice = with_mount_line(&confined, "/proc/sys", |l| Some(format!("{l}\n{l}")));
     assert_eq!(
         mounts_exact(&twice, &data),
