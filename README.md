@@ -36,7 +36,8 @@ sandbox, approvals answered on a terminal, and a hash-chained audit log (`sally 
 There is no published sandbox image yet, so today that path is exercised by the test suite,
 which builds its own image.
 
-There is no model, no agent harness, no installer and no UI.
+There is an agent harness and an image for it, but no session starts one yet. There is no model, no
+installer and no UI.
 
 ## How it has been checked
 

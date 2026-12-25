@@ -8,14 +8,17 @@ from __future__ import annotations
 import os
 import zipfile
 from collections import Counter
+from email.message import Message
 from email.parser import HeaderParser
 from pathlib import Path, PurePosixPath
 
 import pytest
 from layout import PACKAGES, REPO
 from packaging.requirements import Requirement
-from packaging.tags import compatible_tags, cpython_tags
+from packaging.specifiers import SpecifierSet
+from packaging.tags import compatible_tags, cpython_tags, parse_tag
 from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.version import Version
 
 WHEELS = Path(os.environ["HARNESS_WHEELS"])
 WANTED = ("openai", "mcp")
@@ -30,6 +33,8 @@ IMAGE = {
     "python_version": "3.12",
     "sys_platform": "linux",
 }
+# What else a marker may name: `packaging` fills these from the host, so no requirement may.
+OF_THE_HOST = ("implementation_version", "platform_release", "platform_version")
 # glibc of the image's Debian (trixie, 2.41) and every older one a wheel here may name.
 PLATFORMS = [f"manylinux_2_{n}_x86_64" for n in range(41, 16, -1)] + ["manylinux2014_x86_64"]
 
@@ -49,13 +54,19 @@ def names(pin: str) -> list[str]:
         return [n for n in wheel.namelist() if not n.endswith("/")]
 
 
+def about(pin: str, name: str) -> Message:
+    """One file of a wheel's own description of itself, `METADATA` or `WHEEL`."""
+    [path] = [n for n in names(pin) if n.endswith(f".dist-info/{name}") and n.count("/") == 1]
+    with zipfile.ZipFile(WHEELS / pin) as wheel:
+        return HeaderParser().parsestr(wheel.read(path).decode())
+
+
 def needs(pin: str, extra: str) -> list[Requirement]:
     """What a wheel's own metadata requires on the image's interpreter; `extra` may be empty."""
-    [metadata] = [n for n in names(pin) if n.endswith(".dist-info/METADATA") and n.count("/") == 1]
-    with zipfile.ZipFile(WHEELS / pin) as wheel:
-        text = wheel.read(metadata).decode()
-    listed = HeaderParser().parsestr(text).get_all("Requires-Dist") or []
+    listed = about(pin, "METADATA").get_all("Requires-Dist", [])
     all_of_them = [Requirement(line) for line in listed]
+    for wanted in all_of_them:
+        assert not any(name in str(wanted.marker) for name in OF_THE_HOST), wanted
     here = {**IMAGE, "extra": extra}
     return [r for r in all_of_them if r.marker is None or r.marker.evaluate(here)]
 
@@ -65,9 +76,16 @@ def test_every_pin_is_a_wheel_of_the_registry_for_the_images_python() -> None:
     fits |= {*compatible_tags((3, 12), "cp312", PLATFORMS)}
     for pin, url in PINS.items():
         assert url.startswith("https://files.pythonhosted.org/packages/"), url
-        name, _, _, tags = parse_wheel_filename(url.rsplit("/", 1)[1])
+        name, version, _, tags = parse_wheel_filename(url.rsplit("/", 1)[1])
         assert pin == f"wheel-{name}"
         assert tags & fits, url
+        # The file is what its name says.
+        metadata = about(pin, "METADATA")
+        assert canonicalize_name(metadata["Name"]) == name
+        assert Version(metadata["Version"]) == version
+        own_tags = about(pin, "WHEEL").get_all("Tag", [])
+        assert {tag for line in own_tags for tag in parse_tag(line)} == tags
+        assert SpecifierSet(metadata["Requires-Python"]).contains(IMAGE["python_full_version"]), url
 
 
 @pytest.mark.parametrize("pin", PINS)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -26,6 +27,17 @@ PROGRAM = REPO / "images/harness/harness"
 PACKAGES = Path(os.environ["HARNESS_PACKAGES"])
 PYTHON = os.environ["HARNESS_PYTHON"]
 TASK = "Say what notes.txt holds."
+
+
+def broker_depth() -> int:
+    """How deep the broker lets one message nest, from its own source."""
+    source = (REPO / "crates/sallyd/src/rpc/message.rs").read_text()
+    found = re.search(r"pub const MAX_DEPTH: usize = (\d+);", source)
+    assert found, "no MAX_DEPTH in message.rs"
+    return int(found[1])
+
+
+BROKER_DEPTH = broker_depth()
 
 
 @dataclass(frozen=True)
@@ -47,6 +59,7 @@ class Ran:
     requests: list[dict[str, Any]]
     refused: list[str]
     tool_lines: list[dict[str, Any]]
+    read_limits: list[str | None]
 
     def calls(self) -> list[dict[str, Any]]:
         """The parameters of each tool call the tool server read."""
@@ -64,13 +77,13 @@ class Ran:
 def lay_out(folder: Path, tools: Tools) -> Path:
     """The image's /opt/sallyport in `folder`; the program's path there."""
     opt = folder / "sallyport"
-    opt.mkdir()
+    opt.mkdir(parents=True)
     shutil.copy(PROGRAM, opt / "harness")
     (opt / "packages").symlink_to(PACKAGES)
     relay = opt / "sally-shim"
     relay.write_text(f"#!{PYTHON} -I\n{(HERE / 'fake_tools.py').read_text()}")
     relay.chmod(0o755)
-    fake = {"log": str(folder / "tools.log"), **vars(tools)}
+    fake = {"log": str(folder / "tools.log"), "depth": BROKER_DEPTH, **vars(tools)}
     (opt / "fake.json").write_text(json.dumps(fake))
     return opt / "harness"
 
@@ -82,11 +95,13 @@ def run(
     *,
     env: dict[str, str | None] | None = None,
     stdin: int = subprocess.DEVNULL,
+    stdout: int = subprocess.PIPE,
     without: str | None = None,
     limit: float = 30,
 ) -> Ran:
     """Runs the program to its end. `env` changes its variables (None takes one away), and
-    `without` names a file of the image's folder that is not there."""
+    `without` names a file of the image's folder that is not there. What it writes is kept unless
+    `stdout` is a descriptor of the test's own."""
     program = lay_out(folder, tools or Tools())
     if without:
         (program.parent / without).unlink()
@@ -101,7 +116,8 @@ def run(
             [PYTHON, "-I", str(program)],
             env={k: v for k, v in given.items() if v is not None},
             stdin=stdin,
-            capture_output=True,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=limit,
             check=False,
@@ -110,11 +126,12 @@ def run(
     lines = log.read_text().splitlines() if log.exists() else []
     return Ran(
         done.returncode,
-        done.stdout,
+        done.stdout or "",
         done.stderr,
         model.requests,
         model.refused,
         [json.loads(line) for line in lines],
+        model.read_limits,
     )
 
 

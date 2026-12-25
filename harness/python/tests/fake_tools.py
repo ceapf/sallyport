@@ -2,14 +2,20 @@
 message a line, on the standard library alone.
 
 It takes the arguments the relay takes, and no others. What it does is in `fake.json` beside it:
-`log`, a file each line it reads is appended to; `seconds`; and `mode`, how it answers a tool call:
-`ok`, `denied` (a result marked as an error), `error` (a JSON-RPC error), `text` (the text in
-`text`), `gone` (it ends instead), `slow` (after `seconds`, in which nothing may arrive and its
-input must stay open), or `none` (it lists no tool).
+`log`, a file each line it reads is appended to; `seconds`; `depth`, the broker's limit on nesting;
+and `mode`, how it answers a tool call: `ok`, `denied` (a result marked as an error), `error` (a
+JSON-RPC error), `unnamed` (an error that names no request), `text` (the text in `text`), `image` (a
+part that is no text, after one that is), `gone` (it ends instead), `noisy` (it writes to standard
+error first), `interrupt` (it interrupts its parent first), `slow` (after `seconds`, in which
+nothing may arrive and its input must stay open), or `none` (it lists no tool).
+
+A line the broker could not read is answered as the broker does it: with an error whose id is null.
 """
 
 import json
+import os
 import select
+import signal
 import sys
 from pathlib import Path
 from typing import Any
@@ -36,6 +42,13 @@ def called(fake: dict[str, Any]) -> dict[str, Any]:
             return result("denied: tool_not_granted", error=True)
         case "text":
             return result(fake["text"])
+        case "image":
+            image = {"type": "image", "data": "AAAA", "mimeType": "image/png"}
+            return {"result": {"content": [{"type": "text", "text": "a picture"}, image]}}
+        case "noisy":
+            print("sally-shim: a line of the relay's own", file=sys.stderr, flush=True)
+        case "interrupt":
+            os.kill(os.getppid(), signal.SIGINT)
         case "slow":
             # A cancel would be a line here, and a client that gave up an input at its end.
             if select.select([sys.stdin], [], [], fake["seconds"])[0]:
@@ -56,6 +69,28 @@ def answer(message: dict[str, Any], fake: dict[str, Any]) -> dict[str, Any]:
     return {"error": {"code": -32601, "message": "method not found"}}
 
 
+def number(text: str) -> float:
+    """A number the broker's parser takes: one that is finite as a float."""
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise ValueError(text)
+    return value
+
+
+def readable(line: str, depth: int) -> bool:
+    """Whether the broker could read this line. The brackets are counted wherever they are, so a
+    test puts none in a string."""
+    deepest = level = 0
+    for c in line:
+        level += (c in "[{") - (c in "]}")
+        deepest = max(deepest, level)
+    try:
+        json.loads(line, parse_int=number, parse_float=number)
+    except ValueError:
+        return False
+    return deepest <= depth
+
+
 def main() -> None:
     """Answers until the input ends."""
     if sys.argv[1:] != ARGUMENTS:
@@ -65,7 +100,11 @@ def main() -> None:
         with Path(fake["log"]).open("a", encoding="utf-8") as out:
             out.write(line)
         message = json.loads(line)
-        if "id" in message:
+        unnamed = fake["mode"] == "unnamed" and message["method"] == "tools/call"
+        if unnamed or not readable(line, fake["depth"]):
+            error = {"code": -32700, "message": "parse-error"}
+            print(json.dumps({"jsonrpc": "2.0", "id": None, "error": error}), flush=True)
+        elif "id" in message:
             reply = {"jsonrpc": "2.0", "id": message["id"], **answer(message, fake)}
             print(json.dumps(reply), flush=True)
 

@@ -1,7 +1,7 @@
 # The red-team rows the image job (.github/workflows/images.yml) runs on the built images: every
 # row of REDTEAM_SUITE.md that names the relay, each with its tests as nextest names them. The
 # tests run a row's own assertions, or the harness image's launch, on what `make images` built. The
-# harness's command ends at once in a session without a task, so all but
+# harness's command ends at once in a session without a task, so all the harness's tests but
 # the_built_harness_image_runs_its_own_command replace it by one that idles
 # (crates/sallyd/tests/common/built.rs).
 # scripts/image-job-rows.sh checks the rows and the tests against the suite and the tree, builds the

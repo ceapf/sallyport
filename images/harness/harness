@@ -9,20 +9,22 @@ the relay's stdio mode. It holds no rule of the sandbox and enforces none. Whate
 the broker decides, and another program in its place gets the same answers.
 
 The model's text goes to standard output. Standard input is never read. It exits 0 only when the
-model ended its turn; every other end is exit 1 with one line on standard error that says why, in
-this program's own words and never in those of a reply.
+model ended its turn; when it stops for any other reason it exits 1 with one line on standard error
+that says why, in this program's own words. Of a reply that line repeats a status and, when it is a
+short word, the error code.
 """
 
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, Self
 
 # The relay and the pinned packages (images/pins, images/harness/Containerfile) lie beside this
 # file. Both packages are loaded before anything else is looked at, so any run shows that they load.
@@ -30,7 +32,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "packages"))
 
 from mcp import ClientSession, MCPError, StdioServerParameters, stdio_client
-from mcp.types import TextContent, Tool
+from mcp.shared.message import SessionMessage
+from mcp.types import JSONRPCError, TextContent, Tool
 from openai import APIStatusError, AsyncOpenAI, omit
 
 # The relay's stdio mode: the broker's tool socket as a stdio tool server.
@@ -49,6 +52,10 @@ REPLY_LIMIT_S = 3_900
 # Bytes of a tool's result that go to the model. The default context is 8 192 tokens, and a chat
 # over the context is refused, which ends the run.
 RESULT_LIMIT = 8_192
+
+# How deep the arguments of a call may nest. The broker reads no message deeper than 64 levels, and
+# the message and its parameters are two of them.
+DEPTH_LIMIT = 62
 
 # The line about commits is a convenience for whoever reviews the changes. It holds nothing back.
 SYSTEM = (
@@ -88,13 +95,44 @@ def refuse_constant(name: str) -> NoReturn:
     raise ValueError(name)
 
 
+def finite(text: str) -> float:
+    """A number with a fraction or an exponent, which must be in the range of a float."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(text)
+    return value
+
+
+def whole(text: str) -> int:
+    """A number without one. It keeps its digits, but the same range holds."""
+    finite(text)
+    return int(text)
+
+
+def shallow(value: Any, levels: int) -> bool:
+    """Whether `value` nests at most `levels` deep."""
+    if not isinstance(value, dict | list):
+        return True
+    inside = value.values() if isinstance(value, dict) else value
+    return levels > 0 and all(shallow(v, levels - 1) for v in inside)
+
+
 def parsed(arguments: str) -> dict[str, Any] | None:
-    """A tool call's arguments, or None when the text is not one JSON object."""
+    """A tool call's arguments, or None when the text is not one JSON object the tools can take.
+
+    The broker answers a message it cannot read without naming the call, so what it could not read
+    is found here, where the model can still be told which call it was."""
     try:
-        value = json.loads(arguments, parse_constant=refuse_constant)
+        value = json.loads(
+            arguments, parse_constant=refuse_constant, parse_float=finite, parse_int=whole
+        )
+        if not isinstance(value, dict) or not shallow(value, DEPTH_LIMIT):
+            return None
+        # Half of a surrogate pair is a character to Python and has no UTF-8 form.
+        json.dumps(value, ensure_ascii=False).encode()
     except (ValueError, RecursionError):
         return None
-    return value if isinstance(value, dict) else None
+    return value
 
 
 def cut(text: str) -> str:
@@ -115,7 +153,54 @@ def offered(tool: Tool) -> dict[str, Any]:
     return {"type": "function", "function": function}
 
 
-async def ask(model: AsyncOpenAI, messages: list[Any], tools: list[Any]) -> tuple[str, list[Any]]:
+class Answers:
+    """The tool server's messages, which end at an error that names no request.
+
+    The broker answers so when it could not read a message, and the client drops such an answer. A
+    call has no time limit, so the one it was meant for would wait for ever. With the end of the
+    messages the client gives up every call that waits."""
+
+    def __init__(self, messages: Any) -> None:
+        self._messages = messages
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> SessionMessage | Exception:
+        item: SessionMessage | Exception = await anext(self._messages)
+        said = item.message if isinstance(item, SessionMessage) else None
+        if isinstance(said, JSONRPCError) and said.id is None:
+            raise StopAsyncIteration
+        return item
+
+    async def receive(self) -> SessionMessage | Exception:
+        """The next message, for a client that asks for one at a time."""
+        return await anext(self)
+
+    async def aclose(self) -> None:
+        """Closes what the messages come from."""
+        await self._messages.aclose()
+
+    async def __aenter__(self) -> Self:
+        await self._messages.__aenter__()
+        return self
+
+    async def __aexit__(self, *error: Any) -> None:
+        await self._messages.__aexit__(*error)
+
+
+type Call = tuple[str, str, str]
+
+
+def asked(call: Any) -> Call:
+    """A tool call's id, name and arguments; the stock client does not check that they are text."""
+    parts = (call.id, call.function.name, call.function.arguments)
+    if not all(isinstance(part, str) for part in parts):
+        raise TypeError
+    return parts
+
+
+async def ask(model: AsyncOpenAI, messages: list[Any], tools: list[Any]) -> tuple[str, list[Call]]:
     """One request; the model's text, and the calls it asks for."""
     with blaming("the model"):
         # The broker serves the session's one model whatever the name says.
@@ -123,7 +208,8 @@ async def ask(model: AsyncOpenAI, messages: list[Any], tools: list[Any]) -> tupl
             model="session", messages=messages, tools=tools or omit
         )
         choice = reply.choices[0]
-        text, calls = choice.message.content or "", choice.message.tool_calls or []
+        text = choice.message.content or ""
+        calls = [asked(call) for call in choice.message.tool_calls or []]
     # The reason and the calls must agree. A reply that was cut may hold half a call, and one that
     # contradicts itself is not guessed at: nothing of it is run.
     if choice.finish_reason != ("tool_calls" if calls else "stop"):
@@ -135,14 +221,20 @@ async def ask(model: AsyncOpenAI, messages: list[Any], tools: list[Any]) -> tupl
 async def run_call(tools: ClientSession, name: str, arguments: dict[str, Any] | None) -> str:
     """Runs one tool call; the text the model gets for it."""
     if arguments is None:
-        return "error: the arguments are not a JSON object; the tool was not called"
+        return (
+            "error: the arguments are not a JSON object the tools can take; the tool was not called"
+        )
     with blaming("the tools"):
         # No time limit: a call may wait for a person to approve it. A name that is not listed goes
         # to the broker too, which denies and records it. A call over the broker's frame limit
         # closes the connection, and that ends the run.
         result = await tools.call_tool(name, arguments)
     # A denial is a result like any other: the model reads it and goes on.
-    return cut("\n".join(p.text for p in result.content if isinstance(p, TextContent)))
+    texts = [p.text for p in result.content if isinstance(p, TextContent)]
+    text = cut("\n".join(texts))
+    if others := len(result.content) - len(texts):
+        text += f"\n[left out: {others} part{'s' * (others > 1)} that is not text]"
+    return text
 
 
 async def converse(task: str, tools: ClientSession, model: AsyncOpenAI) -> None:
@@ -166,14 +258,13 @@ async def converse(task: str, tools: ClientSession, model: AsyncOpenAI) -> None:
         # Only the members the broker's chat check takes go back, never the reply as it came.
         turn: dict[str, Any] = {"role": "assistant", "content": text or None, "tool_calls": []}
         messages.append(turn)
-        for call in calls:
-            name, arguments = call.function.name, parsed(call.function.arguments)
-            # An engine may read the arguments of earlier calls: what is no object goes back empty.
-            sent = "{}" if arguments is None else call.function.arguments
-            function = {"name": name, "arguments": sent}
-            turn["tool_calls"].append({"id": call.id, "type": "function", "function": function})
+        for call_id, name, given in calls:
+            arguments = parsed(given)
+            # An engine may read the arguments of earlier calls: what was not taken goes back empty.
+            function = {"name": name, "arguments": "{}" if arguments is None else given}
+            turn["tool_calls"].append({"id": call_id, "type": "function", "function": function})
             result = await run_call(tools, name, arguments)
-            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
     raise Failed(f"the step limit of {STEP_LIMIT} was reached")
 
 
@@ -200,12 +291,14 @@ def model_client() -> AsyncOpenAI:
 async def run() -> None:
     """The whole run, from the environment."""
     task = setting("SALLY_TASK")
-    async with (
-        model_client() as model,
-        stdio_client(RELAY) as (reader, writer),
-        ClientSession(reader, writer) as tools,
-    ):
-        await converse(task, tools, model)
+    # The relay's own lines are left out: how it ended is this program's one line.
+    with Path(os.devnull).open("w", encoding="utf-8") as nowhere:
+        async with (
+            model_client() as model,
+            stdio_client(RELAY, errlog=nowhere) as (reader, writer),
+            ClientSession(Answers(reader), writer) as tools,
+        ):
+            await converse(task, tools, model)
 
 
 def reason(error: BaseException) -> str:
@@ -224,8 +317,11 @@ def main() -> int:
     logging.disable()
     try:
         asyncio.run(run())
-    except Exception as error:
+    except (Exception, KeyboardInterrupt) as error:
         print(f"harness: {reason(error)}", file=sys.stderr, flush=True)
+        # Python writes what is left for standard output at its exit. When that is what failed, it
+        # would fail again, with lines and a status of its own.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
         return 1
     return 0
 

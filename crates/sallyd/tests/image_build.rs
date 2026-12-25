@@ -7,7 +7,8 @@
 //! or is a link, a harness command that is missing, not executable or a link, each config
 //! difference, and a mount of the walked image left behind (another image's mount does not). The
 //! image job runs the same functions on the real images. An image derived for that job's tests
-//! (`common/built.rs`) that adds anything but its clients is refused.
+//! (`common/built.rs`) is refused when it adds anything but its clients, and the idle harness image
+//! when it changes anything but the harness's command.
 //!
 //! The build's helper here is a wrapper that re-executes this test binary into
 //! `sallyd::daemon::helper::run` (the function the example's `main` calls, rebuilt with the

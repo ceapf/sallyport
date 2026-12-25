@@ -267,7 +267,9 @@ for token with the one the builder writes for the role and network mode; the old
       --listen 127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness
 ```
 In `run` mode the relay starts the image's harness command as its child, with no arguments,
-and exits with the child's status; a lost listener kills the child.
+and exits with the child's status; a lost listener kills the child. The bundled image's command is
+the reference harness (`images/harness/harness`). It takes its task from `SALLY_TASK`, which no
+launch sets yet, and without one it ends at once with status 1.
 **Inference** (one read-only model file; no GPU before its design review, #116):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b

@@ -677,11 +677,13 @@ fn the_built_harness_image_runs_its_own_command() {
         })
         .await;
         assert_eq!(status, 1, "{output}");
+        // Podman and the relay may write lines of their own beside the harness's one.
         let said: Vec<&str> = output
             .lines()
-            .filter(|l| !l.starts_with("sally-shim: "))
+            .filter(|l| l.starts_with("harness: "))
             .collect();
         assert_eq!(said, ["harness: SALLY_TASK is not set"], "{output}");
+        assert!(!output.contains("Traceback"), "{output}");
     });
 }
 
@@ -721,8 +723,9 @@ fn the_built_harness_image_launches_its_entry() {
              127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness",
             "PID 1 is the container's init running the relay"
         );
-        // The line is the launch's; the image's part: its command is there, a regular file the
-        // session's user can execute.
+        // The line is the launch's. The file here is the stand-in, put where the image's command
+        // was: that the shipped one is a regular file the session's user can execute is the
+        // build's own check (`image_build.rs`), and the test above runs it.
         let cmd = podman(&[
             "exec",
             h.name(),

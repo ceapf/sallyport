@@ -127,10 +127,11 @@ fn ended_engine(tag: &str, image: EngineImage) -> (i32, String) {
 
 /// The built inference image, as `sallyd` reads it from the lock the build wrote, started by the
 /// launcher with every check a launch makes, the engine commit of the lock and of the image's
-/// label included: the engine runs, says so, and ends by its own failure on a file that is no
-/// model. Control: the same image with the engine at 0644 passes the same checks up to the start,
-/// and there the container's init may not run it. Both end with status 1, the init's own for that
-/// and the engine's, so what each wrote tells them apart.
+/// label included: the engine's own code runs and says so. It is given a file that is no model;
+/// that it read the file, or took every option before it, is not shown (#482). Control: the same
+/// image with the engine at 0644 passes the same checks up to the start, and there the
+/// container's init may not run it. Both end with status 1, the init's own for that and the
+/// engine's, so what each wrote tells them apart.
 #[test]
 #[ignore = "needs the built engine (make images first): runs on target/images/images.lock"]
 fn the_built_engine_is_what_a_launch_runs() {

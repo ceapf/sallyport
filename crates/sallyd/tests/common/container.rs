@@ -90,7 +90,7 @@ fn attaching_podman(at: &Path, real: &Path) -> PathBuf {
 /// The exit status and the output of the one container that `launch` starts, which ends by itself
 /// at once: every check of the launch passes, it is started, and the launcher's look after that
 /// finds it ended.
-#[allow(dead_code)] // Only the image job's tests start a command that ends.
+#[allow(dead_code)] // Only the image job's tests read what an ended command wrote.
 pub async fn ended<T>(
     tag: &str,
     launch: impl AsyncFnOnce(Lx) -> Result<T, LaunchError>,
@@ -106,7 +106,10 @@ pub async fn ended<T>(
         Err(e) => assert!(matches!(e, LaunchError::NotRunning(_)), "{tag}: {e:?}"),
     }
     let read = |name: &str| std::fs::read_to_string(at.join(name)).unwrap();
-    (read("status").trim().parse().unwrap(), read("output"))
+    let status = read("status").trim().parse().unwrap();
+    // `timeout`'s own status, which says that the container did not end.
+    assert_ne!(status, 124, "{tag}: still running after a minute");
+    (status, read("output"))
 }
 
 /// The spec of an instance `id` on the test image, serving `model`, with the limits above.

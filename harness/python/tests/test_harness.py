@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from fake_model import Drop, FakeModel, Refuse, says
-from layout import TASK, Tools, load, run
+from layout import BROKER_DEPTH, TASK, Tools, load, run
 
 READ = ("fs_read", '{"path": "/workspace/notes.txt"}')
 
@@ -129,6 +129,38 @@ def test_the_client_waits_as_long_as_the_program_says(
     program = load(tmp_path)
     client = program.model_client()
     assert (client.timeout, client.max_retries) == (program.REPLY_LIMIT_S, 0)
+    # What the client says of each request, which would tell of a limit given with one.
+    ran = run(tmp_path / "run", [says(None, READ), says("done")])
+    assert ran.read_limits == [str(program.REPLY_LIMIT_S)] * 2
+
+
+def test_the_tools_are_given_no_time_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The call that waits two minutes (below) would pass with a limit of three.
+    program = load(tmp_path)
+    given: list[tuple[int, dict[str, object]]] = []
+
+    real = program.ClientSession
+
+    def session(*args: object, **kwargs: object) -> object:
+        given.append((len(args), kwargs))
+        made = real(*args, **kwargs)
+        call = made.call_tool
+
+        def call_tool(*args: object, **kwargs: object) -> object:
+            given.append((len(args), kwargs))
+            return call(*args, **kwargs)
+
+        made.call_tool = call_tool
+        return made
+
+    monkeypatch.setattr(program, "ClientSession", session)
+    monkeypatch.setenv("OPENAI_API_KEY", "sallyport")
+    monkeypatch.setenv("SALLY_TASK", TASK)
+    with FakeModel([says(None, READ), says("done")]) as model:
+        monkeypatch.setenv("OPENAI_BASE_URL", model.url)
+        program.asyncio.run(program.run())
+    # The two streams; then the name and the arguments. A limit would be one more.
+    assert given == [(2, {}), (2, {})]
 
 
 def test_the_step_limit_ends_the_run(tmp_path: Path) -> None:
@@ -169,19 +201,105 @@ def test_a_reply_that_is_not_finished_is_an_error_and_none_of_its_calls_runs(
     ran.failed_with(f"the model failed (its reply is not a finished one{said})")
 
 
+def nested(levels: int) -> str:
+    """Objects in each other, `levels` of them."""
+    return '{"a":' * levels + "1" + "}" * levels
+
+
+# The message and its params are two of the levels the broker counts.
+DEEPEST = BROKER_DEPTH - 2
+
+
 @pytest.mark.parametrize(
-    "arguments", ["{", "[]", '"x"', "", '{"n": NaN}', '{"n": -Infinity}', "[" * 100_000]
+    "arguments",
+    [
+        "{",
+        "[]",
+        '"x"',
+        "",
+        '{"n": NaN}',
+        '{"n": -Infinity}',
+        "[" * 100_000,
+        # JSON objects, but none the broker could read: it would refuse the message without naming
+        # the call.
+        nested(DEEPEST + 1),
+        '{"a": [' + nested(DEEPEST - 1) + "]}",
+        nested(5_000),
+        '{"n": 1e999}',
+        '{"n": -1e999}',
+        '{"n": 1' + "0" * 400 + "}",
+        '{"n": 1' + "0" * 5_000 + "}",
+        # Half of a surrogate pair, which has no UTF-8 form.
+        '{"path": "\\ud800"}',
+        '{"\\udc00": 1}',
+    ],
+    ids=lambda text: text[:24],
 )
-def test_arguments_that_are_no_object_are_answered_and_not_run(
+def test_arguments_the_tools_cannot_take_are_answered_and_not_run(
     tmp_path: Path, arguments: str
 ) -> None:
     ran = run(tmp_path, [says(None, ("fs_read", arguments)), says("done")])
     assert ran.status == 0
     assert ran.calls() == []
-    assert ran.answers() == ["error: the arguments are not a JSON object; the tool was not called"]
+    assert ran.answers() == [
+        "error: the arguments are not a JSON object the tools can take; the tool was not called"
+    ]
     # An engine that reads the arguments of earlier calls can read these.
     [call] = ran.requests[1]["messages"][2]["tool_calls"]
     assert call["function"] == {"name": "fs_read", "arguments": "{}"}
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [nested(DEEPEST), '{"n": 1' + "0" * 300 + "}", '{"n": -1e308}', '{"path": "\\ud83d\\ude00"}'],
+    ids=lambda text: text[:24],
+)
+def test_arguments_at_the_brokers_bounds_reach_the_tools(tmp_path: Path, arguments: str) -> None:
+    ran = run(tmp_path, [says(None, ("fs_read", arguments)), says("done")])
+    assert ran.status == 0
+    assert ran.calls() == [{"name": "fs_read", "arguments": json.loads(arguments)}]
+    assert ran.answers() == ["the file's text"]
+
+
+def test_an_answer_that_names_no_request_ends_the_run(tmp_path: Path) -> None:
+    # The client drops such an answer, and the call has no time limit: the run would not end.
+    ran = run(tmp_path, [says(None, READ), says("done")], Tools("unnamed"))
+    assert len(ran.requests) == 1
+    ran.failed_with("the tools failed (error -32000)")
+
+
+def test_what_the_relay_writes_to_standard_error_is_not_passed_on(tmp_path: Path) -> None:
+    ran = run(tmp_path, [says(None, READ), Refuse(502, "backend-error")], Tools("noisy"))
+    assert len(ran.calls()) == 1
+    ran.failed_with("the model failed (status 502, backend-error)")
+
+
+def test_a_closed_standard_output_ends_the_run_with_one_line(tmp_path: Path) -> None:
+    ours, theirs = os.pipe()
+    os.close(ours)
+    ran = run(tmp_path, [says("done")], stdout=theirs)
+    os.close(theirs)
+    ran.failed_with("the run failed (BrokenPipeError)")
+
+
+def test_an_interrupt_ends_the_run_with_one_line(tmp_path: Path) -> None:
+    ran = run(tmp_path, [says(None, READ), says("done")], Tools("interrupt"))
+    assert len(ran.requests) == 1
+    ran.failed_with("the run failed (KeyboardInterrupt)")
+
+
+def test_a_result_part_that_is_no_text_is_named(tmp_path: Path) -> None:
+    ran = run(tmp_path, [says(None, READ), says("done")], Tools("image"))
+    assert ran.status == 0
+    assert ran.answers() == ["a picture\n[left out: 1 part that is not text]"]
+
+
+def test_no_call_of_a_turn_runs_when_one_of_them_is_odd(tmp_path: Path) -> None:
+    reply = says(None, READ, READ)
+    del reply["choices"][0]["message"]["tool_calls"][1]["function"]["name"]
+    ran = run(tmp_path, [reply, says("done")])
+    assert (len(ran.requests), ran.calls()) == (1, [])
+    ran.failed_with("the model failed (TypeError)")
 
 
 def test_a_protocol_error_on_a_tool_call_ends_the_run(tmp_path: Path) -> None:

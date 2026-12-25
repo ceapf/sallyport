@@ -172,7 +172,8 @@ fn the_limits_are_the_ruled_values() {
 
 /// The reference harness's client waits longer than a chat can take here, so that these limits are
 /// the ones that end one: the request's head and body arriving, the wait for the engine's one
-/// place, the connect, and the chat itself.
+/// place, the connect, and the chat itself. The sum is an upper bound (the chat's clock starts
+/// before the connect), and what is left over covers a wait for the session's rate limit.
 #[test]
 fn the_reference_harness_waits_longer_than_a_chat_can_take() {
     use crate::llm::server::{BODY_TIMEOUT, HEAD_TIMEOUT};

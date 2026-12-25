@@ -14,7 +14,8 @@
 //! ends at once in a session that gives it no task, is replaced by one that idles, and
 //! [`only_the_command_replaced`] checks that this layer changes nothing else. So these rows judge
 //! the image's relay, sockets and mounts beside a command that does nothing. The shipped command
-//! runs in the test of the locked image itself (`tests/escape.rs`).
+//! runs in the test of the locked image itself (`tests/escape.rs`). TODO(#499): these rows beside
+//! the shipped command, in a session that gives it a task.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};

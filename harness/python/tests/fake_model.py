@@ -2,8 +2,8 @@
 loopback port of its own for the length of one test.
 
 It answers `POST /v1/chat/completions` from a list of scripted replies, one each, keeps every
-request it was sent, and refuses a member the broker's chat check would refuse. The names it
-allows are read from that check's own source, so the two cannot drift apart.
+request it was sent, and refuses a member the broker's chat check would refuse, or a text that is
+none. The names it allows are read from that check's own source, so the two cannot drift apart.
 """
 
 from __future__ import annotations
@@ -39,9 +39,17 @@ def unknown(body: dict[str, Any]) -> str | None:
     def beyond(at: str, value: dict[str, Any], names: frozenset[str]) -> str | None:
         return next((f"{at}{key}" for key in value if key not in names), None)
 
+    def not_text(at: str, value: dict[str, Any], *names: str) -> str | None:
+        return next((f"{at}{n}" for n in names if not isinstance(value.get(n), str)), None)
+
     found = [beyond("", body, TOP)]
     for i, message in enumerate(body["messages"]):
         found.append(beyond(f"messages[{i}].", message, MESSAGE))
+        # Only a turn with calls may be without text.
+        if not (message.get("tool_calls") and message.get("content") is None):
+            found.append(not_text(f"messages[{i}].", message, "content"))
+        if message["role"] == "tool":
+            found.append(not_text(f"messages[{i}].", message, "tool_call_id"))
         if message["role"] != "assistant" and "tool_calls" in message:
             found.append(f"messages[{i}].tool_calls")
         if message["role"] != "tool" and "tool_call_id" in message:
@@ -50,6 +58,8 @@ def unknown(body: dict[str, Any]) -> str | None:
             at = f"messages[{i}].tool_calls."
             found.append(beyond(at, call, frozenset({"id", "type", "function"})))
             found.append(beyond(at, call["function"], frozenset({"name", "arguments"})))
+            found.append(not_text(at, call, "id", "type"))
+            found.append(not_text(at, call["function"], "name", "arguments"))
     for tool in body.get("tools", []):
         found.append(beyond("tools.", tool, frozenset({"type", "function"})))
         found.append(beyond("tools.function.", tool["function"], FUNCTION))
@@ -106,6 +116,8 @@ class FakeModel:
     replies: list[Reply]
     requests: list[dict[str, Any]] = field(default_factory=list)
     refused: list[str] = field(default_factory=list)
+    # Seconds the client waits for each reply, as the stock client says it in a header.
+    read_limits: list[str | None] = field(default_factory=list)
 
     def __enter__(self) -> FakeModel:
         fake = self
@@ -136,6 +148,7 @@ class FakeModel:
         """Keeps the request, then gives the next reply."""
         body = json.loads(http.rfile.read(int(http.headers["Content-Length"])))
         self.requests.append({"path": http.path, **body})
+        self.read_limits.append(http.headers["x-stainless-read-timeout"])
         reply = self.replies[min(len(self.requests), len(self.replies)) - 1]
         if bad := unknown(body):
             self.refused.append(bad)
