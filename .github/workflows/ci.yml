@@ -17,9 +17,11 @@ env:
   ZIZMOR_VERSION: "1.32.0"
   FUZZ_NIGHTLY: "nightly-2026-11-01"
 jobs:
+  # The limit leaves room for a slow runner: installs, lint and the test build take 7 to 9 minutes,
+  # and the tests have taken 14 to more than 21. How the job should scale is open in #498.
   rust:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
