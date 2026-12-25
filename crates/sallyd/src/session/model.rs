@@ -110,7 +110,7 @@ pub(super) struct Model {
     pub(super) instance: Option<RoleRunning>,
     /// The session's harness.
     pub(super) harness: Option<RoleRunning>,
-    /// Its server, once the engine was ready.
+    /// The model's server, once the engine was ready.
     pub(super) serving: Option<Serving>,
 }
 

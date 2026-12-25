@@ -59,8 +59,8 @@ impl Launcher {
     }
 
     /// Step 0: the image, the session's directories checked, then the session's harness claimed
-    /// (only while it is live and not stopping). The claim comes last, with no await after it, so a launch task
-    /// cut short here never holds it without the guard that frees it (RT-AG-08b).
+    /// (only while it is live and not stopping). The claim comes last, with no await after it, so a
+    /// launch task cut short here never holds it without the guard that frees it (RT-AG-08b).
     pub(super) async fn admit_harness(&self, req: &HarnessRequest) -> Result<Chosen, LaunchError> {
         let image = req.image()?;
         let paths = req.paths.clone();
