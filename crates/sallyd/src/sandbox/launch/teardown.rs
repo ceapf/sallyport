@@ -442,7 +442,8 @@ impl Launcher {
     /// gone: one oplog error line naming them, then `sandbox.cleanup_abandoned` (a refused
     /// append is the `unaudited` line), then the forms released. No unclaim: the claim stays (a
     /// workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's: its
-    /// session's harness claim, until that session stops; an instance's: the model slot and its
+    /// session's harness claim and live id, until that session's stop has removed the container;
+    /// an instance's: the model slot and its
     /// session's live id, until that session's stop has removed the container; RT-AG-08b), and
     /// the id stays among the unconfirmed containers.
     async fn abandon(&self, held: &Held, p: &Progress, attempts: u32, last: &LaunchError) {
@@ -776,7 +777,7 @@ impl Launcher {
                 match self.sessions.role_state(r, id) {
                     RoleState::Clear => Ok(()),
                     left => Err(LaunchError::Internal(format!(
-                        "session {id} still has its {} ({left:?})",
+                        "session {id} still has its {} container ({left:?})",
                         r.as_str()
                     ))),
                 }
@@ -819,7 +820,7 @@ impl Launcher {
         let state = self.sessions.role_state(role, id);
         if state != RoleState::Left {
             let why = format!(
-                "no abandoned {} of session {id} to remove ({state:?})",
+                "no abandoned {} container of session {id} to remove ({state:?})",
                 role.as_str()
             );
             return Err(Box::new((container, LaunchError::Internal(why))));

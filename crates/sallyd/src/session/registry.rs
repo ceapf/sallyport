@@ -72,7 +72,8 @@ use crate::tools::{self, FetchParts, Parts, Tools};
 
 /// The session's tool socket in its harness socket directory.
 pub const AGENT_SOCK: &str = "agent.sock";
-/// Messages (stop requests, an instance's attach, its model's server) queued per session.
+/// Messages (stop requests, the attach of an instance or a harness, its model's server) queued per
+/// session.
 const REQUESTS: usize = 16;
 /// The oplog component.
 pub(super) const LOG: &str = "session";
@@ -765,9 +766,9 @@ impl Registry {
         );
         let this = Arc::clone(self);
         self.p.crash.spawn("session", async move {
-            // Without an instance or a harness, its first round has just failed (and written its entry unless
-            // the container is gone or the log refused it): the next one comes at a request or
-            // after the first pause.
+            // Without an instance or a harness, its first round has just failed (and written its
+            // entry unless the container is gone or the log refused it): the next one comes at a
+            // request or after the first pause.
             this.retry_stop(Stopping {
                 sid,
                 // It never served a call.
@@ -786,7 +787,7 @@ impl Registry {
         failed
     }
 
-    /// The first round of [`Self::discard`]'s stop, of a session without an instance. `None`: the
+    /// The first round of [`Self::discard`]'s stop, of a session with its workspace alone. `None`: the
     /// workspace is gone and the session closed. Else what is left, and the containers it waits
     /// for.
     async fn discard_round(

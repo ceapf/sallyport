@@ -787,8 +787,8 @@ fn rt_ag_08b_the_model_slot_is_held_until_its_instance_is_confirmed_gone() {
 
 /// RT-AG-08b, the sweep beside a released session: A's workspace stopped while its instance
 /// could not be removed, so A's id is kept for the instance alone. A harness container and a
-/// harness probe of that id, made out of band under this installation's label (as an abandoned
-/// harness launch leaves them), are removed by the next periodic sweep, and the instance stays.
+/// harness probe of that id, made out of band under this installation's label with no harness
+/// claimed, are removed by the next periodic sweep, and the instance stays.
 /// Control: in-test, the same sweep before A's workspace stops takes neither.
 #[test]
 fn rt_ag_08b_a_released_sessions_harness_is_swept_while_its_instance_is_held() {

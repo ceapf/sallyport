@@ -1680,7 +1680,8 @@ further effect):
    podman or the disk is stuck for all of them, only conmon's backstop ends them.
    The harness's side and the instance's also end one the supervisor was not handed (§3.5). Step 1
    shut the door: a later launch for the session is refused `no-session`, and so is a harness's
-   already under way, before its `podman start`. A round, after the
+   already under way, before its `podman start` (one that got past that look starts, is waited
+   for, and is stopped when its handle comes). A round, after the
    supervisor's own handle if it has one, waits at most 30 s for the work on its role, which
    removes its containers and writes its last entry itself; a round that ends before it does
    counts as failed, and the next one starts when the work ends, at the latest after its pause.
@@ -1771,7 +1772,8 @@ until `sallyd` exits, and an inference launch's model slot and a harness launch'
 session's stop has removed the container (step 7), so no periodic sweep takes any of them; with
 the slot held, every inference launch is refused `model-busy` until then. A stopped session's id
 is kept for the roles it still claims, and for no other: a container of a role it does not claim
-goes in the periodic sweep. Shutdown does not wait for such a cleanup; while one has not confirmed its container gone (retrying or abandoned), `sallyd`
+goes in the periodic sweep. Shutdown does not wait for a workspace launch's cleanup, and for a
+harness's or an instance's only as far as its session's stop does (step 7); while one has not confirmed its container gone (retrying or abandoned), `sallyd`
 exits non-zero naming it. Directories its cleanup could not remove stay: the next start's
 stale-state step removes a workspace launch's socket directory; the rest are recorded and not
 swept, and the command that will discard kept stages removes them (THREAT_MODEL.md §6;

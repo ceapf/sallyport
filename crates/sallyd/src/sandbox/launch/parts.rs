@@ -602,19 +602,19 @@ pub(crate) fn cleaned_entry(
 }
 
 /// The oplog line of a failed launch's abandoned cleanup. It promises the next start's orphan
-/// sweep for every role's container and probe, and for an instance's its session's stop before
-/// that.
+/// sweep for every role's container and probe, and for an instance's or a harness's its session's
+/// stop before that.
 /// An abandoned launch keeps every directory it made: no sweep removes a session's, so the line
 /// says so (a harness or inference launch makes none). Matched on the role so that a new one is
 /// decided here.
 #[must_use]
 pub(crate) const fn abandoned_line(role: Role) -> &'static str {
     match role {
-        Role::Workspace | Role::Harness => {
+        Role::Workspace => {
             "a failed launch's cleanup abandoned; the next start's sweep removes its container \
              and probe, not its directories"
         }
-        Role::Inference => {
+        Role::Harness | Role::Inference => {
             "a failed launch's cleanup abandoned; its session's stop, or else the next start's \
              sweep removes its container and probe, not its directories"
         }
@@ -1064,8 +1064,8 @@ mod tests {
     /// The abandon line promises the next start's sweep only for a role whose container and
     /// probe names the sweep covers (every role's, now); every role's line says the cleanup was
     /// abandoned. The directories are named without a promise (an abandoned launch keeps them,
-    /// and no sweep removes them). Only an instance's line names its session's stop, which
-    /// removes no other role's leftovers.
+    /// and no sweep removes them). An instance's line and a harness's name their session's stop,
+    /// which removes what is left of either; a workspace's launch has no session to stop.
     #[test]
     fn the_abandon_line_promises_a_sweep_only_for_a_role_the_sweep_covers() {
         for role in ROLES {
@@ -1073,7 +1073,7 @@ mod tests {
             let promised = line.contains("the next start's sweep removes");
             assert_eq!(promised, swept(role), "{role:?}: {line}");
             let stop = line.contains("its session's stop, or else");
-            assert_eq!(stop, role == Role::Inference, "{role:?}: {line}");
+            assert_eq!(stop, role != Role::Workspace, "{role:?}: {line}");
             assert!(
                 line.starts_with("a failed launch's cleanup abandoned; "),
                 "{role:?}: {line}"

@@ -81,10 +81,10 @@ use crate::sandbox::{
 };
 use crate::tools::ops::{Ops, STOP_DRAIN};
 
-/// Attempts per round for each container (`Launcher::stop`, the instance's `stop_role`) and for
+/// Attempts per round for each container (`Launcher::stop`, the others' `stop_role`) and for
 /// the session's end, before the pause or the request that starts the next one.
 pub(crate) const STOP_ATTEMPTS: u32 = 3;
-/// Pause between two attempts of a round, the workspace's and the instance's.
+/// Pause between two attempts of a round, any container's.
 pub(crate) const STOP_RETRY: Duration = Duration::from_secs(2);
 
 /// A workspace whose stop has not succeeded yet: its container may be there, or only what follows
@@ -131,7 +131,7 @@ pub(super) struct Stopping {
     /// Those in flight when the drain ended.
     pub(super) in_flight: usize,
     /// The session's workspace, or its end (a failed start's discard ran one round, unless the
-    /// session has an instance).
+    /// session has an instance or a harness).
     pub(super) left: StopLeft,
     /// What is left of the session's harness, if anything.
     pub(super) harness: Option<RoleLeft>,
@@ -180,8 +180,8 @@ enum Why {
 
 impl Why {
     /// The first of: a request (or the registry gone: shutdown), the `deadline`, a crash, the
-    /// container's exit, the loss of the session's engine. An instance attached meanwhile, and
-    /// its server, go into `model`.
+    /// container's exit, the loss of the session's engine. An instance or a harness
+    /// attached meanwhile, and the model's server, go into `model`.
     async fn first(
         requests: &mut mpsc::Receiver<Message>,
         deadline: tokio::time::Instant,
@@ -199,7 +199,7 @@ impl Why {
                     // An engine that ends before its model is served ends no session: its start
                     // tells of it. Until the stop the session keeps the handle, and with it the
                     // model slot.
-                    Some(Message::Attach(a)) => a.take(&mut model.instance, &mut model.harness),
+                    Some(Message::Attach(a)) => a.take(model),
                     Some(Message::Serve(s)) => model.serve(*s),
                     Some(Message::Unready(loss, reply)) => return Self::Unready(loss, reply),
                     None => return Self::Other(StopReason::Shutdown),
@@ -494,7 +494,8 @@ impl Registry {
 
     /// A session with `in_flight` operations past the drain gets an oplog line and stays closing:
     /// its workspace's rounds wait until the last one returns, and a request meanwhile is
-    /// answered `Failed`, with an instance once that is gone or has had its round (`rounds.rs`).
+    /// answered `Failed`, with an instance or a harness once each is gone or has had its round
+    /// (`rounds.rs`).
     /// TODO(#96): a Shutdown request is answered `Failed` too,
     /// so the container outlives `sallyd` until the next startup sweep, or until conmon's
     /// backstop ends it `runtime.timeout` + 689 s after its `podman init` (#92; a bound from

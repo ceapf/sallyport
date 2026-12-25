@@ -21,7 +21,7 @@ use std::time::Duration;
 use sally_core::manifest::AuditLevel;
 use tokio::sync::oneshot;
 
-use super::model::Serve;
+use super::model::{Model, Serve};
 use super::registry::{LOG, Registry, Reply};
 use super::rounds::Round;
 use super::supervise::{STOP_ATTEMPTS, STOP_RETRY};
@@ -43,7 +43,7 @@ pub enum AttachRefusal {
     Closing,
     /// The session already has one. The claim (the one model slot, the session's harness) keeps a
     /// second from being launched while the first is held, so this is a second line of defence.
-    #[error("the session already has one")]
+    #[error("the session already has a container of this role")]
     Attached,
     /// [`Registry::attach_instance`] was given another role's handle.
     #[error("not an inference instance")]
@@ -75,27 +75,23 @@ pub(super) type Request = (StopReason, Option<Reply>);
 
 /// An instance or a harness on its way to its session's supervisor, and where to answer.
 pub(super) struct Attach {
-    instance: RoleRunning,
+    handle: RoleRunning,
     reply: oneshot::Sender<Result<(), Box<AttachError>>>,
 }
 
 impl Attach {
-    /// The supervisor takes the handle into `held`, the place of its role, or refuses it when it
-    /// has one. A caller that went away changes nothing: the session owns it either way.
-    pub(super) fn take(
-        self,
-        instance: &mut Option<RoleRunning>,
-        harness: &mut Option<RoleRunning>,
-    ) {
-        let held = if self.instance.role() == Role::Harness {
-            harness
+    /// The supervisor takes the handle into its role's place in `model`, or refuses it when there
+    /// is one. A caller that went away changes nothing: the session owns it either way.
+    pub(super) fn take(self, model: &mut Model) {
+        let held = if self.handle.role() == Role::Harness {
+            &mut model.harness
         } else {
-            instance
+            &mut model.instance
         };
         if held.is_some() {
             return self.refuse(AttachRefusal::Attached);
         }
-        *held = Some(self.instance);
+        *held = Some(self.handle);
         let _ = self.reply.send(Ok(()));
     }
 
@@ -104,7 +100,7 @@ impl Attach {
     fn refuse(self, reason: AttachRefusal) {
         let _ = self
             .reply
-            .send(Err(AttachError::refused(reason, Some(self.instance))));
+            .send(Err(AttachError::refused(reason, Some(self.handle))));
     }
 }
 
@@ -455,7 +451,10 @@ impl Registry {
         };
         let (reply, taken) = oneshot::channel();
         match requests.reserve().await {
-            Ok(place) => place.send(Message::Attach(Attach { instance, reply })),
+            Ok(place) => place.send(Message::Attach(Attach {
+                handle: instance,
+                reply,
+            })),
             // The session ended meanwhile.
             Err(_) => {
                 return Err(AttachError::refused(
@@ -472,5 +471,40 @@ impl Registry {
         taken
             .await
             .unwrap_or_else(|_| Err(AttachError::refused(AttachRefusal::NoSession, None)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whichever role's work is found first, and whatever is listed already, the harness's names
+    /// come first, then the instance's, then the workspace's, each once.
+    #[test]
+    fn a_closing_session_lists_its_containers_in_the_order_of_their_stops() {
+        let listed = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let (h, i) = (
+            ["sp-probe-h-s", "sp-h-s"],
+            ["sp-probe-infer-s", "sp-infer-s"],
+        );
+        let all = [h[0], h[1], i[0], i[1], "sp-ws-s"];
+        for (role, before, after) in [
+            (
+                Role::Harness,
+                &["sp-ws-s"][..],
+                &[h[0], h[1], "sp-ws-s"][..],
+            ),
+            (Role::Harness, &[h[1], i[0], i[1], "sp-ws-s"], &all),
+            (Role::Inference, &["sp-ws-s"], &[i[0], i[1], "sp-ws-s"]),
+            (Role::Inference, &[h[0], h[1], i[1], "sp-ws-s"], &all),
+            (
+                Role::Inference,
+                &[h[1], "sp-ws-s"],
+                &[h[1], i[0], i[1], "sp-ws-s"],
+            ),
+        ] {
+            let got = in_stop_order(role, "s", listed(before));
+            assert_eq!(got, after, "{role:?} {before:?}");
+        }
     }
 }

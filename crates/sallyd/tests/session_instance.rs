@@ -1390,8 +1390,10 @@ fn rt_aud_03_a_session_is_closed_only_once_its_harness_and_its_instance_are_gone
         until(&x, "the harness's second round", BOUND * 2, || rounds() > 1).await;
         let both = [harness.as_str(), instance.as_str()];
         assert_eq!(row(&reg, &s).waiting_for, both);
-        // The harness's next round succeeds, the instance's go on failing.
-        std::fs::write(dir.join("keep"), &kept).unwrap();
+        // The harness's next round succeeds, the instance's go on failing. In one step: no `rm`
+        // finds the file empty.
+        std::fs::write(dir.join("next"), &kept).unwrap();
+        std::fs::rename(dir.join("next"), dir.join("keep")).unwrap();
         until(&x, "the harness's removal", BOUND, || {
             row(&reg, &s).waiting_for == [instance.as_str()]
         })
