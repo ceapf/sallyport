@@ -58,7 +58,8 @@ pub fn import(c: &mut Client, file: &Path, sha256: Option<&str>, o: &mut Out<'_>
 
 /// What a pull's user is told before it starts, on standard error.
 const PULL_NOTE: &str = "sally: this may take minutes. Ctrl-C stops it; the same command then \
-     goes on from there while sallyd runs.";
+     goes on from there while sallyd runs. Refused as busy right after a stop: wait a moment and \
+     send it again.";
 
 /// The reasons with which the Hub hides a repository from a pull without a token.
 const HIDDEN: [&str; 2] = [HfError::Unauthorized.code(), HfError::NotFound.code()];
@@ -102,13 +103,22 @@ fn hidden(e: &Error) -> bool {
     matches!(e, Error::Refused(data) if HIDDEN.contains(&data.reason.as_str()))
 }
 
-/// `sally models list`: one line per model, in digest order.
+/// `sally models list`: one line per model, in digest order. A list the reply cut makes the exit
+/// refused; the error stream says how many are missing, where no model's name can stand.
 pub fn list(c: &mut Client, o: &mut Out<'_>) -> u8 {
     match call::<Models>(c, method::MODELS_LIST, json!({})) {
         Ok(all) => {
             let mut p = Printer::new(o);
             for m in &all.models {
                 model_line(&mut p, m);
+            }
+            if !all.complete {
+                let (total, missing) = (all.total, all.total.saturating_sub(all.models.len()));
+                let _ = writeln!(
+                    o.err,
+                    "sally: {missing} of {total} models not shown: too long for one reply"
+                );
+                return EXIT_REFUSED;
             }
             p.code()
         }

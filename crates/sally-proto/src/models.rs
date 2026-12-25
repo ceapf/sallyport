@@ -56,8 +56,12 @@ pub struct Model {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Models {
-    /// Every model, in digest order.
+    /// The models listed, in digest order.
     pub models: Vec<Model>,
+    /// Whether `models` holds every model; `false` when the reply's byte budget cut it.
+    pub complete: bool,
+    /// How many models the library has, listed or not.
+    pub total: usize,
 }
 
 /// One chat template of a model, as `models.inspect` shows it.

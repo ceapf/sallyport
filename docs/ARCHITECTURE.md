@@ -1020,8 +1020,8 @@ request is `-32000` with `data`
 - `sessions.changes`: needs no manifest, so it serves a live and a stopped session alike, across
   restarts; it trusts only the directory names `sallyd` writes and fails closed on any other
   (`listing-failed`, `session.refuse`). Paths are escaped by `sallyd`.
-- Listings (`sessions.changes`, `approvals.list`, `approvals.watch`) are held to 768 KiB of items
-  (`REPLY_BYTES`); a cut one says `complete: false` and the `total`. Prompts cut from a watch
+- Listings (`sessions.changes`, `approvals.list`, `approvals.watch`, `models.list`) are held to
+  768 KiB of items (`REPLY_BYTES`); a cut one says `complete: false` and the `total`. Prompts cut from a watch
   result are not notified later: the CLI lists again once it has answered the ones it holds
   (TODO(#107): paging).
 - `sessions.list`, `sessions.changes` and `approvals.list`, and a repeated `approvals.watch` on

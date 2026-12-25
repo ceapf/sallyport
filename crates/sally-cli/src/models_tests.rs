@@ -64,7 +64,7 @@ fn import_sends_the_absolute_path_and_prints_the_model() {
 #[test]
 fn pull_says_what_to_expect_then_sends_the_two_names() {
     let note = format!("{PULL_NOTE}\n");
-    for word in ["minutes", "Ctrl-C", "goes on from there"] {
+    for word in ["minutes", "Ctrl-C", "goes on from there", "busy"] {
         assert!(note.contains(word), "{note}");
     }
     let mut fake = daemon("m-pull", vec![Ok(model("m.gguf"))]);
@@ -141,7 +141,8 @@ fn list_prints_each_model_and_a_dirty_name_is_refused() {
     let mut fake = daemon(
         "m-list",
         vec![Ok(
-            json!({"models": [model("a.gguf"), model("b\u{1b}[2J.gguf")]}),
+            json!({"models": [model("a.gguf"), model("b\u{1b}[2J.gguf")],
+                   "complete": true, "total": 2}),
         )],
     );
     let (code, out, _) = run(&fake, list);
@@ -150,6 +151,27 @@ fn list_prints_each_model_and_a_dirty_name_is_refused() {
     assert!(out.starts_with(&digest()), "{out}");
     assert!(!out.contains('\u{1b}'), "{out}");
     assert_eq!(fake.requests()[0]["params"], json!({}));
+}
+
+/// A list that the reply cut says on the error stream how many models are not shown, and exits
+/// refused. Control: a whole one says nothing there and exits well.
+#[test]
+fn a_cut_list_says_how_many_are_missing_and_is_refused() {
+    for (complete, total, want, said) in [
+        (true, 1, EXIT_OK, ""),
+        (
+            false,
+            7,
+            EXIT_REFUSED,
+            "sally: 6 of 7 models not shown: too long for one reply\n",
+        ),
+    ] {
+        let reply = json!({"models": [model("a.gguf")], "complete": complete, "total": total});
+        let fake = daemon("m-cut", vec![Ok(reply)]);
+        let (code, out, err) = run(&fake, list);
+        assert_eq!((code, err.as_str()), (want, said));
+        assert_eq!(out.lines().count(), 1, "{out}");
+    }
 }
 
 /// Inspect prints the model, each template's key and digest then its text, and the digest over
