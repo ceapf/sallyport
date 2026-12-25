@@ -33,6 +33,74 @@ fn scratch(group: &str, name: &str) -> SockDir {
     SockDir(d)
 }
 
+/// What the engine's backend is told of each refusal: which are tried again, and which end it.
+#[test]
+fn a_refusal_is_told_to_the_backend_as_what_it_is() {
+    let peer = ConnectError::Peer { uid: 1, gid: 1 };
+    let owner = ConnectError::Owner {
+        found: 1,
+        expected: 2,
+    };
+    let task = ConnectError::Task("panicked".into());
+    for (e, told) in [
+        (ConnectError::Busy, DialError::NotNow),
+        (ConnectError::Connect(Errno::CONNREFUSED), DialError::NotNow),
+        (ConnectError::Open(Errno::NOENT), DialError::Refused),
+        (ConnectError::Open(Errno::LOOP), DialError::Refused),
+        (ConnectError::NotSocket(FileType::Fifo), DialError::Refused),
+        (owner, DialError::Refused),
+        (peer, DialError::Refused),
+        (ConnectError::Gone, DialError::Gone),
+        (task, DialError::Broker),
+        (ConnectError::Root(Errno::ACCESS), DialError::Broker),
+        (ConnectError::Open(Errno::MFILE), DialError::Broker),
+        (ConnectError::Open(Errno::NFILE), DialError::Broker),
+        (ConnectError::Open(Errno::NOMEM), DialError::Broker),
+        (ConnectError::Connect(Errno::MFILE), DialError::Broker),
+    ] {
+        assert_eq!(DialError::from(&e), told, "{e}");
+    }
+}
+
+/// RT-INF-06, what an entry says of a refusal: the check, by its own name. An absent socket, a
+/// connect the kernel refused and the broker's own fault are no check's refusal, and an engine
+/// that only does not listen or accept yet has no cause at all.
+#[test]
+fn a_refusal_is_named_by_its_check() {
+    let owner = ConnectError::Owner {
+        found: 1,
+        expected: 2,
+    };
+    for (e, check) in [
+        (ConnectError::NotSocket(FileType::Symlink), "link"),
+        (ConnectError::Open(Errno::LOOP), "link"),
+        (ConnectError::Open(Errno::ACCESS), "open"),
+        (ConnectError::NotSocket(FileType::Fifo), "type"),
+        (owner, "owner"),
+        (ConnectError::Peer { uid: 1, gid: 2 }, "peer"),
+    ] {
+        let Some(Cause::Refused(c)) = Cause::of(&e) else {
+            panic!("{e}: not refused");
+        };
+        assert_eq!(c.as_str(), check, "{e}");
+    }
+    for (e, cause) in [
+        (ConnectError::Open(Errno::NOENT), Some(Cause::Absent)),
+        (ConnectError::Connect(Errno::PROTOTYPE), Some(Cause::Kernel)),
+        (ConnectError::Task("panicked".into()), Some(Cause::Broker)),
+        (ConnectError::Root(Errno::ACCESS), Some(Cause::Broker)),
+        (ConnectError::Open(Errno::MFILE), Some(Cause::Broker)),
+        (ConnectError::Open(Errno::NFILE), Some(Cause::Broker)),
+        (ConnectError::Open(Errno::NOMEM), Some(Cause::Broker)),
+        (ConnectError::Connect(Errno::MFILE), Some(Cause::Broker)),
+        (ConnectError::Connect(Errno::CONNREFUSED), None),
+        (ConnectError::Busy, None),
+        (ConnectError::Gone, None),
+    ] {
+        assert_eq!(Cause::of(&e), cause, "{e}");
+    }
+}
+
 #[test]
 fn a_gone_process_has_no_root_to_open() {
     let mut child = std::process::Command::new("true").spawn().unwrap();
@@ -102,7 +170,7 @@ fn a_link_to_a_socket_is_refused_and_nothing_connects() {
     std::os::unix::fs::symlink(&target, d.join("infer.sock")).unwrap();
     // The last component: the link itself is opened, and it is not a socket.
     let e = check(&dir_fd(&d), "infer.sock", me()).unwrap_err();
-    assert_eq!(e, ConnectError::NotSocket("symlink"));
+    assert_eq!(e, ConnectError::NotSocket(FileType::Symlink));
     // A middle component: the open itself refuses to follow it.
     std::os::unix::fs::symlink(&*outside, d.join("run")).unwrap();
     let e = check(&dir_fd(&d), "run/o.sock", me()).unwrap_err();
@@ -124,10 +192,24 @@ fn a_regular_file_and_a_fifo_are_refused() {
     )
     .unwrap();
     let root = dir_fd(&d);
-    for (name, kind) in [("file", "regular file"), ("fifo", "fifo")] {
+    for (name, found, said) in [
+        ("file", FileType::RegularFile, "a regular file, not"),
+        ("fifo", FileType::Fifo, "a fifo, not"),
+    ] {
         let e = check(&root, name, me()).unwrap_err();
-        assert_eq!(e, ConnectError::NotSocket(kind), "{name}");
+        assert_eq!(e, ConnectError::NotSocket(found), "{name}");
+        assert!(e.to_string().contains(said), "{e}");
     }
+}
+
+/// A root that cannot be opened for another reason than the instance's end is the broker's or the
+/// host's fault, not a refusal of what stands beneath it: here `root` is no directory.
+#[test]
+fn a_root_that_does_not_open_is_not_the_instances_end() {
+    let d = scratch("connect", "root");
+    std::fs::write(d.join("root"), b"").unwrap();
+    let e = instance_root(&dir_fd(&d)).unwrap_err();
+    assert_eq!(e, ConnectError::Root(Errno::NOTDIR));
 }
 
 /// RT-INF-06 (c), as a unit test: nothing outside the instance can make a socket in its tmpfs

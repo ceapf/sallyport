@@ -22,6 +22,10 @@ const R: &str = "/run/user/1000/containers";
 const OWN_NOFILE: u64 = 1_048_576;
 const OWN_NPROC: u64 = 224_902;
 const MEM: u64 = 8 * 1024 * 1024 * 1024;
+/// The `PATH` the fixture's image declares, as the `oci_config` fuzz target's does.
+const PATH: &str = "PATH=/usr/bin:/bin";
+/// The one an engine's image declares: the test images' base's.
+const ENGINE_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 fn id() -> String {
     "c".repeat(64)
@@ -42,9 +46,10 @@ fn facts() -> Facts {
             health: json!({"Test": ["NONE"]}),
         },
         image: ImageConfig {
-            env: Some(vec!["PATH=/usr/bin:/bin".into()]),
+            env: Some(vec![PATH.into()]),
             entrypoint: None,
             stop_signal: None,
+            labels: None,
         },
         init: "/usr/bin/catatonit".into(),
         arch: "x86_64",
@@ -257,10 +262,11 @@ fn mounts(i: &Intent, f: &Facts) -> Vec<Value> {
 
 /// What Podman 4.9.3 writes for `i` (the probe's shape).
 fn good(i: &Intent, f: &Facts) -> Value {
-    let mut env = vec![
-        "PATH=/usr/bin:/bin".to_owned(),
-        "container=podman".to_owned(),
-    ];
+    // Of a variable declared twice podman takes the last.
+    let mut declared = f.image.env.iter().flatten();
+    let path = declared.rfind(|x| x.starts_with("PATH="));
+    let path = path.map_or(PATH, String::as_str).to_owned();
+    let mut env = vec![path, "container=podman".to_owned()];
     env.extend(i.env.iter().map(|(n, v)| format!("{n}={v}")));
     let host = i.hostname.clone().unwrap_or_else(|| id()[..12].to_owned());
     env.extend([format!("HOSTNAME={host}"), "HOME=/".to_owned()]);
@@ -355,14 +361,134 @@ fn the_config_podman_writes_for_each_role_passes() {
     let mut h = intent();
     h.role = Role::Harness;
     check(&good(&h, &f), &h, &f).unwrap();
-    let mut inf = intent();
-    inf.role = Role::Inference;
-    inf.hostname = None;
-    inf.memory = None;
-    inf.timeout = None;
-    let mut fi = facts();
-    fi.paths.timeout = 0;
+    let (inf, fi) = inference();
     check(&good(&inf, &fi), &inf, &fi).unwrap();
+}
+
+/// An engine's config holds exactly its launch's memory, CPU and process limits: another value,
+/// and a limit missing. Control: the config podman writes for the intent passes.
+#[test]
+fn an_engines_limits_in_the_config_are_its_launchs() {
+    let (i, f) = inference();
+    check(&good(&i, &f), &i, &f).unwrap();
+    for (limit, key) in [
+        ("memory", "limit"),
+        ("memory", "swap"),
+        ("cpu", "quota"),
+        ("pids", "limit"),
+    ] {
+        for by in [-1, 1] {
+            refused_with("linux.resources", &i, &f, |v| {
+                let at = &mut v["linux"]["resources"][limit][key];
+                *at = json!(at.as_i64().unwrap() + by);
+            });
+        }
+        refused_with("linux.resources", &i, &f, |v| {
+            let r = v["linux"]["resources"].as_object_mut().unwrap();
+            assert!(r.remove(limit).is_some(), "{limit}");
+        });
+    }
+}
+
+/// An engine takes settings from its environment, so its image may declare only the committed
+/// names: any other is refused by its name, though the config holds it as the image does, and
+/// its value is not shown. Controls: the same image without it passes, and a workspace's image
+/// may declare it.
+#[test]
+fn an_engines_image_declares_no_variable_off_the_committed_list() {
+    let (i, clean) = inference();
+    check(&good(&i, &clean), &i, &clean).unwrap();
+    for name in [
+        "LLAMA_ARG_CTX_SIZE",
+        "HF_TOKEN",
+        "LD_PRELOAD",
+        "HOME",
+        "path",
+    ] {
+        let extra = format!("{name}=/evil-value");
+        let mut f = clean.clone();
+        f.image.env.as_mut().unwrap().push(extra.clone());
+        let mut v = good(&i, &f);
+        let env = v["process"]["env"].as_array_mut().unwrap();
+        env.retain(|x| !x.as_str().unwrap().starts_with(&format!("{name}=")));
+        env.push(json!(extra));
+        let e = check(&v, &i, &f).unwrap_err();
+        assert_eq!(
+            (e.field, e.why.as_str()),
+            (
+                format!("process.env.{name}"),
+                "an engine's image may not declare it"
+            )
+        );
+    }
+    let mut f = facts();
+    f.image.env.as_mut().unwrap().push("EXTRA=1".to_owned());
+    let mut v = good(&intent(), &f);
+    v["process"]["env"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("EXTRA=1"));
+    check(&v, &intent(), &f).unwrap();
+}
+
+/// The engine is started by its bare name, so `PATH` picks the file that runs: an engine's image
+/// declares exactly the committed value. Another one is refused by the variable's name, though
+/// the config holds it as the image does, and it is not shown; so is one beside the committed
+/// one, in either order; so is an image without one, whether the config then has none or podman's
+/// default. Controls: the committed value passes, and a workspace's image may declare any, or
+/// none.
+#[test]
+fn an_engines_image_declares_the_committed_path_and_no_other() {
+    let (i, clean) = inference();
+    check(&good(&i, &clean), &i, &clean).unwrap();
+    let longer = format!("{ENGINE_PATH}:/evil-value");
+    let with = |i: &Intent, f: &Facts, declared: &[&str]| {
+        let mut f = f.clone();
+        f.image.env = Some(declared.iter().map(|&s| s.to_owned()).collect());
+        check(&good(i, &f), i, &f)
+    };
+    for env in [None, Some(Vec::new())] {
+        let without = |i: &Intent, f: &Facts, default: bool| {
+            let mut f = f.clone();
+            f.image.env.clone_from(&env);
+            let mut v = good(i, &f);
+            let set = v["process"]["env"].as_array_mut().unwrap();
+            set.retain(|x| !x.as_str().unwrap().starts_with("PATH="));
+            if default {
+                set.push(json!(ENGINE_PATH));
+            }
+            check(&v, i, &f)
+        };
+        for default in [false, true] {
+            let e = without(&i, &clean, default).unwrap_err();
+            assert_eq!(
+                (e.field.as_str(), e.why.as_str()),
+                ("process.env.PATH", "an engine's image must declare it"),
+                "{env:?}, podman's default: {default}"
+            );
+        }
+        without(&intent(), &facts(), false).unwrap();
+    }
+    for declared in [
+        &["PATH=/evil-value"][..],
+        &["PATH="],
+        &[PATH],
+        &[longer.as_str()],
+        &["PATH=/evil-value", ENGINE_PATH],
+        &[ENGINE_PATH, "PATH=/evil-value"],
+    ] {
+        let e = with(&i, &clean, declared).unwrap_err();
+        assert_eq!(
+            (e.field.as_str(), e.why.as_str()),
+            (
+                "process.env.PATH",
+                "not the one value an engine's image may declare"
+            ),
+            "{declared:?}"
+        );
+        assert!(!e.to_string().contains("evil-value"), "{e}");
+    }
+    with(&intent(), &facts(), &["PATH=/evil-value"]).unwrap();
 }
 
 /// RT-AG-16 (#92): podman's `.Config.Timeout` is exactly the argv's
@@ -602,7 +728,7 @@ fn the_environment_is_exactly_image_podman_and_argv_with_values_never_shown() {
     });
     // The image's own HOME and variables are kept; a bad image entry is refused.
     let mut f = facts();
-    f.image.env = Some(vec!["PATH=/usr/bin:/bin".into(), "HOME=/var/x".into()]);
+    f.image.env = Some(vec![PATH.into(), "HOME=/var/x".into()]);
     let mut v = good(&intent(), &f);
     let env = v["process"]["env"].as_array_mut().unwrap();
     env.retain(|x| x != "HOME=/");
@@ -619,10 +745,9 @@ fn the_environment_is_exactly_image_podman_and_argv_with_values_never_shown() {
 fn the_working_directory_is_the_launcher_s() {
     let below = "/workspace/p/made-at-init";
     let mut f = facts();
-    f.image = ImageConfig::parse(
-        format!(r#"{{"Env":["PATH=/usr/bin:/bin"],"WorkingDir":"{below}"}}"#).as_bytes(),
-    )
-    .unwrap();
+    f.image =
+        ImageConfig::parse(format!(r#"{{"Env":["{PATH}"],"WorkingDir":"{below}"}}"#).as_bytes())
+            .unwrap();
     refused_with("process.cwd", &intent(), &f, |v| {
         v["process"]["cwd"] = json!(below);
     });
@@ -882,6 +1007,29 @@ fn an_id_map_longer_than_the_kernel_accepts_is_refused() {
     assert_eq!(e.why, "more mappings than the kernel accepts");
 }
 
+/// An intent that asks for a limit of 0 is not met by a config without that limit. (What podman
+/// writes for a 0 is not measured; `check_argv` refuses one first.) Control: the same config with
+/// its limits passes.
+#[test]
+fn a_limit_of_zero_is_not_met_by_a_config_without_the_limit() {
+    let (i, f) = inference();
+    let own = good(&i, &f);
+    check(&own, &i, &f).unwrap();
+    for limit in ["memory", "cpu", "pids"] {
+        let mut i = i.clone();
+        match limit {
+            "memory" => i.memory = Some(0),
+            "cpu" => i.cpu_millis = Some(0),
+            _ => i.pids = Some(0),
+        }
+        let mut v = own.clone();
+        let resources = v["linux"]["resources"].as_object_mut().unwrap();
+        resources.remove(limit).unwrap();
+        let e = check(&v, &i, &f).unwrap_err();
+        assert_eq!(e.field, "linux.resources", "{limit}");
+    }
+}
+
 #[test]
 fn resources_are_exactly_the_argv_s_with_no_swap() {
     let r = "linux.resources";
@@ -1015,13 +1163,12 @@ fn mounts_are_exactly_the_intended_set() {
 }
 
 /// An inference intent as its builder makes it: the socket tmpfs, the model bound read-only,
-/// no hostname, memory or timeout; with the facts its config is checked against.
+/// no hostname and no variable; with the facts its config is checked against.
 fn inference() -> (Intent, Facts) {
     let mut i = intent();
     i.role = Role::Inference;
     i.hostname = None;
-    i.memory = None;
-    i.timeout = None;
+    i.env = Vec::new();
     i.sockets_tmpfs = true;
     i.mounts = vec![Wanted::Bind {
         host: "/d/library/blobs/sha256/ab".into(),
@@ -1029,7 +1176,7 @@ fn inference() -> (Intent, Facts) {
         rw: false,
     }];
     let mut f = facts();
-    f.paths.timeout = 0;
+    f.image.env = Some(vec![ENGINE_PATH.into()]);
     (i, f)
 }
 

@@ -1,9 +1,10 @@
 //! A session's inference instance: how its supervisor is handed one, and the rounds that stop
 //! it. Where these come in the session's stop is `supervise.rs`'s.
 //!
-//! The supervisor's channel carries two kinds of message, a stop request and an attach. Only the
-//! supervisor's first wait takes an instance; every other place that reads the channel refuses it
-//! ([`Message::request`]), and an attach never counts as a stop request.
+//! The supervisor's channel carries stop requests, attaches and what the start of the session's
+//! model tells it (`model.rs`). Only the supervisor's first wait takes an instance, or the
+//! model's server; every other place that reads the channel refuses them ([`Message::request`]),
+//! and neither counts as a stop request.
 //!
 //! The handle has one owner at every step: the caller, the message in the channel, then the
 //! supervisor. Whoever drops it hands its container to a launcher stop (RT-AG-08b), so a caller
@@ -19,10 +20,12 @@ use std::time::Duration;
 use sally_core::manifest::AuditLevel;
 use tokio::sync::oneshot;
 
+use super::model::Serve;
 use super::registry::{LOG, Registry, Reply};
 use super::rounds::Round;
 use super::supervise::{STOP_ATTEMPTS, STOP_RETRY};
 use super::types::StopReason;
+use crate::llm::engine::Loss;
 use crate::sandbox::{
     InstanceState, LaunchError, Role, RoleRunning, RoleStopError, Running, SessionId,
     instance_containers, logs_a_failed_round, logs_failed_stop_attempt,
@@ -98,11 +101,15 @@ pub(super) enum Message {
     Stop(Request),
     /// Own this instance.
     Attach(Attach),
+    /// Its engine is ready: serve the session's model (`model.rs`).
+    Serve(Box<Serve>),
+    /// Its engine never got ready: end the session `start-failed`.
+    Unready(Loss, Reply),
 }
 
 impl Message {
-    /// The stop request of a message read once the session is ending; an attach is refused and
-    /// is none.
+    /// The stop request of a message read once the session is ending. An attach is refused and
+    /// is none; so is a model's server, whose drop closes its socket and tells its start.
     pub(super) fn request(self) -> Option<Request> {
         match self {
             Self::Stop(r) => Some(r),
@@ -110,12 +117,16 @@ impl Message {
                 a.refuse(AttachRefusal::Closing);
                 None
             }
+            Self::Serve(_) => None,
+            // The engine's end is written by now, or by the instance's stop.
+            Self::Unready(_, reply) => Some((StopReason::StartFailed, Some(reply))),
         }
     }
 }
 
 /// The longest one round of a session's stop waits for work on its instance that is not the
-/// stop's own: a launch, a failed launch's cleanup, a handle someone else holds.
+/// stop's own: a launch, a failed launch's cleanup, a handle someone else holds, the entry of a
+/// refused connect.
 pub(super) const INSTANCE_WAIT: Duration = Duration::from_secs(30);
 
 /// What a session's stop has not confirmed gone yet of its inference instance.
@@ -211,7 +222,7 @@ impl Registry {
                 if logs_failed_stop_attempt(left.waits) {
                     self.p.oplog.warn(
                         LOG,
-                        "session instance still launching, cleaned up or held",
+                        "session instance still launching, cleaned up, held or being audited",
                         &[("session", sid), ("waits", &left.waits.to_string())],
                     );
                 }

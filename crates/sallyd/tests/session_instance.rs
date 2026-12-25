@@ -143,7 +143,7 @@ fn asking(reg: &Arc<Registry>, s: &SessionInfo) -> tokio::task::JoinHandle<Optio
 async fn launch_on(x: &Lx, s: &SessionInfo, image: ImageRef) -> Result<RoleRunning, LaunchError> {
     let mut req = x.inference(x.model(), "unused");
     req.paths = x.session_paths(&s.id);
-    req.image = image;
+    req.image = as_engine(image);
     x.launcher.launch_inference(req).await
 }
 
@@ -723,7 +723,14 @@ fn rt_ag_08b_a_refused_attach_gives_back_a_handle_whose_drop_stops_the_container
         let ws = x.launch(&x.f.load(""), "gone").await.unwrap();
         let i = x.launcher.launch_inference(x.inference(x.model(), "gone"));
         refused(i.await.unwrap(), AttachRefusal::NoSession).await;
-        x.stop(ws).await;
+        // The drop's stop still writes its entry and gives its claim back once the container is
+        // gone; until then the session's end is refused, and its token stays good.
+        let gone = x.launcher.stop(ws).await.unwrap();
+        let end = Instant::now() + BOUND;
+        while let Err(e) = x.launcher.confirm(&gone).await {
+            assert!(Instant::now() < end, "{e}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         // Closing: its workspace cannot be removed, and only a request starts the next round.
         let closing = reg.start(Arc::new(x.f.validated(""))).await.unwrap();

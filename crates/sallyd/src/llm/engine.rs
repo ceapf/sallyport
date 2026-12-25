@@ -8,7 +8,8 @@
 //! whose stream nobody reads any more, closes its connection at once.
 //!
 //! A chat can fail alone: the engine answered another status, gave up in the middle of a stream,
-//! or made a tool call no client could send back. Anything else that goes wrong loses the engine
+//! or made a tool call no client could send back; its reply is too long as the broker writes it;
+//! or the broker itself could not connect. Anything else that goes wrong loses the engine
 //! ([`Loss`]): it is told once, the chats that wait fail at once, and nothing connects again.
 //! What a loss means for the instance is not decided here.
 
@@ -55,6 +56,9 @@ pub trait Dial: Send + Sync + 'static {
 
     /// One attempt.
     fn dial(&self) -> impl Future<Output = Result<Self::Stream, DialError>> + Send;
+
+    /// Told once the engine has answered that it is ready, before anyone is served by it.
+    fn ready(&self) {}
 }
 
 /// Why there is no connection.
@@ -75,17 +79,22 @@ pub enum DialError {
 }
 
 /// How the engine was lost, as the backend saw it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Loss {
     /// The instance has ended.
+    #[error("the engine has ended")]
     Gone,
     /// No connection within the limit, or a refused socket.
+    #[error("the engine could not be reached")]
     Connect,
     /// A connection ended before its reply did.
+    #[error("the engine ended a reply in the middle")]
     EarlyEnd,
     /// Bytes no engine of ours sends, or past a bound.
+    #[error("the engine sent a malformed reply")]
     Malformed,
     /// A time limit passed.
+    #[error("the engine did not answer in time")]
     Deadline,
 }
 
@@ -194,7 +203,10 @@ impl<D: Dial> Engine<D> {
         loop {
             let attempt = end.min(Instant::now() + limits.attempt);
             match timeout_at(attempt, self.0.probe()).await {
-                Ok(Ok(true)) => return Ok(()),
+                Ok(Ok(true)) => {
+                    self.0.dial.ready();
+                    return Ok(());
+                }
                 Ok(Err(loss)) => return Err(loss),
                 Ok(Ok(false)) | Err(_) => {}
             }

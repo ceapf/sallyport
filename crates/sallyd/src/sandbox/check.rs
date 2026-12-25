@@ -6,9 +6,10 @@
 //! (RT-AG-09); every `-v` source must be a declared [`Source`] with a grant that covers the
 //! requested access; overlay scratch must lie
 //! in the session's scratch directory; the image must be digest-pinned; the command after the
-//! image must be the role's fixed command; and
-//! a session's container (workspace, harness) carries exactly the conmon backstop `--timeout` its
-//! policy names, an inference container none (#92, RT-AG-16). An unforeseen flag fails closed
+//! image must be the role's fixed command, the engine's included; every container carries exactly
+//! the conmon backstop `--timeout` its policy names (#92, RT-AG-16); an inference container
+//! carries exactly the memory, CPU and process limits its policy names, the memory at most three
+//! quarters of the host's; and no role gets a device. An unforeseen flag fails closed
 //! instead of slipping past a denylist. The red-team harness also
 //! greps argv for the forbidden flags; this is the same rule enforced in-process before launch
 //! (RT-SUP-01: each forbidden flag spliced into a builder's argv is refused).
@@ -16,12 +17,14 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use sally_core::manifest::NetworkMode;
+use sally_core::manifest::{Cpus, NetworkMode};
 
 use super::argv::{
-    BACKSTOP_GRACE, CA_BUNDLE, CA_BUNDLE_VARS, HARNESS_API_KEY, INFER_SOCKET, MODEL_GUEST,
-    OPENAI_BASE_URL, PLACEHOLDER, PROXY_URL, PROXY_VARS, SESSION_CA, SOCKETS_TMPFS, entry_command,
+    BACKSTOP_GRACE, CA_BUNDLE, CA_BUNDLE_VARS, HARNESS_API_KEY, OPENAI_BASE_URL, PLACEHOLDER,
+    PROXY_URL, PROXY_VARS, SESSION_CA, SOCKETS_TMPFS, entry_command,
 };
+use super::budget::{HOST_SHARE_PERCENT, within_host_share};
+use super::engine::engine_command;
 use super::mount_probe::probe_prefix;
 use super::types::{
     ArgvError, INSTALLATION_LABEL, ImageRef, Installation, Role, UserIds, WORKDIR, msgqueue_ulimit,
@@ -30,7 +33,7 @@ use super::types::{
 
 /// Options written `--flag value`, as two tokens; `--flag=value` is refused, so the argv has one
 /// spelling and does not depend on how podman parses either form.
-const SPACE_FLAGS: [&str; 16] = [
+const SPACE_FLAGS: [&str; 15] = [
     "--timeout",
     "--workdir",
     "--name",
@@ -46,7 +49,6 @@ const SPACE_FLAGS: [&str; 16] = [
     "--hostname",
     "--env",
     "-v",
-    "--device",
 ];
 /// Options written `--flag=value`, as one token; the two-token form is refused.
 const EQ_FLAGS: [&str; 9] = [
@@ -76,7 +78,7 @@ const REPEATABLE: [&str; 3] = ["-v", "--env", "--tmpfs"];
 /// kind in [`require`]). `--image-volume` and `--no-healthcheck` keep image metadata from acting
 /// on the host (RT-SUP-05).
 /// `--tmpfs` is counted per role in [`require`] instead.
-const REQUIRED: [&str; 20] = [
+const REQUIRED: [&str; 22] = [
     "--rm",
     "--workdir",
     "--image-volume",
@@ -97,9 +99,9 @@ const REQUIRED: [&str; 20] = [
     "--env-host",
     "--pids-limit",
     "--cpus",
+    "--memory",
+    "--timeout",
 ];
-/// Inference may only pass the NVIDIA CDI device (CONTRIBUTING.md hard rules).
-const GPU_DEVICE: &str = "nvidia.com/gpu=all";
 
 /// What a host path may be mounted as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,13 +154,30 @@ pub struct Allowed {
     /// The one `--label` allowed: [`INSTALLATION_LABEL`]`=<this id>`.
     pub installation: Installation,
     /// The one `--timeout` allowed, in seconds: the conmon backstop of a session's container
-    /// (#92). `Some` exactly for the workspace and the harness, and then longer
-    /// than [`BACKSTOP_GRACE`] (podman reads 0 as no timeout); `None` for inference, which may
-    /// carry none.
+    /// (#92), longer than [`BACKSTOP_GRACE`] (podman reads 0 as no timeout). A policy without
+    /// one is refused, whatever its role.
     pub timeout: Option<u64>,
+    /// What the engine may use: `Some` exactly for inference.
+    pub engine: Option<EnginePolicy>,
     /// The argv is a mount-link probe's (RT-FS-02): its name has the role's probe prefix,
-    /// and it may carry no `-v` source, no overlay scratch and no GPU device.
+    /// and it may carry no `-v` source and no overlay scratch.
     pub probe: bool,
+}
+
+/// The limits of one inference launch. Its argv carries exactly these values, and its command is
+/// the engine's fixed one for this context and this CPU limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnginePolicy {
+    /// `--memory`, in bytes: at most three quarters of `host_memory`.
+    pub memory: u64,
+    /// The host's total memory, in bytes.
+    pub host_memory: u64,
+    /// `--pids-limit`.
+    pub pids: u32,
+    /// `--cpus`; the engine's threads follow from it.
+    pub cpus: Cpus,
+    /// The context `memory` was computed for, at least 1.
+    pub context: u32,
 }
 
 impl Allowed {
@@ -195,11 +214,7 @@ pub fn check_argv(args: &[String], allowed: &Allowed) -> Result<(), ArgvError> {
         check_option(flag, value.as_deref(), allowed, &mut seen)?;
     }
     require(&seen, allowed.role)?;
-    check_tail(
-        args.get(image_at..).unwrap_or_default(),
-        allowed.role,
-        allowed.network,
-    )
+    check_tail(args.get(image_at..).unwrap_or_default(), allowed)
 }
 
 /// Number of tokens before the first `create` option:
@@ -229,24 +244,53 @@ fn check_globals(args: &[String], a: &Allowed) -> Result<(), ArgvError> {
     }
 }
 
+/// The limits an inference policy may name at all.
+fn check_engine(e: &EnginePolicy) -> Result<(), ArgvError> {
+    for (flag, none) in [
+        ("--memory", e.memory == 0),
+        ("--pids-limit", e.pids == 0),
+        ("--cpus", e.cpus.millis() == 0),
+    ] {
+        if none {
+            return forbid(format!(
+                "an engine's {flag} must be above 0 (podman reads 0 as no limit)"
+            ));
+        }
+    }
+    if !within_host_share(e.memory.into(), e.host_memory) {
+        return forbid(format!(
+            "--memory {}b is more than {HOST_SHARE_PERCENT}% of the host's {} bytes",
+            e.memory, e.host_memory
+        ));
+    }
+    // The engine reads 0 as the model's own context, whatever its size.
+    if e.context == 0 {
+        return forbid("an engine's context must be at least 1");
+    }
+    Ok(())
+}
+
 fn check_allowed(a: &Allowed) -> Result<(), ArgvError> {
-    // RT-AG-16 (#92): a session's container always has a backstop past the
-    // grace; an inference instance never has one.
-    match (a.role, a.timeout) {
-        (Role::Inference, None) => {}
-        (Role::Inference, Some(_)) => {
-            return forbid("an inference policy must not name a --timeout");
-        }
-        (Role::Workspace | Role::Harness, None) => {
-            return forbid("a workspace or harness policy must name its --timeout");
-        }
-        (Role::Workspace | Role::Harness, Some(t)) if t <= BACKSTOP_GRACE.as_secs() => {
+    // RT-AG-16 (#92): a session's container always has a backstop past the grace.
+    match a.timeout {
+        None => return forbid("a policy must name its --timeout"),
+        Some(t) if t <= BACKSTOP_GRACE.as_secs() => {
             return forbid(format!(
                 "--timeout {t} is not longer than the {} s backstop grace",
                 BACKSTOP_GRACE.as_secs()
             ));
         }
-        (Role::Workspace | Role::Harness, Some(_)) => {}
+        Some(_) => {}
+    }
+    match (a.role, &a.engine) {
+        (Role::Inference, None) => {
+            return forbid("an inference policy must name its engine's limits");
+        }
+        (Role::Inference, Some(e)) => check_engine(e)?,
+        (Role::Workspace | Role::Harness, None) => {}
+        (Role::Workspace | Role::Harness, Some(_)) => {
+            return forbid("only an inference policy names an engine's limits");
+        }
     }
     if a.probe && (!a.sources.is_empty() || a.scratch.is_some()) {
         return forbid("a probe policy must name no source and no scratch");
@@ -388,8 +432,6 @@ fn check_option(
         ("--user", _) => fixed(&format!("{}:{}", a.ids.uid, a.ids.gid)),
         ("--workdir", _) => fixed(WORKDIR),
         ("--image-volume", _) => fixed("ignore"),
-        // A mount-link probe carries no GPU device: it is never started.
-        ("--device", _) if a.role == Role::Inference && !a.probe => fixed(GPU_DEVICE),
         ("--security-opt", Some(v)) => security_opt(v, a),
         ("--name", Some(v)) => ok(name_ok(v, a.role, a.probe)),
         ("--label", _) => fixed(&format!("{INSTALLATION_LABEL}={}", a.installation.as_str())),
@@ -398,11 +440,14 @@ fn check_option(
             Some(t) => fixed(&t.to_string()),
             None => forbid("podman option --timeout is not allowed here"),
         },
-        ("--pids-limit", Some(v)) => ok(positive(v)),
-        ("--cpus", Some(v)) => ok(cpus_ok(v)),
-        ("--memory", Some(v)) => {
-            seen.memory = Some(v.to_owned());
-            ok(v.strip_suffix('b').is_some_and(positive))
+        ("--pids-limit" | "--cpus" | "--memory", Some(v)) => {
+            if flag == "--memory" {
+                seen.memory = Some(v.to_owned());
+            }
+            match &a.engine {
+                Some(e) => fixed(&engine_limit(flag, e)),
+                None => ok(limit_ok(flag, v)),
+            }
         }
         ("--memory-swap", Some(v)) => {
             seen.swap = Some(v.to_owned());
@@ -445,6 +490,25 @@ fn name_ok(v: &str, role: Role, probe: bool) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     })
+}
+
+/// The one value of the limit `flag` (`--pids-limit`, `--cpus`, else `--memory`) in the argv of
+/// an engine under `e`: its launch's own.
+fn engine_limit(flag: &str, e: &EnginePolicy) -> String {
+    match flag {
+        "--pids-limit" => e.pids.to_string(),
+        "--cpus" => e.cpus.to_string(),
+        _ => format!("{}b", e.memory),
+    }
+}
+
+/// Whether `v` is a limit at all for `flag`, as for [`engine_limit`]: well-formed and above 0.
+fn limit_ok(flag: &str, v: &str) -> bool {
+    match flag {
+        "--pids-limit" => positive(v),
+        "--cpus" => cpus_ok(v),
+        _ => v.strip_suffix('b').is_some_and(positive),
+    }
 }
 
 fn positive(v: &str) -> bool {
@@ -677,14 +741,10 @@ fn require(seen: &Seen, role: Role) -> Result<(), ArgvError> {
             }
         }
     }
-    if role != Role::Inference {
-        for flag in ["--memory", "--hostname", "--timeout"] {
-            if seen.count(flag) != 1 {
-                return forbid(format!("{flag} must appear exactly once"));
-            }
-        }
+    if role != Role::Inference && seen.count("--hostname") != 1 {
+        return forbid("--hostname must appear exactly once");
     }
-    // No swap: `--memory-swap` equals `--memory`, and appears exactly when it does.
+    // No swap: `--memory-swap` equals `--memory`.
     if seen.swap != seen.memory {
         return forbid("--memory-swap must equal --memory (no swap)");
     }
@@ -693,49 +753,30 @@ fn require(seen: &Seen, role: Role) -> Result<(), ArgvError> {
 
 /// The image (digest-pinned) and the role's fixed command (AMENDMENTS-01 §2, §6.2): for the
 /// workspace and the harness, equal token for token to [`entry_command`] for the role and the
-/// network mode (no prefix, no pattern); for inference, [`llama_ok`].
-fn check_tail(tail: &[String], role: Role, network: NetworkMode) -> Result<(), ArgvError> {
+/// network mode; for inference, to [`engine_command`] for the policy's context and CPU limit. No
+/// prefix, no pattern.
+fn check_tail(tail: &[String], a: &Allowed) -> Result<(), ArgvError> {
     let Some((image, cmd)) = tail.split_first() else {
         return forbid("no image");
     };
     ImageRef::parse(image)
         .map_err(|_| ArgvError::Forbidden("image must be pinned by digest".into()))?;
-    let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
     // By role first: a relay role with no relay command is refused, never checked as inference.
-    let ok = match role {
-        Role::Inference => llama_ok(&cmd),
+    let ok = match a.role {
+        Role::Inference => a
+            .engine
+            .as_ref()
+            .is_some_and(|e| cmd == engine_command(e.context, e.cpus)),
         Role::Workspace | Role::Harness => {
-            entry_command(role, network).is_some_and(|fixed| cmd == fixed)
+            entry_command(a.role, a.network).is_some_and(|fixed| cmd == fixed)
         }
     };
     if ok {
         Ok(())
     } else {
         forbid(format!(
-            "the {role:?} command must be the fixed one, not {cmd:?}"
+            "the {:?} command must be the fixed one, not {cmd:?}",
+            a.role
         ))
-    }
-}
-
-fn llama_ok(cmd: &[&str]) -> bool {
-    let num = |s: &str| !s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit());
-    match cmd {
-        [
-            "llama-server",
-            "--host",
-            host,
-            "-m",
-            model,
-            "-ngl",
-            ngl,
-            "-c",
-            ctx,
-            "--jinja",
-            "--no-webui",
-            "-np",
-            "1",
-            "--log-disable",
-        ] => *host == INFER_SOCKET && *model == MODEL_GUEST && num(ngl) && num(ctx),
-        _ => false,
     }
 }

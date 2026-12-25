@@ -733,8 +733,9 @@ impl Launcher {
         self.sessions.instance_state(id)
     }
 
-    /// Resolves once no launch, cleanup, handle or launcher's stop of session `id`'s instance is
-    /// left, with what is left then: nothing, or containers an abandoned cleanup gave up on.
+    /// Resolves once no launch, cleanup, handle, launcher's stop or entry being written of session
+    /// `id`'s instance is left, with what is left then: nothing, or containers an abandoned
+    /// cleanup gave up on.
     pub(crate) async fn instance_settled(&self, id: &str) -> InstanceState {
         self.sessions.instance_settled(id).await
     }
@@ -761,9 +762,10 @@ impl Launcher {
     /// directory is removed, and the token for [`Launcher::close`] says so.
     ///
     /// A launch asked for the session after this looked is refused, as its door is shut; its
-    /// `sandbox.refuse` can then follow `session.closed` (TODO(#156)). No caller launches for a
-    /// session that is stopping. A harness is not looked at: no session has one yet
-    /// (TODO(#133)).
+    /// `sandbox.refuse` can then follow `session.closed` (TODO(#156)). The one caller, the start
+    /// of a session's model, looks first whether the session is stopping, which leaves the
+    /// moment between that look and its launch. A harness is not looked at: no session has one
+    /// yet (TODO(#133)).
     ///
     /// # Errors
     /// [`LaunchError::Internal`] while an instance is left, or when the directory cannot be

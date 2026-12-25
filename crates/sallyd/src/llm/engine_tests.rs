@@ -23,6 +23,8 @@ struct Door {
     /// Refused every time, once `refusals` is empty.
     always: Option<DialError>,
     dials: Arc<AtomicUsize>,
+    /// How many dials there had been each time it was told that the engine is ready.
+    readied: Mutex<Vec<usize>>,
     conns: mpsc::UnboundedSender<DuplexStream>,
 }
 
@@ -38,6 +40,11 @@ impl Dial for Door {
         let (engine, broker) = duplex(1024 * 1024);
         self.conns.send(engine).unwrap();
         Ok(broker)
+    }
+
+    fn ready(&self) {
+        let dials = self.dials.load(Ordering::SeqCst);
+        self.readied.lock().unwrap().push(dials);
     }
 }
 
@@ -55,6 +62,7 @@ fn rig_with(limits: Limits, refusals: &[DialError], always: Option<DialError>) -
         refusals: Mutex::new(refusals.iter().copied().collect()),
         always,
         dials: Arc::clone(&dials),
+        readied: Mutex::default(),
         conns: tx,
     };
     let (engine, lost) = Engine::begin(door, "m".to_owned(), limits);
@@ -624,6 +632,8 @@ async fn a_loading_engine_is_waited_for() {
     // Three refusals and two answers, a pause after each.
     assert_eq!(took, Duration::from_millis(1250));
     r.serves().await;
+    // Its socket is told once, at the answer that says so, and not while the engine loads.
+    assert_eq!(*r.engine.0.dial.readied.lock().unwrap(), [6]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -647,6 +657,7 @@ async fn an_engine_that_is_never_ready_fails_the_start_at_the_limit() {
     let mut r = rig_with(limits, &[], None);
     let (got, took) = ready(&mut r, &[]).await;
     assert_eq!((got, took.as_secs()), (Err(Loss::Deadline), 3));
+    assert!(r.engine.0.dial.readied.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

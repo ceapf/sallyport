@@ -1,5 +1,6 @@
 //! Pure `podman` argv builders, one per role (AMENDMENTS-01 §2): workspace (mounts, egress
-//! socket, toolchain), harness (model and tool sockets only), inference (GPU, read-only weights).
+//! socket, toolchain), harness (model and tool sockets only), inference (read-only weights, no
+//! GPU yet).
 //!
 //! Every builder returns the arguments that follow the `podman` program name, starting with
 //! `--runtime <checked path> --hooks-dir <empty dir> --default-mounts-file <empty file> create`,
@@ -12,10 +13,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use sally_core::manifest::{
-    ByteSize, Cpus, Duration as ManifestDuration, MountMode, NetworkMode, ValidatedManifest,
+    Cpus, Duration as ManifestDuration, MountMode, NetworkMode, ValidatedManifest,
 };
 
-use super::check::{Allowed, Grant, Source, check_argv};
+use super::check::{Allowed, EnginePolicy, Grant, Source, check_argv};
+use super::engine::{INFERENCE_PIDS, engine_command};
 use super::mount_probe::{probe_argv, probe_name};
 use super::oci::intent::{Built, Intent, Probe, Wanted};
 use super::scan::{GitScan, LaunchScan};
@@ -59,6 +61,12 @@ pub(super) fn entry_command(role: Role, network: NetworkMode) -> Option<Vec<&'st
         (Role::Inference, _) => None,
     }
 }
+
+/// [`entry_command`] of a role that has one. Empty for another, which [`check_argv`] refuses.
+fn relay_command(role: Role, network: NetworkMode) -> Vec<String> {
+    let command = entry_command(role, network).unwrap_or_default();
+    command.into_iter().map(str::to_owned).collect()
+}
 /// Where each role's socket directory appears inside its container.
 pub(super) const SOCKETS_GUEST: &str = "/run/sallyport";
 /// The shim inside the workspace listens here and forwards to `net.sock` (SI-1).
@@ -101,15 +109,15 @@ pub(crate) const SOCKETS_TMPFS_BYTES: u64 = 65_536;
 pub(crate) const SOCKETS_TMPFS: &str = "/run/sallyport:rw,noexec,nosuid,nodev,size=65536";
 /// Harness resources are fixed in v1 (AMENDMENTS-01 §2).
 const HARNESS_CPU_MILLIS: u32 = 1000;
-const HARNESS_MEMORY: u64 = 1024 * 1024 * 1024;
+pub(super) const HARNESS_MEMORY: u64 = 1024 * 1024 * 1024;
 /// The relay's default connection budget (`sally-shim`'s `MAX_CONNECTIONS`) is sized to half of
 /// this: lowering it means checking that budget again.
 const HARNESS_PIDS: u32 = 128;
 /// `/tmp` of the harness and inference containers.
 const SMALL_TMP: u64 = 256 * 1024 * 1024;
-const INFERENCE_PIDS: u32 = 64;
+
 /// How long past `runtime.timeout` conmon kills a session's container by itself (`--timeout`,
-/// #92): the bound on a workspace or harness container whose `sallyd` was
+/// #92): the bound on a container, the instance's included, whose `sallyd` was
 /// killed outright. Longer than the supervisor's whole timeout stop, so `session.timeout` comes
 /// first (the relation test in `session/supervise.rs`). Counted from `podman init`.
 pub(crate) const BACKSTOP_GRACE: Duration = Duration::from_secs(300);
@@ -269,21 +277,22 @@ impl Argv {
         self.push(["--tmpfs", SOCKETS_TMPFS]);
     }
 
-    fn limits(&mut self, pids: u32, cpus: Cpus, memory: Option<u64>) {
+    fn limits(&mut self, pids: u32, cpus: Cpus, memory: u64) {
         self.intent.pids = Some(pids);
         self.intent.cpu_millis = Some(cpus.millis());
-        self.intent.memory = memory;
+        self.intent.memory = Some(memory);
+        // Swap equal to memory: no swap at all, in any role.
+        let memory = format!("{memory}b");
         self.push([
             "--pids-limit",
             &pids.to_string(),
             "--cpus",
             &cpus.to_string(),
+            "--memory",
+            &memory,
+            "--memory-swap",
+            &memory,
         ]);
-        if let Some(m) = memory {
-            // Swap equal to memory: no swap at all, in any role.
-            let m = format!("{m}b");
-            self.push(["--memory", &m, "--memory-swap", &m]);
-        }
     }
 
     /// RT-AG-16: the conmon backstop of a session's container (#92).
@@ -297,15 +306,10 @@ impl Argv {
         self.push(["--hostname", name]);
     }
 
-    fn gpu(&mut self) {
-        self.intent.gpu = true;
-        self.push(["--device", "nvidia.com/gpu=all"]);
-    }
-
     /// The image and the command after it: the last arguments.
-    fn run(&mut self, image: &ImageRef, command: &[&str]) {
+    fn run(&mut self, image: &ImageRef, command: Vec<String>) {
         self.intent.image = image.as_str().to_owned();
-        self.intent.command = command.iter().map(|s| (*s).to_owned()).collect();
+        self.intent.command = command;
         self.args.push(image.as_str().to_owned());
         self.args.extend(self.intent.command.iter().cloned());
     }
@@ -344,7 +348,7 @@ impl Argv {
     }
 
     /// The checked argv, and its mount-link probe's (RT-FS-02): the same argv with no
-    /// bind, overlay or GPU device and the probe's name, checked under [`Allowed::probe`].
+    /// bind or overlay and the probe's name, checked under [`Allowed::probe`].
     fn finish(self, allowed: &Allowed) -> Result<Built, ArgvError> {
         check_argv(&self.args, allowed)?;
         let name = probe_name(&self.name, self.intent.role)
@@ -366,10 +370,11 @@ fn allowed(
     network: NetworkMode,
     sources: Vec<Source>,
     scratch: Option<&Path>,
-    timeout: Option<u64>,
+    timeout: u64,
 ) -> Allowed {
     Allowed {
-        timeout,
+        timeout: Some(timeout),
+        engine: None,
         role,
         network,
         runtime: c.runtime.path().to_owned(),
@@ -435,11 +440,7 @@ pub fn workspace_build(
     let scans = scans_by_mount(v, scan.git())?;
     let mut a = Argv::begin(c, format!("sp-ws-{}", paths.id().as_str()), Role::Workspace)?;
     a.tmpfs(m.runtime.tmp_size.bytes(), m.runtime.tmp_exec);
-    a.limits(
-        m.runtime.pids,
-        m.runtime.cpus,
-        Some(m.runtime.memory.bytes()),
-    );
+    a.limits(m.runtime.pids, m.runtime.cpus, m.runtime.memory.bytes());
     a.push(["--init", "--env-host=false"]);
     let backstop = backstop_secs(m.runtime.timeout)?;
     a.backstop(backstop);
@@ -464,18 +465,14 @@ pub fn workspace_build(
         }
     };
     let network = m.network.mode;
-    // Never empty for the workspace; if it were, `finish`'s check would refuse the argv.
-    a.run(
-        &image,
-        &entry_command(Role::Workspace, network).unwrap_or_default(),
-    );
+    a.run(&image, relay_command(Role::Workspace, network));
     a.finish(&allowed(
         c,
         Role::Workspace,
         network,
         sources,
         Some(paths.data_root()),
-        Some(backstop),
+        backstop,
     ))
 }
 
@@ -663,7 +660,7 @@ pub fn harness_build(
     a.limits(
         HARNESS_PIDS,
         Cpus::from_millis(HARNESS_CPU_MILLIS),
-        Some(HARNESS_MEMORY),
+        HARNESS_MEMORY,
     );
     a.push(["--init", "--env-host=false"]);
     let backstop = backstop_secs(v.manifest().runtime.timeout)?;
@@ -682,28 +679,24 @@ pub fn harness_build(
         None => default_image.clone(),
     };
     let network = v.manifest().network.mode;
-    // Never empty for the harness; if it were, `finish`'s check would refuse the argv.
-    a.run(
-        &image,
-        &entry_command(Role::Harness, network).unwrap_or_default(),
-    );
+    a.run(&image, relay_command(Role::Harness, network));
     a.finish(&allowed(
         c,
         Role::Harness,
         network,
         vec![source(&sockets, SOCKETS_GUEST, Grant::Ro)],
         None,
-        Some(backstop),
+        backstop,
     ))
 }
 
-/// The inference container (ARCHITECTURE §3.2, AMENDMENTS-01 §6.2): the GPU, one read-only
-/// model file, its socket directory (read-write: `llama-server` creates the socket), and a fixed
-/// `llama-server` command that always passes `-m` and never a flag granting file or network
-/// reach.
+/// The inference container (ARCHITECTURE §3.2, AMENDMENTS-01 §6.2): one read-only model file,
+/// its socket directory (a tmpfs of its own, where `llama-server` creates the socket), this
+/// launch's limits, and the engine's fixed command ([`engine_command`]).
 ///
 /// # Errors
-/// As [`workspace_argv`].
+/// As [`workspace_argv`]; [`ArgvError::Forbidden`] for a GPU or a layer on one, for memory
+/// above three quarters of the host's, and for an empty context.
 pub fn inference_argv(c: &CommonArgs, s: &InferenceSpec) -> Result<Vec<String>, ArgvError> {
     inference_build(c, s).map(|b| b.argv)
 }
@@ -711,8 +704,13 @@ pub fn inference_argv(c: &CommonArgs, s: &InferenceSpec) -> Result<Vec<String>, 
 /// [`inference_argv`] and its [`Intent`], for the OCI config verifier (Task 14).
 ///
 /// # Errors
-/// As [`workspace_argv`].
+/// As [`inference_argv`].
 pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvError> {
+    if s.gpu || s.gpu_layers != 0 {
+        return Err(ArgvError::Forbidden(
+            "an inference container gets no GPU, and no model layer on one".into(),
+        ));
+    }
     let mut a = Argv::begin(
         c,
         format!("sp-infer-{}", s.session.as_str()),
@@ -720,40 +718,29 @@ pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvE
     )?;
     a.tmpfs(SMALL_TMP, false);
     a.sockets_tmpfs();
-    a.limits(INFERENCE_PIDS, s.cpus, s.memory.map(ByteSize::bytes));
+    a.limits(INFERENCE_PIDS, s.cpus, s.memory.bytes());
     a.push(["--init", "--env-host=false"]);
-    if s.gpu {
-        a.gpu();
-    }
+    let backstop = backstop_secs(s.timeout)?;
+    a.backstop(backstop);
     a.bind(&path_arg(s.model.path(), "model file")?, MODEL_GUEST, "ro");
-    let (layers, context) = (s.gpu_layers.to_string(), s.context.to_string());
-    a.run(
-        &s.image,
-        &[
-            "llama-server",
-            "--host",
-            INFER_SOCKET,
-            "-m",
-            MODEL_GUEST,
-            "-ngl",
-            &layers,
-            "-c",
-            &context,
-            "--jinja",
-            "--no-webui",
-            "-np",
-            "1",
-            "--log-disable",
-        ],
-    );
-    a.finish(&allowed(
-        c,
-        Role::Inference,
-        NetworkMode::None,
-        vec![source(s.model.path(), MODEL_GUEST, Grant::Ro)],
-        None,
-        None,
-    ))
+    a.run(&s.image, engine_command(s.context, s.cpus));
+    a.finish(&Allowed {
+        engine: Some(EnginePolicy {
+            memory: s.memory.bytes(),
+            host_memory: s.host_memory.bytes(),
+            pids: INFERENCE_PIDS,
+            cpus: s.cpus,
+            context: s.context,
+        }),
+        ..allowed(
+            c,
+            Role::Inference,
+            NetworkMode::None,
+            vec![source(s.model.path(), MODEL_GUEST, Grant::Ro)],
+            None,
+            backstop,
+        )
+    })
 }
 
 #[cfg(test)]

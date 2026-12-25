@@ -268,6 +268,48 @@ fn rt_ag_16_conmon_ends_a_session_container_with_no_sallyd() {
     });
 }
 
+/// RT-AG-16, the inference leg: with no `sallyd` at all, conmon ends a session's instance at its
+/// own `--timeout` too, and the `--rm` cleanup removes it. The helper asserts the product argv
+/// carries exactly its session's `runtime.timeout` + 300 s before a short stand-in replaces the
+/// value. Control: the same product argv with `--timeout` left out, started first, is still
+/// listed once older than the stand-in.
+#[test]
+fn rt_ag_16_conmon_ends_an_instance_with_no_sallyd() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let name = |tag: &str| format!("sp-infer-{}-{tag}", x.scope);
+        let stand_in = Duration::from_secs(BACKSTOP_STAND_IN);
+        let control_from = std::time::Instant::now();
+        let argv = x.product_instance_argv("ctl");
+        let control = x.control(argv, LeaveOut::Timeout).await;
+        let from = std::time::Instant::now();
+        x.backstop_instance("run", BACKSTOP_STAND_IN).await;
+        for tag in ["ctl", "run"] {
+            assert!(listed_name(&name(tag)), "{tag}: listed after its start");
+        }
+        let took = from.elapsed();
+        assert!(took < stand_in / 2, "the subject took {took:?} to start");
+
+        let cap = std::time::Instant::now() + stand_in + Duration::from_secs(60);
+        while listed_name(&name("run")) {
+            assert!(
+                std::time::Instant::now() < cap,
+                "the instance outlived its --timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        while control_from.elapsed() < stand_in + Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(
+            listed_name(&name("ctl")),
+            "control: without --timeout it is still listed past the stand-in"
+        );
+        x.hermetic(&["rm".into(), "--force".into(), control]).await;
+        assert!(!listed_name(&name("ctl")), "the control is removed");
+    });
+}
+
 /// `podman pause`, as the disk watchdog freezes a container, then checks it is paused.
 async fn freeze(x: &Lx, id: &str) {
     x.hermetic(&["pause".into(), id.into()]).await;

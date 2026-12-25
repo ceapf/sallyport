@@ -575,16 +575,27 @@ impl Backend for Waits {
     }
 }
 
-/// How a client leaves.
+/// How a chat is ended from outside.
 #[derive(Debug, Clone, Copy)]
 enum Leaves {
-    /// It shuts its write side: all that the shim can pass on of a close.
+    /// Its client shuts its write side: all that the shim can pass on of a close.
     HalfClosed,
+    /// Its client closes.
     Closed,
+    /// The server is stopped; the client stays.
+    Stopped,
+    /// The same, since the engine is lost.
+    Lost,
 }
 
-/// A client that leaves in the middle of a chat: the connection's `llm.response`.
+/// A chat ended in its middle: the connection's `llm.response`, which is written once the
+/// connection's task has ended.
 async fn left(stream: bool, how: Leaves) -> Value {
+    left_reading(stream, how).await.0
+}
+
+/// [`left`], and what a client that stayed read from then on.
+async fn left_reading(stream: bool, how: Leaves) -> (Value, String) {
     let (sink, rec) = recorder("sess-a");
     let settings = Settings {
         model: "local-model".into(),
@@ -608,26 +619,197 @@ async fn left(stream: bool, how: Leaves) -> Value {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!task.is_finished());
     assert_eq!(sink.events(), ["llm.request"]);
-    match how {
-        Leaves::HalfClosed => client.shutdown().await.unwrap(),
-        Leaves::Closed => drop(client),
-    }
+    let stays = match how {
+        Leaves::HalfClosed => {
+            client.shutdown().await.unwrap();
+            Some(client)
+        }
+        Leaves::Closed => {
+            drop(client);
+            None
+        }
+        Leaves::Stopped => {
+            Server::stop(&*llm);
+            Some(client)
+        }
+        Leaves::Lost => {
+            llm.engine_lost();
+            Server::stop(&*llm);
+            Some(client)
+        }
+    };
     let limit = Duration::from_secs(1);
     let ended = tokio::time::timeout(limit, task).await;
-    ended.expect("the connection outlived its peer").unwrap();
+    ended.expect("the connection outlived its chat").unwrap();
+    // The session's stop waits for the connections: no entry of theirs comes later.
+    assert_eq!(sink.events(), ["llm.request", "llm.response"]);
     // The server's own sender goes too, so that only the backend's work holds one.
     drop(llm);
     let dropped = tokio::time::timeout(limit, working.recv()).await;
     assert_eq!(dropped.expect("the backend works on for nobody"), None);
-    tokio::time::timeout(limit, async {
-        while sink.events().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("no entry for a chat whose peer has gone");
     assert_eq!(sink.events(), ["llm.request", "llm.response"]);
-    sink.last("llm.response")
+    let mut got = String::new();
+    if let Some(mut client) = stays {
+        client.read_to_string(&mut got).await.unwrap();
+    }
+    (sink.last("llm.response"), got)
+}
+
+#[track_caller]
+fn assert_cut(stream: &Value, reason: &str) {
+    assert_eq!(stream["reason"], json!(reason));
+    assert_eq!(stream["cut"], json!(true));
+    assert_eq!(stream["peer_gone"], json!(false));
+    assert_eq!(stream["status"], json!(200));
+}
+
+/// A server that stops in the middle of a chat drops the backend's work and says in the chat's
+/// one entry that this was why, before the connection's task ends. Nothing was decided, so
+/// nothing is answered, and a stream has no `[DONE]`.
+#[tokio::test(start_paused = true)]
+async fn a_chat_under_way_at_the_servers_stop_is_recorded() {
+    let (whole, got) = left_reading(false, Leaves::Stopped).await;
+    assert_eq!(whole, json!({"reason": "session-stop", "status": null}));
+    assert_eq!(got, "");
+    let (stream, got) = left_reading(true, Leaves::Stopped).await;
+    assert_cut(&stream, "session-stop");
+    assert_eq!(stream["events"], json!(1));
+    assert!(!got.contains("[DONE]"), "{got}");
+}
+
+/// A server that stops since its engine is lost, a loss the chat's backend had not seen yet: the
+/// chat ends for that loss, and a whole one is told.
+#[tokio::test(start_paused = true)]
+async fn a_chat_under_way_at_a_loss_seen_elsewhere_ends_for_it() {
+    let (whole, got) = left_reading(false, Leaves::Lost).await;
+    assert_eq!(whole, json!({"reason": "model-lost", "status": 502}));
+    assert_eq!(status(&got), 502);
+    let (stream, got) = left_reading(true, Leaves::Lost).await;
+    assert_cut(&stream, "model-lost");
+    assert!(!got.contains("[DONE]"), "{got}");
+}
+
+/// The stop cuts a stream whose peer reads nothing, whether its next event or its `[DONE]` waits
+/// for room. Control: until the stop, it waits.
+#[tokio::test(start_paused = true)]
+async fn a_stream_its_peer_does_not_read_is_cut_by_the_stop() {
+    let event = || StreamItem::Event(json!({"n": 1}));
+    for items in [vec![event(), event()], vec![event(), StreamItem::End]] {
+        let (sink, rec) = recorder("sess-a");
+        let (events_tx, events_rx) = mpsc::channel(items.len());
+        for i in items {
+            events_tx.send(i).await.unwrap();
+        }
+        // Room for the first event only.
+        let (tx, mut out) = mpsc::channel(1);
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(pump(events_rx, tx, rec, async { stopped.await.unwrap() }));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!task.is_finished());
+        stop.send("session-stop").unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(1), task).await;
+        ended.expect("the stream outlived the stop").unwrap();
+        let entry = sink.last("llm.response");
+        assert_cut(&entry, "session-stop");
+        // What was passed on, and no more.
+        let first = reply::event(&json!({"n": 1}));
+        assert_eq!(entry["events"], json!(1));
+        assert_eq!(entry["bytes"], json!(first.len()));
+        assert_eq!(entry["sha256"], json!(sha256_hex(&first)));
+        assert_eq!(out.recv().await.unwrap(), first);
+        assert_eq!(out.recv().await, None);
+    }
+}
+
+/// A backend that always has a next event, and a peer that reads each at once, do not hold the
+/// stop up.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_never_waits_is_cut_by_the_stop() {
+    let (sink, rec) = recorder("sess-a");
+    let (events_tx, events_rx) = mpsc::channel(8);
+    for _ in 0..8 {
+        let e = StreamItem::Event(json!({"n": 1}));
+        events_tx.send(e).await.unwrap();
+    }
+    let (tx, mut out) = mpsc::channel(8);
+    pump(events_rx, tx, rec, std::future::ready("model-lost")).await;
+    let entry = sink.last("llm.response");
+    assert_cut(&entry, "model-lost");
+    assert_eq!((&entry["events"], &entry["bytes"]), (&json!(0), &json!(0)));
+    assert_eq!(out.recv().await, None);
+}
+
+/// A backend that has decided its answer, whose entry then takes as long as the guard it hands
+/// out is held.
+struct Decided {
+    sink: Arc<Sink>,
+    held: mpsc::UnboundedSender<crate::rpc::testkit::Held>,
+    lost: bool,
+}
+
+impl Backend for Decided {
+    async fn complete(&self, _: Chat) -> Result<Reply, BackendError> {
+        self.held.send(self.sink.held()).unwrap();
+        if self.lost {
+            return Err(BackendError::Lost);
+        }
+        Ok(Reply::Whole(json!({"n": 1})))
+    }
+}
+
+/// An answer that was decided before the server's stop reaches the client, as its entry says,
+/// also when the stop comes while that entry is written: a loss tells the session, which stops
+/// the server, before the chat that met it is answered.
+#[tokio::test]
+async fn a_decided_answer_is_sent_although_the_server_stops() {
+    for (lost, want) in [(true, 502), (false, 200)] {
+        let (sink, rec) = recorder("sess-a");
+        let settings = Settings {
+            model: "local-model".into(),
+            context: CONTEXT,
+            schemas: SchemaLimits::default(),
+        };
+        let (held, mut asked) = mpsc::unbounded_channel();
+        let backend = Decided {
+            sink: Arc::clone(&sink),
+            held,
+            lost,
+        };
+        let llm = Arc::new(Llm::new(backend, rec, settings));
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let task = tokio::spawn(Arc::clone(&llm).serve_stream(server));
+        client.write_all(&post(&chat(json!({})))).await.unwrap();
+        let entry = asked.recv().await.unwrap();
+        Server::stop(&*llm);
+        // The stop is seen, and the entry is not written yet.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sink.events(), ["llm.request"]);
+        drop(entry);
+        let mut got = String::new();
+        client.read_to_string(&mut got).await.unwrap();
+        assert!(!got.is_empty(), "no answer, and its entry says {want}");
+        assert_eq!(status(&got), want);
+        task.await.unwrap();
+        assert_eq!(sink.last("llm.response")["status"], json!(want));
+    }
+}
+
+/// A request the server's stop cuts before it was recorded is not the client's error: it leaves
+/// no entry, as a connection without one leaves none.
+#[tokio::test(start_paused = true)]
+async fn a_body_cut_by_the_servers_stop_leaves_no_entry() {
+    let (llm, fake, sink) = setup();
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    let task = tokio::spawn(Arc::clone(&llm).serve_stream(server));
+    let raw = post(&chat(json!({})));
+    client.write_all(&raw[..raw.len() - 1]).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!task.is_finished());
+    Server::stop(&*llm);
+    let ended = tokio::time::timeout(Duration::from_secs(1), task).await;
+    ended.expect("the connection outlived the stop").unwrap();
+    assert!(sink.rows().is_empty());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
 }
 
 /// The end of a client's stream after its request ends a chat: its backend's work is dropped at
@@ -1067,7 +1249,7 @@ async fn pumped_items(items: Vec<StreamItem>) -> (Value, Vec<Bytes>) {
     }
     drop(events_tx);
     let (tx, mut rx) = mpsc::channel(4);
-    let task = tokio::spawn(pump(events_rx, tx, rec));
+    let task = tokio::spawn(pump(events_rx, tx, rec, std::future::pending()));
     let mut out = Vec::new();
     while let Some(b) = rx.recv().await {
         out.push(b);
@@ -1161,7 +1343,7 @@ async fn a_stream_ends_when_its_peer_is_gone() {
     let (sink, rec) = recorder("sess-a");
     let (events_tx, events_rx) = mpsc::channel(1);
     let (tx, rx) = mpsc::channel(4);
-    let task = tokio::spawn(pump(events_rx, tx, rec));
+    let task = tokio::spawn(pump(events_rx, tx, rec, std::future::pending()));
     drop(rx);
     tokio::time::timeout(Duration::from_secs(5), task)
         .await

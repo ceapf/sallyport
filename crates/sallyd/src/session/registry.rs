@@ -5,16 +5,17 @@
 //! ([`super::accepted`]: one `manifest.acknowledged_risk` per acknowledgement in effect, then
 //! `manifest.warn`) → `launch_workspace` (overlap and fd budget reserved, `sandbox.launch`
 //! audited) → the init's exit watch → approvals, tools and the agent server built in memory → audit
-//! `session.start {model:{kind:"none"}}` → bind `agent.sock` (0600) in the session's harness
-//! socket directory → listen. A failed append of what the validation accepted, or one whose task
-//! failed, launches nothing: the session's log keeps the entries written before it, with no
-//! `sandbox.launch` or `sandbox.refuse` after them, and the caller's error names the session and
-//! the entry (the control log's `session.refuse`, `start-failed`). A failed launch is the
+//! `session.start`, which names the model (`{kind: "none"}` without one) → bind `agent.sock`
+//! (0600) in the session's harness socket directory → listen. A failed append of what the
+//! validation accepted, or one whose task failed, launches nothing: the session's log keeps the
+//! entries written before it, with no `sandbox.launch` or `sandbox.refuse` after them, and the
+//! caller's error names the session and the entry (the control log's `session.refuse`,
+//! `start-failed`). A failed launch is the
 //! launcher's `sandbox.refuse` only; a failed `session.start` append binds nothing, writes a
 //! best-effort `session.stop` (`start-failed`: the entry may have reached the log) and stops the
-//! workspace; any failure after it ends the session with `start-failed`. Every `session.start`
-//! gets exactly one `session.stop`. A start runs in its own task: a caller that goes away
-//! mid-start leaves nothing half-made.
+//! workspace; any failure after it ends the session with `start-failed`, and a start with a model
+//! (`model.rs`) goes on from here. Every `session.start` gets exactly one `session.stop`. A start
+//! runs in its own task: a caller that goes away mid-start leaves nothing half-made.
 //!
 //! A session is listed closing from its stop's first step until its end, with the containers the
 //! stop waits for. A workspace that cannot be confirmed gone, whether its session started or not,
@@ -29,7 +30,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sally_core::audit::{Actor, AuditError, NewEntry};
-use sally_core::manifest::{AuditLevel, Validated, ValidatedManifest};
+use sally_core::manifest::{AuditLevel, ByteSize, Validated, ValidatedManifest};
 use sally_proto::{ModelKind, SessionModel};
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -38,6 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::accepted;
 use super::exit::Exit;
 use super::instance::{InstanceLeft, Message};
+use super::model::{LLM_SOCK, ModelSession, ModelStart};
 use super::supervise::{EndLeft, StopLeft, Stopping, Supervised, WorkspaceLeft};
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
@@ -46,12 +48,14 @@ use crate::approvals::queue::{self, Approver, Desk, Limits};
 use crate::daemon::bundled::Bundled;
 use crate::daemon::crash::CrashReporter;
 use crate::egress::net::bind;
+use crate::llm::engine::Loss;
 use crate::llm::scripted::Script;
 use crate::oplog::Oplog;
 use crate::rpc::agent::Agent;
 use crate::rpc::drive::{CallFn, Driver};
 use crate::rpc::line::{Line, LineParts};
 use crate::rpc::record::Recorder;
+use crate::sandbox::budget::{HostMemory, admit_memory};
 use crate::sandbox::{
     ArgvError, AuditSink, LaunchError, Launcher, Podman, Running, SessionPaths, UserIds,
     WorkspaceRequest,
@@ -62,7 +66,7 @@ use crate::tools::{self, FetchParts, Parts, Tools};
 
 /// The session's tool socket in its harness socket directory.
 pub const AGENT_SOCK: &str = "agent.sock";
-/// Messages (stop requests, an instance's attach) queued per session.
+/// Messages (stop requests, an instance's attach, its model's server) queued per session.
 const REQUESTS: usize = 16;
 /// The oplog component.
 pub(super) const LOG: &str = "session";
@@ -84,6 +88,9 @@ pub struct RegistryParts {
     /// The bundled images `images.lock` names. A manifest without `runtime.image` gets the
     /// workspace image; with none the launcher refuses it `no-default-image`.
     pub images: Bundled,
+    /// The host's total memory: the containers of one session with a model are limited to at
+    /// most three quarters of it together, whatever other sessions are live.
+    pub host_memory: ByteSize,
     /// The operational log.
     pub oplog: Oplog,
     /// Where every session's prompts go: the daemon's one [`Hub`](crate::approvals::hub::Hub).
@@ -132,6 +139,10 @@ pub enum StartError {
     /// `sallyd` is shutting down.
     #[error("sallyd is shutting down")]
     ShuttingDown,
+    /// The memory limits of the session's containers together are more than the host's share;
+    /// nothing of it was made.
+    #[error(transparent)]
+    HostMemory(#[from] HostMemory),
     /// No session id could be drawn.
     #[error("session id: {0}")]
     Id(#[source] io::Error),
@@ -160,6 +171,16 @@ pub enum StartError {
     /// `agent.sock` could not be bound; the session ended `start-failed`.
     #[error("{AGENT_SOCK}: {0}")]
     Socket(#[source] io::Error),
+    /// The engine of the session's model never got ready; the session ended `start-failed`, and
+    /// its `infer.unload` says why.
+    #[error("the model's engine did not get ready: {0}")]
+    Engine(#[source] Loss),
+    /// `llm.sock` could not be bound; the session ended `start-failed`.
+    #[error("{LLM_SOCK}: {0}")]
+    ModelSocket(#[source] io::Error),
+    /// The session was stopped, for a reason of its own, while its model started.
+    #[error("the session was stopped before its model was served")]
+    Stopped,
     /// An audit append's task failed: a daemon-chosen text, never tokio's, which quotes the
     /// panic message escaped before any mask.
     #[error("audit task: {event}: {text}")]
@@ -258,8 +279,8 @@ impl Registry {
         self.live().get(id).and_then(|l| l.driver.clone())
     }
 
-    /// The crash reporter of session `id`, for a session task started after the session (the
-    /// `llm.sock` listener): a panic it reports ends the session `crash`.
+    /// The crash reporter of session `id`, for a session task started after the session: a panic
+    /// it reports ends the session `crash`.
     #[must_use]
     pub fn reporter(&self, id: &str) -> Option<CrashReporter> {
         self.live().get(id).and_then(|l| l.crash.clone())
@@ -303,6 +324,21 @@ impl Registry {
         self.start_with(validated, None).await
     }
 
+    /// [`start`](Self::start) of a session whose harness is served `model`: answered once its
+    /// engine is ready and `llm.sock` is served too (`model.rs`). No control method passes a
+    /// model.
+    ///
+    /// # Errors
+    /// [`StartError`], as for [`start`](Self::start); a failure of the model's start is answered
+    /// once the session has ended, or its stop has failed.
+    pub async fn start_with_model(
+        self: &Arc<Self>,
+        validated: Arc<Validated>,
+        model: ModelStart,
+    ) -> Result<SessionInfo, StartError> {
+        self.start_task(validated, Source::Model(model)).await
+    }
+
     /// [`start`](Self::start), declared driven when there is a `script`.
     ///
     /// # Errors
@@ -312,25 +348,48 @@ impl Registry {
         validated: Arc<Validated>,
         script: Option<Script>,
     ) -> Result<SessionInfo, StartError> {
+        let source = script.map_or(Source::None, Source::Script);
+        self.start_task(validated, source).await
+    }
+
+    async fn start_task(
+        self: &Arc<Self>,
+        validated: Arc<Validated>,
+        source: Source,
+    ) -> Result<SessionInfo, StartError> {
         let this = Arc::clone(self);
         let (tx, rx) = oneshot::channel();
         self.p.crash.spawn("session", async move {
-            let _ = tx.send(this.start_owned(validated, script).await);
+            let _ = tx.send(this.start_owned(validated, source).await);
         });
         rx.await.map_err(StartError::Task)?
     }
 
-    /// `script`: the session is declared driven: it serves no socket of the
-    /// harness's, its recorder writes the harness's entries as the driver's, and a
-    /// [`Driver`] answers `sessions.drive`.
+    /// With a script the session is declared driven: it serves no socket of the harness's, its
+    /// recorder writes the harness's entries as the driver's, and a [`Driver`] answers
+    /// `sessions.drive`.
     async fn start_owned(
         self: Arc<Self>,
         validated: Arc<Validated>,
-        script: Option<Script>,
+        source: Source,
     ) -> Result<SessionInfo, StartError> {
-        let _start = self.starts.read().await;
+        let shown = source.shown();
+        let (script, model) = match source {
+            Source::None => (None, None),
+            Source::Script(s) => (Some(s), None),
+            Source::Model(m) => (None, Some(m)),
+        };
+        let start = self.starts.read().await;
         if self.closing.load(Ordering::SeqCst) {
             return Err(StartError::ShuttingDown);
+        }
+        // Once, before anything of the session exists. Without a model it starts with one
+        // container, whose memory the validation bounded.
+        // TODO(#133): a session that starts a harness and has no model is not held to the sum.
+        if let Some(m) = &model {
+            let workspace = validated.manifest.manifest().runtime.memory;
+            let host = self.p.host_memory.bytes();
+            admit_memory(workspace.bytes(), m.memory.bytes(), host)?;
         }
         let id = fresh_id(&self.p.scope).map_err(StartError::Id)?;
         let sid = id.as_str().to_owned();
@@ -369,7 +428,6 @@ impl Registry {
         // The handle's own tracker, so losing the handle closes what every server below admits.
         let ops = running.ops();
         // The session's one audit handle: its stop seals it with `session.stop`.
-        // TODO(#28): the `llm.sock` server (PR C) takes a clone of it.
         let record = Recorder::new(Arc::clone(&self.p.audit), sid.clone(), level)
             .logging(self.p.oplog.clone());
         let record = if script.is_some() {
@@ -387,16 +445,15 @@ impl Registry {
             crash: crash.clone(),
             cwd: tools::default_cwd(&tools::exec::session_mounts(&manifest, &running)),
         });
-        let model = model_of(script.as_ref());
-        let start = NewEntry::new(Actor::Sallyd, "session.start")
+        let begun = NewEntry::new(Actor::Sallyd, "session.start")
             .session(&sid)
             .decision("allow")
             .args(json!({
                 "manifest": v.name,
                 "container": running.name(),
-                "model": json!(model),
+                "model": json!(shown),
             }));
-        if let Err(e) = self.audit(&sid, start, level).await {
+        if let Err(e) = self.audit(&sid, begun, level).await {
             self.p
                 .oplog
                 .error(LOG, "session.start not audited", &[("session", &sid)]);
@@ -426,8 +483,20 @@ impl Registry {
             container: running.name().to_owned(),
             state: SessionState::Running,
             waiting_for: Vec::new(),
-            model,
+            model: shown,
         };
+        let model = model.map(|m| {
+            let session = ModelSession {
+                sid: sid.clone(),
+                paths: running.paths().clone(),
+                level,
+                timeout: v.runtime.timeout,
+                record: record.clone(),
+                ops: ops.clone(),
+                crash: crash.clone(),
+            };
+            (session, m)
+        });
         let (tx, rx) = mpsc::channel(REQUESTS);
         self.live().insert(
             sid.clone(),
@@ -467,6 +536,12 @@ impl Registry {
                 let _ = done.await;
             }
             return Err(StartError::Socket(e));
+        }
+        // The session is listed: a shutdown from now on stops it, and need not wait for the
+        // model's start, which that stop ends.
+        drop((start, tx));
+        if let Some((session, model)) = model {
+            self.start_model(session, model).await?;
         }
         self.p
             .oplog
@@ -793,14 +868,32 @@ impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
     }
 }
 
-/// The model a session is started with, as listed and as `session.start` records it.
-fn model_of(script: Option<&Script>) -> SessionModel {
-    script.map_or_else(SessionModel::none, |s| SessionModel {
-        kind: ModelKind::Scripted,
-        driven: true,
-        sha256: Some(s.sha256.clone()),
-        turns: u32::try_from(s.turns.len()).ok(),
-    })
+/// What answers a session's chats: one of these, so a driven session never has a model too.
+enum Source {
+    None,
+    Script(Script),
+    Model(ModelStart),
+}
+
+impl Source {
+    /// As listed, and as `session.start` records it.
+    fn shown(&self) -> SessionModel {
+        match self {
+            Self::None => SessionModel::none(),
+            Self::Script(s) => SessionModel {
+                kind: ModelKind::Scripted,
+                driven: true,
+                sha256: Some(s.sha256.clone()),
+                turns: u32::try_from(s.turns.len()).ok(),
+            },
+            Self::Model(m) => SessionModel {
+                kind: ModelKind::Library,
+                driven: false,
+                sha256: Some(m.model.entry().digest().as_hex().to_owned()),
+                turns: None,
+            },
+        }
+    }
 }
 
 /// The drive handle of a driven session: its tool calls go to the session's own agent server,

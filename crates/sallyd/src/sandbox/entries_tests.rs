@@ -185,6 +185,19 @@ fn an_instance_limit_names_the_session_the_role_and_the_counter() {
 }
 
 #[test]
+fn a_refused_socket_names_the_session_the_role_and_the_check() {
+    let s = Subject(SessionId::parse("s-1").unwrap());
+    let e = socket_refused_entry(&s, Check::Owner);
+    assert_eq!(e.event(), "infer.refuse");
+    assert_eq!(e.decision_value(), Some("deny"));
+    assert!(format!("{e:?}").contains("session: Some(\"s-1\")"), "{e:?}");
+    assert_eq!(
+        e.resolved(&Redactor::default()),
+        json!({"role": "inference", "check": "owner"})
+    );
+}
+
+#[test]
 fn an_unload_names_the_session_the_role_and_the_reason() {
     use crate::sandbox::unload::UnloadReason;
     let s = Subject(SessionId::parse("s-1").unwrap());

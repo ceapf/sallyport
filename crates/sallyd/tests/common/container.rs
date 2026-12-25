@@ -10,12 +10,13 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sally_core::audit::{AuditError, NewEntry};
-use sally_core::manifest::{AuditLevel, ValidatedManifest};
+use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration, ValidatedManifest};
+use sallyd::daemon::bundled::{Bundled, EngineImage, parse_lock};
 use sallyd::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, HarnessRequest, ImageRef,
-    InferenceRequest, Installation, LaunchError, Launcher, LauncherParts, Podman, PodmanHost,
-    Running, ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions, UserIds, VerifiedModel,
-    WorkspaceRequest, resolve_podman,
+    InferenceRequest, InferenceSpec, Installation, LaunchError, Launcher, LauncherParts, ModelBind,
+    Podman, PodmanHost, Running, ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions,
+    UserIds, VerifiedModel, WorkspaceRequest, resolve_podman,
 };
 
 use sallyd::session::{Registry, RegistryParts};
@@ -34,6 +35,12 @@ const PREFIXES: [&str; 6] = [
     "sp-probe-h-",
     "sp-probe-infer-",
 ];
+/// What an instance of these tests gets, unless the test says otherwise, and the total memory of
+/// the host its launch is told of.
+pub const ENGINE_MEMORY: ByteSize = ByteSize::from_bytes(ByteSize::GIB);
+pub const HOST_MEMORY: ByteSize = ByteSize::from_bytes(16 * ByteSize::GIB);
+/// The `runtime.timeout` of an instance's session: the default one.
+const ENGINE_TIMEOUT: Duration = Duration::from_secs(7200);
 /// The red-team syscall probe inside the test image (`tests/redteam/probe/probe.c`).
 pub const PROBE: &str = "/usr/local/bin/sp-probe";
 
@@ -62,6 +69,23 @@ pub fn wrap_podman(at: &Path, real: &Path, body: impl FnOnce(&str, &str) -> Stri
     let bin = PathBuf::from(&at).join("podman");
     executable(&bin, body(&at, &real).as_bytes());
     bin
+}
+
+/// The spec of an instance `id` on the test image, serving `model`, with the limits above.
+#[allow(dead_code)] // Only the tests that build an inference argv themselves.
+pub fn engine_spec(id: &str, model: ModelBind) -> InferenceSpec {
+    InferenceSpec {
+        session: SessionId::parse(id).unwrap(),
+        model,
+        image: test_image(),
+        gpu: false,
+        gpu_layers: 0,
+        context: 512,
+        cpus: Cpus::from_millis(1000),
+        memory: ENGINE_MEMORY,
+        host_memory: HOST_MEMORY,
+        timeout: ENGINE_TIMEOUT,
+    }
 }
 
 /// Removes a test's directory when dropped.
@@ -170,9 +194,36 @@ pub const ENTRY_PATH: &str = "/opt/sallyport/sally-shim";
 /// The harness command the relay runs as its child; in the test images, an idle stand-in.
 pub const HARNESS_PATH: &str = "/opt/sallyport/harness";
 
-/// As [`build`], with `extra` appended to the Containerfile and, when `format` is set, built in
-/// that image format instead of the default OCI one (both are part of the input key).
+/// As [`build`], with the engine's label ([`labelled`]) and `extra` appended to the Containerfile
+/// and, when `format` is set, built in that image format instead of the default OCI one (all are
+/// part of the input key).
 fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (String, String) {
+    build_of(name, entry, &labelled(extra), format, &[])
+}
+
+/// `extra` behind the label an inference image carries, with the engine commit of the model
+/// checks. Every test image has it but [`unlabelled_image`]; `extra` may set it again.
+fn labelled(extra: &str) -> String {
+    let commit = sally_core::model::ENGINE_COMMIT;
+    format!("LABEL sallyport.engine-commit={commit}\n{extra}")
+}
+
+/// As [`test_image`], without the label that names its engine commit.
+#[allow(dead_code)] // Only the test of an inference image's label.
+pub fn unlabelled_image() -> ImageRef {
+    let (_, pinned) = build_of("sallyport-test", Entry::Relay, "", None, &[]);
+    ImageRef::parse(&pinned).unwrap()
+}
+
+/// As [`build_with`], with the stand-in engine's binary `engine` as the file `engine` that
+/// `extra` may copy (empty: none).
+fn build_of(
+    name: &str,
+    entry: Entry,
+    extra: &str,
+    format: Option<&str>,
+    engine: &[u8],
+) -> (String, String) {
     use std::hash::{Hash, Hasher};
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/redteam/probe/probe.c");
     let shim = shim_binary();
@@ -182,10 +233,11 @@ fn build_with(name: &str, entry: Entry, extra: &str, format: Option<&str>) -> (S
     containerfile(entry, extra).hash(&mut h);
     // After `extra`, and tagged by `Option`, so no `extra` reads as a format.
     format.hash(&mut h);
+    engine.hash(&mut h);
     let tag = format!("localhost/{name}:{}-{:016x}", image_run(), h.finish());
     let _held = lock("test-image", true);
     if !podman(&["image", "exists", &tag]).status.success() {
-        build_image(&tag, entry, shim, extra, format);
+        build_image(&tag, entry, shim, extra, format, engine);
     }
     let out = podman(&["image", "inspect", "--format", "{{.Digest}}", &tag]);
     assert!(
@@ -219,7 +271,14 @@ const STAND_IN: &str = "#!/bin/sh\nexec sleep 2147483647\n";
 /// Every image carries the relay at [`SHIM`] (for the tests' own `--stdio` use) and, unless
 /// `entry` says otherwise, at [`ENTRY_PATH`]; the idle stand-in at [`HARNESS_PATH`] and as
 /// `llama-server`; and the probe.
-fn build_image(tag: &str, entry: Entry, shim: &[u8], extra: &str, format: Option<&str>) {
+fn build_image(
+    tag: &str,
+    entry: Entry,
+    shim: &[u8],
+    extra: &str,
+    format: Option<&str>,
+    engine: &[u8],
+) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("test-image-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -232,6 +291,9 @@ fn build_image(tag: &str, entry: Entry, shim: &[u8], extra: &str, format: Option
     executable(&dir.join("harness"), STAND_IN.as_bytes());
     executable(&dir.join("llama-server"), STAND_IN.as_bytes());
     probe_binary(&dir.join("probe"));
+    if !engine.is_empty() {
+        executable(&dir.join("engine"), engine);
+    }
     let mut args = vec![
         "build",
         "--pull=never",
@@ -294,6 +356,37 @@ pub fn shim_binary() -> &'static [u8] {
 }
 
 fn shim_build() -> Vec<u8> {
+    static_build("sally-shim", &["-p", "sally-shim"])
+}
+
+/// The stand-in engine (`crates/sally-shim/examples/stand_in_engine.rs`), built as the shim is.
+fn engine_binary() -> &'static [u8] {
+    static ENGINE_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    ENGINE_BYTES.get_or_init(|| {
+        let what = ["-p", "sally-shim", "--example", "stand_in_engine"];
+        static_build("examples/stand_in_engine", &what)
+    })
+}
+
+/// As [`test_image`], whose `llama-server` is the stand-in engine in `mode` (its own source
+/// names the modes).
+#[allow(dead_code)] // Only the tests of a session with a model run an engine that answers.
+pub fn engine_image(mode: &str) -> ImageRef {
+    let extra = format!(
+        "COPY engine /usr/local/bin/llama-server\nRUN echo '{mode}' > /etc/stand-in-engine\n"
+    );
+    let (_, pinned) = build_of(
+        "sallyport-test",
+        Entry::Relay,
+        &labelled(&extra),
+        None,
+        engine_binary(),
+    );
+    ImageRef::parse(&pinned).unwrap()
+}
+
+/// The release binary `out` of a static build of `what`.
+fn static_build(out: &str, what: &[&str]) -> Vec<u8> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let target = "x86_64-unknown-linux-musl";
@@ -301,16 +394,8 @@ fn shim_build() -> Vec<u8> {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("shim-build");
     let status = Command::new(cargo)
         .current_dir(&root)
-        .args([
-            "build",
-            "-q",
-            "--locked",
-            "--release",
-            "-p",
-            "sally-shim",
-            "--target",
-            target,
-        ])
+        .args(["build", "-q", "--locked", "--release", "--target", target])
+        .args(what)
         .arg("--target-dir")
         .arg(&dir)
         // A plain release build even under coverage or a wrapper (Rust review L11).
@@ -322,8 +407,8 @@ fn shim_build() -> Vec<u8> {
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .status()
         .expect("cargo must run");
-    assert!(status.success(), "building the musl sally-shim failed");
-    std::fs::read(dir.join(format!("{target}/release/sally-shim"))).unwrap()
+    assert!(status.success(), "building the musl {out} failed");
+    std::fs::read(dir.join(format!("{target}/release/{out}"))).unwrap()
 }
 
 /// The image of the proxy-mode tests. Every test image's entry is the relay, which sallyd's
@@ -532,6 +617,23 @@ impl Knobs {
         cleanup: CleanupSchedule::PRODUCTION,
         roots_owner: None,
     };
+}
+
+/// `image` as an `images.lock` names it that gives `commit` as its engine's, or none.
+#[allow(dead_code)] // Only the tests that launch an instance, or a session with a model.
+pub fn engine_built_from(image: ImageRef, commit: Option<&str>) -> EngineImage {
+    let lock = commit.map(|c| parse_lock(format!("engine_commit={c}\n").as_bytes()).unwrap());
+    let lock = Bundled {
+        inference: Some(image),
+        ..lock.unwrap_or_default()
+    };
+    lock.engine().unwrap()
+}
+
+/// `image` as an `images.lock` of this version names it: its engine is the model checks' own.
+#[allow(dead_code)] // Only the tests that launch an instance, or a session with a model.
+pub fn as_engine(image: ImageRef) -> EngineImage {
+    engine_built_from(image, Some(sally_core::model::ENGINE_COMMIT))
 }
 
 pub struct Lx {
@@ -912,10 +1014,11 @@ impl Lx {
             ids: ids(),
             sockets: self.xdg.join("sallyport"),
             data: self.f.root.join("home/.local/share/sallyport"),
-            images: sallyd::daemon::bundled::Bundled {
+            images: Bundled {
                 workspace: default_image,
                 ..Default::default()
             },
+            host_memory: HOST_MEMORY,
             oplog,
             approver: hub,
             // A supervisor panic shows as a missing stop in the test; nobody reads these.
@@ -1036,19 +1139,21 @@ impl Lx {
         InferenceRequest {
             paths: self.paths(tag),
             model,
-            image: test_image(),
+            image: as_engine(test_image()),
             gpu: false,
             gpu_layers: 0,
             context: 512,
-            cpus: sally_core::manifest::Cpus::from_millis(1000),
-            memory: None,
+            cpus: Cpus::from_millis(1000),
+            memory: ENGINE_MEMORY,
+            host_memory: HOST_MEMORY,
+            timeout: ENGINE_TIMEOUT,
             level: AuditLevel::default(),
         }
     }
 
     /// A model (the stand-in `llama-server` never reads it) handed off from this fixture's
     /// library: a fresh hand-off for every call, as every load takes one.
-    #[allow(dead_code)] // Only the role launch tests launch inference.
+    #[allow(dead_code)] // Only the tests that launch an instance, or a session with a model.
     pub fn model(&self) -> VerifiedModel {
         super::model::handed(&self.f.root.join("data"), "container")
     }
@@ -1161,9 +1266,33 @@ impl Lx {
     /// no `sallyd` at all; the container id.
     #[allow(dead_code)] // Only the launch tests run the backstop.
     pub async fn backstop_workspace(&self, v: &ValidatedManifest, tag: &str, secs: u64) -> String {
-        let mut argv = self.product_workspace_argv(v, tag, &test_image());
+        let argv = self.product_workspace_argv(v, tag, &test_image());
+        self.backstop(argv, v.manifest().runtime.timeout, secs)
+            .await
+    }
+
+    /// [`Lx::backstop_workspace`] for an instance: the product-built inference argv of
+    /// [`engine_spec`] for session `tag`.
+    #[allow(dead_code)] // Only the launch tests run the backstop.
+    pub async fn backstop_instance(&self, tag: &str, secs: u64) -> String {
+        self.backstop(self.product_instance_argv(tag), ENGINE_TIMEOUT, secs)
+            .await
+    }
+
+    /// The product-built inference argv of [`engine_spec`] for session `tag`, its session's
+    /// directories made.
+    #[allow(dead_code)] // Only the launch tests run the backstop.
+    pub fn product_instance_argv(&self, tag: &str) -> Vec<String> {
+        let paths = self.paths(tag);
+        let dirs = SessionDirs::create(&paths, &self.xdg, &[], 0).unwrap();
+        let spec = engine_spec(paths.id().as_str(), self.model().bind());
+        sallyd::sandbox::inference_argv(&self.common_args(&dirs), &spec).unwrap()
+    }
+
+    /// `argv`, checked to carry the backstop of `timeout`, started with it at `secs`.
+    async fn backstop(&self, mut argv: Vec<String>, timeout: Duration, secs: u64) -> String {
         let at = only_flag(&argv, "--timeout", "--timeout");
-        let want = v.manifest().runtime.timeout.as_secs() + 300;
+        let want = timeout.as_secs() + 300;
         let got = value_after(&argv, at, "the product backstop");
         assert_eq!(got, want.to_string(), "the product backstop");
         argv[at + 1] = secs.to_string();

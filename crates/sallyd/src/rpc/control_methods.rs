@@ -464,7 +464,7 @@ impl<S: SessionSet> Control<S> {
     /// `Ok(None)` without a model. Only a scripted model declared driven starts, in this task,
     /// and its script ends at its first content or fail turn ([`Script::driven`]). The parse
     /// runs off the runtime: a script is up to [`sally_proto::MAX_SCRIPT_BYTES`].
-    /// TODO(#53): `driven: false` waits for the `llm.sock` backend (Task 13).
+    /// TODO(#53): a model of the library, which a harness is served, is refused here.
     async fn script_of(&self, p: &CreateParams, client: Client) -> Result<Option<Script>, Done> {
         let Some(m) = &p.model else {
             return Ok(None);
@@ -716,17 +716,21 @@ impl<S: SessionSet> Control<S> {
 /// entry append, or that append's task, failed. Its log holds the records of what was accepted
 /// and no launch entry after them, so this refusal is their ending. Listed in full so a new
 /// kind of failure must say.
-// TODO(#259): `Socket` and `Exited` also fail after the id exists; their session's own log
-// ends itself, but the refusal does not name it.
+// TODO(#259): `Socket`, `Exited` and the failures of a model's start also come after the id
+// exists; their session's own log ends itself, but the refusal does not name it.
 fn refused_start_id(e: &StartError) -> Option<&str> {
     match e {
         StartError::Audit { id, .. } | StartError::Join { id, .. } => Some(id),
         StartError::ShuttingDown
+        | StartError::HostMemory(_)
         | StartError::Id(_)
         | StartError::Paths(_)
         | StartError::Launch(_)
         | StartError::Exited(_)
         | StartError::Socket(_)
+        | StartError::Engine(_)
+        | StartError::ModelSocket(_)
+        | StartError::Stopped
         | StartError::Task(_) => None,
     }
 }
@@ -736,12 +740,16 @@ fn refused_start_id(e: &StartError) -> Option<&str> {
 fn start_reason(e: &StartError) -> &'static str {
     match e {
         StartError::ShuttingDown => "shutting-down",
+        StartError::HostMemory(_) => "host-memory",
         StartError::Launch(l) => l.reason(),
         StartError::Id(_)
         | StartError::Paths(_)
         | StartError::Exited(_)
         | StartError::Audit { .. }
         | StartError::Socket(_)
+        | StartError::Engine(_)
+        | StartError::ModelSocket(_)
+        | StartError::Stopped
         | StartError::Join { .. }
         | StartError::Task(_) => "start-failed",
     }

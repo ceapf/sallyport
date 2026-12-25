@@ -115,9 +115,12 @@ fn start_sends_the_manifest_text_and_prints_the_session() {
                 let s = json!({"id": "s-1", "manifest": "t", "container": "sp-w-s-1",
                                "state": "running", "model": none});
                 if req["method"] == "sessions.list" {
+                    let library = json!({"kind": "library", "driven": false, "sha256": "c\u{1b}d"});
                     json!({"sessions": [s, {"id": "s-2", "manifest": "u",
                            "container": "sp-w-s-2", "state": "closing",
-                           "waiting_for": ["sp-infer-s-2", "sp-w\u{1b}-s-2"], "model": none}]})
+                           "waiting_for": ["sp-infer-s-2", "sp-w\u{1b}-s-2"], "model": none},
+                           {"id": "s-3", "manifest": "v", "container": "sp-w-s-3",
+                            "state": "running", "model": library}]})
                 } else {
                     s
                 }
@@ -140,7 +143,8 @@ fn start_sends_the_manifest_text_and_prints_the_session() {
     assert_eq!(
         stdout(&o),
         "s-1  running  t  sp-w-s-1\n\
-         s-2  closing  u  sp-w-s-2  waiting for sp-infer-s-2, sp-w\\x1b-s-2\n"
+         s-2  closing  u  sp-w-s-2  waiting for sp-infer-s-2, sp-w\\x1b-s-2\n\
+         s-3  running  v  sp-w-s-3  model sha256 c\\x1bd\n"
     );
     let o = f.sally(&["session", "stop", "s-1"]);
     assert_eq!(stdout(&o), "stopped s-1\n");

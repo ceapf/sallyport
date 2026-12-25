@@ -7,7 +7,12 @@
 //!
 //! The same reservation also bounds how many sessions are live at once ([`MAX_LIVE_SESSIONS`]),
 //! so the orphan sweep's container listing stays under the launcher's stdout cap.
+//!
+//! The memory limits of a session with a model are added up before anything of it is made
+//! ([`admit_memory`]): each container is held to its own, and those of this one session together
+//! leave the host a quarter of its memory. What other live sessions may use is not counted.
 
+use super::argv::HARNESS_MEMORY;
 use crate::egress::server::ADMISSION_EXTRA;
 
 /// Descriptors a session holds besides its egress connections: its listeners (`agent.sock`,
@@ -97,11 +102,116 @@ pub(crate) fn admit_session(limit: usize, live: usize) -> Result<(), SessionLimi
     }
 }
 
+/// The most of the host's total memory that a session's containers may be given, in percent.
+pub(super) const HOST_SHARE_PERCENT: u128 = 75;
+
+/// Whether `bytes` are at most [`HOST_SHARE_PERCENT`] of a host with `host` bytes of memory in
+/// all (its total, not what is free now).
+pub(super) fn within_host_share(bytes: u128, host: u64) -> bool {
+    bytes * 100 <= u128::from(host) * HOST_SHARE_PERCENT
+}
+
+/// A session with a model refused because its containers' memory limits together pass the host's
+/// share (`host-memory`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the session's containers would get {workspace} (workspace), {harness} (harness) and {engine} \
+     (the model's engine) bytes of memory: together more than {HOST_SHARE_PERCENT}% of the host's \
+     {host} (lower runtime.memory or model.context, or take a smaller model)"
+)]
+pub struct HostMemory {
+    /// The workspace's `runtime.memory`.
+    pub workspace: u64,
+    /// The harness's fixed limit.
+    pub harness: u64,
+    /// The engine's limit.
+    pub engine: u64,
+    /// The host's total memory.
+    pub host: u64,
+}
+
+/// Admits a session whose workspace gets `workspace` bytes of memory and whose model's engine
+/// gets `engine`, on a host with `host` in all, when these and the harness's together are at most
+/// [`HOST_SHARE_PERCENT`] of it. The harness's is always counted, whether or not the session has
+/// started one.
+///
+/// # Errors
+/// [`HostMemory`] naming the four numbers.
+pub(crate) fn admit_memory(workspace: u64, engine: u64, host: u64) -> Result<(), HostMemory> {
+    let together: u128 = [workspace, HARNESS_MEMORY, engine]
+        .map(u128::from)
+        .iter()
+        .sum();
+    if within_host_share(together, host) {
+        Ok(())
+    } else {
+        Err(HostMemory {
+            workspace,
+            harness: HARNESS_MEMORY,
+            engine,
+            host,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::llm::server::MAX_CONNECTIONS as LLM_CONNECTIONS;
     use crate::rpc::agent::MAX_CONNECTIONS as AGENT_CONNECTIONS;
+
+    const GIB: u64 = 1 << 30;
+
+    /// On a host of `R`: 0.75 R for the workspace and 0.5 R for the engine are refused, each
+    /// alone within the share; 0.5 R is admitted beside 0.25 R less the harness's 1 GiB, which is
+    /// in the sum. The bound is exact, to the byte.
+    #[test]
+    fn a_sessions_memory_limits_are_added_up_against_the_hosts_share() {
+        const R: u64 = 64 * GIB;
+        assert_eq!(HARNESS_MEMORY, GIB);
+        let refused = |workspace, engine, host| {
+            let e = HostMemory {
+                workspace,
+                harness: GIB,
+                engine,
+                host,
+            };
+            assert_eq!(admit_memory(workspace, engine, host), Err(e));
+        };
+        refused(R / 4 * 3, R / 2, R);
+        assert_eq!(admit_memory(R / 4 - GIB, R / 2, R), Ok(()));
+        // The harness's is in the sum.
+        refused(R / 4, R / 2, R);
+        refused(R / 4 - GIB, R / 2 + 1, R);
+        refused(R / 4 - GIB + 1, R / 2, R);
+        assert_eq!(admit_memory(R / 8, R / 2, R), Ok(()));
+        refused(0, 0, GIB);
+        refused(u64::MAX, u64::MAX, u64::MAX);
+        refused(0, 0, 0);
+    }
+
+    #[test]
+    fn a_memory_refusal_names_its_numbers() {
+        let e = HostMemory {
+            workspace: 11,
+            harness: 22,
+            engine: 33,
+            host: 44,
+        };
+        let msg = e.to_string();
+        for n in ["11", "22", "33", "44", "75%"] {
+            assert!(msg.contains(n), "{n}: {msg}");
+        }
+    }
+
+    #[test]
+    fn the_hosts_share_is_three_quarters_to_the_byte() {
+        assert!(within_host_share(75, 100) && !within_host_share(76, 100));
+        assert!(within_host_share(0, 0) && !within_host_share(1, 0));
+        // 75% of 101 is 75.75: whole bytes under it pass.
+        assert!(within_host_share(75, 101) && !within_host_share(76, 101));
+        assert!(!within_host_share(u128::from(u64::MAX), u64::MAX));
+    }
 
     #[test]
     fn fixed_part_covers_every_holder() {

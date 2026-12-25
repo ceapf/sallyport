@@ -41,6 +41,23 @@ fn a_full_lock_names_every_default_and_the_engine_commit() {
     assert_eq!(b.engine_commit.unwrap().as_str(), hex('d', 40));
 }
 
+/// The inference image and its engine's commit are handed out together, as one lock names them:
+/// no image, nothing; an image beside no commit says so.
+#[test]
+fn the_engine_image_carries_the_commit_its_own_lock_names() {
+    let engine = parse_lock(full().as_bytes()).unwrap().engine().unwrap();
+    assert_eq!(engine.image().as_str(), img("inference", 'c'));
+    assert_eq!(engine.commit().unwrap().as_str(), hex('d', 40));
+
+    let text = format!("inference={}\n", img("inference", 'e'));
+    let engine = parse_lock(text.as_bytes()).unwrap().engine().unwrap();
+    assert_eq!(engine.image().as_str(), img("inference", 'e'));
+    assert_eq!(engine.commit(), None);
+
+    let text = format!("engine_commit={}\n", hex('d', 40));
+    assert_eq!(parse_lock(text.as_bytes()).unwrap().engine(), None);
+}
+
 /// The image build's first lock has only the workspace and harness: the others stay absent,
 /// in any order of lines.
 #[test]

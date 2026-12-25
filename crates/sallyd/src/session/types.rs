@@ -28,6 +28,9 @@ pub enum StopReason {
     RelayLost,
     /// The control connection the session was bound to closed (`lifetime: "connection"`).
     Disconnect,
+    /// The engine of the session's model ended, or its backend lost it; `infer.unload` says how.
+    /// It is not started again. RT-INF-04.
+    ModelLost,
 }
 
 impl StopReason {
@@ -42,6 +45,7 @@ impl StopReason {
             Self::StartFailed => "start-failed",
             Self::RelayLost => "relay-lost",
             Self::Disconnect => "disconnect",
+            Self::ModelLost => "model-lost",
         }
     }
 }
@@ -96,6 +100,7 @@ mod tests {
             (StopReason::StartFailed, "start-failed"),
             (StopReason::RelayLost, "relay-lost"),
             (StopReason::Disconnect, "disconnect"),
+            (StopReason::ModelLost, "model-lost"),
         ];
         for (r, s) in all {
             assert_eq!(r.as_str(), s);

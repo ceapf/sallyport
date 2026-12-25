@@ -16,9 +16,11 @@ mod commands;
 mod connect;
 mod dirs;
 pub(crate) mod disk;
+mod engine;
 mod entries;
 pub mod hermetic;
 mod images;
+mod infer_socket;
 mod inside;
 mod launch;
 mod mount_probe;
@@ -43,11 +45,12 @@ pub use binaries::{
     probe_version, resolve_podman, version_error,
 };
 pub use changes::{Change, ChangeKind, ChangesError, session_changes};
-pub use check::{Allowed, Grant, Source, check_argv};
+pub use check::{Allowed, EnginePolicy, Grant, Source, check_argv};
 pub use commands::read_storage;
 pub use connect::ConnectError;
 pub use dirs::{DirError, SessionDirs, check_runtime_dir, open_sessions, staged_indices};
 pub use disk::DiskFloor;
+pub(crate) use infer_socket::InstanceSocket;
 pub use inside::Mismatch;
 /// Public only for `tests/launch.rs`, which compares identities inside a real container; the
 /// launcher is the one production caller (#17).
@@ -80,5 +83,6 @@ pub(crate) use {
     commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY},
     launch::START_GRACE,
     stage::WALK_DEADLINE,
+    unload::END_WAIT,
     watchdog::EVENTS_TIMEOUT,
 };

@@ -6,6 +6,7 @@ use sally_core::audit::{Actor, NewEntry};
 use serde_json::{Value, json};
 
 use super::cgroup::Resource;
+use super::connect::Check;
 use super::launch::{DETAIL_STYLE, Subject};
 use super::types::Role;
 use super::unload::{UNLOAD_EVENT, UnloadReason};
@@ -49,6 +50,19 @@ pub(crate) fn unload_entry(subject: &Subject, reason: UnloadReason) -> NewEntry 
         Role::Inference,
         [("reason", reason.as_str().into())],
     )
+}
+
+/// The audit event of an engine's socket that a check refused, so that the broker did not talk
+/// to what stands there.
+pub(crate) const REFUSE_EVENT: &str = "infer.refuse";
+
+/// `infer.refuse` for an inference instance whose socket `check` refused (RT-INF-06).
+#[must_use]
+pub(crate) fn socket_refused_entry(subject: &Subject, check: Check) -> NewEntry {
+    let args = [("check", check.as_str().into())];
+    subject
+        .entry(REFUSE_EVENT, Role::Inference, args)
+        .decision("deny")
 }
 
 /// `session.kill_failed` for session `sid`'s `container`, with podman's errors as `detail`.

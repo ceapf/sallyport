@@ -164,7 +164,15 @@ comment, each key once. `workspace`, `harness` and `inference` are
 `localhost/sallyport-<key>@sha256:<64 lowercase hex>`; `engine_commit` is 40 lowercase hex
 digits. An unknown key, a repeated key or a bad value refuses the start, naming the line. A
 missing entry is no bundled image of that role. A bundled digest not in the local store refuses
-the launch `digest-mismatch`; nothing is pulled.
+the launch `digest-mismatch`; nothing is pulled. An inference launch is refused `engine-mismatch`
+unless `engine_commit` is there and is the commit that the model checks were written for
+(`sally_core::model::ENGINE_COMMIT`): another engine may read a file otherwise than the parser
+that passed it. A launch takes no image alone, but one value that holds an image and the
+commit named beside it (`Bundled::engine`); outside the tests only the lock's reader makes a
+`Bundled`. The image must name the same commit itself, as 40 lowercase hex digits in its label
+`sallyport.engine-commit`, read by digest from the local store: a lock and an image that do not
+belong together are refused `engine-mismatch` too, and so is an image without the label. The label
+is the word of whoever built the image. It finds a mix-up, not a forged image.
 
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,
@@ -176,9 +184,9 @@ policy (`Allowed`), an **allowlist**:
 - one spelling per option: `--flag value` for the options written that way below, `--flag=value`
   for the others, bare flags without a value; the other spelling is refused;
 - only the options below, each with its exact value or value shape (`--user` is the session's
-  ids, the seccomp profile is the role's file under the profiles directory, `--device` only
-  `nvidia.com/gpu=all` and only for inference, environment variables only the role's exact
-  name/value pairs plus `expose_env` placeholders); `--workdir /` (that value only, as two
+  ids, the seccomp profile is the role's file under the profiles directory, environment variables
+  only the role's exact name/value pairs plus `expose_env` placeholders); `--device` is refused in
+  every role, the GPU's too (#116); `--workdir /` (that value only, as two
   tokens), `--image-volume=ignore` and a bare `--no-healthcheck` are required, and every other
   health-check option is refused;
 - every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
@@ -260,20 +268,49 @@ for token with the one the builder writes for the role and network mode; the old
 ```
 In `run` mode the relay starts the image's harness command as its child, with no arguments,
 and exits with the child's status; a lost listener kills the child.
-**Inference** (GPU, one read-only model file):
+**Inference** (one read-only model file; no GPU before its design review, #116):
 ```
-  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> [--memory <m>b --memory-swap <m>b]
-  --init --env-host=false [--device nvidia.com/gpu=all]
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b
+  --init --env-host=false --timeout <runtime.timeout + 300>   # its session's (#92)
   -v <blobs>/sha256/<hex>:/models/model.gguf:ro,…
   --tmpfs /run/sallyport:rw,noexec,nosuid,nodev,size=65536   # llama-server creates infer.sock
   <inference image>@sha256:<digest>
   llama-server --host /run/sallyport/infer.sock -m /models/model.gguf
-               -ngl <n> -c <ctx> --jinja --no-webui -np 1 --log-disable
+               -ngl 0 -c <ctx> --jinja --no-webui --offline -np 1 --log-disable
+               -t <threads> -tb <threads> --threads-http 4
+               --cache-ram 0 --ctx-checkpoints 0
+               --flash-attn on --batch-size 2048 --ubatch-size 512
 ```
-`-m` is always passed (without it llama-server boots as a multi-model router); `check_argv`
-accepts exactly this command with only the `-ngl`/`-c` numbers varying, so `--models-dir`,
-`--models-preset`, `--slot-save-path`, `--webui*`, `--path`, `--lora`, `-hf` and every other flag
-are refused (AMENDMENTS-01 §6.2). Each role has its own socket directory; no role can see
+`-m` is always passed (without it llama-server boots as a multi-model router). The policy names
+this launch's own memory, CPU and process limits, its context and the host's total memory:
+`check_argv` requires exactly those limits (`--memory` is never left out), refuses a limit of 0
+(podman reads it as none), a memory limit above 75% of the host's total and a context of 0 (the
+engine reads it as the model's own), and compares the command token for token with the one for
+that context and CPU limit. So a layer on a GPU, `--models-dir`, `--models-preset`,
+`--slot-save-path`, `--webui*`, `--path`, `--lora`, `-hf`, a cache type and every other flag are
+refused (AMENDMENTS-01 §6.2).
+
+The engine's HTTP client cannot be left out of its build (`docs/dev/PROBE_NOTES.md`). What stops a
+download is, in order: no flag, variable or config file for one passes; `--offline`, with which
+three download options, measured, make no request (`--model-url`, `--hf-repo`, `--mmproj-url`; it
+does not stop every one); the seccomp filter, which allows Unix sockets only; and no network.
+
+`--memory` is computed for exactly this command, which writes out one slot, no cache of earlier
+prompts (8 GiB by default), no context checkpoints (32 by default), flash attention on, and the
+engine's own default batch sizes. It relies on the engine's defaults for the rest: a KV cache of
+type f16, which the estimate counts, the model's file mapped and not read into memory, no
+full-size cache for a model with a sliding window, and weights repacked for the CPU where the
+engine can. The engine also takes settings from its environment and from two config files it reads
+first, `/etc/llama.cpp/config.ini` and `/.config/llama.cpp/config.ini` (`HOME` is `/`): an image
+that declares a variable other than `PATH`, or not the committed `PATH` (the engine is started by
+its bare name), or holds either file, is refused before its container starts (§3.5,
+RT-SUP-03).
+
+`<threads>` is `--cpus` rounded up, 1 to 48: by default the engine takes one thread per host CPU,
+for its work and again for HTTP, whatever `--cpus` says. It runs `-t` + `--threads-http` + 3
+threads, which stays under the 64 of `--pids-limit`.
+
+Each role has its own socket directory; no role can see
 another's sockets. The inference role's is a tmpfs inside its container, not a host directory:
 `check_argv` requires exactly two `--tmpfs` there (`/tmp` and that one, with exactly those
 options), refuses that tmpfs in a workspace or harness argv, and refuses any `rw` bind in an
@@ -282,12 +319,13 @@ inference argv, even one the policy grants.
 `--timeout` (#92) is the bound on a session's container whose
 `sallyd` was killed outright: conmon kills the container `runtime.timeout` + 300 s after its own
 `podman init` (the clock starts at `init`, not `start`; PROBE_NOTES), frozen or not, and the
-`--rm` cleanup removes it, with no `sallyd`. The workspace and the harness each carry their
-session manifest's value; `check_argv` requires exactly that value, once, as two tokens, and
-refuses a policy without one or with one no longer than the grace (podman reads 0 as none). An
-inference container carries none yet: its launch is given no `runtime.timeout` (TODO(#134)).
+`--rm` cleanup removes it, with no `sallyd`. Every role's container carries its session
+manifest's value; `check_argv` requires exactly that value, once, as two tokens, and
+refuses a policy without one or with one no longer than the grace (podman reads 0 as none). Each
+clock is its own container's: an instance is initialised after its session's workspace, so it
+ends that much later.
 The value is not in the OCI config; the verifier (§3.5) compares podman's
-`.Config.Timeout` with it instead (0 for inference).
+`.Config.Timeout` with it instead.
 
 Podman configuration outside the argv (`containers.conf`, `mounts.conf`, OCI hooks,
 `CONTAINER_HOST`) is not covered by `check_argv`; hermetic podman (§3.5) controls it.
@@ -441,11 +479,13 @@ has removed it, below).
    session-stopped`), a failed launch drops it. Then **audit** `sandbox.launch` (SI-4: before
    anything is visible).
 6. The **mount-link probe** (RT-FS-02, `sandbox/mount_probe.rs`): a probe container of the same
-   image from the checked argv minus every `-v` bind and overlay and the GPU device flag
+   image from the checked argv minus every `-v` bind and overlay
    (its name recorded first), `create` and `init`, its pid and image id read, every mount
    destination of the launch walked inside its root filesystem with no link allowed, then
    removed and confirmed gone whatever the walk found. A link at or above a destination, or any
-   failure, refuses the launch. The walk sees the image's tree only: a destination nested in a
+   failure, refuses the launch. For the inference role the walk also refuses an image that holds
+   one of the engine's config files (§3.3), or a link in the way of one: `sandbox.refuse`, reason
+   `engine-config`. The walk sees the image's tree only: a destination nested in a
    host folder (a `.git` shield in an `rw` mount) stays with the launch scan, the host re-check
    and step 7's pin check. Then `podman create`, its image id compared with the probe's; then
    every pin is re-checked on the host (`LaunchScan::recheck_host`), then `podman init`. The
@@ -463,12 +503,14 @@ has removed it, below).
    keep-id map shape, the seccomp filter by content (the embedded profile converted for the
    native architecture), exactly the mounts with their options (each overlay's `lowerdir`
    included, parents before children), the args and environment as built plus the image's
-   `Env`, the working directory `/` whatever the image declares (`--workdir /`), rlimits
+   `Env` (an inference image declares `PATH`, with one committed value, and nothing else: the
+   engine takes settings from its environment, and `PATH` picks its file),
+   the working directory `/` whatever the image declares (`--workdir /`), rlimits
    (exactly these four: CORE 0/0, NOFILE exactly 512/512, MSGQUEUE 0/0, NPROC within `sallyd`'s
    own hard limit), cgroup limits with swap equal to memory, `cgroupsPath` in the systemd form only (doctor
    requires systemd), masked and read-only paths, annotations and hostname. Beside the config,
    podman's `.Config.Timeout` (read by the same `podman inspect`) must equal the argv's
-   `--timeout`, and 0 when it has none (#92), and its
+   `--timeout` (#92), and its
    `.Config.Healthcheck` (same inspect) must be exactly the disabled form `{"Test":["NONE"]}`
    that `--no-healthcheck` records, else the field named is `healthcheck`. On a difference the
    container is removed and `sandbox.config_mismatch` is audited
@@ -498,13 +540,15 @@ refusal audits the real role.
   compares it at `/run/sallyport` after `init`. `sp-h-<id>`, audited with the session.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim; the
   session layer stops the harness before the workspace (#133).
-- **CPU inference**: `gpu-unsupported` first (#116). An instance belongs to a live session and has
-  its id: the request carries the session's directories, and the id is theirs. Its container is
-  `sp-infer-<id>`, its probe `sp-probe-infer-<id>`, and its entries are audited with the
-  session. The session's data directory and
-  `profiles/` must exist as private directories (`no-session`; never created): podman reads the
-  inference profile there at `create`. Its socket directory is a tmpfs inside its container, so
-  an instance makes no host directory. Then it claims the one **model slot**, refused
+- **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1): for the
+  commit in `images.lock` before any podman command of this launch, for the image's own label
+  once the image is found and before `create` (the session's workspace runs by then, and is
+  stopped with the session). An instance belongs to a live session and has its id: the request carries the
+  session's directories, and the id is theirs. Its container is `sp-infer-<id>`,
+  its probe `sp-probe-infer-<id>`, and its entries are audited with the session. The session's
+  data directory and `profiles/` must exist as private directories (`no-session`; never created):
+  podman reads the inference profile there at `create`. Its socket directory is a tmpfs inside its
+  container, so an instance makes no host directory. Then it claims the one **model slot**, refused
   `no-session` unless the session is live and `model-busy` while any instance holds it, naming
   the container it waits for (live check and claim under one lock, `Sessions::claim_instance`).
   The slot is freed only once the instance's containers are confirmed gone, by its stop or a
@@ -520,9 +564,10 @@ refusal audits the real role.
   mode, a link count of one (`blob_linked` otherwise), the SHA-256 of every byte against the
   name, the header parsed again under today's rules and, when the caller gives it, the
   templates digest; the pin is that descriptor's identity. A request consumes its model, so
-  every load has a hand-off of its own. The launch writes `infer.load {digest, templates, size,
-  format}` before anything else of it, then pins the blob, re-checks and compares it like the
-  harness's socket directory. The launch, then the instance, holds the model's lease
+  every load has a hand-off of its own. The launch writes `infer.load {image, engine_commit,
+  digest, templates, size, format}` before anything else of it (`engine_commit` is the lock's),
+  then checks the image's label, pins the blob, re-checks and compares it like the harness's
+  socket directory. The launch, then the instance, holds the model's lease
   until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
   value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
@@ -535,8 +580,10 @@ refusal audits the real role.
   audits `session.resource_limit {role: "inference", resource, reason, count}` as the
   workspace's does, and writes the engine's end, `infer.unload {role, reason}`, once.
   The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
-  `malformed`, `connect` (the last three come with the engine's request deadline and reply
-  checks, #447). A pidfd of the container's init, opened before the mount check and polled on
+  `malformed`, `connect` (the last three are losses the engine's backend tells of, §4.4). A
+  connection that ended early or could not be made gives the engine up to 2 s to end by itself:
+  its own end is then the reason, else `malformed` for an early end and `connect` for the other.
+  Malformed bytes and a passed time limit are the reason at once. A pidfd of the container's init, opened before the mount check and polled on
   a blocking thread, wakes the observer when the init ends; it reads the counters at once.
   The reason is `oom` when that reading, or the last one before it, counts a memory kill since
   launch; otherwise `exited` when the reading came before the cgroup went, and `killed` when it
@@ -547,6 +594,20 @@ refusal audits the real role.
   before the removal; a failed entry does not hold the removal back, and the stop's retry
   writes it. An engine that ends inside the launch's start grace has no observer yet: the launch
   fails with `sandbox.refuse`, and no `infer.unload` is written.
+- What stands at an instance's socket name and is refused by a check is not connected to, and is
+  an `infer.refuse {role, check}` entry, decision `deny`: `link` (at the name or on the way to it),
+  `type` (no socket), `owner`, `peer`, or `open` (it could not be opened or read for another
+  reason). The first attempt that met it answers the engine's backend once the entry is written.
+  An engine is asked four times a second while it loads, so each check is one entry before the
+  engine is ready and one after, however often it listens in between: at most ten for an
+  instance. An entry that could not be written is tried twice more, 100 ms apart, before that
+  attempt answers, and anew when the same check refuses again. If all three tries fail and nothing
+  asks the engine again, the refusal is a line in the operations log and no entry; the engine is
+  not connected to either way. No check refused, and a line in the operations log only: a name where
+  nothing stands, a connect the kernel refused (a socket of another kind, one the broker may not
+  write to), and the broker's own fault, its want of descriptors or memory included. An entry
+  being written counts as the instance's work, so it may follow `session.stop` and never
+  `session.closed`.
 - A session's supervisor owns its instance: `Registry::attach_instance` hands a live session the
   handle launched for its id, over the supervisor's own channel. An attach is not a stop request
   and moves no clock. It is refused, and the handle comes back, for a session that is gone or
@@ -556,9 +617,10 @@ refusal audits the real role.
   (§5.4, "Stop order"). An instance the supervisor was never handed (still launching, its failed
   launch being cleaned up, its handle held or dropped by someone else) is counted from before
   its launch task exists until its last entry (`InstanceWork`), and the session's stop waits for
-  that count, not for the slot, which is freed earlier. An engine that ends by
-  itself leaves its session running without one, and the session keeps the slot until its stop
-  (TODO(#447)). No control method launches or attaches an instance yet.
+  that count, not for the slot, which is freed earlier. Once the session's model is served
+  (§5.4), an engine that ends by itself ends its session `model-lost`; an instance attached
+  without a server leaves its session running, which keeps the slot until its stop. No control
+  method launches or attaches an instance yet.
 
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to
 the host disk through its `rw` mounts and through the upper directories of its `staged` mounts
@@ -816,7 +878,7 @@ request is `-32000` with `data`
   the cleanup's first try, whose detail is the panic message (masked before any cut) or a fixed
   literal. The launch's guard hands the container, the directories, the claim and the forms to
   that cleanup, which releases the forms of a launch that ends before its handle exists. Any
-  other start failure is `shutting-down` or
+  other start failure is `shutting-down`, `host-memory` (§5.4) or
   `start-failed` with its own `session.refuse`. A start whose `manifest.acknowledged_risk` or
   `manifest.warn` entry could not be written, or whose writing task failed, launches nothing;
   its `session.refuse` (`start-failed`) carries the session's `id` and, in `detail`, the entry
@@ -1128,9 +1190,12 @@ are one-key objects beside numbers, objects of about a thousand short keys, and 
 keys, the last two with such a string of about 3.7 MiB, also as a refused key: at most about
 18.8 MiB, in a fresh process and in one that has checked up to 49 bodies before. That rests on the
 allocator setting `sallyd` runs with (§2): without it what earlier chats left stays in the process,
-and the same shapes come to as much as 25 MiB, after three chats as after fifty. A chat of 1 024
-messages and 128 tools with ordinary schemas uses well under both counts. Such a chat has under five
-nodes to an object (a plain message three, a schema about three), so the object count is met first:
+and the same shapes come to as much as 25 MiB, after three chats as after fifty. The body itself
+stands beside the check, and is freed before a refusal is written, since a refused key is copied
+for the entry and for the reply: with the setting, twenty such chats through the whole server
+added at most about 23 MiB, the body included, measured by hand (`docs/dev/PROBE_NOTES.md`). A
+chat of 1 024 messages and 128 tools with ordinary schemas uses well under both counts. Such a chat
+has under five nodes to an object (a plain message three, a schema about three), so the object count is met first:
 by parallel tool calls on most messages, or by tool schemas of small objects near the 256 KiB that
 one chat's schemas may have together. One schema alone reaches neither count, since it may hold
 4 096 values; ten with long lists of short values can meet the node count first (#449). Strict
@@ -1169,15 +1234,17 @@ cancelled at once (the backend's work is dropped, a chat that waits for its plac
 and `llm.response` says `peer_gone`. A client that shuts its write side and then waits for a chat
 gets no reply; `GET /v1/models` is still answered to one, and a body cut short is still `400
 body-error`. A client that sends more bytes after its request and then closes may be noticed only
-at the first failed write or a time limit. The backend is a constructor argument:
-until M3 none is served in production (#53). The scripted model is `sallyd::llm::scripted`:
+at the first failed write or a time limit. The backend is a constructor argument: a session
+started with a model is served the engine's (§5.4), and no control method starts one yet (#53).
+The scripted model is `sallyd::llm::scripted`:
 one strict parser and a `Backend` over it, used by the llm server's tests
 and, as its turn source, by driven sessions (§4.1); only the explicit `model` param of
 `sessions.create` enables it, and it answers a driver, never a harness.
 
-**The engine** (`llm::engine`, a backend without a production caller yet). No byte of either side
-reaches the other unparsed. To the engine goes one request per connection, with a fixed path and
-head (`Host: localhost`, `Connection: close`, and the JSON body's type and length), its body
+**The engine** (`llm::engine`, the backend of a session's own instance). It reaches the instance
+by the checked connect of §3.5; what a check refuses is recorded as said there. No byte of either
+side reaches the other unparsed. To the engine goes one request per connection, with a fixed path
+and head (`Host: localhost`, `Connection: close`, and the JSON body's type and length), its body
 written from the checked chat's named members; `max_tokens` is always there. One chat at a time
 is with the engine; the others wait in the broker, at most 1 800 s, then `503 busy`. A chat that
 nobody waits for any more closes its connection at once. What comes back is hostile input:
@@ -1205,10 +1272,11 @@ nobody waits for any more closes its connection at once. What comes back is host
   engine closed before it had the whole request), sends an event that is an `error` object and
   nothing else, or makes a tool call whose id, name or number the request check would refuse from
   a client that sends it back; more than 128 tool-call deltas in one event count as such. So does
-  a reply within the bounds as the engine sent it, but over 16 MiB as the broker writes it.
+  a reply within the bounds as the engine sent it, but over 16 MiB as the broker writes it, and a
+  chat whose connection the broker itself could not make (no file descriptor left, for example).
 - Anything else loses the engine: a malformed answer, a bound or a time limit passed, a connection
-  that ends early, no connection. It is told once, the chats that wait fail at once, and nothing
-  connects again.
+  that ends early, an engine that takes none. It is told once, the chats that wait fail at once, nothing
+  connects again, and the session ends `model-lost` (§5.4).
 - Before the first chat the engine is asked `GET /health` until it answers 200, for at most
   300 s, 5 s an attempt and 250 ms between two. A refused connect, another status and an attempt
   without an answer are tried again; malformed bytes, an early end and the instance's own end are
@@ -1322,7 +1390,11 @@ refusal (§7, egress audit events). Plain-HTTP requests are refused 405
 ### 5.4 Session start and stop
 The session registry (`sallyd::session`, Task 12) owns every live session.
 
-**Start**, in this order:
+**Start**, in this order. A session with a model is first held to the host's memory, once: the
+limits of its containers together (the workspace's `runtime.memory`, the harness's 1 GiB, whether
+or not the session has started one, and the engine's) are at most 75% of the host's total memory,
+not of what is free, and what other live sessions have is not counted. Over it the start is
+refused `host-memory`, with nothing made (RT-INF-09).
 1. The session id is minted, and what the validation accepted is audited
    (`sallyd::session::accepted`): one `manifest.acknowledged_risk` per acknowledgement in
    effect, then `manifest.warn`. A failed append, or one whose task failed, launches nothing:
@@ -1335,8 +1407,17 @@ The session registry (`sallyd::session`, Task 12) owns every live session.
    `session.closed`.
 3. The container's init is watched for exit.
 4. Approvals, tools and the agent server are built in memory.
-5. Audit `session.start` (`model: {kind: "none"}` until a session can have a model).
-6. Bind `agent.sock` (0600) in the session's harness socket directory and serve it.
+5. Audit `session.start` (`model: {kind: "none"}`; `{kind: "library", driven: false, sha256}`,
+   the model's digest, for a session started with a model).
+6. Bind `agent.sock` (0600) in the session's harness socket directory and serve it. The session
+   is listed and supervised from here.
+7. For a session started with a model (`Registry::start_with_model`, which no control method
+   calls yet): its instance is launched (§3.5) and handed to the supervisor; its engine is
+   waited for until it is ready (§4.4); `llm.sock` is bound (0600) beside `agent.sock` and
+   handed to the supervisor, which serves it from then on. A stop or a shutdown meanwhile ends
+   the session for its own reason, and the start with it. An engine that is never ready ends
+   the session `start-failed`, with the cause in `infer.unload`. The caller is answered once
+   the model is served, or once the session has ended or its stop has failed.
 
 A failed `session.start` append binds nothing, writes a best-effort `session.stop`
 (`start-failed`: the entry may have reached the log) and stops the workspace. Any failure after it
@@ -1344,7 +1425,7 @@ ends the session with reason `start-failed`. Every `session.start` gets exactly 
 `session.stop`. Every workspace the registry received gets exactly one `session.closed` once
 its stop is confirmed, including one whose session never started (`start-failed`).
 
-TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
+TODO(#28): the harness container (Task 13).
 
 **Stop reasons:**
 - `request`: a client asked.
@@ -1357,8 +1438,7 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   then every session stops at once. A second signal meanwhile exits non-zero at once.
   A `sallyd` killed outright stops nothing; conmon's `--timeout` backstop (§3.3, #92) ends each
   session container `runtime.timeout` + 300 s after its `podman init`, and the next start's
-  orphan sweep removes the workspace, harness and inference containers and probes still left
-  (an inference container has no backstop yet, #134).
+  orphan sweep removes the workspace, harness and inference containers and probes still left.
   The start's stale-state step removes `sessions/` and `control.sock` in the runtime directory.
 - `start-failed`.
 - `relay-lost`: the workspace container ended on its own. Its entry is the relay, so whatever
@@ -1379,6 +1459,9 @@ TODO(#28): the harness container and `llm.sock` (Task 13, Task 12 PR C).
   closed).
 - `disconnect`: the control connection that created a session with `lifetime: "connection"`
   ended (§4.1).
+- `model-lost`: the engine of the session's model was lost, by its backend's word (§4.4) or since
+  it ended by itself, also between two chats. `infer.unload` names the cause. No engine is
+  started again.
 
 **Stop order** (once a stop returns, nothing from the session has any
 further effect):
@@ -1396,12 +1479,13 @@ further effect):
 4. The stop signal: a running `shell` is killed (`killed: session-stop`, the kill finished before
    its `tool.result`), an attached command likewise (its `sandbox.exec_result` `killed:
    session-stop`, and its attach answered so), and a write or delete that has not begun aborts
-   (`outcome: aborted`). The agent listener shuts down meanwhile.
+   (`outcome: aborted`). The agent listener and the `llm.sock` server shut down meanwhile; a chat
+   under way is cut, with its `llm.response`.
 5. At most 5 s (`STOP_DRAIN`) for the operations in flight to end, each with its `tool.result`.
    A session task that panics meanwhile is audited `session.crash`, so `session.crash`
    may precede a `session.stop` of any reason; the reason stays the first one. Then, for a
-   session with an inference instance, its engine's end, `infer.unload` (§3.5): the engine
-   served the calls of the drain. A refused one is an oplog line, and step 7 writes it.
+   session with an inference instance, its engine's end, `infer.unload` (§3.5), with the cause of
+   a loss told by then, whatever ended the session. A refused one is an oplog line, and step 7 writes it.
 6. The seal, then the one `session.stop {reason, in_flight}`. The session's
    audit handle (one per session, shared by its tools, approvals desk and agent server) stops
    admitting writes; writes already in flight get what is left of the same 5 s deadline; then
@@ -1430,8 +1514,8 @@ further effect):
    running, which may get none (#96). A later round, begun after its container's own pause, does
    not delay the answer: it may still run when a shutdown is answered, and the exit cuts it. That
    exit is non-zero and names the session, and the next start's sweep removes what is left;
-   conmon's backstop also ends the workspace, but not the instance, which has none yet (#134). If
-   podman or the disk is stuck for both containers, only conmon's backstop ends the workspace.
+   conmon's backstop also ends each container. If
+   podman or the disk is stuck for both containers, only conmon's backstop ends them.
    The instance's side also ends an instance the supervisor was not handed (§3.5). Step 1 shut
    the door: a later launch for the session is refused `no-session`. A round, after the
    supervisor's own handle if it has one, waits at most 30 s for the work on the instance, which
@@ -1454,8 +1538,8 @@ So after `session.stop` nothing agent-originated of the session is written: no `
 `approval.*` or `rpc.*` entry, whatever its `in_flight`. `sandbox.exec` and
 `sandbox.exec_result` are entries of the session's handle too, so they never follow
 `session.stop` either. Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
-does), the watchdog's (`session.resource_limit`, `session.kill_failed`) and egress closes (#95,
-`session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
+does), the watchdog's (`session.resource_limit`, `session.kill_failed`), an `infer.refuse` that was
+being written, and egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
 session follows it (RT-AUD-03), except entries of the egress and watchdog writers and of an
 instance's observer still outstanding at teardown (TODO(#156)): (i) an append whose task was
 aborted while it waited for or ran its blocking write (`EgressHandle::shutdown` aborts after its
@@ -2011,7 +2095,7 @@ sallyport/
     `sandbox.launch`.
   - `session.refuse` (actor `sallyd`, decision `refuse`): `{method, id?, reason, detail?,
     error?, client}`; reasons `unknown-session`, `listing-failed`, `shutting-down`,
-    `start-failed`, `launch-lost`, `stop-failed`. A `start-failed` carries `id` when an audit
+    `host-memory`, `start-failed`, `launch-lost`, `stop-failed`. A `start-failed` carries `id` when an audit
     append of the start (a manifest entry or `session.start`), or that append's task, failed;
     not yet for a failed `agent.sock` bind or a container that exited early (#259). A
     `launch-lost` (a launch task that was lost) carries `id`.
@@ -2034,8 +2118,13 @@ sallyport/
     answered: 503 `model-busy-wait`, or 502 with `engine-error` (and its `engine_status`),
     `bad-tool-call`, `model-lost`, `request-not-written` (a chat passed the check and could not be
     written for the engine) or `backend-error`. `status` is that of the reply prepared, which a
-    peer that leaves at that moment may not get. A chat under way when the server stops, whole
-    or streamed with no event yet, has no `llm.response`; its `session.stop` follows.
+    peer that leaves at that moment may not get. A chat under way when the server stops is cut:
+    `reason: session-stop`, with `status: null` when nothing was sent, else `cut: true`. When the
+    server stops since the engine is lost, the reason is `model-lost`, and a chat that was sent
+    nothing gets its 502. A chat's answer that was ready before the stop is still sent. All this ends
+    within the 2 s that the server's shutdown waits; a chat still there is aborted (one whose
+    entry takes longer to write, or whose client does not read). A request cut before its
+    `llm.request` leaves no entry.
 - **Approval rendering** (`approvals::render`; Task 10): the broker builds
   the text from the action itself. Printable ASCII is shown as is except `\` (`\\`); every other
   ASCII byte is `\xNN` and every other character `\u{…}`, so controls, ESC/CSI/OSC, bidi and

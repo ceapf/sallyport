@@ -128,7 +128,11 @@ fn session_line(p: &mut Printer<'_, '_>, s: &Session) {
             let tail = ["  scripted, driven, ", &turns, " turns, sha256 ", sha];
             p.line(&[base.as_slice(), tail.as_slice()].concat());
         }
-        _ => p.line(&base),
+        // The digest its library stores it under.
+        (ModelKind::Library, Some(sha)) => {
+            p.line(&[base.as_slice(), &["  model sha256 ", sha]].concat());
+        }
+        (ModelKind::None | ModelKind::Scripted | ModelKind::Library, _) => p.line(&base),
     }
 }
 

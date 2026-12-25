@@ -2,15 +2,21 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts nextest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images images-install fuzz redteam loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts nextest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images images-install fuzz redteam engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
-lint: fmt clippy fuzz-check forbid-unsafe deny mutants-paths
+lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 
 fmt:
 	$(CARGO) fmt --all -- --check
 
 clippy:
 	$(CARGO) clippy -q --workspace --all-targets -- -D warnings
+
+# tests/engine_rows.rs is built with its feature only, so clippy above never sees it. The
+# feature is that test file's alone: were it named in src/, sallyd would have a path for tests.
+engine-rows-lint:
+	@! grep -rn 'engine-rows' crates/*/src || { echo "engine-rows-lint: the feature is named in src/"; exit 1; }
+	$(CARGO) clippy -q -p sallyd --test engine_rows --features engine-rows -- -D warnings
 
 # The fuzz crate is detached from the workspace, so clippy above never builds it; type-check its
 # targets on the pinned stable toolchain, so a `pub` item they use cannot vanish unnoticed until
@@ -170,8 +176,8 @@ MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manife
                      hf/mod.rs hf/error.rs hf/names.rs hf/list.rs hf/plan.rs hf/head.rs)
 MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs types.rs profiles.rs \
                        overlap.rs scan.rs images.rs changes.rs cgroup.rs dirs.rs podman.rs binaries.rs \
-                       disk.rs stage.rs mount_probe.rs entries.rs storage.rs hermetic.rs \
-                       launch/error.rs launch/parts.rs budget.rs orphans.rs unload.rs connect.rs oci/mod.rs oci/config.rs oci/facts.rs \
+                       disk.rs stage.rs engine.rs mount_probe.rs entries.rs storage.rs hermetic.rs \
+                       launch/error.rs launch/parts.rs budget.rs orphans.rs unload.rs connect.rs infer_socket.rs oci/mod.rs oci/config.rs oci/facts.rs \
                        oci/intent.rs oci/linux.rs oci/mounts.rs oci/process.rs oci/seccomp.rs) \
                        $(addprefix crates/sallyd/src/daemon/,mod.rs crash.rs startup.rs stale.rs install.rs bundled.rs \
                          library.rs) \
@@ -279,6 +285,10 @@ images-install:
 
 # The shim runs inside a sandbox with nothing to rely on: it must stay a static binary with no
 # dependencies beyond std (it is part of what the sandbox trusts, so it stays small and dumb).
+# Nor may it, or a file of an image, hold the tests' stand-in engine (an example of this crate,
+# known by the file its mode is read from): an image is its pinned base, the shim, its own files
+# under images/ and the pinned downloads, which images/build.sh checks one by one.
+STAND_IN := /etc/stand-in-engine
 shim-check: shim
 	@command -v readelf >/dev/null || { echo "shim-check: readelf not found (install binutils)"; exit 1; }; \
 	bin=target/$(MUSL)/release/sally-shim; \
@@ -286,7 +296,11 @@ shim-check: shim
 	  echo "shim-check: $$bin is not statically linked"; exit 1; fi; \
 	n=$$($(CARGO) tree -p sally-shim --prefix none -e no-dev | wc -l); \
 	if [ "$$n" != 1 ]; then echo "shim-check: sally-shim has dependencies besides std"; exit 1; fi; \
-	echo "shim-check: ok (static, std only)"
+	grep -qF '"$(STAND_IN)"' crates/sally-shim/examples/stand_in_engine.rs || { \
+	  echo "shim-check: the stand-in engine is no longer known by $(STAND_IN)"; exit 1; }; \
+	if grep -raqF '$(STAND_IN)' $$bin images; then \
+	  echo "shim-check: the stand-in engine is in the shim or under images/"; exit 1; fi; \
+	echo "shim-check: ok (static, std only, no stand-in engine)"
 
 # Redacted by default: doctor output goes into reports and issues (CONTRIBUTING.md, public
 # repository rules).
@@ -306,7 +320,7 @@ doctor:
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 393
+REDTEAM_COUNT := 413
 REDTEAM_LISTS := target/redteam-lists
 redteam:
 	@v=$$(podman info --format '{{.Host.CgroupsVersion}}'); \
@@ -320,6 +334,14 @@ redteam:
 	@if [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then \
 	  $(TEST_RUN) $(CARGO) nextest run --workspace --no-tests=fail --run-ignored only -E '$(REDTEAM_WSL_FILTER)'; \
 	else echo "redteam: not WSL: $(REDTEAM_WSL_TEST) skipped (ignored), not passed"; fi
+
+# What the stand-in engine stands for, asked of the bundled inference image and a real model:
+# MODEL is its SHA-256 in the user's library, as `sally models list` shows it. By hand only, one
+# leg at a time. Without MODEL, or without an inference image and its engine's commit in the
+# installed images.lock, every leg fails: none is skipped.
+engine-rows:
+	MODEL='$(MODEL)' $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
+	  --test engine_rows -j 1 --no-fail-fast --no-tests=fail
 
 # RT-AG-09's bombs binary repeated under load (#141): LOADED_REPEATS loaded repeats of the whole
 # binary (so the fork-bomb test keeps its in-process neighbours), each its own test-run, while

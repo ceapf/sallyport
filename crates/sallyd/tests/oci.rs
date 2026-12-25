@@ -9,11 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sally_core::manifest::Cpus;
 use sallyd::sandbox::oci::intent::Built;
 use sallyd::sandbox::{
-    ImageRef, InferenceSpec, LaunchError, ScanLimits, SessionDirs, SessionId, harness_build,
-    inference_build, scan_mounts, workspace_build,
+    ImageRef, InferenceSpec, LaunchError, ScanLimits, SessionDirs, harness_build, inference_build,
+    scan_mounts, workspace_build,
 };
 
 mod common;
@@ -95,7 +94,7 @@ fn rt_sup_04_the_harness_config_passes_and_a_tampered_one_is_refused() {
     });
 }
 
-/// CPU inference: the real config passes (no hostname, no memory limit); `no_new_privs`
+/// CPU inference: the real config passes (no hostname); `no_new_privs`
 /// dropped is refused, and so is a GPU intent.
 #[test]
 fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
@@ -104,16 +103,8 @@ fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
         let (dir, _cleanup) = scratch("infer");
         let paths = x.paths("i-oci");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        let spec = InferenceSpec {
-            session: SessionId::parse(&format!("{}-i", x.scope)).unwrap(),
-            model: common::model::handed(&dir.join("data"), "oci").bind(),
-            image: test_image(),
-            gpu: false,
-            gpu_layers: 0,
-            context: 512,
-            cpus: Cpus::from_millis(1000),
-            memory: None,
-        };
+        let model = common::model::handed(&dir.join("data"), "oci");
+        let spec = engine_spec(&format!("{}-i", x.scope), model.bind());
         let built = inference_build(&x.common_args(&dirs), &spec).unwrap();
         let id = create_and_init(&x, built.argv.clone()).await;
         x.launcher.verify_config(&id, &built.intent).await.unwrap();
@@ -656,23 +647,97 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
         let paths = x.paths("md-i-c");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
         let spec = InferenceSpec {
-            session: SessionId::parse(&format!("{}-md-i-c", x.scope)).unwrap(),
-            model: x.model().bind(),
             image: image.clone(),
-            gpu: false,
-            gpu_layers: 0,
-            context: 512,
-            cpus: Cpus::from_millis(1000),
-            memory: None,
+            ..engine_spec(&format!("{}-md-i-c", x.scope), x.model().bind())
         };
         let built = inference_build(&x.common_args(&dirs), &spec).unwrap();
         let took = metadata_controls(&x, &built).await;
         x.live_session("md-i");
         let mut req = x.inference(x.model(), "md-i");
-        req.image = image;
+        req.image = as_engine(image);
         let i = x.launcher.launch_inference(req).await.unwrap();
         assert_metadata_off(&x, i.container(), took).await;
         x.launcher.stop_role(i).await.unwrap();
+    });
+}
+
+/// RT-SUP-03, the engine's other sources of settings: an engine reads its environment and two
+/// config files before its command line, so an inference image that declares a variable of the
+/// engine's, or holds one of the files or a link in the place of one, is refused before its
+/// container starts, by the name. So is one whose `PATH`, which picks the engine's file, is not
+/// the committed one. Control: in-test, first, the same image without them, whose `PATH` is its
+/// base's, starts; and a workspace's image may bring all of them.
+#[test]
+fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
+    const SYSTEM: &str = "/etc/llama.cpp/config.ini";
+    const USER: &str = "/.config/llama.cpp/config.ini";
+    let file = |at: &str| {
+        let dir = at.trim_end_matches("/config.ini");
+        format!("RUN mkdir -p {dir} && echo 'swa-full = true' > {at}\n")
+    };
+    rt().block_on(async {
+        let x = Lx::new();
+        x.live_session("brings");
+        let launch = |image: ImageRef| {
+            let mut req = x.inference(x.model(), "brings");
+            req.image = as_engine(image);
+            x.launcher.launch_inference(req)
+        };
+        let plain = launch(test_image()).await.unwrap();
+        x.launcher.stop_role(plain).await.unwrap();
+
+        let setting = "ENV LLAMA_ARG_CTX_SIZE=1\n";
+        let path =
+            "ENV PATH=/brought:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n";
+        for (extra, name) in [(setting, "LLAMA_ARG_CTX_SIZE"), (path, "PATH")] {
+            let e = match launch(image_with(extra)).await {
+                Ok(i) => {
+                    x.launcher.stop_role(i).await.unwrap();
+                    panic!("{extra}: the engine started")
+                }
+                Err(e) => e,
+            };
+            let LaunchError::ConfigMismatch(m) = &e else {
+                panic!("{extra}: {e:?}")
+            };
+            assert_eq!(m.field, format!("process.env.{name}"));
+            assert!(!e.to_string().contains("/brought"), "{e}");
+            x.assert_instance_gone("brings");
+        }
+
+        let link = format!("RUN mkdir -p /.config/llama.cpp && ln -s /etc/passwd {USER}\n");
+        let held = "the image holds it";
+        let legs = [
+            (file(SYSTEM), SYSTEM, held),
+            (file(USER), USER, held),
+            (link, USER, "not reached without a link"),
+        ];
+        for (n, (extra, at, why)) in legs.into_iter().enumerate() {
+            let e = match launch(image_with(&extra)).await {
+                Ok(i) => {
+                    x.launcher.stop_role(i).await.unwrap();
+                    panic!("{extra}: the engine started")
+                }
+                Err(e) => e,
+            };
+            let LaunchError::EngineConfig(r) = &e else {
+                panic!("{extra}: {e:?}")
+            };
+            assert_eq!(r.dest, at);
+            assert!(r.why.starts_with(why), "{extra}: {r}");
+            let refusals = x.events.list();
+            let refusals = refusals.iter().filter(|e| *e == "sandbox.refuse");
+            assert_eq!(refusals.count(), n + 1, "{extra}: one entry for each");
+            let args = x.events.args("sandbox.refuse").unwrap();
+            assert_eq!(args["reason"], "engine-config", "{args}");
+            x.assert_instance_gone("brings");
+        }
+
+        let all = [setting, path, &file(SYSTEM), &file(USER)].concat();
+        let mut req = x.request(&x.f.load(""), "brings-ws");
+        req.default_image = Some(image_with(&all));
+        let ws = x.launcher.launch_workspace(req).await.unwrap();
+        x.stop(ws).await;
     });
 }
 

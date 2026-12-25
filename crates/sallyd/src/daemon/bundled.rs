@@ -38,11 +38,17 @@ const COMMIT_HEX: usize = 40;
 /// The digits of an image digest.
 const DIGEST_HEX: usize = 64;
 
-/// The engine commit the bundled inference image was built from: 40 lowercase hex digits.
+/// An engine commit, as the lock or an inference image's label names it: 40 lowercase hex digits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineCommit(String);
 
 impl EngineCommit {
+    /// `text` as an engine commit; `None` unless it is exactly 40 digits of `0-9a-f`.
+    #[must_use]
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        lower_hex(text, COMMIT_HEX).then(|| Self(text.to_owned()))
+    }
+
     /// The digits.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -61,6 +67,41 @@ pub struct Bundled {
     pub inference: Option<ImageRef>,
     /// The engine commit the inference image was built from.
     pub engine_commit: Option<EngineCommit>,
+}
+
+impl Bundled {
+    /// The default CPU inference image with what this lock says of its engine; `None` without
+    /// that image.
+    #[must_use]
+    pub fn engine(&self) -> Option<EngineImage> {
+        self.inference.clone().map(|image| EngineImage {
+            image,
+            commit: self.engine_commit.clone(),
+        })
+    }
+}
+
+/// An inference image and the engine commit the same `images.lock` names for it. Only
+/// [`Bundled::engine`] makes one, and outside the tests every [`Bundled`] is read from one lock,
+/// so a launch is not given one image and the commit of another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineImage {
+    image: ImageRef,
+    commit: Option<EngineCommit>,
+}
+
+impl EngineImage {
+    /// The image.
+    #[must_use]
+    pub fn image(&self) -> &ImageRef {
+        &self.image
+    }
+
+    /// The engine commit it was built from; `None` when the lock names none.
+    #[must_use]
+    pub fn commit(&self) -> Option<&EngineCommit> {
+        self.commit.as_ref()
+    }
 }
 
 /// Why the lock's text was refused. Lines count from 1. A key the lock names wrongly is never
@@ -162,11 +203,7 @@ fn image(n: usize, key: &'static str, value: &str) -> Result<ImageRef, LockError
 
 /// `value` as an engine commit.
 fn commit(n: usize, value: &str) -> Result<EngineCommit, LockError> {
-    if lower_hex(value, COMMIT_HEX) {
-        Ok(EngineCommit(value.to_owned()))
-    } else {
-        Err(LockError::BadCommit(n))
-    }
+    EngineCommit::parse(value).ok_or(LockError::BadCommit(n))
 }
 
 /// Exactly `len` digits of `0-9a-f`.

@@ -8,7 +8,7 @@ use sally_core::library::{Entry, HandOff};
 use sally_core::model::hash::Digest;
 
 use sally_core::config::{ConfigError, check_runtime_binary};
-use sally_core::manifest::{ByteSize, Cpus, is_pinned_image_ref};
+use sally_core::manifest::{ByteSize, Cpus, Duration, is_pinned_image_ref};
 
 /// Why an argv could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -381,16 +381,20 @@ pub struct InferenceSpec {
     pub model: ModelBind,
     /// Inference image.
     pub image: ImageRef,
-    /// Pass the GPU through (`--device nvidia.com/gpu=all`).
+    /// GPU passthrough: the builder refuses it. TODO(#116): no GPU before its design review.
     pub gpu: bool,
-    /// `-ngl`.
+    /// Layers on the GPU: the builder refuses any but 0 (#116).
     pub gpu_layers: u32,
-    /// `-c`.
+    /// `-c`, at least 1.
     pub context: u32,
-    /// `--cpus`.
+    /// `--cpus`; the engine's threads follow from it.
     pub cpus: Cpus,
-    /// `--memory`; optional because mmap'd weights count as page cache.
-    pub memory: Option<ByteSize>,
+    /// `--memory`: at most three quarters of `host_memory`.
+    pub memory: ByteSize,
+    /// The host's total memory.
+    pub host_memory: ByteSize,
+    /// Its session's `runtime.timeout`; the instance's own conmon backstop follows from it.
+    pub timeout: Duration,
 }
 
 /// A model handed to an engine (SI-6). Its one constructor, [`VerifiedModel::handed`], takes the

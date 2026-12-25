@@ -13,14 +13,25 @@ use std::time::Duration;
 
 /// The file that holds the mode.
 const MODE: &str = "/etc/stand-in-engine";
+/// Made when it first answers with 503, for a test to see that it was asked.
+const ASKED: &str = "/tmp/asked";
+/// Holds the kernel's `/proc/uptime` as it was when the client of a `silent` stream had left.
+const ENDED: &str = "/tmp/ended";
 /// Answers with 503 before the first 200, in mode `loading`.
 const LOADING: usize = 4;
+/// How long the link stands at the socket's name in mode `planted`: the broker's first look comes
+/// once the launch's last checks are over.
+const LINKED: Duration = Duration::from_secs(5);
+/// How long the file stands there after it: the broker looks four times a second by then.
+const FILED: Duration = Duration::from_secs(2);
 /// A stream's pause between two events.
 const PAUSE: Duration = Duration::from_millis(100);
 /// Events before a stream's end, or before what the mode does in its middle.
 const EVENTS: usize = 3;
 /// What the `grow` mode writes at a time.
 const BLOCK: usize = 1024 * 1024;
+/// The blocks it holds at its peak: 256 MiB.
+const GROWN: usize = 256;
 /// In a request, it makes the `spin` mode work for ever.
 const MARKER: &str = "spin-on-this";
 
@@ -37,12 +48,19 @@ enum Mode {
     Never,
     /// Exits in the middle of a stream.
     Exit,
-    /// Takes memory without end in the middle of a stream.
+    /// Closes its connection in the middle of a stream, and runs on.
+    Early,
+    /// Takes [`GROWN`] blocks of memory in the middle of a stream, then goes on with it.
     Grow,
     /// Works for ever on a request that holds [`MARKER`]; answers others.
     Spin,
-    /// Streams for ever, until its client leaves.
-    Endless,
+    /// Falls silent in the middle of a stream, until its client leaves.
+    Silent,
+    /// As `Valid`, once a link has stood at the socket's name for [`LINKED`] and then a file for
+    /// [`FILED`].
+    Planted,
+    /// Never listens: a link stands at the socket's name for as long as it runs.
+    Linked,
     /// Answers a chat with this status.
     Status(u16),
 }
@@ -53,9 +71,12 @@ fn mode(word: &str) -> io::Result<Mode> {
         "loading" => Mode::Loading,
         "never" => Mode::Never,
         "exit" => Mode::Exit,
+        "early" => Mode::Early,
         "grow" => Mode::Grow,
         "spin" => Mode::Spin,
-        "endless" => Mode::Endless,
+        "silent" => Mode::Silent,
+        "planted" => Mode::Planted,
+        "linked" => Mode::Linked,
         "400" => Mode::Status(400),
         "500" => Mode::Status(500),
         other => return Err(io::Error::other(format!("no such mode: {other:?}"))),
@@ -66,6 +87,16 @@ fn main() -> io::Result<()> {
     let mode = mode(std::fs::read_to_string(MODE)?.trim())?;
     let socket = std::env::args().skip_while(|a| a != "--host").nth(1);
     let socket = socket.ok_or_else(|| io::Error::other("no --host"))?;
+    match mode {
+        Mode::Planted => plant(&socket)?,
+        Mode::Linked => {
+            std::os::unix::fs::symlink("/tmp", &socket)?;
+            loop {
+                std::thread::park();
+            }
+        }
+        _ => {}
+    }
     let listener = UnixListener::bind(socket)?;
     let mut refusals = match mode {
         Mode::Loading => LOADING,
@@ -76,6 +107,7 @@ fn main() -> io::Result<()> {
         let mut conn = conn?;
         let served = if refusals > 0 {
             refusals = refusals.saturating_sub(1);
+            std::fs::write(ASKED, b"")?;
             request(&mut conn).and_then(|_| status(&mut conn, 503))
         } else {
             serve(&mut conn, mode)
@@ -86,6 +118,16 @@ fn main() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Puts a link and then a file at `socket`, and takes each away again.
+fn plant(socket: &str) -> io::Result<()> {
+    std::os::unix::fs::symlink("/tmp", socket)?;
+    std::thread::sleep(LINKED);
+    std::fs::remove_file(socket)?;
+    std::fs::write(socket, b"")?;
+    std::thread::sleep(FILED);
+    std::fs::remove_file(socket)
 }
 
 /// One request: its head and its body.
@@ -123,19 +165,28 @@ fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
         }
     }
     if !body.contains(r#""stream":true"#) {
-        let choice = r#"{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}"#;
+        let one = [r#""max_tokens":1,"#, r#""max_tokens":1}"#];
+        let one = one.iter().any(|m| body.contains(m));
+        let finish = if one { "length" } else { "stop" };
+        let message = r#"{"role":"assistant","content":"hello"}"#;
+        let choice = format!(r#"{{"index":0,"message":{message},"finish_reason":"{finish}"}}"#);
         return whole(conn, &format!(r#"{{"choices":[{choice}]}}"#));
     }
     conn.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
-    let mut sent = 0;
-    while sent < EVENTS || mode == Mode::Endless {
+    for _ in 0..EVENTS {
         event(conn, r#"{"content":"hello"}"#, "null")?;
         std::thread::sleep(PAUSE);
-        sent = sent.saturating_add(1);
     }
     match mode {
         Mode::Exit => std::process::exit(3),
+        Mode::Early => return Ok(()),
         Mode::Grow => grow(),
+        // The request was read whole: the next that comes is the end.
+        Mode::Silent => {
+            let left = conn.read(&mut [0u8; 1]).map(drop);
+            std::fs::write(ENDED, std::fs::read("/proc/uptime")?)?;
+            return left;
+        }
         _ => {}
     }
     event(conn, "{}", r#""stop""#)?;
@@ -143,10 +194,10 @@ fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
     conn.write_all(b"0\r\n\r\n")
 }
 
-/// Takes memory, and uses it, until the kernel ends this process.
+/// Takes and uses [`GROWN`] blocks of memory, and gives them back.
 fn grow() {
     let mut held = Vec::new();
-    loop {
+    while held.len() < GROWN {
         held.push(std::hint::black_box(vec![1u8; BLOCK]));
     }
 }

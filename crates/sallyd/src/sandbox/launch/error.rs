@@ -1,18 +1,48 @@
 //! Launch and stop errors, and the reason codes of `sandbox.refuse`.
 
 use sally_core::audit::AuditError;
+use sally_core::model::ENGINE_COMMIT;
 
 use super::parts::PinError;
 use super::{RoleRunning, Running};
+use crate::daemon::bundled::EngineCommit;
 use crate::egress::inject::CredentialsError;
 use crate::egress::net::EgressError;
 use crate::sandbox::dirs::DirError;
 use crate::sandbox::inside::Mismatch;
 use crate::sandbox::mount_probe::Refused;
+use crate::sandbox::oci::facts::ImageConfig;
 use crate::sandbox::overlap::{HarnessClaimError, InstanceClaimError, ReserveError};
 use crate::sandbox::podman::PodmanError;
 use crate::sandbox::scan::ScanError;
 use crate::sandbox::types::{ArgvError, SessionId};
+
+/// The label an inference image carries with the engine commit it was built from.
+pub(super) const ENGINE_LABEL: &str = "sallyport.engine-commit";
+
+/// Which of the two that name an inference image's engine commit is at fault, and how. The image
+/// chose its label's text, so a malformed one is never shown.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EngineFault {
+    /// The lock names no engine commit.
+    #[error("images.lock: engine_commit is missing")]
+    LockMissing,
+    /// The lock names another one.
+    #[error("images.lock: engine_commit is {}", .0.as_str())]
+    LockOther(EngineCommit),
+    /// The image's config is not what `podman image inspect` prints.
+    #[error("the inference image's config cannot be read: {0}")]
+    Config(crate::sandbox::oci::Mismatch),
+    /// The image has no such label.
+    #[error("the inference image's label {ENGINE_LABEL} is missing")]
+    LabelMissing,
+    /// The label is no commit.
+    #[error("the inference image's label {ENGINE_LABEL} is not 40 lowercase hex digits")]
+    LabelMalformed,
+    /// The label names another one.
+    #[error("the inference image's label {ENGINE_LABEL} is {}", .0.as_str())]
+    LabelOther(EngineCommit),
+}
 
 /// Why a launch failed.
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +79,11 @@ pub enum LaunchError {
     /// only.
     #[error("image link at a mount destination: {0}")]
     MountLink(Refused),
+    /// The engine's image holds a config file the engine would read (RT-SUP-03), or the way to
+    /// one is a link or cannot be walked, so none can be ruled out: found in the same probe.
+    /// Names the guest path only.
+    #[error("the engine's image may hold no config file: {0}")]
+    EngineConfig(Refused),
     /// The mount-link probe could not be created, inited, read, walked or removed, or ran
     /// another image than the container: the launch never goes on without it.
     #[error("mount-link probe {step}: {msg}")]
@@ -104,6 +139,11 @@ pub enum LaunchError {
     /// GPU inference is refused until M3 (TODO(#116)): only CPU inference launches.
     #[error("gpu: GPU inference is not supported yet; only CPU inference launches")]
     GpuUnsupported,
+    /// `images.lock` or the inference image itself names another engine commit than the one the
+    /// model checks were written for, or none.
+    // TODO(#182): say how to build and install the right image once a build writes both.
+    #[error("{0}, and this sallyd's model checks are for engine commit {ENGINE_COMMIT}")]
+    EngineMismatch(EngineFault),
     /// A host object a harness or inference launch pinned changed before `podman init`.
     #[error("pinned path: {0}")]
     Pin(#[from] PinError),
@@ -166,6 +206,7 @@ impl LaunchError {
             | Self::Podman(_)
             | Self::StorageRoot(_)
             | Self::MountLink(_)
+            | Self::EngineConfig(_)
             | Self::Probe { .. }
             | Self::NotRunning(_)
             | Self::DiskSpace(_)
@@ -177,6 +218,7 @@ impl LaunchError {
             | Self::Instance(_)
             | Self::NoSession(_)
             | Self::GpuUnsupported
+            | Self::EngineMismatch(_)
             | Self::Pin(_)
             | Self::Command { .. }
             | Self::Audit(_)
@@ -204,6 +246,7 @@ impl LaunchError {
             Self::StorageRoot(_) => "storage-root",
             Self::MountMismatch(_) => "mount-mismatch",
             Self::MountLink(_) => "mount-link",
+            Self::EngineConfig(_) => "engine-config",
             Self::Probe { .. } => "probe",
             Self::ConfigMismatch(_) => "config-mismatch",
             Self::NotRunning(_) => "not-running",
@@ -217,6 +260,7 @@ impl LaunchError {
             Self::Harness(HarnessClaimError::Claimed(_)) => "overlap",
             Self::Instance(InstanceClaimError::Busy(_)) => "model-busy",
             Self::GpuUnsupported => "gpu-unsupported",
+            Self::EngineMismatch(_) => "engine-mismatch",
             Self::Pin(_) => "mount-changed",
             Self::Command { .. } => "podman",
             Self::Audit(_) | Self::Unaudited { .. } => "audit",
@@ -270,6 +314,38 @@ pub(super) fn cpu_only(gpu: bool) -> Result<(), LaunchError> {
     } else {
         Ok(())
     }
+}
+
+/// The engine of the image a launch was given, by the commit its `images.lock` names, is the one
+/// the model checks were written for ([`ENGINE_COMMIT`]): another may read a model file otherwise
+/// than the parser that passed it.
+pub(super) fn known_engine(commit: Option<&EngineCommit>) -> Result<(), LaunchError> {
+    match commit {
+        Some(c) if c.as_str() == ENGINE_COMMIT => Ok(()),
+        Some(c) => Err(LaunchError::EngineMismatch(EngineFault::LockOther(
+            c.clone(),
+        ))),
+        None => Err(LaunchError::EngineMismatch(EngineFault::LockMissing)),
+    }
+}
+
+/// The engine of an inference image, by the image's own label ([`ENGINE_LABEL`]), is the one the
+/// model checks were written for, as its lock's is ([`known_engine`]): an image and a lock that do
+/// not belong together are refused. `config` is what `podman image inspect` printed with
+/// `IMAGE_FORMAT`. Anything but that commit is the same refusal, an unreadable config included.
+pub(super) fn labelled_engine(config: &[u8]) -> Result<(), LaunchError> {
+    let fault = match ImageConfig::parse(config) {
+        Err(e) => EngineFault::Config(e),
+        Ok(c) => match c.labels.as_ref().and_then(|l| l.get(ENGINE_LABEL)) {
+            None => EngineFault::LabelMissing,
+            Some(text) => match EngineCommit::parse(text) {
+                None => EngineFault::LabelMalformed,
+                Some(c) if c.as_str() == ENGINE_COMMIT => return Ok(()),
+                Some(c) => EngineFault::LabelOther(c),
+            },
+        },
+    };
+    Err(LaunchError::EngineMismatch(fault))
 }
 
 /// `podman inspect` printed `true <pid>` with the pid checked after `init`.
@@ -333,6 +409,8 @@ pub(super) async fn received<T>(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
 
     use super::*;
     use crate::daemon::crash::JOIN_PANICKED;
@@ -421,10 +499,10 @@ mod tests {
         assert_eq!(LaunchError::NoDefaultImage.event(), "sandbox.refuse");
     }
 
-    /// A link found by the mount-link probe and a failed probe step are two refusals, neither a
-    /// mount mismatch; each names only the guest destination or the probe step.
+    /// A link found by the mount-link probe, a config file found there and a failed probe step
+    /// are three refusals, none a mount mismatch; each names only the guest path or the step.
     #[test]
-    fn a_mount_link_and_a_failed_probe_have_their_own_reasons() {
+    fn what_the_mount_link_probe_finds_and_its_own_failure_have_their_own_reasons() {
         let link = LaunchError::MountLink(Refused {
             dest: "/workspace/b/c".into(),
             why: "not reached without a link".into(),
@@ -434,6 +512,16 @@ mod tests {
         assert_eq!(
             link.to_string(),
             "image link at a mount destination: /workspace/b/c: not reached without a link"
+        );
+        let config = LaunchError::EngineConfig(Refused {
+            dest: "/etc/x.ini".into(),
+            why: "the image holds it".into(),
+        });
+        assert_eq!(config.event(), "sandbox.refuse");
+        assert_eq!(config.reason(), "engine-config");
+        assert_eq!(
+            config.to_string(),
+            "the engine's image may hold no config file: /etc/x.ini: the image holds it"
         );
         let probe = LaunchError::Probe {
             step: "init",
@@ -510,6 +598,80 @@ mod tests {
         assert_eq!(pin.reason(), "mount-changed");
         assert_eq!(pin.event(), "sandbox.refuse");
         assert_eq!(pin.detail(), "pinned path: /p: moved");
+    }
+
+    /// The commit in `images.lock` and the one in the image's label `sallyport.engine-commit` are
+    /// each held to the model checks' own: another, a missing or a malformed one is
+    /// `engine-mismatch`, and the text says which of the two is at fault and how. A malformed
+    /// label is not shown.
+    #[test]
+    fn an_engine_of_another_commit_is_refused_naming_the_lock_or_the_label() {
+        let lock = |commit: &str| {
+            let text = format!("engine_commit={commit}\n");
+            let lock = crate::daemon::bundled::parse_lock(text.as_bytes()).unwrap();
+            lock.engine_commit.unwrap()
+        };
+        assert!(known_engine(Some(&lock(ENGINE_COMMIT))).is_ok());
+        let other = "0".repeat(40);
+        for (bundled, named) in [(Some(lock(&other)), other.as_str()), (None, "missing")] {
+            let e = known_engine(bundled.as_ref()).unwrap_err();
+            assert_eq!(e.reason(), "engine-mismatch");
+            assert_eq!(e.event(), "sandbox.refuse");
+            let want = format!("engine_commit is {named}, and");
+            assert!(e.detail().contains(&want), "{e}");
+            assert!(e.detail().contains(ENGINE_COMMIT), "{e}");
+        }
+        let labelled = |label: &str| {
+            let config = json!({"Labels": {"other": "x", "sallyport.engine-commit": label}});
+            labelled_engine(config.to_string().as_bytes())
+        };
+        let says = |what: &str| {
+            format!(
+                "the inference image's label sallyport.engine-commit is {what}, and this \
+                 sallyd's model checks are for engine commit {ENGINE_COMMIT}"
+            )
+        };
+        assert!(labelled(ENGINE_COMMIT).is_ok());
+        let fault = |r: Result<(), LaunchError>| {
+            let e = r.unwrap_err();
+            assert_eq!(e.reason(), "engine-mismatch");
+            assert_eq!(e.event(), "sandbox.refuse");
+            let text = e.detail();
+            let LaunchError::EngineMismatch(f) = e else {
+                panic!("{e:?}")
+            };
+            (f, text)
+        };
+        let (f, text) = fault(labelled(&other));
+        assert_eq!(f, EngineFault::LabelOther(lock(&other)));
+        assert_eq!(text, says(&other));
+        for bad in [
+            String::new(),
+            "1".repeat(39),
+            "1".repeat(41),
+            ENGINE_COMMIT.to_uppercase(),
+            format!("g{}", "1".repeat(39)),
+            format!("{ENGINE_COMMIT}\n"),
+        ] {
+            let (f, text) = fault(labelled(&bad));
+            assert_eq!(f, EngineFault::LabelMalformed, "{bad:?}");
+            assert_eq!(text, says("not 40 lowercase hex digits"));
+        }
+        for none in [
+            &b"{}"[..],
+            br#"{"Labels":null}"#,
+            br#"{"Labels":{"a":"b"}}"#,
+        ] {
+            let (f, text) = fault(labelled_engine(none));
+            assert_eq!(f, EngineFault::LabelMissing);
+            assert_eq!(text, says("missing"));
+        }
+        for bad in [&b""[..], b"[]", br#"{"Labels":{"a":1}}"#] {
+            let (f, text) = fault(labelled_engine(bad));
+            assert!(matches!(f, EngineFault::Config(_)), "{f:?}");
+            let want = "the inference image's config cannot be read: ";
+            assert!(text.starts_with(want), "{text}");
+        }
     }
 
     /// RT-FS-16: a mount point beneath a mount is its own reason, not a changed mount.

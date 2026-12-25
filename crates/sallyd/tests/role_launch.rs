@@ -336,7 +336,7 @@ fn rt_fs_26_a_workspace_mount_swapped_after_create_is_refused_by_the_host_rechec
 /// only once it holds the slot (which its own failure then frees).
 async fn slot_probe(x: &Lx, tag: &str) -> LaunchError {
     let mut req = x.inference(x.model(), tag);
-    req.image = absent_image();
+    req.image = as_engine(absent_image());
     x.launcher.launch_inference(req).await.unwrap_err()
 }
 
@@ -551,6 +551,78 @@ fn an_instance_is_refused_for_a_gpu_first_then_outside_a_live_session() {
             "{e:?}"
         );
         refused(&e, "no-session");
+    });
+}
+
+/// An image whose `images.lock` names another engine commit than the one the model checks were
+/// written for, or none: its instance is refused `engine-mismatch` in a live session, audited,
+/// before any podman command. Control: the same image with this version's commit runs, in every
+/// other inference test (`stopping_inference_removes_its_container_only_and_frees_the_slot`).
+#[test]
+fn an_instance_of_another_engine_commit_is_refused_with_nothing_made() {
+    rt().block_on(async {
+        for commit in [Some("0000000000000000000000000000000000000000"), None] {
+            let (dir, _cleanup) = scratch("i-engine");
+            let x = Lx::with_podman(|real| logging_podman(&dir, real));
+            x.live_session("i-engine");
+            let before = logged(&dir);
+            let mut req = x.inference(x.model(), "i-engine");
+            req.image = engine_built_from(test_image(), commit);
+            let e = x.launcher.launch_inference(req).await.unwrap_err();
+            assert!(matches!(e, LaunchError::EngineMismatch(_)), "{e:?}");
+            let (event, args, _) = last(&x);
+            assert_eq!(event, "sandbox.refuse");
+            assert_eq!(args["role"], "inference");
+            assert_eq!(args["reason"], "engine-mismatch");
+            assert_eq!(logged(&dir), before, "no podman command ran");
+            // The refusal took no model slot: the next one is refused for its image, not for a
+            // slot that is held.
+            let e = slot_probe(&x, "i-engine").await;
+            assert!(matches!(e, LaunchError::ImageMissing(_)), "{e:?}");
+        }
+    });
+}
+
+/// An inference image whose own label names another engine commit than its `images.lock`, or that
+/// has none: its instance is refused `engine-mismatch`, audited, before any container of it is
+/// made. Control, first: the same image with the right label launches.
+#[test]
+fn an_image_whose_label_names_another_engine_is_refused_before_create() {
+    let (dir, _cleanup) = scratch("i-label");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        x.live_session("i-label");
+        let made = |seen: &[String]| seen.iter().any(|v| v == "create");
+        let (i, seen) = calls(
+            &dir,
+            x.launcher
+                .launch_inference(x.inference(x.model(), "i-label")),
+        )
+        .await;
+        let i = i.expect("control: the right label launches");
+        assert!(made(&seen) && started(&seen), "control: {seen:?}");
+        x.launcher.stop_role(i).await.unwrap();
+        let other = format!("LABEL sallyport.engine-commit={}\n", "0".repeat(40));
+        for (image, fault) in [
+            (image_with(&other), "0".repeat(40)),
+            (unlabelled_image(), "missing".to_owned()),
+        ] {
+            let mut req = x.inference(x.model(), "i-label");
+            req.image = as_engine(image);
+            let (e, seen) = calls(&dir, x.launcher.launch_inference(req)).await;
+            let e = e.unwrap_err();
+            assert!(matches!(e, LaunchError::EngineMismatch(_)), "{e:?}");
+            let want = format!("label sallyport.engine-commit is {fault}, and");
+            assert!(e.to_string().contains(&want), "{e}");
+            let (event, args, _) = last(&x);
+            assert_eq!(event, "sandbox.refuse");
+            assert_eq!(args["role"], "inference");
+            assert_eq!(args["reason"], "engine-mismatch");
+            assert!(!made(&seen) && !started(&seen), "{seen:?}");
+            // The slot is free again: the next one is refused for its image.
+            let e = slot_probe(&x, "i-label").await;
+            assert!(matches!(e, LaunchError::ImageMissing(_)), "{e:?}");
+        }
     });
 }
 
@@ -914,6 +986,8 @@ fn a_load_is_audited_first_and_its_model_stays_in_use_until_the_stop() {
         assert_eq!(load.1["templates"], templates.as_str());
         assert_eq!(load.1["size"], entry.size());
         assert_eq!(load.1["format"], "gguf");
+        assert_eq!(load.1["image"], test_image().as_str());
+        assert_eq!(load.1["engine_commit"], sally_core::model::ENGINE_COMMIT);
         let e = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
         assert!(matches!(e, LibraryError::InUse(_)), "{e:?}");
         x.launcher.stop_role(i).await.unwrap();

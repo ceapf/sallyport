@@ -24,6 +24,7 @@ on:
       - "crates/sallyd/tests/rpc.rs"
       - "crates/sallyd/tests/rpc/hands.rs"
       - "crates/sallyd/tests/session.rs"
+      - "crates/sallyd/tests/session_model.rs"
   push:
     branches: [main]
     paths:
@@ -43,6 +44,7 @@ on:
       - "crates/sallyd/tests/rpc.rs"
       - "crates/sallyd/tests/rpc/hands.rs"
       - "crates/sallyd/tests/session.rs"
+      - "crates/sallyd/tests/session_model.rs"
   schedule:
     - cron: "23 4 * * 1"
 permissions:

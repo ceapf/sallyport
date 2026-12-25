@@ -64,7 +64,7 @@ pub struct Intent {
     pub image: String,
     /// The command after the image.
     pub command: Vec<String>,
-    /// `--device nvidia.com/gpu=all`.
+    /// A GPU: no builder sets it, and the verifier refuses it (#116).
     pub gpu: bool,
 }
 
@@ -109,6 +109,6 @@ pub struct Built {
 pub struct Probe {
     /// The probe's container name (`sp-probe-<role>-<id>`).
     pub name: String,
-    /// Its checked `podman create` argv: the real one with no bind, overlay or GPU device.
+    /// Its checked `podman create` argv: the real one with no bind or overlay.
     pub argv: Vec<String>,
 }

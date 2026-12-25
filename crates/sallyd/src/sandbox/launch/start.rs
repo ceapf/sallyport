@@ -44,7 +44,9 @@ use super::{
     Stopper, WorkspaceRequest, blocking,
 };
 use crate::egress::net::EgressHandle;
+use crate::llm::engine::Loss;
 use crate::sandbox::commands::container_id;
+use crate::sandbox::engine::barred_files;
 use crate::sandbox::images::PresentImage;
 use crate::sandbox::inside::{Expect, check_in_container};
 use crate::sandbox::mount_probe::{
@@ -241,6 +243,23 @@ impl RoleRunning {
         if let Some(o) = &self.observer {
             // `stopping` logs a refused entry.
             let _ = o.stopping().await;
+        }
+    }
+
+    /// As [`engine_ending`](Self::engine_ending), for an instance whose session ends since its
+    /// engine was lost: the entry has the loss's reason, unless the engine ended by itself.
+    pub(crate) async fn engine_lost(&self, loss: Loss) {
+        if let Some(o) = &self.observer {
+            let _ = o.lost(loss).await;
+        }
+    }
+
+    /// Resolves once an instance's engine has ended by itself and its `infer.unload` was tried;
+    /// never for a harness.
+    pub(crate) async fn engine_over(&self) {
+        match &self.observer {
+            Some(o) => o.over().await,
+            None => std::future::pending().await,
         }
     }
 
@@ -779,8 +798,9 @@ impl Launcher {
     }
 
     /// The probe's `create`, `init`, inspect (its pid and image id), the walk of every
-    /// destination of the launch under its held `/proc/<pid>` directory, and a second inspect
-    /// while that directory is held, which must show the same pid and image.
+    /// destination of the launch, and of every path the role's image may not hold, under its
+    /// held `/proc/<pid>` directory, and a second inspect while that directory is held, which
+    /// must show the same pid and image.
     async fn probe_walk(&self, built: &Built) -> Result<String, LaunchError> {
         let p = &built.probe;
         self.run("create", p.argv.iter().map(OsString::from))
@@ -798,10 +818,12 @@ impl Launcher {
             msg: format!("unexpected {:?}", out.trim()),
         })?;
         let dests = destinations(&built.intent);
+        let barred = barred_files(built.intent.role);
         let dir = blocking(move || {
             let dir = open_proc(pid).map_err(|msg| LaunchError::Probe { step: "walk", msg })?;
-            walk_in(&dir, &dests).map_err(|e| match e {
+            walk_in(&dir, &dests, barred).map_err(|e| match e {
                 WalkError::Link(r) => LaunchError::MountLink(r),
+                WalkError::Barred(r) => LaunchError::EngineConfig(r),
                 e @ WalkError::Root(_) => LaunchError::Probe {
                     step: "walk",
                     msg: e.to_string(),

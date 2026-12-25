@@ -4,6 +4,8 @@
 //! backstop, #92) and its `.Config.Healthcheck` (RT-SUP-05) from
 //! `podman inspect`, and the image's `Config`.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 
 use super::Mismatch;
@@ -153,7 +155,7 @@ impl ContainerPaths {
     }
 }
 
-/// The fields of an image's `Config` that reach the OCI config. Not
+/// The fields of an image's `Config` that reach the OCI config, and its labels, which do not. Not
 /// `deny_unknown_fields`: the other fields are not read here. Image health checks and
 /// image-declared volumes are disabled by the argv (`--no-healthcheck`, `--image-volume=ignore`),
 /// and a container whose inspect output shows a health check is refused. Whatever reaches
@@ -170,6 +172,10 @@ pub struct ImageConfig {
     /// The stop signal, as the image names it.
     #[serde(rename = "StopSignal", default)]
     pub stop_signal: Option<String>,
+    /// The image's labels, by name. None reaches the OCI config: an inference launch reads the
+    /// engine commit there (`launch/error.rs`).
+    #[serde(rename = "Labels", default)]
+    pub labels: Option<BTreeMap<String, String>>,
 }
 
 impl ImageConfig {
@@ -449,6 +455,11 @@ mod tests {
         .unwrap();
         assert_eq!(c.env, Some(vec!["PATH=/bin".to_owned()]));
         assert_eq!(c.entrypoint, None);
+        let labels = BTreeMap::from([("a".to_owned(), "b".to_owned())]);
+        assert_eq!(c.labels, Some(labels));
+        for none in [&br#"{}"#[..], br#"{"Labels":null}"#] {
+            assert_eq!(ImageConfig::parse(none).unwrap().labels, None);
+        }
         let c = ImageConfig::parse(br#"{"Entrypoint":["/e"],"StopSignal":"SIGTERM"}"#).unwrap();
         assert_eq!(c.entrypoint, Some(vec!["/e".to_owned()]));
         assert_eq!(c.stop_signal.as_deref(), Some("SIGTERM"));
@@ -456,6 +467,8 @@ mod tests {
             &br#"{"Env":"PATH=/bin"}"#[..],
             br#"{"Env":[],"Env":[]}"#,
             br#"{"StopSignal":1}"#,
+            br#"{"Labels":["a"]}"#,
+            br#"{"Labels":{"a":1}}"#,
             b"[]",
             b"{} {}",
             b"\xff",
