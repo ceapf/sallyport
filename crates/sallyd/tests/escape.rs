@@ -954,32 +954,37 @@ fn the_built_workspace_image_passes_the_entry_checks() {
 }
 
 /// The image job: the locked harness image itself, launched through the launcher's harness path
-/// with a task and no socket in its folder, runs its own command: that loads both of its packages
-/// under the launch's limits, takes its task, finds no tools, says so in one line and ends with
-/// status 1, and the relay with it. The relay ends with 1 as well when it cannot start its
-/// command, so the line is what tells.
+/// with a task and no socket in its folder but `out.sock`, runs its own command: that loads both of
+/// its packages under the launch's limits, takes its task, finds no tools, says so in one line and
+/// ends with status 1, and the relay with it. The relay ends with 1 as well when it cannot start
+/// its command, so the line, on the connection of the command's standard error, is what tells, and
+/// the report that the command ended with 1.
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_harness_image_runs_its_own_command() {
     rt().block_on(async {
+        let (tx, said) = std::sync::mpsc::channel();
         let (status, output) = ended("harness", async |x: Lx| {
-            x.live_session("bc");
+            let paths = x.live_session("bc");
+            // Bound first: the request finds this one there.
+            take_output_to(&paths.harness_sockets(), Some(tx.clone()));
             let mut req = x.harness(&x.f.load(""), "bc");
             req.default_image = Some(built_image("harness"));
             x.launcher.launch_harness(req).await
         })
         .await;
         assert_eq!(status, 1, "{output}");
-        // The relay and podman's log may write lines of their own; there is no other beside them.
-        let said: Vec<&str> = output
-            .lines()
-            .filter(|l| !l.starts_with("sally-shim: ") && !l.starts_with("time=\""))
-            .collect();
-        assert_eq!(said.len(), 1, "{output}");
-        assert!(
-            said[0].starts_with("harness: the tools failed ("),
-            "{output}"
-        );
+        // The relay and podman's log may write lines of their own; the container's own output has
+        // no other.
+        let other = |l: &&str| !l.starts_with("sally-shim: ") && !l.starts_with("time=\"");
+        assert_eq!(output.lines().filter(other).count(), 0, "{output}");
+        let limit = std::time::Duration::from_secs(10);
+        let mut said: Vec<Vec<u8>> = (0..3).map(|_| said.recv_timeout(limit).unwrap()).collect();
+        said.sort();
+        assert_eq!([&said[0][..], &said[2]], [&b"1"[..], b"re\x01"]);
+        let line = String::from_utf8(said[1].clone()).unwrap();
+        assert!(line.starts_with("2harness: the tools failed ("), "{line}");
+        assert!(line.ends_with('\n') && line.lines().count() == 1, "{line}");
     });
 }
 
