@@ -1053,7 +1053,8 @@ finds the session holding the id; none is `unknown-id` (`approval.decide refuse`
 must carry the digest of the prompt the client showed (`digest-mismatch`) and, for a cut prompt,
 `full_shown` (`full-text-not-shown`); refused, the prompt stays pending. A cut prompt whose full
 text is over 256 KiB is sent `full_unavailable` and can only be denied (TODO(#108)).
-`approve` runs that one action once. `deny_all_session` needs a pending id (a stale one is
+`approve` runs that one action once; an approve whose call was withdrawn while it was recorded
+is answered `withdrawn`: the call was denied. `deny_all_session` needs a pending id (a stale one is
 `unknown-id` and sets nothing); it denies that request and every pending one, each with its own
 entry, and latches the session: every later prompt is denied `session-denied` unasked, while
 actions that need no approval still run. It cannot be undone. There is no "allow for this
@@ -2231,7 +2232,9 @@ sallyport/
     is null when the cancel or close came before the call reached the queue (it is kept until
     the call ends, so that call is never shown). A withdraw that reaches a prompt a decision has
     taken, while its `approval.decide` is written, is written right after it, and the asker is
-    denied `withdrawn` whatever the decision (no ticket); once the decision has settled the call,
+    denied `withdrawn` whatever the decision (no ticket); an approve whose call was withdrawn
+    while it was recorded is answered `withdrawn`: the call was denied; once the decision has
+    settled the call,
     in the lock section just before it answers, nothing is kept for the call and a later
     withdraw writes nothing, even one that lands before the answer is delivered (a cancel never
     drops a running call). The session's stop withdraws every pending prompt, and every decision
