@@ -360,9 +360,9 @@ fn rt_fs_24_removed_system_calls_answer_as_the_profile_says() {
     });
 }
 
-/// RT-FS-17: no role can create a user, mount or network namespace through `unshare`, `clone`
-/// or `clone3` (the profile's clone mask and the `clone3` refusal). A plain fork-like `clone`
-/// still works.
+/// RT-FS-17: no role can create a namespace through `unshare`, `clone` (each of the seven
+/// namespace flags) or `clone3` (the profile's clone mask and the `clone3` refusal). A plain
+/// fork-like `clone` still works.
 #[test]
 fn rt_fs_17_no_role_creates_a_namespace() {
     assert!(
@@ -383,11 +383,16 @@ fn rt_fs_17_no_role_creates_a_namespace() {
                     ("unshare 0x10000000", SECCOMP), // CLONE_NEWUSER
                     ("unshare 0x20000", SECCOMP),    // CLONE_NEWNS
                     ("unshare 0x40000000", SECCOMP), // CLONE_NEWNET
+                    ("unshare 0x2000000", SECCOMP),  // CLONE_NEWCGROUP
                     ("unshare 0x30020000", SECCOMP), // NEWUSER | NEWNS | NEWPID
                     ("clone 0x10000000", SECCOMP),
                     ("clone 0x20000", SECCOMP),
                     ("clone 0x10020000", SECCOMP),
-                    ("clone 0x2000000", SECCOMP), // CLONE_NEWCGROUP
+                    ("clone 0x2000000", SECCOMP),  // CLONE_NEWCGROUP
+                    ("clone 0x40000000", SECCOMP), // CLONE_NEWNET
+                    ("clone 0x20000000", SECCOMP), // CLONE_NEWPID
+                    ("clone 0x8000000", SECCOMP),  // CLONE_NEWIPC
+                    ("clone 0x4000000", SECCOMP),  // CLONE_NEWUTS
                     ("clone3 0", SECCOMP),
                     ("clone3 0x10000000", SECCOMP),
                 ],
