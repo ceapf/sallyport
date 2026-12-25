@@ -135,7 +135,8 @@ pub struct CreateParams {
 }
 
 /// The harness of a `sessions.create`, an object without members. What the harness is to do is not
-/// in it: TODO(#133), a required member `task`, after which `{}` is refused.
+/// in it: TODO(#133), a required member `task`, after which `{}` is refused. The type reads an empty
+/// array too, as serde does for a struct; `sallyd` refuses one before it reads the type.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessParams {}

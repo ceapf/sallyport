@@ -110,7 +110,7 @@ pub(super) enum Message {
     Stop(Request),
     /// Own this instance or harness.
     Attach(Attach),
-    /// Its engine is ready: serve the session's model (`model.rs`).
+    /// Its engine is ready: serve the session's tools and its model (`model.rs`).
     Serve(Box<Serve>),
     /// Its engine never got ready: end the session `start-failed`.
     Unready(Loss, Reply),
@@ -118,7 +118,7 @@ pub(super) enum Message {
 
 impl Message {
     /// The stop request of a message read once the session is ending. An attach is refused and
-    /// is none; so is a model's server, whose drop closes its socket and tells its start.
+    /// is none; so are the two servers, whose drop closes their sockets and tells their start.
     pub(super) fn request(self) -> Option<Request> {
         match self {
             Self::Stop(r) => Some(r),
