@@ -17,20 +17,23 @@ const MAX_GLOB_LEN: usize = 256;
 /// mounts it also reads the protected folders for links (MANIFEST_SPEC §2) and reports a list it
 /// could not complete as `denylist-incomplete` at `filesystem`; with none, nothing is checked
 /// against it, so no folder is read.
+///
+/// An entry with `..` can be read in two ways: as text, where `~/s/../x` is `~/x`, and as the
+/// kernel does, which climbs from where a linked `~/s` leads. Where the two differ, each is a
+/// rule, the text's first. Both are named by the text's path, `~/x`.
 pub(super) fn denylist(m: &Manifest, env: &HostEnv, d: &mut Diags) -> Denylist {
-    let extra: Vec<PathBuf> = m
-        .filesystem
-        .deny
-        .iter()
-        .enumerate()
-        .filter_map(|(i, raw)| match paths::expand(raw, &env.home) {
-            Ok(p) => Some(paths::normalize(&p)),
-            Err(msg) => {
-                d.error(format!("filesystem.deny[{i}]"), Code::InvalidValue, msg);
-                None
+    let mut extra: Vec<PathBuf> = Vec::new();
+    for (i, raw) in m.filesystem.deny.iter().enumerate() {
+        match paths::expand(raw, &env.home) {
+            Ok(p) => {
+                let text = paths::normalize(&p);
+                let kernel = (text != p).then_some(p);
+                extra.push(text);
+                extra.extend(kernel);
             }
-        })
-        .collect();
+            Err(msg) => d.error(format!("filesystem.deny[{i}]"), Code::InvalidValue, msg),
+        }
+    }
     if m.filesystem.mounts.is_empty() {
         return Denylist::without_links(env, &extra);
     }

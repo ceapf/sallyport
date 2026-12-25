@@ -794,6 +794,7 @@ fn places_on_the_way(p: &Path, forms: &[PathBuf]) -> Vec<Place> {
 /// be read whole is one), and at the first link past [`MAX_HOPS`], which is kept: a folder in
 /// its place would make the path resolve again. A file left with `..` is climbed like a folder,
 /// though the kernel stops there: that keeps the file, and what comes after it.
+// TODO(#527): one budget for all the walks of a validation, and a passing read error reported.
 fn way(p: &Path) -> Vec<(PlaceKind, PathBuf)> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
