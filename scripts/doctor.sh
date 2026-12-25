@@ -185,7 +185,7 @@ if have podman; then
   info_all="$("${PM[@]}" info --format 'rootless={{.Host.Security.Rootless}} runtime={{.Host.OCIRuntime.Name}} cgroups={{.Host.CgroupsVersion}} mgr={{.Host.CgroupManager}} net={{.Host.NetworkBackend}}' 2>&1)"
   info="$(echo "$info_all" | grep '^rootless=' | head -n 1)"
   [ -n "$info" ] || info="$info_all"
-  ctr="$("${PM[@]}" run --rm "$ALPINE" sh -c 'id; cat /proc/self/uid_map' 2>&1)"
+  ctr="$("${PM[@]}" run --rm --network=none "$ALPINE" sh -c 'id; cat /proc/self/uid_map' 2>&1)"
   v1_raw="$v1_raw"$'\n'"\$ podman --version: $(podman --version 2>&1)"$'\n'"\$ runtime: $("${RUNTIME:-crun}" --version 2>&1 | head -n 1)"$'\n'"\$ podman info: $info_all"$'\n'"\$ podman run alpine id; uid_map"$'\n'"$ctr"
   myuid="$(id -u)"
   ok=1
@@ -232,7 +232,7 @@ else
   if [ -z "$img" ]; then
     report V2 "$v2_fail_status" "no CUDA base image tag could be pulled$cdi_hint" "$v2_raw"$'\n'"$cdi" "$v2_block"
   else
-    out="$("${PM[@]}" run --rm --device nvidia.com/gpu=all --security-opt label=disable "$img" nvidia-smi 2>&1)"
+    out="$("${PM[@]}" run --rm --network=none --device nvidia.com/gpu=all --security-opt label=disable "$img" nvidia-smi 2>&1)"
     # nvidia-smi's table pads the name and follows it with Persistence-M ("On"/"Off"); cut at the padding.
     gpu="$(echo "$out" | grep -o -E 'NVIDIA [A-Za-z0-9 ]+' | head -n 1 | sed -E 's/ {2,}.*$//; s/ *$//')"
     raw="$v2_raw"$'\n'"\$ nvidia-ctk cdi list"$'\n'"$cdi"$'\n'"\$ podman run … $img nvidia-smi"$'\n'"$out"
@@ -250,11 +250,11 @@ fi
 uid="$(id -u)"
 ctrl="$(cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers" 2>&1)"
 if have podman; then
-  lim="$("${PM[@]}" run --rm --memory 128m --pids-limit 50 "$ALPINE" sh -c 'cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max' 2>&1)"
+  lim="$("${PM[@]}" run --rm --network=none --memory 128m --pids-limit 50 "$ALPINE" sh -c 'cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max' 2>&1)"
 else
   lim="podman not installed"
 fi
-raw="\$ user@$uid.service cgroup.controllers"$'\n'"$ctrl"$'\n'"\$ podman run --memory 128m --pids-limit 50 …"$'\n'"$lim"
+raw="\$ user@$uid.service cgroup.controllers"$'\n'"$ctrl"$'\n'"\$ podman run --network=none --memory 128m --pids-limit 50 …"$'\n'"$lim"
 cgv="$(have podman && podman info --format '{{.Host.CgroupsVersion}} {{.Host.CgroupManager}}' 2>/dev/null)"
 raw="\$ podman info cgroups: ${cgv:-n/a}  |  /sys/fs/cgroup fstype: $(stat -fc %T /sys/fs/cgroup)  |  systemd: $(systemctl is-system-running 2>&1)"$'\n'"$raw"
 ok=1
