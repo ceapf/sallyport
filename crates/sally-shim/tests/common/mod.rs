@@ -3,6 +3,7 @@
 //! shim binary (relay_bin.rs, relay_stall.rs).
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -14,7 +15,8 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sally_shim::{Limiter, ListenSpec, bind, logger, serve};
+use sally_shim::entry::{self, CHILD_POLL, Serve, Wiring};
+use sally_shim::{END_WAIT, LAST_LINE_WAIT, Limiter, ListenSpec, bind, logger, serve};
 
 pub const T: Duration = Duration::from_secs(5);
 /// A closed connection must be seen well inside this; a read timeout is a failure.
@@ -32,6 +34,10 @@ impl Scratch {
     }
     pub fn sock(&self) -> PathBuf {
         self.0.join("u.sock")
+    }
+    /// The path of `run` mode's output socket.
+    pub fn out(&self) -> PathBuf {
+        self.0.join("o.sock")
     }
 }
 
@@ -168,6 +174,66 @@ pub fn read_exact_one(c: &mut TcpStream) -> Option<u8> {
 
 pub fn shim_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_sally-shim"))
+}
+
+// ---- a variant of the binary (relay_bin, relay_panic, relay_stall) -------------------------
+
+/// Set only by the tests, to the variant's arguments, one per line.
+const VARIANT: &str = "SALLY_SHIM_TEST_VARIANT_ARGS";
+/// Set only by the tests, to the variant's output socket.
+const VARIANT_OUT: &str = "SALLY_SHIM_TEST_VARIANT_OUT";
+
+/// The body of a test binary's `variant_entry`: with [`VARIANT`] set, the shim binary's own
+/// `entry::main` over that output socket and with `serve` as its accept loop, whose status ends
+/// the process; otherwise nothing. The binary's output socket has one fixed path, which only a
+/// container has, so `run` mode runs on the host as this variant alone.
+pub fn variant_main(accept_loop: Serve) {
+    let Some(args) = std::env::var_os(VARIANT) else {
+        return;
+    };
+    let args: Vec<OsString> = args.to_str().unwrap().lines().map(OsString::from).collect();
+    let wiring = Wiring {
+        serve: accept_loop,
+        exit: Arc::new(|code| std::process::exit(code)),
+        end_wait: END_WAIT,
+        last_line_wait: LAST_LINE_WAIT,
+        poll: CHILD_POLL,
+        out: std::env::var_os(VARIANT_OUT).unwrap().into(),
+    };
+    std::process::exit(i32::from(entry::main(args.into_iter(), &wiring)));
+}
+
+/// This test binary, re-run as its `variant_entry` with `args` and the output socket `out`.
+pub fn variant(args: &[&str], out: &Path) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "variant_entry",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(VARIANT, args.join("\n"))
+    .env(VARIANT_OUT, out);
+    cmd
+}
+
+/// Takes three connections at `path` and reads each to its end: what each carried, its naming
+/// byte first, in the order of those bytes.
+pub fn out_server(path: &Path) -> thread::JoinHandle<Vec<Vec<u8>>> {
+    let listener = UnixListener::bind(path).unwrap();
+    thread::spawn(move || {
+        let read = |mut s: UnixStream| {
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                s.read_to_end(&mut got).unwrap();
+                got
+            })
+        };
+        let taken = [(); 3].map(|()| read(listener.accept().unwrap().0));
+        let mut got = taken.map(|t| t.join().unwrap()).to_vec();
+        got.sort();
+        got
+    })
 }
 
 /// Bound on waiting for a line from the shim binary. It only guards against a hang: the test

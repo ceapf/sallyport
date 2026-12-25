@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::io::{self, Write, stderr, stdin, stdout};
 use std::net::TcpListener;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -19,10 +19,11 @@ use std::time::Duration;
 
 use crate::args::{ArgError, Listeners, Mode, USAGE, is_absolute_file, parse_args};
 use crate::end::{self, Cause, Ender, Exit, RESERVED};
+use crate::output::{self, Report};
 use crate::relay::{self, Limiter};
 
 /// The status of a relay that never came up (a bind, the logger, the watchdog or an accept loop
-/// that could not start, or `run`'s command that did not start: it comes up once its start has
+/// that could not start, `run`'s output socket that could not be opened, or `run`'s command that did not start: it comes up once its start has
 /// finished), of `run`'s command whose status could not be read, and of stdio mode's errors
 /// (its stdin thread that cannot start among them).
 pub const NOT_UP: u8 = 1;
@@ -49,6 +50,8 @@ pub struct Wiring {
     pub last_line_wait: Duration,
     /// [`CHILD_POLL`] in the binary.
     pub poll: Duration,
+    /// `run` mode's output socket: [`output::OUT_SOCKET`] in the binary.
+    pub out: PathBuf,
 }
 
 /// How `run` mode ended.
@@ -117,8 +120,10 @@ fn idle(
     Ok(RESERVED)
 }
 
-/// `run`: the listeners, then the command; its status is the relay's unless the relay is ended
-/// first, which ends the command first ([`run_child`]).
+/// `run`: the output connections, the listeners, then the command; its status is the relay's
+/// unless the relay is ended first, which ends the command first ([`run_child`]). How the command
+/// ended is reported once it is reaped, before the relay's own last line; one that did not start,
+/// or whose status could not be read, has no report.
 fn run(
     listeners: Listeners,
     command: &[String],
@@ -126,10 +131,17 @@ fn run(
     causes: &Receiver<Cause>,
     wiring: &Wiring,
 ) -> io::Result<u8> {
+    let (streams, reporter) = output::open(&wiring.out)?;
     start(listeners, ender, wiring)?;
-    match run_child(command, causes, wiring.poll)? {
-        RunEnd::Exited(status) => Ok(status_code(status)),
+    match run_child(command, streams.into_stdio(), causes, wiring.poll)? {
+        RunEnd::Exited(status) => {
+            if let Some(report) = Report::of(status) {
+                reporter.send(report);
+            }
+            Ok(status_code(status))
+        }
         RunEnd::Ended(cause) => {
+            reporter.send(Report::Relay);
             say_last(wiring, end::line(cause, true));
             Ok(RESERVED)
         }
@@ -203,9 +215,10 @@ fn start(listeners: Listeners, ender: &Ender, wiring: &Wiring) -> io::Result<boo
 }
 
 /// Starts `command` (`[absolute path, args...]`, never looked up in `PATH`) with an empty
-/// standard input, this process's standard output and error, and its environment, then waits
-/// for whichever comes first: the child's exit, or a cause on `causes`, which ends the child
-/// (SIGKILL) and reaps it first. With every sender gone it waits for the child alone. `poll` is
+/// standard input, `out` and `err` as its standard output and error (this process keeps neither
+/// once the child has started), and this process's environment, then waits for whichever comes
+/// first: the child's exit, or a cause on `causes`, which ends the child (SIGKILL) and reaps it
+/// first. With every sender gone it waits for the child alone. `poll` is
 /// how often the child is looked at meanwhile (std alone has no way to wait on a child and a
 /// channel at once: a pidfd would need libc).
 ///
@@ -219,6 +232,7 @@ fn start(listeners: Listeners, ender: &Ender, wiring: &Wiring) -> io::Result<boo
 /// container. TODO(#439): the issue records why.
 pub fn run_child(
     command: &[String],
+    (out, err): (Stdio, Stdio),
     causes: &Receiver<Cause>,
     poll: Duration,
 ) -> io::Result<RunEnd> {
@@ -232,6 +246,8 @@ pub fn run_child(
     let mut child = Command::new(path)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
         .spawn()
         .map_err(|e| {
             io::Error::new(
