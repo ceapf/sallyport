@@ -24,10 +24,11 @@ fn identity_of(meta: &std::fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
-/// Red first: a stored blob with a second name outside `blobs/` is refused, naming its link
-/// count and the import that may hold it; with its one name again it passes.
+/// RT-MDL-07, red first: a stored blob with a second name outside `blobs/` is refused, naming its
+/// link count and the import that may hold it. Control: with its one name it is handed over, both
+/// before that and once the second name is gone.
 #[test]
-fn a_blob_with_a_second_name_outside_blobs_is_refused_and_with_one_it_passes() {
+fn rt_mdl_07_a_blob_with_a_second_name_outside_blobs_is_refused_and_with_one_it_passes() {
     let root = TmpRoot::new("handoff-linked");
     let (mut lib, entry) = with(&root, &gguf("a"));
     drop(lib.hand_off(entry.digest(), None).unwrap());
@@ -108,12 +109,13 @@ fn a_descriptor_is_never_given_the_identity_of_what_the_name_holds_now() {
     );
 }
 
-/// A blob rewritten in place after its import, at the same size and with its mode restored,
-/// is refused by its SHA-256.
+/// RT-MDL-07: a blob rewritten in place after its import, at the same size and with its mode
+/// restored, is refused by its SHA-256. Control, first: the unchanged blob is handed over.
 #[test]
-fn a_blob_changed_after_its_import_is_refused() {
+fn rt_mdl_07_a_blob_changed_after_its_import_is_refused() {
     let root = TmpRoot::new("handoff-changed");
     let (mut lib, entry) = with(&root, &gguf("a"));
+    drop(lib.hand_off(entry.digest(), None).expect("control"));
     let blob = blob_of(&root, &entry);
     chmod(&blob, 0o644);
     std::fs::write(&blob, gguf("b")).unwrap();
@@ -250,9 +252,10 @@ fn a_blob_a_tightened_rule_no_longer_accepts_is_refused() {
     assert_eq!(e.code(), "bad_version");
 }
 
-/// The caller's templates digest: the same passes, another is refused.
+/// RT-MDL-07: a model whose templates are not the ones its user was shown is refused. Control,
+/// first: with the digest of the ones shown it is handed over.
 #[test]
-fn the_hand_off_refuses_templates_other_than_the_ones_shown() {
+fn rt_mdl_07_the_hand_off_refuses_templates_other_than_the_ones_shown() {
     let root = TmpRoot::new("handoff-templates");
     let bytes = sized(Gguf::valid())
         .kv_str("tokenizer.chat_template", b"{{ messages }}")
