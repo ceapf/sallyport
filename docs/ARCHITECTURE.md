@@ -2205,12 +2205,12 @@ sallyport/
   full text) is printed behind a gutter (`  | `), wrapped by the CLI to the terminal's width
   (one column to spare), never inside an escape or a marked run, so no row of request text
   starts where a broker line does. When the prompt is taller than the screen, and above every
-  question asked again, the CLI prints the approval line, the first rows of the action that fit,
-  how many rows it left out, the risk and the digest again, so the start of the action is in
-  the last screen before the question. A prompt can only be denied when fewer than 4 rows of the
-  action's start fit, when the terminal's size is not known or is under 40 columns (laid out at
-  80x24 then, with a line saying why), or when a field fails the CLI's clean-check (shown
-  escaped). The audit's action text is not marked: it keeps every run whole and is cut at its
+  question asked again, the CLI prints the approval line, the first and the last rows of the
+  whole action that fit, how many rows it left out between them, the risk and the digest again,
+  so both ends of the action are in the last screen before the question. A prompt can only be
+  denied when the action does not fit and fewer than 4 rows of either end do, when the
+  terminal's size is not known or is under 40 columns (laid out at 80x24 then, with a line
+  saying why), or when a field fails the CLI's clean-check (shown escaped). The audit's action text is not marked: it keeps every run whole and is cut at its
   own bound.
 - **Approval events** (Task 10; each before the effect, the prompt or the reply it covers; a
   failed append runs nothing and answers nothing). Action fields are `{call, tool, action

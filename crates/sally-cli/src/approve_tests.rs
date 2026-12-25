@@ -739,7 +739,8 @@ fn echoed(shown: &str, typed: &[&str]) -> String {
 }
 
 /// For every question `shown` asks: whether it offers approve, and whether `marker` is in the
-/// rows above it on the last screen (the question's own row is the screen's last).
+/// rows above it on the last screen (the question's own row is the screen's last), the gutter
+/// taken off each row: a marker may cross a row's edge.
 fn questions(shown: &str, marker: &str) -> Vec<(bool, bool)> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -756,9 +757,13 @@ fn questions(shown: &str, marker: &str) -> Vec<(bool, bool)> {
         let rows = screen_rows(shown.get(..start).unwrap_or_default());
         // The last row is the partial one the question is printed on.
         let above = rows.len().saturating_sub(SCREEN.1);
-        let seen = rows
-            .get(above..rows.len().saturating_sub(1))
-            .is_some_and(|r| r.concat().contains(marker));
+        let last = rows.get(above..rows.len().saturating_sub(1));
+        let text: String = last
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.strip_prefix(GUTTER).unwrap_or(r))
+            .collect();
+        let seen = text.contains(marker);
         out.push((approvable, seen));
         from = at + DENY_QUESTION.len();
     }
@@ -833,6 +838,37 @@ fn rt_ag_04_a_padded_prompt_keeps_its_command_above_every_question() {
             "approvable, and the last screen before the question does not hold the command: ...{tail}"
         );
     }
+}
+
+/// RT-AG-04, the padding before the command, as the CLI shows it: a command at the end of a cut
+/// prompt's full text of about 100 KiB is in the last screen of 80 columns and 24 rows before
+/// every question that offers approve, a question asked again included.
+///
+/// Control, in-test (first): the unpadded twin through the same `approve()`.
+#[test]
+fn rt_ag_04_a_command_after_padding_is_above_every_question() {
+    let marker = "marker-cmd";
+    let typed = ["maybe", "maybe", "maybe", "deny"];
+    let mut plain = prompt("p0");
+    plain["action"] = json!(format!("run [\"w0 w1 w2\" \"{marker}\"]"));
+    let f = daemon("after-control", vec![plain], 1);
+    let r = run_with(&f, &typed, None);
+    let asked = questions(&echoed(&r.shown, &typed), marker);
+    assert_eq!(asked, [(true, true); 4], "control:\n{}", r.shown);
+
+    let full = format!(
+        "run [\"echo\" \"{}\" \"{marker}\"] in \"/workspace/p\"",
+        unrun_padding()
+    );
+    let cut: String = full.chars().take(2000).collect();
+    let mut p = prompt("p1");
+    p["truncated"] = json!(true);
+    p["action"] = json!(format!("{cut}... (+{} bytes)", full.len() - cut.len()));
+    p["full"] = json!(full);
+    let f = daemon("after", vec![p], 1);
+    let r = run_with(&f, &typed, None);
+    let asked = questions(&echoed(&r.shown, &typed), marker);
+    assert_eq!(asked, [(true, true); 4], "(approvable, the command above)");
 }
 
 /// Reads what the terminal shows from `controller` until it holds `count` questions; panics

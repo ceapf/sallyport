@@ -10,9 +10,10 @@
 //!   its full text before the question; one whose full text could not be sent, or whose text
 //!   failed the clean-check, can only be denied.
 //! - When the prompt is taller than the screen, and above every question asked again, the start
-//!   of the action is printed again (`again`), so it is in the last screen before the
-//!   question; when fewer than `MIN_HEAD_ROWS` rows of it fit, or the terminal's size is not
-//!   known or under `MIN_COLUMNS` columns, the prompt can only be denied.
+//!   and the end of the action (a cut prompt's full text) are printed again (`again`), with the
+//!   count of the rows left out between them, so both are in the last screen before the
+//!   question; when fewer than `MIN_END_ROWS` rows of either end fit, or the terminal's size is
+//!   not known or under `MIN_COLUMNS` columns, the prompt can only be denied.
 //! - The terminal closing (end of input) or failing, its typed-ahead input included when it
 //!   cannot be discarded, denies the prompt on screen, and `sally` exits non-zero. A deny that
 //!   was refused is told as not taken (the prompt may still be pending), never as denied.
@@ -57,8 +58,9 @@ pub const GUTTER: &str = "  | ";
 /// Below this many columns a prompt can only be denied: a guttered row must hold
 /// [`sally_core::text::LONGEST_UNIT`].
 pub(crate) const MIN_COLUMNS: usize = 40;
-/// Below this many rows of the action's start above the question, a prompt can only be denied.
-pub(crate) const MIN_HEAD_ROWS: usize = 4;
+/// Below this many rows of either end of an action that does not fit above the question, a prompt
+/// can only be denied.
+pub(crate) const MIN_END_ROWS: usize = 4;
 /// The screen a prompt is laid out on when the terminal's size is not known, or narrower than
 /// [`MIN_COLUMNS`]; such a prompt can only be denied.
 const FALLBACK: (usize, usize) = (80, 24);
@@ -151,6 +153,14 @@ impl Lines {
         }
     }
 
+    /// `n` lines of `other` as they are, from line `from`.
+    fn rows_from(&mut self, other: &Self, from: usize, n: usize) {
+        for row in other.text.lines().skip(from).take(n) {
+            self.text.push_str(row);
+            self.text.push('\n');
+        }
+    }
+
     fn rows_of<'t>(&self, text: &'t str) -> Vec<&'t str> {
         let rows = self
             .width
@@ -163,7 +173,7 @@ impl Lines {
 /// everything up to its first question (RT-AG-04): the CLI's lines at the left edge; the note,
 /// the action and a cut prompt's full text each under a label, every row of them behind
 /// [`GUTTER`]; the note before the action. When the prompt is taller than the screen,
-/// `again`'s block follows, so the action's start is on the last screen.
+/// `again`'s block follows, so the action's start and its end are on the last screen.
 #[must_use]
 pub fn layout(p: &Prompt, size: Option<Size>) -> Layout {
     let (screen, refusal) = size.map_or(((usize::MAX, usize::MAX), None), screen);
@@ -187,13 +197,13 @@ pub fn layout(p: &Prompt, size: Option<Size>) -> Layout {
     let mut deny_only = refusal.is_some();
     // RT-AG-20: a cut prompt is approvable only with its full text shown (and clean, below).
     if p.truncated {
-        match &p.full {
-            Some(full) if !p.full_unavailable => {
+        match full(p) {
+            Some(full) => {
                 l.own("  full action:");
                 l.guttered(full);
                 full_shown = true;
             }
-            _ => {
+            None => {
                 deny_only = true;
                 l.own("  (the full action is too long to show)");
             }
@@ -214,9 +224,10 @@ pub fn layout(p: &Prompt, size: Option<Size>) -> Layout {
 }
 
 /// The block printed directly above a question asked again, and above the first one when the
-/// prompt is taller than the screen: the approval, the first rows of the cut action that fit,
-/// how many rows of it are left out, the risk and the digest. Deny-only when fewer than
-/// [`MIN_HEAD_ROWS`] rows of the action fit (or all of a shorter one), or the size cannot be used.
+/// prompt is taller than the screen: the approval, the whole action (a cut prompt's full text)
+/// or its first and last rows that fit with the count of those left out between them, the risk
+/// and the digest. Deny-only when the action does not fit and fewer than [`MIN_END_ROWS`] rows of
+/// either end do, when its text fails the clean-check, or when the size cannot be used.
 #[must_use]
 pub(crate) fn again(p: &Prompt, size: Size) -> Layout {
     let (screen, refusal) = screen(size);
@@ -230,60 +241,60 @@ pub(crate) fn again(p: &Prompt, size: Size) -> Layout {
 }
 
 fn again_on(p: &Prompt, (columns, rows): (usize, usize)) -> Layout {
-    let cut = cut_line(p, columns);
     let mut fixed = Lines::on(Some(columns));
-    header(&mut fixed, p, ": the start of its action again");
-    tail(&mut fixed, p, cut.as_deref());
+    header(&mut fixed, p, AGAIN);
+    tail(&mut fixed, p);
     let mut action = Lines::on(Some(columns));
-    action.guttered(&p.action);
-    // The question's row, and the line naming what is left out when not all of it fits.
+    action.guttered(full(p).unwrap_or(&p.action));
+    // The question takes one more row.
     let room = rows.saturating_sub(fixed.rows).saturating_sub(1);
-    let (head, left) = if action.rows <= room {
-        (action.rows, 0)
-    } else {
-        let head = room.saturating_sub(1);
-        (head, action.rows.saturating_sub(head))
-    };
+    let ends = (action.rows > room).then(|| {
+        // The line's own rows are reserved at its longest, so the block is never too tall.
+        let longest = left_out(action.rows, action.rows).len();
+        let room = room.saturating_sub(action.rows_for(longest));
+        (room.div_ceil(2), room / 2)
+    });
     let mut l = Lines::on(Some(columns));
-    header(&mut l, p, ": the start of its action again");
-    for row in action.text.lines().take(head) {
-        l.text.push_str(row);
-        l.text.push('\n');
+    header(&mut l, p, AGAIN);
+    match ends {
+        None => l.text.push_str(&action.text),
+        Some((start, end)) => {
+            let from = action.rows.saturating_sub(end);
+            l.rows_from(&action, 0, start);
+            l.own(&left_out(from.saturating_sub(start), action.rows));
+            l.rows_from(&action, from, end);
+        }
     }
-    if left > 0 {
-        l.own(&format!("  ({left} more rows of the action, shown above)"));
-    }
-    tail(&mut l, p, cut.as_deref());
+    tail(&mut l, p);
+    let dirty = l.dirty || action.dirty;
     Layout {
         shown: l.text,
-        deny_only: head < action.rows.min(MIN_HEAD_ROWS) || l.dirty || action.dirty,
+        deny_only: ends.is_some_and(|(_, end)| end < MIN_END_ROWS) || dirty,
         full_shown: false,
-        dirty: l.dirty || action.dirty,
+        dirty,
     }
 }
 
-/// For a cut prompt, the again-block's line saying where its full text is, and how long it is:
-/// the start shown again is of the cut action, and what the cut left out may matter most. Only
-/// the row count is used: whether the full text is clean was settled by the first layout,
-/// whose `deny_only` the question asked again keeps.
-fn cut_line(p: &Prompt, columns: usize) -> Option<String> {
-    if !p.truncated {
-        return None;
-    }
-    Some(match &p.full {
-        Some(full) if !p.full_unavailable => {
-            let mut f = Lines::on(Some(columns));
-            f.guttered(full);
-            format!("  (cut: the full action, {} rows, is shown above)", f.rows)
-        }
-        _ => "  (cut: the full action is too long to show)".to_owned(),
-    })
+/// How the again-block's first line ends.
+const AGAIN: &str = ": the start of its action again";
+
+/// The again-block's line between the first and the last rows of an action of `all` rows.
+fn left_out(rows: usize, all: usize) -> String {
+    format!("  ({rows} of {all} rows left out here, shown above; the end follows)")
 }
 
-/// The again-block's lines after the action's rows: the cut line, if any, then [`footer`].
-fn tail(l: &mut Lines, p: &Prompt, cut: Option<&str>) {
-    if let Some(c) = cut {
-        l.own(c);
+/// A cut prompt's full text, when it was sent.
+fn full(p: &Prompt) -> Option<&str> {
+    p.full
+        .as_deref()
+        .filter(|_| p.truncated && !p.full_unavailable)
+}
+
+/// The again-block's lines after the action's rows: that its full text could not be sent, when
+/// so, then [`footer`].
+fn tail(l: &mut Lines, p: &Prompt) {
+    if p.truncated && full(p).is_none() {
+        l.own("  (cut: the full action is too long to show)");
     }
     footer(l, p);
 }
@@ -497,7 +508,7 @@ fn ask(c: &mut Client, tty: &mut Tty<'_>, q: &mut Queue, p: &Prompt) -> Result<O
     let _ = write!(tty.output, "{}", first.shown);
     let mut asked = false;
     loop {
-        // A question asked again has the action's start directly above it (RT-AG-04).
+        // A question asked again has the action's start and end directly above it (RT-AG-04).
         if asked {
             let a = again(p, (tty.size)());
             deny_only |= a.deny_only;

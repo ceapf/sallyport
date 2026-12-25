@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 //! [`layout`] and [`again`] on their own (RT-AG-04): the screen a prompt is laid out on, the
-//! gutter, the rows of the action's start above the question, and when a prompt can only be
-//! denied. The approver loop around them is in `approve_tests.rs`.
+//! gutter, the rows of the action's start and end above the question, and when a prompt can only
+//! be denied. The approver loop around them is in `approve_tests.rs`.
 
 use super::*;
 
@@ -99,7 +99,7 @@ fn under_40_columns_a_prompt_is_deny_only() {
 /// The narrowest screen still holds the longest unit in one guttered row.
 #[test]
 fn the_narrowest_screen_holds_the_longest_unit() {
-    assert_eq!((MIN_COLUMNS, MIN_HEAD_ROWS, GUTTER), (40, 4, "  | "));
+    assert_eq!((MIN_COLUMNS, MIN_END_ROWS, GUTTER), (40, 4, "  | "));
     assert!(MIN_COLUMNS - 1 - GUTTER.len() >= sally_core::text::LONGEST_UNIT);
     assert_eq!(FALLBACK, (80, 24));
 }
@@ -215,43 +215,90 @@ fn risk_cut_and_note_lines_only_when_present() {
     assert!(l.full_shown && !l.deny_only);
 }
 
-/// At 80x24 the again-block holds the first 20 rows of a long action and says how many it left
-/// out; a risk line takes one of them.
+/// `n` rows of 75 characters, each starting with its number: `r0000`, `r0001`, …
+fn numbered(n: usize) -> String {
+    (0..n).map(|i| format!("r{i:04}{}", text(70))).collect()
+}
+
+/// The numbers of the [`numbered`] rows of `shown`, in order.
+fn numbers(shown: &str) -> Vec<usize> {
+    guttered(shown)
+        .iter()
+        .map(|r| r[1..5].parse().unwrap())
+        .collect()
+}
+
+/// At 80x24 the again-block holds the first 10 and the last 10 rows of a long action and says
+/// how many it left out between them; a risk line takes one of the last.
 #[test]
-fn the_action_start_above_the_question_is_20_rows_at_80x24() {
-    let p = plain(&text(100 * 75));
+fn the_actions_ends_above_the_question_are_20_rows_at_80x24() {
+    let p = plain(&numbered(100));
     let a = again(&p, SCREEN);
-    assert_eq!(guttered(&a.shown).len(), 20, "{}", a.shown);
-    assert!(
-        a.shown
-            .contains("  (80 more rows of the action, shown above)\n"),
-        "{}",
-        a.shown
-    );
+    let ends: Vec<usize> = (0..10).chain(90..100).collect();
+    assert_eq!(numbers(&a.shown), ends, "{}", a.shown);
+    let left_out = "  (80 of 100 rows left out here, shown above; the end follows)";
+    assert_eq!(a.shown.lines().nth(11), Some(left_out), "{}", a.shown);
     assert_eq!(a.shown.lines().count(), 24 - 1);
     assert!(!a.deny_only);
     let mut risky = p.clone();
     risky.risk_tags = vec!["destructive".to_owned()];
     let a = again(&risky, SCREEN);
-    assert_eq!(guttered(&a.shown).len(), 19, "{}", a.shown);
+    let ends: Vec<usize> = (0..10).chain(91..100).collect();
+    assert_eq!(numbers(&a.shown), ends, "{}", a.shown);
     assert_eq!(a.shown.lines().count(), 24 - 1);
     // A short action fits whole, with no line about rows left out.
     let a = again(&plain("run [\"ls\"]"), SCREEN);
     assert_eq!(guttered(&a.shown), vec!["run [\"ls\"]"]);
-    assert!(!a.shown.contains("more rows"), "{}", a.shown);
+    assert!(!a.shown.contains("left out"), "{}", a.shown);
 }
 
-/// Fewer than four rows of the action's start above the question: deny-only. A shorter action
-/// shown whole is enough.
+/// An action whose rows just fit is shown whole; one row more is not.
 #[test]
-fn fewer_than_4_rows_of_the_action_start_is_deny_only() {
-    let p = plain(&text(10 * 75));
+fn the_again_block_shows_a_whole_action_that_just_fits() {
+    // Header, digest and the question take 3 rows.
+    let a = again(&plain(&numbered(21)), SCREEN);
+    assert_eq!(numbers(&a.shown), (0..21).collect::<Vec<_>>());
+    assert!(!a.shown.contains("left out") && !a.deny_only, "{}", a.shown);
+    let a = again(&plain(&numbered(22)), SCREEN);
+    assert_eq!(numbers(&a.shown).len(), 20, "{}", a.shown);
+    assert!(
+        a.shown.contains("  (2 of 22 rows left out here"),
+        "{}",
+        a.shown
+    );
+}
+
+/// At 40 columns the line about the rows left out takes two rows, and the block counts them: with
+/// the question's row it is no taller than the screen. Rows counted here every 40 characters.
+#[test]
+fn a_narrow_again_block_is_no_taller_than_the_screen() {
+    let a = again(&plain(&text(1_900)), size(40, 24));
+    let rows: usize = a.shown.lines().map(|l| l.len().div_ceil(40)).sum();
+    assert!(rows < 24, "{} rows and the question:\n{}", rows, a.shown);
+    assert!(!a.deny_only);
+}
+
+/// Fewer than four rows of either end of the action above the question: deny-only. A shorter
+/// action shown whole is enough.
+#[test]
+fn fewer_than_4_rows_of_either_end_of_the_action_is_deny_only() {
+    let p = plain(&numbered(20));
     // Header, digest, the line about rows left out and the question take 4 rows.
-    let short = again(&p, size(80, 7));
-    assert_eq!(guttered(&short.shown).len(), 3, "{}", short.shown);
+    let short = again(&p, size(80, 11));
+    assert_eq!(
+        numbers(&short.shown),
+        [0, 1, 2, 3, 17, 18, 19],
+        "{}",
+        short.shown
+    );
     assert!(short.deny_only);
-    let enough = again(&p, size(80, 8));
-    assert_eq!(guttered(&enough.shown).len(), 4, "{}", enough.shown);
+    let enough = again(&p, size(80, 12));
+    assert_eq!(
+        numbers(&enough.shown),
+        [0, 1, 2, 3, 16, 17, 18, 19],
+        "{}",
+        enough.shown
+    );
     assert!(!enough.deny_only);
     let two = plain(&text(2 * 75));
     let whole = again(&two, size(80, 5));
@@ -273,13 +320,26 @@ fn the_again_block_follows_from_the_first_row_too_many() {
     assert!(over.shown.contains(AGAIN), "{}", over.shown);
 }
 
-/// A tall prompt whose again-block cannot hold four rows of the action is deny-only, though its
-/// own first rows were fine.
+/// A tall prompt whose again-block cannot hold four rows of each end of the action is deny-only,
+/// though its own first rows were fine.
 #[test]
 fn a_tall_prompt_whose_again_block_is_too_short_is_deny_only() {
     let p = plain(&text(40 * 75));
-    assert!(layout(&p, Some(size(80, 6))).deny_only);
-    assert!(!layout(&p, Some(size(80, 8))).deny_only, "control");
+    assert!(layout(&p, Some(size(80, 11))).deny_only);
+    assert!(!layout(&p, Some(size(80, 12))).deny_only, "control");
+}
+
+/// A full text that fails the clean-check makes the again-block deny-only too.
+#[test]
+fn a_dirty_full_text_makes_the_again_block_deny_only() {
+    let mut p = plain("run [\"ls\"]");
+    p.truncated = true;
+    p.full = Some("run [\"ls\"] and \x1b[2J".to_owned());
+    let a = again(&p, SCREEN);
+    assert!(a.dirty && a.deny_only, "{}", a.shown);
+    p.full = Some("run [\"ls\"] and more".to_owned());
+    let a = again(&p, SCREEN);
+    assert!(!a.dirty && !a.deny_only, "control: {}", a.shown);
 }
 
 /// Two dirty fields leave the prompt dirty (they do not cancel out), and the again-block says
@@ -296,24 +356,28 @@ fn two_dirty_fields_keep_the_prompt_dirty() {
     assert!(!clean.dirty && !clean.deny_only, "control");
 }
 
-/// A cut prompt's again-block says the full action is above it and how many rows it took, or
-/// that it could not be shown; the line counts toward the block's rows.
+/// A cut prompt's again-block is made from its full text, or, when that could not be sent, from
+/// the cut action with a line that says so; the line counts toward the block's rows.
 #[test]
-fn a_cut_prompts_again_block_says_where_its_full_text_is() {
-    let mut p = plain(&text(100 * 75));
+fn a_cut_prompts_again_block_is_made_from_its_full_text() {
+    let mut p = plain(&numbered(100));
     p.truncated = true;
-    p.full = Some(text(300 * 75));
+    p.full = Some(numbered(300));
     let a = again(&p, SCREEN);
+    let ends: Vec<usize> = (0..10).chain(290..300).collect();
+    assert_eq!(numbers(&a.shown), ends, "{}", a.shown);
     assert!(
-        a.shown
-            .contains("  (cut: the full action, 300 rows, is shown above)\n"),
+        a.shown.contains("  (280 of 300 rows left out here"),
         "{}",
         a.shown
     );
-    assert_eq!(guttered(&a.shown).len(), 19, "{}", a.shown);
+    assert!(!a.shown.contains("(cut:"), "{}", a.shown);
     assert_eq!(a.shown.lines().count(), 24 - 1);
     p.full_unavailable = true;
     let a = again(&p, SCREEN);
+    let ends: Vec<usize> = (0..10).chain(91..100).collect();
+    assert_eq!(numbers(&a.shown), ends, "{}", a.shown);
+    assert_eq!(a.shown.lines().count(), 24 - 1);
     assert!(
         a.shown
             .contains("  (cut: the full action is too long to show)\n"),
