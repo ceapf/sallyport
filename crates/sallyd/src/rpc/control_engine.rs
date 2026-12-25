@@ -8,7 +8,8 @@
 //! read from that hand-off's own parse of the header: the file is not opened again for them.
 //!
 //! The hash stops when the create ends, for whatever reason. A client that leaves during it is
-//! recorded as every client that leaves before its session is launched.
+//! recorded as every client that leaves before its session is launched, unless a check still
+//! found a fault: then that is the refusal.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,8 +78,8 @@ impl Drop for HashStop {
 /// the answer's own.
 ///
 /// The library's lock is waited for on a thread, which stays when the client leaves, though its
-/// connection does not. So it waits in one of `places`, kept until the lock is there: creates
-/// that leave while an import holds the library cannot take every thread, of which that import
+/// connection does not. So it waits in one of `places`, kept until the library has answered:
+/// creates that leave while an import holds the library cannot take every thread, of which that import
 /// needs one more to end.
 async fn hand_off(
     lib: &SharedLibrary,
@@ -121,9 +122,14 @@ async fn hand_off(
         .map_err(Failed::Library)
 }
 
-/// Whether a hand-off that ended as `r` was refused for a reason of its own, and not stopped.
-fn found_fault<T>(r: &Result<T, Failed>) -> bool {
-    !matches!(r, Ok(_) | Err(Failed::Library(LibraryError::Stopped)))
+/// What a create goes on with after a hand-off that ended as `handed`. `None`: its client has left
+/// (`gone`), and that is all there is to record. A fault the checks found is recorded though the
+/// client left meanwhile. A model handed off for nobody is given back here.
+fn unless_left<T>(handed: Result<T, Failed>, gone: bool) -> Option<Result<T, Failed>> {
+    match handed {
+        Ok(_) | Err(Failed::Library(LibraryError::Stopped)) if gone => None,
+        r => Some(r),
+    }
 }
 
 impl<S: SessionSet> Control<S> {
@@ -146,13 +152,11 @@ impl<S: SessionSet> Control<S> {
         };
         let places = Arc::clone(&self.hand_offs);
         let handed = hand_off(&self.p.library, places, digest, templates, left).await;
-        // A check that failed before its client left is recorded for what it found.
-        if !found_fault(&handed) && left.at().is_some() {
-            // Its loan first: the model can be removed once the refusal is recorded.
-            drop(handed);
+        // Its loan is given back first: the model can be removed once the refusal is recorded.
+        let Some(handed) = unless_left(handed, left.at().is_some()) else {
             let gone = StartError::Unwanted { id: None };
             return Err(self.start_refused(&gone, client).await);
-        }
+        };
         let sized = handed.and_then(|h| {
             let size = h.needs().size(m.context, host_share(self.p.env.mem_bytes));
             Ok((size.map_err(|e| Failed::Library(e.into()))?, h))
@@ -238,15 +242,33 @@ mod tests {
         }
     }
 
+    /// Only a hand-off that found no fault, for a client that has left, ends the create as left.
     #[test]
-    fn a_hand_off_that_was_stopped_found_no_fault() {
-        assert!(!found_fault(&Ok(())));
-        assert!(!found_fault::<()>(&Err(Failed::Library(
-            LibraryError::Stopped
-        ))));
-        let mismatch = LibraryError::BlobHashMismatch(digest('a'));
-        assert!(found_fault::<()>(&Err(Failed::Library(mismatch))));
-        assert!(found_fault::<()>(&Err(Failed::Unavailable)));
+    fn a_fault_is_recorded_though_the_client_left() {
+        let stopped = || Err(Failed::Library(LibraryError::Stopped));
+        let mismatch = || {
+            let why = LibraryError::BlobHashMismatch(digest('a'));
+            Err(Failed::Library(why))
+        };
+        assert!(unless_left(Ok(()), true).is_none());
+        assert!(unless_left::<()>(stopped(), true).is_none());
+        for gone in [false, true] {
+            let went_on = unless_left::<()>(mismatch(), gone);
+            assert!(
+                matches!(
+                    went_on,
+                    Some(Err(Failed::Library(LibraryError::BlobHashMismatch(_))))
+                ),
+                "{gone}"
+            );
+            let went_on = unless_left::<()>(Err(Failed::Unavailable), gone);
+            assert!(matches!(went_on, Some(Err(Failed::Unavailable))), "{gone}");
+        }
+        assert!(matches!(unless_left(Ok(()), false), Some(Ok(()))));
+        assert!(matches!(
+            unless_left::<()>(stopped(), false),
+            Some(Err(Failed::Library(LibraryError::Stopped)))
+        ));
     }
 
     #[test]

@@ -9,8 +9,9 @@ use sally_core::model::hash::Digest;
 use super::*;
 use crate::hf::testkit::{gguf, gguf_of, gguf_sized, sha};
 
-/// Bytes of a model whose hash takes long enough for a client to leave during it.
-const LARGE: usize = 64 << 20;
+/// Bytes of a model whose hash takes long enough for a client to leave during it. Twice as many
+/// bring the tests that store one near the mutation runs' slow limit on a busy machine.
+const LARGE: usize = 32 << 20;
 /// How long a test gives a create that would do more than it may to do it.
 const GRACE: Duration = Duration::from_millis(100);
 
@@ -314,22 +315,15 @@ async fn a_client_that_leaves_while_the_library_is_held_is_not_waited_for() {
     let library = Arc::clone(&f.control.p.library);
     let handles = || Arc::strong_count(&library);
     let none = handles();
-    let (hold, held) = std::sync::mpsc::channel::<()>();
-    let (taken, holding) = std::sync::mpsc::channel();
-    let held_by = Arc::clone(&library);
-    let holder = std::thread::spawn(move || {
-        let _guard = held_by.lock().unwrap();
-        taken.send(()).unwrap();
-        let _ = held.recv();
-    });
-    holding.recv().unwrap();
+    let release = hold_library(&f);
     // The holder's, and one for the creates.
     let waiting = none + 2;
     for n in 0..3 {
         let mut w = f.connect();
         w.send("sessions.create", create(&m, "any", "")).await;
         eventually(|| f.events().len() == 2 * n + 1 && handles() >= waiting).await;
-        // Time for one more thread, were it not for the bound.
+        // Time for one more thread, were it not for the bound. On a slow machine it may be too
+        // little: this can then pass without the bound, but never fail with it.
         tokio::time::sleep(GRACE).await;
         assert_eq!(handles(), waiting, "threads after create {n}");
         w.w.shutdown().await.unwrap();
@@ -337,8 +331,7 @@ async fn a_client_that_leaves_while_the_library_is_held_is_not_waited_for() {
         assert_left(&f, 2 * n, 0);
     }
     assert_eq!(handles(), waiting);
-    drop(hold);
-    holder.join().unwrap();
+    release();
     // The one that waited has asked for the model by then, and nobody was there to take it.
     eventually(|| handles() == none).await;
     eventually(|| is_free(&f, &m.0)).await;

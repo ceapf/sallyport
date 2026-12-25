@@ -185,7 +185,8 @@ impl LibraryError {
             Self::BlobLinked { .. } => "blob_linked",
             Self::BlobHashMismatch(_) => "blob_hash_mismatch",
             Self::TemplatesMismatch(_) => "templates_mismatch",
-            Self::Unfit(_) => ModelUnfit::CODE,
+            // `ModelUnfit::CODE`, written out: a test of sallyd's reads the codes from this text.
+            Self::Unfit(_) => "model-unfit",
             Self::Stopped => "stopped",
             Self::InUse(_) => "model_in_use",
             Self::BlobChanged => "blob_changed",

@@ -914,9 +914,10 @@ request is `-32000` with `data`
   context is not lowered to make it fit, and a model whose header does not say its shape or
   training context is `model-unfit` too. The processors are the host's less one, 1 to 8. The
   hash stops when the create ends for any reason: a client that leaves during it is one
-  `session.refuse` `start-failed`, cause `disconnect`. `session.start` carries `model: {kind,
-  driven: false, sha256, context, cpus, memory}`; the reply and `sessions.list` show the first
-  four. The session is started as §5.4, step 7, says.
+  `session.refuse` `start-failed`, cause `disconnect`, unless a check still found a fault, which
+  is then the `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
+  context, cpus, memory}`; the reply and `sessions.list` show the first four. The session is
+  started as §5.4, step 7, says.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
