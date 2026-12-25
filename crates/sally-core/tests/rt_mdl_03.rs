@@ -245,6 +245,14 @@ fn cases() -> Vec<Case> {
             "template_not_string",
         ),
         case(
+            "a template that is an array of strings",
+            &valid.clone().kv_str(TEMPLATE, b"1"),
+            &valid
+                .clone()
+                .kv(TEMPLATE.as_bytes(), ARRAY, &strings(&[b"1"])),
+            "template_not_string",
+        ),
+        case(
             "a template holding a NUL",
             &valid.clone().kv_str(TEMPLATE, b"a b"),
             &valid.clone().kv_str(TEMPLATE, b"a\0b"),
@@ -412,7 +420,7 @@ fn timed(bytes: &[u8], code: &str, what: &str) -> Duration {
 #[test]
 fn rt_mdl_03_each_case_is_refused_by_name_beside_its_twin_in_time() {
     let cases = cases();
-    assert_eq!(cases.len(), 31);
+    assert_eq!(cases.len(), 32);
     for c in &cases {
         let what = format!("control: {}: the twin is accepted", c.name);
         let took = timed(&c.twin, "accepted", &what);
