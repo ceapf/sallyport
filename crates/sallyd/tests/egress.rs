@@ -189,12 +189,12 @@ fn rt_net_02_a_denied_name_is_never_resolved_inside_or_by_the_host() {
     });
 }
 
-/// Task 9a-1: a session with a secret grant finds `ca-bundle.pem` and
+/// RT-FS-10, Task 9a-1: a session with a secret grant finds `ca-bundle.pem` and
 /// `session-ca.pem` beside `net.sock`, read-only and equal to the host copies; the harness socket
 /// directory never gets them; a session without secrets gets neither. The grant host itself is
 /// still refused until Task 9a-2.
 #[test]
-fn the_session_ca_files_reach_the_workspace_read_only_and_only_with_secrets() {
+fn rt_fs_10_the_session_ca_files_reach_the_workspace_read_only_and_only_with_secrets() {
     use sallyd::egress::ca::{BUNDLE_FILE, CA_FILE};
     use sha2::{Digest, Sha256};
     rt().block_on(async {
@@ -1015,17 +1015,24 @@ fn net_10_direct(image: ImageRef) {
     });
 }
 
+/// RT-FS-10, the workspace's `/run/sallyport`: exactly `net.sock` in proxy mode, nothing at all in
+/// network mode `none`. Control, first: the proxy leg, whose listing by the same command finds the
+/// socket.
 #[test]
-fn net_sock_exists_only_in_proxy_mode() {
+fn rt_fs_10_net_sock_exists_only_in_proxy_mode() {
     rt().block_on(async {
         let lx = Lx::new();
-        let none = lx.launch(&lx.f.load(""), "nnone").await.unwrap();
-        let (_, ls) = exec(&none, "ls /run/sallyport").await;
-        assert!(!ls.contains("net.sock"), "{ls}");
-        lx.stop(none).await;
         let proxy = session(&lx, NET, "nproxy").await;
+        let (code, all) = exec(&proxy, "ls -A /run/sallyport").await;
+        assert_eq!((code, all.trim()), (0, "net.sock"), "control: {all}");
         let (_, ls) = exec(&proxy, "ls -l /run/sallyport/net.sock").await;
         assert!(ls.starts_with("srw-------"), "{ls}");
         lx.stop(proxy).await;
+        let none = lx.launch(&lx.f.load(""), "nnone").await.unwrap();
+        let (_, ls) = exec(&none, "ls /run/sallyport").await;
+        assert!(!ls.contains("net.sock"), "{ls}");
+        let (code, all) = exec(&none, "ls -A /run/sallyport").await;
+        assert_eq!((code, all.trim()), (0, ""), "mode none: {all}");
+        lx.stop(none).await;
     });
 }
