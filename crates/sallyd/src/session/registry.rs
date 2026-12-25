@@ -439,7 +439,7 @@ impl Registry {
         // Line mode: the shell tool's runner, its default directory, the session's one audit
         // handle and operations.
         let line = Line::build(LineParts {
-            exec: PodmanExec::new(self.p.podman.clone(), &running, ops.clone()),
+            exec: PodmanExec::new(self.p.podman.clone(), &running, ops.clone(), crash.clone()),
             record: record.clone(),
             ops: ops.clone(),
             crash: crash.clone(),
@@ -503,7 +503,7 @@ impl Registry {
             Live {
                 info: info.clone(),
                 desk: Some(desk.clone()),
-                crash: Some(crash.clone()),
+                crash: Some(crash),
                 driver,
                 line: Some(line),
                 requests: tx.clone(),
@@ -517,7 +517,6 @@ impl Registry {
             agent: handle,
             desk,
             exit,
-            crash,
             crashes,
             requests: rx,
             first,
@@ -566,6 +565,7 @@ impl Registry {
             Limits::from_manifest(&v.approvals),
             rec.clone(),
             Some(Arc::clone(&self.p.approver)),
+            crash.clone(),
         );
         let tools = Tools::new(Parts {
             builtin: v.tools.builtin.clone(),
@@ -575,7 +575,7 @@ impl Registry {
             ops: ops.clone(),
             crash: crash.clone(),
             ids: self.p.ids,
-            shell: PodmanExec::new(self.p.podman.clone(), running, ops.clone()),
+            shell: PodmanExec::new(self.p.podman.clone(), running, ops.clone(), crash.clone()),
             // No connector (no proxy, or no trust roots): a granted fetch stays unlisted and
             // `tool_unavailable`. Caps as the session proxy's (#103).
             fetch: running.fetch_connector().map(|connector| FetchParts {
@@ -642,7 +642,8 @@ impl Registry {
         let this = Arc::clone(self);
         self.p.crash.spawn("session", async move {
             // Without an instance, its first round has just failed (and written its entry unless
-            // the container is gone): the next one comes at a request or after the first pause.
+            // the container is gone or the log refused it): the next one comes at a request or
+            // after the first pause.
             this.retry_stop(Stopping {
                 sid,
                 // It never served a call.
@@ -680,19 +681,18 @@ impl Registry {
         // first, so its tries are all the tries so far.
         let tries = super::supervise::STOP_ATTEMPTS;
         let launcher = &self.p.launcher;
-        let reported = launcher.workspace_may_be_there(&e.running, true).await;
-        if reported {
-            launcher
+        let there = launcher.workspace_may_be_there(&e.running, true).await;
+        // A refused append is tried again at the stop's next failed round.
+        let reported = there
+            && launcher
                 .report_workspace_stop_failed(&e.running, tries, &e.error)
                 .await;
-        }
         let left = WorkspaceLeft {
             running: Box::new(e.running),
             failed: 1,
             reported,
         };
-        // Not reported: the probe found it gone.
-        let names = reported.then_some(container).into_iter().collect();
+        let names = there.then_some(container).into_iter().collect();
         Some((StopLeft::Workspace(left), names))
     }
 

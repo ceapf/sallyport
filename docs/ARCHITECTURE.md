@@ -570,7 +570,7 @@ refusal audits the real role.
   socket directory. The launch, then the instance, holds the model's lease
   until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
-  value, so a daemon restart forgets them (an orphaned `sp-infer-` container, #134).
+  value, so a daemon restart forgets them (its startup sweep removes the `sp-infer-` container).
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the slot. The
   startup and periodic orphan sweeps take an inference container and its probe as they take
   the session's others: when they carry this installation's label and no session owns the
@@ -1577,15 +1577,18 @@ closing. A workspace keeps its claims and its disk watchdog until a later stop s
 instance keeps the model slot. A stop that
 cannot confirm its container gone writes one `sandbox.stop_failed` (writers: the supervisor, a
 discard, and both loops that stop a container nobody holds: a launch nobody received, a dropped
-handle), and only while the strict existence probe answers present or unknown, never absent;
+handle), and only while the strict existence probe answers present or unknown, never absent. One
+the audit log refuses is tried again at the stop's next failure until it is written;
 `sandbox.stop` is written once per stop, when it is confirmed (RT-AUD-03). The supervisor then
 retries by itself, with no request, pausing 2 s, then longer up to 60 s, the last pause
 repeating; the loops for containers nobody holds pause the same way. Attempts are never
 capped. Their oplog warnings are bounded: a stop's failed attempts, counted over all its
 rounds, are logged up to the tenth, then only at each doubling of the count (20, 40, 80 and so
 on), each line carrying the count so far; a supervisor round writes its line only with a logged
-attempt, and the loops log "container stop failed" under the same rule. A started container
-always has an owner: a launch result sent but never received, or a handle dropped without a
+attempt, and the loops log "container stop failed" under the same rule. While the audit log
+refuses `sandbox.stop_failed`, each failed round also logs that the entry is not written, and
+the workspace's an existence probe without an answer: at most one of each a round. A started
+container always has an owner: a launch result sent but never received, or a handle dropped without a
 confirmed stop, is stopped by a launcher task until it is confirmed gone, its claims and slot
 held meanwhile (RT-AG-08b). A workspace's handle carries its session's operations: dropped or
 stopped, it admits no further one and tells those in flight to end, and the session's folders are

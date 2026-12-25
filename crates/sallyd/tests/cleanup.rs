@@ -834,7 +834,9 @@ fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_l
 /// panic, the forms are registered. Then the caller gets `Lost`; the launcher's guard logs the
 /// panic and hands what the launch made to the failed-launch cleanup, which writes
 /// `sandbox.refuse` (`launch-lost`, the panic message as its detail, cleanup "removed"; the
-/// oplog never shows that message), removes the directories,
+/// launcher's own oplog lines never show that message: this fixture has no panic hook, and
+/// `sallyd`'s hook logs every panic's message, masked and capped, which
+/// `tests/panic_hook.rs` checks), removes the directories,
 /// frees the claim and releases the forms; nothing is left among the unconfirmed containers,
 /// and no task the launcher spawned panicked. Hand check: with the guard's hand-off removed
 /// the refusal never comes.
@@ -921,11 +923,65 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
         assert!(line[0].contains(&id), "{log}");
         assert!(
             !log.contains(common::egress::START_PANIC),
-            "the panic's text reached the oplog: {log}"
+            "the panic's text reached the launcher's own oplog lines: {log}"
         );
         assert_eq!(refusals(), 2, "a second refusal for the unwound launch");
         x.assert_no_crash();
 
+        let r = x.launch(&v, "after").await;
+        let r = r.unwrap_or_else(|e| panic!("the unwound launch still holds its claim: {e}"));
+        x.stop(r).await;
+    });
+}
+
+/// RT-AG-08b, a lost launch whose `sandbox.refuse` the log refuses: once the cleanup has
+/// released the forms, the oplog holds an `audit entry not written` line naming
+/// `sandbox.refuse` and the session, as every other teardown entry that cannot be written does.
+/// Control: `rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing` (the same lost
+/// launch with a log that takes the entry); in-test, the parked launch holds the folder first.
+#[test]
+fn rt_ag_08b_a_lost_launchs_refusal_the_log_refuses_is_logged_as_not_written() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let body = format!(
+            "{}{FORMS}",
+            mounts(&[mount("~/code/myproject", "/workspace/p", "rw")])
+        );
+        let v = x.f.load(&body);
+        let req = x.request(&v, "unwound-unwritten");
+        let id = req.paths.id().as_str().to_owned();
+        x.starter.panic_next_start(|| {});
+        let mut parked = x.starter.park_next_prepare();
+        let launcher = Arc::clone(&x.launcher);
+        let launch = tokio::spawn(async move { launcher.launch_workspace(req).await });
+
+        parked.reached().await;
+        let e = x.launch(&v, "while-held").await.unwrap_err();
+        assert!(
+            matches!(e, LaunchError::Overlap(_)),
+            "control: the folder is not held: {e}"
+        );
+        x.events.fail(&["sandbox.refuse"]);
+        drop(parked);
+        let e = launch.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&e, LaunchError::Lost(s) if s.as_str() == id),
+            "{e}"
+        );
+        until(&x, "the forms released", || {
+            x.redactors.sessions().is_empty()
+        })
+        .await;
+        let log = x.oplog_text();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("\"audit entry not written\""))
+            .filter(|l| l.contains(" event=\"sandbox.refuse\""))
+            .filter(|l| l.contains(&format!(" session=\"{id}\"")))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        x.events.fail(&[]);
+        x.assert_no_crash();
         let r = x.launch(&v, "after").await;
         let r = r.unwrap_or_else(|e| panic!("the unwound launch still holds its claim: {e}"));
         x.stop(r).await;
@@ -1070,9 +1126,10 @@ async fn lost_at(step: &str) {
     assert_eq!(refuse["reason"], "launch-lost", "{refuse}");
     assert_eq!(refuse["detail"], STEP_PANIC, "{refuse}");
     assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+    // The launcher's own lines only: this fixture has no panic hook (see the first lost leg).
     assert!(
         !x.oplog_lines.text().contains(STEP_PANIC),
-        "the message in the oplog"
+        "the message in the launcher's own oplog lines"
     );
     until(&x, "the forms released", || {
         x.redactors.sessions().is_empty()
@@ -1212,9 +1269,10 @@ async fn harness_at(end: End) {
     assert_eq!(refuse["reason"], "launch-lost", "{refuse}");
     assert_eq!(refuse["detail"], STEP_PANIC, "{refuse}");
     assert_eq!(refuse["cleanup"], "removed", "{refuse}");
+    // The launcher's own lines only: this fixture has no panic hook (see the first lost leg).
     assert!(
         !x.oplog_lines.text().contains(STEP_PANIC),
-        "the message in the oplog"
+        "the message in the launcher's own oplog lines"
     );
     assert!(!any_left("h", &id), "a container of the lost harness");
     assert!(x.launcher.unconfirmed_containers().is_empty());

@@ -74,15 +74,84 @@ impl CrashReporter {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.spawn_then(task, fut, |_| ())
+    }
+
+    /// [`Self::spawn`], followed by `then` with what `fut` gave (`None`: it panicked, or was
+    /// aborted). A panic is reported before `then` runs, so whoever waits for something `then`
+    /// lets go finds the report there: a session's stop waits for its operations and then writes
+    /// `session.crash` before `session.stop` (RT-AG-15). What `fut` itself holds is let go
+    /// while it unwinds, before the report. Nobody would report a panic of `then` itself, so it
+    /// only lets go and hands on.
+    pub fn spawn_then<T, F>(
+        &self,
+        task: &'static str,
+        fut: F,
+        then: impl FnOnce(Option<T>) + Send + 'static,
+    ) -> AbortHandle
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
         let inner = tokio::spawn(fut);
         let abort = inner.abort_handle();
         let me = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = inner.await {
-                me.joined(task, e);
-            }
+            // The report first, then what waits for the end.
+            let out = inner.await.map_err(|e| me.joined(task, e)).ok();
+            then(out);
         });
         abort
+    }
+
+    /// [`Self::spawn_then`] as a value to await: what `fut` gives, or `None` once its panic is
+    /// reported (or when the runtime shuts down). `fut` starts with this call, not with the first
+    /// poll, and runs to its end though nobody awaits it; its panic is reported then too. `held`
+    /// (an operation, a turn) is let go after that report and before the value is given.
+    pub fn run<T, F, H>(
+        &self,
+        task: &'static str,
+        held: H,
+        fut: F,
+    ) -> impl Future<Output = Option<T>> + Send + use<T, F, H>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+        H: Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.spawn_then(task, fut, move |out| {
+            drop(held);
+            let _ = tx.send(out);
+        });
+        async move { rx.await.ok().flatten() }
+    }
+
+    /// [`Self::spawn`], owned by the future it returns: `fut` runs as `task`, so a panic in it is
+    /// reported at once, whether or not anyone is still awaiting it. The returned future ends
+    /// when `fut` ends, and after a panic only once that is reported ([`Self::spawn_then`]).
+    /// Dropping it, polled or not, aborts `fut` (no report). For a task another set owns and
+    /// aborts (a connection's calls), whose join result that set could drop unread.
+    pub fn owned<F>(&self, task: &'static str, fut: F) -> impl Future<Output = ()> + Send + 'static
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (done, ended) = tokio::sync::oneshot::channel::<()>();
+        let guard = AbortOnDrop(self.spawn_then(task, fut, move |_| drop(done)));
+        async move {
+            let _guard = guard;
+            // Closed once `fut` has ended and its panic, if any, is reported.
+            let _ = ended.await;
+        }
+    }
+}
+
+/// Aborts a task when dropped ([`CrashReporter::owned`]).
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -268,6 +337,190 @@ mod tests {
         r.spawn("other", async {});
         drop(r);
         // Every sender is gone once both watchers end, with nothing sent.
+        let got = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(got, None);
+    }
+
+    /// An owned task's panic is reported while its owner is not being polled (a set that would
+    /// drop the join result unread), and the owner then ends. Control: a finished owned task
+    /// ends its owner and reports nothing.
+    #[tokio::test]
+    async fn an_owned_tasks_panic_is_reported_whoever_awaits_it() {
+        let (r, mut rx) = CrashReporter::channel();
+        let ended = r.owned("agent.call", async {});
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("control: the owner ends with its task");
+        let owner = r.owned("agent.call", async { panic!("owned") });
+        let c = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c,
+            Crash {
+                task: "agent.call",
+                payload: "owned".into()
+            }
+        );
+        tokio::time::timeout(Duration::from_secs(5), owner)
+            .await
+            .expect("the owner ends once its task panicked");
+    }
+
+    /// Whoever waits for a task's end, by its owner, by its value or by what its follow-up lets
+    /// go, finds the task's panic reported: a session's stop waits so and then looks. The waiter
+    /// looks in the very poll that its wait ends in, and all of them are parked before the panic,
+    /// so on this one-thread runtime a report made in a later poll than the end would always be
+    /// missed. (The order inside the follow-up's own poll is the next test's.)
+    #[tokio::test]
+    async fn a_panic_is_reported_before_the_tasks_end_is_seen() {
+        for way in ["owned", "run", "held", "spawn_then"] {
+            let (r, mut rx) = CrashReporter::channel();
+            let (open, gate) = tokio::sync::oneshot::channel::<()>();
+            let fut = async move {
+                let _ = gate.await;
+                panic!("{way}");
+            };
+            let (held, freed) = tokio::sync::oneshot::channel::<()>();
+            let ended: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = match way {
+                "owned" => Box::pin(r.owned("t", fut)),
+                "run" => {
+                    let run = r.run("t", (), fut);
+                    Box::pin(async move { assert_eq!(run.await, None) })
+                }
+                "held" => {
+                    drop(r.run("t", held, fut));
+                    Box::pin(async move { assert!(freed.await.is_err()) })
+                }
+                _ => {
+                    r.spawn_then("t", fut, move |out: Option<()>| {
+                        assert_eq!(out, None);
+                        drop(held);
+                    });
+                    Box::pin(async move { assert!(freed.await.is_err()) })
+                }
+            };
+            let looked = tokio::spawn(async move {
+                ended.await;
+                rx.try_recv()
+            });
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            open.send(()).unwrap();
+            let c = tokio::time::timeout(Duration::from_secs(5), looked).await;
+            let c = c.unwrap().unwrap().expect("reported before the end");
+            assert_eq!((c.task, c.payload.as_str()), ("t", way));
+        }
+    }
+
+    /// The report is there at the moment anything held is let go: what is held looks for it as it
+    /// is dropped, so no thread could see the end first. An aborted task's follow-up runs too,
+    /// with nothing reported.
+    #[tokio::test]
+    async fn a_report_is_made_before_anything_held_is_let_go() {
+        type Seen = Result<Crash, mpsc::error::TryRecvError>;
+        struct Looks(CrashReceiver, Option<tokio::sync::oneshot::Sender<Seen>>);
+        impl Drop for Looks {
+            fn drop(&mut self) {
+                let seen = self.0.try_recv();
+                let _ = self.1.take().unwrap().send(seen);
+            }
+        }
+        for way in ["run", "spawn_then", "aborted"] {
+            let (r, rx) = CrashReporter::channel();
+            let (tx, seen) = tokio::sync::oneshot::channel();
+            let held = Looks(rx, Some(tx));
+            let fut = async move {
+                assert_eq!(way, "aborted", "{way}");
+                std::future::pending::<()>().await;
+            };
+            if way == "run" {
+                drop(r.run("t", held, fut));
+            } else {
+                let task = r.spawn_then("t", fut, move |out| {
+                    assert_eq!(out, None);
+                    drop(held);
+                });
+                if way == "aborted" {
+                    task.abort();
+                }
+            }
+            let seen = tokio::time::timeout(Duration::from_secs(5), seen).await;
+            match seen.unwrap().unwrap() {
+                Ok(c) => assert!(c.payload.contains(way), "{way}: {}", c.payload),
+                Err(_) => assert_eq!(way, "aborted", "let go before the report"),
+            }
+        }
+    }
+
+    /// What a task holds is let go before its caller has the value, so a caller that goes on at
+    /// once finds the slot free. What is held polls the caller's future as it is dropped.
+    #[tokio::test]
+    async fn what_is_held_is_let_go_before_the_value_is_given() {
+        type Caller = std::pin::Pin<Box<dyn Future<Output = Option<u8>> + Send>>;
+        type Shared = std::sync::Arc<std::sync::Mutex<Option<Caller>>>;
+        struct Polls(Shared, Option<tokio::sync::oneshot::Sender<bool>>);
+        impl Drop for Polls {
+            fn drop(&mut self) {
+                let mut caller = self.0.lock().unwrap();
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let early = caller.as_mut().unwrap().as_mut().poll(&mut cx).is_ready();
+                let _ = self.1.take().unwrap().send(early);
+            }
+        }
+        let (r, _crashes) = CrashReporter::channel();
+        let caller = Shared::default();
+        let (tx, early) = tokio::sync::oneshot::channel();
+        let held = Polls(caller.clone(), Some(tx));
+        // Its task runs only once this one waits.
+        *caller.lock().unwrap() = Some(Box::pin(r.run("t", held, async { 7 })));
+        let early = tokio::time::timeout(Duration::from_secs(5), early).await;
+        assert!(!early.unwrap().unwrap(), "the value came first");
+        let caller = caller.lock().unwrap().take().unwrap();
+        assert_eq!(caller.await, Some(7));
+    }
+
+    /// The value of a task that ends reaches its follow-up and its caller, and a task whose
+    /// caller went away runs to its end.
+    #[tokio::test]
+    async fn a_tasks_value_is_handed_on_and_a_gone_caller_stops_nothing() {
+        let (r, mut rx) = CrashReporter::channel();
+        assert_eq!(r.run("t", (), async { 7 }).await, Some(7));
+        let (tx, ran) = tokio::sync::oneshot::channel();
+        drop(r.run("t", (), async move { tx.send(8) }));
+        let ran = tokio::time::timeout(Duration::from_secs(5), ran).await;
+        assert_eq!(ran.unwrap(), Ok(8));
+        assert!(rx.try_recv().is_err(), "nothing panicked");
+    }
+
+    /// Dropping an owner, polled or not, aborts its task: it ends unfinished and is no crash.
+    #[tokio::test]
+    async fn dropping_an_owner_aborts_its_task_without_a_report() {
+        let (r, mut rx) = CrashReporter::channel();
+        for polled in [false, true] {
+            let (tx, gone) = tokio::sync::oneshot::channel::<()>();
+            let mut owner = Box::pin(r.owned("agent.call", async move {
+                let _held = tx;
+                std::future::pending::<()>().await;
+            }));
+            if polled {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), &mut owner)
+                        .await
+                        .is_err()
+                );
+            }
+            drop(owner);
+            tokio::time::timeout(Duration::from_secs(5), gone)
+                .await
+                .unwrap_or_else(|_| panic!("the task was not aborted (polled: {polled})"))
+                .unwrap_err();
+        }
+        drop(r);
         let got = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap();

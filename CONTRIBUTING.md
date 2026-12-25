@@ -92,7 +92,7 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   `sandbox/{argv,check,types,profiles,overlap,scan,images,
   changes,cgroup,dirs,podman,binaries,disk,stage,budget,orphans,mount_probe,entries,storage,
   hermetic,unload,connect,infer_socket,engine}.rs`,
-  `sandbox/launch/{error,parts}.rs`,
+  `sandbox/launch/{error,parts,unconfirmed}.rs`,
   `sandbox/oci/{mod,config,facts,intent,linux,mounts,process,seccomp}.rs`,
   `daemon/{mod,crash,startup,stale,install,bundled,library}.rs`,
   `oplog.rs`, `hf/{mod,error,conn,wire,hub}.rs` (tests hermetic: a mock Hub behind the dialer seam),

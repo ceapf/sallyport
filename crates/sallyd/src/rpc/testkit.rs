@@ -162,6 +162,8 @@ pub enum Mode {
     Late,
     /// `podman exec` could not be run.
     Fail,
+    /// Panics once it is released.
+    Panic,
 }
 
 /// A stand-in for the attached command's runner (`tools::exec::PodmanExec`).
@@ -273,6 +275,10 @@ impl Streamer for Arc<FakeExec> {
                 ran(Status::Exited(0), 0, 0)
             }
             Mode::Fail => ran(Status::Failed("podman exec: gone".into()), 0, 0),
+            Mode::Panic => {
+                self.release.notified().await;
+                panic!("the command panics");
+            }
         }
     }
 }

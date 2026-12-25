@@ -235,6 +235,7 @@ impl<D: Dial> Backend for Engine<D> {
         let begun = me.begun(request, end).await;
         let (stream, first) = begun.map_err(|s| me.stopped(s))?;
         let (tx, rx) = mpsc::channel(BUFFER);
+        // TODO(#480): a panic in it cuts the stream, but is not reported as a session crash.
         tokio::spawn(Arc::clone(me).relay(place, stream, first, tx));
         Ok(Reply::Stream(rx))
     }

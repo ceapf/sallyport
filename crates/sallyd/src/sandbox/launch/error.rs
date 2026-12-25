@@ -583,7 +583,6 @@ mod tests {
             path: "/d".into(),
             msg: "gone".into(),
             reused: false,
-            created: Vec::new(),
         });
         assert_eq!(dirs.reason(), "no-session");
         assert_eq!(dirs.detail(), "session directory: /d: gone");

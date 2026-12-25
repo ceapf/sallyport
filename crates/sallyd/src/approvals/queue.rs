@@ -48,6 +48,7 @@ use tokio::sync::oneshot;
 use super::action::{Bound, hex};
 use super::policy::{Need, Policy};
 use super::render::Prompt;
+use crate::daemon::crash::CrashReporter;
 use crate::rpc::agent::Withdraw;
 use crate::rpc::rate::Rate;
 use crate::rpc::record::Recorder;
@@ -139,6 +140,8 @@ struct Inner {
     record: Recorder,
     session: String,
     approver: Option<Arc<dyn Approver>>,
+    /// The session's: a withdraw and a decision finish in tasks of its own.
+    crash: CrashReporter,
     state: Mutex<State>,
     /// The next call number of the session.
     calls: AtomicU64,
@@ -169,6 +172,7 @@ pub struct Desk {
 }
 
 /// A session's approvals: the gate for its tool handler and the desk for its host clients.
+/// `crash` is the session's reporter: a panic while a prompt is withdrawn or decided ends it.
 #[must_use]
 pub fn new(
     session: String,
@@ -176,8 +180,9 @@ pub fn new(
     limits: Limits,
     record: Recorder,
     approver: Option<Arc<dyn Approver>>,
+    crash: CrashReporter,
 ) -> (Gate, Desk) {
-    halves(session, policy, limits, record, approver)
+    halves(session, policy, limits, record, approver, crash)
 }
 
 /// [`new`]'s work: both halves over one shared state, the rate bucket sized by [`burst`].
@@ -187,6 +192,7 @@ fn halves(
     limits: Limits,
     record: Recorder,
     approver: Option<Arc<dyn Approver>>,
+    crash: CrashReporter,
 ) -> (Gate, Desk) {
     let inner = Arc::new(Inner {
         policy,
@@ -194,6 +200,7 @@ fn halves(
         record,
         session,
         approver,
+        crash,
         state: Mutex::new(State {
             pending: Vec::new(),
             live: HashSet::new(),
@@ -333,7 +340,11 @@ impl Gate {
     /// `withdrawn`; a call not yet shown is never shown; a prompt a decision has taken is
     /// withdrawn by that decision once its entry is written, so for it this returns before the
     /// `approval.withdraw` is written (the decision writes it). Once it has taken the prompt it
-    /// finishes in its own task, so dropping this future loses no entry.
+    /// finishes in its own task, so dropping this future loses no entry. A panic there is a
+    /// session crash (`approval.withdraw`), reported whether or not anyone awaits this; the
+    /// caller goes on, so a closing connection still withdraws its other prompts. The session's
+    /// stop does not wait for a withdraw under way whose caller is gone, so a panic in it can
+    /// come after `session.stop`: it is then a line of the operational log.
     pub async fn withdraw(&self, call: u64, why: Withdraw) {
         let taken = {
             let mut st = self.inner.state();
@@ -360,12 +371,7 @@ impl Gate {
                 Some(i) => st.pending.remove(i),
             }
         };
-        let inner = Arc::clone(&self.inner);
-        let task = tokio::spawn(async move {
-            let answer = inner.withdrawn(&taken, why).await;
-            inner.close(taken, answer);
-        });
-        let _ = task.await;
+        self.inner.withdraw_taken(taken, why).await;
     }
 
     /// A new call: its number, unique in the session, and live until [`forget`](Self::forget).
@@ -403,12 +409,9 @@ impl Desk {
     /// returns only once the decision in flight has written its entries, so they land before
     /// the session's last entry; no call queues from now on (`approval.deny session-stopping`).
     /// Once it has taken the prompts it finishes in its own task, so dropping this future loses
-    /// no entry.
-    ///
-    /// # Errors
-    /// The task's [`JoinError`](tokio::task::JoinError) when it panicked, for the session's
-    /// crash reporter.
-    pub async fn stop(&self) -> Result<(), tokio::task::JoinError> {
+    /// no entry. A panic at one prompt is a session crash (`approval.withdraw`), reported before
+    /// this returns; the other prompts are still withdrawn and the decision still waited for.
+    pub async fn stop(&self) {
         let taken: Vec<Entry> = {
             let mut st = self.inner.state();
             st.stopping = true;
@@ -425,18 +428,17 @@ impl Desk {
             shown
         };
         let inner = Arc::clone(&self.inner);
-        let task = tokio::spawn(async move {
+        let stopping = async move {
             for e in taken {
-                let answer = inner.withdrawn(&e, Withdraw::SessionStop).await;
-                inner.close(e, answer);
+                inner.withdraw_taken(e, Withdraw::SessionStop).await;
             }
             // The decision holding the turn writes its withdraw before it lets the turn go, so
             // it lands before the session's last entry (RT-AG-15). The turn is held across audit
             // appends only, so this wait has the bound of those appends (none of its own, like
             // the withdraws above).
             drop(inner.deciding.lock().await);
-        });
-        task.await
+        };
+        let _ = self.inner.crash.run("approvals", (), stopping).await;
     }
 
     /// The prompts waiting for an answer.
@@ -453,6 +455,19 @@ impl Desk {
 }
 
 impl Inner {
+    /// Withdraws a shown prompt that was taken out of the queue: its entry, then its asker's
+    /// answer, in a task of its own that starts at the first poll. A panic in it is reported
+    /// before this returns, and the caller goes on (RT-AG-15: the other prompts are still
+    /// withdrawn before `session.stop`).
+    async fn withdraw_taken(self: &Arc<Self>, e: Entry, why: Withdraw) {
+        let inner = Arc::clone(self);
+        let withdrawing = async move {
+            let answer = inner.withdrawn(&e, why).await;
+            inner.close(e, answer);
+        };
+        let _ = self.crash.run("approval.withdraw", (), withdrawing).await;
+    }
+
     /// Locks the queue. A poisoned lock (a panic while it was held) latches the session.
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| {

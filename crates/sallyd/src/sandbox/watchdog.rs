@@ -561,6 +561,7 @@ impl Drop for Paused {
             return;
         };
         let (launcher, container) = (Arc::clone(&self.launcher), self.container.clone());
+        // TODO(#480): a panic in it is not reported as a session crash.
         rt.spawn(async move {
             let args = ["unpause".into(), container.as_str().into()];
             if launcher.run("unpause", args).await.is_err() {

@@ -25,7 +25,8 @@ impl Desk {
     /// answer; a `deny_all_session` latches before its entry is written and stays latched if
     /// that write fails (the client is told `Unrecorded`, `audit-failed`); an approval
     /// that cannot be written is not given. Once it has taken the prompt it finishes in its own
-    /// task, so dropping this future loses no entry.
+    /// task, so dropping this future loses no entry; a panic there is a session crash
+    /// (`approval.decide`), and the client is told `Unrecorded`.
     ///
     /// An approve must name the digest the client showed and, for a cut prompt, say the full
     /// text was shown (`seen`); refused, it leaves the prompt pending.
@@ -66,12 +67,12 @@ impl Desk {
             }
         };
         let full_shown = d == Decision::Approve && first.prompt.truncated;
-        let task = tokio::spawn(async move {
-            let result = inner.finish(first, d, client, full_shown).await;
-            drop(turn);
-            result
-        });
-        task.await.unwrap_or(Err(DecideError::Unrecorded))
+        let deciding = async move { inner.finish(first, d, client, full_shown).await };
+        // The turn ends only once a panic is reported, so the session's stop, which waits for
+        // it, finds the crash (RT-AG-15).
+        let crash = &self.inner.crash;
+        let result = crash.run("approval.decide", turn, deciding).await;
+        result.unwrap_or(Err(DecideError::Unrecorded))
     }
 }
 
@@ -139,6 +140,7 @@ impl Inner {
         } else {
             Err(DecideError::Unrecorded)
         };
+        // TODO(#487): a panic at one of these leaves the ones after it without their entry.
         for e in rest {
             let written = self.decided(&e, d, client, How::Via(&via)).await;
             if !self

@@ -71,7 +71,7 @@ use super::registry::{LOG, Registry, Reply, StopOutcome};
 use super::rounds::{Containers, Round, Rounds, last_requests};
 use super::types::StopReason;
 use crate::approvals::queue::Desk;
-use crate::daemon::crash::{Crash, CrashReceiver, CrashReporter};
+use crate::daemon::crash::{Crash, CrashReceiver};
 use crate::llm::engine::Loss;
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
@@ -154,8 +154,7 @@ pub(super) struct Supervised {
     pub(super) agent: Option<Handle>,
     pub(super) desk: Desk,
     pub(super) exit: Exit,
-    /// The session's crash reporter, whose reports `crashes` receives.
-    pub(super) crash: CrashReporter,
+    /// What the tasks of the session report.
     pub(super) crashes: CrashReceiver,
     pub(super) requests: mpsc::Receiver<Message>,
     /// Set when the session must end at once (`start-failed`).
@@ -301,14 +300,11 @@ impl Containers for SessionEnd<'_> {
 /// flight.
 async fn drain(
     desk: Desk,
-    crash: &CrashReporter,
     ops: &Ops,
     agent: Option<Handle>,
     model: Option<Handle>,
 ) -> (tokio::time::Instant, usize) {
-    if let Err(e) = desk.stop().await {
-        crash.joined("approvals", e);
-    }
+    desk.stop().await;
     ops.stop();
     let deadline = tokio::time::Instant::now() + STOP_DRAIN;
     let shut = |listener: Option<Handle>| async {
@@ -330,7 +326,6 @@ impl Registry {
             agent,
             desk,
             exit,
-            crash,
             mut crashes,
             mut requests,
             first,
@@ -353,7 +348,7 @@ impl Registry {
         self.begins_closing(&sid, containers);
         let mut replies = Vec::new();
         let reason = self.reason(why, &record, timeout, &mut replies).await;
-        let (deadline, in_flight) = drain(desk, &crash, &ops, agent, server).await;
+        let (deadline, in_flight) = drain(desk, &ops, agent, server).await;
         // After the drain, whose calls the engine still served. The seal keeps its deadline: a
         // slow read of the engine's counters, or the wait for the end of one that was lost,
         // shortens the wait for late writes only.
@@ -585,7 +580,8 @@ impl Registry {
 
     /// One round of the workspace's stop: `Launcher::stop`, at most [`STOP_ATTEMPTS`] attempts.
     /// The first round whose container the strict probe does not find gone writes
-    /// `sandbox.stop_failed`, whoever began the stop, before any reply; a round that failed with
+    /// `sandbox.stop_failed`, whoever began the stop, before any reply (the next such round, while
+    /// the log refuses it); a round that failed with
     /// the container gone writes none (RT-AUD-03). The closing session is listed with the
     /// container's name until the end of the round that confirms it gone, whichever that is.
     /// TODO(#157): after a round that failed only once the container was gone (the scratch
@@ -622,10 +618,10 @@ impl Registry {
             // The stop's tries so far: a first entry written in a later round (an earlier one
             // failed with the container gone) counts them all.
             let tries = before.saturating_add(STOP_ATTEMPTS);
-            launcher
+            // A refused append is tried again at the next failed round.
+            reported = launcher
                 .report_workspace_stop_failed(&running, tries, &error)
                 .await;
-            reported = true;
         }
         if logs {
             self.p.oplog.error(

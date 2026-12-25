@@ -27,7 +27,9 @@
 //!   ends), and every queued reply and its slot are dropped.
 //! - Finished calls are reaped as they end (RT-AG-17). A call whose task panics is reported to
 //!   the session's crash reporter as `agent.call` at once (the session then stops); its id and
-//!   slot are released and its connection stays open until the session's stop.
+//!   slot are released and its connection stays open until the session's stop. The connection's
+//!   writer and the withdraw of a driven call are the reporter's too, so the session's stop finds
+//!   each panic before its last entry (RT-AG-15).
 //! - The broker never sends a request; replies are the only messages it writes.
 
 use std::collections::HashMap;
@@ -39,7 +41,7 @@ use sally_core::audit::{Actor, NewEntry};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::frame::{self, Frame};
@@ -90,16 +92,20 @@ struct WithdrawOnDrop<T: ToolHandler> {
     handler: Arc<T>,
     call: u64,
     armed: bool,
+    /// The session's reporter: a panic here is a session crash (`agent.call`, RT-AG-15). One
+    /// inside the prompt's withdraw the queue reports itself (`approval.withdraw`).
+    crash: CrashReporter,
 }
 
 impl<T: ToolHandler> Drop for WithdrawOnDrop<T> {
     fn drop(&mut self) {
         // Without a runtime (it is shutting down) there is no prompt left to withdraw: the
         // session's stop withdraws every prompt.
-        if let (true, Ok(rt)) = (self.armed, tokio::runtime::Handle::try_current()) {
+        if let (true, Ok(_)) = (self.armed, tokio::runtime::Handle::try_current()) {
             let (handler, call) = (Arc::clone(&self.handler), self.call);
-            // TODO(#343): a bare spawn, so a panic in this withdraw is not a session crash.
-            rt.spawn(async move { handler.withdraw(call, Withdraw::Closed).await });
+            self.crash.spawn(CALL_TASK, async move {
+                handler.withdraw(call, Withdraw::Closed).await;
+            });
         }
     }
 }
@@ -120,9 +126,11 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Replies queued per connection before the reader waits for the writer. A queued `tools/call`
 /// reply still holds its call's slot, so this bounds the other replies (refusals, lists).
 const OUTBOX: usize = 32;
-/// The crash reporter's name for a `tools/call` task, harness or driven (`agent.sock` names
-/// the connection task, `listen.rs`).
+/// The crash reporter's name for a `tools/call` task, harness or driven, and for the withdraw
+/// of a driven call whose caller went away.
 const CALL_TASK: &str = "agent.call";
+/// The crash reporter's name for a connection's task (`listen.rs`) and its writer.
+const CONN_TASK: &str = "agent.sock";
 /// Argument keys a `tools/call` entry names, at most.
 pub const LOGGED_KEYS: usize = 8;
 
@@ -272,7 +280,7 @@ impl<T: ToolHandler> Agent<T> {
     /// connection is reported to the session's reporter as `agent.sock`.
     pub fn listen(self: Arc<Self>, listener: tokio::net::UnixListener, uid: u32) -> listen::Handle {
         let crash = self.crash.clone();
-        listen::spawn(listener, self, MAX_CONNECTIONS, uid, "agent.sock", crash)
+        listen::spawn(listener, self, MAX_CONNECTIONS, uid, CONN_TASK, crash)
     }
 
     /// Serves one stream to its end. Dropping the future (session teardown) ends its writer
@@ -283,7 +291,9 @@ impl<T: ToolHandler> Agent<T> {
     {
         let (r, w) = tokio::io::split(stream);
         let (out, rx) = mpsc::channel(OUTBOX);
-        let writer = Writer(tokio::spawn(write_loop(w, rx)));
+        // On the session's reporter under the connection's own name: a panic in it is reported
+        // at once, whether the close awaits the writer or the connection is aborted first.
+        let writer = Writer(tokio::spawn(self.crash.owned(CONN_TASK, write_loop(w, rx))));
         let mut conn = Conn::new(out);
         self.frames(r, &mut conn).await;
         self.close(conn, writer).await;
@@ -308,10 +318,8 @@ impl<T: ToolHandler> Agent<T> {
             let (got, reader) = tokio::select! {
                 biased;
                 () = &mut stopped => return,
-                Some(r) = conn.tasks.join_next(), if !conn.tasks.is_empty() => {
-                    self.reaped(r);
-                    continue;
-                }
+                // Its panic, if any, was reported by its own task (`CrashReporter::owned`).
+                Some(_) = conn.tasks.join_next(), if !conn.tasks.is_empty() => continue,
                 got = &mut frame => got,
             };
             let keep = match got {
@@ -335,27 +343,19 @@ impl<T: ToolHandler> Agent<T> {
         // Dispatched calls run to their end, though the peer is gone (only
         // session teardown aborts them), but a prompt one waits on is withdrawn: nobody is
         // left to receive its result. Then the writer drains and closes,
-        // awaited through its guard, so a teardown during the drain still aborts it.
-        // TODO(#343): a call that panics while this loop runs during the stop's grace, and is
-        // then aborted with the listener, is dropped unreported.
+        // awaited through its guard, so a teardown during the drain still aborts it. A call or
+        // the writer that panics meanwhile is reported by the session's reporter at once (both
+        // run through `CrashReporter::owned`), even if this task is aborted before it reaps them.
+        // A withdraw that panics is reported the same way, and the next prompt is still withdrawn.
         let open: Vec<u64> = lock(&conn.pending).values().map(|f| f.call).collect();
         for call in open {
             self.handler.withdraw(call, Withdraw::Closed).await;
         }
         let Conn { out, mut tasks, .. } = conn;
         drop(out);
-        while let Some(r) = tasks.join_next().await {
-            self.reaped(r);
-        }
-        // TODO(#343): the writer's join result, a panic included, is dropped.
+        // A panic was reported by the task it was in: these joins only wait for the end.
+        while tasks.join_next().await.is_some() {}
         let _ = (&mut writer.0).await;
-    }
-
-    /// A call task's end: a panic goes to the session's reporter.
-    fn reaped(&self, ended: Result<(), tokio::task::JoinError>) {
-        if let Err(e) = ended {
-            self.crash.joined(CALL_TASK, e);
-        }
     }
 
     /// One tool call of a driven session: the transport-free front half
@@ -387,30 +387,23 @@ impl<T: ToolHandler> Agent<T> {
             Err(Unadmitted::Unrecorded) => return Driven::Unrecorded,
         };
         let handler = Arc::clone(&self.handler);
-        let (tx, rx) = oneshot::channel();
-        // Through the reporter, so a panic is reported even after the caller went away. Its
-        // abort handle is not kept: a call its caller dropped still runs to its end (only its
-        // prompt is withdrawn), like a call on a closed connection.
-        self.crash.spawn(CALL_TASK, {
+        // Through the reporter, so a panic is reported even after the caller went away. A call
+        // its caller dropped still runs to its end (only its prompt is withdrawn), like a call
+        // on a closed connection.
+        let running = self.crash.run(CALL_TASK, slot, {
             let handler = Arc::clone(&handler);
-            async move {
-                let outcome = handler.call(call, name, arguments).await;
-                drop(slot);
-                let _ = tx.send(outcome);
-            }
+            async move { handler.call(call, name, arguments).await }
         });
         let mut away = WithdrawOnDrop {
             handler,
             call,
             armed: true,
+            crash: self.crash.clone(),
         };
-        // A panicked call drops `tx`: reported, and answered as unrecorded.
-        let outcome = rx.await;
+        // A panicked call is reported, and answered as unrecorded.
+        let outcome = running.await.flatten();
         away.armed = false;
-        match outcome {
-            Ok(Some(o)) => Driven::Done(o),
-            Ok(None) | Err(_) => Driven::Unrecorded,
-        }
+        outcome.map_or(Driven::Unrecorded, Driven::Done)
     }
 
     /// A driven call refused for `reason`: its `rpc.deny`, then [`Driven::Denied`].
@@ -552,7 +545,10 @@ impl<T: ToolHandler> Agent<T> {
         };
         let pending = Pending::insert(&conn.pending, id.clone(), call);
         let (handler, out) = (Arc::clone(&self.handler), conn.out.clone());
-        conn.tasks.spawn(async move {
+        // On the session's reporter, so a panic is reported at once, even while the connection
+        // waits in its close or is aborted before it reaps the call; the set still owns the
+        // task, and aborting or dropping it aborts the call.
+        conn.tasks.spawn(self.crash.owned(CALL_TASK, async move {
             let outcome = handler.call(call, name, arguments).await;
             let cancelled = pending.take();
             // `None`: an entry could not be written, so nothing is answered (nothing ran, or
@@ -564,7 +560,7 @@ impl<T: ToolHandler> Agent<T> {
                 let slot = Some(slot);
                 let _ = out.send(Out { line, slot }).await;
             }
-        });
+        }));
         true
     }
 

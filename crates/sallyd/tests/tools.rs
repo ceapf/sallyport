@@ -28,6 +28,12 @@ fn manifest(x: &Lx, mounts_yaml: &str, shell: &str) -> ValidatedManifest {
     x.f.load(&format!("{mounts_yaml}{TOOLS}  shell: {shell}\n"))
 }
 
+/// The shell runner for `r`'s container, with fresh operations and a reporter no one reads.
+fn runner(x: &Lx, r: &sallyd::sandbox::Running) -> PodmanExec {
+    let crash = sallyd::daemon::crash::CrashReporter::channel().0;
+    PodmanExec::new(x.podman.clone(), r, Ops::new(), crash)
+}
+
 /// The `sleep` processes in the container, by their arguments (the entry's own is excluded).
 fn sleeps(container: &str, args: &str) -> usize {
     let (_, out) = exec_in(container, &["ps", "-o", "args"]);
@@ -124,8 +130,7 @@ fn a_command_past_its_time_limit_is_killed_with_what_it_started() {
         let x = Lx::new();
         let v = manifest(&x, "", "allow");
         let r = x.launch(&v, "limit").await.unwrap();
-        let run =
-            PodmanExec::new(x.podman.clone(), &r, Ops::new()).time_limit(Duration::from_secs(2));
+        let run = runner(&x, &r).time_limit(Duration::from_secs(2));
         let argv: Vec<String> = ["sh", "-c", "sleep 300 & exec sleep 301"]
             .iter()
             .map(|s| (*s).to_owned())
@@ -150,7 +155,7 @@ fn what_a_finished_command_left_running_is_killed() {
         let x = Lx::new();
         let v = manifest(&x, "", "allow");
         let r = x.launch(&v, "leftover").await.unwrap();
-        let run = PodmanExec::new(x.podman.clone(), &r, Ops::new());
+        let run = runner(&x, &r);
         let argv: Vec<String> = ["sh", "-c", "sleep 302 & echo hi"]
             .iter()
             .map(|s| (*s).to_owned())
@@ -186,7 +191,7 @@ fn an_argv_that_looks_like_podman_flags_is_the_command() {
         let x = Lx::new();
         let v = manifest(&x, "", "allow");
         let r = x.launch(&v, "flags").await.unwrap();
-        let run = PodmanExec::new(x.podman.clone(), &r, Ops::new());
+        let run = runner(&x, &r);
         for argv in [
             &["--privileged", "id"][..],
             &["--user=0", "id"],
@@ -213,7 +218,7 @@ fn a_dropped_call_kills_its_command() {
         let x = Lx::new();
         let v = manifest(&x, "", "allow");
         let r = x.launch(&v, "drop").await.unwrap();
-        let run = PodmanExec::new(x.podman.clone(), &r, Ops::new());
+        let run = runner(&x, &r);
         let h = tokio::spawn(async move { run.run(&["sleep".into(), "303".into()], "/").await });
         // Started and found: the runner gives the exec gate back once it holds the pidfd.
         let gate = r.exec_gate();
@@ -243,7 +248,7 @@ fn the_exec_gate_is_held_only_while_a_command_starts() {
         let r = x.launch(&v, "gate").await.unwrap();
         let gate = r.exec_gate();
         let held = Arc::clone(&gate).lock_owned().await;
-        let run = PodmanExec::new(x.podman.clone(), &r, Ops::new());
+        let run = runner(&x, &r);
         let h = tokio::spawn(async move { run.run(&["sleep".into(), "304".into()], "/").await });
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(
@@ -288,7 +293,7 @@ fn rt_ag_09_stage_size_is_enforced_during_one_long_exec() {
             mounts(&[mount("~/code/other", "/workspace/o", "staged")])
         ));
         let r = x.launch(&v, "longexec").await.unwrap();
-        let run = PodmanExec::new(x.podman.clone(), &r, Ops::new());
+        let run = runner(&x, &r);
         let script = "dd if=/dev/zero of=/workspace/o/f bs=1M count=96 2>/dev/null; sleep 120";
         let argv: Vec<String> = ["sh", "-c", script]
             .iter()

@@ -296,9 +296,12 @@ pub fn run(log: &Oplog) -> Result<(), DaemonError> {
     }
 }
 
-/// The panic hook: one oplog line per panic, in any thread (a session task's panic is also
-/// reported to its session by the crash reporter).
-fn panic_hook(log: Oplog) {
+/// Installs the panic hook, process-wide: one oplog line per panic, in any thread, naming where
+/// it panicked and its message as [`crate::daemon::crash::payload`] holds it (whole, or withheld
+/// whole over its bound), masked by the oplog's redactor and capped as every value is (a
+/// session task's panic is also reported to its session by the crash reporter). Checked by
+/// `tests/panic_hook.rs`.
+pub fn panic_hook(log: Oplog) {
     std::panic::set_hook(Box::new(move |info| {
         let at = info
             .location()

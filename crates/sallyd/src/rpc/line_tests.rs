@@ -6,20 +6,21 @@ use sally_proto::{Attached, KillReason};
 use serde_json::json;
 
 use super::*;
-use crate::rpc::testkit::{FakeExec, Mode, Sink, recorder};
+use crate::rpc::testkit::{FakeExec, Mode, Sink, WAIT, joined, recorder};
 
 struct Fx {
     line: Arc<Line<Arc<FakeExec>>>,
     fake: Arc<FakeExec>,
     sink: Arc<Sink>,
     ops: Ops,
+    crashes: std::sync::Mutex<crate::daemon::crash::CrashReceiver>,
 }
 
 fn fx(mode: Mode) -> Fx {
     let (sink, record) = recorder("s1");
     let fake = FakeExec::new(mode);
     let ops = Ops::new();
-    let (crash, _) = CrashReporter::channel();
+    let (crash, crashes) = CrashReporter::channel();
     let line = Line::build(LineParts {
         exec: Arc::clone(&fake),
         record,
@@ -32,6 +33,7 @@ fn fx(mode: Mode) -> Fx {
         fake,
         sink,
         ops,
+        crashes: std::sync::Mutex::new(crashes),
     }
 }
 
@@ -123,6 +125,34 @@ async fn the_command_is_an_operation_until_its_result_is_written() {
     );
     assert_eq!(f.ops.in_flight(), 0);
     assert_eq!(f.sink.last("sandbox.exec_result")["killed"], "disconnect");
+}
+
+/// RT-AG-15 (a panic is a `session.crash`): a command that panics ends its operation only once
+/// the panic is reported, so the session's stop, which waits for the operation, finds the crash
+/// in the very poll that its wait ends in. No result entry is written and the claim is free.
+/// Control first: before the panic the operation is in flight and nothing is reported.
+#[tokio::test]
+async fn a_panicked_commands_operation_ends_after_its_report() {
+    let f = fx(Mode::Panic);
+    let r = start(&f, &["sh"]).await.unwrap();
+    assert_eq!(f.ops.in_flight(), 1, "control");
+    assert!(f.crashes.lock().unwrap().try_recv().is_err(), "control");
+    let (ops, mut crashes) = (f.ops.clone(), f.crashes.into_inner().unwrap());
+    let stop = tokio::spawn(async move { (ops.drained(WAIT).await, crashes.try_recv()) });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    f.fake.release.notify_one();
+    let (left, crash) = joined(stop).await;
+    let crash = crash.expect("reported before the operation ended");
+    assert_eq!(left, 0);
+    assert_eq!(
+        (crash.task, crash.payload.as_str()),
+        ("sandbox.exec", "the command panics")
+    );
+    assert_eq!(end(r).await, None);
+    assert_eq!(f.sink.events(), ["sandbox.exec"]);
+    assert!(f.line.claim().is_some(), "the claim went with the command");
 }
 
 /// Once the stop began nothing starts and nothing is written.

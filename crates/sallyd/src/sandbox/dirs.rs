@@ -12,6 +12,7 @@
 
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sally_core::manifest::{MountMode, ValidatedManifest};
 
@@ -63,9 +64,30 @@ pub struct DirError {
     /// The session's directories already existed and nothing was created: whatever is there
     /// (a stopped session's kept `staged` changes) must not be removed.
     pub reused: bool,
-    /// The session directories this call created before it failed, and only those: the
-    /// caller's cleanup removes exactly these (6b re-review M-1).
-    pub created: Vec<PathBuf>,
+}
+
+/// The session directories a [`SessionDirs::create_recorded`] has made so far, and only those: a
+/// failed launch removes exactly these (RT-AG-08b). The caller keeps a clone, which has them when
+/// the call returns, fails or panics.
+#[derive(Debug, Clone, Default)]
+pub struct MadeDirs(Arc<Mutex<Vec<PathBuf>>>);
+
+impl MadeDirs {
+    /// `dir` was made just now.
+    pub(super) fn add(&self, dir: &Path) {
+        self.lock().push(dir.to_owned());
+    }
+
+    /// The directories made so far, in the order they were made.
+    #[must_use]
+    pub fn list(&self) -> Vec<PathBuf> {
+        self.lock().clone()
+    }
+
+    /// The list, poisoned or not.
+    fn lock(&self) -> MutexGuard<'_, Vec<PathBuf>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 fn fail<T>(path: &Path, msg: impl Into<String>) -> Result<T, DirError> {
@@ -73,7 +95,6 @@ fn fail<T>(path: &Path, msg: impl Into<String>) -> Result<T, DirError> {
         path: path.display().to_string(),
         msg: msg.into(),
         reused: false,
-        created: Vec::new(),
     })
 }
 
@@ -124,6 +145,12 @@ fn root_dir(dir: &Path) -> Result<(), DirError> {
 /// Creates `dir` with mode 0700 and checks the result: a directory, not a symlink, owned by the
 /// current user, exactly 0700. With `fresh`, an existing entry is an error.
 fn private(dir: &Path, fresh: bool) -> Result<(), DirError> {
+    make(dir, fresh)?;
+    is_private(dir)
+}
+
+/// Creates `dir` with mode 0700. With `fresh`, an existing entry is an error.
+fn make(dir: &Path, fresh: bool) -> Result<(), DirError> {
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(e) if !fresh && e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -132,7 +159,7 @@ fn private(dir: &Path, fresh: bool) -> Result<(), DirError> {
         }
         Err(e) => return fail(dir, e.to_string()),
     }
-    is_private(dir)
+    Ok(())
 }
 
 /// `dir` is a directory, not a symlink, owned by the current user, exactly 0700. Creates
@@ -212,6 +239,22 @@ impl SessionDirs {
         staged: &[usize],
         git_overlays: usize,
     ) -> Result<Self, DirError> {
+        let made = MadeDirs::default();
+        Self::create_recorded(paths, xdg_runtime_dir, staged, git_overlays, &made)
+    }
+
+    /// [`Self::create`], with each session directory recorded in `made` as soon as it is there:
+    /// what a caller must remove when this fails or panics.
+    ///
+    /// # Errors
+    /// As [`Self::create`].
+    pub fn create_recorded(
+        paths: &SessionPaths,
+        xdg_runtime_dir: &Path,
+        staged: &[usize],
+        git_overlays: usize,
+        made: &MadeDirs,
+    ) -> Result<Self, DirError> {
         // Refuse a used id first, before any other check can fail and before anything is
         // created, so the caller's cleanup never touches a stopped session's kept data.
         for session in [paths.socket_root(), paths.data_root()] {
@@ -220,24 +263,10 @@ impl SessionDirs {
                     path: session.display().to_string(),
                     msg: "already exists; a session id is never reused".into(),
                     reused: true,
-                    created: Vec::new(),
                 });
             }
         }
         check_runtime_dir(xdg_runtime_dir)?;
-        let mut created = Vec::new();
-        Self::create_fresh(paths, staged, git_overlays, &mut created).map_err(|mut e| {
-            e.created = created;
-            e
-        })
-    }
-
-    fn create_fresh(
-        paths: &SessionPaths,
-        staged: &[usize],
-        git_overlays: usize,
-        created: &mut Vec<PathBuf>,
-    ) -> Result<Self, DirError> {
         for session in [paths.socket_root(), paths.data_root()] {
             let Some(sessions) = session.parent() else {
                 return fail(session, "has no parent");
@@ -247,8 +276,9 @@ impl SessionDirs {
             };
             root_dir(root)?;
             private(sessions, false)?;
-            private(session, true)?;
-            created.push(session.to_owned());
+            make(session, true)?;
+            made.add(session);
+            is_private(session)?;
         }
         private(&paths.workspace_sockets(), true)?;
         private(&paths.harness_sockets(), true)?;

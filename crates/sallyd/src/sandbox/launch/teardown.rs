@@ -158,12 +158,12 @@ impl Launcher {
     /// until the container is confirmed gone, the pauses backed off and capped, the tries not
     /// (RT-AG-08b). Meanwhile the handle keeps its disk watchdog and egress policy, so the
     /// session stays bounded (RT-AG-09), and its id is among the unconfirmed containers. The
-    /// first failure with the container not confirmed gone is audited as `sandbox.stop_failed`
-    /// (RT-AUD-03); one with it gone is retried a bounded number of times, and then the claims are
-    /// released and the scratch removed all the same ([`Self::release_gone`]). The id stays
-    /// among the unconfirmed ones while that waits for an operation in flight (#157). Whichever
-    /// way it ends, the socket directory goes last, once the id has left the unconfirmed ones: no
-    /// container is left to name.
+    /// first failure with the container not confirmed gone is audited as `sandbox.stop_failed`,
+    /// at a later one if the log refused it (RT-AUD-03); one with it gone is retried a bounded
+    /// number of times, and then the claims are released and the scratch removed all the same
+    /// ([`Self::release_gone`]). The id stays among the unconfirmed ones while that waits for an
+    /// operation in flight (#157). Whichever way it ends, the socket directory goes last, once the
+    /// id has left the unconfirmed ones: no container is left to name.
     pub(super) async fn stop_unreceived(&self, mut running: Running) {
         running.owner = Owner::Launcher;
         let id = running.paths.id().as_str().to_owned();
@@ -212,9 +212,10 @@ impl Launcher {
                 after_removal += 1;
             } else if !reported {
                 // Present or unknown: the rule of `Presence::audits_a_failed_stop`, as the
-                // supervisor applies it through `workspace_may_be_there`.
-                reported = true;
-                self.report_workspace_stop_failed(&e.running, tries, &e.error)
+                // supervisor applies it through `workspace_may_be_there`. A refused append is tried
+                // again at the next failed attempt, as `sandbox.stop` is (RT-AUD-03).
+                reported = self
+                    .report_workspace_stop_failed(&e.running, tries, &e.error)
                     .await;
             }
             running = e.running;
@@ -271,35 +272,37 @@ impl Launcher {
 
     /// `sandbox.stop_failed` for the stop of a harness or an instance that `attempts` tries of
     /// its owner's stop could not confirm, `error` the last one's, once per stop
-    /// (RT-AUD-03). The caller has found the container not gone ([`Self::role_is_gone`]).
+    /// (RT-AUD-03): whether it was written. The caller has found the container not gone
+    /// ([`Self::role_is_gone`]).
     pub(crate) async fn report_role_stop_failed(
         &self,
         r: &RoleRunning,
         attempts: u32,
         error: &LaunchError,
-    ) {
+    ) -> bool {
         self.audit_stop_failed(&r.subject, r.role, &r.name, attempts, error, r.level)
-            .await;
+            .await
     }
 
     /// `sandbox.stop_failed` for a workspace stop that `attempts` tries could not confirm,
-    /// `error` the last one's, once per stop (RT-AUD-03). The caller has found that the container
-    /// may still be there: the supervisor and a failed start's discard through
-    /// [`Self::workspace_may_be_there`], [`Self::stop_unreceived`] by its own probe.
+    /// `error` the last one's, once per stop (RT-AUD-03): whether it was written. The caller has
+    /// found that the container may still be there: the supervisor and a failed start's discard
+    /// through [`Self::workspace_may_be_there`], [`Self::stop_unreceived`] by its own probe.
     pub(crate) async fn report_workspace_stop_failed(
         &self,
         r: &Running,
         attempts: u32,
         error: &LaunchError,
-    ) {
+    ) -> bool {
         let subject = Subject(r.paths.id().clone());
         self.audit_stop_failed(&subject, Role::Workspace, &r.name, attempts, error, r.level)
-            .await;
+            .await
     }
 
     /// `sandbox.stop_failed` for a stop of `role`'s `container` that `attempts` tries could not
-    /// confirm, `error` the last one's (RT-AUD-03). A refused append is the `unaudited` oplog
-    /// line; the stop goes on either way.
+    /// confirm, `error` the last one's (RT-AUD-03): whether it was written. A refused append is
+    /// the `unaudited` oplog line, and the caller tries again at the stop's next failure; the
+    /// stop goes on either way.
     async fn audit_stop_failed(
         &self,
         subject: &Subject,
@@ -308,11 +311,13 @@ impl Launcher {
         attempts: u32,
         error: &LaunchError,
         level: AuditLevel,
-    ) {
+    ) -> bool {
         let entry = stop_failed_entry(subject, role, container, attempts, error.to_string());
-        if self.audit(entry, level).await.is_err() {
+        let written = self.audit(entry, level).await.is_ok();
+        if !written {
             self.unaudited("sandbox.stop_failed", subject.id().as_str());
         }
+        written
     }
 
     /// Cleanup after a failed launch: the mount-link probe and the container, each by name if
@@ -561,8 +566,9 @@ impl Launcher {
     /// handle), retried until the container is confirmed gone, the pauses backed off and
     /// capped (RT-AG-08b); its id is among the unconfirmed containers meanwhile, unless an earlier
     /// stop already removed the container. The first failure with the container not confirmed
-    /// gone is audited as `sandbox.stop_failed` (RT-AUD-03). A `sandbox.stop` it gave up writing is
-    /// an oplog line. TODO(#135): one loop with [`Self::stop_unreceived`].
+    /// gone is audited as `sandbox.stop_failed`, at a later one if the log refused it (RT-AUD-03).
+    /// A `sandbox.stop` it gave up writing is an oplog line.
+    /// TODO(#135): one loop with [`Self::stop_unreceived`].
     pub(super) async fn stop_role_unreceived(&self, mut running: RoleRunning) {
         running.owner = Owner::Launcher;
         let (role, id) = (running.role, running.subject.id().as_str().to_owned());
@@ -592,8 +598,9 @@ impl Launcher {
                 }
                 after_removal += 1;
             } else if !reported {
-                reported = true;
-                self.report_role_stop_failed(&e.running, tries, &e.error)
+                // A refused append is tried again at the next failed attempt (RT-AUD-03).
+                reported = self
+                    .report_role_stop_failed(&e.running, tries, &e.error)
                     .await;
             }
             running = e.running;
@@ -742,19 +749,19 @@ impl Launcher {
 
     /// `sandbox.stop_failed` for an abandoned instance of `session` that `attempts` tries of
     /// [`Self::take_over_instance`] could not confirm gone, `left` the last one's container and
-    /// error, once per stop (RT-AUD-03).
+    /// error, once per stop (RT-AUD-03): whether it was written.
     pub(crate) async fn report_take_over_failed(
         &self,
         session: &SessionId,
         level: AuditLevel,
         attempts: u32,
         left: &(String, LaunchError),
-    ) {
+    ) -> bool {
         let (container, error) = left;
         let subject = Subject(session.clone());
         let role = Role::Inference;
         self.audit_stop_failed(&subject, role, container, attempts, error, level)
-            .await;
+            .await
     }
 
     /// The end of a session whose workspace is gone: when nothing of an instance of it is left

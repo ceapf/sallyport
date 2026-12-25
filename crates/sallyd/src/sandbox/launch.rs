@@ -31,7 +31,7 @@
 //! the directories this launch created, and keeps the session's overlap claims while a container
 //! might still exist.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,7 +46,7 @@ use crate::egress::net::{EgressError, EgressHandle, EgressStarter, NET_SOCK, Ses
 
 use super::argv::workspace_build;
 use super::budget::session_cost;
-use super::dirs::{SessionDirs, staged_indices};
+use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
 use super::oci::intent::Built;
 use super::overlap::{InstanceWork, Sessions, claims};
@@ -69,7 +69,10 @@ mod inference;
 mod parts;
 mod start;
 mod teardown;
+mod unconfirmed;
 mod verify;
+
+use unconfirmed::Unconfirmed;
 
 use error::join_err;
 pub use error::{LaunchError, RoleStopError, StopError};
@@ -443,7 +446,7 @@ pub struct Launcher {
     /// the cleanup's cap), and a started container nobody holds (a dropped handle, a launch
     /// result nobody received: in before its stop, out once it is confirmed gone). Shutdown
     /// reads it ([`Self::unconfirmed_containers`]) and waits for none.
-    unfinished: Mutex<BTreeSet<(&'static str, String)>>,
+    unfinished: Unconfirmed,
     /// By session id, the model leases of failed inference launches whose cleanup gave up with a
     /// container maybe left: kept until the session's stop has confirmed it gone
     /// ([`Self::take_over_instance`]), so the library refuses to remove those models.
@@ -507,7 +510,7 @@ impl Launcher {
             crash: p.crash,
             cleanup: p.cleanup,
             spawner: p.spawner,
-            unfinished: Mutex::new(BTreeSet::new()),
+            unfinished: Unconfirmed::default(),
             kept_leases: Mutex::new(BTreeMap::new()),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),
         })
@@ -519,17 +522,13 @@ impl Launcher {
     /// without waiting for any (THREAT_MODEL #239 row; RT-AG-08b).
     #[must_use]
     pub fn unconfirmed_containers(&self) -> Vec<String> {
-        let ids: BTreeSet<String> = lock(&self.unfinished)
-            .iter()
-            .map(|(_, id)| id.clone())
-            .collect();
-        ids.into_iter().collect()
+        self.unfinished.ids()
     }
 
     /// The launcher begins removing `role`'s container of `id` (a failed launch's cleanup, or
     /// the stop of one nobody holds): it may be left behind. Idempotent.
     fn cleanup_begins(&self, role: Role, id: &str) {
-        lock(&self.unfinished).insert((role.as_str(), id.to_owned()));
+        self.unfinished.begin(role, id);
     }
 
     /// Keeps the model lease of session `id`'s abandoned instance: its container may be left. One
@@ -547,7 +546,7 @@ impl Launcher {
 
     /// `role`'s container of `id` (and a failed launch's probe) is confirmed gone.
     fn cleanup_confirmed(&self, role: Role, id: &str) {
-        lock(&self.unfinished).remove(&(role.as_str(), id.to_owned()));
+        self.unfinished.confirm(role, id);
     }
 
     /// A caller's handle of `role`'s container of `id` was dropped without a confirmed stop
@@ -601,7 +600,7 @@ impl Launcher {
     }
 }
 
-/// A set guarded by a mutex, poisoned or not: a panic elsewhere must not hide what is left.
+/// What `m` guards, poisoned or not: a panic elsewhere must not hide what is left.
 fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -790,7 +789,9 @@ impl Launcher {
     }
 
     /// [`Self::refused`], with `detail`: for a lost launch, the detail [`parts::lost_detail`]
-    /// chose (its panic message, or a literal), shown as a panic message is.
+    /// chose (its panic message, or a literal), shown as a panic message is. A refused append
+    /// is the `unaudited` oplog line, as for every teardown entry: a lost launch's caller is
+    /// gone, so that line is its only sign (RT-AG-08b).
     async fn refused_as(
         &self,
         subject: &Subject,
@@ -803,10 +804,13 @@ impl Launcher {
         let entry = parts::refusal(subject, role, &e, detail, cleanup);
         match self.audit(entry, level).await {
             Ok(()) => e,
-            Err(a) => LaunchError::Unaudited {
-                original: Box::new(e),
-                audit: Box::new(a),
-            },
+            Err(a) => {
+                self.unaudited(e.event(), subject.id().as_str());
+                LaunchError::Unaudited {
+                    original: Box::new(e),
+                    audit: Box::new(a),
+                }
+            }
         }
     }
 
@@ -913,7 +917,7 @@ impl Launcher {
         .await
     }
 
-    /// Step 3. Records in `progress` whether directories were created, so a failure removes
+    /// Step 3. Records in `progress` which directories were created, so a failure removes
     /// them and never a stopped session's kept data.
     async fn dirs_and_argv(
         &self,
@@ -925,16 +929,10 @@ impl Launcher {
         let staged = staged_indices(&req.manifest);
         let overlays = scan.git().iter().map(|g| g.dirs().len()).sum();
         let (paths, xdg) = (req.paths.clone(), self.xdg_runtime_dir.clone());
-        let created =
-            blocking(move || Ok(SessionDirs::create(&paths, &xdg, &staged, overlays))).await?;
-        progress.dirs = match &created {
-            Ok(_) => vec![
-                req.paths.socket_root().to_owned(),
-                req.paths.data_root().to_owned(),
-            ],
-            Err(e) => e.created.clone(),
-        };
-        let dirs = created?;
+        let dirs = recorded(progress, move |made| {
+            SessionDirs::create_recorded(&paths, &xdg, &staged, overlays, made)
+        })
+        .await?;
         let common = self.common_args(runtime, dirs.profiles().to_owned());
         Ok(workspace_build(
             &common,
@@ -944,6 +942,20 @@ impl Launcher {
             req.default_image.as_ref(),
         )?)
     }
+}
+
+/// Runs `make`, which creates a session's directories, off the async runtime. Every directory
+/// it made is then `progress`'s to remove, also when it failed or panicked on the way
+/// (RT-AG-08b: a failed launch leaves nothing behind).
+async fn recorded<T: Send + 'static>(
+    progress: &mut Progress,
+    make: impl FnOnce(&MadeDirs) -> Result<T, DirError> + Send + 'static,
+) -> Result<T, LaunchError> {
+    let made = MadeDirs::default();
+    let record = made.clone();
+    let done = blocking(move || Ok(make(&record)?)).await;
+    progress.dirs = made.list();
+    done
 }
 
 #[cfg(test)]

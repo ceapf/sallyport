@@ -85,6 +85,7 @@ struct Fx {
     fake: Arc<Fake>,
     /// The session's audit handle, which the session's stop seals.
     rec: crate::rpc::record::Recorder,
+    crashes: StdMutex<crate::daemon::crash::CrashReceiver>,
 }
 
 fn fx(max_pending: usize) -> Fx {
@@ -99,14 +100,27 @@ fn fx_with(max_pending: usize, approver: bool) -> Fx {
         max_pending,
     };
     let a = approver.then(|| Arc::clone(&fake) as Arc<dyn Approver>);
-    let (gate, desk) = new("s-1".to_owned(), policy(), limits, rec.clone(), a);
+    let (crash, crashes) = CrashReporter::channel();
+    let (gate, desk) = new("s-1".to_owned(), policy(), limits, rec.clone(), a, crash);
     Fx {
         gate,
         desk,
         sink,
         fake,
         rec,
+        crashes: StdMutex::new(crashes),
     }
+}
+
+/// From now on the approver panics when it is told that a prompt left the queue: its `closed`
+/// unwraps this lock.
+fn poison_the_approver(f: &Fx) {
+    let fake = Arc::clone(&f.fake);
+    let poisoner = std::thread::spawn(move || {
+        let _held = fake.closed.lock();
+        panic!("poison the approver");
+    });
+    assert!(poisoner.join().is_err());
 }
 
 /// Writes the session's last entry, as the session's stop does.
@@ -700,7 +714,7 @@ async fn a_cancel_before_the_stop_keeps_its_cause_on_a_decision_in_flight() {
     let desk = f.desk.clone();
     let stop = tokio::spawn(async move { desk.stop().await });
     drop(held);
-    joined(stop).await.unwrap();
+    joined(stop).await;
     assert_eq!(joined(approve).await, Ok(()));
     assert_eq!(joined(h).await, Err(Refusal::Denied("withdrawn")));
     let w = f.sink.last("approval.withdraw");
@@ -729,7 +743,7 @@ async fn a_stop_during_an_approval_being_written_withdraws_it_first() {
         "the stop returned before the decision's entries"
     );
     drop(held);
-    joined(stop).await.unwrap();
+    joined(stop).await;
     assert_eq!(
         count(&f.sink, "approval.withdraw"),
         1,
@@ -867,6 +881,112 @@ async fn a_withdraw_that_cannot_be_written_is_unrecorded() {
     assert_eq!(joined(h).await, Err(Refusal::Unrecorded));
 }
 
+/// RT-AG-15 (a panic is a `session.crash`): a panic while a shown prompt is withdrawn is reported
+/// to the session, and its caller goes on, so that a closing connection still withdraws its
+/// other prompts, each with its entry. Control first: a withdraw that works reports nothing.
+#[tokio::test]
+async fn a_panic_in_a_shown_prompts_withdraw_is_a_crash_and_its_caller_goes_on() {
+    let f = fx(5);
+    for (n, broken) in [false, true, true].into_iter().enumerate() {
+        let call = f.gate.begin();
+        let (id, h) = asking(&f, shell(call, &["ls"])).await;
+        if broken && n == 1 {
+            poison_the_approver(&f);
+        }
+        let gate = f.gate.clone();
+        joined(tokio::spawn(async move {
+            gate.withdraw(call, Withdraw::Closed).await;
+        }))
+        .await;
+        let crash = f.crashes.lock().unwrap().try_recv();
+        assert_eq!(crash.is_ok(), broken, "{n}");
+        assert!(crash.is_err() || crash.unwrap().task == "approval.withdraw");
+        assert_eq!(count(&f.sink, "approval.withdraw"), n + 1);
+        assert_eq!(f.sink.last("approval.withdraw")["id"], id.as_str());
+        h.abort();
+    }
+}
+
+/// RT-AG-15: the session's stop withdraws every shown prompt although each one's withdraw
+/// panics, and still waits for the decision's turn. Each panic is reported once.
+#[tokio::test]
+async fn a_panic_at_one_prompt_keeps_the_stop_from_none_of_the_others() {
+    let f = fx(5);
+    let (_, ha) = asking(&f, shell(1, &["a"])).await;
+    let (_, hb) = asking(&f, shell(2, &["b"])).await;
+    poison_the_approver(&f);
+    let turn = f.gate.inner.deciding.lock().await;
+    let desk = f.desk.clone();
+    let stop = tokio::spawn(async move { desk.stop().await });
+    until("both withdrawn", || {
+        count(&f.sink, "approval.withdraw") == 2
+    })
+    .await;
+    // A real 50 ms: correct code can never fail this check.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!stop.is_finished(), "the stop waits for the turn");
+    drop(turn);
+    joined(stop).await;
+    let mut crashes = f.crashes.lock().unwrap();
+    for _ in 0..2 {
+        assert_eq!(crashes.try_recv().unwrap().task, "approval.withdraw");
+    }
+    assert!(crashes.try_recv().is_err(), "one report for each panic");
+    ha.abort();
+    hb.abort();
+}
+
+/// RT-AG-15: with no decision under way, the session's stop still returns only after every
+/// withdraw has ended: whoever waits for it finds the panic of each in the very poll that its
+/// wait ends in, so `session.crash` comes before `session.stop`.
+#[tokio::test]
+async fn the_stop_returns_after_the_report_of_every_withdraw() {
+    let f = fx(5);
+    let (_, ha) = asking(&f, shell(1, &["a"])).await;
+    let (_, hb) = asking(&f, shell(2, &["b"])).await;
+    poison_the_approver(&f);
+    let (desk, mut crashes) = (f.desk.clone(), f.crashes.into_inner().unwrap());
+    let stop = tokio::spawn(async move {
+        desk.stop().await;
+        [crashes.try_recv(), crashes.try_recv()].map(|c| c.map(|c| c.task))
+    });
+    assert_eq!(joined(stop).await, [Ok("approval.withdraw"); 2]);
+    assert_eq!(count(&f.sink, "approval.withdraw"), 2);
+    ha.abort();
+    hb.abort();
+}
+
+/// RT-AG-15 (a panic is a `session.crash`): a panic while a prompt is decided is reported to the
+/// session, and the client is told `Unrecorded`. The decision's turn, which the session's stop
+/// waits for, ends only after the report: whoever waits for the turn finds the crash in the very
+/// poll that its wait ends in. Control first: a decision that works reports nothing.
+#[tokio::test]
+async fn a_panic_in_a_decision_is_a_crash_reported_before_its_turn_ends() {
+    let f = fx(5);
+    let (id, h) = asking(&f, shell(1, &["ls"])).await;
+    decide(&f.desk, &id, Decision::Deny, ME).await.unwrap();
+    assert_eq!(joined(h).await, Err(Refusal::Denied("denied")));
+    assert!(f.crashes.lock().unwrap().try_recv().is_err(), "control");
+    let (id, h) = asking(&f, shell(2, &["ls"])).await;
+    poison_the_approver(&f);
+    let (held, deny) = deciding_held(&f, &id, Decision::Deny).await;
+    let inner = Arc::clone(&f.gate.inner);
+    let mut crashes = f.crashes.into_inner().unwrap();
+    let turn = tokio::spawn(async move {
+        drop(inner.deciding.lock().await);
+        crashes.try_recv()
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!turn.is_finished(), "control: the decision holds the turn");
+    drop(held);
+    let crash = joined(turn).await.expect("reported before the turn ended");
+    assert_eq!(crash.task, "approval.decide");
+    assert_eq!(joined(deny).await, Err(DecideError::Unrecorded));
+    h.abort();
+}
+
 #[tokio::test]
 async fn a_withdraw_before_the_call_reaches_the_queue_keeps_it_from_being_shown() {
     let f = fx(5);
@@ -961,7 +1081,7 @@ async fn the_session_stop_withdraws_every_prompt_and_queues_no_more() {
     let f = fx(5);
     let (a, ha) = asking(&f, shell(7, &["ls"])).await;
     let (b, hb) = asking(&f, shell(8, &["ls"])).await;
-    f.desk.stop().await.unwrap();
+    f.desk.stop().await;
     assert!(f.desk.list().is_empty());
     for h in [ha, hb] {
         assert_eq!(joined(h).await, Err(Refusal::Denied("withdrawn")));
@@ -982,7 +1102,7 @@ async fn the_session_stop_withdraws_every_prompt_and_queues_no_more() {
     assert_eq!(f.sink.last("approval.deny")["reason"], "session-stopping");
     assert_eq!(f.fake.requested.lock().unwrap().len(), shown, "never shown");
     // Stopping twice changes nothing.
-    f.desk.stop().await.unwrap();
+    f.desk.stop().await;
     assert_eq!(count(&f.sink, "approval.withdraw"), 2);
 }
 
@@ -1043,7 +1163,7 @@ async fn a_prompt_not_yet_shown_at_the_stop_is_never_shown() {
     let Ok((id, _rx)) = f.gate.inner.queue(&b, Fields::of(&b), None, vec![]) else {
         panic!("not queued");
     };
-    f.desk.stop().await.unwrap();
+    f.desk.stop().await;
     assert!(matches!(
         f.gate.inner.announce(&id),
         Err(NotQueued::Withdrawn(Withdraw::SessionStop))

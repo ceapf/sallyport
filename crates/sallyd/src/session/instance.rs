@@ -236,7 +236,8 @@ impl Registry {
     /// each attempt of the round failed to write is given up when the container is gone (the
     /// oplog names it), so the stop writes nothing of the instance after the session's last
     /// entry. With the container not found gone the handle comes back for the next round, and
-    /// the first such round writes `sandbox.stop_failed` (RT-AUD-03).
+    /// the first such round writes `sandbox.stop_failed`, the next one while the log refuses it
+    /// (RT-AUD-03).
     async fn stop_owned(
         &self,
         running: RoleRunning,
@@ -251,8 +252,9 @@ impl Registry {
         }
         left.attempts = before.saturating_add(STOP_ATTEMPTS);
         if !left.reported {
-            left.reported = true;
-            self.p
+            // A refused append is tried again at the next failed round.
+            left.reported = self
+                .p
                 .launcher
                 .report_role_stop_failed(&running, left.attempts, &error)
                 .await;
@@ -285,8 +287,7 @@ impl Registry {
         };
         left.attempts = before.saturating_add(STOP_ATTEMPTS);
         if !left.reported {
-            left.reported = true;
-            launcher
+            left.reported = launcher
                 .report_take_over_failed(&left.session, left.level, left.attempts, &error)
                 .await;
         }

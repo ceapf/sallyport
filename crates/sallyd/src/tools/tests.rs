@@ -21,7 +21,7 @@ use crate::approvals::queue::tests::decide;
 use crate::approvals::queue::{self, Approver, Client, Decision, Desk, Limits};
 use crate::approvals::render::Prompt;
 use crate::rpc::agent::ToolHandler;
-use crate::rpc::testkit::{Sink, recorder};
+use crate::rpc::testkit::{Sink, WAIT, recorder};
 
 pub(crate) const ME: Client = Client { uid: 1000, pid: 7 };
 
@@ -300,18 +300,19 @@ pub(crate) fn fx(name: &str, o: Opts) -> Fx {
         // Burst room for RT-AG-07's five prompts (one new prompt per 2 s beyond the burst).
         max_pending: 8,
     };
+    let (crash, crashes) = crate::daemon::crash::CrashReporter::channel();
     let (gate, desk) = queue::new(
         "s-tools".to_owned(),
         policy,
         limits,
         rec.clone(),
         Some(Arc::clone(&shown) as Arc<dyn Approver>),
+        crash.clone(),
     );
     let ran = Arc::new(StdMutex::new(Vec::new()));
     let rows_at_run = Arc::new(AtomicUsize::new(0));
     let exec_gate = Arc::new(tokio::sync::Mutex::new(()));
     let ops = Ops::new();
-    let (crash, crashes) = crate::daemon::crash::CrashReporter::channel();
     let tools = Arc::new(Tools::new(Parts {
         builtin: o.builtin,
         mounts,
@@ -1848,15 +1849,20 @@ async fn a_shell_the_stop_killed_is_recorded_as_such() {
 }
 
 /// A panic inside a tool's run section is reported to the session's crash receiver (and so
-/// ends the session `crash`); the caller gets no reply and the operation is not left counted.
+/// ends the session `crash`); the caller gets no reply and the operation is not left counted. It
+/// ends only once the panic is reported, so the session's stop, which waits for it, finds the
+/// crash in the very poll that its wait ends in (RT-AG-15).
 #[tokio::test]
 async fn a_panicking_run_is_reported_and_ends_its_operation() {
-    struct Boom;
+    struct Boom(Arc<tokio::sync::Notify>);
     impl Runner for Boom {
         async fn run(&self, _: &[String], _: &str) -> Output {
+            self.0.notified().await;
             panic!("runner");
         }
     }
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (crash, mut crashes) = crate::daemon::crash::CrashReporter::channel();
     let (_sink, rec) = recorder("s-boom");
     let (gate, _desk) = queue::new(
         "s-boom".to_owned(),
@@ -1874,9 +1880,9 @@ async fn a_panicking_run_is_reported_and_ends_its_operation() {
         },
         rec.clone(),
         None,
+        crash.clone(),
     );
     let ops = Ops::new();
-    let (crash, mut crashes) = crate::daemon::crash::CrashReporter::channel();
     let tools = Tools::new(Parts {
         builtin: vec![BuiltinTool::Shell],
         mounts: vec![],
@@ -1885,7 +1891,7 @@ async fn a_panicking_run_is_reported_and_ends_its_operation() {
         ops: ops.clone(),
         crash,
         ids: UserIds { uid: 1, gid: 1 },
-        shell: Boom,
+        shell: Boom(Arc::clone(&release)),
         fetch: None,
     });
     let b = Bound {
@@ -1897,13 +1903,21 @@ async fn a_panicking_run_is_reported_and_ends_its_operation() {
         },
     };
     let ticket = gate.admit(b, None, Some(false)).await.unwrap();
-    assert!(tools.run(ticket).await.is_none());
-    let c = tokio::time::timeout(Duration::from_secs(5), crashes.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(c.task, "tool");
-    assert_eq!(ops.in_flight(), 0);
+    let run = tokio::spawn(async move { tools.run(ticket).await.is_none() });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(ops.in_flight(), 1, "control: the run is an operation");
+    let stop = tokio::spawn(async move { (ops.drained(WAIT).await, crashes.try_recv()) });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    release.notify_one();
+    let (left, crash) = crate::rpc::testkit::joined(stop).await;
+    let c = crash.expect("reported before the operation ended");
+    assert_eq!(left, 0);
+    assert_eq!((c.task, c.payload.as_str()), ("tool", "runner"));
+    assert!(crate::rpc::testkit::joined(run).await, "no reply");
 }
 
 /// RT-AG-15 (a panic is a `session.crash`): a panic in a file tool's blocking section continues in

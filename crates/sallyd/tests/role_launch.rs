@@ -288,6 +288,31 @@ fn rt_fs_26_a_swapped_socket_directory_is_refused_for_the_harness() {
     });
 }
 
+/// A refused launch whose entry the audit log refuses names that entry in the oplog: a mount
+/// that is not the granted one is `sandbox.mount_mismatch` there too, not `sandbox.refuse`.
+#[test]
+fn an_unwritten_mismatch_is_named_in_the_oplog() {
+    let (dir, _cleanup) = scratch("unwritten");
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| logging_podman(&dir, real));
+        let v = x.f.load("");
+        let ws = x.launch(&v, "unwritten").await.unwrap();
+        arm(&dir, "init", &ws.paths().harness_sockets());
+        x.events.fail(&["sandbox.mount_mismatch"]);
+        let e = x.launcher.launch_harness(x.harness(&v, "unwritten")).await;
+        assert!(matches!(e, Err(LaunchError::Unaudited { .. })), "{e:?}");
+        let log = x.oplog_text();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("audit entry not written"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains("\"sandbox.mount_mismatch\""), "{log}");
+        x.events.fail(&[]);
+        x.stop(ws).await;
+    });
+}
+
 /// RT-FS-26, the workspace's host re-check leg: a granted directory, `rw` and `staged`, replaced
 /// by a new directory after `create` is caught by the host re-check (`mount-changed`) before
 /// `init`. For the `staged` root it is the only launch-time check: an overlay lower layer

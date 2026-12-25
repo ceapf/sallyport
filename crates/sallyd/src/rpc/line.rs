@@ -150,7 +150,7 @@ impl<E: Streamer> Line<E> {
         let (disconnect, gone) = watch::channel(false);
         let (done_tx, done) = oneshot::channel();
         let me = Arc::clone(self);
-        self.crash.spawn("sandbox.exec", async move {
+        let command = async move {
             let io = AttachIo {
                 input: in_rx,
                 output: out_tx,
@@ -162,9 +162,14 @@ impl<E: Streamer> Line<E> {
                 .entry(Actor::Sallyd, "sandbox.exec_result", None)
                 .args(attach::result_args(exec, &ran));
             let written = me.record.append(entry).await;
+            written.then(|| attach::ended(&ran.status))
+        };
+        // The operation ends only once a panic is reported, so the session's stop, which waits
+        // for it, finds the crash (RT-AG-15).
+        self.crash.spawn_then("sandbox.exec", command, move |out| {
             drop(op);
             drop(claim);
-            let _ = done_tx.send(written.then(|| attach::ended(&ran.status)));
+            let _ = done_tx.send(out.flatten());
         });
         Ok(Running {
             output,

@@ -1,6 +1,8 @@
 //! Unit tests of the launch module's pure helpers and refusal reasons (moved from `launch.rs`).
 #![allow(clippy::unwrap_used)]
 
+use std::path::Path;
+
 use super::*;
 
 #[test]
@@ -10,6 +12,38 @@ fn audit_text_is_capped_at_a_character_boundary() {
     let c = capped(&long);
     assert!(c.len() <= AUDIT_TEXT_CAP + "…".len());
     assert!(c.ends_with('…'));
+}
+
+/// The session directories made before their blocking section ends are the failed launch's to
+/// remove however it ends: with a value, with an error or by a panic. Only those it names.
+#[tokio::test]
+async fn the_directories_made_before_a_panic_are_recorded() {
+    fn step(end: u8) -> impl FnOnce(&MadeDirs) -> Result<u8, DirError> + Send + 'static {
+        move |made| {
+            made.add(Path::new("/run/s"));
+            match end {
+                0 => Ok(7),
+                1 => Err(DirError {
+                    path: "/data/s".into(),
+                    msg: "full".into(),
+                    reused: false,
+                }),
+                _ => panic!("after the first directory"),
+            }
+        }
+    }
+    let run = [PathBuf::from("/run/s")];
+    let mut p = Progress::default();
+    assert_eq!(recorded(&mut p, step(0)).await.unwrap(), 7);
+    assert_eq!(p.dirs, run);
+    let mut p = Progress::default();
+    let e = recorded(&mut p, step(1)).await.unwrap_err();
+    assert!(matches!(e, LaunchError::Dirs(_)), "{e}");
+    assert_eq!(p.dirs, run);
+    let mut p = Progress::default();
+    let e = recorded(&mut p, step(2)).await.unwrap_err();
+    assert!(matches!(e, LaunchError::Internal(_)), "{e}");
+    assert_eq!(p.dirs, run, "a panic keeps what was made");
 }
 
 /// A declared detail keeps `capped`'s format, and a form of a live
@@ -228,30 +262,5 @@ fn missing_trust_roots_and_a_failed_session_ca_have_their_own_reasons() {
     assert!(
         files.to_string().starts_with("network: CA files: "),
         "{files}"
-    );
-}
-
-/// The launcher's unconfirmed containers are shared by every launch and taken only through
-/// [`lock`]. A panic while that set is held leaves it poisoned, and it still serves: what it
-/// holds stays readable, and an id still joins and leaves it.
-#[test]
-fn a_poisoned_unconfirmed_set_still_serves() {
-    let set = Arc::new(Mutex::new(BTreeSet::from([(
-        "workspace",
-        "s-1".to_owned(),
-    )])));
-    let held = Arc::clone(&set);
-    let poisoned = std::thread::spawn(move || {
-        let _set = held.lock().unwrap();
-        panic!("poison the unconfirmed set");
-    })
-    .join();
-    assert!(poisoned.is_err());
-    assert!(set.is_poisoned());
-    assert!(lock(&set).insert(("harness", "s-2".to_owned())));
-    assert!(lock(&set).remove(&("workspace", "s-1".to_owned())));
-    assert_eq!(
-        lock(&set).iter().cloned().collect::<Vec<_>>(),
-        [("harness", "s-2".to_owned())]
     );
 }
