@@ -315,8 +315,8 @@ fn rt_inf_04_an_engine_that_ends_between_chats_ends_its_session_model_lost() {
 }
 
 /// RT-INF-08, a loading engine in a container (stand-in: it answers 503 for a while and then
-/// 200). The start waits for it, and the first chat is answered. `session.start` names the model
-/// by its digest, and so does the listing.
+/// 200). The start waits for it, and the first chat is answered. The listing names the model by
+/// its digest, with its context; `session.start` has the engine's limits too.
 #[test]
 fn rt_inf_08_a_start_waits_for_a_loading_engine() {
     rt().block_on(async {
@@ -324,13 +324,17 @@ fn rt_inf_08_a_start_waits_for_a_loading_engine() {
         let reg = registry(&x);
         let m = model(&x, "loading");
         let digest = m.model.entry().digest().as_hex().to_owned();
-        let named = json!({"kind": "library", "driven": false, "sha256": digest});
+        let shown =
+            json!({"kind": "library", "driven": false, "sha256": digest, "context": CONTEXT});
+        let mut recorded = shown.clone();
+        recorded["cpus"] = json!(1);
+        recorded["memory"] = json!(ROOMY);
         let began = Instant::now();
         let s = start(&x, &reg, m).await.unwrap();
         // Four 503s with a pause of 250 ms after each.
         assert!(began.elapsed() >= Duration::from_secs(1));
-        assert_eq!(x.events.args("session.start").unwrap()["model"], named);
-        assert_eq!(json!(reg.list()[0].model), named);
+        assert_eq!(x.events.args("session.start").unwrap()["model"], recorded);
+        assert_eq!(json!(reg.list()[0].model), shown);
         answers_whole_and_streamed(&x, &s).await;
         stop(&reg, &s).await;
         assert_story(&x, &["llm.response"; 2], &["stopped"], "request");
