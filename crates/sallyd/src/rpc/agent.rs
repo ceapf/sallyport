@@ -28,8 +28,9 @@
 //! - Finished calls are reaped as they end (RT-AG-17). A call whose task panics is reported to
 //!   the session's crash reporter as `agent.call` at once (the session then stops); its id and
 //!   slot are released and its connection stays open until the session's stop. The connection's
-//!   writer and the withdraw of a driven call are the reporter's too, so the session's stop finds
-//!   each panic before its last entry (RT-AG-15).
+//!   writer is the reporter's too, so the session's stop finds its panic before its last entry
+//!   (RT-AG-15). So is the withdraw of a driven call that is dropped, but the stop does not wait
+//!   for it: a panic there can come after `session.stop` (`approvals/queue.rs`).
 //! - The broker never sends a request; replies are the only messages it writes.
 
 use std::collections::HashMap;

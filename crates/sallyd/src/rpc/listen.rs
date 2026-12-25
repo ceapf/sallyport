@@ -65,6 +65,7 @@ impl Handle {
     /// then aborts what is left.
     pub async fn shutdown(mut self) {
         self.stop.send_replace(true);
+        // TODO(#480): a panic of the accept loop ends here unread, and is no session crash.
         if let Some(mut task) = self.task.take()
             && tokio::time::timeout(STOP_GRACE, &mut task).await.is_err()
         {
