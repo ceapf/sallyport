@@ -263,19 +263,13 @@ fn rt_fs_21_only_regular_files_are_read() {
     assert_eq!(read(&root, "file/x", 0, 1), Err(FsError::NotADir));
 }
 
+/// RT-FS-16, a file system mounted below a granted folder after the launch: `/proc` is its own
+/// mount under `/`, and a host-side root (an `ro` or `brokered` mount's) at `/` refuses the
+/// crossing. Control, first: a container-side root, where the sandbox's own mounts are what it
+/// sees, follows it to the same file.
 #[test]
-fn the_host_side_never_crosses_into_another_file_system() {
-    // `/proc` is its own mount under `/`: the host side refuses the crossing, while the
-    // container side (where the sandbox's own mounts are what it sees) follows it.
+fn rt_fs_16_the_host_side_never_crosses_into_another_file_system() {
     let (dev, ino) = pin(Path::new("/"));
-    let on_host = RootSource::Host {
-        path: "/".into(),
-        dev,
-        ino,
-    }
-    .open(me())
-    .unwrap();
-    assert_eq!(read(&on_host, "proc/version", 0, 16), Err(FsError::Escapes));
     let in_container = RootSource::Bind {
         proc_dir: proc_dir(std::process::id()),
         guest: "/".into(),
@@ -285,7 +279,16 @@ fn the_host_side_never_crosses_into_another_file_system() {
     .open(me())
     .unwrap();
     // procfs reports size 0, so the read is empty, but it is allowed.
-    assert!(read(&in_container, "proc/version", 0, 16).is_ok());
+    let seen = read(&in_container, "proc/version", 0, 16);
+    assert!(seen.is_ok(), "control: {seen:?}");
+    let on_host = RootSource::Host {
+        path: "/".into(),
+        dev,
+        ino,
+    }
+    .open(me())
+    .unwrap();
+    assert_eq!(read(&on_host, "proc/version", 0, 16), Err(FsError::Escapes));
 }
 
 /// RT-FS-25, `rw` roots: at a tool call the guest root, reached through the init's
