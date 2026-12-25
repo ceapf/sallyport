@@ -37,7 +37,8 @@ impl Watched for Shared {
         let seen = eye.observed.seen().await;
         let launched = eye.observed.launched();
         let counts = after.as_ref().map(Reading::counts);
-        let reason = exit_reason(self.init.stopped(), launched, &seen, counts);
+        let stopped = self.init.stopped();
+        let reason = exit_reason(stopped, launched, &seen, counts, None);
         // Written by the stop: the drain's entries come first.
         let _ = self.once.lock().await.keep(reason);
         self.over.told();
