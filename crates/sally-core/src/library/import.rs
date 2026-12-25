@@ -139,6 +139,7 @@ pub(super) fn store(
             return Err(same.err().unwrap_or(LibraryError::BlobChanged));
         }
     } else {
+        // Again: the gate may have taken a while since the check above it.
         drop(blob::open_checked(&lib.dirs.blobs, &entry)?);
     }
     let inserted = match lib.index.insert(&entry) {

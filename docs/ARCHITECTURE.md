@@ -1021,9 +1021,9 @@ request is `-32000` with `data`
   restarts; it trusts only the directory names `sallyd` writes and fails closed on any other
   (`listing-failed`, `session.refuse`). Paths are escaped by `sallyd`.
 - Listings (`sessions.changes`, `approvals.list`, `approvals.watch`, `models.list`) are held to
-  768 KiB of items (`REPLY_BYTES`); a cut one says `complete: false` and the `total`. Prompts cut from a watch
-  result are not notified later: the CLI lists again once it has answered the ones it holds
-  (TODO(#107): paging).
+  768 KiB of items (`REPLY_BYTES`); a cut one says `complete: false` and the `total`. Prompts cut
+  from a watch result are not notified later: the CLI lists again once it has answered the ones
+  it holds (TODO(#107): paging).
 - `sessions.list`, `sessions.changes` and `approvals.list`, and a repeated `approvals.watch` on
   one connection (it only lists again), share one daemon-wide rate, 20/s with
   bursts of 40; an over-rate request waits before it is recorded. A connection's first watch

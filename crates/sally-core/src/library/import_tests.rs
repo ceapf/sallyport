@@ -532,6 +532,41 @@ fn a_found_blob_that_fails_its_checks_is_refused_before_the_gate() {
     }
 }
 
+/// The gate can take a while (an audit append), so a blob found when the link is made is checked
+/// again: one that fails its checks by then, spoiled or put there while the gate was asked, is
+/// refused and left as found, with no row. Control: a gate that touches nothing, over the same
+/// good blob without a row, stores the model.
+#[test]
+fn a_blob_spoiled_while_the_gate_is_asked_is_refused() {
+    let bytes = gguf("found-late");
+    let digest = sha(&bytes);
+    for there_before in [true, false] {
+        let root = TmpRoot::new("imp-found-late");
+        let mut lib = Library::open(root.path(), 0).unwrap();
+        let blob = root.blobs().join(digest.as_hex());
+        let source = root.source("m.gguf", &bytes);
+        if there_before {
+            std::fs::write(&blob, &bytes).unwrap();
+            chmod(&blob, 0o444);
+        }
+        let spoil = |_: &Entry| {
+            if !there_before {
+                std::fs::write(&blob, &bytes).unwrap();
+            }
+            chmod(&blob, 0o644);
+            true
+        };
+        let err = lib.import_file(&source, None, spoil).unwrap_err();
+        assert_eq!(err.code(), "blob_mismatch", "{there_before}");
+        assert_eq!(mode(&blob), 0o644, "left as found");
+        assert!(lib.list().unwrap().is_empty(), "{there_before}");
+        assert!(names(&root.quarantine()).is_empty(), "{there_before}");
+        chmod(&blob, 0o444);
+        let entry = lib.import_file(&source, None, allow).unwrap();
+        assert_eq!(lib.list().unwrap(), [entry], "control");
+    }
+}
+
 /// The import time is the time of the import, to the second, and survives a reopen.
 #[test]
 fn imported_at_is_the_import_time() {

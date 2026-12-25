@@ -22,9 +22,8 @@ use serde_json::{Map, Value, json};
 
 use super::control::Control;
 use super::control_methods::{
-    DETAIL_CHARS, Done, NotAdmitted, REPLY_BYTES, SessionSet, refusal, value,
+    DETAIL_CHARS, Done, NotAdmitted, REPLY_BYTES, SessionSet, fit, refusal, value,
 };
-use super::control_wire::fit;
 use super::record::Recorder;
 use crate::approvals::Client;
 use crate::approvals::queue::who;

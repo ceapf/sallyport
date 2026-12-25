@@ -375,6 +375,7 @@ pub(super) fn promote(
         // kept as it was (the gate is asked before the tail makes it read-only), and the next
         // pull resumes it at its full length and verifies it again.
         Err(e @ LibraryError::NotRecorded(_)) => Err(e),
+        // TODO(#504): a refusal for a bad blob in place deletes good bytes too.
         Err(e) => Err(v.download.refuse(e)),
     }
 }

@@ -84,9 +84,10 @@ const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
 /// deleted). `false` refuses the change: nothing is changed and the call answers
 /// [`LibraryError::NotRecorded`]. sallyd's gate appends the change's audit entry, so a change is
 /// recorded before it is visible and a failed append changes nothing (SI-4). Every library
-/// change takes one; there is no ungated form. An import or promote of a digest already listed,
-/// its blob in place, changes nothing and does not ask it. A closure passed as a gate names its
-/// argument's type (`|e: &Entry| ...`) so the compiler can take it for one.
+/// change takes one; there is no ungated form. Two imports or promotes change nothing and do not
+/// ask it: of a digest already listed, its blob in place, and of any digest whose blob in place
+/// fails its checks (refused). A closure passed as a gate names its argument's type
+/// (`|e: &Entry| ...`) so the compiler can take it for one.
 pub trait Gate: FnOnce(&Entry) -> bool {}
 
 impl<F: FnOnce(&Entry) -> bool> Gate for F {}

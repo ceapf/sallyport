@@ -661,6 +661,40 @@ fn a_promote_of_a_listed_digest_does_not_ask_its_gate() {
     assert_eq!(names(&root.blobs()), [first.digest().as_hex()]);
 }
 
+/// A promote whose blob in place fails its checks, its digest listed or not, is refused without
+/// asking its gate: nothing could change. The blob is left as found, no row is written, and the
+/// partial goes.
+#[test]
+fn a_promote_over_a_spoiled_blob_is_refused_before_its_gate() {
+    let bytes = gguf("dl-spoiled");
+    for listed in [true, false] {
+        let root = TmpRoot::new("dl-spoiled");
+        let mut lib = Library::open(root.path(), 0).unwrap();
+        let blob = root.blobs().join(sha(&bytes).as_hex());
+        if listed {
+            lib.import_file(&root.source("m.gguf", &bytes), None, allow)
+                .unwrap();
+        } else {
+            std::fs::write(&blob, &bytes).unwrap();
+        }
+        chmod(&blob, 0o644);
+        let rows = lib.list().unwrap();
+        assert_eq!(rows.len(), usize::from(listed));
+        let ino = std::fs::metadata(&blob).unwrap().ino();
+        let mut d = lib
+            .begin_download("m.gguf", &sha(&bytes), bytes.len() as u64)
+            .unwrap();
+        d.append(&bytes).unwrap();
+        let unasked = |e: &Entry| panic!("asked for a change that cannot happen: {e:?}");
+        let err = lib.promote(d.verify().unwrap(), unasked).unwrap_err();
+        assert_eq!(err.code(), "blob_mismatch", "{listed}");
+        assert_eq!(std::fs::metadata(&blob).unwrap().ino(), ino);
+        assert_eq!(mode(&blob), 0o644, "left as found");
+        assert_eq!(lib.list().unwrap(), rows);
+        assert!(names(&root.downloads()).is_empty());
+    }
+}
+
 /// The library's half of the defence RT-MDL-09 names (the row's own test, a pull from a mock
 /// Hub, is in `sallyd`): with a small reserve, a listed size that alone exceeds the room is
 /// refused `insufficient_disk` before any partial exists; the control, the same size and

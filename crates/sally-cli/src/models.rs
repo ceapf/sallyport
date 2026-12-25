@@ -58,8 +58,8 @@ pub fn import(c: &mut Client, file: &Path, sha256: Option<&str>, o: &mut Out<'_>
 
 /// What a pull's user is told before it starts, on standard error.
 const PULL_NOTE: &str = "sally: this may take minutes. Ctrl-C stops it; the same command then \
-     goes on from there while sallyd runs. Refused as busy right after a stop: wait a moment and \
-     send it again.";
+     goes on from there while sallyd runs. If that is refused as busy, sallyd is still ending the \
+     stopped one (minutes, if it was checking a large file): send it again later.";
 
 /// The reasons with which the Hub hides a repository from a pull without a token.
 const HIDDEN: [&str; 2] = [HfError::Unauthorized.code(), HfError::NotFound.code()];

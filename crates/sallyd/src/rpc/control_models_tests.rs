@@ -139,8 +139,8 @@ async fn an_import_over_a_spoiled_blob_is_refused_with_no_import_entry() {
 }
 
 /// More rows than a reply holds: the answer is the first of them within the reply's bound, and
-/// says that it is cut and how many there are. Control: rows that fit are all there. A client
-/// is told both through the method too.
+/// says that it is cut and how many there are. Control: rows that fit are all there. The cut is
+/// tested on the function the method answers with; the method itself on none and one row.
 #[tokio::test]
 async fn a_list_too_long_for_one_reply_is_cut_and_says_so() {
     use crate::rpc::control_models::models;
