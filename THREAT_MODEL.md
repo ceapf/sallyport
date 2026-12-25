@@ -733,6 +733,16 @@ G7 Make the machine unusable
 │                                                    freed once the instance's containers are confirmed
 │                                                    gone → RT-AG-08b; RESIDUAL by design: one session with
 │                                                    a model at a time]
+├─ Leave during a long start, so that it holds its containers and claims for nobody
+│                                                   [the start looks for its client's end, `sallyd`'s
+│                                                    stop and the end of `runtime.timeout` before the
+│                                                    launch, after it and after `session.start`, and
+│                                                    stops what it launched → RT-AG-09 (the timeout);
+│                                                    the client's end and the stop: integration tests,
+│                                                    not run by `make redteam`
+│                                                    (`crates/sallyd/tests/control/start_ends.rs`, and
+│                                                    with a model of the library
+│                                                    `crates/sallyd/tests/control/library_model.rs`)]
 ├─ A launch or start task panics, or is dropped, before its handle exists
 │                                                   [the launcher's guard hands the container, its
 │                                                    directories, its claim and its forms to the
