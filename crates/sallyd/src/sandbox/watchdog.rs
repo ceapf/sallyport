@@ -693,7 +693,7 @@ fn stage_args(watch: &StageWatch, measured: Option<u64>, reason: &str) -> Value 
 
 /// Ends whoever has entries of the session written besides its workspace, without podman and
 /// without waiting: no instance or harness is launched for it from now on, its operations close (a
-/// call is denied `session-stopping`), and the harness is killed, since each call of it that is
+/// call that reaches the tools is denied `session-stopping`), and the harness is killed, since each call of it that is
 /// refused is an entry too. Its container is removed by the session's stop, which the end of the
 /// workspace brings. The signal's error, if it could not be sent.
 fn end_writers(launcher: &Launcher, t: &Target) -> rustix::io::Result<()> {

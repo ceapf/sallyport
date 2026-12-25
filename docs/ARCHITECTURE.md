@@ -727,7 +727,7 @@ the stage task (`watchdog.rs`):
 writers of audit entries, without podman: the session's door to new harnesses and instances shuts,
 its operations close (a call is denied `session-stopping`), and its harness gets SIGKILL through
 its pidfd (`harness.exit` says `stopped`). What the harness had sent by then is still read, at the
-listener's rate, and recorded (THREAT_MODEL §6). Then it kills and removes the workspace's
+two listeners' rates, and recorded (THREAT_MODEL §6). Then it kills and removes the workspace's
 container, retrying every 2 s until it is confirmed gone, the signal to the harness with it. The
 session ends `relay-lost`, and its stop removes the harness's container. The kill audits
 `session.kill_failed` once if the first attempt fails. The kill happens even if an audit write fails.
@@ -1645,10 +1645,10 @@ TODO(#28): the harness container (Task 13).
 
 **Stop order** (once a stop returns, nothing from the session has any
 further effect):
-1. The session's operations close, before anything else: a call that reaches the tools from now
-   on is denied `session-stopping`. With them its door to new instances and harnesses shuts (step
-   7), and the
-   session is listed `closing`.
+1. Before anything else, and without a wait: the session's door to new instances and harnesses
+   shuts (step 7), a harness that still runs is marked as ended by this stop (§3.5), and the
+   session's operations close: a call that reaches the tools from now on is denied
+   `session-stopping`. The session is listed `closing`.
 2. `session.timeout` or `session.crash`, for those reasons.
 3. Every pending prompt is withdrawn (`approval.withdraw`, `session-stop`); no call queues after
    it. A prompt whose decision has not yet settled its call (its entry is still being written)

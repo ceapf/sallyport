@@ -604,7 +604,7 @@ fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(calls(&x) > before, "control: its calls go on");
         let answered = call_from_the_host(&x, &s, &call).await;
-        assert!(!answered.is_empty() && !answered.contains("session-stopping"));
+        assert!(answered.contains("\"isError\":false"), "{answered}");
         assert!(x.events.args("session.resource_limit").is_none());
 
         std::fs::write(dir.join("holdkill"), b"").unwrap();
