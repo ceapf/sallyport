@@ -1264,16 +1264,17 @@ fn rt_sec_08_secret_values_cannot_enter_through_the_manifest() {
             "token echoed: {shown}"
         );
     }
-    rt_sec_08_original_rows(&f);
-    rt_sec_08_malformed_names_in_warnings(&f);
-    rt_sec_08_a_value_that_fails_its_check_is_not_echoed(&f, &tok);
+    original_rows(&f);
 }
 
-/// Text from the manifest that fails its own check is never echoed (#195): the message names
-/// the field and the reason. Each value holds a slash or a space beside the token, which the
+/// RT-SEC-08: text from the manifest that fails its own check is never echoed (#195): the message
+/// names the field and the reason. Each value holds a slash or a space beside the token, which the
 /// diagnostic mask never masks, so only not echoing keeps the token out. Control: each body is
 /// refused (a rendered error exists), so the field's check ran on the value.
-fn rt_sec_08_a_value_that_fails_its_check_is_not_echoed(f: &Fixture, tok: &str) {
+#[test]
+fn rt_sec_08_a_value_that_fails_its_check_is_not_echoed() {
+    let f = &Fixture::new();
+    let tok = &fake_token(&["gh", "p_"], "0123456789abcdefghijABCDEFGHIJ");
     let git = f.home().join(format!("code/myproject/.git/{tok}"));
     std::fs::create_dir_all(&git).unwrap();
     let whole = |name: &str, model: &str| {
@@ -1310,10 +1311,13 @@ fn rt_sec_08_a_value_that_fails_its_check_is_not_echoed(f: &Fixture, tok: &str) 
         mount(docs, &format!("/elsewhere/{tok}"), "ro"),
         format!("filesystem:\n  deny: [\"A/{tok}\"]\n"),
         format!("tools:\n  mcp:\n    - {{name: a, command: [x], env: {{\"A/{tok}\": \"1\"}}}}\n"),
-        // The schema layer: an unknown value, a value its type refuses, an unknown field, a
-        // user map key in the path of a type error, and a duplicate key.
+        // The schema layer: an unknown value, a value its type refuses, text where a boolean and
+        // where a whole number goes, an unknown field, a user map key in the path of a type
+        // error, and a duplicate key.
         mount(docs, "/workspace/r", &format!("\"A/{tok}\"")),
         format!("runtime:\n  memory: \"A/{tok}\"\n"),
+        format!("network:\n  acknowledge_unrestricted_egress: \"A/{tok}\"\n"),
+        format!("runtime:\n  pids: \"A/{tok}\"\n"),
         format!("\"A/{tok}\": 1\n"),
         format!("tools:\n  mcp:\n    - {{name: a, command: [x], env: {{\"A/{tok}\": [1]}}}}\n"),
         format!(
@@ -1343,14 +1347,45 @@ fn rt_sec_08_a_value_that_fails_its_check_is_not_echoed(f: &Fixture, tok: &str) 
     assert!(echoed.is_empty(), "token echoed:\n{}", echoed.join("\n"));
 }
 
-/// A token pasted as a secret name that its check refuses, with a slash, a space or a quote in
-/// it, is not echoed by the warnings either: with an allow rule, the `[data-can-leave]` warning
-/// names grants, and only a checked name is masked whole when quoted. Control:
+/// RT-SEC-08: what the YAML parser itself says of a manifest it cannot read holds no text of it.
+/// A token with a slash beside it stands where each message could name it: an alias, an anchor, a
+/// quoted text and a list that never end, a line at a wrong depth, a merge key's value. Control:
+/// each body is refused by the parser, before any check of a field, with a place in the text.
+#[test]
+fn rt_sec_08_what_the_parser_says_holds_no_manifest_text() {
+    let f = Fixture::new();
+    let tok = fake_token(&["gh", "p_"], "0123456789abcdefghijABCDEFGHIJ");
+    let mut echoed = Vec::new();
+    for (what, body) in [
+        ("alias", format!("description: *A/{tok}\n")),
+        ("anchor", format!("description: &A/{tok} x\n")),
+        ("open quote", format!("description: \"A/{tok}\n")),
+        ("open list", format!("tools:\n  builtin: [\"A/{tok}\"\n")),
+        ("depth", format!("runtime:\n    pids: 9\n  A/{tok}: 1\n")),
+        ("merge", format!("runtime:\n  <<: A/{tok}\n")),
+    ] {
+        let r = f.load(&body);
+        let e = r.as_ref().expect_err(what);
+        assert_eq!(e.errors[0].code, Code::Syntax, "control: {what}: {e:?}");
+        let shown = rendered_all(&r).join("\n");
+        assert!(shown.contains("line "), "control: {what}: {shown}");
+        if shown.contains("0123456789abcdefghij") {
+            echoed.push(shown);
+        }
+    }
+    assert!(echoed.is_empty(), "token echoed:\n{}", echoed.join("\n"));
+}
+
+/// RT-SEC-08: a token pasted as a secret name that its check refuses, with a slash, a space or a
+/// quote in it, is not echoed by the warnings either: with an allow rule, the `[data-can-leave]`
+/// warning names grants, and only a checked name is masked whole when quoted. Control:
 /// in-test (first), the same body with a name its check accepts, holding the token's upper-case
 /// run, through the same `load` and `rendered_all`, shows that run in the warning; so the
 /// warning names a grant's secret and only the name guard in `validate/exposure.rs` keeps the
 /// malformed ones out.
-fn rt_sec_08_malformed_names_in_warnings(f: &Fixture) {
+#[test]
+fn rt_sec_08_malformed_names_in_warnings() {
+    let f = &Fixture::new();
     let tok = fake_token(&["gh", "p_"], "0123456789abcdefghijABCDEFGHIJ");
     let body = |name: &str| {
         format!(
@@ -1378,7 +1413,8 @@ fn rt_sec_08_malformed_names_in_warnings(f: &Fixture) {
     }
 }
 
-fn rt_sec_08_original_rows(f: &Fixture) {
+/// The row's three refusals, each beside an accepted twin.
+fn original_rows(f: &Fixture) {
     let proxy = "network:\n  mode: proxy\n  allow:\n    - host: api.openai.com\n";
     let canary = fake_token(&["s", "k-"], "canary");
 
@@ -1438,13 +1474,35 @@ fn rt_sec_08_original_rows(f: &Fixture) {
         !rendered(&r)[0].contains(&canary),
         "error must not echo the value"
     );
-    rt_sec_08_credentials_in_mcp_command_and_env(f);
 }
 
-/// A credential-shaped word anywhere in an MCP server's `command`, or past the first word of an
-/// env value (`Bearer <token>`, `--token=<token>`), is refused without echo. Control: the same
-/// server with a plain flag, and a plain env value of two words, is accepted.
-fn rt_sec_08_credentials_in_mcp_command_and_env(f: &Fixture) {
+/// The limit of the word rule below, accepted: a word is a run of letters, digits, `_` and `-`,
+/// and only its start is looked at, so a token joined to what precedes it by one of those is not
+/// seen. The rule catches a pasted credential; it is no boundary. Control: the same token after
+/// a `=` is refused.
+#[test]
+fn a_token_joined_to_the_text_before_it_is_not_seen() {
+    let f = Fixture::new();
+    let tok = fake_token(&["gh", "p_"], "0123456789abcdefghijABCDEFGHIJ");
+    let server = |arg: &str| {
+        format!("tools:\n  mcp:\n    - {{name: llm, command: [server, \"{arg}{tok}\"]}}\n")
+    };
+    assert_rejects(
+        &f.load(&server("-p=")),
+        "tools.mcp[0].command[1]",
+        Code::InvalidValue,
+    );
+    for joined in ["-p", "-p9", "token_", "token-"] {
+        assert!(f.load(&server(joined)).is_ok(), "{joined}");
+    }
+}
+
+/// RT-SEC-08: a credential-shaped word anywhere in an MCP server's `command`, or past the first
+/// word of an env value (`Bearer <token>`, `--token=<token>`), is refused without echo. Control:
+/// the same server with a plain flag, and a plain env value of two words, is accepted.
+#[test]
+fn rt_sec_08_credentials_in_mcp_command_and_env() {
+    let f = &Fixture::new();
     let tok = fake_token(&["gh", "p_"], "0123456789abcdefghijABCDEFGHIJ");
     let server = |command: &str, env: &str| {
         format!(

@@ -340,6 +340,16 @@ mod tests {
                 "invalid value, expected ",
             ),
             (
+                "network:\n  acknowledge_unrestricted_egress: \"x y\"\n".to_owned(),
+                "network.acknowledge_unrestricted_egress",
+                "invalid boolean (strict mode expects true/false) at line ",
+            ),
+            (
+                "runtime:\n  pids: \"x y\"\n".to_owned(),
+                "runtime.pids",
+                "invalid u32 at line ",
+            ),
+            (
                 mode.to_owned(),
                 "filesystem.mounts[0].mode",
                 "unknown value, expected one of ro, ",
