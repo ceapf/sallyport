@@ -525,7 +525,12 @@ async fn a_failed_count_entry_carries_its_count_into_the_next() {
     assert_eq!(flood(&sock, rate + 5).await, (0, rate + 5));
     assert_eq!(latched(&audit), rate);
     tokio::time::advance(SHED_INTERVAL).await;
-    settle("the second try", || audit.shed_tries.load(SeqCst) == 2).await;
+    // Its row, not the try: the sink counts a try before it writes the row.
+    settle("the second try's entry", || {
+        audit.rows().iter().any(|r| r.starts_with("egress.shed"))
+    })
+    .await;
+    assert_eq!(audit.shed_tries.load(SeqCst), 2);
     assert_eq!(
         audit.rows().last().map(String::as_str),
         Some("egress.shed rate closed=10 window_ms=2000")
