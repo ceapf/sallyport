@@ -281,7 +281,7 @@ def setting(name: str) -> str:
     """An environment variable that must say something."""
     value = os.environ.get(name, "")
     if not value.strip():
-        raise Failed(f"{name} is not set")
+        raise Failed(f"{name} is not set or is blank")
     return value
 
 
