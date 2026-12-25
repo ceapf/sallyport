@@ -289,14 +289,24 @@ fn rt_sec_15_no_form_of_a_live_sessions_secret_reaches_a_log_from_another_sessio
     // Presence in each log on its own, and on every audit line of session x (each held a run
     // of Y's secret in the control below): the text was masked, not dropped.
     let audit_text = all_text(&dir.join("audit"));
-    for name in ["Y_PLAIN", "Y_ODD", "Y_HOST"] {
-        assert!(audit_text.contains(&format!("[REDACTED:{name}]")), "{name}");
-    }
-    for name in ["Y_PLAIN", "Y_ODD"] {
-        assert!(
-            lines.text().contains(&format!("[REDACTED:{name}]")),
-            "{name}"
-        );
+    let op_text = lines.text();
+    let missing = |text: &str, names: &[&str]| -> Vec<String> {
+        let shown = |n: &str| text.contains(&format!("[REDACTED:{n}]"));
+        let absent = names.iter().filter(|n| !shown(n));
+        absent.map(|n| (*n).to_owned()).collect()
+    };
+    let in_both = ["Y_PLAIN", "Y_ODD", "Y_HOLDS_X", "Y_SELF"];
+    let hosts = ["Y_HOST", "Y_PAIR_HOST"];
+    let absent = missing(&audit_text, &[&in_both[..], &hosts[..]].concat());
+    assert!(absent.is_empty(), "not in the audit log: {absent:?}");
+    // No host value is sent to the operational log.
+    let absent = missing(&op_text, &in_both);
+    assert!(absent.is_empty(), "not in the operational log: {absent:?}");
+    // Every line of the control's 16 is there, masked, not dropped.
+    let op_lines: Vec<&str> = op_text.lines().filter(|l| l.contains("x text")).collect();
+    assert_eq!(op_lines.len(), 16, "{op_text}");
+    for l in &op_lines {
+        assert!(l.contains("[REDACTED"), "no placeholder in {l}");
     }
     let x_lines: Vec<&str> = audit_text.lines().filter(|l| l.contains("\"x\"")).collect();
     // Every entry session x's two passes write (the `entries` of each sent value, and the two
