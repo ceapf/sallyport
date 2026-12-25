@@ -42,7 +42,7 @@ pub const MAX_OUTPUT_CHUNK: usize = 16 * 1024;
 /// Bytes of one `sessions.chat` prompt at most; at least one.
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 
-/// Bytes of a harness's task at most; at least one.
+/// Bytes of a harness's task at most.
 pub const MAX_TASK_BYTES: usize = 64 * 1024;
 
 /// Bytes of a model's text, before escaping, in one `session.reply` at most.
@@ -156,11 +156,12 @@ impl std::fmt::Debug for HarnessParams {
     }
 }
 
-/// Whether `task` is one that a harness is given: 1 to [`MAX_TASK_BYTES`] bytes, none a NUL (it is
-/// an environment variable's value).
+/// Whether `task` is one that a harness is given: at most [`MAX_TASK_BYTES`] bytes, none a NUL (it
+/// is an environment variable's value), and not blank: `str::trim` leaves something of it. The task
+/// itself is never trimmed.
 #[must_use]
 pub fn is_task(task: &str) -> bool {
-    (1..=MAX_TASK_BYTES).contains(&task.len()) && !task.contains('\0')
+    task.len() <= MAX_TASK_BYTES && !task.contains('\0') && !task.trim().is_empty()
 }
 
 /// A session's lifetime other than the default one.
@@ -1007,18 +1008,19 @@ mod tests {
         );
     }
 
-    /// A task's bound is in bytes, whatever its characters take, and one byte over is none.
+    /// A task's bound is in bytes, whatever its characters take, and one byte over is none. White
+    /// space alone is none either, whichever it is; around a word it is part of the task.
     #[test]
     fn a_task_has_bounds() {
         assert_eq!(MAX_TASK_BYTES, 64 * 1024);
         let most = "x".repeat(MAX_TASK_BYTES);
         let wide = "\u{e9}".repeat(MAX_TASK_BYTES / 2);
-        for good in ["x", " ", "two\nlines", most.as_str(), wide.as_str()] {
-            assert!(is_task(good), "{}", good.len());
+        for good in ["x", " x\n", "\u{1}", "two\nlines", &most, &wide] {
+            assert!(is_task(good), "{:?}", good.get(..8));
         }
         let over = format!("{wide}x");
-        for bad in ["", "\0", "a\0b", over.as_str()] {
-            assert!(!is_task(bad), "{}", bad.len());
+        for bad in ["", " ", " \t\r\n", "\u{a0}\u{3000}", "\0", "a\0b", &over] {
+            assert!(!is_task(bad), "{:?}", bad.get(..8).unwrap_or(bad));
         }
     }
 

@@ -969,8 +969,8 @@ request is `-32000` with `data`
   session is started as §5.4, step 7, says.
 - `sessions.create` with a `harness: {task}`: the session gets a harness too (§5.4, step 8), and
   `task` is what it is to do, 1 byte to 64 KiB of text (`sally_proto::MAX_TASK_BYTES`) without a
-  NUL. Absent, or `null`, the session has none: the manifest's `harness.image` only picks the
-  image. Any other value, an array or a further member included, and a `harness` without a model of
+  NUL and not white space alone. Absent, or `null`, the session has none: the manifest's
+  `harness.image` only picks the image. Any other value, an array or a further member included, and a `harness` without a model of
   the library (beside a script, or no `model`) or without `lifetime: "connection"` are not admitted
   (`-32602`): a harness runs only while the client that asked for it is there. With neither a
   `harness.image` nor a harness image in `images.lock` it is `no-default-image`, a `session.refuse`

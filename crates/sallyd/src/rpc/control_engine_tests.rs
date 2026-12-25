@@ -199,7 +199,7 @@ fn with_harness(m: &(Digest, Digest), harness: Value) -> Value {
     p
 }
 
-/// A create asks for a harness by its task: without one, with one that is empty, holds a NUL or is
+/// A create asks for a harness by its task: without one, with one that is blank, holds a NUL or is
 /// a byte too long, with another member, as an array (which serde takes for the object) or as any
 /// other value it is not admitted, and nothing of it is recorded or started: the denial has none of
 /// its text. The request says that one was asked for and the task's size and hash, and the start is
@@ -220,6 +220,7 @@ async fn a_harness_is_asked_for_by_its_task() {
         json!({}),
         json!({"task": null}),
         json!({"task": ""}),
+        json!({"task": " \n"}),
         json!({"task": "words\0b"}),
         json!({"task": format!("{most}x")}),
         json!({"task": "words", "x": 1}),
