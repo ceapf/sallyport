@@ -117,19 +117,8 @@ async fn harness_on(x: &Lx, tag: &str, model: Arc<Scripted>, image: &ImageRef) -
     }
 }
 
-/// Binds `llm.sock` in the harness socket directory `sockets` and serves it with the scripted
-/// model `script`, under the production peer-UID check.
-fn serve_llm(
-    sockets: &Path,
-    record: Recorder,
-    script: &str,
-    crash: sallyd::daemon::crash::CrashReporter,
-) -> (Handle, Arc<Scripted>) {
-    let model = load_script(script);
-    (serve_model(sockets, record, &model, crash), model)
-}
-
-/// [`serve_llm`] with a model already made.
+/// Binds `llm.sock` in the harness socket directory `sockets` and serves it with `model`, under
+/// the production peer-UID check.
 fn serve_model(
     sockets: &Path,
     record: Recorder,
@@ -349,8 +338,9 @@ fn rt_fs_10_llm_sock_serves_the_harness_through_the_shim() {
     });
 }
 
-/// The stock client of the harness image, set up as the image's harness sets it up. Each line it
-/// writes is one step's name and what the step got. In order: a plain turn; that turn put back as
+/// The stock client of the harness image, with the base URL, the key and the lack of retries of the
+/// image's harness, and a short time limit of its own on each read and on the whole run. Each line
+/// it writes to its standard output is one step's name and what the step got. In order: a plain turn; that turn put back as
 /// it came, with a question the model answers with two tool calls; those and their results put
 /// back; a stream read by hand; a turn from the client's streaming helper; and that one put back,
 /// whose refusal is the last line.
@@ -369,7 +359,7 @@ async def main():
     url, key = os.environ["OPENAI_BASE_URL"], os.environ["OPENAI_API_KEY"]
     schema = {"type": "object"}
     tools = [{"type": "function", "function": {"name": "echo", "parameters": schema}}]
-    async with AsyncOpenAI(base_url=url, api_key=key, max_retries=0) as client:
+    async with AsyncOpenAI(base_url=url, api_key=key, max_retries=0, timeout=30) as client:
         chats = client.chat.completions
 
         async def ask(messages, **more):
@@ -400,14 +390,14 @@ async def main():
         except APIStatusError as error:
             say("put back", [error.status_code, error.code, error.param])
 
-asyncio.run(main())
+asyncio.run(asyncio.wait_for(main(), 120))
 "#;
 
 /// The image job, RT-INF-03 for the client a harness uses: the stock `openai` client of the built
 /// harness image, over the image's relay. The message its `create` returned, put back as it came,
 /// is accepted, for a plain turn, for a turn with tool calls and with their results; its request
-/// head fits, since the server answers it. The turn its streaming helper returned has null members
-/// of the client's own: put back, it is refused, by name, with one `llm.deny`, and the model never
+/// head fits, since the server answers it. The turn its streaming helper returned has members of
+/// the client's own: put back, it is refused, by name, with one `llm.deny`, and the model never
 /// sees it. Control: in-test, first, the turns from `create`. The harness's command is replaced by
 /// one that idles; the client runs beside it.
 #[test]
@@ -430,9 +420,11 @@ fn the_built_harnesss_client_puts_back_what_it_was_sent() {
         let model = Arc::new(Scripted::from_script(&Script::parse(&script).unwrap()));
         let h = harness_on(&x, "client", model, &idle_harness_image()).await;
         let c = h.container.clone();
-        let run = move || exec_in(&c, &["/usr/local/bin/python3", "-I", "-c", CLIENT]);
-        let (code, out) = tokio::task::spawn_blocking(run).await.unwrap();
-        assert_eq!(code, 0, "{out}");
+        let run = move || podman(&["exec", &c, "/usr/local/bin/python3", "-I", "-c", CLIENT]);
+        let ran = tokio::task::spawn_blocking(run).await.unwrap();
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let err = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(0), "{out}{err}");
         let steps: Vec<Value> = out
             .lines()
             .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l:?}: {e}")))

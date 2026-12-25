@@ -361,6 +361,11 @@ fn message_roles_and_members_are_allowlisted() {
     );
     deny(&msg(json!("user")), Reason::BadValue, "messages[0]");
     deny(
+        &msg(json!({"role": "user", "content": "x", "name": null})),
+        Reason::BadValue,
+        "messages[0].name",
+    );
+    deny(
         &msg(json!({"role": "user", "name": 3})),
         Reason::BadValue,
         "messages[0].name",
@@ -375,9 +380,10 @@ fn message_roles_and_members_are_allowlisted() {
     deny(&v, Reason::BadValue, "messages[1].role");
 }
 
-/// Members that the stock `openai` client writes into a message it was not sent them in (its
-/// streaming helper, its `parse`, a message dumped with its unset members), as null: each is
-/// refused, by its name. Control: first, the same message without them passes.
+/// What the stock `openai` client's own objects hold beside the members of a whole reply (its
+/// streaming helper's, its `parse`'s, a message dumped with its unset members): null members, and
+/// in a tool call a stream's `index` and `parsed_arguments`. Each is refused, by its name.
+/// Control: first, the same message without them passes.
 #[test]
 fn what_a_client_adds_to_a_message_of_its_own_is_refused_by_name() {
     let call =
@@ -391,7 +397,6 @@ fn what_a_client_adds_to_a_message_of_its_own_is_refused_by_name() {
         ("function_call", Reason::UnknownField),
         ("parsed", Reason::UnknownField),
         ("tool_calls", Reason::BadValue),
-        ("name", Reason::BadValue),
     ] {
         let mut m = turn();
         m[member] = Value::Null;

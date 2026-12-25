@@ -529,7 +529,7 @@ fn ag_12(images: Images) {
             AuditLevel::Full,
         );
         let (crash, _) = sallyd::daemon::crash::CrashReporter::channel();
-        let (llm, _) = serve_llm(&hs, record, "hello.jsonl", crash);
+        let llm = serve_model(&hs, record, &load_script("hello.jsonl"), crash);
         let hc = h.harness.name().to_owned();
         llm_relay_ready(&hc).await;
         let ws = format!("sp-ws-{}", h.info.id);

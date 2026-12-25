@@ -52,10 +52,10 @@ pub const MAX_FUNCTION_NAME: usize = 64;
 /// Message roles accepted.
 const ROLES: [&str; 5] = ["system", "developer", "user", "assistant", "tool"];
 /// Members of a message. The message that the stock `openai` client's `create` (3.66.0) returned
-/// has no others when it is put back as it came, since no reply holds others. Its streaming
-/// helper, its `parse` and a message dumped with its unset members add null ones of the client's
-/// own (`annotations`, `parsed`, …), and those are refused by name: a client builds the turn from
-/// `role`, `content` and `tool_calls` instead.
+/// has no others when it is put back as it came, since no whole reply holds others. Its streaming
+/// helper, its `parse` and a message dumped with its unset members add some of the client's own
+/// (`annotations`, `parsed`, …), and those are refused by name: a client builds the turn from
+/// `role`, `content` and the bare members of its `tool_calls` instead.
 const MESSAGE: [&str; 5] = ["role", "content", "name", "tool_calls", "tool_call_id"];
 /// Top-level members (ARCHITECTURE §4.4). [`super::request`] names each as sent or not sent.
 pub(super) const TOP: [&str; 17] = [

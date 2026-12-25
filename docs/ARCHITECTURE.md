@@ -1338,9 +1338,11 @@ nested allowlist, duplicate keys refused:
   are settings of the server (`SchemaLimits`), with these defaults.
 - A message's members fit what the harness image's client (`openai` 3.66.0) sends back when it puts
   the message object that `create` returned into the next request as it came. What its streaming
-  helper or its `parse` returned, and a message dumped with its unset members, hold null members of
-  the client's own (`annotations`, `parsed`): refused, `unknown-field`, naming the member. Such a
-  client builds the turn from `role`, `content` and `tool_calls` (#55).
+  helper or its `parse` returned, and a message dumped with its unset members, hold members of the
+  client's own, null unless it parsed something (`annotations`, `parsed`; in a tool call
+  `parsed_arguments`), and a streamed call its `index`: refused, naming the member. Such a client
+  builds the turn from `role`, `content` and, when there are calls, `tool_calls` with each call's
+  `id`, `type` and `function` (`name` and `arguments`) alone (#55).
 - The token limit: more than `model.context` is `400 token-limit`, `0` is `400 bad-value`;
   absent, the backend is given `model.context` as the bound (always explicit).
 - An engine's request (`llm::request`) is written from these members by name. Three are accepted
