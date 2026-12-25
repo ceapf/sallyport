@@ -12,7 +12,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use sallyd::sandbox::{
-    AuditSink, CLEANUP_TRIES, CleanupSchedule, ImageRef, LaunchError, RoleRunning, UNLOAD_EVENT,
+    AuditSink, CLEANUP_TRIES, CleanupSchedule, ImageRef, LaunchError, RoleRunning, Sweep,
+    UNLOAD_EVENT,
 };
 use sallyd::session::{
     AGENT_SOCK, AttachRefusal, Registry, SessionInfo, SessionState, StopOutcome, StopReason,
@@ -54,7 +55,7 @@ fn scratch(name: &str) -> (PathBuf, RemoveOnDrop) {
     (dir.clone(), RemoveOnDrop(dir))
 }
 
-/// A podman whose `rm` of the container whose id or name is the text of `<at>/keep` fails
+/// A podman whose `rm` of a container whose id or name is a line of `<at>/keep` fails
 /// (exit 125) while that file exists. Otherwise the real one.
 fn keeping_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
@@ -63,7 +64,7 @@ fn keeping_podman(at: &Path, real: &Path) -> PathBuf {
              if [ -n \"$skip\" ]; then skip=; continue; fi\n\
              case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
              done\n\
-             if [ \"$v\" = rm ] && [ \"$l\" = \"$(cat '{at}/keep' 2>/dev/null)\" ]; then \
+             if [ \"$v\" = rm ] && grep -qxF -- \"$l\" '{at}/keep' 2>/dev/null; then \
              exit 125; fi\n\
              exec '{real}' \"$@\"\n"
         )
@@ -90,10 +91,11 @@ fn hanging_podman(at: &Path, real: &Path) -> PathBuf {
     })
 }
 
-/// A podman whose `create` of an inference instance (its probe's not) waits after the real one
-/// while `<at>/park` exists (`<at>/parked` says that it began to), and then fails while
+/// A podman whose `create` of an inference instance or a harness (its probe's not) waits after the
+/// real one while `<at>/park` exists (`<at>/parked` says that it began to), and then fails while
 /// `<at>/failcreate` does; and whose `rm` of a container whose name begins with the text of
-/// `<at>/rmfail` fails while that file exists. Otherwise the real one.
+/// `<at>/rmfail` fails while that file exists. Otherwise the real one; `<at>/started` says that
+/// it was asked for a `start`.
 fn launching_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
         format!(
@@ -101,7 +103,8 @@ fn launching_podman(at: &Path, real: &Path) -> PathBuf {
              if [ -n \"$skip\" ]; then skip=; continue; fi\n\
              case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
              done\n\
-             case \"$v $*\" in create*\" sp-infer-\"*)\n\
+             [ \"$v\" = start ] && : > '{at}/started'\n\
+             case \"$v $*\" in create*\" sp-infer-\"*|create*\" sp-h-\"*)\n\
              '{real}' \"$@\" || exit $?\n\
              [ -e '{at}/park' ] && : > '{at}/parked'\n\
              while [ -e '{at}/park' ]; do sleep 0.1; done\n\
@@ -149,6 +152,18 @@ async fn launch_on(x: &Lx, s: &SessionInfo, image: ImageRef) -> Result<RoleRunni
 
 async fn launch(x: &Lx, s: &SessionInfo) -> RoleRunning {
     launch_on(x, s, test_image()).await.unwrap()
+}
+
+/// A harness of session `s`, launched and not yet attached.
+async fn launch_harness(x: &Lx, s: &SessionInfo) -> Result<RoleRunning, LaunchError> {
+    let mut req = x.harness(&x.f.load(""), "unused");
+    req.paths = x.session_paths(&s.id);
+    x.launcher.launch_harness(req).await
+}
+
+/// The probe and the container of `s`'s harness.
+fn harness_names(s: &SessionInfo) -> [String; 2] {
+    [format!("sp-probe-h-{}", s.id), format!("sp-h-{}", s.id)]
 }
 
 /// A session with its instance attached, and the instance's container name.
@@ -1251,6 +1266,299 @@ fn a_session_in_its_drain_is_listed_closing() {
         assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
         assert!(reg.list().is_empty());
     });
+}
+
+/// The order of the end of a session with a harness: its stop entry before the instance's.
+const ORDER_OF_THREE: [&str; 6] = [
+    UNLOAD_EVENT,
+    "session.stop",
+    "sandbox.stop harness",
+    "sandbox.stop inference",
+    "sandbox.stop workspace",
+    "session.closed",
+];
+
+/// RT-AG-08b, RT-AUD-03: a session owns the harness it is handed beside its instance, and its
+/// stop begins with the harness: its `sandbox.stop` comes first, then the instance's, then the
+/// workspace's, and `session.closed` once all three are gone. A second harness is not launched,
+/// and an instance is not taken for one.
+#[test]
+fn rt_ag_08b_a_session_stops_its_harness_then_its_instance_then_its_workspace() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let (s, instance) = with_instance(&x, &reg, "").await;
+        let [_, harness] = harness_names(&s);
+        let h = launch_harness(&x, &s).await.unwrap();
+        assert_eq!(h.name(), harness);
+        reg.attach_harness(h).await.unwrap();
+        let second = launch_harness(&x, &s).await.unwrap_err();
+        assert!(second.to_string().contains(&harness), "{second}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for name in [&harness, &instance, &s.container] {
+            assert!(exists(name), "control: {name} runs on");
+        }
+        let stopped = reg.stop(&s.id, StopReason::Request).await;
+        assert_eq!(stopped, Some(StopOutcome::Stopped));
+        let all = x.events.all();
+        assert_eq!(ends(&all), ORDER_OF_THREE, "{all:#?}");
+        assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
+        for name in [&harness, &instance, &s.container] {
+            assert!(!exists(name), "{name} is left");
+        }
+        let live = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let e = reg
+            .attach_harness(launch(&x, &live).await)
+            .await
+            .unwrap_err();
+        assert_eq!(e.reason, AttachRefusal::NotHarness);
+        drop(e.instance.expect("the handle comes back"));
+        let stopped = reg.stop(&live.id, StopReason::Request).await;
+        assert_eq!(stopped, Some(StopOutcome::Stopped));
+    });
+}
+
+/// RT-AG-08b: a harness whose removal hangs holds back neither the instance nor the workspace,
+/// which are gone while that `podman rm` still waits. The session's id stays live for it, so no
+/// sweep takes the container; the stop is not answered, and `session.closed` is last.
+#[test]
+fn rt_ag_08b_a_harness_whose_removal_hangs_holds_back_neither_of_the_others() {
+    let (dir, _cleanup) = scratch("hung-harness");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| hanging_podman(&dir, real), LONG);
+        let reg = registry(&x);
+        let (s, instance) = with_instance(&x, &reg, "").await;
+        let h = launch_harness(&x, &s).await.unwrap();
+        let name = h.name().to_owned();
+        std::fs::write(dir.join("hang"), h.container()).unwrap();
+        reg.attach_harness(h).await.unwrap();
+        let stopping = asking(&reg, &s);
+        // Well inside the 120 s after which podman's own time limit would end that `rm`.
+        until(&x, "the other two removals", BOUND, || {
+            !exists(&s.container) && !exists(&instance)
+        })
+        .await;
+        assert!(dir.join("hung").exists(), "control: the removal hangs");
+        until(&x, "the others' names", BOUND, || {
+            row(&reg, &s).waiting_for == [name.as_str()]
+        })
+        .await;
+        let swept = x.launcher.remove_orphans(&x.scope, Sweep::Periodic).await;
+        assert!(swept.unwrap().is_empty(), "its session's stop owns it");
+        assert!(exists(&name), "control: the harness is there");
+        // Long enough for an answer on the others' ends alone to show.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!stopping.is_finished(), "answered without the harness");
+        assert_eq!(count(&x, "session.closed"), 0, "{:#?}", x.events.all());
+        std::fs::remove_file(dir.join("hang")).unwrap();
+        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        let all = x.events.all();
+        assert_eq!(ends(&all), ORDER_OF_THREE, "{all:#?}");
+        assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
+        assert!(!exists(&name));
+    });
+}
+
+/// RT-AUD-03: a harness whose stop fails for two rounds beside an instance whose stop does not
+/// succeed: each has its own `sandbox.stop_failed`, once; the session stays listed closing for
+/// what is left, with no `session.closed`, until the last container is confirmed gone, and no
+/// entry follows that one.
+#[test]
+fn rt_aud_03_a_session_is_closed_only_once_its_harness_and_its_instance_are_gone() {
+    let (dir, _cleanup) = scratch("two-kept");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| keeping_podman(&dir, real), SHORT);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let (i, h) = (launch(&x, &s).await, launch_harness(&x, &s).await.unwrap());
+        let (instance, harness) = (i.name().to_owned(), h.name().to_owned());
+        let kept = i.container().to_owned();
+        std::fs::write(dir.join("keep"), format!("{kept}\n{}\n", h.container())).unwrap();
+        reg.attach_instance(i).await.unwrap();
+        reg.attach_harness(h).await.unwrap();
+        let answer = reg.stop(&s.id, StopReason::Request).await;
+        let Some(StopOutcome::Failed(why)) = answer else {
+            panic!("{answer:?}")
+        };
+        assert!(why.contains(&format!("{harness}, {instance}")), "{why}");
+        assert!(!exists(&s.container), "the workspace is gone all the same");
+        let rounds = || {
+            let log = x.oplog_text();
+            let of = |l: &&str| l.contains("\"session harness not confirmed gone\"");
+            log.lines().filter(of).count()
+        };
+        until(&x, "the harness's second round", BOUND * 2, || rounds() > 1).await;
+        let both = [harness.as_str(), instance.as_str()];
+        assert_eq!(row(&reg, &s).waiting_for, both);
+        // The harness's next round succeeds, the instance's go on failing.
+        std::fs::write(dir.join("keep"), &kept).unwrap();
+        until(&x, "the harness's removal", BOUND, || {
+            row(&reg, &s).waiting_for == [instance.as_str()]
+        })
+        .await;
+        assert!(!exists(&harness) && exists(&instance));
+        // Long enough for a stop that waited for nothing more to write its last entry.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(count(&x, "session.closed"), 0, "{:#?}", x.events.all());
+        assert_eq!(row(&reg, &s).state, SessionState::Closing);
+        std::fs::remove_file(dir.join("keep")).unwrap();
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        let all = x.events.all();
+        assert_eq!(ends(&all), ORDER_OF_THREE, "{all:#?}");
+        assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
+        let failed = all.iter().filter(|(e, _)| e == "sandbox.stop_failed");
+        let mut roles: Vec<_> = failed.map(|(_, a)| a["role"].clone()).collect();
+        roles.sort_by_key(ToString::to_string);
+        assert_eq!(roles, [json!("harness"), json!("inference")], "{all:#?}");
+        assert!(!exists(&instance));
+    });
+}
+
+/// RT-AG-08b: a session stopped while its harness is still launching (its container made, not
+/// started) starts nothing any more: the launch is refused `no-session` before its
+/// `podman start`. The stop waits for it, and `session.closed` comes after its last entry.
+#[test]
+fn rt_ag_08b_a_harness_still_launching_when_its_session_stops_never_starts() {
+    let (dir, _cleanup) = scratch("launching-harness");
+    rt().block_on(async {
+        let x = Arc::new(Lx::with_podman(|real| launching_podman(&dir, real)));
+        let reg = registry(&x);
+        let started = dir.join("started");
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        // Control: a harness of a session that is not stopping is started.
+        std::fs::remove_file(&started).unwrap();
+        let h = launch_harness(&x, &s).await.unwrap();
+        assert!(started.exists(), "control: a launch asks for a start");
+        x.launcher.stop_role(h).await.unwrap();
+        std::fs::remove_file(&started).unwrap();
+
+        std::fs::write(dir.join("park"), b"").unwrap();
+        let launching = {
+            let (x, s) = (Arc::clone(&x), s.clone());
+            tokio::spawn(async move { launch_harness(&x, &s).await })
+        };
+        until(&x, "the parked launch", BOUND, || {
+            dir.join("parked").exists()
+        })
+        .await;
+        let (asked, stopping) = (Instant::now(), asking(&reg, &s));
+        let names = harness_names(&s);
+        until(&x, "the workspace's removal", BOUND, || {
+            row(&reg, &s).waiting_for == names
+        })
+        .await;
+        assert!(exists(&names[1]), "control: its container is there");
+        // Long enough for a stop that waited for nothing more to write its last entry.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(count(&x, "session.closed"), 0, "{:#?}", x.events.all());
+        std::fs::remove_file(dir.join("park")).unwrap();
+        let e = launching.await.unwrap().unwrap_err();
+        assert!(!started.exists(), "it was started: {e}");
+        let refusal = x.events.args("sandbox.refuse").unwrap();
+        assert_eq!(refusal["reason"], "no-session", "{e}: {refusal}");
+        assert_eq!(refusal["role"], "harness", "{refusal}");
+        until_closed(&x, asked, stopping).await;
+        let all = x.events.all();
+        assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
+        for name in names {
+            assert!(!exists(&name), "{name} is left");
+        }
+    });
+}
+
+/// RT-AG-08b: a session that is stopping gets no harness: a launch for it is refused
+/// `no-session` and makes nothing, although its workspace is still there.
+#[test]
+fn rt_ag_08b_a_stopping_session_launches_no_harness() {
+    let (dir, _cleanup) = scratch("harness-door");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| keeping_podman(&dir, real), LONG);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        // Control: the same launch before the stop.
+        let h = launch_harness(&x, &s).await.unwrap();
+        x.launcher.stop_role(h).await.unwrap();
+        let launches = count(&x, "sandbox.launch");
+        std::fs::write(dir.join("keep"), &s.container).unwrap();
+        let stopped = reg.stop(&s.id, StopReason::Request).await;
+        assert!(
+            matches!(stopped, Some(StopOutcome::Failed(_))),
+            "{stopped:?}"
+        );
+        assert!(exists(&s.container), "control: its workspace is there");
+        let e = launch_harness(&x, &s).await.unwrap_err();
+        let refusal = x.events.args("sandbox.refuse").unwrap();
+        assert_eq!(refusal["reason"], "no-session", "{e}: {refusal}");
+        assert_eq!(count(&x, "sandbox.launch"), launches, "nothing was made");
+        std::fs::remove_file(dir.join("keep")).unwrap();
+        let stopped = reg.stop(&s.id, StopReason::Request).await;
+        assert_eq!(stopped, Some(StopOutcome::Stopped));
+    });
+}
+
+/// RT-AG-08b: what an abandoned launch cleanup left of a harness is removed by its session's
+/// stop, by name. While that fails too the stop is answered `Failed`, with one
+/// `sandbox.stop_failed`, and no sweep takes the container; once it works nothing is left and
+/// nothing is unconfirmed.
+///
+/// `left`: the prefix of the container the cleanup could not remove.
+fn a_stop_removes_what_an_abandoned_harness_cleanup_left(left: &str) {
+    let (dir, _cleanup) = scratch(&format!("abandoned-{left}"));
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| launching_podman(&dir, real), SHORT);
+        let reg = registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        std::fs::write(dir.join("failcreate"), b"").unwrap();
+        std::fs::write(dir.join("rmfail"), left).unwrap();
+        assert!(launch_harness(&x, &s).await.is_err());
+        until(&x, "the abandoned cleanup", BOUND * 2, || {
+            count(&x, "sandbox.cleanup_abandoned") > 0
+        })
+        .await;
+        let name = format!("{left}{}", s.id);
+        assert!(exists(&name), "control: it is left");
+
+        let answer = reg.stop(&s.id, StopReason::Request).await;
+        let Some(StopOutcome::Failed(why)) = answer else {
+            panic!("{answer:?}")
+        };
+        assert!(why.contains(&harness_names(&s).join(", ")), "{why}");
+        assert!(!exists(&s.container), "the workspace is gone all the same");
+        let failed = x.events.args("sandbox.stop_failed").unwrap();
+        assert_eq!(failed["role"], "harness", "{failed}");
+        assert_eq!(failed["container"], name, "{failed}");
+        let swept = x.launcher.remove_orphans(&x.scope, Sweep::Periodic).await;
+        assert!(swept.unwrap().is_empty(), "its session's stop owns it");
+        let unconfirmed = x.launcher.unconfirmed_containers();
+        assert_eq!(unconfirmed, [s.id.as_str()], "control: it is unconfirmed");
+
+        std::fs::remove_file(dir.join("rmfail")).unwrap();
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        let all = x.events.all();
+        assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
+        assert_eq!(count(&x, "sandbox.stop_failed"), 1, "{all:#?}");
+        assert_eq!(count(&x, "sandbox.cleaned"), 1, "{all:#?}");
+        assert_eq!(x.launcher.unconfirmed_containers(), Vec::<String>::new());
+        for name in harness_names(&s) {
+            assert!(!exists(&name), "{name} is left");
+        }
+    });
+}
+
+#[test]
+fn rt_ag_08b_a_stop_removes_the_harness_an_abandoned_cleanup_left() {
+    a_stop_removes_what_an_abandoned_harness_cleanup_left("sp-h-");
+}
+
+#[test]
+fn rt_ag_08b_a_stop_removes_the_harness_probe_an_abandoned_cleanup_left() {
+    a_stop_removes_what_an_abandoned_harness_cleanup_left("sp-probe-h-");
 }
 
 /// An engine that ends by itself leaves its session running, without an engine: a tool call still

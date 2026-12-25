@@ -2,8 +2,8 @@
 //!
 //! The supervisor waits for the first reason (a request, the timeout, a crash, the container's
 //! exit, the loss of the engine of a served model), meanwhile taking the session's inference
-//! instance when it is handed one (`instance.rs`; an attach moves no clock) and then its model's
-//! server (`model.rs`), and ends the session once:
+//! instance and its harness when it is handed them (`instance.rs`; an attach moves no clock) and
+//! its model's server (`model.rs`), and ends the session once:
 //! 1. the session's operations close, at once: a call arriving from now on is denied
 //!    `session-stopping`, and nothing new starts;
 //! 2. `session.timeout` (timeout) or `session.crash` (crash);
@@ -20,20 +20,20 @@
 //!    in_flight}` is written, and every later write of the handle fails (an oplog line names
 //!    its session and event);
 //! 7. the containers, each in rounds of its own of a bounded number of attempts, until every one
-//!    is confirmed gone (`retry_stop`, `rounds.rs`). The stops begin in order, the instance's
-//!    then the workspace's, and neither waits for the other to end: one try at the instance's
-//!    entries comes first (`infer.unload` if unwritten, `sandbox.stop`), so its `sandbox.stop`
-//!    precedes the workspace's; then both removals run side by side, the workspace's once no
-//!    operation past the drain runs;
+//!    is confirmed gone (`retry_stop`, `rounds.rs`). The stops begin in order, the harness's, the
+//!    instance's, the workspace's, and none waits for another to end: one try at the harness's
+//!    entry (`sandbox.stop`) and one at the instance's (`infer.unload` if unwritten,
+//!    `sandbox.stop`) come first, so theirs precede the workspace's; then all removals run side by
+//!    side, the workspace's once no operation past the drain runs;
 //! 8. once they succeeded, the session's end (`Launcher::confirm`, in rounds too: nothing of an
-//!    instance left, the socket directory removed; its `Confirmed` token): `session.closed
+//!    instance or a harness left, the socket directory removed; its `Confirmed` token): `session.closed
 //!    {reason}`, the session's last entry, then its secrets leave the logs' redactors
 //!    (`Launcher::close`, #94); only then is it removed from the live set and are the stops
 //!    answered.
 //!
-//! Step 1 also shuts the session's door to new instances and lists it closing, with the
-//! containers it waits for. An instance the supervisor was not handed (still launching, cleaned
-//! up, or held by someone else) is waited for in step 7, on the instance's side (`instance.rs`).
+//! Step 1 also shuts the session's door to new instances and harnesses and lists it closing, with
+//! the containers it waits for. One the supervisor was not handed (still launching, cleaned
+//! up, or held by someone else) is waited for in step 7, on its role's side (`instance.rs`).
 //!
 //! So after `session.stop` no tool, approval or rpc entry of the session is written, whatever
 //! its `in_flight`: a write in flight at the deadline lands before it or fails, and a failed
@@ -53,8 +53,8 @@
 //! whoever began the stop: `sandbox.stop_failed` is written at most once for each container, and
 //! none when the strict probe finds it gone after a failed round; the supervisor retries by
 //! itself, its pauses backed off and capped, its rounds not, until the container is confirmed
-//! gone; a stop request meanwhile retries at once (RT-AUD-03). An instance is retried so also
-//! while an operation still runs. A stop is answered `Failed` only when each container is gone or
+//! gone; a stop request meanwhile retries at once (RT-AUD-03). An instance and a harness are
+//! retried so also while an operation still runs. A stop is answered `Failed` only when each container is gone or
 //! has had a full round since the request (or, the workspace, waits for an operation): a shutdown
 //! takes that answer for the end of the attempts, and cuts a later round that runs by then.
 
@@ -511,7 +511,8 @@ impl Registry {
     }
 
     /// The session's containers stopped until each is confirmed gone, side by side, each in
-    /// rounds of its own (`rounds.rs`): the instance's ([`Registry::stop_instance`]) and, once
+    /// rounds of its own (`rounds.rs`): the harness's and the instance's
+    /// ([`Registry::stop_role`]) and, once
     /// no operation runs, the workspace's ([`Registry::stop_workspace`]). After a round that
     /// leaves its container unconfirmed, that container's next one starts at a
     /// stop request or after the launcher's pause (`Launcher::stop_pause`: backed off and
@@ -807,8 +808,8 @@ mod tests {
     /// each of the two times it takes the observer's lock. An engine whose loss was told while the
     /// session ended is given [`END_WAIT`] to end by itself. The instance's stop has one more
     /// reading in each of its [`STOP_ATTEMPTS`], the same pauses, and one [`INSTANCE_WAIT`] for
-    /// work on it that is not the stop's own. No session has a harness yet (TODO(#28)); its stop
-    /// is counted as an instance's without the readings.
+    /// work on it that is not the stop's own. A harness's stop is an instance's without the
+    /// readings: no observer reads its counters yet (TODO(#28)).
     ///
     /// Untimed waits are outside the relation and fail closed: the audit appends with no
     /// deadline (`session.start`, `session.timeout` or `session.crash`, the `approval.withdraw`
