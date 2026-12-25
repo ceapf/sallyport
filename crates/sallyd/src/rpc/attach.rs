@@ -265,7 +265,9 @@ pub fn result_args(exec: u64, ran: &Ran) -> Value {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use sally_core::text::StreamEscaper;
-    use sally_proto::{MAX_FRAME, MAX_INPUT_BYTES, MAX_OUTPUT_CHUNK, Output, Stream, notification};
+    use sally_proto::{
+        MAX_FRAME, MAX_INPUT_BYTES, MAX_OUTPUT_CHUNK, Output, Source, Stream, notification,
+    };
 
     use super::*;
 
@@ -415,7 +417,7 @@ mod tests {
         let mut e = StreamEscaper::default();
         let text = e.push(&vec![0x1b; MAX_OUTPUT_CHUNK]);
         let note = json!({"jsonrpc": "2.0", "method": notification::SESSION_OUTPUT,
-            "params": Output { id: "f".repeat(64), stream: Stream::Stderr, text }});
+            "params": Output { id: "f".repeat(64), source: Source::Command, stream: Stream::Stderr, text }});
         let len = serde_json::to_vec(&note).unwrap().len() + 1;
         assert!(len > 5 * MAX_OUTPUT_CHUNK && len < MAX_FRAME, "{len}");
         // A full chunk of the longest characters escapes shorter.

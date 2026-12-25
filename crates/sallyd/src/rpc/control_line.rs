@@ -22,7 +22,7 @@
 //! connection.
 
 use sally_core::audit::Actor;
-use sally_proto::{Output, method, notification};
+use sally_proto::{Output, Source, method, notification};
 use serde_json::json;
 use tokio::io::AsyncWrite;
 use tokio::sync::oneshot;
@@ -197,7 +197,7 @@ impl<S: SessionSet> Control<S> {
                 let Some(a) = conn.attach.as_ref() else {
                     return true;
                 };
-                write(w, &output(&a.session, c)).await
+                write(w, &output(&a.session, Source::Command, c)).await
             }
             Event::Ack(id, ok) => {
                 // A failed write closes the command's stdin: the writer answers every later
@@ -214,7 +214,7 @@ impl<S: SessionSet> Control<S> {
                 };
                 // Whatever output is still queued goes first, then the pending input's answer.
                 while let Some(c) = a.run.output.recv().await {
-                    if !write(w, &output(&a.session, c)).await {
+                    if !write(w, &output(&a.session, Source::Command, c)).await {
                         return false;
                     }
                 }
@@ -294,10 +294,11 @@ pub(super) async fn not_stopped(record: &Recorder, id: &str, why: &str) {
         .await;
 }
 
-/// One `session.output` notification.
-fn output(session: &str, c: Chunk) -> Vec<u8> {
+/// One `session.output` notification, of what `source` wrote.
+pub(super) fn output(session: &str, source: Source, c: Chunk) -> Vec<u8> {
     let params = Output {
         id: session.to_owned(),
+        source,
         stream: c.stream,
         text: c.text,
     };

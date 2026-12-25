@@ -1107,8 +1107,8 @@ request is `-32000` with `data`
     `sandbox.exec {exec, argv, cwd, client}` (actor `user`) in the session's log, then the
     command. An entry that cannot be written runs nothing and closes the connection.
   - Output: one `StreamEscaper` per stream (the alphabet above plus `\n`; RT-CLI-01), each read
-    at most 16 KiB of source (`MAX_OUTPUT_CHUNK`), sent as `session.output {id, stream, text}`
-    through a queue of 8 (`OUTPUT_QUEUE`; the worst escaped frame stays under `MAX_FRAME`, a
+    at most 16 KiB of source (`MAX_OUTPUT_CHUNK`), sent as `session.output {id, source, stream,
+    text}` (`source: command`; the CLI refuses another here) through a queue of 8 (`OUTPUT_QUEUE`; the worst escaped frame stays under `MAX_FRAME`, a
     relation test holds it). A full queue pauses the readers, so a client that does not read
     stalls the command, never `sallyd`; a write to the client that fails or blocks 10 s
     (`WRITE_TIMEOUT`) is a disconnect. So a client paused for more than 10 s gets its command

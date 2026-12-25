@@ -237,12 +237,24 @@ pub enum Stream {
     Stderr,
 }
 
+/// What wrote an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The command the connection attached.
+    Command,
+    /// The harness of the session the connection created.
+    Harness,
+}
+
 /// `session.output` params: at most [`MAX_OUTPUT_CHUNK`] bytes of one stream, escaped by
 /// `sallyd` to printable ASCII and newline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     /// The session.
     pub id: String,
+    /// What wrote it. Always said: a client shows the one it asked for and nothing else.
+    pub source: Source,
     /// The stream.
     pub stream: Stream,
     /// The escaped text.
@@ -928,18 +940,26 @@ mod tests {
         );
     }
 
-    /// One output notification names its stream.
+    /// One output notification names what wrote it and its stream, and never leaves the first out.
     #[test]
     fn an_output_notification_in_wire_form() {
-        let o = Output {
-            id: "s1".into(),
-            stream: Stream::Stderr,
-            text: "a\\x1bb".into(),
-        };
-        assert_eq!(
-            to_value(&o).unwrap(),
-            json!({"id": "s1", "stream": "stderr", "text": "a\\x1bb"})
-        );
+        for (source, name) in [(Source::Command, "command"), (Source::Harness, "harness")] {
+            let o = Output {
+                id: "s1".into(),
+                source,
+                stream: Stream::Stderr,
+                text: "a\\x1bb".into(),
+            };
+            let wire = json!({"id": "s1", "source": name, "stream": "stderr", "text": "a\\x1bb"});
+            assert_eq!(to_value(&o).unwrap(), wire);
+            assert_eq!(from_value::<Output>(wire).unwrap(), o);
+        }
+        for bad in [
+            json!({"id": "s1", "stream": "stderr", "text": "a"}),
+            json!({"id": "s1", "source": "model", "stream": "stderr", "text": "a"}),
+        ] {
+            assert!(from_value::<Output>(bad.clone()).is_err(), "{bad}");
+        }
         assert_eq!(notification::SESSION_OUTPUT, "session.output");
     }
 

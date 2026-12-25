@@ -70,6 +70,7 @@ async fn an_attach_streams_its_output_then_replies_with_the_code() {
     assert_eq!(texts(&notes), "hi\n");
     assert_eq!(notes[0]["params"]["id"], "s-1");
     assert_eq!(notes[0]["params"]["stream"], "stdout");
+    assert!(notes.iter().all(|n| n["params"]["source"] == "command"));
     assert_eq!(reply["result"], json!({"exit_code": 7}));
     assert_eq!(f.sink.last("rpc.request")["method"], "sessions.attach");
     assert_eq!(f.sink.last("rpc.request")["id"], "s-1");

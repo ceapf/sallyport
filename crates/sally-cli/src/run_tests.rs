@@ -118,7 +118,7 @@ fn timed_out(e: &std::io::Error) -> bool {
 
 fn note(stream: &str, text: &str) -> Value {
     json!({"jsonrpc": "2.0", "method": "session.output",
-        "params": {"id": "s-1", "stream": stream, "text": text}})
+        "params": {"id": "s-1", "source": "command", "stream": stream, "text": text}})
 }
 
 /// A control socket that serves one run: create, attach, inputs, stop. Every request is
@@ -298,6 +298,26 @@ fn a_run_relays_both_ways_and_exits_with_the_code() {
         json!({"id": "s-1", "data": "", "eof": true})
     );
     assert!(reqs[2]["id"].as_i64().unwrap() >= INPUT_IDS);
+}
+
+/// What a harness wrote is not the command's: a run ends there, a failure, and shows none of it.
+/// Control: the same frame of the command's is shown.
+#[test]
+fn output_that_is_not_the_commands_ends_the_run_unshown() {
+    for (source, code, shown) in [("command", 0, "hi\n"), ("harness", EXIT_FAILED, "")] {
+        let mut hi = note("stdout", "hi\n");
+        hi["params"]["source"] = json!(source);
+        let d = daemon(
+            &format!("source-{source}"),
+            Script {
+                at_attach: vec![hi],
+                reply: json!({"exit_code": 0}),
+                ..Script::default()
+            },
+        );
+        let (got, out, err) = run(&d, source, Vec::new());
+        assert_eq!((got, out.as_str()), (code, shown), "{source}: {err}");
+    }
 }
 
 /// A killed command is one `sally:` line and 137.
