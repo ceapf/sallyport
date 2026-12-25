@@ -559,12 +559,12 @@ and the image-id compare, host re-check, `init`, pin compare, verifier, `start`.
 config verifier are called there only, and every podman command runs through hermetic podman, so
 no role starts without the private `HOME`, the empty mounts file, the probe or the verifier. A
 refusal audits the real role.
-- **Harness**: `no-default-image` first (`harness.image`, else the bundled default, #88); then it
-  claims its session's harness, refused `no-session` unless the session is live and `overlap` if
-  a harness is already claimed (live check and claim under one lock, so a second launch can never
-  create, or clean up, a container of the same name); then `sessions/<id>` under both roots, the
-  harness socket directory and `profiles/` must exist as private directories (`no-session`;
-  never created). It pins its socket directory, re-checks it on the host after `create` and
+- **Harness**: `no-default-image` first (`harness.image`, else the bundled default, #88); then
+  `sessions/<id>` under both roots, the harness socket directory and `profiles/` must exist as
+  private directories (`no-session`; never created); then it claims its session's harness, refused
+  `no-session` unless the session is live and `overlap` if a harness is already claimed (live
+  check and claim under one lock, so a second launch can never create, or clean up, a container of
+  the same name; last, so a launch task lost before it holds nothing). It pins its socket directory, re-checks it on the host after `create` and
   compares it at `/run/sallyport` after `init`. `sp-h-<id>`, audited with the session.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim; the
   session layer stops the harness before the workspace (#133).

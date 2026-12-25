@@ -9,7 +9,7 @@ use serde_json::json;
 use super::parts::{
     CleanupTries, Directories, Made, NextTry, Owner, Presence, STOP_RETRIES_AFTER_REMOVAL, Subject,
     abandoned_entry, abandoned_line, cleaned_entry, containers_gone, instance_containers,
-    logs_failed_stop_attempt, stop_failed_entry,
+    logs_failed_stop_attempt, may_remove, stop_failed_entry,
 };
 use super::start::Held;
 use super::{
@@ -333,9 +333,7 @@ impl Launcher {
             p.container = None;
         }
         while let Some(d) = p.dirs.first() {
-            // Only what this role's launch can create (a workspace's `sessions/<id>` under
-            // either root).
-            if !p.owned.contains(d) {
+            if !may_remove(d, &p.owned) {
                 return Err(LaunchError::Internal(format!(
                     "refusing to remove {}",
                     d.display()

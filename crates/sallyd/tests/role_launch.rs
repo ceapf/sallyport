@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use sallyd::daemon::bundled::Bundled;
-use sallyd::sandbox::{ImageRef, InstanceClaimError, LaunchError};
+use sallyd::sandbox::{HarnessClaimError, ImageRef, InstanceClaimError, LaunchError};
 
 mod common;
 use common::container::*;
@@ -113,7 +113,8 @@ fn last(x: &Lx) -> (String, serde_json::Value, String) {
     (event, args, x.events.debug().last().cloned().unwrap())
 }
 
-/// A harness needs an image first, then a live session; refused, it creates
+/// A harness needs an image first, then a live session: it is refused `no-session` with no
+/// directories, and with a session's directories there that never went live. Refused, it creates
 /// nothing and runs no podman command.
 #[test]
 fn a_harness_outside_a_live_session_or_without_an_image_is_refused_first() {
@@ -131,19 +132,39 @@ fn a_harness_outside_a_live_session_or_without_an_image_is_refused_first() {
         assert_eq!(event, "sandbox.refuse");
         assert_eq!(args["role"], "harness");
         assert_eq!(args["reason"], "no-default-image");
+        let entries = x.events.all().len();
         let e = x
             .launcher
             .launch_harness(x.harness(&v, "h-none"))
             .await
             .unwrap_err();
-        assert!(matches!(e, LaunchError::Harness(_)), "{e:?}");
-        let (_, args, debug) = last(&x);
-        assert_eq!(args["reason"], "no-session");
-        assert_eq!(args["cleanup"], "nothing to clean up");
-        let sid = x.paths("h-none").id().as_str().to_owned();
-        assert!(debug.contains(&format!("Some(\"{sid}\")")), "{debug}");
-        assert!(!x.paths("h-none").socket_root().exists());
-        assert_eq!(logged(&dir), built, "no podman command ran");
+        assert!(matches!(e, LaunchError::NoSession(_)), "{e:?}");
+        let paths = x.paths("h-none");
+        // The `nth` refusal since `entries` has an entry of its own.
+        let no_session = |nth: usize| {
+            assert_eq!(x.events.all().len(), entries + nth, "one entry each");
+            let (event, args, debug) = last(&x);
+            assert_eq!(event, "sandbox.refuse");
+            assert_eq!(args["reason"], "no-session");
+            assert_eq!(args["cleanup"], "nothing to clean up");
+            let sid = paths.id().as_str();
+            assert!(debug.contains(&format!("Some(\"{sid}\")")), "{debug}");
+            assert_eq!(logged(&dir), built, "no podman command ran");
+        };
+        no_session(1);
+        assert!(!paths.socket_root().exists());
+        // Its directories alone do not make a session live.
+        let _dirs = sallyd::sandbox::SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
+        let e = x
+            .launcher
+            .launch_harness(x.harness(&v, "h-none"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, LaunchError::Harness(HarnessClaimError::NotLive(_))),
+            "{e:?}"
+        );
+        no_session(2);
     });
 }
 
