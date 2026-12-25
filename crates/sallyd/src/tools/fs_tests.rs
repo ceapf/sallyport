@@ -712,6 +712,12 @@ fn rt_fs_18_a_directory_must_be_searchable_before_anything_deeper_is_looked_at()
     std::fs::write(m.join("x/f"), b"x").unwrap();
     chmod(&m.join("x/f"), 0o644);
     chmod(&m.join("x"), 0o710);
+    // Control: the owner, on the same objects.
+    let as_owner = host(&m).open(me()).unwrap();
+    assert!(read(&as_owner, "x/f", 0, 1).is_ok(), "control: the owner");
+    assert!(list(&as_owner, "x").is_ok(), "control: the owner lists x");
+    let missing = read(&as_owner, "x/missing", 0, 1);
+    assert_eq!(missing, Err(FsError::NotFound), "control: the owner");
     let as_group = host(&m).open(group()).unwrap();
     let as_other = host(&m).open(other()).unwrap();
     assert!(read(&as_group, "x/f", 0, 1).is_ok());
@@ -757,6 +763,11 @@ fn rt_fs_18_writes_creates_and_deletes_need_the_sandboxs_write_bits() {
     }
     chmod(&m.join("ro"), 0o755);
     chmod(&m.join("rw"), 0o775);
+    // Control: the owner creates and deletes where the group is refused below.
+    let as_owner = host(&m).open(me()).unwrap();
+    write(&as_owner, "ro/n", b"x", true).expect("control: the owner creates");
+    delete(&as_owner, "ro/n").expect("control: the owner deletes");
+    assert!(!m.join("ro/n").exists(), "control: the owner deletes");
     let as_group = host(&m).open(group()).unwrap();
     // An existing file: its own write bit (0644 gives the group none).
     assert_eq!(
@@ -802,6 +813,24 @@ fn rt_fs_18_writes_creates_and_deletes_need_the_sandboxs_write_bits() {
         write(&as_other, "rw/n", b"x", true),
         Err(FsError::Permission)
     );
+    assert!(!m.join("rw/n").exists());
+    assert_eq!(delete(&as_other, "rw/f"), Err(FsError::Permission));
+    assert!(m.join("rw/f").exists());
+    // 0771: it may search the folder, which a read shows, and still not write to it.
+    chmod(&m.join("rw"), 0o771);
+    assert!(read(&as_other, "rw/f", 0, 1).is_ok(), "0771 is searchable");
+    for (what, got) in [
+        ("create", write(&as_other, "rw/n", b"x", true)),
+        ("delete", delete(&as_other, "rw/f")),
+    ] {
+        assert_eq!(got, Err(FsError::Permission), "0771: {what}");
+    }
+    assert!(!m.join("rw/n").exists() && m.join("rw/f").exists(), "0771");
+    // 0773: the permitted class, with the same create and a delete of what it made.
+    chmod(&m.join("rw"), 0o773);
+    write(&as_other, "rw/n", b"x", true).expect("control: 0773 creates");
+    assert_eq!(std::fs::read(m.join("rw/n")).unwrap(), b"x");
+    delete(&as_other, "rw/n").expect("control: 0773 deletes");
     assert!(!m.join("rw/n").exists());
 }
 
