@@ -2,9 +2,10 @@
 //! maintainer design after the 6c-1 reviews).
 //!
 //! The floor is a launcher setting (`DiskFloor`), the same one `sallyd`'s configuration sets, so
-//! these tests run on whatever filesystem holds the target directory. They place the floor a few
-//! hundred MiB below its current free space, so a full-speed writer crosses it quickly. There is
-//! no test-only path in the launcher. The fixture is `common::container`; these tests never skip.
+//! these tests run on whatever filesystem holds the target directory. The writer tests place the
+//! floor 2 GiB below its current free space; after the launch a host file takes that room down to
+//! a few hundred MiB, so a full-speed writer crosses the floor quickly. There is no test-only path
+//! in the launcher. The fixture is `common::container`; these tests never skip.
 //! A floor writer test whose disk-free lock never came free has not run: under
 //! `scripts/test-run.sh` it lists itself and returns, so its first-pass PASS is not a verdict;
 //! the wrapper re-runs it once and exits 6 if it still cannot run. Outside the wrapper it fails.
@@ -27,6 +28,12 @@ const MIB: u64 = 1 << 20;
 
 /// One file-tool write's content: what one agent frame (256 KiB) carries, less its encoding.
 const CHUNK: usize = 128 * 1024;
+
+/// How far above the floor the brokered test's host file stops before the refusal: eight writes,
+/// 1 MiB. The tool's own writes make the rest of the way. It does not go to the floor itself:
+/// `fallocate` can use blocks for the file's own block map on top of the length asked for, and
+/// another process can take space between the reading and the call, so the host file could cross.
+const TOOL_STRETCH: u64 = 8 * CHUNK as u64;
 
 /// These tests write hundreds of MiB at full speed against a floor relative to the free space
 /// they saw. They hold the I/O lock exclusively: two at once would eat each other's margin, and
@@ -74,13 +81,58 @@ fn floor_and_launcher(margin: u64) -> (u64, Lx) {
     (floor, x)
 }
 
-/// Removes a host file the test made, even when the test fails.
-struct RemoveFile(std::path::PathBuf);
+/// The room above the floor at a floor writer test's start. Other processes may take it before the
+/// launch without the launch being refused, less the `stage_size` of a session with a staged
+/// mount (1 GiB in the staged writer's test). A [`Fill`] then takes the room down to what the test
+/// needs.
+const START_ROOM: u64 = 2048 * MIB;
 
-impl Drop for RemoveFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// How far below the floor a [`Fill`] holds the free space, once a test wants it crossed.
+const HOLD: u64 = 64 * MIB;
+
+/// A host file that takes free space, so that a test's room above the floor does not depend on
+/// what other processes freed or took since the floor was set. Removed at the end, also when the
+/// test fails.
+struct Fill {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+impl Fill {
+    fn at(path: std::path::PathBuf) -> Fill {
+        let file = std::fs::File::create(&path).unwrap();
+        Fill { path, file }
     }
+
+    /// Grows the file until at most `free` bytes are available. It never shrinks.
+    fn down_to(&self, free: u64) {
+        let above = free_now().saturating_sub(free);
+        if above > 0 {
+            let end = self.file.metadata().unwrap().len();
+            let flags = rustix::fs::FallocateFlags::empty();
+            rustix::fs::fallocate(&self.file, flags, end, above).unwrap();
+        }
+    }
+
+    fn dev(&self) -> u64 {
+        self.file.metadata().unwrap().dev()
+    }
+}
+
+impl Drop for Fill {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Whether the container is gone within 20 s while `fill` holds the free space below `floor`.
+async fn gone_while_held_below(container: &str, fill: &Fill, floor: u64) -> bool {
+    let until = Instant::now() + Duration::from_secs(20);
+    while exists(container) && Instant::now() < until {
+        fill.down_to(floor - HOLD);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    !exists(container)
 }
 
 async fn gone_within(container: &str, limit: Duration) -> bool {
@@ -121,10 +173,12 @@ fn rt_ag_09_a_full_speed_writer_in_an_rw_mount_is_stopped_by_the_floor() {
         return;
     };
     rt().block_on(async {
-        let x = floor_below_free(512 * MIB);
+        let (floor, x) = floor_and_launcher(START_ROOM);
         let v =
             x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
         let r = x.launch(&v, "rw-fill").await.unwrap();
+        let hog = Fill::at(x.f.root.join("hog"));
+        hog.down_to(floor + 512 * MIB);
         write_until_killed(&r, "/workspace/p/fill", 512 * MIB).await;
         assert!(gone_within(r.container(), Duration::from_secs(20)).await);
         let a = x.events.args("session.resource_limit").expect("audited");
@@ -140,11 +194,15 @@ fn rt_ag_09_a_full_speed_writer_in_an_rw_mount_is_stopped_by_the_floor() {
 
 /// The broker's own writes obey the floor. In a `brokered` mount that writes unasked
 /// (`approve: {writes: []}`) the file tool is the only writer, and it writes on the host outside
-/// the container. Control, in the same session and handler: right after the floor is placed, a
-/// write succeeds and the host sees it. Then tool writes cross the floor and the one refused is
-/// refused `disk-floor`. With free space then held down by a host file, the next write is refused
-/// too, its file absent on the host, and the watchdog (which watches the mount's root) kills the
-/// session with `session.resource_limit`.
+/// the container. Control, in the same session and handler, with the host file already in place
+/// 128 MiB above the floor: a write succeeds and the host sees it. Then tool writes cross the
+/// floor and the one refused is refused `disk-floor`. Before each of them the host file takes back
+/// what other processes freed, but it stops [`TOOL_STRETCH`] above the floor, and at least that
+/// much was written by accepted tool writes: the host file never makes the crossing. Another
+/// process that takes space at that moment can add to it; the test cannot tell. After the refusal
+/// the same file holds the free space below the floor: the next write is refused too, its file
+/// absent on the host, and the watchdog kills the session with `session.resource_limit`. The label
+/// `filesystem.mounts[0]` is the proof that the mount's entry, not the audit log's, killed it.
 #[test]
 fn rt_ag_09_broker_writes_in_a_brokered_mount_are_stopped_by_the_floor() {
     let Some(_serial) =
@@ -154,7 +212,7 @@ fn rt_ag_09_broker_writes_in_a_brokered_mount_are_stopped_by_the_floor() {
     };
     rt().block_on(async {
         let room = 128 * MIB;
-        let (floor, x) = floor_and_launcher(room);
+        let (floor, x) = floor_and_launcher(START_ROOM);
         let notes = x.f.root.join("home/code/notes");
         std::fs::create_dir_all(&notes).unwrap();
         let v = x.f.load(&format!(
@@ -169,6 +227,13 @@ fn rt_ag_09_broker_writes_in_a_brokered_mount_are_stopped_by_the_floor() {
                 json!({"path": format!("/workspace/notes/{name}"), "content_b64": b64}),
             )
         };
+        let hog = Fill::at(x.f.root.join("hog"));
+        assert_eq!(
+            hog.dev(),
+            std::fs::metadata(&notes).unwrap().dev(),
+            "hog: on the mount's filesystem"
+        );
+        hog.down_to(floor + room);
         let out = write("control", "eA==").await;
         assert!(!out.is_error, "control: the write ran: {}", out.text);
         assert_eq!(
@@ -180,14 +245,21 @@ fn rt_ag_09_broker_writes_in_a_brokered_mount_are_stopped_by_the_floor() {
         let cap = 2 * room / CHUNK as u64;
         let mut refused = None;
         for i in 0..cap {
+            // The host file takes back what others freed and stops TOOL_STRETCH above the floor.
+            let left = room.saturating_sub(i * CHUNK as u64);
+            hog.down_to(floor + left.max(TOOL_STRETCH));
             let out = write(&format!("fill{i}"), &chunk).await;
             if out.is_error {
-                refused = Some(out.text);
+                refused = Some((i, out.text));
                 break;
             }
         }
-        let text = refused.expect("no write refused within twice the room");
+        let (i, text) = refused.expect("no write refused within twice the room");
         assert_eq!(text, "failed: disk-floor");
+        assert!(
+            i * CHUNK as u64 >= TOOL_STRETCH,
+            "crossing: only {i} tool writes were accepted"
+        );
         let result = x.events.args("tool.result").unwrap();
         assert_eq!(
             (result["outcome"].as_str(), result["code"].as_str()),
@@ -196,17 +268,8 @@ fn rt_ag_09_broker_writes_in_a_brokered_mount_are_stopped_by_the_floor() {
         );
         // The crossing leaves the filesystem at most one write below the floor, and anything that
         // frees as much (the killed container's own removal does) would lift it back above before
-        // the checks below. A host file now holds it down; the crossing was the tool writes'.
-        let hold = x.f.root.join("hold-down");
-        let _hold_guard = RemoveFile(hold.clone());
-        let f = std::fs::File::create(&hold).unwrap();
-        rustix::fs::fallocate(&f, rustix::fs::FallocateFlags::empty(), 0, 64 * MIB).unwrap();
-        let dev = |p: &std::path::Path| rustix::fs::stat(p).unwrap().st_dev;
-        assert_eq!(
-            dev(&hold),
-            dev(&notes),
-            "hold-down: on the mount's filesystem"
-        );
+        // the checks below. The host file now holds it down; the crossing was the tool writes'.
+        hog.down_to(floor - HOLD);
         assert!(
             free_now() < floor,
             "hold-down: free space is below the floor"
@@ -214,7 +277,7 @@ fn rt_ag_09_broker_writes_in_a_brokered_mount_are_stopped_by_the_floor() {
         let out = write("after", "eA==").await;
         assert_eq!(out.text, "failed: disk-floor");
         assert!(!notes.join("after").exists());
-        assert!(gone_within(r.container(), Duration::from_secs(20)).await);
+        assert!(gone_while_held_below(r.container(), &hog, floor).await);
         let a = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(a["reason"], "disk-floor", "{a}");
         assert_eq!(a["filesystem"], "filesystem.mounts[0]", "{a}");
@@ -236,20 +299,20 @@ fn rt_ag_09_a_full_speed_writer_in_a_staged_mount_is_stopped_by_the_floor() {
         return;
     };
     rt().block_on(async {
-        let x = floor_below_free(2048 * MIB);
+        let (floor, x) = floor_and_launcher(START_ROOM);
         let v = x.f.load(&format!(
             "{}runtime:\n  stage_size: 1GiB\n",
             mounts(&[mount("~/code/other", "/workspace/o", "staged")])
         ));
         let r = x.launch(&v, "staged-fill").await.unwrap();
-        let _hog_guard = RemoveFile(x.f.root.join("hog"));
-        let hog = std::fs::File::create(x.f.root.join("hog")).unwrap();
-        rustix::fs::fallocate(&hog, rustix::fs::FallocateFlags::empty(), 0, 1536 * MIB).unwrap();
+        let hog = Fill::at(x.f.root.join("hog"));
+        hog.down_to(floor + 512 * MIB);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(
             exists(r.container()),
             "the host's own write is not the session's"
         );
+        hog.down_to(floor + 512 * MIB);
         write_until_killed(&r, "/workspace/o/fill", 512 * MIB).await;
         assert!(gone_within(r.container(), Duration::from_secs(20)).await);
         let a = x.events.args("session.resource_limit").expect("audited");
@@ -321,9 +384,10 @@ fn writes_no_host_folder() -> String {
 /// The host crosses it, with one file in the directory the launcher was told holds the audit
 /// log (this fixture's audit sink is in memory): the floor reads the filesystem's own
 /// accounting whoever writes, and no session can grow the log by hundreds of MiB within the
-/// rates its sockets admit in a test's time. Control, first, in-test: the session runs past
-/// several floor readings with nothing audited. The label `audit` is the proof that the audit
-/// log's entry, not a state or mount entry, killed it.
+/// rates its sockets admit in a test's time. The file grows with the free space until the kill, so
+/// space that other processes free cannot lift it back. Control, first, in-test: the session runs
+/// past several floor readings with nothing audited. The label `audit` is the proof that the
+/// audit log's entry, not a state or mount entry, killed it.
 #[test]
 fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesystem_crosses_the_floor()
  {
@@ -333,8 +397,7 @@ fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesy
         return;
     };
     rt().block_on(async {
-        let margin = 512 * MIB;
-        let (floor, x) = floor_and_launcher(margin);
+        let (floor, x) = floor_and_launcher(START_ROOM);
         let v = x.f.load(&writes_no_host_folder());
         let r = x.launch(&v, "audit-fill").await.unwrap();
         tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -343,23 +406,16 @@ fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesy
             x.events.args("session.resource_limit").is_none(),
             "control: nothing crossed the floor yet"
         );
-        let fill = x.audit_dir.join("fill");
-        let _fill_guard = RemoveFile(fill.clone());
-        let file = std::fs::File::create(&fill).unwrap();
-        rustix::fs::fallocate(
-            &file,
-            rustix::fs::FallocateFlags::empty(),
-            0,
-            margin + 64 * MIB,
-        )
-        .unwrap();
+        let fill = Fill::at(x.audit_dir.join("fill"));
         assert_eq!(
-            std::fs::metadata(&fill).unwrap().dev(),
+            fill.dev(),
             std::fs::metadata(&x.audit_dir).unwrap().dev(),
             "fill: on the audit directory's filesystem"
         );
-        assert!(free_now() < floor, "fill: the floor is crossed");
-        assert!(gone_within(r.container(), Duration::from_secs(20)).await);
+        assert!(
+            gone_while_held_below(r.container(), &fill, floor).await,
+            "not killed in 20 s with the free space held below the floor"
+        );
         let a = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(a["reason"], "disk-floor", "{a}");
         assert_eq!(a["filesystem"], "audit", "{a}");
@@ -491,7 +547,7 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         return;
     };
     rt().block_on(async {
-        let x = floor_below_free(768 * MIB);
+        let (floor, x) = floor_and_launcher(START_ROOM);
         let tree = x.f.load(&format!(
             "{}runtime:\n  stage_size: 32MiB\n",
             mounts(&[mount("~/code/other", "/workspace/o", "staged")])
@@ -504,6 +560,8 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         let rw =
             x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
         let writer = x.launch(&rw, "writer").await.unwrap();
+        let hog = Fill::at(x.f.root.join("hog"));
+        hog.down_to(floor + 768 * MIB);
         let started = Instant::now();
         write_until_killed(&writer, "/workspace/p/fill", 768 * MIB).await;
         assert!(gone_within(writer.container(), Duration::from_secs(20)).await);
