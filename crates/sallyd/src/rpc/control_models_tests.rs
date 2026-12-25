@@ -206,11 +206,11 @@ async fn a_second_import_of_listed_bytes_answers_the_row_and_refuses_nothing() {
     );
 }
 
-/// A refused import is `model.refuse` with the library's reason and no row: a pickle by name,
-/// a wrong expected digest (naming the digest it has). The control, a valid file through the
-/// same call, imported first.
+/// RT-MDL-01, the control call: a refused import is `model.refuse` with the library's reason and no
+/// row: a pickle by name, a wrong expected digest (naming the digest it has). The control, a valid
+/// file through the same call, imported first.
 #[tokio::test]
-async fn a_refused_import_is_a_model_refuse_with_its_reason() {
+async fn rt_mdl_01_a_refused_import_is_a_model_refuse_with_its_reason() {
     let f = fx("models-import-refuse");
     let mut w = f.connect_storing();
     let good = gguf("refuse-control");
