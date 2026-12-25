@@ -709,9 +709,9 @@ fn rt_fs_12_writable_mounts_of_bare_or_separate_git_dirs_are_refused() {
     }
 }
 
-/// RT-FS-12. Git follows links for `objects` and `refs`, accepts a linked `HEAD`, and takes both from
-/// the folder a `commondir` file names (a linked worktree's git dir), so each of those layouts
-/// is a git dir too: a writable mount of it is refused. Control: the same folders with no
+/// RT-FS-12. Git follows links for `objects` and `refs`, accepts a linked `HEAD`, and takes both
+/// from the folder a `commondir` file names (a linked worktree's git dir), so each of those
+/// layouts is a git dir too: a writable mount of it is refused. Control: the same folders with no
 /// `HEAD` are ordinary directories.
 #[test]
 fn rt_fs_12_writable_mounts_of_git_dirs_with_linked_parts_are_refused() {

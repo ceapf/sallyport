@@ -254,15 +254,18 @@ fn the_read_and_list_checks_resolve_as_the_effects_do() {
 struct Opens(OwnedFd);
 
 impl Opens {
+    #[track_caller]
     fn of(p: &Path) -> Self {
         use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
         #[allow(clippy::disallowed_methods)] // CLOEXEC is passed: the lint's reason does not apply
         let watch = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
-        add_watch(&watch, p, WatchFlags::OPEN).unwrap();
+        add_watch(&watch, p, WatchFlags::OPEN)
+            .unwrap_or_else(|e| panic!("watch {}: {e}", p.display()));
         Self(watch)
     }
 
     /// Whether it was opened since the last look.
+    #[track_caller]
     fn seen(&self) -> bool {
         let mut buf = [0u8; 4096];
         match rustix::io::read(&self.0, &mut buf) {
@@ -543,12 +546,16 @@ fn rt_fs_21_a_write_creates_or_replaces_a_regular_file_only() {
     write(&root, "new", b"", true).unwrap();
     assert_eq!(std::fs::read(m.join("new")).unwrap(), b"");
     std::fs::create_dir(m.join("d")).unwrap();
+    let dir = Opens::of(&m.join("d"));
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+    drop(fd::open(m.join("d").as_path(), flags, Mode::empty()).unwrap());
+    assert!(dir.seen(), "control: the test's own open of d");
     assert_eq!(check_write(&root, "d", true), Err(FsError::NotAFile));
     assert_eq!(write(&root, "d", b"x", true), Err(FsError::NotAFile));
+    assert!(!dir.seen(), "a refused directory was opened");
     mkfifo(&m.join("fifo"));
     // With a reader there, an open for writing would succeed.
     let fifo = Opens::of(&m.join("fifo"));
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK;
     let reader = fd::open(m.join("fifo").as_path(), flags, Mode::empty()).unwrap();
     assert!(fifo.seen(), "control: the reader's own open");
     assert_eq!(check_write(&root, "fifo", true), Err(FsError::NotAFile));
@@ -586,9 +593,10 @@ fn a_write_never_follows_a_symlink_out() {
     assert!(!out.join("new").exists());
 }
 
-/// The two guards no resolution can reach today, tested where they decide: a symlink met as the
+/// Two guards that no resolution can reach today, tested where they decide: a symlink met as the
 /// target escapes, and a name created by someone else between the probe and the create is
-/// refused rather than judged as the wrong case.
+/// refused rather than judged as the wrong case. The create itself runs too, on names that are
+/// there already.
 #[test]
 fn rt_fs_22_a_symlink_target_escapes_and_a_lost_create_race_is_refused() {
     let (m, _) = mount("guards");
@@ -992,7 +1000,7 @@ fn rt_fs_23_a_leased_file_fails_at_once_instead_of_stalling_the_broker() {
         b"x",
         "truncated anyway"
     );
-    // The control: with no lease the same read runs.
+    // And again once the lease is gone.
     assert_eq!(read(&root, "f", 0, 1).unwrap().bytes, b"x");
 }
 
