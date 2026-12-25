@@ -608,12 +608,24 @@ fn head64(path: &str) -> String {
 /// (analogue, #122), asserted first: the same write form to `/tmp` and the same
 /// read of `/proc/self/status` succeed; the masks are read directly (`/proc/kcore` is the
 /// `/dev/null` node, `/sys` is mounted `ro`). Leaving them out would need `--privileged` or
-/// `--security-opt` (a hard rule forbids both).
+/// `--security-opt` (a hard rule forbids both). The way up from PID 1's root leads to the
+/// container's own root, or is refused, and never to the host's. Control, asserted first: the
+/// device and inode of the mount read as those of the host's folder.
 #[test]
 fn rt_fs_09_proc_and_sys_are_closed() {
     rt().block_on(async {
         let x = Lx::new();
         let r = fs09_checks(launch_with(&x, "rw", "fs09").await).await;
+        let (_, mount) = exec(&r, &stat_ids("/workspace/p")).await;
+        let folder = host_id(&home(&x).join("code/myproject"));
+        assert_eq!(mount.trim(), folder, "control: the mount's identity");
+        let (_, own) = exec(&r, &stat_ids("/")).await;
+        let (_, up) = exec(&r, &stat_ids("/proc/1/root/..")).await;
+        assert_ne!(up.trim(), host_id(Path::new("/")), "the host's root");
+        assert!(
+            up == own || up.contains("Permission denied"),
+            "/proc/1/root/..: {up}, the container's root: {own}"
+        );
         x.stop(r).await;
     });
 }
