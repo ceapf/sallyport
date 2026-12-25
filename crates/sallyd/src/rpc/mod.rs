@@ -3,7 +3,9 @@
 
 pub mod agent;
 pub mod attach;
+pub mod chat;
 pub mod control;
+pub(crate) mod control_chat;
 mod control_create;
 mod control_engine;
 pub mod control_line;

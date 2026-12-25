@@ -53,17 +53,18 @@ use crate::approvals::queue::{self, Approver, Desk, Limits};
 use crate::daemon::bundled::Bundled;
 use crate::daemon::crash::CrashReporter;
 use crate::egress::net::bind;
-use crate::llm::engine::Loss;
+use crate::llm::engine::{Engine, Loss};
 use crate::llm::scripted::Script;
 use crate::oplog::Oplog;
 use crate::rpc::agent::Agent;
+use crate::rpc::chat::HostChat;
 use crate::rpc::drive::{CallFn, Driver};
 use crate::rpc::line::{Line, LineParts};
 use crate::rpc::record::Recorder;
 use crate::sandbox::budget::{HostMemory, admit_memory};
 use crate::sandbox::{
-    ArgvError, AuditSink, LaunchError, Launcher, Podman, Running, SessionPaths, UserIds,
-    WorkspaceRequest,
+    ArgvError, AuditSink, InstanceSocket, LaunchError, Launcher, Podman, Running, SessionPaths,
+    UserIds, WorkspaceRequest,
 };
 use crate::tools::exec::PodmanExec;
 use crate::tools::ops::Ops;
@@ -271,6 +272,8 @@ pub(super) struct Live {
     driver: Option<Arc<Driver>>,
     /// Its line mode; `None` for a workspace whose session never started.
     line: Option<Arc<Line<PodmanExec>>>,
+    /// The host's door to its model, once its engine is served.
+    chat: Option<Arc<HostChat<Engine<InstanceSocket>>>>,
     requests: mpsc::Sender<Message>,
 }
 
@@ -331,6 +334,20 @@ impl Registry {
     #[must_use]
     pub fn driver(&self, id: &str) -> Option<Arc<Driver>> {
         self.live().get(id).and_then(|l| l.driver.clone())
+    }
+
+    /// The host's door to the model of session `id`: only a session with a model of the library
+    /// has one, from when its engine is served.
+    #[must_use]
+    pub fn chat(&self, id: &str) -> Option<Arc<HostChat<Engine<InstanceSocket>>>> {
+        self.live().get(id).and_then(|l| l.chat.clone())
+    }
+
+    /// Gives session `id`, if it is still listed, the host's door to its model.
+    pub(super) fn opens_chat(&self, id: &str, chat: Arc<HostChat<Engine<InstanceSocket>>>) {
+        if let Some(l) = self.live().get_mut(id) {
+            l.chat = Some(chat);
+        }
     }
 
     /// The crash reporter of session `id`, for a session task started after the session: a panic
@@ -600,6 +617,7 @@ impl Registry {
                 crash: Some(crash),
                 driver,
                 line: Some(line),
+                chat: None,
                 requests: tx.clone(),
             },
         );
@@ -738,6 +756,7 @@ impl Registry {
                 crash: None,
                 driver: None,
                 line: None,
+                chat: None,
                 requests: tx,
             },
         );
@@ -942,6 +961,7 @@ impl Registry {
 /// tests in `tests/control.rs`.
 impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
     type Exec = PodmanExec;
+    type Model = Engine<InstanceSocket>;
 
     fn list(&self) -> Vec<SessionInfo> {
         Registry::list(self)
@@ -964,6 +984,10 @@ impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
 
     fn driver(&self, id: &str) -> Option<Arc<Driver>> {
         Registry::driver(self, id)
+    }
+
+    fn chat(&self, id: &str) -> Option<Arc<HostChat<Engine<InstanceSocket>>>> {
+        Registry::chat(self, id)
     }
 
     fn start(
@@ -1118,6 +1142,7 @@ mod tests {
                 crash: None,
                 driver: None,
                 line: None,
+                chat: None,
                 requests,
             },
         )]);

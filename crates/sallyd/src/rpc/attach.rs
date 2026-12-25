@@ -4,11 +4,13 @@
 //! in `control.rs`; the runner is `tools/exec.rs`.
 //!
 //! A control connection is in one state at a time ([`ConnState`]): plain, watching (it called
-//! `approvals.watch`), driving (it holds a live drive seat) or attached. While attached it is
-//! served `sessions.input` only; any other admitted method is refused `attached` and the attach
-//! goes on. `sessions.attach` is refused on a watching connection (`attach-watching`) and on a
-//! driving one (`driver-seat`); `sessions.input` on a connection that is not attached, or for
-//! another session, is `not-attached`.
+//! `approvals.watch`), driving (it holds a live drive seat), attached or chatting. While attached
+//! it is served `sessions.input` only; any other admitted method is refused `attached` and the
+//! attach goes on. While a chat it asked for runs every method is refused `chatting`, and the
+//! chat goes on. `sessions.attach` is refused on a watching connection (`attach-watching`) and on
+//! a driving one (`driver-seat`), and `sessions.chat` likewise (`chat-watching`, `driver-seat`);
+//! `sessions.input` on a connection that is not attached, or for another session, is
+//! `not-attached`.
 
 use sally_proto::{AttachParams, Attached, InputParams, KillReason, MAX_INPUT_BYTES};
 use serde_json::{Value, json};
@@ -92,14 +94,38 @@ pub enum ConnState {
     Driving,
     /// A command it attached runs.
     Attached,
+    /// A chat it asked for runs.
+    Chatting,
+}
+
+/// What a control connection holds now, each on its own.
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)] // Four independent facts, named at every use.
+pub struct Marks {
+    /// It watches the approvals.
+    pub watching: bool,
+    /// It holds a live drive seat.
+    pub driving: bool,
+    /// Its attached command runs.
+    pub attached: bool,
+    /// Its chat runs.
+    pub chatting: bool,
 }
 
 impl ConnState {
     /// The state of a connection with these marks. The serve loop never lets two hold at once;
     /// if they did, the most restrictive is the one that counts.
     #[must_use]
-    pub fn of(watching: bool, driving: bool, attached: bool) -> Self {
-        if attached {
+    pub fn of(marks: Marks) -> Self {
+        let Marks {
+            watching,
+            driving,
+            attached,
+            chatting,
+        } = marks;
+        if chatting {
+            Self::Chatting
+        } else if attached {
             Self::Attached
         } else if driving {
             Self::Driving
@@ -118,6 +144,8 @@ pub enum Asked {
     Input,
     /// `sessions.attach`.
     Attach,
+    /// `sessions.chat`.
+    Chat,
     /// Any other method.
     Other,
 }
@@ -125,17 +153,19 @@ pub enum Asked {
 /// Whether a connection in `state` is served `asked`; the refusal reason if not.
 ///
 /// # Errors
-/// `attached`, `not-attached`, `attach-watching` or `driver-seat`.
+/// `chatting`, `attached`, `not-attached`, `attach-watching`, `chat-watching` or `driver-seat`.
 pub fn gate(state: ConnState, asked: Asked) -> Result<(), &'static str> {
     match (state, asked) {
+        (ConnState::Chatting, _) => Err("chatting"),
         (ConnState::Attached, Asked::Input) => Ok(()),
-        (ConnState::Attached, Asked::Attach | Asked::Other) => Err("attached"),
+        (ConnState::Attached, Asked::Attach | Asked::Chat | Asked::Other) => Err("attached"),
         (ConnState::Plain | ConnState::Watching | ConnState::Driving, Asked::Input) => {
             Err("not-attached")
         }
         (ConnState::Watching, Asked::Attach) => Err("attach-watching"),
-        (ConnState::Driving, Asked::Attach) => Err("driver-seat"),
-        (ConnState::Plain, Asked::Attach)
+        (ConnState::Watching, Asked::Chat) => Err("chat-watching"),
+        (ConnState::Driving, Asked::Attach | Asked::Chat) => Err("driver-seat"),
+        (ConnState::Plain, Asked::Attach | Asked::Chat)
         | (ConnState::Watching | ConnState::Driving | ConnState::Plain, Asked::Other) => Ok(()),
     }
 }
@@ -239,51 +269,58 @@ mod tests {
 
     use super::*;
 
-    const STATES: [ConnState; 4] = [
+    const STATES: [ConnState; 5] = [
         ConnState::Plain,
         ConnState::Watching,
         ConnState::Driving,
         ConnState::Attached,
+        ConnState::Chatting,
     ];
 
+    /// Every combination of the four marks.
     #[test]
     fn the_state_is_the_most_restrictive_mark() {
-        assert_eq!(ConnState::of(false, false, false), ConnState::Plain);
-        assert_eq!(ConnState::of(true, false, false), ConnState::Watching);
-        assert_eq!(ConnState::of(false, true, false), ConnState::Driving);
-        assert_eq!(ConnState::of(false, false, true), ConnState::Attached);
-        assert_eq!(ConnState::of(true, true, false), ConnState::Driving);
-        assert_eq!(ConnState::of(true, true, true), ConnState::Attached);
-        assert_eq!(ConnState::of(true, false, true), ConnState::Attached);
+        for bits in 0u8..16 {
+            let marks = Marks {
+                watching: bits & 1 != 0,
+                driving: bits & 2 != 0,
+                attached: bits & 4 != 0,
+                chatting: bits & 8 != 0,
+            };
+            let want = match bits {
+                0 => ConnState::Plain,
+                1 => ConnState::Watching,
+                2 | 3 => ConnState::Driving,
+                4..=7 => ConnState::Attached,
+                _ => ConnState::Chatting,
+            };
+            assert_eq!(ConnState::of(marks), want, "{marks:?}");
+        }
     }
 
     /// Each state against each kind of method, allow and deny.
     #[test]
     fn the_gate_for_every_state_and_method() {
+        let asked = [Asked::Input, Asked::Attach, Asked::Chat, Asked::Other];
         for s in STATES {
-            let input = gate(s, Asked::Input);
-            let attach = gate(s, Asked::Attach);
-            let other = gate(s, Asked::Other);
-            match s {
-                ConnState::Plain => {
-                    assert_eq!(
-                        (input, attach, other),
-                        (Err("not-attached"), Ok(()), Ok(()))
-                    );
-                }
-                ConnState::Watching => assert_eq!(
-                    (input, attach, other),
-                    (Err("not-attached"), Err("attach-watching"), Ok(()))
-                ),
-                ConnState::Driving => assert_eq!(
-                    (input, attach, other),
-                    (Err("not-attached"), Err("driver-seat"), Ok(()))
-                ),
-                ConnState::Attached => assert_eq!(
-                    (input, attach, other),
-                    (Ok(()), Err("attached"), Err("attached"))
-                ),
-            }
+            let want = match s {
+                ConnState::Plain => [Err("not-attached"), Ok(()), Ok(()), Ok(())],
+                ConnState::Watching => [
+                    Err("not-attached"),
+                    Err("attach-watching"),
+                    Err("chat-watching"),
+                    Ok(()),
+                ],
+                ConnState::Driving => [
+                    Err("not-attached"),
+                    Err("driver-seat"),
+                    Err("driver-seat"),
+                    Ok(()),
+                ],
+                ConnState::Attached => [Ok(()), Err("attached"), Err("attached"), Err("attached")],
+                ConnState::Chatting => [Err("chatting"); 4],
+            };
+            assert_eq!(asked.map(|a| gate(s, a)), want, "{s:?}");
         }
     }
 

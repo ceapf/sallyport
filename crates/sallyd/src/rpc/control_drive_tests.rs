@@ -429,6 +429,38 @@ async fn a_connection_in_the_driver_seat_cannot_attach() {
     );
 }
 
+/// Nor can it chat with a session's model (`driver-seat`): first, as the control, a plain
+/// connection's chat reaches the model; then the seat's is refused, logged, and the model is
+/// asked nothing more.
+#[tokio::test]
+async fn a_connection_in_the_driver_seat_cannot_chat() {
+    use super::chat::{chat, modelled};
+    let f = fx("drive-chat");
+    driven(&f, "s-1", TWO);
+    let s = modelled(&f, "s-2");
+    let mut plain = f.connect();
+    plain.send("sessions.chat", chat("s-2")).await;
+    s.model.asked(1).await;
+    // Its place is free again once it has left.
+    plain.w.shutdown().await.unwrap();
+    tokio::time::timeout(WAIT, plain.task)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut seat = f.connect();
+    let r = seat.call("sessions.drive", json!({"id": "s-1"})).await;
+    assert_eq!(r["result"]["turn"], json!(1), "{r}");
+    let r = seat.call("sessions.chat", chat("s-2")).await;
+    assert_eq!(r["error"]["code"], json!(REFUSED));
+    assert_eq!(reason(&r), "driver-seat");
+    assert_eq!(
+        refused(&f, "session.refuse"),
+        json!({"method": "sessions.chat", "id": "s-2", "reason": "driver-seat",
+               "client": client()})
+    );
+    assert_eq!(s.model.seen.lock().unwrap().len(), 1);
+}
+
 /// Control, in-test (first): a connection that has not watched takes another driven session's
 /// seat through the same request (turn 1).
 #[tokio::test]

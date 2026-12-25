@@ -7,6 +7,7 @@ pub mod engine_events;
 pub mod engine_reply;
 pub(crate) mod engine_wire;
 pub mod head;
+pub(crate) mod host;
 pub(crate) mod io;
 pub(crate) mod reply;
 pub mod request;

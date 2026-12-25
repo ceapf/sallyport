@@ -21,8 +21,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncBufRead;
 
-use super::attach::{self, Asked, ConnState};
+use super::attach::{self, Asked, ConnState, Marks};
 pub use super::attach::{AttachCall, InputCall};
+pub use super::chat::ChatCall;
+use super::chat::HostChat;
 use super::control::{Conn, Control, closed};
 pub use super::control_create::{CreateCall, ModelCall};
 pub use super::control_models::ImportCall;
@@ -38,6 +40,7 @@ use super::line::Line;
 use super::message::Id;
 use crate::approvals::queue::who;
 use crate::approvals::{Client, Desk, Seen};
+use crate::llm::server::Backend;
 use crate::sandbox::{ChangesError, SessionId, session_changes};
 use crate::session::{ChatSource, ClientLeft, SessionInfo, StartError, StopOutcome};
 use crate::tools::shell::Streamer;
@@ -67,6 +70,8 @@ pub const REFUSED: i64 = -32000;
 pub trait SessionSet: Clone + Send + Sync + 'static {
     /// The runner of an attached command.
     type Exec: Streamer;
+    /// What answers the chats of a session with a model.
+    type Model: Backend;
     /// The live sessions, by id.
     fn list(&self) -> Vec<SessionInfo>;
     /// Session `id`'s line mode.
@@ -78,6 +83,9 @@ pub trait SessionSet: Clone + Send + Sync + 'static {
     fn desk(&self, id: &str) -> Option<Desk>;
     /// Session `id`'s drive handle: only a session declared driven at start has one.
     fn driver(&self, id: &str) -> Option<Arc<Driver>>;
+    /// The host's door to the model of session `id`: only a session with a model of the library
+    /// has one, from when its engine is served.
+    fn chat(&self, id: &str) -> Option<Arc<HostChat<Self::Model>>>;
     /// Starts a session from the validator's whole verdict `validated` (the manifest with its
     /// warnings, so none can be dropped by omission), its chats answered by `source`. Told
     /// through `left` that its client left, the start ends its session.
@@ -110,6 +118,8 @@ pub enum Call {
     Attach(AttachCall),
     /// `sessions.input` ([`InputCall::admit`]).
     Input(InputCall),
+    /// `sessions.chat` ([`ChatCall::admit`]).
+    Chat(ChatCall),
     /// `approvals.list`.
     Approvals,
     /// `approvals.decide`.
@@ -152,6 +162,7 @@ impl Call {
             method::SESSIONS_DRIVE => Ok(Self::Drive(session_id(params)?)),
             method::SESSIONS_ATTACH => AttachCall::admit(params_of(params)?).map(Self::Attach),
             method::SESSIONS_INPUT => InputCall::admit(params_of(params)?).map(Self::Input),
+            method::SESSIONS_CHAT => ChatCall::admit(params_of(params)?).map(Self::Chat),
             method::APPROVALS_LIST => params_of::<NoParams>(params).map(|_| Self::Approvals),
             method::APPROVALS_DECIDE => Ok(Self::Decide(params_of(params)?)),
             method::APPROVALS_WATCH => params_of::<NoParams>(params).map(|_| Self::Watch),
@@ -175,6 +186,7 @@ impl Call {
             Self::Drive(_) => method::SESSIONS_DRIVE,
             Self::Attach(_) => method::SESSIONS_ATTACH,
             Self::Input(_) => method::SESSIONS_INPUT,
+            Self::Chat(_) => method::SESSIONS_CHAT,
             Self::Approvals => method::APPROVALS_LIST,
             Self::Decide(_) => method::APPROVALS_DECIDE,
             Self::Watch => method::APPROVALS_WATCH,
@@ -204,6 +216,7 @@ impl Call {
             | Self::Drive(_)
             | Self::Attach(_)
             | Self::Input(_)
+            | Self::Chat(_)
             | Self::ModelsImport(_)
             | Self::ModelsRemove(_)
             | Self::ModelsPull(_) => false,
@@ -215,6 +228,7 @@ impl Call {
         match self {
             Self::Attach(_) => Asked::Attach,
             Self::Input(_) => Asked::Input,
+            Self::Chat(_) => Asked::Chat,
             Self::Create(_)
             | Self::List
             | Self::Stop(_)
@@ -237,6 +251,7 @@ impl Call {
             Self::Stop(id) | Self::Changes(id) | Self::Drive(id) => Some(id),
             Self::Attach(a) => Some(&a.id),
             Self::Input(i) => Some(&i.id),
+            Self::Chat(c) => Some(&c.id),
             Self::Create(_)
             | Self::List
             | Self::Approvals
@@ -270,6 +285,12 @@ impl Call {
                 m.insert("bytes".into(), Value::from(i.data.len()));
                 m.insert("eof".into(), Value::from(i.eof));
             }
+            // The prompt's size, never its text: `llm.request`, in the session's log, has the
+            // hash of the whole body.
+            Self::Chat(c) => {
+                m.insert("id".into(), Value::from(c.id.as_str()));
+                m.insert("bytes".into(), Value::from(c.prompt.len()));
+            }
             // The path, escaped and capped, and the digest asked for.
             Self::ModelsImport(c) => c.request_args(&mut m),
             // The repository and the file, escaped and capped.
@@ -302,7 +323,7 @@ pub(crate) enum Done {
     /// An entry could not be written: no effect, no reply, the connection closes.
     Close,
     /// Answered later by the serve loop: an attach when its command ended, an input once it was
-    /// written.
+    /// written, a chat after its reply's text.
     Deferred,
 }
 
@@ -319,7 +340,12 @@ impl<S: SessionSet> Control<S> {
         // Seats of sessions that stopped are let go: they drive nothing, and a connection that
         // only holds those is no driver (the driver's refusals are for a live seat).
         conn.seats.retain(|s| !s.ended());
-        let state = ConnState::of(conn.watch.is_some(), conn.drives(), conn.attach.is_some());
+        let state = ConnState::of(Marks {
+            watching: conn.watch.is_some(),
+            driving: conn.drives(),
+            attached: conn.attach.is_some(),
+            chatting: conn.chat.is_some(),
+        });
         if let Err(why) = attach::gate(state, call.asked()) {
             return self
                 .driver_refused(call.method(), call.id(), why, conn.client)
@@ -329,6 +355,7 @@ impl<S: SessionSet> Control<S> {
             Call::Create(p) => self.create_watched(p, conn, reader).await,
             Call::Attach(a) => self.attach(a, conn, id).await,
             Call::Input(i) => self.input(i, conn, id).await,
+            Call::Chat(c) => self.chat(c, conn, id).await,
             Call::List => {
                 let sessions = self.p.sessions.list().iter().map(session).collect();
                 Done::Ok(value(&Sessions { sessions }))

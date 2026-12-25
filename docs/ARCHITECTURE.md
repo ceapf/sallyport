@@ -850,7 +850,7 @@ peer to be its own uid, and it reads replies under the same 1 MiB cap
 | `hf.search` (query, filters) / `hf.files` (repo, revision) | Hugging Face; not built |
 | `jobs.list` / `jobs.cancel`; notification `job.progress` | long-running work; not built (#467) |
 | `infer.load` (model) / `infer.unload` / `infer.status` | inference lifecycle; not built |
-| `chat.complete` (session-less chat using the loaded model; same body as `infer.complete`) | Chat screen; not built |
+| `sessions.chat` (id, prompt); notification `session.reply` | one chat with a session's model |
 | `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `lifetime?: "connection"`; task: PR C) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
 | `ui.send` (session, text) — user → harness; notification `ui.message` — harness → user | chat with an agent; not built |
 | `approvals.list` / `approvals.watch` / `approvals.decide` (id, approve\|deny\|deny_all_session, digest, full_shown?); notification `approval.requested` / `approval.flood` / `approval.closed` | gate |
@@ -880,9 +880,9 @@ line adds the shell-history warning. `audit verify` exits 0 verified, 1 failed v
 log with no entries, or one entry and no head, too, unless `--allow-empty`), 2 unreadable. The
 `doctor.*`, `manifests.*`, `secrets.*` and `audit.*` methods above stay for the UI.
 
-`sallyd` serves fifteen of them (`sally_proto::method::ALL`: `sessions.create`, `.list`, `.stop`,
-`.changes`, `.drive`, `.attach`, `.input`, `approvals.list`, `.decide`, `.watch`, `models.import`,
-`.list`, `.inspect`, `.remove`, `.pull`); every other method is `-32601` and
+`sallyd` serves sixteen of them (`sally_proto::method::ALL`: `sessions.create`, `.list`, `.stop`,
+`.changes`, `.drive`, `.attach`, `.input`, `.chat`, `approvals.list`, `.decide`, `.watch`,
+`models.import`, `.list`, `.inspect`, `.remove`, `.pull`); every other method is `-32601` and
 recorded `rpc.deny {socket: control}`, and no control method resolves on the session socket's
 table (a unit test holds that). Params are strict (unknown fields, a `model` other than the
 two below, `task` before PR C, a `client` in decide, a malformed session id: `-32602`).
@@ -892,7 +892,7 @@ A request that is never admitted is recorded `rpc.deny`; an admitted one
 a script `script_bytes` and `script_sha256`, never the text, with a model of the library its
 `digest` and `templates`, and `lifetime` when one is given; a
 stop, a listing, a drive and an attach add the parsed `id`; an input adds `{id, bytes, eof}`,
-never the data). A refused admitted
+never the data; a chat adds `{id, bytes}`, never the prompt). A refused admitted
 request is `-32000` with `data`
 `{reason, detail?, errors?}` (`sally_proto::ErrorData`):
 
@@ -962,7 +962,9 @@ request is `-32000` with `data`
   entry that would be the harness's is written as actor `driver` (the recorder's origin is
   fixed where the registry picks the transport; nothing in a request, a script or a flag can
   choose it), so a driven session's log holds no `harness` entry; entries whose actor is
-  `sallyd` or `user` keep it, and `session.start`'s model object marks the session.
+  `sallyd` or `user` keep it, and `session.start`'s model object marks the session. The other
+  `driver` is the host that chats with a session's model (`sessions.chat`, below): its session is
+  not driven, and its harness's own entries keep actor `harness`.
   The first `sessions.drive` of a session takes its **seat** for that connection, for the
   session's life: another connection is `driver-busy`, and once the driver's connection has
   closed the seat is `driver-gone` (the session is not stopped). A session that was not
@@ -994,7 +996,7 @@ request is `-32000` with `data`
   (`MAX_INPUT_BYTES`), both `-32602` at parse; an absent `cwd` is the shell tool's default (the
   first mount's guest path, else `/`), a bad one the shell tool's `bad-arguments`. Input is
   UTF-8 text (TODO(#139): binary stdin); there is no terminal mode (TODO(#138): `--tty`).
-  - A connection is **plain, watching, driving or attached**, never two. Attach is refused
+  - A connection is **plain, watching, driving, attached or chatting**, never two. Attach is refused
     `attach-watching` on a watching connection and `driver-seat` on one holding a drive seat;
     `unknown-session`, `session-stopping`, and `attach-busy` (the session already has an attach,
     on any connection). While attached a connection is served only `sessions.input`: any other
@@ -1057,6 +1059,62 @@ request is `-32000` with `data`
     tells them apart.
     Anything prompt-like in that terminal is sandbox output: the exit status and `sally audit
     tail` are authoritative.
+- **A chat from the host** (`sessions.chat {id, prompt}`): one prompt to the model of a session
+  that was created with one of the library. `prompt` is 1 byte to 64 KiB with no NUL
+  (`MAX_PROMPT_BYTES`), else `-32602`.
+  - `sallyd` writes the body: one user message, streamed, its token counts asked for, no tools
+    and no schema. It then goes the way a harness's body on `llm.sock` goes (§4.4): the session's
+    one rate, the same check, `llm.request`, the one place at the engine. It takes none of that
+    socket's connections.
+  - One chat of the host's runs in a session at a time; another is `chat-running`, on any
+    connection. A session without a model of the library, or whose engine is not served yet, is
+    `no-model`; an unknown one is `unknown-session`, a stopping one `session-stopping`. A watching
+    connection is refused `chat-watching`, one in a drive seat `driver-seat`, an attached one
+    `attached`. While its chat runs a connection is served nothing: every admitted method is
+    refused `chatting`, and the chat goes on. Each refusal is a `session.refuse` in the control
+    log.
+  - The reply comes as `session.reply {id, text}`, the text alone: what a model thinks aside from
+    it is left out, and a call it asks for is neither shown nor run. One `StreamEscaper` serves the
+    whole reply, so a sequence split over two pieces is caught (the alphabet of line mode); a piece
+    is at most 16 KiB of source (`MAX_REPLY_CHUNK`), through a queue of 8. A client that takes
+    nothing for 10 s is a disconnect.
+  - The call's reply comes last, and only for a whole reply is it a result: `{finish: stop |
+    length | tool_calls, prompt_tokens?, completion_tokens?}`, the counts as the engine claims
+    them. A reply that was cut, or never came, is an error with its reason (`model-lost`,
+    `session-stop`, `over-cap`, `engine-error` and the others of `llm.response`), after whatever
+    text came. It has no entry of its own in the control log: the session's `llm.response` says
+    why, except where the engine's stream was whole and the session's stop came before the client
+    had taken the last of the text: then `llm.response` says that the reply is whole, and the
+    client is told `session-stop`, since it has not all of it. That entry is detail: with
+    `audit.level: actions` it is not written, for this chat as for any other. A chat refused before
+    its `llm.request` is a `session.refuse` in the control log.
+  - Its entries in the session's log are those of a chat, marked: `driven: true` and `client:
+    {uid, pid}` on each, actor `driver` on `llm.request`, which has `method: sessions.chat` in
+    place of the path. None has a status. The marks are fixed by the door the chat came by, never
+    by a request. An `llm.request` that cannot be written asks nothing and closes the connection,
+    and so does an `llm.response`, or a refusal's `llm.deny`, that cannot: the client is not told
+    how the chat ended.
+  - The chat is an operation of its session, so a stop waits for its `llm.response` before
+    `session.stop`; the stop of the model's server is what cuts it. The end of its connection, a
+    half-close included, cancels it at once, or, while a write to that client is blocked, within
+    the 10 s such a write may take; `llm.response` says `peer_gone`.
+  - It waits for the session's rate as a harness's chat does, with no bound of its own and in no
+    order: a harness that spends every token can hold the host's chat back, and the other way
+    round. Only availability is at stake, within the one session, and the wait ends with the
+    client or the session.
+  - `sally chat --model <name|sha256> "<prompt>"` is the CLI's use of it: the model looked up, the
+    consent of a launch (MANIFEST_SPEC §1.2), a bound create, one chat, then `sessions.stop`. A
+    name counts only when it is exactly one model's in a whole `models.list`; with two of that
+    name, or a cut list, `sally` asks for the SHA-256. The digest and the template hash it sends
+    are the ones it showed. Its manifest is built in: 1 CPU, 512 MiB, 64 pids, 1 h, a context of
+    8192 (it says so when the model's is lower), and no mount, network, secret or tool.
+    Every row of the reply on its standard output starts with `  | `, which starts none of
+    `sally`'s own lines, and on a terminal long lines are broken so that each row has it (a
+    terminal narrower than 40 columns is refused; what is left is in THREAT_MODEL §6). It exits
+    0 only for a clean reply that `sallyd` gave as a result and whose session stopped. A reply that
+    ended at the token limit, or in a call of a tool, is such a result: it exits 0, and stderr says
+    how it ended, as it does for a reply with no text. One that is not whole is said and never
+    exits 0.
 - `sessions.stop`: an unknown id is `unknown-session` (`session.refuse`); a container not
   confirmed gone is `stop-failed`, its text naming the containers waited for (`session.refuse`
   in the control log: the session's own log is sealed by then).
@@ -2215,7 +2273,9 @@ sallyport/
   - `rpc.cancel` (actor `harness`): `{id}`, only for a cancel that matches an in-flight call,
     before its reply is suppressed.
   - `llm.request` (actor `harness`, decision `allow`): `{path}` for `/v1/models`; for a chat
-    `{path, stream, messages, bytes, sha256, max_tokens}` (the bound the backend was given).
+    `{path, stream, messages, bytes, sha256, max_tokens}` (the bound the backend was given). A
+    chat of `sessions.chat` has actor `driver`, `method` in place of `path`, and, as its
+    `llm.deny` and `llm.response` too, `driven: true` and `client`, with no `status` (§4.1).
   - `llm.deny` (decision `deny`): `{reason, status, method?, path?, field?}` (`status` null when
     the connection closes unanswered). Reasons: 400 `malformed`, `http-version`,
     `transfer-encoding`, `content-length`, `unexpected-body`, `unknown-field`, `bad-value`,
