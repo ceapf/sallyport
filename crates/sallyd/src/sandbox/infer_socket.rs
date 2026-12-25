@@ -54,7 +54,7 @@ pub(super) async fn reach(
 /// for as long as the instance runs. It holds nothing of the container: once the init has ended,
 /// every connect says so.
 #[derive(Debug)]
-pub(crate) struct InstanceSocket {
+pub struct InstanceSocket {
     /// The init's `/proc/<pid>`; none for a handle of no instance.
     pub(super) proc_dir: Option<Arc<OwnedFd>>,
     /// The engine's uid and gid.

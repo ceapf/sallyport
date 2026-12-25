@@ -6,7 +6,8 @@
 //! its engine is waited for until it is ready; `llm.sock` is bound (0600) beside `agent.sock`;
 //! and the supervisor is handed its server, which accepts from then on. A supervisor that is
 //! ending its session takes none, so a start that lost against a stop never serves a chat; a
-//! server it already has accepts until the stop shuts it down (`supervise.rs`, step 4).
+//! server it already has accepts until the stop shuts it down (`supervise.rs`, step 4). Once it
+//! is taken, the host may chat with the same server, past its socket (`rpc/chat.rs`).
 //!
 //! A step that fails ends the session `start-failed`. For an engine that never got ready,
 //! `infer.unload` says why; a session stopped meanwhile keeps the reason of that stop. The start
@@ -32,6 +33,7 @@ use crate::egress::net::bind;
 use crate::llm::engine::{Engine, Limits, Loss};
 use crate::llm::schema::SchemaLimits;
 use crate::llm::server::{Llm, Settings};
+use crate::rpc::chat::HostChat;
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
 use crate::sandbox::{InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, VerifiedModel};
@@ -259,9 +261,11 @@ impl Registry {
             context: m.size.context.into(),
             schemas: SchemaLimits::default(),
         };
+        let server = Arc::new(Llm::new(engine, s.record.clone(), settings));
+        let chat = HostChat::build(Arc::clone(&server), s.record, s.ops, s.crash.clone());
         let (taken, served) = oneshot::channel();
         let serve = Message::Serve(Box::new(Serve {
-            server: Arc::new(Llm::new(engine, s.record, settings)),
+            server,
             listener,
             uid: ids.uid,
             crash: s.crash,
@@ -272,7 +276,11 @@ impl Registry {
         let sent = requests.send(serve).await;
         drop(requests);
         sent.map_err(|_| stopped())?;
-        Ok(served.await.map_err(|_| stopped())?)
+        served.await.map_err(|_| stopped())?;
+        // Before the start is answered: whoever is told the session's id can chat with it. Had its
+        // stop begun meanwhile, its operations are closed, and a chat is refused by that.
+        self.opens_chat(&sid, chat);
+        Ok(())
     }
 }
 

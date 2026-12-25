@@ -64,7 +64,7 @@ pub const BURST: u32 = 10;
 /// stream, 14 bytes, comes on top.
 pub const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 /// Events buffered between the backend and the peer.
-const STREAM_BUFFER: usize = 16;
+pub(super) const STREAM_BUFFER: usize = 16;
 /// Bytes read at a time while the head is incomplete.
 const READ_CHUNK: usize = 4096;
 
@@ -136,7 +136,7 @@ impl BackendError {
     }
 
     /// The status and the code the harness is sent, and what `llm.response` says beside them.
-    fn answer(self) -> (u16, &'static str, Value) {
+    pub(super) fn answer(self) -> (u16, &'static str, Value) {
         let reason = self.reason();
         match self {
             Self::Busy => (503, "busy", json!({"reason": reason})),
@@ -193,7 +193,7 @@ impl std::error::Error for Closed {}
 pub struct Llm<B> {
     pub(super) backend: Arc<B>,
     door: Door,
-    settings: Settings,
+    pub(super) settings: Settings,
     rate: Mutex<Rate>,
     pub(super) stop: watch::Sender<bool>,
     /// Whether the stop comes since the engine was lost.
@@ -531,13 +531,12 @@ impl<B: Backend> Llm<B> {
         let record = self.door.record();
         let e = record.entry(Actor::Sallyd, "llm.deny", Some("deny"));
         let request = h.map(|h| (h.method.as_str(), h.path.as_str()));
-        record
-            .append(deny_entry(e, reason, status, request, field))
-            .await
+        let entry = deny_entry(e, reason, status, request, field);
+        self.door.append(entry).await
     }
 
     async fn append(&self, entry: NewEntry) -> Result<(), Closed> {
-        if self.door.record().append(entry).await {
+        if self.door.append(entry).await {
             Ok(())
         } else {
             Err(AUDIT_FAILED)
@@ -545,7 +544,7 @@ impl<B: Backend> Llm<B> {
     }
 
     /// Waits until the session's rate allows another request.
-    async fn throttle(&self) {
+    pub(super) async fn throttle(&self) {
         loop {
             let wait = self
                 .rate
@@ -571,7 +570,7 @@ impl<B: Backend> Server for Llm<B> {
         let entry = record
             .entry(Actor::Sallyd, "llm.deny", Some("deny"))
             .args(json!({"reason": "peer-uid", "uid": uid}));
-        let _ = record.append(entry).await;
+        let _ = self.door.append(entry).await;
     }
 
     fn stop(&self) {

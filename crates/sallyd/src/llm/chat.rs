@@ -2,7 +2,8 @@
 //! question put to the backend, and the reply passed on as it streams.
 //!
 //! A [`Door`] fixes what the entries of its chats say of where they came from. `llm.sock` is one
-//! (`server.rs`); its chats are the harness's.
+//! (`server.rs`): its chats are the harness's. `sessions.chat` is the other (`host.rs`): they are
+//! what a harness's would be, made from the host, and each entry names the client that asked.
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -11,6 +12,7 @@ use std::sync::atomic::Ordering;
 
 use hyper::body::Bytes;
 use sally_core::audit::{Actor, Detail, NewEntry};
+use sally_proto::method;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -18,6 +20,8 @@ use tokio::sync::mpsc;
 use super::body::Chat;
 use super::reply;
 use super::server::{BACKEND_ERROR, Backend, BackendError, Llm, MAX_RESPONSE, Reply, StreamItem};
+use crate::approvals::Client;
+use crate::approvals::queue::who;
 use crate::rpc::listen::until_true;
 use crate::rpc::record::Recorder;
 
@@ -26,18 +30,46 @@ pub(super) const SESSION_STOP: &str = "session-stop";
 
 /// Where chats come from, as their entries say it.
 #[derive(Debug, Clone)]
-pub(super) struct Door {
+pub(crate) struct Door {
     record: Recorder,
-    /// What `llm.request` says of it.
-    asked: Map<String, Value>,
+    /// What `llm.request` says of it: the path, or the control method.
+    asked: (&'static str, &'static str),
+    /// Who asked, for a chat from the host: every entry of its chats says so.
+    host: Option<Client>,
 }
 
 impl Door {
     /// `llm.sock`, whose entries go to `record`.
-    pub(super) fn socket(record: Recorder) -> Self {
-        let mut asked = Map::new();
-        asked.insert("path".into(), Value::from("/v1/chat/completions"));
-        Self { record, asked }
+    pub(super) const fn socket(record: Recorder) -> Self {
+        Self {
+            record,
+            asked: ("path", "/v1/chat/completions"),
+            host: None,
+        }
+    }
+
+    /// `sessions.chat`, asked by `client`. `record` is the session's as its registry made it for
+    /// the host ([`Recorder::driven`]): no request chooses who its entries are written as.
+    pub(crate) const fn host(record: Recorder, client: Client) -> Self {
+        Self {
+            record,
+            asked: ("method", method::SESSIONS_CHAT),
+            host: Some(client),
+        }
+    }
+
+    /// `args` with what every entry of this door says.
+    fn marked(&self, mut args: Value) -> Value {
+        if let (Some(client), Some(o)) = (self.host, args.as_object_mut()) {
+            o.insert("driven".into(), Value::from(true));
+            o.insert("client".into(), who(client));
+        }
+        args
+    }
+
+    /// Writes `entry`; whether it was written.
+    pub(super) async fn append(&self, entry: NewEntry) -> bool {
+        self.record.append(entry).await
     }
 
     /// Where its entries go.
@@ -47,7 +79,8 @@ impl Door {
 
     /// `llm.request` for `chat`, which was read from `bytes`.
     pub(super) fn request(&self, chat: &Chat, bytes: &[u8]) -> NewEntry {
-        let mut args = self.asked.clone();
+        let mut args = Map::new();
+        args.insert(self.asked.0.into(), Value::from(self.asked.1));
         args.insert("stream".into(), Value::from(chat.stream));
         args.insert("messages".into(), Value::from(chat.messages));
         args.insert("bytes".into(), Value::from(bytes.len()));
@@ -55,18 +88,27 @@ impl Door {
         args.insert("max_tokens".into(), Value::from(chat.max_tokens));
         self.record
             .entry(Actor::Harness, "llm.request", Some("allow"))
-            .args(Value::Object(args))
+            .args(self.marked(Value::Object(args)))
     }
 
-    /// `llm.response` (detail: dropped at `audit.level: actions`). No status: nothing was sent.
+    /// `llm.response` with `summary` (detail: dropped at `audit.level: actions`). No status:
+    /// nothing was sent. The host is sent none at all, so its entry has no such member.
     pub(super) fn response(&self, status: Option<u16>, mut summary: Value) -> NewEntry {
-        if let Some(o) = summary.as_object_mut() {
+        if let (None, Some(o)) = (self.host, summary.as_object_mut()) {
             o.insert("status".into(), Value::from(status));
         }
         self.record
             .entry(Actor::Sallyd, "llm.response", None)
-            .args(summary)
+            .args(self.marked(summary))
             .detail(Detail::Full)
+    }
+
+    /// `llm.deny` of a body that `sallyd` wrote and its own check refused, at `field`: a name of
+    /// this program's choosing.
+    pub(super) fn deny(&self, reason: &str, field: &str) -> NewEntry {
+        self.record
+            .entry(Actor::Sallyd, "llm.deny", Some("deny"))
+            .args(self.marked(json!({"reason": reason, "field": field})))
     }
 }
 
@@ -117,7 +159,7 @@ pub(super) enum Ended {
 /// Passes a backend's stream on to `tx`, each event as `passed` makes it of the event and of its
 /// server-sent form (cut at [`MAX_RESPONSE`] of that form), then records `llm.response`. `done`
 /// follows [`StreamItem::End`] alone. `stopped` resolves once the server is stopped, with the
-/// reason its stream is then cut for.
+/// reason its stream is then cut for. Answers how it ended, and whether that was recorded.
 pub(super) async fn pump<T>(
     mut rx: mpsc::Receiver<StreamItem>,
     tx: mpsc::Sender<T>,
@@ -125,7 +167,7 @@ pub(super) async fn pump<T>(
     done: Option<T>,
     door: &Door,
     stopped: impl Future<Output = &'static str>,
-) -> Ended {
+) -> (Ended, bool) {
     let (mut hash, mut sent, mut events) = (Sha256::new(), 0usize, 0usize);
     let mut stopped = pin!(stopped);
     let ended = loop {
@@ -178,8 +220,8 @@ pub(super) async fn pump<T>(
     if let (Ended::Cut(reason), Some(o)) = (ended, summary.as_object_mut()) {
         o.insert("reason".into(), reason.into());
     }
-    let _ = door.record.append(door.response(Some(200), summary)).await;
-    ended
+    let recorded = door.append(door.response(Some(200), summary)).await;
+    (ended, recorded)
 }
 
 /// The SHA-256 of `data`, in lowercase hex.

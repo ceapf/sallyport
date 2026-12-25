@@ -1,0 +1,178 @@
+//! `sessions.chat` in a session with a model of the library, over the real registry, the engine the
+//! stand-in: the same request as a harness's reaches the engine, its entries say who asked, and a
+//! stop or a lost engine ends it with one `llm.response` before `session.stop`.
+
+use sallyd::sandbox::UNLOAD_EVENT;
+
+use super::library_model::{engines, params, stored};
+use super::*;
+use common::model::{TRAINED, gguf};
+use common::served::{ask, assert_status, assert_story, until as until_done, until_ended};
+
+const PROMPT: &str = "Say hello.";
+
+/// How long a chat's last entry is held back: long enough for a stop that did not wait for it to
+/// end the engine, and well within the stop's own bound on that wait (`STOP_DRAIN`).
+const HELD: Duration = Duration::from_secs(2);
+
+/// A session on the stand-in engine in `mode`, created over `w`, whose create did not bind it: its
+/// id.
+async fn served(c: &Cx, w: &mut Wire, name: &str) -> String {
+    let model = stored(c, w, &gguf(name)).await;
+    let r = w.call("sessions.create", params(&model, false, "1h")).await;
+    r["result"]["id"].as_str().expect("created").to_owned()
+}
+
+/// Sends the chat, and answers its first piece of text.
+async fn chat(w: &mut Wire, id: &str) -> Value {
+    w.call("sessions.chat", json!({"id": id, "prompt": PROMPT}))
+        .await
+}
+
+/// The rest of the chat that began with the frame `first`: its text, and the call's reply.
+async fn rest(w: &mut Wire, first: Value) -> (String, Value) {
+    let mut text = String::new();
+    let mut frame = first;
+    while frame.get("id").is_none() {
+        assert_eq!(frame["method"], "session.reply");
+        text.push_str(frame["params"]["text"].as_str().unwrap());
+        frame = w.frame().await;
+    }
+    (text, frame)
+}
+
+/// The arguments of the entries `event`, oldest first.
+fn all(c: &Cx, event: &str) -> Vec<Value> {
+    let all = c.x.events.all().into_iter();
+    all.filter(|(e, _)| e == event).map(|(_, a)| a).collect()
+}
+
+/// The host's chat and the same body on `llm.sock` reach the engine as the same request: one hash
+/// and one token limit in `llm.request`. The host's three marks are on its entries alone.
+#[test]
+fn a_host_chats_with_the_sessions_model() {
+    rt().block_on(async {
+        let c = engines("valid");
+        let mut w = c.connect();
+        let id = served(&c, &mut w, "host-chat").await;
+        let s = c.reg.list()[0].clone();
+
+        let first = chat(&mut w, &id).await;
+        let (text, reply) = rest(&mut w, first).await;
+        assert_eq!(text, "hellohellohello");
+        assert_eq!(reply["result"], json!({"finish": "stop"}), "{reply}");
+
+        let same = json!({
+            "messages": [{"role": "user", "content": PROMPT}],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let got = ask(&c.x, &s, &same).await;
+        assert_status(&got, "200");
+        assert!(got.contains("[DONE]"), "{got}");
+
+        // A stream's entry follows its last bytes.
+        let both = || all(&c, "llm.response").len() == 2;
+        until_done(&c.x, "the harness's llm.response", both).await;
+        let asked = all(&c, "llm.request");
+        let [host, harness] = &asked[..] else {
+            panic!("{asked:?}")
+        };
+        for member in ["sha256", "bytes", "messages", "stream", "max_tokens"] {
+            assert_eq!(host[member], harness[member], "{member}");
+        }
+        assert_eq!(host["max_tokens"], json!(TRAINED));
+        assert_eq!(host["method"], "sessions.chat");
+        assert_eq!(harness["path"], "/v1/chat/completions");
+        let ended = all(&c, "llm.response");
+        for (entries, driven) in [([host, &ended[0]], true), ([harness, &ended[1]], false)] {
+            for e in entries {
+                let client = json!({"uid": PEER.uid, "pid": PEER.pid});
+                assert_eq!(e.get("driven").is_some(), driven, "{e}");
+                assert_eq!(e.get("client"), driven.then_some(&client), "{e}");
+            }
+        }
+        let listed = w.call("sessions.list", json!({})).await;
+        assert_eq!(listed["result"]["sessions"][0]["model"]["driven"], false);
+
+        let r = w.call("sessions.stop", json!({"id": id})).await;
+        assert!(r.get("error").is_none(), "{r}");
+        let chats = ["llm.response", "llm.response"];
+        assert_story(&c.x, &chats, &["stopped"], "request");
+        c.x.assert_no_crash();
+    });
+}
+
+/// A stop from another connection cuts a chat whose engine is silent, whose client is told so, and
+/// the chat's one `llm.response` stands before `session.stop`. Meanwhile a second chat of the
+/// session is refused.
+#[test]
+fn a_stop_ends_a_hosts_chat() {
+    rt().block_on(async {
+        let c = engines("silent");
+        let mut w = c.connect();
+        let id = served(&c, &mut w, "host-stop").await;
+        let first = chat(&mut w, &id).await;
+        assert_eq!(first["params"]["text"], "hello", "{first}");
+        let mut other = c.connect();
+        let r = chat(&mut other, &id).await;
+        assert_eq!(r["error"]["data"]["reason"], "chat-running", "{r}");
+        // With the chat's last entry held back, the stop waits for it: the engine still runs.
+        let held = c.x.events.held(&["llm.response"]);
+        let mut stop = Box::pin(other.call("sessions.stop", json!({"id": id})));
+        let early = tokio::time::timeout(HELD, &mut stop).await;
+        assert!(early.is_err(), "the stop did not wait: {early:?}");
+        c.x.events.until_parked("llm.response", 1).await;
+        let ends = [all(&c, UNLOAD_EVENT), all(&c, "session.stop")];
+        assert!(ends.iter().all(Vec::is_empty), "{ends:?}");
+        drop(held);
+        let r = stop.await;
+        assert!(r.get("error").is_none(), "{r}");
+        let (_, reply) = rest(&mut w, first).await;
+        assert_eq!(reply["error"]["data"]["reason"], "session-stop", "{reply}");
+        let chats = ["llm.response session-stop"];
+        assert_story(&c.x, &chats, &["stopped"], "request");
+        c.x.assert_no_crash();
+    });
+}
+
+/// A client that leaves during its chat frees the engine for the next chat of the same session.
+#[test]
+fn a_client_that_leaves_its_chat_frees_the_engine() {
+    rt().block_on(async {
+        let c = engines("silent");
+        let mut w = c.connect();
+        let id = served(&c, &mut w, "host-left").await;
+        let mut other = c.connect();
+        chat(&mut other, &id).await;
+        drop(other);
+        let ended = || all(&c, "llm.response").len() == 1;
+        until_done(&c.x, "the chat's end", ended).await;
+        assert_eq!(all(&c, "llm.response")[0]["peer_gone"], true);
+        let next = chat(&mut w, &id).await;
+        assert_eq!(next["params"]["text"], "hello", "{next}");
+        let mut last = c.connect();
+        let r = last.call("sessions.stop", json!({"id": id})).await;
+        assert!(r.get("error").is_none(), "{r}");
+        c.x.assert_no_crash();
+    });
+}
+
+/// An engine that ends in the middle of the host's chat: the client is told `model-lost`, never
+/// that the reply is whole, and the session ends for it after the chat's one entry.
+#[test]
+fn a_lost_engine_ends_a_hosts_chat() {
+    rt().block_on(async {
+        let c = engines("exit");
+        let mut w = c.connect();
+        let id = served(&c, &mut w, "host-lost").await;
+        let first = chat(&mut w, &id).await;
+        let (text, reply) = rest(&mut w, first).await;
+        assert!(text.starts_with("hello"), "{text}");
+        assert_eq!(reply["error"]["data"]["reason"], "model-lost", "{reply}");
+        until_ended(&c.x, &c.reg).await;
+        let chats = ["llm.response model-lost"];
+        assert_story(&c.x, &chats, &["exited", "killed"], "model-lost");
+        c.x.assert_no_crash();
+    });
+}

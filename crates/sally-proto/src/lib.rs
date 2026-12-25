@@ -39,6 +39,12 @@ pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 /// Bytes of sandbox output, before escaping, in one `session.output` at most.
 pub const MAX_OUTPUT_CHUNK: usize = 16 * 1024;
 
+/// Bytes of one `sessions.chat` prompt at most; at least one.
+pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
+
+/// Bytes of a model's text, before escaping, in one `session.reply` at most.
+pub const MAX_REPLY_CHUNK: usize = 16 * 1024;
+
 /// The control methods, exactly what `control.sock` serves.
 pub mod method {
     /// Start a session from a manifest's text.
@@ -55,6 +61,8 @@ pub mod method {
     pub const SESSIONS_ATTACH: &str = "sessions.attach";
     /// Write to the standard input of this connection's attached command.
     pub const SESSIONS_INPUT: &str = "sessions.input";
+    /// Ask the model of a session one prompt, its reply streamed to this connection.
+    pub const SESSIONS_CHAT: &str = "sessions.chat";
     /// The prompts waiting for an answer.
     pub const APPROVALS_LIST: &str = "approvals.list";
     /// Answer one prompt.
@@ -74,7 +82,7 @@ pub mod method {
     /// is stopped and the connection closed with no reply.
     pub const MODELS_PULL: &str = "models.pull";
     /// Every method, in the order above.
-    pub const ALL: [&str; 15] = [
+    pub const ALL: [&str; 16] = [
         SESSIONS_CREATE,
         SESSIONS_LIST,
         SESSIONS_STOP,
@@ -82,6 +90,7 @@ pub mod method {
         SESSIONS_DRIVE,
         SESSIONS_ATTACH,
         SESSIONS_INPUT,
+        SESSIONS_CHAT,
         APPROVALS_LIST,
         APPROVALS_DECIDE,
         APPROVALS_WATCH,
@@ -93,10 +102,12 @@ pub mod method {
     ];
 }
 
-/// The notifications a watching or attached connection receives.
+/// The notifications a watching, attached or chatting connection receives.
 pub mod notification {
     /// Output of the attached command: params [`Output`](super::Output).
     pub const SESSION_OUTPUT: &str = "session.output";
+    /// Text of the model's reply to the chat: params [`ReplyText`](super::ReplyText).
+    pub const SESSION_REPLY: &str = "session.reply";
     /// A prompt is waiting: params [`Prompt`](super::Prompt).
     pub const APPROVAL_REQUESTED: &str = "approval.requested";
     /// A session started a flood episode: params [`Flood`](super::Flood).
@@ -201,6 +212,59 @@ pub struct Output {
     pub stream: Stream,
     /// The escaped text.
     pub text: String,
+}
+
+/// `sessions.chat` params.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatParams {
+    /// The session.
+    pub id: String,
+    /// The one user message, one that [`is_prompt`] takes.
+    pub prompt: String,
+}
+
+/// Whether `prompt` is one that `sessions.chat` takes: 1 to [`MAX_PROMPT_BYTES`] bytes, none a
+/// NUL.
+#[must_use]
+pub fn is_prompt(prompt: &str) -> bool {
+    (1..=MAX_PROMPT_BYTES).contains(&prompt.len()) && !prompt.contains('\0')
+}
+
+/// `session.reply` params: the text of at most [`MAX_REPLY_CHUNK`] bytes of a model's reply,
+/// escaped by `sallyd` to printable ASCII and newline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyText {
+    /// The session.
+    pub id: String,
+    /// The escaped text.
+    pub text: String,
+}
+
+/// Why the model ended a whole reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Finish {
+    /// It had no more to say.
+    Stop,
+    /// The limit on the reply's tokens was reached.
+    Length,
+    /// It asks for a tool. The call is neither shown nor run.
+    ToolCalls,
+}
+
+/// `sessions.chat` result: sent after the last [`ReplyText`] of a whole reply. A reply that was
+/// cut is an error with its reason, never this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chatted {
+    /// Why the reply ended.
+    pub finish: Finish,
+    /// Tokens of the prompt, by the engine's own count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    /// Tokens of the reply, by the engine's own count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
 }
 
 /// The kinds of model a session can have.
@@ -651,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn the_method_list_is_the_fifteen_names() {
+    fn the_method_list_is_the_sixteen_names() {
         assert_eq!(
             method::ALL,
             [
@@ -662,6 +726,7 @@ mod tests {
                 "sessions.drive",
                 "sessions.attach",
                 "sessions.input",
+                "sessions.chat",
                 "approvals.list",
                 "approvals.decide",
                 "approvals.watch",
@@ -837,6 +902,62 @@ mod tests {
             json!({"id": "s1", "stream": "stderr", "text": "a\\x1bb"})
         );
         assert_eq!(notification::SESSION_OUTPUT, "session.output");
+    }
+
+    /// A chat is a session and one prompt, strictly; its reply comes as text, then as why it
+    /// ended, with the counts the engine gave.
+    #[test]
+    fn a_chat_in_wire_form() {
+        let p: ChatParams = from_value(json!({"id": "s1", "prompt": "hi"})).unwrap();
+        assert_eq!(to_value(&p).unwrap(), json!({"id": "s1", "prompt": "hi"}));
+        for bad in [
+            json!({"id": "s1"}),
+            json!({"prompt": "hi"}),
+            json!({"id": "s1", "prompt": "hi", "tools": []}),
+            json!({"id": "s1", "prompt": ["hi"]}),
+        ] {
+            assert!(from_value::<ChatParams>(bad.clone()).is_err(), "{bad}");
+        }
+        let text = ReplyText {
+            id: "s1".into(),
+            text: "a\\x1bb".into(),
+        };
+        assert_eq!(
+            to_value(&text).unwrap(),
+            json!({"id": "s1", "text": "a\\x1bb"})
+        );
+        assert_eq!(notification::SESSION_REPLY, "session.reply");
+        for (finish, name) in [
+            (Finish::Stop, "stop"),
+            (Finish::Length, "length"),
+            (Finish::ToolCalls, "tool_calls"),
+        ] {
+            let bare = Chatted {
+                finish,
+                prompt_tokens: None,
+                completion_tokens: None,
+            };
+            assert_eq!(to_value(&bare).unwrap(), json!({"finish": name}));
+        }
+        let counted = json!({"finish": "stop", "prompt_tokens": 3, "completion_tokens": 5});
+        let c: Chatted = from_value(counted.clone()).unwrap();
+        assert_eq!((c.prompt_tokens, c.completion_tokens), (Some(3), Some(5)));
+        assert_eq!(to_value(&c).unwrap(), counted);
+        assert_eq!((MAX_PROMPT_BYTES, MAX_REPLY_CHUNK), (64 * 1024, 16 * 1024));
+    }
+
+    /// A prompt's bound is in bytes, whatever its characters take.
+    #[test]
+    fn a_prompt_has_bounds() {
+        let most = "x".repeat(MAX_PROMPT_BYTES);
+        let wide = "\u{e9}".repeat(MAX_PROMPT_BYTES / 2);
+        for good in ["x", "two\nlines", most.as_str(), wide.as_str()] {
+            assert!(is_prompt(good), "{}", good.len());
+        }
+        let over = format!("{wide}x");
+        for bad in ["", "a\0b", over.as_str()] {
+            assert!(!is_prompt(bad), "{}", bad.len());
+        }
     }
 
     /// A session bound to its connection says so; absent is today's.
