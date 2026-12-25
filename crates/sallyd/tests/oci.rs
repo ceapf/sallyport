@@ -665,8 +665,10 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
 /// config files before its command line, so an inference image that declares a variable of the
 /// engine's, or holds one of the files or a link in the place of one, is refused before its
 /// container starts, by the name. So is one whose `PATH`, which picks the engine's file, is not
-/// the committed one. Control: in-test, first, the same image without them, whose `PATH` is its
-/// base's, starts; and a workspace's image may bring all of them.
+/// the committed one. That nothing started is read in podman's call log: no `start` after a
+/// refusal, and for the files and the link no `create` of the instance either. Control: in-test,
+/// first, the same image without them, whose `PATH` is its base's, starts, its `create` and
+/// `start` in the same log; and a workspace's image may bring all of them.
 #[test]
 fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
     const SYSTEM: &str = "/etc/llama.cpp/config.ini";
@@ -675,22 +677,30 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
         let dir = at.trim_end_matches("/config.ini");
         format!("RUN mkdir -p {dir} && echo 'swa-full = true' > {at}\n")
     };
+    let (dir, _cleanup) = scratch("brings");
     rt().block_on(async {
-        let x = Lx::new();
+        let x = Lx::with_podman(|real| store_podman(&dir, real, false));
         x.live_session("brings");
         let launch = |image: ImageRef| {
             let mut req = x.inference(x.model(), "brings");
             req.image = as_engine(image);
             x.launcher.launch_inference(req)
         };
+        let name = x.instance_name("brings");
+        let from = logged_calls(&dir).len();
         let plain = launch(test_image()).await.unwrap();
+        let seen = logged_calls(&dir).split_off(from);
+        assert!(creates(&seen, &name), "control: {seen:?}");
+        assert!(starts(&seen, plain.container()), "control: {seen:?}");
         x.launcher.stop_role(plain).await.unwrap();
 
         let setting = "ENV LLAMA_ARG_CTX_SIZE=1\n";
         let path =
             "ENV PATH=/brought:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n";
         for (extra, name) in [(setting, "LLAMA_ARG_CTX_SIZE"), (path, "PATH")] {
-            let e = match launch(image_with(extra)).await {
+            let image = image_with(extra);
+            let from = logged_calls(&dir).len();
+            let e = match launch(image).await {
                 Ok(i) => {
                     x.launcher.stop_role(i).await.unwrap();
                     panic!("{extra}: the engine started")
@@ -702,6 +712,9 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
             };
             assert_eq!(m.field, format!("process.env.{name}"));
             assert!(!e.to_string().contains("/brought"), "{e}");
+            let seen = logged_calls(&dir).split_off(from);
+            assert!(!seen.is_empty(), "{extra}: the wrapper logged no call");
+            assert!(!any_start(&seen), "{extra}: {seen:?}");
             x.assert_instance_gone("brings");
         }
 
@@ -713,7 +726,9 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
             (link, USER, "not reached without a link"),
         ];
         for (n, (extra, at, why)) in legs.into_iter().enumerate() {
-            let e = match launch(image_with(&extra)).await {
+            let image = image_with(&extra);
+            let from = logged_calls(&dir).len();
+            let e = match launch(image).await {
                 Ok(i) => {
                     x.launcher.stop_role(i).await.unwrap();
                     panic!("{extra}: the engine started")
@@ -725,6 +740,13 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
             };
             assert_eq!(r.dest, at);
             assert!(r.why.starts_with(why), "{extra}: {r}");
+            // The image is looked at in the probe (`sp-probe-infer-<id>`), a container that is
+            // created and never started; the instance itself is not even created.
+            let seen = logged_calls(&dir).split_off(from);
+            let probe = format!("sp-probe-{}", name.trim_start_matches("sp-"));
+            assert!(creates(&seen, &probe), "{extra}: {seen:?}");
+            assert!(!any_start(&seen), "{extra}: {seen:?}");
+            assert!(!creates(&seen, &name), "{extra}: {seen:?}");
             let refusals = x.events.list();
             let refusals = refusals.iter().filter(|e| *e == "sandbox.refuse");
             assert_eq!(refusals.count(), n + 1, "{extra}: one entry for each");
@@ -754,6 +776,31 @@ fn store_podman(at: &Path, real: &Path, moved: bool) -> PathBuf {
     wrap_podman(at, real, |dir, real| {
         format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{dir}/calls'\nexec '{real}'{root} \"$@\"\n")
     })
+}
+
+/// The calls [`store_podman`] has logged in `dir`, one line each, in order.
+fn logged_calls(dir: &Path) -> Vec<String> {
+    let calls = std::fs::read_to_string(dir.join("calls")).expect("the wrapper logs each call");
+    calls.lines().map(str::to_owned).collect()
+}
+
+/// Whether `calls` holds a `create` of the container named `name`.
+fn creates(calls: &[String], name: &str) -> bool {
+    calls
+        .iter()
+        .any(|l| verb_of(l) == "create" && l.split(' ').any(|w| w == name))
+}
+
+/// Whether `calls` holds a `start` of the container `id`.
+fn starts(calls: &[String], id: &str) -> bool {
+    calls
+        .iter()
+        .any(|l| verb_of(l) == "start" && l.split(' ').any(|w| w == id))
+}
+
+/// Whether `calls` holds a `start` of any container.
+fn any_start(calls: &[String]) -> bool {
+    calls.iter().any(|l| verb_of(l) == "start")
 }
 
 /// Whether the `calls` log [`store_podman`] keeps in `dir` holds a `create`, its verb read as

@@ -1332,6 +1332,77 @@ fn an_engine_policy_out_of_its_bounds_is_refused() {
     }
 }
 
+/// The options of `command` that RT-SUP-03 bars, by name: a models folder or preset, a folder for
+/// saved slots, and every option of the engine's web page but `--no-webui`.
+fn barred_options<S: AsRef<str>>(command: &[S]) -> Vec<&str> {
+    command
+        .iter()
+        .map(|t| t.as_ref())
+        .filter(|t| {
+            let name = t.split('=').next().unwrap_or(t);
+            ["--models-dir", "--models-preset", "--slot-save-path"].contains(&name)
+                || name.starts_with("--webui")
+                || name.starts_with("--ui")
+        })
+        .collect()
+}
+
+/// RT-SUP-03: the engine's command, written out by hand here, is the built argv after its image,
+/// and the command of ARCHITECTURE §3.3 with this launch's context and threads put in. No option
+/// the row bars is in it. Control: the same scan finds each of them once it is put into the same
+/// command.
+#[test]
+fn rt_sup_03_the_engines_command_is_the_one_written_by_hand() {
+    const COMMAND: &str = "llama-server --host /run/sallyport/infer.sock \
+        -m /models/model.gguf -ngl 0 -c 8192 --jinja --no-webui --offline -np 1 --log-disable \
+        -t 4 -tb 4 --threads-http 4 --cache-ram 0 --ctx-checkpoints 0 --flash-attn on \
+        --batch-size 2048 --ubatch-size 512";
+    let by_hand: Vec<&str> = COMMAND.split_whitespace().collect();
+    let f = Fx::new();
+    let spec = inference(&f);
+    let a = inference_argv(&f.common, &spec).unwrap();
+    let image = a.iter().position(|t| t == spec.image.as_str());
+    let image = image.expect("the image is a token of the argv");
+    assert_eq!(a[image + 1..], by_hand);
+
+    let doc = architecture();
+    let blocks = fenced_blocks(doc_section(&doc, "3.3"));
+    let tokens = block_token_list(&blocks[2]);
+    let image = tokens.iter().position(|t| t.contains("@sha256:"));
+    let image = image.expect("the block names the image");
+    let written: Vec<&str> = tokens[image + 1..]
+        .iter()
+        .map(|t| match *t {
+            "<ctx>" => "8192",
+            "<threads>" => "4",
+            t => t,
+        })
+        .collect();
+    assert_eq!(written, by_hand, "ARCHITECTURE §3.3");
+
+    for barred in [
+        "--models-dir",
+        "--models-preset",
+        "--slot-save-path",
+        "--slot-save-path=/tmp",
+        "--webui",
+        "--webui-config",
+        "--webui-config-file",
+        "--webui-mcp-proxy",
+        "--ui",
+        "--ui-config",
+        "--ui-config-file",
+        "--ui-mcp-proxy",
+    ] {
+        for at in [1, by_hand.len()] {
+            let mut spliced = by_hand.clone();
+            spliced.insert(at, barred);
+            assert_eq!(barred_options(&spliced), [barred], "control");
+        }
+    }
+    assert_eq!(barred_options(&a[..]), Vec::<&str>::new());
+}
+
 /// The engine starts offline: its HTTP client cannot be left out of its build, and with
 /// `--offline` three download options, measured, make no request. An argv without the token, or
 /// with it twice, is refused.
