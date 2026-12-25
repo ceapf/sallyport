@@ -413,19 +413,18 @@ impl Stream {
         let mut covered = Vec::new();
         for (secret, ranges) in self.pending.iter_mut().enumerate() {
             let mut emitted = 0u64;
+            // A range that begins later gives an empty one, left out below.
             ranges.retain_mut(|(s, e)| {
-                if *s < end {
-                    let to = (*e).min(end);
-                    covered.push((*s, to));
-                    emitted = emitted.saturating_add(to.saturating_sub(*s));
-                    *s = end;
-                }
+                let (from, to) = ((*s).min(end), (*e).min(end));
+                covered.push((from, to));
+                emitted = emitted.saturating_add(to.saturating_sub(from));
+                *s = (*s).max(end);
                 *e > end
             });
             self.tally.count(secret, emitted);
         }
         merge(&mut covered);
-        for (s, e) in covered {
+        for (s, e) in covered.into_iter().filter(|(s, e)| s != e) {
             self.first.get_or_insert(s);
             self.tally.total = self.tally.total.saturating_add(e.saturating_sub(s));
             if let Some(bytes) = out.get_mut(as_usize(s, base)..as_usize(e, base)) {
