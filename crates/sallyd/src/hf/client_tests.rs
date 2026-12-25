@@ -306,6 +306,11 @@ async fn rt_mdl_11_denied_addresses_are_never_dialled() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), "hf_address_denied");
+    // The text says it was the tables, and which failure.
+    assert!(
+        matches!(&err, PullError::HostTables(why) if err.to_string().ends_with(&why.to_string())),
+        "{err}"
+    );
     assert_eq!(
         near.lookups().len(),
         lookups,
@@ -747,7 +752,8 @@ async fn a_pull_its_gate_refuses_stores_nothing_and_a_stored_digest_asks_none() 
         }
     };
     let (r, p) = (repo(), path("m.gguf"));
-    let pull = |answer| client.pull(&lib.lib, &r, &files, &p, gate(answer));
+    let whole = std::sync::atomic::AtomicBool::new(false);
+    let pull = |answer| client.pull(&lib.lib, &r, &files, &p, &whole, gate(answer));
     let err = bounded(pull(false)).await.unwrap_err();
     assert_eq!(err.code(), "not_recorded");
     assert!(lib.names("blobs/sha256").is_empty());

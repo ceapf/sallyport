@@ -18,9 +18,9 @@
 //! beside the store, never the store itself) across `open`, its changes and `save`; the
 //! `sally secrets` commands are the writers. A writer waits at most
 //! [`LOCK_WAIT`] for another, then gives up with nothing changed.
-//! Readers (`sally secrets list`, [`StoreNames`], and `sallyd`'s egress when a session starts)
-//! take no lock: `save` replaces the file by rename, so a reader sees the old store or the new
-//! one, never a mix.
+//! Readers (`sally secrets list`, [`StoreNames`], `sallyd`'s egress when a session starts, and a
+//! pull that asks for the Hub's token) take no lock: `save` replaces the file by rename, so a
+//! reader sees the old store or the new one, never a mix.
 //!
 //! Residuals: the TOML parser keeps a copy of the whole input inside its error value on a
 //! malformed file, and the OS may leave pages of freed memory behind; the buffers this module

@@ -22,12 +22,14 @@ use sally_proto::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tokio::io::AsyncBufRead;
 
 use super::attach::{self, Asked, ConnState};
 pub use super::attach::{AttachCall, InputCall};
-use super::control::{Conn, Control};
+use super::control::{Conn, Control, closed};
 pub use super::control_models::ImportCall;
 use super::control_models::digest_of;
+pub use super::control_pull::PullCall;
 pub use super::control_wire::REFUSAL_STYLE;
 use super::control_wire::decision;
 pub(crate) use super::control_wire::{
@@ -123,6 +125,8 @@ pub enum Call {
     ModelsInspect(Digest),
     /// `models.remove`, its digest already parsed.
     ModelsRemove(Digest),
+    /// `models.pull` ([`PullCall::admit`]).
+    ModelsPull(PullCall),
 }
 
 /// Why a request was not admitted (`rpc.deny`).
@@ -156,6 +160,7 @@ impl Call {
             method::MODELS_LIST => params_of::<NoParams>(params).map(|_| Self::ModelsList),
             method::MODELS_INSPECT => digest_of(params_of(params)?).map(Self::ModelsInspect),
             method::MODELS_REMOVE => digest_of(params_of(params)?).map(Self::ModelsRemove),
+            method::MODELS_PULL => Ok(Self::ModelsPull(PullCall::admit(params_of(params)?))),
             _ => Err(NotAdmitted::MethodNotFound),
         }
     }
@@ -178,6 +183,7 @@ impl Call {
             Self::ModelsList => method::MODELS_LIST,
             Self::ModelsInspect(_) => method::MODELS_INSPECT,
             Self::ModelsRemove(_) => method::MODELS_REMOVE,
+            Self::ModelsPull(_) => method::MODELS_PULL,
         }
     }
 
@@ -200,7 +206,8 @@ impl Call {
             | Self::Attach(_)
             | Self::Input(_)
             | Self::ModelsImport(_)
-            | Self::ModelsRemove(_) => false,
+            | Self::ModelsRemove(_)
+            | Self::ModelsPull(_) => false,
         }
     }
 
@@ -220,7 +227,8 @@ impl Call {
             | Self::ModelsImport(_)
             | Self::ModelsList
             | Self::ModelsInspect(_)
-            | Self::ModelsRemove(_) => Asked::Other,
+            | Self::ModelsRemove(_)
+            | Self::ModelsPull(_) => Asked::Other,
         }
     }
 
@@ -238,7 +246,8 @@ impl Call {
             | Self::ModelsImport(_)
             | Self::ModelsList
             | Self::ModelsInspect(_)
-            | Self::ModelsRemove(_) => None,
+            | Self::ModelsRemove(_)
+            | Self::ModelsPull(_) => None,
         }
     }
 
@@ -281,6 +290,8 @@ impl Call {
             }
             // The path, escaped and capped, and the digest asked for.
             Self::ModelsImport(c) => c.request_args(&mut m),
+            // The repository and the file, escaped and capped.
+            Self::ModelsPull(c) => c.request_args(&mut m),
             Self::ModelsInspect(d) | Self::ModelsRemove(d) => {
                 m.insert("digest".into(), Value::from(d.as_hex()));
             }
@@ -315,8 +326,14 @@ pub(crate) enum Done {
 
 impl<S: SessionSet> Control<S> {
     /// Runs one admitted call (its `rpc.request` is written); `id` is its request id, for a
-    /// reply the serve loop sends later.
-    pub(crate) async fn run(&self, call: Call, conn: &mut Conn, id: &Id) -> Done {
+    /// reply the serve loop sends later; `reader` is the connection's, only watched.
+    pub(crate) async fn run<R: AsyncBufRead + Unpin>(
+        &self,
+        call: Call,
+        conn: &mut Conn,
+        id: &Id,
+        reader: &mut R,
+    ) -> Done {
         // Seats of sessions that stopped are let go: they drive nothing, and a connection that
         // only holds those is no driver (the driver's refusals are for a live seat).
         conn.seats.retain(|s| !s.ended());
@@ -336,7 +353,15 @@ impl<S: SessionSet> Control<S> {
             }
             Call::Stop(id) => self.stop(&id, conn.client).await,
             Call::Changes(id) => self.changes(id, conn.client).await,
-            Call::Drive(id) => self.drive(id, conn).await,
+            // A drive step can wait long (on a prompt): if its driver goes away meanwhile, the
+            // step is dropped, which withdraws that prompt, and the connection closes, leaving
+            // the seat gone. A pull watches the reader itself; the other methods are not
+            // drop-safe and run to their end.
+            Call::Drive(id) => tokio::select! {
+                biased;
+                d = self.drive(id, conn) => d,
+                () = closed(reader) => Done::Close,
+            },
             Call::Approvals => Done::Ok(value(&self.prompts())),
             Call::Decide(p) if conn.drives() => self.driver_decides(&p.id, conn.client).await,
             Call::Decide(p) => self.decide(p, conn.client).await,
@@ -357,6 +382,7 @@ impl<S: SessionSet> Control<S> {
             Call::ModelsList => self.models_list(conn.client).await,
             Call::ModelsInspect(d) => self.models_inspect(d, conn.client).await,
             Call::ModelsRemove(d) => self.models_remove(d, conn.client).await,
+            Call::ModelsPull(c) => self.models_pull(c, conn.client, reader).await,
         }
     }
 

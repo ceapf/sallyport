@@ -57,11 +57,19 @@ pub struct Sink {
     /// While set, appends wait (an audit write that takes a while).
     held: Mutex<bool>,
     unheld: std::sync::Condvar,
+    /// Called with each entry's event as its append begins.
+    pub on_append: Mutex<Option<OnAppend>>,
 }
+
+/// See [`Sink::on_append`].
+pub type OnAppend = Box<dyn Fn(&str) + Send>;
 
 impl AuditSink for Sink {
     fn append(&self, e: NewEntry, _: AuditLevel) -> Result<(), AuditError> {
         use std::sync::atomic::Ordering::SeqCst;
+        if let Some(told) = self.on_append.lock().unwrap().as_ref() {
+            told(e.event());
+        }
         let once = self
             .fail_next
             .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))

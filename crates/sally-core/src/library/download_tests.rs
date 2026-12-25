@@ -662,7 +662,7 @@ fn a_promote_of_a_listed_digest_does_not_ask_its_gate() {
 }
 
 /// The library's half of the defence RT-MDL-09 names (the row's own test, a pull from a mock
-/// Hub, is still to come): with a small reserve, a listed size that alone exceeds the room is
+/// Hub, is in `sallyd`): with a small reserve, a listed size that alone exceeds the room is
 /// refused `insufficient_disk` before any partial exists; the control, the same size and
 /// reserve with room for it, begins. The free-space figure comes through the seam, so the
 /// listed size decides, not a reserve no disk could meet.

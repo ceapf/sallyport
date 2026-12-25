@@ -43,7 +43,6 @@
 //!
 //! The API is synchronous: async callers use `spawn_blocking`.
 
-// TODO(#209): a pull has no control method, so no code appends its model.pull entry.
 // TODO(#210): library:// name resolution.
 
 mod blob;

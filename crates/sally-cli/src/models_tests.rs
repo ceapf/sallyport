@@ -59,6 +59,81 @@ fn import_sends_the_absolute_path_and_prints_the_model() {
     assert_eq!(req[0]["params"]["sha256"], json!(digest()));
 }
 
+/// A pull says that it may take minutes and how to stop it before it is asked for, sends exactly
+/// the repository and the file, and prints the model; a refusal prints its reason after the note.
+#[test]
+fn pull_says_what_to_expect_then_sends_the_two_names() {
+    let note = format!("{PULL_NOTE}\n");
+    for word in ["minutes", "Ctrl-C", "goes on from there"] {
+        assert!(note.contains(word), "{note}");
+    }
+    let mut fake = daemon("m-pull", vec![Ok(model("m.gguf"))]);
+    let (code, out, err) = run(&fake, |c, o| pull(c, "org/m", "q/m.gguf", false, o));
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(err, note);
+    assert!(out.starts_with(&digest()), "{out}");
+    let req = fake.requests();
+    assert_eq!(req[0]["method"], json!("models.pull"));
+    let want = json!({"repo": "org/m", "file": "q/m.gguf", "use_token": false});
+    assert_eq!(req[0]["params"], want);
+
+    let refused = json!({"code": -32000, "message": "refused",
+                         "data": {"reason": "pull-busy", "detail": "another pull is running"}});
+    let fake = daemon("m-pull-no", vec![Err(refused)]);
+    let (code, out, err) = run(&fake, |c, o| pull(c, "org/m", "m.gguf", false, o));
+    assert_eq!(code, EXIT_REFUSED);
+    assert!(out.is_empty());
+    let why = "sally: refused: pull-busy: another pull is running\n";
+    assert_eq!(err, format!("{note}{why}"));
+}
+
+/// A pull asked to use the token says so in its request; one that did not, refused as the Hub
+/// refuses what it hides, is told how to send one. A pull that carried the token is not.
+#[test]
+fn a_hidden_repository_is_answered_with_how_to_send_the_token() {
+    for (reason, use_token, told) in [
+        ("hf_unauthorized", false, true),
+        ("hf_not_found", false, true),
+        ("hf_timeout", false, false),
+        ("hf_unauthorized", true, false),
+        ("hf_not_found", true, false),
+    ] {
+        let refused = json!({"code": -32000, "message": "refused", "data": {"reason": reason}});
+        // Short tags: the socket's path must fit under the mutation runs' long TMPDIR.
+        let mut fake = daemon("m-hidden", vec![Err(refused)]);
+        let (code, out, err) = run(&fake, |c, o| pull(c, "org/m", "m.gguf", use_token, o));
+        assert_eq!(code, EXIT_REFUSED);
+        assert!(out.is_empty());
+        let last = err.lines().last().unwrap();
+        let how = "sally: the pull carried no token; for a gated or private repository, store one \
+                   with `sally secrets set HF_TOKEN` and pull again with --use-hub-token";
+        assert_eq!(last == how, told, "{reason} {use_token}: {err}");
+        assert_eq!(fake.requests()[0]["params"]["use_token"], json!(use_token));
+    }
+}
+
+/// A token typed after the flag takes the place of a name left out: nothing is sent (`sallyd`
+/// would record it), it is not repeated, and the shell-history warning says what to do.
+#[test]
+fn a_name_that_may_be_a_token_is_never_sent() {
+    let value = format!("hub-{}", "v".repeat(24));
+    for (repo, file, why) in [
+        ("org/m", value.as_str(), HfError::PathInvalid),
+        (value.as_str(), "m.gguf", HfError::RepoInvalid),
+        (value.as_str(), "org/m", HfError::RepoInvalid),
+    ] {
+        for use_token in [true, false] {
+            let mut fake = daemon("m-typed", vec![Ok(model("m.gguf"))]);
+            let (code, out, err) = run(&fake, |c, o| pull(c, repo, file, use_token, o));
+            assert_eq!(code, EXIT_FAILED);
+            assert!(out.is_empty());
+            assert_eq!(err, format!("sally: {why}\n{ARGV_WARNING}\n"));
+            assert!(!err.contains(&value));
+            assert!(fake.requests().is_empty(), "sent: {repo} {file}");
+        }
+    }
+}
+
 /// List prints one line per model; a name that fails the clean-check is shown escaped and makes
 /// the exit refused.
 #[test]

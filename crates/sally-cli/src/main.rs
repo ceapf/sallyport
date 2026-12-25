@@ -68,6 +68,18 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ModelsCmd {
+    /// Download one model file of a Hugging Face repository: sallyd fetches it at the
+    /// repository's default branch, checks it whole and stores it. One download at a time.
+    Pull {
+        /// The repository (namespace/name).
+        repo: String,
+        /// The file's exact path in it (.gguf).
+        file: String,
+        /// Send the token stored as HF_TOKEN to huggingface.co, for a gated or private
+        /// repository. Takes no value: never type a token here.
+        #[arg(long)]
+        use_hub_token: bool,
+    },
     /// Import a model file: sallyd reads it (only reads it), checks it whole and stores a
     /// read-only copy under its SHA-256.
     Import {
@@ -389,6 +401,11 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
             commands::approvals(&mut client, size, &mut o)
         }
         (Remote::Models(cmd), _) => match cmd {
+            ModelsCmd::Pull {
+                repo,
+                file,
+                use_hub_token,
+            } => models::pull(&mut client, &repo, &file, use_hub_token, &mut o),
             ModelsCmd::Import { file, sha256 } => {
                 models::import(&mut client, &file, sha256.as_deref(), &mut o)
             }

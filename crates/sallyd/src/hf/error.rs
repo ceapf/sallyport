@@ -7,6 +7,7 @@
 use sally_core::hf::HfError;
 use sally_core::library::LibraryError;
 
+use crate::egress::hostaddrs::HostAddrsError;
 use crate::egress::roots::RootsError;
 
 /// Why a Hub list or pull failed.
@@ -26,6 +27,11 @@ pub enum PullError {
     /// link-local, this host's own).
     #[error("{0} resolved to an address Sallyport does not connect to")]
     AddressDenied(String),
+    /// This host's own address tables cannot be trusted, so no address can be checked and
+    /// nothing is looked up or connected. The same code as a denied address; the text names the
+    /// table and why.
+    #[error("this host's address tables cannot be used, so nothing is connected: {0}")]
+    HostTables(#[from] HostAddrsError),
     /// No connection to any pinned address.
     #[error("could not connect to {0}")]
     ConnectFailed(String),
@@ -71,7 +77,7 @@ impl PullError {
             Self::Hf(e) => e.code(),
             Self::Library(e) => e.code(),
             Self::ResolveFailed(_) => "hf_resolve_failed",
-            Self::AddressDenied(_) => "hf_address_denied",
+            Self::AddressDenied(_) | Self::HostTables(_) => "hf_address_denied",
             Self::ConnectFailed(_) => "hf_connect_failed",
             Self::TlsFailed(_) => "hf_tls_failed",
             Self::Timeout(_) => "hf_timeout",

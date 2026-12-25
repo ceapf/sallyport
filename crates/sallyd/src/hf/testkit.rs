@@ -37,19 +37,19 @@ const NAMES: [&str; 2] = ["huggingface.co", "cdn-lfs.hf.co"];
 const MAX_HEAD: usize = 65_536;
 /// In a reply, where the mock stops writing and never writes or closes again; it only waits for
 /// the client to close the connection, and counts that ([`Hub::closed`]).
-pub(super) const STALL: &[u8] = b"\0stall\0";
+pub(crate) const STALL: &[u8] = b"\0stall\0";
 
 /// One request the mock received.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Seen {
+pub(crate) struct Seen {
     /// The `Host` header.
     pub(super) host: String,
     /// The request target.
-    pub(super) path: String,
+    pub(crate) path: String,
     /// The `Range` header, if any.
-    pub(super) range: Option<String>,
+    pub(crate) range: Option<String>,
     /// The `Authorization` header, if any.
-    pub(super) auth: Option<String>,
+    pub(crate) auth: Option<String>,
     /// The `Accept-Encoding` header, if any.
     pub(super) accept_encoding: Option<String>,
 }
@@ -58,7 +58,7 @@ type Handler = Arc<dyn Fn(&Seen, usize) -> Vec<u8> + Send + Sync>;
 
 /// The mock Hub and its recorder. Clones share everything.
 #[derive(Clone)]
-pub(super) struct Hub {
+pub(crate) struct Hub {
     server: Arc<rustls::ServerConfig>,
     roots: BundleFiles,
     bundles: Arc<Bundles>,
@@ -77,7 +77,7 @@ pub(super) struct Hub {
 
 impl Hub {
     /// A Hub answering each request with `handler(request, index)`.
-    pub(super) fn new(handler: impl Fn(&Seen, usize) -> Vec<u8> + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(handler: impl Fn(&Seen, usize) -> Vec<u8> + Send + Sync + 'static) -> Self {
         let (ca_pem, server) = pki();
         let bundles = Bundles::new();
         Self {
@@ -108,6 +108,17 @@ impl Hub {
             token.map(|t| sally_core::secrets::Secret::new(t.to_owned())),
         )
         .unwrap()
+    }
+
+    /// What `models.pull` holds, over this Hub: production's own composition, other seams.
+    pub(crate) fn puller(&self) -> Arc<dyn super::hub::Puller> {
+        let hub = || self.clone();
+        Arc::new(super::hub::Hub::new(
+            hub(),
+            hub(),
+            hub(),
+            self.roots.clone(),
+        ))
     }
 
     /// The bundle file holding the mock's CA, owned by this user at 0644.
@@ -155,7 +166,7 @@ impl Hub {
         *self.tables_unreadable.lock().unwrap() = true;
     }
 
-    pub(super) fn lookups(&self) -> Vec<String> {
+    pub(crate) fn lookups(&self) -> Vec<String> {
         self.lookups.lock().unwrap().clone()
     }
 
@@ -164,12 +175,12 @@ impl Hub {
         self.dialled.lock().unwrap().clone()
     }
 
-    pub(super) fn seen(&self) -> Vec<Seen> {
+    pub(crate) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 
     /// Stalled connections the client has closed.
-    pub(super) fn closed(&self) -> usize {
+    pub(crate) fn closed(&self) -> usize {
         *self.closed.lock().unwrap()
     }
 
@@ -224,7 +235,9 @@ impl HfClient<Hub, Hub, Hub> {
         list: &FileList,
         path: &RepoPath,
     ) -> Result<Entry, PullError> {
-        self.pull(lib, repo, list, path, |_: &Entry| true).await
+        let whole = std::sync::atomic::AtomicBool::new(false);
+        self.pull(lib, repo, list, path, &whole, |_: &Entry| true)
+            .await
     }
 }
 
@@ -369,7 +382,7 @@ fn pki() -> (String, Arc<rustls::ServerConfig>) {
 }
 
 /// A response: status line, the given header lines, a Content-Length for `body`, the body.
-pub(super) fn reply(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
+pub(crate) fn reply(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
     let mut out = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
     for h in headers {
         out.push_str(h);
@@ -402,7 +415,7 @@ pub(super) fn found(location: &str) -> Vec<u8> {
 }
 
 /// The file-list JSON naming each `(path, bytes)` with its size and SHA-256.
-pub(super) fn list_json(files: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn list_json(files: &[(&str, &[u8])]) -> Vec<u8> {
     let siblings: Vec<String> = files
         .iter()
         .map(|(p, b)| {
@@ -425,11 +438,21 @@ pub(crate) fn sha(bytes: &[u8]) -> Digest {
 
 /// A small valid GGUF v3 file: two string keys (the second is `tag`), one F32 tensor of 8.
 pub(crate) fn gguf(tag: &str) -> Vec<u8> {
-    gguf_with(tag, &[])
+    gguf_built(tag, &[], 8)
 }
 
 /// [`gguf`] with the string keys `more` after its own.
 pub(crate) fn gguf_with(tag: &str, more: &[(String, String)]) -> Vec<u8> {
+    gguf_built(tag, more, 8)
+}
+
+/// [`gguf`] with a tensor of `floats` F32 (a multiple of 8).
+pub(crate) fn gguf_of(tag: &str, floats: usize) -> Vec<u8> {
+    gguf_built(tag, &[], floats)
+}
+
+/// The file [`gguf`], [`gguf_with`] and [`gguf_of`] ask for.
+fn gguf_built(tag: &str, more: &[(String, String)], floats: usize) -> Vec<u8> {
     fn s(out: &mut Vec<u8>, v: &[u8]) {
         out.extend_from_slice(&(v.len() as u64).to_le_bytes());
         out.extend_from_slice(v);
@@ -448,11 +471,11 @@ pub(crate) fn gguf_with(tag: &str, more: &[(String, String)]) -> Vec<u8> {
     }
     s(&mut out, b"w");
     out.extend_from_slice(&1_u32.to_le_bytes());
-    out.extend_from_slice(&8_u64.to_le_bytes());
+    out.extend_from_slice(&(floats as u64).to_le_bytes());
     out.extend_from_slice(&0_u32.to_le_bytes());
     out.extend_from_slice(&0_u64.to_le_bytes());
     out.resize(out.len().next_multiple_of(32), 0);
-    out.extend_from_slice(&[0_u8; 32]);
+    out.resize(out.len() + 4 * floats, 0);
     out
 }
 

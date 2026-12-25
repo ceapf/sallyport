@@ -16,6 +16,9 @@ use super::names::{Commit, RepoId, RepoPath, Revision};
 
 /// The Hub's API and file host; the only host a token is sent to.
 pub const API_HOST: &str = "huggingface.co";
+/// The one name the secrets store holds the Hub's token under. No other stored secret is ever
+/// sent to the Hub, and the token is never read from an environment or another tool's file.
+pub const TOKEN_NAME: &str = "HF_TOKEN";
 /// The domains a redirect may go to, the domain itself or a subdomain on a label boundary.
 pub const REDIRECT_DOMAINS: [&str; 2] = ["huggingface.co", "hf.co"];
 /// Longest host name (RFC 1035).

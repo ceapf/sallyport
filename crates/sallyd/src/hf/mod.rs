@@ -15,15 +15,18 @@
 //! [`HEAD_TIMEOUT`]; each list exchange [`LIST_TIMEOUT`] in all; a file body may take as long as
 //! it needs, but a wait for its next bytes longer than [`BODY_IDLE`] stops it (the partial is
 //! kept for a resume).
-
-// TODO(#209): the first caller (a user-initiated control method) writes model.import and
-// model.refuse before their effect is visible, passes the daemon's free-space floor as the
-// library's reserve, and reads the token from the secrets store.
+//!
+//! Its one caller is `models.pull` (`rpc::control_pull`), through [`hub`]: the entry `model.pull`
+//! before the first lookup, `model.import` before the row, `model.refuse` for every refusal. A
+//! client is made for one pull and holds the token only when that pull asked for it. The library
+//! it writes into was opened with the state filesystem's free-space floor as its reserve.
 
 pub mod conn;
 pub mod error;
+pub mod hub;
 mod wire;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -145,7 +148,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
     ///
     /// `gate` is the library's [`Gate`] for the promote: asked with the verified entry before the
     /// blob is linked and the row inserted. A digest already stored changes nothing and does not
-    /// ask it.
+    /// ask it. `whole` is set once nothing is left to fetch and the check begins.
     ///
     /// # Errors
     /// The first refusal or failure. A refusal whose bytes cannot be trusted deletes the
@@ -156,26 +159,56 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
         repo: &RepoId,
         list: &FileList,
         path: &RepoPath,
+        whole: &AtomicBool,
         gate: impl Gate + Send + 'static,
     ) -> Result<Entry, PullError> {
+        match self.fetch_whole(lib, repo, list, path).await? {
+            Fetched::Stored(entry) => Ok(entry),
+            Fetched::Whole(d) => {
+                whole.store(true, Ordering::SeqCst);
+                Self::check_and_store(lib, d, gate).await
+            }
+        }
+    }
+
+    /// The first half of [`HfClient::pull`]: everything that connects, up to the whole file in
+    /// its partial. Dropped, it leaves the partial for a resume.
+    async fn fetch_whole(
+        &self,
+        lib: &SharedLibrary,
+        repo: &RepoId,
+        list: &FileList,
+        path: &RepoPath,
+    ) -> Result<Fetched, PullError> {
         let wanted = list.wanted(path)?;
         let w = wanted.clone();
         // One hold of the library: no pull can finish between the check and the begin.
-        let start = with_library(lib, move |l| match l.stored(w.sha256())? {
-            Some(entry) => Ok(Start::Stored(entry)),
+        let begun = with_library(lib, move |l| match l.stored(w.sha256())? {
+            Some(entry) => Ok(Err(entry)),
             None => l
                 .begin_download(w.path().file_name(), w.sha256(), w.size())
-                .map(Start::Begun),
+                .map(Ok),
         })
         .await?;
-        let d = match start {
-            Start::Stored(entry) => return Ok(entry),
-            Start::Begun(d) => d,
+        let d = match begun {
+            Ok(d) => d,
+            Err(entry) => return Ok(Fetched::Stored(entry)),
         };
         let d = match next_fetch(d.written(), d.size()) {
             Some(from) => self.fetch(d, repo, list.commit(), wanted, from).await?,
             None => d,
         };
+        Ok(Fetched::Whole(d))
+    }
+
+    /// The second half of [`HfClient::pull`]: the check of the whole file, then its promote
+    /// through `gate`. Nothing connects any more. Not to be dropped by a caller that wants the
+    /// check's verdict: the check runs on, and a refusal deletes the partial unseen.
+    async fn check_and_store(
+        lib: &SharedLibrary,
+        d: Download,
+        gate: impl Gate + Send + 'static,
+    ) -> Result<Entry, PullError> {
         let verified = tokio::task::spawn_blocking(move || d.verify())
             .await
             .map_err(|_| PullError::Task)??;
@@ -233,10 +266,11 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
     }
 }
 
-/// How a pull starts: from a stored row, or with a download begun.
-enum Start {
+/// What a pull has once nothing is left to fetch: the row of a digest already stored, or the
+/// whole file, not checked yet.
+enum Fetched {
     Stored(Entry),
-    Begun(Download),
+    Whole(Download),
 }
 
 /// The task driving one exchange's connection. Dropping it aborts the task, so no connection

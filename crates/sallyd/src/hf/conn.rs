@@ -38,12 +38,7 @@ pub(super) async fn pinned<R: Resolver, H: HostAddrs>(
     own: &H,
     host: &str,
 ) -> Result<Vec<SocketAddr>, PullError> {
-    // TODO(#209): carry the tables' refusal cause (`HostAddrsError`) into the pull's error and its
-    // audit once a production caller exists.
-    let tables = own
-        .own()
-        .await
-        .map_err(|_| PullError::AddressDenied(host.to_owned()))?;
+    let tables = own.own().await?;
     let lookup = resolver.resolve(host, HTTPS_PORT);
     let found = match tokio::time::timeout(RESOLVE_TIMEOUT, lookup).await {
         Ok(Ok(found)) if !found.is_empty() && found.len() <= MAX_ANSWER => found,

@@ -11,9 +11,9 @@
 //!
 //! A connection that called `approvals.watch` also receives `approval.*` notifications between
 //! its replies; the read in progress is kept across them, so none splits a frame. A watching
-//! connection should not also create or stop sessions: a watcher that falls `WATCH_QUEUE`
-//! notifications behind during a long request is dropped with its connection, and the reply
-//! is lost. TODO(#110): the M5 UI bridge watches on a connection of its own.
+//! connection should not also create or stop sessions, or pull a model: a watcher that falls
+//! `WATCH_QUEUE` notifications behind during a long request is dropped with its connection, and
+//! the reply is lost. TODO(#110): the M5 UI bridge watches on a connection of its own.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -26,7 +26,7 @@ use sally_proto::{Closed, Flood, notification};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use super::agent::{WRITE_TIMEOUT, error_object, failure, line, success};
 use super::control_line::{Attachment, Bound, Event};
@@ -43,6 +43,7 @@ use crate::approvals::Client;
 use crate::approvals::hub::{Hub, Note, Watch};
 use crate::approvals::queue::who;
 use crate::daemon::crash::CrashReporter;
+use crate::hf::hub::Puller;
 
 pub use super::mcp::CONTROL_METHODS;
 
@@ -50,6 +51,8 @@ pub use super::mcp::CONTROL_METHODS;
 pub const MAX_FRAME: usize = sally_proto::MAX_FRAME;
 /// Control connections at once.
 pub const MAX_CONNECTIONS: usize = 16;
+/// Pulls at once, over every connection.
+pub const MAX_PULLS: usize = 1;
 
 /// What the control socket is built from, once, by the daemon.
 pub struct ControlParts<S> {
@@ -64,14 +67,16 @@ pub struct ControlParts<S> {
     /// The host facts a manifest is validated against, read once at start.
     pub env: Arc<HostEnv>,
     /// The secrets store file: the names a manifest may grant are read from it afresh for each
-    /// validation (`StoreNames`), so a `sally secrets set|rm` counts from the
-    /// next `sessions.create` on.
+    /// validation (`StoreNames`), and the Hub's token for each pull that asks for it, so a
+    /// `sally secrets set|rm` counts from the next `sessions.create` or `models.pull` on.
     pub secrets: Arc<PathBuf>,
-    /// The daemon's crash reporter: the stop of a session whose bound connection closed runs
-    /// in a task of the daemon's.
+    /// The daemon's crash reporter: the stop of a session whose bound connection closed, and
+    /// each pull, run in a task of the daemon's.
     pub crash: CrashReporter,
     /// The model library, opened and swept at start: the `models.*` methods use it.
     pub library: crate::hf::SharedLibrary,
+    /// What fetches a file of the Hub for `models.pull`.
+    pub puller: Arc<dyn Puller>,
 }
 
 /// The control socket's server.
@@ -79,7 +84,9 @@ pub struct Control<S> {
     pub(super) p: ControlParts<S>,
     /// The daemon-wide read rate.
     rate: Mutex<Rate>,
-    stop: watch::Sender<bool>,
+    /// The one place a pull runs in.
+    pub(super) pulls: Arc<Semaphore>,
+    pub(super) stop: watch::Sender<bool>,
 }
 
 /// One connection's state.
@@ -123,6 +130,7 @@ impl<S: SessionSet> Control<S> {
         Self {
             p,
             rate: Mutex::new(Rate::new(READ_RATE, READ_BURST)),
+            pulls: Arc::new(Semaphore::new(MAX_PULLS)),
             stop: watch::Sender::new(false),
         }
     }
@@ -221,7 +229,7 @@ impl<S: SessionSet> Control<S> {
     }
 
     /// The reply to one frame (empty for none); `None` closes the connection. `reader` is the
-    /// connection's, only watched for its end while a drive step runs.
+    /// connection's, only watched while a drive step (for its end) or a pull (for anything) runs.
     async fn handle<R: AsyncBufRead + Unpin>(
         &self,
         frame: &[u8],
@@ -264,19 +272,7 @@ impl<S: SessionSet> Control<S> {
         if !self.request(&call, conn.client).await {
             return None;
         }
-        // A drive step can wait long (on a prompt): if its driver goes away meanwhile, the step
-        // is dropped, which withdraws that prompt, and the connection closes, leaving the seat
-        // gone. Only a drive is raced; other methods are not drop-safe and run to their end.
-        let done = if matches!(call, Call::Drive(_)) {
-            tokio::select! {
-                biased;
-                d = self.run(call, conn, &id) => d,
-                () = closed(reader) => Done::Close,
-            }
-        } else {
-            self.run(call, conn, &id).await
-        };
-        match done {
+        match self.run(call, conn, &id, reader).await {
             Done::Ok(result) => Some(success(&id, result)),
             Done::Refused(data) => Some(refused(&id, &data)),
             Done::Close => None,
@@ -375,7 +371,7 @@ async fn next_event(attach: &mut Option<Attachment>) -> Event {
 /// never while bytes wait unread: those are a next request, kept in the buffer for it, and a
 /// close behind them is seen at the next frame's read (a prompt the step waits on meanwhile
 /// ends at its timeout, a deny). Cancel-safe (`fill_buf`).
-async fn closed<R: AsyncBufRead + Unpin>(reader: &mut R) {
+pub(super) async fn closed<R: AsyncBufRead + Unpin>(reader: &mut R) {
     match reader.fill_buf().await {
         Ok([]) | Err(_) => {}
         Ok(_) => std::future::pending().await,
