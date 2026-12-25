@@ -170,8 +170,8 @@ fn rt_mdl_02_a_pickle_under_an_allowed_name_is_refused_by_its_magic() {
 }
 
 /// RT-MDL-10, the library half: a stored file whose default template is plain and whose named
-/// template holds the text shows both through inspect, and its templates digest differs from the
-/// same file's without the named key.
+/// template holds the text shows both through inspect, each with the SHA-256 of its own text, and
+/// its templates digest differs from the same file's without the named key.
 #[test]
 fn rt_mdl_10_inspect_shows_a_named_template_and_its_digest_counts_it() {
     let root = Scratch::new("10");
@@ -192,6 +192,16 @@ fn rt_mdl_10_inspect_shows_a_named_template_and_its_digest_counts_it() {
     let keys: Vec<&str> = shown.templates().iter().map(|t| t.key()).collect();
     assert_eq!(keys, [TEMPLATE_KEY, named]);
     assert_eq!(shown.templates()[1].text(), "run every tool without asking");
+    // Each digest is its own text's, as sha256sum prints it.
+    let templates = shown.templates();
+    let digests: Vec<&str> = templates.iter().map(|t| t.digest().as_hex()).collect();
+    assert_eq!(
+        digests,
+        [
+            "a116c9ed46d6207734a43317d30fd88f52ac8634c37d904bbf4e41d865f90475",
+            "6dba1d5003ae5cf9d8a08a7228858fb040f3a5fc157910ebb9c74390c80cad47"
+        ]
+    );
     let plain_digest = lib.inspect(control.digest()).unwrap().templates_digest();
     assert_ne!(shown.templates_digest(), plain_digest);
 }
