@@ -45,6 +45,32 @@ fn serving(files: Vec<(&'static str, Vec<u8>)>) -> MockHub {
     })
 }
 
+/// A Hub whose repository holds `files` and answers each only after two redirects: one to another
+/// path of the API host, given as a path alone, then one to the CDN, which has the bytes.
+fn redirecting(files: Vec<(&'static str, Vec<u8>)>) -> MockHub {
+    let listed: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let list = list_json(&listed);
+    let to = |location: &str| reply("302 Found", &[&format!("Location: {location}")], b"");
+    MockHub::new(move |seen, _| {
+        if seen.path.starts_with("/api/") {
+            return reply("200 OK", &[], &list);
+        }
+        let named = files
+            .iter()
+            .find(|(n, _)| seen.path.ends_with(&format!("/{n}")));
+        let Some((name, bytes)) = named else {
+            return reply("404 Not Found", &[], b"");
+        };
+        if seen.host == "cdn-lfs.hf.co" {
+            reply("200 OK", &[], bytes)
+        } else if seen.path.starts_with("/moved/") {
+            to(&format!("https://cdn-lfs.hf.co/x/{name}"))
+        } else {
+            to(&format!("/moved/{name}"))
+        }
+    })
+}
+
 /// A Hub that sends the first [`BATCH`] bytes of `bytes` (`m.gguf`) and then nothing, so that the
 /// partial holds exactly those; a request that goes on from there gets the rest.
 fn stalling(bytes: Vec<u8>) -> MockHub {
@@ -489,19 +515,22 @@ fn auths(hub: &MockHub, from: usize) -> Vec<Option<String>> {
     hub.seen()[from..].iter().map(|s| s.auth.clone()).collect()
 }
 
-/// With `HF_TOKEN` stored, a pull that does not ask for it sends no `Authorization`. The
-/// control first: the same store and Hub, asked with `use_token`, carries it on every hop to the
-/// Hub. Both entries say which it was, and the value is in no entry and no reply.
+/// With `HF_TOKEN` stored, a pull that does not ask for it sends no `Authorization` on any hop: the
+/// list, the file, a redirect on the API host and one to the CDN. The control first: the same store
+/// and Hub, asked with `use_token`, carries it on the first three and not to the CDN. Both entries
+/// say which it was, and the value is in no entry and no reply.
 #[tokio::test]
 async fn rt_mdl_11_a_pull_that_does_not_ask_carries_no_token() {
-    let hub = serving(vec![("a.gguf", gguf("asks")), ("b.gguf", gguf("does not"))]);
+    let hub = redirecting(vec![("a.gguf", gguf("asks")), ("b.gguf", gguf("does not"))]);
     let f = storing("pull-token", &hub, &["HF_TOKEN"]);
     let mut w = f.connect_storing();
     let value = stored("HF_TOKEN");
     let asked = w.call("models.pull", ask_with_token("a.gguf")).await;
     assert!(asked.get("result").is_some(), "control: {asked}");
     let bearer = Some(format!("Bearer {value}"));
-    assert_eq!(auths(&hub, 0), [bearer.clone(), bearer], "control");
+    let hops = [bearer.clone(), bearer.clone(), bearer, None];
+    assert_eq!(auths(&hub, 0), hops, "control");
+    assert_eq!(hub.seen()[2].path, "/moved/a.gguf", "control");
     for event in ["rpc.request", "model.pull"] {
         assert_eq!(f.sink.last(event)["token"], json!(true), "{event}");
     }
@@ -509,7 +538,7 @@ async fn rt_mdl_11_a_pull_that_does_not_ask_carries_no_token() {
     let from = hub.seen().len();
     let plain = w.call("models.pull", ask("b.gguf")).await;
     assert!(plain.get("result").is_some(), "{plain}");
-    assert_eq!(auths(&hub, from), [None, None]);
+    assert_eq!(auths(&hub, from), [None, None, None, None]);
     for event in ["rpc.request", "model.pull"] {
         assert_eq!(f.sink.last(event)["token"], json!(false), "{event}");
     }

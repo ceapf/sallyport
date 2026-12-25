@@ -43,7 +43,7 @@ pub(crate) const STALL: &[u8] = b"\0stall\0";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Seen {
     /// The `Host` header.
-    pub(super) host: String,
+    pub(crate) host: String,
     /// The request target.
     pub(crate) path: String,
     /// The `Range` header, if any.
