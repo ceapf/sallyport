@@ -7,12 +7,13 @@
 //! the supervisor is handed both in one message: both accept from then on, neither before. A
 //! supervisor that is ending its session takes neither, so a start that lost against a stop never
 //! serves a call or a chat; what it already has accepts until the stop shuts it down
-//! (`supervise.rs`, step 4). Then the harness, if the session was asked for with one: it is launched
-//! and handed to the supervisor as the instance was, so its sockets are there before it is. Without
-//! one the host may chat with the same server, past its socket (`rpc/chat.rs`).
+//! (`supervise.rs`, step 4). Then the harness, if the session was asked for with one: it is
+//! launched and handed to the supervisor as the instance was, so its sockets are there before it
+//! is. Without one the host may chat with the same server, past its socket (`rpc/chat.rs`).
 //!
 //! Right before the harness's launch the start looks once more whether its client left, `sallyd`
-//! stops or the session's time ran out, and whether a stop has begun: then there is no launch.
+//! stops or the session's time ran out, and whether a stop, or a kill by the watchdog, has begun:
+//! then there is no launch. One that begins later finds the launch (`sandbox/launch/harness.rs`).
 //!
 //! A step that fails ends the session `start-failed`. For an engine that never got ready,
 //! `infer.unload` says why; a session stopped meanwhile keeps the reason of that stop. The start
@@ -262,28 +263,32 @@ impl Registry {
         let Err(failed) = self.bring_up(s, m, left).await else {
             return Ok(());
         };
-        let mut stop = StopOutcome::Stopped;
-        if let Some(requests) = self.requests(&sid) {
-            let (reply, done) = oneshot::channel();
-            let end = match &failed {
-                Failed::Unready(loss) => Message::Unready(*loss, reply),
-                Failed::Ends(reason) => Message::Stop((*reason, Some(reply))),
-                Failed::Step(_) => Message::Stop((StopReason::StartFailed, Some(reply))),
-            };
-            let sent = requests.send(end).await;
-            // Not held through the wait: see `attach_instance`.
-            drop(requests);
-            if sent.is_ok()
-                && let Ok(outcome) = done.await
-            {
-                stop = outcome;
+        let (reason, error) = match failed {
+            Failed::Unready(loss) => {
+                self.end_unready(&sid, loss).await;
+                return Err(StartError::Engine { id: sid, loss });
             }
+            Failed::Ends(reason) => (reason, None),
+            Failed::Step(error) => (StopReason::StartFailed, Some(error)),
+        };
+        let stop = self.stop(&sid, reason).await;
+        let stop = stop.unwrap_or(StopOutcome::Stopped);
+        Err(error.unwrap_or_else(|| ended(reason, sid, stop)))
+    }
+
+    /// Asks the supervisor of `sid` to end the session, `start-failed`, for an engine that never
+    /// got ready, and waits until it has, or has given up.
+    async fn end_unready(&self, sid: &str, loss: Loss) {
+        let Some(requests) = self.requests(sid) else {
+            return;
+        };
+        let (reply, done) = oneshot::channel();
+        let sent = requests.send(Message::Unready(loss, reply)).await;
+        // Not held through the wait: see `attach_instance`.
+        drop(requests);
+        if sent.is_ok() {
+            let _ = done.await;
         }
-        Err(match failed {
-            Failed::Unready(loss) => StartError::Engine { id: sid, loss },
-            Failed::Ends(reason) => ended(reason, sid, stop),
-            Failed::Step(error) => error,
-        })
     }
 
     /// The instance, the two sockets, then the harness if one was asked for.
@@ -309,8 +314,11 @@ impl Registry {
         let Some(harness) = harness else {
             return Ok(());
         };
-        // An end the supervisor has not read yet, by its cause; and one it has, by the operations.
-        // Later, the launch itself is refused (`Sessions::claim_harness`, and before its start).
+        // An end the supervisor has not read yet, by its cause; and one it has, or a kill by the
+        // session's watchdog, by the operations, which both close. After such a kill this start's
+        // own stop may reach the supervisor before the end of the workspace does: the session then
+        // ends `start-failed`, and `session.resource_limit` says why. Later, the launch itself is
+        // refused (`Sessions::claim_harness`, and before its start).
         if let Some(reason) = self.cause(left, Some(deadline)) {
             return Err(Failed::Ends(reason));
         }

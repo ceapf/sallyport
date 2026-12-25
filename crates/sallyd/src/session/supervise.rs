@@ -3,7 +3,7 @@
 //! The supervisor waits for the first reason (a request, the timeout, a crash, the container's
 //! exit, the harness's, the loss of the engine of a served model), meanwhile taking the session's
 //! inference instance and its harness when it is handed them (`instance.rs`; an attach moves no
-//! clock) and its model's server (`model.rs`), and ends the session once:
+//! clock) and its agent's and model's servers (`model.rs`), and ends the session once:
 //! 1. the session's door shuts to new instances and harnesses, and a harness that still runs is
 //!    marked as ended by this stop, before anything can end it; then the session's operations
 //!    close: a call arriving from now on is denied `session-stopping`, and nothing new starts;

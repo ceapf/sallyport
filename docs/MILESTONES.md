@@ -22,7 +22,7 @@ engine image does not.
 
 **M4, agent zone and reference harness.** Goal: a manifest runs a Python harness that uses the
 model through the broker and tools through policy; CI red-team drives it with the malicious mock
-model. State: in progress; the harness and its image exist, and no session starts one yet.
+model. State: in progress; a session can start the harness, and nothing gives it a task yet.
 
 **M5, desktop UI.** Goal: a non-expert can pull a model and chat or run an agent without touching
 YAML, and can see every approval and audit event. State: not started.

@@ -83,8 +83,8 @@ pub trait SessionSet: Clone + Send + Sync + 'static {
     fn desk(&self, id: &str) -> Option<Desk>;
     /// Session `id`'s drive handle: only a session declared driven at start has one.
     fn driver(&self, id: &str) -> Option<Arc<Driver>>;
-    /// Whether session `id` was started with a harness, from when it is listed. Its model is the
-    /// harness's alone.
+    /// Whether session `id` was started with a harness, from when it is listed. The host then gets
+    /// no chat with its model.
     fn has_harness(&self, id: &str) -> bool;
     /// The host's door to the model of session `id`: only a session with a model of the library
     /// and no harness has one, from when its engine is served.

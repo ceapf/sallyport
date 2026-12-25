@@ -1,6 +1,7 @@
 //! What ends a session's start before it is answered: its client left, `sallyd` stops, or
 //! `runtime.timeout` ran out. The start looks at them between its steps (`registry.rs`); once the
-//! session is listed, each reaches its supervisor instead.
+//! session is listed, each reaches its supervisor instead, and the start looks itself only once
+//! more, right before a harness's launch (`model.rs`).
 
 use tokio::sync::watch;
 use tokio::time::Instant;

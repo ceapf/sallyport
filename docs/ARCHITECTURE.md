@@ -570,8 +570,8 @@ refusal audits the real role.
   refused `no-session` and nothing of it runs. `sp-h-<id>`, audited with the session.
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the claim, which
   is held until then, also once the workspace is gone. The session layer begins the harness's
-  stop before the others' (§5.4). The one caller is the start of a session with a model of the
-  library, once its engine is ready and both sockets are served (§5.4, step 8).
+  stop before the others' (§5.4). The one caller is the start of a session that was asked for with
+  a harness, once its engine is ready and both sockets are served (§5.4, step 8).
 - **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1): for the
   commit in `images.lock` before any podman command of this launch, for the image's own label
   once the image is found and before `create`, after its contract label (`image-mismatch`; both
@@ -1102,8 +1102,8 @@ request is `-32000` with `data`
     socket's connections.
   - One chat of the host's runs in a session at a time; another is `chat-running`, on any
     connection. An unknown session is `unknown-session`, a stopping one `session-stopping`; one
-    created with a harness is `has-harness`, also while it starts: its model is the harness's
-    alone, and no door of the host's is made to it. One without a model of the library, or whose
+    created with a harness is `has-harness`, also while it starts: `sallyd` makes the host no
+    door to its model. One without a model of the library, or whose
     engine is not served yet, is `no-model`. These are looked at in this order. A watching
     connection is refused `chat-watching`, one in a drive seat `driver-seat`, an attached one
     `attached`. While its chat runs a connection is served nothing: every admitted method is
@@ -1584,7 +1584,8 @@ refused `host-memory`, with nothing made (RT-INF-09).
    the session `start-failed`, with the cause in `infer.unload`; so does a socket that cannot be
    bound.
 8. For one started with a harness too: once the supervisor has taken the sockets the start looks
-   for a reason to end once more (below) and whether a stop has begun; then the harness is
+   for a reason to end once more (below) and whether a stop, or a kill by the watchdog (then the
+   session may end `start-failed` instead of `relay-lost`), has begun; then the harness is
    launched (§3.5) and handed to the supervisor. A launch that fails ends the session
    `start-failed`. Once the supervisor has the harness, its end is the session's
    (`harness-exit`), not the start's.
@@ -1617,7 +1618,9 @@ start is answered.
   the start is answered once that stop and the launch under way have both ended.
 - Right before the harness's launch the start looks itself too, for what its supervisor has not
   read yet: then no harness is launched, and none is refused. One whose launch is under way is
-  refused before its `podman start` (§3.5).
+  refused right before its `podman start` (§3.5). One past that look runs until its launch ends:
+  its supervisor then takes it no more, and it is stopped (`harness.exit` says `stopped`). By then
+  the session's operations are closed and its two sockets are being shut down.
 
 **Stop reasons:**
 - `request`: a client asked.

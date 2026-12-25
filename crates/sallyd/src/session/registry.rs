@@ -8,14 +8,14 @@
 //! `session.start`, which names the model (`{kind: "none"}` without one) → bind `agent.sock`
 //! (0600) in the session's harness socket directory → listen. With a model the session is listed
 //! with nothing bound, and `model.rs` goes on: the instance, its engine ready, `agent.sock` and
-//! `llm.sock` bound and served together, then the harness if one was asked for. A failed append of what the
-//! validation accepted, or one whose task failed, launches nothing: the session's log keeps the
-//! entries written before it, with no `sandbox.launch` or `sandbox.refuse` after them, and the
-//! caller's error names the session and the entry (the control log's `session.refuse`,
-//! `start-failed`). A failed launch is the
-//! launcher's `sandbox.refuse` only; a failed `session.start` append binds nothing, writes a
-//! best-effort `session.stop` (`start-failed`: the entry may have reached the log) and stops the
-//! workspace; any failure after it ends the session with `start-failed`. Every `session.start` gets exactly one `session.stop`. A start
+//! `llm.sock` bound and served together, then the harness if one was asked for. A failed append of
+//! what the validation accepted, or one whose task failed, launches nothing: the session's log
+//! keeps the entries written before it, with no `sandbox.launch` or `sandbox.refuse` after them,
+//! and the caller's error names the session and the entry (the control log's `session.refuse`,
+//! `start-failed`). A failed launch is the launcher's `sandbox.refuse` only; a failed
+//! `session.start` append binds nothing, writes a best-effort `session.stop` (`start-failed`: the
+//! entry may have reached the log) and stops the workspace; any failure after it ends the session
+//! with `start-failed`. Every `session.start` gets exactly one `session.stop`. A start
 //! runs in its own task: a caller that goes away mid-start leaves nothing half-made. Before the
 //! launch, after it and after `session.start` it looks whether its client left, `sallyd` stops or
 //! the session's time ran out ([`super::cause`]), and then ends the session for that reason.
@@ -160,7 +160,7 @@ pub enum StartError {
     /// The session's paths could not be formed.
     #[error("session paths: {0}")]
     Paths(#[source] ArgvError),
-    /// The workspace was refused (`sandbox.refuse` is audited).
+    /// The workspace, the instance or the harness was refused (`sandbox.refuse` is audited).
     #[error(transparent)]
     Launch(#[from] LaunchError),
     /// The container ended before the session started.
@@ -412,8 +412,8 @@ impl Registry {
     /// leave (`left`) before the start is answered. The start then ends the session,
     /// `disconnect`, and is answered [`StartError::Left`] once that stop ended or failed, or
     /// [`StartError::Unwanted`] with nothing launched. It looks at the signal, and at
-    /// [`Registry::shutdown`], before the workspace's launch, after it and after
-    /// `session.start`: a launch under way is not cut, and what it made is removed. A client that
+    /// [`Registry::shutdown`], before the workspace's launch, after it, after `session.start` and
+    /// before a harness's launch: a launch under way is not cut, and what it made is removed. A client that
     /// leaves as the start succeeds may still be answered `Ok`: the caller ends that session.
     ///
     /// # Errors
@@ -433,7 +433,8 @@ impl Registry {
     }
 
     /// [`start`](Self::start) of a session whose harness is served `model`: answered once its
-    /// engine is ready and `llm.sock` is served too (`model.rs`). For tests: a create starts one by
+    /// engine is ready and `llm.sock` is served too, and its supervisor has the harness, if one was
+    /// asked for (`model.rs`). For tests: a create starts one by
     /// [`start_watched`](Self::start_watched), as this does with a client that stays.
     ///
     /// # Errors
