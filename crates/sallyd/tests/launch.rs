@@ -652,6 +652,16 @@ fn rt_fs_16_a_nested_host_mount_is_not_visible() {
         std::fs::create_dir_all(granted.join("nested")).unwrap();
         std::fs::create_dir_all(&secret).unwrap();
         std::fs::write(secret.join("canary"), "NESTED-SECRET").unwrap();
+        // Control of the `staged` refusal: the same folder launches before anything is mounted
+        // in it.
+        let staged = x.f.load(&mounts(&[mount(
+            "~/code/myproject",
+            "/workspace/p",
+            "staged",
+        )]));
+        let r = x.launch(&staged, "stagedc").await;
+        x.stop(r.expect("control: staged, with nothing mounted below"))
+            .await;
         let out = podman(&[
             "unshare",
             "mount",
@@ -701,17 +711,16 @@ fn rt_fs_16_a_nested_host_mount_is_not_visible() {
         // `staged`: Podman 4.9.3 refuses an overlay whose lower directory has a mount inside it
         // in the keep-id user namespace (EINVAL, probed in Task 6b), so the launch is refused
         // after `init` and nothing ever runs.
-        let v = x.f.load(&mounts(&[mount(
-            "~/code/myproject",
-            "/workspace/p",
-            "staged",
-        )]));
-        let req = x.request(&v, "staged");
+        let req = x.request(&staged, "staged");
         let paths = req.paths.clone();
         let e = x.launcher.launch_workspace(req).await.unwrap_err();
+        let LaunchError::Command { verb: "init", msg } = &e else {
+            panic!("not refused at init: {e}");
+        };
+        println!("staged, with a mount below: {msg}");
         assert!(
-            matches!(e, LaunchError::Command { verb: "init", .. }),
-            "{e}"
+            msg.to_lowercase().contains("invalid argument"),
+            "not the kernel's EINVAL: {msg}"
         );
         assert_eq!(
             x.events.list().last().map(String::as_str),
