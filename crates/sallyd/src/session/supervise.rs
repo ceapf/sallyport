@@ -184,7 +184,7 @@ enum Why {
 impl Why {
     /// The first of: a request (or the registry gone: shutdown), the `deadline`, a crash, the
     /// container's exit, the loss of the session's engine, the harness's own end. An instance or
-    /// a harness attached meanwhile, and the model's server, go into `model`.
+    /// a harness attached meanwhile, and the session's servers, go into `model`.
     async fn first(
         requests: &mut mpsc::Receiver<Message>,
         deadline: tokio::time::Instant,

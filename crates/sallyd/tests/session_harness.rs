@@ -140,8 +140,11 @@ impl End {
 enum Came {
     /// No launch of it began, and none was refused.
     Unlaunched,
-    /// Its launch was refused, and it never ran.
+    /// Its launch was refused after its entry, and it never ran.
     Refused,
+    /// Its launch was refused because the session was stopping, before its entry or after it, and
+    /// it never ran ([`came_late`]).
+    Late,
     /// It ran, was taken by no supervisor, and was stopped.
     Started,
 }
@@ -158,7 +161,12 @@ async fn assert_ended(x: &Lx, reg: &Arc<Registry>, begun: Begun, reason: StopRea
             assert_eq!(*stop, StopOutcome::Stopped);
         }
         StartError::Stopped { .. } => assert_ne!(reason, StopReason::Disconnect),
-        StartError::Launch(_) => assert_eq!(came, Came::Refused, "{reason:?}: {e}"),
+        StartError::Launch(_) => {
+            assert!(
+                matches!(came, Came::Refused | Came::Late),
+                "{reason:?}: {e}"
+            );
+        }
         _ => panic!("{reason:?}: {e:?}"),
     }
     assert!(reg.list().is_empty() && !x.listed(), "{reason:?}");
@@ -169,11 +177,20 @@ async fn assert_ended(x: &Lx, reg: &Arc<Registry>, begun: Begun, reason: StopRea
         assert_eq!(args["reason"], reason.as_str(), "{event}");
     }
     assert_eq!(all.last().unwrap(), "session.closed", "{reason:?}");
-    let launches = usize::from(came != Came::Unlaunched);
-    assert_eq!(count(x, "sandbox.launch harness"), launches, "{all:#?}");
+    let launches = count(x, "sandbox.launch harness");
+    let expected = match came {
+        Came::Unlaunched => 0..=0,
+        Came::Late => 0..=1,
+        Came::Refused | Came::Started => 1..=1,
+    };
+    assert!(expected.contains(&launches), "{reason:?}: {all:#?}");
     let refusals = all.iter().filter(|e| e.starts_with("sandbox.refuse"));
-    let refused = usize::from(came == Came::Refused);
+    let refused = usize::from(matches!(came, Came::Refused | Came::Late));
     assert_eq!(refusals.count(), refused, "{reason:?}: {all:#?}");
+    if came == Came::Late {
+        let why = x.events.args("sandbox.refuse").unwrap();
+        assert_eq!(why["reason"], "no-session", "{reason:?}: {why}");
+    }
     let ran = usize::from(came == Came::Started);
     assert_eq!(count(x, HARNESS_EXIT_EVENT), ran, "{reason:?}: {all:#?}");
     if let Some(exit) = x.events.args(HARNESS_EXIT_EVENT) {
@@ -202,16 +219,16 @@ async fn with_its_instance(x: &Lx, reg: &Arc<Registry>, n: usize) -> String {
 /// Whether the end of the start `begun` came after its last look before the harness's launch, so
 /// that a launch began and was refused, with no harness running. [`seen_at_once`] cannot rule that
 /// out: when the supervisor is woken for something else in the turn in which the sockets are
-/// bound, it reads their message before the end is told. A test then tries again, at most
-/// [`TRIES`] times: without the look every try goes this way, and the test fails.
-async fn came_late(x: &Lx, begun: &Begun) -> bool {
+/// bound, it reads their message before the end is told. Such a try is held to all of
+/// [`assert_ended`], as [`Came::Late`], and the test then tries again, at most [`TRIES`] times:
+/// without the look nearly every try goes this way, and the last one fails.
+async fn came_late(x: &Lx, begun: &Begun, tries: usize) -> bool {
     until(x, "the start's answer", || begun.is_finished()).await;
     let late = count(x, "sandbox.refuse harness") == 1;
     if late {
-        assert_eq!(count(x, HARNESS_EXIT_EVENT), 0, "{:#?}", story(x));
-        assert!(!x.listed());
+        eprintln!("try {}: the end came after the last look", tries + 1);
     }
-    late
+    late && tries < TRIES
 }
 
 /// How often a test tries again after an end that [`came_late`].
@@ -466,13 +483,13 @@ fn rt_ag_08b_a_start_ended_after_its_sockets_are_bound_launches_no_harness() {
                 }
             });
             drop(held);
-            if came_late(&x, &begun).await && tries < TRIES {
-                ending.await.unwrap();
-                ends.push((end, tries + 1));
-                continue;
-            }
-            assert_ended(&x, &reg, begun, end.reason(), Came::Unlaunched).await;
+            let late = came_late(&x, &begun, tries).await;
+            let came = if late { Came::Late } else { Came::Unlaunched };
+            assert_ended(&x, &reg, begun, end.reason(), came).await;
             ending.await.unwrap();
+            if late {
+                ends.push((end, tries + 1));
+            }
         }
     });
 }
@@ -512,7 +529,9 @@ fn rt_ag_08b_a_start_ended_during_its_harnesss_launch_leaves_none() {
 /// run, by its client that leaves, by a stop and by `sallyd`'s stop: it is not answered before that
 /// launch ended, its supervisor takes the harness no more, and the harness is stopped, with its one
 /// `harness.exit` before `session.closed`. Control: in-test, first, the same start, left alone,
-/// keeps its harness.
+/// keeps its harness. By hand, with the refused attach taken for a success, the leg of the stop
+/// fails; the leg of the client that leaves does not, since that start is answered as left either
+/// way.
 #[test]
 fn rt_ag_08b_a_start_ended_once_its_harness_runs_stops_it() {
     rt().block_on(async {
@@ -580,14 +599,14 @@ fn rt_ag_09_a_start_out_of_time_after_its_sockets_are_bound_launches_no_harness(
             });
             tokio::time::sleep(LATE).await;
             drop(held);
-            if came_late(&x, &begun).await && tries < TRIES {
-                ending.await.unwrap();
-                continue;
-            }
-            assert_ended(&x, &reg, begun, StopReason::Timeout, Came::Unlaunched).await;
+            let late = came_late(&x, &begun, tries).await;
+            let came = if late { Came::Late } else { Came::Unlaunched };
+            assert_ended(&x, &reg, begun, StopReason::Timeout, came).await;
             ending.await.unwrap();
             assert_eq!(count(&x, "session.timeout"), 1);
-            break;
+            if !late {
+                break;
+            }
         }
     });
 }
