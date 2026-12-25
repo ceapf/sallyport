@@ -411,9 +411,9 @@ fn a_retried_stop_after_a_failed_removal_writes_one_entry() {
 /// RT-FS-26, the model-blob leg (SI-6): the model blob replaced by a copy of itself (same
 /// bytes, another inode) after `create` is caught by the host re-check (`mount-changed`), and
 /// after that re-check but before `init` by the in-container check (`sandbox.mount_mismatch`).
-/// Either way nothing started, and the instance's container is gone.
-/// Control, first: through the same podman wrapper with nothing armed, inference serving a
-/// freshly pinned blob launches, started through the wrapper.
+/// Either way nothing started, the instance's container is gone and the model slot is free.
+/// Control, first: through the same podman wrapper with nothing armed, inference given a
+/// freshly pinned blob launches, started through the wrapper, and while it runs the slot is held.
 #[test]
 fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
     let (dir, _cleanup) = scratch("blob");
@@ -424,6 +424,8 @@ fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
         let (i, seen) = calls(&dir, x.launcher.launch_inference(ctl)).await;
         let i = i.expect("control: the inference launch with nothing swapped succeeds");
         assert!(started(&seen), "control: through the wrapper: {seen:?}");
+        let busy = slot_probe(&x, "blob-ctl").await;
+        assert!(is_busy(&busy), "control: the slot is held: {busy:?}");
         x.launcher.stop_role(i).await.unwrap();
         let cases = [
             ("create", "sandbox.refuse", "mount-changed"),
@@ -448,6 +450,12 @@ fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
             assert!(!started(&seen), "{seen:?}");
             x.assert_instance_gone(&tag);
         }
+        // The second refusal freed the slot too: the first one's is shown by the second leg.
+        let free = slot_probe(&x, "blob-i1").await;
+        assert!(
+            matches!(free, LaunchError::ImageMissing(_)),
+            "the slot is free again: {free:?}"
+        );
     });
 }
 
