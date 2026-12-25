@@ -81,14 +81,14 @@ impl ToolHandler for Arc<Fake> {
         }
         assert!(!name.ends_with("panic"), "the tool panicked");
         self.done.fetch_add(1, Ordering::SeqCst);
-        // `unrecorded`: the handler's entry failed, so it answers nothing.
+        // `unrecorded`, `block-unrecorded`: the handler's entry failed, so it answers nothing.
         // `big`: an outcome of 1 MiB, the size of a large fs_read.
         let text = if name == "big" {
             "x".repeat(1 << 20)
         } else {
             format!("ran {name}")
         };
-        (name != "unrecorded").then_some(ToolOutcome {
+        (!name.ends_with("unrecorded")).then_some(ToolOutcome {
             is_error: false,
             text,
         })
@@ -610,17 +610,75 @@ async fn each_call_begins_once_and_runs_under_the_number_it_was_given() {
     fake.release.notify_one();
 }
 
+/// Its connection ends without a byte, so a client that waits for the reply learns that none
+/// comes, and nothing says why. The slot is free, and another connection is served.
 #[tokio::test]
 async fn a_call_whose_handler_could_not_write_an_entry_gets_no_reply() {
     let (agent, fake, _) = setup();
+    let mut other = start(&agent);
     let mut c = start(&agent);
     c.send(&call(1, "unrecorded")).await;
-    reach(&fake.done, 1).await;
-    assert!(c.quiet().await, "an unrecorded call was answered");
-    // The connection and the slot are fine.
-    let r = c.call(&call(2, "echo")).await;
-    assert_eq!(r["id"], json!(2));
+    assert_eq!(c.recv().await, None, "an unrecorded call was answered");
+    assert_eq!(fake.done.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(Duration::from_secs(5), c.server)
+        .await
+        .expect("the connection did not end")
+        .unwrap();
     assert_eq!(agent.in_flight.available_permits(), MAX_IN_FLIGHT);
+    let r = other.call(&call(2, "echo")).await;
+    assert_eq!(r["id"], json!(2));
+}
+
+/// The end of a connection with an unrecorded call cuts no running call short: one in flight runs
+/// to its end and is answered before the stream ends. No frame is handled after it.
+#[tokio::test]
+async fn an_unrecorded_call_ends_its_connection_after_the_replies_of_the_others() {
+    let (agent, fake, _) = setup();
+    let mut c = start(&agent);
+    c.send(&call(1, "block")).await;
+    reach(&fake.calls, 1).await;
+    c.send(&call(2, "unrecorded")).await;
+    // The close has begun: the prompt the held call may wait on is withdrawn, and only its.
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while fake.withdrawn.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < end, "the close never began");
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        fake.withdrawn.lock().unwrap().as_slice(),
+        [(101, Withdraw::Closed)]
+    );
+    c.send(&call(3, "echo")).await;
+    assert!(c.quiet().await, "a reply before the held call ended");
+    fake.release.notify_one();
+    let r = c.recv().await.expect("closed before the reply");
+    assert_eq!(r["id"], json!(1));
+    assert_eq!(r["result"]["content"][0]["text"], json!("ran block"));
+    assert_eq!(c.recv().await, None, "more than one reply");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(agent.in_flight.available_permits(), MAX_IN_FLIGHT);
+}
+
+/// A cancel suppresses a call's reply, not what an unrecorded call does to its connection. A
+/// cancelled call whose entries were written leaves it open.
+#[tokio::test]
+async fn a_cancelled_call_ends_its_connection_only_when_it_was_not_recorded() {
+    let (agent, fake, _) = setup();
+    let mut c = start(&agent);
+    for (ended, id, name) in [(1, 1, "block"), (2, 3, "block-unrecorded")] {
+        c.send(&call(id, name)).await;
+        c.send(
+            &json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                       "params": {"requestId": id}}),
+        )
+        .await;
+        // Answered once the cancel has been handled, and with the call before it over.
+        let r = c.call(&req(id + 1, "tools/list", json!({}))).await;
+        assert_eq!(r["id"], json!(id + 1));
+        fake.release.notify_one();
+        reach(&fake.done, ended).await;
+    }
+    assert_eq!(c.recv().await, None, "a cancelled call was answered");
 }
 
 #[tokio::test]

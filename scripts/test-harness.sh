@@ -12,7 +12,7 @@
 # network is needed once for each set of them. One run at a time works there; a second waits. Third-
 # party code runs here, as this user and outside any sandbox: the pinned packages and the tools.
 # Each step has a cleared environment and a home folder under target/harness. The harness has only
-# the variables its test names, but for two tests that load it into pytest's own process.
+# the variables its test names, but for the tests that load it into pytest's own process.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=images/fetch.sh

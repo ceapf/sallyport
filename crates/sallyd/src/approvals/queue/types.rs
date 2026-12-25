@@ -83,7 +83,8 @@ impl Limits {
 pub enum Refusal {
     /// Denied, entry written: reply `denied: <code>`.
     Denied(&'static str),
-    /// An entry could not be written: nothing runs and no reply is sent.
+    /// An entry could not be written, or the task that writes the decision or withdraw panicked:
+    /// nothing runs and no reply is sent.
     Unrecorded,
 }
 

@@ -236,8 +236,7 @@ async def run_call(tools: ClientSession, name: str, arguments: dict[str, Any] | 
     with blaming("the tools"):
         # No time limit: a call may wait for a person to approve it. A name that is not listed goes
         # to the broker too, which denies and records it. A call over the broker's frame limit
-        # closes the connection, and that ends the run. TODO(#501): a call the broker could not
-        # record gets no answer, and the run then waits until the session stops.
+        # closes the connection, and so does one the broker could not record; that ends the run.
         result = await tools.call_tool(name, arguments)
     # A denial is a result like any other: the model reads it and goes on.
     texts = [p.text for p in result.content if isinstance(p, TextContent)]
