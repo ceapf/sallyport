@@ -79,8 +79,8 @@ impl Drop for HashStop {
 ///
 /// The library's lock is waited for on a thread, which stays when the client leaves, though its
 /// connection does not. So it waits in one of `places`, kept until the library has answered:
-/// creates that leave while an import holds the library cannot take every thread, of which that import
-/// needs one more to end.
+/// creates that leave while an import holds the library cannot take every thread, of which that
+/// import needs one more to end.
 async fn hand_off(
     lib: &SharedLibrary,
     places: Arc<Semaphore>,

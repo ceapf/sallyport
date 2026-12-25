@@ -155,8 +155,8 @@ const SHARED: [(&str, [&str; 2]); 2] = [
     ),
 ];
 
-/// The one code of the library's that no pull answers: a create's, for a model whose engine cannot
-/// be sized. It is written as the other reasons of a create are, with a `-`.
+/// The one code written with a `-`, as a create's other reasons are: that of a model whose engine
+/// cannot be sized. No pull answers it.
 const UNFIT: &str = "model-unfit";
 
 /// Every reason code of every variant of `PullError`, `HfError`, `LibraryError`, `DetectError`
@@ -186,6 +186,8 @@ fn every_pull_reason_code_is_distinct() {
         }
     }
     assert_eq!(shared, SHARED, "codes shared between the files");
+    let unfit: Vec<&str> = all.iter().filter(|c| c.1 == UNFIT).map(|c| c.0).collect();
+    assert_eq!(unfit, ["crates/sally-core/src/library/error.rs"]);
     // The lists were all read: a few codes from each, by name.
     for want in [
         "hf_resolve_failed",
