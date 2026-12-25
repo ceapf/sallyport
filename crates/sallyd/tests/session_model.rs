@@ -190,7 +190,9 @@ fn rt_inf_02_the_engines_folder_holds_only_its_socket() {
         let with_a_second = format!("echo s > /run/sallyport/second && {ls}");
         let (code, out) = inside(&s, &with_a_second).await;
         let names: Vec<&str> = out.split_whitespace().collect();
-        assert_eq!((code, names), (0, vec!["infer.sock", "second"]), "control");
+        // Both are listed; that nothing else is, is the assertion after this one.
+        let both = ["infer.sock", "second"].iter().all(|n| names.contains(n));
+        assert!(code == 0 && both, "control: {code} {names:?}");
         let (code, out) = inside(&s, &format!("rm /run/sallyport/second && {ls}")).await;
         assert_eq!((code, out.trim()), (0, "infer.sock"));
         stop(&reg, &s).await;
@@ -413,8 +415,9 @@ fn rt_inf_06_a_stop_waits_for_the_entry_of_a_refused_socket() {
     });
 }
 
-/// RT-INF-08, an engine that is never ready: the start fails at its limit, 2 s here, and within
-/// [`BOUND`] after it; the engine's end
+/// RT-INF-08, an engine that is never ready: the start fails at its limit, 10 s here, and within
+/// [`BOUND`] after it. The limit is well above what the two launches take by themselves (2.3 s
+/// measured), so a start that did not wait would come too early. The engine's end
 /// says `deadline`, and the session ends `start-failed`, before the caller is answered. Control:
 /// `rt_inf_08_a_start_waits_for_a_loading_engine`, on the same path.
 #[test]
@@ -423,7 +426,7 @@ fn rt_inf_08_an_engine_that_is_never_ready_fails_the_start() {
         let x = Lx::new();
         let reg = registry(&x);
         let mut m = model(&x, "never");
-        let limit = Duration::from_secs(2);
+        let limit = Duration::from_secs(10);
         m.limits.ready = limit;
         let began = Instant::now();
         let e = start(&x, &reg, m).await.unwrap_err();

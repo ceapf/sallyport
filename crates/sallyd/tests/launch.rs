@@ -1218,10 +1218,6 @@ fn a_dropped_launch_cleans_up_after_itself() {
 /// The longest a test waits for the launcher to stop a container nobody holds.
 const STOP_BOUND: Duration = Duration::from_secs(60);
 
-/// How long a test lets a launch it polled once run on unpolled: well past the start grace, so
-/// its task has sent its result into the channel the caller no longer polls.
-const PAST_THE_SEND: Duration = Duration::from_secs(5);
-
 /// Polls `done` every 100 ms until it holds; fails the test naming `what` after `bound`.
 async fn until(what: &str, bound: Duration, mut done: impl FnMut() -> bool) {
     let end = std::time::Instant::now() + bound;
@@ -1282,13 +1278,30 @@ async fn relaunch(x: &Lx, v: &sally_core::manifest::ValidatedManifest, tag: &str
     }
 }
 
-/// Polls `launch` once, so its task starts; the caller then never polls it again.
-async fn poll_once<F: std::future::Future + Unpin>(launch: &mut F) {
-    tokio::select! {
-        biased;
-        _ = launch => panic!("the launch finished at its first poll"),
-        () = std::future::ready(()) => {}
+/// Whether the launch task has sent its result: the channel wakes the caller that polled it.
+#[derive(Default)]
+struct Sent(std::sync::atomic::AtomicBool);
+
+impl Sent {
+    fn yet(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
+}
+
+impl std::task::Wake for Sent {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Polls `launch` once, so its task starts; the caller then never polls it again. The value says
+/// when the task has sent its result into the channel nobody polls (#524: never a fixed wait).
+fn poll_once<F: std::future::Future + Unpin>(launch: &mut F) -> std::sync::Arc<Sent> {
+    let sent = std::sync::Arc::new(Sent::default());
+    let waker = std::task::Waker::from(std::sync::Arc::clone(&sent));
+    let polled = std::pin::Pin::new(launch).poll(&mut std::task::Context::from_waker(&waker));
+    assert!(polled.is_pending(), "the launch finished at its first poll");
+    sent
 }
 
 /// RT-AG-08b: a workspace launch whose result was sent while its
@@ -1305,9 +1318,8 @@ fn rt_ag_08b_a_launch_result_sent_but_never_received_is_stopped() {
         let req = x.request(&v, "unreceived");
         let name = format!("sp-ws-{}", req.paths.id().as_str());
         let mut launch = Box::pin(x.launcher.launch_workspace(req));
-        poll_once(&mut launch).await;
-        until("control: the container runs", STOP_BOUND, || exists(&name)).await;
-        tokio::time::sleep(PAST_THE_SEND).await;
+        let sent = poll_once(&mut launch);
+        until("the launch sent its result", STOP_BOUND, || sent.yet()).await;
         assert!(exists(&name), "control: the container runs before the drop");
         let refused = x.launch(&v, "unreceived-2").await;
         assert!(
@@ -1339,9 +1351,8 @@ fn rt_ag_08b_a_harness_launch_result_sent_but_never_received_is_stopped() {
         let req = x.harness(&v, "h-unreceived");
         let name = format!("sp-h-{}", req.paths.id().as_str());
         let mut launch = Box::pin(x.launcher.launch_harness(req));
-        poll_once(&mut launch).await;
-        until("control: the harness runs", STOP_BOUND, || exists(&name)).await;
-        tokio::time::sleep(PAST_THE_SEND).await;
+        let sent = poll_once(&mut launch);
+        until("the launch sent its result", STOP_BOUND, || sent.yet()).await;
         assert!(exists(&name), "control: the harness runs before the drop");
         let refused = x
             .launcher
