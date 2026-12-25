@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::super::chat::hex;
 use super::*;
 use crate::rpc::testkit::{Sink, reach, recorder};
 
@@ -795,7 +796,10 @@ async fn a_stream_its_peer_does_not_read_is_cut_by_the_stop() {
         // Room for the first event only.
         let (tx, mut out) = mpsc::channel(1);
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(pump(events_rx, tx, rec, async { stopped.await.unwrap() }));
+        let task = tokio::spawn(async move {
+            let stopped = async { stopped.await.unwrap() };
+            pump(events_rx, tx, &Door::socket(rec), stopped).await;
+        });
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert!(!task.is_finished());
         stop.send("session-stop").unwrap();
@@ -824,7 +828,8 @@ async fn a_stream_that_never_waits_is_cut_by_the_stop() {
         events_tx.send(e).await.unwrap();
     }
     let (tx, mut out) = mpsc::channel(8);
-    pump(events_rx, tx, rec, std::future::ready("model-lost")).await;
+    let stopped = std::future::ready("model-lost");
+    pump(events_rx, tx, &Door::socket(rec), stopped).await;
     let entry = sink.last("llm.response");
     assert_cut(&entry, "model-lost");
     assert_eq!((&entry["events"], &entry["bytes"]), (&json!(0), &json!(0)));
@@ -1448,7 +1453,9 @@ async fn pumped_items(items: Vec<StreamItem>) -> (Value, Vec<Bytes>) {
     }
     drop(events_tx);
     let (tx, mut rx) = mpsc::channel(4);
-    let task = tokio::spawn(pump(events_rx, tx, rec, std::future::pending()));
+    let task = tokio::spawn(async move {
+        pump(events_rx, tx, &Door::socket(rec), std::future::pending()).await;
+    });
     let mut out = Vec::new();
     while let Some(b) = rx.recv().await {
         out.push(b);
@@ -1542,7 +1549,9 @@ async fn a_stream_ends_when_its_peer_is_gone() {
     let (sink, rec) = recorder("sess-a");
     let (events_tx, events_rx) = mpsc::channel(1);
     let (tx, rx) = mpsc::channel(4);
-    let task = tokio::spawn(pump(events_rx, tx, rec, std::future::pending()));
+    let task = tokio::spawn(async move {
+        pump(events_rx, tx, &Door::socket(rec), std::future::pending()).await;
+    });
     drop(rx);
     tokio::time::timeout(Duration::from_secs(5), task)
         .await

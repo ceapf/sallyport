@@ -1,6 +1,7 @@
 //! `llm.sock`: the OpenAI-compatible endpoint the harness talks to (ARCHITECTURE §4.4, Task 7).
 
 pub mod body;
+pub(crate) mod chat;
 pub mod engine;
 pub mod engine_events;
 pub mod engine_reply;
