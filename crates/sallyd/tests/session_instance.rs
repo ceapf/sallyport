@@ -2,7 +2,7 @@
 //! (`Registry::attach_instance`), what becomes of a handle that is refused or whose caller goes
 //! away, and where the engine's end and the instance's removal come in the session's stop.
 //!
-//! No control method hands a session an instance yet: these tests launch it and attach it. The
+//! These tests launch the instance and attach it themselves, without a model's start. The
 //! fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

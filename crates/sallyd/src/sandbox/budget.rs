@@ -111,6 +111,12 @@ pub(super) fn within_host_share(bytes: u128, host: u64) -> bool {
     bytes * 100 <= u128::from(host) * HOST_SHARE_PERCENT
 }
 
+/// The most bytes that are within a host's share ([`within_host_share`]).
+pub(crate) fn host_share(host: u64) -> u64 {
+    // At most `host`, so it fits.
+    u64::try_from(u128::from(host) * HOST_SHARE_PERCENT / 100).unwrap_or(host)
+}
+
 /// A session with a model refused because its containers' memory limits together pass the host's
 /// share (`host-memory`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -211,6 +217,12 @@ mod tests {
         // 75% of 101 is 75.75: whole bytes under it pass.
         assert!(within_host_share(75, 101) && !within_host_share(76, 101));
         assert!(!within_host_share(u128::from(u64::MAX), u64::MAX));
+        // The most that is within the share, on any host.
+        for host in [0, 1, 2, 100, 101, 16 << 30, u64::MAX] {
+            let most = host_share(host);
+            assert!(within_host_share(most.into(), host), "{host}");
+            assert!(!within_host_share(u128::from(most) + 1, host), "{host}");
+        }
     }
 
     #[test]

@@ -1,26 +1,116 @@
-//! `sessions.create`: its connection watched until the reply, its script and manifest checked, the
-//! start, and what each way a start can fail is told and recorded as.
+//! `sessions.create`: its connection watched until the reply, its script or its model
+//! (`control_engine.rs`) and its manifest checked, the start, and what each way a start can fail
+//! is told and recorded as.
 
 use std::sync::Arc;
 
 use sally_core::audit::Actor;
 use sally_core::manifest::load;
+use sally_core::model::hash::Digest;
 use sally_core::secrets::StoreNames;
 use sally_core::text::escape_capped;
-use sally_proto::{CreateParams, Lifetime, ModelKind, method};
-use serde_json::json;
+use sally_proto::{CreateParams, Lifetime, ModelParams, method};
+use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncBufRead;
 
 use super::control::{Conn, Control, closed};
 use super::control_line::not_stopped;
 use super::control_methods::{
-    DETAIL_CHARS, Done, SessionSet, blocking, error_lines, refusal, session, value,
+    DETAIL_CHARS, Done, NotAdmitted, SessionSet, blocking, error_lines, params_of, refusal,
+    session, value,
 };
 use crate::approvals::Client;
+use crate::approvals::action::hex;
 use crate::approvals::queue::who;
 use crate::llm::scripted::Script;
 use crate::sandbox::{LaunchError, SessionId};
-use crate::session::{ClientLeft, StartError, StopOutcome, StopReason};
+use crate::session::{ChatSource, ClientLeft, StartError, StopOutcome, StopReason};
+
+/// `sessions.create`, admitted.
+#[derive(Debug)]
+pub struct CreateCall {
+    /// The manifest's YAML text.
+    pub manifest: String,
+    /// The session's model.
+    pub model: Option<ModelCall>,
+    /// What the session lives as long as.
+    pub lifetime: Option<Lifetime>,
+}
+
+/// The model of an admitted create.
+#[derive(Debug)]
+pub enum ModelCall {
+    /// A script, not parsed yet.
+    Scripted {
+        /// Its JSON Lines text.
+        script: String,
+        /// Whether the session is declared driven.
+        driven: bool,
+    },
+    /// A model of the library.
+    Library {
+        /// The model's SHA-256.
+        digest: Digest,
+        /// The SHA-256 of the chat templates its user was shown.
+        templates: Digest,
+    },
+}
+
+impl CreateCall {
+    /// The call for the `params` of a [`CreateParams`].
+    ///
+    /// # Errors
+    /// [`NotAdmitted::InvalidParams`] for any other params, a `model` given as an array of its
+    /// members (serde would take one), or a digest that is not 64 lowercase hex digits.
+    pub fn admit(params: Map<String, Value>) -> Result<Self, NotAdmitted> {
+        if params.get("model").is_some_and(Value::is_array) {
+            return Err(NotAdmitted::InvalidParams);
+        }
+        let p: CreateParams = params_of(params)?;
+        let digest = |hex: &str| Digest::parse(hex).map_err(|_| NotAdmitted::InvalidParams);
+        let model = match p.model {
+            None => None,
+            Some(ModelParams::Scripted { script, driven }) => {
+                Some(ModelCall::Scripted { script, driven })
+            }
+            Some(ModelParams::Library {
+                digest: model,
+                templates,
+            }) => Some(ModelCall::Library {
+                digest: digest(&model)?,
+                templates: digest(&templates)?,
+            }),
+        };
+        Ok(Self {
+            manifest: p.manifest,
+            model,
+            lifetime: p.lifetime,
+        })
+    }
+
+    /// What `rpc.request` records: the manifest's size and hash, and a script's, never a text;
+    /// the two hashes of a library's model; and the lifetime, when one is given.
+    pub(crate) fn request_args(&self, m: &mut Map<String, Value>) {
+        let sha = |text: &str| Value::from(hex(&Sha256::digest(text.as_bytes())));
+        m.insert("manifest_bytes".into(), Value::from(self.manifest.len()));
+        m.insert("manifest_sha256".into(), sha(&self.manifest));
+        match &self.model {
+            None => {}
+            Some(ModelCall::Scripted { script, .. }) => {
+                m.insert("script_bytes".into(), Value::from(script.len()));
+                m.insert("script_sha256".into(), sha(script));
+            }
+            Some(ModelCall::Library { digest, templates }) => {
+                m.insert("digest".into(), Value::from(digest.as_hex()));
+                m.insert("templates".into(), Value::from(templates.as_hex()));
+            }
+        }
+        if let Some(l) = self.lifetime {
+            m.insert("lifetime".into(), json!(l));
+        }
+    }
+}
 
 impl<S: SessionSet> Control<S> {
     /// `sessions.create`, its connection watched from here to the reply: `reader` is the
@@ -30,7 +120,7 @@ impl<S: SessionSet> Control<S> {
     /// its create hides its own end until the reply ([`closed`]).
     pub(crate) async fn create_watched<R: AsyncBufRead + Unpin>(
         &self,
-        p: CreateParams,
+        p: CreateCall,
         conn: &mut Conn,
         reader: &mut R,
     ) -> Done {
@@ -55,41 +145,32 @@ impl<S: SessionSet> Control<S> {
         Done::Close
     }
 
-    /// The script of a create's `model`, parsed whole before anything launches:
-    /// `Ok(None)` without a model. Only a scripted model declared driven starts, in this task,
-    /// and its script ends at its first content or fail turn ([`Script::driven`]). The parse
-    /// runs off the runtime: a script is up to [`sally_proto::MAX_SCRIPT_BYTES`].
-    /// TODO(#53): a model of the library, which a harness is served, is refused here.
-    async fn script_of(&self, p: &CreateParams, client: Client) -> Result<Option<Script>, Done> {
-        let Some(m) = &p.model else {
-            return Ok(None);
-        };
-        let (reason, detail) = if m.kind != ModelKind::Scripted {
-            (
-                "model-invalid",
-                "model.kind: only scripted is accepted".to_owned(),
-            )
-        } else if !m.driven {
+    /// The script `text` of a create's `model`, parsed whole before anything launches. Only a
+    /// session declared driven is served one, and its script ends at its first content or fail
+    /// turn ([`Script::driven`]). The parse runs off the runtime: a script is up to
+    /// [`sally_proto::MAX_SCRIPT_BYTES`].
+    /// TODO(#53): `llm.sock` serves no script.
+    async fn script_of(&self, text: String, driven: bool, client: Client) -> Result<Script, Done> {
+        let (reason, detail) = if driven {
+            let parsed =
+                blocking(move || Script::parse(&text).and_then(|s| s.driven().map(|()| s)));
+            match parsed.await {
+                Some(Ok(s)) => return Ok(s),
+                Some(Err(e)) => ("script-invalid", e.to_string()),
+                None => return Err(Done::Close),
+            }
+        } else {
             (
                 "scripted-not-driven",
                 "model.driven: a scripted model is served to a driver only".to_owned(),
             )
-        } else {
-            let text = m.script.clone();
-            let parsed =
-                blocking(move || Script::parse(&text).and_then(|s| s.driven().map(|()| s)));
-            match parsed.await {
-                Some(Ok(s)) => return Ok(Some(s)),
-                Some(Err(e)) => ("script-invalid", e.to_string()),
-                None => return Err(Done::Close),
-            }
         };
         Err(self.refuse_create(reason, &detail, client).await)
     }
 
-    /// A `sessions.create` refused before validation's verdict: `session.refuse` with `reason`
-    /// and `detail` (escaped, capped), and the same in the reply.
-    async fn refuse_create(&self, reason: &str, detail: &str, client: Client) -> Done {
+    /// A `sessions.create` refused before its start: `session.refuse` with `reason` and `detail`
+    /// (escaped, capped), and the same in the reply.
+    pub(super) async fn refuse_create(&self, reason: &str, detail: &str, client: Client) -> Done {
         let detail = escape_capped(detail.as_bytes(), DETAIL_CHARS);
         let args = json!({
             "method": method::SESSIONS_CREATE, "reason": reason, "detail": detail,
@@ -102,12 +183,19 @@ impl<S: SessionSet> Control<S> {
 
     /// `sessions.create`, whose client's end is told through `left`
     /// ([`create_watched`](Self::create_watched)).
-    async fn create(&self, p: CreateParams, conn: &mut Conn, left: &ClientLeft) -> Done {
+    async fn create(&self, p: CreateCall, conn: &mut Conn, left: &ClientLeft) -> Done {
         let client = conn.client;
         let bound = p.lifetime == Some(Lifetime::Connection);
-        let script = match self.script_of(&p, client).await {
-            Ok(s) => s,
-            Err(done) => return done,
+        // A script before the manifest, a library's model after it: the manifest says which.
+        let (script, library) = match p.model {
+            None => (None, None),
+            Some(ModelCall::Scripted { script, driven }) => {
+                match self.script_of(script, driven, client).await {
+                    Ok(s) => (Some(s), None),
+                    Err(done) => return done,
+                }
+            }
+            Some(ModelCall::Library { digest, templates }) => (None, Some((digest, templates))),
         };
         let env = Arc::clone(&self.p.env);
         let store = Arc::clone(&self.p.secrets);
@@ -135,10 +223,21 @@ impl<S: SessionSet> Control<S> {
             }
             None => return Done::Close,
         };
+        let source = match library {
+            None => ChatSource::from(script),
+            Some((digest, templates)) => {
+                let asked = &validated.manifest.manifest().model;
+                let engine = self.engine_of(&digest, templates, asked, client, left);
+                match engine.await {
+                    Ok(m) => ChatSource::Model(Box::new(m)),
+                    Err(done) => return done,
+                }
+            }
+        };
         let starting = self
             .p
             .sessions
-            .start(Arc::new(validated), script, left.clone());
+            .start(Arc::new(validated), source, left.clone());
         match starting.await {
             Ok(info) => {
                 // Bound before the reply is written: a connection gone by then stops it at
@@ -162,24 +261,29 @@ impl<S: SessionSet> Control<S> {
                 Some(escape_capped(e.detail().as_bytes(), DETAIL_CHARS)),
                 Vec::new(),
             )),
-            Err(e) => {
-                let reason = start_reason(&e);
-                let detail = escape_capped(e.to_string().as_bytes(), DETAIL_CHARS);
-                let mut args = json!({
-                    "method": method::SESSIONS_CREATE, "reason": reason, "detail": detail,
-                    "client": who(client),
-                });
-                if let (Some(id), Some(a)) = (refused_start_id(&e), args.as_object_mut()) {
-                    a.insert("id".to_owned(), json!(id));
-                }
-                if let (StartError::Unwanted { .. }, Some(a)) = (&e, args.as_object_mut()) {
-                    a.insert("cause".to_owned(), json!(StopReason::Disconnect.as_str()));
-                }
-                let data = refusal(reason, Some(detail), Vec::new());
-                self.refuse(Actor::Sallyd, "session.refuse", args, data)
-                    .await
-            }
+            Err(e) => self.start_refused(&e, client).await,
         }
+    }
+
+    /// A start that failed as `e` with no entry of its own: `session.refuse` with its reason, the
+    /// session it had minted and, for a client that left, that cause; and the same reason in the
+    /// reply.
+    pub(super) async fn start_refused(&self, e: &StartError, client: Client) -> Done {
+        let reason = start_reason(e);
+        let detail = escape_capped(e.to_string().as_bytes(), DETAIL_CHARS);
+        let mut args = json!({
+            "method": method::SESSIONS_CREATE, "reason": reason, "detail": detail,
+            "client": who(client),
+        });
+        if let (Some(id), Some(a)) = (refused_start_id(e), args.as_object_mut()) {
+            a.insert("id".to_owned(), json!(id));
+        }
+        if let (StartError::Unwanted { .. }, Some(a)) = (e, args.as_object_mut()) {
+            a.insert("cause".to_owned(), json!(StopReason::Disconnect.as_str()));
+        }
+        let data = refusal(reason, Some(detail), Vec::new());
+        self.refuse(Actor::Sallyd, "session.refuse", args, data)
+            .await
     }
 
     /// A launch of session `sid` whose task ended without a result: the launcher's own

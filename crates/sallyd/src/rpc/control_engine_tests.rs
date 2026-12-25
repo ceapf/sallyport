@@ -1,0 +1,370 @@
+//! A create that names a model of the library: what its start is given, what each refusal before
+//! the start is recorded as, and a client that leaves while the model is checked.
+
+use std::os::unix::fs::PermissionsExt as _;
+
+use sally_core::library::{Entry, LibraryError};
+use sally_core::model::hash::Digest;
+
+use super::*;
+use crate::hf::testkit::{gguf, gguf_of, gguf_sized, sha};
+
+/// Bytes of a model whose hash takes long enough for a client to leave during it.
+const LARGE: usize = 64 << 20;
+/// How long a test gives a create that would do more than it may to do it.
+const GRACE: Duration = Duration::from_millis(100);
+
+/// Stores `bytes` in `f`'s library: its digest and its templates' digest.
+fn stored(f: &Fx, bytes: &[u8]) -> (Digest, Digest) {
+    let path = f.scratch.0.join("model.gguf");
+    std::fs::write(&path, bytes).unwrap();
+    let mut lib = f.control.p.library.lock().unwrap();
+    let entry = lib.import_file(&path, None, |_: &Entry| true).unwrap();
+    let templates = lib.inspect(entry.digest()).unwrap();
+    let templates = templates.templates_digest().clone();
+    (entry.digest().clone(), templates)
+}
+
+/// The blob of model `d`.
+fn blob(f: &Fx, d: &Digest) -> PathBuf {
+    let blobs = f.scratch.0.join("state/library/blobs/sha256");
+    blobs.join(d.as_hex())
+}
+
+/// A create of the model `m` (its digest and its templates') with `more` under the manifest's
+/// `model`, after its `ref`.
+fn create(m: &(Digest, Digest), reference: &str, more: &str) -> Value {
+    let manifest = format!(
+        "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: {reference}\n{more}"
+    );
+    json!({"manifest": manifest, "model": {
+        "kind": "library", "digest": m.0.as_hex(), "templates": m.1.as_hex(),
+    }})
+}
+
+/// Whether model `d` can be removed: no hand-off of it is left. Its gate refuses, so it stays.
+fn is_free(f: &Fx, d: &Digest) -> bool {
+    let lib = &mut *f.control.p.library.lock().unwrap();
+    match lib.remove(d, |_: &Entry| false) {
+        Err(LibraryError::InUse(_)) => false,
+        Err(LibraryError::NotRecorded(_)) => true,
+        r => panic!("{r:?}"),
+    }
+}
+
+/// Waits until a hand-off of model `d` holds its loan: its hash runs.
+async fn until_hashed(f: &Fx, d: &Digest) {
+    let begun = std::time::Instant::now();
+    while is_free(f, d) {
+        assert!(begun.elapsed() < STORE_WAIT, "never hashed");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// How long a whole create of model `m` takes, nearly all of it the hash; its loan is given back.
+async fn whole_create(f: &Fx, m: &(Digest, Digest)) -> Duration {
+    let mut w = f.connect_storing();
+    let begun = std::time::Instant::now();
+    let r = w.call("sessions.create", create(m, "any", "")).await;
+    let took = begun.elapsed();
+    assert_eq!(r["result"]["id"], json!("s-new"), "control: {r}");
+    f.fake.models.lock().unwrap().clear();
+    took
+}
+
+/// The start is given the model handed off, the image of `images.lock`, the manifest's context
+/// (its default is above the model's own, which it is lowered to) with the memory for that very
+/// context, and the host's processors less one. The request names both hashes.
+#[tokio::test]
+async fn a_create_with_a_model_starts_its_engine() {
+    let f = fx("engine-start");
+    let m = stored(&f, &gguf("start"));
+    let mut w = f.connect_storing();
+    for (more, context) in [("", 4096), ("  context: 512\n", 512)] {
+        let r = w.call("sessions.create", create(&m, "any", more)).await;
+        assert_eq!(r["result"]["id"], json!("s-new"), "{r}");
+        let start = f.fake.models.lock().unwrap().pop().unwrap();
+        assert_eq!(start.model.entry().digest(), &m.0);
+        assert_eq!(start.model.templates_digest(), &m.1);
+        assert_eq!(start.image.image().as_str(), ENGINE);
+        assert_eq!(start.size.context, context);
+        // Its file, 2 layers of 4 wide key and value rows for 2 heads, and the margin.
+        let cache = u64::from(context) * 2 * 2 * (4 + 4) * 2;
+        let file = start.model.entry().size();
+        assert_eq!(start.size.memory, file + cache + (1 << 30));
+        assert_eq!(start.cpus.millis(), 7_000);
+        assert_eq!(start.limits, crate::llm::engine::Limits::default());
+    }
+    assert_eq!(f.events(), ["rpc.request"; 2]);
+    let request = f.sink.last("rpc.request");
+    assert_eq!(request["digest"], json!(m.0.as_hex()));
+    assert_eq!(request["templates"], json!(m.1.as_hex()));
+    assert!(request.get("script_bytes").is_none(), "{request}");
+    assert_eq!(*f.fake.scripts.lock().unwrap(), [None, None]);
+}
+
+/// A model given as an array of what its members hold is not admitted, of either kind: each is
+/// named. Control: the same script, named, is.
+#[tokio::test]
+async fn a_model_is_given_by_its_members_names_only() {
+    let f = fx("engine-array");
+    let hash = "a".repeat(64);
+    let script = "{\"content\": \"hi\"}\n";
+    let mut w = f.connect();
+    for model in [
+        json!(["library", hash, hash]),
+        json!(["scripted", script, true]),
+    ] {
+        let p = json!({"manifest": MANIFEST, "model": model});
+        let r = w.call("sessions.create", p).await;
+        assert_eq!(r["error"]["code"], json!(-32602), "{r}");
+    }
+    assert_eq!(f.events(), ["rpc.deny"; 2]);
+    let model = json!({"kind": "scripted", "script": script, "driven": true});
+    let p = json!({"manifest": MANIFEST, "model": model});
+    let r = w.call("sessions.create", p).await;
+    assert_eq!(r["result"]["id"], json!("s-new"), "control: {r}");
+}
+
+/// A hash that is not 64 lowercase hex digits is no create: not admitted, nothing looked up.
+#[tokio::test]
+async fn a_model_named_by_no_digest_is_not_admitted() {
+    let f = fx("engine-hex");
+    let good = "a".repeat(64);
+    let mut w = f.connect();
+    for bad in ["", "abc", &"A".repeat(64), &"g".repeat(64), &"a".repeat(65)] {
+        for (digest, templates) in [(bad, good.as_str()), (good.as_str(), bad)] {
+            let model = json!({"kind": "library", "digest": digest, "templates": templates});
+            let p = json!({"manifest": MANIFEST, "model": model});
+            let r = w.call("sessions.create", p).await;
+            assert_eq!(r["error"]["code"], json!(-32602), "{bad:?}: {r}");
+        }
+    }
+    assert_eq!(f.events(), ["rpc.deny"; 10]);
+}
+
+/// What the manifest asks for and no engine is: refused before the model is looked at, which the
+/// library does not even have here. Control: with `any` the library is asked.
+#[tokio::test]
+async fn a_manifest_no_engine_can_serve_is_refused_before_the_hash() {
+    let f = fx("engine-unserved");
+    let m = (sha(b"absent"), sha(b"templates"));
+    let own = format!("library://{}", m.0.as_hex());
+    let mut w = f.connect();
+    for (reference, more, why) in [
+        ("any", "  gpu_layers: 5\n", "gpu-unsupported"),
+        ("library://granite", "", "model-ref"),
+    ] {
+        let r = w.call("sessions.create", create(&m, reference, more)).await;
+        assert_eq!(reason(&r), why, "{r}");
+        let refused = f.sink.last("session.refuse");
+        assert_eq!(refused["method"], json!("sessions.create"));
+        assert_eq!(refused["reason"], json!(why));
+        assert_eq!(refused["client"], client());
+    }
+    assert_eq!(
+        f.events()[1..],
+        ["session.refuse", "rpc.request", "session.refuse"]
+    );
+    for (reference, more) in [("any", "  gpu_layers: 0\n"), (own.as_str(), "")] {
+        let r = w.call("sessions.create", create(&m, reference, more)).await;
+        assert_eq!(reason(&r), "not_found", "control: {r}");
+    }
+    assert!(f.fake.started.lock().unwrap().is_empty());
+}
+
+/// Without an inference image nothing can run the model, so it is not hashed.
+#[tokio::test]
+async fn a_create_with_a_model_needs_an_inference_image() {
+    let mut f = fx("engine-image");
+    Arc::get_mut(&mut f.control).unwrap().p.engine = None;
+    let m = (sha(b"absent"), sha(b"templates"));
+    let r = f
+        .connect()
+        .call("sessions.create", create(&m, "any", ""))
+        .await;
+    assert_eq!(reason(&r), "no-default-image", "{r}");
+    assert_eq!(f.events(), ["rpc.request", "session.refuse"]);
+}
+
+/// Every refusal of the hand-off is one `model.refuse` naming the check, the model asked for and
+/// the client: no session entry, no start, and no use of the model left.
+#[tokio::test]
+async fn a_refused_hand_off_is_one_entry_naming_its_check() {
+    /// What is done to the stored model before the create.
+    type Spoil = fn(&Fx, &mut (Digest, Digest));
+    let changed: Spoil = |f, m| {
+        let blob = blob(f, &m.0);
+        let mode = |m| std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(m)).unwrap();
+        let mut bytes = std::fs::read(&blob).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        mode(0o644);
+        std::fs::write(&blob, bytes).unwrap();
+        mode(0o444);
+    };
+    let linked: Spoil = |f, m| {
+        std::fs::hard_link(blob(f, &m.0), f.scratch.0.join("second")).unwrap();
+    };
+    let unlisted: Spoil = |_, m| m.0 = sha(b"another model");
+    let other_templates: Spoil = |_, m| m.1 = sha(b"another template");
+    let kept: Spoil = |_, _| {};
+    let layers = |n| ("llama.block_count", n);
+    let (wide, heads) = (
+        ("llama.embedding_length", 8),
+        ("llama.attention.head_count", 2),
+    );
+    let trained = |n| ("llama.context_length", n);
+    for (n, (sized, spoil, why)) in [
+        (
+            vec![layers(2), wide, heads, trained(4096)],
+            changed,
+            "blob_hash_mismatch",
+        ),
+        (
+            vec![layers(2), wide, heads, trained(4096)],
+            linked,
+            "blob_linked",
+        ),
+        (
+            vec![layers(2), wide, heads, trained(4096)],
+            unlisted,
+            "not_found",
+        ),
+        (
+            vec![layers(2), wide, heads, trained(4096)],
+            other_templates,
+            "templates_mismatch",
+        ),
+        // No training context, a zero one, and 13 GiB on a host of 16: more than three quarters
+        // of it, and less than all.
+        (vec![layers(2), wide, heads], kept, "model-unfit"),
+        (
+            vec![layers(2), wide, heads, trained(0)],
+            kept,
+            "model-unfit",
+        ),
+        (
+            vec![layers(3 << 15), wide, heads, trained(4096)],
+            kept,
+            "model-unfit",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let f = fx(&format!("engine-refused-{n}"));
+        let imported = stored(&f, &gguf_sized("refused", &sized));
+        let mut m = imported.clone();
+        spoil(&f, &mut m);
+        let r = f
+            .connect()
+            .call("sessions.create", create(&m, "any", ""))
+            .await;
+        assert_eq!(reason(&r), why, "{n}: {r}");
+        assert_eq!(f.events(), ["rpc.request", "model.refuse"], "{n}");
+        assert_eq!(
+            f.sink.last("model.refuse"),
+            json!({"method": "sessions.create", "reason": why, "digest": m.0.as_hex(),
+                   "client": client()})
+        );
+        assert!(f.fake.started.lock().unwrap().is_empty());
+        assert!(is_free(&f, &imported.0), "{n}: still in use");
+    }
+}
+
+/// The one refusal of a client that left before anything of a session existed, after `from`
+/// entries, with `started` sessions started before it.
+fn assert_left(f: &Fx, from: usize, started: usize) {
+    assert_eq!(f.events()[from..], ["rpc.request", "session.refuse"]);
+    let refused = f.sink.last("session.refuse");
+    assert_eq!(refused["reason"], json!("start-failed"));
+    assert_eq!(refused["cause"], json!("disconnect"));
+    assert!(refused.get("id").is_none(), "{refused}");
+    assert_eq!(f.fake.started.lock().unwrap().len(), started);
+}
+
+/// The client leaves while its model is hashed: the hash is stopped, the model is free again by
+/// the time the refusal is recorded, and no session is started. A hash that went to its end
+/// would be told from this by its time only, so the time is held to a part of a whole one.
+#[tokio::test]
+async fn a_client_that_leaves_during_the_hash_stops_it() {
+    let f = fx("engine-left-hash");
+    let m = stored(&f, &gguf_of("large", LARGE / 4));
+    let whole = whole_create(&f, &m).await;
+    let mut w = f.connect();
+    w.send("sessions.create", create(&m, "any", "")).await;
+    until_hashed(&f, &m.0).await;
+    let left = std::time::Instant::now();
+    w.w.shutdown().await.unwrap();
+    w.ended().await;
+    let left = left.elapsed();
+    assert!(left < whole / 2, "ended after {left:?} of {whole:?}");
+    assert_left(&f, 1, 1);
+    assert!(is_free(&f, &m.0));
+}
+
+/// Clients leave while their creates wait for the library, which another call holds. None is
+/// waited for; however many leave, one thread waits for the library in their place; and what it
+/// asks of the library leaves no use of the model once that is free. What is counted is the
+/// handles to the library: each thread that waits for it has one.
+#[tokio::test]
+async fn a_client_that_leaves_while_the_library_is_held_is_not_waited_for() {
+    let f = fx("engine-left-lock");
+    let m = stored(&f, &gguf("held"));
+    let library = Arc::clone(&f.control.p.library);
+    let handles = || Arc::strong_count(&library);
+    let none = handles();
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let (taken, holding) = std::sync::mpsc::channel();
+    let held_by = Arc::clone(&library);
+    let holder = std::thread::spawn(move || {
+        let _guard = held_by.lock().unwrap();
+        taken.send(()).unwrap();
+        let _ = held.recv();
+    });
+    holding.recv().unwrap();
+    // The holder's, and one for the creates.
+    let waiting = none + 2;
+    for n in 0..3 {
+        let mut w = f.connect();
+        w.send("sessions.create", create(&m, "any", "")).await;
+        eventually(|| f.events().len() == 2 * n + 1 && handles() >= waiting).await;
+        // Time for one more thread, were it not for the bound.
+        tokio::time::sleep(GRACE).await;
+        assert_eq!(handles(), waiting, "threads after create {n}");
+        w.w.shutdown().await.unwrap();
+        w.ended().await;
+        assert_left(&f, 2 * n, 0);
+    }
+    assert_eq!(handles(), waiting);
+    drop(hold);
+    holder.join().unwrap();
+    // The one that waited has asked for the model by then, and nobody was there to take it.
+    eventually(|| handles() == none).await;
+    eventually(|| is_free(&f, &m.0)).await;
+    // Its place is free again too.
+    let r = f
+        .connect()
+        .call("sessions.create", create(&m, "any", ""))
+        .await;
+    assert_eq!(r["result"]["id"], json!("s-new"), "{r}");
+}
+
+/// A create that is dropped, as a shutdown drops it, stops its hash too, and records nothing.
+#[tokio::test]
+async fn a_dropped_create_stops_its_hash() {
+    let f = fx("engine-dropped");
+    let m = stored(&f, &gguf_of("dropped", LARGE / 4));
+    let whole = whole_create(&f, &m).await;
+    let mut w = f.connect();
+    w.send("sessions.create", create(&m, "any", "")).await;
+    until_hashed(&f, &m.0).await;
+    let dropped = std::time::Instant::now();
+    w.task.abort();
+    assert!((&mut w.task).await.unwrap_err().is_cancelled());
+    eventually(|| is_free(&f, &m.0)).await;
+    let took = dropped.elapsed();
+    assert!(took < whole / 2, "free after {took:?} of {whole:?}");
+    assert_eq!(f.events(), ["rpc.request"; 2]);
+    assert_eq!(f.fake.started.lock().unwrap().len(), 1);
+}

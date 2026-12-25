@@ -573,7 +573,6 @@ async fn rt_drv_08_a_model_is_refused_unless_scripted_declared_driven_with_a_goo
     let control = f.events();
     for (p, why) in [
         (model(false, "scripted", TWO), "scripted-not-driven"),
-        (model(true, "none", TWO), "model-invalid"),
         (model(true, "scripted", "{\"x\":1}"), "script-invalid"),
         (
             model(true, "scripted", "{\"fail\":true,\"fail\":true}"),
@@ -604,8 +603,6 @@ async fn rt_drv_08_a_model_is_refused_unless_scripted_declared_driven_with_a_goo
             "session.refuse",
             "rpc.request",
             "session.refuse",
-            "rpc.request",
-            "session.refuse",
         ]
     );
     let last = f.sink.last("session.refuse");
@@ -613,6 +610,14 @@ async fn rt_drv_08_a_model_is_refused_unless_scripted_declared_driven_with_a_goo
         last["detail"].as_str().unwrap().contains("turn 2: follows"),
         "{last}"
     );
+    // Another kind is no create at all: it is not admitted.
+    let before = f.events().len();
+    for kind in ["none", "library", "llama"] {
+        let r = w.call("sessions.create", model(true, kind, TWO)).await;
+        assert_eq!(r["error"]["code"], json!(-32602), "{kind}: {r}");
+    }
+    assert_eq!(f.events()[before..], ["rpc.deny"; 3]);
+    assert_eq!(f.fake.started.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

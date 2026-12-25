@@ -129,7 +129,7 @@ impl Launcher {
             subject.entry(
                 LOAD_EVENT,
                 crate::sandbox::types::Role::Inference,
-                load_args(&req.model, &req.image),
+                load_args(req),
             ),
             req.level,
         )
@@ -207,19 +207,22 @@ impl RoleRunning {
     }
 }
 
-/// The args of a model's `infer.load` entry: what the hand-off checked, and the image it is
-/// loaded into with the engine commit its lock names.
-fn load_args(m: &VerifiedModel, image: &EngineImage) -> [(&'static str, serde_json::Value); 6] {
-    let e = m.entry();
+/// The args of a model's `infer.load` entry: what the hand-off checked, the image it is loaded
+/// into with the engine commit its lock names, and what the engine is given.
+fn load_args(req: &InferenceRequest) -> [(&'static str, serde_json::Value); 9] {
+    let e = req.model.entry();
     [
-        ("image", image.image().as_str().into()),
+        ("image", req.image.image().as_str().into()),
         (
             "engine_commit",
-            image.commit().map(EngineCommit::as_str).into(),
+            req.image.commit().map(EngineCommit::as_str).into(),
         ),
         ("digest", e.digest().as_hex().into()),
-        ("templates", m.templates_digest().as_hex().into()),
+        ("templates", req.model.templates_digest().as_hex().into()),
         ("size", e.size().into()),
         ("format", e.format().name().into()),
+        ("context", req.context.into()),
+        ("cpus", serde_json::json!(req.cpus)),
+        ("memory", req.memory.bytes().into()),
     ]
 }

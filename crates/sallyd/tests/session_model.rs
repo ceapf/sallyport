@@ -6,14 +6,15 @@
 //!
 //! What the engine answers is the stand-in's: the bundled engine is not run here. A leg whose
 //! answer is the engine's own ("stand-in" in its test) has its body in `common::served`, which
-//! `tests/engine_rows.rs` runs with the bundled engine. No control method starts such a session
-//! yet. The fixture is `common::container`; these tests never skip.
+//! `tests/engine_rows.rs` runs with the bundled engine. The same from a `sessions.create` is
+//! `tests/control/library_model.rs`. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sally_core::manifest::{ByteSize, Cpus};
+use sally_core::manifest::Cpus;
+use sally_core::model::fit::EngineSize;
 use sallyd::llm::engine::Limits;
 use sallyd::sandbox::{ImageRef, UNLOAD_EVENT};
 use sallyd::session::{
@@ -41,9 +42,11 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
     ModelStart {
         model: x.model(),
         image: as_engine(engine_image(mode)),
-        context: CONTEXT,
+        size: EngineSize {
+            context: CONTEXT,
+            memory: ROOMY,
+        },
         cpus: Cpus::from_millis(1000),
-        memory: ByteSize::from_bytes(ROOMY),
         limits: Limits::default(),
     }
 }
@@ -113,7 +116,7 @@ fn rt_inf_04_an_engine_killed_at_its_memory_limit_ends_its_session_model_lost() 
         let x = Lx::new();
         let reg = registry(&x);
         let mut m = model(&x, "grow");
-        m.memory = ByteSize::from_bytes(TIGHT);
+        m.size.memory = TIGHT;
         let s = start(&x, &reg, m).await.unwrap();
         assert_cut(&x, &s).await;
         until_ended(&x, &reg).await;
@@ -135,10 +138,10 @@ fn rt_inf_09_a_model_past_the_hosts_share_is_refused_with_nothing_made() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
-        let half = ByteSize::from_bytes(HOST_MEMORY.bytes() / 2);
+        let half = HOST_MEMORY.bytes() / 2;
         let begin = |workspace: &str| {
             let mut m = model(&x, "valid");
-            m.memory = half;
+            m.size.memory = half;
             let manifest = format!("runtime:\n  memory: {workspace}\n{RISKY_SHELL}");
             let v = x.f.validated(&manifest);
             let reg = Arc::clone(&reg);

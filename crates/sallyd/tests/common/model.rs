@@ -7,17 +7,39 @@ use std::path::Path;
 use sally_core::library::{Entry, Library};
 use sallyd::sandbox::VerifiedModel;
 
-/// A small valid GGUF v3 file: two string keys (the second is `tag`), one F32 tensor of 8.
+/// The model's training context, in tokens.
+pub const TRAINED: u32 = 4096;
+/// What an engine for the model is sized by: 2 layers, 8 wide, 2 heads.
+const SIZED: [(&str, u32); 4] = [
+    ("llama.block_count", 2),
+    ("llama.embedding_length", 8),
+    ("llama.attention.head_count", 2),
+    ("llama.context_length", TRAINED),
+];
+
+/// A small valid GGUF v3 file: what an engine is [`SIZED`] by, two string keys (the second is
+/// `tag`), one F32 tensor of 8.
 pub fn gguf(tag: &str) -> Vec<u8> {
+    gguf_of(tag, 8)
+}
+
+/// [`gguf`] with a tensor of `floats` F32 (a multiple of 8).
+pub fn gguf_of(tag: &str, floats: usize) -> Vec<u8> {
     fn s(out: &mut Vec<u8>, v: &[u8]) {
         out.extend_from_slice(&(v.len() as u64).to_le_bytes());
         out.extend_from_slice(v);
     }
+    const U32: u32 = 4;
     const STRING: u32 = 8;
     let mut out = b"GGUF".to_vec();
     out.extend_from_slice(&3_u32.to_le_bytes());
     out.extend_from_slice(&1_u64.to_le_bytes());
-    out.extend_from_slice(&2_u64.to_le_bytes());
+    out.extend_from_slice(&(2 + SIZED.len() as u64).to_le_bytes());
+    for (k, v) in SIZED {
+        s(&mut out, k.as_bytes());
+        out.extend_from_slice(&U32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     for (k, v) in [("general.architecture", "llama"), ("general.name", tag)] {
         s(&mut out, k.as_bytes());
         out.extend_from_slice(&STRING.to_le_bytes());
@@ -25,11 +47,11 @@ pub fn gguf(tag: &str) -> Vec<u8> {
     }
     s(&mut out, b"w");
     out.extend_from_slice(&1_u32.to_le_bytes());
-    out.extend_from_slice(&8_u64.to_le_bytes());
+    out.extend_from_slice(&(floats as u64).to_le_bytes());
     out.extend_from_slice(&0_u32.to_le_bytes());
     out.extend_from_slice(&0_u64.to_le_bytes());
     out.resize(out.len().next_multiple_of(32), 0);
-    out.extend_from_slice(&[0_u8; 32]);
+    out.resize(out.len() + 4 * floats, 0);
     out
 }
 

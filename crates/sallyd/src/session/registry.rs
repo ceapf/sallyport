@@ -33,7 +33,7 @@ use std::time::Duration;
 use sally_core::audit::{Actor, AuditError, NewEntry};
 use sally_core::manifest::{AuditLevel, ByteSize, Validated, ValidatedManifest};
 use sally_proto::{ModelKind, SessionModel};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -399,8 +399,8 @@ impl Registry {
     }
 
     /// [`start`](Self::start) of a session whose harness is served `model`: answered once its
-    /// engine is ready and `llm.sock` is served too (`model.rs`). No control method passes a
-    /// model.
+    /// engine is ready and `llm.sock` is served too (`model.rs`). For tests: a create starts one by
+    /// [`start_watched`](Self::start_watched), as this does with a client that stays.
     ///
     /// # Errors
     /// [`StartError`], as for [`start`](Self::start); a failure of the model's start is answered
@@ -445,7 +445,7 @@ impl Registry {
         source: ChatSource,
         left: ClientLeft,
     ) -> Result<SessionInfo, StartError> {
-        let shown = source.shown();
+        let (shown, recorded) = (source.shown(), source.recorded());
         let (script, model) = match source {
             ChatSource::None => (None, None),
             ChatSource::Script(s) => (Some(s), None),
@@ -461,7 +461,7 @@ impl Registry {
         if let Some(m) = &model {
             let workspace = validated.manifest.manifest().runtime.memory;
             let host = self.p.host_memory.bytes();
-            admit_memory(workspace.bytes(), m.memory.bytes(), host)?;
+            admit_memory(workspace.bytes(), m.size.memory, host)?;
         }
         let id = fresh_id(&self.p.scope).map_err(StartError::Id)?;
         let sid = id.as_str().to_owned();
@@ -538,7 +538,7 @@ impl Registry {
             .args(json!({
                 "manifest": v.name,
                 "container": running.name(),
-                "model": json!(shown),
+                "model": recorded,
             }));
         if let Err(e) = self.audit(&sid, begun, level).await {
             self.p
@@ -961,10 +961,10 @@ impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
     fn start(
         &self,
         validated: Arc<Validated>,
-        script: Option<Script>,
+        source: ChatSource,
         left: ClientLeft,
     ) -> impl std::future::Future<Output = Result<SessionInfo, StartError>> + Send {
-        Registry::start_watched(self, validated, script.into(), left)
+        Registry::start_watched(self, validated, source, left)
     }
 
     fn stop(&self, id: &str) -> impl std::future::Future<Output = Option<StopOutcome>> + Send {
@@ -1009,7 +1009,7 @@ impl From<Option<Script>> for ChatSource {
 }
 
 impl ChatSource {
-    /// As listed, and as `session.start` records it.
+    /// As listed, and as the create's reply shows it.
     fn shown(&self) -> SessionModel {
         match self {
             Self::None => SessionModel::none(),
@@ -1018,14 +1018,26 @@ impl ChatSource {
                 driven: true,
                 sha256: Some(s.sha256.clone()),
                 turns: u32::try_from(s.turns.len()).ok(),
+                context: None,
             },
             Self::Model(m) => SessionModel {
                 kind: ModelKind::Library,
                 driven: false,
                 sha256: Some(m.model.entry().digest().as_hex().to_owned()),
                 turns: None,
+                context: Some(m.size.context),
             },
         }
+    }
+
+    /// As `session.start` records it: as shown, and for an engine the limits it gets.
+    fn recorded(&self) -> Value {
+        let mut shown = json!(self.shown());
+        if let (Self::Model(m), Some(o)) = (self, shown.as_object_mut()) {
+            o.insert("cpus".to_owned(), json!(m.cpus));
+            o.insert("memory".to_owned(), json!(m.size.memory));
+        }
+        shown
     }
 }
 

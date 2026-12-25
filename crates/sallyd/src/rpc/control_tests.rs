@@ -25,7 +25,9 @@ use crate::rpc::drive::Driver;
 use crate::rpc::line::Line;
 use crate::rpc::testkit::{FakeExec, Row, Sink, WAIT, joined, recorder};
 use crate::sandbox::LaunchError;
-use crate::session::{ClientLeft, SessionInfo, SessionState, StartError, StopOutcome};
+use crate::session::{
+    ChatSource, ClientLeft, ModelStart, SessionInfo, SessionState, StartError, StopOutcome,
+};
 
 const PEER: Peer = Peer {
     uid: 1000,
@@ -51,8 +53,11 @@ struct Fake {
     stopped: StdMutex<Vec<String>>,
     /// The drive handles of the driven sessions among `live`.
     drivers: StdMutex<std::collections::HashMap<String, Arc<Driver>>>,
-    /// The script each start was given (`None`: no model).
+    /// The script each start was given (`None`: none).
     scripts: StdMutex<Vec<Option<Script>>>,
+    /// The models of the library that starts were given, in order. Each stays in use while it is
+    /// here.
+    models: StdMutex<Vec<ModelStart>>,
     /// The line modes of the sessions among `live` that have one.
     lines: StdMutex<std::collections::HashMap<String, Arc<Line<Arc<FakeExec>>>>>,
     /// The sessions stopped because their bound connection closed.
@@ -136,12 +141,20 @@ impl SessionSet for Arc<Fake> {
     fn start(
         &self,
         validated: Arc<Validated>,
-        script: Option<Script>,
+        source: ChatSource,
         left: ClientLeft,
     ) -> impl Future<Output = Result<SessionInfo, StartError>> + Send {
         self.lefts.lock().unwrap().push(left.clone());
         let held = self.held.lock().unwrap().clone();
         let until_left = self.until_left.load(std::sync::atomic::Ordering::SeqCst);
+        let script = match source {
+            ChatSource::None => None,
+            ChatSource::Script(s) => Some(s),
+            ChatSource::Model(m) => {
+                self.models.lock().unwrap().push(*m);
+                None
+            }
+        };
         self.scripts.lock().unwrap().push(script);
         self.verdicts.lock().unwrap().push(Arc::clone(&validated));
         let r = match self.start_err.lock().unwrap().take() {
@@ -267,6 +280,19 @@ impl Puller for NoHub {
     }
 }
 
+/// The inference image of every fixture: the fake sessions start nothing from it.
+const ENGINE: &str = "localhost/sallyport-inference@sha256:\
+    abababababababababababababababababababababababababababababababab";
+
+/// [`ENGINE`] as an `images.lock` names it.
+fn engine() -> Option<crate::daemon::bundled::EngineImage> {
+    crate::daemon::bundled::Bundled {
+        inference: Some(crate::sandbox::ImageRef::parse(ENGINE).unwrap()),
+        ..Default::default()
+    }
+    .engine()
+}
+
 /// A fixture whose library keeps `reserve(state directory)` bytes free and whose pulls go to
 /// `puller`.
 fn fx_of(
@@ -293,6 +319,7 @@ fn fx_of(
         crash: crate::daemon::crash::CrashReporter::channel().0,
         library: Arc::new(std::sync::Mutex::new(library)),
         puller,
+        engine: engine(),
     }));
     Fx {
         control,
@@ -1880,6 +1907,9 @@ mod create;
 
 #[path = "control_drive_tests.rs"]
 mod drive;
+
+#[path = "control_engine_tests.rs"]
+mod engine;
 
 #[path = "control_line_tests.rs"]
 mod line_mode;

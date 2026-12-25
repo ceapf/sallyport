@@ -371,9 +371,10 @@ G4 Run attacker code outside any sandbox
 │                                                    §6]
 ├─ Launch a blob changed after its import, or one stored under looser rules
 │                                                   [blobs stored 0444 in Sallyport's state directory;
-│                                                    OPEN (#210): a stored blob is never hashed again,
-│                                                    and the launch side checks its path, owner and
-│                                                    mode only; §6]
+│                                                    before each launch the library checks the blob's
+│                                                    owner, mode, size and single link, hashes it whole
+│                                                    again and parses its header under today's rules;
+│                                                    a refusal makes no container → RT-MDL-12; §6]
 ├─ safetensors header bomb                          [`.safetensors` refused by name, `format_not_allowed`, before any
 │                                                    byte is read (`sally-core::model::detect`); the bounded header
 │                                                    check is M2 Task 2, not built → RT-MDL-08 when it lands]

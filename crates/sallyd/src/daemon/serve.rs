@@ -487,6 +487,7 @@ async fn serve(
     let library = Arc::new(std::sync::Mutex::new(library));
     // The one approver: every session's desk tells it, control watchers hear it.
     let hub = Arc::new(Hub::default());
+    let engine = bundled.engine();
     let registry = Registry::new(RegistryParts {
         launcher: Arc::clone(&launcher),
         audit: Arc::clone(&audit),
@@ -515,6 +516,7 @@ async fn serve(
         crash: crash.clone(),
         library,
         puller: Arc::new(crate::hf::hub::SystemHub::system()),
+        engine,
     }))
     .listen(bind_control(lock)?, ids.uid, crash.clone());
     log.info(LOG, "serving", &[("socket", CONTROL_SOCK)]);

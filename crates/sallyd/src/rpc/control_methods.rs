@@ -15,8 +15,7 @@ use sally_core::model::hash::Digest;
 use sally_core::text::escape_capped;
 use sally_proto::method;
 use sally_proto::{
-    Changes, CreateParams, DecideParams, ErrorData, NoParams, Prompts, SessionParams, Sessions,
-    Stopped,
+    Changes, DecideParams, ErrorData, NoParams, Prompts, SessionParams, Sessions, Stopped,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -25,6 +24,7 @@ use tokio::io::AsyncBufRead;
 use super::attach::{self, Asked, ConnState};
 pub use super::attach::{AttachCall, InputCall};
 use super::control::{Conn, Control, closed};
+pub use super::control_create::{CreateCall, ModelCall};
 pub use super::control_models::ImportCall;
 use super::control_models::digest_of;
 pub use super::control_pull::PullCall;
@@ -38,9 +38,8 @@ use super::line::Line;
 use super::message::Id;
 use crate::approvals::queue::who;
 use crate::approvals::{Client, Desk, Seen};
-use crate::llm::scripted::Script;
 use crate::sandbox::{ChangesError, SessionId, session_changes};
-use crate::session::{ClientLeft, SessionInfo, StartError, StopOutcome};
+use crate::session::{ChatSource, ClientLeft, SessionInfo, StartError, StopOutcome};
 use crate::tools::shell::Streamer;
 
 /// `sessions.list`, `sessions.changes` and `approvals.list` per second, daemon-wide.
@@ -80,12 +79,12 @@ pub trait SessionSet: Clone + Send + Sync + 'static {
     /// Session `id`'s drive handle: only a session declared driven at start has one.
     fn driver(&self, id: &str) -> Option<Arc<Driver>>;
     /// Starts a session from the validator's whole verdict `validated` (the manifest with its
-    /// warnings, so none can be dropped by omission); with a `script`, declared driven. Told
+    /// warnings, so none can be dropped by omission), its chats answered by `source`. Told
     /// through `left` that its client left, the start ends its session.
     fn start(
         &self,
         validated: Arc<Validated>,
-        script: Option<Script>,
+        source: ChatSource,
         left: ClientLeft,
     ) -> impl Future<Output = Result<SessionInfo, StartError>> + Send;
     /// Stops session `id` (a client's request); `None`: no such session.
@@ -96,8 +95,8 @@ pub trait SessionSet: Clone + Send + Sync + 'static {
 /// `jsonrpc_message` fuzz target.
 #[derive(Debug)]
 pub enum Call {
-    /// `sessions.create`.
-    Create(CreateParams),
+    /// `sessions.create` ([`CreateCall::admit`]).
+    Create(CreateCall),
     /// `sessions.list`.
     List,
     /// `sessions.stop`, its id already canonical.
@@ -146,7 +145,7 @@ impl Call {
     /// [`NotAdmitted`].
     pub fn parse(method: &str, params: Map<String, Value>) -> Result<Self, NotAdmitted> {
         match method {
-            method::SESSIONS_CREATE => Ok(Self::Create(params_of(params)?)),
+            method::SESSIONS_CREATE => CreateCall::admit(params).map(Self::Create),
             method::SESSIONS_LIST => params_of::<NoParams>(params).map(|_| Self::List),
             method::SESSIONS_STOP => Ok(Self::Stop(session_id(params)?)),
             method::SESSIONS_CHANGES => Ok(Self::Changes(session_id(params)?)),
@@ -257,24 +256,7 @@ impl Call {
     pub(crate) fn request_args(&self) -> Map<String, Value> {
         let mut m = Map::new();
         match self {
-            Self::Create(p) => {
-                use sha2::Digest as _;
-                let sha =
-                    crate::approvals::action::hex(&sha2::Sha256::digest(p.manifest.as_bytes()));
-                m.insert("manifest_bytes".into(), Value::from(p.manifest.len()));
-                m.insert("manifest_sha256".into(), Value::from(sha));
-                // The script's size and hash, never its text.
-                if let Some(model) = &p.model {
-                    let sha = crate::approvals::action::hex(&sha2::Sha256::digest(
-                        model.script.as_bytes(),
-                    ));
-                    m.insert("script_bytes".into(), Value::from(model.script.len()));
-                    m.insert("script_sha256".into(), Value::from(sha));
-                }
-                if let Some(l) = p.lifetime {
-                    m.insert("lifetime".into(), json!(l));
-                }
-            }
+            Self::Create(c) => c.request_args(&mut m),
             Self::Stop(id) | Self::Changes(id) | Self::Drive(id) => {
                 m.insert("id".into(), Value::from(id.as_str()));
             }
@@ -301,7 +283,7 @@ impl Call {
     }
 }
 
-fn params_of<T: DeserializeOwned>(params: Map<String, Value>) -> Result<T, NotAdmitted> {
+pub(super) fn params_of<T: DeserializeOwned>(params: Map<String, Value>) -> Result<T, NotAdmitted> {
     serde_json::from_value(Value::Object(params)).map_err(|_| NotAdmitted::InvalidParams)
 }
 
