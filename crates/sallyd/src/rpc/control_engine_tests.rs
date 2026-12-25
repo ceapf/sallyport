@@ -201,8 +201,9 @@ fn with_harness(m: &(Digest, Digest), harness: Value) -> Value {
 
 /// A create asks for a harness by its task: without one, with one that is empty, holds a NUL or is
 /// a byte too long, with another member, as an array (which serde takes for the object) or as any
-/// other value it is not admitted, and nothing of it is recorded or started. The request says that
-/// one was asked for and the task's size and hash, and the start is given it with the model.
+/// other value it is not admitted, and nothing of it is recorded or started: the denial has none of
+/// its text. The request says that one was asked for and the task's size and hash, and the start is
+/// given it with the model.
 /// Control: absent, or `null`, asks for none, and the request then says nothing of it.
 #[tokio::test]
 async fn a_harness_is_asked_for_by_its_task() {
@@ -212,16 +213,16 @@ async fn a_harness_is_asked_for_by_its_task() {
     let most = "\u{e9}".repeat(MAX_TASK_BYTES / 2);
     let bad = [
         json!([]),
-        json!(["t"]),
+        json!(["words"]),
         json!(true),
-        json!("x"),
+        json!("words"),
         json!(1),
         json!({}),
         json!({"task": null}),
         json!({"task": ""}),
-        json!({"task": "a\0b"}),
+        json!({"task": "words\0b"}),
         json!({"task": format!("{most}x")}),
-        json!({"task": "t", "x": 1}),
+        json!({"task": "words", "x": 1}),
     ];
     for (i, harness) in bad.iter().enumerate() {
         let p = with_harness(&m, harness.clone());
@@ -229,6 +230,10 @@ async fn a_harness_is_asked_for_by_its_task() {
         assert_eq!(r["error"]["code"], json!(-32602), "{i}: {r}");
     }
     assert_eq!(f.events(), vec!["rpc.deny"; bad.len()]);
+    for (i, row) in f.sink.rows().iter().enumerate() {
+        let said = format!("{} {}", row.args, row.debug);
+        assert!(!said.contains("words") && !said.contains('\u{e9}'), "{i}");
+    }
     assert!(f.fake.models.lock().unwrap().is_empty());
 
     for (i, (p, asked)) in [

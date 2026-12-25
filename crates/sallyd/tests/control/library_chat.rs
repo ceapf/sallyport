@@ -159,8 +159,9 @@ fn a_session_with_a_harness_is_refused_the_hosts_chat() {
 }
 
 /// The longest task there may be, each of its characters six bytes in JSON, starts its harness,
-/// which reads all of it: no bound on the way (the request's frame, podman's environment, its
-/// `inspect`, the config's check) is below it. The create's two entries have its size and hash.
+/// whose container's first process has all of it: no bound on the way (the request's frame,
+/// podman's environment, its `inspect`, the config's check) is below it. The create's two entries
+/// have its size and hash, and no entry has a character of it.
 #[test]
 fn a_create_with_the_longest_task_starts_its_harness() {
     rt().block_on(async {
@@ -173,7 +174,8 @@ fn a_create_with_the_longest_task_starts_its_harness() {
         p["harness"] = json!({"task": text});
         let r = w.call("sessions.create", p).await;
         let id = r["result"]["id"].as_str().expect("created").to_owned();
-        let read = "printf %s \"$SALLY_TASK\" | sha256sum";
+        let read = "tr '\\0' '\\n' </proc/1/environ | sed -n 's/^SALLY_TASK=//p' | \
+                    tr -d '\\n' | sha256sum";
         let (code, out) = within(&format!("sp-h-{id}"), read).await;
         let sha = sallyd::sandbox::Task::parse(&text).unwrap().sha256();
         assert_eq!((code, out.split(' ').next()), (0, Some(&*sha)));
@@ -184,6 +186,9 @@ fn a_create_with_the_longest_task_starts_its_harness() {
             assert_eq!(said["task_sha256"], json!(sha), "{event}");
         }
         w.call("sessions.stop", json!({"id": id})).await;
+        for (event, args) in c.x.events.all() {
+            assert!(!args.to_string().contains("\\u0001"), "{event}");
+        }
         assert!(!c.x.listed());
     });
 }

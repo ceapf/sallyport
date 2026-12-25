@@ -356,7 +356,8 @@ impl Argv {
     }
 
     /// The harness's task: its variable's name alone, so that its text is in no argv. The one
-    /// `create` of this argv is given the value ([`Podman::create_with`](super::Podman::create_with)).
+    /// `create` of this argv is given the value
+    /// ([`Podman::create_with`](super::Podman::create_with)).
     fn task(&mut self, task: &Task) {
         self.intent.task = Some(task.clone());
         self.push(["--env", TASK_VAR]);

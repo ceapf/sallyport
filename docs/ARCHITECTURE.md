@@ -883,7 +883,7 @@ peer to be its own uid, and it reads replies under the same 1 MiB cap
 | `jobs.list` / `jobs.cancel`; notification `job.progress` | long-running work; not built (#467) |
 | `infer.load` (model) / `infer.unload` / `infer.status` | inference lifecycle; not built |
 | `sessions.chat` (id, prompt); notification `session.reply` | one chat with a session's model |
-| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `harness?: {}`, with a model of the library only; `lifetime?: "connection"`; task: PR C) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
+| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `harness?: {task}`, with a model of the library and `lifetime: "connection"` only; `lifetime?: "connection"`) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
 | `ui.send` (session, text) — user → harness; notification `ui.message` — harness → user | chat with an agent; not built |
 | `approvals.list` / `approvals.watch` / `approvals.decide` (id, approve\|deny\|deny_all_session, digest, full_shown?); notification `approval.requested` / `approval.flood` / `approval.closed` | gate |
 | `secrets.set` (name, value) / `secrets.list` (names only) / `secrets.remove` | store; values are write-only; not built (the CLI writes the store itself) |
@@ -972,9 +972,10 @@ request is `-32000` with `data`
   NUL. Absent, or `null`, the session has none: the manifest's `harness.image` only picks the
   image. Any other value, an array or a further member included, and a `harness` without a model of
   the library (beside a script, or no `model`) or without `lifetime: "connection"` are not admitted
-  (`-32602`): a harness runs only while the client that asked for it is there. With neither a `harness.image` nor a harness image in `images.lock` it is
-  `no-default-image`, a `session.refuse` before the model's file is read. `rpc.request` and
-  `session.start` then carry `harness: true`, `task_bytes` and `task_sha256`, never the text.
+  (`-32602`): a harness runs only while the client that asked for it is there. With neither a
+  `harness.image` nor a harness image in `images.lock` it is `no-default-image`, a `session.refuse`
+  before the model's file is read. `rpc.request` and `session.start` then carry `harness: true`,
+  `task_bytes` and `task_sha256`, never the text.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
@@ -2325,7 +2326,8 @@ sallyport/
     client: {uid, pid}}`, before the request's effect; `sessions.create` adds `manifest_bytes`
     and `manifest_sha256` (never the text), with a script `script_bytes` and `script_sha256`,
     with a model of the library `digest` and `templates`, and `harness: true`, `task_bytes` and
-    `task_sha256` when one is asked for; `sessions.stop`, `sessions.changes` and `sessions.drive` add `id`.
+    `task_sha256` when one is asked for; `sessions.stop`, `sessions.changes` and `sessions.drive`
+    add `id`.
   - `drive.turn` (actor `driver`, decision `allow`, in the session's log): `{turn, kind, calls}`
     and for a message `content_bytes`, `content_sha256`; written before the turn's first call.
   - `manifest.refuse` (actor `sallyd`, decision `refuse`): `{error}`, the validator's errors,

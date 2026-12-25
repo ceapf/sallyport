@@ -44,24 +44,41 @@ fn assert_unsaid(x: &Lx) {
     assert!(!log.contains(WORD), "{log}");
 }
 
-/// The host pids of the processes whose environment holds `text`, and of those that could be read.
-/// Other users' processes cannot.
-fn holders(text: &str) -> (Vec<u32>, Vec<u32>) {
-    let pids = std::fs::read_dir("/proc").unwrap();
-    let pids = pids.filter_map(|p| p.unwrap().file_name().to_str()?.parse::<u32>().ok());
-    let read = pids.filter_map(|p| Some((p, std::fs::read(format!("/proc/{p}/environ")).ok()?)));
-    let read: Vec<(u32, Vec<u8>)> = read.collect();
-    let holds = |env: &[u8]| env.windows(text.len()).any(|w| w == text.as_bytes());
-    let found = read.iter().filter(|(_, env)| holds(env));
-    let found = found.map(|(p, _)| *p).collect();
-    (found, read.iter().map(|(p, _)| *p).collect())
+/// A process of the host whose environment could be read.
+struct Seen {
+    pid: u32,
+    /// Its pid namespace, read beside the environment: a pid can be another process's later.
+    space: PathBuf,
+    /// Whether its environment holds the text searched for.
+    holds: bool,
 }
 
-/// RT-SUP-01: a harness has its session's task once, byte for byte, and it alone keeps it. Podman
-/// keeps no argument with it, no process outside the container has it in its environment, and it is
-/// in no entry and no oplog line. Which podman call had it is `rt_sup_04_the_harness_launch_…`'s in
-/// `tests/oci.rs`. Control: in-test, the same search finds it in the container's own processes, and
-/// it read podman's pause process, which would keep what the `create` that made it had.
+/// Every process whose environment and pid namespace can be read. Other users' cannot, and one
+/// whose environment is empty (one that has ended, too) counts as not read.
+fn processes(text: &str) -> Vec<Seen> {
+    let see = |pid: u32| {
+        let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let space = std::fs::read_link(format!("/proc/{pid}/ns/pid")).ok()?;
+        let holds = env.windows(text.len()).any(|w| w == text.as_bytes());
+        (!env.is_empty()).then_some(Seen { pid, space, holds })
+    };
+    let pids = std::fs::read_dir("/proc").unwrap();
+    let pids = pids.filter_map(|p| p.unwrap().file_name().to_str()?.parse::<u32>().ok());
+    pids.filter_map(see).collect()
+}
+
+/// The processes of `seen` that hold the text and are not in the pid namespace `own`.
+fn outside(seen: &[Seen], own: &Path) -> Vec<u32> {
+    let out = seen.iter().filter(|s| s.holds && s.space != own);
+    out.map(|s| s.pid).collect()
+}
+
+/// RT-SUP-01: a harness has its session's task once, byte for byte. Podman keeps no argument with
+/// it, it is in no entry and no oplog line, and no process outside the container has it in its
+/// environment. That last clause is what was seen after this launch, with a pause process there
+/// before it: that one podman call alone has the task is held by `rt_sup_04_the_harness_launch_…`
+/// in `tests/oci.rs`. Control: in-test, the same search finds the task in the container's own
+/// processes and in one outside it that was given it, and it read podman's pause process.
 #[test]
 fn rt_sup_01_a_harnesss_task_is_kept_by_its_container_alone() {
     rt().block_on(async {
@@ -93,19 +110,25 @@ fn rt_sup_01_a_harnesss_task_is_kept_by_its_container_alone() {
             .trim()
             .parse()
             .unwrap();
-        let (found, read) = holders(&text);
-        assert!(found.contains(&h.init_pid()), "control: {found:?}");
-        assert!(read.contains(&pause), "control: the pause process {pause}");
-        let space = |pid: u32| std::fs::read_link(format!("/proc/{pid}/ns/pid")).ok();
-        let own = space(h.init_pid());
-        assert!(own.is_some() && own != space(std::process::id()), "control");
-        for pid in found {
-            // One that ended meanwhile keeps nothing.
-            let elsewhere = space(pid).is_some_and(|s| Some(s) != own);
-            let what = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            let what = String::from_utf8_lossy(&what);
-            assert!(!elsewhere, "process {pid} has the task: {what}");
-        }
+        let seen = processes(&text);
+        let of = |pid: u32| seen.iter().find(|s| s.pid == pid);
+        assert!(of(pause).is_some(), "control: the pause process {pause}");
+        let init = of(h.init_pid()).expect("control: the container's init");
+        assert!(init.holds, "control: the container's init has the task");
+        let named = |pid: u32| {
+            let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            (pid, String::from_utf8_lossy(&line).into_owned())
+        };
+        let others = outside(&seen, &init.space).into_iter().map(named);
+        let others: Vec<(u32, String)> = others.collect();
+        assert!(others.is_empty(), "outside the container: {others:?}");
+
+        let mut other = std::process::Command::new("sleep");
+        let mut other = other.arg("60").env("SALLY_TASK", &text).spawn().unwrap();
+        let with_other = outside(&processes(&text), &init.space);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(with_other, [other.id()], "control: one outside with it");
 
         assert_unsaid(&x);
         x.launcher.stop_role(h).await.unwrap();

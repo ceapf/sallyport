@@ -252,6 +252,7 @@ fn assert_one_start_path(x: &Lx, dir: &Path, from: usize, container: &str) {
         .unwrap_or_else(|| panic!("no config read: {argv}"));
     assert!(at("init") < read && read < at("start"), "{argv}");
     let tasks = std::fs::read_to_string(dir.join("task")).unwrap();
+    assert_eq!(tasks.lines().count(), argv.lines().count(), "{argv}");
     let given = tasks.lines().skip(from).enumerate();
     let given: Vec<usize> = given.filter(|(_, t)| *t == "set").map(|(i, _)| i).collect();
     let harness = lines[at("create")].contains(" --name sp-h-");

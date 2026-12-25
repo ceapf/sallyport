@@ -92,8 +92,9 @@ fn check_engine_env(name: &str, value: &str) -> Result<(), Mismatch> {
 }
 
 /// What the environment must be: the image's `Env`, then `container=podman`, then the argv's
-/// `--env` pairs, then the harness's task, then `HOSTNAME` and `HOME` (the image's `HOME` if it sets one, else `/`). An
-/// inference image declares exactly what [`IMAGE_ENV`] holds, name and value.
+/// `--env` pairs, then the harness's task, then `HOSTNAME` and `HOME` (the image's `HOME` if it
+/// sets one, else `/`). An inference image declares exactly what [`IMAGE_ENV`] holds, name and
+/// value.
 fn wanted_env<'a>(
     i: &'a Intent,
     f: &'a Facts,
