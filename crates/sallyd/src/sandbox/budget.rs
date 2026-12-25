@@ -16,9 +16,10 @@ use super::argv::HARNESS_MEMORY;
 use crate::egress::server::ADMISSION_EXTRA;
 
 /// Descriptors a session holds besides its egress connections: its listeners (`agent.sock`,
-/// `llm.sock`, `net.sock`), the connections on `agent.sock` and `llm.sock`, a running `shell`
-/// command's pipes and process handles, the watchdog's init directory and cgroup event files, and
-/// what the observers of its instance and its harness hold. Rounded up past their sum
+/// `llm.sock`, `out.sock`, `net.sock`), the connections on `agent.sock` and `llm.sock`, a running
+/// `shell` command's pipes and process handles, the watchdog's init directory and cgroup event
+/// files, what the observers of its instance and its harness hold, and the three connections of
+/// its harness's output. Rounded up past their sum
 /// (`fixed_part_covers_every_holder`).
 pub(crate) const SESSION_FIXED_FDS: u64 = 64;
 
@@ -228,13 +229,14 @@ mod tests {
 
     #[test]
     fn fixed_part_covers_every_holder() {
-        // Listeners: agent.sock, llm.sock, net.sock. Shell: stdin, stdout, stderr, pidfd and the
-        // podman pipes. Watchdog: init dir and the two cgroup event files. Harness: its init's
-        // pidfd and two event files. Instance: the same and its init's /proc directory.
-        let listeners = 3;
+        // Listeners: agent.sock, llm.sock, out.sock, net.sock. Shell: stdin, stdout, stderr, pidfd
+        // and the podman pipes. Watchdog: init dir and the two cgroup event files. Harness: its
+        // init's pidfd, two event files and the three connections of its output. Instance: its
+        // init's pidfd, two event files and its init's /proc directory.
+        let listeners = 4;
         let shell = 8;
         let watchdog = 3;
-        let harness = 3;
+        let harness = 6;
         let instance = 4;
         let conns = u64::try_from(AGENT_CONNECTIONS + LLM_CONNECTIONS).unwrap_or(u64::MAX);
         let sum = conns + listeners + shell + watchdog + harness + instance;

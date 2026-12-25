@@ -368,6 +368,7 @@ impl Registry {
             agent,
             instance,
             harness,
+            output: _,
             serving,
         } = model;
         let loss = why.loss();

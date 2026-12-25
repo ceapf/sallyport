@@ -67,13 +67,14 @@ async fn hands(x: &Lx, images: Images) -> Hands {
     let v = validated.manifest.clone();
     let reg = x.registry(x.events.clone(), Some(images.workspace.clone()));
     let info = reg.start(Arc::new(validated)).await.unwrap();
+    let paths = x.session_paths(&info.id);
+    let sockets = paths.harness_sockets();
     let req = HarnessRequest {
-        paths: x.session_paths(&info.id),
-        manifest: Arc::new(v.clone()),
         default_image: Some(images.harness.clone()),
-        task: task(),
+        ..x.harness_at(&v, paths)
     };
     let harness = x.launcher.launch_harness(req).await.unwrap();
+    output_taken(&sockets).await;
     Hands {
         reg,
         info,
