@@ -971,6 +971,10 @@ fn rt_fs_23_a_leased_file_fails_at_once_instead_of_stalling_the_broker() {
     let (m, _) = mount("lease");
     std::fs::write(m.join("f"), b"x").unwrap();
     let root = host(&m).open(me()).unwrap();
+    // Control: with no lease yet, a write of the same content and the read both run.
+    write(&root, "f", b"x", false).expect("control: the write with no lease");
+    let read_back = read(&root, "f", 0, 1).expect("control: the read with no lease");
+    assert_eq!(read_back.bytes, b"x", "control");
     {
         let _held = Lease::take(&m.join("f"));
         assert_eq!(read(&root, "f", 0, 1), Err(FsError::Io(Errno::AGAIN)));
