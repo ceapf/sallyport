@@ -96,12 +96,13 @@ def run(
     env: dict[str, str | None] | None = None,
     stdin: int = subprocess.DEVNULL,
     stdout: int = subprocess.PIPE,
+    stderr: int = subprocess.PIPE,
     without: str | None = None,
     limit: float = 30,
 ) -> Ran:
     """Runs the program to its end. `env` changes its variables (None takes one away), and
     `without` names a file of the image's folder that is not there. What it writes is kept unless
-    `stdout` is a descriptor of the test's own."""
+    `stdout` or `stderr` is a descriptor of the test's own."""
     program = lay_out(folder, tools or Tools())
     if without:
         (program.parent / without).unlink()
@@ -117,7 +118,7 @@ def run(
             env={k: v for k, v in given.items() if v is not None},
             stdin=stdin,
             stdout=stdout,
-            stderr=subprocess.PIPE,
+            stderr=stderr,
             text=True,
             timeout=limit,
             check=False,
@@ -127,7 +128,7 @@ def run(
     return Ran(
         done.returncode,
         done.stdout or "",
-        done.stderr,
+        done.stderr or "",
         model.requests,
         model.refused,
         [json.loads(line) for line in lines],

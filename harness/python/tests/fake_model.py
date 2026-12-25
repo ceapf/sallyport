@@ -34,7 +34,8 @@ FUNCTION = frozenset({"name", "description", "parameters", "strict"})
 
 
 def unknown(body: dict[str, Any]) -> str | None:
-    """The first member the broker's check would refuse, or None."""
+    """The first member the broker's check would refuse, or None. Stricter than that check in one
+    thing: a message without text is refused here unless it is a turn with calls."""
 
     def beyond(at: str, value: dict[str, Any], names: frozenset[str]) -> str | None:
         return next((f"{at}{key}" for key in value if key not in names), None)

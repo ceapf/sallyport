@@ -8,10 +8,11 @@
 # so that no package of the host can stand in for one that is missing. pytest, ruff and mypy live in
 # an environment of their own, from harness/python/requirements-dev.txt, wheels only and by hash.
 #
-# The wheels and the tools are kept in target/harness, so the network is needed once for each set of
-# them. One run at a time works there; a second waits. Third-party code runs here, as this user and
-# outside any sandbox: the pinned packages and the tools. Each step has a cleared environment and a
-# home folder under target/harness; the harness under test has only the variables its test names.
+# The wheels, the tools and what mypy knows of the packages are kept in target/harness, so the
+# network is needed once for each set of them. One run at a time works there; a second waits. Third-
+# party code runs here, as this user and outside any sandbox: the pinned packages and the tools.
+# Each step has a cleared environment and a home folder under target/harness. The harness has only
+# the variables its test names, but for two tests that load it into pytest's own process.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=images/fetch.sh
@@ -23,10 +24,13 @@ work="$root/target/harness"
 dev="harness/python/requirements-dev.txt"
 mkdir -p "$work/wheels" "$work/home"
 exec 9>"$work/lock"
-flock 9
+flock -n 9 || { echo "test-harness: waiting for another run in target/harness" >&2; flock 9; }
 # What this run alone uses. pytest empties the folder it is given, so it only gets one below this.
+# Under the lock, any such folder found here is one a killed run left.
+rm -rf -- "$work"/.run.*
 run="$(mktemp -d "$work/.run.XXXXXX")"
-trap 'rm -rf -- "${run:?}"' EXIT
+# An interrupt does not reach the tests in the background, and they use the folder to their end.
+trap 'wait; rm -rf -- "${run:?}"' EXIT
 
 # clean <command>...: the command with a cleared environment.
 clean() {

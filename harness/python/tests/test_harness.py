@@ -158,7 +158,7 @@ def test_the_tools_are_given_no_time_limit(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setenv("SALLY_TASK", TASK)
     with FakeModel([says(None, READ), says("done")]) as model:
         monkeypatch.setenv("OPENAI_BASE_URL", model.url)
-        program.asyncio.run(program.run())
+        program.asyncio.run(program.asyncio.wait_for(program.run(), 30))
     # The two streams; then the name and the arguments. A limit would be one more.
     assert given == [(2, {}), (2, {})]
 
@@ -261,9 +261,10 @@ def test_arguments_at_the_brokers_bounds_reach_the_tools(tmp_path: Path, argumen
     assert ran.answers() == ["the file's text"]
 
 
-def test_an_answer_that_names_no_request_ends_the_run(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["unnamed", "garbage"])
+def test_an_answer_that_names_no_request_ends_the_run(tmp_path: Path, mode: str) -> None:
     # The client drops such an answer, and the call has no time limit: the run would not end.
-    ran = run(tmp_path, [says(None, READ), says("done")], Tools("unnamed"))
+    ran = run(tmp_path, [says(None, READ), says("done")], Tools(mode))
     assert len(ran.requests) == 1
     ran.failed_with("the tools failed (error -32000)")
 
@@ -282,16 +283,33 @@ def test_a_closed_standard_output_ends_the_run_with_one_line(tmp_path: Path) -> 
     ran.failed_with("the run failed (BrokenPipeError)")
 
 
-def test_an_interrupt_ends_the_run_with_one_line(tmp_path: Path) -> None:
-    ran = run(tmp_path, [says(None, READ), says("done")], Tools("interrupt"))
+def test_a_closed_standard_error_changes_no_status(tmp_path: Path) -> None:
+    ours, theirs = os.pipe()
+    os.close(ours)
+    ran = run(tmp_path, [says("done")], stdout=theirs, stderr=theirs)
+    os.close(theirs)
+    assert ran.status == 1
+
+
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM"])
+def test_a_signal_ends_the_run_with_one_line(tmp_path: Path, name: str) -> None:
+    ran = run(tmp_path, [says(None, READ), says("done")], Tools("signal", text=name))
     assert len(ran.requests) == 1
-    ran.failed_with("the run failed (KeyboardInterrupt)")
+    ran.failed_with(f"stopped by {name}")
 
 
 def test_a_result_part_that_is_no_text_is_named(tmp_path: Path) -> None:
     ran = run(tmp_path, [says(None, READ), says("done")], Tools("image"))
     assert ran.status == 0
-    assert ran.answers() == ["a picture\n[left out: 1 part that is not text]"]
+    assert ran.answers() == ["a picture\n[left out, parts that are not text: 1]"]
+
+
+def test_a_reply_whose_text_is_none_ends_the_run(tmp_path: Path) -> None:
+    reply = says("done")
+    reply["choices"][0]["message"]["content"] = 5
+    ran = run(tmp_path, [reply, says("done")])
+    assert (len(ran.requests), ran.out) == (1, "")
+    ran.failed_with("the model failed (TypeError)")
 
 
 def test_no_call_of_a_turn_runs_when_one_of_them_is_odd(tmp_path: Path) -> None:

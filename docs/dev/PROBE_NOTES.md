@@ -465,8 +465,8 @@ storage read first, state re-checked before and after each call), unless it says
 - `mcp` 2.3.0 puts no time limit on a request unless it is given one: `ClientSession` takes
   `read_timeout_seconds=None` (`mcp/client/session.py:408`) and passes a limit on only when there
   is one (`:572-578`). `initialize()` asks for 2025-11-25. An error whose `id` is null, which is how
-  the broker answers a message it cannot read, is dropped, and the call it was for waits for ever;
-  when the messages end, every waiting call fails with -32000. `stdio_client` gives the server this
+  the broker answers a message it cannot read, is dropped, and so is a line that is no message; the
+  call it was for waits for ever. When the messages end, every waiting call fails with -32000. `stdio_client` gives the server this
   process's standard error unless `errlog` says otherwise. Read them again when the pin moves.
 - The python base has no `nc`, `wget` or `kill` file (`kill` is only dash's builtin, which
   `podman exec` cannot run). Alpine's busybox runs on it once its loader is at

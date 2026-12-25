@@ -677,13 +677,12 @@ fn the_built_harness_image_runs_its_own_command() {
         })
         .await;
         assert_eq!(status, 1, "{output}");
-        // Podman and the relay may write lines of their own beside the harness's one.
+        // The relay and podman's log may write lines of their own; there is no other beside them.
         let said: Vec<&str> = output
             .lines()
-            .filter(|l| l.starts_with("harness: "))
+            .filter(|l| !l.starts_with("sally-shim: ") && !l.starts_with("time=\""))
             .collect();
         assert_eq!(said, ["harness: SALLY_TASK is not set"], "{output}");
-        assert!(!output.contains("Traceback"), "{output}");
     });
 }
 
