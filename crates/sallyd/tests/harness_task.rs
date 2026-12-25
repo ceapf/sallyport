@@ -1,55 +1,38 @@
-//! A harness's task on its way into its container, in containers: which podman is given it, what
-//! the harness reads, where its text is not, and a podman that loses it.
+//! A harness's task in its container: what podman keeps of it, which processes have it, and a
+//! podman that loses it.
 //!
 //! The harness is the test image, whose command idles. What a create may name as a task is in
 //! `rpc/control_engine_tests.rs`, the longest one through a create in `tests/control`, the argv's
-//! rule in `tests/argv.rs`, the config's in `sandbox/oci/tests.rs`. The fixture is
-//! `common::container`; these tests never skip.
+//! rule in `tests/argv.rs`, which podman call is given it in `tests/oci.rs`, the config's rule in
+//! `sandbox/oci/tests.rs`. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 
-use sallyd::sandbox::LaunchError;
+use sallyd::sandbox::{LaunchError, Task};
 
 mod common;
 use common::container::*;
-use common::served::within;
-use common::{TASK_TEXT, task};
 
-/// A word of [`TASK_TEXT`] that no escaping changes and nothing else in these tests holds.
+/// A word of every task here that no escaping changes and nothing else in these tests holds.
 const WORD: &str = "pears";
 
-/// A podman that writes a line for each call to `<at>/calls`: `task` or `-` for whether the call's
-/// environment has the task's variable, the verb, and the container's `--name` or `-`. While
-/// `<at>/lose` exists it drops the variable. Then the real one.
-fn watching_podman(at: &Path, real: &Path) -> PathBuf {
+/// A podman that writes each call's `$*` as a line of `<at>/calls`, and drops the task's variable
+/// while `<at>/lose` exists. Then the real one.
+fn losing_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
         format!(
-            "#!/bin/sh\nv=; n=-; skip=; has=-\nfor a; do\n\
-             case \"$skip\" in name) n=$a; skip=; continue ;; 1) skip=; continue ;; esac\n\
-             case \"$a\" in --name) skip=name ;; --*) [ -z \"$v\" ] && skip=1 ;; \
-             *) [ -z \"$v\" ] && v=$a ;; esac\n\
-             done\n\
-             [ -n \"${{SALLY_TASK+x}}\" ] && has=task\n\
-             echo \"$has $v $n\" >>'{at}/calls'\n\
+            "#!/bin/sh\necho \"$*\" >>'{at}/calls'\n\
              [ -e '{at}/lose' ] && unset SALLY_TASK\n\
              exec '{real}' \"$@\"\n"
         )
     })
 }
 
-/// A folder for a [`watching_podman`]'s files, removed with the guard.
-fn podman_files(tag: &str) -> (PathBuf, RemoveOnDrop) {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("harness-task-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    (dir.clone(), RemoveOnDrop(dir))
-}
-
-/// The calls so far.
-fn calls(dir: &Path) -> Vec<String> {
-    let all = std::fs::read_to_string(dir.join("calls")).unwrap();
-    all.lines().map(str::to_owned).collect()
+/// How many containers were started so far.
+fn starts(dir: &Path) -> usize {
+    let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+    calls.lines().filter(|c| c.contains(" start ")).count()
 }
 
 /// The text of the task is in no entry and no oplog line so far.
@@ -61,42 +44,69 @@ fn assert_unsaid(x: &Lx) {
     assert!(!log.contains(WORD), "{log}");
 }
 
-/// RT-SUP-01: a harness reads its session's task, byte for byte, and one podman alone has it, the
-/// harness's own `create`: not its mount probe's, which comes first and so makes podman's pause
-/// process where there is none, nor any other call. The text is in no argument that podman keeps
-/// for the container, in no entry and in no oplog line. Control: in-test, the text is in the
-/// container's own environment, where the same search finds it.
-#[test]
-fn rt_sup_01_a_harnesss_task_reaches_its_container_and_one_podman_alone() {
-    assert!(TASK_TEXT.contains(WORD));
-    let (dir, _cleanup) = podman_files("reaches");
-    rt().block_on(async {
-        let x = Lx::with_podman(|real| watching_podman(&dir, real));
-        let paths = x.live_session("task");
-        let sid = paths.id().as_str();
-        let h = x.launcher.launch_harness(x.harness(&x.f.load(""), "task"));
-        let h = h.await.unwrap();
-        let (code, out) = within(h.name(), "printf %s \"$SALLY_TASK\" | sha256sum").await;
-        assert_eq!((code, out.split(' ').next()), (0, Some(&*task().sha256())));
+/// The host pids of the processes whose environment holds `text`, and of those that could be read.
+/// Other users' processes cannot.
+fn holders(text: &str) -> (Vec<u32>, Vec<u32>) {
+    let pids = std::fs::read_dir("/proc").unwrap();
+    let pids = pids.filter_map(|p| p.unwrap().file_name().to_str()?.parse::<u32>().ok());
+    let read = pids.filter_map(|p| Some((p, std::fs::read(format!("/proc/{p}/environ")).ok()?)));
+    let read: Vec<(u32, Vec<u8>)> = read.collect();
+    let holds = |env: &[u8]| env.windows(text.len()).any(|w| w == text.as_bytes());
+    let found = read.iter().filter(|(_, env)| holds(env));
+    let found = found.map(|(p, _)| *p).collect();
+    (found, read.iter().map(|(p, _)| *p).collect())
+}
 
-        let calls = calls(&dir);
-        let given: Vec<&String> = calls.iter().filter(|c| c.starts_with("task ")).collect();
-        assert_eq!(given, [&format!("task create sp-h-{sid}")], "{calls:#?}");
-        let at = |call: String| calls.iter().position(|c| *c == call).unwrap();
-        let probe = at(format!("- create sp-probe-h-{sid}"));
-        assert!(probe < at(format!("task create sp-h-{sid}")), "{calls:#?}");
+/// RT-SUP-01: a harness has its session's task once, byte for byte, and it alone keeps it. Podman
+/// keeps no argument with it, no process outside the container has it in its environment, and it is
+/// in no entry and no oplog line. Which podman call had it is `rt_sup_04_the_harness_launch_…`'s in
+/// `tests/oci.rs`. Control: in-test, the same search finds it in the container's own processes, and
+/// it read podman's pause process, which would keep what the `create` that made it had.
+#[test]
+fn rt_sup_01_a_harnesss_task_is_kept_by_its_container_alone() {
+    rt().block_on(async {
+        let x = Lx::new();
+        x.live_session("task");
+        let text = format!("{WORD} of {}\nA=\"b\" 'c' \u{e9}", x.scope);
+        let mut req = x.harness(&x.f.load(""), "task");
+        req.task = Task::parse(&text).unwrap();
+        let h = x.launcher.launch_harness(req).await.unwrap();
 
         let shown = |format: &str| {
-            let args = ["inspect", "--format", format, h.container()];
-            let args = args.map(str::to_owned);
-            async { x.hermetic(&{ args }).await }
+            let args = ["inspect", "--format", format, h.container()].map(str::to_owned);
+            let x = &x;
+            async move {
+                let list = x.hermetic(&args).await;
+                serde_json::from_str::<Vec<String>>(&list).unwrap()
+            }
         };
-        assert!(shown("{{.Config.Env}}").await.contains(WORD), "control");
-        let kept = shown("{{.Config.CreateCommand}}").await;
-        assert!(
-            kept.contains("SALLY_TASK") && !kept.contains(WORD),
-            "{kept}"
-        );
+        let env = shown("{{json .Config.Env}}").await;
+        let given = env.iter().filter_map(|v| v.strip_prefix("SALLY_TASK="));
+        assert_eq!(given.collect::<Vec<_>>(), [&text]);
+        let kept = shown("{{json .Config.CreateCommand}}").await;
+        assert!(kept.iter().any(|a| a == "SALLY_TASK"), "control: {kept:?}");
+        assert!(!kept.iter().any(|a| a.contains(WORD)), "{kept:?}");
+
+        let pause = std::env::var("XDG_RUNTIME_DIR").unwrap() + "/libpod/tmp/pause.pid";
+        let pause: u32 = std::fs::read_to_string(pause)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let (found, read) = holders(&text);
+        assert!(found.contains(&h.init_pid()), "control: {found:?}");
+        assert!(read.contains(&pause), "control: the pause process {pause}");
+        let space = |pid: u32| std::fs::read_link(format!("/proc/{pid}/ns/pid")).ok();
+        let own = space(h.init_pid());
+        assert!(own.is_some() && own != space(std::process::id()), "control");
+        for pid in found {
+            // One that ended meanwhile keeps nothing.
+            let elsewhere = space(pid).is_some_and(|s| Some(s) != own);
+            let what = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let what = String::from_utf8_lossy(&what);
+            assert!(!elsewhere, "process {pid} has the task: {what}");
+        }
+
         assert_unsaid(&x);
         x.launcher.stop_role(h).await.unwrap();
         assert_unsaid(&x);
@@ -108,15 +118,17 @@ fn rt_sup_01_a_harnesss_task_reaches_its_container_and_one_podman_alone() {
 /// Control: in-test, first, the same podman, losing nothing, starts it.
 #[test]
 fn rt_sup_04_a_harness_whose_task_podman_lost_is_refused() {
-    let (dir, _cleanup) = podman_files("lost");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = dir.join(format!("harness-task-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
     rt().block_on(async {
-        let x = Lx::with_podman(|real| watching_podman(&dir, real));
+        let x = Lx::with_podman(|real| losing_podman(&dir, real));
         let v = x.f.load("");
         x.live_session("kept");
         let h = x.launcher.launch_harness(x.harness(&v, "kept")).await;
         x.launcher.stop_role(h.expect("control")).await.unwrap();
-        let starts = |calls: &[String]| calls.iter().filter(|c| *c == "- start -").count();
-        assert_eq!(starts(&calls(&dir)), 1, "control");
+        assert_eq!(starts(&dir), 1, "control");
 
         std::fs::write(dir.join("lose"), b"").unwrap();
         let paths = x.live_session("lost");
@@ -126,7 +138,7 @@ fn rt_sup_04_a_harness_whose_task_podman_lost_is_refused() {
         let said = x.events.args("sandbox.config_mismatch").unwrap();
         let detail = said["detail"].as_str().unwrap();
         assert!(detail.contains("process.env.SALLY_TASK"), "{said}");
-        assert_eq!(starts(&calls(&dir)), 1, "started");
+        assert_eq!(starts(&dir), 1, "started");
         assert!(!exists(&format!("sp-h-{}", paths.id().as_str())));
         assert!(!format!("{e} {e:?}").contains(WORD), "{e:?}");
         assert_unsaid(&x);

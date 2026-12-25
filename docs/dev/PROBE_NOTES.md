@@ -817,9 +817,10 @@ kernel (the first CI run shows it), not under load.
 
 ## A variable named alone in `podman create` (a harness's task)
 
-Probed 2026-12-25 on the development host (Podman 4.9.3 rootless, WSL2), with a store and a runtime
-folder of the probe's own; the GitHub runner has the same version, where
-`rt_sup_01_a_harnesss_task_reaches_its_container_and_one_podman_alone` holds the first point.
+Probed 2026-12-25 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun), with a
+store and a runtime folder of the probe's own, so that it could end the pause process. Processes of
+other users could not be read and were not searched. Not probed on CI's podman:
+`rt_sup_01_a_harnesss_task_is_kept_by_its_container_alone` shows it there.
 - `--env NAME` beside `--env-host=false` and `--http-proxy=false`, the value only in podman's own
   environment: the container's `.Config.Env` has it byte for byte (line feeds, quotes and UTF-8
   included, 65,536 bytes too), and `.Config.CreateCommand` has the name alone.

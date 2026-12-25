@@ -128,14 +128,16 @@ fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
     });
 }
 
-/// A podman wrapper that appends its whole argv (`$*`) to `<at>/argv` and its `$HOME` to
-/// `<at>/home` (one line each per call), runs the real podman, then runs `after` (shell, with
+/// A podman wrapper that appends its whole argv (`$*`) to `<at>/argv`, its `$HOME` to `<at>/home`
+/// and, to `<at>/task`, `set` or nothing for whether it has `SALLY_TASK` (one line each per call),
+/// runs the real podman, then runs `after` (shell, with
 /// `$rc`, `$v` the verb and `$id` the word after it) and exits with podman's status. The verb is
 /// the first word after the global `--flag value` pairs.
 fn wrapper(at: &Path, real: &Path, after: &str) -> PathBuf {
     wrap_podman(at, real, |dir, real| {
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{dir}/argv'\nprintf '%s\\n' \"$HOME\" >>'{dir}/home'\n\
+             printf '%s\\n' \"${{SALLY_TASK+set}}\" >>'{dir}/task'\n\
              '{real}' \"$@\"\nrc=$?\n\
              v=; id=; skip=\nfor a; do\n\
              if [ -n \"$skip\" ]; then skip=; continue; fi\n\
@@ -185,8 +187,9 @@ fn altering_podman(at: &Path, real: &Path, prefix: &str) -> PathBuf {
 /// `container`) all ran with the private `HOME`; the mount-link probe was created and inited
 /// once (its `init` with exactly the empty mounts file), never started, and removed before the
 /// real `create`; the container had exactly one `create`, one `init` and one `start`; its `init`
-/// and `start` carried exactly the empty mounts file; and the verifier read the config between
-/// them.
+/// and `start` carried exactly the empty mounts file; the verifier read the config between them;
+/// and the harness's task was in the environment of its real `create` alone, so not of the
+/// probe's calls before it, and in no call for another role.
 fn assert_one_start_path(x: &Lx, dir: &Path, from: usize, container: &str) {
     let argv = std::fs::read_to_string(dir.join("argv")).unwrap();
     let homes = std::fs::read_to_string(dir.join("home")).unwrap();
@@ -248,58 +251,85 @@ fn assert_one_start_path(x: &Lx, dir: &Path, from: usize, container: &str) {
         .position(|l| l.starts_with("unshare cat -- ") && l.ends_with("/config.json"))
         .unwrap_or_else(|| panic!("no config read: {argv}"));
     assert!(at("init") < read && read < at("start"), "{argv}");
+    let tasks = std::fs::read_to_string(dir.join("task")).unwrap();
+    let given = tasks.lines().skip(from).enumerate();
+    let given: Vec<usize> = given.filter(|(_, t)| *t == "set").map(|(i, _)| i).collect();
+    let harness = lines[at("create")].contains(" --name sp-h-");
+    let want: Vec<usize> = harness.then_some(real_create).into_iter().collect();
+    assert_eq!(given, want, "the calls with the task: {argv}");
 }
 
 /// The start-path tests' control, in-test (before their assertion): [`assert_one_start_path`]
 /// over copies of the same launch's log, each with one defence taken out, fails: the config
-/// read removed, `init` without the mounts file, the last call under another `HOME`.
+/// read removed, `init` without the mounts file, the last call under another `HOME`, the task in
+/// the probe's `create` or in `init` too, and, for a harness, in no call.
 fn the_check_fails_without_each_defence(x: &Lx, dir: &Path, from: usize, container: &str) {
-    let argv = std::fs::read_to_string(dir.join("argv")).unwrap();
-    let homes = std::fs::read_to_string(dir.join("home")).unwrap();
-    let calls: Vec<(String, String)> = argv
+    type Call = (String, String, String);
+    let log = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let (argv, homes, tasks) = (log("argv"), log("home"), log("task"));
+    let calls: Vec<Call> = argv
         .lines()
         .zip(homes.lines())
-        .map(|(a, h)| (a.to_owned(), h.to_owned()))
+        .zip(tasks.lines())
+        .map(|((a, h), t)| (a.to_owned(), h.to_owned(), t.to_owned()))
         .collect();
+    let with_task = |given: &str, to: &dyn Fn(&str) -> bool| -> Vec<Call> {
+        let calls = calls.iter().cloned();
+        calls
+            .map(|(a, h, t)| {
+                let t = if to(&a) { given.to_owned() } else { t };
+                (a, h, t)
+            })
+            .collect()
+    };
     let init = format!(
         "--default-mounts-file {} init {container}",
         x.podman.mounts_file().display()
     );
     let no_read: Vec<_> = calls
         .iter()
-        .filter(|(a, _)| !(a.starts_with("unshare cat -- ") && a.ends_with("/config.json")))
+        .filter(|(a, ..)| !(a.starts_with("unshare cat -- ") && a.ends_with("/config.json")))
         .cloned()
         .collect();
     let plain_init: Vec<_> = calls
         .iter()
-        .map(|(a, h)| {
+        .map(|(a, h, t)| {
             let a = if *a == init {
                 format!("init {container}")
             } else {
                 a.clone()
             };
-            (a, h.clone())
+            (a, h.clone(), t.clone())
         })
         .collect();
     let mut other_home = calls.clone();
     if let Some(last) = other_home.last_mut() {
         last.1 = "/elsewhere".to_owned();
     }
-    for (what, log) in [
+    let probes = with_task("set", &|a| verb_of(a) == "create" && is_probe(a));
+    let inits = with_task("set", &|a| a == init);
+    let mut altered = vec![
         ("no config read", no_read),
         ("plain init", plain_init),
         ("another HOME", other_home),
-    ] {
+        ("the task in the probe", probes),
+        ("the task in init", inits),
+    ];
+    if tasks.lines().any(|t| t == "set") {
+        altered.push(("no task", with_task("", &|_| true)));
+    }
+    for (what, log) in altered {
         assert_ne!(log, calls, "control: {what} changed nothing");
         let copy = dir.join(format!("control-{}", what.replace(' ', "-")));
         std::fs::create_dir_all(&copy).unwrap();
-        let lines = |f: fn(&(String, String)) -> &String| {
+        let lines = |f: fn(&Call) -> &String| {
             log.iter()
                 .map(|c| format!("{}\n", f(c)))
                 .collect::<String>()
         };
         std::fs::write(copy.join("argv"), lines(|c| &c.0)).unwrap();
         std::fs::write(copy.join("home"), lines(|c| &c.1)).unwrap();
+        std::fs::write(copy.join("task"), lines(|c| &c.2)).unwrap();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             assert_one_start_path(x, &copy, from, container);
         }));
