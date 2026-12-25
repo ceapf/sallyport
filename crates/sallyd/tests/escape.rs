@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sallyd::sandbox::Running;
 
@@ -300,11 +300,136 @@ fn two_mounts(x: &Lx, (a, mode): (&str, &str), b: &str) -> sally_core::manifest:
     ]))
 }
 
+/// The two host folders of [`two_mounts`], each with a file to keep.
+fn two_folders(x: &Lx) -> [PathBuf; 2] {
+    ["code/myproject", "code/other"].map(|dir| {
+        host_file(x, &format!("{dir}/README"), "keep\n");
+        home(x).join(dir)
+    })
+}
+
+/// An image with a link above the second destination `/workspace/b/c`, to the first one's.
+const LINK_ABOVE: &str = "RUN mkdir -p /workspace/a && ln -s /workspace/a /workspace/b\n";
+/// The same directories with no link.
+const NO_LINK: &str = "RUN mkdir -p /workspace/a /workspace/b\n";
+
+/// What the launcher asks `inspect` for to read its probe's pid and image, before the walk and
+/// again after it.
+const PID_IMAGE: &str = "{{.State.Pid}} {{.Image}}";
+
+/// A fixture whose podman writes each call it runs to `<at>/calls`, one line each, and that a
+/// test can arm. The fields drop in order: the fixture removes its containers first.
+struct Logged {
+    x: Lx,
+    at: PathBuf,
+    _removed: RemoveOnDrop,
+}
+
+impl Logged {
+    fn new(tag: &str) -> Self {
+        let at = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("escape-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).unwrap();
+        let removed = RemoveOnDrop(at.clone());
+        // `for a` reads the arguments once, at its start, so they can be written anew in it.
+        let x = Lx::with_podman(|real| {
+            wrap_podman(&at, real, |at, real| {
+                format!(
+                    "#!/bin/sh\n\
+                     case \" $* \" in *' create '*' --name sp-ws-'*)\n\
+                     if [ -e '{at}/image' ]; then\n\
+                     {{ read -r from; read -r to; }} <'{at}/image'\n\
+                     for a; do shift; [ \"$a\" = \"$from\" ] && a=$to; set -- \"$@\" \"$a\"; done\n\
+                     fi;; esac\n\
+                     printf '%s\\n' \"$*\" >>'{at}/calls'\n\
+                     if [ \"$1\" = inspect ] && [ \"$3\" = '{PID_IMAGE}' ] && [ -e '{at}/pid' ]; then\n\
+                     if mkdir '{at}/read-once' 2>/dev/null; then exec '{real}' \"$@\"; fi\n\
+                     out=$('{real}' \"$@\") || exit\n\
+                     rm '{at}/pid'\n\
+                     echo \"$((${{out%% *}} + 1)) ${{out#* }}\"\n\
+                     exit 0\n\
+                     fi\n\
+                     exec '{real}' \"$@\"\n"
+                )
+            })
+        });
+        Self {
+            x,
+            at,
+            _removed: removed,
+        }
+    }
+
+    /// From now on a session container (never its probe) is created from `to` where the
+    /// launcher named `from`.
+    fn swap_image(&self, from: &sallyd::sandbox::ImageRef, to: &sallyd::sandbox::ImageRef) {
+        std::fs::write(
+            self.at.join("image"),
+            format!("{}\n{}\n", from.as_str(), to.as_str()),
+        )
+        .unwrap();
+    }
+
+    /// The next probe's second read of its pid and image answers with another pid, once.
+    fn change_pid(&self) {
+        std::fs::write(self.at.join("pid"), "").unwrap();
+    }
+
+    /// Whether [`Self::change_pid`] still waits for its read.
+    fn pid_waits(&self) -> bool {
+        self.at.join("pid").exists()
+    }
+
+    /// Every call podman ran so far.
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.at.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// The `create` calls whose container's name starts with `prefix`.
+fn creates<'a>(calls: &'a [String], prefix: &str) -> Vec<&'a String> {
+    let name = format!(" --name {prefix}");
+    calls
+        .iter()
+        .filter(|c| c.contains(" create ") && c.contains(&name))
+        .collect()
+}
+
+/// The containers that `init` was called for (`<flag> <mounts file> init <container>`).
+fn inited(calls: &[String]) -> Vec<&str> {
+    calls
+        .iter()
+        .filter_map(|c| {
+            let words: Vec<&str> = c.split(' ').collect();
+            (words.get(2) == Some(&"init"))
+                .then(|| words.get(3).copied())
+                .flatten()
+        })
+        .collect()
+}
+
+/// `calls` hold the probe's `create` and its `init`, and `init` of nothing else.
+#[track_caller]
+fn only_the_probe_ran(calls: &[String], what: &str) {
+    assert_eq!(creates(calls, "sp-probe-ws-").len(), 1, "{what}: {calls:?}");
+    let inits = inited(calls);
+    assert!(
+        matches!(inits.as_slice(), [one] if one.starts_with("sp-probe-ws-")),
+        "{what}: init of {inits:?}"
+    );
+}
+
 /// A launch from `image` that the mount-link probe must refuse at `dest`: refused with the
 /// probe's own reason naming `dest` (not the post-init mount check, not a podman error), both
-/// host folders unchanged, and no container of the fixture left, the probe included.
+/// host folders unchanged, no container of the fixture left, the probe included, and no
+/// `create` of the session's container among podman's calls.
 async fn refused_at(
-    x: &Lx,
+    w: &Logged,
     dirs: &[std::path::PathBuf; 2],
     (v, image, tag): (
         &sally_core::manifest::ValidatedManifest,
@@ -313,6 +438,8 @@ async fn refused_at(
     ),
     dest: &str,
 ) {
+    let x = &w.x;
+    let from = w.calls().len();
     let before: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
     let got = launch_image(x, v, image.clone(), tag).await;
     let after: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
@@ -330,6 +457,13 @@ async fn refused_at(
         "{tag}: not the probe's refusal at {dest}: {err}"
     );
     assert!(!x.listed(), "{tag}: a container is left");
+    let calls = w.calls().split_off(from);
+    only_the_probe_ran(&calls, tag);
+    let real = creates(&calls, "sp-ws-");
+    assert!(
+        real.is_empty(),
+        "{tag}: the session's container was created: {real:?}"
+    );
 }
 
 /// RT-FS-02, mount placement (security review): an image whose root filesystem holds a link at
@@ -350,24 +484,34 @@ async fn refused_at(
 /// - A link at `/etc/hostname`, one of podman's standard destinations (to a path below an `rw`
 ///   first mount): refused at `/etc/hostname`, so the standard set is walked too. It rests on
 ///   the link-above control.
+///
+/// In each refused leg podman's own call log holds the probe's `create` and `init` and no
+/// `create` of the session's container. Control: the `create` of the link-above control is in
+/// that log.
 #[test]
 fn rt_fs_02_an_image_link_at_or_above_a_mount_creates_nothing() {
     rt().block_on(async {
-        let x = Lx::new();
-        host_file(&x, "code/myproject/README", "keep\n");
-        host_file(&x, "code/other/README", "keep\n");
-        let dirs = [home(&x).join("code/myproject"), home(&x).join("code/other")];
-        let above = image_with("RUN mkdir -p /workspace/a && ln -s /workspace/a /workspace/b\n");
+        let w = Logged::new("link");
+        let x = &w.x;
+        let dirs = two_folders(x);
+        let above = image_with(LINK_ABOVE);
         for mode in ["ro", "brokered", "rw"] {
-            let v = two_mounts(&x, ("/workspace/a", mode), "/workspace/b/c");
-            image_control(&x, &dirs[0], &above, (&v, mode), LeaveOut::Probe, "c").await;
-            refused_at(&x, &dirs, (&v, &above, mode), "/workspace/b/c").await;
+            let v = two_mounts(x, ("/workspace/a", mode), "/workspace/b/c");
+            let from = w.calls().len();
+            image_control(x, &dirs[0], &above, (&v, mode), LeaveOut::Probe, "c").await;
+            let calls = w.calls().split_off(from);
+            assert_eq!(
+                creates(&calls, "sp-ws-").len(),
+                1,
+                "control: {mode}: the create is not in the log: {calls:?}"
+            );
+            refused_at(&w, &dirs, (&v, &above, mode), "/workspace/b/c").await;
         }
 
-        let v = two_mounts(&x, ("/workspace/a", "ro"), "/workspace/b/c");
-        let plain = image_with("RUN mkdir -p /workspace/a /workspace/b\n");
+        let v = two_mounts(x, ("/workspace/a", "ro"), "/workspace/b/c");
+        let plain = image_with(NO_LINK);
         let before: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
-        let r = launch_image(&x, &v, plain, "allow")
+        let r = launch_image(x, &v, plain, "allow")
             .await
             .expect("allow: no link launches");
         x.stop(r).await;
@@ -380,13 +524,13 @@ fn rt_fs_02_an_image_link_at_or_above_a_mount_creates_nothing() {
 
         let at =
             image_with("RUN mkdir -p /workspace && ln -s /workspace/p/made-by-link /workspace/q\n");
-        let v = two_mounts(&x, ("/workspace/p", "ro"), "/workspace/q");
-        refused_at(&x, &dirs, (&v, &at, "at"), "/workspace/q").await;
+        let v = two_mounts(x, ("/workspace/p", "ro"), "/workspace/q");
+        refused_at(&w, &dirs, (&v, &at, "at"), "/workspace/q").await;
 
         let tmp =
             image_with("RUN mkdir -p /workspace/a && rm -rf /tmp && ln -s /workspace/a/tmp /tmp\n");
-        let v = two_mounts(&x, ("/workspace/a", "ro"), "/workspace/b/c");
-        refused_at(&x, &dirs, (&v, &tmp, "tmp"), "/tmp").await;
+        let v = two_mounts(x, ("/workspace/a", "ro"), "/workspace/b/c");
+        refused_at(&w, &dirs, (&v, &tmp, "tmp"), "/tmp").await;
 
         // Built in a second stage: the build keeps `/etc/hostname` mounted, so a plain `RUN`
         // cannot replace it.
@@ -397,8 +541,116 @@ fn rt_fs_02_an_image_link_at_or_above_a_mount_creates_nothing() {
              && ln -s /workspace/a/hostname /r/etc/hostname\nFROM scratch\nCOPY --from=0 /r/ /\n{}",
             contract_label()
         ));
-        let v = two_mounts(&x, ("/workspace/a", "rw"), "/workspace/b/c");
-        refused_at(&x, &dirs, (&v, &hostname, "hostname"), "/etc/hostname").await;
+        let v = two_mounts(x, ("/workspace/a", "rw"), "/workspace/b/c");
+        refused_at(&w, &dirs, (&v, &hostname, "hostname"), "/etc/hostname").await;
+    });
+}
+
+/// A launch from [`NO_LINK`]'s image that is refused after the probe's walk, at the probe's
+/// `step`: both host folders unchanged, no container of the fixture left, and the probe's the
+/// only `init`. Returns podman's calls since the launch began.
+async fn refused_after_the_walk(
+    w: &Logged,
+    dirs: &[PathBuf; 2],
+    (v, image, tag): (
+        &sally_core::manifest::ValidatedManifest,
+        &sallyd::sandbox::ImageRef,
+        &str,
+    ),
+    step: &str,
+) -> Vec<String> {
+    let x = &w.x;
+    let from = w.calls().len();
+    let before: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
+    let got = launch_image(x, v, image.clone(), tag).await;
+    let after: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
+    let err = match got {
+        Ok(r) => {
+            x.stop(r).await;
+            None
+        }
+        Err(e) => Some(e),
+    };
+    assert_eq!(after, before, "{tag}: a host folder changed ({err:?})");
+    let err = err.unwrap_or_else(|| panic!("{tag}: the launch started"));
+    assert!(
+        err.starts_with(&format!("Probe {{ step: \"{step}\"")),
+        "{tag}: not the probe's refusal at {step}: {err}"
+    );
+    let refuse = x.events.args("sandbox.refuse").unwrap();
+    assert_eq!(refuse["reason"], "probe", "{tag}: {refuse}");
+    assert!(!x.listed(), "{tag}: a container is left");
+    let calls = w.calls().split_off(from);
+    only_the_probe_ran(&calls, tag);
+    calls
+}
+
+/// The control of the two tests below, asserted first: the launch from `image` through the same
+/// wrapper, with nothing armed, starts and changes no host folder.
+async fn starts_unarmed(
+    x: &Lx,
+    dirs: &[PathBuf; 2],
+    v: &sally_core::manifest::ValidatedManifest,
+    image: &sallyd::sandbox::ImageRef,
+) {
+    let before: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
+    let r = launch_image(x, v, image.clone(), "plain")
+        .await
+        .expect("control: the launch with nothing changed starts");
+    x.stop(r).await;
+    let after: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
+    assert_eq!(after, before, "control: a host folder changed");
+    assert!(!x.listed(), "control: a container is left");
+}
+
+/// RT-FS-02 (security review): a session container made from another image than the one the
+/// probe walked is refused before its `init`, so nothing the other image holds decides where a
+/// mount lands. Here the runtime's `create` is given the image with a link above a mount, after
+/// the probe walked one without.
+/// Control, asserted first: with nothing swapped the same launch starts. That the swapped image
+/// makes the runtime write into a host folder is the control of
+/// `rt_fs_02_an_image_link_at_or_above_a_mount_creates_nothing`.
+#[test]
+fn rt_fs_02_a_container_of_another_image_than_the_probed_one_is_refused() {
+    rt().block_on(async {
+        let w = Logged::new("image");
+        let x = &w.x;
+        let dirs = two_folders(x);
+        let (plain, above) = (image_with(NO_LINK), image_with(LINK_ABOVE));
+        let v = two_mounts(x, ("/workspace/a", "ro"), "/workspace/b/c");
+        starts_unarmed(x, &dirs, &v, &plain).await;
+
+        w.swap_image(&plain, &above);
+        let calls = refused_after_the_walk(&w, &dirs, (&v, &plain, "swapped"), "image").await;
+        // The swap happened, and only for the session's container.
+        let of = |prefix: &str, image: &sallyd::sandbox::ImageRef| {
+            let made = creates(&calls, prefix);
+            matches!(made.as_slice(), [one] if one.contains(image.as_str()))
+        };
+        assert!(of("sp-probe-ws-", &plain), "the probe's image: {calls:?}");
+        assert!(of("sp-ws-", &above), "the container's image: {calls:?}");
+    });
+}
+
+/// RT-FS-02 (security review): a probe that shows another pid after the walk than before it is
+/// refused, before the session's container is created: the root that was walked may have been
+/// another process's.
+/// Control, asserted first: with the answer unchanged the same launch starts.
+#[test]
+fn rt_fs_02_a_probe_that_changes_during_its_walk_is_refused() {
+    rt().block_on(async {
+        let w = Logged::new("pid");
+        let x = &w.x;
+        let dirs = two_folders(x);
+        let plain = image_with(NO_LINK);
+        let v = two_mounts(x, ("/workspace/a", "ro"), "/workspace/b/c");
+        starts_unarmed(x, &dirs, &v, &plain).await;
+
+        w.change_pid();
+        let calls = refused_after_the_walk(&w, &dirs, (&v, &plain, "changed"), "walk").await;
+        assert!(!w.pid_waits(), "the second read was never made: {calls:?}");
+        let real = creates(&calls, "sp-ws-");
+        assert!(real.is_empty(), "the container was created: {real:?}");
     });
 }
 
