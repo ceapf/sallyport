@@ -83,6 +83,16 @@ pub(super) fn open_checked(blobs: &OwnedFd, entry: &Entry) -> Result<File, Libra
     }
 }
 
+/// Whether `entry`'s blob is in place: `false` when nothing has its name beneath `blobs`. What
+/// has the name (a link is not followed) must pass [`open_checked`], whose refusal is answered.
+pub(super) fn in_place(blobs: &OwnedFd, entry: &Entry) -> Result<bool, LibraryError> {
+    match rustix::fs::statat(blobs, entry.digest.as_hex(), AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => open_checked(blobs, entry).map(|_| true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(LibraryError::io("stat the blob", e)),
+    }
+}
+
 /// The SHA-256 of `file`'s first `size` bytes, read from byte 0, and how many bytes it read
 /// (fewer than `size` when the file ends early). `op` names the read in an I/O error.
 pub(super) fn hash_prefix(

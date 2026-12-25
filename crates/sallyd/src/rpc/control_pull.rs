@@ -23,7 +23,8 @@
 //! Two steps are not cut, and hold the one place until they end:
 //! - the check of the whole file: its verdict is the pull's end (a mismatch is refused as one),
 //!   and a check that passes after the stop stores nothing ([`STOPPED`], unless an import has
-//!   stored the digest meanwhile: then nothing changes and no entry follows, as above);
+//!   stored the digest meanwhile: then nothing changes and no entry follows, as above; or
+//!   unless a blob already in place fails its checks: then that is the refusal);
 //! - what follows a gate that was asked before the stop ([`Turn`]): the pull runs to its end and
 //!   no `model.refuse` follows a row.
 //!

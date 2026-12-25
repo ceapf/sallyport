@@ -305,7 +305,8 @@ fn while_nothing_is_taken_the_client_holds_nine_frames() {
         at: 0,
         lines: Arc::clone(&lines),
     };
-    let (tx, rx) = mpsc::sync_channel(FRAME_QUEUE);
+    // The queue a connection gets.
+    let (tx, rx) = frame_queue();
     let t = std::thread::spawn(move || read_frames(BufReader::with_capacity(1, source), &tx));
     let read = || lines.load(std::sync::atomic::Ordering::SeqCst);
     let start = std::time::Instant::now();

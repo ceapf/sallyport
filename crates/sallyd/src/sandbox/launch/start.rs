@@ -549,9 +549,10 @@ impl Launcher {
     /// slot; ARCHITECTURE §3.5, RT-AG-08b). Its id is among
     /// [`Launcher::unconfirmed_containers`] from before the first try until its probe and
     /// container are confirmed gone. `guard` stays armed until `sandbox.refuse` has returned: a
-    /// task that ends before that point hands the cleanup, from its start, to a task of its own. That task's own refusal then follows this one's, so a
-    /// launch lost there has two, the second `launch-lost` (the only entry that says it was
-    /// lost; the cleanup run again frees nothing twice).
+    /// task that ends before that point hands the cleanup, from its start, to a task of its own.
+    /// That task's own refusal then follows this one's, so a launch lost there has two, the
+    /// second `launch-lost` (the only entry that says it was lost; the cleanup run again frees
+    /// nothing twice).
     ///
     /// `lost` is how the guard of a lost launch was dropped (only the hand-off passes it): after
     /// the cleanup and before the claim is freed, for at most [`ENDED_WAIT`], this run waits for

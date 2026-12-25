@@ -1,9 +1,9 @@
 //! The control socket's methods: their parameters, what each does, what it
 //! audits and what it answers. The serve loop and the request entry are in `control.rs`.
 //!
-//! Every reply that lists (`sessions.changes`, `approvals.list`, `approvals.watch`) is held to
-//! [`REPLY_BYTES`] of serialized items, so it fits the client's frame cap
-//! ([`sally_proto::MAX_FRAME`]); a cut list says so (`complete: false`, `total`).
+//! Every reply that lists (`sessions.changes`, `approvals.list`, `approvals.watch`,
+//! `models.list`) is held to [`REPLY_BYTES`] of serialized items, so it fits the client's frame
+//! cap ([`sally_proto::MAX_FRAME`]); a cut list says so (`complete: false`, `total`).
 
 use std::future::Future;
 use std::os::fd::AsFd;

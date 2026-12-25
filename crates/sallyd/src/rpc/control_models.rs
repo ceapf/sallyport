@@ -7,7 +7,8 @@
 //! the row is deleted. An entry that cannot be written changes nothing: no reply, the
 //! connection closes (as for any unwritten entry). Every refusal is a `model.refuse` naming its
 //! reason, and the digest when it is known. The row is the point of no return: once it is
-//! written the import stands, so no `model.refuse` follows a row.
+//! written the import stands, so no `model.refuse` follows a row. A panic in the library after
+//! an import's entry is refused [`UNAVAILABLE`] with no digest: the entry before it names it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use serde_json::{Map, Value, json};
 
 use super::control::Control;
 use super::control_methods::{
-    DETAIL_CHARS, Done, NotAdmitted, REPLY_BYTES, SessionSet, refusal, value,
+    DETAIL_CHARS, Done, NotAdmitted, REPLY_BYTES, SessionSet, fit, refusal, value,
 };
 use super::record::Recorder;
 use crate::approvals::Client;
@@ -92,6 +93,18 @@ pub(super) fn model(e: &Entry) -> Model {
         format: e.format().name().to_owned(),
         source_name: e.source_name().to_string(),
         imported_at: e.imported_at().to_string(),
+    }
+}
+
+/// The answer to a list of `rows`: the leading ones within [`REPLY_BYTES`], whether that is all
+/// of them, and how many there are.
+// TODO(#107): the rest of a cut list.
+pub(super) fn models(rows: impl IntoIterator<Item = Model>) -> Models {
+    let (models, complete, total) = fit(rows, REPLY_BYTES);
+    Models {
+        models,
+        complete,
+        total,
     }
 }
 
@@ -221,12 +234,10 @@ async fn on_library<T: Send + 'static>(
 }
 
 impl<S: SessionSet> Control<S> {
-    /// `models.list`: every row, in digest order.
+    /// `models.list`: the rows, in digest order, as many as one reply holds.
     pub(crate) async fn models_list(&self, client: Client) -> Done {
         match on_library(&self.p.library, |l| l.list()).await {
-            Ok(rows) => Done::Ok(value(&Models {
-                models: rows.iter().map(model).collect(),
-            })),
+            Ok(rows) => Done::Ok(value(&models(rows.iter().map(model)))),
             Err(f) => {
                 self.model_refused(method::MODELS_LIST, None, &f, client)
                     .await

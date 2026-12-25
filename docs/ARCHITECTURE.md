@@ -478,11 +478,11 @@ has removed it, below).
    owned by the user and 0700. Before any of them is made comes the **image check** (`images.rs`,
    RT-SUP-01/02/08): hermetic `podman image exists` must find the pinned reference and `image
    inspect` must list the pinned digest among its `RepoDigests` (exactly one JSON list of
-   strings; anything else is refused). Otherwise the launch is refused `digest-mismatch`; a podman error is refused as `podman`. The
-   check exists for the clear reason only: enforcement is the digest reference plus
-   `--pull=never` at `podman create`, so nothing depends on the gap between the two. A bundled
-   image's contract label is read there too, by digest (§3.1): `image-mismatch`, also when the
-   image's config cannot be read or is over 64 KiB.
+   strings; anything else is refused). Otherwise the launch is refused `digest-mismatch`; a podman
+   error is refused as `podman`. The check exists for the clear reason only: enforcement is the
+   digest reference plus `--pull=never` at `podman create`, so nothing depends on the gap between
+   the two. A bundled image's contract label is read there too, by digest (§3.1):
+   `image-mismatch`, also when the image's config cannot be read or is over 64 KiB.
 5. **Argv** (§3.2), then, with `network.mode: proxy` only, the **egress listener** (Task 8):
    `sessions/<id>/workspace/net.sock` is bound 0600 (through `/proc/self/fd` of the opened
    directory, so no path length can exceed `sun_path`) and served by the session's proxy. A bind
@@ -556,8 +556,8 @@ refusal audits the real role.
   commit in `images.lock` before any podman command of this launch, for the image's own label
   once the image is found and before `create`, after its contract label (`image-mismatch`; both
   from one read of the image's config) (the session's workspace runs by then, and is
-  stopped with the session). An instance belongs to a live session and has its id: the request carries the
-  session's directories, and the id is theirs. Its container is `sp-infer-<id>`,
+  stopped with the session). An instance belongs to a live session and has its id: the request
+  carries the session's directories, and the id is theirs. Its container is `sp-infer-<id>`,
   its probe `sp-probe-infer-<id>`, and its entries are audited with the session. The session's
   data directory and `profiles/` must exist as private directories (`no-session`; never created):
   podman reads the inference profile there at `create`. Its socket directory is a tmpfs inside its
@@ -569,12 +569,11 @@ refusal audits the real role.
   for the instance alone, even after its workspace has stopped (its folders and descriptors are
   free by then, nothing new launches into it, and it still counts among the 64), so no orphan
   sweep takes the instance. After `sandbox.cleanup_abandoned` the slot is held until the
-  session's stop has removed what the cleanup left (§5.4, step 7). The model
-  comes only from the library's hand-off (the one constructor of `VerifiedModel`): under the library's
-  lock `Library::begin_hand_off` reads the row, opens the blob once without following a link
-  and takes the model's loan; `PendingHandOff::check` then runs off the lock, on that
-  descriptor: type, owner,
-  mode, a link count of one (`blob_linked` otherwise), the SHA-256 of every byte against the
+  session's stop has removed what the cleanup left (§5.4, step 7). The model comes only from the
+  library's hand-off (the one constructor of `VerifiedModel`): under the library's lock
+  `Library::begin_hand_off` reads the row, opens the blob once without following a link and
+  takes the model's loan; `PendingHandOff::check` then runs off the lock, on that descriptor:
+  type, owner, mode, a link count of one (`blob_linked` otherwise), the SHA-256 of every byte against the
   name, the header parsed again under today's rules and, when the caller gives it, the
   templates digest; the pin is that descriptor's identity. A request consumes its model, so
   every load has a hand-off of its own. The launch writes `infer.load {image, engine_commit,
@@ -596,8 +595,9 @@ refusal audits the real role.
   `malformed`, `connect` (the last three are losses the engine's backend tells of, §4.4). A
   connection that ended early or could not be made gives the engine up to 2 s to end by itself:
   its own end is then the reason, else `malformed` for an early end and `connect` for the other.
-  Malformed bytes and a passed time limit are the reason at once. A pidfd of the container's init, opened before the mount check and polled on
-  a blocking thread, wakes the observer when the init ends; it reads the counters at once.
+  Malformed bytes and a passed time limit are the reason at once. A pidfd of the container's
+  init, opened before the mount check and polled on a blocking thread, wakes the observer when
+  the init ends; it reads the counters at once.
   The reason is `oom` when that reading, or the last one before it, counts a memory kill since
   launch; otherwise `exited` when the reading came before the cgroup went, and `killed` when it
   did not. That read races the cgroup's removal and often loses it (PROBE_NOTES, "An inference
@@ -1020,10 +1020,10 @@ request is `-32000` with `data`
 - `sessions.changes`: needs no manifest, so it serves a live and a stopped session alike, across
   restarts; it trusts only the directory names `sallyd` writes and fails closed on any other
   (`listing-failed`, `session.refuse`). Paths are escaped by `sallyd`.
-- Listings (`sessions.changes`, `approvals.list`, `approvals.watch`) are held to 768 KiB of items
-  (`REPLY_BYTES`); a cut one says `complete: false` and the `total`. Prompts cut from a watch
-  result are not notified later: the CLI lists again once it has answered the ones it holds
-  (TODO(#107): paging).
+- Listings (`sessions.changes`, `approvals.list`, `approvals.watch`, `models.list`) are held to
+  768 KiB of items (`REPLY_BYTES`); a cut one says `complete: false` and the `total`. Prompts cut
+  from a watch result are not notified later: the CLI lists again once it has answered the ones
+  it holds (TODO(#107): paging).
 - `sessions.list`, `sessions.changes` and `approvals.list`, and a repeated `approvals.watch` on
   one connection (it only lists again), share one daemon-wide rate, 20/s with
   bursts of 40; an over-rate request waits before it is recorded. A connection's first watch

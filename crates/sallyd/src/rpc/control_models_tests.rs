@@ -117,6 +117,67 @@ async fn an_import_that_fails_past_its_entry_is_refused_naming_its_digest() {
     assert_eq!(r["result"]["digest"], hex, "control: {r}");
 }
 
+/// A listed digest whose blob in place fails its checks is refused `blob_mismatch` with no
+/// `model.import`: that entry would name a change that cannot happen. Control: the first
+/// import of the same bytes writes one.
+#[tokio::test]
+async fn an_import_over_a_spoiled_blob_is_refused_with_no_import_entry() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fx("models-import-spoiled");
+    let bytes = gguf("spoiled");
+    let path = source(&f, "m.gguf", &bytes);
+    let mut w = f.connect_storing();
+    let first = w.call("models.import", json!({ "path": path })).await;
+    let hex = first["result"]["digest"].as_str().unwrap().to_owned();
+    assert_eq!(f.events(), ["rpc.request", "model.import"], "control");
+    let blob = f.scratch.0.join("state/library/blobs/sha256").join(&hex);
+    std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let r = w.call("models.import", json!({ "path": path })).await;
+    assert_eq!(reason(&r), "blob_mismatch", "{r}");
+    assert_eq!(f.events()[2..], ["rpc.request", "model.refuse"]);
+    assert_eq!(f.sink.last("model.refuse")["digest"], json!(hex));
+}
+
+/// More rows than a reply holds: the answer is the first of them within the reply's bound, and
+/// says that it is cut and how many there are. Control: rows that fit are all there. The cut is
+/// tested on the function the method answers with; the method itself on none and one row.
+#[tokio::test]
+async fn a_list_too_long_for_one_reply_is_cut_and_says_so() {
+    use crate::rpc::control_models::models;
+    let row = |i: usize| sally_proto::Model {
+        digest: format!("{i:064x}"),
+        size: 1,
+        format: "gguf".to_owned(),
+        source_name: "n".repeat(255),
+        imported_at: "2026-12-08T18:00:00Z".to_owned(),
+    };
+    let wire = |m: &sally_proto::Models| serde_json::to_vec(m).unwrap().len();
+    let few = models((0..10).map(row));
+    assert_eq!((few.models.len(), few.complete, few.total), (10, true, 10));
+    let count = 4_000;
+    let whole = few
+        .models
+        .iter()
+        .map(|m| serde_json::to_vec(m).unwrap().len());
+    assert!(whole.sum::<usize>() / 10 * count > sally_proto::MAX_FRAME);
+    let cut = models((0..count).map(row));
+    assert_eq!((cut.complete, cut.total), (false, count));
+    assert!(cut.models.len() > 1_000, "{}", cut.models.len());
+    assert!(cut.models.iter().enumerate().all(|(i, m)| *m == row(i)));
+    assert!(wire(&cut) < REPLY_BYTES + 100, "{}", wire(&cut));
+
+    let f = fx("models-list-count");
+    let mut w = f.connect_storing();
+    let none = w.call("models.list", json!({})).await;
+    let want = json!({ "models": [], "complete": true, "total": 0 });
+    assert_eq!(none["result"], want);
+    let path = source(&f, "m.gguf", &gguf("list-count"));
+    let row = w.call("models.import", json!({ "path": path })).await;
+    let one = w.call("models.list", json!({})).await;
+    let want = json!({ "models": [row["result"]], "complete": true, "total": 1 });
+    assert_eq!(one["result"], want);
+}
+
 /// Importing bytes the library lists already answers the listed row and writes no entry but
 /// the request's: nothing changes, so no `model.import`, and no `model.refuse` exists for a
 /// digest that list returns.

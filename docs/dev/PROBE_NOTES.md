@@ -271,8 +271,9 @@ line per fact, with where it was found. Check a note again before relying on it 
   - a container that does not exist: exit 125, `Error: unable to look up <name> to perform a
     health check: no container with name or ID "<name>" found: no such container`.
 
-  So exit 125 alone does not mean "none": RT-SUP-05's health probe reads "none" only from exit 125
-  with the no-check text, and fails on any other outcome (`health_run`, `tests/oci.rs`).
+  So exit 125 alone does not mean "none": RT-SUP-05's health probe reads "a check ran" from exit 0
+  and "none" only from exit 125 with the no-check text; any other outcome fails (`health_run`,
+  `tests/oci.rs`).
 - OCI hooks and `containers.conf` drop-ins on Podman 4.9.3 rootless (dev host, Dec 2026; RT-SUP-04's
   control leg, raw podman on the product harness argv, `HOME` a planted directory, no
   `CONTAINERS_CONF` or `XDG_CONFIG_HOME`):

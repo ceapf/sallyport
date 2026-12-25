@@ -969,8 +969,8 @@ fn a_ps_listing_over_the_output_cap_is_refused_not_cut() {
 /// session's container survives the same sweeps. Without the sweep it would hold mounts the
 /// overlap rule does not know. A foreign container with a session name survives every sweep:
 /// one with no label (another daemon's, a test run's) and one with another installation's id.
-/// Controls: the sweep loop and `Sessions::owns` (the late orphan, the live session); the label match
-/// (the two foreign containers), both layers together: podman's `--filter label=` and the
+/// Controls: the sweep loop and `Sessions::owns` (the late orphan, the live session); the label
+/// match (the two foreign containers), both layers together: podman's `--filter label=` and the
 /// comparison in `sandbox::orphans`. Removing one layer alone leaves the other refusing them,
 /// so each is pinned by its own unit test in `sandbox::orphans` (the listing asks podman for
 /// the label; only this installation's containers match).

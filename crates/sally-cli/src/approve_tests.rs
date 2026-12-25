@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::*;
-use crate::client::{FRAME_QUEUE, Frame, spawn_reader};
+use crate::client::{Frame, frame_queue, spawn_reader};
 
 /// Runs before a terminal read: frames it sends reach the client's queue at once, behind
 /// whatever the reader already queued. `Send`, because `approve()` runs on a worker thread.
@@ -196,7 +196,7 @@ struct Run {
 /// A client on `f` whose frame queue the hook can also feed.
 fn client(f: &Fake) -> (Client, SyncSender<Frame>) {
     let s = UnixStream::connect(&f.path).unwrap();
-    let (tx, rx) = mpsc::sync_channel(FRAME_QUEUE);
+    let (tx, rx) = frame_queue();
     spawn_reader(&s, tx.clone()).unwrap();
     (Client::from_parts(s, rx), tx)
 }
@@ -836,12 +836,13 @@ fn rt_ag_04_a_padded_prompt_keeps_its_command_above_every_question() {
 }
 
 /// Reads what the terminal shows from `controller` until it holds `count` questions; panics
-/// after 10 s.
+/// after [`RUN_WAIT`], also when the terminal shows nothing more.
 fn shown_until_questions(
     controller: &mut std::fs::File,
     shown: &mut Vec<u8>,
     count: usize,
 ) -> String {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let start = std::time::Instant::now();
     let mut chunk = [0_u8; 1024];
     loop {
@@ -849,7 +850,9 @@ fn shown_until_questions(
         if text.matches(APPROVE_QUESTION).count() >= count {
             return text;
         }
-        assert!(start.elapsed() < RUN_WAIT, "no question {count}: {text}");
+        let left = Timespec::try_from(RUN_WAIT.saturating_sub(start.elapsed())).unwrap();
+        let ready = poll(&mut [PollFd::new(&*controller, PollFlags::IN)], Some(&left)).unwrap();
+        assert!(ready > 0, "no question {count}: {text}");
         let n = controller.read(&mut chunk).unwrap();
         assert!(n > 0, "the terminal closed: {text}");
         shown.extend_from_slice(&chunk[..n]);

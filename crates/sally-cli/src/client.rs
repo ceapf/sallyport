@@ -149,7 +149,7 @@ impl Client {
             .ok()
             .map(|c| c.uid.as_raw());
         check_owner(owner, me)?;
-        let (tx, rx) = mpsc::sync_channel(FRAME_QUEUE);
+        let (tx, rx) = frame_queue();
         spawn_reader(&s, tx)?;
         Ok(Self::from_parts(s, rx))
     }
@@ -318,6 +318,11 @@ impl Drop for Client {
         // connection open (and a watch attached) until sallyd ends it.
         let _ = self.w.shutdown(Shutdown::Both);
     }
+}
+
+/// The queue between a connection's reader and its client: [`FRAME_QUEUE`] frames.
+pub(crate) fn frame_queue() -> (SyncSender<Frame>, Receiver<Frame>) {
+    mpsc::sync_channel(FRAME_QUEUE)
 }
 
 /// Starts the thread that reads `s` into `tx`.
