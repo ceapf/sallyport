@@ -3,8 +3,8 @@
 //! what it is answered on the session's own `llm.sock`.
 //!
 //! The engine is the stand-in (`crates/sally-shim/examples`), the harness the test image, whose
-//! command idles. The same from a `sessions.create` is `tests/control/library_model.rs`; the
-//! harness's end is `tests/harness_end.rs`. The fixture is `common::container`; these tests never
+//! command idles. A harness from a `sessions.create` is in `tests/control/library_chat.rs`, and the
+//! harness's end in `tests/harness_end.rs`. The fixture is `common::container`; these tests never
 //! skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -31,9 +31,10 @@ use common::served::*;
 
 /// The shortest `runtime.timeout` a manifest can set.
 const TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the engine's launch is held in a test whose session runs out of time later on: what
-/// follows it then takes a few seconds, not the whole of [`TIMEOUT`].
-const LATE: Duration = Duration::from_secs(45);
+/// How long the engine's launch is held in a test whose session runs out of time later on. The rest
+/// of [`TIMEOUT`] is for the launches that follow, on a busy machine too; and what is left of it
+/// then, with the session's stop, is within [`BOUND`].
+const LATE: Duration = Duration::from_secs(30);
 /// How long a start that must not be answered yet gets to be.
 const EARLY: Duration = Duration::from_secs(1);
 
@@ -50,6 +51,12 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
         limits: Limits::default(),
         harness: true,
     }
+}
+
+/// Stops session `id` at a request.
+async fn stop(reg: &Arc<Registry>, id: &str) {
+    let stopped = reg.stop(id, StopReason::Request).await;
+    assert_eq!(stopped, Some(StopOutcome::Stopped));
 }
 
 /// The container of session `id`'s harness.
@@ -122,26 +129,27 @@ impl End {
     async fn comes(self, reg: Arc<Registry>, id: String, left: ClientLeft) {
         match self {
             Self::Left => left.tell(),
-            Self::Request => {
-                let stopped = reg.stop(&id, StopReason::Request).await;
-                assert_eq!(stopped, Some(StopOutcome::Stopped));
-            }
+            Self::Request => stop(&reg, &id).await,
             Self::Shutdown => assert_eq!(reg.shutdown().await, Vec::<String>::new()),
         }
     }
 }
 
+/// How far a start that has to end came with its harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Came {
+    /// No launch of it began, and none was refused.
+    Unlaunched,
+    /// Its launch was refused, and it never ran.
+    Refused,
+    /// It ran, was taken by no supervisor, and was stopped.
+    Started,
+}
+
 /// The start `begun` was answered as one that `reason` ended, nothing of its session is left, and
-/// its log ends with one `session.stop` and one `session.closed` of that reason. `launched`: a
-/// launch of its harness had begun, which was refused; else there was none, nor a refusal of one.
-/// Either way no harness ran.
-async fn assert_ended(
-    x: &Lx,
-    reg: &Arc<Registry>,
-    begun: Begun,
-    reason: StopReason,
-    launched: bool,
-) {
+/// its log ends with one `session.stop` and one `session.closed` of that reason. Its harness came
+/// as far as `came`.
+async fn assert_ended(x: &Lx, reg: &Arc<Registry>, begun: Begun, reason: StopReason, came: Came) {
     let answer = tokio::time::timeout(BOUND, begun).await;
     let e = answer.expect("answered").unwrap().unwrap_err();
     match &e {
@@ -150,7 +158,7 @@ async fn assert_ended(
             assert_eq!(*stop, StopOutcome::Stopped);
         }
         StartError::Stopped { .. } => assert_ne!(reason, StopReason::Disconnect),
-        StartError::Launch(_) => assert!(launched, "{reason:?}: {e}"),
+        StartError::Launch(_) => assert_eq!(came, Came::Refused, "{reason:?}: {e}"),
         _ => panic!("{reason:?}: {e:?}"),
     }
     assert!(reg.list().is_empty() && !x.listed(), "{reason:?}");
@@ -161,11 +169,16 @@ async fn assert_ended(
         assert_eq!(args["reason"], reason.as_str(), "{event}");
     }
     assert_eq!(all.last().unwrap(), "session.closed", "{reason:?}");
-    let launches = usize::from(launched);
+    let launches = usize::from(came != Came::Unlaunched);
     assert_eq!(count(x, "sandbox.launch harness"), launches, "{all:#?}");
     let refusals = all.iter().filter(|e| e.starts_with("sandbox.refuse"));
-    assert_eq!(refusals.count(), launches, "{reason:?}: {all:#?}");
-    assert_eq!(count(x, HARNESS_EXIT_EVENT), 0, "{reason:?}: {all:#?}");
+    let refused = usize::from(came == Came::Refused);
+    assert_eq!(refusals.count(), refused, "{reason:?}: {all:#?}");
+    let ran = usize::from(came == Came::Started);
+    assert_eq!(count(x, HARNESS_EXIT_EVENT), ran, "{reason:?}: {all:#?}");
+    if let Some(exit) = x.events.args(HARNESS_EXIT_EVENT) {
+        assert_eq!(exit["reason"], "stopped", "{reason:?}");
+    }
     x.assert_no_crash();
 }
 
@@ -174,8 +187,7 @@ async fn assert_left_alone_it_launches(x: &Lx, reg: &Arc<Registry>) {
     let s = begin(x, reg, "valid", "").1.await.unwrap().unwrap();
     assert!(exists(&harness_of(&s.id)), "control: no harness");
     assert_eq!(count(x, "sandbox.launch harness"), 1, "control");
-    let stopped = reg.stop(&s.id, StopReason::Request).await;
-    assert_eq!(stopped, Some(StopOutcome::Stopped));
+    stop(reg, &s.id).await;
 }
 
 /// The one session `reg` lists, once its instance's `n`-th launch entry is written.
@@ -186,6 +198,24 @@ async fn with_its_instance(x: &Lx, reg: &Arc<Registry>, n: usize) -> String {
     .await;
     reg.list()[0].id.clone()
 }
+
+/// Whether the end of the start `begun` came after its last look before the harness's launch, so
+/// that a launch began and was refused, with no harness running. [`seen_at_once`] cannot rule that
+/// out: when the supervisor is woken for something else in the turn in which the sockets are
+/// bound, it reads their message before the end is told. A test then tries again, at most
+/// [`TRIES`] times: without the look every try goes this way, and the test fails.
+async fn came_late(x: &Lx, begun: &Begun) -> bool {
+    until(x, "the start's answer", || begun.is_finished()).await;
+    let late = count(x, "sandbox.refuse harness") == 1;
+    if late {
+        assert_eq!(count(x, HARNESS_EXIT_EVENT), 0, "{:#?}", story(x));
+        assert!(!x.listed());
+    }
+    late
+}
+
+/// How often a test tries again after an end that [`came_late`].
+const TRIES: usize = 4;
 
 /// Resolves in the turn after the one in which `path` came to be: whoever made it has then only
 /// got as far as its next wait. For the current-thread runtime of these tests, from a task of its
@@ -203,7 +233,8 @@ async fn seen_at_once(path: PathBuf) {
 
 /// A podman whose `create` of a harness (not of its probe) waits after the real one while
 /// `<at>/park` exists (`<at>/parked` says that it began to), and then fails while `<at>/fail`
-/// does. Every `start` is a line of `<at>/starts`. Otherwise the real one.
+/// does. The `start` after such a `create`, so the harness's, waits likewise after the real one
+/// while `<at>/late` exists. Every `start` is a line of `<at>/starts`. Otherwise the real one.
 fn harness_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
         format!(
@@ -217,8 +248,15 @@ fn harness_podman(at: &Path, real: &Path) -> PathBuf {
              [ -e '{at}/park' ] && : > '{at}/parked'\n\
              while [ -e '{at}/park' ]; do sleep 0.1; done\n\
              [ -e '{at}/fail' ] && exit 125\n\
+             : > '{at}/created'\n\
              exit 0 ;;\n\
              esac\n\
+             if [ \"$v\" = start ] && [ -e '{at}/created' ] && [ -e '{at}/late' ]; then\n\
+             '{real}' \"$@\" || exit $?\n\
+             : > '{at}/parked'\n\
+             while [ -e '{at}/late' ]; do sleep 0.1; done\n\
+             exit 0\n\
+             fi\n\
              exec '{real}' \"$@\"\n"
         )
     })
@@ -265,27 +303,19 @@ fn rt_fs_10_a_session_started_with_a_harness_serves_it_two_sockets() {
         assert!(!reg.has_harness(&s.id) && reg.chat(&s.id).is_some());
         let begun = control.events.args("session.start").unwrap();
         assert!(begun.get("harness").is_none(), "control: {begun}");
-        reg.stop(&s.id, StopReason::Request).await;
+        stop(&reg, &s.id).await;
 
         let x = Lx::new();
         let reg = registry(&x);
-        let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        let (s, h) = asking(&x, &reg).await;
         let begun = x.events.args("session.start").unwrap();
         assert_eq!(begun["harness"], json!(true), "{begun}");
         assert!(reg.has_harness(&s.id) && reg.chat(&s.id).is_none());
-        let h = harness_of(&s.id);
         sockets_are_exactly(&h, &[AGENT_SOCK, LLM_SOCK]).await;
-        // Its relay may still be starting.
-        let ready = format!(
-            "i=0; until {}; do i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done",
-            listening(8080)
-        );
-        assert_eq!(within(&h, &ready).await.0, 0);
         let (code, out) = within(&h, &wget_chat(&chat("hi", false))).await;
         assert!(code == 0 && out.contains(r#""content":"hello""#), "{out}");
         until(&x, "the chat's end", || count(&x, "llm.response") == 1).await;
-        let stopped = reg.stop(&s.id, StopReason::Request).await;
-        assert_eq!(stopped, Some(StopOutcome::Stopped));
+        stop(&reg, &s.id).await;
         assert_eq!(story(&x), WHOLE);
         assert_eq!(x.events.args("harness.exit").unwrap()["reason"], "stopped");
         assert!(!x.listed());
@@ -303,7 +333,7 @@ fn rt_fs_10_no_socket_is_there_while_the_engine_is_waited_for() {
         let reg = registry(&x);
         let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
         assert_eq!(sockets(&x, &s.id), [AGENT_SOCK, LLM_SOCK], "control");
-        reg.stop(&s.id, StopReason::Request).await;
+        stop(&reg, &s.id).await;
 
         for harness in [true, false] {
             let n = count(&x, "sandbox.launch inference") + 1;
@@ -319,7 +349,7 @@ fn rt_fs_10_no_socket_is_there_while_the_engine_is_waited_for() {
             let asked = ["test", "-e", "/tmp/asked"];
             until(&x, "the engine", || exec_in(&instance, &asked).0 == 0).await;
             assert_eq!(sockets(&x, &id), Vec::<String>::new(), "{harness}");
-            reg.stop(&id, StopReason::Request).await;
+            stop(&reg, &id).await;
             assert!(begun.await.unwrap().is_err());
         }
     });
@@ -405,7 +435,7 @@ fn rt_ag_08b_a_start_ended_while_its_engine_is_waited_for_launches_no_harness() 
             let asked = ["test", "-e", "/tmp/asked"];
             until(&x, "the engine", || exec_in(&instance, &asked).0 == 0).await;
             end.comes(Arc::clone(&reg), id, left).await;
-            assert_ended(&x, &reg, begun, end.reason(), false).await;
+            assert_ended(&x, &reg, begun, end.reason(), Came::Unlaunched).await;
         }
     });
 }
@@ -419,7 +449,8 @@ fn rt_ag_08b_a_start_ended_after_its_sockets_are_bound_launches_no_harness() {
     rt().block_on(async {
         let control = Lx::new();
         assert_left_alone_it_launches(&control, &registry(&control)).await;
-        for end in ENDS {
+        let mut ends = ENDS.map(|end| (end, 0)).to_vec();
+        while let Some((end, tries)) = ends.pop() {
             let x = Lx::new();
             let reg = registry(&x);
             let held = x.events.held(&["infer.load"]);
@@ -435,7 +466,12 @@ fn rt_ag_08b_a_start_ended_after_its_sockets_are_bound_launches_no_harness() {
                 }
             });
             drop(held);
-            assert_ended(&x, &reg, begun, end.reason(), false).await;
+            if came_late(&x, &begun).await && tries < TRIES {
+                ending.await.unwrap();
+                ends.push((end, tries + 1));
+                continue;
+            }
+            assert_ended(&x, &reg, begun, end.reason(), Came::Unlaunched).await;
             ending.await.unwrap();
         }
     });
@@ -463,11 +499,41 @@ fn rt_ag_08b_a_start_ended_during_its_harnesss_launch_leaves_none() {
             let early = tokio::time::timeout(EARLY, &mut begun).await;
             assert!(early.is_err(), "{end:?}: answered during the launch");
             std::fs::remove_file(dir.join("park")).unwrap();
-            assert_ended(&x, &reg, begun, end.reason(), true).await;
+            assert_ended(&x, &reg, begun, end.reason(), Came::Refused).await;
             ending.await.unwrap();
             // The workspace's and the instance's.
             let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
             assert_eq!(starts.lines().count(), 2, "{end:?}");
+        }
+    });
+}
+
+/// RT-AG-08b, a start ended while its harness's `podman start` is held after the harness began to
+/// run, by its client that leaves, by a stop and by `sallyd`'s stop: it is not answered before that
+/// launch ended, its supervisor takes the harness no more, and the harness is stopped, with its one
+/// `harness.exit` before `session.closed`. Control: in-test, first, the same start, left alone,
+/// keeps its harness.
+#[test]
+fn rt_ag_08b_a_start_ended_once_its_harness_runs_stops_it() {
+    rt().block_on(async {
+        let control = Lx::new();
+        assert_left_alone_it_launches(&control, &registry(&control)).await;
+        for end in ENDS {
+            let (dir, _cleanup) = podman_files(&format!("late-{end:?}"));
+            let x = Lx::with_podman(|real| harness_podman(&dir, real));
+            let reg = registry(&x);
+            std::fs::write(dir.join("late"), b"").unwrap();
+            let (left, mut begun) = begin(&x, &reg, "valid", "");
+            until(&x, "the held start", || dir.join("parked").exists()).await;
+            let id = reg.list()[0].id.clone();
+            assert!(exists(&harness_of(&id)), "{end:?}");
+            let ending = tokio::spawn(end.comes(Arc::clone(&reg), id, left));
+            until(&x, "session.stop", || count(&x, "session.stop") == 1).await;
+            let early = tokio::time::timeout(EARLY, &mut begun).await;
+            assert!(early.is_err(), "{end:?}: answered during the launch");
+            std::fs::remove_file(dir.join("late")).unwrap();
+            assert_ended(&x, &reg, begun, end.reason(), Came::Started).await;
+            ending.await.unwrap();
         }
     });
 }
@@ -484,7 +550,7 @@ fn rt_ag_09_a_start_out_of_time_while_its_engine_is_waited_for_launches_no_harne
         let (_left, mut begun) = begin(&x, &reg, "never", SHORT);
         let early = tokio::time::timeout(TIMEOUT, &mut begun).await;
         assert!(early.is_err(), "ended after {:?}", began.elapsed());
-        assert_ended(&x, &reg, begun, StopReason::Timeout, false).await;
+        assert_ended(&x, &reg, begun, StopReason::Timeout, Came::Unlaunched).await;
         assert_eq!(count(&x, "session.timeout"), 1);
     });
 }
@@ -495,27 +561,34 @@ fn rt_ag_09_a_start_out_of_time_while_its_engine_is_waited_for_launches_no_harne
 #[test]
 fn rt_ag_09_a_start_out_of_time_after_its_sockets_are_bound_launches_no_harness() {
     rt().block_on(async {
-        let x = Lx::new();
-        let reg = registry(&x);
-        let held = x.events.held(&["infer.load"]);
-        let (_left, begun) = begin(&x, &reg, "valid", SHORT);
-        x.events.until_parked("infer.load", 1).await;
-        // The session's time counts from a moment before this one.
-        let over = Instant::now() + TIMEOUT;
-        let id = reg.list()[0].id.clone();
-        let bound = x.session_paths(&id).harness_sockets().join(LLM_SOCK);
-        let ending = tokio::spawn(async move {
-            seen_at_once(bound).await;
-            assert!(Instant::now() < over, "its sockets came too late");
-            // Nothing else of this runtime runs meanwhile: the start is where it was, and the
-            // supervisor has not been told that the time is over.
-            std::thread::sleep(over.saturating_duration_since(Instant::now()));
-        });
-        tokio::time::sleep(LATE).await;
-        drop(held);
-        assert_ended(&x, &reg, begun, StopReason::Timeout, false).await;
-        ending.await.unwrap();
-        assert_eq!(count(&x, "session.timeout"), 1);
+        for tries in 0..=TRIES {
+            let x = Lx::new();
+            let reg = registry(&x);
+            let held = x.events.held(&["infer.load"]);
+            let (_left, begun) = begin(&x, &reg, "valid", SHORT);
+            x.events.until_parked("infer.load", 1).await;
+            // The session's time counts from a moment before this one.
+            let over = Instant::now() + TIMEOUT;
+            let id = reg.list()[0].id.clone();
+            let bound = x.session_paths(&id).harness_sockets().join(LLM_SOCK);
+            let ending = tokio::spawn(async move {
+                seen_at_once(bound).await;
+                assert!(Instant::now() < over, "its sockets came too late");
+                // Nothing else of this runtime runs meanwhile: the start is where it was, and the
+                // supervisor has not been told that the time is over.
+                std::thread::sleep(over.saturating_duration_since(Instant::now()));
+            });
+            tokio::time::sleep(LATE).await;
+            drop(held);
+            if came_late(&x, &begun).await && tries < TRIES {
+                ending.await.unwrap();
+                continue;
+            }
+            assert_ended(&x, &reg, begun, StopReason::Timeout, Came::Unlaunched).await;
+            ending.await.unwrap();
+            assert_eq!(count(&x, "session.timeout"), 1);
+            break;
+        }
     });
 }
 
@@ -538,7 +611,7 @@ fn rt_ag_09_a_start_out_of_time_during_its_harnesss_launch_leaves_none() {
         assert_eq!(count(&x, "session.timeout"), 0, "control: in time");
         until(&x, "session.stop", || count(&x, "session.stop") == 1).await;
         std::fs::remove_file(dir.join("park")).unwrap();
-        assert_ended(&x, &reg, begun, StopReason::Timeout, true).await;
+        assert_ended(&x, &reg, begun, StopReason::Timeout, Came::Refused).await;
         assert_eq!(count(&x, "session.timeout"), 1);
         let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
         assert_eq!(starts.lines().count(), 2);
@@ -565,6 +638,10 @@ fn rt_ag_09_a_harness_runs_until_its_session_is_out_of_time() {
         assert_eq!(x.events.args("session.stop").unwrap()["reason"], "timeout");
         let exit = x.events.args(HARNESS_EXIT_EVENT).unwrap();
         assert_eq!(exit["reason"], "stopped");
+        // Also where the start took so long that the loop above never looked.
+        let all = story(&x);
+        let at = |event: &str| all.iter().position(|e| e == event).unwrap();
+        assert!(at("session.timeout") < at(HARNESS_EXIT_EVENT), "{all:#?}");
         x.assert_no_crash();
     });
 }
@@ -622,7 +699,7 @@ fn rt_inf_03_a_sessions_own_harness_has_its_requests_checked() {
             assert_eq!(denied.len(), before + 1, "{member}: {denied:?}");
         }
         assert_eq!(count(&x, "llm.request"), 1);
-        reg.stop(&s.id, StopReason::Request).await;
+        stop(&reg, &s.id).await;
     });
 }
 
@@ -644,7 +721,7 @@ fn rt_inf_05_a_sessions_own_harness_reaches_no_other_route() {
         }
         assert_eq!(args_of(&x, "llm.deny").len(), routes.len());
         assert_eq!(args_of(&x, "llm.request"), served);
-        reg.stop(&s.id, StopReason::Request).await;
+        stop(&reg, &s.id).await;
     });
 }
 
@@ -657,6 +734,8 @@ fn rt_aud_02_a_sessions_own_harness_is_read_at_the_session_rate() {
     const AT_ONCE: u32 = 8;
     /// The requests of each, one after the other.
     const EACH: u32 = 8;
+    // The bound below is computed from these.
+    assert_eq!((RATE, BURST), (5, 10));
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
@@ -688,12 +767,15 @@ fn rt_aud_02_a_sessions_own_harness_is_read_at_the_session_rate() {
         let (denied, took) = asks(AT_ONCE, EACH).await;
         assert_eq!(denied, usize::try_from(sent).unwrap());
         assert!(took >= floor, "{sent} requests in {took:?}");
-        reg.stop(&s.id, StopReason::Request).await;
+        stop(&reg, &s.id).await;
         x.assert_no_crash();
     });
 }
 
 /// RT-DRV-01's `llm.sock` clause: a session declared driven binds no `llm.sock`, nor `agent.sock`.
+/// What keeps `llm.sock` away is the type: a session has one source of its chats
+/// (`ChatSource`), and only one with a model of the library comes to that bind. So this guards
+/// against a later change of it; `agent.sock` is kept away by the registry's driven branch.
 /// Control: in-test, first, on the same registry, a session with a model of the library has both
 /// in its harness's folder.
 #[test]
@@ -703,7 +785,7 @@ fn rt_drv_01_a_driven_session_binds_no_llm_sock() {
         let reg = registry(&x);
         let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
         assert_eq!(sockets(&x, &s.id), [AGENT_SOCK, LLM_SOCK], "control");
-        reg.stop(&s.id, StopReason::Request).await;
+        stop(&reg, &s.id).await;
 
         let script = Script::parse("{\"fail\":true}\n").unwrap();
         let v = Arc::new(x.f.validated(""));
@@ -711,6 +793,6 @@ fn rt_drv_01_a_driven_session_binds_no_llm_sock() {
         assert!(s.model.driven);
         assert_eq!(sockets(&x, &s.id), Vec::<String>::new());
         assert!(!exists(&harness_of(&s.id)) && !reg.has_harness(&s.id));
-        reg.stop(&s.id, StopReason::Request).await;
+        stop(&reg, &s.id).await;
     });
 }
