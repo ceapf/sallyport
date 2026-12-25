@@ -46,6 +46,7 @@ use super::instance::{Message, RoleLeft, in_stop_order};
 use super::model::{LLM_SOCK, ModelSession, ModelStart};
 use super::rounds::why;
 use super::supervise::{EndLeft, StopLeft, Stopping, Supervised, WorkspaceLeft};
+use super::taking::NotTaken;
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
 use crate::approvals::action::ActionKey;
@@ -212,6 +213,16 @@ pub enum StartError {
         /// Why.
         #[source]
         source: io::Error,
+    },
+    /// The harness has no output channel: its socket could not be bound, or its entry did not open
+    /// its three connections as it has to; the session ended `start-failed`.
+    #[error("the harness's output: {source}")]
+    Output {
+        /// The session the start minted; the refusal names it.
+        id: String,
+        /// Why.
+        #[source]
+        source: NotTaken,
     },
     /// The session's end began while it started, for a reason of its own (a stop by id,
     /// `runtime.timeout`, `sallyd`'s stop). Its log names it, and says whether its stop

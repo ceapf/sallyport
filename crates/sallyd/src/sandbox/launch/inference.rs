@@ -163,7 +163,7 @@ impl Launcher {
             built,
             recheck: Recheck::Pins(vec![model_pin]),
         };
-        Ok((prepared, Extra::Role))
+        Ok((prepared, Extra::Role(None)))
     }
 }
 

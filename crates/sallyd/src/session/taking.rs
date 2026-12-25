@@ -13,18 +13,21 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::rpc::listen::peer;
 use crate::sandbox::harness_report::Carries;
 
+/// The socket of a harness's output in its session's harness socket directory.
+pub const OUT_SOCK: &str = "out.sock";
+
 /// How long the entry has for all three, from the harness's launch.
 pub const TAKING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The three connections, by what each carries. Nothing but the name was read of any.
 #[derive(Debug)]
-pub struct Taken {
+pub struct Taken<S = UnixStream> {
     /// The harness's standard output.
-    pub stdout: UnixStream,
+    pub stdout: S,
     /// Its standard error.
-    pub stderr: UnixStream,
+    pub stderr: S,
     /// The entry's report of its end.
-    pub report: UnixStream,
+    pub report: S,
 }
 
 /// Why there is no output channel.
@@ -42,9 +45,9 @@ pub enum NotTaken {
     /// Not all three came, named, in time.
     #[error("the harness's entry did not open its three connections to out.sock in time")]
     Late,
-    /// The socket could not be accepted from.
-    #[error("out.sock: {0}")]
-    Accept(#[source] std::io::Error),
+    /// The socket could not be bound, or accepted from.
+    #[error("{OUT_SOCK}: {0}")]
+    Socket(#[source] std::io::Error),
 }
 
 /// Takes the three connections of `listener`, whose peers have to be `uid`, within `limit`. The
@@ -85,7 +88,7 @@ async fn all_three(listener: &UnixListener, uid: u32) -> Result<Taken, NotTaken>
 
 /// The next connection and its name. Its peer is checked before a byte of it is read.
 async fn named(listener: &UnixListener, uid: u32) -> Result<(Carries, UnixStream), NotTaken> {
-    let (mut stream, _) = listener.accept().await.map_err(NotTaken::Accept)?;
+    let (mut stream, _) = listener.accept().await.map_err(NotTaken::Socket)?;
     let from = peer(&stream).map(|p| p.uid);
     if from != Some(uid) {
         return Err(NotTaken::Peer(from));

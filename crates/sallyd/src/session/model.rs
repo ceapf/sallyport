@@ -7,9 +7,11 @@
 //! the supervisor is handed both in one message: both accept from then on, neither before. A
 //! supervisor that is ending its session takes neither, so a start that lost against a stop never
 //! serves a call or a chat; what it already has accepts until the stop shuts it down
-//! (`supervise.rs`, step 4). Then the harness, if the session was asked for with one: it is
-//! launched and handed to the supervisor as the instance was, so its sockets are there before it
-//! is. Without one the host may chat with the same server, past its socket (`rpc/chat.rs`).
+//! (`supervise.rs`, step 4). Then the harness, if the session was asked for with one: `out.sock` is
+//! bound third and handed over with the two; the harness is launched and handed to the supervisor
+//! as the instance was, so its sockets are there before it is; and its entry's three connections
+//! are waited for (`channel.rs`). Without one the host may chat with the same server, past its
+//! socket (`rpc/chat.rs`).
 //!
 //! Right before the harness's launch the start looks once more whether its client left, `sallyd`
 //! stops or the session's time ran out, and whether a stop, or a kill by the watchdog, has begun:
@@ -18,7 +20,8 @@
 //! A step that fails ends the session `start-failed`. For an engine that never got ready,
 //! `infer.unload` says why; a session stopped meanwhile keeps the reason of that stop. The start
 //! answers once the session has ended, or its stop has failed. A harness that ends once the
-//! supervisor has it fails no start: the session ends, `harness-exit`.
+//! supervisor has it and its connections are taken fails no start: the session ends,
+//! `harness-exit`.
 //!
 //! From then on the loss of the engine ends the session `model-lost`: its backend told of one
 //! ([`Loss`]), or the engine ended by itself. Nothing starts another.
@@ -34,8 +37,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::cause::ClientLeft;
+use super::channel::{Channel, Channelled, Taking, channel};
 use super::instance::Message;
 use super::registry::{AGENT_SOCK, Registry, SessionAgent, StartError, StopOutcome, ended};
+use super::taking::{NotTaken, OUT_SOCK};
 use super::types::StopReason;
 use crate::daemon::bundled::EngineImage;
 use crate::daemon::crash::CrashReporter;
@@ -46,6 +51,7 @@ use crate::llm::server::{Llm, Settings};
 use crate::rpc::chat::HostChat;
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
+use crate::sandbox::harness_output::{OutputSide, output_link};
 use crate::sandbox::{
     HarnessRequest, InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, Task,
     VerifiedModel,
@@ -96,13 +102,14 @@ pub(super) struct ModelSession {
     pub(super) crash: CrashReporter,
 }
 
-/// The two servers of a session with a model on their way to its supervisor: both sockets are
-/// bound, and neither accepts yet.
+/// The two servers of a session with a model on their way to its supervisor, and its harness's
+/// output channel, if it gets a harness: the sockets are bound, and none is accepted from yet.
 pub(super) struct Serve {
     agent: Arc<SessionAgent>,
     agent_sock: UnixListener,
     server: Arc<Llm<Engine<InstanceSocket>>>,
     llm_sock: UnixListener,
+    output: Option<(Channel, Channelled)>,
     uid: u32,
     crash: CrashReporter,
     lost: mpsc::Receiver<Loss>,
@@ -138,14 +145,21 @@ pub(super) struct Model {
     pub(super) instance: Option<RoleRunning>,
     /// The session's harness.
     pub(super) harness: Option<RoleRunning>,
+    /// Whether that harness's connections are taken; `None`: it has no output channel.
+    pub(super) output: Option<Channelled>,
     /// The model's server, once the engine was ready.
     pub(super) serving: Option<Serving>,
 }
 
 impl Model {
-    /// The supervisor takes both servers, which accept from now on.
+    /// The supervisor takes both servers, which accept from now on, and starts the task of the
+    /// output channel; a panic in that ends the session as a crash.
     pub(super) fn serve(&mut self, s: Serve) {
         self.agent = Some(s.agent.listen(s.agent_sock, s.uid));
+        if let Some((channel, channelled)) = s.output {
+            s.crash.spawn("harness-output", channel.run());
+            self.output = Some(channelled);
+        }
         self.serving = Some(Serving {
             handle: Arc::clone(&s.server).listen(s.llm_sock, s.uid, s.crash),
             server: s.server,
@@ -156,11 +170,12 @@ impl Model {
 
     /// Resolves once the engine of a served model is lost, or the harness has ended by itself; the
     /// engine's loss when both are known. An engine that is not served yet is its start's to
-    /// report.
+    /// report, and so is a harness whose connections are not taken.
     pub(super) async fn ended(&mut self) -> Ended {
         let Self {
             instance,
             harness,
+            output,
             serving,
             agent: _,
         } = self;
@@ -176,10 +191,13 @@ impl Model {
             }
         };
         let exited = async {
-            match harness {
-                Some(h) => h.over().await,
-                None => std::future::pending().await,
+            let Some(h) = harness else {
+                return std::future::pending().await;
+            };
+            if let Some(o) = output {
+                o.taken().await;
             }
+            h.over().await;
         };
         tokio::select! {
             biased;
@@ -308,15 +326,21 @@ impl Registry {
         if ops.is_closed() {
             return Err(stopped().into());
         }
-        let harness = m.harness.clone().map(|task| HarnessRequest {
-            paths: s.paths.clone(),
-            manifest: Arc::clone(&s.manifest),
-            default_image: self.p.images.harness.clone(),
-            task,
+        let harness = m.harness.clone().map(|task| {
+            let (link, side) = output_link();
+            let request = HarnessRequest {
+                paths: s.paths.clone(),
+                manifest: Arc::clone(&s.manifest),
+                default_image: self.p.images.harness.clone(),
+                task,
+                output: Some(Arc::new(link)),
+            };
+            (request, side)
         });
+        let (harness, side) = harness.unzip();
         let ready = self.engine_ready(&s, m).await?;
-        self.serve_sockets(s, ready, harness.is_none()).await?;
-        let Some(harness) = harness else {
+        let taking = self.serve_sockets(s, ready, side).await?;
+        let (Some(harness), Some(taking)) = (harness, taking) else {
             return Ok(());
         };
         // An end the supervisor has not read yet, by its cause; and one it has, or a kill by the
@@ -332,9 +356,14 @@ impl Registry {
         }
         let harness = self.p.launcher.launch_harness(harness).await;
         let harness = harness.map_err(StartError::Launch)?;
-        // Refused as an instance is. Once taken, its end is the session's, not the start's.
+        // Refused as an instance is.
         self.attach_harness(harness).await.map_err(|_| stopped())?;
-        Ok(())
+        // Once its connections are taken too, its end is the session's, not the start's.
+        match taking.taken().await {
+            Some(Ok(())) => Ok(()),
+            Some(Err(source)) => Err(StartError::Output { id: sid, source }.into()),
+            None => Err(stopped().into()),
+        }
     }
 
     /// The session's instance launched and handed to its supervisor, and its engine ready.
@@ -385,14 +414,15 @@ impl Registry {
     }
 
     /// `agent.sock` and `llm.sock` bound, in this order, and served by the supervisor: from one
-    /// message, so neither accepts without the other. With `chats` the host may chat with the
-    /// model too.
+    /// message, so neither accepts without the other. For a session that gets a harness, whose
+    /// observer has the other side of `output`, `out.sock` is the third; without one the host may
+    /// chat with the model too.
     async fn serve_sockets(
         &self,
         s: ModelSession,
         ready: Ready,
-        chats: bool,
-    ) -> Result<(), StartError> {
+        output: Option<OutputSide>,
+    ) -> Result<Option<Taking>, StartError> {
         let sid = s.sid;
         let stopped = || StartError::Stopped { id: sid.clone() };
         let sockets = s.paths.harness_sockets();
@@ -404,16 +434,27 @@ impl Registry {
             id: sid.clone(),
             source,
         })?;
+        let uid = self.p.ids.uid;
         let server = Arc::new(Llm::new(ready.engine, s.record.clone(), ready.settings));
-        let chat =
-            chats.then(|| HostChat::build(Arc::clone(&server), s.record, s.ops, s.crash.clone()));
+        let (output, taking, chat) = if let Some(side) = output {
+            let sock = bind(&sockets.join(OUT_SOCK)).map_err(|e| StartError::Output {
+                id: sid.clone(),
+                source: NotTaken::Socket(e),
+            })?;
+            let (channel, taking, channelled) = channel(sock, uid, side, s.record, s.ops);
+            (Some((channel, channelled)), Some(taking), None)
+        } else {
+            let chat = HostChat::build(Arc::clone(&server), s.record, s.ops, s.crash.clone());
+            (None, None, Some(chat))
+        };
         let (taken, served) = oneshot::channel();
         let serve = Message::Serve(Box::new(Serve {
             agent: s.agent,
             agent_sock,
             server,
             llm_sock,
-            uid: self.p.ids.uid,
+            output,
+            uid,
             crash: s.crash,
             lost: ready.lost,
             taken,
@@ -428,7 +469,7 @@ impl Registry {
         if let Some(chat) = chat {
             self.opens_chat(&sid, chat);
         }
-        Ok(())
+        Ok(taking)
     }
 }
 

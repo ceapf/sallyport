@@ -1,0 +1,211 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sally_core::audit::{AuditError, NewEntry, Redactor};
+use sally_core::manifest::AuditLevel;
+use serde_json::Value;
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::UnixStream;
+
+use super::*;
+use crate::egress::scratch::{Scratch, scratch};
+use crate::sandbox::AuditSink;
+use crate::sandbox::harness_output::{End, OutputRead, output_link};
+use crate::sandbox::harness_report::Report;
+
+/// Longer than anything here takes.
+const LONG: Duration = Duration::from_secs(20);
+
+/// The entries: event, decision and arguments.
+#[derive(Default)]
+struct Sink(Mutex<Vec<(String, Option<String>, Value)>>);
+
+impl AuditSink for Sink {
+    fn append(&self, entry: NewEntry, _: AuditLevel) -> Result<(), AuditError> {
+        self.0.lock().unwrap().push((
+            entry.event().to_owned(),
+            entry.decision_value().map(str::to_owned),
+            entry.resolved(&Redactor::default()),
+        ));
+        Ok(())
+    }
+}
+
+struct Rig {
+    _dir: Scratch,
+    path: PathBuf,
+    sink: Arc<Sink>,
+    ops: Ops,
+    end: watch::Sender<Option<End>>,
+    read: watch::Receiver<Option<OutputRead>>,
+    taking: Taking,
+    channelled: Channelled,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn rig(name: &str, uid: u32) -> Rig {
+    let dir = scratch("channel", name);
+    let path = dir.join("o");
+    let listener = UnixListener::bind(&path).unwrap();
+    let sink = Arc::new(Sink::default());
+    let audit = Arc::clone(&sink) as Arc<dyn AuditSink>;
+    let record = Recorder::new(audit, "s-1".to_owned(), AuditLevel::Full);
+    let ops = Ops::new();
+    let (end, ends) = watch::channel(None);
+    let (reads, read) = watch::channel(None);
+    let side = OutputSide {
+        end: ends,
+        read: reads,
+    };
+    let (channel, taking, channelled) = channel(listener, uid, side, record, ops.clone());
+    Rig {
+        _dir: dir,
+        path,
+        sink,
+        ops,
+        end,
+        read,
+        taking,
+        channelled,
+        task: tokio::spawn(channel.run()),
+    }
+}
+
+fn me() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+async fn says(path: &Path, bytes: &[u8]) -> UnixStream {
+    let mut c = UnixStream::connect(path).await.unwrap();
+    c.write_all(bytes).await.unwrap();
+    c
+}
+
+/// The entry was quicker than the start, and its harness has ended by then: the three are taken
+/// all the same, and what it wrote and reported is there for its observer.
+#[tokio::test]
+async fn a_harness_that_has_ended_with_its_connections_named_is_a_start() {
+    let mut r = rig("ended", me());
+    for bytes in [&b"1hello"[..], b"2no", b"re\x03"] {
+        says(&r.path, bytes).await;
+    }
+    r.end.send_replace(Some(End::Itself));
+    assert!(matches!(r.taking.taken().await, Some(Ok(()))));
+    r.channelled.taken().await;
+    r.task.await.unwrap();
+    let want = OutputRead {
+        stdout: 5,
+        stderr: 2,
+        cut: false,
+        report: Some(Report::Failed),
+    };
+    assert_eq!(*r.read.borrow_and_update(), Some(want));
+    assert!(r.sink.0.lock().unwrap().is_empty());
+}
+
+/// Nothing is taken before the launch is over, whatever has connected, and nothing at all when
+/// there was none.
+#[tokio::test]
+async fn nothing_is_taken_without_a_launch() {
+    let r = rig("unlaunched", me());
+    let _three = (
+        says(&r.path, b"1").await,
+        says(&r.path, b"2").await,
+        says(&r.path, b"r").await,
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!*r.channelled.0.borrow());
+    drop(r.taking);
+    r.task.await.unwrap();
+    assert!(!*r.channelled.0.borrow());
+}
+
+/// A taking that fails tells the start why, and the supervisor nothing: the harness's end is then
+/// never one of its own.
+#[tokio::test]
+async fn a_failed_taking_is_the_starts_to_tell() {
+    let mut r = rig("failed", me());
+    says(&r.path, b"x").await;
+    let e = r.taking.taken().await.unwrap().unwrap_err();
+    assert!(matches!(e, NotTaken::Unnamed), "{e}");
+    r.task.await.unwrap();
+    let told = tokio::time::timeout(Duration::from_millis(50), r.channelled.taken()).await;
+    assert!(told.is_err());
+    assert_eq!(*r.read.borrow(), None);
+    assert!(r.sink.0.lock().unwrap().is_empty());
+}
+
+/// Another uid's connection is refused with an entry, written before the start hears of it.
+#[tokio::test]
+async fn another_uid_is_audited() {
+    let r = rig("uid", me().wrapping_add(1));
+    let _c = says(&r.path, b"1").await;
+    let e = r.taking.taken().await.unwrap().unwrap_err();
+    assert!(matches!(e, NotTaken::Peer(_)), "{e}");
+    let want = (
+        "rpc.deny".to_owned(),
+        Some("deny".to_owned()),
+        json!({"reason": "peer-uid", "uid": me()}),
+    );
+    assert_eq!(*r.sink.0.lock().unwrap(), [want]);
+}
+
+/// The session's stop ends the wait at once, long before its limit.
+#[tokio::test]
+async fn a_stop_ends_the_taking() {
+    let r = rig("stop", me());
+    let _one = says(&r.path, b"1").await;
+    let ops = r.ops.clone();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ops.close();
+        ops.stop();
+    };
+    let started = Instant::now();
+    let (taken, ()) = tokio::join!(r.taking.taken(), stop);
+    assert!(taken.is_none());
+    assert!(started.elapsed() < TAKING_TIMEOUT / 2);
+    tokio::time::timeout(LONG, r.task).await.unwrap().unwrap();
+}
+
+/// Once the three are taken the session's stop does not end the reading: that goes on until the
+/// observer tells of the end.
+#[tokio::test]
+async fn reading_goes_on_while_the_session_stops() {
+    let mut r = rig("drain", me());
+    let mut out = says(&r.path, b"1").await;
+    let _others = (says(&r.path, b"2").await, says(&r.path, b"r").await);
+    assert!(matches!(r.taking.taken().await, Some(Ok(()))));
+    r.ops.close();
+    r.ops.stop();
+    // More than the kernel holds of it (208 KiB): once it is written, the rest was read.
+    let written = tokio::time::timeout(LONG, out.write_all(&[b'x'; 400 * 1024])).await;
+    written.unwrap().unwrap();
+    assert!(!r.task.is_finished());
+    r.end.send_replace(Some(End::Stopped));
+    r.task.await.unwrap();
+    let read = r.read.borrow_and_update().unwrap();
+    assert!(read.stdout >= 192 * 1024, "{read:?}");
+    assert_eq!((read.cut, read.report), (false, None));
+}
+
+/// The link's two sides and the channel together, as the observer uses them.
+#[tokio::test]
+async fn the_observers_side_gets_what_was_read() {
+    let dir = scratch("channel", "link");
+    let path = dir.join("o");
+    let listener = UnixListener::bind(&path).unwrap();
+    let audit = Arc::new(Sink::default()) as Arc<dyn AuditSink>;
+    let record = Recorder::new(audit, "s-1".to_owned(), AuditLevel::Full);
+    let (link, side) = output_link();
+    let (channel, taking, _channelled) = channel(listener, me(), side, record, Ops::new());
+    let task = tokio::spawn(channel.run());
+    for bytes in [&b"1"[..], b"2x", b"rl"] {
+        says(&path, bytes).await;
+    }
+    assert!(matches!(taking.taken().await, Some(Ok(()))));
+    drop(link);
+    // An observer that is gone is a stop.
+    task.await.unwrap();
+}

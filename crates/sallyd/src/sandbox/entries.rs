@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::cgroup::Resource;
 use super::connect::Check;
 use super::harness_exit::{HARNESS_EXIT_EVENT, HarnessExit};
+use super::harness_output::OutputRead;
 use super::launch::{DETAIL_STYLE, Subject};
 use super::types::Role;
 use super::unload::{UNLOAD_EVENT, UnloadReason};
@@ -58,13 +59,23 @@ pub(crate) fn unload_entry(subject: &Subject, reason: UnloadReason) -> NewEntry 
     )
 }
 
-/// `harness.exit` for a harness that ended for `reason`.
+/// `harness.exit` for a harness that ended for `reason`, with the bytes `read` of its output if
+/// there was a reader of it, and `output_cut` if that did not get to the end of both streams.
 #[must_use]
-pub(crate) fn harness_exit_entry(subject: &Subject, reason: HarnessExit) -> NewEntry {
+pub(crate) fn harness_exit_entry(
+    subject: &Subject,
+    reason: HarnessExit,
+    read: Option<OutputRead>,
+) -> NewEntry {
+    let bytes = read.map(|r| [("stdout_bytes", r.stdout), ("stderr_bytes", r.stderr)]);
+    let bytes = bytes.into_iter().flatten().map(|(k, n)| (k, n.into()));
+    let cut = read.is_some_and(|r| r.cut);
+    let cut = cut.then(|| ("output_cut", true.into()));
+    let reason = [("reason", reason.as_str().into())];
     subject.entry(
         HARNESS_EXIT_EVENT,
         Role::Harness,
-        [("reason", reason.as_str().into())],
+        reason.into_iter().chain(bytes).chain(cut),
     )
 }
 

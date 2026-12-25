@@ -6,11 +6,16 @@
 //! The reading at the end is the observer's. A stop that finds the harness ended waits for it,
 //! once and at most [`EVENTS_TIMEOUT`], and reads nothing itself; an end whose reading takes longer is
 //! `unknown`. A harness that still ran when the stop began needs no reading.
+//!
+//! Beside that reading, the reader of the harness's output (`harness_output.rs`), if it has one, is
+//! told of the end, and reads what is left and the entry's report. The output of a harness that
+//! `sallyd` ends is read until the stop writes `harness.exit`.
 
 use std::sync::Arc;
 
 use super::entries::harness_exit_entry;
 use super::harness_exit::{HARNESS_EXIT_EVENT, HarnessExit, HarnessInit, exit_reason};
+use super::harness_output::{End, OutputLink};
 use super::launch::LaunchError;
 use super::observer::{Eye, Over, Watched, Watching};
 use super::unload::Once;
@@ -21,6 +26,8 @@ struct Shared {
     eye: Eye,
     /// The init, with the mark of whoever ends it.
     init: Arc<HarnessInit>,
+    /// The reader of its output; `None` for a harness launched without one.
+    output: Option<Arc<OutputLink>>,
     once: tokio::sync::Mutex<Once<HarnessExit>>,
     /// Whether the observer has seen the end and kept its reason.
     over: Over,
@@ -33,11 +40,19 @@ impl Watched for Shared {
 
     async fn end(&self, read: bool) {
         let eye = &self.eye;
-        let after = if read { eye.last_read().await.0 } else { None };
+        // Nobody marks a harness that has ended.
+        let stopped = self.init.stopped();
+        let counters = async { if read { eye.last_read().await.0 } else { None } };
+        let output = async {
+            match &self.output {
+                Some(o) if !stopped => o.ended(End::Itself).await?.report,
+                _ => None,
+            }
+        };
+        let (after, reported) = tokio::join!(counters, output);
         let seen = eye.observed.seen().await;
         let launched = eye.observed.launched();
-        let stopped = self.init.stopped();
-        let reason = exit_reason(stopped, launched, &seen, after.as_deref(), None);
+        let reason = exit_reason(stopped, launched, &seen, after.as_deref(), reported);
         // Written by the stop: the drain's entries come first.
         let _ = self.once.lock().await.keep(reason);
         self.over.told();
@@ -58,11 +73,18 @@ impl std::fmt::Debug for HarnessObserver {
 }
 
 impl HarnessObserver {
-    /// Starts the observer of a started harness, whose `init` is `eye`'s.
-    pub(super) fn spawn(eye: Eye, init: Arc<HarnessInit>, crash: &CrashReporter) -> Self {
+    /// Starts the observer of a started harness, whose `init` is `eye`'s and whose output the
+    /// reader at `output` reads.
+    pub(super) fn spawn(
+        eye: Eye,
+        init: Arc<HarnessInit>,
+        output: Option<Arc<OutputLink>>,
+        crash: &CrashReporter,
+    ) -> Self {
         let shared = Arc::new(Shared {
             eye,
             init,
+            output,
             once: tokio::sync::Mutex::new(Once::default()),
             over: Over::default(),
         });
@@ -81,8 +103,14 @@ impl HarnessObserver {
     pub(super) async fn stopping(&self) -> Result<(), LaunchError> {
         let s = &self.shared;
         s.init.stopping();
-        let reason = if s.init.stopped() {
-            HarnessExit::Stopped
+        // What was read of its output, by both ways without a wait of its own: a reader that is
+        // told of a stop answers at once.
+        let (reason, read) = if s.init.stopped() {
+            let read = match &s.output {
+                Some(o) => o.ended(End::Stopped).await,
+                None => None,
+            };
+            (HarnessExit::Stopped, read)
         } else {
             // Once at most, whatever the observer does: this try keeps a reason, and a later one
             // finds it. Not under the lock, which the end takes to keep its own.
@@ -91,14 +119,17 @@ impl HarnessObserver {
                 let _ = tokio::time::timeout(EVENTS_TIMEOUT, s.over.wait()).await;
             }
             // Unless another is kept.
-            HarnessExit::Unknown
+            (
+                HarnessExit::Unknown,
+                s.output.as_ref().and_then(|o| o.read()),
+            )
         };
         let mut once = s.once.lock().await;
         let Some(reason) = once.keep(reason) else {
             return Ok(());
         };
         let (eye, id) = (&s.eye, s.eye.subject.id().as_str());
-        let entry = harness_exit_entry(&eye.subject, reason);
+        let entry = harness_exit_entry(&eye.subject, reason, read);
         let written = eye.launcher.audit(entry, eye.level).await;
         match written {
             Ok(()) => once.written(),

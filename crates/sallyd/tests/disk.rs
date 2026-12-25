@@ -517,8 +517,7 @@ fn holding(name: &str) -> (std::path::PathBuf, RemoveOnDrop) {
 
 /// The harness of session `s`, launched.
 async fn launch_harness(x: &Lx, s: &SessionInfo) -> Result<RoleRunning, LaunchError> {
-    let mut req = x.harness(&x.f.load(""), "unused");
-    req.paths = x.session_paths(&s.id);
+    let req = x.harness_at(&x.f.load(""), x.session_paths(&s.id));
     x.launcher.launch_harness(req).await
 }
 

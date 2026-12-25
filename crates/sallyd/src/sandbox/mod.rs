@@ -20,6 +20,7 @@ mod engine;
 mod entries;
 mod harness_exit;
 mod harness_observer;
+pub mod harness_output;
 pub mod harness_report;
 pub mod hermetic;
 mod images;

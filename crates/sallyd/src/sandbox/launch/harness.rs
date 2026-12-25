@@ -28,6 +28,7 @@ use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, blocking};
 use crate::sandbox::argv::{SOCKETS_GUEST, harness_build};
 use crate::sandbox::dirs::check_harness_dirs;
+use crate::sandbox::harness_output::OutputLink;
 use crate::sandbox::images::Chosen;
 use crate::sandbox::task::Task;
 use crate::sandbox::types::{CheckedRuntime, ImageRef, Role, SessionPaths};
@@ -44,6 +45,8 @@ pub struct HarnessRequest {
     pub default_image: Option<ImageRef>,
     /// What the harness is to do.
     pub task: Task,
+    /// The reader of its output, told of its end. `None`: `harness.exit` says nothing of output.
+    pub output: Option<Arc<OutputLink>>,
 }
 
 impl Launcher {
@@ -102,6 +105,6 @@ impl Launcher {
             built,
             recheck: Recheck::Pins(vec![pin]),
         };
-        Ok((prepared, Extra::Role))
+        Ok((prepared, Extra::Role(req.output.clone())))
     }
 }

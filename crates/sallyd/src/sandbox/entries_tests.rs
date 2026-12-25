@@ -190,7 +190,7 @@ fn a_role_limit_names_the_session_the_role_and_the_counter() {
 fn a_harness_exit_names_the_session_the_role_and_the_reason() {
     use crate::sandbox::harness_exit::HarnessExit;
     let s = Subject(SessionId::parse("s-1").unwrap());
-    let e = harness_exit_entry(&s, HarnessExit::Oom);
+    let e = harness_exit_entry(&s, HarnessExit::Oom, None);
     assert_eq!(e.event(), "harness.exit");
     assert_eq!(e.decision_value(), None);
     assert!(format!("{e:?}").contains("session: Some(\"s-1\")"), "{e:?}");
@@ -198,6 +198,29 @@ fn a_harness_exit_names_the_session_the_role_and_the_reason() {
         e.resolved(&Redactor::default()),
         json!({"role": "harness", "reason": "oom"})
     );
+}
+
+/// The bytes of both streams, also when there were none; `output_cut` only when it is so.
+#[test]
+fn a_harness_exit_counts_the_output_that_was_read() {
+    use crate::sandbox::harness_exit::HarnessExit;
+    use crate::sandbox::harness_output::OutputRead;
+    let s = Subject(SessionId::parse("s-1").unwrap());
+    let args = |read| {
+        let e = harness_exit_entry(&s, HarnessExit::Done, Some(read));
+        e.resolved(&Redactor::default())
+    };
+    let none = json!({"role": "harness", "reason": "done", "stdout_bytes": 0, "stderr_bytes": 0});
+    assert_eq!(args(OutputRead::default()), none);
+    let some = OutputRead {
+        stdout: 7,
+        stderr: 8,
+        cut: true,
+        report: None,
+    };
+    let want = json!({"role": "harness", "reason": "done", "stdout_bytes": 7, "stderr_bytes": 8,
+                      "output_cut": true});
+    assert_eq!(args(some), want);
 }
 
 #[test]

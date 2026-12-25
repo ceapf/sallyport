@@ -32,8 +32,7 @@ fn registry(x: &Lx) -> Arc<Registry> {
 
 /// A harness of session `s`, launched and not handed over.
 async fn launch(x: &Lx, s: &SessionInfo) -> RoleRunning {
-    let mut req = x.harness(&x.f.load(""), "unused");
-    req.paths = x.session_paths(&s.id);
+    let req = x.harness_at(&x.f.load(""), x.session_paths(&s.id));
     x.launcher.launch_harness(req).await.unwrap()
 }
 

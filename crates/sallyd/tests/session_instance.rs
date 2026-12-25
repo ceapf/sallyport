@@ -156,8 +156,7 @@ async fn launch(x: &Lx, s: &SessionInfo) -> RoleRunning {
 
 /// A harness of session `s`, launched and not yet attached.
 async fn launch_harness(x: &Lx, s: &SessionInfo) -> Result<RoleRunning, LaunchError> {
-    let mut req = x.harness(&x.f.load(""), "unused");
-    req.paths = x.session_paths(&s.id);
+    let req = x.harness_at(&x.f.load(""), x.session_paths(&s.id));
     x.launcher.launch_harness(req).await
 }
 
@@ -831,8 +830,7 @@ fn rt_ag_08b_a_refused_attach_gives_back_a_handle_whose_drop_stops_the_container
 
         // A harness's handle, of a live session.
         let live = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
-        let mut req = x.harness(&x.f.load(""), "unused");
-        req.paths = x.session_paths(&live.id);
+        let req = x.harness_at(&x.f.load(""), x.session_paths(&live.id));
         let h = x.launcher.launch_harness(req).await.unwrap();
         refused(h, AttachRefusal::NotInference).await;
         let stopped = reg.stop(&live.id, StopReason::Request).await;
