@@ -24,6 +24,7 @@
 //! left unread can hold the secret, so the caller must not let it out.
 #![deny(clippy::indexing_slicing)]
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use zeroize::Zeroizing;
@@ -36,8 +37,10 @@ const PLACES: usize = 8;
 const NONE: u32 = u32::MAX;
 /// No run before this one.
 const ROOT: u64 = u64::MAX;
+/// Not looked up yet.
+const UNKNOWN: u64 = u64::MAX;
 /// The runs [`Trail::no_later`] compares before it gives up.
-const RUNS_COMPARED: u32 = 16;
+const RUNS_COMPARED: u32 = 4;
 /// Runs kept before the first look for those no state needs any more.
 const RUNS_KEPT: usize = 1024;
 
@@ -133,23 +136,36 @@ const NO_RUN: Run = Run {
     step: 0,
 };
 
-/// A run that others follow.
+/// A run that others follow, kept small: a long secret can need some hundred thousand of them. The
+/// runs it names are given as how many places before it they stand, none as 0.
 #[derive(Clone, Copy)]
 struct Node {
-    run: Run,
-    /// The bytes read on this path up to the end of this run.
-    depth: u64,
-    /// The runs before this one.
-    level: u64,
+    /// The low half of where the run ends ([`Trail::end`]).
+    end: u32,
+    count: u32,
+    parent: u32,
     /// A run further back; following these reaches any depth in logarithmic time.
-    jump: u64,
+    jump: u32,
+    /// The bytes read on this path up to the end of this run; it can wrap, so only the difference
+    /// of two is used.
+    depth: u32,
+    step: u8,
+    /// How far `jump` goes: 2^rank - 1 runs.
+    rank: u8,
 }
 
 /// The runs of every path a state may still need.
 struct Trail {
-    nodes: Vec<Node>,
+    nodes: VecDeque<Node>,
     /// The number of the first of `nodes`.
     base: u64,
+    /// The bytes read.
+    pos: u64,
+}
+
+/// The run `back` places before the run `id`.
+const fn before(id: u64, back: u32) -> u64 {
+    if back == 0 { ROOT } else { id - back as u64 }
 }
 
 impl Trail {
@@ -158,30 +174,49 @@ impl Trail {
         self.nodes.get(i)
     }
 
-    /// Stores `run`, for the runs that follow it.
-    fn push(&mut self, run: Run) -> u64 {
+    /// Where `n` ends: no run is kept for as long as its low half takes to come round.
+    #[allow(clippy::cast_possible_truncation)]
+    fn end(&self, n: &Node) -> u64 {
+        self.pos - u64::from((self.pos as u32).wrapping_sub(n.end))
+    }
+
+    fn run(&self, id: u64) -> Option<Run> {
+        let n = self.get(id)?;
+        Some(Run {
+            end: self.end(n),
+            count: u64::from(n.count),
+            parent: before(id, n.parent),
+            step: u64::from(n.step),
+        })
+    }
+
+    /// Stores the run of `count` bytes, each from `step`, that ends at `end` and follows `parent`,
+    /// for the runs that follow it.
+    #[allow(clippy::cast_possible_truncation)]
+    fn push(&mut self, end: u64, (count, step): (u32, u8), parent: u64) -> u64 {
         let id = self.base + self.nodes.len() as u64;
-        let node = match self.get(run.parent) {
-            None => Node {
-                run,
-                depth: run.count,
-                level: 0,
-                jump: ROOT,
-            },
-            Some(p) => {
-                let far = self.get(p.jump).and_then(|j| {
-                    let jj = self.get(j.jump)?;
-                    (p.level - j.level == j.level - jj.level).then_some(j.jump)
-                });
-                Node {
-                    run,
-                    depth: p.depth + run.count,
-                    level: p.level + 1,
-                    jump: far.unwrap_or(run.parent),
-                }
-            }
+        let back = |to: u64| u32::try_from(id - to).unwrap_or(0);
+        let mut node = Node {
+            end: end as u32,
+            count,
+            parent: 0,
+            jump: 0,
+            depth: count,
+            step,
+            rank: 0,
         };
-        self.nodes.push(node);
+        if let Some(p) = self.get(parent) {
+            node.parent = back(parent);
+            node.depth = p.depth.wrapping_add(count);
+            let near = before(parent, p.jump);
+            (node.jump, node.rank) = match self.get(near) {
+                Some(j) if j.rank == p.rank && j.jump > 0 => {
+                    (back(before(near, j.jump)), p.rank + 1)
+                }
+                _ => (node.parent, 1),
+            };
+        }
+        self.nodes.push_back(node);
         id
     }
 
@@ -190,21 +225,22 @@ impl Trail {
         if k <= run.count {
             return run.end - run.step * k;
         }
-        let Some(mut n) = self.get(run.parent) else {
+        let (mut id, mut newer) = (run.parent, run.count);
+        let Some(mut n) = self.get(id) else {
             return run.end - run.step * run.count;
         };
-        // The byte wanted, counted from the beginning of the path.
-        let want = (n.depth + run.count + 1).saturating_sub(k);
-        while n.depth - n.run.count >= want {
-            n = match self.get(n.jump) {
-                Some(j) if j.depth >= want => j,
-                _ => match self.get(n.run.parent) {
-                    Some(p) => p,
-                    None => break,
-                },
+        // `newer` bytes were read after the run `id`, which is `n`.
+        while k > newer + u64::from(n.count) {
+            let far = before(id, n.jump);
+            let near = before(id, n.parent);
+            let skipped = |j: &Node| newer + u64::from(n.depth.wrapping_sub(j.depth));
+            (id, newer, n) = match (self.get(far), self.get(near)) {
+                (Some(j), _) if skipped(j) < k => (far, skipped(j), j),
+                (_, Some(p)) => (near, skipped(p), p),
+                _ => break,
             };
         }
-        n.run.end - n.run.step * (n.depth - want + 1).min(n.run.count)
+        self.end(n) - u64::from(n.step) * (k - newer).min(u64::from(n.count))
     }
 
     /// The path that ends with `run`, without its newest `n` bytes (at most `run`'s own).
@@ -216,17 +252,13 @@ impl Trail {
                 ..run
             };
         }
-        self.get(run.parent).map_or(NO_RUN, |p| p.run)
+        self.run(run.parent).unwrap_or(NO_RUN)
     }
 
-    /// Of two paths whose newest `k` bytes are the same, whether `a` is the one to keep, not `b`.
+    /// Of two paths whose newest `k` bytes are the same and begin at one place, whether `a` is the
+    /// one to keep, not `b`. Two paths that follow each other for many runs cost as many steps, but
+    /// each had to store its own first, and only one of them is left after this.
     fn earlier(&self, mut a: Run, mut b: Run, mut k: u64) -> bool {
-        // One path can follow the other's own runs a byte behind, so a walk along both could take
-        // all `k`: where they begin is looked up first.
-        let (x, y) = (self.start(a, k), self.start(b, k));
-        if x != y {
-            return x < y;
-        }
         while a != b {
             let n = a.count.min(b.count).min(k);
             if n == 0 {
@@ -270,28 +302,31 @@ impl Trail {
     /// Drops the runs that ended before `oldest`, now and then; all of them when nothing is
     /// `alive`.
     #[inline]
-    fn forget(&mut self, alive: bool, pos: u64, oldest: u64) {
+    fn forget(&mut self, alive: bool, oldest: u64) {
         let have = self.nodes.len();
         let dead = if !alive {
             have
-        } else if have > RUNS_KEPT && pos.is_multiple_of(RUNS_KEPT as u64) {
-            self.nodes.partition_point(|n| n.run.end < oldest)
+        } else if have > RUNS_KEPT && self.pos.is_multiple_of(RUNS_KEPT as u64) {
+            self.nodes.partition_point(|n| self.end(n) < oldest)
         } else {
             return;
         };
-        if dead > have / 2 {
-            self.nodes.drain(..dead);
-            self.base += dead as u64;
-        }
+        self.nodes.drain(..dead);
+        self.base += dead as u64;
     }
 }
 
 /// The last `k` bytes read are the secret's first `k`.
 #[derive(Clone, Copy)]
 struct State {
-    /// The run that ends at the state's place: its bytes, the run before it, their length.
-    count: u64,
+    /// The run that ends at the state's place: its bytes (no more than the secret has are
+    /// counted), the run before it, their length.
+    count: u32,
     parent: u64,
+    /// That run in the trail, once another follows it ([`ROOT`]: none does yet).
+    stored: u64,
+    /// Where its `k` bytes begin, once looked up ([`UNKNOWN`]: not yet).
+    begin: u64,
     /// Where the last whole match on this path ended, and how many bytes were read since
     /// ([`NONE`]: there was none).
     hit: u64,
@@ -303,6 +338,8 @@ struct State {
 const DEAD: State = State {
     count: 0,
     parent: ROOT,
+    stored: ROOT,
+    begin: UNKNOWN,
     hit: 0,
     since: NONE,
     k: 0,
@@ -313,17 +350,25 @@ impl State {
     fn run(&self, end: u64) -> Run {
         Run {
             end,
-            count: self.count,
+            count: u64::from(self.count),
             parent: self.parent,
             step: u64::from(self.step),
         }
+    }
+
+    /// Where its bytes begin, looked up once.
+    fn begins(&mut self, trail: &Trail) -> u64 {
+        if self.begin == UNKNOWN {
+            self.begin = trail.start(self.run(trail.pos), u64::from(self.k));
+        }
+        self.begin
     }
 
     /// Whether this state's newest `k` bytes and `other`'s lie at the same places, seen without a
     /// walk: one run each, of bytes equally long.
     #[inline]
     fn alike(&self, other: &Self, k: u32) -> bool {
-        self.step == other.step && self.count.min(other.count) >= u64::from(k)
+        self.step == other.step && self.count.min(other.count) >= k
     }
 }
 
@@ -336,29 +381,30 @@ struct Place<const N: usize> {
 
 impl<const N: usize> Place<N> {
     #[inline]
-    fn live(&self) -> &[State] {
-        self.states.get(..self.len).unwrap_or_default()
+    fn live_mut(&mut self) -> &mut [State] {
+        self.states.get_mut(..self.len).unwrap_or_default()
     }
 
     /// Keeps `x`, unless one of the first `among` states makes it needless; drops those of them
-    /// that `x` makes needless. All end at `pos`. `false`: there is no room.
+    /// that `x` makes needless. All end where the trail is. `false`: there is no room.
     #[inline]
-    fn keep(&mut self, t: &Borders, trail: &Trail, pos: u64, among: usize, x: State) -> bool {
+    fn keep(&mut self, t: &Borders, trail: &Trail, among: usize, mut x: State) -> bool {
+        let pos = trail.pos;
         let mut i = 0;
-        while let Some(y) = self.states.get(i) {
+        while let Some(y) = self.states.get_mut(i) {
             if i >= among.min(self.len) {
                 break;
             }
             if x.k == y.k {
-                if !x.alike(y, x.k)
-                    && trail.earlier(x.run(pos), y.run(pos), u64::from(x.k))
-                    && let Some(y) = self.states.get_mut(i)
-                {
-                    *y = x;
+                if !x.alike(y, x.k) {
+                    let (a, b) = (x.begins(trail), y.begins(trail));
+                    if a < b || (a == b && trail.earlier(x.run(pos), y.run(pos), u64::from(x.k))) {
+                        *y = x;
+                    }
                 }
                 return true;
             }
-            let (long, short) = if x.k > y.k { (&x, y) } else { (y, &x) };
+            let (long, short) = if x.k > y.k { (&x, &*y) } else { (&*y, &x) };
             if t.is_border(short.k, long.k)
                 && (long.alike(short, short.k)
                     || trail.no_later(long.run(pos), short.run(pos), u64::from(short.k)))
@@ -524,8 +570,6 @@ pub struct Search<const N: usize> {
     tail: Zeroizing<u64>,
     /// The bytes read since the last one that can begin an escape.
     quiet: u64,
-    /// The bytes read.
-    pos: u64,
     covered: Covered,
     refused: bool,
     /// Whether a capital that an escape stands for is read as its small letter.
@@ -545,12 +589,12 @@ impl<const N: usize> Search<N> {
             places: [none; PLACES],
             live: 0,
             trail: Trail {
-                nodes: Vec::new(),
+                nodes: VecDeque::new(),
                 base: 0,
+                pos: 0,
             },
             tail: Zeroizing::new(0),
             quiet: LONGEST,
-            pos: 0,
             covered: Covered { first: 0, last: 0 },
             refused: false,
             folded: false,
@@ -594,7 +638,7 @@ impl<const N: usize> Search<N> {
                 for b in skipped.iter().skip(n.saturating_sub(PLACES)) {
                     *self.tail = *self.tail << 8 | u64::from(*b);
                 }
-                self.pos += n as u64;
+                self.trail.pos += n as u64;
                 piece = rest;
             }
             let Some((byte, rest)) = piece.split_first() else {
@@ -608,14 +652,14 @@ impl<const N: usize> Search<N> {
 
     #[inline]
     fn byte(&mut self, t: &Borders, secret: &[u8], byte: u8, found: &mut Vec<(u64, u64)>) {
-        self.pos += 1;
+        self.trail.pos += 1;
         *self.tail = *self.tail << 8 | u64::from(byte);
         self.quiet = if byte == self.family.intro() {
             0
         } else {
             self.quiet + 1
         };
-        let here = (self.pos % PLACES as u64) as usize;
+        let here = (self.trail.pos % PLACES as u64) as usize;
         if let Some(p) = self.places.get_mut(here) {
             self.live -= p.len;
             p.len = 0;
@@ -634,7 +678,7 @@ impl<const N: usize> Search<N> {
         self.live += self.places.get(here).map_or(0, |p| p.len);
         let oldest = LONGEST * (u64::from(t.len) + PLACES as u64);
         self.trail
-            .forget(self.live > 0, self.pos, self.pos.saturating_sub(oldest));
+            .forget(self.live > 0, self.trail.pos.saturating_sub(oldest));
     }
 
     /// Goes on from the states `len` bytes back, reading those bytes as `byte`.
@@ -655,7 +699,9 @@ impl<const N: usize> Search<N> {
         // each is compared with those of the other reading only, until one of them falls back.
         let mut among = new.len;
         let mut went_on = false;
-        for y in old.live() {
+        let pos = self.trail.pos;
+        let last = pos - u64::from(len);
+        for y in old.live_mut() {
             let k = t.after(secret, y.k, byte);
             if k == 0 {
                 continue;
@@ -666,46 +712,58 @@ impl<const N: usize> Search<N> {
             }
             let (count, parent) = if k == 1 {
                 (1, ROOT)
-            } else if y.step == len {
+            } else if y.step != len {
+                if y.stored == ROOT {
+                    y.stored = self.trail.push(last, (y.count, y.step), y.parent);
+                }
+                (1, y.stored)
+            } else if y.count + 1 < t.len {
                 (y.count + 1, y.parent)
             } else {
-                (1, self.trail.push(y.run(self.pos - u64::from(len))))
+                // The run alone holds all that is ever asked for.
+                (t.len, ROOT)
+            };
+            let begin = match k {
+                1 => last,
+                _ if k > y.k => y.begin,
+                _ => UNKNOWN,
             };
             let mut x = State {
                 count,
                 parent,
+                stored: ROOT,
+                begin,
                 step: len,
                 hit: y.hit,
                 since: y.since.saturating_add(1),
                 k,
             };
             if k == t.len {
-                let start = self
-                    .covered
-                    .start(&x, t.len, self.family, &self.trail, self.pos);
-                self.covered.add(found, start, self.pos);
+                let start = self.covered.start(&mut x, t.len, self.family, &self.trail);
+                self.covered.add(found, start, pos);
                 if t.whole == 0 {
                     continue;
                 }
                 x.k = t.whole;
-                x.hit = self.pos;
+                x.begin = UNKNOWN;
+                x.hit = pos;
                 x.since = 0;
             }
-            self.refused |= !new.keep(t, &self.trail, self.pos, among, x);
+            self.refused |= !new.keep(t, &self.trail, among, x);
         }
         if !went_on && secret.first() == Some(&byte) {
             if t.len == 1 {
-                let start = self.pos - u64::from(len);
-                self.covered.add(found, start, self.pos);
+                self.covered.add(found, last, pos);
                 return;
             }
             let x = State {
                 count: 1,
+                begin: last,
                 step: len,
                 k: 1,
                 ..DEAD
             };
-            self.refused |= !new.keep(t, &self.trail, self.pos, among, x);
+            self.refused |= !new.keep(t, &self.trail, among, x);
         }
     }
 }
@@ -718,11 +776,11 @@ struct Covered {
 }
 
 impl Covered {
-    /// Where the occurrence that `x` ends at `pos` begins, as far as it matters to what is
-    /// covered: when it overlaps a range that holds the rest of it, a byte of both will do.
+    /// Where the occurrence that `x` ends where the trail is begins, as far as it matters to what
+    /// is covered: when it overlaps a range that holds the rest of it, a byte of both will do.
     #[inline]
-    fn start(self, x: &State, len: u32, family: Family, trail: &Trail, pos: u64) -> u64 {
-        let shortest = u64::from(len);
+    fn start(self, x: &mut State, len: u32, family: Family, trail: &Trail) -> u64 {
+        let (shortest, pos) = (u64::from(len), trail.pos);
         if x.since < len {
             // The last match on this path ended inside this one, and began no later.
             x.hit - 1
@@ -732,7 +790,7 @@ impl Covered {
             // It begins in the range covered last, wherever that is.
             self.last - 1
         } else {
-            trail.start(x.run(pos), shortest)
+            x.begins(trail)
         }
     }
 
