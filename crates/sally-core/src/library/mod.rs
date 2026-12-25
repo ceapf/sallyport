@@ -233,9 +233,8 @@ impl Library {
     /// # Errors
     /// [`LibraryError::NotFound`] for a digest with no row; [`LibraryError::BlobMismatch`] for a
     /// blob that is missing, reached through a link at its name, or not readable; or an I/O or
-    /// index error.
-    // TODO(#209): a refused hand-off writes no entry here; whoever starts an engine with it
-    // records a model.refuse that names the check.
+    /// index error. A refused hand-off writes no entry here: whoever starts an engine with it
+    /// records one that names the check.
     pub fn begin_hand_off(&mut self, digest: &Digest) -> Result<PendingHandOff, LibraryError> {
         handoff::begin(self, digest)
     }

@@ -1,4 +1,4 @@
-//! The model of a session started with one ([`Registry::start_with_model`]), and what its
+//! The model of a session started with one ([`Registry::start_watched`]), and what its
 //! supervisor holds of it.
 //!
 //! The session is listed and supervised first, so its stop reaches a start that still waits.
@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration as ManifestDuration};
+use sally_core::model::fit::EngineSize;
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 
@@ -47,12 +48,11 @@ pub struct ModelStart {
     pub model: VerifiedModel,
     /// The inference image, with the engine commit its lock names.
     pub image: EngineImage,
-    /// The engine's context, at least 1, and the bound on a chat's token limit.
-    pub context: u32,
+    /// The engine's context, which also bounds a chat's token limit, and the instance's
+    /// `--memory`, for that context.
+    pub size: EngineSize,
     /// The instance's `--cpus`.
     pub cpus: Cpus,
-    /// The instance's `--memory`.
-    pub memory: ByteSize,
     /// The time limits and the reply's bound of the engine's backend.
     pub limits: Limits,
 }
@@ -174,7 +174,9 @@ impl Registry {
             () = left.told() => {}
             r = &mut starting => return r,
         }
-        // Not dropped: the instance it launches is stopped by whoever holds its handle.
+        // Not dropped: the start is answered only once its launch has ended, also when the stop
+        // gave up its own wait for that launch (`INSTANCE_WAIT`), a case no test has. Dropped, the
+        // launch would go on in its own task, and the handle nobody took would be stopped.
         let (stop, _) = tokio::join!(self.stop(&sid, StopReason::Disconnect), starting);
         let stop = stop.unwrap_or(StopOutcome::Stopped);
         Err(ended(StopReason::Disconnect, sid, stop))
@@ -222,9 +224,9 @@ impl Registry {
                 image: m.image,
                 gpu: false,
                 gpu_layers: 0,
-                context: m.context,
+                context: m.size.context,
                 cpus: m.cpus,
-                memory: m.memory,
+                memory: ByteSize::from_bytes(m.size.memory),
                 host_memory: self.p.host_memory,
                 timeout: s.timeout,
                 level: s.level,
@@ -254,7 +256,7 @@ impl Registry {
         })?;
         let settings = Settings {
             model: name,
-            context: m.context.into(),
+            context: m.size.context.into(),
             schemas: SchemaLimits::default(),
         };
         let (taken, served) = oneshot::channel();

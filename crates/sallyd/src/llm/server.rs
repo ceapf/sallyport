@@ -19,7 +19,6 @@
 //! The backend is a constructor argument (Task 7 decision 2). A session started with a model is
 //! served its engine's ([`super::engine`], `session/model.rs`); the scripted model
 //! ([`super::scripted`]) answers a driven session's driver, never a harness.
-// TODO(#53): no control method starts a session with a model.
 
 use std::fmt::Write as _;
 use std::future::Future;

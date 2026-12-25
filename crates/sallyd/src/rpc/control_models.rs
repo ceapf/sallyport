@@ -170,7 +170,7 @@ fn gate(
 }
 
 /// Why a library call did not answer.
-enum Failed {
+pub(super) enum Failed {
     /// The library's refusal or error.
     Library(LibraryError),
     /// The library could not be reached.
@@ -220,7 +220,7 @@ pub(super) fn named_by(e: &LibraryError) -> Option<&Digest> {
 }
 
 /// Runs `f` on the library, on a blocking thread, under its lock.
-async fn on_library<T: Send + 'static>(
+pub(super) async fn on_library<T: Send + 'static>(
     lib: &SharedLibrary,
     f: impl FnOnce(&mut Library) -> Result<T, LibraryError> + Send + 'static,
 ) -> Result<T, Failed> {
@@ -304,8 +304,9 @@ impl<S: SessionSet> Control<S> {
         }
     }
 
-    /// A refused library call: `model.refuse` with its reason and digest, then the refusal.
-    async fn model_refused(
+    /// A refused library call, or a create whose model the library refused: `model.refuse` with
+    /// its reason and digest, then the refusal.
+    pub(super) async fn model_refused(
         &self,
         method: &str,
         digest: Option<&Digest>,

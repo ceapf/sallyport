@@ -215,16 +215,26 @@ pub enum ModelKind {
     Library,
 }
 
-/// A session's requested model: strict, `driven` required.
+/// A session's requested model, by its `kind` (a [`ModelKind`] without `none`): strict, every
+/// member required. Each variant has members: serde takes any member beside one that has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelParams {
-    /// Only [`ModelKind::Scripted`] is accepted.
-    pub kind: ModelKind,
-    /// The script's JSON Lines text (at most 256 KiB).
-    pub script: String,
-    /// Declared driven: the host drives the session and no harness socket is served.
-    pub driven: bool,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelParams {
+    /// A script, answered by `sallyd`.
+    Scripted {
+        /// Its JSON Lines text (at most 256 KiB).
+        script: String,
+        /// Declared driven: the host drives the session and no harness socket is served.
+        driven: bool,
+    },
+    /// A model of the library, answered by an inference engine.
+    Library {
+        /// The model's SHA-256 (64 lowercase hex digits).
+        digest: String,
+        /// The SHA-256 of its chat templates, as `models.inspect` answers it: the model starts
+        /// only with the templates its user was shown.
+        templates: String,
+    },
 }
 
 /// A session's model as `sessions.list` shows it.
@@ -240,6 +250,10 @@ pub struct SessionModel {
     /// The script's turns, for a scripted model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turns: Option<u32>,
+    /// The engine's context in tokens, for a library's model: the manifest's, or the model's
+    /// training context when that is smaller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u32>,
 }
 
 impl SessionModel {
@@ -251,6 +265,7 @@ impl SessionModel {
             driven: false,
             sha256: None,
             turns: None,
+            context: None,
         }
     }
 }
@@ -669,18 +684,52 @@ mod tests {
         .unwrap();
         assert_eq!(
             m.model,
-            Some(ModelParams {
-                kind: ModelKind::Scripted,
+            Some(ModelParams::Scripted {
                 script: "s".into(),
                 driven: true,
             })
         );
+        assert_eq!(
+            to_value(&m).unwrap()["model"],
+            json!({"kind": "scripted", "script": "s", "driven": true})
+        );
         for bad in [
             json!({"kind": "scripted", "script": "s"}),
+            json!({"kind": "scripted", "driven": true}),
             json!({"kind": "scripted", "script": "s", "driven": true, "x": 1}),
             json!({"kind": "llama", "script": "s", "driven": true}),
+            json!({"kind": "none"}),
+            json!({"script": "s", "driven": true}),
         ] {
-            assert!(from_value::<CreateParams>(json!({"manifest": "x", "model": bad})).is_err());
+            let p = json!({"manifest": "x", "model": bad});
+            assert!(from_value::<CreateParams>(p.clone()).is_err(), "{p}");
+        }
+    }
+
+    /// A model of the library is named by its digest and its templates' digest, both required,
+    /// with nothing of a script beside them.
+    #[test]
+    fn a_library_model_is_named_by_both_its_hashes() {
+        let whole = json!({"kind": "library", "digest": "d", "templates": "t"});
+        let p: CreateParams = from_value(json!({"manifest": "x", "model": whole.clone()})).unwrap();
+        assert_eq!(
+            p.model,
+            Some(ModelParams::Library {
+                digest: "d".into(),
+                templates: "t".into(),
+            })
+        );
+        assert_eq!(to_value(&p).unwrap()["model"], whole);
+        for bad in [
+            json!({"kind": "library", "digest": "d"}),
+            json!({"kind": "library", "templates": "t"}),
+            json!({"kind": "library", "digest": "d", "templates": "t", "driven": true}),
+            json!({"kind": "library", "digest": "d", "templates": "t", "script": "s"}),
+            json!({"kind": "library", "digest": "d", "templates": "t", "context": 1}),
+            json!({"kind": "library", "digest": 1, "templates": "t"}),
+        ] {
+            let p = json!({"manifest": "x", "model": bad});
+            assert!(from_value::<CreateParams>(p.clone()).is_err(), "{p}");
         }
     }
 
@@ -696,6 +745,7 @@ mod tests {
             driven: true,
             sha256: Some("ab".into()),
             turns: Some(3),
+            context: None,
         };
         assert_eq!(
             to_value(&s).unwrap(),
@@ -706,10 +756,11 @@ mod tests {
             driven: false,
             sha256: Some("cd".into()),
             turns: None,
+            context: Some(4096),
         };
         assert_eq!(
             to_value(&s).unwrap(),
-            json!({"kind": "library", "driven": false, "sha256": "cd"})
+            json!({"kind": "library", "driven": false, "sha256": "cd", "context": 4096})
         );
     }
 

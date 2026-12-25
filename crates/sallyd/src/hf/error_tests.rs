@@ -155,21 +155,26 @@ const SHARED: [(&str, [&str; 2]); 2] = [
     ),
 ];
 
+/// The one code written with a `-`, as a create's other reasons are: that of a model whose engine
+/// cannot be sized. No pull answers it.
+const UNFIT: &str = "model-unfit";
+
 /// Every reason code of every variant of `PullError`, `HfError`, `LibraryError`, `DetectError`
 /// and `GgufError` is distinct from every other but for [`SHARED`], exactly: a new share fails,
 /// and so does a listed one that is no longer shared. The codes are read from each `code()`
 /// itself, so a new variant with its own code is covered without a change here, and a new
 /// wrapped error fails until [`DELEGATED`] lists it. Codes are lowercase letters and
-/// digits joined by `_`, and the `hf_` prefix is the pull's own.
+/// digits joined by `_`, but for [`UNFIT`], and the `hf_` prefix is the pull's own.
 #[test]
 fn every_pull_reason_code_is_distinct() {
     let all = all_codes();
     let mut shared = Vec::new();
     for (i, (fa, a)) in all.iter().enumerate() {
         assert!(
-            !a.is_empty()
-                && a.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            a == UNFIT
+                || !a.is_empty()
+                    && a.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
             "{fa}: {a:?}"
         );
         let hf = fa.ends_with("hf/error.rs");
@@ -181,6 +186,8 @@ fn every_pull_reason_code_is_distinct() {
         }
     }
     assert_eq!(shared, SHARED, "codes shared between the files");
+    let unfit: Vec<&str> = all.iter().filter(|c| c.1 == UNFIT).map(|c| c.0).collect();
+    assert_eq!(unfit, ["crates/sally-core/src/library/error.rs"]);
     // The lists were all read: a few codes from each, by name.
     for want in [
         "hf_resolve_failed",

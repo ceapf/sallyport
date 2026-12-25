@@ -992,11 +992,9 @@ fn a_load_is_audited_first_and_its_model_stays_in_use_until_the_stop() {
         let model = sallyd::sandbox::VerifiedModel::handed(hand);
         let sid = x.live_session("i-load").id().as_str().to_owned();
         let from = x.events.all().len();
-        let i = x
-            .launcher
-            .launch_inference(x.inference(model, "i-load"))
-            .await
-            .unwrap();
+        let req = x.inference(model, "i-load");
+        let limits = (req.context, req.cpus, req.memory.bytes());
+        let i = x.launcher.launch_inference(req).await.unwrap();
         let all = x.events.all();
         let (load, launch) = (&all[from], &all[from + 1]);
         assert_eq!(load.0, "infer.load");
@@ -1014,6 +1012,9 @@ fn a_load_is_audited_first_and_its_model_stays_in_use_until_the_stop() {
         assert_eq!(load.1["format"], "gguf");
         assert_eq!(load.1["image"], test_image().as_str());
         assert_eq!(load.1["engine_commit"], sally_core::model::ENGINE_COMMIT);
+        assert_eq!(load.1["context"], limits.0);
+        assert_eq!(load.1["cpus"], serde_json::json!(limits.1));
+        assert_eq!(load.1["memory"], limits.2);
         let e = lib.remove(entry.digest(), |_: &Entry| true).unwrap_err();
         assert!(matches!(e, LibraryError::InUse(_)), "{e:?}");
         x.launcher.stop_role(i).await.unwrap();

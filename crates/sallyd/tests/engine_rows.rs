@@ -15,10 +15,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sally_core::library::{Entry, Library};
-use sally_core::manifest::{ByteSize, Cpus};
-use sally_core::model::fit::{engine_memory, shape_of};
-use sally_core::model::gguf;
+use sally_core::library::{Entry, HandOff, Library};
+use sally_core::manifest::Cpus;
 use sally_core::paths::Paths;
 use sallyd::daemon::bundled::{EngineImage, read_lock};
 use sallyd::llm::engine::Limits;
@@ -51,7 +49,7 @@ fn named() -> String {
 }
 
 /// The model `digest` of the user's library, handed off by a library of the fixture `x`.
-fn model(x: &Lx, user: &Paths, digest: &str) -> VerifiedModel {
+fn model(x: &Lx, user: &Paths, digest: &str) -> HandOff {
     let blob = user.state().join("library/blobs/sha256").join(digest);
     let data = x.f.root.join("engine-rows");
     std::fs::create_dir(&data).unwrap();
@@ -63,18 +61,7 @@ fn model(x: &Lx, user: &Paths, digest: &str) -> VerifiedModel {
     let entry = lib.import_file(&copy, None, |_: &Entry| true).unwrap();
     std::fs::remove_file(&copy).unwrap();
     assert_eq!(entry.digest().as_hex(), digest);
-    VerifiedModel::handed(lib.hand_off(entry.digest(), None).unwrap())
-}
-
-/// What the engine needs for `model` and [`CONTEXT`], as the estimate says from its header: these
-/// rows also show that the estimate holds the engine.
-fn estimate(model: &VerifiedModel) -> ByteSize {
-    let file = std::fs::File::open(model.bind().path()).unwrap();
-    let len = file.metadata().unwrap().len();
-    let header = gguf::parse(std::io::BufReader::new(file), len).unwrap();
-    let bound = HOST_MEMORY.bytes() / 4 * 3;
-    let bytes = engine_memory(&shape_of(&header).unwrap(), CONTEXT, bound).unwrap();
-    ByteSize::from_bytes(bytes)
+    lib.hand_off(entry.digest(), None).unwrap()
 }
 
 /// A session served the model by the bundled engine, which was waited for while it loaded.
@@ -82,12 +69,13 @@ async fn served(x: &Lx) -> (Arc<Registry>, SessionInfo) {
     let digest = named();
     let user = Paths::from_env().unwrap();
     let model = model(x, &user, &digest);
+    let bound = HOST_MEMORY.bytes() / 4 * 3;
     let m = ModelStart {
         image: image(&user),
-        context: CONTEXT,
+        // As the estimate says: these rows also show that it holds the engine.
+        size: model.needs().size(CONTEXT, bound).unwrap(),
         cpus: Cpus::from_millis(4000),
-        memory: estimate(&model),
-        model,
+        model: VerifiedModel::handed(model),
         limits: Limits {
             total: TOTAL,
             ..Limits::default()

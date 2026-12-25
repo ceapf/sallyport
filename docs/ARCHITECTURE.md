@@ -578,10 +578,10 @@ refusal audits the real role.
   name, the header parsed again under today's rules and, when the caller gives it, the
   templates digest; the pin is that descriptor's identity. A request consumes its model, so
   every load has a hand-off of its own. The launch writes `infer.load {image, engine_commit,
-  digest, templates, size, format}` before anything else of it (`engine_commit` is the lock's),
-  then checks the image's labels, pins the blob, re-checks and compares it like the harness's
-  socket directory. The launch, then the instance, holds the model's lease
-  until its container is confirmed gone (a failed launch's cleanup included), and
+  digest, templates, size, format, context, cpus, memory}` before anything else of it
+  (`engine_commit` is the lock's), then checks the image's labels, pins the blob, re-checks and
+  compares it like the harness's socket directory. The launch, then the instance, holds the
+  model's lease until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
   value, so a daemon restart forgets them (its startup sweep removes the `sp-infer-` container).
   `stop_role` audits `sandbox.stop {role}`, removes the container only and frees the slot. The
@@ -633,8 +633,8 @@ refusal audits the real role.
   its launch task exists until its last entry (`InstanceWork`), and the session's stop waits for
   that count, not for the slot, which is freed earlier. Once the session's model is served
   (§5.4), an engine that ends by itself ends its session `model-lost`; an instance attached
-  without a server leaves its session running, which keeps the slot until its stop. No control
-  method launches or attaches an instance yet.
+  without a server leaves its session running, which keeps the slot until its stop. The one
+  control method that launches an instance is `sessions.create` with a model of the library.
 
 **Disk watchdog** (#14, Task 6c; maintainer design after the 6c-1 reviews). A sandbox writes to
 the host disk through its `rw` mounts and through the upper directories of its `staged` mounts
@@ -836,7 +836,7 @@ peer to be its own uid, and it reads replies under the same 1 MiB cap
 | `jobs.list` / `jobs.cancel`; notification `job.progress` | long-running work |
 | `infer.load` (model) / `infer.unload` / `infer.status` | inference lifecycle |
 | `chat.complete` (session-less chat using the loaded model; same body as `infer.complete`) | Chat screen |
-| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}`; `lifetime?: "connection"`; task: PR C) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
+| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `lifetime?: "connection"`; task: PR C) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
 | `ui.send` (session, text) — user → harness; notification `ui.message` — harness → user | chat with an agent |
 | `approvals.list` / `approvals.watch` / `approvals.decide` (id, approve\|deny\|deny_all_session, digest, full_shown?); notification `approval.requested` / `approval.flood` / `approval.closed` | gate |
 | `secrets.set` (name, value) / `secrets.list` (names only) / `secrets.remove` | store; values are write-only |
@@ -868,11 +868,12 @@ Task 12 serves ten of them (`sally_proto::method::ALL`: `sessions.create`, `.lis
 `.changes`, `.drive`, `.attach`, `.input`, `approvals.list`, `.decide`, `.watch`); every other method is `-32601` and
 recorded `rpc.deny {socket: control}`, and no control method resolves on the session socket's
 table (a unit test holds that). Params are strict (unknown fields, a `model` other than the
-scripted one below, `task` before PR C, a `client` in decide, a malformed session id: `-32602`).
+two below, `task` before PR C, a `client` in decide, a malformed session id: `-32602`).
 A request that is never admitted is recorded `rpc.deny`; an admitted one
 `rpc.request {socket, method, client: {uid, pid}}` before its effect (the uid and pid from
 `SO_PEERCRED`, audit detail only; a create adds `manifest_bytes` and `manifest_sha256`, with
-a model `script_bytes` and `script_sha256`, never the text, and `lifetime` when one is given; a
+a script `script_bytes` and `script_sha256`, never the text, with a model of the library its
+`digest` and `templates`, and `lifetime` when one is given; a
 stop, a listing, a drive and an attach add the parsed `id`; an input adds `{id, bytes, eof}`,
 never the data). A refused admitted
 request is `-32000` with `data`
@@ -898,14 +899,32 @@ request is `-32000` with `data`
   `manifest.warn` entry could not be written, or whose writing task failed, launches nothing;
   its `session.refuse` (`start-failed`) carries the session's `id` and, in `detail`, the entry
   that failed.
-- `sessions.create` with a `model`: only `{kind: "scripted", script, driven:
-  true}` starts. `script` is JSON Lines text of at most 256 KiB (`sally_proto::MAX_SCRIPT_BYTES`;
-  `sallyd` opens no file), parsed whole before anything launches: each line is exactly one of
-  `{"content"}`, `{"tool_calls": [{name, arguments}]}` (at most 8 calls) or `{"fail": true}`;
-  at most 1024 turns and 64 KiB a line; a duplicate key at any depth, any other shape or an
-  extra key in a call is refused. A bad script is `script-invalid`, `driven: false` is
-  `scripted-not-driven` (TODO(#53): `llm.sock` serves no backend until Task 13), another kind is
-  `model-invalid`; each is a `session.refuse` and nothing starts. `session.start` carries
+- `sessions.create` with a `model`, one of two kinds, each strict with every member required;
+  anything else is not admitted (`-32602`).
+- `{kind: "library", digest, templates}`: a model of the library, by its SHA-256 and that of its
+  chat templates as `models.inspect` answers it, 64 lowercase hex digits each. Before the file is
+  read: `model.gpu_layers` other than `auto` or 0 is `gpu-unsupported`; `model.ref` other than
+  `any`, or `library://` with that very digest, is `model-ref` (a name is not resolved yet,
+  TODO(#210)); no inference image in `images.lock` is `no-default-image`; each is a
+  `session.refuse`. Then the library hands the model off (§3.5): the row and the blob under its
+  lock, every check without it. A refusal there is one `model.refuse {method, reason, digest,
+  client}` with the library's own reason, and no session entry. From that hand-off's own parse of
+  the header come the context, the manifest's `model.context` lowered to the model's training
+  context, and the engine's memory for it, at most 75% of the host's, else `model-unfit`: the
+  context is not lowered to make it fit, and a model whose header does not say its shape or
+  training context is `model-unfit` too. The processors are the host's less one, 1 to 8. The
+  hash stops when the create ends for any reason: a client that leaves during it is one
+  `session.refuse` `start-failed`, cause `disconnect`, unless a check still found a fault, which
+  is then the `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
+  context, cpus, memory}`; the reply and `sessions.list` show the first four. The session is
+  started as §5.4, step 7, says.
+- `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
+  (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
+  launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
+  (at most 8 calls) or `{"fail": true}`; at most 1024 turns and 64 KiB a line; a duplicate key
+  at any depth, any other shape or an extra key in a call is refused. A bad script is
+  `script-invalid`, `driven: false` is `scripted-not-driven` (TODO(#53): `llm.sock` serves no
+  script); each is a `session.refuse` and nothing starts. `session.start` carries
   `model: {kind, driven, sha256, turns}` for a scripted session (`{kind: "none"}` otherwise) and
   `sessions.list` shows it.
 - **Driven sessions** (`sessions.drive {id}`).
@@ -1260,7 +1279,7 @@ and `llm.response` says `peer_gone`. A client that shuts its write side and then
 gets no reply; `GET /v1/models` is still answered to one, and a body cut short is still `400
 body-error`. A client that sends more bytes after its request and then closes may be noticed only
 at the first failed write or a time limit. The backend is a constructor argument: a session
-started with a model is served the engine's (§5.4), and no control method starts one yet (#53).
+started with a model of the library is served the engine's (§5.4).
 The scripted model is `sallyd::llm::scripted`:
 one strict parser and a `Backend` over it, used by the llm server's tests
 and, as its turn source, by driven sessions (§4.1); only the explicit `model` param of
@@ -1432,17 +1451,18 @@ refused `host-memory`, with nothing made (RT-INF-09).
    `session.closed`.
 3. The container's init is watched for exit.
 4. Approvals, tools and the agent server are built in memory.
-5. Audit `session.start` (`model: {kind: "none"}`; `{kind: "library", driven: false, sha256}`,
-   the model's digest, for a session started with a model).
+5. Audit `session.start` (`model: {kind: "none"}`; `{kind: "library", driven: false, sha256,
+   context, cpus, memory}`, the model's digest and its engine's limits, for a session started
+   with a model).
 6. Bind `agent.sock` (0600) in the session's harness socket directory and serve it. The session
    is listed and supervised from here.
-7. For a session started with a model (`Registry::start_with_model`, which no control method
-   calls yet): its instance is launched (§3.5) and handed to the supervisor; its engine is
-   waited for until it is ready (§4.4); `llm.sock` is bound (0600) beside `agent.sock` and
-   handed to the supervisor, which serves it from then on. A stop or a shutdown meanwhile ends
-   the session for its own reason, and the start with it. An engine that is never ready ends
-   the session `start-failed`, with the cause in `infer.unload`. The caller is answered once
-   the model is served, or once the session has ended or its stop has failed.
+7. For a session started with a model of the library: its instance is launched (§3.5) and
+   handed to the supervisor; its engine is waited for until it is ready (§4.4); `llm.sock` is
+   bound (0600) beside `agent.sock` and handed to the supervisor, which serves it from
+   then on. A stop or a shutdown meanwhile ends the session for its own reason, and the start
+   with it. An engine that is never ready ends the session `start-failed`, with the cause in
+   `infer.unload`. The caller is answered once the model is served, or once the session has
+   ended or its stop has failed.
 
 A failed `session.start` append binds nothing, writes a best-effort `session.stop`
 (`start-failed`: the entry may have reached the log) and stops the workspace. Any failure after it

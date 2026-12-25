@@ -436,32 +436,58 @@ pub(crate) fn sha(bytes: &[u8]) -> Digest {
     h.finish()
 }
 
-/// A small valid GGUF v3 file: two string keys (the second is `tag`), one F32 tensor of 8.
+/// What an engine for one of these files is sized by: 2 layers, 8 wide, 2 heads, trained with a
+/// context of 4 096.
+const SIZED: [(&str, u32); 4] = [
+    ("llama.block_count", 2),
+    ("llama.embedding_length", 8),
+    ("llama.attention.head_count", 2),
+    ("llama.context_length", 4096),
+];
+
+/// A small valid GGUF v3 file: what an engine is [`SIZED`] by, two string keys (the second is
+/// `tag`), one F32 tensor of 8.
 pub(crate) fn gguf(tag: &str) -> Vec<u8> {
-    gguf_built(tag, &[], 8)
+    gguf_built(tag, &SIZED, &[], 8)
+}
+
+/// [`gguf`] with the u32 keys `sized` in place of [`SIZED`].
+pub(crate) fn gguf_sized(tag: &str, sized: &[(&str, u32)]) -> Vec<u8> {
+    gguf_built(tag, sized, &[], 8)
 }
 
 /// [`gguf`] with the string keys `more` after its own.
 pub(crate) fn gguf_with(tag: &str, more: &[(String, String)]) -> Vec<u8> {
-    gguf_built(tag, more, 8)
+    gguf_built(tag, &SIZED, more, 8)
 }
 
 /// [`gguf`] with a tensor of `floats` F32 (a multiple of 8).
 pub(crate) fn gguf_of(tag: &str, floats: usize) -> Vec<u8> {
-    gguf_built(tag, &[], floats)
+    gguf_built(tag, &SIZED, &[], floats)
 }
 
-/// The file [`gguf`], [`gguf_with`] and [`gguf_of`] ask for.
-fn gguf_built(tag: &str, more: &[(String, String)], floats: usize) -> Vec<u8> {
+/// The file the functions above ask for.
+fn gguf_built(
+    tag: &str,
+    sized: &[(&str, u32)],
+    more: &[(String, String)],
+    floats: usize,
+) -> Vec<u8> {
     fn s(out: &mut Vec<u8>, v: &[u8]) {
         out.extend_from_slice(&(v.len() as u64).to_le_bytes());
         out.extend_from_slice(v);
     }
+    const U32: u32 = 4;
     const STRING: u32 = 8;
     let mut out = b"GGUF".to_vec();
     out.extend_from_slice(&3_u32.to_le_bytes());
     out.extend_from_slice(&1_u64.to_le_bytes());
-    out.extend_from_slice(&(2 + more.len() as u64).to_le_bytes());
+    out.extend_from_slice(&((2 + sized.len() + more.len()) as u64).to_le_bytes());
+    for (k, v) in sized {
+        s(&mut out, k.as_bytes());
+        out.extend_from_slice(&U32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     let own = [("general.architecture", "llama"), ("general.name", tag)];
     let more = more.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     for (k, v) in own.into_iter().chain(more) {

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use sally_core::manifest::AuditLevel;
 use sallyd::approvals::hub::Hub;
+use sallyd::daemon::bundled::EngineImage;
 use sallyd::rpc::control::{Control, ControlParts};
 use sallyd::rpc::listen::Peer;
 use sallyd::rpc::record::Recorder;
@@ -31,9 +32,17 @@ struct Cx {
     /// The registry's operational log, and what it wrote.
     oplog: sallyd::oplog::Oplog,
     log: Lines,
+    hub: Arc<Hub>,
+    library: sallyd::hf::SharedLibrary,
 }
 
 fn cx() -> Cx {
+    cx_with(None, |_| {})
+}
+
+/// [`cx`] whose sessions' models run in `engine`; `prepare` is given `sallyd`'s data directory
+/// before the library in it is opened.
+fn cx_with(engine: Option<EngineImage>, prepare: impl FnOnce(&Path)) -> Cx {
     let x = Lx::new();
     let audit = x.events.clone() as Arc<dyn AuditSink>;
     let hub = Arc::new(Hub::default());
@@ -45,30 +54,48 @@ fn cx() -> Cx {
         oplog.clone(),
         Arc::clone(&hub),
     );
-    let sessions_dir = open_sessions(&x.f.root.join("home/.local/share/sallyport")).unwrap();
-    let control = Arc::new(Control::new(ControlParts {
-        record: Recorder::new(audit, String::new(), AuditLevel::default()),
-        sessions: Arc::clone(&reg),
-        hub,
-        sessions_dir: Arc::new(sessions_dir),
-        env: Arc::new(x.f.env.clone()),
-        // The store the fixture's egress reads its values from (`common::egress::canary_store`).
-        secrets: Arc::new(x.f.root.join("egress-secrets/secrets.toml")),
-        crash: sallyd::daemon::crash::CrashReporter::channel().0,
-        library: Arc::new(std::sync::Mutex::new(
-            sally_core::library::Library::open(&x.f.root.join("home/.local/share/sallyport"), 0)
-                .unwrap(),
-        )),
-        // No test here pulls: nothing is looked up before a pull.
-        puller: Arc::new(sallyd::hf::hub::SystemHub::system()),
-    }));
+    let data = x.f.root.join(DATA);
+    prepare(&data);
+    let library = sally_core::library::Library::open(&data, 0).unwrap();
+    let library = Arc::new(std::sync::Mutex::new(library));
+    let control = control(&x, &reg, &hub, &library, engine);
     Cx {
         x,
         control,
         reg,
         oplog,
         log,
+        hub,
+        library,
     }
+}
+
+/// `sallyd`'s data directory under the fixture's root.
+const DATA: &str = "home/.local/share/sallyport";
+
+/// A control server over these parts, whose sessions' models run in `engine`.
+fn control(
+    x: &Lx,
+    reg: &Arc<Registry>,
+    hub: &Arc<Hub>,
+    library: &sallyd::hf::SharedLibrary,
+    engine: Option<EngineImage>,
+) -> Arc<Control<Arc<Registry>>> {
+    let audit = x.events.clone() as Arc<dyn AuditSink>;
+    Arc::new(Control::new(ControlParts {
+        record: Recorder::new(audit, String::new(), AuditLevel::default()),
+        sessions: Arc::clone(reg),
+        hub: Arc::clone(hub),
+        sessions_dir: Arc::new(open_sessions(&x.f.root.join(DATA)).unwrap()),
+        env: Arc::new(x.f.env.clone()),
+        // The store the fixture's egress reads its values from (`common::egress::canary_store`).
+        secrets: Arc::new(x.f.root.join("egress-secrets/secrets.toml")),
+        crash: sallyd::daemon::crash::CrashReporter::channel().0,
+        library: Arc::clone(library),
+        // No test here pulls: nothing is looked up before a pull.
+        puller: Arc::new(sallyd::hf::hub::SystemHub::system()),
+        engine,
+    }))
 }
 
 /// One control connection, as the peer `PEER`.
@@ -359,6 +386,9 @@ fn a_prompt_of_a_live_session_is_answered_over_control() {
         assert_eq!(stopped["result"], json!({"id": id}));
     });
 }
+
+#[path = "control/library_model.rs"]
+mod library_model;
 
 #[path = "control/line.rs"]
 mod line;

@@ -105,6 +105,9 @@ const UNMODELLED: [&str; 40] = [
 /// The key that names the architecture, the prefix of every other key read.
 const ARCH_KEY: &str = "general.architecture";
 
+/// The longest architecture name read, in bytes: a refusal quotes it.
+const ARCH_NAME_MAX: usize = 64;
+
 /// The model author's numbers the estimate reads, and the model file's size in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelShape {
@@ -260,54 +263,129 @@ fn row(stated: Option<u32>, name: &'static str, head_size: u32) -> Result<u32, M
 /// key is missing, any key read is an array (a value per layer: refused, never read as its first
 /// element, #412) or has another type.
 pub fn shape_of(header: &GgufHeader) -> Result<ModelShape, ModelUnfit> {
-    let find = |key: &str| {
-        header
-            .metadata()
-            .iter()
-            .find(|m| m.key().as_str() == key)
-            .map(Metadata::value)
-    };
-    let arch = match find(ARCH_KEY) {
-        Some(Value::String(a)) => a.as_str(),
-        found => return Err(key_error(ARCH_KEY.to_owned(), found, "string")),
-    };
-    // A key holds only printable ASCII without spaces, so no other name can have keys; refused
-    // here so the untrusted name never reaches a message.
-    if !arch.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(ModelUnfit::Key {
-            key: ARCH_KEY.to_owned(),
-            problem: KeyProblem::Type("printable name"),
-        });
+    ArchKeys::of(header)?.shape()
+}
+
+/// What a model's header says of the engine it needs: its shape, and the context it was trained
+/// with. A model has both or is unfit for an engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineNeeds {
+    shape: ModelShape,
+    /// `<arch>.context_length`, at least 1.
+    training_context: u32,
+}
+
+/// An engine's size for one model: the context it runs with, and its memory at that context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineSize {
+    /// Tokens, at least 1.
+    pub context: u32,
+    /// Bytes ([`engine_memory`]).
+    pub memory: u64,
+}
+
+impl EngineNeeds {
+    /// Reads them from a parsed header.
+    ///
+    /// # Errors
+    /// As [`shape_of`], and [`ModelUnfit`] for a training context that is missing, zero or no
+    /// u32.
+    pub fn of(header: &GgufHeader) -> Result<Self, ModelUnfit> {
+        let keys = ArchKeys::of(header)?;
+        let shape = keys.shape()?;
+        let trained = keys.required("context_length")?;
+        Ok(Self {
+            shape,
+            training_context: non_zero(trained, "context_length")?.get(),
+        })
     }
-    if UNMODELLED.contains(&arch) {
-        return Err(ModelUnfit::Architecture(arch.to_owned()));
+
+    /// The engine for a context of `wanted` tokens, lowered to the training context when that is
+    /// smaller, with at most `bound` bytes. It is never lowered further to make it fit.
+    ///
+    /// # Errors
+    /// As [`engine_memory`].
+    pub fn size(&self, wanted: u32, bound: u64) -> Result<EngineSize, ModelUnfit> {
+        let context = wanted.min(self.training_context);
+        Ok(EngineSize {
+            context,
+            memory: engine_memory(&self.shape, context, bound)?,
+        })
     }
-    let u32_of = |suffix: &str| {
-        let key = format!("{arch}.{suffix}");
-        match find(&key) {
+}
+
+/// A header's u32 keys under its architecture's name.
+struct ArchKeys<'a> {
+    header: &'a GgufHeader,
+    arch: &'a str,
+}
+
+impl<'a> ArchKeys<'a> {
+    /// The keys of an architecture whose engine memory the formula covers.
+    fn of(header: &'a GgufHeader) -> Result<Self, ModelUnfit> {
+        let arch = match find(header, ARCH_KEY) {
+            Some(Value::String(a)) => a.as_str(),
+            found => return Err(key_error(ARCH_KEY.to_owned(), found, "string")),
+        };
+        // A key holds only printable ASCII without spaces, so no other name can have keys, and no
+        // architecture the engine knows has a long one; refused here so that no such untrusted
+        // name reaches a message.
+        if arch.len() > ARCH_NAME_MAX || !arch.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ModelUnfit::Key {
+                key: ARCH_KEY.to_owned(),
+                problem: KeyProblem::Type("printable name"),
+            });
+        }
+        if UNMODELLED.contains(&arch) {
+            return Err(ModelUnfit::Architecture(arch.to_owned()));
+        }
+        Ok(Self { header, arch })
+    }
+
+    /// What [`shape_of`] answers.
+    fn shape(&self) -> Result<ModelShape, ModelUnfit> {
+        let head_count = self.required("attention.head_count")?;
+        Ok(ModelShape {
+            file_size: self.header.file_len(),
+            block_count: self.required("block_count")?,
+            embedding_length: self.required("embedding_length")?,
+            head_count,
+            head_count_kv: self
+                .optional("attention.head_count_kv")?
+                .unwrap_or(head_count),
+            key_length: self.optional("attention.key_length")?,
+            value_length: self.optional("attention.value_length")?,
+            key_length_swa: self.optional("attention.key_length_swa")?,
+            value_length_swa: self.optional("attention.value_length_swa")?,
+        })
+    }
+
+    /// `<arch>.<suffix>`, `None` when the file does not have it.
+    fn optional(&self, suffix: &str) -> Result<Option<u32>, ModelUnfit> {
+        let key = format!("{}.{suffix}", self.arch);
+        match find(self.header, &key) {
             None => Ok(None),
             Some(Value::U32(v)) => Ok(Some(*v)),
             found => Err(key_error(key, found, "u32")),
         }
-    };
-    let required = |suffix: &str| {
-        u32_of(suffix)?.ok_or_else(|| ModelUnfit::Key {
-            key: format!("{arch}.{suffix}"),
+    }
+
+    /// `<arch>.<suffix>`, refused when the file does not have it.
+    fn required(&self, suffix: &str) -> Result<u32, ModelUnfit> {
+        self.optional(suffix)?.ok_or_else(|| ModelUnfit::Key {
+            key: format!("{}.{suffix}", self.arch),
             problem: KeyProblem::Missing,
         })
-    };
-    let head_count = required("attention.head_count")?;
-    Ok(ModelShape {
-        file_size: header.file_len(),
-        block_count: required("block_count")?,
-        embedding_length: required("embedding_length")?,
-        head_count,
-        head_count_kv: u32_of("attention.head_count_kv")?.unwrap_or(head_count),
-        key_length: u32_of("attention.key_length")?,
-        value_length: u32_of("attention.value_length")?,
-        key_length_swa: u32_of("attention.key_length_swa")?,
-        value_length_swa: u32_of("attention.value_length_swa")?,
-    })
+    }
+}
+
+/// The value of `key` in `header`.
+fn find<'a>(header: &'a GgufHeader, key: &str) -> Option<&'a Value> {
+    header
+        .metadata()
+        .iter()
+        .find(|m| m.key().as_str() == key)
+        .map(Metadata::value)
 }
 
 /// The refusal for `key` found as `found` where a `wanted` value was needed.

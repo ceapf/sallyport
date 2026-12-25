@@ -6,14 +6,16 @@
 //!
 //! What the engine answers is the stand-in's: the bundled engine is not run here. A leg whose
 //! answer is the engine's own ("stand-in" in its test) has its body in `common::served`, which
-//! `tests/engine_rows.rs` runs with the bundled engine. No control method starts such a session
-//! yet. The fixture is `common::container`; these tests never skip.
+//! `tests/engine_rows.rs` runs with the bundled engine. The same from a `sessions.create` is
+//! `tests/control/library_model.rs`. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sally_core::manifest::{ByteSize, Cpus};
+use sally_core::manifest::Cpus;
+use sally_core::model::fit::EngineSize;
 use sallyd::llm::engine::Limits;
 use sallyd::sandbox::{ImageRef, UNLOAD_EVENT};
 use sallyd::session::{
@@ -41,9 +43,11 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
     ModelStart {
         model: x.model(),
         image: as_engine(engine_image(mode)),
-        context: CONTEXT,
+        size: EngineSize {
+            context: CONTEXT,
+            memory: ROOMY,
+        },
         cpus: Cpus::from_millis(1000),
-        memory: ByteSize::from_bytes(ROOMY),
         limits: Limits::default(),
     }
 }
@@ -113,7 +117,7 @@ fn rt_inf_04_an_engine_killed_at_its_memory_limit_ends_its_session_model_lost() 
         let x = Lx::new();
         let reg = registry(&x);
         let mut m = model(&x, "grow");
-        m.memory = ByteSize::from_bytes(TIGHT);
+        m.size.memory = TIGHT;
         let s = start(&x, &reg, m).await.unwrap();
         assert_cut(&x, &s).await;
         until_ended(&x, &reg).await;
@@ -135,10 +139,10 @@ fn rt_inf_09_a_model_past_the_hosts_share_is_refused_with_nothing_made() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
-        let half = ByteSize::from_bytes(HOST_MEMORY.bytes() / 2);
+        let half = HOST_MEMORY.bytes() / 2;
         let begin = |workspace: &str| {
             let mut m = model(&x, "valid");
-            m.memory = half;
+            m.size.memory = half;
             let manifest = format!("runtime:\n  memory: {workspace}\n{RISKY_SHELL}");
             let v = x.f.validated(&manifest);
             let reg = Arc::clone(&reg);
@@ -311,8 +315,8 @@ fn rt_inf_04_an_engine_that_ends_between_chats_ends_its_session_model_lost() {
 }
 
 /// RT-INF-08, a loading engine in a container (stand-in: it answers 503 for a while and then
-/// 200). The start waits for it, and the first chat is answered. `session.start` names the model
-/// by its digest, and so does the listing.
+/// 200). The start waits for it, and the first chat is answered. The listing names the model by
+/// its digest, with its context; `session.start` has the engine's limits too.
 #[test]
 fn rt_inf_08_a_start_waits_for_a_loading_engine() {
     rt().block_on(async {
@@ -320,13 +324,17 @@ fn rt_inf_08_a_start_waits_for_a_loading_engine() {
         let reg = registry(&x);
         let m = model(&x, "loading");
         let digest = m.model.entry().digest().as_hex().to_owned();
-        let named = json!({"kind": "library", "driven": false, "sha256": digest});
+        let shown =
+            json!({"kind": "library", "driven": false, "sha256": digest, "context": CONTEXT});
+        let mut recorded = shown.clone();
+        recorded["cpus"] = json!(1);
+        recorded["memory"] = json!(ROOMY);
         let began = Instant::now();
         let s = start(&x, &reg, m).await.unwrap();
         // Four 503s with a pause of 250 ms after each.
         assert!(began.elapsed() >= Duration::from_secs(1));
-        assert_eq!(x.events.args("session.start").unwrap()["model"], named);
-        assert_eq!(json!(reg.list()[0].model), named);
+        assert_eq!(x.events.args("session.start").unwrap()["model"], recorded);
+        assert_eq!(json!(reg.list()[0].model), shown);
         answers_whole_and_streamed(&x, &s).await;
         stop(&reg, &s).await;
         assert_story(&x, &["llm.response"; 2], &["stopped"], "request");
@@ -427,6 +435,89 @@ fn rt_inf_08_an_engine_that_is_never_ready_fails_the_start() {
         let next = start(&x, &reg, model(&x, "valid")).await.unwrap();
         assert_answers(&x, &next).await;
         stop(&reg, &next).await;
+    });
+}
+
+/// A podman whose `create` of a container whose name begins with `prefix` fails after the real
+/// one made it (`<at>/made` says that it did). Otherwise the real one.
+fn failing_podman(at: &Path, real: &Path, prefix: &str) -> PathBuf {
+    wrap_podman(at, real, |at, real| {
+        format!(
+            "#!/bin/sh\nv=; skip=\nfor a; do\n\
+             if [ -n \"$skip\" ]; then skip=; continue; fi\n\
+             case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
+             done\n\
+             case \"$v $*\" in create*\" {prefix}\"*)\n\
+             '{real}' \"$@\" || exit $?\n\
+             : > '{at}/made'\n\
+             exit 125 ;;\n\
+             esac\n\
+             exec '{real}' \"$@\"\n"
+        )
+    })
+}
+
+/// A start with a model whose workspace, whose instance and whose wait for the engine fail in
+/// turn: the log of each is one sequence, whole, with no entry of a chat, and `session.closed` is
+/// the last of a session that began. Nothing of the session is left.
+#[test]
+fn a_start_that_fails_at_each_step_has_one_sequence_of_entries() {
+    // Refused by the launcher: no session began, so none is closed.
+    const WORKSPACE: &[&str] = &["sandbox.launch", "sandbox.refuse"];
+    const INSTANCE: &[&str] = &[
+        "sandbox.launch",
+        "session.start",
+        "infer.load",
+        "sandbox.launch",
+        "sandbox.refuse",
+        "session.stop",
+        "sandbox.stop",
+        "session.closed",
+    ];
+    const READY: &[&str] = &[
+        "sandbox.launch",
+        "session.start",
+        "infer.load",
+        "sandbox.launch",
+        "infer.unload",
+        "session.stop",
+        "sandbox.stop",
+        "sandbox.stop",
+        "session.closed",
+    ];
+    rt().block_on(async {
+        for (step, prefix, whole) in [
+            ("workspace", "sp-ws-", WORKSPACE),
+            ("instance", "sp-infer-", INSTANCE),
+            ("readiness", "sp-none-", READY),
+        ] {
+            let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("session-model-{step}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let _cleanup = RemoveOnDrop(dir.clone());
+            let x = Lx::with_podman(|real| failing_podman(&dir, real, prefix));
+            let reg = registry(&x);
+            let mut m = model(&x, "never");
+            m.limits.ready = Duration::from_secs(2);
+            let e = start(&x, &reg, m).await.unwrap_err();
+            let created = dir.join("made").exists();
+            if step == "readiness" {
+                assert!(matches!(e, StartError::Engine { .. }) && !created, "{e}");
+            } else {
+                assert!(matches!(e, StartError::Launch(_)) && created, "{step}: {e}");
+                let refused = x.events.args("sandbox.refuse").unwrap();
+                assert_eq!(refused["reason"], "podman", "{step}");
+                assert_eq!(refused["cleanup"], "removed", "{step}");
+            }
+            assert!(reg.list().is_empty() && !x.listed(), "{step}");
+            assert_eq!(x.events.list(), whole, "{step}");
+            for event in ["session.stop", "session.closed"] {
+                if let Some(args) = x.events.args(event) {
+                    assert_eq!(args["reason"], "start-failed", "{step}: {event}");
+                }
+            }
+            x.assert_no_crash();
+        }
     });
 }
 

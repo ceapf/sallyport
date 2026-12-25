@@ -42,6 +42,7 @@ use super::record::{Recorder, escape};
 use crate::approvals::Client;
 use crate::approvals::hub::{Hub, Note, Watch};
 use crate::approvals::queue::who;
+use crate::daemon::bundled::EngineImage;
 use crate::daemon::crash::CrashReporter;
 use crate::hf::hub::Puller;
 
@@ -53,6 +54,8 @@ pub const MAX_FRAME: usize = sally_proto::MAX_FRAME;
 pub const MAX_CONNECTIONS: usize = 16;
 /// Pulls at once, over every connection.
 pub const MAX_PULLS: usize = 1;
+/// Creates at once that hold a thread to wait for the library.
+const MAX_HAND_OFFS: usize = 1;
 
 /// What the control socket is built from, once, by the daemon.
 pub struct ControlParts<S> {
@@ -77,6 +80,9 @@ pub struct ControlParts<S> {
     pub library: crate::hf::SharedLibrary,
     /// What fetches a file of the Hub for `models.pull`.
     pub puller: Arc<dyn Puller>,
+    /// The inference image a session's model runs in, as `images.lock` names it with its engine's
+    /// commit; without one a create with a model of the library is refused.
+    pub engine: Option<EngineImage>,
 }
 
 /// The control socket's server.
@@ -86,6 +92,8 @@ pub struct Control<S> {
     rate: Mutex<Rate>,
     /// The one place a pull runs in.
     pub(super) pulls: Arc<Semaphore>,
+    /// The one place in which a create waits for the library's lock (`control_engine.rs`).
+    pub(super) hand_offs: Arc<Semaphore>,
     pub(super) stop: watch::Sender<bool>,
 }
 
@@ -134,6 +142,7 @@ impl<S: SessionSet> Control<S> {
             p,
             rate: Mutex::new(Rate::new(READ_RATE, READ_BURST)),
             pulls: Arc::new(Semaphore::new(MAX_PULLS)),
+            hand_offs: Arc::new(Semaphore::new(MAX_HAND_OFFS)),
             stop: watch::Sender::new(false),
         }
     }

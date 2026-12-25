@@ -3,13 +3,15 @@
 //!
 //! No variant holds raw text the imported file or its name chose: digests are code-made hex,
 //! paths are the library's own directories, and the source path an import was given is never
-//! echoed. The one exception is [`GgufError`], whose duplicate-key and duplicate-tensor-name
+//! echoed. The two exceptions are [`GgufError`], whose duplicate-key and duplicate-tensor-name
 //! refusals quote the file's key or name, escaped to printable ASCII and capped at 64 bytes by
-//! [`crate::text::escape_quoted_capped`].
+//! [`crate::text::escape_quoted_capped`], and [`ModelUnfit`], which names a key under the file's
+//! architecture name: printable ASCII of at most 64 bytes.
 
 use std::io;
 
 use crate::model::detect::DetectError;
+use crate::model::fit::ModelUnfit;
 use crate::model::gguf::GgufError;
 use crate::model::hash::Digest;
 
@@ -85,6 +87,10 @@ pub enum LibraryError {
     /// The model's chat templates are not the ones the caller showed.
     #[error("the chat templates of model {0} are not the ones that were shown")]
     TemplatesMismatch(Digest),
+    /// The model's header does not say what an engine needs, or an engine for it needs more than
+    /// it may have.
+    #[error(transparent)]
+    Unfit(#[from] ModelUnfit),
     /// Its caller stopped the check of a model's blob before the whole file was read; nothing
     /// was found wrong with it.
     #[error("the check of the model's file was stopped")]
@@ -179,6 +185,8 @@ impl LibraryError {
             Self::BlobLinked { .. } => "blob_linked",
             Self::BlobHashMismatch(_) => "blob_hash_mismatch",
             Self::TemplatesMismatch(_) => "templates_mismatch",
+            // `ModelUnfit::CODE`, written out: a test of sallyd's reads the codes from this text.
+            Self::Unfit(_) => "model-unfit",
             Self::Stopped => "stopped",
             Self::InUse(_) => "model_in_use",
             Self::BlobChanged => "blob_changed",

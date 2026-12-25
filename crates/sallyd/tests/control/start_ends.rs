@@ -24,9 +24,12 @@ fn story(c: &Cx) -> Vec<String> {
     all
 }
 
-/// Waits until `done`; panics after 60 s, the bound on a start's end.
+/// The bound on a start's end, from the event that ends it until every container is gone.
+const ENDS: Duration = Duration::from_secs(60);
+
+/// Waits until `done`; panics after [`ENDS`].
 async fn until(c: &Cx, what: &str, done: impl Fn() -> bool) {
-    let end = std::time::Instant::now() + Duration::from_secs(60);
+    let end = std::time::Instant::now() + ENDS;
     while !done() {
         assert!(std::time::Instant::now() < end, "{what}: {:?}", story(c));
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -50,7 +53,7 @@ async fn leave_at_the_launch(c: &Cx, bound: bool) {
     tokio::time::sleep(SEEN).await;
     drop(held);
     let mut reply = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(60), r.read_line(&mut reply));
+    let read = tokio::time::timeout(ENDS, r.read_line(&mut reply));
     assert_eq!(read.await.expect("still open").unwrap(), 0, "{reply}");
 }
 
@@ -136,7 +139,8 @@ fn a_shutdown_during_the_launch_ends_the_session_shutdown() {
             tokio::time::sleep(SEEN).await;
             assert!(!stopping.is_finished(), "the shutdown did not wait");
             drop(held);
-            assert_eq!(stopping.await.unwrap(), Vec::<String>::new());
+            let left = tokio::time::timeout(ENDS, stopping).await;
+            assert_eq!(left.expect("still stopping").unwrap(), Vec::<String>::new());
             assert_eq!(story(&c), ENDED_AT_THE_LAUNCH, "bound: {bound}");
             let closed = c.x.events.args("session.closed").unwrap();
             assert_eq!(closed["reason"], "shutdown");
