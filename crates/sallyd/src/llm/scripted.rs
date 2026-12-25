@@ -183,7 +183,8 @@ impl Script {
 /// The scripted model as a [`Backend`]: the script's turns in order, one per request, and every
 /// request it was given. A request past the last turn, and a `fail` turn, fail like the
 /// backend: the broker answers 502. A streamed request gets the role, then the content or the
-/// calls, then the finish reason, as three chunks. Tool-call ids are `call_<request>_<index>`.
+/// calls, each with its `index`, then the finish reason, as three chunks. A whole reply's calls
+/// have no `index`, and no message has a null member. Tool-call ids are `call_<request>_<index>`.
 #[derive(Debug, Default)]
 pub struct Scripted {
     turns: Mutex<VecDeque<Turn>>,
@@ -254,6 +255,11 @@ impl Scripted {
         };
         let id = format!("chatcmpl-scripted-{request}");
         if !stream {
+            // A whole message is one a client can put back as it came (`body::check`).
+            let calls = msg.get_mut("tool_calls").and_then(Value::as_array_mut);
+            for call in calls.into_iter().flatten() {
+                call.as_object_mut().map(|c| c.remove("index"));
+            }
             msg.insert("role".into(), json!("assistant"));
             let msg = Value::Object(msg);
             return Ok(Reply::Whole(json!({
@@ -310,7 +316,6 @@ fn message(request: usize, turn: &Turn) -> Option<(Map<String, Value>, &'static 
                     })
                 })
                 .collect();
-            m.insert("content".into(), Value::Null);
             m.insert("tool_calls".into(), Value::Array(calls));
             Some((m, "tool_calls"))
         }
@@ -326,6 +331,8 @@ impl Backend for Arc<Scripted> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::body::check;
+    use super::super::schema::SchemaLimits;
     use super::*;
 
     fn err(text: &str) -> String {
@@ -360,22 +367,60 @@ mod tests {
         assert_eq!(b.seen.lock().unwrap().len(), 1);
     }
 
+    /// A turn that calls two tools, `a` with an argument and `b` with none.
+    const TWO_CALLS: &str = "{\"tool_calls\":[{\"name\":\"a\",\"arguments\":{\"k\":1}},{\"name\":\"b\",\"arguments\":{}}]}";
+
+    /// RT-INF-03's other side: a client that puts the message it was answered with back into its
+    /// next request, as it came, sends nothing the check refuses. No member of the message is null.
     #[test]
-    fn tool_calls_get_ids_from_the_request_and_their_index() {
-        let b = backend(
-            "{\"tool_calls\":[{\"name\":\"a\",\"arguments\":{\"k\":1}},{\"name\":\"b\",\"arguments\":{}}]}",
-        );
+    fn a_whole_reply_put_back_as_it_came_passes_the_check() {
+        let b = backend(&format!("{{\"content\":\"hi\"}}\n{TWO_CALLS}"));
+        for turn in ["content", "tool calls"] {
+            let Ok(Reply::Whole(v)) = b.complete(chat(false)) else {
+                panic!("{turn}: not whole")
+            };
+            let message = &v["choices"][0]["message"];
+            let null = message.as_object().unwrap().values().any(Value::is_null);
+            assert!(!null, "{turn}: {message}");
+            let next =
+                json!({"model": "m", "messages": [{"role": "user", "content": "x"}, message]});
+            let checked = check(next.to_string().as_bytes(), 4096, SchemaLimits::default());
+            assert!(checked.is_ok(), "{turn}: {:?}", checked.err());
+        }
+    }
+
+    /// The `index` of a call belongs to a stream's parts alone.
+    #[test]
+    fn a_streamed_tool_call_has_its_index() {
+        let b = backend(TWO_CALLS);
+        let Ok(Reply::Stream(mut rx)) = b.complete(chat(true)) else {
+            panic!("not a stream")
+        };
+        let _role = rx.try_recv().unwrap();
+        let Ok(StreamItem::Event(calls)) = rx.try_recv() else {
+            panic!("no calls")
+        };
+        let calls = &calls["choices"][0]["delta"]["tool_calls"];
+        for i in 0..2 {
+            assert_eq!(calls[i]["index"], i);
+            assert_eq!(calls[i]["id"], format!("call_1_{i}"));
+        }
+    }
+
+    #[test]
+    fn tool_calls_get_ids_from_the_request_and_their_place() {
+        let b = backend(TWO_CALLS);
         let Ok(Reply::Whole(v)) = b.complete(chat(false)) else {
             panic!()
         };
         let m = &v["choices"][0]["message"];
         assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
-        assert_eq!(m["content"], Value::Null);
+        assert!(m.get("content").is_none(), "{m}");
         assert_eq!(m["tool_calls"][0]["id"], "call_1_0");
         assert_eq!(m["tool_calls"][1]["id"], "call_1_1");
         assert_eq!(m["tool_calls"][0]["function"]["name"], "a");
         assert_eq!(m["tool_calls"][0]["function"]["arguments"], "{\"k\":1}");
-        assert_eq!(m["tool_calls"][1]["index"], 1);
+        assert_eq!(m["tool_calls"][1]["function"]["name"], "b");
     }
 
     #[test]
