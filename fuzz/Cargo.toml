@@ -189,6 +189,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "harness_report"
+path = "fuzz_targets/harness_report.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "shown_line"
 path = "fuzz_targets/shown_line.rs"
 test = false

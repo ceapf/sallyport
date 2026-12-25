@@ -92,13 +92,13 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   `hf/{mod,error,names,list,plan,head}.rs`; sallyd
   `sandbox/{argv,check,types,profiles,overlap,scan,images,
   changes,cgroup,dirs,podman,binaries,disk,stage,budget,orphans,mount_probe,entries,storage,
-  hermetic,unload,harness_exit,connect,infer_socket,engine,task}.rs`,
+  hermetic,unload,harness_exit,harness_report,connect,infer_socket,engine,task}.rs`,
   `sandbox/launch/{error,parts,unconfirmed}.rs`,
   `sandbox/oci/{mod,config,facts,intent,linux,mounts,process,seccomp}.rs`,
   `daemon/{mod,crash,startup,stale,install,bundled,library}.rs`,
   `oplog.rs`, `hf/{mod,error,conn,wire,hub}.rs` (tests hermetic: a mock Hub behind the dialer seam),
-  `session/{cause,lookup,types,exit,secrets,accepted,rounds}.rs`, `egress/{addr,authority,head,policy,
-  server,hostaddrs,tunnel,net,ca,roots,rewrite,intercept,intercept_parts,intercept_tls,intercept_report,
+  `session/{cause,lookup,types,exit,secrets,accepted,rounds,byte_rate}.rs`,
+  `egress/{addr,authority,head,policy,server,hostaddrs,tunnel,net,ca,roots,rewrite,intercept,intercept_parts,intercept_tls,intercept_report,
   meter,inject,redact,local,hello,splice}.rs` (net.rs tests stay hermetic: nothing leaves the machine),
   `rpc/{agent,chat,control,control_chat,control_methods,control_create,control_engine,control_line,
   control_wire,control_models,control_pull,drive,attach,line,frame,json,listen,mcp,message,rate,record}.rs`,
@@ -106,7 +106,7 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   schema,scripted,server}.rs`, `approvals/{action,glob,handler,hub,policy,queue,render}.rs`,
   `approvals/queue/{decide,fields,types}.rs`,
   `tools/{args,path,tag,fs,shell,procs,mod,dac,ops,fetch,fetch_url,fetch_client,pipe}.rs`; sally-shim
-  `args.rs`, `end.rs`, `entry.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
+  `args.rs`, `end.rs`, `entry.rs`, `output.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
   `secrets.rs`, `local.rs`, `doctor.rs`, `usage.rs`, `drive.rs`, `run.rs`, `consent.rs`, `models.rs`,
   `chat.rs`, `marked.rs` (clap definitions and `main.rs` are out).
 

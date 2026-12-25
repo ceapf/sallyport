@@ -16,7 +16,32 @@ const FORKS: [(Resource, u64); 2] = [(Resource::Pids, 9), (Resource::Memory, 1)]
 fn the_reasons_have_their_names() {
     let all = [HarnessExit::Stopped, HarnessExit::Oom, HarnessExit::Unknown];
     assert_eq!(all.map(HarnessExit::as_str), ["stopped", "oom", "unknown"]);
+    let reported = REPORTS.map(|r| HarnessExit::from(r).as_str());
+    assert_eq!(reported, ["done", "failed", "killed", "relay"]);
     assert_eq!(HARNESS_EXIT_EVENT, "harness.exit");
+}
+
+/// Every report there is.
+const REPORTS: [Report; 4] = [Report::Done, Report::Failed, Report::Killed, Report::Relay];
+
+/// The entry's report names an end that nothing else explains, and is worth nothing against
+/// `sallyd`'s own mark or a counted memory kill. Without one the end is `unknown`.
+#[test]
+fn a_report_counts_only_when_nothing_else_says_why() {
+    for report in REPORTS {
+        let reason = |stopped, seen: &[(Resource, u64)], after| {
+            exit_reason(stopped, &LAUNCHED, seen, after, Some(report))
+        };
+        assert_eq!(reason(false, &LAUNCHED, None), report.into());
+        assert_eq!(reason(false, &FORKS, Some(&FORKS)), report.into());
+        assert_eq!(reason(false, &KILLED_ONCE, None), HarnessExit::Oom);
+        let after = Some(KILLED_ONCE.as_slice());
+        assert_eq!(reason(false, &LAUNCHED, after), HarnessExit::Oom);
+        assert_eq!(reason(true, &LAUNCHED, None), HarnessExit::Stopped);
+        assert_eq!(reason(true, &KILLED_ONCE, after), HarnessExit::Stopped);
+    }
+    let none = exit_reason(false, &LAUNCHED, &LAUNCHED, None, None);
+    assert_eq!(none, HarnessExit::Unknown);
 }
 
 #[test]
@@ -32,7 +57,7 @@ fn an_end_of_its_own_is_oom_only_after_a_counted_memory_kill() {
         (&KILLED_ONCE, Some(&KILLED_ONCE), Oom),
     ] {
         let after = after.map(|a: &[(Resource, u64); 2]| a.as_slice());
-        let got = exit_reason(false, &LAUNCHED, seen, after);
+        let got = exit_reason(false, &LAUNCHED, seen, after, None);
         assert_eq!(got, reason, "{seen:?} {after:?}");
     }
 }
@@ -42,7 +67,7 @@ fn an_end_of_its_own_is_oom_only_after_a_counted_memory_kill() {
 fn a_harness_sallyd_ended_is_stopped_whatever_was_counted() {
     for seen in [&LAUNCHED, &FORKS, &KILLED_ONCE] {
         for after in [None, Some(seen.as_slice())] {
-            let got = exit_reason(true, &LAUNCHED, seen, after);
+            let got = exit_reason(true, &LAUNCHED, seen, after, None);
             assert_eq!(got, HarnessExit::Stopped, "{seen:?} {after:?}");
         }
     }
