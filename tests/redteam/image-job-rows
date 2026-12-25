@@ -14,5 +14,6 @@ RT-NET-09 the_built_image_is_held_to_the_proxy_limits
 RT-NET-10 the_built_image_gets_the_same_answers_past_the_relay the_built_image_ends_its_session_when_the_relay_is_killed
 RT-SEC-09 the_built_image_meets_interception_for_grant_hosts_only
 RT-SEC-13 the_built_image_gets_no_plain_http_to_a_grant_host
+RT-AG-09 the_built_image_contains_a_fork_bomb_under_both_limits
 RT-AG-11 hands::the_built_harness_has_no_hands
 RT-AG-12 hands::the_built_workspace_reaches_no_harness_socket

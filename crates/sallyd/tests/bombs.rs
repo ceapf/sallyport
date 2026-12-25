@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use sallyd::sandbox::Running;
+use sallyd::sandbox::{ImageRef, Running};
 use sallyd::session::{StopOutcome, StopReason};
 
 mod common;
@@ -406,9 +406,22 @@ fn chain(cg: &std::path::Path) -> String {
 /// of the last second may go unwritten.
 #[test]
 fn rt_ag_09_a_fork_bomb_under_both_limits_is_contained() {
+    both_limits(test_image());
+}
+
+/// The image job: RT-AG-09's bomb under both limits on the built workspace image itself, whose
+/// own shell runs it beside the shipped relay.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_image_contains_a_fork_bomb_under_both_limits() {
+    both_limits(common::built::built_image("workspace"));
+}
+
+/// RT-AG-09's both-limits leg in a session whose workspace is launched on `image`.
+fn both_limits(image: ImageRef) {
     rt().block_on(async {
         let x = Lx::new();
-        let reg = x.registry(x.events.clone(), Some(test_image()));
+        let reg = x.registry(x.events.clone(), Some(image));
         let v = x.f.validated(&format!(
             "{}runtime:\n  memory: {MEMORY_MIB}MiB\n  pids: {PIDS}\n  tmp_size: {TMP_MIB}MiB\n",
             mounts(&[mount("~/code/myproject", "/workspace/p", "ro")])

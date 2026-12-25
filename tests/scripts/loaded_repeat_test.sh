@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/scripts/loaded_repeat_test.sh — scripts/loaded-repeat.sh's verdicts, with stub commands
 # for the pre-build, the load and the repeat (no cargo, no podman). The script's test count is
-# the number of tests in crates/sallyd/tests/bombs.rs. A repeat passes only on exit 0 with that
+# the number of tests in crates/sallyd/tests/bombs.rs, less the image job's. A repeat passes only on exit 0 with that
 # many passed and the fork-bomb test's diagnostic line; one red still runs every repeat and
 # fails the run; a repeat without the load at its start and end is not counted; a time-out is red;
 # a load pass that failed in the fork-bomb test fails the run; the load is stopped at the end,
@@ -19,10 +19,15 @@ script="$root/scripts/loaded-repeat.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# The script's count of the bombs binary's tests is the number of tests in bombs.rs: a stale
-# count makes every repeat red whatever the fork-bomb test does. The stubs below print it.
+# The script's count of the bombs binary's tests is the number of tests in bombs.rs but those of
+# the image job, which a repeat does not run: a stale count makes every repeat red whatever the
+# fork-bomb test does. A test ignored for any other reason still counts, so every repeat goes red.
+# The stubs below print the count.
 tests=$(sed -n 's/^tests=\([0-9][0-9]*\)$/\1/p' "$script")
-in_file=$(grep -c '^#\[test\]$' "$root/crates/sallyd/tests/bombs.rs" || true)
+in_file=$(awk '/^#\[test\]$/ { n++; after = 1; next }
+  after && /^#\[ignore = "image job only / { n-- }
+  { after = 0 }
+  END { print n + 0 }' "$root/crates/sallyd/tests/bombs.rs")
 if [ -z "$tests" ] || [ "$tests" != "$in_file" ]; then
   echo "FAIL: loaded-repeat.sh counts '${tests}' tests, crates/sallyd/tests/bombs.rs has $in_file"
   exit 1
