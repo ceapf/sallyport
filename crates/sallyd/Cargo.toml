@@ -28,7 +28,8 @@ httparse = "1.10.1"
 # llm.sock: the HTTP/1.1 server (Task 7 decision 7). Task 9a-2:
 # also the client, for HTTP/1.1 inside intercepted tunnels. http1 only; no http2.
 http-body-util = "0.1.5"
-hyper = { version = "1.12.0", default-features = false, features = ["http1", "client", "server"] }
+# Held at 1.12: from 1.13 on the client hides a response framed two ways from the proxy (#508).
+hyper = { version = "~1.12.0", default-features = false, features = ["http1", "client", "server"] }
 # TokioIo for hyper on tokio streams (a hand-written adapter would need unsafe).
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 pem = { version = "4.0.0", default-features = false, features = ["std"] }
@@ -48,8 +49,8 @@ sally-core = { path = "../sally-core", version = "0.1.0" }
 # The control socket's wire types, shared with the CLI (a workspace crate).
 sally-proto = { path = "../sally-proto", version = "0.1.0" }
 # Already in the tree through serde_json; used directly for the duplicate-key-refusing parse.
-serde = "1.0.229"
-serde_json = "1.0.154"
+serde = "1.0.230"
+serde_json = "1.0.157"
 # Already in the tree through sally-core: the sha256 of llm.sock bodies in audit entries.
 sha2 = "0.11.1"
 thiserror = "2.0.21"
