@@ -567,7 +567,10 @@ fn an_occurrence_overlapping_one_of_the_same_form_is_found() {
 #[test]
 fn a_one_byte_period_value_across_a_frame_size_text_is_one_placeholder() {
     let r = Redactor::new([("S", "a".repeat(8 * 1024).as_str())]);
-    assert_eq!(r.redact_str(&"a".repeat(256 * 1024)), "[REDACTED:S]");
+    for unit in ["a", "%61", "a%61", "\\u0061", "a\\u0061"] {
+        let text = unit.repeat(256 * 1024 / unit.len());
+        assert_eq!(r.redact_str(&text), "[REDACTED:S]", "{unit}");
+    }
 }
 
 /// `text` with every occurrence of `value` (at every start, overlapping ones included), those
@@ -1631,10 +1634,12 @@ fn an_escape_is_read_as_itself_too() {
 /// text for this; another value's search is not touched by it.
 #[test]
 fn a_text_with_too_many_readings_goes_whole() {
-    let r = Redactor::new([("V", format!("3{}", "4".repeat(40)).as_str())]);
-    let few = "%34".repeat(3);
+    // No longer than the texts: a text shorter than the value cannot hold it and is not searched.
+    let r = Redactor::new([("V", format!("3{}", "4".repeat(20)).as_str())]);
+    let kept = sally_core::audit::spelling::KEPT;
+    let few = format!("before {} after", "%34".repeat(kept));
     assert_eq!(r.redact_str(&few), few);
-    let many = format!("before {} after", "%34".repeat(40));
+    let many = format!("before {} after", "%34".repeat(kept + 1));
     assert_eq!(r.redact_str(&many), "[REDACTED:too-many-readings]");
     assert_eq!(
         r.redact_value(&json!({ "a": many, "b": "kept" })),

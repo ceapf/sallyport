@@ -528,6 +528,8 @@ pub struct Search<const N: usize> {
     pos: u64,
     covered: Covered,
     refused: bool,
+    /// Whether a capital that an escape stands for is read as its small letter.
+    folded: bool,
 }
 
 impl<const N: usize> Search<N> {
@@ -551,7 +553,16 @@ impl<const N: usize> Search<N> {
             pos: 0,
             covered: Covered { first: 0, last: 0 },
             refused: false,
+            folded: false,
         }
+    }
+
+    /// The same search in any ASCII case, for a secret and a text that are in lower case already:
+    /// a capital that an escape stands for (`%41`) is read in lower case too.
+    #[must_use]
+    pub const fn folded(mut self) -> Self {
+        self.folded = true;
+        self
     }
 
     /// Reads the next `piece` for `secret`, whose borders are `borders` (the same for every
@@ -611,9 +622,14 @@ impl<const N: usize> Search<N> {
         }
         self.read(t, secret, here, (1, byte), found);
         if (self.quiet < LONGEST || byte == b'+')
-            && let Some(read) = self.family.escape(*self.tail)
+            && let Some((len, read)) = self.family.escape(*self.tail)
         {
-            self.read(t, secret, here, read, found);
+            let read = if self.folded {
+                read.to_ascii_lowercase()
+            } else {
+                read
+            };
+            self.read(t, secret, here, (len, read), found);
         }
         self.live += self.places.get(here).map_or(0, |p| p.len);
         let oldest = LONGEST * (u64::from(t.len) + PLACES as u64);
@@ -759,6 +775,16 @@ impl Finder {
             Kind::Spelled(Box::new(FAMILIES.map(Search::of)))
         } else {
             Kind::AsItIs { k: 0, pos: 0 }
+        })
+    }
+
+    /// [`Self::of`] in any ASCII case, for a needle and a text that are in lower case already
+    /// ([`Search::folded`]).
+    #[must_use]
+    pub fn folded(value: bool) -> Self {
+        Self(match Self::of(value).0 {
+            Kind::Spelled(searches) => Kind::Spelled(Box::new(searches.map(Search::folded))),
+            as_it_is @ Kind::AsItIs { .. } => as_it_is,
         })
     }
 

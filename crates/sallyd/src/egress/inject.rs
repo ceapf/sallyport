@@ -363,6 +363,11 @@ pub(crate) mod testing {
     /// One `Authorization: Bearer {value}` grant per host, grant `i` named `T{i}` with
     /// [`value`]`(i)`.
     pub(crate) fn credentials(hosts: &[&str]) -> Credentials {
+        credentials_of(hosts, value)
+    }
+
+    /// [`credentials`] with the value of the grant at each place in `hosts`.
+    pub(crate) fn credentials_of(hosts: &[&str], value: impl Fn(usize) -> String) -> Credentials {
         let specs: Vec<Spec> = hosts
             .iter()
             .enumerate()

@@ -194,6 +194,54 @@ async fn the_upstream_reason_phrase_is_replaced_by_the_canonical_one() {
     assert!(!out.contains(&value(0)), "{out}");
 }
 
+/// A body that can be read in more ways than the search for the value keeps ends there: the client
+/// never gets those bytes nor what follows them, and the response's entry says why. One that can
+/// be read in as many passes. The value has to look like escaped text for either.
+#[tokio::test]
+async fn a_body_with_too_many_readings_of_the_value_is_cut_and_its_entry_says_so() {
+    let kept = sally_core::audit::spelling::KEPT;
+    for (n, end) in [(kept, "complete"), (kept + 1, "too-many-readings")] {
+        let echo = "%34".repeat(n);
+        let body = format!("{echo} then the rest");
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let r = rig(Opts {
+            handler: Arc::new(move |_| Some(reply.clone())),
+            limits: roomy(),
+            value: format!("3{}", "4".repeat(20)),
+            ..Opts::default()
+        });
+        let out = r.talk(&get("/echo", "")).await;
+        assert_eq!(out.contains(&body), end == "complete", "{out}");
+        assert_eq!(out.contains("%34"), end == "complete", "{out}");
+        assert_eq!(r.sink.args("egress.response")["end"], json!(end));
+    }
+}
+
+/// The spellings of the value an entry is searched for: as it is, its base64, and with the bytes
+/// an encoder escapes, or all of them, escaped in a URL and in a JSON string.
+fn forms_in_a_log(value: &str) -> Vec<String> {
+    let mut out: Vec<String> = sally_core::audit::secret_forms(value)
+        .iter()
+        .map(|f| f.expose().clone())
+        .collect();
+    let each = |f: &dyn Fn(u8) -> String| value.bytes().map(f).collect::<String>();
+    for all in [false, true] {
+        let keep = |b: u8| !all && b.is_ascii_alphanumeric();
+        let or = |b: u8, escaped: String| match keep(b) {
+            true => char::from(b).to_string(),
+            false => escaped,
+        };
+        out.push(each(&|b| or(b, format!("%{b:02X}"))));
+        out.push(each(&|b| or(b, format!("%{b:02x}"))));
+        out.push(each(&|b| or(b, format!("\\u{b:04X}"))));
+        out.push(each(&|b| or(b, format!("\\u{b:04x}"))));
+    }
+    out
+}
+
 /// No entry of an injected exchange holds the value or any form of it, and
 /// `egress.request` names the grant.
 #[tokio::test]
@@ -204,11 +252,11 @@ async fn no_audit_entry_of_an_injected_exchange_holds_a_form_of_the_value() {
         r.sink.args("egress.request")["injected"],
         json!(["secret:T0"])
     );
-    let forms = sally_core::audit::secret_forms(&value(0));
+    let forms = forms_in_a_log(&value(0));
     for event in r.sink.events() {
         let args = r.sink.args(&event).to_string();
         for f in &forms {
-            assert!(!args.contains(f.expose().as_str()), "{event}: {args}");
+            assert!(!args.contains(f.as_str()), "{event}: {args}");
         }
     }
 }

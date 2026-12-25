@@ -15,7 +15,7 @@ use super::*;
 use crate::egress::addr::HostNets;
 use crate::egress::ca::SessionTls;
 use crate::egress::hostaddrs::HostAddrsError;
-pub(super) use crate::egress::inject::testing::{credentials, value};
+pub(super) use crate::egress::inject::testing::{credentials, credentials_of, value};
 use crate::egress::policy::{Grant, Policy, Rule};
 use crate::egress::server::{Interception, Parts};
 use crate::sandbox::AuditSink;
@@ -324,6 +324,8 @@ pub(super) struct Opts {
     pub(super) fail_on: Option<&'static str>,
     pub(super) stall: bool,
     pub(super) hangup: Option<Arc<tokio::sync::Notify>>,
+    /// The granted secret's value.
+    pub(super) value: String,
 }
 
 impl Default for Opts {
@@ -341,6 +343,7 @@ impl Default for Opts {
             fail_on: None,
             stall: false,
             hangup: None,
+            value: value(0),
         }
     }
 }
@@ -384,6 +387,7 @@ pub(super) fn rig(o: Opts) -> Rig {
         fail_on: o.fail_on,
         ..Sink::default()
     });
+    let granted = credentials_of(&[HOST], |_| o.value.clone());
     let proxy = Arc::new(Proxy::new(Parts {
         policy: Policy::new(vec![rule], vec![grant]),
         resolver: Public,
@@ -393,7 +397,7 @@ pub(super) fn rig(o: Opts) -> Rig {
         session: "s-i".into(),
         level: AuditLevel::default(),
         limits: o.limits,
-        interception: Some(Interception::new(tls, roots, credentials(&[HOST])).unwrap()),
+        interception: Some(Interception::new(tls, roots, granted).unwrap()),
     }));
     Rig {
         proxy,

@@ -145,6 +145,38 @@ fn holds_none_of(out: &str, form: &str, style: Style) -> Result<(), String> {
     Ok(())
 }
 
+/// [`VALUE`] as a text can hold it: its [`secret_forms`], and as encoders write it, computed here:
+/// percent-encoded with each of three sets of characters kept, a space as `%20` or `+`, in both
+/// cases of the digits; in a JSON string, with the escapes it must have and with every byte escaped.
+fn every_form() -> Vec<String> {
+    let each = |f: &dyn Fn(u8) -> String| VALUE.bytes().map(f).collect::<String>();
+    let mut out: Vec<String> = secret_forms(VALUE)
+        .iter()
+        .map(|f| f.expose().clone())
+        .collect();
+    for keep in ["", "/", "!'()*"] {
+        for (space, upper) in [("%20", true), ("%20", false), ("+", true), ("+", false)] {
+            out.push(each(&|b| match char::from(b) {
+                ' ' => space.to_owned(),
+                c if c.is_ascii_alphanumeric() || "-._~".contains(c) || keep.contains(c) => {
+                    c.to_string()
+                }
+                _ if upper => format!("%{b:02X}"),
+                _ => format!("%{b:02x}"),
+            }));
+        }
+    }
+    out.push(each(&|b| match b {
+        b'"' | b'\\' => format!("\\{}", char::from(b)),
+        b if b < 0x20 => format!("\\u{b:04x}"),
+        _ => char::from(b).to_string(),
+    }));
+    out.push(each(&|b| format!("\\u{b:04X}")));
+    out.sort();
+    out.dedup();
+    out
+}
+
 const fn unbounded(s: Style) -> Style {
     match s {
         Style::Hex { .. } => Style::Hex { max: usize::MAX },
@@ -164,8 +196,7 @@ const fn unbounded(s: Style) -> Style {
 #[test]
 fn every_style_masks_every_form_at_every_offset_before_it_cuts_or_escapes() {
     let r = Redactor::new([("Y", VALUE)]);
-    for form in secret_forms(VALUE) {
-        let form = form.expose();
+    for form in &every_form() {
         for offset in 0..MAX + 8 {
             let raw = format!("{}{form}{}", "a".repeat(offset), "z".repeat(20));
             for style in STYLES {
@@ -267,15 +298,15 @@ fn a_composite_text_masks_each_raw_piece_then_escapes_assembles_and_cuts() {
     let (cut, was_cut) = text::cut_escaped(&whole, 40);
     assert!(was_cut);
     assert_eq!(action(&r, &url, 40), cut);
-    for form in secret_forms(VALUE) {
+    for form in &every_form() {
         for max in [20, 30, 40, 1000] {
-            let raw = format!("https://x.test/{}", form.expose());
+            let raw = format!("https://x.test/{form}");
             let out = action(&r, &raw, max);
             let style = Style::Text {
                 max: usize::MAX,
                 quote: Quote::Backslash,
             };
-            holds_none_of(&out, form.expose(), style).unwrap();
+            holds_none_of(&out, form, style).unwrap();
         }
     }
 }

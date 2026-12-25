@@ -4,6 +4,7 @@
 use std::sync::Mutex;
 
 use proptest::prelude::*;
+use sally_core::audit::spelling::KEPT;
 use sally_core::secrets::Secret;
 
 use super::*;
@@ -345,7 +346,7 @@ fn body(
     on: &Arc<Rec>,
 ) -> Redacted<Frames> {
     let mut seed = Tally::default();
-    seed.add(&scan(&r, b"").tally);
+    seed.add(&scan(r, b"").tally);
     Redacted::new(
         Frames(frames),
         r,
@@ -464,6 +465,92 @@ fn a_redacted_body_drops_trailers_discards_held_bytes_and_reports_a_cut() {
     assert_eq!(out, ["a"]);
     assert_eq!(err.as_deref(), Some("cut"));
     assert_eq!(*on.ends.lock().unwrap(), [(Ending::Cut, 0)]);
+}
+
+/// The redaction of real values, each found in every spelling.
+fn values(secrets: &[(&str, &str)]) -> Arc<Redaction> {
+    let values: Vec<_> = secrets
+        .iter()
+        .map(|(n, v)| (*n, Secret::new((*v).to_owned())))
+        .collect();
+    let entries = values.iter().map(|(n, v)| (*n, v, vec![]));
+    Arc::new(Redaction::of(SessionForms::build(entries)).unwrap())
+}
+
+/// A value that looks like escaped text, and a text in which as many of its beginnings as the
+/// search keeps end at one place (`more` of them more).
+fn many_readings(more: usize) -> (Arc<Redaction>, String) {
+    let value = format!("3{}", "4".repeat(20));
+    (values(&[("A", &value)]), "%34".repeat(KEPT + more))
+}
+
+/// Exactly the bound passes untouched. One more ends the body: what was held is dropped, nothing
+/// after it goes out, and the end has its own name. Control: `Stream::push` giving up.
+#[test]
+fn a_body_with_too_many_readings_ends_there_and_what_was_held_is_dropped() {
+    let before = "x".repeat(200);
+    let (r, fits) = many_readings(0);
+    let on = rec(Some(true));
+    let (out, err) = drain(body(vec![data(&before), data(&fits), data("end")], &r, &on));
+    assert_eq!((out.concat(), err), (format!("{before}{fits}end"), None));
+    assert_eq!(*on.ends.lock().unwrap(), [(Ending::Complete, 0)]);
+
+    let (r, over) = many_readings(1);
+    let on = rec(Some(true));
+    let (out, err) = drain(body(vec![data(&before), data(&over), data("end")], &r, &on));
+    let held = r.longest() - 1;
+    assert_eq!(out, ["x".repeat(200 - held)]);
+    assert_eq!(err.as_deref(), Some(TooMany.to_string().as_str()));
+    assert_eq!(*on.ends.lock().unwrap(), [(Ending::TooMany, 0)]);
+
+    let mut s = r.stream();
+    let _ = push(&mut s, before.as_bytes());
+    assert_eq!((s.held(), s.push(over.as_bytes())), (held, Err(TooMany)));
+    assert_eq!((s.held(), s.push(b"end")), (0, Err(TooMany)));
+    assert_eq!(s.finish(), b"");
+}
+
+/// The report of such an end that fails takes the place of its error, as for every other end.
+#[test]
+fn a_failed_report_of_too_many_readings_errors_as_one() {
+    let (r, over) = many_readings(1);
+    let (out, err) = drain(body(vec![data(&over)], &r, &rec(Some(false))));
+    assert!(out.is_empty());
+    assert_eq!(err.as_deref(), Some(Unreported.to_string().as_str()));
+}
+
+/// A header line at the bound passes; one past it refuses the response, near the name and past
+/// what the search of the name reads. Controls: `headers`' own scan, and `in_lead_any_case`.
+#[test]
+fn a_header_line_with_too_many_readings_is_refused() {
+    let far = "x".repeat(200);
+    for pad in ["", far.as_str()] {
+        let (r, fits) = many_readings(0);
+        let fits = header_map(&[("x-echo", &format!("{pad}{fits}"))]);
+        assert_eq!(headers(&r, &fits).unwrap().0, fits);
+        let (r, over) = many_readings(1);
+        let over = header_map(&[("x-echo", &format!("{pad}{over}"))]);
+        assert_eq!(headers(&r, &over), Err(Echoed), "{}", pad.len());
+    }
+}
+
+/// The largest value the store takes, over a long body of its bytes in each spelling: all of it
+/// covered, whatever the pieces. Work that follows the matches takes minutes here.
+#[test]
+fn a_long_value_of_one_byte_in_every_spelling_is_covered_whole() {
+    let r = values(&[("A", &"/".repeat(8 * 1024))]);
+    for unit in ["/", "%2F", "/%2f", "\\/", "\\u002f/"] {
+        let text = unit.repeat(256 * 1024 / unit.len());
+        let mut s = r.stream();
+        let mut out: Vec<u8> = text
+            .as_bytes()
+            .chunks(4096)
+            .flat_map(|piece| push(&mut s, piece))
+            .collect();
+        out.extend(s.finish());
+        assert!(out == star(text.len()).as_bytes(), "{unit}");
+        assert_eq!(s.tally().total(), text.len() as u64, "{unit}");
+    }
 }
 
 /// A body dropped before its end still reports, with the counts so far.
@@ -611,6 +698,29 @@ fn a_mixed_case_form_in_a_header_name_is_refused() {
     assert_eq!(headers(&r, &header_map(&[("x-abc", "def")])), Err(Echoed));
     // Allow: the same letters in another case only in a value are not this secret.
     assert!(headers(&r, &header_map(&[("x", "abcdef")])).is_ok());
+}
+
+/// A name is lower-cased before it is read here, so a capital written as an escape stands beside
+/// others that lost their case: the value is looked for in any spelling and any case at once.
+/// Control: `Finder::folded`.
+#[test]
+fn a_value_spelled_in_a_header_name_is_refused_in_any_case() {
+    let r = values(&[("A", "Ab/CdEfGh")]);
+    for name in [
+        "x-ab%2fcdefgh",
+        "x-Ab%2FCdEfGh",
+        "x-%41b%2FCdEfGh",
+        "x-%41%62%2f%43%64%45%66%47%68",
+    ] {
+        assert_eq!(
+            headers(&r, &header_map(&[(name, "1")])),
+            Err(Echoed),
+            "{name}"
+        );
+    }
+    // Allow: a name that spells something else, and the small letters in a value.
+    let other = header_map(&[("x-ab%2ecdefgh", "ab%2fcdefgh")]);
+    assert_eq!(headers(&r, &other).unwrap().0, other);
 }
 
 #[test]

@@ -768,7 +768,7 @@ fn in_lead_any_case(r: &Redaction, line: &[u8], lead: usize) -> bool {
     let line = Zeroizing::new(line.get(..reach).unwrap_or(line).to_ascii_lowercase());
     r.lowered.iter().any(|form| {
         let mut found = Vec::new();
-        Finder::of(form.value)
+        Finder::folded(form.value)
             .push(&form.borders, &form.text, &line, &mut found)
             .is_err()
             || found.iter().any(|(start, _)| *start < as_u64(lead))
