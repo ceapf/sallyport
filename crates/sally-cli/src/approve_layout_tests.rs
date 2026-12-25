@@ -325,8 +325,21 @@ fn the_again_block_follows_from_the_first_row_too_many() {
 #[test]
 fn a_tall_prompt_whose_again_block_is_too_short_is_deny_only() {
     let p = plain(&text(40 * 75));
-    assert!(layout(&p, Some(size(80, 11))).deny_only);
-    assert!(!layout(&p, Some(size(80, 12))).deny_only, "control");
+    let short = layout(&p, Some(size(80, 11)));
+    assert!(short.deny_only);
+    let why = "  (the terminal has too few rows: this prompt can only be denied)\n";
+    assert!(short.pages[0].contains(why), "{}", short.pages[0]);
+    let control = layout(&p, Some(size(80, 12)));
+    assert!(!control.deny_only, "control");
+    assert!(!control.pages.concat().contains(why), "control");
+    // Two reasons are no fewer than one: a cut action without its full text on that screen.
+    let mut cut = p.clone();
+    cut.truncated = true;
+    cut.full_unavailable = true;
+    assert!(layout(&cut, Some(size(80, 11))).deny_only);
+    // Text that fails the clean-check is not told as a screen too short.
+    let dirty = layout(&plain(&format!("\x1b{}", text(40 * 75))), Some(SCREEN));
+    assert!(dirty.deny_only && !dirty.pages.concat().contains(why));
 }
 
 /// A full text that fails the clean-check makes the again-block deny-only too.
@@ -389,6 +402,158 @@ fn a_cut_prompts_again_block_is_made_from_its_full_text() {
             .shown
             .contains("(cut:")
     );
+}
+
+/// The first and the last row a page says it holds, and of how many.
+fn page_rows(page: &str) -> (usize, usize, usize) {
+    let line = page.lines().last().unwrap();
+    let words: Vec<&str> = line.split(' ').collect();
+    assert_eq!(
+        line,
+        format!(
+            "  (approval p1, rows {} to {} of {} action from row {}; Enter goes on)",
+            words[5],
+            words[7],
+            words[9],
+            words[13].trim_end_matches(';')
+        )
+    );
+    let n = |i: usize| words[i].trim_end_matches(',').parse().unwrap();
+    (n(5), n(7), n(9))
+}
+
+/// Every page says at which row the action starts, so the rows of a note that runs over a page's
+/// edge, with no label above them there, are not taken for the action's.
+#[test]
+fn every_page_says_where_the_action_starts() {
+    let mut p = plain(&text(1_000));
+    p.note = Some(text(500));
+    let l = layout(&p, Some(size(40, 16)));
+    // A blank line, the approval, the note's label (2 rows), 15 rows of the note, the action's.
+    let start = 1 + 1 + 2 + 500_usize.div_ceil(35) + 1 + 1;
+    assert_eq!(start, 21);
+    for page in &l.pages {
+        assert!(page.contains(", action from row 21; Enter"), "{page}");
+    }
+    let rows: Vec<_> = l.pages.iter().map(|x| page_rows(x)).collect();
+    assert!(rows[1].0 < start, "the note runs over the edge: {rows:?}");
+    assert!(l.pages[1].starts_with(GUTTER), "{}", l.pages[1]);
+    // Without a note: the blank line, the approval and the label come before it.
+    let l = layout(&plain(&text(40 * 75)), Some(SCREEN));
+    assert!(l.pages[1].contains(", action from row 4; Enter"));
+}
+
+/// An approval's id that fails the clean-check is escaped in the page's own line too.
+#[test]
+fn a_page_line_is_clean() {
+    let mut p = plain(&text(40 * 75));
+    p.id = "p\x1b1".to_owned();
+    let l = layout(&p, Some(SCREEN));
+    assert!(l.pages[1].contains("  (approval p\\x1b1, rows 23 to "));
+    assert!(l.deny_only && !l.pages.concat().contains('\x1b'));
+}
+
+/// The rows `text` takes when each line wraps every `width` characters, counted here.
+fn rows_at(text: &str, width: usize) -> usize {
+    text.lines().map(|x| x.len().div_ceil(width).max(1)).sum()
+}
+
+/// The pages of a prompt taller than the screen hold each of its lines once and in order, say
+/// which rows they hold, and are, with the question's row, no taller than the screen: rows counted
+/// here every `columns` characters.
+#[test]
+fn the_pages_hold_every_row_once() {
+    let mut p = plain(&numbered(100));
+    p.note = Some(text(700));
+    p.risk_tags = vec!["destructive".to_owned()];
+    for (columns, rows) in [(80, 24), (80, 13), (40, 24), (40, 16), (57, 17), (200, 30)] {
+        let on = size(columns, rows);
+        let whole = layout(&p, Some(size(columns, 60_000)));
+        assert!(whole.pages.is_empty(), "control: it fits a tall screen");
+        let l = layout(&p, Some(on));
+        assert!(l.pages.len() > 1 && !l.deny_only, "{on:?}");
+        let (mut held, mut next) = (String::new(), 1);
+        for page in &l.pages {
+            let taken = rows_at(page, usize::from(columns));
+            assert!(taken < usize::from(rows), "{on:?}, {taken} rows:\n{page}");
+            let lines = page.lines().count() - 1;
+            let text: String = page.lines().take(lines).map(|x| format!("{x}\n")).collect();
+            let (from, to, all) = page_rows(page);
+            assert_eq!(from, next, "{on:?}");
+            // A column is kept free, for a terminal that wraps on its last one.
+            let usable = usize::from(columns) - 1;
+            assert_eq!(to + 1 - from, rows_at(&text, usable), "{on:?}:\n{page}");
+            assert_eq!(all, rows_at(&whole.shown, usable), "{on:?}");
+            next = to + 1;
+            held.push_str(&text);
+        }
+        assert_eq!(held, whole.shown, "{on:?}");
+        assert!(l.shown.starts_with(&whole.shown), "{on:?}");
+        assert!(l.shown.ends_with(&again(&p, on).shown), "{on:?}");
+    }
+}
+
+/// At 80x24 a page holds 22 rows, its own line and the question; a prompt that fits, and one that
+/// goes to no terminal, has no pages.
+#[test]
+fn a_page_holds_as_many_rows_as_fit() {
+    let l = layout(&plain(&text(40 * 75)), Some(SCREEN));
+    let rows: Vec<_> = l.pages.iter().map(|x| page_rows(x)).collect();
+    assert_eq!(rows, [(1, 22, 44), (23, 44, 44)]);
+    let fits = layout(&plain(&text(19 * 75)), Some(SCREEN));
+    assert!(fits.pages.is_empty());
+    let over = layout(&plain(&text(20 * 75)), Some(SCREEN));
+    let rows: Vec<_> = over.pages.iter().map(|x| page_rows(x)).collect();
+    assert_eq!(rows, [(1, 22, 24), (23, 24, 24)]);
+    assert!(layout(&plain(&text(40 * 75)), None).pages.is_empty());
+}
+
+/// A cut prompt's pages hold its full text in the cut action's place; without a full text they
+/// hold the cut action and say so.
+#[test]
+fn a_cut_prompts_pages_hold_its_full_text() {
+    let mut p = plain("the cut action");
+    p.truncated = true;
+    p.full = Some(numbered(60));
+    let pages = layout(&p, Some(SCREEN)).pages.concat();
+    assert_eq!(numbers(&pages), (0..60).collect::<Vec<_>>(), "{pages}");
+    assert!(!pages.contains("(cut:") && !pages.contains("the cut action"));
+    p.action = numbered(40);
+    p.full_unavailable = true;
+    let l = layout(&p, Some(SCREEN));
+    let pages = l.pages.concat();
+    assert_eq!(numbers(&pages), (0..40).collect::<Vec<_>>(), "{pages}");
+    assert!(pages.contains("  (cut: the full action is too long to show)\n"));
+    assert!(l.deny_only);
+}
+
+/// A screen with no room for one row still gets every line, one to a page, and says on the first
+/// why the prompt can only be denied when its size is the reason.
+#[test]
+fn a_screen_too_short_for_a_page_has_one_line_on_each() {
+    let p = plain(&numbered(3));
+    for rows in [1, 2, 3] {
+        let l = layout(&p, Some(size(80, rows)));
+        assert!(l.deny_only);
+        // The blank line, the approval, why it is deny-only, the label, 3 rows and the digest.
+        assert_eq!(l.pages.len(), 8, "{rows}: {:?}", l.pages);
+        assert!(l.pages.iter().all(|x| x.lines().count() == 2));
+    }
+    let l = layout(&plain(&numbered(40)), Some(size(39, 24)));
+    let why = "  (the terminal is narrower than 40 columns: this prompt can only be denied)\n";
+    assert!(l.pages[0].contains(why), "{}", l.pages[0]);
+}
+
+/// A line that wraps is counted on its page as the rows it takes.
+#[test]
+fn a_line_that_wraps_is_counted_on_its_page() {
+    let mut p = plain(&text(40 * 75));
+    // "approval p1 (session " + 60 + ", call 3)" is 90 characters: two rows of 80 columns.
+    p.session = "s".repeat(60);
+    let l = layout(&p, Some(SCREEN));
+    let rows: Vec<_> = l.pages.iter().map(|x| page_rows(x)).collect();
+    assert_eq!(rows, [(1, 22, 45), (23, 44, 45), (45, 45, 45)]);
+    assert_eq!(l.pages[0].lines().count(), 21 + 1);
 }
 
 /// A line of the CLI's own is counted as the rows it wraps to on a terminal that wraps on its

@@ -9,14 +9,21 @@
 //!   row of request text behind [`GUTTER`], wrapped to the terminal's width. A cut prompt shows
 //!   its full text before the question; one whose full text could not be sent, or whose text
 //!   failed the clean-check, can only be denied.
-//! - When the prompt is taller than the screen, and above every question asked again, the start
-//!   and the end of the action (a cut prompt's full text) are printed again (`again`), with the
-//!   count of the rows left out between them, so both are in the last screen before the
-//!   question; when fewer than `MIN_END_ROWS` rows of either end fit, or the terminal's size is
-//!   not known or under `MIN_COLUMNS` columns, the prompt can only be denied.
-//! - The terminal closing (end of input) or failing, its typed-ahead input included when it
-//!   cannot be discarded, denies the prompt on screen, and `sally` exits non-zero. A deny that
-//!   was refused is told as not taken (the prompt may still be pending), never as denied.
+//! - A prompt taller than the screen is shown in pages ([`Layout::pages`]), a cut one's full text
+//!   in the cut action's place. Below each page an empty or blank line goes on, `deny` and
+//!   `deny-all` answer, and anything else, `approve` too, shows the page again: `approve` is
+//!   offered only after the last page, so every row of the action was on a screen first. When the
+//!   terminal's size changed since the screen was printed, nothing but a deny is taken and the
+//!   prompt starts again at its first page.
+//! - After the last page, and above every question asked again, the start and the end of the
+//!   action (a cut prompt's full text) are printed again (`again`), with the count of the rows
+//!   left out between them, so both are in the last screen before the question; when fewer than
+//!   `MIN_END_ROWS` rows of either end fit, or the terminal's size is not known or under
+//!   `MIN_COLUMNS` columns, the prompt can only be denied.
+//! - The terminal closing (end of input) or failing, a screen it does not take and typed-ahead
+//!   input that cannot be discarded included, denies the prompt on screen, and `sally` exits
+//!   non-zero. A deny that was refused is told as not taken (the prompt may still be pending),
+//!   never as denied.
 //! - The connection ending (sallyd stopped, or dropped this approver for falling behind) is
 //!   told in one line, and `sally` exits non-zero: the prompts still pending are denied.
 
@@ -39,7 +46,7 @@ pub struct Tty<'a> {
     /// Discards typed-ahead input; called before each read. When it fails, nothing is read:
     /// the input could be an answer typed before the question.
     pub flush: &'a mut dyn FnMut() -> std::io::Result<()>,
-    /// The terminal's size, read each time a prompt or its again-block is laid out.
+    /// The terminal's size, read before a prompt's first screen and after every line typed.
     pub size: &'a mut dyn FnMut() -> Size,
 }
 
@@ -81,11 +88,15 @@ fn screen(size: Size) -> ((usize, usize), Option<&'static str>) {
 /// A prompt laid out for one terminal ([`layout`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
-    /// Everything printed before the first question, each line ending in `\n`.
+    /// The whole prompt, each line ending in `\n`: what `sally approvals` prints, and what the
+    /// approver prints before its first question when there are no `pages`.
     pub shown: String,
+    /// The prompt one screen at a time, each page ending with the rows it holds; empty when the
+    /// prompt fits the screen, and off a terminal.
+    pub pages: Vec<String>,
     /// Only deny can be answered.
     pub deny_only: bool,
-    /// A cut prompt's full text is in `shown`.
+    /// A cut prompt's full text is in `shown`, and in `pages` when there are any.
     pub full_shown: bool,
     /// A field failed the clean-check (shown escaped).
     pub dirty: bool,
@@ -94,7 +105,9 @@ pub struct Layout {
 /// Lines being laid out: the CLI's own at the left edge, request text in guttered rows of at
 /// most `columns - 1` characters, and the rows they take on the screen.
 struct Lines {
-    text: String,
+    /// Each line without its newline, and the screen rows it takes.
+    lines: Vec<(String, usize)>,
+    /// The screen rows of all of them.
     rows: usize,
     /// Guttered rows break at this many characters; `None` leaves them whole.
     width: Option<usize>,
@@ -111,7 +124,7 @@ impl Lines {
     fn on(columns: Option<usize>) -> Self {
         let usable = columns.map(|c| c.saturating_sub(1).max(1));
         Self {
-            text: String::new(),
+            lines: Vec::new(),
             rows: 0,
             width: usable.map(|u| u.saturating_sub(GUTTER.len())),
             usable: usable.unwrap_or(usize::MAX),
@@ -124,12 +137,21 @@ impl Lines {
         len.div_ceil(self.usable).max(1)
     }
 
+    fn push(&mut self, line: String) {
+        let rows = self.rows_for(line.len());
+        self.rows = self.rows.saturating_add(rows);
+        self.lines.push((line, rows));
+    }
+
     /// One of the CLI's lines, at the left edge; its sallyd-sent parts are checked by the
     /// caller.
     fn own(&mut self, line: &str) {
-        self.text.push_str(line);
-        self.text.push('\n');
-        self.rows = self.rows.saturating_add(self.rows_for(line.len()));
+        self.push(line.to_owned());
+    }
+
+    /// The lines as they are printed, each ending in `\n`.
+    fn text(&self) -> String {
+        printed(&self.lines)
     }
 
     /// `field` from sallyd, checked: its escaped form when it fails the check.
@@ -145,19 +167,14 @@ impl Lines {
     fn guttered(&mut self, field: &str) {
         let text = self.checked(field);
         for row in self.rows_of(&text) {
-            let rows = self.rows_for(GUTTER.len().saturating_add(row.len()));
-            self.text.push_str(GUTTER);
-            self.text.push_str(row);
-            self.text.push('\n');
-            self.rows = self.rows.saturating_add(rows);
+            self.push(format!("{GUTTER}{row}"));
         }
     }
 
     /// `n` lines of `other` as they are, from line `from`.
     fn rows_from(&mut self, other: &Self, from: usize, n: usize) {
-        for row in other.text.lines().skip(from).take(n) {
-            self.text.push_str(row);
-            self.text.push('\n');
+        for (line, _) in other.lines.iter().skip(from).take(n) {
+            self.push(line.clone());
         }
     }
 
@@ -169,26 +186,22 @@ impl Lines {
     }
 }
 
-/// `p` laid out on a terminal of `size` (`None`: not a terminal, rows left whole), for
-/// everything up to its first question (RT-AG-04): the CLI's lines at the left edge; the note,
-/// the action and a cut prompt's full text each under a label, every row of them behind
-/// [`GUTTER`]; the note before the action. When the prompt is taller than the screen,
-/// `again`'s block follows, so the action's start and its end are on the last screen.
+/// `lines` as they are printed, each ending in `\n`.
+fn printed(lines: &[(String, usize)]) -> String {
+    lines.iter().map(|(line, _)| format!("{line}\n")).collect()
+}
+
+/// `p` laid out on a terminal of `size` (`None`: not a terminal, rows left whole) (RT-AG-04): the
+/// CLI's lines at the left edge; the note, the action and a cut prompt's full text each under a
+/// label, every row of them behind [`GUTTER`]; the note before the action. When the prompt is
+/// taller than the screen, `shown` ends with `again`'s block, so the action's start and its end
+/// are on its last screen, and `pages` holds the prompt one screen at a time: the approver prints
+/// those, then the block.
 #[must_use]
 pub fn layout(p: &Prompt, size: Option<Size>) -> Layout {
     let (screen, refusal) = size.map_or(((usize::MAX, usize::MAX), None), screen);
     let mut l = Lines::on(size.map(|_| screen.0));
-    l.own("");
-    header(&mut l, p, "");
-    if let Some(why) = refusal {
-        l.own(&format!("  ({why}: this prompt can only be denied)"));
-    }
-    if let Some(n) = &p.note {
-        l.own("  from the agent (untrusted, not the action):");
-        l.guttered(n);
-    }
-    l.own("  action:");
-    l.guttered(&p.action);
+    top(&mut l, p, refusal, &p.action);
     if p.truncated {
         l.own("  (cut: the full action must be shown before it can be approved)");
     }
@@ -209,22 +222,86 @@ pub fn layout(p: &Prompt, size: Option<Size>) -> Layout {
             }
         }
     }
+    let mut shown = l.text();
+    let mut pages = Vec::new();
     // The question takes one more row.
     if size.is_some() && l.rows.saturating_add(1) > screen.1 {
         let a = again_on(p, screen);
-        l.text.push_str(&a.shown);
-        deny_only |= a.deny_only;
+        shown.push_str(&a.shown);
+        // The block has no other reason than its rows and text that failed the clean-check.
+        let too_short = a.deny_only && !a.dirty;
+        deny_only = deny_only || a.deny_only;
+        let why = refusal.or(too_short.then_some("the terminal has too few rows"));
+        pages = pages_on(p, why, screen);
     }
     Layout {
         full_shown: full_shown && !l.dirty,
         deny_only: deny_only || l.dirty,
         dirty: l.dirty,
-        shown: l.text,
+        shown,
+        pages,
     }
 }
 
-/// The block printed directly above a question asked again, and above the first one when the
-/// prompt is taller than the screen: the approval, the whole action (a cut prompt's full text)
+/// A prompt's lines down to the last row of `action`: the approval, why it can only be denied
+/// (`refusal`), the note, the action. The number of the action's first row, from 1.
+fn top(l: &mut Lines, p: &Prompt, refusal: Option<&str>, action: &str) -> usize {
+    l.own("");
+    header(l, p, "");
+    if let Some(why) = refusal {
+        l.own(&format!("  ({why}: this prompt can only be denied)"));
+    }
+    if let Some(n) = &p.note {
+        l.own("  from the agent (untrusted, not the action):");
+        l.guttered(n);
+    }
+    l.own("  action:");
+    let first = l.rows.saturating_add(1);
+    l.guttered(action);
+    first
+}
+
+/// `p`, a cut one's full text in the cut action's place, in pages of a screen of `columns` and
+/// `rows`: each holds as many whole lines as fit above the page's own line and the question. That
+/// line names the approval, the rows and the action's first row, so rows of a note that runs over
+/// a page's edge are not taken for the action's. A line that does not fit even alone has a page to
+/// itself; the again-block has no room for the action on such a screen, so the prompt can only be
+/// denied.
+fn pages_on(p: &Prompt, refusal: Option<&str>, (columns, rows): (usize, usize)) -> Vec<String> {
+    let mut l = Lines::on(Some(columns));
+    let action = top(&mut l, p, refusal, full(p).unwrap_or(&p.action));
+    tail(&mut l, p);
+    let id = l.checked(&p.id);
+    let all = l.rows;
+    let own = |from: usize, to: usize| {
+        format!(
+            "  (approval {id}, rows {from} to {to} of {all}, action from row {action}; Enter goes on)"
+        )
+    };
+    // The page's own line is reserved at its longest, so no page is too tall.
+    let room = rows
+        .saturating_sub(1)
+        .saturating_sub(l.rows_for(own(all, all).len()));
+    let page = |range: std::ops::Range<usize>, before: usize, held: usize| {
+        let lines = printed(l.lines.get(range).unwrap_or_default());
+        let line = own(before.saturating_add(1), before.saturating_add(held));
+        format!("{lines}{line}\n")
+    };
+    let mut pages = Vec::new();
+    let (mut start, mut held, mut before) = (0, 0_usize, 0_usize);
+    for (i, (_, taken)) in l.lines.iter().enumerate() {
+        if held > 0 && held.saturating_add(*taken) > room {
+            pages.push(page(start..i, before, held));
+            (start, before, held) = (i, before.saturating_add(held), 0);
+        }
+        held = held.saturating_add(*taken);
+    }
+    pages.push(page(start..l.lines.len(), before, held));
+    pages
+}
+
+/// The block printed directly above a question asked again, and above the first one after a
+/// prompt's pages: the approval, the whole action (a cut prompt's full text)
 /// or its first and last rows that fit with the count of those left out between them, the risk
 /// and the digest. Deny-only when the action does not fit and fewer than [`MIN_END_ROWS`] rows of
 /// either end do, when its text fails the clean-check, or when the size cannot be used.
@@ -257,7 +334,7 @@ fn again_on(p: &Prompt, (columns, rows): (usize, usize)) -> Layout {
     let mut l = Lines::on(Some(columns));
     header(&mut l, p, AGAIN);
     match ends {
-        None => l.text.push_str(&action.text),
+        None => l.rows_from(&action, 0, action.lines.len()),
         Some((start, end)) => {
             let from = action.rows.saturating_sub(end);
             l.rows_from(&action, 0, start);
@@ -268,7 +345,8 @@ fn again_on(p: &Prompt, (columns, rows): (usize, usize)) -> Layout {
     tail(&mut l, p);
     let dirty = l.dirty || action.dirty;
     Layout {
-        shown: l.text,
+        shown: l.text(),
+        pages: Vec::new(),
         deny_only: ends.is_some_and(|(_, end)| end < MIN_END_ROWS) || dirty,
         full_shown: false,
         dirty,
@@ -500,33 +578,72 @@ fn prompts(v: Value) -> Result<Prompts, Error> {
     serde_json::from_value(v).map_err(|_| Error::Unexpected)
 }
 
-/// Shows `p` and asks until it is answered or closed; `Some(code)` when `sally` must exit.
-fn ask(c: &mut Client, tty: &mut Tty<'_>, q: &mut Queue, p: &Prompt) -> Result<Option<u8>, Error> {
-    let first = layout(p, Some((tty.size)()));
-    let mut deny_only = first.deny_only;
-    let full_shown = first.full_shown;
-    let _ = write!(tty.output, "{}", first.shown);
-    let mut asked = false;
-    loop {
-        // A question asked again has the action's start and end directly above it (RT-AG-04).
-        if asked {
-            let a = again(p, (tty.size)());
-            deny_only |= a.deny_only;
-            let _ = write!(tty.output, "{}", a.shown);
+/// A prompt on a terminal of `size`, and how far through it the human is.
+struct Showing {
+    size: Size,
+    layout: Layout,
+    /// The screens gone through: the page on screen, then the question, then the question asked
+    /// again.
+    past: usize,
+}
+
+impl Showing {
+    fn from_the_start(p: &Prompt, size: Size) -> Self {
+        Self {
+            size,
+            layout: layout(p, Some(size)),
+            past: 0,
         }
-        asked = true;
-        let question = if deny_only {
+    }
+
+    /// Whether a page is on screen, so approve is not offered yet.
+    fn on_a_page(&self) -> bool {
+        self.past < self.layout.pages.len()
+    }
+
+    /// What is printed above the next question: the page; the whole prompt when it fits and was
+    /// not asked about yet; else the action's start and end (RT-AG-04). Those are never why a
+    /// prompt can only be denied: [`layout`] has judged them for a prompt with pages, and the
+    /// whole action stands there for one that fits.
+    fn screen(&self, p: &Prompt) -> String {
+        match self.layout.pages.get(self.past) {
+            Some(page) => page.clone(),
+            None if self.past == 0 => self.layout.shown.clone(),
+            None => again(p, self.size).shown,
+        }
+    }
+
+    /// Goes on after `line`, which was no answer: from a page only on an empty or blank line.
+    fn go_on(&mut self, line: &str) {
+        if !self.on_a_page() || line.trim().is_empty() {
+            self.past = self.past.saturating_add(1);
+        }
+    }
+}
+
+/// Shows `p` and asks until it is answered or closed; `Some(code)` when `sally` must exit. A
+/// prompt that could only be denied on one of its screens stays so, whatever size the terminal has
+/// later.
+fn ask(c: &mut Client, tty: &mut Tty<'_>, q: &mut Queue, p: &Prompt) -> Result<Option<u8>, Error> {
+    let mut deny_only = false;
+    let mut now = Showing::from_the_start(p, (tty.size)());
+    loop {
+        deny_only = deny_only || now.layout.deny_only;
+        let question = if now.on_a_page() {
+            "Enter, deny or deny-all? "
+        } else if deny_only {
             "deny or deny-all? "
         } else {
             "approve, deny or deny-all? "
         };
-        let _ = write!(tty.output, "{question}");
-        let _ = tty.output.flush();
         let mut line = String::new();
-        let read = (tty.flush)().and_then(|()| tty.input.read_line(&mut line));
+        let read = write!(tty.output, "{}{question}", now.screen(p))
+            .and_then(|()| tty.output.flush())
+            .and_then(|()| (tty.flush)())
+            .and_then(|()| tty.input.read_line(&mut line));
         if !matches!(read, Ok(n) if n > 0) {
-            // The terminal is gone, or what it holds may have been typed before the question:
-            // the prompt on screen is denied.
+            // The terminal is gone, did not take the screen, or holds what may have been typed
+            // before the question: the prompt on screen is denied.
             return no_input(c, tty, p).map(Some);
         }
         while let Some(n) = c.try_note()? {
@@ -539,29 +656,54 @@ fn ask(c: &mut Client, tty: &mut Tty<'_>, q: &mut Queue, p: &Prompt) -> Result<O
             );
             return Ok(None);
         }
-        let Some(answer) = parse_answer(&line, deny_only) else {
+        let answer = parse_answer(&line, deny_only || now.on_a_page());
+        let size = (tty.size)();
+        let denies = matches!(answer, Some(Answer::Deny | Answer::DenyAll));
+        if size != now.size && !denies {
+            // Rows of the last screen may have been off this one.
+            let _ = writeln!(
+                tty.output,
+                "the terminal's size changed: shown again from the start"
+            );
+            now = Showing::from_the_start(p, size);
+            continue;
+        }
+        let Some(answer) = answer else {
+            now.go_on(&line);
             continue;
         };
-        match decide(c, p, answer, full_shown) {
-            Ok(()) => {
-                let _ = writeln!(tty.output, "{}: {}", answer.wire(), clean::line(&p.id).text);
-            }
-            Err(Error::Refused(d)) => {
-                let reason = clean::line(&d.reason).text;
-                let _ = writeln!(tty.output, "not taken: {reason}");
-            }
-            // Sent, perhaps, but no reply: sallyd may have applied it.
-            Err(e) => {
-                let id = clean::line(&p.id).text;
-                let _ = writeln!(
-                    tty.output,
-                    "the {} for {id} may have been taken (see the audit log)",
-                    answer.wire()
-                );
-                return Err(e);
-            }
+        return send(c, tty, p, answer, now.layout.full_shown).map(|()| None);
+    }
+}
+
+/// Sends `answer` for `p` and tells how it went.
+fn send(
+    c: &mut Client,
+    tty: &mut Tty<'_>,
+    p: &Prompt,
+    answer: Answer,
+    full_shown: bool,
+) -> Result<(), Error> {
+    let id = clean::line(&p.id).text;
+    match decide(c, p, answer, full_shown) {
+        Ok(()) => {
+            let _ = writeln!(tty.output, "{}: {id}", answer.wire());
+            Ok(())
         }
-        return Ok(None);
+        Err(Error::Refused(d)) => {
+            let reason = clean::line(&d.reason).text;
+            let _ = writeln!(tty.output, "not taken: {reason}");
+            Ok(())
+        }
+        // Sent, perhaps, but no reply: sallyd may have applied it.
+        Err(e) => {
+            let _ = writeln!(
+                tty.output,
+                "the {} for {id} may have been taken (see the audit log)",
+                answer.wire()
+            );
+            Err(e)
+        }
     }
 }
 

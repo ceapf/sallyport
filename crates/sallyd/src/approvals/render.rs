@@ -663,11 +663,19 @@ mod tests {
             // escape again, so the escapes below are the broker's (a client that shows the
             // fields as they come, as the M5 UI will, gets the same text).
             assert!(!laid.dirty, "{name}: a field reached the client unescaped");
+            assert_eq!(
+                laid.pages.is_empty(),
+                name != "padding-50k-no-run" && name != "escape-across-the-cut",
+                "{name}: pages are for what is taller than the screen"
+            );
             let text = laid.shown;
-            // One logical line per field: no raw control character survives.
-            assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{name}");
-            // All ASCII, the cut's tail included (a client's clean-check passes it).
-            assert!(text.is_ascii(), "{name}");
+            for shown in laid.pages.iter().chain([&text]) {
+                // One logical line per field: no raw control character survives.
+                let raw = shown.chars().any(|c| c.is_control() && c != '\n');
+                assert!(!raw, "{name}");
+                // All ASCII, the cut's tail included (a client's clean-check passes it).
+                assert!(shown.is_ascii(), "{name}");
+            }
             // A quote in an argument stays inside its argument.
             assert!(!p.action.contains("x\"]"), "{name}");
             // A cut never splits an escape.
@@ -732,7 +740,9 @@ mod tests {
         sally_cli::approve::layout(&crate::rpc::control_wire::prompt(p), Some(size))
     }
 
-    /// What the CLI prints for `p` before its question, and whether approve is offered.
+    /// `p` as the CLI prints it whole, and whether approve is offered. A prompt taller than the
+    /// screen ends with the block that the approver prints between its last page and the question
+    /// (sally-cli's layout test `the_pages_hold_every_row_once` holds the two together).
     fn before_the_question(p: &Prompt) -> (String, bool) {
         let l = laid_out(p);
         (l.shown, !l.deny_only)

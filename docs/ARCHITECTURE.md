@@ -2205,14 +2205,23 @@ sallyport/
   the left edge, and every row of request text (the note, then the action, then a cut action's
   full text) is printed behind a gutter (`  | `), wrapped by the CLI to the terminal's width
   (one column to spare), never inside an escape or a marked run, so no row of request text
-  starts where a broker line does. When the prompt is taller than the screen, and above every
+  starts where a broker line does. A prompt taller than the screen is shown in pages, a cut
+  action's full text in the cut action's place; each page names the approval, the prompt's rows it
+  holds, of how many, and the row the action starts at. Below a page, an empty or blank line goes
+  on, `deny` and `deny-all` answer, and anything else, `approve` too, shows the page again;
+  typed-ahead input is discarded before each one. Only after the last page is `approve` offered.
+  The terminal's size is read again after every line typed: when it changed since the screen was
+  printed, only a deny is taken, and the prompt starts again at its first page. A screen the
+  terminal does not take denies the prompt. After the last page, and above every
   question asked again, the CLI prints the approval line, the first and the last rows of the
   whole action that fit, how many rows it left out between them, the risk and the digest again,
   so both ends of the action are in the last screen before the question. A prompt can only be
   denied when the action does not fit and fewer than 4 rows of either end do, when the
   terminal's size is not known or is under 40 columns (laid out at 80x24 then, with a line
-  saying why), or when a field fails the CLI's clean-check (shown escaped). The audit's action text is not marked: it keeps every run whole and is cut at its
-  own bound.
+  saying why), or when a field fails the CLI's clean-check (shown escaped). `sally approvals`,
+  which asks nothing, prints a prompt whole, on a terminal with that block after one that is
+  taller than the screen. The audit's action text is not marked: it keeps
+  every run whole and is cut at its own bound.
 - **Approval events** (Task 10; each before the effect, the prompt or the reply it covers; a
   failed append runs nothing and answers nothing). Action fields are `{call, tool, action
   (≤ 1 024 chars), action_sha256}`, where `action_sha256` is the digest the approval binds
