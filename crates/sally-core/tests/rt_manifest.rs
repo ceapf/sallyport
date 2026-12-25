@@ -2103,6 +2103,67 @@ fn only_an_escaper_writes_a_backslash_in_a_shown_line() {
     }
 }
 
+/// Each thing a launch grants raises its own number of the recap, the last line above the
+/// question, and no other: one variant for each number (a mount that can be written is also one
+/// of all mounts, and a grant needs its host rule). A rule that allows every public hostname is
+/// said in words, never as one rule; a count of rules with a pattern that needs the same
+/// acknowledgement among them says so. Control, first: the base, which grants none of them, has
+/// a zero in each place.
+#[test]
+fn rt_man_05_the_recap_says_how_much_a_manifest_grants() {
+    let f = Fixture::new();
+    let said = |body: &str| {
+        let v = f.load(body).unwrap_or_else(|e| panic!("{e:#?}\n{body}"));
+        sally_core::manifest::recap(&v.manifest, 3)
+    };
+    // `mounts` is "writable of all", `hosts` the words for the rules.
+    let line = |mounts: &str, hosts: &str, [grants, servers, unasked]: [usize; 3]| {
+        format!(
+            "Recap: 3 lines above; writable mounts {mounts}, {hosts}, credential grants {grants}, \
+             MCP servers started at launch {servers}, tools that run unasked {unasked}."
+        )
+    };
+    let net = "network:\n  mode: proxy\n  allow:\n    - host: api.github.com\n";
+    let grant = "secrets:\n  - {name: GITHUB_TOKEN, inject: {host: api.github.com, header: \
+                 Authorization, format: \"Bearer {value}\"}}\n";
+    let server = "tools:\n  mcp:\n    - {name: a, command: [a], approve: always}\n";
+    let shell = "tools:\n  builtin: [shell]\n  shell: allow\n";
+    let (none, one) = ("allowed host rules 0", "allowed host rules 1");
+    assert_eq!(said(""), line("0 of 0", none, [0, 0, 0]), "control");
+    let mounted = |mode| mount("~/code/myproject", mode);
+    for (body, want) in [
+        (mounted("rw"), line("1 of 1", none, [0, 0, 0])),
+        (mounted("ro"), line("0 of 1", none, [0, 0, 0])),
+        (net.to_owned(), line("0 of 0", one, [0, 0, 0])),
+        (format!("{net}{grant}"), line("0 of 0", one, [1, 0, 0])),
+        (server.to_owned(), line("0 of 0", none, [0, 1, 0])),
+        (shell.to_owned(), line("0 of 0", none, [0, 0, 1])),
+    ] {
+        assert_eq!(said(&body), want, "{body}");
+    }
+    let any = "allowed hosts: any public hostname";
+    let two = "allowed host rules 2 (some cover hosts anyone can register)";
+    let three = "allowed host rules 3 (some cover hosts anyone can register)";
+    for (wide, hosts) in [
+        (&["*"][..], any),
+        (&["*.github.io"], two),
+        // A parent of shared hosting is such a pattern too.
+        (&["*.googleapis.com"], two),
+        (&["*.googleapis.com", "*.github.io"], three),
+        // The widest words stand alone.
+        (&["*.github.io", "*"], any),
+        // Control: a pattern under one owner's name is a rule like any other.
+        (&["*.github.com"], "allowed host rules 2"),
+    ] {
+        let rules: String = wide
+            .iter()
+            .map(|h| format!("    - host: \"{h}\"\n"))
+            .collect();
+        let body = format!("{net}{rules}  acknowledge_unrestricted_egress: true\n");
+        assert_eq!(said(&body), line("0 of 0", hosts, [0, 0, 0]), "{wide:?}");
+    }
+}
+
 /// A glob with whitespace at either end is refused, as `invalid-value` at its own path; the twin
 /// with the space inside is accepted.
 #[test]
