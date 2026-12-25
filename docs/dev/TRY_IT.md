@@ -153,7 +153,8 @@ Turn 2 waits. Terminal 2 shows the exact command and asks:
 
 ```text
 approval ap-<…> (session <id>, call 1)
-  action: run ["touch" "/workspace/p/hello"] in "/workspace/p"
+  action:
+  | run ["touch" "/workspace/p/hello"] in "/workspace/p"
   digest: <…>
 approve, deny or deny-all?
 ```

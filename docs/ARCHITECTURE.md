@@ -2274,16 +2274,15 @@ sallyport/
   typed-ahead input is discarded before each one. Only after the last page is `approve` offered.
   The terminal's size is read again after every line typed: when it changed since the screen was
   printed, only a deny is taken, and the prompt starts again at its first page. A screen the
-  terminal does not take denies the prompt. After the last page, and above every
-  question asked again, the CLI prints the approval line, the first and the last rows of the
-  whole action that fit, how many rows it left out between them, the risk and the digest again,
-  so both ends of the action are in the last screen before the question. A prompt can only be
-  denied when the action does not fit and fewer than 4 rows of either end do, when the
-  terminal's size is not known or is under 40 columns (laid out at 80x24 then, with a line
-  saying why), or when a field fails the CLI's clean-check (shown escaped). `sally approvals`,
-  which asks nothing, prints a prompt whole, on a terminal with that block after one that is
-  taller than the screen. The audit's action text is not marked: it keeps
-  every run whole and is cut at its own bound.
+  terminal does not take denies the prompt. After the last page, and above every question asked
+  again, the CLI prints the approval line, the first and the last rows of the whole action that
+  fit, how many rows it left out between them, the risk and the digest again, so both ends of the
+  action are in the last screen before the question. A prompt can only be denied when the action
+  does not fit and fewer than 4 rows of either end do, when the terminal's size is not known or is
+  under 40 columns (laid out at 80x24 then, with a line saying why), or when a field fails the
+  CLI's clean-check (shown escaped). `sally approvals`, which asks nothing, prints a prompt whole,
+  on a terminal with that block after one that is taller than the screen. The audit's action text
+  is not marked: it keeps every run whole and is cut at its own bound.
 - **Approval events** (Task 10; each before the effect, the prompt or the reply it covers; a
   failed append runs nothing and answers nothing). Action fields are `{call, tool, action
   (≤ 1 024 chars), action_sha256}`, where `action_sha256` is the digest the approval binds
@@ -2305,10 +2304,9 @@ sallyport/
     taken, while its `approval.decide` is written, is written right after it, and the asker is
     denied `withdrawn` whatever the decision (no ticket); an approve whose call was withdrawn
     while it was recorded is answered `withdrawn`: the call was denied; once the decision has
-    settled the call,
-    in the lock section just before it answers, nothing is kept for the call and a later
-    withdraw writes nothing, even one that lands before the answer is delivered (a cancel never
-    drops a running call). The session's stop withdraws every pending prompt, and every decision
+    settled the call, in the lock section just before it answers, nothing is kept for the call
+    and a later withdraw writes nothing, even one that lands before the answer is delivered (a
+    cancel never drops a running call). The session's stop withdraws every pending prompt, and every decision
     in flight as above, before its `session.stop`, and from then on no call queues
     (`approval.deny session-stopping`). A wait dropped by teardown leaves the queue at once with
     no entry; since the stop withdraws first, that is only a crash's path. Only live calls
