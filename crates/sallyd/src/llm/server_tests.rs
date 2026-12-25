@@ -305,18 +305,44 @@ async fn a_schema_past_the_servers_settings_is_refused_by_name() {
     assert_eq!(args["field"], "tools[0].function.parameters");
 }
 
+/// A schema whose serialization is exactly `bytes` long.
+fn schema_of(bytes: usize) -> Value {
+    let v = json!({"a": "x".repeat(bytes - r#"{"a":""}"#.len())});
+    assert_eq!(v.to_string().len(), bytes);
+    v
+}
+
+/// The members of a chat with one tool, `name`, that takes `parameters`.
+fn one_tool(name: &str, parameters: Value) -> Value {
+    json!({"tools": [tool(name, parameters)]})
+}
+
+fn tool(name: &str, parameters: Value) -> Value {
+    json!({"type": "function", "function": {"name": name, "parameters": parameters}})
+}
+
+/// The members of a chat whose reply is held to `schema`.
+fn held_to(schema: Value) -> Value {
+    json!({"response_format": {"type": "json_schema", "json_schema": schema}})
+}
+
 /// RT-INF-03 on llm.sock: unknown fields, a huge token limit, a 10 MiB body, `n:
-/// 100`, `logit_bias` on 100k tokens; and a path-like `model`, which is dropped (Task 7
+/// 100`, `logit_bias` on 100k tokens; a tool's `parameters` and a `json_schema` one byte past
+/// 65,536 each, 8,193 objects, 1,025 messages, 129 tools, five stop sequences, a tool's name with
+/// a `/`, a repeated key; and a path-like `model`, which is dropped (Task 7
 /// decision 1): its name is in nothing the check hands on, neither the chat the backend gets nor
 /// the request's entries. Each refusal writes one `llm.deny` row, in order.
 ///
-/// In-test control (first): one valid chat on the same server reaches the backend, so
+/// In-test control (first): one valid chat on the same server, with a tool's `parameters` and a
+/// `json_schema` of exactly 65,536 bytes each, reaches the backend, so
 /// `fake.calls` is 1, and it is still exactly 1 after the refusals. For the name: the same search
 /// finds the request's own message in the chat and its path in the entries.
 #[tokio::test]
 async fn rt_inf_03_request_validation_on_llm_sock() {
     let (llm, fake, sink) = setup();
-    let r = exchange(&llm, &post(&chat(json!({})))).await;
+    let mut full = one_tool("f", schema_of(65_536));
+    full["response_format"] = held_to(schema_of(65_536))["response_format"].clone();
+    let r = exchange(&llm, &post(&chat(full))).await;
     assert_eq!(status(&r), 200, "control: {r}");
     assert_eq!(
         fake.calls.load(Ordering::SeqCst),
@@ -353,6 +379,33 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
             "token-limit",
         ),
         ("n 100", json!({"n": 100}), "n-must-be-1"),
+        (
+            "parameters 65,537",
+            one_tool("f", schema_of(65_537)),
+            "body-too-large",
+        ),
+        (
+            "json_schema 65,537",
+            held_to(schema_of(65_537)),
+            "body-too-large",
+        ),
+        (
+            "8,193 objects",
+            one_tool("f", json!({"a": vec![json!({"b": 1}); 8_193]})),
+            "too-many",
+        ),
+        (
+            "1,025 messages",
+            json!({"messages": vec![json!({"role": "user", "content": "hi"}); 1_025]}),
+            "too-many",
+        ),
+        (
+            "129 tools",
+            json!({"tools": vec![tool("f", json!({})); 129]}),
+            "too-many",
+        ),
+        ("five stops", json!({"stop": vec!["x"; 5]}), "too-many"),
+        ("a tool named a/b", one_tool("a/b", json!({})), "bad-value"),
     ] {
         let r = exchange(&llm, &post(&chat(extra))).await;
         assert_eq!(
@@ -361,6 +414,14 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
             "{case}"
         );
     }
+    // The same key twice, as text: no JSON value can hold it.
+    let twice = r#"{"messages":[{"role":"user","content":"hi"}],"n":1,"n":1}"#;
+    let r = exchange(&llm, &post(twice)).await;
+    assert_eq!(
+        (status(&r), body(&r)["error"]["code"].clone()),
+        (400, json!("malformed")),
+        "a repeated key"
+    );
     // 10 MiB: refused from its Content-Length, before a byte of it is read.
     let big = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
@@ -390,6 +451,22 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
             ("token-limit", &json!(400), &json!("max_tokens")),
             ("token-limit", &json!(400), &json!("max_tokens")),
             ("n-must-be-1", &json!(400), &json!("n")),
+            (
+                "body-too-large",
+                &json!(400),
+                &json!("tools[0].function.parameters")
+            ),
+            (
+                "body-too-large",
+                &json!(400),
+                &json!("response_format.json_schema")
+            ),
+            ("too-many", &json!(400), &json!("")),
+            ("too-many", &json!(400), &json!("messages")),
+            ("too-many", &json!(400), &json!("tools")),
+            ("too-many", &json!(400), &json!("stop")),
+            ("bad-value", &json!(400), &json!("tools[0].function.name")),
+            ("malformed", &json!(400), &json!("")),
             ("body-too-large", &json!(413), &Value::Null),
         ],
         "one llm.deny row per refusal, in order, naming its field"
