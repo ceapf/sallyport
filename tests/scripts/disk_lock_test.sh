@@ -40,7 +40,7 @@ grep -qF 'lock_path("disk-free")' "$root/crates/sallyd/tests/common/locks.rs" ||
 unlocked="$(awk '
   /^fn / { if (name != "" && floor && !locked) print name; name = $2; sub(/\(.*/, "", name);
            floor = 0; locked = 0; next }
-  /floor_below_free\(/ { floor = 1 }
+  /floor_(below_free|and_launcher)\(/ { floor = 1 }
   /floor_serial\(/ { locked = 1 }
   END { if (name != "" && floor && !locked) print name }
 ' "$root/crates/sallyd/tests/disk.rs" | grep -vx 'floor_below_free' || true)"
