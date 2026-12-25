@@ -1336,6 +1336,11 @@ nested allowlist, duplicate keys refused:
   and together at most 256 KiB in one chat; sizes are those of the broker's own serialisation.
   Past a bound: `400 body-too-large`, `too-deep` or `too-many`, naming the member. The numbers
   are settings of the server (`SchemaLimits`), with these defaults.
+- A message's members fit what the harness image's client (`openai` 3.66.0) sends back when it puts
+  the message object that `create` returned into the next request as it came. What its streaming
+  helper or its `parse` returned, and a message dumped with its unset members, hold null members of
+  the client's own (`annotations`, `parsed`): refused, `unknown-field`, naming the member. Such a
+  client builds the turn from `role`, `content` and `tool_calls` (#55).
 - The token limit: more than `model.context` is `400 token-limit`, `0` is `400 bad-value`;
   absent, the backend is given `model.context` as the bound (always explicit).
 - An engine's request (`llm::request`) is written from these members by name. Three are accepted
