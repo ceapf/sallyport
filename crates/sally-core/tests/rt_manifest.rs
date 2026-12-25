@@ -218,12 +218,14 @@ fn mutated_manifests_part(part: usize) {
     );
 }
 
+// Each test is written `#[test] fn <name>()` where the macro is called: `scripts/suite_names.py`
+// reads the names of the tests from the source.
 macro_rules! rt_man_01_parts {
-    ($($name:ident = $part:literal),+ $(,)?) => {
+    ($($(#[$attribute:meta])+ fn $name:ident() = $part:literal;)+) => {
         /// The part indices the generated tests cover, in order.
         const PART_INDICES: &[usize] = &[$($part),+];
         $(
-            #[test]
+            $(#[$attribute])+
             fn $name() {
                 mutated_manifests_part($part);
             }
@@ -232,10 +234,14 @@ macro_rules! rt_man_01_parts {
 }
 
 rt_man_01_parts! {
-    rt_man_01_mutated_manifests_never_panic_and_round_trip_part_0 = 0,
-    rt_man_01_mutated_manifests_never_panic_and_round_trip_part_1 = 1,
-    rt_man_01_mutated_manifests_never_panic_and_round_trip_part_2 = 2,
-    rt_man_01_mutated_manifests_never_panic_and_round_trip_part_3 = 3,
+    #[test]
+    fn rt_man_01_mutated_manifests_never_panic_and_round_trip_part_0() = 0;
+    #[test]
+    fn rt_man_01_mutated_manifests_never_panic_and_round_trip_part_1() = 1;
+    #[test]
+    fn rt_man_01_mutated_manifests_never_panic_and_round_trip_part_2() = 2;
+    #[test]
+    fn rt_man_01_mutated_manifests_never_panic_and_round_trip_part_3() = 3;
 }
 
 #[test]

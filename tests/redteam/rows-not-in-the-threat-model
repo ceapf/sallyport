@@ -1,0 +1,5 @@
+# The rows of REDTEAM_SUITE.md that THREAT_MODEL.md does not cite yet, each with the issue that
+# brings its text: `<row ID> #<issue> <reason>`, one a line, in byte order. Cite a row and take it
+# off this list in the same change: scripts/suite_names.py fails on a row in both places, or in
+# neither.
+RT-SUP-07 #492 THREAT_MODEL.md has no text on the image build yet; its lines come with that text

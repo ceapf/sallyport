@@ -59,7 +59,8 @@ test: test-scripts shim-check
 # coverage gates, the mutation lists' path check, the nightly's shard matrix, the test-run sweep,
 # the CI disk check, the loaded repeat's verdicts, the image build's Containerfile check and pins
 # reader, its fetcher, its context checks and lock install, its engine build, its checks of the
-# inference image, and the image job's rows).
+# inference image, and the image job's rows), and the check that the red-team tests, the suite
+# document and the threat model name each other (scripts/suite_names.py, python3 >= 3.12).
 test-scripts:
 	bash tests/scripts/redact_test.sh
 	bash tests/scripts/check_trailers_test.sh
@@ -78,6 +79,7 @@ test-scripts:
 	bash tests/scripts/image_engine_test.sh
 	bash tests/scripts/image_inference_test.sh
 	bash tests/scripts/image_job_rows_test.sh
+	bash tests/scripts/suite_names_test.sh
 
 # The reference harness (images/harness/harness): its tests against a fake model server and a fake
 # tool server, ruff and mypy, with the wheels images/pins names. No container. Not part of
