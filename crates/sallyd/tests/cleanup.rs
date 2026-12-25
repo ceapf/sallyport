@@ -1307,13 +1307,14 @@ async fn harness_at(end: End) {
 /// poll, in the wait for the check of the session's folders: the caller gets `Lost`, no harness
 /// container or probe is listed, nothing is unconfirmed, no guard acted and the launcher writes
 /// no refusal, for nothing was claimed or made; the session's harness then launches, and the
-/// workspace answers. The runtime has one thread for blocking work, held until the task's first
-/// poll is over, so that poll always ends in that wait.
+/// workspace answers. The runtime has two threads for blocking work, since the observer of a
+/// harness that runs keeps one; no harness runs at the launch that is lost, and both are held until
+/// the task's first poll is over, so that poll always ends in that wait.
 #[test]
 fn rt_ag_08b_a_harness_launch_task_lost_in_its_admission_holds_nothing() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(1)
+        .max_blocking_threads(2)
         .build()
         .unwrap();
     rt.block_on(async {
@@ -1338,9 +1339,13 @@ fn rt_ag_08b_a_harness_launch_task_lost_in_its_admission_holds_nothing() {
         let polled = Arc::clone(&polls);
         let second_poll = move || polled.fetch_add(1, Ordering::Relaxed) > 0;
         let mut at = x.steps.arm_next(End::Panic, second_poll);
-        let (free, held) = std::sync::mpsc::channel::<()>();
-        let holder =
-            tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(60)));
+        // Queued before the launch's own work, so also the thread that the first harness's observer
+        // is about to let go is theirs first.
+        let held = [(); 2].map(|()| {
+            let (free, held) = std::sync::mpsc::channel::<()>();
+            let wait = move || held.recv_timeout(Duration::from_secs(60));
+            (free, tokio::task::spawn_blocking(wait))
+        });
         let launcher = Arc::clone(&x.launcher);
         let req = x.harness(&v, "h");
         let launch = tokio::spawn(async move { launcher.launch_harness(req).await });
@@ -1349,8 +1354,10 @@ fn rt_ag_08b_a_harness_launch_task_lost_in_its_admission_holds_nothing() {
             polls.load(Ordering::Relaxed) == 1
         })
         .await;
-        free.send(()).unwrap();
-        holder.await.unwrap().unwrap();
+        for (free, holder) in held {
+            free.send(()).unwrap();
+            holder.await.unwrap().unwrap();
+        }
         at.reached().await;
         at.go();
         let e = launch.await.unwrap().unwrap_err();
