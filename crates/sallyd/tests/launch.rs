@@ -710,7 +710,7 @@ fn rt_fs_16_a_nested_host_mount_is_not_visible() {
         }
         // `staged`: Podman 4.9.3 refuses an overlay whose lower directory has a mount inside it
         // in the keep-id user namespace (EINVAL, probed in Task 6b), so the launch is refused
-        // after `init` and nothing ever runs.
+        // at `init` and nothing ever runs.
         let req = x.request(&staged, "staged");
         let paths = req.paths.clone();
         let e = x.launcher.launch_workspace(req).await.unwrap_err();

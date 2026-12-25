@@ -189,10 +189,9 @@ fn rt_net_02_a_denied_name_is_never_resolved_inside_or_by_the_host() {
     });
 }
 
-/// RT-FS-10, Task 9a-1: a session with a secret grant finds `ca-bundle.pem` and
-/// `session-ca.pem` beside `net.sock`, read-only and equal to the host copies; the harness socket
-/// directory never gets them; a session without secrets gets neither. The grant host itself is
-/// still refused until Task 9a-2.
+/// RT-FS-10: a session with a secret grant finds `ca-bundle.pem` and `session-ca.pem` beside
+/// `net.sock`, read-only and equal to the host copies; the harness socket directory never gets
+/// them; a session without secrets gets neither.
 #[test]
 fn rt_fs_10_the_session_ca_files_reach_the_workspace_read_only_and_only_with_secrets() {
     use sallyd::egress::ca::{BUNDLE_FILE, CA_FILE};

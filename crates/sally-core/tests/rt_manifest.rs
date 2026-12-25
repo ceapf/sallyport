@@ -2575,10 +2575,11 @@ fn begins_with(msg: &str, want: &str) {
     let shown = msg
         .strip_suffix("...")
         .filter(|_| msg.chars().count() == 300);
-    match shown {
-        Some(head) => assert!(want.starts_with(head) || head.starts_with(want), "{msg}"),
-        None => assert!(msg.starts_with(want), "{msg}"),
-    }
+    let begins = match shown {
+        Some(head) => want.starts_with(head) || head.starts_with(want),
+        None => msg.starts_with(want),
+    };
+    assert!(begins, "{msg:?} does not begin with {want:?}");
 }
 
 /// RT-FS-19: a denylist whose link scan could not be completed fails closed. A manifest with a

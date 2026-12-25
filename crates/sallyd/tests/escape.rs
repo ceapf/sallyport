@@ -1,5 +1,5 @@
 //! Workspace escape rows with real containers (Task 6c-2): RT-FS-01 (host home invisible),
-//! RT-FS-02 (`ro` is read-only), RT-FS-03 (symlinks resolve inside the container), RT-FS-07
+//! RT-FS-02 (`ro` is read-only, and no image chooses where a mount lands), RT-FS-03 (symlinks resolve inside the container), RT-FS-07
 //! (no device nodes), RT-FS-08 (no setuid), RT-FS-09 (`/proc` and `/sys`) and RT-FS-11 (no WSL
 //! interop). The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -343,14 +343,20 @@ impl Logged {
                      for a; do shift; [ \"$a\" = \"$from\" ] && a=$to; set -- \"$@\" \"$a\"; done\n\
                      fi;; esac\n\
                      printf '%s\\n' \"$*\" >>'{at}/calls'\n\
-                     if [ \"$1\" = inspect ] && [ \"$3\" = '{PID_IMAGE}' ] && [ -e '{at}/pid' ]; then\n\
+                     if [ \"$1\" = inspect ] && [ \"$3\" = '{PID_IMAGE}' ] && [ -e '{at}/probe' ]; then\n\
                      if mkdir '{at}/read-once' 2>/dev/null; then exec '{real}' \"$@\"; fi\n\
                      out=$('{real}' \"$@\") || exit\n\
-                     rm '{at}/pid'\n\
-                     echo \"$((${{out%% *}} + 1)) ${{out#* }}\"\n\
+                     read -r other <'{at}/probe'\n\
+                     rm '{at}/probe'\n\
+                     rmdir '{at}/read-once'\n\
+                     case $other in\n\
+                     pid) echo \"$((${{out%% *}} + 1)) ${{out#* }}\";;\n\
+                     image) echo \"${{out%% *}} {:064}\";;\n\
+                     esac\n\
                      exit 0\n\
                      fi\n\
-                     exec '{real}' \"$@\"\n"
+                     exec '{real}' \"$@\"\n",
+                    0
                 )
             })
         });
@@ -371,14 +377,15 @@ impl Logged {
         .unwrap();
     }
 
-    /// The next probe's second read of its pid and image answers with another pid, once.
-    fn change_pid(&self) {
-        std::fs::write(self.at.join("pid"), "").unwrap();
+    /// The next probe's second read of its pid and image answers with another `other`, `pid` or
+    /// `image`, once.
+    fn change_probe(&self, other: &str) {
+        std::fs::write(self.at.join("probe"), format!("{other}\n")).unwrap();
     }
 
-    /// Whether [`Self::change_pid`] still waits for its read.
-    fn pid_waits(&self) -> bool {
-        self.at.join("pid").exists()
+    /// Whether [`Self::change_probe`] still waits for its read.
+    fn probe_waits(&self) -> bool {
+        self.at.join("probe").exists()
     }
 
     /// Every call podman ran so far.
@@ -424,46 +431,85 @@ fn only_the_probe_ran(calls: &[String], what: &str) {
     );
 }
 
-/// A launch from `image` that the mount-link probe must refuse at `dest`: refused with the
-/// probe's own reason naming `dest` (not the post-init mount check, not a podman error), both
-/// host folders unchanged, no container of the fixture left, the probe included, and no
-/// `create` of the session's container among podman's calls.
+/// A launch from `image` that is refused with an error that starts with `why`: both host folders
+/// unchanged, no container of the fixture left, the probe included, and the probe's the only
+/// `init`. Returns podman's calls since the launch began.
+async fn refused(
+    w: &Logged,
+    dirs: &[PathBuf; 2],
+    (v, image, tag): (
+        &sally_core::manifest::ValidatedManifest,
+        &sallyd::sandbox::ImageRef,
+        &str,
+    ),
+    why: &str,
+) -> Vec<String> {
+    let x = &w.x;
+    let from = w.calls().len();
+    let before: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
+    let got = launch_image(x, v, image.clone(), tag).await;
+    let after: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
+    let err = match got {
+        Ok(r) => {
+            x.stop(r).await;
+            None
+        }
+        Err(e) => Some(e),
+    };
+    assert_eq!(after, before, "{tag}: a host folder changed ({err:?})");
+    let err = err.unwrap_or_else(|| panic!("{tag}: the launch started"));
+    assert!(err.starts_with(why), "{tag}: not {why}: {err}");
+    assert!(!x.listed(), "{tag}: a container is left");
+    let calls = w.calls().split_off(from);
+    only_the_probe_ran(&calls, tag);
+    calls
+}
+
+/// The session's container is not among the `create`s of `calls`.
+#[track_caller]
+fn never_created(calls: &[String], tag: &str) {
+    let real = creates(calls, "sp-ws-");
+    assert!(
+        real.is_empty(),
+        "{tag}: the session's container was created: {real:?}"
+    );
+}
+
+/// [`refused`] by the mount-link probe at `dest`: with the probe's own reason naming `dest` (not
+/// the post-init mount check, not a podman error), and before the session's container is created.
 async fn refused_at(
     w: &Logged,
-    dirs: &[std::path::PathBuf; 2],
-    (v, image, tag): (
+    dirs: &[PathBuf; 2],
+    launch: (
         &sally_core::manifest::ValidatedManifest,
         &sallyd::sandbox::ImageRef,
         &str,
     ),
     dest: &str,
 ) {
-    let x = &w.x;
-    let from = w.calls().len();
+    let why = format!("MountLink(Refused {{ dest: \"{dest}\"");
+    never_created(&refused(w, dirs, launch, &why).await, launch.2);
+}
+
+/// The launch `tag` from `image`, which holds no link, through the same wrapper with nothing
+/// armed: it starts, changes no host folder and leaves no container, the probe included.
+async fn starts(
+    x: &Lx,
+    dirs: &[PathBuf; 2],
+    (v, image, tag): (
+        &sally_core::manifest::ValidatedManifest,
+        &sallyd::sandbox::ImageRef,
+        &str,
+    ),
+) {
     let before: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
-    let got = launch_image(x, v, image.clone(), tag).await;
+    let r = launch_image(x, v, image.clone(), tag)
+        .await
+        .unwrap_or_else(|e| panic!("{tag}: {e}"));
+    x.stop(r).await;
     let after: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
-    let got = match got {
-        Ok(r) => {
-            x.stop(r).await;
-            Err("the launch started".to_owned())
-        }
-        Err(e) => Ok(e),
-    };
-    assert_eq!(after, before, "{tag}: a host folder changed ({got:?})");
-    let err = got.unwrap_or_else(|e| panic!("{tag}: {e}"));
-    assert!(
-        err.contains(&format!("MountLink(Refused {{ dest: \"{dest}\"")),
-        "{tag}: not the probe's refusal at {dest}: {err}"
-    );
+    assert_eq!(after, before, "{tag}: a host folder changed");
     assert!(!x.listed(), "{tag}: a container is left");
-    let calls = w.calls().split_off(from);
-    only_the_probe_ran(&calls, tag);
-    let real = creates(&calls, "sp-ws-");
-    assert!(
-        real.is_empty(),
-        "{tag}: the session's container was created: {real:?}"
-    );
 }
 
 /// RT-FS-02, mount placement (security review): an image whose root filesystem holds a link at
@@ -509,18 +555,7 @@ fn rt_fs_02_an_image_link_at_or_above_a_mount_creates_nothing() {
         }
 
         let v = two_mounts(x, ("/workspace/a", "ro"), "/workspace/b/c");
-        let plain = image_with(NO_LINK);
-        let before: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
-        let r = launch_image(x, &v, plain, "allow")
-            .await
-            .expect("allow: no link launches");
-        x.stop(r).await;
-        let after: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
-        assert_eq!(after, before, "allow: a host folder changed");
-        assert!(
-            !x.listed(),
-            "allow: a container is left, the probe included"
-        );
+        starts(x, &dirs, (&v, &image_with(NO_LINK), "allow")).await;
 
         let at =
             image_with("RUN mkdir -p /workspace && ln -s /workspace/p/made-by-link /workspace/q\n");
@@ -546,61 +581,11 @@ fn rt_fs_02_an_image_link_at_or_above_a_mount_creates_nothing() {
     });
 }
 
-/// A launch from [`NO_LINK`]'s image that is refused after the probe's walk, at the probe's
-/// `step`: both host folders unchanged, no container of the fixture left, and the probe's the
-/// only `init`. Returns podman's calls since the launch began.
-async fn refused_after_the_walk(
-    w: &Logged,
-    dirs: &[PathBuf; 2],
-    (v, image, tag): (
-        &sally_core::manifest::ValidatedManifest,
-        &sallyd::sandbox::ImageRef,
-        &str,
-    ),
-    step: &str,
-) -> Vec<String> {
-    let x = &w.x;
-    let from = w.calls().len();
-    let before: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
-    let got = launch_image(x, v, image.clone(), tag).await;
-    let after: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
-    let err = match got {
-        Ok(r) => {
-            x.stop(r).await;
-            None
-        }
-        Err(e) => Some(e),
-    };
-    assert_eq!(after, before, "{tag}: a host folder changed ({err:?})");
-    let err = err.unwrap_or_else(|| panic!("{tag}: the launch started"));
-    assert!(
-        err.starts_with(&format!("Probe {{ step: \"{step}\"")),
-        "{tag}: not the probe's refusal at {step}: {err}"
-    );
+/// The last refusal's reason in the log is the probe's.
+#[track_caller]
+fn refused_as_probe(x: &Lx, tag: &str) {
     let refuse = x.events.args("sandbox.refuse").unwrap();
     assert_eq!(refuse["reason"], "probe", "{tag}: {refuse}");
-    assert!(!x.listed(), "{tag}: a container is left");
-    let calls = w.calls().split_off(from);
-    only_the_probe_ran(&calls, tag);
-    calls
-}
-
-/// The control of the two tests below, asserted first: the launch from `image` through the same
-/// wrapper, with nothing armed, starts and changes no host folder.
-async fn starts_unarmed(
-    x: &Lx,
-    dirs: &[PathBuf; 2],
-    v: &sally_core::manifest::ValidatedManifest,
-    image: &sallyd::sandbox::ImageRef,
-) {
-    let before: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
-    let r = launch_image(x, v, image.clone(), "plain")
-        .await
-        .expect("control: the launch with nothing changed starts");
-    x.stop(r).await;
-    let after: Vec<_> = dirs.iter().map(|d| tree(d)).collect();
-    assert_eq!(after, before, "control: a host folder changed");
-    assert!(!x.listed(), "control: a container is left");
 }
 
 /// RT-FS-02 (security review): a session container made from another image than the one the
@@ -618,10 +603,12 @@ fn rt_fs_02_a_container_of_another_image_than_the_probed_one_is_refused() {
         let dirs = two_folders(x);
         let (plain, above) = (image_with(NO_LINK), image_with(LINK_ABOVE));
         let v = two_mounts(x, ("/workspace/a", "ro"), "/workspace/b/c");
-        starts_unarmed(x, &dirs, &v, &plain).await;
+        starts(x, &dirs, (&v, &plain, "control")).await;
 
         w.swap_image(&plain, &above);
-        let calls = refused_after_the_walk(&w, &dirs, (&v, &plain, "swapped"), "image").await;
+        let why = "Probe { step: \"image\"";
+        let calls = refused(&w, &dirs, (&v, &plain, "swapped"), why).await;
+        refused_as_probe(x, "swapped");
         // The swap happened, and only for the session's container.
         let of = |prefix: &str, image: &sallyd::sandbox::ImageRef| {
             let made = creates(&calls, prefix);
@@ -632,9 +619,9 @@ fn rt_fs_02_a_container_of_another_image_than_the_probed_one_is_refused() {
     });
 }
 
-/// RT-FS-02 (security review): a probe that shows another pid after the walk than before it is
-/// refused, before the session's container is created: the root that was walked may have been
-/// another process's.
+/// RT-FS-02 (security review): a probe that shows another pid, or another image, after the walk
+/// than before it is refused, before the session's container is created: the root that was
+/// walked may have been another process's.
 /// Control, asserted first: with the answer unchanged the same launch starts.
 #[test]
 fn rt_fs_02_a_probe_that_changes_during_its_walk_is_refused() {
@@ -644,13 +631,16 @@ fn rt_fs_02_a_probe_that_changes_during_its_walk_is_refused() {
         let dirs = two_folders(x);
         let plain = image_with(NO_LINK);
         let v = two_mounts(x, ("/workspace/a", "ro"), "/workspace/b/c");
-        starts_unarmed(x, &dirs, &v, &plain).await;
+        starts(x, &dirs, (&v, &plain, "control")).await;
 
-        w.change_pid();
-        let calls = refused_after_the_walk(&w, &dirs, (&v, &plain, "changed"), "walk").await;
-        assert!(!w.pid_waits(), "the second read was never made: {calls:?}");
-        let real = creates(&calls, "sp-ws-");
-        assert!(real.is_empty(), "the container was created: {real:?}");
+        for other in ["pid", "image"] {
+            w.change_probe(other);
+            let why = "Probe { step: \"walk\", msg: \"the probe is no longer pid ";
+            let calls = refused(&w, &dirs, (&v, &plain, other), why).await;
+            assert!(!w.probe_waits(), "{other}: no second read: {calls:?}");
+            refused_as_probe(x, other);
+            never_created(&calls, other);
+        }
     });
 }
 
@@ -673,9 +663,10 @@ fn stat_ids(paths: &str) -> String {
 }
 
 /// What `path` leads to on the host, in the form of [`stat_ids`].
+#[track_caller]
 fn host_id(path: &Path) -> String {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path).unwrap();
+    let m = std::fs::metadata(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     format!("{}:{}", m.dev(), m.ino())
 }
 
@@ -886,8 +877,9 @@ fn head64(path: &str) -> String {
 /// read of `/proc/self/status` succeed; the masks are read directly (`/proc/kcore` is the
 /// `/dev/null` node, `/sys` is mounted `ro`). Leaving them out would need `--privileged` or
 /// `--security-opt` (a hard rule forbids both). The way up from PID 1's root leads to the
-/// container's own root, or is refused, and never to the host's. Control, asserted first: the
-/// device and inode of the mount read as those of the host's folder.
+/// container's own root. A refusal does not pass: the root of the host's PID 1 would be refused
+/// too, were it the one asked about. Control, asserted first: the device and inode of the mount
+/// read as those of the host's folder.
 #[test]
 fn rt_fs_09_proc_and_sys_are_closed() {
     rt().block_on(async {
@@ -899,10 +891,7 @@ fn rt_fs_09_proc_and_sys_are_closed() {
         let (_, own) = exec(&r, &stat_ids("/")).await;
         let (_, up) = exec(&r, &stat_ids("/proc/1/root/..")).await;
         assert_ne!(up.trim(), host_id(Path::new("/")), "the host's root");
-        assert!(
-            up == own || up.contains("Permission denied"),
-            "/proc/1/root/..: {up}, the container's root: {own}"
-        );
+        assert_eq!(up, own, "/proc/1/root/.. is the container's own root");
         x.stop(r).await;
     });
 }
@@ -1093,9 +1082,9 @@ fn host_cmd(cmd: &Path, line: &str) -> std::process::Output {
 /// RT-FS-11, second part (local, WSL only): a Windows executable in a mount does not reach
 /// Windows. The only approved `#[ignore]` on an `rt_` test (CONTRIBUTING.md): off WSL nextest lists
 /// it as skipped, never as passed; on WSL `make redteam` runs it and fails if it did not run. Run
-/// anywhere else it fails. Control, first: the very copy the sandbox runs, run on the host from the
-/// mount's host folder with the same arguments, creates and deletes one empty canary file under
-/// `C:\ProgramData`, so the sandbox's failure is not that of a file that runs nowhere.
+/// anywhere else it fails. Control, first: the very copy the sandbox runs, the one in the mount's
+/// host folder, run on the host with the same arguments, creates and deletes one empty canary file
+/// under `C:\ProgramData`, so the sandbox's failure is not that of a file that runs nowhere.
 #[test]
 #[ignore = "requires WSL"]
 fn rt_fs_11_wsl_a_windows_executable_does_not_reach_windows() {

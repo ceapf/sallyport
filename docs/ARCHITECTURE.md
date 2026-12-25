@@ -389,9 +389,10 @@ independently of the generator (`sandbox::profiles`:
 `clone_is_allowed_only_without_namespace_flags`, `only_native_architectures_are_listed`). The
 OCI config verifier compares each container's `linux.seccomp` with the embedded profile by
 content before `start` (`sandbox::oci` `the_cgroup_path_seccomp_and_masked_paths_are_checked`;
-RT-SUP-04). In a container, four probes meet the filter: RT-FS-07 (`mknod`, `ENOSYS`), RT-FS-17
+RT-SUP-04). In a container, these meet the filter: RT-FS-07 (`mknod`, `ENOSYS`), RT-FS-17
 (`unshare`, `clone` with namespace flags, `clone3`), RT-NET-12 (`socket` and `socketpair`
-families outside the role's list, with `AF_UNIX` pairs made as its analogue control) and RT-FS-24,
+families outside the role's list, with `AF_UNIX` pairs made as its analogue control), RT-NET-01
+and RT-NET-08 (inet and raw sockets in the inference role, `ENOSYS`) and RT-FS-24,
 which calls seven of the other removed calls from each role (`mount`, `ptrace`, `bpf`,
 `io_uring_setup`, `keyctl`, `userfaultfd`, `open_by_handle_at`) and checks each answers as the
 role's profile says (`ENOSYS`, or `EPERM` for the explicit rules). The rest are checked in the
