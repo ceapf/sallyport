@@ -1195,7 +1195,8 @@ fn rt_ag_08b_a_launch_task_lost_before_its_handle_holds_nothing() {
 /// RT-AG-08b, issue 113: a harness launch task lost right after `podman start` holds nothing.
 /// Control first, in its own fixture: the same step with the task's future leaked keeps the
 /// harness container and its claim (a second harness of the session is refused `overlap`), and
-/// nothing reaches the cleanup. Then, with the session's workspace running: while parked the
+/// nothing reaches the cleanup; the workspace stops, but the session is not confirmed ended
+/// while the leaked launch counts. Then, with the session's workspace running: while parked the
 /// harness container is listed and a second harness is refused; the task panics; the caller
 /// gets `Lost`; the cleanup's `sandbox.refuse` says `launch-lost` with the panic message
 /// (cleanup "removed"); no harness container or probe is left, nothing is unconfirmed, one
@@ -1250,7 +1251,16 @@ async fn harness_at(end: End) {
         launch.abort();
         let out = podman(&["rm", "--force", &name]);
         assert!(out.status.success(), "{out:?}");
-        x.stop(ws).await;
+        // The launcher's stop alone: the leaked launch still counts as the session's harness.
+        let gone = x.launcher.stop(ws).await.unwrap();
+        let end = x.launcher.confirm(&gone).await;
+        assert!(
+            matches!(
+                &end,
+                Err(LaunchError::Internal(m)) if m.contains("its harness container (Working)")
+            ),
+            "control: the leaked launch ended: {end:?}"
+        );
         x.assert_no_crash();
         return;
     }

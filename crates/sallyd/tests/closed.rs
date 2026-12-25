@@ -901,6 +901,10 @@ fn rt_aud_03_a_dropped_harness_refused_stop_failed_is_written_at_a_later_attempt
         refused_then_written_once(&x, &id, &name).await;
         std::fs::remove_file(dir.join("fail-rm")).unwrap();
         until(&x, "the dropped harness is gone", BOUND, || !exists(&name)).await;
+        until(&x, "the dropped handle's stop confirmed", BOUND, || {
+            x.launcher.unconfirmed_containers().is_empty()
+        })
+        .await;
         x.stop(ws).await;
     });
 }
