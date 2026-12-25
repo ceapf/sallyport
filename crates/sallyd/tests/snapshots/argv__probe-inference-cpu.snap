@@ -56,7 +56,7 @@ label=disable
 --init
 --env-host=false
 --timeout
-7500
+7889
 ghcr.io/sallyport/inference@sha256:0000000000000000000000000000000000000000000000000000000000000000
 llama-server
 --host

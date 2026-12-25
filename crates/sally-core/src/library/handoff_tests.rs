@@ -82,7 +82,8 @@ fn a_descriptor_is_never_given_the_identity_of_what_the_name_holds_now() {
     let mut file_a = std::fs::File::open(blob_of(&root, &a)).unwrap();
     let ident_a = identity_of(&file_a.metadata().unwrap());
 
-    let e = check(&mut file_a, &b, None).unwrap_err();
+    let go_on = AtomicBool::new(false);
+    let e = check(&mut file_a, &b, None, &go_on).unwrap_err();
     assert!(
         matches!(&e, LibraryError::BlobHashMismatch(d) if d == b.digest()),
         "{e:?}"
@@ -95,12 +96,12 @@ fn a_descriptor_is_never_given_the_identity_of_what_the_name_holds_now() {
     std::fs::remove_file(blob_of(&root, &b)).unwrap();
     let ident_name = identity_of(&std::fs::symlink_metadata(blob_of(&root, &a)).unwrap());
     assert_ne!(ident_name, ident_a);
-    let c = check(&mut file_a, &a, None).unwrap();
+    let c = check(&mut file_a, &a, None, &go_on).unwrap();
     assert_eq!((c.dev, c.ino), ident_a);
 
     // A's bytes with no name left at all (B renamed over it): refused by the link count.
     std::fs::rename(blob_of(&root, &a), &moved).unwrap();
-    let e = check(&mut file_a, &a, None).unwrap_err();
+    let e = check(&mut file_a, &a, None, &go_on).unwrap_err();
     assert!(
         matches!(&e, LibraryError::BlobLinked { links: 0, .. }),
         "{e:?}"
@@ -205,6 +206,22 @@ fn a_begun_hand_off_holds_the_model_and_its_check_needs_no_library() {
         .check(Some(&other))
         .unwrap_err();
     assert!(matches!(&e, LibraryError::TemplatesMismatch(_)), "{e:?}");
+    assert_eq!(lib.remove(entry.digest(), allow).unwrap(), entry);
+}
+
+/// A check whose stop is set hands nothing over and gives the loan back: the model can be removed
+/// at once. The same check with the stop unset passes.
+#[test]
+fn a_stopped_check_gives_the_model_back() {
+    let root = TmpRoot::new("handoff-stopped");
+    let (mut lib, entry) = with(&root, &gguf("a"));
+    let stop = AtomicBool::new(false);
+    let pending = lib.begin_hand_off(entry.digest()).unwrap();
+    drop(pending.check_until(None, &stop).unwrap());
+    let pending = lib.begin_hand_off(entry.digest()).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let e = pending.check_until(None, &stop).unwrap_err();
+    assert!(matches!(e, LibraryError::Stopped), "{e:?}");
     assert_eq!(lib.remove(entry.digest(), allow).unwrap(), entry);
 }
 

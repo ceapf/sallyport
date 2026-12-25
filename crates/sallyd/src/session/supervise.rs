@@ -82,9 +82,9 @@ use crate::tools::ops::{Ops, STOP_DRAIN};
 
 /// Attempts per round for each container (`Launcher::stop`, the instance's `stop_role`) and for
 /// the session's end, before the pause or the request that starts the next one.
-pub(super) const STOP_ATTEMPTS: u32 = 3;
+pub(crate) const STOP_ATTEMPTS: u32 = 3;
 /// Pause between two attempts of a round, the workspace's and the instance's.
-pub(super) const STOP_RETRY: Duration = Duration::from_secs(2);
+pub(crate) const STOP_RETRY: Duration = Duration::from_secs(2);
 
 /// A workspace whose stop has not succeeded yet: its container may be there, or only what follows
 /// the removal is left.
@@ -148,6 +148,9 @@ pub(super) struct Supervised {
     /// The session's audit handle, shared with its tools, desk and agent server.
     pub(super) record: Recorder,
     pub(super) timeout: Duration,
+    /// When `timeout` runs out: counted from the workspace's `podman init`, so the start is
+    /// inside it.
+    pub(super) deadline: tokio::time::Instant,
     /// The workspace, with the session's operations ([`Running::ops`]): should this supervisor
     /// panic, dropping it closes them and hands the container to the launcher.
     pub(super) running: Running,
@@ -157,7 +160,7 @@ pub(super) struct Supervised {
     /// What the tasks of the session report.
     pub(super) crashes: CrashReceiver,
     pub(super) requests: mpsc::Receiver<Message>,
-    /// Set when the session must end at once (`start-failed`).
+    /// Set when the session must end at once: `start-failed`, or what ended its start.
     pub(super) first: Option<StopReason>,
 }
 
@@ -173,18 +176,18 @@ enum Why {
 }
 
 impl Why {
-    /// The first of: a request (or the registry gone: shutdown), the timeout, a crash, the
+    /// The first of: a request (or the registry gone: shutdown), the `deadline`, a crash, the
     /// container's exit, the loss of the session's engine. An instance attached meanwhile, and
     /// its server, go into `model`.
     async fn first(
         requests: &mut mpsc::Receiver<Message>,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
         crashes: &mut CrashReceiver,
         exit: &Exit,
         model: &mut Model,
     ) -> Self {
         // One clock for the whole wait: an attach does not start it again (RT-AG-09).
-        let timeout = tokio::time::sleep(timeout);
+        let timeout = tokio::time::sleep_until(deadline);
         tokio::pin!(timeout);
         loop {
             tokio::select! {
@@ -322,6 +325,7 @@ impl Registry {
             sid,
             record,
             timeout,
+            deadline,
             running,
             agent,
             desk,
@@ -334,7 +338,7 @@ impl Registry {
         let mut model = Model::default();
         let why = match first {
             Some(r) => Why::Other(r),
-            None => Why::first(&mut requests, timeout, &mut crashes, &exit, &mut model).await,
+            None => Why::first(&mut requests, deadline, &mut crashes, &exit, &mut model).await,
         };
         // 1. Before any await.
         ops.close();
@@ -480,7 +484,7 @@ impl Registry {
     /// answered `Failed`, with an instance once that is gone or has had its round (`rounds.rs`).
     /// TODO(#96): a Shutdown request is answered `Failed` too,
     /// so the container outlives `sallyd` until the next startup sweep, or until conmon's
-    /// backstop ends it `runtime.timeout` + 300 s after its `podman init` (#92; a bound from
+    /// backstop ends it `runtime.timeout` + 689 s after its `podman init` (#92; a bound from
     /// `init`, not from the stop).
     fn past_the_drain(&self, sid: &str, in_flight: usize) {
         if in_flight == 0 {
@@ -752,20 +756,23 @@ mod tests {
     use crate::egress::net::STOP_GRACE as EGRESS_STOP_GRACE;
     use crate::rpc::listen::STOP_GRACE as LISTENER_STOP_GRACE;
     use crate::sandbox::{
-        BACKSTOP_GRACE, END_WAIT, EVENTS_TIMEOUT, PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY,
-        START_GRACE, WALK_DEADLINE,
+        BACKSTOP_GRACE, END_WAIT, EVENTS_TIMEOUT, LONGEST_STOP, PODMAN_TIMEOUT, RM_ATTEMPTS,
+        RM_RETRY, START_GRACE, WALK_DEADLINE,
     };
     use crate::session::exit::EXIT_POLL;
     use crate::session::instance::INSTANCE_WAIT;
     use crate::tools::ops::STOP_DRAIN;
 
     /// RT-AG-16 (#92): conmon's backstop (`--timeout`, counted
-    /// from `podman init`) outlasts every **timed** wait `sallyd` itself adds between `init` and
-    /// the end of a timeout stop, plus one [`PODMAN_TIMEOUT`] as the budget for all real podman
-    /// time on that path (the in-container check after `init` included), so `session.timeout`
-    /// is written and the stop done before conmon fires. The timed waits:
-    /// - [`START_GRACE`]: after `podman start`, before the launch returns and the supervisor's
-    ///   clock starts;
+    /// from `podman init`) outlasts every **timed** wait `sallyd` itself adds between the
+    /// workspace's `init` and the end of a timeout stop, plus one [`PODMAN_TIMEOUT`] for each
+    /// container the session stops, as the budget for all real podman time of that stop, so
+    /// `session.timeout` is written and the stop done before conmon fires. This holds for every
+    /// combination of roles with a workspace, their stops taken one after the other: they run
+    /// side by side, but inside podman they can still queue on its own locks. `runtime.timeout`
+    /// counts from the same `init`. The timed waits:
+    /// - [`START_GRACE`]: after `podman start`, before the launch returns, should the time run out
+    ///   during the launch, whose other podman commands share the workspace's budget;
     /// - [`EXIT_POLL`]: the exit check that may run first;
     /// - [`STOP_DRAIN`]: the drain and the seal (`session.stop`) share one deadline; the agent
     ///   listener's shutdown and the model server's are joined with the drain (`drain`), so their
@@ -781,13 +788,10 @@ mod tests {
     /// removal begins: before the seal, and with the try at the instance's entries after it. One
     /// reading is up to three [`EVENTS_TIMEOUT`] reads: its own, and one of its observer's before
     /// each of the two times it takes the observer's lock. An engine whose loss was told while the
-    /// session ended is given [`END_WAIT`] to end by itself. From there the two containers are two
-    /// paths that do not wait for each other, each with a [`PODMAN_TIMEOUT`] budget of its own;
-    /// the instance's has one more reading in each of its [`STOP_ATTEMPTS`], the same pauses, and
-    /// one [`INSTANCE_WAIT`] for work on it that is not the stop's own.
-    /// The longer path is the one that counts. Inside podman the two removals can still queue on
-    /// its own locks: the workspace's path with a second [`PODMAN_TIMEOUT`] would pass
-    /// [`BACKSTOP_GRACE`]. TODO(#463): a grace computed from the containers a session has.
+    /// session ended is given [`END_WAIT`] to end by itself. The instance's stop has one more
+    /// reading in each of its [`STOP_ATTEMPTS`], the same pauses, and one [`INSTANCE_WAIT`] for
+    /// work on it that is not the stop's own. No session has a harness yet (TODO(#28)); its stop
+    /// is counted as an instance's without the readings.
     ///
     /// Untimed waits are outside the relation and fail closed: the audit appends with no
     /// deadline (`session.start`, `session.timeout` or `session.crash`, the `approval.withdraw`
@@ -809,16 +813,33 @@ mod tests {
         // The pauses of one container's round.
         let pauses =
             RM_RETRY * (RM_ATTEMPTS - 1) * STOP_ATTEMPTS + STOP_RETRY * (STOP_ATTEMPTS - 1);
-        let workspace = before
+        let workspace = PODMAN_TIMEOUT
             + (EVENTS_TIMEOUT * 2 + WALK_DEADLINE) * STOP_ATTEMPTS
             + pauses
             + EGRESS_STOP_GRACE;
-        let instance = before + reading * STOP_ATTEMPTS + pauses + INSTANCE_WAIT;
-        for (path, sallyd) in [("workspace", workspace), ("instance", instance)] {
+        let instance = PODMAN_TIMEOUT + reading * STOP_ATTEMPTS + pauses + INSTANCE_WAIT;
+        let harness = PODMAN_TIMEOUT + pauses + INSTANCE_WAIT;
+        for (roles, stops) in [
+            ("workspace", workspace),
+            ("workspace, instance", workspace + instance),
+            ("workspace, harness", workspace + harness),
+            ("all three", workspace + instance + harness),
+        ] {
             assert!(
-                BACKSTOP_GRACE > sallyd + PODMAN_TIMEOUT,
-                "{path}: {BACKSTOP_GRACE:?} <= {sallyd:?} + {PODMAN_TIMEOUT:?}"
+                BACKSTOP_GRACE > before + stops,
+                "{roles}: {BACKSTOP_GRACE:?} <= {before:?} + {stops:?}"
             );
         }
+        // Each on its own too, so one that grew is not covered by what another leaves.
+        for (role, stop) in [
+            ("workspace", workspace),
+            ("instance", instance),
+            ("harness", harness),
+        ] {
+            assert!(stop <= LONGEST_STOP, "{role}: {stop:?} > {LONGEST_STOP:?}");
+        }
+        // Nor is it sized for a fourth stop: a `sallyd` that is gone leaves its containers this
+        // long.
+        assert!(BACKSTOP_GRACE < before + (workspace + instance + harness) + workspace);
     }
 }

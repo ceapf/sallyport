@@ -85,6 +85,10 @@ pub enum LibraryError {
     /// The model's chat templates are not the ones the caller showed.
     #[error("the chat templates of model {0} are not the ones that were shown")]
     TemplatesMismatch(Digest),
+    /// Its caller stopped the check of a model's blob before the whole file was read; nothing
+    /// was found wrong with it.
+    #[error("the check of the model's file was stopped")]
+    Stopped,
     /// The model is handed to an engine, so it cannot be removed.
     #[error("model {0} is in use by an engine; stop it first")]
     InUse(Digest),
@@ -175,6 +179,7 @@ impl LibraryError {
             Self::BlobLinked { .. } => "blob_linked",
             Self::BlobHashMismatch(_) => "blob_hash_mismatch",
             Self::TemplatesMismatch(_) => "templates_mismatch",
+            Self::Stopped => "stopped",
             Self::InUse(_) => "model_in_use",
             Self::BlobChanged => "blob_changed",
             Self::QuarantineChanged => "quarantine_changed",

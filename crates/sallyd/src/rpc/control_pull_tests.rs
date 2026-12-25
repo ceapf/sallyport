@@ -2,15 +2,15 @@
 //! the row, one `model.refuse` for every other end, one pull at a time, and the pull's end with
 //! its connection or with `sallyd`.
 
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{OnceLock, Weak};
 
 use sally_core::library::{Entry, LibraryError};
 
 use super::*;
-use crate::hf::PullError;
 use crate::hf::testkit::{Hub as MockHub, STALL, gguf, gguf_of, list_json, reply, sha};
+use crate::hf::{PullError, Underway};
 
 /// The bytes a pull gathers before it writes them to the partial.
 const BATCH: usize = 1 << 20;
@@ -400,6 +400,45 @@ async fn one_pull_runs_at_a_time() {
     assert_eq!(pulls(&f), 2);
 }
 
+/// A client leaves while its pull waits for the library, which another call holds. The pull is
+/// not waited for, but its thread is still there, so its place is kept: the next pull is refused,
+/// and however many are asked for, one thread waits. What is counted is the handles to the
+/// library, of which each such thread has one. The place is free once the library is.
+#[tokio::test]
+async fn a_pull_stopped_while_the_library_is_held_keeps_its_place() {
+    let hub = serving(vec![("m.gguf", gguf("held"))]);
+    let f = on("pull-held", &hub);
+    let library = Arc::clone(&f.control.p.library);
+    let handles = || Arc::strong_count(&library);
+    let none = handles();
+    let release = hold_library(&f);
+    let refused = || f.events().iter().filter(|e| *e == "model.refuse").count();
+    for (n, why) in ["stopped", "pull-busy", "pull-busy"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut w = f.connect_storing();
+        w.send("models.pull", ask("m.gguf")).await;
+        if n == 0 {
+            // The holder's, the pull's own, and its thread's.
+            until("no thread waits", || handles() == none + 3).await;
+        }
+        drop(w);
+        until("the pull is waited for", || refused() == n + 1).await;
+        assert_eq!(f.sink.last("model.refuse")["reason"], json!(why), "{n}");
+        // The holder's and the one thread's.
+        until("not one thread waits", || handles() == none + 2).await;
+    }
+    release();
+    until("the place stayed taken", || {
+        f.control.pulls.available_permits() == MAX_PULLS
+    })
+    .await;
+    let mut w = f.connect_storing();
+    let r = w.call("models.pull", ask("m.gguf")).await;
+    assert!(r["result"]["digest"].is_string(), "{r}");
+}
+
 /// A repository or file name Sallyport does not pull is a `model.refuse` with its reason, the
 /// names escaped, before `model.pull` and before anything is looked up.
 #[tokio::test]
@@ -551,13 +590,13 @@ async fn an_unreadable_store_refuses_only_a_pull_that_asks() {
 /// there on it is not dropped.
 #[tokio::test]
 async fn a_pull_is_whole_between_its_last_request_and_its_gate() {
-    let whole = Arc::new(AtomicBool::new(false));
+    let underway = Arc::<Underway>::default();
     let at_request: Arc<StdMutex<Vec<bool>>> = Arc::default();
     let bytes = gguf("whole");
     let list = list_json(&[("m.gguf", &bytes)]);
-    let (seen_by, flag) = (Arc::clone(&at_request), Arc::clone(&whole));
+    let (seen_by, asked) = (Arc::clone(&at_request), Arc::clone(&underway));
     let hub = MockHub::new(move |seen, _| {
-        seen_by.lock().unwrap().push(flag.load(SeqCst));
+        seen_by.lock().unwrap().push(asked.is_whole());
         let body = if seen.path.starts_with("/api/") {
             &list
         } else {
@@ -567,9 +606,9 @@ async fn a_pull_is_whole_between_its_last_request_and_its_gate() {
     });
     let f = on("pull-whole", &hub);
     let at_gate = Arc::new(StdMutex::new(None));
-    let (told, flag) = (Arc::clone(&at_gate), Arc::clone(&whole));
+    let (told, asked) = (Arc::clone(&at_gate), Arc::clone(&underway));
     let gate: PullGate = Box::new(move |_| {
-        *told.lock().unwrap() = Some(flag.load(SeqCst));
+        *told.lock().unwrap() = Some(asked.is_whole());
         true
     });
     let repo = RepoId::parse("org/m").unwrap();
@@ -577,18 +616,19 @@ async fn a_pull_is_whole_between_its_last_request_and_its_gate() {
     let lib = Arc::clone(&f.control.p.library);
     let pulled = hub
         .puller()
-        .pull(lib, repo, file, None, Arc::clone(&whole), gate)
+        .pull(lib, repo, file, None, underway, gate)
         .await;
     assert!(pulled.is_ok(), "{pulled:?}");
     assert_eq!(*at_request.lock().unwrap(), [false, false]);
     assert_eq!(*at_gate.lock().unwrap(), Some(true));
 }
 
-/// A Hub that only hands its gate and its whole-file flag out, and answers once `go` is set.
+/// A Hub that only hands out its gate and what it shares with its holder, and answers once `go`
+/// is set.
 #[derive(Default)]
 struct HeldGate {
     gate: StdMutex<Option<PullGate>>,
-    whole: StdMutex<Option<Arc<AtomicBool>>>,
+    underway: StdMutex<Weak<Underway>>,
     go: Arc<AtomicBool>,
     /// What it answers.
     answer: Arc<StdMutex<Option<Result<Entry, PullError>>>>,
@@ -597,8 +637,8 @@ struct HeldGate {
 impl HeldGate {
     /// The file is whole from now on: its final check runs.
     fn file_is_whole(&self) {
-        let whole = self.whole.lock().unwrap();
-        whole.as_ref().unwrap().store(true, SeqCst);
+        let underway = self.underway.lock().unwrap().upgrade();
+        underway.expect("the pull has ended").set_whole();
     }
 
     /// Ends the pull with `r`.
@@ -615,13 +655,14 @@ impl Puller for Arc<HeldGate> {
         _: RepoId,
         _: RepoPath,
         _: Option<Secret<String>>,
-        whole: Arc<AtomicBool>,
+        underway: Arc<Underway>,
         gate: PullGate,
     ) -> Pulling {
-        *self.whole.lock().unwrap() = Some(whole);
+        *self.underway.lock().unwrap() = Arc::downgrade(&underway);
         *self.gate.lock().unwrap() = Some(gate);
         let (go, answer) = (Arc::clone(&self.go), Arc::clone(&self.answer));
         Box::pin(async move {
+            let _underway = underway;
             while !go.load(SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -774,7 +815,7 @@ impl Puller for Connected {
         _: RepoId,
         _: RepoPath,
         _: Option<Secret<String>>,
-        _: Arc<AtomicBool>,
+        _: Arc<Underway>,
         _: PullGate,
     ) -> Pulling {
         let end = SlowEnd(Arc::clone(&self.0));

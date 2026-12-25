@@ -103,14 +103,14 @@ fn the_inference_image_holds_the_engine_on_its_path() {
 /// RT-AG-16 (#92): the grace is pinned as a literal, and the backstop is
 /// `runtime.timeout` + grace, with overflow refused.
 #[test]
-fn the_backstop_is_the_timeout_plus_300_s() {
-    assert_eq!(BACKSTOP_GRACE, Duration::from_secs(300));
+fn the_backstop_is_the_timeout_plus_689_s() {
+    assert_eq!(BACKSTOP_GRACE, Duration::from_secs(689));
     let at = |secs| backstop_secs(ManifestDuration::from_secs(secs));
-    assert_eq!(at(60).unwrap(), 360);
-    assert_eq!(at(7200).unwrap(), 7500);
-    assert_eq!(at(0).unwrap(), 300);
-    assert_eq!(at(u64::MAX - 300).unwrap(), u64::MAX);
-    for secs in [u64::MAX - 299, u64::MAX] {
+    assert_eq!(at(60).unwrap(), 749);
+    assert_eq!(at(7200).unwrap(), 7889);
+    assert_eq!(at(0).unwrap(), 689);
+    assert_eq!(at(u64::MAX - 689).unwrap(), u64::MAX);
+    for secs in [u64::MAX - 688, u64::MAX] {
         let r = at(secs);
         assert!(
             matches!(&r, Err(ArgvError::Input(m)) if m.starts_with("runtime.timeout")),

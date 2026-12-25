@@ -242,7 +242,7 @@ inert there.
 ```
   --tmpfs /tmp:rw,{noexec|exec},nosuid,nodev,size=<tmp_size>
   --pids-limit <pids> --cpus <cpus> --memory <memory>b --memory-swap <memory>b   # no swap
-  --init --env-host=false --timeout <runtime.timeout + 300>   # conmon backstop, seconds (#92)
+  --init --env-host=false --timeout <runtime.timeout + 689>   # conmon backstop, seconds (#92)
   --hostname sandbox
   [--env {HTTP,HTTPS,ALL}_PROXY=http://127.0.0.1:3128 (and lowercase) --env NO_PROXY= --env no_proxy=]   # proxy mode
   [--env {SSL_CERT_FILE,REQUESTS_CA_BUNDLE,CURL_CA_BUNDLE,GIT_SSL_CAINFO,PIP_CERT,CARGO_HTTP_CAINFO,AWS_CA_BUNDLE}=/run/sallyport/ca-bundle.pem
@@ -267,7 +267,7 @@ for token with the one the builder writes for the role and network mode; the old
 **Harness** (no mounts, no egress, no GPU; fixed 1 CPU, 1 GiB, 128 pids):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 128 --cpus 1 --memory 1GiB --memory-swap 1GiB
-  --init --env-host=false --timeout <runtime.timeout + 300>   # the session's manifest (#92)
+  --init --env-host=false --timeout <runtime.timeout + 689>   # the session's manifest (#92)
   --hostname sandbox
   --env OPENAI_BASE_URL=http://127.0.0.1:8080/v1 --env OPENAI_API_KEY=sallyport
   -v $XDG_RUNTIME_DIR/sallyport/sessions/<id>/harness:/run/sallyport:ro,…                 # llm.sock, agent.sock (connect only)
@@ -281,7 +281,7 @@ launch sets yet, and without one it ends at once with status 1.
 **Inference** (one read-only model file; no GPU before its design review, #116):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b
-  --init --env-host=false --timeout <runtime.timeout + 300>   # its session's (#92)
+  --init --env-host=false --timeout <runtime.timeout + 689>   # its session's (#92)
   -v <blobs>/sha256/<hex>:/models/model.gguf:ro,…
   --tmpfs /run/sallyport:rw,noexec,nosuid,nodev,size=65536   # llama-server creates infer.sock
   <inference image>@sha256:<digest>
@@ -327,7 +327,7 @@ options), refuses that tmpfs in a workspace or harness argv, and refuses any `rw
 inference argv, even one the policy grants.
 
 `--timeout` (#92) is the bound on a session's container whose
-`sallyd` was killed outright: conmon kills the container `runtime.timeout` + 300 s after its own
+`sallyd` was killed outright: conmon kills the container `runtime.timeout` + 689 s after its own
 `podman init` (the clock starts at `init`, not `start`; PROBE_NOTES), frozen or not, and the
 `--rm` cleanup removes it, with no `sallyd`. Every role's container carries its session
 manifest's value; `check_argv` requires exactly that value, once, as two tokens, and
@@ -893,7 +893,8 @@ request is `-32000` with `data`
   literal. The launch's guard hands the container, the directories, the claim and the forms to
   that cleanup, which releases the forms of a launch that ends before its handle exists. Any
   other start failure is `shutting-down`, `host-memory` (§5.4) or
-  `start-failed` with its own `session.refuse`. A start whose `manifest.acknowledged_risk` or
+  `start-failed` with its own `session.refuse`, but for a start whose client left once the
+  workspace was launched (§4.1, below). A start whose `manifest.acknowledged_risk` or
   `manifest.warn` entry could not be written, or whose writing task failed, launches nothing;
   its `session.refuse` (`start-failed`) carries the session's `id` and, in `detail`, the entry
   that failed.
@@ -996,7 +997,16 @@ request is `-32000` with `data`
     is stopped, reason `disconnect`, by a task under the daemon's crash reporter; one already
     stopped is left alone; a failed stop writes `session.refuse {id, reason: stop-failed,
     detail, cause: disconnect}` in the control log and an oplog line. A bound session may be
-    driven. Absent, a session lives until it is stopped.
+    driven. Absent, a session lives until it is stopped, once its create was answered.
+  - Until its create is answered every session belongs to its connection, since nobody was
+    answered its id (`sessions.list` may show it already). A connection that ends while its create
+    runs (a half-close included) ends the start and the session with it (§5.4), reason
+    `disconnect`, with no reply; so does a reply that cannot be written. With nothing launched
+    yet, the control log has `session.refuse {id?, reason: start-failed, cause: disconnect}`;
+    else the session's own log says how it ended, and the control log has an entry only for a
+    stop that failed, as above. Known limit: `sallyd` reads no further while a create runs, so a
+    client that sent another request behind its create is seen to be gone only once the create is
+    answered.
   - `sally sandbox run --manifest <file> [--stdin] -- <cmd>…` is the CLI's line mode: a bound
     create, one attach, with `--stdin` the caller's stdin relayed as inputs (without it one end
     of input, sent at once, so nothing piped in or typed ahead reaches the sandbox), output
@@ -1437,13 +1447,32 @@ A failed `session.start` append binds nothing, writes a best-effort `session.sto
 (`start-failed`: the entry may have reached the log) and stops the workspace. Any failure after it
 ends the session with reason `start-failed`. Every `session.start` gets exactly one
 `session.stop`. Every workspace the registry received gets exactly one `session.closed` once
-its stop is confirmed, including one whose session never started (`start-failed`).
+its stop is confirmed, including one whose session never started (`start-failed`, or what ended
+its start).
+
+**What ends a start.** A start looks for a reason to end (`session/cause.rs`) before anything is
+launched, once the workspace is, and after `session.start`: its client left (`disconnect`),
+`sallyd` stops (`shutdown`) or `runtime.timeout` ran out (`timeout`). The earliest one wins.
+`runtime.timeout` has one clock, which begins just before the workspace's `podman init`, so the
+rest of the start is inside it. A step under way is not cut: what it made is removed before the
+start is answered.
+- Before the launch, twice (before the id is minted, and after the entries of step 1): nothing is
+  launched, and no session is left to end. A session's log that holds the entries of step 1 goes
+  no further. The refusal in the control log names it, and the operational log has a line with
+  the session and the reason, since at `sallyd`'s stop the create that would refuse is often gone.
+- Once the workspace is launched: it is stopped, with no `session.start` and with
+  `session.closed`. A `runtime.timeout` that ran out by then is left to the next look, so that
+  `session.timeout` is written.
+- After `session.start`: nothing is bound, and the supervisor ends the session at once.
+- From step 7 on, the session's supervisor: a client that leaves makes it stop, `disconnect`, and
+  the start is answered once that stop and the launch of the instance have both ended.
 
 TODO(#28): the harness container (Task 13).
 
 **Stop reasons:**
 - `request`: a client asked.
-- `timeout`: `runtime.timeout`; `session.timeout` is audited first.
+- `timeout`: `runtime.timeout`, counted from the workspace's `podman init`; `session.timeout` is
+  audited first.
 - `crash`: a session task panicked, including a panic anywhere in a tool call, its prepare and
   gate half included, and a panic in a tool call's blocking section; the oplog line comes first,
   then `session.crash`.
@@ -1451,7 +1480,7 @@ TODO(#28): the harness container (Task 13).
   signal during it is handled once `control.sock` is bound); `control.sock` is closed first,
   then every session stops at once. A second signal meanwhile exits non-zero at once.
   A `sallyd` killed outright stops nothing; conmon's `--timeout` backstop (§3.3, #92) ends each
-  session container `runtime.timeout` + 300 s after its `podman init`, and the next start's
+  session container `runtime.timeout` + 689 s after its `podman init`, and the next start's
   orphan sweep removes the workspace, harness and inference containers and probes still left.
   The start's stale-state step removes `sessions/` and `control.sock` in the runtime directory.
 - `start-failed`.
@@ -1460,9 +1489,11 @@ TODO(#28): the harness container (Task 13).
   backstop), the session's relay is gone; no exit status is read, since under `--rm` none can
   be read reliably and one chosen inside the sandbox would prove nothing. The registry checks the
   init's `/proc/<pid>` fd every 250 ms; a lookup through it fails once that process is gone,
-  even if its pid is reused. The backstop's grace outlasts every timed wait `sallyd` adds from
-  `podman init` to the end of a timeout stop plus one 120 s podman budget, on the workspace's
-  path and on the instance's, which do not wait for each other (a relation test).
+  even if its pid is reused. The backstop's grace is one value for every session (689 s, the sum
+  `BACKSTOP_GRACE` computes). It outlasts every timed wait `sallyd` adds from the workspace's
+  `podman init` to the end of a timeout stop, plus one 120 s podman budget for each container the
+  session stops, for every combination of roles and as if one stop followed the other (a relation
+  test): the stops run side by side, but podman's own locks can still make one wait for another.
   Untimed waits are outside it: audit appends with no deadline (`session.start`, `session.timeout` or
   `session.crash`, the entries `Desk::stop` awaits before the drain deadline starts: its own
   `approval.withdraw` entries and, for a decision in flight, that decision's `approval.decide`
@@ -1472,7 +1503,7 @@ TODO(#28): the harness container (Task 13).
   or podman hanging past the budget, may instead end `relay-lost`, by the backstop (fail
   closed).
 - `disconnect`: the control connection that created a session with `lifetime: "connection"`
-  ended (§4.1).
+  ended, or the one that created any session ended before its create was answered (§4.1).
 - `model-lost`: the engine of the session's model was lost, by its backend's word (§4.4) or since
   it ended by itself, also between two chats. `infer.unload` names the cause. No engine is
   started again.
@@ -1584,7 +1615,7 @@ counts the `tool.run` entries that have no result. Residual risk: a hung or slow
 under a mount, or the release of a very large file's blocks, keeps an idle container (listener
 closed, shells killed, nothing new can start) until that operation returns; if `sallyd` shuts
 down meanwhile, the container outlives it with no watchdog until the next start's sweep
-(TODO(#96)). Either way conmon's backstop ends it `runtime.timeout` + 300 s after its
+(TODO(#96)). Either way conmon's backstop ends it `runtime.timeout` + 689 s after its
 `podman init` (#92): a bound from `init`, not from the stop. A container that cannot be
 confirmed gone, whether its session started or not, also leaves the session listed as
 closing. A workspace keeps its claims and its disk watchdog until a later stop succeeds; an
@@ -2111,11 +2142,11 @@ sallyport/
     never a message, only when the validation gave a warning. Both are written before
     `sandbox.launch`.
   - `session.refuse` (actor `sallyd`, decision `refuse`): `{method, id?, reason, detail?,
-    error?, client}`; reasons `unknown-session`, `listing-failed`, `shutting-down`,
-    `host-memory`, `start-failed`, `launch-lost`, `stop-failed`. A `start-failed` carries `id` when an audit
-    append of the start (a manifest entry or `session.start`), or that append's task, failed;
-    not yet for a failed `agent.sock` bind or a container that exited early (#259). A
-    `launch-lost` (a launch task that was lost) carries `id`.
+    error?, cause?, client}`; reasons `unknown-session`, `listing-failed`, `shutting-down`,
+    `host-memory`, `start-failed`, `launch-lost`, `stop-failed`. A `start-failed` carries `id` when the
+    start had minted one, but for a start whose paths could not be made or whose own task was
+    lost; and `cause: disconnect` when the client left before anything was launched. A `launch-lost` (a
+    launch task that was lost) carries `id`.
   - `rpc.cancel` (actor `harness`): `{id}`, only for a cancel that matches an in-flight call,
     before its reply is suppressed.
   - `llm.request` (actor `harness`, decision `allow`): `{path}` for `/v1/models`; for a chat

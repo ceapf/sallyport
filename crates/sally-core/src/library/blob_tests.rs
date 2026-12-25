@@ -1,6 +1,35 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use std::cell::Cell;
+use std::io::Write as _;
+
 use super::*;
+use crate::library::testkit::TmpRoot;
+
+/// The stop is asked before each block: at its third asking two blocks were read and no third,
+/// and one that never says so changes nothing.
+#[test]
+fn a_hash_reads_no_block_after_its_stop() {
+    let root = TmpRoot::new("hash-stop");
+    let bytes = vec![7_u8; HASH_BUFFER * 3 + 1];
+    let path = root.path().join("bytes");
+    File::create(&path).unwrap().write_all(&bytes).unwrap();
+    let mut file = File::open(&path).unwrap();
+    let size = u64::try_from(bytes.len()).unwrap();
+    let block = u64::try_from(HASH_BUFFER).unwrap();
+    for (at, read) in [(1, 0), (3, 2 * block)] {
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() == at
+        };
+        let e = hash_prefix(&mut file, size, "read", stop).unwrap_err();
+        assert!(matches!(e, LibraryError::Stopped), "{e:?}");
+        assert_eq!(file.stream_position().unwrap(), read, "stopped at {at}");
+    }
+    let (digest, read) = hash_prefix(&mut file, size, "read", || false).unwrap();
+    assert_eq!((digest, read), (crate::library::testkit::sha(&bytes), size));
+}
 
 const FILE: u32 = 0o100_000;
 const DIR: u32 = 0o040_000;

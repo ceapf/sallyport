@@ -752,8 +752,8 @@ async fn a_pull_its_gate_refuses_stores_nothing_and_a_stored_digest_asks_none() 
         }
     };
     let (r, p) = (repo(), path("m.gguf"));
-    let whole = std::sync::atomic::AtomicBool::new(false);
-    let pull = |answer| client.pull(&lib.lib, &r, &files, &p, &whole, gate(answer));
+    let underway = Arc::default();
+    let pull = |answer| client.pull(&lib.lib, &r, &files, &p, &underway, gate(answer));
     let err = bounded(pull(false)).await.unwrap_err();
     assert_eq!(err.code(), "not_recorded");
     assert!(lib.names("blobs/sha256").is_empty());

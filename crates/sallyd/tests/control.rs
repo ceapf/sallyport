@@ -27,6 +27,7 @@ use common::*;
 struct Cx {
     x: Lx,
     control: Arc<Control<Arc<Registry>>>,
+    reg: Arc<Registry>,
     /// The registry's operational log, and what it wrote.
     oplog: sallyd::oplog::Oplog,
     log: Lines,
@@ -47,7 +48,7 @@ fn cx() -> Cx {
     let sessions_dir = open_sessions(&x.f.root.join("home/.local/share/sallyport")).unwrap();
     let control = Arc::new(Control::new(ControlParts {
         record: Recorder::new(audit, String::new(), AuditLevel::default()),
-        sessions: reg,
+        sessions: Arc::clone(&reg),
         hub,
         sessions_dir: Arc::new(sessions_dir),
         env: Arc::new(x.f.env.clone()),
@@ -64,6 +65,7 @@ fn cx() -> Cx {
     Cx {
         x,
         control,
+        reg,
         oplog,
         log,
     }
@@ -360,3 +362,6 @@ fn a_prompt_of_a_live_session_is_answered_over_control() {
 
 #[path = "control/line.rs"]
 mod line;
+
+#[path = "control/start_ends.rs"]
+mod start_ends;

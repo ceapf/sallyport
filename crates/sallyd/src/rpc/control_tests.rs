@@ -25,7 +25,7 @@ use crate::rpc::drive::Driver;
 use crate::rpc::line::Line;
 use crate::rpc::testkit::{FakeExec, Row, Sink, WAIT, joined, recorder};
 use crate::sandbox::LaunchError;
-use crate::session::{SessionInfo, SessionState, StartError, StopOutcome};
+use crate::session::{ClientLeft, SessionInfo, SessionState, StartError, StopOutcome};
 
 const PEER: Peer = Peer {
     uid: 1000,
@@ -40,6 +40,12 @@ struct Fake {
     /// The validator's verdict each start was given.
     verdicts: StdMutex<Vec<Arc<Validated>>>,
     start_err: StdMutex<Option<StartError>>,
+    /// The signal each start was given for its client's end.
+    lefts: StdMutex<Vec<ClientLeft>>,
+    /// Starts answer only once this is notified.
+    held: StdMutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Starts answer only once their client left.
+    until_left: std::sync::atomic::AtomicBool,
     /// What a stop of a listed session answers (`None`: stopped).
     stop_fails: StdMutex<Option<String>>,
     stopped: StdMutex<Vec<String>>,
@@ -131,7 +137,11 @@ impl SessionSet for Arc<Fake> {
         &self,
         validated: Arc<Validated>,
         script: Option<Script>,
+        left: ClientLeft,
     ) -> impl Future<Output = Result<SessionInfo, StartError>> + Send {
+        self.lefts.lock().unwrap().push(left.clone());
+        let held = self.held.lock().unwrap().clone();
+        let until_left = self.until_left.load(std::sync::atomic::Ordering::SeqCst);
         self.scripts.lock().unwrap().push(script);
         self.verdicts.lock().unwrap().push(Arc::clone(&validated));
         let r = match self.start_err.lock().unwrap().take() {
@@ -142,7 +152,15 @@ impl SessionSet for Arc<Fake> {
                 Ok(info("s-new"))
             }
         };
-        async move { r }
+        async move {
+            if let Some(held) = held {
+                held.notified().await;
+            }
+            if until_left {
+                left.told().await;
+            }
+            r
+        }
     }
 
     fn stop(&self, id: &str) -> impl Future<Output = Option<StopOutcome>> + Send {
@@ -242,7 +260,7 @@ impl Puller for NoHub {
         _: RepoId,
         _: RepoPath,
         _: Option<Secret<String>>,
-        _: Arc<std::sync::atomic::AtomicBool>,
+        _: Arc<crate::hf::Underway>,
         _: PullGate,
     ) -> Pulling {
         panic!("this fixture has no Hub");
@@ -380,6 +398,24 @@ impl Fx {
 
     fn events(&self) -> Vec<String> {
         self.sink.events()
+    }
+}
+
+/// Holds the fixture's library, as a long import does, until the answer is called.
+fn hold_library(f: &Fx) -> impl FnOnce() + use<> {
+    let library = Arc::clone(&f.control.p.library);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (taken, holding) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = library.lock().unwrap();
+        taken.send(()).unwrap();
+        // An end without a release, as a failed test's, frees it too.
+        let _ = released.recv();
+    });
+    holding.recv().unwrap();
+    move || {
+        drop(release);
+        holder.join().unwrap();
     }
 }
 
@@ -1011,15 +1047,6 @@ async fn another_start_failure_is_refused_and_recorded() {
             StartError::Id(std::io::Error::other("no entropy")),
             "start-failed",
         ),
-        (
-            StartError::Engine(crate::llm::engine::Loss::Deadline),
-            "start-failed",
-        ),
-        (
-            StartError::ModelSocket(std::io::Error::other("no room")),
-            "start-failed",
-        ),
-        (StartError::Stopped, "start-failed"),
     ] {
         let detail = e.to_string();
         let f = fx("start-failed");
@@ -1847,6 +1874,9 @@ fn a_refusal_text_at_its_bound_is_masked_before_its_cut() {
         || Redactor::new([("Y", value)]),
     );
 }
+
+#[path = "control_create_tests.rs"]
+mod create;
 
 #[path = "control_drive_tests.rs"]
 mod drive;

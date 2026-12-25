@@ -40,6 +40,7 @@ use sally_core::hf::plan::{Request, file_request, list_request, next_fetch};
 use sally_core::hf::{HfError, MAX_LIST_BYTES};
 use sally_core::library::{Download, Entry, Gate, Library, LibraryError};
 use sally_core::secrets::Secret;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub use error::PullError;
 use wire::HeadValues;
@@ -61,6 +62,39 @@ const WRITE_BATCH: usize = 1 << 20;
 /// restarts, never recovered in place: the files survive a crash, the in-memory index
 /// connection and counters may not.
 pub type SharedLibrary = Arc<Mutex<Library>>;
+
+/// What a pull shares with its holder: whether its file is whole, and the holder's place among
+/// the pulls that run. Its wait for the library keeps a share of its own, so that a pull dropped
+/// meanwhile, whose thread waits on, has the place until that thread has ended.
+#[derive(Debug, Default)]
+pub struct Underway {
+    whole: AtomicBool,
+    /// Given back with the last share; never read.
+    _place: Option<OwnedSemaphorePermit>,
+}
+
+impl Underway {
+    /// A pull that has `place`.
+    #[must_use]
+    pub const fn holding(place: OwnedSemaphorePermit) -> Self {
+        Self {
+            whole: AtomicBool::new(false),
+            _place: Some(place),
+        }
+    }
+
+    /// Whether the whole file is in its partial: nothing connects any more, and only its check
+    /// and its promote are left.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.whole.load(Ordering::SeqCst)
+    }
+
+    /// Says that the file is whole.
+    pub fn set_whole(&self) {
+        self.whole.store(true, Ordering::SeqCst);
+    }
+}
 
 /// The client: its resolver, dialer and own-address source (wired once, by the caller), the
 /// TLS configuration built from a checked CA bundle, and the token, if any.
@@ -148,7 +182,8 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
     ///
     /// `gate` is the library's [`Gate`] for the promote: asked with the verified entry before the
     /// blob is linked and the row inserted. A digest already stored changes nothing and does not
-    /// ask it. `whole` is set once nothing is left to fetch and the check begins.
+    /// ask it. `underway` is told that the file is whole once nothing is left to fetch and the
+    /// check begins.
     ///
     /// # Errors
     /// The first refusal or failure. A refusal whose bytes cannot be trusted deletes the
@@ -159,35 +194,43 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> HfClient<R, D, H> {
         repo: &RepoId,
         list: &FileList,
         path: &RepoPath,
-        whole: &AtomicBool,
+        underway: &Arc<Underway>,
         gate: impl Gate + Send + 'static,
     ) -> Result<Entry, PullError> {
-        match self.fetch_whole(lib, repo, list, path).await? {
+        match self.fetch_whole(lib, repo, list, path, underway).await? {
             Fetched::Stored(entry) => Ok(entry),
             Fetched::Whole(d) => {
-                whole.store(true, Ordering::SeqCst);
+                underway.set_whole();
                 Self::check_and_store(lib, d, gate).await
             }
         }
     }
 
     /// The first half of [`HfClient::pull`]: everything that connects, up to the whole file in
-    /// its partial. Dropped, it leaves the partial for a resume.
+    /// its partial. Dropped, it leaves the partial for a resume. A wait for the library stays
+    /// behind on its thread then, with a share of `underway`: pulls that are dropped while an
+    /// import holds the library cannot take every thread, of which that import needs one more to
+    /// end.
     async fn fetch_whole(
         &self,
         lib: &SharedLibrary,
         repo: &RepoId,
         list: &FileList,
         path: &RepoPath,
+        underway: &Arc<Underway>,
     ) -> Result<Fetched, PullError> {
         let wanted = list.wanted(path)?;
         let w = wanted.clone();
+        let share = Arc::clone(underway);
         // One hold of the library: no pull can finish between the check and the begin.
-        let begun = with_library(lib, move |l| match l.stored(w.sha256())? {
-            Some(entry) => Ok(Err(entry)),
-            None => l
-                .begin_download(w.path().file_name(), w.sha256(), w.size())
-                .map(Ok),
+        // The share comes back behind what was begun: when nobody takes the two, the partial's lock
+        // goes first, and the place after it.
+        let (begun, _) = with_library(lib, move |l| {
+            let begun = match l.stored(w.sha256())? {
+                Some(entry) => Err(entry),
+                None => Ok(l.begin_download(w.path().file_name(), w.sha256(), w.size())?),
+            };
+            Ok((begun, share))
         })
         .await?;
         let d = match begun {

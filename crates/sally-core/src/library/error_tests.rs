@@ -65,6 +65,7 @@ fn every_variant_has_its_code() {
             LibraryError::TemplatesMismatch(digest()),
             "templates_mismatch",
         ),
+        (LibraryError::Stopped, "stopped"),
         (LibraryError::InUse(digest()), "model_in_use"),
         (LibraryError::BlobChanged, "blob_changed"),
         (LibraryError::QuarantineChanged, "quarantine_changed"),

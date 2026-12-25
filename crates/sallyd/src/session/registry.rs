@@ -15,7 +15,9 @@
 //! best-effort `session.stop` (`start-failed`: the entry may have reached the log) and stops the
 //! workspace; any failure after it ends the session with `start-failed`, and a start with a model
 //! (`model.rs`) goes on from here. Every `session.start` gets exactly one `session.stop`. A start
-//! runs in its own task: a caller that goes away mid-start leaves nothing half-made.
+//! runs in its own task: a caller that goes away mid-start leaves nothing half-made. Before the
+//! launch, after it and after `session.start` it looks whether its client left, `sallyd` stops or
+//! the session's time ran out ([`super::cause`]), and then ends the session for that reason.
 //!
 //! A session is listed closing from its stop's first step until its end, with the containers the
 //! stop waits for. A workspace that cannot be confirmed gone, whether its session started or not,
@@ -25,8 +27,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use sally_core::audit::{Actor, AuditError, NewEntry};
@@ -35,11 +36,14 @@ use sally_proto::{ModelKind, SessionModel};
 use serde_json::json;
 use tokio::sync::RwLock;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use super::accepted;
+use super::cause::{ClientLeft, ended_by, ends_unstarted};
 use super::exit::Exit;
 use super::instance::{InstanceLeft, Message};
 use super::model::{LLM_SOCK, ModelSession, ModelStart};
+use super::rounds::why;
 use super::supervise::{EndLeft, StopLeft, Stopping, Supervised, WorkspaceLeft};
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
@@ -153,8 +157,14 @@ pub enum StartError {
     #[error(transparent)]
     Launch(#[from] LaunchError),
     /// The container ended before the session started.
-    #[error("the container ended before the session started: {0}")]
-    Exited(#[source] io::Error),
+    #[error("the container ended before the session started: {source}")]
+    Exited {
+        /// The session the start minted; the refusal names it.
+        id: String,
+        /// Why.
+        #[source]
+        source: io::Error,
+    },
     /// An entry of the start could not be audited: a record of what the validation accepted
     /// (nothing was launched), or `session.start` (nothing was bound and the workspace was
     /// stopped).
@@ -169,18 +179,57 @@ pub enum StartError {
         source: AuditError,
     },
     /// `agent.sock` could not be bound; the session ended `start-failed`.
-    #[error("{AGENT_SOCK}: {0}")]
-    Socket(#[source] io::Error),
+    #[error("{AGENT_SOCK}: {source}")]
+    Socket {
+        /// The session the start minted; the refusal names it.
+        id: String,
+        /// Why.
+        #[source]
+        source: io::Error,
+    },
     /// The engine of the session's model never got ready; the session ended `start-failed`, and
     /// its `infer.unload` says why.
-    #[error("the model's engine did not get ready: {0}")]
-    Engine(#[source] Loss),
+    #[error("the model's engine did not get ready: {loss}")]
+    Engine {
+        /// The session the start minted; the refusal names it.
+        id: String,
+        /// Why.
+        #[source]
+        loss: Loss,
+    },
     /// `llm.sock` could not be bound; the session ended `start-failed`.
-    #[error("{LLM_SOCK}: {0}")]
-    ModelSocket(#[source] io::Error),
-    /// The session was stopped, for a reason of its own, while its model started.
-    #[error("the session was stopped before its model was served")]
-    Stopped,
+    #[error("{LLM_SOCK}: {source}")]
+    ModelSocket {
+        /// The session the start minted; the refusal names it.
+        id: String,
+        /// Why.
+        #[source]
+        source: io::Error,
+    },
+    /// The session's end began while it started, for a reason of its own (a stop by id,
+    /// `runtime.timeout`, `sallyd`'s stop). Its log names it, and says whether its stop
+    /// succeeded; with nothing launched, the operational log does.
+    #[error("the session was ended before its start was done; the logs say why")]
+    Stopped {
+        /// The session the start minted; the refusal names it.
+        id: String,
+    },
+    /// The start's client left before anything was launched.
+    #[error("the client left before the session was launched")]
+    Unwanted {
+        /// The session, once one was minted: its log may hold what the validation accepted, and
+        /// nothing of a launch.
+        id: Option<String>,
+    },
+    /// The start's client left after the workspace was launched, and the session's stop was
+    /// tried: it ended `disconnect`, unless something else ended it first.
+    #[error("the client left while the session started")]
+    Left {
+        /// The session the start minted.
+        id: String,
+        /// How its stop ended.
+        stop: StopOutcome,
+    },
     /// An audit append's task failed: a daemon-chosen text, never tokio's, which quotes the
     /// panic message escaped before any mask.
     #[error("audit task: {event}: {text}")]
@@ -231,7 +280,8 @@ struct Asked {
 pub struct Registry {
     pub(super) p: RegistryParts,
     live: Mutex<HashMap<String, Live>>,
-    closing: AtomicBool,
+    /// When [`Registry::shutdown`] began, once it has.
+    closing: OnceLock<Instant>,
     /// Held shared by every start from before its `closing` check to its insertion, and once
     /// exclusively by [`Registry::shutdown`] after setting `closing`: no start slips past it.
     starts: RwLock<()>,
@@ -250,7 +300,7 @@ impl Registry {
         Arc::new(Self {
             p,
             live: Mutex::new(HashMap::new()),
-            closing: AtomicBool::new(false),
+            closing: OnceLock::new(),
             starts: RwLock::new(()),
         })
     }
@@ -324,6 +374,30 @@ impl Registry {
         self.start_with(validated, None).await
     }
 
+    /// [`start`](Self::start) of a session whose chats `source` answers, for a client that may
+    /// leave (`left`) before the start is answered. The start then ends the session,
+    /// `disconnect`, and is answered [`StartError::Left`] once that stop ended or failed, or
+    /// [`StartError::Unwanted`] with nothing launched. It looks at the signal, and at
+    /// [`Registry::shutdown`], before the workspace's launch, after it and after
+    /// `session.start`: a launch under way is not cut, and what it made is removed. A client that
+    /// leaves as the start succeeds may still be answered `Ok`: the caller ends that session.
+    ///
+    /// # Errors
+    /// [`StartError`], as for [`start`](Self::start).
+    pub async fn start_watched(
+        self: &Arc<Self>,
+        validated: Arc<Validated>,
+        source: ChatSource,
+        left: ClientLeft,
+    ) -> Result<SessionInfo, StartError> {
+        let this = Arc::clone(self);
+        let (tx, rx) = oneshot::channel();
+        self.p.crash.spawn("session", async move {
+            let _ = tx.send(this.start_owned(validated, source, left).await);
+        });
+        rx.await.map_err(StartError::Task)?
+    }
+
     /// [`start`](Self::start) of a session whose harness is served `model`: answered once its
     /// engine is ready and `llm.sock` is served too (`model.rs`). No control method passes a
     /// model.
@@ -336,7 +410,9 @@ impl Registry {
         validated: Arc<Validated>,
         model: ModelStart,
     ) -> Result<SessionInfo, StartError> {
-        self.start_task(validated, Source::Model(model)).await
+        let source = ChatSource::Model(Box::new(model));
+        self.start_watched(validated, source, ClientLeft::default())
+            .await
     }
 
     /// [`start`](Self::start), declared driven when there is a `script`.
@@ -348,21 +424,16 @@ impl Registry {
         validated: Arc<Validated>,
         script: Option<Script>,
     ) -> Result<SessionInfo, StartError> {
-        let source = script.map_or(Source::None, Source::Script);
-        self.start_task(validated, source).await
+        self.start_watched(validated, script.into(), ClientLeft::default())
+            .await
     }
 
-    async fn start_task(
-        self: &Arc<Self>,
-        validated: Arc<Validated>,
-        source: Source,
-    ) -> Result<SessionInfo, StartError> {
-        let this = Arc::clone(self);
-        let (tx, rx) = oneshot::channel();
-        self.p.crash.spawn("session", async move {
-            let _ = tx.send(this.start_owned(validated, source).await);
-        });
-        rx.await.map_err(StartError::Task)?
+    /// Why a start has to end now, if it has to: `deadline` is when its session's time runs out,
+    /// once that counts.
+    fn cause(&self, left: &ClientLeft, deadline: Option<Instant>) -> Option<StopReason> {
+        // The clock last: a cause that came first is then never later than it.
+        let (left, closing) = (left.at(), self.closing.get().copied());
+        ended_by(Instant::now(), left, closing, deadline)
     }
 
     /// With a script the session is declared driven: it serves no socket of the harness's, its
@@ -371,17 +442,18 @@ impl Registry {
     async fn start_owned(
         self: Arc<Self>,
         validated: Arc<Validated>,
-        source: Source,
+        source: ChatSource,
+        left: ClientLeft,
     ) -> Result<SessionInfo, StartError> {
         let shown = source.shown();
         let (script, model) = match source {
-            Source::None => (None, None),
-            Source::Script(s) => (Some(s), None),
-            Source::Model(m) => (None, Some(m)),
+            ChatSource::None => (None, None),
+            ChatSource::Script(s) => (Some(s), None),
+            ChatSource::Model(m) => (None, Some(*m)),
         };
         let start = self.starts.read().await;
-        if self.closing.load(Ordering::SeqCst) {
-            return Err(StartError::ShuttingDown);
+        if let Some(reason) = self.cause(&left, None) {
+            return Err(unlaunched(reason, None));
         }
         // Once, before anything of the session exists. Without a model it starts with one
         // container, whose memory the validation bounded.
@@ -401,6 +473,12 @@ impl Registry {
         for entry in accepted::entries(&sid, &validated) {
             self.audit(&sid, entry, level).await?;
         }
+        if let Some(reason) = self.cause(&left, None) {
+            // The create that would record the refusal may be gone too, at `sallyd`'s stop.
+            let fields = [("session", sid.as_str()), ("reason", reason.as_str())];
+            self.p.oplog.info(LOG, "session not launched", &fields);
+            return Err(unlaunched(reason, Some(sid)));
+        }
         // The caller's verdict is usually its last handle: take the manifest without a copy.
         let manifest = Arc::new(
             Arc::try_unwrap(validated)
@@ -418,11 +496,20 @@ impl Registry {
             })
             .await?;
         let v = manifest.manifest();
+        let timeout = Duration::from_secs(v.runtime.timeout.as_secs());
+        // One clock: the start is inside the session's time, which counts from the instant its
+        // workspace's backstop counts from.
+        let deadline = running.init_at() + timeout;
+        if let Some(reason) = ends_unstarted(self.cause(&left, Some(deadline))) {
+            let stop = self.discard(running, &v.name, reason).await;
+            return Err(ended(reason, sid, stop));
+        }
         let exit = match Exit::watch(running.init_dir()) {
             Ok(x) => x,
-            Err(e) => {
-                self.discard(running, &v.name).await;
-                return Err(StartError::Exited(e));
+            Err(source) => {
+                self.discard(running, &v.name, StopReason::StartFailed)
+                    .await;
+                return Err(StartError::Exited { id: sid, source });
             }
         };
         // The handle's own tracker, so losing the handle closes what every server below admits.
@@ -463,19 +550,21 @@ impl Registry {
                 .session(&sid)
                 .args(json!({"reason": StopReason::StartFailed.as_str(), "in_flight": 0}));
             let _ = record.seal(stop, Duration::ZERO).await;
-            self.discard(running, &v.name).await;
+            self.discard(running, &v.name, StopReason::StartFailed)
+                .await;
             return Err(e);
         }
         let sock = running.paths().harness_sockets().join(AGENT_SOCK);
         // A driven session binds nothing: the harness has no socket to reach it by.
         let driver = script.map(|s| driver_of(s, &agent, &record, &ops));
-        let (handle, first, failed) = if driver.is_some() {
-            (None, None, None)
-        } else {
-            match bind(&sock) {
+        // `first`: the session ends at once, so nothing more of it is made.
+        let (handle, first, failed) = match self.cause(&left, Some(deadline)) {
+            Some(reason) => (None, Some(reason), None),
+            None if driver.is_some() => (None, None, None),
+            None => match bind(&sock) {
                 Ok(l) => (Some(agent.listen(l, self.p.ids.uid)), None, None),
                 Err(e) => (None, Some(StopReason::StartFailed), Some(e)),
-            }
+            },
         };
         let info = SessionInfo {
             id: sid.clone(),
@@ -512,7 +601,8 @@ impl Registry {
         let s = Supervised {
             sid: sid.clone(),
             record,
-            timeout: Duration::from_secs(v.runtime.timeout.as_secs()),
+            timeout,
+            deadline,
             running,
             agent: handle,
             desk,
@@ -525,22 +615,18 @@ impl Registry {
         self.p
             .crash
             .spawn("session", async move { this.supervise(s).await });
-        if let Some(e) = failed {
-            let (reply, done) = oneshot::channel();
-            if tx
-                .send(Message::Stop((StopReason::StartFailed, Some(reply))))
-                .await
-                .is_ok()
-            {
-                let _ = done.await;
-            }
-            return Err(StartError::Socket(e));
-        }
-        // The session is listed: a shutdown from now on stops it, and need not wait for the
-        // model's start, which that stop ends.
+        // The session is listed: a shutdown from now on stops it, and need not wait for the end
+        // of this one, or for the model's start, which that stop ends.
         drop((start, tx));
+        if let Some(reason) = first {
+            let stop = self.stop(&sid, reason).await;
+            return Err(match failed {
+                Some(source) => StartError::Socket { id: sid, source },
+                None => ended(reason, sid, stop.unwrap_or(StopOutcome::Stopped)),
+            });
+        }
         if let Some((session, model)) = model {
-            self.start_model(session, model).await?;
+            self.start_model(session, model, &left).await?;
         }
         self.p
             .oplog
@@ -598,7 +684,14 @@ impl Registry {
     /// `session.stop`). One that cannot be confirmed gone writes `sandbox.stop_failed` (none when
     /// the probe finds the container gone) and stays listed as closing, under a supervisor
     /// that retries it by itself, backed off and capped, and at once on a request (RT-AUD-03).
-    async fn discard(self: &Arc<Self>, running: Running, manifest: &str) {
+    /// `reason` is its `session.closed`'s. Answers `Stopped` once its workspace is gone, else
+    /// `Failed` with that supervisor still at it.
+    async fn discard(
+        self: &Arc<Self>,
+        running: Running,
+        manifest: &str,
+        reason: StopReason,
+    ) -> StopOutcome {
         let sid = running.paths().id().as_str().to_owned();
         let container = running.name().to_owned();
         // From here on the session gets no instance. Nobody was told of it, so it has none; one
@@ -610,8 +703,8 @@ impl Registry {
             let names = names.collect();
             (StopLeft::Workspace(WorkspaceLeft::untried(running)), names)
         } else {
-            let Some(left) = self.discard_round(running).await else {
-                return;
+            let Some(left) = self.discard_round(running, reason).await else {
+                return StopOutcome::Stopped;
             };
             self.p.oplog.error(
                 LOG,
@@ -620,6 +713,7 @@ impl Registry {
             );
             left
         };
+        let failed = StopOutcome::Failed(why(0, &sid, &waiting_for));
         let (tx, rx) = mpsc::channel(REQUESTS);
         self.live().insert(
             sid.clone(),
@@ -653,17 +747,22 @@ impl Registry {
                 instance,
                 replies: Vec::new(),
                 requests: rx,
-                reason: StopReason::StartFailed,
+                reason,
                 crashes: None,
             })
             .await;
         });
+        failed
     }
 
     /// The first round of [`Self::discard`]'s stop, of a session without an instance. `None`: the
     /// workspace is gone and the session closed. Else what is left, and the containers it waits
     /// for.
-    async fn discard_round(&self, running: Running) -> Option<(StopLeft, Vec<String>)> {
+    async fn discard_round(
+        &self,
+        running: Running,
+        reason: StopReason,
+    ) -> Option<(StopLeft, Vec<String>)> {
         let container = running.name().to_owned();
         // No attempt of this stop has failed yet: its count starts here.
         let e = match self.stop_bounded(running, 0).await {
@@ -672,7 +771,7 @@ impl Registry {
                     return Some((StopLeft::End(EndLeft { gone, failed: 1 }), Vec::new()));
                 };
                 // It is gone: `session.closed`, then its forms leave the redactors (#94).
-                self.p.launcher.close(done, StopReason::StartFailed).await;
+                self.p.launcher.close(done, reason).await;
                 return None;
             }
             Err(e) => e,
@@ -776,15 +875,18 @@ impl Registry {
         }
     }
 
-    /// Stops session `id`, `disconnect`: the connection it was bound to closed.
+    /// Stops session `id`, `disconnect`: the connection it was bound to closed, or its create
+    /// could not be answered.
     /// No client is told; a failed stop is an oplog line here, and the control socket
     /// writes its `session.refuse`.
     pub async fn stop_disconnected(&self, id: &str) -> Option<StopOutcome> {
         let outcome = self.stop(id, StopReason::Disconnect).await;
         if matches!(outcome, Some(StopOutcome::Failed(_))) {
-            self.p
-                .oplog
-                .error(LOG, "bound session not stopped", &[("session", id)]);
+            self.p.oplog.error(
+                LOG,
+                "session of a closed connection not stopped",
+                &[("session", id)],
+            );
         }
         outcome
     }
@@ -800,8 +902,9 @@ impl Registry {
     /// ids of sessions whose container could not be confirmed gone; `sallyd` then exits
     /// non-zero.
     pub async fn shutdown(self: &Arc<Self>) -> Vec<String> {
-        self.closing.store(true, Ordering::SeqCst);
-        // Waits out every start already past its check; later ones see `closing`.
+        self.closing.get_or_init(Instant::now);
+        // Waits out every start already past its check, which ends at its next look at `closing`
+        // or is listed; later ones see `closing`.
         drop(self.starts.write().await);
         let ids: Vec<String> = self.live().keys().cloned().collect();
         let mut asks = tokio::task::JoinSet::new();
@@ -859,8 +962,9 @@ impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
         &self,
         validated: Arc<Validated>,
         script: Option<Script>,
+        left: ClientLeft,
     ) -> impl std::future::Future<Output = Result<SessionInfo, StartError>> + Send {
-        Registry::start_with(self, validated, script)
+        Registry::start_watched(self, validated, script.into(), left)
     }
 
     fn stop(&self, id: &str) -> impl std::future::Future<Output = Option<StopOutcome>> + Send {
@@ -868,14 +972,43 @@ impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
     }
 }
 
-/// What answers a session's chats: one of these, so a driven session never has a model too.
-enum Source {
-    None,
-    Script(Script),
-    Model(ModelStart),
+/// What a start that has to end for `reason` before its launch answers; `id`: the session's, once
+/// one was minted.
+fn unlaunched(reason: StopReason, id: Option<String>) -> StartError {
+    match (reason, id) {
+        (StopReason::Disconnect, id) => StartError::Unwanted { id },
+        (_, Some(id)) => StartError::Stopped { id },
+        (_, None) => StartError::ShuttingDown,
+    }
 }
 
-impl Source {
+/// What a start answers whose session `id` ended for `reason`, its stop with `stop`.
+pub(super) fn ended(reason: StopReason, id: String, stop: StopOutcome) -> StartError {
+    if reason == StopReason::Disconnect {
+        StartError::Left { id, stop }
+    } else {
+        StartError::Stopped { id }
+    }
+}
+
+/// What answers a session's chats: one of these, so a driven session never has a model too.
+#[derive(Debug)]
+pub enum ChatSource {
+    /// Nothing: no model.
+    None,
+    /// A script, for the session's driver.
+    Script(Script),
+    /// An engine with a model of the library, for its harness.
+    Model(Box<ModelStart>),
+}
+
+impl From<Option<Script>> for ChatSource {
+    fn from(script: Option<Script>) -> Self {
+        script.map_or(Self::None, Self::Script)
+    }
+}
+
+impl ChatSource {
     /// As listed, and as `session.start` records it.
     fn shown(&self) -> SessionModel {
         match self {

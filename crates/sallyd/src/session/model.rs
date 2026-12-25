@@ -21,8 +21,9 @@ use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration as ManifestDurat
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 
+use super::cause::ClientLeft;
 use super::instance::Message;
-use super::registry::{Registry, StartError};
+use super::registry::{Registry, StartError, StopOutcome, ended};
 use super::types::StopReason;
 use crate::daemon::bundled::EngineImage;
 use crate::daemon::crash::CrashReporter;
@@ -156,12 +157,31 @@ impl From<StartError> for Failed {
 
 impl Registry {
     /// Starts the model of session `s`, listed and supervised, and answers once its `llm.sock` is
-    /// served; a failure is answered once the session has ended, or its stop has failed.
+    /// served; a failure is answered once the session has ended, or its stop has failed. When its
+    /// client leaves meanwhile (`left`) its supervisor is asked to stop, `disconnect`, and the
+    /// start is answered once both ended.
     pub(super) async fn start_model(
         &self,
         s: ModelSession,
         m: ModelStart,
+        left: &ClientLeft,
     ) -> Result<(), StartError> {
+        let sid = s.sid.clone();
+        let starting = self.serve_or_end(s, m);
+        tokio::pin!(starting);
+        tokio::select! {
+            biased;
+            () = left.told() => {}
+            r = &mut starting => return r,
+        }
+        // Not dropped: the instance it launches is stopped by whoever holds its handle.
+        let (stop, _) = tokio::join!(self.stop(&sid, StopReason::Disconnect), starting);
+        let stop = stop.unwrap_or(StopOutcome::Stopped);
+        Err(ended(StopReason::Disconnect, sid, stop))
+    }
+
+    /// [`Self::start_model`] of a client that stays.
+    async fn serve_or_end(&self, s: ModelSession, m: ModelStart) -> Result<(), StartError> {
         let sid = s.sid.clone();
         let Err(Failed { loss, error }) = self.bring_up(s, m).await else {
             return Ok(());
@@ -187,9 +207,11 @@ impl Registry {
         // Its digest, not the name its file had when it was imported.
         let name = m.model.entry().digest().as_hex().to_owned();
         let socket = s.paths.harness_sockets().join(LLM_SOCK);
+        let sid = s.sid;
+        let stopped = || StartError::Stopped { id: sid.clone() };
         // A session that has ended gets no launch: its refusal would follow the last entry.
         if s.ops.is_closed() {
-            return Err(StartError::Stopped.into());
+            return Err(stopped().into());
         }
         let instance = self
             .p
@@ -213,17 +235,23 @@ impl Registry {
         // Refused: the session is ending. The handle comes back, and its drop stops the instance.
         self.attach_instance(instance)
             .await
-            .map_err(|_| StartError::Stopped)?;
+            .map_err(|_| stopped())?;
         let ready = tokio::select! {
             biased;
-            () = s.ops.stopped() => return Err(StartError::Stopped.into()),
+            () = s.ops.stopped() => return Err(stopped().into()),
             ready = engine.ready() => ready,
         };
         ready.map_err(|loss| Failed {
             loss: Some(loss),
-            error: StartError::Engine(loss),
+            error: StartError::Engine {
+                id: sid.clone(),
+                loss,
+            },
         })?;
-        let listener = bind(&socket).map_err(StartError::ModelSocket)?;
+        let listener = bind(&socket).map_err(|source| StartError::ModelSocket {
+            id: sid.clone(),
+            source,
+        })?;
         let settings = Settings {
             model: name,
             context: m.context.into(),
@@ -238,11 +266,11 @@ impl Registry {
             lost,
             taken,
         }));
-        let requests = self.requests(&s.sid).ok_or(StartError::Stopped)?;
+        let requests = self.requests(&sid).ok_or_else(stopped)?;
         let sent = requests.send(serve).await;
         drop(requests);
-        sent.map_err(|_| StartError::Stopped)?;
-        Ok(served.await.map_err(|_| StartError::Stopped)?)
+        sent.map_err(|_| stopped())?;
+        Ok(served.await.map_err(|_| stopped())?)
     }
 }
 

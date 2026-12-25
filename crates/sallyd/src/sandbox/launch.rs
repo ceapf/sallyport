@@ -180,6 +180,8 @@ pub struct Running {
     /// the pid is reused.
     init_pid: u32,
     init_dir: Arc<rustix::fd::OwnedFd>,
+    /// Just before its `podman init` ([`Running::init_at`]).
+    init_at: tokio::time::Instant,
     /// The launcher's free-space floor, which the file tools' own writes are held to.
     disk_floor: DiskFloor,
     /// A stop wrote its `sandbox.stop` entry: a retry does not write another.
@@ -240,6 +242,7 @@ impl Running {
             ops: self.ops.clone(),
             init_pid: self.init_pid,
             init_dir: Arc::clone(&self.init_dir),
+            init_at: self.init_at,
             disk_floor: self.disk_floor,
             stop_audited: self.stop_audited,
             owner: Owner::Launcher,
@@ -277,6 +280,13 @@ impl Running {
     #[must_use]
     pub fn init_dir(&self) -> Arc<rustix::fd::OwnedFd> {
         Arc::clone(&self.init_dir)
+    }
+
+    /// Just before the container's `podman init`: its session's `runtime.timeout` counts from
+    /// here, and conmon's backstop from the `init` itself, so never earlier.
+    #[must_use]
+    pub(crate) fn init_at(&self) -> tokio::time::Instant {
+        self.init_at
     }
 
     /// The session's exec gate. The disk watchdog holds it while the container is frozen for a

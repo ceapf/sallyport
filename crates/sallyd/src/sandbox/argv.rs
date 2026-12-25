@@ -17,7 +17,9 @@ use sally_core::manifest::{
 };
 
 use super::check::{Allowed, EnginePolicy, Grant, Source, check_argv};
+use super::commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY};
 use super::engine::{INFERENCE_PIDS, engine_command};
+use super::launch::START_GRACE;
 use super::mount_probe::{probe_argv, probe_name};
 use super::oci::intent::{Built, Intent, Probe, Wanted};
 use super::scan::{GitScan, LaunchScan};
@@ -25,6 +27,11 @@ use super::types::{
     ArgvError, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec, OverlayDirs, Role,
     SessionPaths, WORKDIR, input, msgqueue_ulimit, nofile_ulimit,
 };
+use super::unload::END_WAIT;
+use super::watchdog::EVENTS_TIMEOUT;
+use crate::session::exit::EXIT_POLL;
+use crate::session::{INSTANCE_WAIT, STOP_ATTEMPTS, STOP_RETRY};
+use crate::tools::ops::STOP_DRAIN;
 
 /// The relay (`sally-shim`), the entry of the workspace and harness containers: every such image,
 /// bundled or named by a manifest, carries it at this path. A new path, not the old
@@ -116,11 +123,39 @@ const HARNESS_PIDS: u32 = 128;
 /// `/tmp` of the harness and inference containers.
 const SMALL_TMP: u64 = 256 * 1024 * 1024;
 
+/// One reading of an engine's counters, at its longest: its own, and one of its observer's before
+/// each of the two times it takes the observer's lock.
+const READING: Duration = EVENTS_TIMEOUT.saturating_mul(3);
+/// The timed waits of a timeout stop before its first removal: the launch's last grace and the
+/// exit check that may run first, the drain, then a lost engine's own end and two readings.
+const BEFORE_REMOVALS: Duration = START_GRACE
+    .saturating_add(EXIT_POLL)
+    .saturating_add(STOP_DRAIN)
+    .saturating_add(END_WAIT)
+    .saturating_add(READING.saturating_mul(2));
+/// The longest stop of one container, its retries included: a podman budget, a reading in each
+/// attempt, the pauses within and between the attempts, and one wait for work on the container
+/// that is not the stop's own.
+pub(crate) const LONGEST_STOP: Duration = PODMAN_TIMEOUT
+    .saturating_add(READING.saturating_mul(STOP_ATTEMPTS))
+    .saturating_add(RM_RETRY.saturating_mul((RM_ATTEMPTS - 1) * STOP_ATTEMPTS))
+    .saturating_add(STOP_RETRY.saturating_mul(STOP_ATTEMPTS - 1))
+    .saturating_add(INSTANCE_WAIT);
+/// The containers a session has at most, one of each role.
+const SESSION_CONTAINERS: u32 = 3;
+
 /// How long past `runtime.timeout` conmon kills a session's container by itself (`--timeout`,
-/// #92): the bound on a container, the instance's included, whose `sallyd` was
-/// killed outright. Longer than the supervisor's whole timeout stop, so `session.timeout` comes
-/// first (the relation test in `session/supervise.rs`). Counted from `podman init`.
-pub(crate) const BACKSTOP_GRACE: Duration = Duration::from_secs(300);
+/// #92): the bound on a container, the instance's included, whose `sallyd` was killed outright.
+/// Counted from `podman init`. Longer than the supervisor's whole timeout stop, so
+/// `session.timeout` comes first (the relation test in `session/supervise.rs`): the waits before
+/// the removals, then the stops of a session's containers as if one followed the other, in whole
+/// seconds. One value for every session, whichever containers it has.
+pub(crate) const BACKSTOP_GRACE: Duration = Duration::from_secs(
+    BEFORE_REMOVALS
+        .saturating_add(LONGEST_STOP.saturating_mul(SESSION_CONTAINERS))
+        .as_secs()
+        + 1,
+);
 
 /// The `--timeout` of a session's container, in seconds: `runtime.timeout` +
 /// [`BACKSTOP_GRACE`]. The manifest's duration has whole-second resolution, so nothing is

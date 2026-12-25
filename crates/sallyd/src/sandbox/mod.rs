@@ -79,7 +79,7 @@ pub use unload::{UNLOAD_EVENT, UnloadReason};
 /// For the backstop relation test in `session/supervise.rs` (#92).
 #[cfg(test)]
 pub(crate) use {
-    argv::BACKSTOP_GRACE,
+    argv::{BACKSTOP_GRACE, LONGEST_STOP},
     commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY},
     launch::START_GRACE,
     stage::WALK_DEADLINE,

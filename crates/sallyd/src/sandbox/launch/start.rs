@@ -114,6 +114,8 @@ pub(super) struct Started {
     /// A pidfd of the init, opened before the mount check (an inference instance's observer
     /// waits on it).
     pub(super) pidfd: Option<rustix::fd::OwnedFd>,
+    /// Just before its `podman init`, from which conmon counts its `--timeout`.
+    pub(super) init_at: tokio::time::Instant,
 }
 
 /// A started harness or inference container. Only [`Launcher::launch_harness`] and
@@ -767,6 +769,7 @@ impl Launcher {
             Recheck::Pins(pins) => Ok(pins.iter().try_for_each(HostPin::recheck)?),
         })
         .await?;
+        let init_at = tokio::time::Instant::now();
         self.run("init", self.podman.spec_args("init", &container))
             .await?;
         let pid = self.init_pid(&container).await?;
@@ -782,6 +785,7 @@ impl Launcher {
             init_dir,
             observed,
             pidfd,
+            init_at,
         })
     }
 
@@ -945,6 +949,7 @@ async fn finish(
         init_dir,
         observed,
         pidfd,
+        init_at,
     } = started;
     match (extra, observed) {
         (
@@ -966,6 +971,7 @@ async fn finish(
                 ops: Ops::new(),
                 init_pid,
                 init_dir: Arc::new(init_dir),
+                init_at,
                 disk_floor: floor,
                 stop_audited: false,
                 owner: Owner::Caller,

@@ -235,8 +235,8 @@ impl HfClient<Hub, Hub, Hub> {
         list: &FileList,
         path: &RepoPath,
     ) -> Result<Entry, PullError> {
-        let whole = std::sync::atomic::AtomicBool::new(false);
-        self.pull(lib, repo, list, path, &whole, |_: &Entry| true)
+        let underway = Arc::default();
+        self.pull(lib, repo, list, path, &underway, |_: &Entry| true)
             .await
     }
 }

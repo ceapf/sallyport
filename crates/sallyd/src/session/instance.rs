@@ -127,7 +127,7 @@ impl Message {
 /// The longest one round of a session's stop waits for work on its instance that is not the
 /// stop's own: a launch, a failed launch's cleanup, a handle someone else holds, the entry of a
 /// refused connect.
-pub(super) const INSTANCE_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const INSTANCE_WAIT: Duration = Duration::from_secs(30);
 
 /// What a session's stop has not confirmed gone yet of its inference instance.
 pub(super) struct InstanceLeft {
