@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 
 pub(crate) use crate::daemon::crash::CrashReporter;
+use crate::daemon::crash::Owned;
 
 /// Time the accept loop waits after a failed accept (EMFILE and similar).
 pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
@@ -56,29 +57,19 @@ pub(crate) fn peer(stream: &UnixStream) -> Option<Peer> {
 /// and its connection tasks.
 #[derive(Debug)]
 pub struct Handle {
+    // Before `stop`: a dropped handle aborts the loop before the loop could see its sender gone.
+    task: Owned,
     stop: watch::Sender<bool>,
-    task: Option<JoinHandle<()>>,
 }
 
 impl Handle {
     /// Stops accepting, stops the server, and waits up to [`STOP_GRACE`] for its connections;
-    /// then aborts what is left.
-    pub async fn shutdown(mut self) {
+    /// then aborts what is left. A panic of a loop that ends in that time is reported by then.
+    /// Dropped while it waits, it aborts at once.
+    pub async fn shutdown(self) {
         self.stop.send_replace(true);
-        // TODO(#480): a panic of the accept loop ends here unread, and is no session crash.
-        if let Some(mut task) = self.task.take()
-            && tokio::time::timeout(STOP_GRACE, &mut task).await.is_err()
-        {
-            task.abort();
-        }
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        // The loop goes with the wait: past the grace, it is aborted here.
+        let _ = tokio::time::timeout(STOP_GRACE, self.task).await;
     }
 }
 
@@ -92,8 +83,9 @@ impl<S: Server> Drop for StopOnDrop<S> {
 }
 
 /// Runs the accept loop of `listener` for `server`: one task per connection, at most `max` at
-/// once, each checked against `uid` before the server sees it. A connection task that panics is
-/// reported to `crash` as `task`; the session's registry then ends the session.
+/// once, each checked against `uid` before the server sees it. A panic of a connection's task, or
+/// of the loop itself, is reported to `crash` as `task`; the session's registry then ends the
+/// session (for `control.sock`, `sallyd` stops).
 pub fn spawn<S: Server>(
     listener: UnixListener,
     server: Arc<S>,
@@ -107,7 +99,8 @@ pub fn spawn<S: Server>(
     // The server's work beside its connections ends with the loop too, however that ends, one
     // that is aborted before it began included.
     let ends = StopOnDrop(Arc::clone(&server));
-    let task = tokio::spawn(async move {
+    let reporter = crash.clone();
+    let accepting = async move {
         let ends = ends;
         let mut conns = JoinSet::new();
         let stopped = until_true(stopping);
@@ -143,10 +136,10 @@ pub fn spawn<S: Server>(
                 crash.joined(task, e);
             }
         }
-    });
+    };
     Handle {
+        task: reporter.owned(task, accepting),
         stop,
-        task: Some(task),
     }
 }
 
@@ -353,6 +346,36 @@ mod tests {
         assert_eq!(c.payload, "handler bug");
         assert!(UnixStream::connect(&path).await.is_ok());
         h.shutdown().await;
+    }
+
+    /// A server whose `stop`, which the accept loop itself calls, panics or returns.
+    struct Stops {
+        panics: bool,
+    }
+
+    impl Server for Stops {
+        async fn serve(self: Arc<Self>, _: UnixStream, _: Peer) {}
+        async fn refuse_peer(self: Arc<Self>, _: Option<u32>) {}
+        fn stop(&self) {
+            assert!(!self.panics, "loop bug");
+        }
+    }
+
+    /// A panic of the accept loop's own task is one crash, named after the socket, and it is
+    /// reported before the shutdown returns. Control: a loop that ends as it should reports none.
+    #[tokio::test]
+    async fn a_panicking_accept_loop_is_reported_as_a_crash() {
+        for panics in [false, true] {
+            let (_d, l) = listener();
+            let (crash, mut crashes) = CrashReporter::channel();
+            let h = super::spawn(l, Arc::new(Stops { panics }), 4, me(), "agent.sock", crash);
+            h.shutdown().await;
+            let told = crashes.try_recv().ok().map(|c| (c.task, c.payload));
+            let wanted = panics.then(|| ("agent.sock", "loop bug".to_owned()));
+            assert_eq!(told, wanted);
+            let more = tokio::time::timeout(Duration::from_secs(5), crashes.recv());
+            assert_eq!(more.await.unwrap(), None, "one report, then no reporter");
+        }
     }
 
     /// An ended or aborted connection is no crash.

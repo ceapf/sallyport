@@ -32,6 +32,7 @@ use super::request::EngineRequest;
 use super::server::{
     BACKEND_ERROR, Backend, BackendError, ENGINE_ERROR, MAX_RESPONSE, Reply, StreamItem,
 };
+use crate::daemon::crash::CrashReporter;
 
 /// The engine's chat route.
 const CHAT: &str = "/v1/chat/completions";
@@ -42,6 +43,8 @@ const HEALTH: &str = "/health";
 const HEALTH_BODY: usize = 4 * 1024;
 /// Chunks held between the engine and the server.
 const BUFFER: usize = 16;
+/// The task that passes a streamed reply on, as a crash names it.
+const RELAY_TASK: &str = "engine.reply";
 
 /// The broker's own fault: that chat fails alone.
 const OWN_FAULT: BackendError = BackendError::Failed(BACKEND_ERROR);
@@ -172,13 +175,19 @@ struct Inner<D> {
     /// The engine's one place; closed once the engine is lost.
     place: Arc<Semaphore>,
     lost: mpsc::Sender<Loss>,
+    crash: CrashReporter,
 }
 
 impl<D: Dial> Engine<D> {
     /// A backend whose replies name `model`, and what tells of the engine's loss: at most one
-    /// message, ever.
+    /// message, ever. A panic while a stream is passed on is reported to `crash`.
     #[must_use]
-    pub fn begin(dial: D, model: String, limits: Limits) -> (Self, mpsc::Receiver<Loss>) {
+    pub fn begin(
+        dial: D,
+        model: String,
+        limits: Limits,
+        crash: CrashReporter,
+    ) -> (Self, mpsc::Receiver<Loss>) {
         let (lost, told) = mpsc::channel(1);
         let inner = Inner {
             dial,
@@ -186,6 +195,7 @@ impl<D: Dial> Engine<D> {
             limits,
             place: Arc::new(Semaphore::new(1)),
             lost,
+            crash,
         };
         (Self(Arc::new(inner)), told)
     }
@@ -235,8 +245,11 @@ impl<D: Dial> Backend for Engine<D> {
         let begun = me.begun(request, end).await;
         let (stream, first) = begun.map_err(|s| me.stopped(s))?;
         let (tx, rx) = mpsc::channel(BUFFER);
-        // TODO(#480): a panic in it cuts the stream, but is not reported as a session crash.
-        tokio::spawn(Arc::clone(me).relay(place, stream, first, tx));
+        // `open` outlives the relay: whoever reads the stream to its end sees a panic's cut only
+        // once the panic is reported.
+        let open = tx.clone();
+        let relay = Arc::clone(me).relay(place, stream, first, tx);
+        me.crash.spawn_then(RELAY_TASK, relay, move |_| drop(open));
         Ok(Reply::Stream(rx))
     }
 }

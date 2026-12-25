@@ -381,7 +381,8 @@ pub struct WorkspaceRequest {
     /// manifest names none. `None` with no lock or no such entry: such a launch is refused
     /// `no-default-image` before anything is reserved.
     pub default_image: Option<ImageRef>,
-    /// The session's crash reporter: a panic in its disk watchdog is reported here.
+    /// The session's crash reporter: a panic in its disk watchdog, or in the accept loop of its
+    /// `net.sock`, is reported here.
     pub crash: CrashReporter,
 }
 
@@ -893,6 +894,7 @@ impl Launcher {
             &req.manifest,
             req.paths.id().as_str(),
             Arc::clone(&self.audit),
+            req.crash.clone(),
         );
         let egress = Arc::clone(&self.egress);
         let (redactors, id) = (

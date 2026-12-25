@@ -17,6 +17,7 @@ use std::task::{Context, Poll, Waker};
 
 use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::AuditLevel;
+use sallyd::daemon::crash::CrashReporter;
 use sallyd::daemon::startup::MMAP_THRESHOLD;
 use sallyd::llm::engine::{Dial, DialError, Engine, Limits};
 use sallyd::llm::engine_reply::MAX_REPLY_NODES;
@@ -240,6 +241,7 @@ async fn exchange(parts: Parts) -> String {
         Once(Mutex::new(Some(feed))),
         "m".to_owned(),
         Limits::default(),
+        CrashReporter::channel().0,
     );
     let record = Recorder::new(Arc::new(NoLog), "sess-a".to_owned(), AuditLevel::Full);
     let settings = Settings {

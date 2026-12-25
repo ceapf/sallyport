@@ -1,9 +1,10 @@
 //! Panics in background tasks. Each session has a [`CrashReporter`] that its
-//! tasks (the `agent.sock` and `llm.sock` accept loops and their connections, the disk watchdog)
-//! report a panic through; the session registry owns the receiving end and answers a crash with
+//! tasks (the `agent.sock` and `llm.sock` accept loops and their connections, the accept loop of
+//! `net.sock`, the relay of an engine's streamed reply, the disk watchdog) report a panic
+//! through; the session registry owns the receiving end and answers a crash with
 //! `session.crash`, then a normal teardown with `session.stop reason "crash"`. The daemon's own
 //! tasks (`control.sock`) have a daemon-wide reporter: a panic there stops every session and
-//! `sallyd` exits non-zero.
+//! `sallyd` exits non-zero. The connections of `net.sock` report to neither (TODO(#49)).
 //!
 //! A task that is aborted (a stopping session, a dropped handle) is not a crash.
 //!
@@ -13,6 +14,8 @@
 //! before its cut at [`MAX_PAYLOAD`]; the oplog masks it before its own cap.
 
 use std::any::Any;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use sally_core::audit::NewEntry;
 use sally_core::text::Style;
@@ -127,31 +130,42 @@ impl CrashReporter {
         async move { rx.await.ok().flatten() }
     }
 
-    /// [`Self::spawn`], owned by the future it returns: `fut` runs as `task`, so a panic in it is
-    /// reported at once, whether or not anyone is still awaiting it. The returned future ends
-    /// when `fut` ends, and after a panic only once that is reported ([`Self::spawn_then`]).
-    /// Dropping it, polled or not, aborts `fut` (no report). For a task another set owns and
-    /// aborts (a connection's calls), whose join result that set could drop unread.
-    pub fn owned<F>(&self, task: &'static str, fut: F) -> impl Future<Output = ()> + Send + 'static
+    /// [`Self::spawn`], owned by the [`Owned`] it returns: `fut` runs as `task`, so a panic in it
+    /// is reported at once, whether or not anyone is still awaiting it. For a task another set or
+    /// handle owns and aborts (a connection's calls, a socket's accept loop), whose join result
+    /// that owner could drop unread.
+    pub fn owned<F>(&self, task: &'static str, fut: F) -> Owned
     where
         F: Future<Output = ()> + Send + 'static,
     {
         let (done, ended) = tokio::sync::oneshot::channel::<()>();
-        let guard = AbortOnDrop(self.spawn_then(task, fut, move |_| drop(done)));
-        async move {
-            let _guard = guard;
-            // Closed once `fut` has ended and its panic, if any, is reported.
-            let _ = ended.await;
-        }
+        let task = self.spawn_then(task, fut, move |_| drop(done));
+        Owned { task, ended }
     }
 }
 
-/// Aborts a task when dropped ([`CrashReporter::owned`]).
-struct AbortOnDrop(AbortHandle);
+/// A task that goes with this value ([`CrashReporter::owned`]). Awaited, it ends when the task
+/// ends, and after a panic only once that is reported ([`CrashReporter::spawn_then`]). Dropped,
+/// polled or not, it aborts the task (no report, unless what the task held panics as it goes).
+#[derive(Debug)]
+#[must_use = "dropping it aborts the task"]
+pub struct Owned {
+    task: AbortHandle,
+    /// Closed once the task has ended and its panic, if any, is reported.
+    ended: tokio::sync::oneshot::Receiver<()>,
+}
 
-impl Drop for AbortOnDrop {
+impl Future for Owned {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        Pin::new(&mut self.ended).poll(cx).map(drop)
+    }
+}
+
+impl Drop for Owned {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 

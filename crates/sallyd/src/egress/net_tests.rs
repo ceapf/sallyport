@@ -1145,6 +1145,20 @@ fn start_with<R: Resolver>(
     sock: &Path,
     roots: Option<super::super::roots::Roots>,
 ) -> EgressHandle {
+    // Nobody reads the reports.
+    let crash = CrashReporter::channel().0;
+    start_reporting(resolver, audit, max_connections, sock, roots, crash)
+}
+
+/// [`start_with`]; a panic of the accept loop goes to `crash`.
+fn start_reporting<R: Resolver>(
+    resolver: Arc<R>,
+    audit: Arc<Ends>,
+    max_connections: usize,
+    sock: &Path,
+    roots: Option<super::super::roots::Roots>,
+    crash: CrashReporter,
+) -> EgressHandle {
     use sally_core::manifest::parse_host_pattern;
     let starter = Egress {
         resolver,
@@ -1167,6 +1181,7 @@ fn start_with<R: Resolver>(
                 session: "s-1".into(),
                 level: AuditLevel::default(),
                 audit: audit as Arc<dyn AuditSink>,
+                crash,
                 ca: false,
                 timeout: Duration::from_secs(60),
                 grants: Vec::new(),
@@ -1231,6 +1246,43 @@ fn bind_makes_an_owner_only_socket() {
         let got = rt.block_on(async { bind(&wx.join("net.sock")) });
         std::fs::set_permissions(&wx, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(got.is_ok(), "a parent without read permission: {got:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A resolver that panics as it goes. The accept loop holds the last handle to the proxy, and so
+/// to its resolver, once no connection is left.
+struct Falls;
+impl Resolver for Falls {
+    async fn resolve(&self, _: &str, _: u16) -> io::Result<Vec<SocketAddr>> {
+        Ok(Vec::new())
+    }
+}
+impl Drop for Falls {
+    fn drop(&mut self) {
+        panic!("loop bug");
+    }
+}
+
+/// A panic of the accept loop's own task is one crash, named after the socket, and it is
+/// reported before the shutdown returns. Control: a loop that ends as it should reports none.
+#[tokio::test]
+async fn a_panicking_accept_loop_is_reported_as_a_crash() {
+    let dir = scratch("loop-panics");
+    for panics in [false, true] {
+        let sock = dir.join(format!("net-{panics}.sock"));
+        let (crash, mut crashes) = CrashReporter::channel();
+        let handle = if panics {
+            start_reporting(Arc::new(Falls), Arc::default(), 4, &sock, None, crash)
+        } else {
+            start_reporting(Arc::new(OnePublic), Arc::default(), 4, &sock, None, crash)
+        };
+        handle.shutdown().await;
+        let told = crashes.try_recv().ok().map(|c| (c.task, c.payload));
+        let wanted = panics.then(|| (NET_SOCK, "loop bug".to_owned()));
+        assert_eq!(told, wanted);
+        let more = tokio::time::timeout(Duration::from_secs(5), crashes.recv());
+        assert_eq!(more.await.unwrap(), None, "one report, then no reporter");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

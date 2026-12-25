@@ -896,6 +896,7 @@ fn listen(
                 session: "rt-net-09".into(),
                 level: sally_core::manifest::AuditLevel::default(),
                 audit,
+                crash: sallyd::daemon::crash::CrashReporter::channel().0,
                 ca: false,
                 timeout: std::time::Duration::from_secs(60),
                 grants: Vec::new(),
