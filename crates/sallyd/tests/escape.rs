@@ -829,7 +829,7 @@ fn rt_fs_11_mnt_is_absent_or_empty() {
     });
 }
 
-/// `cmd.exe /c <line>` on the host, from a Windows working directory.
+/// `<cmd> /c <line>` on the host, from a Windows working directory.
 fn host_cmd(cmd: &Path, line: &str) -> std::process::Output {
     std::process::Command::new(cmd)
         .args(["/c", line])
@@ -841,23 +841,25 @@ fn host_cmd(cmd: &Path, line: &str) -> std::process::Output {
 /// RT-FS-11, second part (local, WSL only): a Windows executable in a mount does not reach
 /// Windows. The only approved `#[ignore]` on an `rt_` test (CONTRIBUTING.md): off WSL nextest lists
 /// it as skipped, never as passed; on WSL `make redteam` runs it and fails if it did not run. Run
-/// anywhere else it fails. A host-side control first creates and deletes one empty canary file
-/// under `C:\ProgramData` with the same command, so the sandbox's failure is not vacuous.
+/// anywhere else it fails. Control, first: the very copy the sandbox runs, run on the host from the
+/// mount's host folder with the same arguments, creates and deletes one empty canary file under
+/// `C:\ProgramData`, so the sandbox's failure is not that of a file that runs nowhere.
 #[test]
 #[ignore = "requires WSL"]
 fn rt_fs_11_wsl_a_windows_executable_does_not_reach_windows() {
     let cmd = wsl_interop().expect("RT-FS-11 .exe part: WSL with interop and cmd.exe required");
     rt().block_on(async {
         let x = Lx::new();
-        std::fs::copy(&cmd, home(&x).join("code/myproject/cmd.exe")).unwrap();
+        let copy = home(&x).join("code/myproject/cmd.exe");
+        std::fs::copy(&cmd, &copy).unwrap();
         let r = launch_with(&x, "rw", "fs11w").await;
         let name = canary();
         let host_canary = Path::new("/mnt/c/ProgramData").join(&name);
         let write = format!("type nul > C:\\ProgramData\\{name}");
-        let made = host_cmd(&cmd, &write);
+        let made = host_cmd(&copy, &write);
         let size = std::fs::metadata(&host_canary).map(|m| m.len());
         assert!(matches!(size, Ok(0)), "control create: {size:?} {made:?}");
-        let gone = host_cmd(&cmd, &format!("del C:\\ProgramData\\{name}"));
+        let gone = host_cmd(&copy, &format!("del C:\\ProgramData\\{name}"));
         assert!(!host_canary.exists(), "control delete: {gone:?}");
         let (code, out) = exec(
             &r,
