@@ -250,16 +250,11 @@ impl Scripted {
     /// [`BackendError`] for a `fail` turn, or when the script has no turn left.
     pub fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
         let (request, turn, stream) = self.next(chat);
-        let Some((mut msg, finish)) = turn.and_then(|t| message(request, &t)) else {
+        let Some((mut msg, finish)) = turn.and_then(|t| message(request, &t, stream)) else {
             return Err(BackendError::Failed("backend-error"));
         };
         let id = format!("chatcmpl-scripted-{request}");
         if !stream {
-            // A whole message is one a client can put back as it came (`body::check`).
-            let calls = msg.get_mut("tool_calls").and_then(Value::as_array_mut);
-            for call in calls.into_iter().flatten() {
-                call.as_object_mut().map(|c| c.remove("index"));
-            }
             msg.insert("role".into(), json!("assistant"));
             let msg = Value::Object(msg);
             return Ok(Reply::Whole(json!({
@@ -292,8 +287,14 @@ impl Scripted {
     }
 }
 
-/// The assistant message (or delta) of a turn, and its finish reason; `None` for a `fail` turn.
-fn message(request: usize, turn: &Turn) -> Option<(Map<String, Value>, &'static str)> {
+/// The assistant message of a turn, or its delta when `stream`, and its finish reason; `None` for a
+/// `fail` turn. A whole message is one a client can put back as it came (`body::check`), if the
+/// script's tool names are ones that check takes; a delta's calls have their place (`index`) too.
+fn message(
+    request: usize,
+    turn: &Turn,
+    stream: bool,
+) -> Option<(Map<String, Value>, &'static str)> {
     let mut m = Map::new();
     match turn {
         Turn::Content(content) => {
@@ -305,15 +306,18 @@ fn message(request: usize, turn: &Turn) -> Option<(Map<String, Value>, &'static 
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    json!({
-                        "index": i,
+                    let mut call = json!({
                         "id": format!("call_{request}_{i}"),
                         "type": "function",
                         "function": {
                             "name": c.name,
                             "arguments": Value::Object(c.arguments.clone()).to_string(),
                         },
-                    })
+                    });
+                    if stream && let Some(call) = call.as_object_mut() {
+                        call.insert("index".into(), json!(i));
+                    }
+                    call
                 })
                 .collect();
             m.insert("tool_calls".into(), Value::Array(calls));
