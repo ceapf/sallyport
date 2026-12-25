@@ -12,7 +12,9 @@
 //!   caller can wait for readiness instead of polling.
 //! * `run [--listen …]... -- /abs/command [ARG]...`: the same listeners, then the command as a
 //!   child (by its absolute path, never a `PATH` lookup, with an empty standard input); the
-//!   process exits with the child's status, and writes nothing to stdout itself.
+//!   process exits with the child's status, and writes nothing to stdout itself. The child's
+//!   standard output and error are two connections to [`output::OUT_SOCKET`], opened before
+//!   anything else, and a third one reports how the child ended ([`output`]).
 //! * `--stdio /run/sallyport/agent.sock`: stdin → socket, socket → stdout, for clients that
 //!   expect to spawn a stdio server.
 //!
@@ -21,7 +23,7 @@
 //! | Status | When |
 //! |---|---|
 //! | 0 | stdio mode: the server closed |
-//! | 1 | never came up (it comes up once its start has finished: its readiness lines written and, in `run` mode, its command started): a bind, the logger, the watchdog or an accept loop could not start, or `run`'s command did not; `run`'s command whose status could not be read; stdio mode's errors, its stdin thread that cannot start among them |
+//! | 1 | never came up (it comes up once its start has finished: its readiness lines written and, in `run` mode, its command started): a bind, the logger, the watchdog or an accept loop could not start, `run`'s output socket could not be opened, or its command did not start; `run`'s command whose status could not be read; stdio mode's errors, its stdin thread that cannot start among them |
 //! | 2 | usage |
 //! | 70 ([`RESERVED`]) | the relay's own ends, in every mode: a listener lost (an accept error that cannot pass, or transient ones past their bound in a row), a connect to the server's socket still pending past its bound (stdio mode's too), a thread a connection needs that cannot start (`idle` and `run`), a panic in any thread |
 //! | the child's | `run` mode, when the child exits first (128 plus the signal for a killed one) |
@@ -48,6 +50,7 @@
 pub mod args;
 pub mod end;
 pub mod entry;
+pub mod output;
 pub mod relay;
 
 pub use args::{ArgError, ListenSpec, Listeners, Mode, parse_args};

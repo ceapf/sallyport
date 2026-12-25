@@ -11,7 +11,6 @@
 
 mod common;
 
-use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::Path;
@@ -20,12 +19,11 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{BinShim, Reaper, Scratch, T, connect, echo, private_loopback, uds_server};
-use sally_shim::entry::{self, CHILD_POLL, Wiring};
-use sally_shim::{END_WAIT, LAST_LINE_WAIT, Limiter};
-
-/// Set only by these tests, to the variant's arguments, one per line.
-const VARIANT: &str = "SALLY_SHIM_TEST_VARIANT_ARGS";
+use common::{
+    BinShim, Reaper, Scratch, T, connect, echo, out_server, private_loopback, uds_server, variant,
+    variant_main,
+};
+use sally_shim::{END_WAIT, Limiter};
 
 /// The accept loop the variant differs in: it accepts one connection, then panics.
 fn panicking_serve(listener: TcpListener, _: &Path, _: &Arc<Limiter>) -> io::Result<()> {
@@ -33,7 +31,7 @@ fn panicking_serve(listener: TcpListener, _: &Path, _: &Arc<Limiter>) -> io::Res
     panic!("a listener thread panics");
 }
 
-/// The variant binary when run with [`VARIANT`] set (by the tests below); otherwise nothing.
+/// The variant binary when a test below runs it ([`common::variant`]); otherwise nothing.
 ///
 /// This is the variant's entry point, not a test of anything: it passes at once in an ordinary
 /// run, and counts as no coverage. It is a `#[test]` only so the test harness builds it into this
@@ -43,31 +41,7 @@ fn panicking_serve(listener: TcpListener, _: &Path, _: &Arc<Limiter>) -> io::Res
 /// `a_panic_with_stderr_closed_still_ends_the_child_first_inside_the_bound`.
 #[test]
 fn variant_entry() {
-    let Some(args) = std::env::var_os(VARIANT) else {
-        return;
-    };
-    let args: Vec<OsString> = args.to_str().unwrap().lines().map(OsString::from).collect();
-    let wiring = Wiring {
-        serve: panicking_serve,
-        exit: Arc::new(|code| std::process::exit(code)),
-        end_wait: END_WAIT,
-        last_line_wait: LAST_LINE_WAIT,
-        poll: CHILD_POLL,
-    };
-    std::process::exit(i32::from(entry::main(args.into_iter(), &wiring)));
-}
-
-/// The variant with `args`.
-fn variant(args: &[&str]) -> Command {
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args([
-        "--exact",
-        "variant_entry",
-        "--nocapture",
-        "--test-threads=1",
-    ])
-    .env(VARIANT, args.join("\n"));
-    cmd
+    variant_main(panicking_serve);
 }
 
 /// Waits at most `T` for `shim` to exit.
@@ -91,7 +65,8 @@ fn a_panic_in_a_listener_thread_ends_the_relay() {
     uds_server(&s.sock(), echo);
     let addr = private_loopback(1);
     let listen = format!("{addr}={}", s.sock().display());
-    let mut shim = BinShim::start(variant(&["idle", "--listen", &listen]), addr);
+    let idle = variant(&["idle", "--listen", &listen], &s.out());
+    let mut shim = BinShim::start(idle, addr);
     let _c = connect(addr);
     let status = exit_of(&mut shim);
     assert_eq!(status.code(), Some(70), "{status:?}");
@@ -104,16 +79,17 @@ fn a_panic_in_a_listener_thread_ends_the_child_first() {
     uds_server(&s.sock(), echo);
     let addr = private_loopback(2);
     let listen = format!("{addr}={}", s.sock().display());
-    let mut shim = BinShim::start(
-        variant(&["run", "--listen", &listen, "--", "/bin/sleep", "60"]),
-        addr,
-    );
+    let said = out_server(&s.out());
+    let args = ["run", "--listen", &listen, "--", "/bin/sleep", "60"];
+    let mut shim = BinShim::start(variant(&args, &s.out()), addr);
     let mut child = KillOnDrop::of(only_child(shim.child.0.id()));
     let _c = connect(addr);
     let status = exit_of(&mut shim);
     assert!(child.gone(), "the relay exited and left its child running");
     assert_eq!(status.code(), Some(70), "{status:?}");
     shim.expect_line("sally-shim: a thread panicked; the command was ended; exiting");
+    // The report says that the relay ended first, and that line is in neither stream.
+    assert_eq!(said.join().unwrap(), [&b"1"[..], b"2", b"rl"]);
 }
 
 /// As `a_panic_in_a_listener_thread_ends_the_child_first`, with the variant's standard error
@@ -128,7 +104,9 @@ fn a_panic_with_stderr_closed_still_ends_the_child_first_inside_the_bound() {
     uds_server(&s.sock(), echo);
     let addr = private_loopback(3);
     let listen = format!("{addr}={}", s.sock().display());
-    let mut cmd = variant(&["run", "--listen", &listen, "--", "/bin/sleep", "60"]);
+    out_server(&s.out());
+    let args = ["run", "--listen", &listen, "--", "/bin/sleep", "60"];
+    let mut cmd = variant(&args, &s.out());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

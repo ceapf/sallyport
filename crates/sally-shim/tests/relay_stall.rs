@@ -23,8 +23,15 @@ use std::time::{Duration, Instant};
 
 use common::{
     BinShim, LINE_WAIT, Reaper, Scratch, T, connect, echo, fill_pipe, full_backlog, listen_args,
-    private_loopback, read_exact_vec, shim_bin, uds_server,
+    out_server, private_loopback, read_exact_vec, shim_bin, uds_server, variant, variant_main,
 };
+
+/// The binary with an output socket of the tests' ([`common::variant`]); otherwise nothing. Not a
+/// test of anything: `run` mode's test below runs it.
+#[test]
+fn variant_entry() {
+    variant_main(sally_shim::serve);
+}
 
 /// How long the relay lets a connect to the server's socket stay pending.
 const CONNECT_BOUND: Duration = Duration::from_secs(5);
@@ -199,10 +206,10 @@ fn a_stalled_connect_in_run_mode_ends_the_child_first() {
     let s = Scratch::new("stallrun");
     let (listener, filler) = full_backlog(&s.sock());
     let addr = private_loopback(12);
-    let mut cmd = shim_bin();
-    cmd.args(["run", "--listen", &format!("{addr}={}", s.sock().display())])
-        .args(["--", "/bin/sleep", "60"]);
-    let mut shim = BinShim::start(cmd, addr);
+    let listen = format!("{addr}={}", s.sock().display());
+    out_server(&s.out());
+    let args = ["run", "--listen", &listen, "--", "/bin/sleep", "60"];
+    let mut shim = BinShim::start(variant(&args, &s.out()), addr);
     let child = only_child(shim.child.0.id());
     assert!(!gone(child), "control: the child runs");
     let started = Instant::now();
