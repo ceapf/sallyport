@@ -34,6 +34,9 @@ pub enum StopReason {
     /// The engine of the session's model ended, or its backend lost it; `infer.unload` says how.
     /// It is not started again. RT-INF-04.
     ModelLost,
+    /// The session's harness ended by itself, for whatever reason; `harness.exit` says how. One
+    /// `sallyd` ended does not end its session so.
+    HarnessExit,
 }
 
 impl StopReason {
@@ -49,6 +52,7 @@ impl StopReason {
             Self::RelayLost => "relay-lost",
             Self::Disconnect => "disconnect",
             Self::ModelLost => "model-lost",
+            Self::HarnessExit => "harness-exit",
         }
     }
 }
@@ -104,6 +108,7 @@ mod tests {
             (StopReason::RelayLost, "relay-lost"),
             (StopReason::Disconnect, "disconnect"),
             (StopReason::ModelLost, "model-lost"),
+            (StopReason::HarnessExit, "harness-exit"),
         ];
         for (r, s) in all {
             assert_eq!(r.as_str(), s);

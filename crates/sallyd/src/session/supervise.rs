@@ -66,7 +66,7 @@ use tokio::sync::mpsc;
 
 use super::exit::Exit;
 use super::instance::{Message, RoleLeft};
-use super::model::{Model, told};
+use super::model::{Ended, Model, told};
 use super::registry::{LOG, Registry, Reply, StopOutcome};
 use super::rounds::{Containers, Round, Rounds, last_requests};
 use super::types::StopReason;
@@ -180,8 +180,8 @@ enum Why {
 
 impl Why {
     /// The first of: a request (or the registry gone: shutdown), the `deadline`, a crash, the
-    /// container's exit, the loss of the session's engine. An instance or a harness
-    /// attached meanwhile, and the model's server, go into `model`.
+    /// container's exit, the loss of the session's engine, the harness's own end. An instance or
+    /// a harness attached meanwhile, and the model's server, go into `model`.
     async fn first(
         requests: &mut mpsc::Receiver<Message>,
         deadline: tokio::time::Instant,
@@ -207,7 +207,10 @@ impl Why {
                 () = &mut timeout => return Self::Other(StopReason::Timeout),
                 Some(c) = crashes.recv() => return Self::Crashed(c),
                 () = exit.exited() => return Self::Other(StopReason::RelayLost),
-                loss = model.lost() => return Self::Lost(loss),
+                end = model.ended() => return match end {
+                    Ended::Lost(loss) => Self::Lost(loss),
+                    Ended::Harness => Self::Other(StopReason::HarnessExit),
+                },
             }
         }
     }
@@ -344,7 +347,9 @@ impl Registry {
             Some(r) => Why::Other(r),
             None => Why::first(&mut requests, deadline, &mut crashes, &exit, &mut model).await,
         };
-        // 1. Before any await.
+        // 1. Before any await. The harness first: one that still runs now is ended by this stop,
+        // also if it exits in the drain because its sockets close.
+        self.p.launcher.harness_stopping(&sid);
         ops.close();
         let state = self.p.launcher.shut(&sid);
         let Model {
@@ -363,13 +368,16 @@ impl Registry {
         let mut replies = Vec::new();
         let reason = self.reason(why, &record, timeout, &mut replies).await;
         let (deadline, in_flight) = drain(desk, &ops, agent, server).await;
-        // After the drain, whose calls the engine still served. The seal keeps its deadline: a
-        // slow read of the engine's counters, or the wait for the end of one that was lost,
-        // shortens the wait for late writes only.
+        // After the drain, whose calls the harness made and the engine still served. The seal keeps
+        // its deadline: a slow read of either's counters, or the wait for the end of an engine that
+        // was lost, shortens the wait for late writes only.
+        if let Some(h) = harness.as_mut().and_then(RoleLeft::running) {
+            h.ending().await;
+        }
         if let Some(i) = instance.as_mut().and_then(RoleLeft::running) {
             match loss.or_else(|| told(lost.as_mut())) {
                 Some(loss) => i.engine_lost(loss).await,
-                None => i.engine_ending().await,
+                None => i.ending().await,
             }
         }
         self.seal_session(&record, &mut crashes, reason, in_flight, deadline)
@@ -809,8 +817,13 @@ mod tests {
     /// each of the two times it takes the observer's lock. An engine whose loss was told while the
     /// session ended is given [`END_WAIT`] to end by itself. The instance's stop has one more
     /// reading in each of its [`STOP_ATTEMPTS`], the same pauses, and one [`INSTANCE_WAIT`] for
-    /// work on it that is not the stop's own. A harness's stop is an instance's without the
-    /// readings: no observer reads its counters yet (TODO(#28)).
+    /// work on it that is not the stop's own.
+    ///
+    /// A harness that had ended by itself is waited for once before any removal begins, at most
+    /// [`EVENTS_TIMEOUT`], for its observer's reading at that end; one that `sallyd` ends needs
+    /// none. Its stop has a last reading in each of its [`STOP_ATTEMPTS`] (up to two
+    /// [`EVENTS_TIMEOUT`] reads: its own, and one of its observer's before the lock), and the same
+    /// pauses and [`INSTANCE_WAIT`].
     ///
     /// Untimed waits are outside the relation and fail closed: the audit appends with no
     /// deadline (`session.start`, `session.timeout` or `session.crash`, the `approval.withdraw`
@@ -827,8 +840,8 @@ mod tests {
             "{LISTENER_STOP_GRACE:?} > {STOP_DRAIN:?}"
         );
         let reading = EVENTS_TIMEOUT * 3;
-        // Before either removal begins.
-        let before = START_GRACE + EXIT_POLL + STOP_DRAIN + END_WAIT + reading * 2;
+        // Before any removal begins.
+        let before = START_GRACE + EXIT_POLL + STOP_DRAIN + END_WAIT + reading * 2 + EVENTS_TIMEOUT;
         // The pauses of one container's round.
         let pauses =
             RM_RETRY * (RM_ATTEMPTS - 1) * STOP_ATTEMPTS + STOP_RETRY * (STOP_ATTEMPTS - 1);
@@ -837,7 +850,7 @@ mod tests {
             + pauses
             + EGRESS_STOP_GRACE;
         let instance = PODMAN_TIMEOUT + reading * STOP_ATTEMPTS + pauses + INSTANCE_WAIT;
-        let harness = PODMAN_TIMEOUT + pauses + INSTANCE_WAIT;
+        let harness = PODMAN_TIMEOUT + EVENTS_TIMEOUT * 2 * STOP_ATTEMPTS + pauses + INSTANCE_WAIT;
         for (roles, stops) in [
             ("workspace", workspace),
             ("workspace, instance", workspace + instance),

@@ -1,0 +1,116 @@
+//! The observer of a harness: the counters as they change, as an inference instance's
+//! (`observer.rs`), and its end (`harness_exit.rs`). It writes no end by itself. It keeps the
+//! reason of the end it sees and says that there was one, which ends the session unless `sallyd`
+//! ended the harness; the stop writes the one `harness.exit`, before the session's `session.stop`.
+//!
+//! The reading at the end is the observer's. A stop that finds the harness ended waits for it, at
+//! most [`EVENTS_TIMEOUT`], and reads nothing itself; an end whose reading takes longer is
+//! `unknown`. A harness that still ran when the stop began needs no reading.
+
+use std::sync::Arc;
+
+use super::entries::harness_exit_entry;
+use super::harness_exit::{HARNESS_EXIT_EVENT, HarnessExit, HarnessInit, exit_reason};
+use super::launch::LaunchError;
+use super::observer::{Eye, Over, Watched, Watching};
+use super::unload::Once;
+use super::watchdog::EVENTS_TIMEOUT;
+use crate::daemon::crash::CrashReporter;
+
+struct Shared {
+    eye: Eye,
+    /// The init, with the mark of whoever ends it.
+    init: Arc<HarnessInit>,
+    once: tokio::sync::Mutex<Once<HarnessExit>>,
+    /// Whether the observer has seen the end and kept its reason.
+    over: Over,
+}
+
+impl Watched for Shared {
+    fn eye(&self) -> &Eye {
+        &self.eye
+    }
+
+    async fn end(&self, read: bool) {
+        let eye = &self.eye;
+        let after = if read { eye.last_read().await.0 } else { None };
+        let seen = eye.observed.seen().await;
+        let launched = eye.observed.launched();
+        let reason = exit_reason(self.init.stopped(), launched, &seen, after.as_deref());
+        // Written by the stop: the drain's entries come first.
+        let _ = self.once.lock().await.keep(reason);
+        self.over.told();
+    }
+}
+
+/// A running harness observer.
+pub(super) struct HarnessObserver {
+    shared: Arc<Shared>,
+    /// Ends the observer when it is dropped.
+    _watching: Watching,
+}
+
+impl std::fmt::Debug for HarnessObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarnessObserver").finish_non_exhaustive()
+    }
+}
+
+impl HarnessObserver {
+    /// Starts the observer of a started harness, whose `init` is `eye`'s.
+    pub(super) fn spawn(eye: Eye, init: Arc<HarnessInit>, crash: &CrashReporter) -> Self {
+        let shared = Arc::new(Shared {
+            eye,
+            init,
+            once: tokio::sync::Mutex::new(Once::default()),
+            over: Over::default(),
+        });
+        let watching = Watching::spawn(Arc::clone(&shared), crash);
+        Self {
+            shared,
+            _watching: watching,
+        }
+    }
+
+    /// A stop of the harness: `harness.exit`, unless it was written. `stopped` when `sallyd` ended
+    /// it, which a stop of a harness that still runs does now; else the end the observer saw.
+    ///
+    /// # Errors
+    /// [`LaunchError::Audit`] when the entry cannot be written: a retry of the stop writes it.
+    pub(super) async fn stopping(&self) -> Result<(), LaunchError> {
+        let s = &self.shared;
+        s.init.stopping();
+        let reason = if s.init.stopped() {
+            HarnessExit::Stopped
+        } else {
+            let _ = tokio::time::timeout(EVENTS_TIMEOUT, s.over.wait()).await;
+            // Unless the observer has kept another.
+            HarnessExit::Unknown
+        };
+        let mut once = s.once.lock().await;
+        let Some(reason) = once.keep(reason) else {
+            return Ok(());
+        };
+        let (eye, id) = (&s.eye, s.eye.subject.id().as_str());
+        let entry = harness_exit_entry(&eye.subject, reason);
+        let written = eye.launcher.audit(entry, eye.level).await;
+        match written {
+            Ok(()) => once.written(),
+            Err(_) => eye.launcher.unaudited(HARNESS_EXIT_EVENT, id),
+        }
+        written
+    }
+
+    /// The counters one last time, before the container is removed.
+    pub(super) async fn last_reading(&self) {
+        let _ = self.shared.eye.last_read().await;
+    }
+
+    /// Resolves once the harness has ended by itself; never when `sallyd` ended it.
+    pub(super) async fn ended_by_itself(&self) {
+        self.shared.over.wait().await;
+        if self.shared.init.stopped() {
+            std::future::pending().await
+        }
+    }
+}

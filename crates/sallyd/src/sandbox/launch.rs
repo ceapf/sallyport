@@ -672,12 +672,22 @@ impl Launcher {
         );
     }
 
-    /// The oplog line for an inference instance's pidfd waiter that failed: its observer then
-    /// sees the engine's end only when the cgroup is gone.
-    pub(super) fn end_waiter_failed(&self, id: &str, detail: &str) {
+    /// The oplog line for the pidfd waiter of an inference instance or a harness that failed: its
+    /// observer then sees the container's end only when the cgroup is gone.
+    pub(super) fn end_waiter_failed(&self, role: Role, id: &str, detail: &str) {
         self.oplog.error(
             "sandbox",
-            "instance end waiter failed",
+            "container end waiter failed",
+            &[("role", role.as_str()), ("session", id), ("detail", detail)],
+        );
+    }
+
+    /// The oplog line for a harness the session's watchdog could not signal; the session's stop
+    /// still removes it.
+    pub(super) fn harness_not_killed(&self, id: &str, detail: &str) {
+        self.oplog.error(
+            "sandbox",
+            "harness not killed",
             &[("session", id), ("detail", detail)],
         );
     }
@@ -750,6 +760,7 @@ impl Launcher {
                         container: r.container.clone(),
                         level: r.level,
                         exec_gate: Arc::clone(&r.exec_gate),
+                        ops: r.ops.clone(),
                     };
                     r.watchdog = Some(Watchdog::spawn(
                         &this,

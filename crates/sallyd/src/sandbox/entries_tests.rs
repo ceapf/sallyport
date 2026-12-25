@@ -166,21 +166,37 @@ fn rt_aud_05_an_entry_keeps_the_daemons_args_whatever_its_declared_text() {
 }
 
 #[test]
-fn an_instance_limit_names_the_session_the_role_and_the_counter() {
+fn a_role_limit_names_the_session_the_role_and_the_counter() {
     use crate::sandbox::cgroup::Resource;
     let s = Subject(SessionId::parse("s-1").unwrap());
-    let e = instance_limit_entry(&s, Resource::Memory, 2);
-    assert_eq!(e.event(), "session.resource_limit");
-    assert_eq!(e.decision_value(), Some("deny"));
+    for (role, name) in [(Role::Inference, "inference"), (Role::Harness, "harness")] {
+        let e = role_limit_entry(&s, role, Resource::Memory, 2);
+        assert_eq!(e.event(), "session.resource_limit");
+        assert_eq!(e.decision_value(), Some("deny"));
+        assert!(format!("{e:?}").contains("session: Some(\"s-1\")"), "{e:?}");
+        assert_eq!(
+            e.resolved(&Redactor::default()),
+            json!({"role": name, "resource": "memory", "reason": "oom-kill", "count": 2})
+        );
+        let p = role_limit_entry(&s, role, Resource::Pids, 7);
+        assert_eq!(
+            p.resolved(&Redactor::default()),
+            json!({"role": name, "resource": "pids", "reason": "pids-max", "count": 7})
+        );
+    }
+}
+
+#[test]
+fn a_harness_exit_names_the_session_the_role_and_the_reason() {
+    use crate::sandbox::harness_exit::HarnessExit;
+    let s = Subject(SessionId::parse("s-1").unwrap());
+    let e = harness_exit_entry(&s, HarnessExit::Oom);
+    assert_eq!(e.event(), "harness.exit");
+    assert_eq!(e.decision_value(), None);
     assert!(format!("{e:?}").contains("session: Some(\"s-1\")"), "{e:?}");
     assert_eq!(
         e.resolved(&Redactor::default()),
-        json!({"role": "inference", "resource": "memory", "reason": "oom-kill", "count": 2})
-    );
-    let p = instance_limit_entry(&s, Resource::Pids, 7);
-    assert_eq!(
-        p.resolved(&Redactor::default()),
-        json!({"role": "inference", "resource": "pids", "reason": "pids-max", "count": 7})
+        json!({"role": "harness", "reason": "oom"})
     );
 }
 

@@ -17,6 +17,7 @@ use super::{
     WorkspaceGone, blocking,
 };
 use crate::sandbox::commands::rm_args;
+use crate::sandbox::harness_exit::HarnessInit;
 use crate::sandbox::orphans::{
     Orphan, not_removed, orphans, ps_args, removal_entry, removal_failed_entry,
 };
@@ -488,7 +489,8 @@ impl Launcher {
     /// Stops and removes a harness or inference container; its session's directories stay.
     /// Audits `sandbox.stop` {role} first (for an instance, after its engine's end,
     /// `infer.unload`, unless its observer wrote one: `stopped` for a running engine, else the
-    /// end the stop found, as the observer would name it), and frees the claim (the session's
+    /// end the stop found, as the observer would name it; for a harness, after its `harness.exit`,
+    /// unless its session's stop wrote it), and frees the claim (the session's
     /// harness, or the model slot) once the container is gone. Both entries are attempted
     /// before the removal; a failed one does not hold it back, and the retry writes it.
     ///
@@ -502,6 +504,9 @@ impl Launcher {
     pub async fn stop_role(&self, mut r: RoleRunning) -> Result<(), Box<RoleStopError>> {
         let written = self.stop_role_entries(&mut r).await;
         if !r.removed {
+            // The harness's last counters, read here and not with the entries: a session's stop
+            // makes the try at those before any of its removals begins.
+            r.observer.last_reading().await;
             if let Err(error) = self.remove_container(&r.container).await {
                 return Err(Box::new(RoleStopError { running: r, error }));
             }
@@ -517,18 +522,15 @@ impl Launcher {
     }
 
     /// One try at the entries of `r`'s stop that are not written yet: an instance's engine end
-    /// (`infer.unload`, unless its observer wrote one), then `sandbox.stop` {role}. Removes
-    /// nothing. A session's supervisor makes this try before it begins the workspace's stop, so
-    /// that the instance's `sandbox.stop` comes first although neither removal waits for the
-    /// other.
+    /// (`infer.unload`, unless its observer wrote one) or a harness's own (`harness.exit`), then
+    /// `sandbox.stop` {role}. Removes nothing. A session's supervisor makes this try before it
+    /// begins the workspace's stop, so that the harness's and the instance's `sandbox.stop` come
+    /// first although no removal waits for another.
     ///
     /// # Errors
     /// The first entry that could not be written; the next try writes what is left.
     pub(crate) async fn stop_role_entries(&self, r: &mut RoleRunning) -> Result<(), LaunchError> {
-        let unloaded = match &r.observer {
-            Some(o) => o.stopping().await,
-            None => Ok(()),
-        };
+        let ended = r.observer.stopping().await;
         let audited = if r.stop_audited {
             Ok(())
         } else {
@@ -538,7 +540,7 @@ impl Launcher {
             r.stop_audited = a.is_ok();
             a
         };
-        unloaded.and(audited)
+        ended.and(audited)
     }
 
     /// `r`'s container is confirmed gone, once per handle: its model is no longer in use, even
@@ -726,6 +728,21 @@ impl Launcher {
     /// What is left of each at this moment.
     pub(crate) fn shut(&self, id: &str) -> Beside {
         self.sessions.shut(id)
+    }
+
+    /// Session `id`'s stop begins, its first step: a harness that still runs is ended by `sallyd`,
+    /// whatever ends it from now on (`harness.exit` says `stopped`). It touches no container and
+    /// does not wait. Also for a harness its supervisor was not handed.
+    pub(crate) fn harness_stopping(&self, id: &str) {
+        if let Some(harness) = self.sessions.harness_init(id) {
+            harness.stopping();
+        }
+    }
+
+    /// As [`Self::shut`], for the session's watchdog, with the init of the session's harness: one
+    /// still launching never starts, any other is the caller's to kill.
+    pub(in crate::sandbox) fn shut_harness(&self, id: &str) -> Option<Arc<HarnessInit>> {
+        self.sessions.shut_harness(id)
     }
 
     /// What is left of session `id`'s `role` now.

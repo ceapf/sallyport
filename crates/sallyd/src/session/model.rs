@@ -125,19 +125,46 @@ impl Model {
         let _ = s.taken.send(());
     }
 
-    /// Resolves once the engine of a served model is lost: its backend told of it, or it ended by
-    /// itself. An engine that is not served yet is its start's to report.
-    pub(super) async fn lost(&mut self) -> Loss {
-        let (Some(s), Some(i)) = (&mut self.serving, &self.instance) else {
-            return std::future::pending().await;
+    /// Resolves once the engine of a served model is lost, or the harness has ended by itself; the
+    /// engine's loss when both are known. An engine that is not served yet is its start's to
+    /// report.
+    pub(super) async fn ended(&mut self) -> Ended {
+        let Self {
+            instance,
+            harness,
+            serving,
+        } = self;
+        let lost = async {
+            let (Some(s), Some(i)) = (serving, instance) else {
+                return std::future::pending().await;
+            };
+            tokio::select! {
+                // The backend's word first: it saw more than an end.
+                biased;
+                Some(loss) = s.lost.recv() => loss,
+                () = i.over() => Loss::Gone,
+            }
+        };
+        let exited = async {
+            match harness {
+                Some(h) => h.over().await,
+                None => std::future::pending().await,
+            }
         };
         tokio::select! {
-            // The backend's word first: it saw more than an end.
             biased;
-            Some(loss) = s.lost.recv() => loss,
-            () = i.engine_over() => Loss::Gone,
+            loss = lost => Ended::Lost(loss),
+            () = exited => Ended::Harness,
         }
     }
+}
+
+/// What of a session's model ended by itself.
+pub(super) enum Ended {
+    /// The engine of the served model was lost: its backend told of it, or it ended.
+    Lost(Loss),
+    /// The harness ended.
+    Harness,
 }
 
 /// The loss the backend told of while the session was ending for another reason: the engine's

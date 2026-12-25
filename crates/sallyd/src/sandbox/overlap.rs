@@ -16,7 +16,7 @@
 //! installation left behind ([`super::Launcher::remove_orphans`], matched on the installation
 //! label) before the first launch, so in-process state is the whole picture.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +26,7 @@ use sally_core::manifest::{MountMode, ValidatedManifest};
 use super::budget::{
     FdRefusal, MAX_LIVE_SESSIONS, SessionLimit, admit, admit_session, session_budget,
 };
+use super::harness_exit::HarnessInit;
 use super::types::Role;
 
 /// Bound on the ancestor walk (the kernel's path depth is far below it).
@@ -260,8 +261,8 @@ struct Live {
     fds: u64,
     /// Live sessions with a harness, from its launch's admission until its containers are confirmed
     /// gone: its container name is taken, so a second launch is refused before it could create, or
-    /// clean up, a container of that name.
-    harnesses: BTreeSet<String>,
+    /// clean up, a container of that name. With its init, from just before its `podman start`.
+    harnesses: BTreeMap<String, Option<Arc<HarnessInit>>>,
     /// The session whose inference instance holds the one model slot, from its launch's
     /// admission until its containers are confirmed gone.
     instance: Option<String>,
@@ -285,9 +286,21 @@ impl Live {
     fn claimed(&self, role: Role, id: &str) -> bool {
         match role {
             Role::Workspace => false,
-            Role::Harness => self.harnesses.contains(id),
+            Role::Harness => self.harnesses.contains_key(id),
             Role::Inference => self.instance.as_deref() == Some(id),
         }
+    }
+
+    /// No instance and no harness launches into session `id` from now on.
+    fn shut(&mut self, id: &str) {
+        if let Some(held) = self.held.get_mut(id) {
+            held.shut = true;
+        }
+    }
+
+    /// The init of `id`'s harness, if it was handed in and its claim is held.
+    fn harness_init(&self, id: &str) -> Option<Arc<HarnessInit>> {
+        self.harnesses.get(id).cloned().flatten()
     }
 
     fn state(&self, role: Role, id: &str) -> RoleState {
@@ -385,6 +398,7 @@ impl Sessions {
 
     /// Whether an instance or a harness may still launch into session `id`: it is live, and not
     /// stopping.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn admits(&self, id: &str) -> bool {
         self.lock().admits(id)
@@ -401,17 +415,55 @@ impl Sessions {
         if !live.admits(id) {
             return Err(HarnessClaimError::NotLive(id.to_owned()));
         }
-        if !live.harnesses.insert(id.to_owned()) {
+        if live.harnesses.contains_key(id) {
             return Err(HarnessClaimError::Claimed(id.to_owned()));
         }
+        live.harnesses.insert(id.to_owned(), None);
         Ok(())
+    }
+
+    /// The last step before the `podman start` of `id`'s claimed harness: its `init` is handed in,
+    /// for whoever ends the harness without podman, atomically with the look whether its session
+    /// may still have one. So a harness that starts can always be ended by
+    /// [`Self::shut_harness`], and one that a stop or a kill came before never starts.
+    ///
+    /// # Errors
+    /// [`HarnessClaimError::NotLive`] when the session is stopping or no longer live, or holds no
+    /// claim.
+    pub(super) fn harness_starts(
+        &self,
+        id: &str,
+        init: Arc<HarnessInit>,
+    ) -> Result<(), HarnessClaimError> {
+        let mut live = self.lock();
+        let admitted = live.admits(id);
+        match live.harnesses.get_mut(id) {
+            Some(place) if admitted => {
+                *place = Some(init);
+                Ok(())
+            }
+            _ => Err(HarnessClaimError::NotLive(id.to_owned())),
+        }
+    }
+
+    /// The init of `id`'s harness, once it was handed in and until the claim is freed.
+    pub(super) fn harness_init(&self, id: &str) -> Option<Arc<HarnessInit>> {
+        self.lock().harness_init(id)
+    }
+
+    /// Shuts `id`'s door as [`Self::shut`], and takes the init of its harness in the same step: a
+    /// harness still launching is refused by [`Self::harness_starts`], any other is returned.
+    pub(super) fn shut_harness(&self, id: &str) -> Option<Arc<HarnessInit>> {
+        let mut live = self.lock();
+        live.shut(id);
+        live.harness_init(id)
     }
 
     /// Whether `id`'s harness is claimed.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn has_harness(&self, id: &str) -> bool {
-        self.lock().harnesses.contains(id)
+        self.lock().harnesses.contains_key(id)
     }
 
     /// Frees `id`'s harness claim: its containers are confirmed gone, or never existed. A session
@@ -478,9 +530,7 @@ impl Sessions {
     /// claim for it is refused as for a session that is not live. What is left of each then.
     pub(crate) fn shut(&self, id: &str) -> Beside {
         let mut live = self.lock();
-        if let Some(held) = live.held.get_mut(id) {
-            held.shut = true;
-        }
+        live.shut(id);
         Beside {
             harness: live.state(Role::Harness, id),
             instance: live.state(Role::Inference, id),
@@ -654,6 +704,42 @@ mod tests {
         s.free_harness("a");
         assert!(!s.has_harness("a") && !s.is_live("a"));
         assert!(s.has_harness("b") && s.is_live("b"));
+    }
+
+    /// A harness hands in its init as its last step before it starts, only while its session may
+    /// have one and holds its claim; whoever shuts the door finds it from then on, until the claim
+    /// is freed, and one that comes after the door was shut never starts.
+    #[test]
+    fn a_harness_starts_only_while_the_door_is_open_and_can_be_ended_from_then_on() {
+        let init = || {
+            let pidfd = crate::sandbox::observer::open_pidfd(std::process::id()).unwrap();
+            Arc::new(HarnessInit::of(pidfd))
+        };
+        let s = Sessions::new(BIG, MANY);
+        let refused = |id: &str| Err(HarnessClaimError::NotLive(id.to_owned()));
+        s.reserve("a", Vec::new(), 1).unwrap();
+        assert_eq!(s.harness_starts("a", init()), refused("a"), "no claim");
+        s.claim_harness("a").unwrap();
+        assert!(s.harness_init("a").is_none(), "launching");
+        let first = init();
+        s.harness_starts("a", Arc::clone(&first)).unwrap();
+        assert!(Arc::ptr_eq(&s.harness_init("a").unwrap(), &first));
+        assert!(s.admits("a"), "the look shuts nothing");
+        assert!(Arc::ptr_eq(&s.shut_harness("a").unwrap(), &first));
+        assert!(!s.admits("a"));
+        assert_eq!(s.harness_starts("a", init()), refused("a"));
+        assert!(Arc::ptr_eq(&s.shut_harness("a").unwrap(), &first), "again");
+        s.free_harness("a");
+        assert!(s.harness_init("a").is_none() && s.shut_harness("a").is_none());
+
+        // One still launching when the door is shut: there is nothing to end yet, and it never
+        // starts.
+        s.reserve("b", Vec::new(), 1).unwrap();
+        s.claim_harness("b").unwrap();
+        assert!(s.shut_harness("b").is_none());
+        assert_eq!(s.harness_starts("b", init()), refused("b"));
+        assert!(s.harness_init("b").is_none() && s.has_harness("b"));
+        assert!(s.shut_harness("c").is_none() && !s.is_live("c"));
     }
 
     /// An instance claims only a live session, and there is one slot for all of them: a second

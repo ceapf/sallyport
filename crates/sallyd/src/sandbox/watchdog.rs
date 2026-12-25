@@ -27,8 +27,10 @@
 //!
 //! Freezing is guarded: unless the session is being killed, the container is unpaused on every
 //! path, panics included, and a failed unpause kills it. A pause that fails because the container
-//! is gone ends the watchdog. A kill audits `session.resource_limit` first (SI-4), then kills and
-//! removes the container until it is confirmed gone, auditing `session.kill_failed` once if the
+//! is gone ends the watchdog. A kill audits `session.resource_limit` first (SI-4). Then it ends what
+//! else writes entries of the session (`end_writers`): its operations close, no instance or harness
+//! is launched any more, and a harness is killed through its pidfd. Then it kills and removes the
+//! workspace's container until it is confirmed gone, auditing `session.kill_failed` once if the
 //! first attempt fails. The kill happens even when an audit entry cannot be written; that
 //! failure gets an error line in the oplog.
 
@@ -48,6 +50,7 @@ use super::scan::LaunchScan;
 use super::stage::{Area, StageBounds, Verdict, measure};
 use super::types::SessionPaths;
 use crate::daemon::crash::{CrashReporter, join_text};
+use crate::tools::ops::Ops;
 
 /// How often the floor task reads free space.
 pub(super) const FLOOR_POLL: Duration = Duration::from_millis(250);
@@ -274,6 +277,8 @@ pub(super) struct Target {
     pub level: AuditLevel,
     /// Held around every `podman exec` into the session, and by the stage task while frozen.
     pub exec_gate: Arc<tokio::sync::Mutex<()>>,
+    /// The session's operations, which a kill closes.
+    pub ops: Ops,
 }
 
 /// Bytes accounted at the last accurate measurement.
@@ -686,12 +691,27 @@ fn stage_args(watch: &StageWatch, measured: Option<u64>, reason: &str) -> Value 
     })
 }
 
-/// Kills and removes the container until it is confirmed gone.
-// TODO(#132): this ends the workspace container only. No daemon path starts a harness today;
-// before one does, a floor kill must end every writer of the session's audit entries.
+/// Ends whoever has entries of the session written besides its workspace, without podman and
+/// without waiting: no instance or harness is launched for it from now on, its operations close (a
+/// call is denied `session-stopping`), and the harness is killed, since each call of it that is
+/// refused is an entry too. Its container is removed by the session's stop, which the end of the
+/// workspace brings. The signal's error, if it could not be sent.
+fn end_writers(launcher: &Launcher, t: &Target) -> rustix::io::Result<()> {
+    let harness = launcher.shut_harness(&t.sid);
+    t.ops.close();
+    harness.map_or(Ok(()), |h| h.kill())
+}
+
+/// Ends the session's other writers ([`end_writers`]), then kills and removes the workspace's
+/// container until it is confirmed gone. Each try does both.
 async fn kill(launcher: &Launcher, t: &Target) {
-    let mut reported = false;
+    let (mut reported, mut signal_reported) = (false, false);
     loop {
+        if let Err(e) = end_writers(launcher, t)
+            && !std::mem::replace(&mut signal_reported, true)
+        {
+            launcher.harness_not_killed(&t.sid, &e.to_string());
+        }
         let signal = [
             "kill".into(),
             "--signal".into(),
