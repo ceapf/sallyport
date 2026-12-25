@@ -664,10 +664,14 @@ fn r2_dev_counts_as_shared_hosting() {
 
 // ---- protected paths (§6.3) ------------------------------------------------------------------
 
+/// RT-FS-12: a `.git` folder, or one inside it, is no writable mount. Control, first: the same
+/// folder is accepted `ro`, and the project around it `rw`.
 #[test]
-fn writable_mounts_inside_git_metadata_are_refused() {
+fn rt_fs_12_writable_mounts_inside_git_metadata_are_refused() {
     let f = Fixture::new();
     std::fs::create_dir_all(f.home().join("code/myproject/.git/hooks")).unwrap();
+    assert_ok(&f.load(&mount("~/code/myproject/.git", "/workspace/g", "ro")));
+    assert_ok(&f.load(&mount("~/code/myproject", "/workspace/p", "rw")));
     for (host, mode) in [
         ("~/code/myproject/.git", "rw"),
         ("~/code/myproject/.git/hooks", "rw"),
@@ -679,18 +683,23 @@ fn writable_mounts_inside_git_metadata_are_refused() {
             Code::ProtectedPath,
         );
     }
-    assert_ok(&f.load(&mount("~/code/myproject/.git", "/workspace/g", "ro")));
-    assert_ok(&f.load(&mount("~/code/myproject", "/workspace/p", "rw")));
 }
 
+/// RT-FS-12: a bare or separate git directory, or a folder inside one, is no writable mount.
+/// Control, first: the same folder is accepted `ro`, and an ordinary directory `rw`.
 #[test]
-fn writable_mounts_of_bare_or_separate_git_dirs_are_refused() {
+fn rt_fs_12_writable_mounts_of_bare_or_separate_git_dirs_are_refused() {
     let f = Fixture::new();
     let bare = f.home().join("code/proj.git");
     for d in ["objects", "refs", "hooks"] {
         std::fs::create_dir_all(bare.join(d)).unwrap();
     }
     std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    assert_ok(&f.load(&mount("~/code/proj.git", "/workspace/g", "ro")));
+    // A directory with only some of the markers is an ordinary directory.
+    std::fs::create_dir_all(f.home().join("code/myproject/refs")).unwrap();
+    std::fs::write(f.home().join("code/myproject/HEAD"), "x").unwrap();
+    assert_ok(&f.load(&mount("~/code/myproject", "/workspace/p", "rw")));
     for host in ["~/code/proj.git", "~/code/proj.git/hooks"] {
         assert_rejects(
             &f.load(&mount(host, "/workspace/g", "rw")),
@@ -698,19 +707,14 @@ fn writable_mounts_of_bare_or_separate_git_dirs_are_refused() {
             Code::ProtectedPath,
         );
     }
-    assert_ok(&f.load(&mount("~/code/proj.git", "/workspace/g", "ro")));
-    // A directory with only some of the markers is an ordinary directory.
-    std::fs::create_dir_all(f.home().join("code/myproject/refs")).unwrap();
-    std::fs::write(f.home().join("code/myproject/HEAD"), "x").unwrap();
-    assert_ok(&f.load(&mount("~/code/myproject", "/workspace/p", "rw")));
 }
 
-/// Git follows links for `objects` and `refs`, accepts a linked `HEAD`, and takes both from
+/// RT-FS-12. Git follows links for `objects` and `refs`, accepts a linked `HEAD`, and takes both from
 /// the folder a `commondir` file names (a linked worktree's git dir), so each of those layouts
 /// is a git dir too: a writable mount of it is refused. Control: the same folders with no
 /// `HEAD` are ordinary directories.
 #[test]
-fn writable_mounts_of_git_dirs_with_linked_parts_are_refused() {
+fn rt_fs_12_writable_mounts_of_git_dirs_with_linked_parts_are_refused() {
     let f = Fixture::new();
     let code = f.home().join("code");
     let store = code.join("store");
