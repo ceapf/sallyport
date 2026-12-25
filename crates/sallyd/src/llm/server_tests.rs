@@ -407,6 +407,17 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
         ),
         ("five stops", json!({"stop": vec!["x"; 5]}), "too-many"),
         ("a tool named a/b", one_tool("a/b", json!({})), "bad-value"),
+        // As the stock openai client's streaming helper gives a turn back (3.66.0).
+        (
+            "a turn with a client's own members",
+            json!({"messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "done", "refusal": null, "annotations": null,
+                 "audio": null, "function_call": null, "tool_calls": null, "parsed": null},
+                {"role": "user", "content": "go"},
+            ]}),
+            "unknown-field",
+        ),
     ] {
         let r = exchange(&llm, &post(&chat(extra))).await;
         assert_eq!(
@@ -467,6 +478,11 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
             ("too-many", &json!(400), &json!("tools")),
             ("too-many", &json!(400), &json!("stop")),
             ("bad-value", &json!(400), &json!("tools[0].function.name")),
+            (
+                "unknown-field",
+                &json!(400),
+                &json!("messages[1].annotations")
+            ),
             ("malformed", &json!(400), &json!("")),
             ("body-too-large", &json!(413), &Value::Null),
         ],

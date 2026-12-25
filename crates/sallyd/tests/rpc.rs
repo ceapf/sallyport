@@ -22,11 +22,12 @@ use sallyd::rpc::agent::{Agent, ToolHandler};
 use sallyd::rpc::listen::Handle;
 use sallyd::rpc::mcp::{Tool, ToolOutcome};
 use sallyd::rpc::record::Recorder;
-use sallyd::sandbox::{AuditSink, CommonArgs, SessionDirs, harness_argv};
+use sallyd::sandbox::{AuditSink, CommonArgs, ImageRef, SessionDirs, harness_argv};
 use sallyd::session::{Registry, SessionInfo, StopOutcome, StopReason};
 use serde_json::{Map, Value, json};
 
 mod common;
+use common::built::idle_harness_image;
 use common::container::*;
 use common::served::sockets_are_exactly;
 use common::{mount, mounts};
@@ -84,8 +85,13 @@ struct Harness {
     model: Arc<Scripted>,
 }
 
-/// Starts a harness container with `agent.sock` and `llm.sock` served.
+/// Starts a harness container with `agent.sock` and `llm.sock` served, the model `script`.
 async fn harness(x: &Lx, tag: &str, script: &str) -> Harness {
+    harness_on(x, tag, load_script(script), &test_image()).await
+}
+
+/// [`harness`] on `image`, its chats answered by `model`.
+async fn harness_on(x: &Lx, tag: &str, model: Arc<Scripted>, image: &ImageRef) -> Harness {
     let paths = x.paths(tag);
     let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
     let sockets = paths.harness_sockets();
@@ -97,10 +103,10 @@ async fn harness(x: &Lx, tag: &str, script: &str) -> Harness {
     let (crash, _) = sallyd::daemon::crash::CrashReporter::channel();
     let agent = Arc::new(Agent::new(Echo, record.clone(), crash.clone()))
         .listen(bind(&sockets.join("agent.sock")).unwrap(), uid);
-    let (llm, model) = serve_llm(&sockets, record, script, crash);
+    let llm = serve_model(&sockets, record, &model, crash);
     let v = x.f.load("");
     // The harness's entry is the relay, listening on the model's port for llm.sock.
-    let argv = harness_argv(&x.common_args(&dirs), &paths, &v, &test_image()).unwrap();
+    let argv = harness_argv(&x.common_args(&dirs), &paths, &v, image).unwrap();
     let container = x.create_and_start(argv).await;
     llm_relay_ready(&container).await;
     Harness {
@@ -120,17 +126,26 @@ fn serve_llm(
     crash: sallyd::daemon::crash::CrashReporter,
 ) -> (Handle, Arc<Scripted>) {
     let model = load_script(script);
+    (serve_model(sockets, record, &model, crash), model)
+}
+
+/// [`serve_llm`] with a model already made.
+fn serve_model(
+    sockets: &Path,
+    record: Recorder,
+    model: &Arc<Scripted>,
+    crash: sallyd::daemon::crash::CrashReporter,
+) -> Handle {
     let settings = Settings {
         model: "local-model".into(),
         context: 4096,
         schemas: SchemaLimits::default(),
     };
-    let llm = Arc::new(Llm::new(Arc::clone(&model), record, settings)).listen(
+    Arc::new(Llm::new(Arc::clone(model), record, settings)).listen(
         bind(&sockets.join("llm.sock")).unwrap(),
         ids().uid,
         crash,
-    );
-    (llm, model)
+    )
 }
 
 /// Waits until the harness's entry relay listens on `127.0.0.1:8080` (for `llm.sock`) in
@@ -329,6 +344,133 @@ fn rt_fs_10_llm_sock_serves_the_harness_through_the_shim() {
                 .all(|(_, a)| a.get("reason") != Some(&json!("peer-uid"))),
             "the harness failed the peer-UID check"
         );
+        h.agent.shutdown().await;
+        h.llm.shutdown().await;
+    });
+}
+
+/// The stock client of the harness image, set up as the image's harness sets it up. Each line it
+/// writes is one step's name and what the step got. In order: a plain turn; that turn put back as
+/// it came, with a question the model answers with two tool calls; those and their results put
+/// back; a stream read by hand; a turn from the client's streaming helper; and that one put back,
+/// whose refusal is the last line.
+const CLIENT: &str = r#"
+import asyncio, json, os, sys
+sys.path.insert(0, "/opt/sallyport/packages")
+from openai import APIStatusError, AsyncOpenAI
+
+def user(text):
+    return {"role": "user", "content": text}
+
+def say(step, got):
+    print(json.dumps([step, got]), flush=True)
+
+async def main():
+    url, key = os.environ["OPENAI_BASE_URL"], os.environ["OPENAI_API_KEY"]
+    schema = {"type": "object"}
+    tools = [{"type": "function", "function": {"name": "echo", "parameters": schema}}]
+    async with AsyncOpenAI(base_url=url, api_key=key, max_retries=0) as client:
+        chats = client.chat.completions
+
+        async def ask(messages, **more):
+            reply = await chats.create(model="session", messages=messages, **more)
+            return reply.choices[0].message
+
+        talk = [user("hi")]
+        talk.append(await ask(talk))
+        say("plain", talk[-1].content)
+        talk.append(user("use the tool"))
+        talk.append(await ask(talk, tools=tools))
+        calls = [call.id for call in talk[-1].tool_calls]
+        say("calls", calls)
+        talk += [{"role": "tool", "tool_call_id": call, "content": "r"} for call in calls]
+        say("results", (await ask(talk, tools=tools)).content)
+
+        parts = []
+        async for chunk in await chats.create(model="session", messages=[user("hi")], stream=True):
+            parts.append(chunk.choices[0].delta.content or "")
+        say("stream", "".join(parts))
+
+        async with chats.stream(model="session", messages=[user("hi")]) as stream:
+            turn = (await stream.get_final_completion()).choices[0].message
+        say("helper", turn.content)
+        try:
+            await ask([user("hi"), turn, user("go on")])
+            say("put back", "answered")
+        except APIStatusError as error:
+            say("put back", [error.status_code, error.code, error.param])
+
+asyncio.run(main())
+"#;
+
+/// The image job, RT-INF-03 for the client a harness uses: the stock `openai` client of the built
+/// harness image, over the image's relay. The message its `create` returned, put back as it came,
+/// is accepted, for a plain turn, for a turn with tool calls and with their results; its request
+/// head fits, since the server answers it. The turn its streaming helper returned has null members
+/// of the client's own: put back, it is refused, by name, with one `llm.deny`, and the model never
+/// sees it. Control: in-test, first, the turns from `create`. The harness's command is replaced by
+/// one that idles; the client runs beside it.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_harnesss_client_puts_back_what_it_was_sent() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let calls = json!({"tool_calls": [{"name": "echo", "arguments": {"a": 1}},
+                                          {"name": "echo", "arguments": {}}]});
+        let says = |text: &str| json!({ "content": text });
+        let script = [
+            says("one"),
+            calls,
+            says("two"),
+            says("three"),
+            says("four"),
+            says("never asked for"),
+        ];
+        let script = script.map(|turn| turn.to_string()).join("\n");
+        let model = Arc::new(Scripted::from_script(&Script::parse(&script).unwrap()));
+        let h = harness_on(&x, "client", model, &idle_harness_image()).await;
+        let c = h.container.clone();
+        let run = move || exec_in(&c, &["/usr/local/bin/python3", "-I", "-c", CLIENT]);
+        let (code, out) = tokio::task::spawn_blocking(run).await.unwrap();
+        assert_eq!(code, 0, "{out}");
+        let steps: Vec<Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l:?}: {e}")))
+            .collect();
+        let field = "messages[1].annotations";
+        assert_eq!(
+            steps,
+            [
+                json!(["plain", "one"]),
+                json!(["calls", ["call_2_0", "call_2_1"]]),
+                json!(["results", "two"]),
+                json!(["stream", "three"]),
+                json!(["helper", "four"]),
+                json!(["put back", [400, "unknown-field", field]]),
+            ]
+        );
+        // What was put back is what the model had sent, and the refused chat never reached it.
+        let seen = h.model.seen.lock().unwrap().clone();
+        assert_eq!((seen.len(), h.model.left()), (5, 1));
+        assert_eq!(
+            seen[2].body["messages"][1],
+            json!({"role": "assistant", "content": "one"})
+        );
+        let call = |id: &str, arguments: &str| {
+            json!({"id": id, "type": "function",
+                   "function": {"name": "echo", "arguments": arguments}})
+        };
+        assert_eq!(
+            seen[2].body["messages"][3],
+            json!({"role": "assistant",
+                   "tool_calls": [call("call_2_0", r#"{"a":1}"#), call("call_2_1", "{}")]})
+        );
+        let denied = x.events.all().into_iter();
+        let denied = denied.filter_map(|(e, a)| (e == "llm.deny").then_some(a));
+        let denied: Vec<Value> = denied.collect();
+        assert_eq!(denied.len(), 1, "{denied:?}");
+        assert_eq!(denied[0]["reason"], "unknown-field", "{denied:?}");
+        assert_eq!(denied[0]["field"], field, "{denied:?}");
         h.agent.shutdown().await;
         h.llm.shutdown().await;
     });
