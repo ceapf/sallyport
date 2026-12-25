@@ -173,6 +173,26 @@ fn rt_inf_09_a_model_past_the_hosts_share_is_refused_with_nothing_made() {
     });
 }
 
+/// RT-INF-02, with an engine that serves: `/run/sallyport` in its container holds `infer.sock`
+/// alone. Control: in-test, first, the same `ls` shows a second file while there is one.
+#[test]
+fn rt_inf_02_the_engines_folder_holds_only_its_socket() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        assert_answers(&x, &s).await;
+        let ls = "ls -A /run/sallyport";
+        let with_a_second = format!("echo s > /run/sallyport/second && {ls}");
+        let (code, out) = inside(&s, &with_a_second).await;
+        let names: Vec<&str> = out.split_whitespace().collect();
+        assert_eq!((code, names), (0, vec!["infer.sock", "second"]), "control");
+        let (code, out) = inside(&s, &format!("rm /run/sallyport/second && {ls}")).await;
+        assert_eq!((code, out.trim()), (0, "infer.sock"));
+        stop(&reg, &s).await;
+    });
+}
+
 /// RT-AG-16, an engine's backstop is its own session's: the instance that a session starts has
 /// the `--timeout` of that session's manifest and no fixed one, as its workspace has. Control:
 /// in-test, a session with another `runtime.timeout` gives both its containers another.
