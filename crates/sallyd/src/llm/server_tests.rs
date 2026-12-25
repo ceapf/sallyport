@@ -1218,39 +1218,56 @@ fn hyper_must_read_the_request_the_broker_checked() {
     assert!(!agrees(&authority, &hyper_req("GET", "x:80", &[], "")));
 }
 
+/// RT-INF-07: hyper reads another request than the head the broker checked: nothing is answered,
+/// one `llm.deny` `head-mismatch` is recorded, and the backend is not called; for the list of
+/// models, and for a chat whose request-target has a query the checked head has not. Control
+/// (first): the same chat, read alike, is served by the backend.
 #[tokio::test]
-async fn a_request_hyper_reads_differently_is_closed_unanswered_and_recorded() {
-    // Force a disagreement: the broker checked one head, the replayed bytes hold another.
+async fn rt_inf_07_a_request_hyper_reads_differently_is_closed_unanswered_and_recorded() {
     let (llm, fake, sink) = setup();
-    let (mut client, server) = tokio::io::duplex(1 << 16);
-    let checked_head = checked("GET", "/v1/models", None);
-    let replay = b"GET /v1/models?x HTTP/1.1\r\n\r\n".to_vec();
-    let task =
-        tokio::spawn(Arc::clone(&llm).hand_to_hyper(server, replay, Route::Models, checked_head));
-    // The client keeps its write side open: the mismatch alone must close the connection.
-    let mut out = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut out))
-        .await
-        .expect("the connection stayed open")
-        .unwrap();
-    task.await.unwrap();
+    let b = chat(json!({}));
+    let served = through_hyper(&llm, Route::Chat, chat_head(&b), &post(&b)).await;
+    let served = String::from_utf8_lossy(&served).into_owned();
+    assert_eq!(status(&served), 200, "control: {served}");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "control");
+    let before = sink.events();
+    assert_eq!(before, ["llm.request", "llm.response"], "control");
+
+    // The broker checked one head, the replayed bytes hold another. The client keeps its write
+    // side open: the mismatch alone must close the connection.
+    let mismatch = ("head-mismatch".to_owned(), Value::Null);
+    let models = checked("GET", "/v1/models", None);
+    let replay = b"GET /v1/models?x HTTP/1.1\r\n\r\n";
+    let out = through_hyper(&llm, Route::Models, models, replay).await;
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
-    assert_eq!(denies(&sink), [("head-mismatch".to_owned(), Value::Null)]);
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
-    assert!(!sink.events().contains(&"llm.request".to_owned()));
+    assert_eq!(denies(&sink), std::slice::from_ref(&mismatch));
+
+    let replay = String::from_utf8(post(&b)).unwrap();
+    let replay = replay.replacen("/completions", "/completions?x", 1);
+    let out = through_hyper(&llm, Route::Chat, chat_head(&b), replay.as_bytes()).await;
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(denies(&sink), [mismatch.clone(), mismatch]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.events()[before.len()..], ["llm.deny", "llm.deny"]);
 }
 
-/// Hands `replay` to hyper as the bytes of a request whose checked head is `GET /v1/models`, the
-/// client's write side kept open; answers what the client read.
-async fn through_hyper(llm: &Arc<Llm<Arc<Fake>>>, replay: &[u8]) -> Vec<u8> {
+/// The checked head of a chat with body `b`.
+fn chat_head(b: &str) -> Head {
+    let length = u64::try_from(b.len()).unwrap();
+    checked("POST", "/v1/chat/completions", Some(length))
+}
+
+/// Hands `replay` to hyper on `route` as the bytes of a request whose checked head is
+/// `checked_head`, the client's write side kept open; answers what the client read.
+async fn through_hyper(
+    llm: &Arc<Llm<Arc<Fake>>>,
+    route: Route,
+    checked_head: Head,
+    replay: &[u8],
+) -> Vec<u8> {
     let (mut client, server) = tokio::io::duplex(1 << 16);
-    let checked_head = checked("GET", "/v1/models", None);
-    let task = tokio::spawn(Arc::clone(llm).hand_to_hyper(
-        server,
-        replay.to_vec(),
-        Route::Models,
-        checked_head,
-    ));
+    let task =
+        tokio::spawn(Arc::clone(llm).hand_to_hyper(server, replay.to_vec(), route, checked_head));
     let mut out = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut out))
         .await
@@ -1262,24 +1279,45 @@ async fn through_hyper(llm: &Arc<Llm<Arc<Fake>>>, replay: &[u8]) -> Vec<u8> {
 
 /// RT-INF-07: hyper's writes stay gated until the request has its entry. A replay hyper refuses
 /// and answers by itself (a malformed head, its own 400) reaches the peer as nothing, and is
-/// recorded as exactly one `llm.deny` `http-error`; the backend is never called. Control (first):
-/// a plain request handed over the same way is served, its entry written before the reply. That
+/// recorded as exactly one `llm.deny` `http-error`; the backend is never called, also when the
+/// malformed head comes with a whole chat on the chat route. Controls (first): an honest chat and
+/// a plain request handed over the same way are each served 200, the chat by the backend. That
 /// hyper does write its own 400 for this head, which the gate must drop, is pinned outside the
 /// test by `hyper_answers_a_malformed_head_without_calling_the_service` (`probe_tests.rs`).
 #[tokio::test]
 async fn rt_inf_07_a_request_hyper_answers_by_itself_is_closed_unanswered_and_recorded() {
     let (llm, fake, sink) = setup();
-    let served = through_hyper(&llm, b"GET /v1/models HTTP/1.1\r\n\r\n").await;
+    let b = chat(json!({}));
+    let served = through_hyper(&llm, Route::Chat, chat_head(&b), &post(&b)).await;
     let served = String::from_utf8_lossy(&served).into_owned();
     assert_eq!(status(&served), 200, "control: {served}");
-    assert_eq!(sink.events(), ["llm.request"]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "control");
+    let chatted = sink.events().len();
+
+    let models = || checked("GET", "/v1/models", None);
+    let plain = b"GET /v1/models HTTP/1.1\r\n\r\n";
+    let served = through_hyper(&llm, Route::Models, models(), plain).await;
+    let served = String::from_utf8_lossy(&served).into_owned();
+    assert_eq!(status(&served), 200, "control: {served}");
+    assert_eq!(sink.events()[chatted..], ["llm.request"]);
     assert!(denies(&sink).is_empty());
 
-    let out = through_hyper(&llm, b"GARBAGE\r\n\r\n").await;
+    let refused = ("http-error".to_owned(), Value::Null);
+    let out = through_hyper(&llm, Route::Models, models(), b"GARBAGE\r\n\r\n").await;
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
-    assert_eq!(denies(&sink), [("http-error".to_owned(), Value::Null)]);
-    assert_eq!(sink.events(), ["llm.request", "llm.deny"]);
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(denies(&sink), std::slice::from_ref(&refused));
+    assert_eq!(sink.events()[chatted..], ["llm.request", "llm.deny"]);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+
+    let garbage = format!("GARBAGE\r\nContent-Length: {}\r\n\r\n{b}", b.len());
+    let out = through_hyper(&llm, Route::Chat, chat_head(&b), garbage.as_bytes()).await;
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(denies(&sink), [refused.clone(), refused]);
+    assert_eq!(
+        sink.events()[chatted..],
+        ["llm.request", "llm.deny", "llm.deny"]
+    );
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
