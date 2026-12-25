@@ -307,10 +307,12 @@ async fn a_schema_past_the_servers_settings_is_refused_by_name() {
 
 /// RT-INF-03 on llm.sock: unknown fields, a huge token limit, a 10 MiB body, `n:
 /// 100`, `logit_bias` on 100k tokens; and a path-like `model`, which is dropped (Task 7
-/// decision 1) so the backend never sees it. Each refusal writes one `llm.deny` row, in order.
+/// decision 1): its name is in nothing the check hands on, neither the chat the backend gets nor
+/// the request's entries. Each refusal writes one `llm.deny` row, in order.
 ///
 /// In-test control (first): one valid chat on the same server reaches the backend, so
-/// `fake.calls` is 1, and it is still exactly 1 after the refusals.
+/// `fake.calls` is 1, and it is still exactly 1 after the refusals. For the name: the same search
+/// finds the request's own message in the chat and its path in the entries.
 #[tokio::test]
 async fn rt_inf_03_request_validation_on_llm_sock() {
     let (llm, fake, sink) = setup();
@@ -392,15 +394,28 @@ async fn rt_inf_03_request_validation_on_llm_sock() {
         ],
         "one llm.deny row per refusal, in order, naming its field"
     );
-    let r = exchange(
-        &llm,
-        &post(&chat(json!({"model": "../../models/other.gguf"}))),
-    )
-    .await;
+    let base = sink.rows().len();
+    let marker = "the-requests-own-message";
+    let named = json!({
+        "model": "../../models/other.gguf",
+        "messages": [{"role": "user", "content": marker}],
+    });
+    let r = exchange(&llm, &post(&chat(named))).await;
     assert_eq!(status(&r), 200);
     let seen = fake.seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     assert!(!seen[1].body.contains_key("model"));
+    // Everything the check hands on: the whole chat, and every entry written for the request.
+    let handed = format!("{:?}", seen[1]);
+    let entries = format!("{:?}", &sink.rows()[base..]);
+    assert!(handed.contains(marker), "control: {handed}");
+    assert!(
+        entries.contains("/v1/chat/completions"),
+        "control: {entries}"
+    );
+    for (place, text) in [("the chat", &handed), ("the entries", &entries)] {
+        assert!(!text.contains("other.gguf"), "in {place}: {text}");
+    }
 }
 
 #[tokio::test]
