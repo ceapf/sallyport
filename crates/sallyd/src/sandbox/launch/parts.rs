@@ -166,6 +166,13 @@ pub(crate) enum OnDrop {
     Nothing,
 }
 
+/// Whether a failed launch's cleanup may remove `dir`: only one of `owned`, the directories this
+/// role's launch can create (a workspace's `sessions/<id>` under either root), and never one
+/// above or inside them.
+pub(super) fn may_remove(dir: &Path, owned: &[PathBuf]) -> bool {
+    owned.iter().any(|o| o == dir)
+}
+
 /// What dropping a handle owned by `owner` does, with or without a runtime to spawn the stop
 /// on. Only a caller's handle is stopped; a launcher's stop that is itself dropped is never
 /// spawned again (no stop chases its own drop).
@@ -781,6 +788,20 @@ mod tests {
     fn scratch(tag: &str) -> (PathBuf, Scratch) {
         let guard = crate::egress::scratch::scratch("parts-unit", tag);
         (std::fs::canonicalize(&*guard).unwrap(), guard)
+    }
+
+    /// A failed launch's cleanup removes the launch's own directories, each of them, and no
+    /// other: not another session's, nor one above or inside its own.
+    #[test]
+    fn a_cleanup_removes_only_the_launchs_own_directories() {
+        let owned = ["/d/sessions/a", "/r/sessions/a"].map(PathBuf::from);
+        for own in &owned {
+            assert!(may_remove(own, &owned), "{own:?}");
+        }
+        for other in ["/d/sessions/b", "/d/sessions", "/d/sessions/a/ws", "/"] {
+            assert!(!may_remove(Path::new(other), &owned), "{other}");
+        }
+        assert!(!may_remove(Path::new("/d/sessions/a"), &[]));
     }
 
     /// An entry names the session and the role, for every role.

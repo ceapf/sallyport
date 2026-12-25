@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use sallyd::sandbox::{
@@ -1288,6 +1289,78 @@ async fn harness_at(end: End) {
     x.launcher.stop_role(h).await.unwrap();
     x.stop(ws).await;
     x.assert_no_crash();
+}
+
+/// RT-AG-08b: a harness launch task lost while its launch is admitted, before anything is made,
+/// holds no claim. Control first: a harness launch that runs through holds the claim (a second
+/// one of the session is refused), and is stopped. Then the next launch task ends at its second
+/// poll, in the wait for the check of the session's folders: the caller gets `Lost`, no harness
+/// container or probe is listed, nothing is unconfirmed, no guard acted and the launcher writes
+/// no refusal, for nothing was claimed or made; the session's harness then launches, and the
+/// workspace answers. The runtime has one thread for blocking work, held until the task's first
+/// poll is over, so that poll always ends in that wait.
+#[test]
+fn rt_ag_08b_a_harness_launch_task_lost_in_its_admission_holds_nothing() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (x, _dir, _gone) = stepped("harness-admission");
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let ws = x.launch(&v, "h").await.unwrap();
+        let id = ws.paths().id().as_str().to_owned();
+
+        let h = x.launcher.launch_harness(x.harness(&v, "h")).await.unwrap();
+        let second = x.launcher.launch_harness(x.harness(&v, "h")).await;
+        assert!(
+            matches!(
+                &second,
+                Err(LaunchError::Harness(HarnessClaimError::Claimed(_)))
+            ),
+            "control: a second harness: {second:?}"
+        );
+        x.launcher.stop_role(h).await.unwrap();
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::clone(&polls);
+        let second_poll = move || polled.fetch_add(1, Ordering::Relaxed) > 0;
+        let mut at = x.steps.arm_next(End::Panic, second_poll);
+        let (free, held) = std::sync::mpsc::channel::<()>();
+        let holder =
+            tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(60)));
+        let launcher = Arc::clone(&x.launcher);
+        let req = x.harness(&v, "h");
+        let launch = tokio::spawn(async move { launcher.launch_harness(req).await });
+        // One thread runs this test and the task: once the count is seen, that poll is over.
+        until(&x, "the launch task's first poll", || {
+            polls.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        free.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        at.reached().await;
+        at.go();
+        let e = launch.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&e, LaunchError::Lost(s) if s.as_str() == id),
+            "{e}"
+        );
+        assert!(!any_left("h", &id), "a container of the lost harness");
+        assert!(x.launcher.unconfirmed_containers().is_empty());
+
+        let h = x.launcher.launch_harness(x.harness(&v, "h")).await;
+        let h = h.unwrap_or_else(|e| panic!("the harness claim is still held: {e}"));
+        assert!(lost_refusals(&x).is_empty(), "{:?}", lost_refusals(&x));
+        assert!(guard_lines(&x).is_empty(), "{:?}", guard_lines(&x));
+        let (code, out) = exec(&ws, "echo still").await;
+        assert_eq!((code, out.trim()), (0, "still"), "the workspace");
+        x.launcher.stop_role(h).await.unwrap();
+        x.stop(ws).await;
+        x.assert_no_crash();
+    });
 }
 
 /// RT-AG-08b: an inference launch task lost right after its container's `create` holds nothing

@@ -39,7 +39,9 @@ impl Launcher {
     /// # Errors
     /// [`LaunchError`]; the container is removed and `sandbox.refuse` (or a mismatch event) is
     /// audited, as for the workspace. [`LaunchError::Lost`]'s `sandbox.refuse` is written later,
-    /// by the cleanup the launch guard hands the launch to, and may never be.
+    /// by the cleanup the launch guard hands the launch to, and may never be; a task lost in its
+    /// admission has claimed and made nothing, so it has no guard and the launcher writes
+    /// nothing. The caller of a lost launch therefore writes an entry of its own.
     pub async fn launch_harness(
         self: &Arc<Self>,
         req: HarnessRequest,
@@ -47,19 +49,14 @@ impl Launcher {
         self.spawn_role(Request::Harness(req), None).await
     }
 
-    /// Step 0: the image, then the session's harness claimed (only while it is live), then the
-    /// session's directories checked; a failure frees the claim.
+    /// Step 0: the image, the session's directories checked, then the session's harness claimed
+    /// (only while it is live). The claim comes last, with no await after it, so a launch task
+    /// cut short here never holds it without the guard that frees it (RT-AG-08b).
     pub(super) async fn admit_harness(&self, req: &HarnessRequest) -> Result<Chosen, LaunchError> {
         let image = req.image()?;
-        let sid = req.paths.id().as_str();
-        self.sessions.claim_harness(sid)?;
         let paths = req.paths.clone();
-        if let Err(e) =
-            blocking(move || check_harness_dirs(&paths).map_err(LaunchError::NoSession)).await
-        {
-            self.sessions.free_harness(sid);
-            return Err(e);
-        }
+        blocking(move || check_harness_dirs(&paths).map_err(LaunchError::NoSession)).await?;
+        self.sessions.claim_harness(req.paths.id().as_str())?;
         Ok(image)
     }
 
