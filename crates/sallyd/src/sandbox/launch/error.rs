@@ -153,8 +153,10 @@ pub enum LaunchError {
     },
     /// `images.lock` or the inference image itself names another engine commit than the one the
     /// model checks were written for, or none.
-    // TODO(#182): say how to build and install the right image.
-    #[error("{0}, and this sallyd's model checks are for engine commit {ENGINE_COMMIT}")]
+    #[error(
+        "{0}, and this sallyd's model checks are for engine commit {ENGINE_COMMIT}: run `make \
+         images`, then `make images-install`, then restart sallyd"
+    )]
     EngineMismatch(EngineFault),
     /// A host object a harness or inference launch pinned changed before `podman init`.
     #[error("pinned path: {0}")]
@@ -612,8 +614,8 @@ mod tests {
 
     /// The commit in `images.lock` and the one in the image's label `sallyport.engine-commit` are
     /// each held to the model checks' own: another, a missing or a malformed one is
-    /// `engine-mismatch`, and the text says which of the two is at fault and how. A malformed
-    /// label is not shown.
+    /// `engine-mismatch`, and the text says which of the two is at fault and how, and what to
+    /// run. A malformed label is not shown.
     #[test]
     fn an_engine_of_another_commit_is_refused_naming_the_lock_or_the_label() {
         let lock = |commit: &str| {
@@ -623,6 +625,7 @@ mod tests {
         };
         assert!(known_engine(Some(&lock(ENGINE_COMMIT))).is_ok());
         let other = "0".repeat(40);
+        let steps = ": run `make images`, then `make images-install`, then restart sallyd";
         for (bundled, named) in [(Some(lock(&other)), other.as_str()), (None, "missing")] {
             let e = known_engine(bundled.as_ref()).unwrap_err();
             assert_eq!(e.reason(), "engine-mismatch");
@@ -630,6 +633,7 @@ mod tests {
             let want = format!("engine_commit is {named}, and");
             assert!(e.detail().contains(&want), "{e}");
             assert!(e.detail().contains(ENGINE_COMMIT), "{e}");
+            assert!(e.detail().ends_with(steps), "{e}");
         }
         let labelled = |label: &str| {
             let config = json!({"Labels": {"other": "x", "sallyport.engine-commit": label}});
@@ -638,7 +642,7 @@ mod tests {
         let says = |what: &str| {
             format!(
                 "the inference image's label sallyport.engine-commit is {what}, and this \
-                 sallyd's model checks are for engine commit {ENGINE_COMMIT}"
+                 sallyd's model checks are for engine commit {ENGINE_COMMIT}{steps}"
             )
         };
         assert!(labelled(ENGINE_COMMIT).is_ok());

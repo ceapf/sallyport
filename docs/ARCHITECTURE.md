@@ -478,11 +478,11 @@ has removed it, below).
    owned by the user and 0700. Before any of them is made comes the **image check** (`images.rs`,
    RT-SUP-01/02/08): hermetic `podman image exists` must find the pinned reference and `image
    inspect` must list the pinned digest among its `RepoDigests` (exactly one JSON list of
-   strings; anything else is refused). Otherwise the launch is refused `digest-mismatch`; a podman error is refused as `podman`. The
-   check exists for the clear reason only: enforcement is the digest reference plus
-   `--pull=never` at `podman create`, so nothing depends on the gap between the two. A bundled
-   image's contract label is read there too, by digest (§3.1): `image-mismatch`, also when the
-   image's config cannot be read or is over 64 KiB.
+   strings; anything else is refused). Otherwise the launch is refused `digest-mismatch`; a podman
+   error is refused as `podman`. The check exists for the clear reason only: enforcement is the
+   digest reference plus `--pull=never` at `podman create`, so nothing depends on the gap between
+   the two. A bundled image's contract label is read there too, by digest (§3.1):
+   `image-mismatch`, also when the image's config cannot be read or is over 64 KiB.
 5. **Argv** (§3.2), then, with `network.mode: proxy` only, the **egress listener** (Task 8):
    `sessions/<id>/workspace/net.sock` is bound 0600 (through `/proc/self/fd` of the opened
    directory, so no path length can exceed `sun_path`) and served by the session's proxy. A bind
