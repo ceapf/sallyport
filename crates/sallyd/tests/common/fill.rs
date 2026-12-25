@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// The longest time between two looks of a [`Held`].
+/// The pause between two looks of a [`Held`]; the readings and a growing file come on top.
 const STEP: Duration = Duration::from_millis(20);
 
 /// Bytes available to unprivileged users on the filesystem of the test fixtures.
@@ -74,6 +74,13 @@ pub fn take_back(lowest: u64, before: u64, free: u64, after: u64, stop: u64) -> 
 /// ([`take_back`]). It runs on a thread of its own: the watchdog under test runs on the test's
 /// one-thread runtime, which a blocking `fallocate` would hold up. The thread ends with the
 /// value, also when the test fails.
+///
+/// For a `stage_size` test: what others free is missing from the used space for a moment, until
+/// it is taken back. The watchdog can read the used space in that moment, and then the taking
+/// back counts as growth and can wake a walk, as any other process's writes can. So under load the
+/// session's own growth is not the only thing that wakes a walk, but it is always enough by
+/// itself: the moment only lowers what the growth is counted from. A walk measures the session's
+/// own directories, and the host file is not in them.
 pub struct Held {
     fill: Arc<Fill>,
     files: Arc<Vec<File>>,
@@ -130,7 +137,7 @@ impl Held {
     pub fn end(&mut self) -> Figures {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            t.join().expect("held: the host file grew");
+            t.join().expect("held: the host file could not grow");
         }
         Figures {
             written: allocated(&self.files),

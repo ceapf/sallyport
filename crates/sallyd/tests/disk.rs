@@ -512,8 +512,9 @@ fn a_launch_that_writes_no_host_folder_is_refused_below_the_floor_on_the_audit_f
 /// meets an entry that vanished between its listing and its `stat`: the verdict is
 /// `stage-size`, never `unmeasurable`. A race that rarely fires cannot show a walk that is
 /// not frozen, so the host also watches the container's cgroup: it must be seen frozen.
-/// The session's own growth has to wake the walk. Space that other processes free would hide it
-/// (THREAT_MODEL §6, a known gap of `stage_size`), so a host file takes that back ([`Held`]).
+/// The session's own growth has to be enough to wake the walk. Space that other processes free
+/// would hide it (THREAT_MODEL §6, a known gap of `stage_size`), so a host file takes that back
+/// ([`Held`]).
 #[test]
 fn rt_ag_09_rename_churn_does_not_evade_stage_size() {
     let _serial = serial();

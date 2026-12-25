@@ -341,7 +341,7 @@ async fn gone_within_deadline(container: &str) -> bool {
 /// mount is killed and `session.resource_limit` is audited first. Within the limit it keeps
 /// running, and so does another session (6c-1 security review L4). `stop` still tears the killed
 /// session down and keeps its staged data. A host file takes back what other processes free
-/// ([`Held`]), here and in the test below, so the session's own growth wakes the walk.
+/// ([`Held`]), here and in the test below, so the session's own growth is enough to wake the walk.
 #[test]
 fn rt_ag_09_writing_past_stage_size_kills_the_session() {
     rt().block_on(async {
@@ -371,13 +371,12 @@ fn rt_ag_09_writing_past_stage_size_kills_the_session() {
         let (code, out) = exec(&small, ": > /workspace/o/big").await;
         assert_eq!(code, 0, "{out}");
         let big = small.paths().stage(1).upper.join("big");
-        let _held = Held::start(Fill::at(x.f.root.join("hog")), &[big], None, 0);
+        let mut held = Held::start(Fill::at(x.f.root.join("hog")), &[big], None, 0);
         // The write itself may be cut short by the kill.
         let _ = exec(&small, "dd if=/dev/zero of=/workspace/o/big bs=1M count=16").await;
-        assert!(
-            gone_within_deadline(small.container()).await,
-            "the watchdog killed the session"
-        );
+        let gone = gone_within_deadline(small.container()).await;
+        let saw = held.end();
+        assert!(gone, "the watchdog killed the session: {saw:?}");
         let limit = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(limit["resource"], "stage_size", "{limit}");
         assert_eq!(limit["limit"], 4 << 20, "{limit}");
@@ -420,16 +419,15 @@ fn rt_ag_09_writing_past_stage_size_into_a_git_overlay_kills_the_session() {
         let (code, out) = exec(&r, ": > /workspace/p/.git/pack").await;
         assert_eq!(code, 0, "{out}");
         let pack = r.paths().git_overlay(0).upper.join("pack");
-        let _held = Held::start(Fill::at(x.f.root.join("hog")), &[pack], None, 0);
+        let mut held = Held::start(Fill::at(x.f.root.join("hog")), &[pack], None, 0);
         let _ = exec(
             &r,
             "dd if=/dev/zero of=/workspace/p/.git/pack bs=1M count=16",
         )
         .await;
-        assert!(
-            gone_within_deadline(r.container()).await,
-            "the watchdog killed the session"
-        );
+        let gone = gone_within_deadline(r.container()).await;
+        let saw = held.end();
+        assert!(gone, "the watchdog killed the session: {saw:?}");
         let limit = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(limit["area"], "filesystem.mounts[0].git[0]", "{limit}");
         assert_eq!(limit["reason"], "stage-size", "{limit}");

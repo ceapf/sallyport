@@ -283,7 +283,7 @@ fn the_exec_gate_is_held_only_while_a_command_starts() {
 
 /// RT-AG-09 (#24): writing past `stage_size` inside one long gated exec gets the session killed
 /// while the command still runs. A host file takes back what other processes free ([`Held`]), so
-/// the session's own growth wakes the walk.
+/// the session's own growth is enough to wake the walk.
 #[test]
 fn rt_ag_09_stage_size_is_enforced_during_one_long_exec() {
     let _serial = io_lock(true);
@@ -300,11 +300,12 @@ fn rt_ag_09_stage_size_is_enforced_during_one_long_exec() {
         let made = run.run(&sh(": > /workspace/o/f"), "/").await;
         let file = r.paths().stage(0).upper.join("f");
         assert!(file.exists(), "{made:?}");
-        let _held = Held::start(Fill::at(x.f.root.join("hog")), &[file], None, 0);
+        let mut held = Held::start(Fill::at(x.f.root.join("hog")), &[file], None, 0);
         let argv = sh("dd if=/dev/zero of=/workspace/o/f bs=1M count=96 2>/dev/null; sleep 120");
         let started = Instant::now();
         let out = tokio::time::timeout(Duration::from_secs(90), run.run(&argv, "/")).await;
-        let out = out.expect("the command outlived the session");
+        let saw = held.end();
+        let out = out.unwrap_or_else(|_| panic!("the command outlived the session: {saw:?}"));
         assert!(
             started.elapsed() < Duration::from_secs(90),
             "killed only after the command ended: {out:?}"
