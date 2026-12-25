@@ -212,7 +212,7 @@ mod splice;
 #[cfg(test)]
 pub(crate) use intercept::request_entry;
 pub use intercept::{MAX_REQUEST_HEAD, MAX_RESPONSE_HEAD, Summary, upstream_builder};
-pub use intercept_tls::{Interception, trusting, upstream_client};
+pub use intercept_tls::{Interception, crypto_provider, trusting, upstream_client};
 
 /// What a session's proxy is built from.
 pub struct Parts<R, D, H> {

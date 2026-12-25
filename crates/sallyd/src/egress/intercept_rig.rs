@@ -142,14 +142,12 @@ fn upstream_pki(name: &str) -> (CertificateDer<'static>, Arc<rustls::ServerConfi
         .signed_by(&leaf_key, &issuer)
         .unwrap();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![leaf.der().clone()], key)
-    .unwrap();
+    let cfg = rustls::ServerConfig::builder_with_provider(crate::egress::server::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf.der().clone()], key)
+        .unwrap();
     (ca_cert.der().clone(), Arc::new(cfg))
 }
 
@@ -458,13 +456,12 @@ impl Rig {
         }
         let mut roots = RootCertStore::empty();
         roots.add(self.session_ca.clone()).unwrap();
-        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut cfg =
+            rustls::ClientConfig::builder_with_provider(crate::egress::server::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let name = rustls::pki_types::ServerName::try_from(HOST).unwrap();
         let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))

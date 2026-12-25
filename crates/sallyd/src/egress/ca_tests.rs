@@ -36,7 +36,7 @@ fn parsed(der: &[u8]) -> X509Certificate<'_> {
 fn verifier(ca: &CertificateDer<'static>) -> Arc<WebPkiServerVerifier> {
     let mut roots = RootCertStore::empty();
     roots.add(ca.clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::egress::server::crypto_provider();
     WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
         .build()
         .unwrap()

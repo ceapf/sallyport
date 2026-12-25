@@ -21,7 +21,7 @@ use tokio_rustls::client::TlsStream;
 
 use super::PullError;
 use crate::egress::addr;
-use crate::egress::server::{Dialer, HostAddrs, MAX_ANSWER, MAX_DIALS, Resolver};
+use crate::egress::server::{Dialer, HostAddrs, MAX_ANSWER, MAX_DIALS, Resolver, crypto_provider};
 
 /// Longest wait for the lookup.
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -95,8 +95,7 @@ pub(super) async fn tls<S: AsyncRead + AsyncWrite + Unpin>(
 pub(super) fn client_config(
     roots: Arc<rustls::RootCertStore>,
 ) -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut c = rustls::ClientConfig::builder_with_provider(provider)
+    let mut c = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
