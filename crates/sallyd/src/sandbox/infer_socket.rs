@@ -23,7 +23,7 @@ use super::connect::{Cause, Check, ConnectError, check, connect, instance_root};
 use super::entries::{REFUSE_EVENT, socket_refused_entry};
 use super::launch::{AuditSink, Subject};
 use super::overlap::Sessions;
-use super::types::UserIds;
+use super::types::{Role, UserIds};
 use crate::llm::engine::{Dial, DialError};
 use crate::oplog::Oplog;
 
@@ -153,7 +153,7 @@ impl Refusals {
         let Cause::Refused(check) = cause else {
             return;
         };
-        let work = self.0.sessions.instance_work(self.0.session());
+        let work = self.0.sessions.role_work(Role::Inference, self.0.session());
         let log = Arc::clone(&self.0);
         let written = tokio::spawn(async move {
             if !log.write(check).await {

@@ -56,7 +56,7 @@ use crate::sandbox::mount_probe::{
 use crate::sandbox::observer::{InstanceObserver, InstanceWatch, open_pidfd};
 use crate::sandbox::oci::intent::Built;
 use crate::sandbox::oci::mounts::destinations;
-use crate::sandbox::overlap::InstanceWork;
+use crate::sandbox::overlap::{HarnessClaimError, RoleWork};
 use crate::sandbox::scan::LaunchScan;
 use crate::sandbox::types::{CheckedRuntime, CommonArgs, ModelLease, Role, SessionPaths};
 use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
@@ -150,11 +150,11 @@ pub struct RoleRunning {
     pub(super) owner: Owner,
     /// The launcher that stops it when it is dropped.
     pub(super) launcher: Stopper,
-    /// An inference instance's work, counted while this handle exists: its session's stop waits
-    /// for the handle's end, so for its last entry. A harness has none. The last field: fields
+    /// The work on the role, counted while this handle exists: its session's stop waits for the
+    /// handle's end, so for its last entry. The last field: fields
     /// drop in order, so the work ends after the observer was told to end (an append of its that
     /// has begun still lands, TODO(#156)).
-    pub(super) work: Option<InstanceWork>,
+    pub(super) work: Option<RoleWork>,
 }
 
 impl Drop for RoleRunning {
@@ -308,9 +308,9 @@ pub(super) enum Launched {
 }
 
 impl Launched {
-    /// A role's handle given the model lease its launch held and its share of the launch's work
-    /// (an inference instance's; `None` for a harness). A workspace holds neither.
-    fn holding(self, lease: Option<ModelLease>, work: Option<InstanceWork>) -> Self {
+    /// A role's handle given the model lease its launch held (`None` for a harness) and its share
+    /// of the launch's work. A workspace holds neither.
+    fn holding(self, lease: Option<ModelLease>, work: Option<RoleWork>) -> Self {
         match self {
             Self::Role(mut r) => {
                 r.lease = lease;
@@ -451,23 +451,23 @@ impl HandOff for Launcher {
 
 impl Launcher {
     /// Runs `req` in its own task: dropping the returned future does not interrupt it, and a
-    /// launch that finishes after its caller went away is stopped again. `work` counts an
-    /// instance's launch; the task holds it to its end, and what the launch makes holds a clone.
+    /// launch that finishes after its caller went away is stopped again. `work` counts the
+    /// launch; the task holds it to its end, and what the launch makes holds a clone.
     pub(super) async fn spawn_role(
         self: &Arc<Self>,
         req: Request,
-        work: Option<InstanceWork>,
+        work: RoleWork,
     ) -> Result<RoleRunning, LaunchError> {
         let id = req.subject().id().clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let this = Arc::clone(self);
         self.spawn_launch(move |slot| async move {
-            let result = match this.launch_role(&req, &slot, work.as_ref()).await {
+            let result = match this.launch_role(&req, &slot, Some(&work)).await {
                 Ok(Launched::Role(r)) => Ok(r),
                 Ok(Launched::Workspace(w)) => {
                     let (r, _) = *w;
                     this.stop_unreceived(r).await;
-                    Err(this.wrong_handle(&req, &slot, work.clone()).await)
+                    Err(this.wrong_handle(&req, &slot, Some(work.clone())).await)
                 }
                 Err(e) => Err(e),
             };
@@ -486,12 +486,12 @@ impl Launcher {
     /// refuses before `create`): its caller has stopped that handle with the stop that retries
     /// until the container is gone. What the request itself made is then cleaned up as after
     /// any failed launch (its directories, then its claim), and the launch is refused
-    /// `internal`. `work`: an instance's, held by that cleanup too.
+    /// `internal`. `work`: an instance's or a harness's, held by that cleanup too.
     pub(super) async fn wrong_handle(
         self: &Arc<Self>,
         req: &Request,
         slot: &EndedSlot,
-        work: Option<InstanceWork>,
+        work: Option<RoleWork>,
     ) -> LaunchError {
         let owned = req.owned();
         let progress = Progress {
@@ -507,12 +507,13 @@ impl Launcher {
 
     /// The one launch path. Every `Err` it returns went through `refused()`:
     /// audited, or `Unaudited`. `slot` is where this task's end is told
-    /// ([`Launcher::spawn_launch`]); the launch's guard carries it. `work`: an instance's.
+    /// ([`Launcher::spawn_launch`]); the launch's guard carries it. `work`: an instance's
+    /// or a harness's.
     pub(super) async fn launch_role(
         self: &Arc<Self>,
         req: &Request,
         slot: &EndedSlot,
-        work: Option<&InstanceWork>,
+        work: Option<&RoleWork>,
     ) -> Result<Launched, LaunchError> {
         let image = match self.admit(req).await {
             Ok(i) => i,
@@ -654,8 +655,7 @@ impl Launcher {
         let id = held.subject.id().as_str();
         match held.role {
             Role::Workspace => self.sessions.release(id),
-            Role::Harness => self.sessions.free_harness(id),
-            Role::Inference => self.sessions.free_instance(id),
+            role => self.sessions.free(role, id),
         }
     }
 
@@ -775,6 +775,14 @@ impl Launcher {
         let pid = self.init_pid(&container).await?;
         let (init_dir, observed, pidfd) = blocking(move || inside(pid, &expect, role)).await?;
         self.verify_config(&container, &built.intent).await?;
+        if role == Role::Harness {
+            // Its claim was taken before the probe and `create`, and the session may be stopping
+            // since: then nothing of the harness runs (RT-AG-08b).
+            let id = subject.id().as_str();
+            if !self.sessions.admits(id) {
+                return Err(HarnessClaimError::NotLive(id.to_owned()).into());
+            }
+        }
         self.run("start", self.podman.spec_args("start", &container))
             .await?;
         tokio::time::sleep(START_GRACE).await;

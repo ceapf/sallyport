@@ -8,8 +8,8 @@ use serde_json::json;
 
 use super::parts::{
     CleanupTries, Directories, Made, NextTry, Owner, Presence, STOP_RETRIES_AFTER_REMOVAL, Subject,
-    abandoned_entry, abandoned_line, cleaned_entry, containers_gone, instance_containers,
-    logs_failed_stop_attempt, may_remove, stop_failed_entry,
+    abandoned_entry, abandoned_line, cleaned_entry, containers_gone, logs_failed_stop_attempt,
+    may_remove, role_containers, stop_failed_entry,
 };
 use super::start::Held;
 use super::{
@@ -20,7 +20,7 @@ use crate::sandbox::commands::rm_args;
 use crate::sandbox::orphans::{
     Orphan, not_removed, orphans, ps_args, removal_entry, removal_failed_entry,
 };
-use crate::sandbox::overlap::InstanceState;
+use crate::sandbox::overlap::{Beside, RoleState};
 use crate::sandbox::types::{Role, SessionId, SessionPaths};
 use crate::tools::ops::STOP_DRAIN;
 
@@ -55,11 +55,10 @@ impl Launcher {
     /// directory, `daemon::startup`) and before it binds `control.sock`, then periodically
     /// (`daemon::sweep`): a `podman create` a killed `sallyd` of this installation left running
     /// can make its container after the startup sweep. A workspace launch reserves its id before
-    /// it creates anything and keeps it until its container is confirmed gone; an instance keeps
-    /// its session's id through the model slot, for itself alone, even once the workspace has
-    /// stopped; and ids are never reused. So no sweep removes either's launch in progress. A
-    /// harness still launching or stopping when its session is released can be swept: it is
-    /// going either way, and whoever removes it, both confirm it gone. A container that a stop
+    /// it creates anything and keeps it until its container is confirmed gone; an instance and a
+    /// harness each keep their session's id through their claim (the model slot, the session's
+    /// harness), for that role alone, even once the workspace has stopped; and ids are never
+    /// reused. So no sweep removes a launch or a stop in progress. A container that a stop
     /// removes between the listing and the ownership check is no longer listed by the second
     /// look, so it is neither audited nor removed. Audits each removal before it.
     ///
@@ -356,9 +355,9 @@ impl Launcher {
     /// forms released. A last try with the probe or the container not confirmed gone writes an
     /// oplog error line and `sandbox.cleanup_abandoned` and releases the forms, but keeps the
     /// claim (a workspace's: its mounts, slot and live id, until `sallyd` exits; a harness's:
-    /// its session's harness claim, until that session stops; an instance's: the model slot and
-    /// its session's live id, until that session's stop has removed the container
-    /// ([`Self::take_over_instance`]); RT-AG-08b): no overlapping launch
+    /// its session's harness claim, an instance's: the model slot, each with its session's live
+    /// id, until that session's stop has removed the container
+    /// ([`Self::take_over`]); RT-AG-08b): no overlapping launch
     /// starts while the container may still run. The next start's orphan sweep removes the
     /// container and probe of every role, never a session's directories ([`abandoned_line`]).
     /// Shutdown waits for none of this
@@ -553,11 +552,7 @@ impl Launcher {
         if r.owner == Owner::Launcher {
             self.cleanup_confirmed(r.role, id);
         }
-        match r.role {
-            Role::Harness => self.sessions.free_harness(id),
-            Role::Inference => self.sessions.free_instance(id),
-            Role::Workspace => {}
-        }
+        self.sessions.free(r.role, id);
     }
 
     /// [`Self::stop_role`] for a container nobody holds (a launch nobody received, a dropped
@@ -727,29 +722,30 @@ impl Launcher {
         }
     }
 
-    /// Session `id` is stopping: no instance is launched for it from now on, ever. What is left of
-    /// one at this moment.
-    pub(crate) fn shut_instances(&self, id: &str) -> InstanceState {
-        self.sessions.shut_instances(id)
+    /// Session `id` is stopping: no instance and no harness is launched for it from now on, ever.
+    /// What is left of each at this moment.
+    pub(crate) fn shut(&self, id: &str) -> Beside {
+        self.sessions.shut(id)
     }
 
-    /// What is left of session `id`'s instance now.
-    pub(crate) fn instance_state(&self, id: &str) -> InstanceState {
-        self.sessions.instance_state(id)
+    /// What is left of session `id`'s `role` now.
+    pub(crate) fn role_state(&self, role: Role, id: &str) -> RoleState {
+        self.sessions.role_state(role, id)
     }
 
     /// Resolves once no launch, cleanup, handle, launcher's stop or entry being written of session
-    /// `id`'s instance is left, with what is left then: nothing, or containers an abandoned
+    /// `id`'s `role` is left, with what is left then: nothing, or containers an abandoned
     /// cleanup gave up on.
-    pub(crate) async fn instance_settled(&self, id: &str) -> InstanceState {
-        self.sessions.instance_settled(id).await
+    pub(crate) async fn role_settled(&self, role: Role, id: &str) -> RoleState {
+        self.sessions.role_settled(role, id).await
     }
 
-    /// `sandbox.stop_failed` for an abandoned instance of `session` that `attempts` tries of
-    /// [`Self::take_over_instance`] could not confirm gone, `left` the last one's container and
+    /// `sandbox.stop_failed` for an abandoned `role` of `session` that `attempts` tries of
+    /// [`Self::take_over`] could not confirm gone, `left` the last one's container and
     /// error, once per stop (RT-AUD-03): whether it was written.
     pub(crate) async fn report_take_over_failed(
         &self,
+        role: Role,
         session: &SessionId,
         level: AuditLevel,
         attempts: u32,
@@ -757,31 +753,34 @@ impl Launcher {
     ) -> bool {
         let (container, error) = left;
         let subject = Subject(session.clone());
-        let role = Role::Inference;
         self.audit_stop_failed(&subject, role, container, attempts, error, level)
             .await
     }
 
-    /// The end of a session whose workspace is gone: when nothing of an instance of it is left
-    /// either (no container, launch, cleanup, handle or entry still to come), its socket
-    /// directory is removed, and the token for [`Launcher::close`] says so.
+    /// The end of a session whose workspace is gone: when nothing of an instance or a harness of
+    /// it is left either (no container, launch, cleanup, handle or entry still to come), its
+    /// socket directory is removed, and the token for [`Launcher::close`] says so.
     ///
     /// A launch asked for the session after this looked is refused, as its door is shut; its
     /// `sandbox.refuse` can then follow `session.closed` (TODO(#156)). The one caller, the start
     /// of a session's model, looks first whether the session is stopping, which leaves the
-    /// moment between that look and its launch. A harness is not looked at: no session has one
-    /// yet (TODO(#133)).
+    /// moment between that look and its launch.
     ///
     /// # Errors
-    /// [`LaunchError::Internal`] while an instance is left, or when the directory cannot be
-    /// removed. `gone` stays good for another try.
+    /// [`LaunchError::Internal`] while an instance or a harness is left, or when the directory
+    /// cannot be removed. `gone` stays good for another try.
     pub async fn confirm(&self, gone: &WorkspaceGone) -> Result<Confirmed, LaunchError> {
         let id = gone.paths.id().as_str();
-        let clear = || match self.sessions.instance_state(id) {
-            InstanceState::Clear => Ok(()),
-            left => Err(LaunchError::Internal(format!(
-                "session {id} still has an inference instance ({left:?})"
-            ))),
+        let clear = || {
+            [Role::Harness, Role::Inference].iter().try_for_each(|&r| {
+                match self.sessions.role_state(r, id) {
+                    RoleState::Clear => Ok(()),
+                    left => Err(LaunchError::Internal(format!(
+                        "session {id} still has its {} ({left:?})",
+                        r.as_str()
+                    ))),
+                }
+            })
         };
         clear()?;
         self.remove_sockets(&gone.paths).await?;
@@ -793,30 +792,36 @@ impl Launcher {
         })
     }
 
-    /// Removes what an abandoned launch cleanup left of session `id`'s instance: the probe
-    /// `sp-probe-infer-<id>` and the container `sp-infer-<id>`, by name, each confirmed gone.
-    /// Then, in this order: `sandbox.cleaned` (`attempts`: the stop's so far), the model slot
-    /// freed, the model's kept lease dropped, the id no longer unconfirmed.
+    /// Removes what an abandoned launch cleanup left of session `id`'s `role`, its instance or its
+    /// harness: the probe and the container ([`role_containers`]), by name, each confirmed gone.
+    /// Then, in this order: `sandbox.cleaned` (`attempts`: the stop's so far), the claim (the
+    /// model slot, the session's harness) freed, an instance's model's kept lease dropped, the id
+    /// no longer unconfirmed.
     ///
-    /// By name is safe only once the session's door is shut (`Sessions::shut_instances`) and no
-    /// work on its instance is left: no launch then makes a container of either name, now or
+    /// By name is safe only once the session's door is shut (`Sessions::shut`) and no work on
+    /// the role is left: no launch then makes a container of either name, now or
     /// later (ids are never reused). It is refused otherwise.
     ///
     /// # Errors
     /// When it is not the session's to take over, or a container cannot be confirmed gone, that
-    /// container's name (the instance's before its probe's) and why: the slot and the lease are
+    /// container's name (the role's own before its probe's) and why: the claim and the lease are
     /// kept, for another try.
-    pub(crate) async fn take_over_instance(
+    pub(crate) async fn take_over(
         &self,
+        role: Role,
         session: &SessionId,
         level: AuditLevel,
         attempts: u32,
     ) -> Result<(), Box<(String, LaunchError)>> {
         let id = session.as_str();
-        let [probe, container] = instance_containers(id);
-        let state = self.sessions.shut_instances(id);
-        if state != InstanceState::Left {
-            let why = format!("no abandoned instance of session {id} to remove ({state:?})");
+        let [probe, container] = role_containers(role, id);
+        self.sessions.shut(id);
+        let state = self.sessions.role_state(role, id);
+        if state != RoleState::Left {
+            let why = format!(
+                "no abandoned {} of session {id} to remove ({state:?})",
+                role.as_str()
+            );
             return Err(Box::new((container, LaunchError::Internal(why))));
         }
         // Both are tried whatever the first gives, although one launch leaves only one of them:
@@ -835,7 +840,7 @@ impl Launcher {
         };
         let entry = cleaned_entry(
             &Subject(session.clone()),
-            Role::Inference,
+            role,
             &made,
             attempts,
             Directories::Removed,
@@ -843,9 +848,11 @@ impl Launcher {
         if self.audit(entry, level).await.is_err() {
             self.unaudited("sandbox.cleaned", id);
         }
-        self.sessions.free_instance(id);
-        self.drop_kept_lease(id);
-        self.cleanup_confirmed(Role::Inference, id);
+        self.sessions.free(role, id);
+        if role == Role::Inference {
+            self.drop_kept_lease(id);
+        }
+        self.cleanup_confirmed(role, id);
         Ok(())
     }
 

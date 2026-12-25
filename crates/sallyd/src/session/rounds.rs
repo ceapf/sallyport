@@ -1,11 +1,12 @@
-//! The rounds that remove a session's containers once it is sealed: its inference instance's and
-//! its workspace's, side by side (RT-AG-08b). Each container has its own rounds, failed count
-//! and pauses, and no round, pause or retry of one waits for the other, so a removal that hangs
-//! holds back only its own container. The workspace's rounds also wait for the operations the
-//! drain left in flight, which has no bound; the instance's do not, so such an operation does
-//! not hold the one model slot. An instance's pause also ends when the work it waits for does.
+//! The rounds that remove a session's containers once it is sealed: its harness's, its inference
+//! instance's and its workspace's, begun in that order, side by side (RT-AG-08b). Each container
+//! has its own rounds, failed count and pauses, and no round, pause or retry of one waits for
+//! another, so a removal that hangs holds back only its own container. The workspace's rounds also
+//! wait for the operations the drain left in flight, which has no bound; the others' do not, so
+//! such an operation holds neither the harness nor the one model slot. A harness's or an
+//! instance's pause also ends when the work it waits for does.
 //!
-//! The session's last step, once both are gone, is a second run with one side only: its
+//! The session's last step, once all are gone, is a second run with one side only: its
 //! "workspace" is then what [`crate::sandbox::Launcher::confirm`] still has to end.
 //!
 //! One loop owns it all and is the channel's only reader. A round is kept by that loop and
@@ -24,6 +25,7 @@ use tokio::time::Instant;
 
 use super::instance::Message;
 use super::registry::{Reply, StopOutcome};
+use crate::sandbox::Role;
 use crate::tools::ops::Ops;
 
 /// What a round left.
@@ -35,20 +37,20 @@ pub(super) enum Round<T, D> {
     Gone(D),
 }
 
-/// The rounds of a session's two containers.
+/// The rounds of a session's containers.
 pub(super) trait Containers {
-    /// The instance between two rounds.
-    type Instance;
+    /// The harness, or the instance, between two rounds.
+    type Beside;
     /// The workspace between two rounds.
     type Workspace;
     /// What the workspace's last round gives.
     type Done;
 
-    /// One round of the instance's stop.
-    fn instance_round(
+    /// One round of the harness's stop, or of the instance's.
+    fn beside_round(
         &self,
-        left: Self::Instance,
-    ) -> impl Future<Output = Round<Self::Instance, ()>> + Send;
+        left: Self::Beside,
+    ) -> impl Future<Output = Round<Self::Beside, ()>> + Send;
 
     /// One round of the workspace's stop.
     fn workspace_round(
@@ -56,25 +58,18 @@ pub(super) trait Containers {
         left: Self::Workspace,
     ) -> impl Future<Output = Round<Self::Workspace, Self::Done>> + Send;
 
-    /// Whether `left` waits for work on the instance that is not this stop's (a launch, someone
-    /// else's handle): its pause then ends with that work.
-    fn waits_for_work(left: &Self::Instance) -> bool;
+    /// Whether `left` waits for work on it that is not this stop's (a launch, someone else's
+    /// handle): its pause then ends with that work.
+    fn waits_for_work(left: &Self::Beside) -> bool;
 
-    /// Resolves once no such work is left.
-    fn work_ended(&self) -> impl Future<Output = ()> + Send;
+    /// Resolves once no such work on the container of `role` is left.
+    fn work_ended(&self, role: Role) -> impl Future<Output = ()> + Send;
 
     /// The pause after a container's `failed`th failed round.
     fn pause(&self, failed: u32) -> Duration;
 
     /// The containers not yet confirmed gone, for an answer.
     fn waiting_for(&self) -> Vec<String>;
-}
-
-/// Which container.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Which {
-    Instance,
-    Workspace,
 }
 
 /// A container's rounds so far.
@@ -86,10 +81,28 @@ struct Count {
     gone: bool,
 }
 
+impl Count {
+    /// Of a container that is there or not.
+    fn of(there: bool) -> Self {
+        Self {
+            gone: !there,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the container is gone, or a round that began after a request has left it: `begun`
+    /// had begun when the request came. Rounds of one container follow each other, so once more
+    /// of them failed than that, one that began after it has.
+    fn tried(self, begun: u64) -> bool {
+        self.gone || self.failed > begun
+    }
+}
+
 /// A stop request not answered yet, with the rounds each container had begun when it came.
 struct Asked<R> {
     /// `None`: nobody waits for the answer. The request still gets its rounds.
     reply: Option<R>,
+    harness: u64,
     instance: u64,
     workspace: u64,
 }
@@ -102,18 +115,20 @@ struct Asked<R> {
 /// `sallyd` then exits, so the rule protects each container's first full round after the request
 /// (a workspace held by operations may have none, #96). A later one, begun after its container's
 /// own pause, does not delay the answer: it may still run then, and a shutdown cuts it. Once
-/// both are gone no request is answered here: those are the caller's to answer `Stopped`.
+/// all are gone no request is answered here: those are the caller's to answer `Stopped`.
 struct Answers<R> {
+    harness: Count,
     instance: Count,
     workspace: Count,
     waiting: Vec<Asked<R>>,
 }
 
 impl<R> Answers<R> {
-    fn count(&mut self, which: Which) -> &mut Count {
+    fn count(&mut self, which: Role) -> &mut Count {
         match which {
-            Which::Instance => &mut self.instance,
-            Which::Workspace => &mut self.workspace,
+            Role::Harness => &mut self.harness,
+            Role::Inference => &mut self.instance,
+            Role::Workspace => &mut self.workspace,
         }
     }
 
@@ -121,19 +136,20 @@ impl<R> Answers<R> {
     fn asked(&mut self, reply: Option<R>) {
         self.waiting.push(Asked {
             reply,
+            harness: self.harness.begun,
             instance: self.instance.begun,
             workspace: self.workspace.begun,
         });
     }
 
     /// A round of `which` begins.
-    fn begins(&mut self, which: Which) {
+    fn begins(&mut self, which: Role) {
         let c = self.count(which);
         c.begun = c.begun.saturating_add(1);
     }
 
     /// The round of `which` ended with its container `gone` or left.
-    fn ended(&mut self, which: Which, gone: bool) {
+    fn ended(&mut self, which: Role, gone: bool) {
         let c = self.count(which);
         if gone {
             c.gone = true;
@@ -144,25 +160,24 @@ impl<R> Answers<R> {
 
     /// Whether a request waits for a round of `which` that has not begun: the next one then
     /// starts without its pause.
-    fn wants(&self, which: Which) -> bool {
+    fn wants(&self, which: Role) -> bool {
         self.waiting.iter().any(|a| match which {
-            Which::Instance => a.instance == self.instance.begun,
-            Which::Workspace => a.workspace == self.workspace.begun,
+            Role::Harness => a.harness == self.harness.begun,
+            Role::Inference => a.instance == self.instance.begun,
+            Role::Workspace => a.workspace == self.workspace.begun,
         })
     }
 
     /// Takes the requests to be answered `Failed` now, `running` saying whether operations run;
     /// their replies.
     fn failed(&mut self, running: bool) -> Vec<R> {
-        let (i, w) = (self.instance, self.workspace);
-        if i.gone && w.gone {
+        let (h, i, w) = (self.harness, self.instance, self.workspace);
+        if h.gone && i.gone && w.gone {
             return Vec::new();
         }
-        // Rounds of one container follow each other: once more of them failed than had begun
-        // when the request came, one that began after it has.
         self.waiting
             .extract_if(.., |a| {
-                (i.gone || i.failed > a.instance) && (w.gone || running || w.failed > a.workspace)
+                h.tried(a.harness) && i.tried(a.instance) && (running || w.tried(a.workspace))
             })
             .filter_map(|a| a.reply)
             .collect()
@@ -247,31 +262,32 @@ pub(super) struct Rounds<'a> {
 }
 
 impl Rounds<'_> {
-    /// Rounds of `instance` and `workspace` until both are confirmed gone, with no cap: the first
-    /// of each at once (the workspace's once no operation runs, and after a pause when `failed`
-    /// of its rounds failed already), the next after its container's pause or at a request.
+    /// Rounds of `harness`, `instance` and `workspace` until all are confirmed gone, with no cap:
+    /// the first of each at once, in that order (the workspace's once no operation runs, and after
+    /// a pause when `failed` of its rounds failed already), the next after its container's pause
+    /// or at a request.
     ///
     /// A request is answered `Failed` by the rule of [`Answers`]; one still open at the end stays
     /// in `replies`. An attach is refused and starts nothing.
     pub(super) async fn run<C: Containers>(
         self,
         c: &C,
-        instance: Option<C::Instance>,
+        harness: Option<C::Beside>,
+        instance: Option<C::Beside>,
         workspace: C::Workspace,
         failed: u32,
     ) -> C::Done {
         let pause = |n| c.pause(n);
         let mut answers = Answers {
-            instance: Count {
-                gone: instance.is_none(),
-                ..Count::default()
-            },
-            workspace: Count::default(),
+            harness: Count::of(harness.is_some()),
+            instance: Count::of(instance.is_some()),
+            workspace: Count::of(true),
             waiting: Vec::new(),
         };
         for r in self.replies.drain(..) {
             answers.asked(Some(r));
         }
+        let mut harness = Side::after(harness, 0, pause);
         let mut instance = Side::after(instance, 0, pause);
         let mut workspace = Side::after(Some(workspace), failed, pause);
         // The drain's count at first: a stop that ran past its drain says so, although the
@@ -285,17 +301,22 @@ impl Rounds<'_> {
                 let why = why(running, self.sid, &c.waiting_for());
                 let _ = r.send(StopOutcome::Failed(why));
             }
-            if let Some(t) = instance.take_due(answers.wants(Which::Instance)) {
-                answers.begins(Which::Instance);
-                instance.round = Some(Box::pin(c.instance_round(t)));
+            if let Some(t) = harness.take_due(answers.wants(Role::Harness)) {
+                answers.begins(Role::Harness);
+                harness.round = Some(Box::pin(c.beside_round(t)));
+            }
+            if let Some(t) = instance.take_due(answers.wants(Role::Inference)) {
+                answers.begins(Role::Inference);
+                instance.round = Some(Box::pin(c.beside_round(t)));
             }
             if running == 0
-                && let Some(t) = workspace.take_due(answers.wants(Which::Workspace))
+                && let Some(t) = workspace.take_due(answers.wants(Role::Workspace))
             {
-                answers.begins(Which::Workspace);
+                answers.begins(Role::Workspace);
                 workspace.round = Some(Box::pin(c.workspace_round(t)));
             }
-            if answers.instance.gone
+            if answers.harness.gone
+                && answers.instance.gone
                 && let Some(done) = workspace.gone.take()
             {
                 self.replies
@@ -303,18 +324,25 @@ impl Rounds<'_> {
                 return done;
             }
             let pauses = [
+                harness.pause_end(),
                 instance.pause_end(),
                 // Operations hold the workspace's rounds, not its pause.
                 workspace.pause_end().filter(|_| running == 0),
             ];
-            let waits = instance.left.as_ref().is_some_and(C::waits_for_work);
+            let harness_waits = harness.left.as_ref().is_some_and(C::waits_for_work);
+            let instance_waits = instance.left.as_ref().is_some_and(C::waits_for_work);
             let ended = tokio::select! {
-                // The instance's round is polled first, so its removal begins first; and no flood
-                // of requests keeps an end from being seen.
+                // The harness's round is polled first, then the instance's, so their removals
+                // begin in that order; and no flood of requests keeps an end from being seen.
                 biased;
-                gone = instance.ended(pause) => Some((Which::Instance, gone)),
-                gone = workspace.ended(pause) => Some((Which::Workspace, gone)),
-                () = c.work_ended(), if waits => {
+                gone = harness.ended(pause) => Some((Role::Harness, gone)),
+                gone = instance.ended(pause) => Some((Role::Inference, gone)),
+                gone = workspace.ended(pause) => Some((Role::Workspace, gone)),
+                () = c.work_ended(Role::Harness), if harness_waits => {
+                    harness.due = Instant::now();
+                    None
+                }
+                () = c.work_ended(Role::Inference), if instance_waits => {
                     instance.due = Instant::now();
                     None
                 }
@@ -340,7 +368,7 @@ impl Rounds<'_> {
 }
 
 /// Resolves at the first of `ends`; never when there is none.
-async fn first_of(ends: [Option<Instant>; 2]) {
+async fn first_of(ends: [Option<Instant>; 3]) {
     match ends.into_iter().flatten().min() {
         Some(end) => tokio::time::sleep_until(end).await,
         None => std::future::pending().await,

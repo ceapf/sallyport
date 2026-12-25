@@ -62,8 +62,8 @@ pub use launch::{
     RoleStopError, Running, SharedAudit, StopError, Sweep, TokioSpawner, WorkspaceGone,
     WorkspaceRequest,
 };
-pub(crate) use launch::{instance_containers, logs_a_failed_round, logs_failed_stop_attempt};
-pub(crate) use overlap::InstanceState;
+pub(crate) use launch::{logs_a_failed_round, logs_failed_stop_attempt, role_containers};
+pub(crate) use overlap::RoleState;
 pub use overlap::{
     Claim, Conflict, HarnessClaimError, InstanceClaimError, ReserveError, Sessions, claims,
 };

@@ -50,7 +50,7 @@ use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
 use super::images::Chosen;
 use super::oci::intent::Built;
-use super::overlap::{InstanceWork, Sessions, claims};
+use super::overlap::{RoleWork, Sessions, claims};
 use super::podman::Podman;
 use super::scan::{LaunchScan, ScanLimits, scan_mounts};
 use super::storage::StorageCheck;
@@ -88,7 +88,7 @@ pub use parts::{
 #[cfg(test)]
 pub(crate) use parts::{Directories, Made, abandoned_entry, refusal, stop_failed_entry};
 use parts::{Ended, EndedSlot, OnDrop, Owner, on_drop};
-pub(crate) use parts::{instance_containers, logs_a_failed_round, logs_failed_stop_attempt};
+pub(crate) use parts::{logs_a_failed_round, logs_failed_stop_attempt, role_containers};
 pub use start::RoleRunning;
 use start::{Extra, Launched, Prepared, Recheck, Request};
 pub use teardown::Sweep;
@@ -466,7 +466,7 @@ pub struct Launcher {
     unfinished: Unconfirmed,
     /// By session id, the model leases of failed inference launches whose cleanup gave up with a
     /// container maybe left: kept until the session's stop has confirmed it gone
-    /// ([`Self::take_over_instance`]), so the library refuses to remove those models.
+    /// ([`Self::take_over`]), so the library refuses to remove those models.
     kept_leases: Mutex<BTreeMap<String, ModelLease>>,
     /// One stage walk at a time across all sessions, so a sandbox with a huge or deep tree
     /// cannot multiply `sallyd`'s open fds or blocking threads (6c-1 review M2/M3).
@@ -500,9 +500,9 @@ struct Progress {
     /// An inference launch's model lease: held while this progress is, so through a failed
     /// launch's cleanup until it ends, and moved into the handle when the launch succeeds.
     lease: Option<ModelLease>,
-    /// An inference launch's work, counted while this progress is held: a failed launch's
-    /// cleanup is work until its last entry is written.
-    work: Option<InstanceWork>,
+    /// An inference or a harness launch's work, counted while this progress is held: a failed
+    /// launch's cleanup is work until its last entry is written.
+    work: Option<RoleWork>,
 }
 
 impl Launcher {

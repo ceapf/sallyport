@@ -17,25 +17,44 @@ const fn secs(n: u64) -> Duration {
 /// past its script's end finds its container gone at once.
 struct Script {
     began: Instant,
+    /// `None`: the session has no harness.
+    harness: Option<Mutex<Vec<(u64, bool)>>>,
     instance: Mutex<Vec<(u64, bool)>>,
     workspace: Mutex<Vec<(u64, bool)>>,
-    /// When the work on the instance that is not the stop's ends, from `began`; `None`: there is
-    /// none.
-    work_ends: Option<Duration>,
+    /// When the work on the container of a role that is not the stop's ends, from `began`;
+    /// `None`: there is none.
+    work_ends: Option<(Role, Duration)>,
     seen: Mutex<Vec<(&'static str, u64)>>,
+}
+
+/// A script's rounds, the first last.
+fn reversed(rounds: &[(u64, bool)]) -> Mutex<Vec<(u64, bool)>> {
+    Mutex::new(rounds.iter().rev().copied().collect())
 }
 
 impl Script {
     /// The rounds of each container, in order: the seconds one takes, and whether it leaves the
     /// container.
     fn of(instance: &[(u64, bool)], workspace: &[(u64, bool)]) -> Self {
-        let reversed = |rounds: &[(u64, bool)]| Mutex::new(rounds.iter().rev().copied().collect());
         Self {
             began: Instant::now(),
+            harness: None,
             instance: reversed(instance),
             workspace: reversed(workspace),
             work_ends: None,
             seen: Mutex::default(),
+        }
+    }
+
+    /// [`Script::of`], of a session with a harness too.
+    fn of_three(
+        harness: &[(u64, bool)],
+        instance: &[(u64, bool)],
+        workspace: &[(u64, bool)],
+    ) -> Self {
+        Self {
+            harness: Some(reversed(harness)),
+            ..Self::of(instance, workspace)
         }
     }
 
@@ -62,16 +81,19 @@ impl Script {
 }
 
 impl Containers for Script {
-    /// Whether it waits for work that is not the stop's.
-    type Instance = bool;
+    /// Which it is, and whether it waits for work that is not the stop's.
+    type Beside = (Role, bool);
     type Workspace = ();
     type Done = &'static str;
 
-    async fn instance_round(&self, _: bool) -> Round<bool, ()> {
-        let names = ["i", "i left", "i gone"];
-        if self.round(&self.instance, names).await {
-            let working = |end| self.began.elapsed() < end;
-            Round::Left(self.work_ends.is_some_and(working))
+    async fn beside_round(&self, (role, _): (Role, bool)) -> Round<(Role, bool), ()> {
+        let (script, names) = match (&self.harness, role) {
+            (Some(h), Role::Harness) => (h, ["h", "h left", "h gone"]),
+            _ => (&self.instance, ["i", "i left", "i gone"]),
+        };
+        if self.round(script, names).await {
+            let working = |(of, end)| of == role && self.began.elapsed() < end;
+            Round::Left((role, self.work_ends.is_some_and(working)))
         } else {
             Round::Gone(())
         }
@@ -91,12 +113,13 @@ impl Containers for Script {
         secs(10) * failed.max(1)
     }
 
-    fn waits_for_work(left: &bool) -> bool {
-        *left
+    fn waits_for_work(left: &(Role, bool)) -> bool {
+        left.1
     }
 
-    async fn work_ended(&self) {
-        let end = self.work_ends.expect("nothing waits for work");
+    async fn work_ended(&self, role: Role) {
+        let (of, end) = self.work_ends.expect("nothing waits for work");
+        assert_eq!(role, of, "another's work");
         tokio::time::sleep_until(self.began + end).await;
     }
 
@@ -154,7 +177,9 @@ async fn run<M: Future<Output = ()>>(
             replies: &mut replies,
             requests: &mut requests,
         };
-        let done = rounds.run(c, has_instance.then_some(false), (), 0).await;
+        let harness = c.harness.as_ref().map(|_| (Role::Harness, false));
+        let instance = has_instance.then_some((Role::Inference, false));
+        let done = rounds.run(c, harness, instance, (), 0).await;
         assert_eq!(done, "done");
         c.see("end");
         // A reply still held is the caller's: dropping it ends `answered` with `None`.
@@ -193,7 +218,8 @@ async fn the_first_rounds_need_no_request() {
         replies: &mut Vec::new(),
         requests: &mut requests,
     };
-    assert_eq!(rounds.run(&c, Some(false), (), 0).await, "done");
+    let instance = Some((Role::Inference, false));
+    assert_eq!(rounds.run(&c, None, instance, (), 0).await, "done");
     assert_eq!(c.seen(), [("i", 0), ("w", 0), ("i gone", 1), ("w gone", 1)]);
 }
 
@@ -278,11 +304,131 @@ async fn a_hung_workspace_holds_back_neither_the_instances_rounds_nor_its_pauses
 #[tokio::test(start_paused = true)]
 async fn an_instances_pause_ends_with_the_work_it_waits_for() {
     let mut c = Script::of(&[(5, true), (1, true), (1, false)], &[(1, false)]);
-    c.work_ends = Some(secs(8));
+    c.work_ends = Some((Role::Inference, secs(8)));
     let first = run(&c, &Ops::new(), true, quiet).await;
     assert_eq!(first, Some((left(), 5)));
     let begun: Vec<_> = c.seen().into_iter().filter(|s| s.0 == "i").collect();
     assert_eq!(begun, [("i", 0), ("i", 8), ("i", 29)]);
+}
+
+/// So does a harness's, with its own work; an instance beside it waits out its pause.
+#[tokio::test(start_paused = true)]
+async fn a_harnesss_pause_ends_with_the_work_on_it_alone() {
+    let rounds = [(5, true), (1, true), (1, false)];
+    let mut c = Script::of_three(&rounds, &rounds, &[(1, false)]);
+    c.work_ends = Some((Role::Harness, secs(8)));
+    run(&c, &Ops::new(), true, quiet).await;
+    let begun = |name| {
+        let seen = c.seen().into_iter();
+        seen.filter_map(|(what, at)| (what == name).then_some(at))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(begun("h"), [0, 8, 29]);
+    assert_eq!(begun("i"), [0, 15, 36]);
+}
+
+/// The stops begin in the order harness, instance, workspace, all at once.
+#[tokio::test(start_paused = true)]
+async fn the_harnesss_first_round_begins_before_the_others() {
+    let c = Script::of_three(&[(5, false)], &[(4, false)], &[(3, false)]);
+    let first = run(&c, &Ops::new(), true, quiet).await;
+    let seen = [
+        ("h", 0),
+        ("i", 0),
+        ("w", 0),
+        ("w gone", 3),
+        ("i gone", 4),
+        ("h gone", 5),
+        ("end", 5),
+    ];
+    assert_eq!(c.seen(), seen);
+    assert_eq!(first, None, "the reply is kept for the caller");
+}
+
+/// Whichever of the three hangs, each of the others gets its next round after its own pause and
+/// goes; the stop is neither answered nor over meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_hung_container_of_three_holds_back_neither_of_the_others() {
+    let (hung, other) = ([(1000, false)], [(1, true), (1, false)]);
+    for (n, stuck) in ["h", "i", "w"].into_iter().enumerate() {
+        let of = |m| if m == n { &hung[..] } else { &other[..] };
+        let c = Script::of_three(of(0), of(1), of(2));
+        let first = run(&c, &Ops::new(), true, quiet).await;
+        let seen = c.seen();
+        for (begins, gone) in [("h", "h gone"), ("i", "i gone"), ("w", "w gone")] {
+            let of_it: Vec<_> = seen
+                .iter()
+                .filter_map(|(what, at)| [begins, gone].contains(what).then_some(*at))
+                .collect();
+            let want = if begins == stuck {
+                &[0, 1000][..]
+            } else {
+                &[0, 11, 12]
+            };
+            assert_eq!(of_it, want, "{stuck} hangs: {seen:?}");
+        }
+        assert_eq!(seen.last(), Some(&("end", 1000)));
+        assert_eq!(first, None, "all were gone at the end of that round");
+    }
+}
+
+/// With three containers too, a request is answered `Failed` once each is gone or has had a full
+/// round, whichever takes longest.
+#[tokio::test(start_paused = true)]
+async fn a_request_is_answered_once_all_three_rounds_have_ended() {
+    for slow in 0..3 {
+        for left_by_it in [true, false] {
+            // The others' first round leaves their containers, and a later one, which hangs, does
+            // not delay the answer.
+            let of = |m| {
+                if m == slow {
+                    [(50, left_by_it); 3]
+                } else {
+                    [(1, true), (1000, false), (0, false)]
+                }
+            };
+            let c = Script::of_three(&of(0), &of(1), &of(2));
+            let first = run(&c, &Ops::new(), true, quiet).await;
+            assert_eq!(first, Some((left(), 50)), "{slow} {left_by_it}");
+        }
+    }
+}
+
+/// A request that comes while a harness is all that is left is not answered before the harness's
+/// next round has ended, and starts that round at once.
+#[tokio::test(start_paused = true)]
+async fn a_request_for_a_harness_alone_starts_its_round() {
+    let c = Script::of_three(&[(1, true), (2, true)], &[(0, false)], &[(0, false)]);
+    let answer = RefCell::new(None);
+    run(&c, &Ops::new(), true, async |tx| {
+        tokio::time::sleep(secs(5)).await;
+        let (m, a) = request();
+        tx.send(m).await.unwrap();
+        *answer.borrow_mut() = Some((a.await.unwrap(), c.began.elapsed().as_secs()));
+        quiet(tx).await;
+    })
+    .await;
+    assert_eq!(answer.take(), Some((left(), 7)));
+    let begun: Vec<_> = c.seen().into_iter().filter(|s| s.0 == "h").collect();
+    assert_eq!(begun, [("h", 0), ("h", 5), ("h", 27)]);
+}
+
+/// An operation past the drain holds back the workspace alone: the harness goes beside it.
+#[tokio::test(start_paused = true)]
+async fn an_operation_past_the_drain_does_not_hold_back_the_harness() {
+    let ops = Ops::new();
+    let running = ops.enter().unwrap();
+    ops.close();
+    let c = Script::of_three(&[(3, false)], &[(1, false)], &[(1, false)]);
+    run(&c, &ops, true, async |tx| {
+        tokio::time::sleep(secs(20)).await;
+        drop(running);
+        quiet(tx).await;
+    })
+    .await;
+    let seen = c.seen();
+    assert!(seen.contains(&("h gone", 3)), "{seen:?}");
+    assert!(seen.contains(&("w", 20)), "{seen:?}");
 }
 
 /// Never on one container's result alone, whichever fails first.
@@ -455,7 +601,7 @@ async fn without_an_instance_the_drains_count_is_answered() {
         replies: &mut vec![reply],
         requests: &mut requests,
     };
-    assert_eq!(rounds.run(&c, None, (), 0).await, "done");
+    assert_eq!(rounds.run(&c, None, None, (), 0).await, "done");
     assert_eq!(answer.await.unwrap(), still(1));
     assert_eq!(c.seen(), [("w", 0), ("w gone", 0)]);
 }
@@ -507,7 +653,7 @@ async fn a_workspace_that_failed_before_begins_with_its_pause() {
                 assert_eq!(answer.await.unwrap(), left());
             }
         };
-        let (done, ()) = tokio::join!(rounds.run(&c, None, (), 2), asks);
+        let (done, ()) = tokio::join!(rounds.run(&c, None, None, (), 2), asks);
         assert_eq!(done, "done");
         let begun: Vec<_> = c.seen().into_iter().filter(|s| s.0 == "w").collect();
         // Two rounds failed before: a pause of 20 s, then one of 30 s.
@@ -531,7 +677,8 @@ async fn a_request_open_at_the_end_is_kept_for_the_caller() {
         requests: &mut requests,
     };
     let (m, mut answer) = request();
-    let (done, ()) = tokio::join!(rounds.run(&c, Some(false), (), 0), async {
+    let instance = Some((Role::Inference, false));
+    let (done, ()) = tokio::join!(rounds.run(&c, None, instance, (), 0), async {
         tokio::time::sleep(secs(1)).await;
         tx.send(m).await.unwrap();
     });
