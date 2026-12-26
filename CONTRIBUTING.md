@@ -74,7 +74,7 @@ Rule: a file is in scope when its security decisions can be tested without start
 cargo-mutants (27.1.0) skips every method and trait function named `new` and every
 `impl … Default for` block, so in scope decision logic never lives in a function named `new`
 (free ones included) or in a `Default` impl: each is a delegating call or a plain struct literal
-(guard tests in `sally-core/tests/mutants_config.rs`).
+(guard tests in `sally-core/tests/mutants_config/new_and_default.rs`).
 Orchestration that only container tests can prove (`sandbox/launch.rs`, `launch/teardown.rs`,
 `launch/start.rs`, `launch/harness.rs`, `launch/inference.rs`, `watchdog.rs`, `observer.rs`,
 `commands.rs`, `inside.rs`, `tools/exec.rs`) stays with the `rt_` tests. Per mutant only
