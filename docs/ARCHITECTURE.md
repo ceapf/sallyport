@@ -2503,10 +2503,15 @@ sallyport/
   search (Knuth-Morris-Pratt) whose states each stand for a beginning of the value that ends at
   the byte just read; it finds every occurrence, overlapping ones included, and covers exactly the
   bytes they take. More than one state lives at a byte only where the text can be read in several
-  ways that all match the value, which takes a value that itself looks like escaped text, or that
-  begins as the digits of an escape do (`344444`), and a text built from such escapes. At most
-  4 are kept (`spelling::KEPT`). A search also keeps where the bytes of its live states began: at
-  most 6 MiB for the largest value, for one family and one open response, given back when the
+  ways that all match the value. For more than a few that takes a text built
+  for it, or for a few values their own echo (below), and, as far as is
+  known, a value of one of three kinds: one that itself looks like escaped text (it holds a whole
+  escape: `spelling::holds_escape`), one that begins as an escape ends (`344444`, `u0061aaaa`), or
+  one that holds both a plus and a space (`+` followed by four spaces and an `x`, on a text of
+  pluses). Near a header's name case does not count, so there a value with `\U0034` in it is of
+  the first kind too. At most 4 are kept (`spelling::KEPT`). A search also keeps where the bytes
+  of its live states began: at most 6 MiB for the largest value, for one family and one open
+  response, given back when the
   response ends. So one value takes at most 12 MiB in a response, and 384 MiB over the default 32
   connections; only a value that looks like escaped text comes near it. There is no bound over a
   session. A text that needs more states than are kept is refused, because what is left unread
@@ -2514,7 +2519,8 @@ sallyport/
   response header refuses the response (`upstream-echoed-secret`), and a response body ends
   there, what was held back wiped, its `egress.response` saying `too-many-readings`. A value that
   holds eight backslashes in a row and anything after them (so nine in a row) has even its honest
-  echo, as it is or in a JSON string, refused; runs of `%`, `+` or digits pass.
+  echo, as it is or in a JSON string, refused; so has one that mixes pluses and spaces in some
+  orders (`+  + ++ ++++++++`), as it is. Runs of `%`, `+` or digits alone pass.
   What the redaction of a response costs does not grow with the body: 3 to 7 ns a byte for one
   secret with all its forms, on ordinary text or JSON (0.2 to 0.5 s of work for 64 MiB, the
   default `network.max_response_bytes`, and 1 to 2 minutes, spread over the transfer, for the
@@ -2610,7 +2616,11 @@ sallyport/
   Redaction covers forms only: text that is not a form of a secret (a value the sandbox
   transformed, a CONNECT host it logs lower-cased, #160) is not redacted anywhere. A store
   value under 16 bytes is stored and reported short (`SHORT_SECRET_BYTES`: its base64 forms are
-  few or none); `sally secrets set` warns about it (Task 12).
+  few or none); `sally secrets set` warns about it (Task 12). It also warns about a value that
+  holds a whole escape: it may have been copied undecoded, for some such values a text can be
+  built that is withheld, and from eight backslashes in a row and one more character on, the
+  honest echo is too (above). An ordinary one is redacted in its echo. The other two kinds get no warning: a random key can be of the second, and
+  nobody can change that. No protection depends on either warning.
   The audit log and the operational log redact every live session's forms (#85,
   `sallyd::session::secrets`). A session's forms enter both redactors when its
   egress has loaded them, before `net.sock` is bound or a container exists. They leave after

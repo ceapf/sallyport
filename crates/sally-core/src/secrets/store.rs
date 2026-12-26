@@ -15,6 +15,7 @@ use rustix::fs::{Mode, OFlags};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::Secret;
+use crate::audit::spelling::holds_escape;
 
 /// Largest accepted `secrets.toml`.
 pub const MAX_STORE_BYTES: usize = 1024 * 1024;
@@ -101,6 +102,12 @@ pub struct SetOutcome {
     /// The value is shorter than [`SHORT_SECRET_BYTES`]; callers should warn that response
     /// redaction is weaker for it.
     pub short: bool,
+    /// The value holds a whole escape, as in a URL or a JSON string
+    /// ([`holds_escape`](crate::audit::spelling::holds_escape)); callers should warn that it may
+    /// have been copied undecoded. For some such values a text can be built that the redaction
+    /// withholds, and from eight backslashes in a row and one more character on, the honest echo
+    /// is withheld too.
+    pub escaped: bool,
 }
 
 /// Whether `s` is a legal secret name: `[A-Z][A-Z0-9_]{0,63}`. The manifest validator uses the
@@ -284,8 +291,9 @@ impl SecretStore {
             return Err(e);
         }
         let short = value.len() < SHORT_SECRET_BYTES;
+        let escaped = holds_escape(value.as_bytes());
         self.entries.insert(name.to_owned(), Secret::new(value));
-        Ok(SetOutcome { short })
+        Ok(SetOutcome { short, escaped })
     }
 
     /// Removes a secret from memory; returns whether it existed.
