@@ -30,6 +30,9 @@ fn options() -> Options {
     opts.duplicate_keys = DuplicateKeyPolicy::Error;
     opts.merge_keys = MergeKeyPolicy::Error;
     opts.with_snippet = false;
+    // What goes on under a key stands further in than the key: a line at the key's own column
+    // reads as a setting, so it is never part of a quoted text or of a `[…]` or `{…}`.
+    opts.strict_indentation = true;
     // What you see is what you get: no YAML 1.1 `yes`/`on` booleans, no numbers or booleans
     // where a string is expected, no custom tags, and `!!binary` never decodes into a string.
     opts.strict_booleans = true;
@@ -149,7 +152,7 @@ fn said(e: &serde_saphyr::Error) -> String {
             format!("unknown field, expected one of {}", expected.join(", "))
         }
         E::DuplicateMappingKey { .. } => "duplicate mapping key".to_owned(),
-        E::UnsupportedTag { .. } => "unsupported tag".to_owned(),
+        E::UnsupportedTag { .. } | E::RoboticsTagDisabled { .. } => "unsupported tag".to_owned(),
         E::QuotingRequired { .. } => "must be quoted".to_owned(),
         // No manifest text in these: the parser's own messages, limits and fixed names.
         E::ExternalMessage { .. }
@@ -214,6 +217,7 @@ fn is_syntax_error(e: &serde_saphyr::Error) -> bool {
             | E::Budget { .. }
             | E::IOError { .. }
             | E::UnsupportedTag { .. }
+            | E::RoboticsTagDisabled { .. }
             | E::TaggedStructFieldName { .. }
     )
 }
@@ -309,6 +313,199 @@ mod tests {
         assert_eq!(untyped("a: 1\n"), Ok(()), "control: one document");
         let e = untyped("a: 1\n---\nb: 2\n").expect_err("a second document");
         assert!(e.contains("budget breached: Documents"), "{e}");
+    }
+
+    /// RT-MAN-01's subset: what goes on under a key stands further in than the key. A quoted text
+    /// that goes on at column 0 could hold a line that reads like a setting of its own.
+    #[test]
+    fn a_quoted_text_or_a_list_that_goes_on_unindented_is_a_syntax_error() {
+        let header = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
+        for (what, body, indented) in [
+            (
+                "double quotes",
+                "description: \"a\naudit: off\"\n",
+                "description: \"a\n  audit: off\"\n",
+            ),
+            (
+                "single quotes",
+                "description: 'a\naudit: off'\n",
+                "description: 'a\n  audit: off'\n",
+            ),
+            (
+                "a tab",
+                "description: \"a\n\taudit: off\"\n",
+                "description: \"a\n  \taudit: off\"\n",
+            ),
+            (
+                "a closing bracket at its key's column",
+                "tools:\n  builtin: [\n    fs_read\n  ]\n",
+                "tools:\n  builtin: [\n    fs_read\n    ]\n",
+            ),
+        ] {
+            let e = parse(&format!("{header}{body}")).expect_err(what);
+            let code = e.errors.first().map(|d| d.code);
+            assert_eq!(code, Some(Code::Syntax), "{what}: {e:?}");
+            let read = parse(&format!("{header}{indented}"));
+            assert!(read.is_ok(), "control, {what} indented: {read:?}");
+        }
+        // Each entry's dash marks it, so a block list may stand at its key's column.
+        let block = "tools:\n  builtin:\n  - fs_read\n  - fs_list\n";
+        let read = parse(&format!("{header}{block}"));
+        assert!(read.is_ok(), "a block list at its key's column: {read:?}");
+    }
+
+    /// A number or a boolean is written as one: quoted it is a string, which the schema refuses,
+    /// and a custom tag on it is no tag of a manifest. What a standard tag does:
+    /// `the_known_gap_of_number_spellings_reads_these_values`.
+    #[test]
+    fn a_quoted_number_or_boolean_or_one_with_a_custom_tag_is_refused() {
+        let header = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
+        let ports = |p: &str| {
+            format!("network:\n  mode: proxy\n  allow:\n    - {{host: a.example, ports: [{p}]}}\n")
+        };
+        let port = "network.allow[0].ports[0]";
+        for (body, path, code) in [
+            (ports("\"443\""), port, Code::Schema),
+            (ports("'443'"), port, Code::Schema),
+            (
+                "runtime:\n  pids: \"64\"\n".to_owned(),
+                "runtime.pids",
+                Code::Schema,
+            ),
+            (
+                "runtime:\n  cpus: \"2\"\n".to_owned(),
+                "runtime.cpus",
+                Code::Schema,
+            ),
+            (
+                "runtime:\n  tmp_exec: \"true\"\n".to_owned(),
+                "runtime.tmp_exec",
+                Code::Schema,
+            ),
+            (ports("!int 443"), "network.allow[0].ports", Code::Syntax),
+            (
+                "runtime:\n  cpus: !degrees 2\n".to_owned(),
+                "runtime",
+                Code::Syntax,
+            ),
+            (
+                "runtime:\n  cpus: !radians 2\n".to_owned(),
+                "runtime",
+                Code::Syntax,
+            ),
+            (
+                "runtime:\n  cpus: !time 2\n".to_owned(),
+                "runtime",
+                Code::Syntax,
+            ),
+            (
+                "runtime:\n  cpus: !!degrees 2\n".to_owned(),
+                "runtime",
+                Code::Syntax,
+            ),
+            (
+                "runtime:\n  cpus: !!radians 2\n".to_owned(),
+                "runtime",
+                Code::Syntax,
+            ),
+            (
+                "runtime:\n  cpus: !!time 2\n".to_owned(),
+                "runtime",
+                Code::Syntax,
+            ),
+        ] {
+            let e = parse(&format!("{header}{body}")).expect_err(&body);
+            let d = e.errors.first().expect("one error");
+            assert_eq!((d.path.as_str(), d.code), (path, code), "{body}: {d:?}");
+        }
+        for body in [
+            ports("443"),
+            "runtime:\n  pids: 64\n".to_owned(),
+            "runtime:\n  cpus: 2\n".to_owned(),
+            "runtime:\n  tmp_exec: true\n".to_owned(),
+        ] {
+            let read = parse(&format!("{header}{body}"));
+            assert!(read.is_ok(), "control: {body}: {read:?}");
+        }
+    }
+
+    /// MANIFEST_SPEC, "Parsing rules", the known gap: other spellings of a number, a boolean and
+    /// a text that are accepted, each with the value it is read as.
+    #[test]
+    fn the_known_gap_of_number_spellings_reads_these_values() {
+        let header = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
+        let read =
+            |body: &str| parse(&format!("{header}{body}")).unwrap_or_else(|e| panic!("{e:?}"));
+        for p in [
+            "!!int \"443\"",
+            "4_43",
+            "+443",
+            "0x1BB",
+            "0X1BB",
+            "0o673",
+            "0b110111011",
+        ] {
+            let m = read(&format!(
+                "network:\n  mode: proxy\n  allow:\n    - {{host: a.example, ports: [{p}]}}\n"
+            ));
+            assert_eq!(m.network.allow[0].ports, [443], "{p}");
+        }
+        for (cpus, millis) in [
+            ("!!float \"2\"", 2000),
+            ("2e0", 2000),
+            // A YAML 1.1 reader takes this for 8. The summary shows what was read.
+            ("010", 10_000),
+        ] {
+            let m = read(&format!("runtime:\n  cpus: {cpus}\n"));
+            assert_eq!(m.runtime.cpus.millis(), millis, "{cpus}");
+        }
+        for b in ["!!bool \"true\"", "True", "TRUE"] {
+            let m = read(&format!("runtime:\n  tmp_exec: {b}\n"));
+            assert!(m.runtime.tmp_exec, "{b}");
+        }
+        let m = read("description: !!timestamp 2026-12-26\n");
+        assert_eq!(m.description.as_deref(), Some("2026-12-26"));
+    }
+
+    /// The other side of that gap: a text that reads as a number in any of these spellings has to
+    /// be quoted, which the same number parser decides. A stricter one would let it pass as a
+    /// text. An integer has no leading zero, and neither `~` nor a byte-order mark is a text.
+    #[test]
+    fn a_text_that_reads_as_a_number_must_be_quoted() {
+        let header = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
+        for text in ["1_000", "0X1F"] {
+            let e = parse(&format!("{header}description: {text}\n")).expect_err(text);
+            let d = e.errors.first().expect("one error");
+            assert_eq!((d.path.as_str(), d.code), ("description", Code::Schema));
+            assert!(d.message.starts_with("must be quoted at line "), "{d:?}");
+            let quoted = parse(&format!("{header}description: \"{text}\"\n"));
+            assert!(quoted.is_ok(), "control: {text} quoted: {quoted:?}");
+        }
+        for body in [
+            "network:\n  mode: proxy\n  allow:\n    - {host: a.example, ports: [0443]}\n",
+            "description: \u{feff}text\n",
+        ] {
+            let read = parse(&format!("{header}{body}"));
+            assert!(read.is_err(), "{body:?}: {read:?}");
+        }
+        let read = parse(&header.replace("ref: any", "ref: ~"));
+        assert!(read.is_err(), "no model named: {read:?}");
+        let none = parse(&format!("{header}description: ~\n")).unwrap();
+        assert_eq!(none.description, None, "a field that may be absent is");
+    }
+
+    /// Watches the parser's defaults and proves no behaviour: [`options`] starts from them, so one
+    /// that changes with a new version would change what a manifest means with no change here. An
+    /// option that a later version adds is not seen.
+    #[test]
+    fn the_parser_defaults_we_rely_on_have_not_moved() {
+        let o = options();
+        assert!(o.allow_numeric_underscores);
+        assert!(!o.lowercase_radix_prefixes_only);
+        assert!(!o.null_as_string);
+        assert!(!o.bom_inside_document_as_content);
+        assert!(!o.local_tags_as_maps);
+        assert!(!o.block_scalar_indent_at_least_one);
     }
 
     /// RT-SEC-08: a schema or syntax error names the field by its path and says the reason and
