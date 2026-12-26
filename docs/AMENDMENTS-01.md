@@ -33,7 +33,7 @@ gh, pip, SDKs) work unmodified and never see a token.
 |---|---|---|---|
 | **inference** (Z2) | GPU, read-only weights | network, mounts, secrets | `infer.sock` (created by llama-server) |
 | **workspace** (Z3, "hands") | manifest mounts, egress proxy, `runtime.image` toolchain | GPU, model access, tool socket | `net.sock` (proxy mode only) + CA bundle (§4) |
-| **harness** (Z4, "brain") | `llm.sock`, `agent.sock` | mounts, network, GPU | `llm.sock`, `agent.sock` |
+| **harness** (Z4, "brain") | `llm.sock`, `agent.sock`, `out.sock` (its own output) | mounts, network, GPU | `llm.sock`, `agent.sock`, `out.sock` |
 
 - Each role gets its **own** host socket directory (`sessions/<id>/workspace/`, `sessions/<id>/harness/`); no role can see another's sockets.
 - Start order: workspace (idle: `entry --idle` = shim if proxy mode, then sleep under `--init`) → harness. Harness exit ends the session; workspace death fails it; teardown kills both.

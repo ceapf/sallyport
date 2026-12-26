@@ -1,6 +1,6 @@
 //! Pure `podman` argv builders, one per role (AMENDMENTS-01 §2): workspace (mounts, egress
-//! socket, toolchain), harness (model and tool sockets only), inference (read-only weights, no
-//! GPU yet).
+//! socket, toolchain), harness (model socket, tool socket and the socket of its own output only),
+//! inference (read-only weights, no GPU yet).
 //!
 //! Every builder returns the arguments that follow the `podman` program name, starting with
 //! `--runtime <checked path> --hooks-dir <empty dir> --default-mounts-file <empty file> create`,

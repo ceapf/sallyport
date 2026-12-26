@@ -221,7 +221,7 @@ pub struct UserIds {
 pub enum Role {
     /// Mounts, the egress socket and the toolchain.
     Workspace,
-    /// The agent: model and tool sockets only.
+    /// The agent: the model socket, the tool socket and the socket of its own output only.
     Harness,
     /// The model server: GPU and read-only weights.
     Inference,
