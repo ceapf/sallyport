@@ -175,6 +175,15 @@ wiring "a mutation job with a condition" "job mutants-wide: 'if: matrix.set != '
   "s/^  mutants-wide:\$/&\n    if: matrix.set != 'a'/"
 wiring "a condition as a step's first key" "job mutants: '- if: false' is not 'if: always()'" \
   's/^  mutants-wide:$/      - if: false\n        run: echo x\n&/'
+wiring "a mutation job with a condition in a flow map" "job mutants: '<<: {if: false}' is not 'if: always()'" \
+  's/^  mutants:$/&\n    <<: {if: false}/'
+wiring "a step with a condition in a flow map" "job mutants: '- { \"if\": false, run: echo x }' is not" \
+  's/^  mutants-wide:$/      - { "if": false, run: echo x }\n&/'
+# YAML folds a deeper line after `if:` into the same condition.
+wiring "a mutation job's condition that goes on" "job mutants: '&& false' continues its condition" \
+  's/^  mutants:$/&\n    if: always()\n\n      \&\& false/'
+wiring "a step's condition that goes on" "job mutants: '&& false' continues its condition" \
+  's/^  mutants-wide:$/      - if: always()\n          \&\& false\n        run: echo x\n&/'
 # A job is skipped with the job it needs.
 wiring "a mutation job that needs another job" "job mutants-wide: 'needs: [setup]' lets" \
   's/^  mutants-wide:$/&\n    needs: [setup]/'
