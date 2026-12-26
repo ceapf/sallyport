@@ -148,6 +148,17 @@ impl Sink {
         self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// From now on, how many of `ops` have an effect as each entry's append begins, by event.
+    pub fn effects(&self, ops: &crate::tools::ops::Ops) -> Arc<Mutex<Vec<(String, usize)>>> {
+        let seen = Arc::<Mutex<Vec<_>>>::default();
+        let (told, ops) = (Arc::clone(&seen), ops.clone());
+        *self.on_append.lock().unwrap() = Some(Box::new(move |event| {
+            let now = (event.to_owned(), ops.in_effect());
+            told.lock().unwrap().push(now);
+        }));
+        seen
+    }
+
     /// Holds appends until the guard is dropped, also when the test panics: a write blocked in
     /// the sink never outlives the test, whose runtime would wait for it.
     pub fn held(self: &Arc<Self>) -> Held {

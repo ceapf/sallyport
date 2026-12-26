@@ -1553,6 +1553,8 @@ async fn a_write_parked_at_the_exec_gate_aborts_at_the_stop() {
     });
     f.until_run().await;
     assert_eq!(f.ops.in_flight(), 1);
+    // Its entry is written: it waits for the gate now, which is more than waiting for an entry.
+    until("the wait at the gate", || f.ops.in_effect() == 1).await;
     f.ops.stop();
     assert_eq!(f.ops.drained(Duration::from_secs(5)).await, 0);
     let out = h.await.unwrap().unwrap();
@@ -1573,6 +1575,57 @@ async fn a_write_parked_at_the_exec_gate_aborts_at_the_stop() {
     drop(held);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!rw.join("x").exists(), "an aborted write landed");
+}
+
+/// Every tool's call only waits, as the session's stop sees it, while an entry of its own is
+/// written: `tool.read`, `tool.run`, and `tool.result` also of a write the stop kept from
+/// beginning. So a log that hangs at one of them does not hold the workspace.
+#[tokio::test]
+async fn a_call_has_no_effect_while_its_entry_is_written() {
+    let f = Arc::new(fx("entry-waits", opts(all_modes())));
+    let c = Shifting::of(&[&["secret:A"], &["secret:A", "secret:B"]]);
+    let away = fetching("entry-waits-fetch", &c);
+    let (seen, fetched) = (f.sink.effects(&f.ops), away.sink.effects(&away.ops));
+    let (file, body) = ("/workspace/rw/x", "aGk=");
+    let calls = [
+        ("fs_write", json!({"path": file, "content_b64": body})),
+        ("fs_read", json!({"path": file})),
+        ("fs_list", json!({"path": "/workspace/rw"})),
+        ("fs_delete", json!({"path": file})),
+        ("shell", json!({"cmd": ["ls"]})),
+    ];
+    for (tool, args) in calls {
+        let out = f.call(tool, args).await.unwrap();
+        assert!(!out.is_error, "{tool}: {}", out.text);
+    }
+    let gate = Arc::clone(&f.gate).lock_owned().await;
+    let parked = tokio::spawn({
+        let f = Arc::clone(&f);
+        async move {
+            f.call("fs_write", json!({"path": file, "content_b64": body}))
+                .await
+        }
+    });
+    until("the wait at the gate", || f.ops.in_effect() == 1).await;
+    f.ops.stop();
+    let out = parked.await.unwrap().unwrap();
+    assert_eq!(out.text, "failed: session-stopping");
+    drop(gate);
+    let get = json!({"url": "https://example.org/"});
+    assert!(away.call("fetch", get).await.unwrap().is_error);
+
+    let of_calls = |seen: &StdMutex<Vec<(String, usize)>>| {
+        let seen = seen.lock().unwrap();
+        let own = seen.iter().filter(|(e, _)| e.starts_with("tool."));
+        own.map(|(e, n)| format!("{e} {n}")).collect::<Vec<_>>()
+    };
+    let (run, read, result) = ("tool.run 0", "tool.read 0", "tool.result 0");
+    let write = [run, result];
+    assert_eq!(
+        of_calls(&seen),
+        [&write[..], &[read, read], &write, &write, &write].concat()
+    );
+    assert_eq!(of_calls(&fetched), write);
 }
 
 /// A way out that never answers: it keeps each stream's far end, so a fetch waits on its
