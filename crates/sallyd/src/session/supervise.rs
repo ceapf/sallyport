@@ -24,7 +24,7 @@
 //!    then the workspace's, and neither waits for the other to end: one try at the instance's
 //!    entries comes first (`infer.unload` if unwritten, `sandbox.stop`), so its `sandbox.stop`
 //!    precedes the workspace's; then both removals run side by side, the workspace's once no
-//!    operation past the drain runs;
+//!    operation past the drain does more than wait for an entry of its own;
 //! 8. once they succeeded, the session's end (`Launcher::confirm`, in rounds too: nothing of an
 //!    instance left, the socket directory removed; its `Confirmed` token): `session.closed
 //!    {reason}`, the session's last entry, then its secrets leave the logs' redactors
@@ -45,10 +45,12 @@
 //! target), redacted with the session's own forms whenever it lands, plus counts and secret names.
 //! The entries this stop waits for, the watchdog's and the observer's too, are written one after
 //! the other in the order they were asked for (`sandbox/ending.rs`, with what it leaves open), and
-//! `session.closed` waits for them also when their asker is gone. A refused `session.closed`
-//! append is an oplog line, and the stop still answers `Stopped`. A shell is killed and a fetch's
-//! exchange dropped at the stop signal, so an operation still running past the bound is a file
-//! operation inside its blocking call, which is never cut: the stop then
+//! `session.closed` waits for them also when their asker is gone. Steps 2 to 7 wait for them one
+//! second in all, and then go on (`sandbox/limit.rs`): a log that hangs keeps no container. A
+//! refused `session.closed` append is an oplog line, and the stop still answers `Stopped`. A shell
+//! is killed and a fetch's exchange dropped at the stop signal, so an operation still running past
+//! the bound waits for an entry of its own, which holds no container, or is a file operation inside
+//! its blocking call, which is never cut: the stop then
 //! answers `Failed`, the session keeps its claims and its watchdog, and the
 //! supervisor removes the container by itself once the operation returns (its `tool.result` is
 //! refused by the seal). A container that cannot be confirmed gone keeps its session closing too,
