@@ -160,7 +160,7 @@ async fn dropped_and_panicking_work_passes_the_place_on() {
     let last = place.run(|| 7);
     let last = tokio::time::timeout(LONG, last).await;
     assert_eq!(last.expect("the place was not passed on").unwrap(), 7);
-    panics.await.unwrap_err();
+    assert_eq!(panics.await.unwrap_err(), NoResult);
     assert_eq!(ran.load(Ordering::SeqCst), 1, "the dropped work ran");
 }
 
@@ -204,7 +204,7 @@ fn work_on_a_runtime_that_is_gone_is_an_error_at_once() {
     let rt = runtime().unwrap();
     rt.block_on(async {
         let lost = tokio::time::timeout(LONG, lost).await;
-        lost.expect("no answer").unwrap_err();
+        assert_eq!(lost.expect("no answer").unwrap_err(), NoResult);
         let next = tokio::time::timeout(LONG, place.run(|| 7)).await;
         assert_eq!(next.expect("the place is held").unwrap(), 7);
     });

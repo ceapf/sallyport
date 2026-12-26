@@ -206,7 +206,7 @@ impl Recorder {
         });
         let wrote = wrote.await;
         if wrote.is_err() {
-            self.refused("", "audit write panicked");
+            self.refused("", "audit write panicked, or the exit cut it off");
         }
         matches!(wrote, Ok(Wrote::Yes))
     }

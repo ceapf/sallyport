@@ -773,9 +773,14 @@ G7 Make the machine unusable
 ├─ Fill the daemon's blocking threads with one session's waiting log entries
 │                                                   [the proxy and the recorder of a session each hold
 │                                                    one of the 512 threads, whatever waits behind them
-│                                                    → RT-AUD-06; an entry asked for is lost only if it
-│                                                    still waits when `sallyd` exits: a stop waits up
-│                                                    to 5 s for the proxy's (§6); ARCHITECTURE §7]
+│                                                    → RT-AUD-06; a stop waits up to 5 s for the proxy's
+│                                                    entries, and one that still waits then is written
+│                                                    later (§6); one of the recorder that still waits
+│                                                    when the stop's time for it is over is written
+│                                                    before `session.stop` or refused after it, and a
+│                                                    line in the operational log names a refused one;
+│                                                    one of either that still waits when `sallyd` exits
+│                                                    is lost; ARCHITECTURE §7]
 ├─ Grow `sallyd`'s own memory through `agent.sock` calls: finished call tasks, replies the
 │  peer does not read                               [finished calls reaped while the connection
 │                                                    is open; at most `MAX_IN_FLIGHT` calls, their

@@ -1963,11 +1963,11 @@ sallyport/
   queue, first come, first served, that one blocking call works off. The places of 64 live sessions
   and the lookups take less than half of the pool that way (a relation that a test pins;
   RT-AUD-06). `sallyd`'s own few entries about a session (its start and stop, its watchdog, its
-  engine) take no place and are not counted. What waits in a place when `sallyd` exits has the
-  exit's 1 s, and is lost after it. For lookups each session also has a share
-  of its own, 16 =
-  64 / 4 lookups at once (`sallyd::session::lookup`), so one session naming slow-resolving hosts
-  cannot take every slot; both bounds hold, and a slot is held only while a lookup is in flight.
+  engine) take no place and are not counted. What waits in a place when `sallyd` exits has
+  the exit's 1 s at most, and is then lost. For lookups each session also has a share of its own,
+  16 = 64 / 4 lookups at once (`sallyd::session::lookup`), so one session naming slow-resolving
+  hosts cannot take every slot; both bounds hold, and a slot is held only while a lookup is in
+  flight.
   A lookup over either bound is `resolve-failed` at once. Making both numbers configurable: #86.
   Each session's accept loop holds at most `max_connections + 64` accepted connections (the
   extra ones are answered 429); past that it stops accepting until one ends. Admission rate:
@@ -2574,9 +2574,10 @@ sallyport/
   secrets; an entry that such a change overtakes waits at the writer again, three times in all at
   most, and keeps its place in its session's line. Nothing is refused, dropped or timed. What the
   writer does for an entry is the hash, the write and three syncs (the log, the head file, the
-  folder): 3 ms, 6 ms at most, measured in a release build on a local disk. There, a short entry beside a session that sends the dearest frames below at the full
-  rate waited 3 ms (6 ms at most), and beside 32 connections of one session that write without a
-  pause 4 ms (7 ms at most); with masking under one lock it was up to 350 ms and 118 ms.
+  folder): 3 ms, 6 ms at most, measured in a release build on a local disk. There, a short entry
+  beside a session that sends the dearest frames below at the full rate waited 3 ms (6 ms at
+  most), and beside 32 connections of one session that write without a pause 4 ms (7 ms at most);
+  with masking under one lock it was up to 350 ms and 118 ms.
   This holds for an entry that has a thread. The entries of a session's connections, calls and
   chats hold two at most, one for its proxy and one for its recorder, each of which writes its
   own in the order they came (the proxy's resource bounds, above); `sallyd`'s own few about the

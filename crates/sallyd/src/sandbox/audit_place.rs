@@ -8,8 +8,8 @@
 //! calls and chats hold two threads at most. The daemon's own few entries about a session (its
 //! start and stop, its watchdog, its engine, the recorder's last one) take no place and are not
 //! counted here. Nothing is refused, dropped or timed here while the runtime lives; what still
-//! waits when it is shut down has as long as the shutdown gives a blocking call, and is lost
-//! after that.
+//! waits when `sallyd` exits gets at most the 1 s that its exit gives every blocking call
+//! (`EXIT_WAIT`, `daemon/serve.rs`), and is then lost.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -18,9 +18,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sally_core::audit::NewEntry;
 use sally_core::manifest::AuditLevel;
-use tokio::sync::oneshot::{self, error::RecvError};
+use tokio::sync::oneshot;
 
 use super::launch::AuditSink;
+
+/// Work given to a place that has no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the work gave no result: it panicked, or the runtime shut down before it ended")]
+pub struct NoResult;
 
 /// Work given to a place, its answer sent from within.
 type Work = Box<dyn FnOnce() + Send>;
@@ -48,15 +53,14 @@ impl std::fmt::Debug for Place {
 impl Place {
     /// Runs `work` on the blocking pool once the work given to this place before it has ended, in
     /// the order of these calls. It needs no one to wait for it: dropping the future, which only
-    /// gives the result, stops nothing. A panic of `work` is the error and the next work runs;
-    /// so is a runtime that shut down first.
+    /// gives the result, stops nothing.
+    ///
+    /// # Errors
+    /// [`NoResult`]: `work` panicked, and the next work runs, or the runtime shut down first.
     ///
     /// # Panics
     /// Outside a tokio runtime.
-    pub fn run<T, W>(
-        &self,
-        work: W,
-    ) -> impl Future<Output = Result<T, RecvError>> + Send + use<T, W>
+    pub fn run<T, W>(&self, work: W) -> impl Future<Output = Result<T, NoResult>> + Send + use<T, W>
     where
         T: Send + 'static,
         W: FnOnce() -> T + Send + 'static,
@@ -70,7 +74,8 @@ impl Place {
             let server = Server(Some(self.clone()));
             tokio::task::spawn_blocking(move || server.serve());
         }
-        told
+        // The work is in the queue already: only its result waits for this to be polled.
+        async move { told.await.map_err(|_| NoResult) }
     }
 
     /// How much work given to this place has not ended.
