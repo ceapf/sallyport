@@ -672,7 +672,7 @@ G6 Hide what happened
 │                                                   [RESIDUAL: a reader of the log cannot tell them
 │                                                    from the writer's; §6]
 ├─ Build a text that can be read in more ways than the search for secrets keeps, so the log
-│  withholds it                                     [OPEN, #362: only while a live session's stored
+│  withholds it                                     [RESIDUAL: only while a live session's stored
 │                                                    value itself looks like escaped text, or begins
 │                                                    as the digits of an escape do. That one text
 │                                                    becomes `[REDACTED:too-many-readings]`; its
@@ -748,16 +748,22 @@ G7 Make the machine unusable
 ├─ GGUF with 2^40 tensors makes the parser spin     [bounded counts → RT-MDL-03]
 ├─ Giant proxy request                              [header/body limits → RT-NET-09]
 ├─ Slow the response redaction of a grant session with a body built against a stored value that itself
-│  looks like escaped text                          [OPEN, #362: such a body costs many times an ordinary
+│  looks like escaped text, or is one byte repeated [RESIDUAL: such a body costs many times an ordinary
 │                                                    one for each byte, whatever the value's length, up
 │                                                    to the response cap, on the daemon's one scheduler
-│                                                    thread, a few ms at a time, so every session is
-│                                                    slowed; it takes at most 12 MiB of memory for one
-│                                                    value in one response, 384 MiB over the default 32
-│                                                    connections, which grows with
-│                                                    `network.max_connections` and with the number of
-│                                                    such values; the output stays correct;
-│                                                    ARCHITECTURE §7]
+│                                                    thread, so every session is slowed; the limit is
+│                                                    10 ms in one poll for each such value; it takes at
+│                                                    most 12 MiB of memory for one value in one
+│                                                    response, 384 MiB over the default 32 connections,
+│                                                    which grows with `network.max_connections` and with
+│                                                    the number of such values; the output stays
+│                                                    correct; ARCHITECTURE §7]
+├─ Hold up every session's log entries with one session's largest tool calls
+│                                                   [one entry is bounded by the 256 KiB frame, and no
+│                                                    entry is lost; OPEN, fix planned (#544): a session's
+│                                                    share of the audit writer is not; up to 0.5 s in
+│                                                    each second while a stored value looks like escaped
+│                                                    text; ARCHITECTURE §7]
 ├─ Grow `sallyd`'s own memory through `agent.sock` calls: finished call tasks, replies the
 │  peer does not read                               [finished calls reaped while the connection
 │                                                    is open; at most `MAX_IN_FLIGHT` calls, their

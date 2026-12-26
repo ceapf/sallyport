@@ -2502,7 +2502,7 @@ sallyport/
   default `network.max_response_bytes`, and 1 to 2 minutes, spread over the transfer, for the
   16 GiB a manifest may set), and 22 to 31 ns where the body is the value over and over. A body
   built against a value that looks like escaped text costs up to 95 ns a byte (6.4 s for 64 MiB),
-  at most 9 ms in one poll (#362). It is the dearest pair that a long search found, not a proven
+  at most 9 ms in one poll (the limit is 10). It is the dearest pair a long search found, not a proven
   bound. The cost adds up over a session's grants.
   Text the sandbox chose, and any text that can carry it (podman's and the kernel's messages,
   a panic payload), is never cut or escaped by the code that builds an entry (open, fix planned:
@@ -2557,7 +2557,7 @@ sallyport/
   an approved action is masked again in each entry that holds it (`tool.pending`,
   `approval.decide`, `tool.run`). An `llm.deny` field takes at most 6 ms, 5 a second. The lock is
   the daemon's one writer, so the cost adds up over the live secrets, the entries and the
-  sessions.
+  sessions. No limit holds one session's share of it (open, fix planned, #544).
   Redaction covers forms only: text that is not a form of a secret (a value the sandbox
   transformed, a CONNECT host it logs lower-cased, #160) is not redacted anywhere. A store
   value under 16 bytes is stored and reported short (`SHORT_SECRET_BYTES`: its base64 forms are
