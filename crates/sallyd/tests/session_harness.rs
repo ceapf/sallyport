@@ -295,7 +295,7 @@ fn podman_files(tag: &str) -> (PathBuf, RemoveOnDrop) {
 /// host has no door to its model. Control: in-test, the same start without a harness has neither
 /// container nor mark, and has the door.
 #[test]
-fn rt_fs_10_a_session_started_with_a_harness_serves_it_two_sockets() {
+fn rt_fs_10_a_session_started_with_a_harness_serves_it_three_sockets() {
     const WHOLE: &[&str] = &[
         "sandbox.launch workspace",
         "session.start",

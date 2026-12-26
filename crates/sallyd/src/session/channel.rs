@@ -16,6 +16,7 @@ use serde_json::json;
 use super::byte_rate::{ByteRate, OUTPUT_BURST_BYTES, OUTPUT_BYTES_PER_SECOND};
 use super::output::read;
 use super::taking::{NotTaken, TAKING_TIMEOUT, take};
+use crate::daemon::crash::CrashReporter;
 use crate::rpc::record::Recorder;
 use crate::sandbox::harness_output::OutputSide;
 use crate::tools::ops::Ops;
@@ -33,12 +34,15 @@ pub(super) struct Channel {
     launched: oneshot::Receiver<()>,
     outcome: oneshot::Sender<Result<(), NotTaken>>,
     taken: watch::Sender<bool>,
+    /// Let go when the task has ended, after the report of its panic.
+    over: Option<oneshot::Sender<()>>,
 }
 
 /// The start's side of it.
 pub(super) struct Taking {
     launched: oneshot::Sender<()>,
     outcome: oneshot::Receiver<Result<(), NotTaken>>,
+    over: oneshot::Receiver<()>,
 }
 
 /// The supervisor's side of it.
@@ -56,6 +60,7 @@ pub(super) fn channel(
     let (launch, launched) = oneshot::channel();
     let (tell, outcome) = oneshot::channel();
     let (taken, takes) = watch::channel(false);
+    let (going, over) = oneshot::channel();
     let channel = Channel {
         listener,
         uid,
@@ -65,10 +70,12 @@ pub(super) fn channel(
         launched,
         outcome: tell,
         taken,
+        over: Some(going),
     };
     let taking = Taking {
         launched: launch,
         outcome,
+        over,
     };
     (channel, taking, Channelled(takes))
 }
@@ -78,8 +85,14 @@ impl Taking {
     /// which ends the wait at once.
     pub(super) async fn taken(self) -> Option<Result<(), NotTaken>> {
         let _ = self.launched.send(());
-        // The channel's task drops its side when the session's operations are stopped.
-        self.outcome.await.ok()
+        // The channel's task drops its side when the session's operations are stopped, and when it
+        // panics: that is reported first, so that the session ends for its crash and not for this
+        // start's failure.
+        let outcome = self.outcome.await.ok();
+        if outcome.is_none() {
+            let _ = self.over.await;
+        }
+        outcome
     }
 }
 
@@ -93,6 +106,21 @@ impl Channelled {
 }
 
 impl Channel {
+    /// Starts the channel's task ([`Self::run`]); a panic in it is reported to `crash` before its
+    /// start hears that there is no channel.
+    pub(super) fn spawn(self, crash: &CrashReporter) {
+        self.spawn_as(crash, Self::run);
+    }
+
+    /// [`Self::spawn`] whose task is `work`.
+    fn spawn_as<F>(mut self, crash: &CrashReporter, work: impl FnOnce(Self) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let over = self.over.take();
+        crash.spawn_then("harness-output", work(self), move |_| drop(over));
+    }
+
     /// The channel's task: over with the harness, or without a launch, or when the taking fails or
     /// the session ends meanwhile.
     pub(super) async fn run(self) {
@@ -105,6 +133,7 @@ impl Channel {
             launched,
             outcome,
             taken,
+            over: _,
         } = self;
         let taking = async {
             launched.await.ok()?;

@@ -2,8 +2,8 @@
 //! is left of it once it has ended.
 //!
 //! While the harness runs, the two streams are read in turn, a chunk of at most
-//! [`MAX_OUTPUT_CHUNK`] at a time, at one [`ByteRate`] for both, and no further than the reader of
-//! the text takes it. So a harness that writes faster waits on its own socket, one stream never
+//! [`MAX_OUTPUT_CHUNK`] at a time and with a [`READ_GAP`] after each, at one [`ByteRate`] for both,
+//! and no further than the reader of the text takes it. So a harness that writes faster waits on its own socket, one stream never
 //! starves the other, and what is held here is a chunk of each. No line is ever put together:
 //! text goes on in parts, escaped per stream (RT-CLI-01).
 //!
@@ -27,8 +27,13 @@ use crate::sandbox::harness_output::{End, OutputRead};
 use crate::sandbox::harness_report::{MAX_REPORT_BYTES, Report};
 use crate::tools::shell::{Chunk, read_len};
 
+/// The least time between two reads while the harness runs, whatever they gave: a harness that
+/// writes a byte at a time costs at most 200 turns of `sallyd`'s one thread a second, and what it
+/// writes meanwhile comes in one read. A chunk every such time is well past the rate, which this
+/// so leaves as it is.
+pub const READ_GAP: Duration = Duration::from_millis(5);
 /// Bytes of one stream that are read once its harness has ended by itself: more than the kernel
-/// holds of one connection.
+/// holds of one connection at its default size (PROBE_NOTES).
 pub const MAX_REST: usize = 256 * 1024;
 /// How long that reading may take, both streams and the report together.
 pub const REST_TIMEOUT: Duration = Duration::from_millis(500);
@@ -40,8 +45,10 @@ struct Side<R> {
     escaper: StreamEscaper,
     buf: Vec<u8>,
     bytes: u64,
-    /// Its end was read (a read error is one).
+    /// Nothing more can be read: its end was, or a read failed.
     over: bool,
+    /// Its end was read, so that all of it was.
+    whole: bool,
 }
 
 impl<R: AsyncRead + Unpin> Side<R> {
@@ -53,6 +60,7 @@ impl<R: AsyncRead + Unpin> Side<R> {
             buf: vec![0; MAX_OUTPUT_CHUNK],
             bytes: 0,
             over: false,
+            whole: false,
         }
     }
 
@@ -69,7 +77,9 @@ impl<R: AsyncRead + Unpin> Side<R> {
     async fn fill(&mut self, room: usize) -> usize {
         let room = room.min(self.buf.len());
         let space = self.buf.get_mut(..room).unwrap_or_default();
-        let n = self.from.read(space).await.unwrap_or(0);
+        let got = self.from.read(space).await;
+        self.whole = matches!(got, Ok(0));
+        let n = got.unwrap_or(0);
         self.over = n == 0;
         let read = u64::try_from(n).unwrap_or(u64::MAX);
         self.bytes = self.bytes.saturating_add(read);
@@ -95,7 +105,7 @@ impl<R: AsyncRead + Unpin> Side<R> {
         }
         if !self.over {
             let mut one = [0; 1];
-            self.over = !matches!(self.from.read(&mut one).await, Ok(1..));
+            self.whole = matches!(self.from.read(&mut one).await, Ok(0));
         }
     }
 }
@@ -158,14 +168,58 @@ async fn ended(end: &mut watch::Receiver<Option<End>>) -> End {
     told.ok().and_then(|e| *e).unwrap_or(End::Stopped)
 }
 
+/// Reads both streams while the harness runs, in turn and at `rate`, and hands their text to `to`.
+/// Returns how it ended, and the chunk that `to` had not taken by then.
+async fn running<R: AsyncRead + Unpin>(
+    out: &mut Side<R>,
+    err: &mut Side<R>,
+    mut rate: ByteRate,
+    to: &mpsc::Sender<Chunk>,
+    mut end: watch::Receiver<Option<End>>,
+) -> (End, Option<Chunk>) {
+    // They take turns: the one just read is asked last.
+    let mut err_first = false;
+    loop {
+        let (first, second) = if err_first {
+            (&mut *err, &mut *out)
+        } else {
+            (&mut *out, &mut *err)
+        };
+        let (n, chunk) = tokio::select! {
+            biased;
+            how = ended(&mut end) => return (how, None),
+            n = first.next() => {
+                err_first = !err_first;
+                (n, first.text(n))
+            }
+            n = second.next() => (n, second.text(n)),
+        };
+        let pause = rate.read(n, Instant::now()).max(READ_GAP);
+        if !chunk.text.is_empty() {
+            tokio::select! {
+                biased;
+                how = ended(&mut end) => return (how, Some(chunk)),
+                room = to.reserve() => if let Ok(room) = room {
+                    room.send(chunk);
+                },
+            }
+        }
+        tokio::select! {
+            biased;
+            how = ended(&mut end) => return (how, None),
+            () = tokio::time::sleep(pause) => {}
+        }
+    }
+}
+
 /// Reads the output on `taken` until `end` says that the harness ended, hands its text to `to`
 /// meanwhile, and returns what is left (module docs). A `to` whose receiver is gone takes nothing;
 /// the reading goes on.
 pub async fn read<R: AsyncRead + Unpin>(
     taken: Taken<R>,
-    mut rate: ByteRate,
+    rate: ByteRate,
     to: &mpsc::Sender<Chunk>,
-    mut end: watch::Receiver<Option<End>>,
+    end: watch::Receiver<Option<End>>,
 ) -> Rest {
     let Taken {
         stdout,
@@ -174,45 +228,7 @@ pub async fn read<R: AsyncRead + Unpin>(
     } = taken;
     let mut out = Side::of(stdout, Stream::Stdout);
     let mut err = Side::of(stderr, Stream::Stderr);
-    let mut waiting = None;
-    // They take turns: the one just read is asked last.
-    let mut err_first = false;
-    let how = loop {
-        let (first, second) = if err_first {
-            (&mut err, &mut out)
-        } else {
-            (&mut out, &mut err)
-        };
-        let (n, chunk) = tokio::select! {
-            biased;
-            how = ended(&mut end) => break how,
-            n = first.next() => {
-                err_first = !err_first;
-                (n, first.text(n))
-            }
-            n = second.next() => (n, second.text(n)),
-        };
-        let pause = rate.read(n, Instant::now());
-        if !chunk.text.is_empty() {
-            tokio::select! {
-                biased;
-                how = ended(&mut end) => {
-                    waiting = Some(chunk);
-                    break how;
-                }
-                room = to.reserve() => if let Ok(room) = room {
-                    room.send(chunk);
-                },
-            }
-        }
-        if !pause.is_zero() {
-            tokio::select! {
-                biased;
-                how = ended(&mut end) => break how,
-                () = tokio::time::sleep(pause) => {}
-            }
-        }
-    };
+    let (how, waiting) = running(&mut out, &mut err, rate, to, end).await;
     let (mut out_rest, mut err_rest, mut said) = (Vec::new(), Vec::new(), None);
     if how == End::Itself {
         let all = async {
@@ -228,7 +244,7 @@ pub async fn read<R: AsyncRead + Unpin>(
         read: OutputRead {
             stdout: out.bytes,
             stderr: err.bytes,
-            cut: how == End::Itself && !(out.over && err.over),
+            cut: how == End::Itself && !(out.whole && err.whole),
             report: said,
         },
         waiting,

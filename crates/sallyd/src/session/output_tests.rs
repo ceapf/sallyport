@@ -132,6 +132,34 @@ async fn an_endless_writer_waits_on_its_own_connection() {
     writer.abort();
 }
 
+/// A harness that writes a byte at a time gets no turn for each: what it wrote in a gap comes in
+/// one read, and nothing of it is lost.
+#[tokio::test(start_paused = true)]
+async fn a_writer_of_single_bytes_is_read_once_a_gap() {
+    const WRITTEN: usize = 5_000;
+    let (mut h, taken) = three();
+    let mut r = reading(taken, documented());
+    let started = Instant::now();
+    let writer = tokio::spawn(async move {
+        for _ in 0..WRITTEN {
+            h.stdout.write_all(b"y").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        h
+    });
+    let (mut turns, mut got) = (0, 0);
+    while got < WRITTEN {
+        got += r.rx.recv().await.unwrap().text.len();
+        turns += 1;
+    }
+    assert_eq!(got, WRITTEN);
+    let most = started.elapsed().as_millis() / READ_GAP.as_millis() + 1;
+    assert!(turns <= most, "{turns} reads, at most {most}");
+    assert!(turns >= most / 2, "control: {turns} reads of {most}");
+    assert_eq!(READ_GAP, Duration::from_millis(5));
+    drop(writer.await.unwrap());
+}
+
 /// A text nobody takes stops the reading: the queue, and a chunk that waits.
 #[tokio::test(start_paused = true)]
 async fn a_reader_that_takes_nothing_holds_the_harness_back() {
@@ -191,6 +219,9 @@ async fn what_is_left_at_the_end_is_read_whole_whatever_the_reader_does() {
     h.stderr.write_all(err.as_bytes()).await.unwrap();
     h.report.write_all(b"e\x07").await.unwrap();
     drop(h);
+    // Its first chunk is read by then, and the rate holds the next back for hours.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(r.rx.len(), 1, "control: the reading pauses");
     let started = Instant::now();
     let (read, got_out, got_err) = r.ends(End::Itself).await;
     assert_eq!(started.elapsed(), Duration::ZERO);
@@ -250,6 +281,46 @@ async fn a_held_stream_is_cut_after_the_bound() {
     assert_eq!(REST_TIMEOUT, Duration::from_millis(500));
 }
 
+/// A stream whose read fails, while its harness runs or once it has ended, was not read to its end.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_fails_is_cut() {
+    /// Gives three bytes, then fails.
+    struct Failing(bool);
+    impl AsyncRead for Failing {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if std::mem::replace(&mut self.0, true) {
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+            }
+            buf.put_slice(b"abc");
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    type Either = Box<dyn AsyncRead + Send + Unpin>;
+    for before in [Duration::ZERO, Duration::from_secs(1)] {
+        let taken = Taken::<Either> {
+            stdout: Box::new(Failing(false)),
+            stderr: Box::new(tokio::io::empty()),
+            report: Box::new(&b"e\0"[..]),
+        };
+        let (tx, _rx) = mpsc::channel(QUEUE);
+        let (end, ends) = watch::channel(None);
+        let task = tokio::spawn(async move { read(taken, free(), &tx, ends).await });
+        tokio::time::sleep(before).await;
+        end.send_replace(Some(End::Itself));
+        let want = OutputRead {
+            stdout: 3,
+            stderr: 0,
+            cut: true,
+            report: Some(Report::Done),
+        };
+        assert_eq!(task.await.unwrap().read(), want, "{before:?}");
+    }
+}
+
 /// At most [`MAX_REST`] of a stream is taken into memory: exactly that much is all of it, and a
 /// byte more is cut.
 #[tokio::test(start_paused = true)]
@@ -274,16 +345,23 @@ async fn the_rest_of_a_stream_has_a_size() {
     }
 }
 
-/// `sallyd`'s own end, or nobody left to tell of one: reading ends at once, nothing is cut, and
-/// the report is not asked for.
+/// `sallyd`'s own end, or nobody left to tell of one: reading ends at once, also in the middle of
+/// a pause, nothing is cut, and the report is not asked for.
 #[tokio::test(start_paused = true)]
 async fn a_stop_ends_the_reading_at_once() {
-    for told in [true, false] {
+    let slow = || ByteRate::starting(1, 1, Instant::now());
+    for (told, rate) in [
+        (true, documented()),
+        (false, documented()),
+        (true, slow()),
+        (false, slow()),
+    ] {
         let (mut h, taken) = three();
-        let mut r = reading(taken, documented());
+        let mut r = reading(taken, rate);
         h.stdout.write_all(b"before").await.unwrap();
         h.report.write_all(b"e\0").await.unwrap();
         assert_eq!(r.rx.recv().await.unwrap().text, "before");
+        tokio::time::sleep(READ_GAP / 2).await;
         let started = Instant::now();
         if told {
             r.end.send_replace(Some(End::Stopped));

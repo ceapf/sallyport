@@ -208,7 +208,41 @@ async fn the_observers_side_gets_what_was_read() {
         says(&path, bytes).await;
     }
     assert!(matches!(taking.taken().await, Some(Ok(()))));
-    drop(link);
-    // An observer that is gone is a stop.
+    let want = OutputRead {
+        stdout: 0,
+        stderr: 1,
+        cut: false,
+        report: Some(Report::Relay),
+    };
+    assert_eq!(link.ended(End::Itself).await, Some(want));
     task.await.unwrap();
+}
+
+/// A panic of the channel's task is reported before its start hears that there is no channel, so
+/// that the session ends for it. Control: a task that ends without one reports nothing.
+#[tokio::test]
+async fn a_panic_is_reported_before_the_start_hears_of_it() {
+    for panics in [true, false] {
+        let dir = scratch("channel", "panic");
+        let listener = UnixListener::bind(dir.join("o")).unwrap();
+        let audit = Arc::new(Sink::default()) as Arc<dyn AuditSink>;
+        let key = ContentKey::repeated(1);
+        let record = Recorder::of_session(audit, "s-1".to_owned(), key, AuditLevel::Full);
+        let (_link, side) = output_link();
+        let (channel, taking, _channelled) = channel(listener, me(), side, record, Ops::new());
+        let (crash, mut crashes) = CrashReporter::channel();
+        let start = tokio::spawn(async move {
+            assert!(taking.taken().await.is_none());
+            crashes.try_recv().ok().map(|c| c.task)
+        });
+        channel.spawn_as(&crash, move |channel| async move {
+            let _held = channel;
+            // The start and the task that reports wait by then; what the panic lets go of first
+            // wakes the start first.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(!panics, "the channel's task");
+        });
+        let reported = start.await.unwrap();
+        assert_eq!(reported, panics.then_some("harness-output"));
+    }
 }

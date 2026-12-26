@@ -841,9 +841,10 @@ mod tests {
     /// work on it that is not the stop's own.
     ///
     /// A harness that had ended by itself is waited for once in all, before any removal begins, at
-    /// most [`EVENTS_TIMEOUT`], for its observer's reading at that end
-    /// (`HarnessObserver::stopping`, whose look at a kept reason makes it once; no test needs that
-    /// look); one that `sallyd` ends needs none. Its stop has a last reading in each of its [`STOP_ATTEMPTS`] (up to two
+    /// most [`EVENTS_TIMEOUT`], for its observer's reading at that end and, beside it, what is left
+    /// of its output (`HarnessObserver::stopping`, whose look at a kept reason makes it once; no
+    /// test needs that look). One that `sallyd` ends needs none: the reader of its output waits for
+    /// nothing once it is told, and one that is gone is not waited for. Its stop has a last reading in each of its [`STOP_ATTEMPTS`] (up to two
     /// [`EVENTS_TIMEOUT`] reads: its own, and one of its observer's before the lock), and the same
     /// pauses and [`INSTANCE_WAIT`].
     ///

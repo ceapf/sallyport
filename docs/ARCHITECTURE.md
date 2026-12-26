@@ -298,8 +298,8 @@ command's standard output, `2` its standard error, and `r` carries a report. Wit
 with status 1 and starts nothing. The command holds the first two as its descriptors 1 and 2, and
 its standard input is empty. They are sockets, so opening `/dev/stdout` or `/dev/stderr` by path
 fails in a harness; writing to the descriptors works. Once the command is reaped, the report says
-how it ended: `e` and its status byte, `s` and the signal's, or `l` when a listener was lost and
-the relay ended it. The relay's own lines never travel on these connections.
+how it ended: `e` and its status byte, `s` and the signal's, or `l` when the relay ended for a
+reason of its own, as for a lost listener, and ended it. The relay's own lines never travel on these connections.
 **Inference** (one read-only model file; no GPU before its design review, #116):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b
@@ -649,12 +649,13 @@ refusal audits the real role.
   of a kill by the watchdog, whatever its counters say and also if it exits by itself after that.
   Otherwise it ended by itself: `oom` when a memory kill was counted since its launch, else what
   its entry reported (§3.3): `done` for status 0, `failed` for another, `killed` for a signal,
-  `relay` for a lost listener. Without a report, or with one of another form, it is `unknown`. The
+  `relay` when the relay ended first. Without a report, or with one of another form, it is `unknown`. The
   report is the sandbox's own word, and nothing is decided by it. A memory kill that no reading
   saw before the cgroup went, or whose reading takes longer than 5 s, is what the report says of
   it, `killed` as a rule. A harness of a session's own start also has `stdout_bytes` and
   `stderr_bytes`, what was read of each stream, and `output_cut: true` when it ended by itself and
-  a stream was not read to its end. Its observer keeps the reason of the end it sees; the session's
+  a stream was not read to its end; none of the three when its connections were not taken or their
+  reader was lost. Its observer keeps the reason of the end it sees; the session's
   stop writes the entry, and `stop_role` a refused one. The end of a harness that its session was
   not handed can follow `session.stop`, never `session.closed`. The launch hands a pidfd of the
   init in as its last step before `podman start`, in one step with the look whether the session
@@ -670,7 +671,8 @@ refusal audits the real role.
   harness's end is not its session's, but its start's to tell. The two streams are read in turn,
   at most 16 KiB at a time and 256 KiB a second together with a burst of as much
   (`session/byte_rate.rs`), so a harness that prints faster waits on its own socket and `sallyd`
-  holds one chunk of each stream. No line is put together, and none is cut for its length. When
+  holds one chunk of each stream. Two reads are at least 5 ms apart, so one that writes a byte at a
+  time gets no turn of the broker's for each. No line is put together, and none is cut for its length. When
   the harness has ended by itself the rate no longer applies: what the kernel still holds is read
   at once, at most 256 KiB of a stream and for 500 ms in all, before `harness.exit` is written.
   When `sallyd` ends it, reading ends with the drain. The text is counted and dropped.

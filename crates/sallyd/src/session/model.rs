@@ -157,7 +157,7 @@ impl Model {
     pub(super) fn serve(&mut self, s: Serve) {
         self.agent = Some(s.agent.listen(s.agent_sock, s.uid));
         if let Some((channel, channelled)) = s.output {
-            s.crash.spawn("harness-output", channel.run());
+            channel.spawn(&s.crash);
             self.output = Some(channelled);
         }
         self.serving = Some(Serving {
@@ -246,7 +246,8 @@ struct Ready {
 
 impl Registry {
     /// Starts the model of session `s`, listed and supervised, and answers once its two sockets
-    /// are served and its supervisor has the harness, if one was asked for; a failure is answered
+    /// are served and, if a harness was asked for, its supervisor has that and its output
+    /// connections are taken; a failure is answered
     /// once the session has ended, or its stop has failed. When its client leaves meanwhile
     /// (`left`) its supervisor is asked to stop, `disconnect`, and the start is answered once both
     /// ended.
@@ -313,7 +314,7 @@ impl Registry {
         }
     }
 
-    /// The instance, the two sockets, then the harness if one was asked for.
+    /// The instance, the two sockets, then the harness and its output if one was asked for.
     async fn bring_up(
         &self,
         s: ModelSession,

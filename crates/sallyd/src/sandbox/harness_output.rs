@@ -63,7 +63,7 @@ pub fn output_link() -> (OutputLink, OutputSide) {
 impl OutputLink {
     /// Tells the reader that the harness ended, unless it was told before, and waits for what it
     /// read. `None`: there was no reader any more, or it did not answer in time.
-    pub(super) async fn ended(&self, how: End) -> Option<OutputRead> {
+    pub(crate) async fn ended(&self, how: End) -> Option<OutputRead> {
         self.end.send_if_modified(|told| {
             let first = told.is_none();
             told.get_or_insert(how);

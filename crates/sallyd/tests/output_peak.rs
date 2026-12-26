@@ -35,8 +35,12 @@ const BOUND: u64 = 2 * 1024;
 const SPAN: Duration = Duration::from_secs(3);
 /// The queue before the text's reader.
 const QUEUE: usize = 8;
-/// What the reader that keeps everything takes: well past [`BOUND`].
-const KEPT: usize = 8 * 1024 * 1024;
+/// Bytes of raw output, twice [`BOUND`]: what is read at least of the endless harness, and what the
+/// reader that keeps everything takes. So one that kept what it reads would go past the bound.
+const KEPT: usize = 4 * 1024 * 1024;
+/// Four times the rate of a session, so that more than [`KEPT`] is read within [`SPAN`]; what is
+/// held at once has nothing to do with the rate.
+const FASTER: u32 = 4;
 
 /// Writes without end where `prints`, and holds the connection otherwise. The byte is one whose
 /// text is the longest, four characters.
@@ -69,7 +73,8 @@ async fn printed(batch: &str) {
         stderr: err.0,
         report: report.0,
     };
-    let rate = ByteRate::starting(OUTPUT_BYTES_PER_SECOND, OUTPUT_BURST_BYTES, Instant::now());
+    let (each, burst) = (OUTPUT_BYTES_PER_SECOND, OUTPUT_BURST_BYTES);
+    let rate = ByteRate::starting(each * FASTER, burst * FASTER, Instant::now());
     let (to, unread) = mpsc::channel(QUEUE);
     // A reader that is gone, or one that takes nothing.
     let unread = (batch == "unread").then_some(unread);
@@ -83,7 +88,7 @@ async fn printed(batch: &str) {
         "quiet" => 1,
         // The queue and the chunk before it.
         "unread" => 128 * 1024,
-        _ => 512 * 1024,
+        _ => KEPT as u64,
     };
     assert!(got.stdout + got.stderr >= least, "{batch}: {got:?}");
     drop(unread);

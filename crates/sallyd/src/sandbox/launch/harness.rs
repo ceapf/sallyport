@@ -11,7 +11,7 @@
 //! ([`Launcher::take_over`]). A session that is stopping takes no harness: its claim is refused,
 //! and a launch already past that is refused before its `podman start` (one past that look too
 //! starts, and is stopped once its handle is refused and dropped). The start of a session that was
-//! asked for with one launches it, once the engine is ready and both sockets are served
+//! asked for with one launches it, once the engine is ready and its sockets are bound
 //! (`session/model.rs`).
 //!
 //! Right before that `podman start` the launch hands the session the harness's pidfd, so the
