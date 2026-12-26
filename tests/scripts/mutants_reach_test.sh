@@ -158,7 +158,7 @@ for row in "${rows[@]}"; do
       mk "$target" MUTANTS_OUT="$tmp/out" 2>&1)" || rc=$?
     count="$(grep -c '' "$tmp/record" || true)"
     if [ "$rc" -eq 0 ] || [ "$count" -ne "$want" ] ||
-      ! head -n 1 "$tmp/record" | grep -Fq -- '--list-files'; then
+      ! grep -Fq -- '--list-files' <<<"$(head -n 1 "$tmp/record")"; then
       echo "FAIL: make $target, $mode: exit $rc, $count calls, want $want: $err" >&2
       fail=1
     fi
