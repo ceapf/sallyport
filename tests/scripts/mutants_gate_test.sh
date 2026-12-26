@@ -58,10 +58,12 @@ expect 1 "exit 0 but a mutant listed missed" 0 "$m1"$'\n' ""
 expect 1 "exit 3 but nothing listed timed out" 3 "" ""
 
 # Without GITHUB_STEP_SUMMARY the list goes to stdout, and a closed stdout does not fail a
-# timeouts-only run.
+# timeouts-only run. Here and below no output is piped into `grep -q`: it ends at its first match,
+# and under pipefail the closed pipe could fail a writer that had more to say (#478).
 fresh_out
 printf '%s\n' "$t1" >"$tmp/out/timeout.txt"
-if ! (unset GITHUB_STEP_SUMMARY; bash "$gate" 3 "$tmp/out" 2>/dev/null) | grep -Fq "$t1"; then
+if ! out="$(unset GITHUB_STEP_SUMMARY; bash "$gate" 3 "$tmp/out" 2>/dev/null)" ||
+  ! grep -Fq "$t1" <<<"$out"; then
   echo "FAIL: without a summary file the timed-out mutant is not printed" >&2
   fail=1
 fi
@@ -126,11 +128,11 @@ if [ "$(gate_rc 0)" -ne 0 ]; then
   echo "FAIL: a mutant caught by the memory cap failed the gate" >&2
   fail=1
 fi
-if ! grep -A3 'memory cap' "$tmp/summary" 2>/dev/null | grep -Fq "$o1"; then
+if ! grep -Fq "$o1" <<<"$(grep -A3 'memory cap' "$tmp/summary" 2>/dev/null)"; then
   echo "FAIL: the summary does not list the memory-cap mutant under its heading" >&2
   fail=1
 fi
-if grep -A3 'per-test limit' "$tmp/summary" 2>/dev/null | grep -Fq "$o1"; then
+if grep -Fq "$o1" <<<"$(grep -A3 'per-test limit' "$tmp/summary" 2>/dev/null)"; then
   echo "FAIL: the memory-cap mutant is listed as hung" >&2
   fail=1
 fi
@@ -202,7 +204,7 @@ fresh_out
 : >"$tmp/out/caught.txt"
 printf '%s\n' 'src/u.rs:1:1: replace u -> String with String::new()' >"$tmp/out/unviable.txt"
 expect_empty "only unviable mutants, exit 0" 0
-if ! gate_err 0 | grep -Fq '(1 unviable)'; then
+if ! grep -Fq '(1 unviable)' <<<"$(gate_err 0)"; then
   echo "FAIL: only unviable mutants: the gate does not give the unviable count" >&2
   fail=1
 fi

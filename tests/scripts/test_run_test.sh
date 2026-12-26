@@ -35,6 +35,8 @@ check() { # <label> <condition...>
 }
 
 # go <command script>: fresh stub state with another run's names, then the wrapper. Sets rc.
+# SIGINT is set to its default: a script's background job starts with it ignored, and the wrapper
+# could then not be interrupted (#478).
 other_c='sp-ws-tzzzzzzzz-1-0-a'
 other_i='localhost/sallyport-test:zzzzzzzz-0123456789abcdef'
 go() {
@@ -44,7 +46,8 @@ go() {
   : >"$tmp/s/stuck"
   rc=0
   STUB="$tmp/s" SALLYPORT_PODMAN="$tmp/podman" XDG_RUNTIME_DIR="$tmp/xdg" \
-    SALLYPORT_TEST_RUN=inherit0 bash "$run" bash -c "$1" >"$tmp/out" 2>&1 || rc=$?
+    SALLYPORT_TEST_RUN=inherit0 env --default-signal=INT \
+    bash "$run" bash -c "$1" >"$tmp/out" 2>&1 || rc=$?
 }
 # Lines the command adds for its own run (it sees the run id in SALLYPORT_TEST_RUN).
 own='echo "sp-ws-t$SALLYPORT_TEST_RUN-1-0-a" >>"$STUB/containers";'
@@ -106,10 +109,18 @@ check "a terminated run exits non-zero (got $rc)" test "$rc" -ne 0
 check "a terminated run still sweeps" bash -c "test \$(grep -c '^sp-ws-t' '$tmp/s/containers') -eq 2"
 
 # Interrupted with INT: the whole command is stopped, grandchildren included, so nothing is
-# created after the sweep (security review M1).
-go "$own"' (sleep 2; echo late >>"$STUB/containers") & kill -INT $PPID; wait'
-sleep 3
+# created after the sweep. The test looks once the grandchild is gone: one stopped before its sleep
+# ended wrote nothing, any other one wrote. A stop that takes longer than the sleep fails too.
+go "$own"' (echo "$BASHPID" >"$STUB/pid"; sleep 5; echo late >>"$STUB/containers") &
+    until [ -s "$STUB/pid" ]; do sleep 0.01; done; kill -INT $PPID; wait'
+gone() { # <pid>: waits up to a minute for the process to end
+  local _
+  for _ in {1..600}; do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done
+  return 1
+}
 check "an interrupted run exits non-zero (got $rc)" test "$rc" -ne 0
+check "the grandchild started" test -s "$tmp/s/pid"
+check "the grandchild ended" gone "$(cat "$tmp/s/pid")"
 check "an interrupted run stops its grandchildren" bash -c "! grep -qx late '$tmp/s/containers'"
 check "an interrupted run still sweeps" bash -c "test \$(grep -c '^sp-ws-t' '$tmp/s/containers') -eq 2"
 
