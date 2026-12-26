@@ -2568,13 +2568,13 @@ sallyport/
   **One session cannot hold up another's entries** (RT-AUD-06). The writer is one for the whole
   daemon. Each session has one place in the line for it: its entries go one at a time through
   masking and writing, in the order they came to it, and the entries that name no session form one
-  line of their own. Between sessions the writer is taken first come, first served, and a change of the
-  secrets waits in the same line. So an entry waits for the earlier ones of its own session, for
-  the write in progress, and for at most one write of each other session and one change of the
-  secrets; an entry that such a change overtakes waits like that again, three times at most.
-  Nothing is refused, dropped or timed. What the writer does for an entry is the hash, the write and three syncs (the
-  log, the head file, the folder): 3 ms, 6 ms at most, measured in a release build on a local
-  disk. There, a short entry beside a session that sends the dearest frames below at the full
+  line of their own. Between sessions the writer is taken first come, first served, and a change
+  of the secrets waits in the same line. So an entry waits for the earlier ones of its own session,
+  for the write in progress, and for at most one write of each other session and one change of the
+  secrets; an entry that such a change overtakes waits at the writer again, three times in all at
+  most, and keeps its place in its session's line. Nothing is refused, dropped or timed. What the
+  writer does for an entry is the hash, the write and three syncs (the log, the head file, the
+  folder): 3 ms, 6 ms at most, measured in a release build on a local disk. There, a short entry beside a session that sends the dearest frames below at the full
   rate waited 3 ms (6 ms at most), and beside 32 connections of one session that write without a
   pause 4 ms (7 ms at most); with masking under one lock it was up to 350 ms and 118 ms.
   This holds for an entry that has a thread. The entries of a session's connections, calls and
@@ -2591,9 +2591,12 @@ sallyport/
   take up to half a second of processor time in a second, and a burst 0.9 s; an approved action is
   masked again in each entry that holds it (`tool.pending`, `approval.decide`, `tool.run`). An
   `llm.deny` field takes at most 6 ms, 5 a second. The cost adds up over the live secrets and the
-  entries. One session masks one entry at a time, so it takes at most one core and the memory of
-  one search; sessions mask beside each other, so both add up over them, where one lock held them
-  to one core and one search together.
+  entries. These figures are for an entry that no change of the secrets overtakes. One that is
+  overtaken is searched for every set of live secrets it has met, five at most, so its last masking
+  can take several times as long as the first; the others wait for that one if the entry was
+  overtaken three times. One session masks one entry at a time, so it takes at most one core and
+  the memory of one search; sessions mask beside each other, so both add up over them, where one
+  lock held them to one core and one search together.
   Redaction covers forms only: text that is not a form of a secret (a value the sandbox
   transformed, a CONNECT host it logs lower-cased, #160) is not redacted anywhere. A store
   value under 16 bytes is stored and reported short (`SHORT_SECRET_BYTES`: its base64 forms are

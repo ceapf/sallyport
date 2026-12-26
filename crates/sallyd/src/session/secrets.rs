@@ -133,7 +133,9 @@ impl Redactors {
 
     /// Drops session `id`'s forms and swaps in the union of the others. A session that has none
     /// changes nothing: a swap would have every entry on its way masked again. Safe to call more
-    /// than once.
+    /// than once. After a panic in the first call, a second does not swap: in each log not
+    /// swapped yet the values stay masked, and in memory, until the next session with secrets
+    /// begins or ends.
     pub fn unregister(&self, id: &str) {
         let mut live = self.lock();
         let before = live.len();

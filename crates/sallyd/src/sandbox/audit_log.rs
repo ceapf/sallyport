@@ -12,7 +12,8 @@
 //!
 //! So an entry that has a thread waits for the earlier ones of its own line, and at the writer for
 //! what is there already: at most one entry of each other line, and one change of the secrets. An
-//! entry to be masked again waits like that each time, three times at most.
+//! entry that a change overtakes waits at the writer again, three times in all at most. It keeps
+//! its place in its own line meanwhile. Each masking searches for every set the entry has met.
 //! An entry stays masked with the secrets that were live when it came here, also when they leave
 //! while it waits. What it waited for before that, its place (`audit_place.rs`), a thread or its
 //! recorder, does not count.

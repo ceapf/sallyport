@@ -765,9 +765,11 @@ G7 Make the machine unusable
 │                                                    → RT-AUD-06; RESIDUAL: the masking costs processor
 │                                                    time, up to 0.5 s in each second and 0.9 s for a burst
 │                                                    while a stored value looks like escaped text, at most
-│                                                    one core for one session; and an entry that a change of
-│                                                    the secrets overtakes three times is masked the last
-│                                                    time while the others wait; ARCHITECTURE §7]
+│                                                    one core for one session, for entries that no change of
+│                                                    the secrets overtakes; and one that such changes
+│                                                    overtake three times is masked the last time while the
+│                                                    others wait, for up to five sets of secrets, which can
+│                                                    take several times as long; ARCHITECTURE §7]
 ├─ Fill the daemon's blocking threads with one session's waiting log entries
 │                                                   [the proxy and the recorder of a session each hold
 │                                                    one of the 512 threads, whatever waits behind them
