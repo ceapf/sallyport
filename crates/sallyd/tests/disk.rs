@@ -477,6 +477,78 @@ fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesy
     });
 }
 
+/// The cgroup folder of `r`'s container on the host.
+async fn cgroup(x: &Lx, r: &Running) -> PathBuf {
+    let path = x
+        .hermetic(&[
+            "inspect".into(),
+            "--format".into(),
+            "{{.State.CgroupPath}}".into(),
+            r.container().into(),
+        ])
+        .await;
+    let cg = std::path::Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'));
+    assert!(cg.join("cgroup.events").exists(), "{}", cg.display());
+    cg
+}
+
+/// A log that hangs does not keep a container alive that the floor is to end: with its
+/// `session.resource_limit` held, the container goes all the same, and the entry is written once
+/// the log answers. Meanwhile the session's note for the next start is there, and it goes with
+/// the entry. Controls, in-test: the session runs with nothing audited before the crossing, and
+/// the container has processes when the entry is seen waiting, so it was asked for before the
+/// kill.
+#[test]
+fn rt_ag_09_a_kill_does_not_wait_for_a_log_that_hangs() {
+    let Some(_serial) = floor_serial("rt_ag_09_a_kill_does_not_wait_for_a_log_that_hangs") else {
+        return;
+    };
+    rt().block_on(async {
+        let (floor, x) = floor_and_launcher(START_ROOM);
+        let v = x.f.load(&writes_no_host_folder());
+        let r = x.launch(&v, "log-hangs").await.unwrap();
+        let events = cgroup(&x, &r).await.join("cgroup.events");
+        let id = r.paths().id().as_str().to_owned();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(exists(r.container()), "control: the session runs");
+        assert_eq!(x.events.list(), ["sandbox.launch"], "control");
+
+        let held = x.events.held(&["session.resource_limit"]);
+        let fill = Fill::at(x.audit_dir.join("fill"));
+        fill.down_to(floor - HOLD);
+        x.events.until_parked("session.resource_limit", 1).await;
+        let now = std::fs::read_to_string(&events).unwrap();
+        assert!(now.lines().any(|l| l == "populated 1"), "control: {now}");
+        assert!(
+            gone_while_held_below(r.container(), &fill, floor).await,
+            "not killed in 20 s while the log hangs"
+        );
+        assert_eq!(x.events.list(), ["sandbox.launch"], "control: still held");
+        let note = x.f.root.join("notes/unaudited").join(&id);
+        let left = std::fs::read_to_string(&note).unwrap();
+        assert!(
+            left.contains("session.resource_limit") && left.contains("disk-floor"),
+            "{left}"
+        );
+
+        drop(held);
+        let end = Instant::now() + Duration::from_secs(20);
+        while x.launcher.entries_waiting(&id) > 0 {
+            assert!(Instant::now() < end, "the entry is not written");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let a = x.events.args("session.resource_limit").expect("audited");
+        assert_eq!(a["reason"], "disk-floor", "{a}");
+        assert!(!note.exists(), "the entry is there");
+        x.stop(r).await;
+        let all = x.events.list();
+        assert_eq!(
+            all,
+            ["sandbox.launch", "session.resource_limit", "sandbox.stop"]
+        );
+    });
+}
+
 /// A session that writes no host folder is refused at launch when the audit log's filesystem
 /// is below the floor. Control: return value, by the launch of the same manifest in
 /// `rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesystem_crosses_the_floor`.
@@ -525,16 +597,7 @@ fn rt_ag_09_rename_churn_does_not_evade_stage_size() {
             mounts(&[mount("~/code/other", "/workspace/o", "staged")])
         ));
         let r = x.launch(&v, "churn").await.unwrap();
-        let path = x
-            .hermetic(&[
-                "inspect".into(),
-                "--format".into(),
-                "{{.State.CgroupPath}}".into(),
-                r.container().into(),
-            ])
-            .await;
-        let cg = std::path::Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'));
-        assert!(cg.join("cgroup.events").exists(), "{}", cg.display());
+        let cg = cgroup(&x, &r).await;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let frozen = watch_frozen(vec![cg.clone(), cg.join("container")], stop.clone());
         // The renamer starts first, so every file is moving (within d1, and between d1 and

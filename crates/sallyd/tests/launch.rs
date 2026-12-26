@@ -404,6 +404,76 @@ fn rt_ag_09_writing_past_stage_size_kills_the_session() {
     });
 }
 
+/// A podman that fails every `kill` and `rm` while `<at>/unkillable` exists. Otherwise the real
+/// one.
+fn unkillable_podman(at: &std::path::Path, real: &std::path::Path) -> PathBuf {
+    wrap_podman(at, real, |at, real| {
+        format!(
+            "#!/bin/sh\nv=; skip=\nfor a; do\n\
+             if [ -n \"$skip\" ]; then skip=; continue; fi\n\
+             case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
+             done\n\
+             if [ -e '{at}/unkillable' ]; then case \"$v\" in kill|rm) exit 125 ;; esac; fi\n\
+             exec '{real}' \"$@\"\n"
+        )
+    })
+}
+
+/// RT-AG-09: a kill that failed is tried again although its `session.kill_failed` waits for a log
+/// that hangs, and the entry is written once, when the log answers. Control, in-test: the
+/// container is there when the entry is seen waiting, and until it can be killed.
+#[test]
+fn rt_ag_09_a_failed_kill_is_tried_again_while_its_entry_waits() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("launch-unkillable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| unkillable_podman(&dir, real));
+        let staged = mounts(&[mount("~/code/other", "/workspace/o", "staged")]);
+        let v = x.f.load(&format!("{staged}runtime:\n  stage_size: 4MiB\n"));
+        let r = x.launch(&v, "unkillable").await.unwrap();
+        let id = r.paths().id().as_str().to_owned();
+        let unkillable = dir.join("unkillable");
+        std::fs::write(&unkillable, b"").unwrap();
+        let held = x.events.held(&["session.kill_failed"]);
+        // New files one after the other, so that what other programs free meanwhile does not hide
+        // the growth. Asked again while the container is frozen for a measurement, when podman
+        // starts nothing in it.
+        let grow = "i=0; while [ $i -lt 40 ]; do \
+                    dd if=/dev/zero of=/workspace/o/f$i bs=1M count=8; i=$((i+1)); sleep 0.2; done";
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !podman(&["exec", "-d", r.container(), "sh", "-c", grow])
+            .status
+            .success()
+        {
+            assert!(std::time::Instant::now() < end, "nothing starts in it");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        x.events.until_parked("session.kill_failed", 1).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(exists(r.container()), "control: it cannot be killed");
+
+        std::fs::remove_file(&unkillable).unwrap();
+        assert!(
+            gone_within_deadline(r.container()).await,
+            "no second try in 20 s while the log hangs"
+        );
+        let killed = ["sandbox.launch", "session.resource_limit"];
+        assert_eq!(x.events.list(), killed, "control: still held");
+        drop(held);
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while x.launcher.entries_waiting(&id) > 0 {
+            assert!(std::time::Instant::now() < end, "the entry is not written");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        x.stop(r).await;
+        let ended = ["session.kill_failed", "sandbox.stop"];
+        assert_eq!(x.events.list(), [killed, ended].concat());
+    });
+}
+
 /// RT-AG-09, `runtime.stage_size` through a `.git` overlay (6c-1 Rust review H2): an `rw` mount
 /// with no staged mount still cannot fill the host disk through `<mount>/.git`.
 #[test]
