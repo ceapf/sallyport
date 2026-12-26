@@ -715,9 +715,11 @@ the stage task (`watchdog.rs`):
 - A failed `pause` kills it (`pause-failed`), unless the container is gone; then the watchdog
   ends.
 
-**Killing.** Every kill audits `session.resource_limit` first, then kills and removes the
-container, retrying every 2 s until it is confirmed gone. It audits `session.kill_failed` once if
-the first attempt fails. The kill happens even if an audit write fails.
+**Killing.** Every kill audits `session.resource_limit` first and waits at most 1 s for it, then
+kills and removes the container, retrying every 2 s until it is confirmed gone. It audits
+`session.kill_failed` once if the first attempt fails, and that entry draws on the same second. The
+kill happens even if an audit write fails or hangs; a late entry is written once the log answers,
+before `session.closed`, and says that it is late (§5.4, "A log that hangs").
 
 **Cgroup observer** (#27, every session). Between `podman init` and `podman
 start` (step 7), the launcher reads the init's `0::` line of `/proc/<pid>/cgroup` through the
@@ -743,7 +745,8 @@ watchdog meanwhile. A stop that finds the container gone but cannot finish gives
 tries: it then does what is left (below) all the same, and the operations log names what it could
 not do.
 
-**Teardown** (`Launcher::stop`) audits `sandbox.stop`, then runs
+**Teardown** (`Launcher::stop`) audits `sandbox.stop`, for which it waits within the session's
+limit (§5.4, "A log that hangs"), then runs
 `podman rm --force --volumes --time 0` (every removal takes the container's anonymous volumes)
 and confirms the container is gone (`podman container exists`). If it is not gone, the session
 keeps its claims and the caller gets the handle back to retry. Otherwise teardown ends the
@@ -1614,12 +1617,10 @@ TODO(#28): the harness container (Task 13).
   `podman init` to the end of a timeout stop, plus one 120 s podman budget for each container the
   session stops, for every combination of roles and as if one stop followed the other (a relation
   test): the stops run side by side, but podman's own locks can still make one wait for another.
-  Untimed waits are outside it: audit appends with no deadline (`session.start`, `session.timeout` or
-  `session.crash`, the entries `Desk::stop` awaits before the drain deadline starts: its own
-  `approval.withdraw` entries and, for a decision in flight, that decision's `approval.decide`
-  entries and withdraws (up to twice `max_pending` for a `deny_all_session`), `sandbox.stop`,
-  `session.resource_limit`), the wait for operations in flight past the drain, and a file-system call
-  blocked in a stage walk or `statvfs`. A session whose launch tail or stop meets one of them,
+  The stop's wait for its audit entries is one of the timed ones (1 s in all, below).
+  Untimed waits are outside it: the launch's own audit appends and `session.start`, the wait for
+  operations in flight past the drain that do more than wait for an entry of theirs, and a
+  file-system call blocked in a stage walk or `statvfs`. A session whose launch tail or stop meets one of them,
   or podman hanging past the budget, may instead end `relay-lost`, by the backstop (fail
   closed).
 - `disconnect`: the control connection that created a session with `lifetime: "connection"`
@@ -1638,8 +1639,11 @@ further effect):
    it. A prompt whose decision has not yet settled its call (its entry is still being written)
    is withdrawn by that decision: its `approval.withdraw` (`session-stop`) follows its
    `approval.decide`, its asker is denied `withdrawn` and no ticket is issued; the step waits for
-   that decision's entries (and the step 4 signal waits behind them). A cancel or a closed
-   connection in that window is recorded the same way. A ticket issued before this step still
+   that decision's entries (and the step 4 signal waits behind them), within the session's limit:
+   past it, a decision still waiting for its entry finds the handle closed for its withdraw,
+   which is then an oplog line, and issues no ticket all the same. Past it the asker of a prompt
+   withdrawn here is denied while its `approval.withdraw` is still on its way to the log: only
+   that denial goes ahead of its entry, never an effect. A cancel or a closed connection in that window is recorded the same way. A ticket issued before this step still
    meets step 1's closed operations (`session-stopping`, RT-AG-15).
 4. The stop signal: a running `shell` is killed (`killed: session-stop`, the kill finished before
    its `tool.result`), an attached command likewise (its `sandbox.exec_result` `killed:
@@ -1653,9 +1657,9 @@ further effect):
    a loss told by then, whatever ended the session. A refused one is an oplog line, and step 7 writes it.
 6. The seal, then the one `session.stop {reason, in_flight}`. The session's
    audit handle (one per session, shared by its tools, approvals desk and agent server) stops
-   admitting writes; writes already in flight get what is left of the same 5 s deadline; then
-   `session.stop` is written, and every later write of that handle fails. A write still in
-   flight at the deadline either lands before `session.stop` or fails, and a failed write has
+   admitting writes; writes already in flight get what is left of the same 5 s deadline, and no
+   more than is left of the stop's second (below); then `session.stop` is written, and every later
+   write of that handle fails. A write still in flight by then either lands before `session.stop` or fails, and a failed write has
    no effect and no reply. A refused write is an oplog line naming only the session and the
    event. `session.stop` has no other writer (the best-effort `start-failed` one included).
 7. The containers. The stops begin in order, the instance's then the workspace's, and neither
@@ -1664,8 +1668,11 @@ further effect):
    that its `sandbox.stop` comes before the workspace's. Then each container has its own rounds
    of up to 3 attempts (`stop_role`, `Launcher::stop`), with its own count, pauses and
    `sandbox.stop_failed`: a `podman rm` that fails or hangs holds back only its own container.
-   The workspace's rounds wait for the operations still running past the drain; the instance's do
-   not, so such an operation does not hold the model slot. A stop request ends both pauses; one
+   The workspace's rounds wait for the operations still running past the drain, but not for one
+   that only waits for an entry of its own (`tool.run`, `tool.read`, `tool.result`,
+   `sandbox.exec`, `sandbox.exec_result`, `llm.*`): once that is written it finds the session
+   closed and has no effect. The answer to a stop counts it all the same. The instance's rounds
+   wait for neither, so no operation holds the model slot. A stop request ends both pauses; one
    that comes during a round has that container's next round start without its pause. A request
    is answered failed only when each container is gone, or a round begun after the request has
    left it, or (the workspace) operations still run: never on one container's result alone, since
@@ -1705,8 +1712,8 @@ So after `session.stop` nothing agent-originated of the session is written: no `
 `session.stop` either. Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
 does), the watchdog's (`session.resource_limit`, `session.kill_failed`), an `infer.refuse` that was
 being written, and egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
-session follows it (RT-AUD-03), except entries of the session's proxy still outstanding at teardown
-(TODO(#156)): an append that still waited or ran when the egress stop's second bound
+session follows it (RT-AUD-03), except a next start's `session.unaudited_stop` (below) and entries
+of the session's proxy still outstanding at teardown (TODO(#156)): an append that still waited or ran when the egress stop's second bound
 ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connections 5 s to end by
 themselves, aborts what is left, then waits up to 5 s more until that has ended and what was asked
 for is written, a dropped body's `egress.response` included (#72); a log slowed by many tunnels at
@@ -1727,6 +1734,27 @@ nobody received, wait for what the queue was handed by then. A watchdog or an ob
 to end and not waited for, so one that is just then on its way from a reading to its entry could
 hand that over later (TODO(#156)). The queue is in memory: a `sallyd` that is ended by force
 drops the entries still in it.
+
+**A log that hangs** (`sandbox/limit.rs`) keeps no container. Everything a stop waits for before it
+tells a container to end, or tries again, draws on one second for each session, which the
+watchdog's kill and the supervisor's stop share and which is never filled up again: the entries
+above, the locks held across them and the seal's wait for writes in flight. Beside it, the one wait
+of a stop that such a log can lengthen is the drain of step 5, at most 5 s. An audit entry of anything else, a tool
+call, a connection, an approval, a launch, still holds its effect back for as long as it takes. So does
+`session.closed`, which waits for every late entry, and with it the release of the secrets and the
+answer to the stop. After 900 ms the stop goes on. The oplog has one line for it, and the last
+100 ms are for a note, `$XDG_RUNTIME_DIR/sallyport/unaudited/<session id>` (0600, JSON `{session,
+event, reason, at}`: the first entry not waited for, why the session ended and when). A note that
+cannot be made holds nothing back and is an oplog line. The entries are written once the log
+answers, in their order, and say that they are late ("Audit entry", below); the note goes with the
+last of them and stays if one was refused. A `sallyd` that starts and finds a note writes
+`session.unaudited_stop {event, reason, at}` in that session's name before its orphan sweep, then
+removes the note. It means that the stop did not wait for its entries and that `sallyd` ended
+before it knew they were written: the first may be in the log all the same. It is no
+`session.closed`: it comes before the sweep, so it does not say that the containers are gone. It
+can also follow that session's `session.closed`, when the log refused a late entry and took that
+one: the note is of the refused entry. A crash between that append and the removal writes it twice. A start whose append is refused, or that
+finds something there that is not a note, is refused and names the file.
 
 A session with no `session.closed` is one whose teardown did not complete, or whose
 `session.closed` append was refused; the oplog names the latter (an error line naming only the

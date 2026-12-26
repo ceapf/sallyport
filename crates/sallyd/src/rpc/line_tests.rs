@@ -113,9 +113,10 @@ async fn one_attach_per_session_at_a_time() {
 #[tokio::test]
 async fn the_command_is_an_operation_until_its_result_is_written() {
     let f = fx(Mode::Deaf);
+    let seen = f.sink.effects(&f.ops);
     assert_eq!(f.ops.in_flight(), 0);
     let r = start(&f, &["sh"]).await.unwrap();
-    assert_eq!(f.ops.in_flight(), 1);
+    assert_eq!((f.ops.in_flight(), f.ops.in_effect()), (1, 1));
     r.disconnect.send_replace(true);
     assert_eq!(
         end(r).await,
@@ -125,6 +126,10 @@ async fn the_command_is_an_operation_until_its_result_is_written() {
     );
     assert_eq!(f.ops.in_flight(), 0);
     assert_eq!(f.sink.last("sandbox.exec_result")["killed"], "disconnect");
+    // While either entry is written it only waits, which holds no container.
+    let waits = |event: &str| (event.to_owned(), 0);
+    let both = [waits("sandbox.exec"), waits("sandbox.exec_result")];
+    assert_eq!(*seen.lock().unwrap(), both);
 }
 
 /// RT-AG-15 (a panic is a `session.crash`): a command that panics ends its operation only once

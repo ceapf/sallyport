@@ -1580,6 +1580,8 @@ async fn a_write_parked_at_the_exec_gate_aborts_at_the_stop() {
     });
     f.until_run().await;
     assert_eq!(f.ops.in_flight(), 1);
+    // Its entry is written: it waits for the gate now, which is more than waiting for an entry.
+    until("the wait at the gate", || f.ops.in_effect() == 1).await;
     f.ops.stop();
     assert_eq!(f.ops.drained(Duration::from_secs(5)).await, 0);
     let out = h.await.unwrap().unwrap();
@@ -1600,6 +1602,146 @@ async fn a_write_parked_at_the_exec_gate_aborts_at_the_stop() {
     drop(held);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!rw.join("x").exists(), "an aborted write landed");
+}
+
+/// Every tool's call only waits, as the session's stop sees it, while an entry of its own is
+/// written: `tool.read`, `tool.run`, and `tool.result` also of a write the stop kept from
+/// beginning. So a log that hangs at one of them does not hold the workspace.
+#[tokio::test]
+async fn a_call_has_no_effect_while_its_entry_is_written() {
+    let f = Arc::new(fx("entry-waits", opts(all_modes())));
+    let c = Shifting::of(&[&["secret:A"], &["secret:A", "secret:B"]]);
+    let away = fetching("entry-waits-fetch", &c);
+    let (seen, fetched) = (f.sink.effects(&f.ops), away.sink.effects(&away.ops));
+    let (file, body) = ("/workspace/rw/x", "aGk=");
+    let calls = [
+        ("fs_write", json!({"path": file, "content_b64": body})),
+        ("fs_read", json!({"path": file})),
+        ("fs_list", json!({"path": "/workspace/rw"})),
+        ("fs_delete", json!({"path": file})),
+        ("shell", json!({"cmd": ["ls"]})),
+    ];
+    for (tool, args) in calls {
+        let out = f.call(tool, args).await.unwrap();
+        assert!(!out.is_error, "{tool}: {}", out.text);
+    }
+    let gate = Arc::clone(&f.gate).lock_owned().await;
+    let parked = tokio::spawn({
+        let f = Arc::clone(&f);
+        async move {
+            f.call("fs_write", json!({"path": file, "content_b64": body}))
+                .await
+        }
+    });
+    until("the wait at the gate", || f.ops.in_effect() == 1).await;
+    f.ops.stop();
+    let out = parked.await.unwrap().unwrap();
+    assert_eq!(out.text, "failed: session-stopping");
+    drop(gate);
+    let get = json!({"url": "https://example.org/"});
+    assert!(away.call("fetch", get).await.unwrap().is_error);
+
+    let of_calls = |seen: &StdMutex<Vec<(String, usize)>>| {
+        let seen = seen.lock().unwrap();
+        let own = seen.iter().filter(|(e, _)| e.starts_with("tool."));
+        own.map(|(e, n)| format!("{e} {n}")).collect::<Vec<_>>()
+    };
+    let (run, read, result) = ("tool.run 0", "tool.read 0", "tool.result 0");
+    let write = [run, result];
+    assert_eq!(
+        of_calls(&seen),
+        [&write[..], &[read, read], &write, &write, &write].concat()
+    );
+    assert_eq!(of_calls(&fetched), write);
+}
+
+/// From a security review: the workspace's end does not wait for a call that only waits for its
+/// own entry, so what such a call would do on the host must not happen once the log answers. Each
+/// call is held at its `tool.run` when the session stops: a brokered write and delete, which
+/// need no container and no gate, an `rw` write, and a fetch. No file changes and no connection
+/// opens after the entry is written, and the result says that the stop ended the call. (A command
+/// needs its container, which is gone by then.) Control: in-test, first, the same calls with no
+/// stop have their effect.
+#[tokio::test]
+async fn rt_ag_15_a_call_held_at_its_entry_past_the_stop_has_no_effect() {
+    let open = |guest, mode| Spec {
+        guest,
+        mode,
+        approve: ApproveGlobs {
+            writes: vec![],
+            deletes: vec![],
+        },
+    };
+    let folders = |name| {
+        let f = Arc::new(fx(
+            name,
+            opts(vec![
+                open("/workspace/notes", MountMode::Brokered),
+                open("/workspace/rw", MountMode::Rw),
+            ]),
+        ));
+        std::fs::write(f.dir("/workspace/notes").join("old"), "x").unwrap();
+        f
+    };
+    let write = |path: &str| ("fs_write", json!({"path": path, "content_b64": "aGk="}));
+    let calls = || {
+        [
+            write("/workspace/notes/new"),
+            write("/workspace/rw/new"),
+            ("fs_delete", json!({"path": "/workspace/notes/old"})),
+        ]
+    };
+    // The files of a fixture: the two that a call writes, and the one that it deletes.
+    let files = |f: &Fx| {
+        let (notes, rw) = (f.dir("/workspace/notes"), f.dir("/workspace/rw"));
+        [notes.join("new"), rw.join("new"), notes.join("old")].map(|p| p.exists())
+    };
+    let f = folders("held-past-stop-control");
+    for (tool, args) in calls() {
+        let out = f.call(tool, args).await.unwrap();
+        assert!(!out.is_error, "control: {tool}: {}", out.text);
+    }
+    assert_eq!(files(&f), [true, true, false], "control");
+    let get = || ("fetch", json!({"url": "https://example.org/"}));
+    let grants = Shifting::of(&[&["secret:A"]]);
+    let sent = fetching("held-past-stop-sent", &grants);
+    let going = tokio::spawn({
+        let sent = Arc::clone(&sent);
+        async move { sent.call(get().0, get().1).await }
+    });
+    until("control: a connection", || grants.opened() == 1).await;
+    sent.ops.stop();
+    assert!(going.await.unwrap().unwrap().is_error);
+
+    let past_the_stop = async |f: &Arc<Fx>, (tool, args): (&'static str, Value)| {
+        let entries = f.sink.waiting.load(Ordering::SeqCst);
+        let held = f.sink.held();
+        let call = tokio::spawn({
+            let f = Arc::clone(f);
+            async move { f.call(tool, args).await }
+        });
+        until("its entry", || {
+            f.sink.waiting.load(Ordering::SeqCst) > entries
+        })
+        .await;
+        f.ops.stop();
+        assert_eq!((f.ops.in_effect(), f.ops.in_flight()), (0, 1), "{tool}");
+        drop(held);
+        let out = call.await.unwrap().unwrap();
+        assert_eq!(out.text, "failed: session-stopping", "{tool}");
+        assert_eq!(f.sink.last("tool.run")["tool"], tool);
+        // A fetch is cut like one under way: it is not known here that nothing was sent.
+        let outcome = if tool == "fetch" { "killed" } else { "aborted" };
+        assert_eq!(f.sink.last("tool.result")["outcome"], outcome, "{tool}");
+    };
+    for call in calls() {
+        let f = folders("held-past-stop");
+        past_the_stop(&f, call).await;
+        assert_eq!(files(&f), [false, false, true], "the call had its effect");
+    }
+    let grants = Shifting::of(&[&["secret:A"]]);
+    past_the_stop(&fetching("held-past-stop-fetch", &grants), get()).await;
+    assert_eq!(grants.opened(), 0, "a connection opened");
 }
 
 /// A way out that never answers: it keeps each stream's far end, so a fetch waits on its

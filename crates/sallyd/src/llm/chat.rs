@@ -7,6 +7,7 @@
 
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use hyper::body::Bytes;
@@ -22,6 +23,7 @@ use crate::approvals::Client;
 use crate::approvals::queue::who;
 use crate::rpc::listen::until_true;
 use crate::rpc::record::{CONTENT_MAC, Recorder};
+use crate::tools::ops::Op;
 
 /// What a stream that the server's stop cuts is recorded as, unless the engine was lost.
 pub(super) const SESSION_STOP: &str = "session-stop";
@@ -34,6 +36,9 @@ pub(crate) struct Door {
     asked: (&'static str, &'static str),
     /// Who asked, for a chat from the host: every entry of its chats says so.
     host: Option<Client>,
+    /// The session's operation the chat is, if it is one: it says when it only waits for an
+    /// entry.
+    op: Option<Arc<Op>>,
 }
 
 impl Door {
@@ -43,6 +48,7 @@ impl Door {
             record,
             asked: ("path", "/v1/chat/completions"),
             host: None,
+            op: None,
         }
     }
 
@@ -53,6 +59,15 @@ impl Door {
             record,
             asked: ("method", method::SESSIONS_CHAT),
             host: Some(client),
+            op: None,
+        }
+    }
+
+    /// This door for the one chat that is the operation `op`.
+    pub(crate) fn within(self, op: Arc<Op>) -> Self {
+        Self {
+            op: Some(op),
+            ..self
         }
     }
 
@@ -67,6 +82,7 @@ impl Door {
 
     /// Writes `entry`; whether it was written.
     pub(super) async fn append(&self, entry: NewEntry) -> bool {
+        let _waits = self.op.as_ref().map(|op| op.recording());
         self.record.append(entry).await
     }
 
@@ -122,11 +138,14 @@ pub(super) enum Asked {
 
 impl<B: Backend> Llm<B> {
     /// Asks the backend, whose work is dropped when the server stops first, or once `gone`
-    /// resolves: nobody waits for the answer any more.
+    /// resolves: nobody waits for the answer any more. A server that is stopped already asks
+    /// nothing: the stop did not wait for a chat that only waited for its entry.
     pub(super) async fn ask(&self, chat: Chat, gone: impl Future<Output = ()>) -> Asked {
+        let stopped = *self.stop.borrow();
         tokio::select! {
             biased;
             () = gone => Asked::Gone,
+            () = std::future::ready(()), if stopped => Asked::Stopped,
             // Before the stop: a chat that waited has the backend's word on a loss by then.
             answer = self.backend.complete(chat) => Asked::Answered(answer),
             () = until_true(self.stop.subscribe()) => Asked::Stopped,

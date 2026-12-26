@@ -12,6 +12,7 @@
 //! nothing is in flight, with no bound on that wait.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -28,6 +29,14 @@ struct State {
     closed: bool,
     stopping: bool,
     count: usize,
+    /// Those of `count` that only wait for an entry of theirs.
+    recording: usize,
+}
+
+impl State {
+    fn in_effect(self) -> usize {
+        self.count.saturating_sub(self.recording)
+    }
 }
 
 /// One session's operations. Cheap to clone; every clone is the same tracker.
@@ -46,6 +55,36 @@ impl Default for Ops {
 #[derive(Debug)]
 pub struct Op {
     ops: Ops,
+    /// Entries it waits for now. Changed only while the tracker's state is.
+    entries: AtomicUsize,
+}
+
+/// An operation waiting for an entry of its own: it does nothing else until this is dropped. It
+/// is in flight all the same, and what comes after the entry still needs the entry.
+#[derive(Debug)]
+pub struct Recording<'a>(&'a Op);
+
+impl Op {
+    /// From now until the answer is dropped the operation only waits for an entry.
+    #[must_use]
+    pub fn recording(&self) -> Recording<'_> {
+        self.ops.state.send_modify(|s| {
+            if self.entries.fetch_add(1, Ordering::Relaxed) == 0 {
+                s.recording = s.recording.saturating_add(1);
+            }
+        });
+        Recording(self)
+    }
+}
+
+impl Drop for Recording<'_> {
+    fn drop(&mut self) {
+        self.0.ops.state.send_modify(|s| {
+            if self.0.entries.fetch_sub(1, Ordering::Relaxed) == 1 {
+                s.recording = s.recording.saturating_sub(1);
+            }
+        });
+    }
 }
 
 impl Drop for Op {
@@ -75,7 +114,10 @@ impl Ops {
                 entered = true;
             }
         });
-        entered.then(|| Op { ops: self.clone() })
+        entered.then(|| Op {
+            ops: self.clone(),
+            entries: AtomicUsize::new(0),
+        })
     }
 
     /// No operation enters from now on. Idempotent.
@@ -110,6 +152,18 @@ impl Ops {
         self.state.borrow().count
     }
 
+    /// Operations in flight now that do more than wait for an entry of theirs.
+    #[must_use]
+    pub fn in_effect(&self) -> usize {
+        self.state.borrow().in_effect()
+    }
+
+    /// Resolves once no operation does more than wait for an entry of its own.
+    pub async fn quiet(&self) {
+        let mut rx = self.state.subscribe();
+        let _ = rx.wait_for(|s| s.in_effect() == 0).await;
+    }
+
     /// Resolves once nothing is in flight.
     pub async fn idle(&self) {
         let mut rx = self.state.subscribe();
@@ -131,6 +185,34 @@ mod tests {
     #[test]
     fn the_drain_bound_is_five_seconds() {
         assert_eq!(STOP_DRAIN, Duration::from_secs(5));
+    }
+
+    /// An operation that waits for its entry is in flight and has no effect; once the entry has
+    /// ended, whichever way, it counts as before.
+    #[tokio::test(start_paused = true)]
+    async fn an_operation_that_waits_for_its_entry_has_no_effect_meanwhile() {
+        let ops = Ops::new();
+        let (a, b) = (ops.enter().unwrap(), ops.enter().unwrap());
+        assert_eq!((ops.in_flight(), ops.in_effect()), (2, 2));
+        let entry = a.recording();
+        let more = a.recording();
+        assert_eq!((ops.in_flight(), ops.in_effect()), (2, 1), "one operation");
+        drop(more);
+        assert_eq!(ops.in_effect(), 1, "its other entry is still to come");
+        let mut quiet = std::pin::pin!(ops.quiet());
+        let soon = Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, &mut quiet).await.is_err());
+        drop(b);
+        quiet.await;
+        assert_eq!((ops.in_flight(), ops.in_effect()), (1, 0));
+        drop(entry);
+        assert_eq!((ops.in_flight(), ops.in_effect()), (1, 1));
+        let entry = a.recording();
+        assert!(tokio::time::timeout(soon, ops.idle()).await.is_err());
+        drop(entry);
+        drop(a);
+        ops.idle().await;
+        assert_eq!((ops.in_flight(), ops.in_effect()), (0, 0));
     }
 
     #[test]

@@ -26,11 +26,13 @@ mod images;
 mod infer_socket;
 mod inside;
 mod launch;
+mod limit;
 mod mount_probe;
 mod observer;
 pub mod oci;
 pub(crate) mod orphans;
 mod overlap;
+mod patience;
 mod podman;
 mod profiles;
 mod scan;
@@ -38,6 +40,7 @@ mod stage;
 pub mod storage;
 mod types;
 mod unload;
+mod unwaited;
 mod watchdog;
 
 pub use argv::{
@@ -54,7 +57,7 @@ pub use commands::read_storage;
 pub use connect::ConnectError;
 pub use dirs::{DirError, MadeDirs, SessionDirs, check_runtime_dir, open_sessions, staged_indices};
 pub use disk::DiskFloor;
-pub(crate) use ending::Ending;
+pub(crate) use ending::{Ending, Heard, Stand};
 pub(crate) use infer_socket::InstanceSocket;
 pub use inside::Mismatch;
 /// Public only for `tests/launch.rs`, which compares identities inside a real container; the
@@ -66,7 +69,11 @@ pub use launch::{
     LaunchBody, LaunchError, LaunchSpawner, Launcher, LauncherParts, PinError, RoleRunning,
     RoleStopError, Running, StopError, Sweep, TokioSpawner, WorkspaceGone, WorkspaceRequest,
 };
-pub(crate) use launch::{instance_containers, logs_a_failed_round, logs_failed_stop_attempt};
+pub(crate) use launch::{
+    in_the_log, instance_containers, logs_a_failed_round, logs_failed_stop_attempt,
+};
+#[cfg(test)]
+pub(crate) use limit::tests as limit_kit;
 pub(crate) use overlap::InstanceState;
 pub use overlap::{
     Claim, Conflict, HarnessClaimError, InstanceClaimError, ReserveError, Sessions, claims,
@@ -86,6 +93,7 @@ pub(crate) use {
     argv::{BACKSTOP_GRACE, LONGEST_STOP},
     commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY},
     launch::START_GRACE,
+    patience::ENTRIES_WAIT,
     stage::WALK_DEADLINE,
     unload::END_WAIT,
     watchdog::EVENTS_TIMEOUT,
