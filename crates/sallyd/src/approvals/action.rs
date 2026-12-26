@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// Bytes that run (a write's content, a fetch body, MCP arguments), with their SHA-256. `Debug`
-/// shows the length and hash only, never the bytes.
+/// shows the length only: never the bytes, nor the hash, which would confirm a guess of them.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Payload {
     bytes: Vec<u8>,
@@ -70,7 +70,7 @@ impl Payload {
 
 impl std::fmt::Debug for Payload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Payload({} bytes, sha256 {})", self.len(), self.sha256)
+        write!(f, "Payload({} bytes)", self.len())
     }
 }
 
@@ -177,7 +177,8 @@ impl Action {
         }
     }
 
-    /// The bytes that run and that a text of the action names by their size only.
+    /// The bytes that run whose hash an entry must not show: a write's content, a fetch's body, an
+    /// MCP call's arguments. An entry gives their value under the session's [`ContentKey`].
     #[must_use]
     pub const fn payload(&self) -> Option<&Payload> {
         match self {
@@ -370,7 +371,7 @@ impl ContentKey {
 
     /// Begins the value of a content that comes in pieces.
     #[must_use]
-    pub fn begin(&self) -> Signing {
+    pub(crate) fn begin(&self) -> Signing {
         Signing(hmac::Context::with_key(&self.0))
     }
 }
@@ -382,17 +383,17 @@ impl std::fmt::Debug for ContentKey {
 }
 
 /// The value of one content under its session's [`ContentKey`], in the making.
-pub struct Signing(hmac::Context);
+pub(crate) struct Signing(hmac::Context);
 
 impl Signing {
     /// Takes the next piece.
-    pub fn update(&mut self, piece: &[u8]) {
+    pub(crate) fn update(&mut self, piece: &[u8]) {
         self.0.update(piece);
     }
 
     /// The value: HMAC-SHA-256 over every piece, in order.
     #[must_use]
-    pub fn finish(self) -> ContentMac {
+    pub(crate) fn finish(self) -> ContentMac {
         ContentMac(hex(self.0.sign().as_ref()))
     }
 }
@@ -400,12 +401,12 @@ impl Signing {
 /// The keyed value of one content, as lower-case hex: an entry's `content_mac` or `note_mac`.
 /// Only a [`ContentKey`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContentMac(String);
+pub(crate) struct ContentMac(String);
 
 impl ContentMac {
     /// The hex text.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -606,10 +607,9 @@ mod tests {
         assert!(ContentKey::drawn(|_| Err(rustix::io::Errno::NOSYS)).is_err());
     }
 
-    /// The bytes an action's text names by size only: a write's, a fetch's body and a call's
-    /// arguments.
+    /// A write's content, a fetch's body and an MCP call's arguments; no other action has any.
     #[test]
-    fn an_action_gives_the_bytes_its_text_leaves_out() {
+    fn an_action_gives_its_payload() {
         let write = Action::FsWrite {
             target: target("x"),
             content: payload(b"w"),
@@ -778,13 +778,12 @@ mod tests {
     }
 
     #[test]
-    fn a_payload_hides_its_bytes_in_debug() {
+    fn a_payload_hides_its_bytes_and_their_hash_in_debug() {
         let p = payload(b"secret body");
         assert_eq!(p.len(), 11);
         assert!(!p.is_empty() && payload(b"").is_empty());
         assert_eq!(p.bytes(), b"secret body");
-        let d = format!("{p:?}");
-        assert!(d.starts_with("Payload(11 bytes, sha256 ") && !d.contains("secret"));
+        assert_eq!(format!("{p:?}"), "Payload(11 bytes)");
         assert_eq!(p.sha256(), hex(&Sha256::digest(b"secret body")));
     }
 

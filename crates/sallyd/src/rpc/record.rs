@@ -185,13 +185,13 @@ impl Recorder {
     /// Begins the value of a content that comes in pieces, under the session's key; `None`
     /// without a session: there is no key, and never a plain hash in its place.
     #[must_use]
-    pub fn signing(&self) -> Option<Signing> {
+    pub(crate) fn signing(&self) -> Option<Signing> {
         self.contents.as_ref().map(|k| k.begin())
     }
 
     /// Puts the value of the whole `content` in `args` as `field` ([`CONTENT_MAC`], or `note_mac`
-    /// for an agent's note), so that the log confirms no guess of it (RT-SEC-07); without a session the field is left
-    /// out.
+    /// for an agent's note), so that the field confirms no guess of it (RT-SEC-07); without a
+    /// session it is left out.
     pub(crate) fn name_content(&self, args: &mut Value, field: &str, content: &[u8]) {
         if let (Some(mut s), Some(o)) = (self.signing(), args.as_object_mut()) {
             s.update(content);

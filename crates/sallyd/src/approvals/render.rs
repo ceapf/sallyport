@@ -137,7 +137,7 @@ fn note_text(n: &str) -> String {
 /// The action as a prompt shows it, uncut: each literal as it is, each raw piece escaped with
 /// its runs of one unit marked (`sally_core::text::escape_runs_backslash_quoted`, RT-AG-04), one
 /// piece at a time, so a run never spans two pieces and the broker's words are never marked.
-/// The digest and the audit take the unmarked [`action_text`].
+/// Neither the digest ([`Action::canonical`]) nor the audit ([`logged_pieces`]) takes this text.
 fn shown_text(pieces: &[Piece]) -> String {
     let mut whole = String::new();
     for p in pieces {
@@ -153,13 +153,6 @@ fn shown_text(pieces: &[Piece]) -> String {
     whole
 }
 
-/// The action as a prompt names it: fixed broker words, then each value escaped and quoted; the
-/// [`action_pieces`] assembled, unmasked and uncut.
-#[must_use]
-pub fn action_text(a: &Action) -> String {
-    sally_core::audit::assembled(&action_pieces(a))
-}
-
 /// The action as a prompt's pieces: the broker's fixed words and the sizes and
 /// digests it computed are literals; every value the request chose is a raw piece, quoted, and
 /// the numbers it chose (a read's offset and length) are raw pieces unquoted. Raw pieces are
@@ -169,10 +162,11 @@ pub fn action_pieces(a: &Action) -> Vec<Piece> {
     pieces(a, true)
 }
 
-/// The action as an audit entry's pieces: the [`action_pieces`], but a payload is named by its
-/// size only. Its plain hash would let a reader of the log confirm a guess of it (RT-SEC-07); the
-/// entry carries its keyed value beside the text. The entry declares the pieces, so the writer
-/// masks each raw piece whole before the text is escaped and cut.
+/// The action as an audit entry's pieces: the [`action_pieces`] without a payload's hash, which
+/// would let a reader of the log confirm a guess of it (RT-SEC-07). Its size stays, and the entry
+/// carries its keyed value beside the text; an MCP call's arguments stand in the text too, as a
+/// raw piece. The entry declares the pieces, so the writer masks each raw piece whole before the
+/// text is escaped and cut.
 #[must_use]
 pub fn logged_pieces(a: &Action) -> Vec<Piece> {
     pieces(a, false)
@@ -344,6 +338,12 @@ mod tests {
             rel: rel.to_owned(),
             host: format!("/home/u/notes/{rel}"),
         }
+    }
+
+    /// The [`action_pieces`] assembled: fixed broker words, then each value escaped and quoted,
+    /// its runs unmarked, uncut.
+    fn action_text(a: &Action) -> String {
+        sally_core::audit::assembled(&action_pieces(a))
     }
 
     fn prompt(action: Action, note: Option<&str>) -> Prompt {

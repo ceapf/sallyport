@@ -506,6 +506,15 @@ async fn a_fetch_is_audited_before_it_goes_out_and_before_its_reply() {
         .text("fetch", json!({"url": "http://plain.mock.test/"}))
         .await;
     assert_eq!(bad, "denied: url-not-https");
+    // The answer's body is named by its value under the session's key.
+    let echoed = f.text("fetch", json!({"url": format!("https://{HOST}/echo")}));
+    let v: Value = serde_json::from_str(&bounded("echo", echoed).await).unwrap();
+    let body = v["body"].as_str().unwrap();
+    assert!(!body.is_empty());
+    assert_eq!(
+        f.sink.last("tool.result")["content_mac"],
+        crate::rpc::testkit::mac(body.as_bytes())
+    );
 }
 
 #[tokio::test(start_paused = true)]

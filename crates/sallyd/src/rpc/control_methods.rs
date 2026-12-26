@@ -285,8 +285,8 @@ impl Call {
                 m.insert("bytes".into(), Value::from(i.data.len()));
                 m.insert("eof".into(), Value::from(i.eof));
             }
-            // The prompt's size, never its text: `llm.request`, in the session's log, has the
-            // hash of the whole body.
+            // The prompt's size, never its text: `llm.request`, an entry of the session, has the
+            // whole body's value under the session's key.
             Self::Chat(c) => {
                 m.insert("id".into(), Value::from(c.id.as_str()));
                 m.insert("bytes".into(), Value::from(c.prompt.len()));

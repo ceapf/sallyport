@@ -1,7 +1,9 @@
-//! RT-SEC-07, the contents of a session: what it read, wrote, ran, sent or said is in the audit
-//! log only as a size and a value under the session's key. The calls go through the production
-//! gate and tools, the fetch through the rig's proxy, the chats through the model's server and the
-//! turn through the driver; every entry goes into a real audit writer.
+//! RT-SEC-07, the contents of a session: what it read, wrote, ran, sent or said is in its audit
+//! entries only as a size and a value under the session's key. The calls go through the production
+//! gate and tools, the chats through the model's server and the turn through the driver, all into
+//! a real audit writer; the fetch goes through the rig's proxy, whose own entries go to the rig's
+//! sink and are searched the same way. The entries made before a session has its key, and those
+//! of its harness's requests (`rpc.request`), are not made here.
 
 use sally_core::manifest::AuditLevel;
 use serde_json::Map;
@@ -85,14 +87,15 @@ fn digests(key: &str, v: &Value, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// RT-SEC-07 (#505): no entry of a session lets a reader of the log confirm a guess of a content
-/// that is known but for a short secret: an approved write, a refused one, a piece of a file, a
-/// listing, a command's output, a fetch's body and answer, the agent's note, a whole and a
-/// streamed chat, and a driven turn. The SHA-256 of each content, guessed right, is nowhere in
-/// the log, and the only digests in the entries' args are values under a key.
+/// RT-SEC-07 (#505): no entry of these calls, chats and turns lets a reader of the log confirm a
+/// guess of a content that is known but for a short secret: an approved write, a refused one, a
+/// piece of a file, a listing, a command's output, a fetch's body and answer, the agent's note, a
+/// whole and a streamed chat, and a driven turn. The SHA-256 of each content, guessed right, is
+/// nowhere in the entries, the proxy's included, and the only digests in their args are
+/// `action_mac` and the exact value of one of these contents under the session's key.
 ///
-/// Control, in-test: the same bytes under the session's key give a value that the log holds, for
-/// each content, so every guess was right and only the key is missing.
+/// Control, in-test: that value of each content is in the log, so every guess was right and only
+/// the key is missing.
 #[tokio::test]
 async fn rt_sec_07_no_entry_of_a_session_confirms_a_guess_of_a_content() {
     let dir = crate::egress::scratch::scratch_in_memory("contents");
@@ -196,6 +199,17 @@ async fn rt_sec_07_no_entry_of_a_session_confirms_a_guess_of_a_content() {
     for e in std::fs::read_dir(&log).unwrap() {
         text.push_str(&std::fs::read_to_string(e.unwrap().path()).unwrap());
     }
+    let mut entries: Vec<(String, Value)> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|e| (e["event"].to_string(), e["args"].clone()))
+        .collect();
+    let closed = || r.sink.events().contains(&"egress.close".to_owned());
+    until("the proxy's last entry", closed).await;
+    for (event, args) in r.sink.rows() {
+        text.push_str(&args.to_string());
+        entries.push((event, args));
+    }
     let contents = [
         ("an approved write", WRITTEN.to_owned()),
         ("a refused write", REFUSED.to_owned()),
@@ -218,31 +232,31 @@ async fn rt_sec_07_no_entry_of_a_session_confirms_a_guess_of_a_content() {
             confirmed.push(*what);
         }
     }
+    let keyed = contents.each_ref().map(|(what, content)| {
+        let mut s = rec.signing().unwrap();
+        s.update(content.as_bytes());
+        (*what, s.finish().as_str().to_owned())
+    });
     let mut unkeyed = Vec::new();
-    for line in text.lines() {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
+    for (event, args) in &entries {
         let mut found = Vec::new();
-        digests("args", &entry["args"], &mut found);
+        digests("args", args, &mut found);
         for (key, value) in found {
-            let keyed = ["action_mac", "content_mac", "note_mac"].contains(&key.as_str());
-            if !keyed || value.len() != 64 {
-                unkeyed.push(format!("{} {key}: {value}", entry["event"]));
+            let named = match key.as_str() {
+                "action_mac" => value.len() == 64,
+                "content_mac" | "note_mac" => keyed.iter().any(|(_, k)| *k == value),
+                _ => false,
+            };
+            if !named {
+                unkeyed.push(format!("{event} {key}: {value}"));
             }
         }
     }
     assert!(
         confirmed.is_empty() && unkeyed.is_empty(),
-        "a guess is confirmed of {confirmed:?}; not under a key: {unkeyed:#?}"
+        "a guess is confirmed of {confirmed:?}; not a content's keyed value: {unkeyed:#?}"
     );
-    for (what, content) in &contents {
-        let mut s = rec.signing().unwrap();
-        s.update(content.as_bytes());
-        let keyed = s.finish();
-        assert!(
-            text.contains(keyed.as_str()),
-            "control: {what} was not guessed right"
-        );
+    for (what, k) in &keyed {
+        assert!(text.contains(k), "control: {what} was not guessed right");
     }
 }

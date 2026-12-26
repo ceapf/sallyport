@@ -2256,18 +2256,21 @@ sallyport/
   file list and owner are constructor arguments of the egress starter (Task 8 decision 10);
   production passes these. Doctor V17 applies the same checks. The file checks through a
   session launch: RT-SEC-16 (`rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch`).
-- **Contents in the log** (#505). An entry never holds a file's bytes, a body, a command's output,
-  a model's text or an agent's note. It gives the size and `content_mac` (`note_mac` for the
-  note): HMAC-SHA-256 of the whole content under a key of the session's own. So entries of one
-  session can be compared (the bytes read in one call are the bytes sent in another), and nobody
-  with the log can test a guess of a content that is known but for a short secret, which a plain
-  hash allows (RT-SEC-07). A file on disk cannot be checked against the log either. The key is 32
-  bytes from getrandom(2), drawn beside the one of `action_mac` and apart from it (no key: no
-  session), held by the session's recorder and its clones and freed with them. The recorders of
-  no session have no key and leave the field out; there is never a plain hash in its place. What
-  stays plain is the manifest's and the script's hash (`rpc.request`, `session.start`), which a
-  user compares by hand, and the hash of a cut or fitted text, over its masked form. Entries
-  written before the key existed have `sha256`, `content_sha256` and `note_sha256`.
+- **Contents in the log** (#505). An entry never holds a file's bytes, a fetch's body, a command's
+  output, a model's text or an agent's note. It gives the size and `content_mac` (`note_mac` for
+  the note): HMAC-SHA-256 of the whole content under a key of the session's own. An MCP call's
+  arguments have the same value, but their text is in the entry too, in the action text: masked,
+  and cut with it. So entries of one session can be compared (the bytes read in one call are the
+  bytes sent in another), and from these fields nobody with the log can test a guess of a content
+  that is known but for a short secret, which a plain hash allows (RT-SEC-07). A file on disk
+  cannot be checked against the log either. The key is 32 bytes from getrandom(2), drawn beside
+  the one of `action_mac` and apart from it (no key: no session), held by the session's recorder
+  and its clones and freed with them. The recorders of no session have no key and leave the field
+  out; there is never a plain hash in its place. What stays plain is the manifest's and the
+  script's hash (`rpc.request`, `session.start`), which a user compares by hand, and the hash in
+  the tail of a cut text and of a fitted entry's arguments: it is over the whole masked text, the
+  part that is not shown included. Entries written before the key existed have `sha256`,
+  `content_sha256` and `note_sha256`.
 - **RPC and LLM audit events** (Task 7). All are written at every `audit.level` except
   `llm.response`, which is detail (`Detail::Full`, dropped at `actions`). Each is appended off the
   runtime before the reply it covers; a failed append means no dispatch, no reply, and the
@@ -2353,15 +2356,15 @@ sallyport/
   `… (+N bytes, sha256 …)` tail, and travels whole (`full`) for a reveal; a client must not take
   "approve" on a cut prompt before showing the whole text. Paths are shown as *host realpath*
   **and** guest path; payloads (write content, fetch body, MCP arguments) also by size and
-  sha256, a hash that only the prompt shows: an entry's action text names the size alone. A fetch
-  names the credentials the proxy will add (`secret:NAME`, names only), before its URL, or says it
-  carries none; they are part of the digest, and the run sends nothing if the host's grants no
-  longer name exactly those (`tool.result` `failed`, code `credentials-changed`). Only a fetch names credentials: it is the one action whose single
-  host is known at the prompt and sent through the proxy that adds them. A shell command's
-  connections, if any, reach the proxy on their own, to hosts the prompt cannot know, and each
-  is decided and logged there (its `egress.request` names the grant used). An MCP call is
-  relayed to a declared server, which the validator gives no secret-like env
-  (`secret-like-env`). Model text (a reason) is a separate one-line field: quoted, escaped
+  sha256, a hash that only the prompt shows: an entry's action text gives the size without it. A
+  fetch names the credentials the proxy will add (`secret:NAME`, names only), before its URL, or
+  says it carries none; they are part of the digest, and the run sends nothing if the host's
+  grants no longer name exactly those (`tool.result` `failed`, code `credentials-changed`). Only a
+  fetch names credentials: it is the one action whose single host is known at the prompt and sent
+  through the proxy that adds them. A shell command's connections, if any, reach the proxy on
+  their own, to hosts the prompt cannot know, and each is decided and logged there (its
+  `egress.request` names the grant used). An MCP call is relayed to a declared server, which the
+  validator gives no secret-like env (`secret-like-env`). Model text (a reason) is a separate one-line field: quoted, escaped
   only up to its 500-char cut (the tail names the raw bytes left and their hash), labelled
   untrusted; it is never part of the action. A prompt goes to a client as fields (`call`,
   `action`, `note`, `risk_tags`, `full`), never as text laid out by the broker; an older CLI
@@ -2389,13 +2392,13 @@ sallyport/
 - **Approval events** (Task 10; each before the effect, the prompt or the reply it covers; a
   failed append runs nothing and answers nothing). Action fields are `{call, tool, action
   (≤ 1 024 chars), action_mac}`, and for a write, a fetch and an MCP call `content_mac`, the value
-  of the bytes that the action text names by their size. The approval binds a SHA-256 over the
-  session, the call number and every byte that runs; `action_mac` is that digest under the session's key (HMAC-SHA-256),
-  and is the prompt's `digest`. The key is 32 bytes from getrandom(2), drawn before anything of
-  the session is made (no key: no session), held only by the session's approvals and freed with
-  them. So the prompt and the entries of one call can be compared with each other, while
-  `action_mac` confirms no guess of what the action held (RT-SEC-07). Entries written before the
-  key existed have the plain digest, `action_sha256`:
+  of the bytes written, sent or passed as arguments. The approval binds a SHA-256 over the
+  session, the call number and every byte that runs; `action_mac` is that digest under the
+  session's key (HMAC-SHA-256), and is the prompt's `digest`. The key is 32 bytes from
+  getrandom(2), drawn before anything of the session is made (no key: no session), held only by
+  the session's approvals and freed with them. So the prompt and the entries of one call can be
+  compared with each other, while `action_mac` confirms no guess of what the action held
+  (RT-SEC-07). Entries written before the key existed have the plain digest, `action_sha256`:
   - `tool.pending` (harness, `pending`): action fields, `id`, `risk_tags` (the prompt's tags,
     `[]` when untagged), `note_bytes`/`note_mac` (never the note; a fetch has no note: the
     credentials it carries are in its action).

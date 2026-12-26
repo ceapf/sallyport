@@ -938,7 +938,7 @@ async fn a_staged_root_that_is_not_the_overlay_is_refused() {
 }
 
 #[tokio::test]
-async fn reads_return_text_or_base64_and_audit_only_size_and_hash() {
+async fn reads_return_text_or_base64_and_audit_only_size_and_keyed_value() {
     let f = fx("read", opts(all_modes()));
     let ro = f.dir("/workspace/ro").to_owned();
     std::fs::write(ro.join("t"), b"hello").unwrap();
@@ -983,7 +983,7 @@ async fn reads_return_text_or_base64_and_audit_only_size_and_hash() {
 }
 
 #[tokio::test]
-async fn a_listing_shows_entries_and_audits_their_count_and_hash() {
+async fn a_listing_shows_entries_and_audits_their_count_and_keyed_value() {
     let f = fx("list-dir", opts(all_modes()));
     let rw = f.dir("/workspace/rw").to_owned();
     std::fs::write(rw.join("a"), b"12").unwrap();
@@ -1279,6 +1279,10 @@ async fn a_killed_or_failing_command_is_an_error_reply() {
     let out = f.call("shell", json!({"cmd": ["false"]})).await.unwrap();
     assert!(out.is_error);
     assert_eq!(serde_json::from_str::<Value>(&out.text).unwrap()["exit"], 2);
+    assert_eq!(
+        f.sink.last("tool.result")["stderr"],
+        json!({"bytes": 2, "kept": 2, "content_mac": mac(b"no"), "cut": false})
+    );
 
     let mut o = opts(vec![]);
     o.out = Output {
