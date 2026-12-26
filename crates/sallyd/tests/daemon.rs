@@ -2231,6 +2231,93 @@ fn no_podman_call_and_no_workspace_container_gets_the_allocator_settings() {
     }
 }
 
+/// How long [`rt_net_14_control_sock_answers_while_a_workspace_passes_a_socket`]'s workspace asks
+/// a close to linger, and how long `control.sock` may take meanwhile.
+const LINGER_S: u64 = 10;
+const ANSWER: Duration = Duration::from_secs(2);
+
+/// RT-NET-14 on the real binary: a workspace asks for a lingering close on a socket of its own
+/// and sends that socket to `net.sock` with a request. The option is refused (ENOSYS), and
+/// `control.sock` lists both sessions within [`ANSWER`] all the while. Controls, in-test:
+/// `net.sock` answered the request, so `sallyd` had read what came with it; and the list is asked
+/// for until that answer is there and a second more.
+#[test]
+fn rt_net_14_control_sock_answers_while_a_workspace_passes_a_socket() {
+    use std::io::BufRead as _;
+    let env = Env::new();
+    let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("bus");
+    std::os::unix::fs::symlink(bus, env.root.join("run/bus")).unwrap();
+    let image = load_test_image(&env);
+    let mut d = env.start();
+    let mut client = sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
+    let proxied = format!(
+        "{}network:\n  mode: proxy\n  allow:\n    - host: api.mock.test\n",
+        plain_manifest(&image)
+    );
+    let ids = [proxied, plain_manifest(&image)].map(|manifest| {
+        let created = client
+            .call("sessions.create", serde_json::json!({"manifest": manifest}))
+            .unwrap();
+        created["id"].as_str().unwrap().to_owned()
+    });
+
+    let mut exec = Command::new("podman");
+    let (name, seconds) = (format!("sp-ws-{}", ids[0]), LINGER_S.to_string());
+    exec.args(["exec", &name, common::container::PROBE, "pass"]);
+    exec.args(["/run/sallyport/net.sock", &seconds]);
+    let mut exec = Guard::spawn({
+        let mut c = env.command(exec);
+        c.stdout(Stdio::piped());
+        c
+    });
+    let printed = std::io::BufReader::new(exec.child().stdout.take().unwrap());
+    let (said, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in printed.lines().map_while(Result::ok) {
+            let _ = said.send(line);
+        }
+    });
+    let line = || lines.recv_timeout(Duration::from_secs(60)).unwrap();
+    let (asked, passed) = (line(), line());
+    assert_eq!(passed, "passed", "{asked}");
+
+    // The option's answer is asserted last: on a profile that lets it by, the times come first.
+    let (mut reply, mut slowest) = (None, Duration::ZERO);
+    let end = Instant::now() + Duration::from_secs(3 * LINGER_S);
+    let mut last = end;
+    while Instant::now() < last {
+        let asked = Instant::now();
+        let list = client
+            .call("sessions.list", serde_json::json!({}))
+            .unwrap()
+            .to_string();
+        slowest = slowest.max(asked.elapsed());
+        assert!(ids.iter().all(|id| list.contains(id.as_str())), "{list}");
+        if reply.is_none() {
+            reply = lines.try_recv().ok();
+            if reply.is_some() {
+                last = Instant::now() + Duration::from_secs(1);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(slowest < ANSWER, "control.sock took {slowest:?}: {asked}");
+    let reply = reply.expect("control: net.sock answers the request");
+    assert!(reply.starts_with("reply HTTP/1.1 4"), "{reply}");
+    assert_eq!(asked, "linger errno=38");
+    drop(exec);
+    for id in &ids {
+        client
+            .call("sessions.stop", serde_json::json!({"id": id}))
+            .unwrap();
+    }
+    drop(client);
+    terminate(&mut d);
+    let ended = d.finish();
+    let stderr = String::from_utf8_lossy(&ended.stderr);
+    assert!(ended.status.success(), "{stderr}");
+}
+
 /// The failed launch's session id, from the oplog line its retried cleanup writes, in `log`
 /// (`sallyd`'s stderr, read once it has exited).
 fn retried_id(log: &str) -> String {

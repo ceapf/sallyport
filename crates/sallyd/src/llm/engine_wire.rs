@@ -2,7 +2,9 @@
 //! hyper frames it; the bounds are here (RT-INF-08). A reply's head is at most [`MAX_HEAD`] bytes,
 //! and every byte read off the connection counts toward the exchange's cap before anything is
 //! decoded: heads, chunk framing and body alike. The reads are plain reads, so a descriptor sent
-//! along is never received.
+//! along never becomes one of `sallyd`'s: the kernel closes it, on this thread
+//! (THREAT_MODEL.md, section 6).
+//! TODO(#550): refuse descriptors on the socket itself once rustix has `SO_PASSRIGHTS`.
 //!
 //! The connection is driven by whoever waits on the exchange, never by a task of its own: once
 //! an [`Exchange`] is dropped its connection is closed.
