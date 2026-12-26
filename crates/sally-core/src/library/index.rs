@@ -7,9 +7,10 @@
 //!
 //! The connection runs in SQLite's defensive mode, and every open checks that the schema is
 //! exactly this library's one table and its key index: a file holding a trigger, a view or
-//! anything else is [`LibraryError::IndexCorrupt`]. The bundled SQLite compiles URI filenames
-//! and extension loading in; neither is reachable here (the path is absolute, the URI flag is
-//! not passed, and rusqlite's extension-loading feature is off).
+//! anything else is [`LibraryError::IndexCorrupt`]. The bundled SQLite reads a name that begins
+//! with `file:` as a URI, whatever the open flags say, and has extension loading compiled in;
+//! neither is reachable here (the path is absolute, and rusqlite's extension-loading feature is
+//! off).
 
 use std::path::Path;
 use std::time::Duration;
