@@ -336,3 +336,51 @@ fn rt_aud_03_a_harness_exit_refused_before_the_seal_is_written_before_session_cl
         );
     });
 }
+
+/// A log that hangs at `harness.exit`, the first entry that the stop of a session with a harness
+/// asks for, keeps neither container: the stop waits one second for its entries and goes on. It is
+/// answered only once the log has everything, in the order of a stop that nothing holds up.
+/// Control, in-test: both containers are there when the entry is seen waiting, and it is held
+/// until both are gone.
+#[test]
+fn a_stop_ends_its_containers_while_the_log_holds_up_the_harness_exit() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let (s, harness) = with_harness(&x, &reg, "").await;
+        let from = x.events.all().len();
+        let held = x.events.held(&[HARNESS_EXIT_EVENT]);
+        let stopping = {
+            let (reg, id) = (Arc::clone(&reg), s.id.clone());
+            tokio::spawn(async move { reg.stop(&id, StopReason::Request).await })
+        };
+        x.events.until_parked(HARNESS_EXIT_EVENT, 1).await;
+        assert!(
+            exists(&harness) && exists(&s.container),
+            "control: both run"
+        );
+        until(&x, "both containers' end", || {
+            !exists(&harness) && !exists(&s.container)
+        })
+        .await;
+        assert_eq!(ends(&x.events.all()[from..]), Vec::<String>::new());
+        assert!(!stopping.is_finished(), "answered before the last entry");
+        drop(held);
+        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        let all = closed(&x, from).await;
+        assert_eq!(
+            ends(&all),
+            [
+                HARNESS_EXIT_EVENT,
+                "session.stop",
+                "sandbox.stop harness",
+                "sandbox.stop workspace",
+                "session.closed",
+            ],
+            "{all:#?}"
+        );
+        let exits = entries(&x, from, HARNESS_EXIT_EVENT);
+        assert_eq!(exits.len(), 1, "{all:#?}");
+        assert_eq!(exits[0]["reason"], "stopped", "{all:#?}");
+    });
+}
