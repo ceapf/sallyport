@@ -318,7 +318,7 @@ pub(super) enum Request {
 pub(super) enum Extra {
     /// The workspace's egress listener and disk watch plan, and its session's directories.
     Workspace {
-        egress: Option<EgressHandle>,
+        egress: Option<Box<EgressHandle>>,
         plan: Box<WatchPlan>,
         paths: SessionPaths,
     },
@@ -960,7 +960,7 @@ impl Extra {
         } = self
         {
             let left = h.shutdown().await;
-            launcher.entries_left(paths.id().as_str(), left);
+            launcher.egress_left(paths.id().as_str(), left);
         }
     }
 }
@@ -999,7 +999,7 @@ fn finish(
                 paths,
                 level,
                 watchdog: None,
-                egress,
+                egress: egress.map(|e| *e),
                 exec_gate: Arc::new(tokio::sync::Mutex::new(())),
                 ops: Ops::new(),
                 init_pid,

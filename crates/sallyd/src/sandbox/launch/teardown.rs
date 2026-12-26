@@ -709,7 +709,7 @@ impl Launcher {
         drop(r.watchdog.take());
         if let Some(egress) = r.egress.take() {
             let left = egress.shutdown().await;
-            self.entries_left(r.paths.id().as_str(), left);
+            self.egress_left(r.paths.id().as_str(), left);
         }
         self.operations_ended(r).await;
         let cleaned = self.remove_scratch(&r.paths).await;

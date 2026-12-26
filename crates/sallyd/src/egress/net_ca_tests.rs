@@ -79,7 +79,7 @@ fn session_settings_carry_the_ca_condition_and_the_timeout() {
     for (body, ca) in [(format!("{head}{grant}"), true), (head.to_owned(), false)] {
         let v = load(&body, &env, &names).unwrap().manifest;
         let crash = CrashReporter::channel().0;
-        let s = SessionEgress::from_manifest(&v, "s-x", Arc::new(Sink), crash);
+        let s = SessionEgress::from_manifest(&v, "s-x", Arc::new(Sink), crash, Clients::own());
         assert_eq!(s.ca, ca, "{body}");
         assert_eq!(s.ca, ca::wanted(v.manifest()));
         assert_eq!(s.timeout, Duration::from_secs(90 * 60));
@@ -205,6 +205,7 @@ fn session_of(ca: bool, specs: Vec<Spec>) -> SessionEgress {
         level: AuditLevel::default(),
         audit: Arc::new(Sink),
         crash: CrashReporter::channel().0,
+        clients: Clients::own(),
         ca,
         timeout: Duration::from_secs(3600),
         grants: specs,
@@ -476,7 +477,7 @@ async fn the_credentials_are_dropped_when_the_session_listener_shuts_down() {
     let (roots, _) = roots_file(&dir);
     let handle = starter(&dir, roots).start(&sock, s).unwrap();
     assert!(weak.upgrade().is_some(), "held while the session runs");
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await, Left::default());
     assert!(
         weak.upgrade().is_none(),
         "the credentials outlived the session"

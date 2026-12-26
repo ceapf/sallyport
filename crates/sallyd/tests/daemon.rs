@@ -2339,24 +2339,45 @@ fn no_podman_call_and_no_workspace_container_gets_the_allocator_settings() {
     }
 }
 
-/// How long [`rt_net_14_control_sock_answers_while_a_workspace_passes_a_socket`]'s workspace asks
-/// a close to linger, and how long `control.sock` may take meanwhile.
+/// How long a workspace's probe asks a close to linger, and how long `control.sock` may take
+/// meanwhile.
 const LINGER_S: u64 = 10;
 const ANSWER: Duration = Duration::from_secs(2);
 
-/// RT-NET-14 on the real binary: a workspace asks for a lingering close on a socket of its own
-/// and sends that socket to `net.sock` with a request. The option is refused (ENOSYS), and
-/// `control.sock` lists both sessions within [`ANSWER`] all the while. Controls, in-test:
-/// `net.sock` answered the request, so `sallyd` had read what came with it; and the list is asked
-/// for until that answer is there and a second more.
-#[test]
-fn rt_net_14_control_sock_answers_while_a_workspace_passes_a_socket() {
+/// A `sallyd` with two sessions, to whose first one's `net.sock` a socket was just sent
+/// ([`pass_a_socket`]).
+struct Passing {
+    client: sally_cli::client::Client,
+    d: Guard,
+    ids: [String; 2],
+    /// The probe that sent it, and what else it prints.
+    probe: Guard,
+    lines: std::sync::mpsc::Receiver<String>,
+    /// What the kernel said to the option that makes a close linger.
+    asked: String,
+    _env: Env,
+}
+
+/// What [`while_a_socket_is_passed`] saw.
+struct Passed {
+    /// As in [`Passing`].
+    asked: String,
+    /// What `net.sock` answered the request that came with the socket, and how long after it was
+    /// sent.
+    reply: (String, Duration),
+    /// The longest that `control.sock` took to list the sessions.
+    slowest: Duration,
+}
+
+/// Runs what `pass` makes of the first session's id: the probe's `pass`, which sends a socket to
+/// `net.sock` with a request.
+fn pass_a_socket(pass: impl FnOnce(&Env, &str) -> Command) -> Passing {
     use std::io::BufRead as _;
     let env = Env::new();
     let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("bus");
     std::os::unix::fs::symlink(bus, env.root.join("run/bus")).unwrap();
     let image = load_test_image(&env);
-    let mut d = env.start();
+    let d = env.start();
     let mut client = sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
     let proxied = format!(
         "{}network:\n  mode: proxy\n  allow:\n    - host: api.mock.test\n",
@@ -2369,16 +2390,12 @@ fn rt_net_14_control_sock_answers_while_a_workspace_passes_a_socket() {
         created["id"].as_str().unwrap().to_owned()
     });
 
-    let mut exec = Command::new("podman");
-    let (name, seconds) = (format!("sp-ws-{}", ids[0]), LINGER_S.to_string());
-    exec.args(["exec", &name, common::container::PROBE, "pass"]);
-    exec.args(["/run/sallyport/net.sock", &seconds]);
-    let mut exec = Guard::spawn({
-        let mut c = env.command(exec);
+    let mut probe = Guard::spawn({
+        let mut c = env.command(pass(&env, &ids[0]));
         c.stdout(Stdio::piped());
         c
     });
-    let printed = std::io::BufReader::new(exec.child().stdout.take().unwrap());
+    let printed = std::io::BufReader::new(probe.child().stdout.take().unwrap());
     let (said, lines) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in printed.lines().map_while(Result::ok) {
@@ -2388,8 +2405,30 @@ fn rt_net_14_control_sock_answers_while_a_workspace_passes_a_socket() {
     let line = || lines.recv_timeout(Duration::from_secs(60)).unwrap();
     let (asked, passed) = (line(), line());
     assert_eq!(passed, "passed", "{asked}");
+    Passing {
+        client,
+        d,
+        ids,
+        probe,
+        lines,
+        asked,
+        _env: env,
+    }
+}
 
-    // The option's answer is asserted last: on a profile that lets it by, the times come first.
+/// [`pass_a_socket`], and meanwhile `control.sock` is asked for the sessions, which it has to
+/// list, until that request is answered and a second more. Then both sessions and `sallyd` stop.
+fn while_a_socket_is_passed(pass: impl FnOnce(&Env, &str) -> Command) -> Passed {
+    let Passing {
+        mut client,
+        mut d,
+        ids,
+        probe,
+        lines,
+        asked,
+        _env,
+    } = pass_a_socket(pass);
+    let sent = Instant::now();
     let (mut reply, mut slowest) = (None, Duration::ZERO);
     let end = Instant::now() + Duration::from_secs(3 * LINGER_S);
     let mut last = end;
@@ -2402,18 +2441,16 @@ fn rt_net_14_control_sock_answers_while_a_workspace_passes_a_socket() {
         slowest = slowest.max(asked.elapsed());
         assert!(ids.iter().all(|id| list.contains(id.as_str())), "{list}");
         if reply.is_none() {
-            reply = lines.try_recv().ok();
+            reply = lines.try_recv().ok().map(|text| (text, sent.elapsed()));
             if reply.is_some() {
                 last = Instant::now() + Duration::from_secs(1);
             }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    assert!(slowest < ANSWER, "control.sock took {slowest:?}: {asked}");
     let reply = reply.expect("control: net.sock answers the request");
-    assert!(reply.starts_with("reply HTTP/1.1 4"), "{reply}");
-    assert_eq!(asked, "linger errno=38");
-    drop(exec);
+    assert!(reply.0.starts_with("reply HTTP/1.1 4"), "{}", reply.0);
+    drop(probe);
     for id in &ids {
         client
             .call("sessions.stop", serde_json::json!({"id": id}))
@@ -2424,6 +2461,86 @@ fn rt_net_14_control_sock_answers_while_a_workspace_passes_a_socket() {
     let ended = d.finish();
     let stderr = String::from_utf8_lossy(&ended.stderr);
     assert!(ended.status.success(), "{stderr}");
+    Passed {
+        asked,
+        reply,
+        slowest,
+    }
+}
+
+/// RT-NET-14 on the real binary: a workspace asks for a lingering close on a socket of its own
+/// and sends that socket to `net.sock` with a request. The option is refused (ENOSYS), and
+/// `control.sock` lists both sessions within [`ANSWER`] all the while. Controls, in-test:
+/// `net.sock` answered the request, so `sallyd` had read what came with it; and the list is asked
+/// for until that answer is there and a second more.
+#[test]
+fn rt_net_14_control_sock_answers_while_a_workspace_passes_a_socket() {
+    let passed = while_a_socket_is_passed(|_, id| {
+        let mut exec = Command::new("podman");
+        exec.args(["exec", &format!("sp-ws-{id}")]);
+        exec.args([common::container::PROBE, "pass", "/run/sallyport/net.sock"]);
+        exec.arg(LINGER_S.to_string());
+        exec
+    });
+    // The option's answer is asserted last: on a profile that lets it by, the times come first.
+    let (asked, slowest) = (passed.asked, passed.slowest);
+    assert!(slowest < ANSWER, "control.sock took {slowest:?}: {asked}");
+    assert_eq!(asked, "linger errno=38");
+}
+
+/// RT-NET-15 on the real binary: `net.sock` waits 6 s for a close, made on the host and so past no
+/// filter, and `control.sock` lists both sessions within [`ANSWER`] all the while. Controls,
+/// in-test: the kernel took the option, and the request is answered only once that time is over, so
+/// its read waited for that close. (The time is below the proxy's limit for a request's head, so
+/// that there is an answer.)
+#[test]
+fn rt_net_15_control_sock_answers_while_net_sock_waits_for_a_close() {
+    let linger = Duration::from_secs(6);
+    let passed = while_a_socket_is_passed(|env, id| pass_from_the_host(env, id, linger.as_secs()));
+    let (reply, after) = passed.reply;
+    assert!(
+        passed.slowest < ANSWER,
+        "control.sock took {:?}",
+        passed.slowest
+    );
+    assert_eq!(passed.asked, "linger ok", "control: the option is set");
+    assert!(
+        after + Duration::from_millis(100) >= linger,
+        "control: {reply} after {after:?}"
+    );
+}
+
+/// The probe's `pass` on the host, past no filter, with a close that lingers for `seconds`.
+fn pass_from_the_host(env: &Env, id: &str, seconds: u64) -> Command {
+    let probe = env.root.join("probe");
+    common::container::probe_binary(&probe);
+    let mut run = Command::new(probe);
+    run.args(["pass", "net.sock", &seconds.to_string()]);
+    run.current_dir(env.state().join(format!("sessions/{id}/workspace")));
+    run
+}
+
+/// A `sallyd` that is told to stop while a thread of `net.sock` waits for a close says in its log
+/// that it leaves one, and stops cleanly otherwise. Such a wait ends with the process, so the exit
+/// does not last as long as it.
+#[test]
+fn a_stop_with_a_thread_left_behind_says_so() {
+    let linger = Duration::from_secs(60);
+    let mut passing = pass_a_socket(|env, id| pass_from_the_host(env, id, linger.as_secs()));
+    let asked = Instant::now();
+    drop(passing.client);
+    terminate(&mut passing.d);
+    let ended = passing.d.finish();
+    let took = asked.elapsed();
+    let log = String::from_utf8_lossy(&ended.stderr);
+    println!("the stop took {took:?}");
+    assert_eq!(passing.asked, "linger ok", "control: the option is set");
+    let left =
+        "threads of ended sessions wait for the kernel: the next start may have to wait for them";
+    let line = oplog_line(&log, "warn", left);
+    assert!(line.is_some_and(|l| l.contains("threads=\"1\"")), "{log}");
+    assert!(ended.status.success(), "{log}");
+    assert!(took < linger, "the stop took {took:?}");
 }
 
 /// The failed launch's session id, from the oplog line its retried cleanup writes, in `log`

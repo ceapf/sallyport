@@ -18,6 +18,7 @@ use common::built::client_image;
 use common::container::{Lx, exec, listening, net_image, rt};
 use common::egress::{client_hello, printf_octal, public};
 use sallyd::egress::addr::Net;
+use sallyd::egress::net::Left;
 use sallyd::egress::server::ESTABLISHED;
 use sallyd::sandbox::{ImageRef, Running, WorkspaceRequest};
 use serde_json::json;
@@ -746,7 +747,7 @@ async fn a_thousand_open_tunnels() {
         "none closed over the rate"
     );
     drop(clients);
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await, Left::default());
 }
 
 /// 1 000 connections against a cap of 32: 968 are answered 429 at accept. They are opened at the
@@ -797,15 +798,17 @@ async fn over_the_cap_is_429() {
         "none closed over the rate"
     );
     drop(clients);
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await, Left::default());
 }
 
 /// Waits before connection `i` so these legs open their connections at the session's admission
-/// rate: the burst at once, then one per `1 s / ADMISSION_RATE` with a small
-/// margin, so every one is admitted and the row's numbers stay as they were.
+/// rate: half the burst at once, then one per `1 s / ADMISSION_RATE` with a small
+/// margin, so every one is admitted and the row's numbers stay as they were. The burst is spent as
+/// the listener's thread takes the clients, not as they connect: the other half is for a thread
+/// that begins late.
 async fn pace(i: usize) {
     use sallyd::egress::server::{ADMISSION_BURST, ADMISSION_RATE};
-    if i >= ADMISSION_BURST as usize {
+    if i >= ADMISSION_BURST as usize / 2 {
         let step = Duration::from_secs(1) / ADMISSION_RATE + Duration::from_millis(2);
         tokio::time::sleep(step).await;
     }
@@ -868,7 +871,7 @@ fn listen(
     max_connections: usize,
     audit: Arc<common::container::Events>,
 ) -> (sallyd::egress::net::EgressHandle, std::path::PathBuf) {
-    use sallyd::egress::net::{Egress, EgressStarter, SessionEgress};
+    use sallyd::egress::net::{Clients, Egress, EgressStarter, SessionEgress};
     use sallyd::egress::policy::{Policy, Rule};
     let egress = Egress {
         resolver: Arc::new(common::egress::Names::default()),
@@ -896,6 +899,11 @@ fn listen(
                 level: sally_core::manifest::AuditLevel::default(),
                 audit,
                 crash: sallyd::daemon::crash::CrashReporter::channel().0,
+                clients: Clients {
+                    sessions: Arc::new(sallyd::sandbox::Sessions::new(u64::MAX, 1)),
+                    uid: rustix::process::getuid().as_raw(),
+                    oplog: sallyd::oplog::Oplog::new(std::io::sink()),
+                },
                 ca: false,
                 timeout: std::time::Duration::from_secs(60),
                 grants: Vec::new(),

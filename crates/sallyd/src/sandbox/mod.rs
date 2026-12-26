@@ -43,6 +43,7 @@ mod scan;
 mod stage;
 pub mod storage;
 mod task;
+mod threads;
 mod types;
 mod unload;
 mod unwaited;
@@ -80,10 +81,10 @@ pub(crate) use launch::{
 };
 #[cfg(test)]
 pub(crate) use limit::tests as limit_kit;
-pub(crate) use overlap::RoleState;
 pub use overlap::{
-    Claim, Conflict, HarnessClaimError, InstanceClaimError, ReserveError, Sessions, claims,
+    Claim, Conflict, HarnessClaimError, InstanceClaimError, Needs, ReserveError, Sessions, claims,
 };
+pub(crate) use overlap::{RoleState, ThreadHeld, ThreadRuns};
 pub use podman::{PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost};
 pub use profiles::profile;
 pub use scan::{GitScan, LaunchScan, Pin, PinKind, ScanError, ScanLimits, scan_mounts};

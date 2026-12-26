@@ -18,8 +18,9 @@ use crate::egress::server::ADMISSION_EXTRA;
 /// Descriptors a session holds besides its egress connections: its listeners (`agent.sock`,
 /// `llm.sock`, `out.sock`, `net.sock`), the connections on `agent.sock` and `llm.sock`, a running
 /// `shell` command's pipes and process handles, the watchdog's init directory and cgroup event
-/// files, what the observers of its instance and its harness hold, and the three connections of
-/// its harness's output. Rounded up past their sum
+/// files, what the observers of its instance and its harness hold, the three connections of its
+/// harness's output, and what the runtime of its `net.sock` thread holds, with the one client that
+/// waits there for a slot. Rounded up past their sum
 /// (`fixed_part_covers_every_holder`).
 pub(crate) const SESSION_FIXED_FDS: u64 = 64;
 
@@ -168,6 +169,10 @@ mod tests {
     use crate::llm::server::MAX_CONNECTIONS as LLM_CONNECTIONS;
     use crate::rpc::agent::MAX_CONNECTIONS as AGENT_CONNECTIONS;
 
+    /// What the runtime of a `net.sock` thread holds: its poll and a second handle of it, its waker,
+    /// and its handle of the process's signals.
+    const THREAD_RUNTIME_FDS: u64 = 4;
+
     const GIB: u64 = 1 << 30;
 
     /// On a host of `R`: 0.75 R for the workspace and 0.5 R for the engine are refused, each
@@ -232,15 +237,43 @@ mod tests {
         // Listeners: agent.sock, llm.sock, out.sock, net.sock. Shell: stdin, stdout, stderr, pidfd
         // and the podman pipes. Watchdog: init dir and the two cgroup event files. Harness: its
         // init's pidfd, two event files and the three connections of its output. Instance: its
-        // init's pidfd, two event files and its init's /proc directory.
+        // init's pidfd, two event files and its init's /proc directory. The thread of net.sock: its
+        // runtime's (`a_threads_runtime_holds_few_descriptors`) and the one client that waits there
+        // for a slot, whose upstream does not exist yet.
         let listeners = 4;
         let shell = 8;
         let watchdog = 3;
         let harness = 6;
         let instance = 4;
         let conns = u64::try_from(AGENT_CONNECTIONS + LLM_CONNECTIONS).unwrap_or(u64::MAX);
-        let sum = conns + listeners + shell + watchdog + harness + instance;
+        let thread = THREAD_RUNTIME_FDS + 1;
+        let sum = conns + listeners + shell + watchdog + harness + instance + thread;
         assert!(SESSION_FIXED_FDS >= sum, "{sum}");
+    }
+
+    /// The descriptors a runtime built as the thread's is adds to the process. Other tests may open
+    /// and close some meanwhile, so the least of a few looks counts.
+    #[test]
+    fn a_threads_runtime_holds_few_descriptors() {
+        let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let added = (0..20)
+            .filter_map(|_| {
+                let before = open();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let added = open().checked_sub(before);
+                drop(runtime);
+                added
+            })
+            .min()
+            .unwrap();
+        assert!(added >= 1, "a runtime holds none");
+        assert!(
+            u64::try_from(added).unwrap() <= THREAD_RUNTIME_FDS,
+            "{added}"
+        );
     }
 
     #[test]

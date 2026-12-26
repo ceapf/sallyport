@@ -621,6 +621,15 @@ async fn serve(
             &[("ids", &cleanups.join(","))],
         );
     }
+    // Nothing ends them, and the process has not ended before they have.
+    let threads = launcher.threads_left();
+    if threads > 0 {
+        log.warn(
+            LOG,
+            "threads of ended sessions wait for the kernel: the next start may have to wait for them",
+            &[("threads", &threads.to_string())],
+        );
+    }
     let unclean = super::not_stopped_cleanly(unconfirmed, cleanups);
     if !unclean.is_empty() {
         return Err(DaemonError::Unconfirmed(unclean));

@@ -210,7 +210,7 @@ async fn a_stop_waits_for_the_entry_of_a_response_it_cut() {
     assert!(!stopping.is_finished(), "the stop went on without them");
     tokio::time::resume();
     drop(held);
-    assert_eq!(bounded("the stop", stopping).await.unwrap(), 0);
+    assert_eq!(bounded("the stop", stopping).await.unwrap().entries, 0);
     let events = r.sink.events();
     let after = &events[events.len() - 2..];
     assert_eq!(after, ["egress.shed", "egress.response"], "{events:?}");

@@ -41,7 +41,7 @@ exclude_re = [
   'crates/sallyd/src/daemon/unaudited\.rs:\d+:\d+: replace \| with \^ in Notes::read$',
   'crates/sallyd/src/egress/ca\.rs:\d+:\d+: replace \| with \^ in write_files$',
   'crates/sallyd/src/egress/ca\.rs:\d+:\d+: replace \| with \^ in write_new$',
-  'crates/sallyd/src/egress/net\.rs:\d+:\d+: replace \| with \^ in bind$',
+  'crates/sallyd/src/egress/net\.rs:\d+:\d+: replace \| with \^ in bind_std$',
   'crates/sallyd/src/egress/roots\.rs:\d+:\d+: replace \| with \^ in read$',
   'crates/sallyd/src/sandbox/cgroup\.rs:\d+:\d+: replace \| with \^ in open_root$',
   'crates/sallyd/src/sandbox/cgroup\.rs:\d+:\d+: replace \| with \^ in open_event_file$',

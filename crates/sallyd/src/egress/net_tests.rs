@@ -2,6 +2,10 @@
 use super::*;
 use std::net::{IpAddr, Ipv4Addr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+#[path = "net_linger_tests.rs"]
+mod linger;
 
 #[tokio::test]
 async fn the_hosts_own_addresses_include_loopback() {
@@ -336,7 +340,7 @@ async fn audit_entries_are_written_while_every_lookup_slot_is_stuck() {
     for t in stuck {
         assert_eq!(t.await.unwrap().unwrap(), [public(443)]);
     }
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -370,7 +374,7 @@ async fn past_the_in_flight_bound_nothing_more_is_accepted_until_one_ends() {
             .iter()
             .all(|r| r == "egress.limit too-many-connections")
     );
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     drop(clients);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -445,7 +449,7 @@ async fn rt_aud_02_a_connection_flood_on_net_sock_is_closed_and_counted() {
         "closing is not a latch: {out}"
     );
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -462,7 +466,7 @@ async fn within_the_rate_nothing_is_counted() {
     assert_eq!(flood(&sock, burst).await, (burst, 0));
     tokio::time::advance(SHED_INTERVAL * 2).await;
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     let rows = audit.rows();
     assert_eq!(rows.len(), burst);
     assert!(
@@ -561,7 +565,7 @@ async fn a_failed_count_entry_carries_its_count_into_the_next() {
         Some("egress.shed rate closed=10 window_ms=2000")
     );
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -619,7 +623,7 @@ async fn a_connectors_connection_after_the_latch_gets_no_byte_and_a_tagged_deny(
         Some(&format!("egress.deny audit-failed{tag}"))
     );
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -679,7 +683,7 @@ async fn a_connectors_connections_are_served_and_uncounted_while_the_rate_is_spe
         Some("egress.shed rate closed=3 window_ms=1000")
     );
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -714,7 +718,7 @@ async fn the_count_is_written_before_waiting_connections_are_accepted() {
         "the interval's closes, before any waiting connection"
     );
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     drop(waiting);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -758,7 +762,7 @@ async fn past_the_cap_the_rate_closes_before_the_429() {
     );
     frozen.thaw().await;
     drop(held);
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -910,15 +914,16 @@ async fn flood_exchange(sock: &Path, target: &str) -> Option<String> {
     .await
 }
 
-/// Connects `n` clients no faster than the admission rate lets in: the burst at once, then one
-/// per `1 s / ADMISSION_RATE` with a margin, so none is closed over the rate (a test that needs
-/// more than a burst of admitted connections is paced; its assertions are unchanged).
+/// Connects `n` clients no faster than the admission rate lets in: half the burst at once, then
+/// one per `1 s / ADMISSION_RATE` with a margin, so none is closed over the rate (a test that needs
+/// more than a burst of admitted connections is paced; its assertions are unchanged). The burst is
+/// spent as the listener's thread takes the clients: the other half is for one that begins late.
 async fn connect_paced(sock: &Path, n: usize) -> Vec<UnixStream> {
     use super::super::server::{ADMISSION_BURST, ADMISSION_RATE};
     let step = Duration::from_secs(1) / ADMISSION_RATE + Duration::from_millis(10);
     let mut clients = Vec::new();
     for i in 0..n {
-        if i >= ADMISSION_BURST as usize {
+        if i >= ADMISSION_BURST as usize / 2 {
             tokio::time::sleep(step).await;
         }
         clients.push(UnixStream::connect(sock).await.unwrap());
@@ -1048,7 +1053,7 @@ async fn a_connectors_connections_are_served_tagged_and_stop_with_the_session() 
     open.read_exact(&mut ok).await.unwrap();
     // A tunnel waiting for its client hello (RT-NET-13) when the listener stops; the stop of a
     // tunnel whose hello passed is `server_tests::stopping_ends_checks_…`.
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     let tag = r#" origin={"call":1,"tool":"fetch"}"#;
     assert_eq!(
         audit.rows(),
@@ -1106,7 +1111,7 @@ async fn the_last_free_slot_serves_a_queued_connector_connection() {
     gate.release();
     until("every entry", || audit.rows().len() == bound).await;
     assert!(audit.rows().iter().any(|r| r.contains("origin=")));
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     drop((clients, local));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1194,7 +1199,7 @@ async fn stopped_with_entries_waiting(name: &str, n: usize) -> Stopped {
 struct Stopped {
     audit: Arc<Ends>,
     open: Opener,
-    stopping: tokio::task::JoinHandle<usize>,
+    stopping: tokio::task::JoinHandle<Left>,
     _clients: Vec<UnixStream>,
 }
 
@@ -1220,7 +1225,7 @@ async fn a_stop_waits_for_the_entries_that_wait_for_the_log() {
     assert_eq!(s.audit.rows().len(), 0);
     // The clock stands still while an entry is written, so the wait's last second is long enough.
     drop(s.open);
-    assert_eq!(s.stopping.await.unwrap(), 0);
+    assert_eq!(s.stopping.await.unwrap().entries, 0);
     assert_eq!(s.audit.rows().len(), 5);
 }
 
@@ -1231,7 +1236,7 @@ async fn a_stop_says_how_many_entries_still_wait() {
     let s = stopped_with_entries_waiting("stop-leaves", 5).await;
     pass(ENTRY_GRACE).await;
     assert!(s.stopping.is_finished(), "the stop has no end");
-    assert_eq!(s.stopping.await.unwrap(), 5);
+    assert_eq!(s.stopping.await.unwrap().entries, 5);
     assert_eq!(s.audit.rows().len(), 0);
     tokio::time::resume();
     drop(s.open);
@@ -1277,7 +1282,12 @@ fn start_reporting<R: Resolver>(
     roots: Option<super::super::roots::Roots>,
     crash: CrashReporter,
 ) -> EgressHandle {
-    use sally_core::manifest::parse_host_pattern;
+    let s = session(audit, max_connections, roots, crash);
+    start_session(resolver, sock, s)
+}
+
+/// Starts the listener of `s` at `sock`.
+fn start_session<R: Resolver>(resolver: Arc<R>, sock: &Path, s: SessionEgress) -> EgressHandle {
     let starter = Egress {
         resolver,
         dialer: Arc::new(Echo),
@@ -1285,30 +1295,36 @@ fn start_reporting<R: Resolver>(
         roots: BundleFiles::default(),
         secrets: Arc::new(crate::egress::inject::testing::Fixed::default()),
     };
+    starter.start(sock, s).unwrap()
+}
+
+/// The settings of a session that allows `a.mock.test:443` only.
+fn session(
+    audit: Arc<Ends>,
+    max_connections: usize,
+    roots: Option<super::super::roots::Roots>,
+    crash: CrashReporter,
+) -> SessionEgress {
     let rule = super::super::policy::Rule {
-        host: parse_host_pattern("a.mock.test").unwrap(),
+        host: sally_core::manifest::parse_host_pattern("a.mock.test").unwrap(),
         ports: vec![443],
     };
-    starter
-        .start(
-            sock,
-            SessionEgress {
-                policy: Policy::new(vec![rule], vec![]),
-                max_connections,
-                body_caps: (1 << 20, 1 << 20),
-                session: "s-1".into(),
-                level: AuditLevel::default(),
-                audit: audit as Arc<dyn AuditSink>,
-                crash,
-                ca: false,
-                timeout: Duration::from_secs(60),
-                grants: Vec::new(),
-                interception: None,
-                fetch: roots.is_some(),
-                roots,
-            },
-        )
-        .unwrap()
+    SessionEgress {
+        policy: Policy::new(vec![rule], vec![]),
+        max_connections,
+        body_caps: (1 << 20, 1 << 20),
+        session: "s-1".into(),
+        level: AuditLevel::default(),
+        audit: audit as Arc<dyn AuditSink>,
+        crash,
+        clients: Clients::own(),
+        ca: false,
+        timeout: Duration::from_secs(60),
+        grants: Vec::new(),
+        interception: None,
+        fetch: roots.is_some(),
+        roots,
+    }
 }
 
 /// Sends a CONNECT to `target` and reads the whole answer.
@@ -1396,7 +1412,7 @@ async fn a_panicking_accept_loop_is_reported_as_a_crash() {
         } else {
             start_reporting(Arc::new(OnePublic), Arc::default(), 4, &sock, None, crash)
         };
-        assert_eq!(handle.shutdown().await, 0, "no entry waits");
+        assert_eq!(handle.shutdown().await.entries, 0, "no entry waits");
         let told = crashes.try_recv().ok().map(|c| (c.task, c.payload));
         let wanted = panics.then(|| (NET_SOCK, "loop bug".to_owned()));
         assert_eq!(told, wanted);
@@ -1482,10 +1498,13 @@ impl AuditSink for Ends {
         } else {
             String::new()
         };
+        let uid = a
+            .get("uid")
+            .map_or_else(String::new, |uid| format!(" uid={uid}"));
         self.rows
             .lock()
             .unwrap()
-            .push(format!("{} {why}{origin}{shed}", e.event()));
+            .push(format!("{} {why}{origin}{shed}{uid}", e.event()));
         Ok(())
     }
 }
@@ -1512,7 +1531,7 @@ async fn the_listener_serves_each_connection_and_stops_in_order() {
     open.read_exact(&mut ok).await.unwrap();
     // A tunnel waiting for its client hello (RT-NET-13) when the listener stops; the stop of a
     // tunnel whose hello passed is `server_tests::stopping_ends_checks_…`.
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     assert_eq!(
         audit.rows(),
         [

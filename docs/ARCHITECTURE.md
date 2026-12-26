@@ -1895,10 +1895,12 @@ of the session's proxy still outstanding at teardown (TODO(#156)): an append tha
 ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connections 5 s to end by
 themselves, aborts what is left, then waits up to 5 s more until that has ended and what was asked
 for is written, a dropped body's `egress.response` included (#72); a log slowed by many tunnels at
-once can take longer. An egress handle that is only dropped waits for nothing. Such an entry holds
-the sandbox's own request text (host, target), redacted with the session's own forms whenever it
-lands (the session's egress sink attaches them to each entry and the writer masks with them;
-RT-SEC-07), plus counts and secret names. A panic reported after the seal is an oplog line only.
+once can take longer. Beside that second wait, the thread that has the clients of `net.sock` gets
+1 s to end (§7, "The thread of `net.sock`"). An egress handle that is only dropped waits for
+nothing. Such an entry holds the sandbox's own request text (host, target), redacted with the
+session's own forms whenever it lands (the session's egress sink attaches them to each entry and
+the writer masks with them; RT-SEC-07), plus counts and secret names. A panic reported after the
+seal is an oplog line only.
 
 **One writer for the entries a stop waits for** (`sandbox/ending.rs`). `session.timeout`,
 `session.crash`, `approval.withdraw`, `infer.unload`, `harness.exit`, `session.stop`,
@@ -2224,6 +2226,23 @@ sallyport/
   and discards what the client still sends (#76). Residual: a client still sending more than the
   shim's linger (30 s) after the proxy stopped reading is cut by the shim; its reply was relayed
   before that, and its entry is not lost.
+- **The thread of `net.sock`** (`egress/{thread,carry,pair}.rs`; RT-NET-15). What a workspace sends
+  can carry open files, and the kernel closes them where the stream is read or closed, for as long
+  as that takes. So each session's `net.sock` has a thread of its own, with its own runtime, which
+  alone accepts, reads, writes and closes these streams. It decides nothing. It hands each client
+  over unread, one at a time. The accept loop, on `sallyd`'s one scheduler thread as before, takes
+  the slot, then the rate, and only then may the thread read.
+  The bytes cross in memory: 4 KiB each way in the pair, and 2 KiB each way in the thread's hands.
+  A proxy that leaves is told apart from one that ended its sending half, and a client's read that
+  failed reaches the proxy as an error, never as an end. The thread has `max_connections + 65`
+  places, each taken before an accept and given back once that stream is closed, so clients that
+  never read do not pile up; what is left for one once the proxy is done is given up when no byte
+  of it gets out for 5 minutes. Broker-originated connections do not cross the thread.
+  A stop gives the thread 1 s, beside its wait for the entries. One that has not ended by then
+  cannot be ended: it is left behind (an oplog line, and another when it ends) and keeps its
+  session's descriptors reserved until then. With 8 left behind, a session with
+  `network.mode: proxy` is refused `stuck-threads`, right after the live-session limit is checked;
+  the live ones go on.
 - **Egress audit events** (Task 8). Written at every `audit.level`, each before its effect;
   `egress.response` and `egress.close` are records of what happened, written as below:
   - `egress.resolve` (no decision), right before the one lookup: `{host, port}`; without it
