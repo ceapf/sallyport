@@ -291,7 +291,10 @@ async fn a_note_that_cannot_be_made_is_a_line() {
     ending.ended().await;
     let lines = site.logged();
     let not_made = lines.iter().filter(|l| l.contains("is not confirmed"));
-    assert_eq!((lines.len(), not_made.count()), (2, 1), "{lines:?}");
+    let not_made: Vec<&String> = not_made.collect();
+    assert_eq!((lines.len(), not_made.len()), (2, 1), "{lines:?}");
+    // Said at once, not when the next entry finds that there is no note.
+    assert!(not_made[0].contains("session.stop"), "{lines:?}");
 }
 
 /// A writer without a launcher has no limit: it waits as long as the entry takes.
