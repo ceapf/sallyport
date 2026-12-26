@@ -235,7 +235,8 @@ impl Registry {
             })
             .await
             .map_err(StartError::Launch)?;
-        let (engine, lost) = Engine::begin(instance.socket(ids), name.clone(), m.limits);
+        let socket_of = instance.socket(ids);
+        let (engine, lost) = Engine::begin(socket_of, name.clone(), m.limits, s.crash.clone());
         // Refused: the session is ending. The handle comes back, and its drop stops the instance.
         self.attach_instance(instance)
             .await

@@ -59,7 +59,8 @@ async fn path() -> Path {
         accepts: Arc::clone(&accepts),
         conns: tx,
     };
-    let (engine, lost) = Engine::begin(socket, "m".to_owned(), Limits::default());
+    let (crash, _) = CrashReporter::channel();
+    let (engine, lost) = Engine::begin(socket, "m".to_owned(), Limits::default(), crash);
     let (sink, record) = recorder("sess-a");
     let settings = Settings {
         model: "m".to_owned(),
