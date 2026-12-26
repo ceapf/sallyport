@@ -2034,20 +2034,20 @@ sallyport/
     `redacted_bytes` is the filler bytes in all; `end` is `complete`, the tunnel's end for a cut
     (`limit`, `upstream-closed`, `error`), `too-many-readings` (§7 Redaction) or `dropped`. It is
     appended before the body's end reaches the client (before the head, for a body known empty:
-    HEAD, 204, 304); a failed append withholds that end and the tunnel ends `error`. A body dropped before its
-    end (client gone, idle, session stop) still gets its entry, from a task, with the counts so
-    far; it may land after `egress.close` (#72). Residual: redacted bytes streamed mid-body precede the entry
-    (Task 9a-3, superseding the earlier "no redaction count").
+    HEAD, 204, 304); a failed append withholds that end and the tunnel ends `error`. A body dropped
+    before its end (client gone, idle, session stop) still gets its entry, from a task, with the
+    counts so far; it may land after `egress.close` (#72). Residual: redacted bytes streamed
+    mid-body precede the entry (Task 9a-3, superseding the earlier "no redaction count").
   - `egress.deny` (decision `deny`), before the reply: `{reason, target, target_bytes,
     target_cut}` (the request-target masked once, with the session's own forms and every live
-    session's together, then cut at 256 bytes and escaped, never a header; §7 Redaction), or `{reason, head_bytes}` when no target
-    was parsed, or `{reason: "audit-failed"}` alone, with no reply, for a connection closed
-    because the session's egress is closed (RT-AUD-04); `filter: "host-addresses-unavailable"`
-    when the host's own addresses could not be read, with `cause` from a closed set: a table
-    could not be read (which, and the I/O error kind), was over the bound, or has a malformed
-    line (which, and its number); the `fib_trie` has no loopback address; only one of the two
-    IPv6 tables exists; or the reader task failed. Never a line's content or a path. When the
-    address filter refused, `address` (the first refused address of the
+    session's together, then cut at 256 bytes and escaped, never a header; §7 Redaction), or
+    `{reason, head_bytes}` when no target was parsed, or `{reason: "audit-failed"}` alone, with no
+    reply, for a connection closed because the session's egress is closed (RT-AUD-04);
+    `filter: "host-addresses-unavailable"` when the host's own addresses could not be read, with
+    `cause` from a closed set: a table could not be read (which, and the I/O error kind), was over
+    the bound, or has a malformed line (which, and its number); the `fib_trie` has no loopback
+    address; only one of the two IPv6 tables exists; or the reader task failed. Never a line's
+    content or a path. When the address filter refused, `address` (the first refused address of the
     answer, as resolved) and `rule` (`reserved-range`, `own-address` or `connected-network`).
     The reply to the sandbox carries the reason only.
   - `egress.limit` (decision `deny`): as `egress.deny`, for `too-many-connections` (decided at
@@ -2504,16 +2504,15 @@ sallyport/
   search (Knuth-Morris-Pratt) whose states each stand for a beginning of the value that ends at
   the byte just read; it finds every occurrence, overlapping ones included, and covers exactly the
   bytes they take. More than one state lives at a byte only where the text can be read in several
-  ways that all match the value. For more than a few that takes a text built
-  for it, or for a few values their own echo (below), and, as far as is
-  known, a value of one of three kinds: one that itself looks like escaped text (it holds a whole
-  escape: `spelling::holds_escape`), one that begins as an escape ends (`344444`, `u0061aaaa`), or
-  one that holds both a plus and a space (`+` followed by four spaces and an `x`, on a text of
-  pluses). Near a header's name case does not count, so there a value with `\U0034` in it is of
-  the first kind too. At most 4 are kept (`spelling::KEPT`). A search also keeps where the bytes
-  of its live states began: at most 6 MiB for the largest value, for one family and one open
-  response, given back when the
-  response ends. So one value takes at most 12 MiB in a response, and 384 MiB over the default 32
+  ways that all match the value. For more than a few that takes a text built for it, or for a few
+  values their own echo (below), and, as far as is known, a value of one of three kinds: one that
+  itself looks like escaped text (it holds a whole escape: `spelling::holds_escape`), one that
+  begins as an escape ends (`344444`, `u0061aaaa`), or one that holds both a plus and a space (`+`
+  followed by four spaces and an `x`, on a text of pluses). Near a header's name case does not
+  count, so there a value with `\U0034` in it is of the first kind too. At most 4 are kept
+  (`spelling::KEPT`). A search also keeps where the bytes of its live states began: at most 6 MiB
+  for the largest value, for one family and one open response, given back when the response ends.
+  So one value takes at most 12 MiB in a response, and 384 MiB over the default 32
   connections; only a value that looks like escaped text comes near it. There is no bound over a
   session. A text that needs more states than are kept is refused, because what is left unread
   could hold the value: a log text becomes `[REDACTED:too-many-readings]` (its entry stays), a
@@ -2527,14 +2526,14 @@ sallyport/
   default `network.max_response_bytes`, and 1 to 2 minutes, spread over the transfer, for the
   16 GiB a manifest may set), and 22 to 31 ns where the body is the value over and over. A body
   built against a value that looks like escaped text costs up to 95 ns a byte (6.4 s for 64 MiB),
-  at most 9 ms in one poll (the limit is 10). It is the dearest pair a long search found, not a proven
-  bound. The cost adds up over a session's grants.
+  at most 9 ms in one poll (the limit is 10). It is the dearest pair a long search found, not a
+  proven bound. The cost adds up over a session's grants.
   Text the sandbox chose, and any text that can carry it (podman's and the kernel's messages,
   a panic payload), is never cut or escaped by the code that builds an entry (open, fix planned:
   several control-socket refusal entries still escape and cut their text first, #293; they carry
   no sandbox-chosen text today). A validation error never repeats, as written, manifest text
-  that failed its own check; a refused mount host can be shown as the folder it resolves to. The entry
-  declares it beside its args (`NewEntry::text`, `texts` and `pieces`; sally-core
+  that failed its own check; a refused mount host can be shown as the folder it resolves to. The
+  entry declares it beside its args (`NewEntry::text`, `texts` and `pieces`; sally-core
   `audit::declared`), raw, with a style from sally-core
   `text::Style`: `Hex` and `HexCounted` (a byte cap, `\xNN` for everything outside printable
   ASCII and for `\` and `"`), `Text` (the shared escape, the cap on its escaped length) or
@@ -2557,17 +2556,17 @@ sallyport/
   `NewEntry::resolved` gives these args before the fit.
   At or under the cap the writer stores exactly them; over it, the same masked texts cut lower.
   A test sink that calls `resolved` sees the args before the fit, so a test about a long text
-  reads the stored entry through a real writer (`written.rs` in sallyd). So no cut or escape can split or rewrite a form of any live
-  session's secret, whichever session's entry holds it (RT-SEC-15). An entry may also carry
-  its own session's patterns (`NewEntry::redacted`): an egress builder attaches them
-  (`authority::with_target`), so a late entry stays masked after the release (below). They
-  replace nothing themselves: the writer masks each text once, with its own patterns and every
-  carried set together, every hit located in the original text and overlapping hits merged, so
-  no earlier pass can eat part of a form of another live session's secret (RT-SEC-15). The
-  search finds every occurrence of a form, those that overlap one of the same form included (a
+  reads the stored entry through a real writer (`written.rs` in sallyd). So no cut or escape can
+  split or rewrite a form of any live session's secret, whichever session's entry holds it
+  (RT-SEC-15). An entry may also carry its own session's patterns (`NewEntry::redacted`): an egress
+  builder attaches them (`authority::with_target`), so a late entry stays masked after the release
+  (below). They replace nothing themselves: the writer masks each text once, with its own patterns
+  and every carried set together, every hit located in the original text and overlapping hits
+  merged, so no earlier pass can eat part of a form of another live session's secret (RT-SEC-15).
+  The search finds every occurrence of a form, those that overlap one of the same form included (a
   value whose start repeats at its end), in one pass over the text per form and family
-  (`redact_str`; its cost is below). `target_bytes` is the raw length and `target_cut` says whether the
-  masked text was cut; the method is masked, then cut to 256 bytes, and the entry does not say
+  (`redact_str`; its cost is below). `target_bytes` is the raw length and `target_cut` says whether
+  the masked text was cut; the method is masked, then cut to 256 bytes, and the entry does not say
   it was cut (by design). Text a builder puts in plain args uncut and unescaped (an `egress.allow`
   host, lower-cased only) needs no declaration: the writer's whole-args pass masks it.
   A panic payload, a failed podman command's stderr, and the path of a chat request's refused
@@ -2620,8 +2619,9 @@ sallyport/
   few or none); `sally secrets set` warns about it (Task 12). It also warns about a value that
   holds a whole escape: it may have been copied undecoded, for some such values a text can be
   built that is withheld, and from eight backslashes in a row and one more character on, the
-  honest echo is too (above). An ordinary one is redacted in its echo. The other two kinds get no warning: a random key can be of the second, and
-  nobody can change that. No protection depends on either warning.
+  honest echo is too (above). An ordinary one is redacted in its echo. The other two kinds get no
+  warning: a random key can be of the second, and nobody can change that. No protection depends on
+  either warning.
   The audit log and the operational log redact every live session's forms (#85,
   `sallyd::session::secrets`). A session's forms enter both redactors when its
   egress has loaded them, before `net.sock` is bound or a container exists. They leave after
@@ -2670,7 +2670,9 @@ runs with `TMPDIR` under `target/` because `/tmp` is denylisted. Both jobs run i
 shards (`MUTANTS_SHARD=k/n`), each sized to finish within about two-thirds of its job's time limit;
 a set that outgrows that gets more shards, and no mutant is dropped. `scripts/nightly-shards.sh`
 (in `make test-scripts`) fails when a set's matrix rows do not list every shard once, or when a
-job's `make` line runs another target than its rows name.
+job's `make` line runs another target than its rows name. It also fails when such a job could be
+skipped or narrowed: by an `if` other than `always()`, a `needs`, an `exclude` in its matrix, or
+`MAKEFLAGS` anywhere in the workflow.
 Each mutant builds with the `mutants` cargo profile (the test profile without debug info) and
 runs its tests under nextest's `mutants` profile (`.config/nextest.toml`, 4 test threads): a
 test past the 30 s per-test limit is terminated and its mutant counts as caught, and the gate

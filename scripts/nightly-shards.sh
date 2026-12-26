@@ -54,12 +54,13 @@ job_line='^  ([A-Za-z0-9_-]+):[[:space:]]*$'
 shard_env='SHARD: ${{ matrix.shard }}'
 set_env='SET: ${{ matrix.set }}'
 run_line='^(- )?run: make ("[^"]*"|[^"[:space:]]+) MUTANTS_SHARD="\$SHARD"( MUTANTS_OUT=[A-Za-z0-9_./-]+)?$'
-if_key='^(- )?["'\'']?if["'\'']?[[:space:]]*:'
+if_key='(^|[-{,[:space:]])["'\'']?if["'\'']?[[:space:]]*:'
 needs_key='(^|[-{,[:space:]])["'\'']?needs["'\'']?[[:space:]]*:'
 exclude_key='(^|[-{,[:space:]])["'\'']?exclude["'\'']?[[:space:]]*:'
 repeat=loaded-repeat
 # run_col: the column of the `run` key when the last line read was a job's shard run line, else -1.
-in_jobs=0 job="" run_col=-1 in_needs=0 lenient=0 has_repeat=0
+# if_col: the same for the `if` key of a line that reads `if: always()`.
+in_jobs=0 job="" run_col=-1 if_col=-1 in_needs=0 lenient=0 has_repeat=0
 while IFS= read -r line || [ -n "$line" ]; do
   trimmed="${line#"${line%%[![:space:]]*}"}"
   if [[ "$line" == jobs:* ]]; then
@@ -67,7 +68,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     continue
   fi
   if [ "$in_jobs" -eq 1 ] && [[ "$line" =~ $job_line ]]; then
-    job="${BASH_REMATCH[1]}" in_needs=0 run_col=-1
+    job="${BASH_REMATCH[1]}" in_needs=0 run_col=-1 if_col=-1
     [ "$job" != "$repeat" ] || has_repeat=1
     continue
   fi
@@ -78,7 +79,16 @@ while IFS= read -r line || [ -n "$line" ]; do
     fi
     run_col=-1
     # What would skip a step, a job or a row, or change what make does. Kept until the job is known
-    # to have shard rows, except make's flags, which the whole workflow could set for it.
+    # to have shard rows, except make's flags, which the whole workflow could set for it. A line
+    # deeper than an `if` key is folded into its condition, as with `run`.
+    if [ "$if_col" -ge 0 ] && [ $((${#line} - ${#trimmed})) -gt "$if_col" ]; then
+      skips[${job:--}]+="'$trimmed' continues its condition"$'\n'
+    fi
+    if_col=-1
+    if [ "${trimmed#- }" = "if: always()" ]; then
+      item="${trimmed%"${trimmed#- }"}"
+      if_col=$((${#line} - ${#trimmed} + ${#item}))
+    fi
     if [[ "$trimmed" == *MAKEFLAGS* ]]; then
       bad "${job:-(outside any job)}: '$trimmed' changes what make does"
     elif [[ "$trimmed" =~ $if_key ]] && [ "${trimmed#- }" != "if: always()" ]; then
