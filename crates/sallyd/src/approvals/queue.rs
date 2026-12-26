@@ -682,7 +682,7 @@ impl Inner {
             .record
             .entry(actor, "approval.withdraw", Some("deny"))
             .args(args);
-        if self.record.append(entry).await {
+        if self.record.append_ending(entry).await {
             Answer::Withdrawn
         } else {
             Answer::Unrecorded

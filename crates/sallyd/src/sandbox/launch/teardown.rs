@@ -313,9 +313,10 @@ impl Launcher {
         level: AuditLevel,
     ) -> bool {
         let entry = stop_failed_entry(subject, role, container, attempts, error.to_string());
-        let written = self.audit(entry, level).await.is_ok();
+        let id = subject.id().as_str();
+        let written = self.audit_ending(id, entry, level).await.is_ok();
         if !written {
-            self.unaudited("sandbox.stop_failed", subject.id().as_str());
+            self.unaudited("sandbox.stop_failed", id);
         }
         written
     }
@@ -535,8 +536,9 @@ impl Launcher {
         let audited = if r.stop_audited {
             Ok(())
         } else {
+            let entry = r.subject.entry("sandbox.stop", r.role, []);
             let a = self
-                .audit(r.subject.entry("sandbox.stop", r.role, []), r.level)
+                .audit_ending(r.subject.id().as_str(), entry, r.level)
                 .await;
             r.stop_audited = a.is_ok();
             a
@@ -634,7 +636,8 @@ impl Launcher {
             Ok(())
         } else {
             let a = self
-                .audit(
+                .audit_ending(
+                    &sid,
                     NewEntry::new(Actor::Sallyd, "sandbox.stop")
                         .session(&sid)
                         .args(json!({"role": "workspace"})),

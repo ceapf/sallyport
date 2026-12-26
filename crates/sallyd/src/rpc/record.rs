@@ -11,7 +11,7 @@ use sally_core::text::Style;
 use tokio::sync::watch;
 
 use crate::oplog::Oplog;
-use crate::sandbox::AuditSink;
+use crate::sandbox::{AuditSink, Ending};
 
 /// Bytes of a peer-chosen string kept in an entry.
 pub const LOGGED_BYTES: usize = 64;
@@ -29,6 +29,8 @@ pub struct Recorder {
     log: Option<Oplog>,
     /// Who the entries of the socket's peer are written as.
     driven: bool,
+    /// Writes the entries the session's end waits for, one after the other.
+    ending: Ending,
 }
 
 /// What [`Recorder::seal`] did.
@@ -152,7 +154,15 @@ impl Recorder {
             seal: Arc::new(Seal::new()),
             log: None,
             driven: false,
+            ending: Ending::default(),
         }
+    }
+
+    /// This recorder with `ending`, the session's writer of the entries its end waits for, which
+    /// the launcher hands its own entries too.
+    #[must_use]
+    pub(crate) fn ending_in(self, ending: Ending) -> Self {
+        Self { ending, ..self }
     }
 
     /// This recorder for a driven session: every entry that would be the harness's is the
@@ -193,18 +203,37 @@ impl Recorder {
             self.refused(entry.event(), "entry refused after session.stop");
             return false;
         };
-        let rec = self.clone();
-        let wrote = tokio::task::spawn_blocking(move || {
-            let w = writing;
-            w.0.write(rec.audit.as_ref(), entry, rec.level, |event, why| {
-                rec.refused(event, why);
-            })
-        })
-        .await;
+        let wrote = tokio::task::spawn_blocking(self.write(writing, entry)).await;
         if wrote.is_err() {
             self.refused("", "audit write panicked");
         }
         matches!(wrote, Ok(Wrote::Yes))
+    }
+
+    /// [`Self::append`] for an entry that the session's end waits for: written after those the
+    /// session's [`Ending`] was handed before it, and before the last entry
+    /// ([`seal`](Self::seal)), which goes the same way.
+    pub async fn append_ending(&self, entry: NewEntry) -> bool {
+        let Some(writing) = self.seal.begin() else {
+            self.refused(entry.event(), "entry refused after session.stop");
+            return false;
+        };
+        let wrote = self.ending.hand(self.write(writing, entry)).await;
+        if wrote.is_err() {
+            self.refused("", "audit write panicked");
+        }
+        matches!(wrote, Ok(Wrote::Yes))
+    }
+
+    /// The blocking write of `entry`, counted as `writing` until it has ended.
+    fn write(&self, writing: Writing, entry: NewEntry) -> impl FnOnce() -> Wrote + Send + use<> {
+        let rec = self.clone();
+        move || {
+            let w = writing;
+            w.0.write(rec.audit.as_ref(), entry, rec.level, |event, why| {
+                rec.refused(event, why);
+            })
+        }
     }
 
     /// The oplog line of a refused write: why, the session and the event, nothing else.
@@ -236,7 +265,9 @@ impl Recorder {
     /// Writes the handle's last entry (`session.stop`) and closes the handle: no new write
     /// begins; those in flight get up to `bound` to end; then `last` is written, and every
     /// write after it fails, in this recorder and all its clones. A write still in flight at
-    /// the bound either landed before `last` or fails. Sealed even when `last` is not written.
+    /// the bound either landed before `last` or fails, except those handed to the session's
+    /// [`Ending`] ([`append_ending`](Self::append_ending)): `last` goes the same way, so it is
+    /// written after them and never refuses one. Sealed even when `last` is not written.
     /// A second seal writes nothing; so does the control socket's recorder (no session), which
     /// is never sealed. `bound` covers only the drain: writing `last` then waits for `order`,
     /// which a write stuck inside the sink holds. A stuck sink is the shared audit writer, which
@@ -255,8 +286,8 @@ impl Recorder {
             .is_ok();
         let late = if drained { 0 } else { count.borrow().writing };
         let (seal, sink, level) = (Arc::clone(&self.seal), Arc::clone(&self.audit), self.level);
-        let written =
-            tokio::task::spawn_blocking(move || seal.last(sink.as_ref(), last, level)).await;
+        let write = move || seal.last(sink.as_ref(), last, level);
+        let written = self.ending.hand(write).await;
         Sealed {
             written: matches!(written, Ok(true)),
             late,
@@ -426,6 +457,59 @@ mod tests {
         drop(held);
         writing(&rec, 0).await;
         assert_eq!(sink.events(), ["tool.result"]);
+    }
+
+    /// Entries the session's end waits for are written in the order they were handed over and
+    /// before the last one, also when the seal's bound ran out with all of them still waiting,
+    /// and also those the launcher hands the same [`Ending`]. Many, so that a lock taken in any
+    /// other order shows.
+    #[tokio::test]
+    async fn entries_of_the_end_are_never_refused_for_the_last_one() {
+        let ending = Ending::default();
+        let (sink, rec) = crate::rpc::testkit::recorder("sess-a");
+        let rec = rec.ending_in(ending.clone());
+        let held = sink.held();
+        let mut writes = Vec::new();
+        for i in 0..8 {
+            let entry = note(&rec, "approval.withdraw").args(serde_json::json!({"i": i}));
+            writes.push(tokio::spawn({
+                let rec = rec.clone();
+                async move { rec.append_ending(entry).await }
+            }));
+            writing(&rec, i + 1).await;
+        }
+        let (launchers, entry) = (Arc::clone(&sink), note(&rec, "session.resource_limit"));
+        let kill = ending.hand(move || launchers.append(entry, AuditLevel::Full).is_ok());
+        let seal = tokio::spawn({
+            let rec = rec.clone();
+            async move {
+                let stop = note(&rec, "session.stop");
+                rec.seal(stop, std::time::Duration::from_millis(50)).await
+            }
+        });
+        // The last entry is handed over once the bound has run out: the tenth.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while ending.waiting() < 10 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(sink.events().is_empty());
+        drop(held);
+        let sealed = seal.await.unwrap();
+        assert!(sealed.written);
+        assert_eq!(sealed.late, 8, "all were waiting at the bound");
+        for w in writes {
+            assert!(w.await.unwrap(), "none was refused");
+        }
+        assert!(kill.await.unwrap());
+        let rows = sink.rows();
+        let order: Vec<_> = rows.iter().filter_map(|r| r.args["i"].as_u64()).collect();
+        assert_eq!(order, [0, 1, 2, 3, 4, 5, 6, 7]);
+        let events = sink.events();
+        assert_eq!(events[8..], ["session.resource_limit", "session.stop"]);
+        assert!(!rec.append_ending(note(&rec, "session.crash")).await);
     }
 
     #[tokio::test]

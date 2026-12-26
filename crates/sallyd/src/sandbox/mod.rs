@@ -16,6 +16,7 @@ mod commands;
 mod connect;
 mod dirs;
 pub(crate) mod disk;
+mod ending;
 mod engine;
 mod entries;
 pub mod hermetic;
@@ -50,6 +51,7 @@ pub use commands::read_storage;
 pub use connect::ConnectError;
 pub use dirs::{DirError, MadeDirs, SessionDirs, check_runtime_dir, open_sessions, staged_indices};
 pub use disk::DiskFloor;
+pub(crate) use ending::Ending;
 pub(crate) use infer_socket::InstanceSocket;
 pub use inside::Mismatch;
 /// Public only for `tests/launch.rs`, which compares identities inside a real container; the

@@ -15,17 +15,16 @@
 //! redactors read the forms in place, and the last holder's drop wipes them.
 //!
 //! Residuals (security review of #85): `session.closed` is a session's
-//! last entry except entries of the egress and watchdog writers still outstanding at teardown:
+//! last entry except entries of the egress writer still outstanding at teardown:
 //! an append whose task was aborted while it waited for or ran its blocking write, and an
 //! `egress.response` started from a body's drop on a detached task (#72). Such an entry may
 //! land after `session.closed` and after the release (TODO(#156): a sealable per-session
 //! teardown handle). It holds the sandbox's own request text (host, target), redacted with the
 //! session's own forms by [`SessionRedacted`] whenever it lands, plus counts and secret
-//! names: the release changes nothing about what is redacted, which is forms only;
-//! watchdog entries hold no sandbox text. A launch task that ends after registering and before
-//! its handle exists has its forms released by the failed-launch cleanup, after that cleanup's
-//! last entry (RT-AG-08b); one that ends with no runtime to clean up on, or a start task that
-//! panics once the handle exists (the handle's drop stops its container), never releases them:
+//! names: the release changes nothing about what is redacted, which is forms only. A launch task
+//! that ends after registering and before its handle exists has its forms released by the
+//! failed-launch cleanup, after that cleanup's last entry (RT-AG-08b); one that ends with no
+//! runtime to clean up on, or a start task that panics once the handle exists (the handle's drop stops its container), never releases them:
 //! their values stay redacted, and in `sallyd`'s memory, until the daemon exits.
 
 use std::sync::{Arc, Mutex};

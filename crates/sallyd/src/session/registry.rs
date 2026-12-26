@@ -538,7 +538,8 @@ impl Registry {
         let ops = running.ops();
         // The session's one audit handle: its stop seals it with `session.stop`.
         let record = Recorder::new(Arc::clone(&self.p.audit), sid.clone(), level)
-            .logging(self.p.oplog.clone());
+            .logging(self.p.oplog.clone())
+            .ending_in(self.p.launcher.ending(&sid));
         let record = if script.is_some() {
             record.driven()
         } else {

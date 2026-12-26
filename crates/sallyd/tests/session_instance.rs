@@ -291,12 +291,16 @@ fn rt_aud_03_the_workspaces_stop_waits_for_the_try_at_the_instances_entry() {
         let stopping = asking(&reg, &s);
         x.events.until_parked("sandbox.stop", 1).await;
         // Long enough for a workspace's stop begun beside it to reach its own entry, past the
-        // watchdog's last reading (by hand: without the try both appends are held at once).
+        // watchdog's last reading (by hand: without the try both entries are handed over at once).
+        // Two are parked together only when one of them went past the session's one writer.
         let second = tokio::time::timeout(
             Duration::from_secs(3),
             x.events.until_parked("sandbox.stop", 2),
         );
         assert!(second.await.is_err(), "the workspace's stop had begun");
+        // A second one asked for in that writer waits behind the first and is not parked.
+        let asked = x.launcher.entries_waiting(&s.id);
+        assert_eq!(asked, 1, "the workspace's stop had begun");
         drop(held);
         assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
         assert_ended_in_order(&x, "request");

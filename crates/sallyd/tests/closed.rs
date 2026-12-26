@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sally_core::audit::{Actor, NewEntry};
-use sallyd::sandbox::{AuditSink, CLEANUP_TRIES, CleanupSchedule, LaunchError};
+use sallyd::sandbox::{AuditSink, CLEANUP_TRIES, CleanupSchedule, LaunchError, WorkspaceRequest};
 use sallyd::session::{Registry, SessionInfo, SessionState, StopOutcome, StopReason};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,6 +19,7 @@ mod common;
 use common::container::*;
 use common::egress::{canary, public};
 use common::intercept::connect_as;
+use common::steps::{armed, step_podman};
 use common::{mount, mounts};
 
 /// A proxy-mode session allowed `mock2.test`, which is spliced (no grant): its tunnel stays open
@@ -247,9 +248,9 @@ fn the_order_check_fails_on_each_wrong_order(all: &[(String, Value)]) {
 /// residual below): the same probes, [`after_closed`] and the later count, find that
 /// `egress.close` after the session's `session.closed`. Then the order check itself fails on
 /// copies of the test's own entries put out of order ([`the_order_check_fails_on_each_wrong_order`]).
-/// Residual (#156): entries of the egress and watchdog writers still outstanding at
-/// teardown may land after it: an append whose task was aborted while it waited for or ran its
-/// blocking write, and an `egress.response` started from a body's drop on a detached task (#72).
+/// Residual (#156): entries of the egress writer still outstanding at teardown may land after it:
+/// an append whose task was aborted while it waited for or ran its blocking write, and an
+/// `egress.response` started from a body's drop on a detached task (#72).
 #[test]
 fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
     rt().block_on(async {
@@ -660,6 +661,176 @@ fn rt_aud_03_a_stop_that_cannot_be_confirmed_is_audited_and_retried_until_it_is(
             .await
             .expect("control: the folder launches once the stop is confirmed");
         x.stop(r).await;
+    });
+}
+
+/// Fills `/workspace/o` of `container` past a stage of 4 MiB. New files one after the other, so
+/// that what other programs free meanwhile does not hide the growth that wakes the measurement.
+/// Podman refuses a command in a container that is frozen for a measurement, which starts
+/// nothing: asked again.
+async fn outgrow(x: &Lx, container: &str) {
+    let grow = "i=0; while [ $i -lt 40 ]; do \
+                dd if=/dev/zero of=/workspace/o/f$i bs=1M count=8; i=$((i+1)); sleep 0.2; done";
+    until(x, "a command that fills the stage", BOUND, || {
+        podman(&["exec", "-d", container, "sh", "-c", grow])
+            .status
+            .success()
+    })
+    .await;
+}
+
+/// RT-AUD-03: a session's supervisor and its watchdog write through one writer. The watchdog's
+/// `session.resource_limit` is held when the session is asked to stop: `session.stop` waits
+/// behind it, and is written after it. Control, in-test: two entries wait in that one writer.
+#[test]
+fn rt_aud_03_session_stop_follows_an_entry_the_watchdog_asked_for_before_it() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = logged_registry(&x);
+        let staged = mounts(&[mount("~/code/other", "/workspace/o", "staged")]);
+        let small = format!("{staged}runtime:\n  stage_size: 4MiB\n");
+        let s = reg.start(Arc::new(x.f.validated(&small))).await.unwrap();
+        let held = x.events.held(&["session.resource_limit"]);
+        outgrow(&x, &s.container).await;
+        x.events.until_parked("session.resource_limit", 1).await;
+        let stopping = tokio::spawn({
+            let (reg, id) = (Arc::clone(&reg), s.id.clone());
+            async move { reg.stop(&id, StopReason::Request).await }
+        });
+        until(&x, "session.stop", BOUND, || {
+            x.launcher.entries_waiting(&s.id) == 2 || count(&x, "session.stop") > 0
+        })
+        .await;
+        assert_eq!(count(&x, "session.stop"), 0, "{:?}", x.events.list());
+        drop(held);
+        stopping.await.unwrap();
+        let all = x.events.all();
+        let (limit, stop) = (at(&all, "session.resource_limit"), at(&all, "session.stop"));
+        assert_eq!((limit.len(), stop.len()), (1, 1), "{all:?}");
+        assert!(limit < stop, "{all:?}");
+        assert_closed_last(&x, &s.id, "request");
+    });
+}
+
+/// RT-AUD-03: an entry that the session's watchdog asked for is written before `session.closed`
+/// although the watchdog is gone by then. A stop cannot remove the container, which goes on and
+/// writes past `runtime.stage_size`; the watchdog's `session.resource_limit` is held, and then
+/// the container can be removed. Nothing the stop itself writes comes after that entry, so only
+/// the wait of `session.closed` for the session's writer keeps the order. Control, in-test: the
+/// container is gone and the entry still held when the log is looked at.
+#[test]
+fn rt_aud_03_an_entry_of_a_dropped_watchdog_comes_before_session_closed() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("closed-late-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| rm_failing_podman(&dir, real), SHORT);
+        let reg = logged_registry(&x);
+        let staged = mounts(&[mount("~/code/other", "/workspace/o", "staged")]);
+        let small = format!("{staged}runtime:\n  stage_size: 4MiB\n");
+        let s = reg.start(Arc::new(x.f.validated(&small))).await.unwrap();
+        std::fs::write(dir.join("fail-rm"), b"").unwrap();
+        let stopping = tokio::spawn({
+            let (reg, id) = (Arc::clone(&reg), s.id.clone());
+            async move { reg.stop(&id, StopReason::Request).await }
+        });
+        // The last entry of the stop until the container is gone.
+        until(&x, "sandbox.stop_failed", BOUND, || {
+            count(&x, "sandbox.stop_failed") > 0
+        })
+        .await;
+
+        let held = x.events.held(&["session.resource_limit"]);
+        outgrow(&x, &s.container).await;
+        x.events.until_parked("session.resource_limit", 1).await;
+        assert!(exists(&s.container), "the stop has not removed it yet");
+        std::fs::remove_file(dir.join("fail-rm")).unwrap();
+        until(&x, "the container's removal", BOUND, || {
+            !exists(&s.container)
+        })
+        .await;
+        // The stop has got to its end: it waits in the session's writer, behind that entry.
+        until(&x, "the end of the stop", BOUND, || {
+            x.launcher.entries_waiting(&s.id) == 2 || count(&x, "session.closed") > 0
+        })
+        .await;
+        assert_eq!(count(&x, "session.closed"), 0, "{:?}", x.events.list());
+        assert_eq!(count(&x, "session.resource_limit"), 0, "control: held");
+        drop(held);
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        assert_eq!(count(&x, "session.resource_limit"), 1);
+        assert_closed_last(&x, &s.id, "request");
+        stopping.await.unwrap();
+    });
+}
+
+/// A launch whose caller went away is stopped by the launcher, which keeps the session's secrets
+/// in the logs' redactors until the entry its watchdog asked for has been tried: that entry is
+/// held while the container goes. The log refuses it then, and with the watchdog gone the oplog
+/// names it. Control, in-test: the container is gone and the entry still held when the
+/// redactors are looked at.
+#[test]
+fn an_orphaned_launch_keeps_its_secrets_until_its_watchdogs_entry_is_tried() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("closed-orphan-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let steps = dir.join("steps");
+    std::fs::create_dir_all(&steps).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    rt().block_on(async {
+        let wrapped = |real: &Path| rm_failing_podman(&dir, &step_podman(&steps, real));
+        let x = Lx::with_podman_and_cleanup(wrapped, SHORT);
+        let staged = mounts(&[mount("~/code/other", "/workspace/o", "staged")]);
+        let small = format!("{GRANT}{staged}runtime:\n  stage_size: 4MiB\n");
+        let paths = x.paths("orphan-entry");
+        let id = paths.id().as_str().to_owned();
+        let container = format!("sp-ws-{id}");
+        let req = WorkspaceRequest {
+            paths,
+            manifest: Arc::new(x.f.load(&small)),
+            default_image: Some(test_image()),
+            crash: sallyd::daemon::crash::CrashReporter::channel().0,
+        };
+        // Only the session's own container cannot be removed; the launch removes its probe.
+        std::fs::write(dir.join("fail-rm-ws"), b"").unwrap();
+        // The caller goes when the container is made, with the rest of the launch still to come.
+        let made = armed(&steps, "create");
+        let launcher = Arc::clone(&x.launcher);
+        let launch = tokio::spawn(async move { launcher.launch_workspace(req).await });
+        until(&x, "the container", BOUND, made).await;
+        launch.abort();
+        assert!(launch.await.unwrap_err().is_cancelled());
+        until(&x, "sandbox.stop_failed", BOUND, || {
+            count(&x, "sandbox.stop_failed") > 0
+        })
+        .await;
+
+        let held = x.events.held(&["session.resource_limit"]);
+        outgrow(&x, &container).await;
+        x.events.until_parked("session.resource_limit", 1).await;
+        x.events.fail(&["session.resource_limit"]);
+        std::fs::remove_file(dir.join("fail-rm-ws")).unwrap();
+        until(&x, "the end of the stop", BOUND, || {
+            let waits = x.launcher.entries_waiting(&id) == 2;
+            !exists(&container) && (waits || x.redactors.sessions().is_empty())
+        })
+        .await;
+        assert_eq!(x.redactors.sessions(), std::slice::from_ref(&id));
+        let refused = || oplog_lines(&x, "audit entry not written", "session", &id);
+        assert!(refused().is_empty(), "control: held");
+        drop(held);
+        until(&x, "the release", BOUND, || {
+            x.redactors.sessions().is_empty()
+        })
+        .await;
+        let refused = refused();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].to_string().contains("session.resource_limit"));
     });
 }
 

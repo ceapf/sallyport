@@ -48,6 +48,7 @@ use super::argv::workspace_build;
 use super::budget::session_cost;
 use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
+use super::ending::{Ending, Endings};
 use super::images::Chosen;
 use super::oci::intent::Built;
 use super::overlap::{InstanceWork, Sessions, claims};
@@ -468,6 +469,8 @@ pub struct Launcher {
     /// container maybe left: kept until the session's stop has confirmed it gone
     /// ([`Self::take_over_instance`]), so the library refuses to remove those models.
     kept_leases: Mutex<BTreeMap<String, ModelLease>>,
+    /// The writer of each session's ending entries ([`Self::ending`]).
+    endings: Endings,
     /// One stage walk at a time across all sessions, so a sandbox with a huge or deep tree
     /// cannot multiply `sallyd`'s open fds or blocking threads (6c-1 review M2/M3).
     pub(super) walks: Arc<tokio::sync::Semaphore>,
@@ -530,6 +533,7 @@ impl Launcher {
             spawner: p.spawner,
             unfinished: Unconfirmed::default(),
             kept_leases: Mutex::new(BTreeMap::new()),
+            endings: Endings::default(),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
@@ -618,6 +622,15 @@ impl Launcher {
     }
 }
 
+/// The line of [`Launcher::unaudited`].
+fn not_written(oplog: &Oplog, event: &str, sid: &str) {
+    oplog.error(
+        "sandbox",
+        "audit entry not written",
+        &[("event", event), ("session", sid)],
+    );
+}
+
 /// What `m` guards, poisoned or not: a panic elsewhere must not hide what is left.
 fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -625,13 +638,15 @@ fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
 
 impl Launcher {
     /// The session's last entry, `session.closed {reason}`, written once its teardown has
-    /// finished, which `done` proves (#94). Then its secrets leave
+    /// finished, which `done` proves (#94), and once every entry handed to the session's
+    /// [`Ending`] by then has been tried, also one whose asker is gone. Then its secrets leave
     /// the logs' redactors. The registry calls it once per `Running` it received; a
     /// launch the launcher refused or stopped itself gets none. A refused append is an oplog
     /// line naming only the session and the event, and the forms are released anyway: the
     /// stop is done. RT-AUD-03 (`tests/closed.rs`).
     pub async fn close(&self, done: Confirmed, reason: StopReason) {
         let Confirmed { id, level } = done;
+        self.ending(&id).ended().await;
         let entry = NewEntry::new(Actor::Sallyd, "session.closed")
             .session(&id)
             .args(json!({"reason": reason.as_str()}));
@@ -685,11 +700,7 @@ impl Launcher {
     /// The oplog line for an audit entry that could not be written while the launcher went on
     /// (the action is still taken: a kill, a stop retry).
     pub(super) fn unaudited(&self, event: &str, sid: &str) {
-        self.oplog.error(
-            "sandbox",
-            "audit entry not written",
-            &[("event", event), ("session", sid)],
-        );
+        not_written(&self.oplog, event, sid);
     }
 
     pub(super) async fn audit(
@@ -701,6 +712,43 @@ impl Launcher {
         tokio::task::spawn_blocking(move || sink.append(entry, level))
             .await
             .map_err(join_err)?
+            .map_err(LaunchError::Audit)
+    }
+
+    /// The one writer of the entries session `id`'s end waits for (`sandbox/ending.rs`).
+    pub(crate) fn ending(&self, id: &str) -> Ending {
+        self.endings.of(id)
+    }
+
+    /// How many entries session `id`'s end has asked for that are not written yet. Public only
+    /// for `tests/`: with one writer a held log shows the first of them alone.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn entries_waiting(&self, id: &str) -> usize {
+        self.ending(id).waiting()
+    }
+
+    /// [`Self::audit`] for an entry of session `id`'s end: written after those the session's
+    /// writer was handed before it, also when the caller goes away. A caller that is there tells of
+    /// a refused append itself; for one that is gone, the `unaudited` line is written here.
+    pub(super) async fn audit_ending(
+        &self,
+        id: &str,
+        entry: NewEntry,
+        level: AuditLevel,
+    ) -> Result<(), LaunchError> {
+        let (sink, oplog, sid) = (Arc::clone(&self.audit), self.oplog.clone(), id.to_owned());
+        let event = entry.event().to_owned();
+        let write = move || sink.append(entry, level);
+        let unheard = move |written| {
+            if !matches!(written, Ok(Ok(_))) {
+                not_written(&oplog, &event, &sid);
+            }
+        };
+        self.ending(id)
+            .hand_or(write, unheard)
+            .await
+            .map_err(LaunchError::Internal)?
             .map_err(LaunchError::Audit)
     }
 
@@ -769,6 +817,8 @@ impl Launcher {
             if let Err(Ok(orphan)) = tx.send(result) {
                 let id = orphan.paths.id().as_str().to_owned();
                 this.stop_unreceived(orphan).await;
+                // Its watchdog's last entry can name what the sandbox wrote.
+                this.ending(&id).ended().await;
                 this.release_secrets(&id).await;
             }
         });
