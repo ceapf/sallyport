@@ -55,4 +55,6 @@ pub fn parse_head(bytes: &[u8]) -> Result<(u64, String), VerifyErrorKind> {
 
 pub use tail::{MAX_TAIL, Tail, TailError, tail};
 pub use verify::{HeadStatus, VerifyError, VerifyReport, verify};
-pub use writer::{Appended, AuditError, AuditWriter, Clock, Detail, NewEntry, SystemClock};
+pub use writer::{
+    Appended, AuditError, AuditWriter, Clock, Detail, NewEntry, Prepared, SystemClock,
+};
