@@ -26,6 +26,7 @@ use super::entry::{
     Actor, Entry, GENESIS_HASH, MAX_LINE_BYTES, is_decision, is_event, is_session, parse_line,
 };
 use super::fit;
+use super::late::{self, LATE_EVENT, WAITED_KEY, Wait};
 use super::layout::{HEAD_FILE, HEAD_TMP, Head, LOCK_FILE, list_log_files, log_file_name};
 use super::redact::Redactor;
 use crate::fsutil::{FsIssue, check_private_dir};
@@ -76,6 +77,8 @@ pub struct NewEntry {
     /// with them and its own in one pass.
     own: Vec<Arc<Redactor>>,
     detail: Detail,
+    /// Whether the asker still waits for the entry; `None` for one whose asker always does.
+    wait: Option<Wait>,
 }
 
 /// `Debug` omits the declared texts and the carried patterns as it omits the args.
@@ -105,7 +108,16 @@ impl NewEntry {
             texts: Vec::new(),
             own: Vec::new(),
             detail: Detail::Decision,
+            wait: None,
         }
+    }
+
+    /// The entry with `wait`, by which its asker says that it stopped waiting: the log then says
+    /// that the entry is late ([`Wait`]). Its args must be an object, or none.
+    #[must_use]
+    pub fn waited_for(mut self, wait: &Wait) -> Self {
+        self.wait = Some(wait.clone());
+        self
     }
 
     /// The event name (`noun.verb`).
@@ -261,8 +273,11 @@ impl NewEntry {
         if declared::collides(&self.args, &self.texts) {
             return bad(
                 "a declared text's key is used twice, the args are not an object, or a key is \
-                 the writer's own \"fitted\"",
+                 one of the writer's own (\"fitted\", \"late\", \"waited_ms\")",
             );
+        }
+        if self.wait.is_some() && !(self.args.is_null() || self.args.is_object()) {
+            return bad("args that are not an object cannot say that the entry is late");
         }
         // The level sets detail, never coverage (SI-4): only the listed events may be dropped.
         if self.detail == Detail::Full && !DETAIL_EVENTS.contains(&self.event.as_str()) {
@@ -350,6 +365,16 @@ pub enum AuditError {
     /// An earlier write failed and could not be rolled back; the writer refuses further use.
     #[error("the audit writer failed earlier and cannot be trusted; restart")]
     Poisoned,
+    /// Entry `seq` is in the log, but its asker left while it was being written and the append of
+    /// the `audit.late` that says so failed. Writing the entry again would make a second one.
+    #[error("audit entry {seq} is written, but maybe not that it is late: {source}")]
+    LateUnsaid {
+        /// The entry that is in the log.
+        seq: u64,
+        /// Why `audit.late` is not.
+        #[source]
+        source: Box<AuditError>,
+    },
 }
 
 impl From<FsIssue> for AuditError {
@@ -474,13 +499,26 @@ impl AuditWriter {
     ///
     /// # Errors
     /// [`AuditError::InvalidEntry`] (nothing written) or an I/O error. **On any error the
-    /// caller must not perform the action** (SI-4).
+    /// caller must not perform the action** (SI-4). [`AuditError::LateUnsaid`] is for an entry that
+    /// is in the log, and whose asker had left.
     pub fn append(&mut self, entry: NewEntry, level: AuditLevel) -> Result<Appended, AuditError> {
         entry.validate()?;
         if entry.detail == Detail::Full && level == AuditLevel::Actions {
             return Ok(Appended::Filtered);
         }
-        self.commit(&entry).map(|seq| Appended::Written { seq })
+        let seq = self.commit(&entry)?;
+        if let Some(ms) = entry.wait.as_ref().and_then(Wait::written) {
+            self.commit(&NewEntry {
+                session: entry.session,
+                args: json!({ "event": entry.event, "seq": seq, WAITED_KEY: ms }),
+                ..NewEntry::new(Actor::Sallyd, LATE_EVENT)
+            })
+            .map_err(|e| AuditError::LateUnsaid {
+                seq,
+                source: Box::new(e),
+            })?;
+        }
+        Ok(Appended::Written { seq })
     }
 
     fn commit(&mut self, new: &NewEntry) -> Result<u64, AuditError> {
@@ -512,11 +550,15 @@ impl AuditWriter {
         Ok(self.tip_seq)
     }
 
+    /// The entry as it is stored. Its asker is asked here, with the writer's lock held, whether
+    /// it still waits, so an entry that waited for the lock says how long.
     fn build_entry(&self, new: &NewEntry, now: Timestamp) -> Entry {
+        let mark = late::mark(new.wait.as_ref().and_then(Wait::built));
+        let masks = self.redactor.with_own(&new.own);
         let fit::Stored {
             args,
             sha256: args_sha256,
-        } = fit::stored(&new.args, &new.texts, &self.redactor.with_own(&new.own));
+        } = fit::stored(&new.args, &new.texts, &masks, &mark);
         let mut entry = Entry {
             seq: self.tip_seq.saturating_add(1),
             ts: now.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
@@ -806,6 +848,125 @@ mod tests {
                 assert!(matches!(got, Err(AuditError::InvalidEntry(_))));
             }
         }
+    }
+
+    /// Appends `sandbox.stop` with an asker on another thread that leaves as soon as the line is
+    /// built, after `before`; again while the write was faster. How many appends it took, and the
+    /// answer of the last, the one its asker left.
+    fn left_during_the_write(
+        w: &mut AuditWriter,
+        before: impl Fn(),
+    ) -> (u64, Result<Appended, AuditError>) {
+        for tries in 1..1_000 {
+            before();
+            let wait = Wait::begin();
+            let asker = std::thread::spawn({
+                let wait = wait.clone();
+                move || {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while !wait.is_built() && std::time::Instant::now() < end {
+                        std::hint::spin_loop();
+                    }
+                    wait.leave()
+                }
+            });
+            let e = NewEntry::new(Actor::Sallyd, "sandbox.stop")
+                .session("s1")
+                .args(json!({"role": "harness"}))
+                .waited_for(&wait);
+            let got = w.append(e, AuditLevel::Actions);
+            if asker.join().unwrap() {
+                return (tries, got);
+            }
+            assert_eq!(got.unwrap().seq(), Some(tries));
+        }
+        panic!("the asker never left during a write");
+    }
+
+    /// The entries of the one log file of `dir`, a log that verifies.
+    fn entries_of(dir: &Path) -> Vec<Entry> {
+        assert!(crate::audit::verify(dir).is_ok());
+        let (_, log) = list_log_files(dir).unwrap().pop().unwrap();
+        let text = std::fs::read_to_string(log).unwrap();
+        text.lines()
+            .map(|l| parse_line(l.as_bytes()).unwrap())
+            .collect()
+    }
+
+    /// An entry whose asker leaves while its line is being written stays as it is, and
+    /// `audit.late` follows it directly, in its session's name.
+    #[test]
+    fn an_asker_that_leaves_during_the_write_is_told_in_the_next_entry() {
+        let dir = std::env::temp_dir().join(format!("sally-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = AuditWriter::open(&dir, Box::new(SystemClock)).unwrap();
+        let (seq, got) = left_during_the_write(&mut w, || ());
+        assert_eq!(got.unwrap().seq(), Some(seq), "the entry's own number");
+        drop(w);
+        let entries = entries_of(&dir);
+        let [.., entry, late] = entries.as_slice() else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(entries.len() as u64, seq + 1, "one entry more, once");
+        assert_eq!(entry.args, json!({"role": "harness"}));
+        assert_eq!((late.event.as_str(), late.seq), ("audit.late", seq + 1));
+        assert_eq!(late.session.as_deref(), Some("s1"));
+        assert!(matches!(late.actor, Actor::Sallyd));
+        assert_eq!(late.args["event"], "sandbox.stop");
+        assert_eq!(late.args["seq"], seq);
+        assert!(late.args["waited_ms"].is_u64());
+        assert_eq!(late.args.as_object().unwrap().len(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A clock that gives January for the first entry after `calls` is set to 0 and February for
+    /// the next one, whose file cannot be made: a folder has its name.
+    struct SecondFails {
+        dir: PathBuf,
+        calls: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl Clock for SecondFails {
+        fn now(&self) -> Timestamp {
+            use std::sync::atomic::Ordering::Relaxed;
+            if self.calls.fetch_add(1, Relaxed) == 0 {
+                return "2026-01-31T10:00:00Z".parse().unwrap();
+            }
+            std::fs::create_dir(self.dir.join(log_file_name("202602"))).unwrap();
+            "2026-02-01T10:00:00Z".parse().unwrap()
+        }
+    }
+
+    /// An entry that is in the log although nothing could say after it that its asker left: the
+    /// error names it, so that nobody takes it for one that was not written. The log goes on.
+    #[test]
+    fn an_entry_whose_lateness_cannot_be_written_is_named_by_the_error() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        let dir = std::env::temp_dir().join(format!("sally-unsaid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let calls = Arc::new(AtomicU32::new(0));
+        let clock = SecondFails {
+            dir: dir.clone(),
+            calls: Arc::clone(&calls),
+        };
+        let mut w = AuditWriter::open(&dir, Box::new(clock)).unwrap();
+        let (written, got) = left_during_the_write(&mut w, || calls.store(0, Relaxed));
+        let Err(AuditError::LateUnsaid { seq, source }) = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(seq, written);
+        assert!(matches!(*source, AuditError::Io { .. }), "{source:?}");
+        calls.store(0, Relaxed);
+        let next = NewEntry::new(Actor::Sallyd, "session.closed").session("s1");
+        let next = w.append(next, AuditLevel::Actions).unwrap();
+        assert_eq!(next.seq(), Some(seq + 1));
+        drop(w);
+        std::fs::remove_dir(dir.join(log_file_name("202602"))).unwrap();
+        let entries = entries_of(&dir);
+        assert_eq!(entries.len() as u64, seq + 1);
+        let last = entries.iter().rev().take(2).map(|e| e.event.as_str());
+        assert!(last.eq(["session.closed", "sandbox.stop"]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Every attached set is carried, the same one attached twice included (nothing is

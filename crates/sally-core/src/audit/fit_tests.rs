@@ -65,7 +65,7 @@ fn pieces(key: &'static str, raw: &str, max: usize) -> Declared {
 
 /// [`stored`] under `r` alone.
 fn store_with(args: &Value, texts: &[Declared], r: &Redactor) -> Stored {
-    stored(args, texts, &r.with_own(&[]))
+    stored(args, texts, &r.with_own(&[]), &Map::new())
 }
 
 fn store(args: &Value, texts: &[Declared]) -> Stored {

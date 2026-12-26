@@ -58,8 +58,9 @@ pub struct Entry {
     /// Redacted arguments, at most [`MAX_ARGS_BYTES`] serialized: as resolved, fitted under the
     /// cap (with `fitted`), or the truncation marker.
     pub args: Value,
-    /// SHA-256 (hex) of the serialized **redacted** stored arguments; under the truncation
-    /// marker, of the full ones.
+    /// SHA-256 (hex) of the serialized **redacted** stored arguments; when they are the truncation
+    /// marker alone, of the full ones. A late entry's marker is not alone: `fitted` beside it has
+    /// the hash of the full ones.
     pub args_sha256: String,
     /// `hash` of the previous entry, or [`GENESIS_HASH`].
     pub prev_hash: String,

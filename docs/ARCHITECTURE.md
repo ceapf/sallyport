@@ -2447,7 +2447,16 @@ sallyport/
   would have stored whole; no builder may use that key. `args_sha256` hashes the stored
   **redacted** args (under the whole-args marker, the full redacted args), never the raw ones
   (a hash of the raw value would let a short secret be brute-forced), so the verifier checks a
-  fitted entry as any other (RT-AUD-05). Monthly files (UTC); the chain continues across
+  fitted entry as any other (RT-AUD-05). An entry whose asker may stop waiting for it is
+  written with a state the two share (sally-core `audit::Wait`), and the log says in one of two
+  ways that it is late. Its line was not built yet when the asker left: its args carry `late:
+  true` and `waited_ms`, the time from asking to building the line, inside the 4 KiB. Its line
+  was being written: the entry is as it would have been, and `audit.late {event, seq,
+  waited_ms}` of the same session follows it directly. An entry written in time says neither. No
+  builder may use the two keys. Beside the whole-args marker they stand with `fitted`, which
+  holds the full args' size and hash, and `args_sha256` then hashes all of it as stored. An
+  append whose `audit.late` cannot be written fails with an error that says the entry itself is
+  there. Monthly files (UTC); the chain continues across
   files via the first entry's `prev_hash`, and files only rotate forward. `audit.head`
   (`{seq, hash}`, rewritten after every entry) makes deleting the newest entries detectable,
   because a prefix of a valid chain is itself valid; the log may be one entry ahead of it after

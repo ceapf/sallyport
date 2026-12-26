@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use proptest::prelude::*;
 use sally_core::audit::{
     Actor, Appended, AuditError, AuditWriter, Clock, Detail, Entry, GENESIS_HASH, MAX_ARGS_BYTES,
-    MAX_LINE_BYTES, NewEntry, Redactor, VerifyErrorKind, parse_line, verify,
+    MAX_LINE_BYTES, NewEntry, Redactor, VerifyErrorKind, Wait, parse_line, verify,
 };
 use sally_core::manifest::AuditLevel;
 use sally_core::text::Style;
@@ -405,6 +405,15 @@ fn malformed_event_session_and_decision_are_rejected_and_not_written() {
         note("ok.event")
             .args(json!([1]))
             .text("t", "v", Style::Plain { max: 9 }),
+        // The writer's own keys, as an arg and as a declared text.
+        note("ok.event").args(json!({"fitted": 1})),
+        note("ok.event").args(json!({"late": true})),
+        note("ok.event").args(json!({"waited_ms": 5})),
+        note("ok.event").text("fitted", "v", Style::Plain { max: 9 }),
+        note("ok.event").text("late", "v", Style::Plain { max: 9 }),
+        note("ok.event").text("waited_ms", "v", Style::Plain { max: 9 }),
+        // Args that could not say that the entry is late.
+        note("ok.event").args(json!([1])).waited_for(&Wait::begin()),
     ];
     for e in bad {
         let err = w.append(e, AuditLevel::Full).unwrap_err();
@@ -412,6 +421,111 @@ fn malformed_event_session_and_decision_are_rejected_and_not_written() {
     }
     drop(w);
     assert_eq!(verify(&s.dir()).unwrap().entries, 0);
+}
+
+// ---- entries whose asker stopped waiting --------------------------------------------------
+
+/// The stored entries of January's log, which verifies.
+fn stored(s: &Scratch) -> Vec<serde_json::Value> {
+    verify(&s.dir()).unwrap();
+    let log = s.dir().join("audit-202601.jsonl");
+    lines(&log)
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// An entry whose asker left before its line was built says so in its own args, beside those the
+/// caller gave, and nothing follows it; one written while its asker waits is stored as if nobody
+/// could leave.
+#[test]
+fn an_entry_whose_asker_left_says_that_it_is_late() {
+    let s = Scratch::new("late");
+    let mut w = open(&s, &TestClock::at(JAN));
+    let stop = |wait: &Wait| {
+        note("sandbox.stop")
+            .session("s1")
+            .args(json!({"role": "workspace"}))
+            .waited_for(wait)
+    };
+    let (left, waits) = (Wait::begin(), Wait::begin());
+    assert!(left.leave());
+    let first = w.append(stop(&left), AuditLevel::Full).unwrap();
+    assert_eq!(first.seq(), Some(1));
+    let second = w.append(stop(&waits), AuditLevel::Full).unwrap();
+    assert_eq!(second.seq(), Some(2));
+    assert!(!waits.leave(), "it is written");
+    let none = note("session.kill_failed").waited_for(&Wait::left());
+    w.append(none, AuditLevel::Full).unwrap();
+    drop(w);
+    let stored = stored(&s);
+    assert_eq!(stored.len(), 3, "{stored:?}");
+    let args = &stored[0]["args"];
+    assert_eq!(args["role"], "workspace");
+    assert_eq!(args["late"], true);
+    assert!(args["waited_ms"].is_u64(), "{args}");
+    assert_eq!(args.as_object().unwrap().len(), 3, "{args}");
+    assert_eq!(stored[1]["args"], json!({"role": "workspace"}));
+    // No args given: the two alone.
+    assert_eq!(stored[2]["args"]["late"], true);
+    assert_eq!(stored[2]["args"].as_object().unwrap().len(), 2);
+}
+
+/// The two args count toward the cap: at the size at which an entry is just kept whole, the late
+/// one is fitted, keeps them, and still verifies.
+#[test]
+fn a_late_entry_at_the_cap_is_fitted_and_keeps_its_mark() {
+    let s = Scratch::new("latecap");
+    let mut w = open(&s, &TestClock::at(JAN));
+    let overhead = json!({ "b": "" }).to_string().len();
+    let whole = json!({ "b": "z".repeat(MAX_ARGS_BYTES - overhead) });
+    let entry = || note("sandbox.stop_failed").args(whole.clone());
+    let text = "z".repeat(MAX_ARGS_BYTES);
+    let declared = note("session.crash").args(json!({"role": "harness"})).text(
+        "payload",
+        text,
+        Style::Plain {
+            max: MAX_ARGS_BYTES,
+        },
+    );
+    // Keys alone over the cap: only the whole marker fits, and the mark stands beside it with
+    // the size and the hash of the whole args.
+    let keys: serde_json::Map<String, serde_json::Value> =
+        (0..1_000).map(|i| (format!("key-{i}"), json!(0))).collect();
+    let mut all = keys.clone();
+    for e in [
+        entry().waited_for(&Wait::begin()),
+        entry().waited_for(&Wait::left()),
+        declared.waited_for(&Wait::left()),
+        note("session.crash")
+            .args(keys.into())
+            .waited_for(&Wait::left()),
+    ] {
+        w.append(e, AuditLevel::Full).unwrap();
+    }
+    drop(w);
+    let stored = stored(&s);
+    assert_eq!(stored[0]["args"], whole);
+    for e in &stored[1..] {
+        let args = &e["args"];
+        assert!(args.to_string().len() <= MAX_ARGS_BYTES);
+        assert_eq!(args["late"], true, "{args}");
+        assert!(args["waited_ms"].is_u64(), "{args}");
+    }
+    let full = stored[1]["args"]["fitted"]["bytes"].as_u64().unwrap();
+    assert!(full > MAX_ARGS_BYTES as u64, "{full}");
+    let payload = &stored[2]["args"];
+    assert_eq!(payload["role"], "harness");
+    assert!(payload["payload"].as_str().unwrap().len() > 3_000);
+    let marker = &stored[3]["args"];
+    all.insert("late".to_owned(), json!(true));
+    all.insert("waited_ms".to_owned(), marker["waited_ms"].clone());
+    let all = serde_json::Value::from(all).to_string();
+    assert_eq!(marker["truncated"], true);
+    assert_eq!(marker["bytes"], all.len());
+    let whole = json!({ "bytes": all.len(), "sha256": sha256_hex(all.as_bytes()) });
+    assert_eq!(marker["fitted"], whole);
+    assert_eq!(marker.as_object().unwrap().len(), 5, "{marker}");
 }
 
 // ---- redaction (RT-SEC-07 building blocks) ------------------------------------------------

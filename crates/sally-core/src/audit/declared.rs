@@ -17,6 +17,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use super::fit::FITTED_KEY;
+use super::late::{LATE_KEY, WAITED_KEY};
 use super::redact::Masks;
 use crate::text::{self, Style};
 
@@ -145,15 +146,18 @@ pub(super) fn resolve(args: &Value, texts: &[Declared], redactor: &Masks<'_>) ->
     redactor.redact_value(&Value::Object(map))
 }
 
+/// The keys that only the writer writes.
+const WRITERS_KEYS: [&str; 3] = [FITTED_KEY, LATE_KEY, WAITED_KEY];
+
 /// Whether declared texts clash with `args` or with each other: a key used twice, or args that
 /// are neither null nor an object while texts are declared; or whether an arg or a declared
-/// text uses [`FITTED_KEY`], which only the writer writes.
+/// text uses one of [`WRITERS_KEYS`].
 pub(super) fn collides(args: &Value, texts: &[Declared]) -> bool {
-    let reserved = args.get(FITTED_KEY).is_some()
+    let reserved = WRITERS_KEYS.iter().any(|k| args.get(k).is_some())
         || texts
             .iter()
             .flat_map(Declared::keys)
-            .any(|k| k == FITTED_KEY);
+            .any(|k| WRITERS_KEYS.contains(&k));
     if reserved {
         return true;
     }

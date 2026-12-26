@@ -10,6 +10,11 @@
 //! stored args (the full ones under the whole marker), never the raw ones: a hash of the raw
 //! value would let someone brute-force a short secret.
 //!
+//! **Late entries:** an entry whose asker stopped waiting ([`Wait`]) carries `late` and
+//! `waited_ms`, or is followed by [`LATE_EVENT`] when its line was being written by then. The
+//! whole marker of a late entry has `fitted` beside the two, and `args_sha256` hashes them all as
+//! stored.
+//!
 //! **Files:** `audit-YYYYMM.jsonl` (UTC month), `audit.head` (`{seq, hash}` of the newest entry,
 //! written after every entry), `audit.lock` (single writer). The chain continues across files
 //! through the first entry's `prev_hash`; files only ever rotate forward.
@@ -30,6 +35,7 @@
 mod declared;
 mod entry;
 mod fit;
+mod late;
 mod layout;
 mod redact;
 mod tail;
@@ -40,6 +46,7 @@ pub use declared::{Piece, assembled};
 pub use entry::{
     Actor, Entry, GENESIS_HASH, MAX_ARGS_BYTES, MAX_LINE_BYTES, VerifyErrorKind, parse_line,
 };
+pub use late::{LATE_EVENT, LATE_KEY, WAITED_KEY, Wait};
 pub use redact::{MIN_BASE64_PATTERN, Redactor, SessionForms, basic_credential, secret_forms};
 /// Strict parse of the bytes of an `audit.head` file: `(seq, hash)`. Bounded and canonical-only;
 /// the fuzz entry point for the head parser.
