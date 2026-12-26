@@ -674,7 +674,7 @@ impl Launcher {
         let role = prepared.built.intent.role;
         if role != req.role() || !extra.fits(role) {
             // A bug, caught before anything is created: the one cleanup path runs.
-            extra.shut_down().await;
+            extra.shut_down(self).await;
             return Err(LaunchError::Internal(format!(
                 "a {} launch prepared another role's container",
                 req.role().as_str()
@@ -692,7 +692,7 @@ impl Launcher {
                 Ok(launched.holding(progress.lease.take(), progress.work.clone()))
             }
             Err(e) => {
-                extra.shut_down().await;
+                extra.shut_down(self).await;
                 Err(e)
             }
         }
@@ -919,13 +919,17 @@ impl Extra {
     }
 
     /// A failed launch's preparation: the egress listener stopped in order (the container may
-    /// have run long enough to open a tunnel, so every `egress.allow` gets its `egress.close`).
-    async fn shut_down(self) {
+    /// have run long enough to open a tunnel, so an `egress.allow` gets its `egress.close`, unless
+    /// the connection is cut before it asked for it). Its waits come before the failed launch's cleanup.
+    async fn shut_down(self, launcher: &Launcher) {
         if let Self::Workspace {
-            egress: Some(h), ..
+            egress: Some(h),
+            paths,
+            ..
         } = self
         {
-            h.shutdown().await;
+            let left = h.shutdown().await;
+            launcher.entries_left(paths.id().as_str(), left);
         }
     }
 }
@@ -983,7 +987,7 @@ async fn finish(
             },
         )))),
         (extra @ Extra::Workspace { .. }, None) => {
-            extra.shut_down().await;
+            extra.shut_down(launcher).await;
             Err(LaunchError::Internal(
                 "the workspace started without its cgroup events".into(),
             ))

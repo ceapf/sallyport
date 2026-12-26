@@ -747,7 +747,7 @@ async fn a_thousand_open_tunnels() {
         "none closed over the rate"
     );
     drop(clients);
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
 }
 
 /// 1 000 connections against a cap of 32: 968 are answered 429 at accept. They are opened at the
@@ -798,7 +798,7 @@ async fn over_the_cap_is_429() {
         "none closed over the rate"
     );
     drop(clients);
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
 }
 
 /// Waits before connection `i` so these legs open their connections at the session's admission

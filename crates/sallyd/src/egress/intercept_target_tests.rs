@@ -145,6 +145,78 @@ async fn a_form_across_the_cut_is_masked_in_a_dropped_responses_entry() {
     assert_masked(&r, "egress.response");
 }
 
+/// The entry that a cut connection's end asks for is waited for too. The accept task waits at a
+/// slow log with the count of the connections over the rate, so no tunnel is told to stop, and one
+/// with a response still open is cut when the grace has passed: the entry of that response is
+/// written when the stop ends. (The tunnel's own `egress.close` is never asked for.)
+#[tokio::test]
+async fn a_stop_waits_for_the_entry_of_a_response_it_cut() {
+    use crate::egress::net::{SHED_INTERVAL, STOP_GRACE, serve};
+    let r = rig(Opts {
+        handler: Arc::new(|_: &str| {
+            let pauses = PAUSE.repeat(30);
+            Some(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\nfirst{}{pauses}rest",
+                "z".repeat(6 * value(0).len())
+            ))
+        }),
+        limits: Limits {
+            max_response: 4096,
+            idle: Duration::from_secs(60),
+            admission_rate: 1,
+            admission_burst: 1,
+            ..Opts::default().limits
+        },
+        ..Opts::default()
+    });
+    let sock = std::env::temp_dir().join(format!("sp-open-{}.sock", std::process::id()));
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let handle = serve(listener, Arc::clone(&r.proxy));
+    let c = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (head, tls) = bounded("the tunnel", r.tunnel(c, &format!("{HOST}:443"))).await;
+    let mut tls = tls.unwrap_or_else(|| panic!("not opened: {head}"));
+    tls.write_all(get("/open", "").as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    bounded("reading the first part", async {
+        let mut buf = [0u8; 512];
+        while !String::from_utf8_lossy(&got).contains("first") {
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed early");
+            got.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await;
+    let held = r.sink.hold.lock().await;
+    // One connection over the rate: it is closed unread, and its count is owed.
+    let mut shed = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    bounded("the close over the rate", shed.read(&mut [0u8; 1]))
+        .await
+        .unwrap();
+    // From here on time passes only by hand.
+    tokio::time::pause();
+    let run = |time: Duration| async move {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(time + Duration::from_millis(1)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    };
+    run(SHED_INTERVAL).await;
+    let stopping = tokio::spawn(handle.shutdown());
+    run(STOP_GRACE).await;
+    assert!(!stopping.is_finished(), "the stop went on without them");
+    tokio::time::resume();
+    drop(held);
+    assert_eq!(bounded("the stop", stopping).await.unwrap(), 0);
+    let events = r.sink.events();
+    let after = &events[events.len() - 2..];
+    assert_eq!(after, ["egress.shed", "egress.response"], "{events:?}");
+    assert_eq!(r.sink.args("egress.response")["end"], json!("dropped"));
+    std::fs::remove_file(&sock).unwrap();
+}
+
 /// An extension method is the sandbox's text too: one across the cut is masked before it is
 /// cut. Token characters only, as a method must be.
 #[tokio::test]

@@ -15,9 +15,10 @@
 //! redactors read the forms in place, and the last holder's drop wipes them.
 //!
 //! Residuals (security review of #85): `session.closed` is a session's
-//! last entry except entries of the egress and watchdog writers still outstanding at teardown:
-//! an append whose task was aborted while it waited for or ran its blocking write, and an
-//! `egress.response` started from a body's drop on a detached task (#72). Such an entry may
+//! last entry except entries still outstanding at teardown: of its proxy, an append that still
+//! waited or ran when the egress stop's second bound ran out, a dropped body's `egress.response`
+//! included (#72); of the watchdog, an append whose task was aborted while it waited for or ran
+//! its blocking write. Such an entry may
 //! land after `session.closed` and after the release (TODO(#156): a sealable per-session
 //! teardown handle). It holds the sandbox's own request text (host, target), redacted with the
 //! session's own forms by [`SessionRedacted`] whenever it lands, plus counts and secret
@@ -44,8 +45,8 @@ use crate::sandbox::{AuditSink, SharedAudit};
 /// together, in the original text: no pass replaces text before another. It reads
 /// the session's [`Redaction`], the same patterns the egress builders attach
 /// ([`crate::egress::authority::with_target`]). An egress entry can land after the
-/// session's `session.closed` and the release of its forms (an append aborted mid-write, a
-/// dropped body's report; #156); its sandbox-chosen text is still masked with the
+/// session's `session.closed` and the release of its forms (one that still waited for the log when
+/// the egress stop's last bound ran out; #156); its sandbox-chosen text is still masked with the
 /// session's forms. A target and a method carry them from their builder already; this wrapper
 /// is the only carrier after the release for the `host` of `egress.resolve`, `egress.allow` and
 /// `egress.close` (a host a wildcard rule allowed, a plain arg no builder attaches for) and for
@@ -132,7 +133,9 @@ impl Redactors {
 
     /// Drops session `id`'s forms and swaps in the union of the others. A session that has none
     /// changes nothing: a swap would have every entry on its way masked again. Safe to call more
-    /// than once.
+    /// than once. After a panic in the first call, a second does not swap: in each log not
+    /// swapped yet the values stay masked, and in memory, until the next session with secrets
+    /// begins or ends.
     pub fn unregister(&self, id: &str) {
         let mut live = self.lock();
         let before = live.len();
