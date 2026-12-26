@@ -139,7 +139,8 @@ impl Proof {
     }
 }
 
-/// The control of every leg: a short whole chat is answered on the same path, with some text.
+/// The control of the stand-in's legs: a short whole chat is answered on the same path, with some
+/// text. The bundled engine's count its tokens ([`assert_answers_with`]).
 pub async fn assert_answers(x: &Lx, s: &SessionInfo) {
     assert_answers_with(x, s, Proof::Text, SHORT).await;
 }

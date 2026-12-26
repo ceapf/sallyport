@@ -911,15 +911,16 @@ fn a_model_that_thinks_is_known_by_its_tokens() {
     });
 }
 
-/// The same for a harness that leaves while the model thinks: it had the stream's first event
-/// and no text, and the next chat is answered.
+/// The same for a harness that leaves while the model thinks: it had the stream's first event, and
+/// the next chat is answered long before that stream would have ended: about 5 s of its 10 are
+/// left. By hand, with the broker reading on when nobody takes the stream any more, it is not.
 #[test]
 fn a_harness_that_leaves_a_model_that_thinks_frees_the_engine() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
         let s = start(&x, &reg, model(&x, "thinks")).await.unwrap();
-        let next = Duration::from_secs(10);
+        let next = Duration::from_secs(3);
         let _ = is_freed_by_a_harness_that_leaves(&x, &s, test_image(), next, Proof::Tokens).await;
         stop(&reg, &s).await;
     });
