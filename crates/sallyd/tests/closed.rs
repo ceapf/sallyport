@@ -769,6 +769,49 @@ fn rt_aud_03_an_entry_of_a_dropped_watchdog_comes_before_session_closed() {
     });
 }
 
+/// A stop that could not remove its container tries again although its `sandbox.stop_failed`
+/// waits for a log that hangs; the entry is written once, before `session.closed`. Control,
+/// in-test: the container is there when the entry is seen waiting, and until it can be removed.
+#[test]
+fn a_failed_stop_is_tried_again_while_its_entry_waits() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("closed-held-failure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| rm_failing_podman(&dir, real), SHORT);
+        let reg = logged_registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        std::fs::write(dir.join("fail-rm"), b"").unwrap();
+        let held = x.events.held(&["sandbox.stop_failed"]);
+        let stopping = tokio::spawn({
+            let (reg, id) = (Arc::clone(&reg), s.id.clone());
+            async move { reg.stop(&id, StopReason::Request).await }
+        });
+        x.events.until_parked("sandbox.stop_failed", 1).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(exists(&s.container), "control: it cannot be removed");
+        std::fs::remove_file(dir.join("fail-rm")).unwrap();
+        until(
+            &x,
+            "the container's removal",
+            Duration::from_secs(30),
+            || !exists(&s.container),
+        )
+        .await;
+        assert_eq!(count(&x, "sandbox.stop_failed"), 0, "control: still held");
+        drop(held);
+        stopping.await.unwrap();
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        assert_eq!(count(&x, "sandbox.stop_failed"), 1);
+        assert_closed_last(&x, &s.id, "request");
+    });
+}
+
 /// A launch whose caller went away is stopped by the launcher, which keeps the session's secrets
 /// in the logs' redactors until the entry its watchdog asked for has been tried: that entry is
 /// held while the container goes. The log refuses it then, and with the watchdog gone the oplog

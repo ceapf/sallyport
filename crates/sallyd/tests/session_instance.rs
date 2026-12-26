@@ -313,31 +313,43 @@ fn rt_aud_03_the_workspaces_stop_waits_for_the_try_at_the_instances_entry() {
     });
 }
 
-/// RT-AUD-03: a log that hangs at the first `sandbox.stop` of a session's stop keeps neither of
-/// its containers. Both go while that entry is held, and the stop is answered only once the log
-/// has everything: the order is the one of a stop that nothing holds up. Control, in-test: the
-/// containers are there when the entry is seen waiting, and it is held until both are gone.
-#[test]
-fn rt_aud_03_a_stop_ends_its_containers_while_the_log_holds_up_their_entries() {
+/// A session with an instance is stopped while the log hangs at `event`: both containers go all
+/// the same, and the stop is answered only once the log has everything, in the order of a stop
+/// that nothing holds up. Control, in-test: the containers are there when the entry is seen
+/// waiting, and it is held until both are gone.
+fn stopped_while_the_log_holds(event: &'static str) {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
         let (s, name) = with_instance(&x, &reg, "").await;
-        let held = x.events.held(&["sandbox.stop"]);
+        let held = x.events.held(&[event]);
         let stopping = asking(&reg, &s);
-        x.events.until_parked("sandbox.stop", 1).await;
+        x.events.until_parked(event, 1).await;
         assert!(exists(&name) && exists(&s.container), "control: both run");
         until(&x, "both containers' end", Duration::from_secs(30), || {
             !exists(&name) && !exists(&s.container)
         })
         .await;
-        assert_eq!(count(&x, "sandbox.stop"), 0, "control: still held");
+        assert_eq!(count(&x, event), 0, "control: still held");
         assert_eq!(count(&x, "session.closed"), 0, "it waits for them");
         assert!(!stopping.is_finished(), "answered before the last entry");
         drop(held);
         assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
         assert_ended_in_order(&x, "request");
     });
+}
+
+/// RT-AUD-03: a log that hangs at the first `sandbox.stop` of a session's stop keeps neither of
+/// its containers ([`stopped_while_the_log_holds`]).
+#[test]
+fn rt_aud_03_a_stop_ends_its_containers_while_the_log_holds_up_their_entries() {
+    stopped_while_the_log_holds("sandbox.stop");
+}
+
+/// The same at the engine's end, the first entry of a stop that asks for one.
+#[test]
+fn a_stop_ends_its_containers_while_the_log_holds_up_the_engines_end() {
+    stopped_while_the_log_holds(UNLOAD_EVENT);
 }
 
 /// RT-AG-15: a call whose effect is over and whose `tool.result` a hanging log holds up does not

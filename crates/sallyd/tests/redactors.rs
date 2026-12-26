@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use sallyd::sandbox::{AuditSink, WorkspaceRequest};
 use sallyd::session::StopReason;
@@ -169,6 +170,51 @@ fn a_crash_reported_during_a_stop_is_logged_redacted() {
             !x.events.all().iter().any(|(e, _)| e == "session.crash"),
             "late: an oplog line only"
         );
+    });
+}
+
+/// The `session.crash` of a panic whose text holds a value of the session, late because the log
+/// hangs: the stop goes on and the container is gone, but the session's secrets stay in the logs'
+/// redactors until that entry is written, so the log masks it as one in time. Control, in-test:
+/// the entry is held until the container is gone, and the secrets are released after it.
+#[test]
+fn a_late_crash_entry_is_written_before_the_secrets_are_released() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let sink = x.events.clone() as Arc<dyn AuditSink>;
+        let reg = x.registry_logged(sink, Some(test_image()), x.oplog.clone());
+        let gh = canary("GITHUB_TOKEN");
+        let a = reg.start(manifest(&x, ONE)).await.unwrap();
+        let reporter = reg.reporter(&a.id).expect("a live session's reporter");
+        let held = x.events.held(&["session.crash"]);
+        let panicked = tokio::spawn(async move { panic!("{gh}") })
+            .await
+            .unwrap_err();
+        reporter.joined("tool", panicked);
+        x.events.until_parked("session.crash", 1).await;
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while exists(&a.container) {
+            assert!(std::time::Instant::now() < end, "the log keeps it alive");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!x.events.list().contains(&"session.crash".to_owned()));
+        // Long enough for a stop that did not wait for the entry to release them.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(x.redactors.sessions(), std::slice::from_ref(&a.id));
+        drop(held);
+        let end = std::time::Instant::now() + BOUND;
+        while !x.redactors.sessions().is_empty() {
+            assert!(std::time::Instant::now() < end, "control: never released");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let ended = [
+            "session.crash",
+            "session.stop",
+            "sandbox.stop",
+            "session.closed",
+        ];
+        let all = x.events.list();
+        assert_eq!(all[all.len() - ended.len()..], ended);
     });
 }
 
