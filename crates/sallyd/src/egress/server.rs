@@ -619,6 +619,16 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         !self.latched() && self.append(entry).await && !self.latched()
     }
 
+    /// Audits a client whose process has the uid `uid` and not the one that the session's clients
+    /// have (`None`: the kernel did not say): it is closed unread once this returns (`net.rs`).
+    pub(super) async fn refuse_peer(&self, uid: Option<u32>) {
+        let args = json!({"reason": "peer-uid", "uid": uid});
+        // TODO(#49): log a refusal that could not be written.
+        let _ = self
+            .append(self.entry("egress.deny", Some("deny")).args(args))
+            .await;
+    }
+
     /// Writes `egress.shed`: `closed` connections over the admission rate were closed unread in
     /// the last `window_ms` milliseconds (`net.rs`). Whether the entry was written.
     pub(super) async fn shed(&self, closed: u64, window_ms: u64) -> bool {

@@ -453,6 +453,47 @@ async fn rt_aud_02_a_connection_flood_on_net_sock_is_closed_and_counted() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// RT-AG-19, `net.sock` leg: a client whose process has not the uid that the session's clients have
+/// is closed before a byte of it is read, though it sent none, with one entry that names its uid.
+/// Past the admission rate it is closed and counted like any other, so refusals grow the log no
+/// faster. Control, in-test: the same settings with the test's own uid answer.
+#[tokio::test(start_paused = true)]
+async fn rt_ag_19_a_client_of_another_uid_is_refused_unread() {
+    use super::super::server::ADMISSION_BURST;
+    let dir = scratch("uid");
+    let own = Clients::own().uid;
+    let frozen = freeze();
+    for (name, uid) in [("own.sock", own), ("other.sock", own.wrapping_add(1))] {
+        let sock = dir.join(name);
+        let audit = Arc::new(Ends::default());
+        let crash = CrashReporter::channel().0;
+        let mut s = session(Arc::clone(&audit), 32, None, crash);
+        s.clients.uid = uid;
+        let handle = start_session(Arc::new(OnePublic), &sock, s);
+        if uid == own {
+            let out = bounded("the control", exchange(&sock, "evil.test:443")).await;
+            assert!(out.starts_with("HTTP/1.1 403 "), "control: {out}");
+            assert_eq!(audit.rows(), ["egress.deny host-not-allowed"], "control");
+        } else {
+            let mut silent = UnixStream::connect(&sock).await.unwrap();
+            let mut got = Vec::new();
+            bounded("the refusal", silent.read_to_end(&mut got))
+                .await
+                .unwrap();
+            assert!(got.is_empty(), "no reply: {got:?}");
+            let refused = format!("egress.deny peer-uid uid={own}");
+            assert_eq!(audit.rows(), std::slice::from_ref(&refused));
+            let burst = ADMISSION_BURST as usize;
+            assert_eq!(flood(&sock, burst + 9).await, (0, burst + 9));
+            settle("the entries", || audit.rows().len() == burst).await;
+            assert!(audit.rows().iter().all(|r| *r == refused));
+        }
+        let _ = tokio::time::timeout(REAL_LIMIT, handle.shutdown()).await;
+    }
+    frozen.thaw().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// No connection closed, no `egress.shed`: not per interval, not at the stop.
 #[tokio::test(start_paused = true)]
 async fn within_the_rate_nothing_is_counted() {

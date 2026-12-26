@@ -2199,16 +2199,16 @@ sallyport/
   each session's `net.sock` admits at most 20 connections a second on average, 40 back to back
   (`ADMISSION_RATE`, `ADMISSION_BURST`: the same figures as `agent.sock`, by choice; 40 is at
   least the default `max_connections`). The rate is taken after the in-flight slot and before
-  anything else, the 429 included: an accepted connection over it is closed at once, unread, with
-  no reply and no entry of its own, and its slot is freed. An over-rate connection is closed
-  unread and has no effect; it is counted, not entered one by one: one `egress.shed` per second
-  (`SHED_INTERVAL`) while any were closed, and one at the stop for an unfinished second. A count
-  whose entry fails to append is kept and goes into the next one (that failure also closes the
-  session's egress, as any failed egress append does: see "Egress audit events"); at the stop
-  there is no next
-  one, so a failed final entry loses its count, and an abort of the accept task before that
-  entry is asked for (past the stop grace, or a dropped handle) loses it unwritten, as either
-  loses a connection's `egress.close` (RT-AUD-03's residual). Broker-originated connections
+  anything else, the check of the peer's uid and the 429 included: an accepted connection over it
+  is closed at once, unread, with no reply and no entry of its own, and its slot is freed. An
+  over-rate connection is closed unread and has no effect; it is counted, not entered one by one:
+  one `egress.shed` per second (`SHED_INTERVAL`) while any were closed, and one at the stop for an
+  unfinished second. A count whose entry fails to append is kept and goes into the next one (that
+  failure also closes the session's egress, as any failed egress append does: see "Egress audit
+  events"); at the stop there is no next one, so a failed final entry loses its count, and an
+  abort of the accept task before that entry is asked for (past the stop grace, or a dropped
+  handle) loses it unwritten, as either loses a connection's `egress.close` (RT-AUD-03's
+  residual). Broker-originated connections
   (the fetch connector) never cross `net.sock` and draw nothing from the rate. Descriptors are
   bounded across sessions (#48): `sallyd` raises its soft `NOFILE` to the hard
   limit (at most 2^20), and sessions together may reserve half of it. A session costs
@@ -2231,7 +2231,8 @@ sallyport/
   as that takes. So each session's `net.sock` has a thread of its own, with its own runtime, which
   alone accepts, reads, writes and closes these streams. It decides nothing. It hands each client
   over unread, one at a time. The accept loop, on `sallyd`'s one scheduler thread as before, takes
-  the slot, then the rate, and only then may the thread read.
+  the slot, then the rate, then checks the uid of the client's process (another than the user's:
+  one `egress.deny` `{reason: "peer-uid", uid}`, closed unread), and only then may the thread read.
   The bytes cross in memory: 4 KiB each way in the pair, and 2 KiB each way in the thread's hands.
   A proxy that leaves is told apart from one that ended its sending half, and a client's read that
   failed reaches the proxy as an error, never as an end. The thread has `max_connections + 65`
@@ -2347,7 +2348,8 @@ sallyport/
     405 `plain-http-unsupported`; 413
     `request-too-large`; 405 `method-refused` (`TRACE` inside a tunnel); 421 `host-mismatch`;
     429 `too-many-connections`; 431 `head-too-large`;
-    `head-timeout` (no reply); 400 `malformed`; and, in a spliced tunnel after its `200`, with
+    `head-timeout` (no reply); `peer-uid` (`{reason, uid}`, no reply; the thread of `net.sock`,
+    above); 400 `malformed`; and, in a spliced tunnel after its `200`, with
     no reply: `not-tls`, `server-name-mismatch`, `hello-too-large`, `hello-timeout`. Replies
     never echo the target; in-tunnel replies carry `Connection: close` and end the tunnel.
 - **Broker-originated connections** (#75, `egress::local`). The

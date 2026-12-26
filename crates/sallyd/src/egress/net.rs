@@ -1,7 +1,8 @@
 //! The real network side of the egress proxy: the system resolver, the TCP dialer, the host's own
 //! addresses from `/proc`, the binding of the session's `net.sock` and its accept loop, and the
 //! starter the launcher holds. The decisions on a connection live in `server.rs`; this file
-//! performs them, and says who becomes one: the slot, then the admission rate. It never holds a client's stream: the session's own thread does (`thread.rs`). Its
+//! performs them, and says who becomes one: the slot, the admission rate and the peer's uid, in
+//! this order. It never holds a client's stream: the session's own thread does (`thread.rs`). Its
 //! tests are the `rt_net_*` rows plus the unit tests below.
 
 use std::io::{self, Read};
@@ -360,7 +361,9 @@ struct Accepting {
 /// session's admission rate ([`Limits::admission_rate`], [`Limits::admission_burst`]) is closed at
 /// once, unread and without an entry of its own; one `egress.shed` per [`SHED_INTERVAL`] says how
 /// many were, and a stop writes the count of an unfinished interval (an abort before that entry is
-/// asked for, past [`STOP_GRACE`] or on drop, loses it, as it does an `egress.close`). A panic of the loop itself, or on the thread, is reported.
+/// asked for, past [`STOP_GRACE`] or on drop, loses it, as it does an `egress.close`). One within
+/// the rate whose process has another uid than `uid` is refused with an entry, and closed unread. A
+/// panic of the loop itself, or on the thread, is reported.
 ///
 /// With `reach` also the broker-originated connections of a [`Local`] connector (`local.rs`): each
 /// waits for an in-flight slot like a client, is served in the same set (so a stop waits for its
@@ -484,14 +487,19 @@ async fn accept_loop<R, D, H>(
             }
             admitted = admit(&in_flight, &mut from.callers, &mut rx, &open) => match admitted {
                 Admitted::Caller(slot, caller) => {
+                    // The rate before the uid, so that refusals cannot grow the log faster than it.
                     if !shedding.admit(Instant::now()) {
                         drop((slot, caller));
                         continue;
                     }
-                    let p = Arc::clone(&proxy);
+                    let (p, uid) = (Arc::clone(&proxy), from.uid);
                     conns.spawn(async move {
                         let _slot = slot;
-                        p.serve(caller.admit()).await;
+                        if caller.uid() == Some(uid) {
+                            p.serve(caller.admit()).await;
+                        } else {
+                            p.refuse_peer(caller.uid()).await;
+                        }
                     });
                 }
                 Admitted::Local(slot, (stream, origin)) => {
