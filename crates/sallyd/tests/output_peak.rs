@@ -32,14 +32,14 @@ const SETTINGS: [(&str, &str); 2] = [MMAP_THRESHOLD, ("MALLOC_ARENA_MAX", "1")];
 /// What a harness's output may add to the control's peak, in KiB: 2 MiB.
 const BOUND: u64 = 2 * 1024;
 /// How long the harness prints before it ends.
-const SPAN: Duration = Duration::from_secs(3);
+const SPAN: Duration = Duration::from_secs(6);
 /// The queue before the text's reader.
 const QUEUE: usize = 8;
 /// Bytes of raw output, twice [`BOUND`]: what is read at least of the endless harness, and what the
 /// reader that keeps everything takes. So one that kept what it reads would go past the bound.
 const KEPT: usize = 4 * 1024 * 1024;
-/// Four times the rate of a session, so that more than [`KEPT`] is read within [`SPAN`]; what is
-/// held at once has nothing to do with the rate.
+/// Four times the rate of a session, so that [`KEPT`] is read in half of [`SPAN`], and within it on
+/// a machine that is slow to wake the reader; what is held at once has nothing to do with the rate.
 const FASTER: u32 = 4;
 
 /// Writes without end where `prints`, and holds the connection otherwise. The byte is one whose

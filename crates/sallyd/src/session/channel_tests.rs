@@ -153,6 +153,28 @@ async fn another_uid_is_audited() {
     assert_eq!(*r.sink.0.lock().unwrap(), [want]);
 }
 
+/// A log that hangs at that entry holds no stop up: the harness's observer finds no reader to wait
+/// for, though the channel's task still waits for its entry.
+#[tokio::test]
+// The lock is the log that hangs: the entry is written on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn a_refused_connection_and_a_log_that_hangs_hold_no_stop_up() {
+    let mut r = rig("uid-held", me().wrapping_add(1));
+    let sink = Arc::clone(&r.sink);
+    let held = sink.0.lock().unwrap();
+    let _c = says(&r.path, b"1").await;
+    let start = tokio::spawn(r.taking.taken());
+    let read = tokio::time::timeout(Duration::from_secs(5), r.read.wait_for(Option::is_some));
+    let gone = read.await.expect("the reader neither answers nor leaves");
+    assert!(gone.is_err());
+    assert!(!r.task.is_finished() && !start.is_finished());
+    drop(held);
+    r.task.await.unwrap();
+    let e = start.await.unwrap().unwrap().unwrap_err();
+    assert!(matches!(e, NotTaken::Peer(_)), "{e}");
+    assert_eq!(sink.0.lock().unwrap().len(), 1);
+}
+
 /// The session's stop ends the wait at once, long before its limit.
 #[tokio::test]
 async fn a_stop_ends_the_taking() {

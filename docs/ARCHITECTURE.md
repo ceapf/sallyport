@@ -673,8 +673,8 @@ refusal audits the real role.
   at most 16 KiB at a time and 256 KiB a second together with a burst of as much
   (`session/byte_rate.rs`), so a harness that prints faster waits on its own socket and `sallyd`
   holds one chunk of each stream. Two reads are at least 5 ms apart, so one that writes a byte at a
-  time gets no turn of the broker's for each. No line is put together, and none is cut for its length. When
-  the harness has ended by itself the rate no longer applies: what the kernel still holds is read
+  time gets no read for each. No line is put together, and none is cut for its length. When the
+  harness has ended by itself the rate no longer applies: what the kernel still holds is read
   at once, at most 256 KiB of a stream and for 500 ms in all, before `harness.exit` is written.
   When `sallyd` ends it, reading ends with the drain. The text is counted and dropped.
 - An instance's observer also writes the engine's end, `infer.unload {role, reason}`, once.

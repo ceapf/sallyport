@@ -148,6 +148,9 @@ impl Channel {
         let three = match three {
             None => return,
             Some(Err(error)) => {
+                // Nothing is read any more: a stop finds nobody to wait for while the entry waits
+                // for its log.
+                drop(side);
                 if let NotTaken::Peer(uid) = error {
                     let entry = record
                         .entry(Actor::Sallyd, "rpc.deny", Some("deny"))

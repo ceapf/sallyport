@@ -3,9 +3,9 @@
 //!
 //! While the harness runs, the two streams are read in turn, a chunk of at most
 //! [`MAX_OUTPUT_CHUNK`] at a time and with a [`READ_GAP`] after each, at one [`ByteRate`] for both,
-//! and no further than the reader of the text takes it. So a harness that writes faster waits on its own socket, one stream never
-//! starves the other, and what is held here is a chunk of each. No line is ever put together:
-//! text goes on in parts, escaped per stream (RT-CLI-01).
+//! and no further than the reader of the text takes it. So a harness that writes faster waits on
+//! its own socket, one stream never starves the other, and what is held here is a chunk of each. No
+//! line is ever put together: text goes on in parts, escaped per stream (RT-CLI-01).
 //!
 //! Once the harness has ended by itself nothing more is written, and what the kernel still holds
 //! is read at once, whatever the rate and the text's reader do: at most [`MAX_REST`] of a stream,
@@ -28,8 +28,8 @@ use crate::sandbox::harness_report::{MAX_REPORT_BYTES, Report};
 use crate::tools::shell::{Chunk, read_len};
 
 /// The least time between two reads while the harness runs, whatever they gave: a harness that
-/// writes a byte at a time costs at most 200 turns of `sallyd`'s one thread a second, and what it
-/// writes meanwhile comes in one read. A chunk every such time is well past the rate, which this
+/// writes a byte at a time costs at most 200 reads a second, and what it writes meanwhile comes in
+/// one of them. (Its writes may still wake `sallyd`'s one thread, which then does nothing.) A chunk every such time is well past the rate, which this
 /// so leaves as it is.
 pub const READ_GAP: Duration = Duration::from_millis(5);
 /// Bytes of one stream that are read once its harness has ended by itself: more than the kernel
