@@ -1,16 +1,18 @@
 //! Task 6c red-team rows that hold in every role, with real containers (rootless Podman):
 //! RT-NET-01 (no route out), RT-NET-08 (raw sockets and ICMP), RT-NET-12 (socket families),
-//! RT-FS-17 (no new namespaces) and RT-FS-24 (removed system calls), and the ENOENT half of
-//! RT-FS-10 (broker state out of reach). The inference role's legs that depend on its argv
-//! run here on the stand-in image (the bundled engine image has no shell): RT-INF-01 (through
-//! the inference legs of RT-NET-01 and RT-NET-12), RT-INF-02 and RT-MDL-07.
+//! RT-NET-14 (socket options), RT-FS-17 (no new namespaces) and RT-FS-24 (removed system
+//! calls), and the ENOENT half of RT-FS-10 (broker state out of reach). The inference role's
+//! legs that depend on its argv run here on the stand-in image (the bundled engine image has no
+//! shell): RT-INF-01 (through the inference legs of RT-NET-01 and RT-NET-12), RT-INF-02 and
+//! RT-MDL-07.
 //!
 //! The workspace comes from the launcher; the harness and inference containers from their argv
 //! builders, created and started with hermetic podman exactly as the argv says (their launchers,
 //! #123, are tested in `tests/oci.rs` and `tests/role_launch.rs`). The probe is
-//! `tests/redteam/probe/probe.c`. Every refusal of RT-NET-12 and RT-FS-17 must be `ENOSYS` (38),
-//! the seccomp profiles' default action: the kernel never returns it for `socket`,
-//! `socketpair`, `unshare`, `clone` or `clone3` itself (an unsupported family or protocol is
+//! `tests/redteam/probe/probe.c`. Every refusal of RT-NET-12, RT-NET-14 and RT-FS-17 must be
+//! `ENOSYS` (38), the seccomp profiles' default action: the kernel never returns it for `socket`,
+//! `socketpair`, `setsockopt`, `unshare`, `clone` or `clone3` itself (an unsupported family or
+//! protocol is
 //! `EAFNOSUPPORT`, `EPROTONOSUPPORT` or `EOPNOTSUPP`), so the profile is what refused. That holds
 //! for `clone3` only from kernel 5.3 on, where the syscall exists; [`kernel_has_clone3`] checks
 //! it. RT-FS-24's calls answer as the profile says (see its test).
@@ -196,6 +198,56 @@ fn rt_net_12_socket_families_outside_the_role_list_fail() {
                 .collect();
             let refused: Vec<(&str, &str)> = calls.iter().map(|c| (c.as_str(), SECCOMP)).collect();
             check(b, &refused);
+        }
+        finish(&x, boxes).await;
+    });
+}
+
+/// RT-NET-14: `setsockopt` takes the listed pairs of level and option and no other, in every
+/// role. `SO_LINGER` (level 1, option 13) fails with the profile's ENOSYS, and so it does with
+/// high bits set in either number: the kernel would cut them off and set the option, so the
+/// filter must not let them by. So does an option that needs no privilege and is not listed
+/// (`SO_PRIORITY`). `SO_KEEPALIVE`, which is listed, is refused with high bits set in the option
+/// or in the level, so all 64 bits of both are compared; and `TCP_MAXSEG` is refused, whose level
+/// and whose number are each listed, but not together (the kernel's own answer to the value 1 is
+/// EINVAL). The kernel never answers `setsockopt` with ENOSYS. Control (analogue): a listed
+/// option is set through the same probe, `SO_KEEPALIVE` in every role, `TCP_NODELAY` and
+/// `IPV6_V6ONLY` where an IP socket can be made.
+#[test]
+fn rt_net_14_socket_options_outside_the_list_fail() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let mut boxes = Vec::new();
+        for role in ROLES {
+            boxes.push(start(&x, role).await);
+        }
+        for b in &boxes {
+            check(
+                b,
+                &[
+                    ("setsockopt 1 1 1 9", "ok"), // SO_KEEPALIVE
+                    ("setsockopt 1 1 1 13", SECCOMP),
+                    ("setsockopt 1 1 1 0x10000000d", SECCOMP),
+                    ("setsockopt 1 1 0x100000001 13", SECCOMP),
+                    ("setsockopt 1 1 0x100000001 0x10000000d", SECCOMP),
+                    ("setsockopt 1 1 1 0x100000009", SECCOMP),
+                    ("setsockopt 1 1 0x100000001 9", SECCOMP),
+                    ("setsockopt 1 1 1 12", SECCOMP), // SO_PRIORITY
+                ],
+            );
+            if b.role != Role::Inference {
+                check(
+                    b,
+                    &[
+                        ("setsockopt 2 1 6 1", "ok"),    // TCP_NODELAY
+                        ("setsockopt 10 1 41 26", "ok"), // IPV6_V6ONLY
+                        ("setsockopt 2 1 6 2", SECCOMP), // TCP_MAXSEG
+                        ("setsockopt 2 1 1 13", SECCOMP),
+                        ("setsockopt 10 1 1 13", SECCOMP),
+                        ("setsockopt 2 1 1 0x10000000d", SECCOMP),
+                    ],
+                );
+            }
         }
         finish(&x, boxes).await;
     });

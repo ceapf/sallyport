@@ -2,8 +2,8 @@
 //! written into the session's 0700 directory, so no file outside Sallyport's control decides what
 //! a sandbox may call. `scripts/gen_seccomp.py` derives them from containers-common's default
 //! profile; the tests here check the properties independently of the generator. The container
-//! red-team tests are RT-NET-12 (socket families), RT-FS-17 (namespaces) and RT-FS-24 (one call
-//! per removed class, in every role).
+//! red-team tests are RT-NET-12 (socket families), RT-NET-14 (socket options), RT-FS-17
+//! (namespaces) and RT-FS-24 (one call per removed class, in every role).
 
 use std::io::Write as _;
 use std::os::fd::AsFd;
@@ -215,6 +215,63 @@ mod tests {
                 r.get("includes")
                     .is_none_or(|i| i == &serde_json::json!({}))
             );
+        }
+    }
+
+    /// The socket options every role may set, as `(level, option)`, by the kernel's numbers;
+    /// restated here rather than imported from the generator.
+    const SOCKET_OPTIONS: [(u64, u64); 18] = [
+        (0, 2),   // IP_TTL
+        (0, 11),  // IP_RECVERR
+        (1, 2),   // SO_REUSEADDR
+        (1, 6),   // SO_BROADCAST
+        (1, 7),   // SO_SNDBUF
+        (1, 8),   // SO_RCVBUF
+        (1, 9),   // SO_KEEPALIVE
+        (1, 15),  // SO_REUSEPORT
+        (1, 20),  // SO_RCVTIMEO
+        (1, 21),  // SO_SNDTIMEO
+        (6, 1),   // TCP_NODELAY
+        (6, 4),   // TCP_KEEPIDLE
+        (6, 5),   // TCP_KEEPINTVL
+        (6, 6),   // TCP_KEEPCNT
+        (6, 30),  // TCP_FASTOPEN_CONNECT
+        (41, 16), // IPV6_UNICAST_HOPS
+        (41, 25), // IPV6_RECVERR
+        (41, 26), // IPV6_V6ONLY
+    ];
+
+    /// `setsockopt` is an allowlist of level and option pairs in every role: each rule names
+    /// only `setsockopt` and holds the whole of both arguments by equality, so a number with high
+    /// bits set, which the kernel would cut off, matches none. `SO_LINGER` (level 1, option 13)
+    /// is not on the list.
+    #[test]
+    fn socket_options_are_an_allowlist_of_level_and_option_pairs() {
+        for role in ROLES {
+            let mut pairs: Vec<(u64, u64)> = rules(role)
+                .into_iter()
+                .filter(|r| allows(r, "setsockopt"))
+                .map(|r| {
+                    assert_eq!(r["names"], serde_json::json!(["setsockopt"]), "{role:?}");
+                    let (level, option) = (&r["args"][0]["value"], &r["args"][1]["value"]);
+                    assert_eq!(
+                        r["args"],
+                        serde_json::json!([
+                            {"index": 1, "value": level, "valueTwo": 0, "op": "SCMP_CMP_EQ"},
+                            {"index": 2, "value": option, "valueTwo": 0, "op": "SCMP_CMP_EQ"},
+                        ]),
+                        "{role:?}: {r}"
+                    );
+                    assert!(
+                        r.get("includes")
+                            .is_none_or(|i| i == &serde_json::json!({}))
+                    );
+                    (level.as_u64().unwrap(), option.as_u64().unwrap())
+                })
+                .collect();
+            pairs.sort_unstable();
+            assert_eq!(pairs, SOCKET_OPTIONS, "{role:?}");
+            assert!(!pairs.contains(&(1, 13)), "{role:?}: SO_LINGER");
         }
     }
 

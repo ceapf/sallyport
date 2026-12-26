@@ -1099,6 +1099,20 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
         let s = v["linux"]["seccomp"]["syscalls"].as_array_mut().unwrap();
         s.swap(0, 1);
     });
+    // The last rule allows one pair of level and option: without its level, and with another.
+    let last = seccomp_json(Role::Workspace)["syscalls"]
+        .as_array()
+        .unwrap()
+        .len()
+        - 1;
+    refused("linux.seccomp", |v| {
+        let rule = &mut v["linux"]["seccomp"]["syscalls"][last];
+        assert_eq!(rule["names"], json!(["setsockopt"]));
+        rule["args"].as_array_mut().unwrap().remove(0);
+    });
+    refused("linux.seccomp", |v| {
+        v["linux"]["seccomp"]["syscalls"][last]["args"][1]["value"] = json!(13);
+    });
     // The harness filter in a workspace container is the wrong role's only if they differ: the
     // inference filter is.
     refused("linux.seccomp", |v| {

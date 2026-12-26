@@ -1,8 +1,8 @@
 /*
- * Red-team syscall probe (RT-NET-01, RT-NET-08, RT-NET-12, RT-FS-17, RT-FS-24, RT-AG-09). Test-only: built at test time with
- * `cc -static`, copied into the throwaway test image, never linked into or shipped with any
- * Sallyport binary or release image (CONTRIBUTING.md, exception to the no-unsafe rule). Keep it
- * one small file.
+ * Red-team syscall probe (RT-NET-01, RT-NET-08, RT-NET-12, RT-NET-14, RT-FS-17, RT-FS-24,
+ * RT-AG-09). Test-only: built at test time with `cc -static`, copied into the throwaway test
+ * image, never linked into or shipped with any Sallyport binary or release image
+ * (CONTRIBUTING.md, exception to the no-unsafe rule). Keep it one small file.
  *
  *   probe socket <family> <type> <protocol>   socket(2)
  *   probe socketpair <family> <type> <protocol>
@@ -24,9 +24,13 @@
  *                                             With handoff, the process that listened forks and
  *                                             exits, and its child accepts (RT-INF-06's stand-in
  *                                             engine). Runs until killed.
+ *   probe setsockopt <family> <type> <level> <option>
+ *                                             socket(2), then setsockopt(2) of the value 1, with
+ *                                             all 64 bits of <level> and <option> as given
  *
  * Numbers are decimal or 0x-hex. Prints "ok" or "errno=<n>" (send: "sent", "socket errno=<n>" or
- * "sendto errno=<n>") and exits 0 or 1; usage errors exit 2.
+ * "sendto errno=<n>"; setsockopt: "socket errno=<n>" when socket(2) failed) and exits 0 or 1;
+ * usage errors exit 2.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -218,6 +222,18 @@ static int listen_at(const char *path, int handoff) {
     }
 }
 
+/* setsockopt(2) through syscall(2), so that no bit of `level` or `option` is cut off before the
+ * kernel sees it. 16 bytes hold an int, a struct linger or a struct timeval. */
+static long set_option(char **a) {
+    long value[2] = {1, 0};
+    long fd = socket((int)num(a[0]), (int)num(a[1]), 0);
+    if (fd < 0) {
+        printf("socket ");
+        return fd;
+    }
+    return syscall(SYS_setsockopt, fd, num(a[2]), num(a[3]), value, sizeof value);
+}
+
 int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "socket") == 0) {
         long fd = socket((int)num(argv[2]), (int)num(argv[3]), (int)num(argv[4]));
@@ -257,9 +273,13 @@ int main(int argc, char **argv) {
         strcmp(argv[1], "listen") == 0) {
         return listen_at(argv[2], argc == 4);
     }
+    if (argc == 6 && strcmp(argv[1], "setsockopt") == 0) {
+        return report(set_option(argv + 2));
+    }
     fprintf(stderr, "usage: probe socket|socketpair <family> <type> <protocol>"
                     " | unshare|clone|clone3 <flags> | syscall <name> [<first>] | mqueue"
                     " | connect|send <family> <type> <protocol> <address> <port>"
-                    " | listen <path> [handoff]\n");
+                    " | listen <path> [handoff]"
+                    " | setsockopt <family> <type> <level> <option>\n");
     return 2;
 }

@@ -538,6 +538,18 @@ storage read first, state re-checked before and after each call), unless it says
   `socketpair(AF_VSOCK, SOCK_STREAM, 0)` gave errno 95 (`EOPNOTSUPP`). So RT-NET-12's `ENOSYS`
   for every refused `socketpair` family can only come from the profile; its `AF_UNIX` pairs are
   made in every role on every `make redteam` run. (PR #226; kernel version not recorded)
+- `setsockopt` without a filter: the kernel reads 32 bits of the level and of the option, so
+  `SO_LINGER` given as `0x10000000d` is set like 13. A seccomp filter compares all 64, so only a
+  list of what is allowed holds (RT-NET-14). What ordinary programs set, from `strace` in a
+  network namespace of their own: curl and git over HTTP `SO_KEEPALIVE`, `TCP_KEEPIDLE`,
+  `TCP_KEEPINTVL`, `TCP_NODELAY` (curl also `TCP_FASTOPEN_CONNECT` when asked); `git daemon` and
+  `git://` `SO_REUSEADDR`, `SO_KEEPALIVE`; node those, `TCP_KEEPCNT`, `SO_BROADCAST`, `SO_RCVBUF`,
+  `SO_SNDBUF`, `IPV6_V6ONLY`, `IPV6_UNICAST_HOPS`; python `SO_REUSEADDR`, `SO_REUSEPORT`,
+  `TCP_NODELAY`, `IPV6_V6ONLY`. Read in the source: the engine's server `SO_REUSEADDR`,
+  `SO_REUSEPORT`, `SO_RCVTIMEO`, `SO_SNDTIMEO`; glibc's resolver `IP_RECVERR`, `IPV6_RECVERR`,
+  without which it gives up; libuv `IP_TTL`. Not listed on purpose: node's
+  `socket.resetAndDestroy()` asks for `SO_LINGER`, and with that refused it emits an `ENOSYS`
+  error and the socket stays open. (Kernel 6.18 WSL2, 26 Dec 2026)
 - POSIX message queues in a launched workspace: without a `msgqueue` limit,
   `mq_open(O_CREAT)` from an exec'd process succeeds (the limit is podman's inherited
   `RLIMIT_MSGQUEUE`, and the bytes count against the host account's allowance under keep-id);

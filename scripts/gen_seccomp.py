@@ -16,6 +16,8 @@ properties below, so a regenerated profile that drifts fails CI.
   NETLINK_ROUTE only; inference AF_UNIX only). Families network namespaces do not isolate (AF_VSOCK reaches the hypervisor
   host) and everything else get ENOSYS. `socketpair` is allowed for AF_UNIX only, in every role;
   every other family gets ENOSYS too.
+- `setsockopt` is allowed for the pairs of level and option in SOCKET_OPTIONS only, in every role;
+  any other pair gets ENOSYS, SO_LINGER among them.
 - Only native architectures: no 32-bit sub-architectures, so `int 0x80` (and `socketcall`,
   which cannot be argument-filtered) never reaches an allow rule.
 """
@@ -39,10 +41,35 @@ REMOVED = frozenset(
     """.split()
 )
 # Dropped from every rule and re-added below with argument filters.
-REPLACED = frozenset({"clone", "clone3", "socket", "socketpair"})
+REPLACED = frozenset({"clone", "clone3", "socket", "socketpair", "setsockopt"})
 
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 1, 2, 10, 16
 NETLINK_ROUTE = 0
+# (level, option, name): what the programs of the images and curl, git and node set in ordinary
+# use (docs/dev/PROBE_NOTES.md). The numbers are the same on both architectures. A program that
+# needs another pair gets it here, by name.
+# Always a list of what is allowed: seccomp compares 64 bits of each number and the kernel reads
+# 32, so a rule that names what to refuse can be walked past.
+SOCKET_OPTIONS = (
+    (0, 2, "IP_TTL"),
+    (0, 11, "IP_RECVERR"),
+    (1, 2, "SO_REUSEADDR"),
+    (1, 6, "SO_BROADCAST"),
+    (1, 7, "SO_SNDBUF"),
+    (1, 8, "SO_RCVBUF"),
+    (1, 9, "SO_KEEPALIVE"),
+    (1, 15, "SO_REUSEPORT"),
+    (1, 20, "SO_RCVTIMEO"),
+    (1, 21, "SO_SNDTIMEO"),
+    (6, 1, "TCP_NODELAY"),
+    (6, 4, "TCP_KEEPIDLE"),
+    (6, 5, "TCP_KEEPINTVL"),
+    (6, 6, "TCP_KEEPCNT"),
+    (6, 30, "TCP_FASTOPEN_CONNECT"),
+    (41, 16, "IPV6_UNICAST_HOPS"),
+    (41, 25, "IPV6_RECVERR"),
+    (41, 26, "IPV6_V6ONLY"),
+)
 # CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID
 # | CLONE_NEWNET
 NAMESPACE_FLAGS = 0x7E020000
@@ -103,6 +130,18 @@ def with_sockets(profile: dict[str, Any], families: list[int]) -> dict[str, Any]
             "comment": "socketpair: address family 1 only (ARCHITECTURE section 3.4; RT-NET-12).",
         }
     )
+    for level, option, name in SOCKET_OPTIONS:
+        rules.append(
+            {
+                "names": ["setsockopt"],
+                "action": "SCMP_ACT_ALLOW",
+                "args": [
+                    {"index": 1, "value": level, "valueTwo": 0, "op": "SCMP_CMP_EQ"},
+                    {"index": 2, "value": option, "valueTwo": 0, "op": "SCMP_CMP_EQ"},
+                ],
+                "comment": f"setsockopt: {name} (ARCHITECTURE section 3.4; RT-NET-14).",
+            }
+        )
     return {**profile, "syscalls": rules}
 
 
