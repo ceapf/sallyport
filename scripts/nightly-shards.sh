@@ -5,12 +5,17 @@
 # (at least 1) and list every k in 0..n-1 once. Every `mutants` and `mutants-wide-<set>` target in
 # the Makefile has rows, and every row names a target there. Every line holding `shard:` must be
 # such a row. A job with rows passes `MUTANTS_SHARD="$SHARD"` and sets `SHARD: ${{ matrix.shard }}`,
-# and no other value of either appears. A shard left out of the matrix drops its mutants without
-# any job failing, so this guards "more shards, never fewer mutants". The `loaded-repeat` job (the
-# #141 repeat, which reports and does not gate) alone carries `continue-on-error: true`, at job
-# level, and no job needs it: on a mutation job the key would remove the zero-survivor gate from
-# the run's conclusion. Prints one line per target;
-# names every problem with the workflow file, then exits 1. Tested by
+# and no other value of either appears. It passes it on one line, `run: make <target>
+# MUTANTS_SHARD="$SHARD"`, whose target is the rows' own: `J`, or `"J-$SET"` with
+# `SET: ${{ matrix.set }}` when the rows name sets; a job that ran another target would leave its
+# rows' mutants untested with every row in place (#193). Only `MUTANTS_OUT=<dir>` may follow it,
+# and no deeper line continues it, so the command cannot narrow a list. Nor may a job with rows skip
+# them: its only condition, on the job or a step, is `if: always()`, its matrix has no `exclude`,
+# and nothing in the workflow sets MAKEFLAGS. A shard left out of the matrix drops its mutants
+# without any job failing, so this guards "more shards, never fewer mutants". The `loaded-repeat`
+# job (the #141 repeat, which reports and does not gate) alone carries `continue-on-error: true`, at
+# job level, and no job needs it: on a mutation job the key would remove the zero-survivor gate from
+# the run's conclusion. Prints one line per target; names every problem with the workflow file, then exits 1. Tested by
 # tests/scripts/nightly_shards_test.sh, which also checks the real nightly.yml and Makefile.
 set -euo pipefail
 
@@ -32,7 +37,8 @@ bad() {
   echo "nightly-shards: $file: $1" >&2
   fail=1
 }
-declare -A target=() count=() seen=() passes=() sets=() rowjob=()
+declare -A target=() count=() seen=() passes=() sets=() rowjob=() runs=() hassets=() setenv=()
+declare -A skips=()
 mapfile -t targets < <(grep -oE '^mutants(-wide-[a-z0-9]+)?:' "$makefile" | tr -d : | sort -u)
 if [ "${#targets[@]}" -eq 0 ]; then
   echo "nightly-shards: $makefile has no mutants targets" >&2
@@ -45,8 +51,13 @@ done
 row='^[[:space:]]*- \{ (set: ([a-z][a-z0-9]*), )?shard: (0|[1-9][0-9]*)/(0|[1-9][0-9]*) \}[[:space:]]*$'
 job_line='^  ([A-Za-z0-9_-]+):[[:space:]]*$'
 shard_env='SHARD: ${{ matrix.shard }}'
+set_env='SET: ${{ matrix.set }}'
+run_line='^(- )?run: make ("[^"]*"|[^"[:space:]]+) MUTANTS_SHARD="\$SHARD"( MUTANTS_OUT=[A-Za-z0-9_./-]+)?$'
+if_key='^(- )?["'\'']?if["'\'']?[[:space:]]*:'
+exclude_key='(^|[-{,[:space:]])["'\'']?exclude["'\'']?[[:space:]]*:'
 repeat=loaded-repeat
-in_jobs=0 job="" in_needs=0 lenient=0 has_repeat=0
+# run_col: the column of the `run` key when the last line read was a job's shard run line, else -1.
+in_jobs=0 job="" run_col=-1 in_needs=0 lenient=0 has_repeat=0
 while IFS= read -r line || [ -n "$line" ]; do
   trimmed="${line#"${line%%[![:space:]]*}"}"
   if [[ "$line" == jobs:* ]]; then
@@ -54,9 +65,25 @@ while IFS= read -r line || [ -n "$line" ]; do
     continue
   fi
   if [ "$in_jobs" -eq 1 ] && [[ "$line" =~ $job_line ]]; then
-    job="${BASH_REMATCH[1]}" in_needs=0
+    job="${BASH_REMATCH[1]}" in_needs=0 run_col=-1
     [ "$job" != "$repeat" ] || has_repeat=1
     continue
+  fi
+  if [ -n "$trimmed" ] && [[ "$trimmed" != "#"* ]]; then
+    # YAML folds a line deeper than the `run` key into the run line's command.
+    if [ "$run_col" -ge 0 ] && [ $((${#line} - ${#trimmed})) -gt "$run_col" ]; then
+      bad "$job: '$trimmed' continues the run line"
+    fi
+    run_col=-1
+    # What would skip a step, a job or a row, or change what make does. Kept until the job is known
+    # to have shard rows, except make's flags, which the whole workflow could set for it.
+    if [[ "$trimmed" == *MAKEFLAGS* ]]; then
+      bad "${job:-(outside any job)}: '$trimmed' changes what make does"
+    elif [[ "$trimmed" =~ $if_key ]] && [ "${trimmed#- }" != "if: always()" ]; then
+      skips[${job:--}]+="'$trimmed' is not 'if: always()'"$'\n'
+    elif [[ "$trimmed" =~ $exclude_key ]]; then
+      skips[${job:--}]+="'$trimmed' takes rows out of the matrix"$'\n'
+    fi
   fi
   # Every MUTANTS_SHARD value, wherever it appears, is the step's SHARD variable, quoted, inside a
   # job (an empty job name is no array key).
@@ -65,6 +92,13 @@ while IFS= read -r line || [ -n "$line" ]; do
       bad "$v is outside any job"
     elif [ "$v" = 'MUTANTS_SHARD="$SHARD"' ]; then
       passes[$job]=1
+      # What the job runs, kept to compare with its rows below.
+      if [[ "$trimmed" =~ $run_line ]]; then
+        runs[$job]="${runs[$job]:+${runs[$job]} }${BASH_REMATCH[2]}"
+        run_col=$((${#line} - ${#trimmed} + ${#BASH_REMATCH[1]}))
+      else
+        bad "$job: '$trimmed' is not of the form 'run: make <target> MUTANTS_SHARD=\"\$SHARD\"'"
+      fi
     else
       bad "$job: $v is not MUTANTS_SHARD=\"\$SHARD\""
     fi
@@ -76,6 +110,13 @@ while IFS= read -r line || [ -n "$line" ]; do
       sets[$job]=1
     else
       bad "$job: '$trimmed' is not '$shard_env'"
+    fi
+  fi
+  if [[ "$trimmed" == SET:* ]] && [ -n "$job" ]; then
+    if [ "$trimmed" = "$set_env" ]; then
+      setenv[$job]=1
+    else
+      bad "$job: '$trimmed' is not '$set_env'"
     fi
   fi
   # The loaded repeat reports and does not gate: it alone may carry continue-on-error, as the one
@@ -123,6 +164,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     continue
   fi
   rowjob[$t]="$job"
+  [ "$t" = "$job" ] || hassets[$job]=1
   # k is at least 0, so this also refuses n = 0.
   if [ "$k" -ge "$n" ]; then
     bad "$t: shard $k/$n is out of range"
@@ -151,6 +193,18 @@ for t in "${targets[@]}"; do
     checked[$j]=1
     [ -n "${passes[$j]:-}" ] || bad "job $j passes no MUTANTS_SHARD=\"\$SHARD\""
     [ -n "${sets[$j]:-}" ] || bad "job $j sets no '$shard_env'"
+    want="$j"
+    if [ -n "${hassets[$j]:-}" ]; then
+      want="\"$j-\$SET\""
+      [ -n "${setenv[$j]:-}" ] || bad "job $j sets no '$set_env'"
+    fi
+    # A target run twice, or two targets, is not the one either.
+    if [ -n "${runs[$j]:-}" ] && [ "${runs[$j]}" != "$want" ]; then
+      bad "job $j runs '${runs[$j]}', not '$want'"
+    fi
+    while IFS= read -r why; do
+      [ -z "$why" ] || bad "job $j: $why"
+    done <<<"${skips[$j]:-}"
   fi
   if [ "$n" = mixed ]; then
     bad "$t: rows disagree on the shard count"

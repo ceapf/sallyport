@@ -2497,11 +2497,12 @@ Nightly (`nightly.yml`): `make mutants`, cargo-mutants over the deny paths
 (`manifest::validate`, `paths`, `links`, `location`, `host`, `mountinfo`, `config`, `trusted` today;
 the egress, rpc, llm, approvals and tools modules run in the wide job, `make mutants-wide-sallyd`,
 `tools::exec` excepted: its decisions need a container and its `rt_` tests hold it) with a
-**zero-survivor gate**: a surviving mutant in a deny path is an untested control. cargo-mutants runs with
-`TMPDIR` under `target/` because `/tmp` is denylisted. Both jobs run in round-robin shards
-(`MUTANTS_SHARD=k/n`), each sized to finish within about two-thirds of its job's time limit; a
-set that outgrows that gets more shards, and no mutant is dropped. `scripts/nightly-shards.sh`
-(in `make test-scripts`) fails when a set's matrix rows do not list every shard once.
+**zero-survivor gate**: a surviving mutant in a deny path is an untested control. cargo-mutants
+runs with `TMPDIR` under `target/` because `/tmp` is denylisted. Both jobs run in round-robin
+shards (`MUTANTS_SHARD=k/n`), each sized to finish within about two-thirds of its job's time limit;
+a set that outgrows that gets more shards, and no mutant is dropped. `scripts/nightly-shards.sh`
+(in `make test-scripts`) fails when a set's matrix rows do not list every shard once, or when a
+job's `make` line runs another target than its rows name.
 Each mutant builds with the `mutants` cargo profile (the test profile without debug info) and
 runs its tests under nextest's `mutants` profile (`.config/nextest.toml`, 4 test threads): a
 test past the 30 s per-test limit is terminated and its mutant counts as caught, and the gate
