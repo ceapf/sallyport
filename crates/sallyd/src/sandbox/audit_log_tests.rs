@@ -1,12 +1,13 @@
-//! The lines before the audit writer (RT-AUD-06). Every wait here is bounded, so a turn that is
-//! never passed on fails a test and does not hang it.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+//! The lines before the audit writer (RT-AUD-06). Where a test has two callers, each wait for the
+//! other is bounded, so a turn that is not passed on fails it and does not hang it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::path::Path;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use sally_core::audit::{Actor, SystemClock, verify};
+use sally_core::audit::{Actor, Clock, SystemClock, Timestamp, verify};
 use sally_core::text::Style;
 use serde_json::{Value, json};
 
@@ -66,33 +67,94 @@ fn marks(dir: &Path) -> Vec<String> {
     stored(dir).iter().map(mark).collect()
 }
 
-/// RT-AUD-06: a session's largest tool call, against so many live secrets that masking it is slow,
-/// does not keep a short entry of another session waiting: that one, asked for later, is in the
-/// log first. The order is what counts, not the time.
+/// Takes `entry` through the first of an append's two steps on a thread of its own, all it does
+/// before it asks for the writer; its second step begins at the word, and its answer follows.
+fn masked_first(log: &Arc<SharedAudit>, entry: NewEntry) -> (Sender<()>, Receiver<()>) {
+    let (log, (go, word), (tx, answer)) = (Arc::clone(log), channel(), channel());
+    let (masked, first) = channel();
+    std::thread::spawn(move || {
+        let ready = log.ready(entry, AuditLevel::Full).unwrap().unwrap();
+        masked.send(()).unwrap();
+        word.recv_timeout(LONG).unwrap();
+        ready.write().unwrap();
+        tx.send(())
+    });
+    first.recv_timeout(LONG).unwrap();
+    (go, answer)
+}
+
+/// RT-AUD-06: a session's largest tool call does not keep a short entry of another session
+/// waiting while it is masked: that one, asked for when the first is masked and not yet at the
+/// writer, is in the log first.
 #[test]
 fn rt_aud_06_a_slow_entry_does_not_hold_up_another_sessions() {
     let dir = scratch_in_memory("rt-aud-06-slow");
     let log = log_in(&dir);
-    let secrets: Vec<(String, String)> = (0..64)
-        .map(|i| (format!("S{i}"), format!("sp-{i}-{}", "v".repeat(40))))
-        .collect();
-    log.set_redactor(Redactor::new(
-        secrets.iter().map(|(n, v)| (n.as_str(), v.as_str())),
-    ));
-    let frame = format!("{} {}", "sp-1-vvvv ".repeat(26_000), secrets[1].1);
+    let secret = format!("sp-slow-{}", "v".repeat(20));
+    log.set_redactor(Redactor::new([("SLOW", secret.as_str())]));
+    let frame = format!("{} {secret}", "sp-slow-vvvv ".repeat(20_000));
     let slow = NewEntry::new(Actor::Harness, "rpc.request").session("a");
     let slow = slow
         .args(json!({"mark": "slow"}))
         .text("text", frame, Style::Hex { max: 100 });
-    let (a, (tx, slow_done)) = (Arc::clone(&log), channel());
-    std::thread::spawn(move || tx.send(a.append(slow, AuditLevel::Full)));
-    until(&log, &session("a"), 1);
-    appends(&log, "b", "short")
-        .recv_timeout(LONG)
-        .unwrap()
-        .unwrap();
-    slow_done.recv_timeout(LONG).unwrap().unwrap();
+    let (go, answer) = masked_first(&log, slow);
+    let short = appends(&log, "b", "short").recv_timeout(LONG);
+    short.expect("held up by the slow entry").unwrap();
+    go.send(()).unwrap();
+    answer.recv_timeout(LONG).unwrap();
     assert_eq!(marks(&dir), ["short", "slow"]);
+}
+
+/// An entry whose secrets changed after it was masked gives its turn at the writer back while it
+/// is masked again: the entry behind it is written first.
+#[test]
+fn an_entry_to_be_masked_again_lets_the_next_one_write() {
+    let dir = scratch_in_memory("audit-again");
+    let log = log_in(&dir);
+    let secret = format!("sp-again-{}", "v".repeat(20));
+    let old = NewEntry::new(Actor::Harness, "rpc.request").session("a");
+    let (go, answer) = masked_first(&log, old.args(json!({ "mark": secret })));
+    log.set_redactor(Redactor::new([("AGAIN", secret.as_str())]));
+    let held = log.1.turn(Line::Writer);
+    go.send(()).unwrap();
+    until(&log, &Line::Writer, 2);
+    let next = appends(&log, "b", "next");
+    until(&log, &Line::Writer, 3);
+    drop(held);
+    next.recv_timeout(LONG).unwrap().unwrap();
+    answer.recv_timeout(LONG).unwrap();
+    assert_eq!(marks(&dir), ["next", "[REDACTED:AGAIN]"]);
+}
+
+/// An entry that was asked for while a session was live stays masked with that session's secrets,
+/// although they have left the log by the time its turn comes. Control: one asked for later is in
+/// the clear.
+#[test]
+fn an_entry_that_waits_keeps_the_secrets_of_when_it_was_asked_for() {
+    let dir = scratch_in_memory("audit-asked");
+    let log = log_in(&dir);
+    let secret = format!("sp-asked-{}", "v".repeat(20));
+    log.set_redactor(Redactor::new([("ASKED", secret.as_str())]));
+    let held = log.0.lock().unwrap();
+    let (leaving, (tx, left)) = (Arc::clone(&log), channel());
+    std::thread::spawn(move || {
+        leaving.set_redactor(Redactor::default());
+        tx.send(())
+    });
+    until(&log, &Line::Writer, 1);
+    let first = appends(&log, "b", "first");
+    until(&log, &Line::Writer, 2);
+    // Its turn comes once the first is written, after the change.
+    let waits = appends(&log, "b", &secret);
+    until(&log, &session("b"), 2);
+    drop(held);
+    left.recv_timeout(LONG).unwrap();
+    for answer in [first, waits] {
+        answer.recv_timeout(LONG).unwrap().unwrap();
+    }
+    let later = appends(&log, "b", &secret);
+    later.recv_timeout(LONG).unwrap().unwrap();
+    assert_eq!(marks(&dir), ["first", "[REDACTED:ASKED]", secret.as_str()]);
 }
 
 /// RT-AUD-06: a session with 40 entries waiting gives way to another session after one of them,
@@ -167,28 +229,34 @@ fn an_entry_is_masked_with_the_writers_own_redactor() {
     assert!(format!("{:?}", lock(&log.2)).contains("secrets: 1"));
 }
 
+/// A clock whose first reading panics: in the middle of a write, with the writer held.
+struct PanicsOnce(AtomicBool);
+
+impl Clock for PanicsOnce {
+    fn now(&self) -> Timestamp {
+        assert!(!self.0.swap(false, Ordering::SeqCst), "the first reading");
+        SystemClock.now()
+    }
+}
+
 /// A panic during a write passes the turn on: the entries that wait behind it, of its own session
 /// and of another, are written.
 #[test]
 fn a_panic_during_a_write_passes_the_turn_on() {
     let dir = scratch_in_memory("audit-panic");
-    let log = log_in(&dir);
-    // What an append holds while it writes, on a thread that panics once it is told to.
-    let (writing, (go, wait)) = (Arc::clone(&log), channel::<()>());
-    let lost = std::thread::spawn(move || {
-        let _session = writing.1.turn(session("a"));
-        let _writer = writing.1.turn(Line::Writer);
-        let _held = lock(&writing.0);
-        let _ = wait.recv_timeout(LONG);
-        panic!("in the middle of a write");
-    });
+    let clock = Box::new(PanicsOnce(AtomicBool::new(true)));
+    let writer = AuditWriter::open(&dir.join("audit"), clock).unwrap();
+    let log = Arc::new(SharedAudit::over(writer));
+    let held = log.0.lock().unwrap();
+    let lost = appends(&log, "a", "lost");
     until(&log, &Line::Writer, 1);
     let own = appends(&log, "a", "own");
     until(&log, &session("a"), 2);
     let other = appends(&log, "b", "other");
     until(&log, &Line::Writer, 2);
-    go.send(()).unwrap();
-    assert!(lost.join().is_err());
+    drop(held);
+    let lost = lost.recv_timeout(LONG);
+    assert_eq!(lost.unwrap_err(), RecvTimeoutError::Disconnected);
     for answer in [own, other] {
         answer.recv_timeout(LONG).unwrap().unwrap();
     }
@@ -229,7 +297,6 @@ fn entries_without_a_session_wait_in_a_line_of_their_own() {
     let log = log_in(&dir);
     let held = log.0.lock().unwrap();
     for i in 1..=2 {
-        let log = Arc::clone(&log);
         let entry = NewEntry::new(Actor::User, "control.request").args(json!({"mark": "u"}));
         std::thread::spawn({
             let log = Arc::clone(&log);

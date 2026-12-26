@@ -3,23 +3,28 @@
 //! One session must not be able to hold up the entries of another. Two rules see to it:
 //!
 //! - an entry is masked and fitted before it asks for the writer ([`NewEntry::prepare`]), so a
-//!   long text costs its own session time and no other;
+//!   long text costs its own session time. If the secrets change while it waits, it gives its turn
+//!   back and is masked again, [`ROUNDS`] times at most; only an entry that is overtaken by a
+//!   change each time is masked once more by the writer, while the others wait;
 //! - each session has one place in the line for the writer: its entries go one at a time through
 //!   masking and writing, in the order they came. Between sessions the writer is taken first come,
-//!   first served, and a change of the redactor waits in the same line.
+//!   first served, and a change of the secrets waits in the same line.
 //!
-//! So an entry waits for the earlier ones of its own session, for the write that is under way and
-//! for at most one write of each other session. Nothing is refused, dropped or timed here. The
-//! entries that name no session form one line of their own.
+//! So an entry that has a thread waits for the earlier ones of its own line, and at the writer for
+//! what is there already: at most one entry of each other line, and one change of the secrets.
+//! Nothing is refused, dropped or timed here. The entries that name no session form one line.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use sally_core::audit::{AuditError, AuditWriter, NewEntry, Redactor};
+use sally_core::audit::{AuditError, AuditWriter, NewEntry, Prepared, Redactor};
 use sally_core::manifest::AuditLevel;
 
 use super::launch::AuditSink;
 use crate::session::secrets::RedactorTarget;
+
+/// How often an entry whose secrets changed while it waited gives its turn at the writer back.
+const ROUNDS: usize = 2;
 
 /// The audit log shared by the broker: the writer, the lines before it, and the redactor to mask
 /// an entry with. That is a copy of the writer's own, read without the writer. It is a hint: the
@@ -35,17 +40,63 @@ impl SharedAudit {
         let redactor = Arc::clone(writer.redactor());
         Self(Mutex::new(writer), Lines::default(), Mutex::new(redactor))
     }
+
+    fn redactor(&self) -> Arc<Redactor> {
+        Arc::clone(&lock(&self.2))
+    }
+
+    /// Everything of an append that needs no writer, in the session's turn: `None` for an entry
+    /// that `level` filters.
+    fn ready(&self, entry: NewEntry, level: AuditLevel) -> Result<Option<Ready<'_>>, AuditError> {
+        let asked = self.redactor();
+        let session = entry.session_value().map(str::to_owned);
+        let turn = self.1.turn(Line::Session(session));
+        let now = self.redactor();
+        // A session that ended while this entry stood in line: its secrets stay masked in it.
+        let entry = if Arc::ptr_eq(&asked, &now) {
+            entry
+        } else {
+            entry.redacted(asked)
+        };
+        Ok(entry.prepare(level, &now)?.map(|entry| Ready {
+            log: self,
+            entry,
+            _session: turn,
+        }))
+    }
+}
+
+/// A masked entry, for the writer. It holds its session's turn.
+struct Ready<'a> {
+    log: &'a SharedAudit,
+    entry: Prepared,
+    _session: Turn<'a>,
+}
+
+impl Ready<'_> {
+    /// Waits for the writer and writes the entry.
+    fn write(self) -> Result<(), AuditError> {
+        let (log, mut entry) = (self.log, self.entry);
+        let mut writer = log.1.turn(Line::Writer);
+        for _ in 0..ROUNDS {
+            // Only a caller at the writer changes it, so it is the writer's own.
+            let now = log.redactor();
+            if entry.is_masked_with(&now) {
+                break;
+            }
+            drop(writer);
+            entry = entry.masked_with(&now);
+            writer = log.1.turn(Line::Writer);
+        }
+        let written = lock(&log.0).commit(entry).map(|_| ());
+        drop(writer);
+        written
+    }
 }
 
 impl AuditSink for SharedAudit {
     fn append(&self, entry: NewEntry, level: AuditLevel) -> Result<(), AuditError> {
-        let session = entry.session_value().map(str::to_owned);
-        let _session = self.1.turn(Line::Session(session));        let redactor = Arc::clone(&lock(&self.2));
-        let Some(ready) = entry.prepare(level, &redactor)? else {
-            return Ok(());
-        };
-        let _writer = self.1.turn(Line::Writer);
-        lock(&self.0).commit(ready).map(|_| ())
+        self.ready(entry, level)?.map_or(Ok(()), Ready::write)
     }
 }
 
@@ -75,26 +126,28 @@ enum Line {
 
 /// The callers in each line, in the order they came; the first has the turn. A line with nobody in
 /// it is not kept. Each caller waits on a signal of its own, so a turn that ends wakes one.
+type Callers = BTreeMap<Line, VecDeque<Arc<Condvar>>>;
+
 #[derive(Debug, Default)]
-struct Lines(Mutex<BTreeMap<Line, VecDeque<Arc<Condvar>>>>);
+struct Lines(Mutex<Callers>);
 
 impl Lines {
     /// Waits in `line` until every caller that came before has had its turn.
     fn turn(&self, line: Line) -> Turn<'_> {
         let me = Arc::new(Condvar::new());
-        let mut lines = lock(&self.0);
-        lines
+        let mut callers = lock(&self.0);
+        callers
             .entry(line.clone())
             .or_default()
             .push_back(Arc::clone(&me));
-        let first = |lines: &BTreeMap<Line, VecDeque<Arc<Condvar>>>| {
-            let front = lines.get(&line).and_then(VecDeque::front);
+        let first = |callers: &Callers| {
+            let front = callers.get(&line).and_then(VecDeque::front);
             front.is_some_and(|f| Arc::ptr_eq(f, &me))
         };
-        while !first(&lines) {
-            lines = me.wait(lines).unwrap_or_else(PoisonError::into_inner);
+        while !first(&callers) {
+            callers = me.wait(callers).unwrap_or_else(PoisonError::into_inner);
         }
-        drop(lines);
+        drop(callers);
         Turn { lines: self, line }
     }
 
@@ -113,13 +166,13 @@ struct Turn<'a> {
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let mut lines = lock(&self.lines.0);
-        if let Some(line) = lines.get_mut(&self.line) {
+        let mut callers = lock(&self.lines.0);
+        if let Some(line) = callers.get_mut(&self.line) {
             line.pop_front();
             match line.front() {
                 Some(next) => next.notify_one(),
                 None => {
-                    lines.remove(&self.line);
+                    callers.remove(&self.line);
                 }
             }
         }

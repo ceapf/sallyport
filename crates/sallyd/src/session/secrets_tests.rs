@@ -109,6 +109,7 @@ fn unregistering_twice_or_an_unknown_id_changes_nothing() {
     r.unregister("s2");
     assert_eq!(r.sessions(), ["s1"]);
     assert_eq!(a.redact(&v), "[REDACTED:N]");
+    assert_eq!(a.1.load(Ordering::SeqCst), 1, "no swap for nothing");
 }
 
 /// Concurrent changes end with the exact union, in every target, one swap per

@@ -581,6 +581,7 @@ fn an_entry_masked_with_another_set_is_masked_again() {
         let s = Scratch::new("again");
         let mut w = open(&s, &TestClock::at(JAN));
         w.set_redactor(Arc::clone(by));
+        assert!(Arc::ptr_eq(w.redactor(), by));
         // A declared text goes the same way as the args.
         let entry = note("tool.run").args(args.clone()).text(
             "text",

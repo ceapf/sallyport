@@ -314,11 +314,37 @@ impl NewEntry {
 
 /// An entry with its args masked and fitted, for [`AuditWriter::commit`]. It holds the args as
 /// given too, for a writer whose set of secrets is another by then.
+#[must_use = "the entry is not written until it is committed"]
 pub struct Prepared {
     entry: NewEntry,
     /// The set `stored` was masked with, beside the patterns the entry carries.
     by: Arc<Redactor>,
     stored: fit::Stored,
+}
+
+impl Prepared {
+    /// Whether `redactor` is the very set the entry was masked with, so that a writer that has it
+    /// writes the entry as it is.
+    #[must_use]
+    pub fn is_masked_with(&self, redactor: &Arc<Redactor>) -> bool {
+        // The set is held here, so no other can stand at its address.
+        Arc::ptr_eq(&self.by, redactor)
+    }
+
+    /// The entry masked with `redactor`: as it is when it was masked with that set, else masked
+    /// again from the args as given. That is one pass with both sets and the patterns the entry
+    /// carries, so a secret that left the set in between stays masked.
+    pub fn masked_with(self, redactor: &Arc<Redactor>) -> Self {
+        if self.is_masked_with(redactor) {
+            return self;
+        }
+        let entry = self.entry.redacted(self.by);
+        Self {
+            stored: entry.masked(redactor),
+            entry,
+            by: Arc::clone(redactor),
+        }
+    }
 }
 
 /// `Debug` omits the args, as the entry's own does.
@@ -583,23 +609,14 @@ impl AuditWriter {
 
     fn build_entry(&self, ready: Prepared, now: Timestamp) -> Entry {
         let Prepared {
-            entry: mut new,
-            by,
-            stored,
-        } = ready;
-        // `by` is held, so no other set can stand at its address.
-        let stored = if Arc::ptr_eq(&by, &self.redactor) {
-            stored
-        } else {
-            // In one pass with the set it was masked with: a secret that left the writer's set
-            // since then stays masked.
-            new.own.push(by);
-            new.masked(&self.redactor)
-        };
-        let fit::Stored {
-            args,
-            sha256: args_sha256,
-        } = stored;
+            entry: new,
+            stored:
+                fit::Stored {
+                    args,
+                    sha256: args_sha256,
+                },
+            ..
+        } = ready.masked_with(&self.redactor);
         let mut entry = Entry {
             seq: self.tip_seq.saturating_add(1),
             ts: now.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
@@ -958,6 +975,36 @@ mod tests {
         let e = NewEntry::new(Actor::Sallyd, "egress.close");
         assert_eq!(e.decision_value(), None);
         assert_eq!(e.decision("deny").decision_value(), Some("deny"));
+    }
+
+    #[test]
+    fn the_session_reads_back_as_given() {
+        let e = NewEntry::new(Actor::Sallyd, "egress.close");
+        assert_eq!(e.session_value(), None);
+        assert_eq!(e.session("s1").session_value(), Some("s1"));
+    }
+
+    /// An entry is masked again only when the set is another one: with the same set the args
+    /// masked before are kept as they are, which a mark put in their place shows.
+    #[test]
+    fn an_entry_is_masked_once_for_one_set() {
+        let set = || Arc::new(Redactor::new([("A", "value-a-123456")]));
+        let (first, second) = (set(), set());
+        for (now, kept) in [(&first, true), (&second, false)] {
+            let entry = NewEntry::new(Actor::Sallyd, "tool.run").args(json!(["value-a-123456"]));
+            let mut ready = entry.prepare(AuditLevel::Full, &first).unwrap().unwrap();
+            assert_eq!(ready.stored.args, json!(["[REDACTED:A]"]));
+            ready.stored.args = json!("a mark");
+            assert_eq!(ready.is_masked_with(now), kept);
+            let ready = ready.masked_with(now);
+            assert!(ready.is_masked_with(now));
+            let want = if kept {
+                json!("a mark")
+            } else {
+                json!(["[REDACTED:A]"])
+            };
+            assert_eq!(ready.stored.args, want);
+        }
     }
 
     /// Documents the bound: the largest entry the field validators accept serializes to well

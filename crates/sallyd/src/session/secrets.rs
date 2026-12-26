@@ -130,12 +130,16 @@ impl Redactors {
         self.swap(&live);
     }
 
-    /// Drops session `id`'s forms, if it has any, and swaps in the union of the others. Safe to
-    /// call more than once.
+    /// Drops session `id`'s forms and swaps in the union of the others. A session that has none
+    /// changes nothing: a swap would have every entry on its way masked again. Safe to call more
+    /// than once.
     pub fn unregister(&self, id: &str) {
         let mut live = self.lock();
+        let before = live.len();
         live.retain(|(s, _)| s != id);
-        self.swap(&live);
+        if live.len() != before {
+            self.swap(&live);
+        }
     }
 
     /// The ids registered now, in registration order (no secret: names and values stay out).

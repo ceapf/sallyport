@@ -38,6 +38,9 @@ mod verify;
 mod writer;
 
 pub use declared::{Piece, assembled};
+/// The instant a [`Clock`] gives.
+pub use jiff::Timestamp;
+
 pub use entry::{
     Actor, Entry, GENESIS_HASH, MAX_ARGS_BYTES, MAX_LINE_BYTES, VerifyErrorKind, parse_line,
 };
