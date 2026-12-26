@@ -80,10 +80,19 @@ policy:                           # reserved for v2 signed org policies; parsed 
 - At most 256 KiB, UTF-8, exactly one YAML document.
 - No anchors, aliases, merge keys (`<<`), custom tags, or duplicate keys: each is a `syntax` error.
   `!!binary` never decodes into a string: the literal text is what gets validated.
+- What goes on under a key stands further in than the key: a quoted text, a `[…]` or a `{…}` with
+  a line, or its closing quote or bracket, at the key's own column or before it is a `syntax`
+  error. A block list may begin at its key's column (each `-` marks an entry), and a manifest that
+  is one `{…}` as a whole has no such column.
 - YAML 1.2 booleans only (`true`/`false`; `yes`/`on` are errors). A string field given an unquoted
-  number or boolean is an error (quote it). Known gap: numeric fields still accept quoted or
-  hex/octal spellings (`ports: ["443", 0x1BB]`); the value is unambiguous, so this is
-  documented rather than rejected.
+  number or boolean is an error (quote it), and so is a number or boolean field given a quoted
+  one (`ports: ["443"]`; do not quote it), unless a standard tag stands before it. Known gap,
+  documented rather than rejected, since the summary shows the value that was read: `!!int`,
+  `!!float` and `!!bool` before a quoted value; numbers in hex, octal and binary (`0x1BB`, `0X1BB`,
+  `0o673`, `0b110111011`), with `_` between digits or a leading `+`; `True` and `TRUE`;
+  `!!timestamp` before a text, which is read as it stands; and for `runtime.cpus` an exponent
+  (`2e0`) and a leading zero (`010` is 10, where a YAML 1.1 reader takes 8; an integer field
+  refuses it).
 - `runtime.cpus` is a number with at most three decimals; NaN/infinity are parse errors.
 - Sizes are `<n>B|KiB|MiB|GiB|TiB` (decimal `GB` is an error); durations are `<n>s|m|h`.
 
