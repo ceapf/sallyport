@@ -133,7 +133,8 @@ enum ManifestCmd {
 enum AuditCmd {
     /// Check the hash chain. Exit 0 verified, 1 the log failed verification (a log with no
     /// entries, or one entry and no head, fails too, unless --allow-empty), 2 the log could not
-    /// be read; treat any non-zero as not verified.
+    /// be read; treat any non-zero as not verified. A verified log also names the sessions with
+    /// no recorded end, which may still be running; that does not change the exit code.
     Verify {
         /// Accept a log that holds no entries (nothing has been written to it yet), or one entry
         /// and no head (the first write did not finish). Without it, a log whose files and head

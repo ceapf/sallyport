@@ -319,6 +319,12 @@ mod tests {
         assert_eq!(MAX_LIVE_SESSIONS, 64);
     }
 
+    /// `sally audit verify` can name every session of a daemon killed at its full load.
+    #[test]
+    fn every_live_session_fits_the_audit_verifiers_list_of_open_ones() {
+        const { assert!(sally_core::audit::MAX_OPEN_SESSIONS >= MAX_LIVE_SESSIONS) };
+    }
+
     #[test]
     fn a_limit_of_zero_admits_no_session() {
         assert_eq!(admit_session(0, 0), Err(SessionLimit { live: 0, limit: 0 }));
