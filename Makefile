@@ -56,8 +56,8 @@ test: test-scripts shim-check
 	$(TEST_RUN) $(CARGO) test -q --workspace
 
 # Shell-script tests (doctor's --redact filter, the commit trailer check, the mutation and
-# coverage gates, the mutation lists' path check, the nightly's shard matrix, the test-run sweep,
-# the CI disk check, the loaded repeat's verdicts, the image build's Containerfile check and pins
+# coverage gates, the mutation lists' path and reach checks, the nightly's shard matrix, the
+# test-run sweep, the CI disk check, the loaded repeat's verdicts, the image build's Containerfile check and pins
 # reader, its fetcher, its context checks and lock install, its engine build, its checks of the
 # inference image, and the image job's rows), and the check that the red-team tests, the suite
 # document and the threat model name each other (scripts/suite_names.py, python3 >= 3.12).
@@ -66,6 +66,7 @@ test-scripts:
 	bash tests/scripts/check_trailers_test.sh
 	bash tests/scripts/mutants_gate_test.sh
 	bash tests/scripts/mutants_paths_test.sh
+	bash tests/scripts/mutants_reach_test.sh
 	bash tests/scripts/nightly_shards_test.sh
 	bash tests/scripts/coverage_gate_test.sh
 	bash tests/scripts/test_run_test.sh
@@ -115,6 +116,12 @@ MUTANTS_FILES := crates/sally-core/src/manifest/validate/*.rs crates/sally-core/
                  crates/sally-core/src/manifest/links.rs crates/sally-core/src/manifest/location.rs \
                  crates/sally-core/src/manifest/host.rs crates/sally-core/src/config.rs \
                  crates/sally-core/src/manifest/mountinfo.rs crates/sally-core/src/trusted.rs
+# The package of each list: the one name its run, its reach check and `mutants-paths` use.
+MUTANTS_PACKAGE := sally-core
+# $(1) package, $(2) files: cargo-mutants reaches every file of the list (scripts/mutants-reach.sh).
+# Always a recipe line of its own before the run, never joined to it: the run's line hands `$$?` to
+# the gate, which would read the check's status as cargo-mutants' own.
+mutants_reach = bash scripts/mutants-reach.sh $(1) $(foreach f,$(2),'$(f)')
 # cargo-mutants copies the tree to $$TMPDIR; /tmp is denylisted for mounts, so the copy (and the
 # test fixtures under its target dir) must live elsewhere. Move the fixtures, not the wall.
 # Every mutation run holds the per-user `disk-free` lock shared (scripts/disk-lock.sh): its
@@ -122,8 +129,9 @@ MUTANTS_FILES := crates/sally-core/src/manifest/validate/*.rs crates/sally-core/
 # tests wait for it, in either worktree. Never add --test=disk to a mutants test list. Run local
 # mutation runs only through these targets, with a file override and an output directory (e.g.
 # `make mutants-wide-sallyd MUTANTS_WIDE_SALLYD=<file> MUTANTS_OUT=target/<dir>` or `make mutants
-# MUTANTS_FILES=<file> MUTANTS_OUT=target/<dir>`; unset, mutants.out lands in the repo root, the
-# nightly's path); never bare `cargo mutants`: it skips the disk-free lock and the TMPDIR move.
+# MUTANTS_FILES=<file> MUTANTS_OUT=target/<dir>`, where <file> is a path from the repository root
+# such as crates/sallyd/src/oplog.rs; unset, mutants.out lands in the repo root, the nightly's
+# path); never bare `cargo mutants`: it skips the disk-free lock and the TMPDIR move.
 # A one-file run on a listed file with no mutant, or with only unviable ones, fails the gate by
 # design (no mutant was tested); the pull request then quotes the gate's line and names the tests
 # that fail when each of the file's decisions is removed by hand.
@@ -154,8 +162,9 @@ MUTANTS_ENV := TMPDIR=$(MUTANTS_TMP) NEXTEST_PROFILE=mutants \
 # this job too); unset, the whole set runs. MUTANTS_OUT=<dir> moves mutants.out, as below; unset,
 # it stays in the root.
 mutants:
+	$(call mutants_reach,$(MUTANTS_PACKAGE),$(MUTANTS_FILES))
 	$(mutants_host_check)mkdir -p $(MUTANTS_TMP)
-	$(MUTANTS_ENV) $(DISK_LOCK) cargo mutants --package sally-core --no-shuffle \
+	$(MUTANTS_ENV) $(DISK_LOCK) cargo mutants --package $(MUTANTS_PACKAGE) --no-shuffle \
 	  $(if $(MUTANTS_SHARD),--shard $(MUTANTS_SHARD) --sharding round-robin) \
 	  $(if $(MUTANTS_OUT),--output $(MUTANTS_OUT)) $(foreach f,$(MUTANTS_FILES),--file '$(f)'); \
 	  bash scripts/mutants-gate.sh $$? $(if $(MUTANTS_OUT),$(MUTANTS_OUT)/mutants.out,mutants.out)
@@ -215,6 +224,10 @@ MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs end.rs entry.rs 
 # definitions and main.rs are out. Its tests start no container (a fake daemon on a Unix socket).
 MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs commands.rs approve.rs \
                     secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs models.rs)
+MUTANTS_WIDE_PACKAGE_CORE := sally-core
+MUTANTS_WIDE_PACKAGE_SALLYD := sallyd
+MUTANTS_WIDE_PACKAGE_SHIM := sally-shim
+MUTANTS_WIDE_PACKAGE_CLI := sally-cli
 MUTANTS_WIDE_TESTS_CORE :=
 MUTANTS_WIDE_TESTS_SALLYD := --lib --test=argv --test=scan
 # The shim's relay_stall binary is left out on purpose: its tests wait out the binary's fixed 5 s
@@ -233,25 +246,30 @@ mutants_wide = $(mutants_host_check)mkdir -p $(MUTANTS_TMP) && $(MUTANTS_ENV) $(
   $(foreach a,$(3),--cargo-test-arg=$(a)); \
   bash scripts/mutants-gate.sh $$? $(if $(MUTANTS_OUT),$(MUTANTS_OUT)/mutants.out,mutants.out)
 mutants-wide-core:
-	$(call mutants_wide,sally-core,$(MUTANTS_WIDE_CORE),$(MUTANTS_WIDE_TESTS_CORE))
+	$(call mutants_reach,$(MUTANTS_WIDE_PACKAGE_CORE),$(MUTANTS_WIDE_CORE))
+	$(call mutants_wide,$(MUTANTS_WIDE_PACKAGE_CORE),$(MUTANTS_WIDE_CORE),$(MUTANTS_WIDE_TESTS_CORE))
 mutants-wide-sallyd:
-	$(call mutants_wide,sallyd,$(MUTANTS_WIDE_SALLYD),$(MUTANTS_WIDE_TESTS_SALLYD))
+	$(call mutants_reach,$(MUTANTS_WIDE_PACKAGE_SALLYD),$(MUTANTS_WIDE_SALLYD))
+	$(call mutants_wide,$(MUTANTS_WIDE_PACKAGE_SALLYD),$(MUTANTS_WIDE_SALLYD),$(MUTANTS_WIDE_TESTS_SALLYD))
 mutants-wide-shim:
-	$(call mutants_wide,sally-shim,$(MUTANTS_WIDE_SHIM),$(MUTANTS_WIDE_TESTS_SHIM))
+	$(call mutants_reach,$(MUTANTS_WIDE_PACKAGE_SHIM),$(MUTANTS_WIDE_SHIM))
+	$(call mutants_wide,$(MUTANTS_WIDE_PACKAGE_SHIM),$(MUTANTS_WIDE_SHIM),$(MUTANTS_WIDE_TESTS_SHIM))
 mutants-wide-cli:
-	$(call mutants_wide,sally-cli,$(MUTANTS_WIDE_CLI),$(MUTANTS_WIDE_TESTS_CLI))
+	$(call mutants_reach,$(MUTANTS_WIDE_PACKAGE_CLI),$(MUTANTS_WIDE_CLI))
+	$(call mutants_wide,$(MUTANTS_WIDE_PACKAGE_CLI),$(MUTANTS_WIDE_CLI),$(MUTANTS_WIDE_TESTS_CLI))
 
-# Every entry of every mutation list names Rust source that exists; a glob matches at least one
-# file; no list is empty (scripts/mutants-paths.sh). Entries are quoted, so the script sees each
-# glob as written. Every list is checked before the target fails.
-mutants_paths = bash scripts/mutants-paths.sh $(1) $(foreach f,$(2),'$(f)') || fail=1;
+# Every entry of every mutation list names Rust source that exists, in the package the list's run
+# mutates; a glob matches at least one file; no list is empty (scripts/mutants-paths.sh). Entries
+# are quoted, so the script sees each glob as written. Every list is checked before the target
+# fails.
+mutants_paths = bash scripts/mutants-paths.sh $(1) $(2) $(foreach f,$(3),'$(f)') || fail=1;
 mutants-paths:
 	@fail=0; \
-	$(call mutants_paths,MUTANTS_FILES,$(MUTANTS_FILES)) \
-	$(call mutants_paths,MUTANTS_WIDE_CORE,$(MUTANTS_WIDE_CORE)) \
-	$(call mutants_paths,MUTANTS_WIDE_SALLYD,$(MUTANTS_WIDE_SALLYD)) \
-	$(call mutants_paths,MUTANTS_WIDE_SHIM,$(MUTANTS_WIDE_SHIM)) \
-	$(call mutants_paths,MUTANTS_WIDE_CLI,$(MUTANTS_WIDE_CLI)) \
+	$(call mutants_paths,MUTANTS_FILES,$(MUTANTS_PACKAGE),$(MUTANTS_FILES)) \
+	$(call mutants_paths,MUTANTS_WIDE_CORE,$(MUTANTS_WIDE_PACKAGE_CORE),$(MUTANTS_WIDE_CORE)) \
+	$(call mutants_paths,MUTANTS_WIDE_SALLYD,$(MUTANTS_WIDE_PACKAGE_SALLYD),$(MUTANTS_WIDE_SALLYD)) \
+	$(call mutants_paths,MUTANTS_WIDE_SHIM,$(MUTANTS_WIDE_PACKAGE_SHIM),$(MUTANTS_WIDE_SHIM)) \
+	$(call mutants_paths,MUTANTS_WIDE_CLI,$(MUTANTS_WIDE_PACKAGE_CLI),$(MUTANTS_WIDE_CLI)) \
 	exit $$fail
 
 # GitHub Actions static analysis.

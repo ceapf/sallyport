@@ -2494,10 +2494,10 @@ upstream release binaries checked against committed SHA-256 sums):
 | `doctor-syntax` | `bash -n` over every script; `make test-scripts`; the pull request's commit trailers; `make test-harness`: the reference harness's tests, lint and type check, with the packages its image holds |
 
 Nightly (`nightly.yml`): `make mutants`, cargo-mutants over the deny paths
-(`manifest::validate`, `paths`, `links`, `location`, `host`, `config` today; the egress, rpc, llm,
-approvals and tools modules run in the wide job, `make mutants-wide-sallyd`, `tools::exec`
-excepted: its decisions need a container and its `rt_` tests hold it) with a **zero-survivor
-gate**: a surviving mutant in a deny path is an untested control. cargo-mutants runs with
+(`manifest::validate`, `paths`, `links`, `location`, `host`, `mountinfo`, `config`, `trusted` today;
+the egress, rpc, llm, approvals and tools modules run in the wide job, `make mutants-wide-sallyd`,
+`tools::exec` excepted: its decisions need a container and its `rt_` tests hold it) with a
+**zero-survivor gate**: a surviving mutant in a deny path is an untested control. cargo-mutants runs with
 `TMPDIR` under `target/` because `/tmp` is denylisted. Both jobs run in round-robin shards
 (`MUTANTS_SHARD=k/n`), each sized to finish within about two-thirds of its job's time limit; a
 set that outgrows that gets more shards, and no mutant is dropped. `scripts/nightly-shards.sh`
@@ -2511,7 +2511,10 @@ runs under `prlimit --data` (2 GiB, so at most 8 GiB across the 4 threads), so a
 allocates without end fails its own test instead of exhausting the runner; the gate lists those
 too (#82). A run in which no mutant was caught, missed or timed out fails the gate (an unviable
 mutant counts for nothing), and `make mutants-paths` (in `make lint` and the `rust` job) fails
-when an entry of a mutation list matches no Rust file or a list is empty.
+when an entry of a mutation list matches no Rust file or lies outside the package its run mutates,
+or a list is empty. Each mutation target first runs `scripts/mutants-reach.sh`, which fails unless
+cargo-mutants, asked with the run's own package and files, reaches exactly the files of the list
+(#193).
 
 The nightly also runs `loaded-repeat` (#141): RT-AG-09's bombs binary, 10 repeats beside one
 `make test` pass (`make loaded-repeat`, `scripts/loaded-repeat.sh`). It reports and does not gate:
