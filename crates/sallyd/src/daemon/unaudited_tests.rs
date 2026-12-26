@@ -121,6 +121,11 @@ fn the_folder_must_be_the_users_own() {
     std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
     symlink(&elsewhere, s.0.join("unaudited")).unwrap();
     assert!(Notes::open(&s.1).is_err());
+    // What is no folder is not even opened: a FIFO there would hold the start.
+    std::fs::remove_file(s.0.join("unaudited")).unwrap();
+    std::fs::write(s.0.join("unaudited"), b"").unwrap();
+    let e = Notes::open(&s.1).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(Errno::NOTDIR.raw_os_error()), "{e}");
 }
 
 /// The next start writes one entry for each note, in its session's name, and removes it. What

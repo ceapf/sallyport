@@ -58,9 +58,10 @@ impl Notes {
     /// # Errors
     /// An I/O error, or a folder that others can reach.
     pub fn open(state: &impl AsFd) -> io::Result<Self> {
-        match rustix::fs::mkdirat(state, UNAUDITED, Mode::RWXU) {
-            Ok(()) | Err(Errno::EXIST) => {}
-            Err(e) => return Err(e.into()),
+        if let Err(e) = rustix::fs::mkdirat(state, UNAUDITED, Mode::RWXU)
+            && e != Errno::EXIST
+        {
+            return Err(e.into());
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
         let dir = sally_core::fd::openat(state, UNAUDITED, flags, Mode::empty())?;
@@ -77,7 +78,8 @@ impl Notes {
     pub fn write(&self, note: &Unaudited) -> io::Result<()> {
         let being = temporary(note.session());
         self.unlink(&being)?;
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW;
+        // Exclusive, so never through a link either.
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
         let fd = sally_core::fd::openat(&self.dir, &being, flags, Mode::RUSR | Mode::WUSR)?;
         File::from(fd).write_all(note.to_json().as_bytes())?;
         Ok(rustix::fs::renameat(
