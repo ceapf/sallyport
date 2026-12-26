@@ -596,12 +596,13 @@ G5 Get a denied action executed
 │                                                   [`sallyd` escapes each stream to printable ASCII
 │                                                    and `\n` before it leaves → RT-CLI-01; an
 │                                                    approver's prompts never come on the connection
-│                                                    that is sent it: a create with a harness is
-│                                                    refused there, and a watch is refused while the
-│                                                    harness runs → sallyd `rpc::control_run`;
+│                                                    while it is sent it: a create with a harness is
+│                                                    refused on one that watches, and a watch while
+│                                                    the harness runs → sallyd `rpc::attach` (`gate`);
 │                                                    RESIDUAL: `\n` is kept, so it can print lines
-│                                                    that look like its client's own; no client of
-│                                                    ours shows it yet]
+│                                                    that look like its client's own; one connection
+│                                                    may watch after its harness has ended; no client
+│                                                    of ours shows it yet]
 ├─ Widen the next session by editing its manifest file (AT2, AT3: a manifest kept where a
 │  session can write)
 │  ├─ Rewrite a manifest kept in a folder the same manifest mounts `rw` or `brokered`

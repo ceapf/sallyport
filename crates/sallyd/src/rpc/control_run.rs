@@ -2,10 +2,10 @@
 //! sent what the harness writes, then one `session.ended`, after which it is plain again.
 //!
 //! Until that frame the connection is served the stop of its own session alone (`attach.rs`): what
-//! a sandbox writes and the prompts of an approver never share a connection. A connection that ends
-//! without the frame means that the run did not finish. The session is bound to the connection
-//! (`control_line.rs`), so one that ends, or whose client takes nothing for the time of one write,
-//! stops it.
+//! a sandbox writes and the prompts of an approver never share a connection at the same time. A
+//! connection that ends without the frame means that the run did not finish, or that its client
+//! took too long over what was left. The session is bound to the connection (`control_line.rs`), so
+//! one that ends, or whose client does not take a frame whole in the time of one write, stops it.
 
 use sally_proto::{SessionEnded, Source, notification};
 use serde_json::json;

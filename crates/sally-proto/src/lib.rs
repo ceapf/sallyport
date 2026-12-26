@@ -266,7 +266,7 @@ pub struct Output {
 }
 
 /// `session.ended` params. A connection that ends without this notification means that the run did
-/// not finish.
+/// not finish, or that its client took too long over what was left; the session's log says which.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEnded {
     /// The session.
@@ -274,7 +274,7 @@ pub struct SessionEnded {
     /// Why it ended: the reason of its `session.stop`.
     pub reason: String,
     /// How its harness ended: the reason of its `harness.exit`. The sandbox's own word, unless it
-    /// is `stopped` or `oom`.
+    /// is `stopped`, `oom` or `unknown`.
     pub harness: String,
     /// Whether nothing of the session is left. If not, `sallyd` still tries to end what is.
     pub closed: bool,

@@ -1151,17 +1151,20 @@ request is `-32000` with `data`
     stream, text}`, escaped and cut as a command's, and at last one `session.ended {id, reason,
     harness, closed, output_cut}`. `reason` is that of `session.stop`, `harness` that of
     `harness.exit`. `closed` is false when a stop asked for as the session began to end would
-    have been answered as failed: `sallyd` goes on trying, and the client is not kept waiting.
-    `output_cut` says that the harness ended by itself and not all it wrote was read. Waiting to
-    send it starts no stop and changes no reason. A connection that ends without it means that the
-    run did not finish (`sallyd` stopped, say).
+    have been answered as failed: `sallyd` goes on trying, and the client is not kept waiting. It is
+    about the containers and folders: a `session.closed` that the log refused is an oplog line and
+    does not make it false. `output_cut` says that the harness ended by itself and not all it wrote
+    was read. Waiting to send it starts no stop and changes no reason. A connection that ends
+    without it means that the run did not finish (`sallyd` stopped, say), or that the client took
+    too long over what was left: the session's log says which.
   - From the create's reply to `session.ended` that connection is served `sessions.stop` for its
     own session and nothing else: any other admitted method, a stop of another session included,
     is refused `running`. Then it is plain again. A create with a harness is refused
     `harness-watching` on a watching connection and `driver-seat` on a driving one, before
-    anything of it is looked at, so what a sandbox writes never shares a connection with an
-    approver's prompts. A client that takes nothing for 10 s is a disconnect, which stops its
-    session.
+    anything of it is looked at, so no connection is sent what a sandbox writes and an approver's
+    prompts at the same time. One after the other it can be: a client that shows both keeps them
+    apart itself. A client that does not take one frame whole within 10 s is a disconnect, which
+    stops its session.
   - `sally sandbox run --manifest <file> [--stdin] -- <cmd>…` is the CLI's line mode: a bound
     create, one attach, with `--stdin` the caller's stdin relayed as inputs (without it one end
     of input, sent at once, so nothing piped in or typed ahead reaches the sandbox), output

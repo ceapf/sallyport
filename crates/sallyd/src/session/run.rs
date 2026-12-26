@@ -3,8 +3,9 @@
 //!
 //! The two sides are made with the create ([`HarnessStart::of`]). The session has the one that
 //! tells: its output channel (`channel.rs`) hands on the text, and its supervisor says how it ended.
-//! Neither waits for the client but the task of the channel, with what is left once the harness has
-//! ended. The client's connection has the other ([`HarnessRun`]).
+//! The supervisor never waits for the client. The channel's task does: while the harness runs, which
+//! holds the harness back, and with what is left once it has ended. The client's connection has the
+//! other side ([`HarnessRun`]).
 //!
 //! The end comes after the last of the output, and once: when a stop of the session, asked for as
 //! it began to end, would be answered. So waiting for it starts no stop and changes no reason, and
@@ -51,8 +52,6 @@ struct Ending {
 #[derive(Debug)]
 pub struct HarnessRun {
     output: mpsc::Receiver<Chunk>,
-    /// The output may still bring text.
-    output_open: bool,
     end: oneshot::Receiver<Ending>,
     ending: Option<Ending>,
 }
@@ -93,7 +92,6 @@ impl HarnessStart {
         };
         let run = HarnessRun {
             output,
-            output_open: true,
             end,
             ending: None,
         };
@@ -124,11 +122,9 @@ impl HarnessRun {
     /// The next thing to send; never, until there is one. Cancel-safe: nothing is taken until this
     /// resolves. Not to be asked again after an end.
     pub async fn next(&mut self) -> RunEvent {
-        if self.output_open {
-            if let Some(text) = self.output.recv().await {
-                return RunEvent::Output(text);
-            }
-            self.output_open = false;
+        // `None` from the last of it on.
+        if let Some(text) = self.output.recv().await {
+            return RunEvent::Output(text);
         }
         if self.ending.is_none() {
             self.ending = (&mut self.end).await.ok();

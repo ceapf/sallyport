@@ -156,9 +156,10 @@ async fn a_connection_with_a_running_harness_may_only_stop_it() {
     assert_eq!(*f.fake.stopped.lock().unwrap(), ["s-new", "s-2"]);
 }
 
-/// What a sandbox writes never shares a connection with the prompts of an approver, nor with a
-/// driver: a create with a harness on such a connection is refused before anything of it is
-/// looked at. Control: the same create without the harness is started there.
+/// What a sandbox writes never shares a connection with a watch of an approver, nor with a driver:
+/// a create with a harness on such a connection is refused before anything of it is looked at, also
+/// one that would be refused for its manifest. Control: a create without the harness is started
+/// there.
 #[tokio::test]
 async fn no_harness_is_started_from_a_watching_or_a_driving_connection() {
     let (f, m) = fixture("run-watching");
@@ -170,9 +171,13 @@ async fn no_harness_is_started_from_a_watching_or_a_driving_connection() {
         let mut w = f.connect_storing();
         let r = w.call(first, params).await;
         assert!(r.get("result").is_some(), "{r}");
-        let p = with_harness(&m, json!({"task": "t"}));
-        let r = w.call("sessions.create", p).await;
-        assert_eq!(reason(&r), why, "{r}");
+        let whole = with_harness(&m, json!({"task": "t"}));
+        let mut broken = whole.clone();
+        broken["manifest"] = json!("no manifest");
+        for p in [whole, broken] {
+            let r = w.call("sessions.create", p).await;
+            assert_eq!(reason(&r), why, "{r}");
+        }
         assert!(f.fake.models.lock().unwrap().is_empty(), "{why}");
         let r = w.call("sessions.create", create(&m, "any", "")).await;
         assert_eq!(r["result"]["id"], "s-new", "control: {r}");

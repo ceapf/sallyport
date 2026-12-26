@@ -7,14 +7,23 @@ use super::line::{HOSTILE, HOSTILE_ESCAPED, HOSTILE_RAW_LEN, joined, printable};
 use super::*;
 use common::model::gguf;
 use common::served::{obeying, until_ended, within};
+use sallyd::rpc::agent::WRITE_TIMEOUT;
 
 /// A harness's task that does nothing.
 const IDLE: &str = "exec sleep 600";
 
+/// Bytes that a connection holds whose client may be slower than its harness: about what a socket's
+/// buffers do.
+const HOLDS: usize = 64 * 1024;
+
 /// A session of a harness that does `task`, created over the connection it answers with its id;
 /// the session's time is `timeout`.
 async fn running(c: &Cx, task: &str, timeout: &str) -> (Wire, String) {
-    let mut w = c.connect();
+    running_on(c.connect(), c, task, timeout).await
+}
+
+/// [`running`], over the connection `w`.
+async fn running_on(mut w: Wire, c: &Cx, task: &str, timeout: &str) -> (Wire, String) {
     let model = stored(c, &mut w, &gguf("run")).await;
     let mut p = params(&model, true, timeout);
     let image = format!("harness:\n  image: {}\n", obeying().as_str());
@@ -119,17 +128,33 @@ fn rt_cli_01_a_harnesss_output_reaches_its_client_escaped() {
     });
 }
 
-/// What a harness prints just before it ends comes whole, although its client reads none of it
-/// until the session is over, and its end comes after it.
+/// The arguments of the session's `harness.exit`, once it is written.
+async fn exit_entry(c: &Cx) -> Value {
+    for _ in 0..600 {
+        let all = c.x.events.all();
+        if let Some((_, args)) = all.iter().find(|(e, _)| e == "harness.exit") {
+            return args.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no harness.exit in a minute");
+}
+
+/// What a harness prints just before it ends comes whole and is counted whole, although its client
+/// reads none of it until the harness's end is in the log, and the connection holds less than half
+/// of it; the session's end comes after it.
 #[test]
 fn a_slow_client_gets_all_of_the_last_words_and_then_the_end() {
     const LAST: usize = 200 * 1024;
+    const { assert!(2 * HOLDS < LAST) };
     rt().block_on(async {
         let c = engines("valid");
         let task = told(&format!("head -c {LAST} /dev/zero | tr '\\0' x"));
-        let (mut w, id) = running(&c, &task, "1h").await;
+        let w = c.connect_holding(HOLDS);
+        let (mut w, id) = running_on(w, &c, &task, "1h").await;
         goes(&id).await;
-        until_ended(&c.x, &c.reg).await;
+        let exit = exit_entry(&c).await;
+        assert_eq!(exit["stdout_bytes"], LAST, "{exit}");
         let (notes, end) = until_end(&mut w, &id).await;
         assert_eq!(joined(&notes, "stdout"), "x".repeat(LAST));
         assert_told(&c, &mut w, &end, "harness-exit", "done").await;
@@ -184,18 +209,20 @@ fn a_stopped_harness_is_told_as_that_whoever_asked() {
     });
 }
 
-/// RT-AG-09: a client that takes nothing of a harness that prints without end is disconnected
-/// within the time of one write, and its session is stopped. Control: in-test, the session goes on
-/// for as long as its client reads.
+/// RT-AG-09: a client that takes nothing of a harness that prints without end is disconnected once
+/// a write to it has waited its time, and its session is stopped. Control: in-test, the session
+/// goes on for as long as its client reads, which is past the time after which one that reads
+/// nothing is gone.
 #[test]
 fn rt_ag_09_a_client_that_stops_reading_ends_its_harness() {
-    /// How long the client reads.
-    const READS: Duration = Duration::from_secs(5);
+    /// How long the client reads: the connection is full in less than the time beyond the write's.
+    const READS: Duration = WRITE_TIMEOUT.saturating_add(Duration::from_secs(4));
     rt().block_on(async {
         let c = engines("valid");
-        // Six bytes in JSON for each.
+        // Five bytes in JSON for each.
         let task = "exec yes \"$(printf '\\001\\001\\001\\001\\001\\001\\001\\001')\"";
-        let (mut w, id) = running(&c, task, "1h").await;
+        let w = c.connect_holding(HOLDS);
+        let (mut w, id) = running_on(w, &c, task, "1h").await;
         let began = std::time::Instant::now();
         while began.elapsed() < READS {
             assert_eq!(w.frame().await["method"], "session.output");

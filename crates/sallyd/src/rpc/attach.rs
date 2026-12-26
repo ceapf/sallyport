@@ -12,8 +12,8 @@
 //! anything else is refused `running`. `sessions.attach` is refused on a watching connection
 //! (`attach-watching`) and on a driving one (`driver-seat`), `sessions.chat` likewise
 //! (`chat-watching`, `driver-seat`), and so is a create with a harness (`harness-watching`,
-//! `driver-seat`): what a sandbox writes never shares a connection with an approver's prompts.
-//! `sessions.input` on a connection that is not attached, or for another session, is
+//! `driver-seat`): no connection is sent what a sandbox writes and an approver's prompts at the
+//! same time. `sessions.input` on a connection that is not attached, or for another session, is
 //! `not-attached`.
 
 use sally_proto::{AttachParams, Attached, InputParams, KillReason, MAX_INPUT_BYTES};
