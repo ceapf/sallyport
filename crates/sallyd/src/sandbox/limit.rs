@@ -157,4 +157,4 @@ impl Drop for Carried {
 
 #[cfg(test)]
 #[path = "limit_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;

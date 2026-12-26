@@ -378,6 +378,10 @@ pub fn escape(raw: &[u8]) -> String {
 }
 
 #[cfg(test)]
+#[path = "record_stop_tests.rs"]
+mod stop_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

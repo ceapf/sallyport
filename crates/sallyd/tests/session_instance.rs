@@ -280,7 +280,8 @@ fn rt_aud_03_a_requested_stop_ends_the_engine_then_the_session_then_its_containe
 
 /// RT-AUD-03: the workspace's `sandbox.stop` is not attempted before the try at the instance's
 /// `sandbox.stop` has ended, although neither removal waits for the other. With that append held,
-/// no second `sandbox.stop` is attempted.
+/// the try ends with the time that a stop has for its entries: the workspace's is asked for then,
+/// not before, and no second `sandbox.stop` is written beside the first.
 #[test]
 fn rt_aud_03_the_workspaces_stop_waits_for_the_try_at_the_instances_entry() {
     rt().block_on(async {
@@ -290,17 +291,22 @@ fn rt_aud_03_the_workspaces_stop_waits_for_the_try_at_the_instances_entry() {
         let held = x.events.held(&["sandbox.stop"]);
         let stopping = asking(&reg, &s);
         x.events.until_parked("sandbox.stop", 1).await;
-        // Long enough for a workspace's stop begun beside it to reach its own entry, past the
-        // watchdog's last reading (by hand: without the try both entries are handed over at once).
+        // The workspace's entry is asked for behind it only once the stop has used up its time
+        // for entries, which the oplog says before the stop goes on (by hand: without the try
+        // both are asked for at once, and there is no such line).
+        until(&x, "the workspace's entry", BOUND, || {
+            x.launcher.entries_waiting(&s.id) > 1
+        })
+        .await;
+        let log = x.oplog_text();
+        let went_on = log.contains("\"a stop did not wait for its audit entries\"");
+        assert!(went_on, "the workspace's stop had begun: {log}");
         // Two are parked together only when one of them went past the session's one writer.
         let second = tokio::time::timeout(
             Duration::from_secs(3),
             x.events.until_parked("sandbox.stop", 2),
         );
-        assert!(second.await.is_err(), "the workspace's stop had begun");
-        // A second one asked for in that writer waits behind the first and is not parked.
-        let asked = x.launcher.entries_waiting(&s.id);
-        assert_eq!(asked, 1, "the workspace's stop had begun");
+        assert!(second.await.is_err(), "both were written at once");
         drop(held);
         assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
         assert_ended_in_order(&x, "request");

@@ -93,7 +93,15 @@ fn fx(max_pending: usize) -> Fx {
 }
 
 fn fx_with(max_pending: usize, approver: bool) -> Fx {
-    let (sink, rec) = recorder("s-1");
+    fx_on(max_pending, approver, recorder("s-1"))
+}
+
+/// [`fx_with`], on the audit handle `rec`, which writes to `sink`.
+fn fx_on(
+    max_pending: usize,
+    approver: bool,
+    (sink, rec): (Arc<Sink>, crate::rpc::record::Recorder),
+) -> Fx {
     let fake = Arc::new(Fake::default());
     let limits = Limits {
         timeout: Duration::from_secs(300),
@@ -779,6 +787,52 @@ async fn a_stop_during_an_approval_being_written_withdraws_it_first() {
         events[n - 3..],
         ["approval.decide", "approval.withdraw", "session.stop"]
     );
+}
+
+/// The log hangs at a decision's entry when the session stops, with two more prompts shown: the
+/// stop and its last entry wait for all of it together no longer than the limit of a stop. The
+/// two askers are denied, and the approval that was being written gives no ticket either. Once
+/// the log answers, the entries that were asked for are there, before the session's last one.
+#[tokio::test]
+async fn a_stop_goes_on_while_the_log_holds_up_a_decision_and_two_withdraws() {
+    let site = crate::sandbox::limit_kit::Site::make("queue-stop");
+    let (sink, rec) = recorder("s-1");
+    let f = fx_on(5, true, (sink, rec.ending_in(site.ending())));
+    let (id, approved) = asking(&f, shell(7, &["ls"])).await;
+    let (_, a) = asking(&f, shell(8, &["ls"])).await;
+    let (_, b) = asking(&f, shell(9, &["ls"])).await;
+    let before = f.sink.events().len();
+    let held = f.sink.held();
+    let approve = tokio::spawn({
+        let desk = f.desk.clone();
+        async move { decide(&desk, &id, Decision::Approve, ME).await }
+    });
+    until("the entry in the log", || f.sink.waiting.load(SeqCst) == 1).await;
+    let began = std::time::Instant::now();
+    f.desk.stop().await;
+    assert!(seal(&f, Duration::from_millis(50)).await.written);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    for h in [a, b] {
+        assert_eq!(joined(h).await, Err(Refusal::Denied("withdrawn")));
+    }
+    assert!(!approve.is_finished() && !approved.is_finished());
+    assert!(site.note().unwrap().contains("approval.withdraw"));
+    assert_eq!(f.sink.events().len(), before, "control: the log hangs");
+    drop(held);
+    assert_eq!(joined(approve).await, Err(DecideError::Unrecorded));
+    assert_eq!(joined(approved).await, Err(Refusal::Unrecorded));
+    site.ending().ended().await;
+    assert_eq!(
+        f.sink.events()[before..],
+        [
+            "approval.decide",
+            "approval.withdraw",
+            "approval.withdraw",
+            "session.stop"
+        ]
+    );
+    assert_eq!(site.note(), None);
 }
 
 #[tokio::test]

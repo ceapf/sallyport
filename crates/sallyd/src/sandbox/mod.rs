@@ -70,6 +70,8 @@ pub use launch::{
 pub(crate) use launch::{
     in_the_log, instance_containers, logs_a_failed_round, logs_failed_stop_attempt,
 };
+#[cfg(test)]
+pub(crate) use limit::tests as limit_kit;
 pub(crate) use overlap::InstanceState;
 pub use overlap::{
     Claim, Conflict, HarnessClaimError, InstanceClaimError, ReserveError, Sessions, claims,

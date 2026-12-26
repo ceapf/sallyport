@@ -56,6 +56,11 @@ impl Site {
         self.folder.note()
     }
 
+    /// The operational log of the writers.
+    pub(crate) fn oplog(&self) -> Oplog {
+        self.oplog.clone()
+    }
+
     /// The lines of the operational log so far.
     pub(crate) fn logged(&self) -> Vec<String> {
         assert!(self.oplog.flush(Duration::from_secs(5)));
