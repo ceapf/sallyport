@@ -54,9 +54,9 @@ pub type Lookup = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + 
 /// lookups take at most `slots` of its threads, so lookups alone never hold the audit log up
 /// while the pool is larger than that. The daemon's runtime builder (`daemon::runtime`) sets
 /// the pool to `MAX_BLOCKING_THREADS`, which its test
-/// `the_blocking_pool_stays_well_above_the_lookup_cap` keeps well above [`MAX_LOOKUPS`]. Appends
-/// wait on the one audit writer whatever the pool; what bounds how many a sandbox causes is each
-/// socket's rate (on `net.sock`, the admission rate of [`serve_with`]).
+/// `the_blocking_pool_stays_well_above_the_lookup_cap` keeps well above [`MAX_LOOKUPS`]. An append
+/// that waits for the audit log holds a thread. TODO(#553): only the connections and calls a
+/// session may have open bound how many of its appends wait.
 #[derive(Clone)]
 pub struct SystemResolver {
     slots: Arc<Semaphore>,
