@@ -27,6 +27,11 @@
  *   probe setsockopt <family> <type> <level> <option>
  *                                             socket(2), then setsockopt(2) of the value 1, with
  *                                             all 64 bits of <level> and <option> as given
+ *   probe pass <path> <seconds>               asks for a lingering close of <seconds> on a TCP
+ *                                             socket of its own loopback and prints the answer;
+ *                                             sends that socket with a request to the Unix socket
+ *                                             at <path>, prints "passed", then the first line of
+ *                                             the reply; ends after <seconds>
  *
  * Numbers are decimal or 0x-hex. Prints "ok" or "errno=<n>" (send: "sent", "socket errno=<n>" or
  * "sendto errno=<n>"; setsockopt: "socket errno=<n>" when socket(2) failed) and exits 0 or 1;
@@ -37,6 +42,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mqueue.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -234,6 +240,73 @@ static long set_option(char **a) {
     return syscall(SYS_setsockopt, fd, num(a[2]), num(a[3]), value, sizeof value);
 }
 
+static void step(const char *what, long rc) {
+    if (rc < 0) {
+        printf("%s errno=%d\n", what, errno);
+        exit(1);
+    }
+}
+
+/* `probe pass`: see above. The TCP peer reads nothing, so the socket sent has unsent data. */
+static int pass_socket(const char *path, long seconds) {
+    struct sockaddr_in in4;
+    socklen_t len = sizeof in4;
+    memset(&in4, 0, sizeof in4);
+    in4.sin_family = AF_INET;
+    in4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int l = socket(AF_INET, SOCK_STREAM, 0), a = socket(AF_INET, SOCK_STREAM, 0);
+    step("bind", bind(l, (struct sockaddr *)&in4, sizeof in4));
+    step("listen", listen(l, 1));
+    step("getsockname", getsockname(l, (struct sockaddr *)&in4, &len));
+    step("connect", connect(a, (struct sockaddr *)&in4, sizeof in4));
+    step("accept", accept(l, NULL, NULL));
+    static char block[65536];
+    while (send(a, block, sizeof block, MSG_DONTWAIT) > 0) {
+    }
+    struct linger linger = {1, (int)seconds};
+    printf("linger ");
+    report(setsockopt(a, SOL_SOCKET, SO_LINGER, &linger, sizeof linger));
+
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    strncpy(sa.sun_path, path, sizeof sa.sun_path - 1);
+    int u = socket(AF_UNIX, SOCK_STREAM, 0);
+    step("connect to the path", connect(u, (struct sockaddr *)&sa, sizeof sa));
+    char request[] = "GET / HTTP/1.1\r\n\r\n";
+    struct iovec text = {request, sizeof request - 1};
+    union {
+        struct cmsghdr head;
+        char room[CMSG_SPACE(sizeof(int))];
+    } control;
+    memset(&control, 0, sizeof control);
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    m.msg_iov = &text;
+    m.msg_iovlen = 1;
+    m.msg_control = control.room;
+    m.msg_controllen = sizeof control.room;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &a, sizeof a);
+    step("sendmsg", sendmsg(u, &m, 0));
+    close(a);
+    printf("passed\n");
+    fflush(stdout);
+
+    char reply[64];
+    ssize_t n = read(u, reply, sizeof reply - 1);
+    step("read", n);
+    reply[n] = '\0';
+    reply[strcspn(reply, "\r\n")] = '\0';
+    printf("reply %s\n", reply);
+    fflush(stdout);
+    sleep((unsigned)seconds);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "socket") == 0) {
         long fd = socket((int)num(argv[2]), (int)num(argv[3]), (int)num(argv[4]));
@@ -276,10 +349,13 @@ int main(int argc, char **argv) {
     if (argc == 6 && strcmp(argv[1], "setsockopt") == 0) {
         return report(set_option(argv + 2));
     }
+    if (argc == 4 && strcmp(argv[1], "pass") == 0) {
+        return pass_socket(argv[2], num(argv[3]));
+    }
     fprintf(stderr, "usage: probe socket|socketpair <family> <type> <protocol>"
                     " | unshare|clone|clone3 <flags> | syscall <name> [<first>] | mqueue"
                     " | connect|send <family> <type> <protocol> <address> <port>"
-                    " | listen <path> [handoff]"
+                    " | listen <path> [handoff] | pass <path> <seconds>"
                     " | setsockopt <family> <type> <level> <option>\n");
     return 2;
 }
