@@ -4,9 +4,11 @@
 # (make target J) or `- { set: S, shard: k/n }` (make target J-S). Each target's rows agree on n
 # and list every k in 0..n-1 once; every `mutants` and `mutants-wide-<set>` target of the Makefile
 # has rows, and every row names a target; each sharded job passes `MUTANTS_SHARD="$SHARD"` with
-# `SHARD` from `matrix.shard`. A shard left out of the matrix drops its mutants without any job
-# failing, so the check guards "more shards, never fewer mutants". The real nightly.yml and
-# Makefile are checked at the end. Runs via `make test-scripts`.
+# `SHARD` from `matrix.shard`, on one `run: make <target>` line that names its rows' own target
+# and that nothing narrows or continues. A sharded job is never skipped: no `if:` but `always()`,
+# no `needs:`, no matrix `exclude:`, and no MAKEFLAGS in the workflow. A shard left out of the
+# matrix drops its mutants without any job failing, so the check guards "more shards, never fewer
+# mutants". The real nightly.yml and Makefile are checked at the end. Runs via `make test-scripts`.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -173,6 +175,13 @@ wiring "a mutation job with a condition" "job mutants-wide: 'if: matrix.set != '
   "s/^  mutants-wide:\$/&\n    if: matrix.set != 'a'/"
 wiring "a condition as a step's first key" "job mutants: '- if: false' is not 'if: always()'" \
   's/^  mutants-wide:$/      - if: false\n        run: echo x\n&/'
+# A job is skipped with the job it needs.
+wiring "a mutation job that needs another job" "job mutants-wide: 'needs: [setup]' lets" \
+  's/^  mutants-wide:$/&\n    needs: [setup]/'
+wiring "a mutation job that needs jobs in a list" "job mutants: '\"needs\":' lets" \
+  's/^  mutants:$/&\n    "needs":\n      - setup/'
+wiring "a mutation job that needs a job in a flow map" "job mutants: '<<: {needs: setup}' lets" \
+  's/^  mutants:$/&\n    <<: {needs: setup}/'
 wiring "a matrix that excludes rows" "job mutants-wide: 'exclude:' takes rows out" \
   '$s/^/        exclude:\n          - { set: a }\n/'
 wiring "make's flags set in a mutation job" "mutants: 'MAKEFLAGS: -n' changes" \
@@ -239,6 +248,8 @@ lenient "a MUTANTS_SHARD in the repeat job" 1 "loaded-repeat: no shard settings 
   "$(repeatjob)"$'\n'"      - run: make loaded-repeat MUTANTS_SHARD=\"\$SHARD\""
 lenient "a job that needs the repeat job as a scalar" 1 "late: no job may need the loaded-repeat job" \
   "$(repeatjob)"$'\n'"  late:"$'\n'"    needs: loaded-repeat"
+lenient "a job that needs the repeat job by a quoted key" 1 "late: no job may need the loaded-repeat job" \
+  "$(repeatjob)"$'\n'"  late:"$'\n'"    \"needs\" : loaded-repeat"
 lenient "a needs list with a blank line and a comment" 1 "late: no job may need the loaded-repeat job" \
   "$(repeatjob)"$'\n'"  late:"$'\n'"    needs:"$'\n'"      - mutants"$'\n'$'\n'"      # the repeat"$'\n'"      - loaded-repeat"
 lenient "a needs flow list over two lines" 1 "late: no job may need the loaded-repeat job" \
@@ -247,6 +258,8 @@ lenient "a job may need jobs whose names only contain the repeat's" 0 "" \
   "$(repeatjob)"$'\n'"  loaded-repeat-2:"$'\n'"    runs-on: ubuntu-24.04"$'\n'"  late:"$'\n'"    needs: [loaded-repeat-2, xloaded-repeat]"$'\n'"    runs-on: ubuntu-24.04"
 lenient "a needs entry ends at the next job-level key" 0 "" \
   "$(repeatjob)"$'\n'"  late:"$'\n'"    needs: [mutants]"$'\n'"    runs-on: ubuntu-24.04"$'\n'"    steps:"$'\n'"      - run: echo loaded-repeat"
+lenient "a comment that names needs starts no entry" 0 "" \
+  "$(repeatjob)"$'\n'"  late:"$'\n'"    steps:"$'\n'"      # needs: nothing"$'\n'"      - run: echo loaded-repeat"
 f="$tmp/lenient-top.yml"
 printf 'continue-on-error: true\n' >"$f"
 cat "$(workflow lenient-body "$deny"$'\n'"$wide")" >>"$f"

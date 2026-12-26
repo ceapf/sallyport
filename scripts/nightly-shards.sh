@@ -10,12 +10,13 @@
 # `SET: ${{ matrix.set }}` when the rows name sets; a job that ran another target would leave its
 # rows' mutants untested with every row in place (#193). Only `MUTANTS_OUT=<dir>` may follow it,
 # and no deeper line continues it, so the command cannot narrow a list. Nor may a job with rows skip
-# them: its only condition, on the job or a step, is `if: always()`, its matrix has no `exclude`,
-# and nothing in the workflow sets MAKEFLAGS. A shard left out of the matrix drops its mutants
-# without any job failing, so this guards "more shards, never fewer mutants". The `loaded-repeat`
-# job (the #141 repeat, which reports and does not gate) alone carries `continue-on-error: true`, at
-# job level, and no job needs it: on a mutation job the key would remove the zero-survivor gate from
-# the run's conclusion. Prints one line per target; names every problem with the workflow file, then exits 1. Tested by
+# them: its only condition, on the job or a step, is `if: always()`, it needs no other job (it would
+# be skipped with that one), its matrix has no `exclude`, and nothing in the workflow sets
+# MAKEFLAGS. A shard left out of the matrix drops its mutants without any job failing, so this
+# guards "more shards, never fewer mutants". The `loaded-repeat` job (the #141 repeat, which reports
+# and does not gate) alone carries `continue-on-error: true`, at job level, and no job needs it: on
+# a mutation job the key would remove the zero-survivor gate from the run's conclusion. Prints one
+# line per target; names every problem with the workflow file, then exits 1. Tested by
 # tests/scripts/nightly_shards_test.sh, which also checks the real nightly.yml and Makefile.
 set -euo pipefail
 
@@ -54,6 +55,7 @@ shard_env='SHARD: ${{ matrix.shard }}'
 set_env='SET: ${{ matrix.set }}'
 run_line='^(- )?run: make ("[^"]*"|[^"[:space:]]+) MUTANTS_SHARD="\$SHARD"( MUTANTS_OUT=[A-Za-z0-9_./-]+)?$'
 if_key='^(- )?["'\'']?if["'\'']?[[:space:]]*:'
+needs_key='(^|[-{,[:space:]])["'\'']?needs["'\'']?[[:space:]]*:'
 exclude_key='(^|[-{,[:space:]])["'\'']?exclude["'\'']?[[:space:]]*:'
 repeat=loaded-repeat
 # run_col: the column of the `run` key when the last line read was a job's shard run line, else -1.
@@ -81,6 +83,8 @@ while IFS= read -r line || [ -n "$line" ]; do
       bad "${job:-(outside any job)}: '$trimmed' changes what make does"
     elif [[ "$trimmed" =~ $if_key ]] && [ "${trimmed#- }" != "if: always()" ]; then
       skips[${job:--}]+="'$trimmed' is not 'if: always()'"$'\n'
+    elif [[ "$trimmed" =~ $needs_key ]]; then
+      skips[${job:--}]+="'$trimmed' lets another job skip it"$'\n'
     elif [[ "$trimmed" =~ $exclude_key ]]; then
       skips[${job:--}]+="'$trimmed' takes rows out of the matrix"$'\n'
     fi
@@ -139,7 +143,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   fi
   # A needs entry runs from its `needs:` line to the next job-level key or job; blank lines,
   # comments, list items and a flow list's continuation lines stay inside it.
-  if [[ "$trimmed" == needs:* ]]; then
+  if [[ "$trimmed" != "#"* ]] && [[ "$trimmed" =~ $needs_key ]]; then
     in_needs=1
   elif [ "$in_needs" -eq 1 ] && [[ "$line" =~ ^\ {0,4}[^[:space:]#-] ]]; then
     in_needs=0
