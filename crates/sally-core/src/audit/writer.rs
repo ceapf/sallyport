@@ -328,12 +328,7 @@ impl NewEntry {
 
     /// [`Self::masked`], with the writer's own args of a late entry (`super::late`).
     fn marked(&self, redactor: &Redactor, mark: &Map<String, Value>) -> fit::Stored {
-        fit::stored(
-            &self.args,
-            &self.texts,
-            &redactor.with_own(&self.own),
-            mark,
-        )
+        fit::stored(&self.args, &self.texts, &redactor.with_own(&self.own), mark)
     }
 }
 

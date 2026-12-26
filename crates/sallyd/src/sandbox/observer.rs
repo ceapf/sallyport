@@ -100,15 +100,14 @@ impl Shared {
         let Some(reason) = once.offer(offer) else {
             return Ok(());
         };
+        let id = self.subject.id().as_str();
         let written = self
             .launcher
-            .audit(unload_entry(&self.subject, reason), self.level)
+            .audit_ending(id, unload_entry(&self.subject, reason), self.level)
             .await;
         match written {
             Ok(()) => once.written(),
-            Err(_) => self
-                .launcher
-                .unaudited(UNLOAD_EVENT, self.subject.id().as_str()),
+            Err(_) => self.launcher.unaudited(UNLOAD_EVENT, id),
         }
         written
     }

@@ -1705,17 +1705,28 @@ So after `session.stop` nothing agent-originated of the session is written: no `
 `session.stop` either. Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
 does), the watchdog's (`session.resource_limit`, `session.kill_failed`), an `infer.refuse` that was
 being written, and egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
-session follows it (RT-AUD-03), except entries still outstanding at teardown (TODO(#156)):
-(i) of the session's proxy, an append that still waited or ran when the egress stop's second bound
+session follows it (RT-AUD-03), except entries of the session's proxy still outstanding at teardown
+(TODO(#156)): an append that still waited or ran when the egress stop's second bound
 ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connections 5 s to end by
 themselves, aborts what is left, then waits up to 5 s more until that has ended and what was asked
 for is written, a dropped body's `egress.response` included (#72); a log slowed by many tunnels at
-once can take longer. An egress handle that is only dropped waits for nothing; (ii) of the watchdog
-and of an instance's observer, an append whose task was aborted while it waited for or ran its
-blocking write (their drop aborts it). Such an entry holds the sandbox's own request text (host,
-target), redacted with the session's own forms whenever it lands (the session's egress sink
-attaches them to each entry and the writer masks with them; RT-SEC-07), plus counts and secret names; watchdog entries
-hold no sandbox text. A panic reported after the seal is an oplog line only.
+once can take longer. An egress handle that is only dropped waits for nothing. Such an entry holds
+the sandbox's own request text (host, target), redacted with the session's own forms whenever it
+lands (the session's egress sink attaches them to each entry and the writer masks with them;
+RT-SEC-07), plus counts and secret names. A panic reported after the seal is an oplog line only.
+
+**One writer for the entries a stop waits for** (`sandbox/ending.rs`). `session.timeout`,
+`session.crash`, `approval.withdraw`, `infer.unload`, `session.stop`, `sandbox.stop`,
+`sandbox.stop_failed` and the watchdog's and the observer's entries come from several tasks, and
+each session has one queue for them. An entry is written once those handed over before it have
+ended, so the log has them in the order they were asked for. `session.stop` goes the same way, so
+the seal never refuses one that was handed over before it. An entry handed over is tried also
+when its asker is gone; one of the watchdog's, the observer's or the launcher's that the log
+refuses then is an oplog line. `session.closed`, and the release of the secrets of a launch
+nobody received, wait for what the queue was handed by then. A watchdog or an observer is told
+to end and not waited for, so one that is just then on its way from a reading to its entry could
+hand that over later (TODO(#156)). The queue is in memory: a `sallyd` that is ended by force
+drops the entries still in it.
 
 A session with no `session.closed` is one whose teardown did not complete, or whose
 `session.closed` append was refused; the oplog names the latter (an error line naming only the

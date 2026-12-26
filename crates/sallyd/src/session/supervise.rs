@@ -39,16 +39,17 @@
 //! its `in_flight`: a write in flight at the deadline lands before it or fails, and a failed
 //! write means no effect. Teardown entries (`sandbox.*`, the watchdog's, an `infer.refuse` that
 //! was being written, egress closes) follow it, and `session.closed` follows them, except entries
-//! still outstanding at teardown (TODO(#156)): of the session's proxy, an append that still waited
+//! of the session's proxy still outstanding at teardown (TODO(#156)): an append that still waited
 //! or ran when the egress stop's second bound ran out (`egress::net::ENTRY_GRACE`; an oplog line
-//! says how many), a dropped body's `egress.response` included (#72); of the watchdog and of an
-//! instance's observer, an append whose task was aborted while it waited for or ran its blocking
-//! write. Such an entry
-//! holds the sandbox's own request text (host, target), redacted with the session's own forms
-//! whenever it lands, plus counts and secret names; watchdog entries hold no sandbox text. A
-//! refused `session.closed` append is an oplog line, and the stop still answers `Stopped`. A shell
-//! is killed and a fetch's exchange dropped at the stop signal, so an operation still running past
-//! the bound is a file operation inside its blocking call, which is never cut: the stop then
+//! says how many), a dropped body's `egress.response` included (#72). Such an entry holds the
+//! sandbox's own request text (host, target), redacted with the session's own forms whenever it
+//! lands, plus counts and secret names.
+//! The entries this stop waits for, the watchdog's and the observer's too, are written one after
+//! the other in the order they were asked for (`sandbox/ending.rs`, with what it leaves open), and
+//! `session.closed` waits for them also when their asker is gone. A refused `session.closed`
+//! append is an oplog line, and the stop still answers `Stopped`. A shell is killed and a fetch's
+//! exchange dropped at the stop signal, so an operation still running past the bound is a file
+//! operation inside its blocking call, which is never cut: the stop then
 //! answers `Failed`, the session keeps its claims and its watchdog, and the
 //! supervisor removes the container by itself once the operation returns (its `tool.result` is
 //! refused by the seal). A container that cannot be confirmed gone keeps its session closing too,
@@ -742,7 +743,7 @@ impl Registry {
 
     /// [`Self::note`] of a built `entry`.
     async fn noted(&self, record: &Recorder, event: &'static str, entry: NewEntry) {
-        if !record.append(entry).await {
+        if !record.append_ending(entry).await {
             self.p.oplog.error(
                 LOG,
                 "session entry not audited",
