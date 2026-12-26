@@ -19,6 +19,12 @@ use super::container::*;
 pub const BOUND: Duration = Duration::from_secs(60);
 /// The engine's context in these tests, in tokens.
 pub const CONTEXT: u32 = 512;
+/// The token limit of a short chat.
+pub const SHORT: u32 = 16;
+/// A token limit with room for a model's thoughts and the text after them.
+pub const ROOM_TO_THINK: u32 = 1024;
+/// A context that a chat with that limit fits in.
+pub const WIDE: u32 = 2048;
 /// The most processes and threads an instance may have (its `--pids-limit`).
 pub const MAX_TASKS: u64 = 64;
 /// How long the harness that leaves takes its stream, in seconds.
@@ -81,22 +87,70 @@ pub fn assert_status(got: &str, status: &str) {
     assert!(got.starts_with(&line), "{status}: {got}");
 }
 
-/// The first choice of the whole reply `got`.
+/// The whole reply `got`.
 #[track_caller]
-fn choice(got: &str) -> Value {
+pub fn whole(got: &str) -> Value {
     assert_status(got, "200");
     let (_, body) = got.split_once("\r\n\r\n").unwrap();
-    let reply: Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {got}"));
-    reply["choices"][0].clone()
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {got}"))
 }
 
-/// The control of every leg: a short whole chat is answered on the same path, with some text.
+/// The deltas of the streamed reply `got`, as far as it came.
+fn deltas(got: &str) -> impl Iterator<Item = Value> {
+    let events = got.lines().filter_map(|l| l.strip_prefix("data: "));
+    let events = events.filter_map(|e| serde_json::from_str::<Value>(e).ok());
+    events.map(|e| e["choices"][0]["delta"].clone())
+}
+
+/// What shows that a chat was answered.
+#[derive(Clone, Copy, Debug)]
+pub enum Proof {
+    /// Text, as the stand-in's `valid` mode has in every answer.
+    Text,
+    /// Tokens. A model that thinks can spend a whole small limit on that, and the broker leaves
+    /// it out of the reply (#466): the text is then empty, and the engine worked all the same.
+    Tokens,
+}
+
+impl Proof {
+    /// Whether the whole reply `reply`, to a chat with the token limit `limit`, shows it.
+    pub fn holds(self, reply: &Value, limit: u32) -> bool {
+        let choice = &reply["choices"][0];
+        match self {
+            Self::Text => choice["message"]["content"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            Self::Tokens => {
+                let finish = choice["finish_reason"].as_str();
+                let made = reply["usage"]["completion_tokens"].as_u64();
+                matches!(finish, Some("stop" | "length"))
+                    && made.is_some_and(|n| (1..=u64::from(limit)).contains(&n))
+            }
+        }
+    }
+
+    /// Whether the streamed reply `got` shows it, whole or cut: with [`Self::Tokens`], that it
+    /// had begun, which the engine says in an event with the role.
+    pub fn holds_streamed(self, got: &str) -> bool {
+        deltas(got).any(|d| match self {
+            Self::Text => d["content"].as_str().is_some_and(|t| !t.is_empty()),
+            Self::Tokens => d["role"] == "assistant",
+        })
+    }
+}
+
+/// The control of the stand-in's legs: a short whole chat is answered on the same path, with some
+/// text. The bundled engine's count its tokens ([`assert_answers_with`]).
 pub async fn assert_answers(x: &Lx, s: &SessionInfo) {
+    assert_answers_with(x, s, Proof::Text, SHORT).await;
+}
+
+/// A whole chat with the token limit `limit` is answered, as `proof` shows.
+pub async fn assert_answers_with(x: &Lx, s: &SessionInfo, proof: Proof, limit: u32) {
     let mut hi = chat("Say hello.", false);
-    hi["max_tokens"] = json!(16);
-    let choice = choice(&ask(x, s, &hi).await);
-    let text = choice["message"]["content"].as_str().unwrap_or_default();
-    assert!(!text.is_empty(), "{choice}");
+    hi["max_tokens"] = json!(limit);
+    let reply = whole(&ask(x, s, &hi).await);
+    assert!(proof.holds(&reply, limit), "{proof:?}: {reply}");
 }
 
 /// Polls `done` every 50 ms until it holds; fails the test naming `what` after [`BOUND`].
@@ -223,14 +277,19 @@ pub fn wget_chat(body: &Value) -> String {
     )
 }
 
-/// Leg: a whole chat and a streamed one are answered to their end.
+/// Leg: a whole chat and a streamed one are answered to their end, with some text.
 pub async fn answers_whole_and_streamed(x: &Lx, s: &SessionInfo) {
-    assert_answers(x, s).await;
+    answers_both_ways(x, s, Proof::Text, SHORT).await;
+}
+
+/// The same with the token limit `limit`, as `proof` shows.
+pub async fn answers_both_ways(x: &Lx, s: &SessionInfo, proof: Proof, limit: u32) {
+    assert_answers_with(x, s, proof, limit).await;
     let mut streamed = chat("Say hello.", true);
-    streamed["max_tokens"] = json!(16);
+    streamed["max_tokens"] = json!(limit);
     let got = ask(x, s, &streamed).await;
     assert_status(&got, "200");
-    assert!(got.contains(r#""content":""#), "{got}");
+    assert!(proof.holds_streamed(&got), "{proof:?}: {got}");
     assert!(got.contains("data: [DONE]\n\n"), "{got}");
 }
 
@@ -239,7 +298,7 @@ pub async fn answers_whole_and_streamed(x: &Lx, s: &SessionInfo) {
 pub async fn stops_at_the_token_limit(x: &Lx, s: &SessionInfo) {
     let mut one = chat("Count from one to one hundred.", false);
     one["max_tokens"] = json!(1);
-    let choice = choice(&ask(x, s, &one).await);
+    let choice = &whole(&ask(x, s, &one).await)["choices"][0];
     assert_eq!(choice["finish_reason"], "length", "{choice}");
 }
 
@@ -270,13 +329,14 @@ pub async fn refuses(x: &Lx, s: &SessionInfo, body: fn(bool) -> Value, status: u
 
 /// Leg: a harness on `image` that leaves in the middle of a long reply, through the relay in its
 /// own container, frees the engine: the next chat is answered inside `next`. Control: the harness
-/// had a part of the stream before it left. When its client began and when it had left, on the
-/// kernel's clock ([`uptime`]); it stays [`STAYS`] seconds.
+/// had a part of the stream before it left, as `proof` shows. When its client began and when it
+/// had left, on the kernel's clock ([`uptime`]); it stays [`STAYS`] seconds.
 pub async fn is_freed_by_a_harness_that_leaves(
     x: &Lx,
     s: &SessionInfo,
     image: ImageRef,
     next: Duration,
+    proof: Proof,
 ) -> (f64, f64) {
     let h = harness(x, s, image).await;
     let long = chat("Count from one to one thousand, in words.", true);
@@ -287,7 +347,7 @@ pub async fn is_freed_by_a_harness_that_leaves(
         wget_chat(&long)
     );
     let (_, got) = within(h.name(), &script).await;
-    assert!(got.contains(r#""content":""#), "{got}");
+    assert!(proof.holds_streamed(&got), "{proof:?}: {got}");
     assert!(!got.contains("[DONE]"), "{got}");
     let at = |mark: &str| {
         let line = got.lines().find_map(|l| l.strip_prefix(mark));
@@ -295,7 +355,7 @@ pub async fn is_freed_by_a_harness_that_leaves(
     };
     let stamps = (at("began "), at("left "));
     let began = Instant::now();
-    assert_answers(x, s).await;
+    assert_answers_with(x, s, proof, SHORT).await;
     assert!(began.elapsed() < next, "{:?}", began.elapsed());
     let first = x.events.all();
     let first = first.iter().find(|(e, _)| e == "llm.response").unwrap();
@@ -332,6 +392,11 @@ pub async fn ends_a_costly_chat(x: &Lx, s: &SessionInfo, total: Duration) -> Str
 /// Leg: an engine that is killed between two chats ends its session `model-lost`.
 pub async fn is_lost_between_chats(x: &Lx, reg: &Registry, s: &SessionInfo) {
     assert_answers(x, s).await;
+    is_lost_after_a_chat(x, reg, s).await;
+}
+
+/// The same once its one chat was answered.
+pub async fn is_lost_after_a_chat(x: &Lx, reg: &Registry, s: &SessionInfo) {
     let killed = podman(&["kill", &format!("sp-infer-{}", s.id)]);
     assert!(killed.status.success(), "{killed:?}");
     until_ended(x, reg).await;
@@ -342,8 +407,8 @@ pub async fn is_lost_between_chats(x: &Lx, reg: &Registry, s: &SessionInfo) {
 /// Leg: at its peak, a chat included, the engine has fewer processes and threads than its limit
 /// ([`MAX_TASKS`]), so that limit cuts no honest chat. The count is the kernel's own, of the
 /// instance's cgroup.
-pub async fn stays_below_its_process_limit(x: &Lx, s: &SessionInfo) {
-    answers_whole_and_streamed(x, s).await;
+pub async fn stays_below_its_process_limit(x: &Lx, s: &SessionInfo, proof: Proof) {
+    answers_both_ways(x, s, proof, SHORT).await;
     let cg = instance_cgroup(x, s).await;
     assert_eq!(cg.number("pids.max"), MAX_TASKS);
     let peak = cg.number("pids.peak");

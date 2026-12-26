@@ -66,6 +66,11 @@ fn model(x: &Lx, user: &Paths, digest: &str) -> HandOff {
 
 /// A session served the model by the bundled engine, which was waited for while it loaded.
 async fn served(x: &Lx) -> (Arc<Registry>, SessionInfo) {
+    served_within(x, CONTEXT).await
+}
+
+/// The same with a context of `context` tokens.
+async fn served_within(x: &Lx, context: u32) -> (Arc<Registry>, SessionInfo) {
     let digest = named();
     let user = Paths::from_env().unwrap();
     let model = model(x, &user, &digest);
@@ -73,7 +78,7 @@ async fn served(x: &Lx) -> (Arc<Registry>, SessionInfo) {
     let m = ModelStart {
         image: image(&user),
         // As the estimate says: these rows also show that it holds the engine.
-        size: model.needs().size(CONTEXT, bound).unwrap(),
+        size: model.needs().size(context, bound).unwrap(),
         cpus: Cpus::from_millis(4000),
         model: VerifiedModel::handed(model),
         limits: Limits {
@@ -91,14 +96,20 @@ async fn stop(reg: &Arc<Registry>, s: &SessionInfo) {
     assert_eq!(stopped, Some(StopOutcome::Stopped));
 }
 
+/// The control of these legs: a short chat is answered. The model may think before it answers, so
+/// its tokens are counted, not its text.
+async fn answers(x: &Lx, s: &SessionInfo) {
+    assert_answers_with(x, s, Proof::Tokens, SHORT).await;
+}
+
 /// It loads, answers its readiness route, and frames a whole and a streamed reply as the broker
-/// reads them.
+/// reads them. The one leg that wants text of it, with room for a model that thinks first.
 #[test]
 fn the_engine_loads_and_answers_whole_and_streamed() {
     rt().block_on(async {
         let x = Lx::new();
-        let (reg, s) = served(&x).await;
-        answers_whole_and_streamed(&x, &s).await;
+        let (reg, s) = served_within(&x, WIDE).await;
+        answers_both_ways(&x, &s, Proof::Text, ROOM_TO_THINK).await;
         stop(&reg, &s).await;
         assert_story(&x, &["llm.response"; 2], &["stopped"], "request");
     });
@@ -122,7 +133,7 @@ fn a_prompt_past_the_context_is_a_400() {
         let x = Lx::new();
         let (reg, s) = served(&x).await;
         refuses(&x, &s, past_the_context, 400).await;
-        assert_answers(&x, &s).await;
+        answers(&x, &s).await;
         stop(&reg, &s).await;
     });
 }
@@ -134,7 +145,7 @@ fn a_schema_of_an_unknown_type_is_a_500() {
         let x = Lx::new();
         let (reg, s) = served(&x).await;
         refuses(&x, &s, unknown_schema, 500).await;
-        assert_answers(&x, &s).await;
+        answers(&x, &s).await;
         stop(&reg, &s).await;
     });
 }
@@ -148,7 +159,7 @@ fn a_harness_that_leaves_frees_the_engine() {
         let (reg, s) = served(&x).await;
         // When the bundled engine saw its connection end is not read: it says so nowhere.
         let next = Duration::from_secs(20);
-        let _ = is_freed_by_a_harness_that_leaves(&x, &s, test_image(), next).await;
+        let _ = is_freed_by_a_harness_that_leaves(&x, &s, test_image(), next, Proof::Tokens).await;
         stop(&reg, &s).await;
     });
 }
@@ -169,7 +180,7 @@ fn a_costly_schema_ends_inside_the_total_limit() {
             let lost = ["llm.response model-lost"];
             assert_story(&x, &lost, &["deadline"], "model-lost");
         } else {
-            assert_answers(&x, &s).await;
+            answers(&x, &s).await;
             stop(&reg, &s).await;
         }
     });
@@ -181,7 +192,8 @@ fn an_engine_that_is_killed_ends_its_session() {
     rt().block_on(async {
         let x = Lx::new();
         let (reg, s) = served(&x).await;
-        is_lost_between_chats(&x, &reg, &s).await;
+        answers(&x, &s).await;
+        is_lost_after_a_chat(&x, &reg, &s).await;
     });
 }
 
@@ -191,7 +203,7 @@ fn the_engine_stays_below_its_process_limit() {
     rt().block_on(async {
         let x = Lx::new();
         let (reg, s) = served(&x).await;
-        stays_below_its_process_limit(&x, &s).await;
+        stays_below_its_process_limit(&x, &s, Proof::Tokens).await;
         stop(&reg, &s).await;
     });
 }

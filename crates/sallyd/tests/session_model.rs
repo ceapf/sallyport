@@ -812,7 +812,8 @@ fn leaves_through_the_relay(image: ImageRef) {
         m.limits.gap = Duration::from_secs(20);
         let s = start(&x, &reg, m).await.unwrap();
         let next = Duration::from_secs(10);
-        let (began, left) = is_freed_by_a_harness_that_leaves(&x, &s, image, next).await;
+        let (began, left) =
+            is_freed_by_a_harness_that_leaves(&x, &s, image, next, Proof::Text).await;
         let ended = ["cat", "/tmp/ended"];
         let (code, ended) = exec_in(&format!("sp-infer-{}", s.id), &ended);
         assert_eq!(code, 0, "{ended}");
@@ -879,7 +880,73 @@ fn the_token_limit_and_the_process_count_are_read() {
         let reg = registry(&x);
         let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
         stops_at_the_token_limit(&x, &s).await;
-        stays_below_its_process_limit(&x, &s).await;
+        stays_below_its_process_limit(&x, &s, Proof::Text).await;
         stop(&reg, &s).await;
     });
+}
+
+/// The bodies that `tests/engine_rows.rs` runs with a model that thinks, asked of a stand-in that
+/// does (`thinks`). A small limit goes into its thoughts: its reply has no text and counts its
+/// tokens. With room for more, its text comes, whole and streamed.
+#[test]
+fn a_model_that_thinks_is_known_by_its_tokens() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let mut m = model(&x, "thinks");
+        m.size.context = WIDE;
+        let s = start(&x, &reg, m).await.unwrap();
+        let mut short = chat("Say hello.", false);
+        short["max_tokens"] = json!(SHORT);
+        let reply = whole(&ask(&x, &s, &short).await);
+        assert!(!Proof::Text.holds(&reply, SHORT), "{reply}");
+        assert!(Proof::Tokens.holds(&reply, SHORT), "{reply}");
+        assert_eq!(reply["choices"][0]["finish_reason"], "length", "{reply}");
+        short["stream"] = json!(true);
+        let got = ask(&x, &s, &short).await;
+        assert!(!Proof::Text.holds_streamed(&got), "{got}");
+        stays_below_its_process_limit(&x, &s, Proof::Tokens).await;
+        answers_both_ways(&x, &s, Proof::Text, ROOM_TO_THINK).await;
+        stop(&reg, &s).await;
+    });
+}
+
+/// The same for a harness that leaves while the model thinks: it had the stream's first event, and
+/// the next chat is answered long before that stream would have ended: about 5 s of its 10 are
+/// left. By hand, with the broker reading on when nobody takes the stream any more, it is not.
+#[test]
+fn a_harness_that_leaves_a_model_that_thinks_frees_the_engine() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let s = start(&x, &reg, model(&x, "thinks")).await.unwrap();
+        let next = Duration::from_secs(3);
+        let _ = is_freed_by_a_harness_that_leaves(&x, &s, test_image(), next, Proof::Tokens).await;
+        stop(&reg, &s).await;
+    });
+}
+
+/// What counts as an answer by its tokens: an end by itself or at the limit, and from one token
+/// to the limit. No token, one too many, no count and another end do not.
+#[test]
+fn an_answer_has_from_one_token_to_its_limit() {
+    let reply = |finish: &str, usage: Value| {
+        let message = json!({"role": "assistant", "content": ""});
+        json!({"choices": [{"index": 0, "message": message, "finish_reason": finish}],
+               "usage": usage})
+    };
+    let made = |n: u32| json!({"completion_tokens": n});
+    for (finish, usage, holds) in [
+        ("length", made(SHORT), true),
+        ("stop", made(1), true),
+        ("length", made(0), false),
+        ("length", made(SHORT + 1), false),
+        ("length", json!({"total_tokens": 9}), false),
+        ("length", Value::Null, false),
+        ("tool_calls", made(1), false),
+    ] {
+        let reply = reply(finish, usage);
+        assert_eq!(Proof::Tokens.holds(&reply, SHORT), holds, "{reply}");
+        assert!(!Proof::Text.holds(&reply, SHORT), "{reply}");
+    }
 }

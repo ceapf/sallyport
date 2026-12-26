@@ -28,6 +28,9 @@ const FILED: Duration = Duration::from_secs(2);
 const PAUSE: Duration = Duration::from_millis(100);
 /// Events before a stream's end, or before what the mode does in its middle.
 const EVENTS: usize = 3;
+/// The tokens the `thinks` mode thinks before its answer, which is one more. A stream of them
+/// lasts longer than the harness that leaves stays (`STAYS` in `common::served`).
+const THOUGHTS: u32 = 100;
 /// What the `grow` mode writes at a time.
 const BLOCK: usize = 1024 * 1024;
 /// The blocks it holds at its peak: 256 MiB.
@@ -56,6 +59,10 @@ enum Mode {
     Spin,
     /// Falls silent in the middle of a stream, until its client leaves.
     Silent,
+    /// Thinks for [`THOUGHTS`] tokens in `reasoning_content`, then answers, as the bundled
+    /// engine does with a model that thinks. It stops at the chat's token limit, so a small one
+    /// leaves no text.
+    Thinks,
     /// As `Valid`, once a link has stood at the socket's name for [`LINKED`] and then a file for
     /// [`FILED`].
     Planted,
@@ -75,6 +82,7 @@ fn mode(word: &str) -> io::Result<Mode> {
         "grow" => Mode::Grow,
         "spin" => Mode::Spin,
         "silent" => Mode::Silent,
+        "thinks" => Mode::Thinks,
         "planted" => Mode::Planted,
         "linked" => Mode::Linked,
         "400" => Mode::Status(400),
@@ -164,6 +172,9 @@ fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
             std::hint::spin_loop();
         }
     }
+    if mode == Mode::Thinks {
+        return think(conn, &body);
+    }
     if !body.contains(r#""stream":true"#) {
         let one = [r#""max_tokens":1,"#, r#""max_tokens":1}"#];
         let one = one.iter().any(|m| body.contains(m));
@@ -192,6 +203,46 @@ fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
     event(conn, "{}", r#""stop""#)?;
     piece(conn, DONE)?;
     conn.write_all(b"0\r\n\r\n")
+}
+
+/// Answers the chat `body` as mode `thinks` does.
+fn think(conn: &mut UnixStream, body: &str) -> io::Result<()> {
+    let limit = limit(body).ok_or_else(|| io::Error::other("a chat without its max_tokens"))?;
+    let thoughts = limit.min(THOUGHTS);
+    let says = limit > THOUGHTS;
+    let finish = if says { "stop" } else { "length" };
+    if !body.contains(r#""stream":true"#) {
+        let thought = "hm ".repeat(thoughts as usize);
+        let text = if says { "hello" } else { "" };
+        let message =
+            format!(r#"{{"role":"assistant","content":"{text}","reasoning_content":"{thought}"}}"#);
+        let choice = format!(r#"{{"index":0,"message":{message},"finish_reason":"{finish}"}}"#);
+        let made = thoughts + u32::from(says);
+        let usage = format!(r#"{{"completion_tokens":{made}}}"#);
+        return whole(
+            conn,
+            &format!(r#"{{"choices":[{choice}],"usage":{usage}}}"#),
+        );
+    }
+    conn.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+    event(conn, r#"{"role":"assistant","content":null}"#, "null")?;
+    for _ in 0..thoughts {
+        event(conn, r#"{"reasoning_content":"hm "}"#, "null")?;
+        std::thread::sleep(PAUSE);
+    }
+    if says {
+        event(conn, r#"{"content":"hello"}"#, "null")?;
+    }
+    event(conn, "{}", &format!(r#""{finish}""#))?;
+    piece(conn, DONE)?;
+    conn.write_all(b"0\r\n\r\n")
+}
+
+/// The chat's `max_tokens`, which the broker always writes.
+fn limit(body: &str) -> Option<u32> {
+    let (_, rest) = body.split_once(r#""max_tokens":"#)?;
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    rest.get(..end)?.parse().ok()
 }
 
 /// Takes and uses [`GROWN`] blocks of memory, and gives them back.
