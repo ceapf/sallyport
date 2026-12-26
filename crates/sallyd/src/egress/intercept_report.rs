@@ -19,6 +19,7 @@ use super::State;
 use crate::egress::authority::{Authority, with_target};
 use crate::egress::redact::{Ending, OnRedacted, Redaction, Report, Tally};
 use crate::egress::tunnel::End;
+use crate::sandbox::audit_place::PlacedLog;
 
 /// Appends one response's `egress.response` entry, once, when its body ends.
 pub(super) struct ResponseReport {
@@ -28,7 +29,7 @@ pub(super) struct ResponseReport {
     pub(super) target: String,
     pub(super) status: StatusCode,
     pub(super) redaction: Arc<Redaction>,
-    pub(super) sink: Arc<dyn crate::sandbox::AuditSink>,
+    pub(super) sink: PlacedLog,
     pub(super) level: AuditLevel,
 }
 
@@ -59,10 +60,12 @@ impl ResponseReport {
             &self.redaction,
             tally,
         );
-        let (sink, level, st) = (Arc::clone(&self.sink), self.level, Arc::clone(&self.state));
+        let st = Arc::clone(&self.state);
         // TODO(#72): a dropped body's entry may land after `egress.close`.
-        let h = runtime.spawn_blocking(move || {
-            let ok = sink.append(entry, level).is_ok();
+        let written = self.sink.append(entry, self.level);
+        // A task of its own: a dropped body has nobody to wait for the answer.
+        let h = runtime.spawn(async move {
+            let ok = written.await;
             if !ok {
                 // TODO(#49): log an entry that could not be written; the tunnel ends `error`.
                 st.held_failed.store(true, Ordering::Relaxed);
@@ -82,7 +85,7 @@ impl ResponseReport {
 impl OnRedacted for ResponseReport {
     fn ended(&self, how: Ending, tally: Tally) -> Option<Report> {
         let work = self.start(how, &tally)?;
-        // A dropped body has nobody to wait: the append runs on its own blocking task.
+        // A dropped body has nobody to wait: the append is in the place, its answer on a task.
         (how != Ending::Dropped).then_some(work)
     }
 }

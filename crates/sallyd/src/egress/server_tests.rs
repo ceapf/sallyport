@@ -1430,6 +1430,23 @@ async fn rt_aud_04_a_stop_during_the_lookup_leaves_the_entry_naming_the_target()
     assert_eq!(rig.sink.args("egress.resolve"), resolve);
 }
 
+/// RT-AUD-06: the entries of a session's connections that wait at the audit log leave the
+/// daemon's threads to the others.
+#[test]
+fn rt_aud_06_a_proxys_waiting_entries_leave_the_blocking_pool_free() {
+    crate::sandbox::audit_place::tests::leaves_the_pool_free(|log| {
+        let proxy = Arc::into_inner(Setup::default().rig().proxy).unwrap();
+        let proxy = Arc::new(Proxy {
+            audit: log,
+            ..proxy
+        });
+        move |entry| {
+            let proxy = Arc::clone(&proxy);
+            async move { proxy.append(entry).await }
+        }
+    });
+}
+
 /// RT-AUD-04, the latch: once an append has failed, egress stays closed for the session. The
 /// allowed CONNECT whose entry failed is never looked up; after the log works again, an allowed
 /// and a denied CONNECT both get no byte (no `200`, no `403`), nothing more is looked up or
@@ -1559,8 +1576,10 @@ async fn a_lookup_that_returns_after_the_latch_is_not_dialled() {
     assert_eq!(rig.sink.events(), ["egress.resolve"]);
 }
 
-/// RT-AUD-04's gate after the entry: an `egress.resolve` being written when another
-/// connection's append fails is written, and then nothing follows it, no lookup.
+/// RT-AUD-04's gate after the entry: an `egress.resolve` being written when the latch is set is
+/// written, and then nothing follows it, no lookup. The test sets the latch by hand: the session's
+/// appends go one at a time, so another connection's fails only once this one has ended, which can
+/// still be before this connection goes on.
 #[tokio::test(start_paused = true)]
 async fn an_entry_written_while_the_latch_set_is_not_followed_by_a_lookup() {
     let rig = Setup {
@@ -1577,7 +1596,7 @@ async fn an_entry_written_while_the_latch_set_is_not_followed_by_a_lookup() {
     client.write_all(&connect("a.mock.test:443")).await.unwrap();
     let held = || rig.sink.held.load(Ordering::SeqCst) == 1;
     spin_until("the entry to be held", held).await;
-    latch_with(&rig, &connect("evil.test:443")).await;
+    rig.proxy.latch.store(true, Ordering::SeqCst);
     rig.sink.release();
     client.shutdown().await.unwrap();
     let mut out = Vec::new();

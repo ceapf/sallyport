@@ -20,11 +20,12 @@ use crate::egress::meter::{BodyEnd, BoxError, Capped, OnEnd};
 use crate::egress::policy::Reason;
 use crate::egress::redact::Redaction;
 use crate::egress::tunnel::End;
+use crate::sandbox::audit_place::PlacedLog;
 
 use super::{MAX_HEADERS, MAX_RESPONSE_HEAD, Out, REQUEST_READ, RESPONSE_READ, State};
 
 /// An `egress.limit` entry a body's end appends, at most once.
-type HeldEntry = Mutex<Option<(NewEntry, Arc<dyn crate::sandbox::AuditSink>)>>;
+type HeldEntry = Mutex<Option<(NewEntry, PlacedLog)>>;
 /// What [`OnEnd::ended`] returns: the work that must finish before the body reports its cut.
 type BeforeCut = Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>;
 
@@ -37,11 +38,11 @@ fn append_held(
 ) -> BeforeCut {
     let (entry, sink) = held.lock().ok()?.take()?;
     // TODO(#72): on a session stop this append may land after `egress.close`.
-    let h = tokio::task::spawn_blocking(move || sink.append(entry, level));
+    let written = sink.append(entry, level);
     let st = Arc::clone(st);
     Some(Box::pin(async move {
         // TODO(#49): log a limit entry that could not be written; the cut happens regardless.
-        if !matches!(h.await, Ok(Ok(()))) {
+        if !written.await {
             st.held_failed.store(true, Ordering::Relaxed);
         }
     }))

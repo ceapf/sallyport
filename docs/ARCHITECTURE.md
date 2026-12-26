@@ -1700,12 +1700,14 @@ So after `session.stop` nothing agent-originated of the session is written: no `
 `session.stop` either. Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
 does), the watchdog's (`session.resource_limit`, `session.kill_failed`), an `infer.refuse` that was
 being written, and egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
-session follows it (RT-AUD-03), except entries of the egress and watchdog writers and of an
-instance's observer still outstanding at teardown (TODO(#156)): (i) an append whose task was
-aborted while it waited for or ran its blocking write (`EgressHandle::shutdown` aborts after its
-grace without awaiting; the handle's, the watchdog's and the observer's drop do the same); (ii) an `egress.response` started
-from a body's drop on a detached blocking task, when the abort drops the body or the client
-abandons it within the grace (#72). Such an entry holds the sandbox's own request text (host,
+session follows it (RT-AUD-03), except entries still outstanding at teardown (TODO(#156)):
+(i) of the session's proxy, an append that still waited or ran when the egress stop's second bound
+ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connections 5 s to end by
+themselves, aborts what is left, then waits up to 5 s more until that has ended and what was asked
+for is written, a dropped body's `egress.response` included (#72); a log slowed by many tunnels at
+once can take longer. An egress handle that is only dropped waits for nothing; (ii) of the watchdog
+and of an instance's observer, an append whose task was aborted while it waited for or ran its
+blocking write (their drop aborts it). Such an entry holds the sandbox's own request text (host,
 target), redacted with the session's own forms whenever it lands (the session's egress sink
 attaches them to each entry and the writer masks with them; RT-SEC-07), plus counts and secret names; watchdog entries
 hold no sandbox text. A panic reported after the seal is an oplog line only.
@@ -1956,13 +1958,16 @@ sallyport/
   slot stays taken until its call returns, even after the 5 s timeout. Lookups and audit appends
   share tokio's blocking pool, so stuck lookups take at most 64 of its threads and never delay
   the audit log: the daemon's runtime (`sallyd::daemon::runtime`) has 512 blocking threads, a
-  relation its test pins (#47). A waiting audit append holds its thread too, and no bound limits
-  how many of them one session has: about 124 at the default limits, and enough to fill the pool
-  with some 400 connections, so that every other session's entries, and the free-space check with
-  its 5 s, wait for a thread (open, fix planned, #553). For lookups each session also has a share
-  of its own, 16 =
-  64 / 4 lookups at once (`sallyd::session::lookup`), so one session naming slow-resolving hosts
-  cannot take every slot; both bounds hold, and a slot is held only while a lookup is in flight.
+  relation its test pins (#47). An audit append that waits for the log holds its thread too, so
+  a session's proxy and its recorder each have one place on the pool (`sandbox::audit_place`): a
+  queue, first come, first served, that one blocking call works off. The places of 64 live sessions
+  and the lookups take less than half of the pool that way (a relation that a test pins;
+  RT-AUD-06). `sallyd`'s own few entries about a session (its start and stop, its watchdog, its
+  engine) take no place and are not counted. What waits in a place when `sallyd` exits has
+  the exit's 1 s at most, and is then lost. For lookups each session also has a share of its own,
+  16 = 64 / 4 lookups at once (`sallyd::session::lookup`), so one session naming slow-resolving
+  hosts cannot take every slot; both bounds hold, and a slot is held only while a lookup is in
+  flight.
   A lookup over either bound is `resolve-failed` at once. Making both numbers configurable: #86.
   Each session's accept loop holds at most `max_connections + 64` accepted connections (the
   extra ones are answered 429); past that it stops accepting until one ends. Admission rate:
@@ -1977,7 +1982,7 @@ sallyport/
   session's egress, as any failed egress append does: see "Egress audit events"); at the stop
   there is no next
   one, so a failed final entry loses its count, and an abort of the accept task before that
-  entry is written (past the stop grace, or a dropped handle) loses it unwritten, as either
+  entry is asked for (past the stop grace, or a dropped handle) loses it unwritten, as either
   loses a connection's `egress.close` (RT-AUD-03's residual). Broker-originated connections
   (the fetch connector) never cross `net.sock` and draw nothing from the rate. Descriptors are
   bounded across sessions (#48): `sallyd` raises its soft `NOFILE` to the hard
@@ -2562,18 +2567,21 @@ sallyport/
   before it escapes and caps it; its callers pass values raw.
   **One session cannot hold up another's entries** (RT-AUD-06). The writer is one for the whole
   daemon. Each session has one place in the line for it: its entries go one at a time through
-  masking and writing, in the order they came, and the entries that name no session form one line
-  of their own. Between sessions the writer is taken first come, first served, and a change of the
-  secrets waits in the same line. So an entry waits for the earlier ones of its own session, for
-  the write in progress, and for at most one write of each other session and one change of the
-  secrets; an entry that such a change overtakes waits like that again, three times at most.
-  Nothing is refused, dropped or timed. What the writer does for an entry is the hash, the write and three syncs (the
-  log, the head file, the folder): 3 ms, 6 ms at most, measured in a release build on a local
-  disk. There, a short entry beside a session that sends the dearest frames below at the full
-  rate waited 3 ms (6 ms at most), and beside 32 connections of one session that write without a
-  pause 4 ms (7 ms at most); with masking under one lock it was up to 350 ms and 118 ms.
-  This holds for an entry that has a thread. A session's waiting entries each hold one, and no
-  bound limits how many (open, fix planned, #553; the proxy's resource bounds above).
+  masking and writing, in the order they came to it, and the entries that name no session form one
+  line of their own. Between sessions the writer is taken first come, first served, and a change
+  of the secrets waits in the same line. So an entry waits for the earlier ones of its own session,
+  for the write in progress, and for at most one write of each other session and one change of the
+  secrets; an entry that such a change overtakes waits at the writer again, three times in all at
+  most, and keeps its place in its session's line. Nothing is refused, dropped or timed. What the
+  writer does for an entry is the hash, the write and three syncs (the log, the head file, the
+  folder): 3 ms, 6 ms at most, measured in a release build on a local disk. There, a short entry
+  beside a session that sends the dearest frames below at the full rate waited 3 ms (6 ms at
+  most), and beside 32 connections of one session that write without a pause 4 ms (7 ms at most);
+  with masking under one lock it was up to 350 ms and 118 ms.
+  This holds for an entry that has a thread. The entries of a session's connections, calls and
+  chats hold two at most, one for its proxy and one for its recorder, each of which writes its
+  own in the order they came (the proxy's resource bounds, above); `sallyd`'s own few about the
+  session are not counted, and do not wait behind those.
   What masking costs is the session's own time. For one entry it is bounded by the largest
   declared text, a tool call's: under the tool-call frame cap (256 KiB raw), masked whole, and
   escaped and hashed whole (#174 streams the escape and the digest). Measured in a release build,
@@ -2584,9 +2592,12 @@ sallyport/
   take up to half a second of processor time in a second, and a burst 0.9 s; an approved action is
   masked again in each entry that holds it (`tool.pending`, `approval.decide`, `tool.run`). An
   `llm.deny` field takes at most 6 ms, 5 a second. The cost adds up over the live secrets and the
-  entries. One session masks one entry at a time, so it takes at most one core and the memory of
-  one search; sessions mask beside each other, so both add up over them, where one lock held them
-  to one core and one search together.
+  entries. These figures are for an entry that no change of the secrets overtakes. One that is
+  overtaken is searched for every set of live secrets it has met, five at most, so its last masking
+  can take several times as long as the first; the others wait for that one if the entry was
+  overtaken three times. One session masks one entry at a time, so it takes at most one core and
+  the memory of one search; sessions mask beside each other, so both add up over them, where one
+  lock held them to one core and one search together.
   Redaction covers forms only: text that is not a form of a secret (a value the sandbox
   transformed, a CONNECT host it logs lower-cased, #160) is not redacted anywhere. A store
   value under 16 bytes is stored and reported short (`SHORT_SECRET_BYTES`: its base64 forms are
@@ -2603,7 +2614,7 @@ sallyport/
   sink of a proxy session with secret grants (interception) also attaches that session's own
   patterns to each of its entries, read from its `Redaction` (the patterns the egress builders
   attach), for the writer's one pass (`SessionRedacted`). So an egress entry that
-  lands after the release (§5.4: an aborted or detached append, #156, #72) is redacted exactly
+  lands after the release (§5.4: one that waited too long for the log, #156) is redacted exactly
   as a live session's entry is: forms only. A launch task that ends before its handle exists
   has its forms released by the cleanup its guard hands it to. Residual, by design: the forms of
   a launch handle dropped without a stop stay redacted, and in memory, until `sallyd` exits.

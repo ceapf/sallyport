@@ -336,7 +336,7 @@ async fn audit_entries_are_written_while_every_lookup_slot_is_stuck() {
     for t in stuck {
         assert_eq!(t.await.unwrap().unwrap(), [public(443)]);
     }
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -349,14 +349,16 @@ async fn past_the_in_flight_bound_nothing_more_is_accepted_until_one_ends() {
         gate: Some(Arc::clone(&gate)),
         ..Ends::default()
     });
-    // Cap 0: every connection is a 429 whose audit append waits at the gate, holding its
-    // in-flight slot. The bound is 0 + 64.
+    // Cap 0: every connection is a 429 whose audit append waits, one of them at the gate and the
+    // others for their place, holding its in-flight slot. The bound is 0 + 64.
     let handle = start(Arc::new(OnePublic), Arc::clone(&audit), 0, &sock);
     let bound = Limits::new(0).in_flight();
+    let waiting = waiting(&handle);
     let clients = connect_paced(&sock, bound + 1).await;
-    until("the bound to fill", || gate.entered() == bound).await;
+    until("the bound to fill", || waiting() == bound).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(gate.entered(), bound, "connection bound+1 is not accepted");
+    assert_eq!(waiting(), bound, "connection bound+1 is not accepted");
+    assert_eq!(gate.entered(), 1, "one append of the session at a time");
     gate.release();
     until("the last one to be served", || {
         audit.rows().len() == bound + 1
@@ -368,7 +370,7 @@ async fn past_the_in_flight_bound_nothing_more_is_accepted_until_one_ends() {
             .iter()
             .all(|r| r == "egress.limit too-many-connections")
     );
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     drop(clients);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -443,7 +445,7 @@ async fn rt_aud_02_a_connection_flood_on_net_sock_is_closed_and_counted() {
         "closing is not a latch: {out}"
     );
     frozen.thaw().await;
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -460,7 +462,7 @@ async fn within_the_rate_nothing_is_counted() {
     assert_eq!(flood(&sock, burst).await, (burst, 0));
     tokio::time::advance(SHED_INTERVAL * 2).await;
     frozen.thaw().await;
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     let rows = audit.rows();
     assert_eq!(rows.len(), burst);
     assert!(
@@ -489,6 +491,29 @@ async fn a_stop_writes_the_count_of_an_unfinished_interval() {
         audit.rows().last().map(String::as_str),
         Some("egress.shed rate closed=5 window_ms=300")
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A dropped handle is cut off and not stopped in order: the count it owes is lost, and never
+/// written as a stop writes it. Sixteen times, since an accept task that takes whichever it sees
+/// first of the two would pass once in two.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_handle_writes_no_count() {
+    use super::super::server::ADMISSION_BURST;
+    let dir = scratch("dropshed");
+    let frozen = freeze();
+    let burst = ADMISSION_BURST as usize;
+    for round in 0..16 {
+        let sock = dir.join(format!("net-{round}.sock"));
+        let audit = Arc::new(Ends::default());
+        let handle = start(Arc::new(OnePublic), Arc::clone(&audit), 32, &sock);
+        assert_eq!(flood(&sock, burst + 1).await, (burst, 1));
+        drop(handle);
+        settle("the proxy to go", || Arc::strong_count(&audit) == 1).await;
+        let shed = |r: &String| r.starts_with("egress.shed");
+        assert!(!audit.rows().iter().any(shed), "round {round}");
+    }
+    frozen.thaw().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -531,7 +556,7 @@ async fn a_failed_count_entry_carries_its_count_into_the_next() {
         Some("egress.shed rate closed=10 window_ms=2000")
     );
     frozen.thaw().await;
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -589,7 +614,7 @@ async fn a_connectors_connection_after_the_latch_gets_no_byte_and_a_tagged_deny(
         Some(&format!("egress.deny audit-failed{tag}"))
     );
     frozen.thaw().await;
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -649,7 +674,7 @@ async fn a_connectors_connections_are_served_and_uncounted_while_the_rate_is_spe
         Some("egress.shed rate closed=3 window_ms=1000")
     );
     frozen.thaw().await;
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -684,7 +709,7 @@ async fn the_count_is_written_before_waiting_connections_are_accepted() {
         "the interval's closes, before any waiting connection"
     );
     frozen.thaw().await;
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     drop(waiting);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -728,7 +753,7 @@ async fn past_the_cap_the_rate_closes_before_the_429() {
     );
     frozen.thaw().await;
     drop(held);
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -957,7 +982,7 @@ async fn dropping_the_handle_aborts_every_connection() {
     })
     .await;
     // The proxy and every connection task hold the sink: once they are gone, a graceful
-    // stop (what a dropped handle without the abort gets) would have written its close.
+    // stop (what a dropped handle without the cut gets) would have written its close.
     until("the proxy to go", || Arc::strong_count(&audit) == 1).await;
     assert_eq!(
         audit.rows(),
@@ -1018,7 +1043,7 @@ async fn a_connectors_connections_are_served_tagged_and_stop_with_the_session() 
     open.read_exact(&mut ok).await.unwrap();
     // A tunnel waiting for its client hello (RT-NET-13) when the listener stops; the stop of a
     // tunnel whose hello passed is `server_tests::stopping_ends_checks_…`.
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     let tag = r#" origin={"call":1,"tool":"fetch"}"#;
     assert_eq!(
         audit.rows(),
@@ -1061,21 +1086,22 @@ async fn the_last_free_slot_serves_a_queued_connector_connection() {
         Some(roots),
     );
     let bound = Limits::new(0).in_flight();
+    let waiting = waiting(&handle);
     let clients = connect_paced(&sock, bound - 1).await;
-    until("all but one slot to fill", || gate.entered() == bound - 1).await;
+    until("all but one slot to fill", || waiting() == bound - 1).await;
     let local = handle
         .connector()
         .unwrap()
         .open(serde_json::json!({"call": 1}))
         .unwrap();
     until("the connector's connection to be served", || {
-        gate.entered() == bound
+        waiting() == bound
     })
     .await;
     gate.release();
     until("every entry", || audit.rows().len() == bound).await;
     assert!(audit.rows().iter().any(|r| r.contains("origin=")));
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     drop((clients, local));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1107,8 +1133,11 @@ async fn dropping_the_handle_ends_a_queued_connector_connection_unserved() {
         Some(roots),
     );
     let bound = Limits::new(0).in_flight();
+    let place = handle.place.clone();
+    let waiting = waiting(&handle);
     let clients = connect_paced(&sock, bound).await;
-    until("every slot to fill", || gate.entered() == bound).await;
+    until("every slot to fill", || waiting() == bound).await;
+    drop(waiting);
     let c = handle.connector().unwrap();
     let mut queued = c.open(serde_json::json!({"call": 1})).unwrap();
     drop(handle);
@@ -1118,13 +1147,97 @@ async fn dropping_the_handle_ends_a_queued_connector_connection_unserved() {
         .expect("the queued connection outlived the handle")
         .unwrap();
     assert!(rest.is_empty(), "{rest:?}");
-    assert_eq!(gate.entered(), bound, "the queued connection was served");
     let refused = c.open(serde_json::json!({"call": 2})).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::BrokenPipe);
     gate.release();
-    assert!(!audit.rows().iter().any(|r| r.contains("origin=")));
+    until("every entry to be written", || place.asked() == 0).await;
+    // The log is this test's alone once no connection is left that could ask for another.
+    until("the proxy to be gone", || Arc::strong_count(&audit) == 1).await;
+    let rows = audit.rows();
+    assert_eq!(rows.len(), bound, "the queued connection was served");
+    assert!(!rows.iter().any(|r| r.contains("origin=")));
     drop(clients);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A listener whose `n` connections each wait for their entry at a shut gate, asked to stop, with
+/// the clock at the moment its wait for them ends. The clock stands still.
+async fn stopped_with_entries_waiting(name: &str, n: usize) -> Stopped {
+    let dir = scratch(name);
+    let sock = dir.join("n.sock");
+    let (gate, open) = Gate::shut();
+    let audit = Arc::new(Ends {
+        gate: Some(gate),
+        ..Ends::default()
+    });
+    let handle = start(Arc::new(OnePublic), Arc::clone(&audit), 0, &sock);
+    let waiting = waiting(&handle);
+    let clients = connect_paced(&sock, n).await;
+    until("the entries to wait", || waiting() == n).await;
+    tokio::time::pause();
+    let stopping = tokio::spawn(handle.shutdown());
+    pass(STOP_GRACE).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    Stopped {
+        audit,
+        open,
+        stopping,
+        _clients: clients,
+    }
+}
+
+struct Stopped {
+    audit: Arc<Ends>,
+    open: Opener,
+    stopping: JoinHandle<usize>,
+    _clients: Vec<UnixStream>,
+}
+
+/// Lets `time` pass on the paused clock, and every task that waits for no more than that run.
+async fn pass(time: Duration) {
+    // A task that has not run yet has not set its timer.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(time + Duration::from_millis(1)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// RT-AUD-03: past its grace a stop still waits for the entries its connections asked for, so what
+/// the session's end writes next comes after them.
+#[tokio::test]
+async fn a_stop_waits_for_the_entries_that_wait_for_the_log() {
+    let s = stopped_with_entries_waiting("stop-waits", 5).await;
+    pass(ENTRY_GRACE - Duration::from_secs(1)).await;
+    assert!(!s.stopping.is_finished(), "the stop went on without them");
+    assert_eq!(s.audit.rows().len(), 0);
+    // The clock stands still while an entry is written, so the wait's last second is long enough.
+    drop(s.open);
+    assert_eq!(s.stopping.await.unwrap(), 0);
+    assert_eq!(s.audit.rows().len(), 5);
+}
+
+/// A log that takes no entry does not hold a stop for ever: it ends after the second wait and says
+/// how many entries it left behind, and they are written once the log takes them.
+#[tokio::test]
+async fn a_stop_says_how_many_entries_still_wait() {
+    let s = stopped_with_entries_waiting("stop-leaves", 5).await;
+    pass(ENTRY_GRACE).await;
+    assert!(s.stopping.is_finished(), "the stop has no end");
+    assert_eq!(s.stopping.await.unwrap(), 5);
+    assert_eq!(s.audit.rows().len(), 0);
+    tokio::time::resume();
+    drop(s.open);
+    until("the entries to be written", || s.audit.rows().len() == 5).await;
+}
+
+/// How many connections of `handle` wait for their entry: each has one append that has been asked
+/// for and has not ended.
+fn waiting(handle: &EgressHandle) -> impl Fn() -> usize + use<> {
+    let place = handle.place.clone();
+    move || place.asked()
 }
 
 /// Starts a listener at `sock` that allows `a.mock.test:443` only.
@@ -1341,7 +1454,7 @@ async fn the_listener_serves_each_connection_and_stops_in_order() {
     open.read_exact(&mut ok).await.unwrap();
     // A tunnel waiting for its client hello (RT-NET-13) when the listener stops; the stop of a
     // tunnel whose hello passed is `server_tests::stopping_ends_checks_…`.
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     assert_eq!(
         audit.rows(),
         [

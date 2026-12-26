@@ -38,10 +38,12 @@
 //! So after `session.stop` no tool, approval or rpc entry of the session is written, whatever
 //! its `in_flight`: a write in flight at the deadline lands before it or fails, and a failed
 //! write means no effect. Teardown entries (`sandbox.*`, the watchdog's, an `infer.refuse` that
-//! was being written, egress closes) follow it, and `session.closed` follows them, except entries of
-//! the egress and watchdog writers and of an instance's observer still outstanding at teardown
-//! (TODO(#156)): an append whose task was aborted while it waited for or ran its blocking write,
-//! and an `egress.response` started from a body's drop on a detached task (#72). Such an entry
+//! was being written, egress closes) follow it, and `session.closed` follows them, except entries
+//! still outstanding at teardown (TODO(#156)): of the session's proxy, an append that still waited
+//! or ran when the egress stop's second bound ran out (`egress::net::ENTRY_GRACE`; an oplog line
+//! says how many), a dropped body's `egress.response` included (#72); of the watchdog and of an
+//! instance's observer, an append whose task was aborted while it waited for or ran its blocking
+//! write. Such an entry
 //! holds the sandbox's own request text (host, target), redacted with the session's own forms
 //! whenever it lands, plus counts and secret names; watchdog entries hold no sandbox text. A
 //! refused `session.closed` append is an oplog line, and the stop still answers `Stopped`. A shell
@@ -753,7 +755,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::{STOP_ATTEMPTS, STOP_RETRY};
-    use crate::egress::net::STOP_GRACE as EGRESS_STOP_GRACE;
+    use crate::egress::net::{ENTRY_GRACE as EGRESS_ENTRY_GRACE, STOP_GRACE as EGRESS_STOP_GRACE};
     use crate::rpc::listen::STOP_GRACE as LISTENER_STOP_GRACE;
     use crate::sandbox::{
         BACKSTOP_GRACE, END_WAIT, EVENTS_TIMEOUT, LONGEST_STOP, PODMAN_TIMEOUT, RM_ATTEMPTS,
@@ -782,7 +784,8 @@ mod tests {
     ///   one behind the event observer's lock), the exec gate behind a stage walk
     ///   ([`WALK_DEADLINE`]), and `remove_container`'s `RM_ATTEMPTS - 1` pauses of [`RM_RETRY`];
     /// - `STOP_ATTEMPTS - 1` pauses of [`STOP_RETRY`];
-    /// - the egress server's stop grace, awaited after the container is gone.
+    /// - the egress server's stop grace, then its wait for the entries still asked for, both after
+    ///   the container is gone.
     ///
     /// A session with an inference instance reads its engine's counters twice before either
     /// removal begins: before the seal, and with the try at the instance's entries after it. One
@@ -816,7 +819,8 @@ mod tests {
         let workspace = PODMAN_TIMEOUT
             + (EVENTS_TIMEOUT * 2 + WALK_DEADLINE) * STOP_ATTEMPTS
             + pauses
-            + EGRESS_STOP_GRACE;
+            + EGRESS_STOP_GRACE
+            + EGRESS_ENTRY_GRACE;
         let instance = PODMAN_TIMEOUT + reading * STOP_ATTEMPTS + pauses + INSTANCE_WAIT;
         let harness = PODMAN_TIMEOUT + pauses + INSTANCE_WAIT;
         for (roles, stops) in [

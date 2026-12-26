@@ -271,12 +271,15 @@ impl HostAddrs for NoOwn {
 
 #[derive(Default)]
 pub(super) struct Sink {
+    /// While a test holds it, no entry is taken.
+    pub(super) hold: tokio::sync::Mutex<()>,
     rows: Mutex<Vec<(String, Value)>>,
     fail_on: Option<&'static str>,
 }
 
 impl AuditSink for Sink {
     fn append(&self, e: NewEntry, _: AuditLevel) -> Result<(), AuditError> {
+        drop(self.hold.blocking_lock());
         if self.fail_on == Some(e.event()) {
             return Err(AuditError::InvalidEntry("fake failure"));
         }
@@ -438,9 +441,19 @@ impl Rig {
         &self,
         target: &str,
     ) -> (String, Option<Client>, tokio::task::JoinHandle<()>) {
-        let (mut c, s) = duplex(1 << 20);
+        let (c, s) = duplex(1 << 20);
         let proxy = Arc::clone(&self.proxy);
         let task = tokio::spawn(async move { proxy.serve(s).await });
+        let (head, tls) = self.tunnel(c, target).await;
+        (head, tls, task)
+    }
+
+    /// As [`Self::open_to`], over `c`, a client's stream to the proxy. Unbounded.
+    pub(super) async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut c: S,
+        target: &str,
+    ) -> (String, Option<tokio_rustls::client::TlsStream<S>>) {
         c.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
             .await
             .unwrap();
@@ -456,7 +469,7 @@ impl Rig {
         if !head.starts_with("HTTP/1.1 200 ") {
             let mut rest = Vec::new();
             let _ = c.read_to_end(&mut rest).await;
-            return (head + &String::from_utf8_lossy(&rest), None, task);
+            return (head + &String::from_utf8_lossy(&rest), None);
         }
         let mut roots = RootCertStore::empty();
         roots.add(self.session_ca.clone()).unwrap();
@@ -472,7 +485,7 @@ impl Rig {
             .connect(name, c)
             .await
             .expect("the session-CA leaf verifies for the grant host");
-        (head, Some(tls), task)
+        (head, Some(tls))
     }
 
     /// Sends `raw` inside the tunnel, closes the sending half, returns what came back (a cut

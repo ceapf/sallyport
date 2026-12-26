@@ -670,8 +670,8 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     /// The upstream closed before a response head: `egress.close` first, then the 502.
     ///
     /// Cancellation: `closed` is set before the first await, so `intercept` never writes a second
-    /// close entry; the append itself is spawned on this future's first poll and finishes even if
-    /// the tunnel's future is dropped (a stop) while it runs.
+    /// close entry; the append itself is put in the proxy's place on this future's first poll and
+    /// finishes even if the tunnel's future is dropped (a stop) while it waits or runs.
     async fn upstream_closed(&self, st: &State) -> Result<Response<Out>, BoxError> {
         st.set_end(End::UpstreamClosed);
         st.closed.store(true, Ordering::Relaxed);

@@ -14,8 +14,9 @@
 //! Latch (RT-AUD-04): once any of the session's egress appends has failed, egress stays
 //! closed. Every later connection is closed unread, without a reply, after one best-effort
 //! `egress.deny` (`audit-failed`), and no entry that would permit an effect (`egress.resolve`,
-//! `egress.allow`, an in-tunnel `egress.request`) is started; one already being written when
-//! the latch set stands with no effect after it. No lookup, dial or forwarded request follows.
+//! `egress.allow`, an in-tunnel `egress.request`) is started; one already asked for when the
+//! latch set, being written or waiting for its place, stands with no effect after it. No lookup,
+//! dial or forwarded request follows.
 
 use std::future::Future;
 use std::io;
@@ -37,6 +38,7 @@ use super::hostaddrs::HostAddrsError;
 use super::policy::{Policy, Reason, Route};
 use super::tunnel::{End, IDLE_LIMIT, Totals};
 use crate::sandbox::AuditSink;
+use crate::sandbox::audit_place::{Place, PlacedLog};
 
 /// Time a client gets to send a complete request head (decision 8).
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -253,6 +255,8 @@ pub struct Proxy<R, D, H> {
     stop: watch::Sender<bool>,
     /// Set by the first append that fails; never cleared (RT-AUD-04).
     latch: Arc<AtomicBool>,
+    /// The place of every connection's appends on the blocking pool (RT-AUD-06).
+    pub(super) place: Place,
 }
 
 /// The `reason` of the `egress.deny` of a connection closed by the latch.
@@ -341,6 +345,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             interception: p.interception,
             stop: watch::Sender::new(false),
             latch: Arc::default(),
+            place: Place::default(),
         }
     }
 
@@ -593,9 +598,11 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     }
 
     /// The audit sink of the connection on this task: entries of a broker-originated connection
-    /// carry its origin (`local.rs`). Taken on the connection's task, before any `spawn_blocking`.
-    fn sink(&self) -> Arc<dyn AuditSink> {
-        super::local::latching(super::local::sink(&self.audit), &self.latch)
+    /// carry its origin (`local.rs`). Taken on the connection's task, which knows the origin; it
+    /// appends in the proxy's place and in no other way.
+    fn sink(&self) -> PlacedLog {
+        let sink = super::local::latching(super::local::sink(&self.audit), &self.latch);
+        PlacedLog::over(sink, &self.place)
     }
 
     /// Whether an append of this session has failed (RT-AUD-04).
@@ -605,8 +612,9 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
 
     /// Appends an entry that permits an effect (a lookup, a dial, a forwarded request) unless the
     /// latch is set; whether the effect may follow (RT-AUD-04). Read again after the append: an
-    /// append of another connection may have failed while this one was being written, and then
-    /// the entry stands with nothing after it.
+    /// append of another connection may have failed while this one waited for its place, or after
+    /// it was written and before this task went on, and then the entry stands with nothing after
+    /// it.
     async fn gated(&self, entry: NewEntry) -> bool {
         !self.latched() && self.append(entry).await && !self.latched()
     }
@@ -621,11 +629,8 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
 
     /// Appends off the runtime; whether the entry was written.
     async fn append(&self, entry: NewEntry) -> bool {
-        let (sink, level) = (self.sink(), self.level);
-        matches!(
-            tokio::task::spawn_blocking(move || sink.append(entry, level)).await,
-            Ok(Ok(()))
-        )
+        let written = self.sink().append(entry, self.level);
+        written.await
     }
 }
 

@@ -129,7 +129,8 @@ fn holds(log: &Arc<SharedAudit>) -> (Sender<()>, Receiver<()>) {
 }
 
 /// An entry that a change of the secrets overtakes gives its turn back twice and no more: the
-/// third time the writer masks it, and it is written ahead of the entry behind it.
+/// third time the writer masks it, and it is written ahead of the entry behind it. It keeps its
+/// session's turn all the while, so the next entry of its session is written after it.
 #[test]
 fn an_entry_overtaken_three_times_is_masked_by_the_writer() {
     let dir = scratch_in_memory("audit-rounds");
@@ -137,6 +138,8 @@ fn an_entry_overtaken_three_times_is_masked_by_the_writer() {
     let secret = format!("sp-third-{}", "v".repeat(20));
     let old = NewEntry::new(Actor::Harness, "rpc.request").session("a");
     let (go, answer) = masked_first(&log, old.args(json!({ "mark": secret })));
+    let second = appends(&log, "a", "second");
+    until(&log, &session("a"), 2);
     log.set_redactor(Redactor::new([("FIRST", "sp-first-value-of-its-own")]));
     let (mut release, has) = holds(&log);
     has.recv_timeout(LONG).unwrap();
@@ -153,6 +156,8 @@ fn an_entry_overtaken_three_times_is_masked_by_the_writer() {
         release.send(()).unwrap();
         has.recv_timeout(LONG).unwrap();
         until(&log, &Line::Writer, 2);
+        let own = log.1.waiting(&session("a"));
+        assert_eq!(own, 2, "the entry gave up its session's place");
         release = next;
     }
     let behind = appends(&log, "b", "behind");
@@ -160,7 +165,8 @@ fn an_entry_overtaken_three_times_is_masked_by_the_writer() {
     release.send(()).unwrap();
     answer.recv_timeout(LONG).unwrap();
     behind.recv_timeout(LONG).unwrap().unwrap();
-    assert_eq!(marks(&dir), ["[REDACTED:THIRD]", "behind"]);
+    second.recv_timeout(LONG).unwrap().unwrap();
+    assert_eq!(marks(&dir), ["[REDACTED:THIRD]", "behind", "second"]);
 }
 
 /// An entry whose secrets changed after it was masked gives its turn at the writer back while it

@@ -438,7 +438,7 @@ async fn the_credentials_are_dropped_when_the_session_listener_shuts_down() {
     let (roots, _) = roots_file(&dir);
     let handle = starter(&dir, roots).start(&sock, s).unwrap();
     assert!(weak.upgrade().is_some(), "held while the session runs");
-    handle.shutdown().await;
+    assert_eq!(handle.shutdown().await, 0);
     assert!(
         weak.upgrade().is_none(),
         "the credentials outlived the session"
