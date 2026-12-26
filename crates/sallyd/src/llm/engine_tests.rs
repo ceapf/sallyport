@@ -534,6 +534,37 @@ async fn an_event_with_nothing_for_the_harness_starts_the_gap_again() {
     assert_eq!(seconds(began), 120);
 }
 
+/// The reasoning an engine sends is counted on the chat it was asked: of a whole reply, and of a
+/// stream, also what came before its first chunk.
+#[tokio::test]
+async fn reasoning_is_counted_on_its_chat() {
+    let message = json!({"content": "ok", "reasoning_content": "hmm"});
+    let choice = json!({"index": 0, "message": message, "finish_reason": "stop"});
+    let one = sized(&json!({"choices": [choice]}).to_string());
+    let thinks = event(&json!({"reasoning_content": "hm"}), &Value::Null);
+    let many = [STREAMED, &thinks, &says("a"), &thinks, &stops(), DONE].concat();
+    for (stream, reply, bytes) in [(false, one, 3), (true, many, 4)] {
+        let mut r = rig();
+        let (engine, asks) = (Arc::clone(&r.engine), chat(stream));
+        let left = asks.left_out.clone();
+        let asked = tokio::spawn(async move { engine.complete(asks).await });
+        let (mut conn, _) = r.asked().await;
+        assert_eq!(left.bytes(), None);
+        conn.write_all(reply.as_bytes()).await.unwrap();
+        match asked.await.unwrap().unwrap() {
+            Reply::Whole(_) => assert!(!stream),
+            Reply::Stream(mut rx) => {
+                let mut last = None;
+                while let Some(item) = rx.recv().await {
+                    last = Some(item);
+                }
+                assert_eq!(last, Some(StreamItem::End));
+            }
+        }
+        assert_eq!(left.bytes(), Some(bytes), "{stream}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_slow_harness_does_not_use_up_the_engines_gap() {
     let mut r = rig();

@@ -8,8 +8,40 @@ use crate::llm::schema::SchemaLimits;
 
 const MODEL: &str = "m-1";
 
+/// The whole reply `bytes`, whose reasoning nobody counts.
+fn whole(bytes: &[u8], model: &str) -> Result<Value, Fault> {
+    super::whole(bytes, model, &LeftOut::default())
+}
+
 fn whole_of(v: &Value) -> Result<Value, Fault> {
     whole(&serde_json::to_vec(v).unwrap(), MODEL)
+}
+
+/// The bytes of a model's reasoning are counted, in a whole reply and over the events of a stream,
+/// also beside text and in an event with nothing for the harness. A reply without any has none.
+#[test]
+fn reasoning_that_is_left_out_is_counted() {
+    let left = LeftOut::default();
+    let message = json!({"content": "hi", "reasoning_content": "h\u{e9}"});
+    let bytes = serde_json::to_vec(&reply(&message, &json!("stop"))).unwrap();
+    super::whole(&bytes, MODEL, &left).unwrap();
+    assert_eq!(left.bytes(), Some(3));
+
+    let left = LeftOut::default();
+    let mut chunks = Chunks::begin(MODEL.to_owned()).counting(left.clone());
+    let mut counts = Vec::new();
+    for d in [
+        json!({"role": "assistant", "content": null, "reasoning_content": null}),
+        json!({"reasoning_content": "hm"}),
+        json!({"content": "hi", "reasoning_content": "hmm"}),
+        json!({"content": "hi"}),
+    ] {
+        chunks
+            .read(&serde_json::to_vec(&delta(&d)).unwrap())
+            .unwrap();
+        counts.push(left.bytes());
+    }
+    assert_eq!(counts, [None, Some(2), Some(5), Some(5)]);
 }
 
 /// A whole reply with this message and finish reason.
@@ -40,7 +72,7 @@ fn sent(e: &Event) -> &Value {
 }
 
 /// The members named are passed on, with the broker's own `object` and `model`; the engine's
-/// other members are not, and the reasoning of a thinking model is one of them.
+/// other members are not, and neither is the reasoning of a thinking model.
 #[test]
 fn a_whole_reply_holds_only_what_is_named() {
     let engine = json!({
@@ -93,7 +125,7 @@ fn what_is_no_object_is_named_by_the_parser() {
 #[test]
 fn a_reply_of_another_shape_is_malformed() {
     let good = || {
-        let mut m = json!({"role": "assistant", "content": "x"});
+        let mut m = json!({"role": "assistant", "content": "x", "reasoning_content": "hm"});
         m["tool_calls"] = json!([call("c", "f")]);
         let mut v = reply(&m, &json!("tool_calls"));
         v["id"] = json!("i");
@@ -119,6 +151,9 @@ fn a_reply_of_another_shape_is_malformed() {
         ("/choices/0/message/role", json!("user")),
         ("/choices/0/message/content", json!(["x"])),
         ("/choices/0/message/content", json!({"text": "x"})),
+        ("/choices/0/message/reasoning_content", json!(["x"])),
+        ("/choices/0/message/reasoning_content", json!({})),
+        ("/choices/0/message/reasoning_content", json!(3)),
         ("/choices/0/message/tool_calls", json!({})),
         ("/choices/0/message/tool_calls/0/type", json!("custom")),
         ("/choices/0/message/tool_calls/0/id", json!(3)),
@@ -136,6 +171,8 @@ fn a_reply_of_another_shape_is_malformed() {
         *v.pointer_mut(at).unwrap() = bad.clone();
         assert_eq!(whole_of(&v), Err(Fault::Malformed), "{at}: {bad}");
     }
+    let thinks = delta(&json!({"content": "x", "reasoning_content": ["x"]}));
+    assert_eq!(stream(&[thinks]), Err(Fault::Malformed), "an event");
     let mut two = good();
     let first = two["choices"][0].clone();
     two["choices"].as_array_mut().unwrap().push(first);
@@ -191,6 +228,7 @@ fn a_skipped_member_is_held_to_the_strict_rules() {
         r#"{"choices":[{"finish_reason":"stop","x":1,"x":2,"message":{}}]}"#,
         r#"{"choices":[{"finish_reason":"stop","message":{"x":1,"x":2}}]}"#,
         r#"{"choices":[{"finish_reason":"stop","message":{"content":"a","content":"b"}}]}"#,
+        r#"{"choices":[{"finish_reason":"stop","message":{"reasoning_content":"a","reasoning_content":"b"}}]}"#,
         r#"{"choices":[{"finish_reason":"stop","message":{}}],"usage":{"x":1,"x":2}}"#,
     ] {
         assert_eq!(

@@ -390,31 +390,33 @@ impl<B: Backend> Llm<B> {
     /// closes without a reply and nobody was there to be told.
     async fn complete(&self, job: Job, gate: &Gate) -> Result<(), Closed> {
         let Job { body, mut reply } = job;
-        let served = match self.admit(body, gate).await {
-            Break(refused) => refused,
-            Continue(chat) => match self.ask(chat, reply.closed()).await {
-                Asked::Answered(Ok(Reply::Stream(rx))) => {
-                    let (tx, out) = mpsc::channel(STREAM_BUFFER);
-                    // Unsent, `out` is gone with it, and the pump records that.
-                    let _ = reply.send(Ok(reply::stream_response(out)));
-                    pump(rx, tx, &self.door, self.cut()).await;
-                    return Ok(());
-                }
-                Asked::Answered(Ok(Reply::Whole(v))) => self.answer(Ok(v)).await,
-                Asked::Answered(Err(e)) => self.answer(Err(e)).await,
-                Asked::Gone => {
-                    let summary = json!({"peer_gone": true});
-                    return self.append(self.door.response(None, summary)).await;
-                }
-                Asked::Stopped if self.lost.load(Ordering::SeqCst) => {
-                    self.answer(Err(BackendError::Lost)).await
-                }
-                Asked::Stopped => {
-                    let summary = json!({"reason": SESSION_STOP});
-                    let entry = self.append(self.door.response(None, summary)).await;
-                    entry.and(Err(Closed(SESSION_STOP)))
-                }
-            },
+        let chat = match self.admit(body, gate).await {
+            Break(refused) => return reply.send(refused).or_else(|unsent| unsent.map(drop)),
+            Continue(chat) => chat,
+        };
+        let door = self.door.of(&chat);
+        let served = match self.ask(chat, reply.closed()).await {
+            Asked::Answered(Ok(Reply::Stream(rx))) => {
+                let (tx, out) = mpsc::channel(STREAM_BUFFER);
+                // Unsent, `out` is gone with it, and the pump records that.
+                let _ = reply.send(Ok(reply::stream_response(out)));
+                pump(rx, tx, &door, self.cut()).await;
+                return Ok(());
+            }
+            Asked::Answered(Ok(Reply::Whole(v))) => self.answer(&door, Ok(v)).await,
+            Asked::Answered(Err(e)) => self.answer(&door, Err(e)).await,
+            Asked::Gone => {
+                let summary = json!({"peer_gone": true});
+                return self.append(door.response(None, summary)).await;
+            }
+            Asked::Stopped if self.lost.load(Ordering::SeqCst) => {
+                self.answer(&door, Err(BackendError::Lost)).await
+            }
+            Asked::Stopped => {
+                let summary = json!({"reason": SESSION_STOP});
+                let entry = self.append(door.response(None, summary)).await;
+                entry.and(Err(Closed(SESSION_STOP)))
+            }
         };
         reply.send(served).or_else(|unsent| unsent.map(drop))
     }
@@ -458,32 +460,31 @@ impl<B: Backend> Llm<B> {
     }
 
     /// The reply for the backend's whole `answer`; `llm.response` records what is returned.
+    /// `door` is the chat's own.
     async fn answer(
         &self,
+        door: &Door,
         answer: Result<Value, BackendError>,
     ) -> Result<hyper::Response<Out>, Closed> {
         match answer {
             Err(e) => {
                 let (status, code, summary) = e.answer();
-                self.append(self.door.response(Some(status), summary))
-                    .await?;
+                self.append(door.response(Some(status), summary)).await?;
                 Ok(reply::json_response(status, reply::error_body(code, None)))
             }
             Ok(v) => {
                 let Some(out) = serialized_within(&v, MAX_RESPONSE) else {
                     drop(v);
                     let summary = json!({"reason": "over-cap", "cap": MAX_RESPONSE});
-                    self.append(self.door.response(Some(502), summary)).await?;
+                    self.append(door.response(Some(502), summary)).await?;
                     return Ok(reply::json_response(
                         502,
                         reply::error_body(BACKEND_ERROR, None),
                     ));
                 };
                 let mut summary = json!({"bytes": out.len()});
-                self.door
-                    .record()
-                    .name_content(&mut summary, CONTENT_MAC, &out);
-                self.append(self.door.response(Some(200), summary)).await?;
+                door.record().name_content(&mut summary, CONTENT_MAC, &out);
+                self.append(door.response(Some(200), summary)).await?;
                 Ok(reply::json_response(200, out))
             }
         }

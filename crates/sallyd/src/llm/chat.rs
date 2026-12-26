@@ -16,7 +16,7 @@ use sally_proto::method;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use super::body::Chat;
+use super::body::{Chat, LeftOut};
 use super::reply;
 use super::server::{BACKEND_ERROR, Backend, BackendError, Llm, MAX_RESPONSE, Reply, StreamItem};
 use crate::approvals::Client;
@@ -39,6 +39,8 @@ pub(crate) struct Door {
     /// The session's operation the chat is, if it is one: it says when it only waits for an
     /// entry.
     op: Option<Arc<Op>>,
+    /// What the backend leaves out of the reply, for the door of one chat.
+    left_out: Option<LeftOut>,
 }
 
 impl Door {
@@ -49,6 +51,7 @@ impl Door {
             asked: ("path", "/v1/chat/completions"),
             host: None,
             op: None,
+            left_out: None,
         }
     }
 
@@ -60,6 +63,7 @@ impl Door {
             asked: ("method", method::SESSIONS_CHAT),
             host: Some(client),
             op: None,
+            left_out: None,
         }
     }
 
@@ -69,6 +73,19 @@ impl Door {
             op: Some(op),
             ..self
         }
+    }
+
+    /// This door for `chat` alone: its `llm.response` says how much reasoning its reply lost.
+    pub(super) fn of(&self, chat: &Chat) -> Self {
+        Self {
+            left_out: Some(chat.left_out.clone()),
+            ..self.clone()
+        }
+    }
+
+    /// Bytes of reasoning that were left out of this door's chat so far, if any were.
+    pub(super) fn reasoning_bytes(&self) -> Option<u64> {
+        self.left_out.as_ref().and_then(LeftOut::bytes)
     }
 
     /// `args` with what every entry of this door says.
@@ -111,6 +128,9 @@ impl Door {
     pub(super) fn response(&self, status: Option<u16>, mut summary: Value) -> NewEntry {
         if let (None, Some(o)) = (self.host, summary.as_object_mut()) {
             o.insert("status".into(), Value::from(status));
+        }
+        if let (Some(bytes), Some(o)) = (self.reasoning_bytes(), summary.as_object_mut()) {
+            o.insert("reasoning_bytes".into(), Value::from(bytes));
         }
         self.record
             .entry(Actor::Sallyd, "llm.response", None)

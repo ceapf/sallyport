@@ -265,6 +265,10 @@ pub struct Chatted {
     /// Tokens of the reply, by the engine's own count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_tokens: Option<u64>,
+    /// Bytes of the model's reasoning, which is not part of the reply's text; absent when there
+    /// was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_bytes: Option<u64>,
 }
 
 /// The kinds of model a session can have.
@@ -936,12 +940,15 @@ mod tests {
                 finish,
                 prompt_tokens: None,
                 completion_tokens: None,
+                reasoning_bytes: None,
             };
             assert_eq!(to_value(&bare).unwrap(), json!({"finish": name}));
         }
-        let counted = json!({"finish": "stop", "prompt_tokens": 3, "completion_tokens": 5});
+        let counted = json!({"finish": "stop", "prompt_tokens": 3, "completion_tokens": 5,
+            "reasoning_bytes": 7});
         let c: Chatted = from_value(counted.clone()).unwrap();
         assert_eq!((c.prompt_tokens, c.completion_tokens), (Some(3), Some(5)));
+        assert_eq!(c.reasoning_bytes, Some(7));
         assert_eq!(to_value(&c).unwrap(), counted);
         assert_eq!((MAX_PROMPT_BYTES, MAX_REPLY_CHUNK), (64 * 1024, 16 * 1024));
     }

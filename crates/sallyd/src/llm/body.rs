@@ -12,6 +12,9 @@
 //! sent reaches the backend unless this module named it.
 #![deny(clippy::indexing_slicing)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde_json::{Map, Value};
 
 use super::schema::{SchemaLimits, Schemas};
@@ -179,7 +182,7 @@ fn refuse(reason: Reason, at: impl Into<String>) -> Fault {
 }
 
 /// A body that passed: what is forwarded, and what the audit entry records.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Chat {
     /// The checked members, without `model`.
     pub body: Map<String, Value>,
@@ -190,6 +193,27 @@ pub struct Chat {
     pub max_tokens: u64,
     /// How many messages.
     pub messages: usize,
+    /// What the backend leaves out of the reply, for the entry that tells of it.
+    pub left_out: LeftOut,
+}
+
+/// Bytes of a model's reasoning that are left out of its reply. Clones count together: the
+/// backend counts, and `llm.response` tells it, also of a reply that was cut.
+#[derive(Debug, Clone, Default)]
+pub struct LeftOut(Arc<AtomicU64>);
+
+impl LeftOut {
+    /// `bytes` more were left out.
+    pub fn add(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.0.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// How many were so far; `None` for none.
+    #[must_use]
+    pub fn bytes(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Relaxed)).filter(|n| *n > 0)
+    }
 }
 
 /// The bounds of a body's raw bytes.
@@ -224,6 +248,7 @@ pub fn check(bytes: &[u8], context: u64, schemas: SchemaLimits) -> Result<Chat, 
             stream,
             max_tokens,
             messages,
+            left_out: LeftOut::default(),
         }),
         Err(fault) => {
             // The tree goes before the refused key's string grows by its path.

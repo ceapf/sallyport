@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
-use sallyd::llm::body::{self, MAX_BODY, MAX_TOOLS};
+use sallyd::llm::body::{self, LeftOut, MAX_BODY, MAX_TOOLS};
 use sallyd::llm::engine_events::{Frame, Lines};
 use sallyd::llm::engine_reply::{Chunks, Event, MAX_EVENT, whole};
 use sallyd::llm::schema::SchemaLimits;
@@ -66,7 +66,10 @@ fuzz_target!(|data: &[u8]| {
         assert!(!matches!(f, Frame::Data(d) if d.len() > MAX_EVENT), "an event past its bound");
     }
     assert_eq!(frames(data, 1), whole_read, "the events depend on how the bytes were cut");
-    if let Ok(v) = whole(data, MODEL) {
+    let left_out = LeftOut::default();
+    let read = whole(data, MODEL, &left_out);
+    assert!(left_out.bytes() <= Some(data.len() as u64), "more reasoning than bytes");
+    if let Ok(v) = read {
         let [choice] = choices(&v, "chat.completion", "message") else {
             panic!("a whole reply has one choice");
         };
@@ -75,7 +78,8 @@ fuzz_target!(|data: &[u8]| {
         let back = body::check(chat.as_bytes(), 1, SchemaLimits::default());
         assert!(back.is_ok() || chat.len() > MAX_BODY, "a message that cannot come back");
     }
-    let mut chunks = Chunks::begin(MODEL.to_owned());
+    let left_out = LeftOut::default();
+    let mut chunks = Chunks::begin(MODEL.to_owned()).counting(left_out.clone());
     for event in data.split(|b| *b == b'\n') {
         let finished = chunks.finished();
         match chunks.read(event) {
@@ -92,4 +96,5 @@ fuzz_target!(|data: &[u8]| {
             Err(_) => break,
         }
     }
+    assert!(left_out.bytes() <= Some(data.len() as u64), "more reasoning than bytes");
 });

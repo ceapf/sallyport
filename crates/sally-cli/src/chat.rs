@@ -309,8 +309,13 @@ fn ended(end: Result<Chatted, NotWhole>, shown: &Shown, o: &mut Out<'_>) -> Resu
     if !shown.any {
         let _ = writeln!(o.err, "sally: the reply held no text");
     }
+    let only_thought = !shown.any && chatted.reasoning_bytes.is_some_and(|n| n > 0);
     let why = match chatted.finish {
+        Finish::Stop if only_thought => "the model gave only its thinking, which is not shown",
         Finish::Stop => return Ok(()),
+        Finish::Length if only_thought => {
+            "the model used its token limit for thinking, which is not shown"
+        }
         Finish::Length => "the reply ended at the limit on its tokens",
         Finish::ToolCalls => "the model asked for a tool; its call is not shown and nothing ran",
     };

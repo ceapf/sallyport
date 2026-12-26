@@ -1104,8 +1104,11 @@ request is `-32000` with `data`
     is at most 16 KiB of source (`MAX_REPLY_CHUNK`), through a queue of 8. A client that takes
     nothing for 10 s is a disconnect.
   - The call's reply comes last, and only for a whole reply is it a result: `{finish: stop |
-    length | tool_calls, prompt_tokens?, completion_tokens?}`, the counts as the engine claims
-    them. A reply that was cut, or never came, is an error with its reason (`model-lost`,
+    length | tool_calls, prompt_tokens?, completion_tokens?, reasoning_bytes?}`, the token counts
+    as the engine claims them, and `reasoning_bytes` as `sallyd` counted what it left out, absent
+    when that was none. When a reply held no text and there was some, `sally chat` says that the
+    model used its token limit for thinking, or, when it ended by itself, that it gave only its
+    thinking. A reply that was cut, or never came, is an error with its reason (`model-lost`,
     `session-stop`, `over-cap`, `engine-error` and the others of `llm.response`), after whatever
     text came. It has no entry of its own in the control log: the session's `llm.response` says
     why, except where the engine's stream was whole and the session's stop came before the client
@@ -2387,8 +2390,12 @@ sallyport/
     answered: 503 `model-busy-wait`, or 502 with `engine-error` (and its `engine_status`),
     `bad-tool-call`, `model-lost`, `request-not-written` (a chat passed the check and could not be
     written for the engine) or `backend-error`. `status` is that of the reply prepared, which a
-    peer that leaves at that moment may not get. A chat under way when the server stops is cut:
-    `reason: session-stop`, with `status: null` when nothing was sent, else `cut: true`. When the
+    peer that leaves at that moment may not get. Each of these has `reasoning_bytes` when
+    `reasoning_content` was left out of the reply: its bytes, never its text, in the events
+    accepted so far, or in a whole reply that was read to its end and accepted. So a reply that was
+    not streamed and was cut has none, whatever the engine had sent. A `reasoning_content` that is
+    no string is a malformed reply. A chat under way when the server stops is cut: `reason:
+    session-stop`, with `status: null` when nothing was sent, else `cut: true`. When the
     server stops since the engine is lost, the reason is `model-lost`, and a chat that was sent
     nothing gets its 502. A chat's answer that was ready before the stop is still sent. All this ends
     within the 2 s that the server's shutdown waits; a chat still there is aborted (one whose

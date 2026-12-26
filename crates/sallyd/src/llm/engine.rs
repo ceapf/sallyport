@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{Instant, sleep, timeout_at};
 
-use super::body::Chat;
+use super::body::{Chat, LeftOut};
 use super::engine_events::{Frame, Lines};
 use super::engine_reply::{self, Chunks, Event, Fault};
 use super::engine_wire::{self, Exchange, MAX_HEAD, WireFault};
@@ -230,7 +230,7 @@ impl<D: Dial> Engine<D> {
 impl<D: Dial> Backend for Engine<D> {
     async fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
         let me = &self.0;
-        let streamed = chat.stream;
+        let (streamed, left_out) = (chat.stream, chat.left_out.clone());
         let request = EngineRequest::from_chat(chat).map_err(|_| UNWRITTEN)?;
         let request = serde_json::to_vec(&request).map_err(|_| UNWRITTEN)?;
         let request = engine_wire::post(CHAT, request).map_err(|_| UNWRITTEN)?;
@@ -239,10 +239,10 @@ impl<D: Dial> Backend for Engine<D> {
         let place = me.place().await?;
         let end = Instant::now() + me.limits.total;
         if !streamed {
-            let whole = me.whole(request, end).await;
+            let whole = me.whole(request, end, &left_out).await;
             return whole.map(Reply::Whole).map_err(|s| me.stopped(s));
         }
-        let begun = me.begun(request, end).await;
+        let begun = me.begun(request, end, left_out).await;
         let (stream, first) = begun.map_err(|s| me.stopped(s))?;
         let (tx, rx) = mpsc::channel(BUFFER);
         // `open` outlives the relay: whoever reads the stream to its end sees a panic's cut only
@@ -335,6 +335,7 @@ impl<D: Dial> Inner<D> {
         &self,
         request: Request<http_body_util::Full<Bytes>>,
         end: Instant,
+        left_out: &LeftOut,
     ) -> Result<Value, Stopped> {
         let stream = self.connect(end).await?;
         let mut x = self.exchange(stream, request, end).await?;
@@ -342,7 +343,7 @@ impl<D: Dial> Inner<D> {
         while let Some(bytes) = timeout_at(end, x.next()).await.map_err(|_| DEADLINE)?? {
             raw.extend_from_slice(&bytes);
         }
-        Ok(engine_reply::whole(&raw, &self.model)?)
+        Ok(engine_reply::whole(&raw, &self.model, left_out)?)
     }
 
     /// A stream whose head has been read.
@@ -350,6 +351,7 @@ impl<D: Dial> Inner<D> {
         &self,
         request: Request<http_body_util::Full<Bytes>>,
         end: Instant,
+        left_out: LeftOut,
     ) -> Result<Stream<D::Stream>, Stopped> {
         let stream = self.connect(end).await?;
         let first = end.min(Instant::now() + self.limits.first);
@@ -358,7 +360,7 @@ impl<D: Dial> Inner<D> {
             x,
             lines: Lines::default(),
             input: Bytes::new(),
-            chunks: Chunks::begin(self.model.clone()),
+            chunks: Chunks::begin(self.model.clone()).counting(left_out),
             first: Some(first),
             gap: self.limits.gap,
             end,
@@ -371,8 +373,9 @@ impl<D: Dial> Inner<D> {
         &self,
         request: Request<http_body_util::Full<Bytes>>,
         end: Instant,
+        left_out: LeftOut,
     ) -> Result<(Stream<D::Stream>, Value), Stopped> {
-        let mut stream = self.stream(request, end).await?;
+        let mut stream = self.stream(request, end, left_out).await?;
         let first = stream.chunk().await?;
         let first = first.ok_or(Stopped::Lost(Loss::Malformed))?;
         Ok((stream, first))
