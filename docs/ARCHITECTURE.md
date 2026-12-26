@@ -2473,9 +2473,10 @@ sallyport/
   a `session.start` and no `session.closed`, by id and start time, the newest first, and says
   that it may still be running; the exit code stays 0. A `session.stop` is no end: it is written
   before the containers are confirmed gone (§5.4). A session whose end was not written stays named
-  for good, since nothing writes it later: its `sallyd` was killed, the machine restarted, a task
-  of the session crashed, or the `session.closed` append was refused. A launch with no
-  `session.start` is not named. At most 256
+  for good, since nothing writes it later: its `sallyd` was killed, the machine restarted, the
+  task that runs the session crashed (which stops `sallyd`; a crash of its other tasks ends the
+  session as a stop does), a shutdown could not confirm its container gone, or the
+  `session.closed` append was refused. A launch with no `session.start` is not named. At most 256
   are named (`MAX_OPEN_SESSIONS`; one `sallyd` keeps at most 64 live), and a last line counts the
   older ones that are not.
 - **Redaction** (`sally-core::audit::Redactor`). This is the one full list of the forms; other
