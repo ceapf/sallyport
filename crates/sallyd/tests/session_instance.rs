@@ -6,8 +6,9 @@
 //! fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -45,8 +46,12 @@ fn registry(x: &Lx) -> Arc<Registry> {
     )
 }
 
-/// A scratch folder of this test, removed when the guard drops.
+/// A scratch folder of this test, removed when the guard drops. Each name is used once: `cargo
+/// test` runs the tests of this file in one process, so two with one name would share a folder.
 fn scratch(name: &str) -> (PathBuf, RemoveOnDrop) {
+    static USED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let first = USED.lock().unwrap().insert(name.to_owned());
+    assert!(first, "two tests use the scratch folder {name}");
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("session-instance-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -556,7 +561,7 @@ async fn written_at_a_later_round(x: &Lx, container: &str) {
 /// at the first round, with a log that takes it).
 #[test]
 fn rt_aud_03_an_instances_refused_stop_failed_is_written_at_a_later_round() {
-    let (dir, _cleanup) = scratch("refused");
+    let (dir, _cleanup) = scratch("refused-entry");
     rt().block_on(async {
         let x = Lx::with_podman_and_cleanup(|real| keeping_podman(&dir, real), SHORT);
         let reg = registry(&x);
