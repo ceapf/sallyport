@@ -90,7 +90,7 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   `paths.rs`, `image_contract.rs`, `model/{mod,detect,fit,hash}.rs`, `model/gguf/{mod,error,read,types,meta,tensors,keys}.rs`,
   `library/{mod,error,dirs,index,quarantine,import,blob,name,download,templates,sweep,handoff}.rs`,
   `hf/{mod,error,names,list,plan,head}.rs`; sallyd
-  `sandbox/{argv,check,types,profiles,overlap,scan,images,
+  `sandbox/{argv,audit_log,check,types,profiles,overlap,scan,images,
   changes,cgroup,dirs,podman,binaries,disk,stage,budget,orphans,mount_probe,entries,storage,
   hermetic,unload,connect,infer_socket,engine}.rs`,
   `sandbox/launch/{error,parts,unconfirmed}.rs`,

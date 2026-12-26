@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use sally_core::audit::{Actor, AuditError, AuditWriter, NewEntry};
+use sally_core::audit::{Actor, AuditError, NewEntry};
 use sally_core::manifest::{AuditLevel, MountMode, NetworkMode, ValidatedManifest};
 use sally_core::text::Style;
 use serde_json::json;
@@ -118,20 +118,6 @@ pub trait AuditSink: Send + Sync {
     /// # Errors
     /// The writer's error; the launcher then refuses to continue (fail closed).
     fn append(&self, entry: NewEntry, level: AuditLevel) -> Result<(), AuditError>;
-}
-
-/// The audit log shared by the broker.
-#[derive(Debug)]
-pub struct SharedAudit(pub Mutex<AuditWriter>);
-
-impl AuditSink for SharedAudit {
-    fn append(&self, entry: NewEntry, level: AuditLevel) -> Result<(), AuditError> {
-        let mut w = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        w.append(entry, level).map(|_| ())
-    }
 }
 
 /// Runs blocking work off the async runtime.
@@ -644,7 +630,7 @@ impl Launcher {
     /// after `sandbox.refuse` for a refused launch (after `sandbox.cleaned` or
     /// `sandbox.cleanup_abandoned` when its cleanup was retried), after `session.closed`
     /// ([`Self::close`]) for a session. Safe to call more than once. Off the
-    /// runtime: the swap takes the audit writer's lock, which an append holds through its fsync.
+    /// runtime: the swap waits for its turn at the audit writer, behind the writes before it.
     async fn release_secrets(&self, id: &str) {
         let redactors = Arc::clone(&self.redactors);
         let owned = id.to_owned();

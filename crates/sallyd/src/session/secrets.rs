@@ -79,15 +79,6 @@ pub trait RedactorTarget: Send + Sync {
     fn set_redactor(&self, redactor: Redactor);
 }
 
-impl RedactorTarget for SharedAudit {
-    fn set_redactor(&self, redactor: Redactor) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_redactor(redactor);
-    }
-}
-
 impl RedactorTarget for Oplog {
     fn set_redactor(&self, redactor: Redactor) {
         Oplog::set_redactor(self, Arc::new(redactor));

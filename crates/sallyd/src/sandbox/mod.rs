@@ -7,6 +7,7 @@
 //! check.
 
 mod argv;
+mod audit_log;
 mod binaries;
 pub mod budget;
 mod cgroup;
@@ -40,6 +41,7 @@ mod watchdog;
 pub use argv::{
     harness_argv, harness_build, inference_argv, inference_build, workspace_argv, workspace_build,
 };
+pub use audit_log::SharedAudit;
 pub use binaries::{
     PodmanSource, ProbeError, ResolvedPodman, VERSION_TIMEOUT, hold_running, outside_system_rule,
     probe_version, resolve_podman, version_error,
@@ -59,8 +61,7 @@ pub use inside::{Expect, check_in_container};
 pub use launch::{
     AuditSink, CLEANUP_TRIES, CleanupSchedule, Confirmed, HarnessRequest, InferenceRequest,
     LaunchBody, LaunchError, LaunchSpawner, Launcher, LauncherParts, PinError, RoleRunning,
-    RoleStopError, Running, SharedAudit, StopError, Sweep, TokioSpawner, WorkspaceGone,
-    WorkspaceRequest,
+    RoleStopError, Running, StopError, Sweep, TokioSpawner, WorkspaceGone, WorkspaceRequest,
 };
 pub(crate) use launch::{instance_containers, logs_a_failed_round, logs_failed_stop_attempt};
 pub(crate) use overlap::InstanceState;

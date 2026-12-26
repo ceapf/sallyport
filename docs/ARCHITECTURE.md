@@ -2517,10 +2517,15 @@ sallyport/
   each element masked and styled on its own, never joined), or a composite: the approval
   action text, whose broker words are literals and whose request-chosen values are raw
   pieces; the prompt shows the pieces assembled, unmasked (SI-5), and the entry masks each raw
-  piece whole, then escapes, assembles and cuts the text at `AUDIT_ACTION_CHARS`. The writer
-  builds an entry's args under its lock (`audit::fit`): it masks each declared text whole
+  piece whole, then escapes, assembles and cuts the text at `AUDIT_ACTION_CHARS`. An append has
+  two halves. `NewEntry::prepare` builds the entry's args before it asks for the writer
+  (`audit::fit`): it masks each declared text whole
   with every live session's forms, then cuts and escapes it, inserts it into the args, and
-  then redacts the whole args as before. `NewEntry::resolved` gives these args before the fit.
+  then redacts the whole args as before. `AuditWriter::commit` gives the entry its time, number and
+  hash and writes it. It compares the set of forms the entry was masked with, by identity, with
+  its own; if they differ it masks the entry again from the raw args, with its own set, the entry's
+  and the one used before, in one pass, so neither a session that began in between nor one that
+  ended is missed. `NewEntry::resolved` gives these args before the fit.
   At or under the cap the writer stores exactly them; over it, the same masked texts cut lower.
   A test sink that calls `resolved` sees the args before the fit, so a test about a long text
   reads the stored entry through a real writer (`written.rs` in sallyd). So no cut or escape can split or rewrite a form of any live
