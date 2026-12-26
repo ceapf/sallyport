@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use proptest::prelude::*;
 use sally_core::audit::{
     Actor, Appended, AuditError, AuditWriter, Clock, Detail, Entry, GENESIS_HASH, MAX_ARGS_BYTES,
-    MAX_LINE_BYTES, NewEntry, Redactor, VerifyErrorKind, parse_line, verify,
+    MAX_LINE_BYTES, NewEntry, OpenSession, Redactor, VerifyErrorKind, parse_line, verify,
 };
 use sally_core::manifest::AuditLevel;
 use sally_core::text::Style;
@@ -939,6 +939,106 @@ fn reopening_in_a_later_month_continues_across_files() {
     );
     drop(w);
     assert_eq!(verify(&s.dir()).unwrap().entries, 3);
+}
+
+// ---- sessions with a start and no end -----------------------------------------------------
+
+/// The ids of the sessions `verify` names as having no end, in its order, after `events`
+/// (session, event) are written: those before `None` in January, those after it in February.
+fn unended(tag: &str, events: &[Option<(&str, &str)>]) -> Vec<String> {
+    let s = Scratch::new(tag);
+    let clock = TestClock::at(JAN);
+    let mut w = open(&s, &clock);
+    for e in events {
+        match e {
+            Some((id, event)) => {
+                w.append(note(event).session(*id), AuditLevel::Actions)
+                    .unwrap();
+            }
+            None => clock.set(FEB),
+        }
+    }
+    drop(w);
+    let r = verify(&s.dir()).unwrap();
+    assert_eq!(r.open_unnamed, 0);
+    r.open.into_iter().map(|o| o.id).collect()
+}
+
+#[test]
+fn a_session_with_a_start_and_no_end_is_named_with_its_start() {
+    let s = Scratch::new("open-one");
+    let clock = TestClock::at(JAN);
+    let mut w = open(&s, &clock);
+    for (id, event) in [
+        ("s-ended", "session.start"),
+        ("s-ended", "session.stop"),
+        ("s-ended", "session.closed"),
+        // The proxy's entries may still come after the end.
+        ("s-ended", "egress.close"),
+        ("s-open", "session.start"),
+    ] {
+        w.append(note(event).session(id), AuditLevel::Actions)
+            .unwrap();
+    }
+    clock.set("2026-01-15T11:00:00.000Z");
+    w.append(note("tool.run").session("s-open"), AuditLevel::Actions)
+        .unwrap();
+    drop(w);
+    let r = verify(&s.dir()).unwrap();
+    let want = OpenSession {
+        id: "s-open".to_owned(),
+        started: JAN.to_owned(),
+    };
+    assert_eq!((r.open, r.open_unnamed), (vec![want], 0));
+}
+
+/// `session.stop` comes before the containers are confirmed gone, so it ends nothing.
+#[test]
+fn a_session_with_a_stop_and_no_closed_has_no_end() {
+    let events = [("s-a", "session.start"), ("s-a", "session.stop")].map(Some);
+    assert_eq!(unended("open-stop", &events), ["s-a"]);
+}
+
+/// A start that failed closes a session that never had a `session.start`. An entry without a
+/// session opens none.
+#[test]
+fn a_closed_with_no_start_names_nothing() {
+    let events = [("s-a", "session.closed"), ("s-b", "sandbox.launch")].map(Some);
+    assert_eq!(unended("open-none", &events), Vec::<String>::new());
+    let s = Scratch::new("open-sessionless");
+    let mut w = open(&s, &TestClock::at(JAN));
+    w.append(note("session.start"), AuditLevel::Actions)
+        .unwrap();
+    drop(w);
+    assert_eq!(verify(&s.dir()).unwrap().open, []);
+}
+
+#[test]
+fn a_session_that_ends_in_the_next_months_file_has_its_end() {
+    let events = [
+        Some(("s-a", "session.start")),
+        Some(("s-b", "session.start")),
+        None,
+        Some(("s-a", "session.closed")),
+        Some(("s-c", "session.start")),
+    ];
+    assert_eq!(unended("open-months", &events), ["s-c", "s-b"]);
+}
+
+/// The number the documents state, through a real log: the oldest of 257 is counted, not named.
+#[test]
+fn the_newest_256_sessions_with_no_end_are_named_and_the_rest_counted() {
+    let s = Scratch::new("open-bound");
+    let mut w = open(&s, &TestClock::at(JAN));
+    for n in 0..257 {
+        let start = note("session.start").session(format!("s-{n}"));
+        w.append(start, AuditLevel::Actions).unwrap();
+    }
+    drop(w);
+    let r = verify(&s.dir()).unwrap();
+    assert_eq!((r.open.len(), r.open_unnamed), (256, 1));
+    let ends = [&r.open[0], &r.open[255]].map(|o| o.id.as_str());
+    assert_eq!(ends, ["s-256", "s-1"]);
 }
 
 // ---- tamper detection (RT-AUD-01) ---------------------------------------------------------

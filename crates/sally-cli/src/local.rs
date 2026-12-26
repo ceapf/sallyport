@@ -147,7 +147,9 @@ pub fn manifest_summary(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
 /// (RT-AUD-01: removing every file of the log and its head leaves a chain with nothing to
 /// break, and so does cutting it to its first entry and removing the head); 2 the log could
 /// not be read (a missing directory, a file that cannot be opened, or one replaced by a
-/// directory or symlink). Scripts treat any non-zero as not verified.
+/// directory or symlink). Scripts treat any non-zero as not verified. With 0, the lines after
+/// the first name the sessions with no recorded end ([`open_sessions`]), which does not change
+/// the exit code.
 pub fn audit_verify(dir: &Path, allow_empty: bool, o: &mut Out<'_>) -> u8 {
     match verify(dir) {
         Ok(r) => match unconfirmed(&r).filter(|_| !allow_empty) {
@@ -161,6 +163,9 @@ pub fn audit_verify(dir: &Path, allow_empty: bool, o: &mut Out<'_>) -> u8 {
             }
             None => {
                 let _ = writeln!(o.out, "{}", report(&r));
+                for l in open_sessions(&r) {
+                    let _ = writeln!(o.out, "{l}");
+                }
                 EXIT_OK
             }
         },
@@ -190,6 +195,26 @@ fn unconfirmed(r: &VerifyReport) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+/// A line for each session with a start and no end, the newest first, and one that counts those
+/// not named. An id is data: it is escaped.
+fn open_sessions(r: &VerifyReport) -> Vec<String> {
+    let named = r.open.iter().map(|s| {
+        let line = format!(
+            "session {}, started {}, has no session.closed entry: it may still be running",
+            s.id, s.started
+        );
+        clean::line(&line).text
+    });
+    let cut = (r.open_unnamed > 0).then(|| {
+        format!(
+            "and {} older session(s) with no session.closed entry are not named; they may still \
+             be running",
+            r.open_unnamed
+        )
+    });
+    named.chain(cut).collect()
 }
 
 fn report(r: &VerifyReport) -> String {
