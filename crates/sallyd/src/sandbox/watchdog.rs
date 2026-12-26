@@ -65,7 +65,8 @@ const STATFS_TIMEOUT: Duration = Duration::from_secs(5);
 /// end a healthy relay only if a freeze came before nearly every check of a connect's wait.
 const MIN_GAP: Duration = Duration::from_secs(2);
 const WALK_SPACING: u32 = 4;
-/// How often the observer reads the cgroup's event counters (an inference instance's too).
+/// How often an observer reads its cgroup's event counters: a workspace's, an inference instance's
+/// and a harness's.
 pub(super) const EVENTS_POLL: Duration = Duration::from_secs(1);
 /// A read of the two event files that takes longer counts as unreadable. A stop's last reading
 /// may wait for two of them (the backstop relation test, #92).
@@ -758,9 +759,9 @@ impl Shared {
 
 /// Ends whoever has entries of the session written besides its workspace, without podman and
 /// without waiting: no instance or harness is launched for it from now on, its operations close (a
-/// call that reaches the tools is denied `session-stopping`), and the harness is killed, since each call of it that is
-/// refused is an entry too. Its container is removed by the session's stop, which the end of the
-/// workspace brings. The signal's error, if it could not be sent.
+/// call that reaches the tools is denied `session-stopping`), and the harness is killed, since
+/// each call of it that is refused is an entry too. Its container is removed by the session's
+/// stop, which the end of the workspace brings. The signal's error, if it could not be sent.
 fn end_writers(launcher: &Launcher, t: &Target) -> rustix::io::Result<()> {
     let harness = launcher.shut_harness(&t.sid);
     t.ops.close();

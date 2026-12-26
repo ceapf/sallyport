@@ -1766,9 +1766,9 @@ lands (the session's egress sink attaches them to each entry and the writer mask
 RT-SEC-07), plus counts and secret names. A panic reported after the seal is an oplog line only.
 
 **One writer for the entries a stop waits for** (`sandbox/ending.rs`). `session.timeout`,
-`session.crash`, `approval.withdraw`, `infer.unload`, `session.stop`, `sandbox.stop`,
-`sandbox.stop_failed` and the watchdog's and the observer's entries come from several tasks, and
-each session has one queue for them. An entry is written once those handed over before it have
+`session.crash`, `approval.withdraw`, `infer.unload`, `harness.exit`, `session.stop`,
+`sandbox.stop`, `sandbox.stop_failed` and the watchdog's and the observers' entries come from
+several tasks, and each session has one queue for them. An entry is written once those handed over before it have
 ended, so the log has them in the order they were asked for. `session.stop` goes the same way, so
 the seal never refuses one that was handed over before it. An entry handed over is tried also
 when its asker is gone; one of the watchdog's, the observer's or the launcher's that the log

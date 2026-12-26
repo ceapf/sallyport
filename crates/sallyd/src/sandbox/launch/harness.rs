@@ -15,8 +15,8 @@
 //!
 //! Right before that `podman start` the launch hands the session the harness's pidfd, so the
 //! disk watchdog's kill finds every harness that may run. From its start an observer
-//! (`harness_observer.rs`) records what its limits cost it and writes its end, `harness.exit`,
-//! once; one that ends by itself ends its session.
+//! (`harness_observer.rs`) records what its limits cost it. One that ends by itself ends its
+//! session, and the session's stop writes the end of either, `harness.exit`, once.
 
 use std::sync::Arc;
 

@@ -2,12 +2,12 @@
 //!
 //! What ends a session writes from several places: its supervisor (`session.timeout`,
 //! `session.crash`, `approval.withdraw`, `session.stop`), its watchdog (`session.resource_limit`,
-//! `session.kill_failed`), its instance's observer (`infer.unload`) and the launcher
-//! (`sandbox.stop`, `sandbox.stop_failed`). All of them hand their entries to the session's one
-//! [`Ending`], which writes each once those handed over before it have ended. So the log has them
-//! in the order they were asked for, a writer that is gone (a dropped watchdog) loses none, and
-//! `session.closed`, which waits for [`Ending::ended`], follows all that were handed over by
-//! then. A watchdog or an observer is told to end and not waited for (TODO(#156)): one that is
+//! `session.kill_failed`), its instance's observer (`infer.unload`), its harness's observer
+//! (`harness.exit`, `session.resource_limit`) and the launcher (`sandbox.stop`,
+//! `sandbox.stop_failed`). All of them hand their entries to the session's one [`Ending`], which
+//! writes each once those handed over before it have ended. So the log has them in the order they
+//! were asked for, a writer that is gone (a dropped watchdog) loses none, and `session.closed`,
+//! which waits for [`Ending::ended`], follows all that were handed over by then. A watchdog or an observer is told to end and not waited for (TODO(#156)): one that is
 //! just then on its way from a reading to its entry could hand that over later.
 //!
 //! An entry handed over is written once, whether or not its asker is still there, as long as
