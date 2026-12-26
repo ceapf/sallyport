@@ -485,7 +485,7 @@ fn values(secrets: &[(&str, &str)]) -> Arc<Redaction> {
     Arc::new(Redaction::of(SessionForms::build(entries)).unwrap())
 }
 
-/// A value that looks like escaped text, and a text in which as many of its beginnings as the
+/// A value that begins as an escape ends, and a text in which as many of its beginnings as the
 /// search keeps end at one place (`more` of them more).
 fn many_readings(more: usize) -> (Arc<Redaction>, String) {
     let value = format!("3{}", "4".repeat(20));
