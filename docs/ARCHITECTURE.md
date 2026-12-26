@@ -1956,10 +1956,11 @@ sallyport/
   slot stays taken until its call returns, even after the 5 s timeout. Lookups and audit appends
   share tokio's blocking pool, so stuck lookups take at most 64 of its threads and never delay
   the audit log: the daemon's runtime (`sallyd::daemon::runtime`) has 512 blocking threads, a
-  relation its test pins (#47). A waiting audit append holds its thread too, and no bound limits
-  how many of them one session has: about 124 at the default limits, and enough to fill the pool
-  with some 400 connections, so that every other session's entries, and the free-space check with
-  its 5 s, wait for a thread (open, fix planned, #553). For lookups each session also has a share
+  relation its test pins (#47). An audit append that waits for the log holds its thread too, so
+  a session's proxy and its recorder each have one place on the pool (`sandbox::audit_place`): an
+  append waits for it as a task, first come, first served, and only then takes a thread. The 64
+  live sessions and the lookups take less than half of the pool that way (a relation that a test
+  pins; RT-AUD-06). For lookups each session also has a share
   of its own, 16 =
   64 / 4 lookups at once (`sallyd::session::lookup`), so one session naming slow-resolving hosts
   cannot take every slot; both bounds hold, and a slot is held only while a lookup is in flight.
@@ -2572,8 +2573,8 @@ sallyport/
   disk. There, a short entry beside a session that sends the dearest frames below at the full
   rate waited 3 ms (6 ms at most), and beside 32 connections of one session that write without a
   pause 4 ms (7 ms at most); with masking under one lock it was up to 350 ms and 118 ms.
-  This holds for an entry that has a thread. A session's waiting entries each hold one, and no
-  bound limits how many (open, fix planned, #553; the proxy's resource bounds above).
+  This holds for an entry that has a thread, and a session's waiting entries hold two at most, one
+  for its proxy and one for its recorder (the proxy's resource bounds, above).
   What masking costs is the session's own time. For one entry it is bounded by the largest
   declared text, a tool call's: under the tool-call frame cap (256 KiB raw), masked whole, and
   escaped and hashed whole (#174 streams the escape and the digest). Measured in a release build,

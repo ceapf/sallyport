@@ -349,14 +349,16 @@ async fn past_the_in_flight_bound_nothing_more_is_accepted_until_one_ends() {
         gate: Some(Arc::clone(&gate)),
         ..Ends::default()
     });
-    // Cap 0: every connection is a 429 whose audit append waits at the gate, holding its
-    // in-flight slot. The bound is 0 + 64.
+    // Cap 0: every connection is a 429 whose audit append waits, one of them at the gate and the
+    // others for their place, holding its in-flight slot. The bound is 0 + 64.
     let handle = start(Arc::new(OnePublic), Arc::clone(&audit), 0, &sock);
     let bound = Limits::new(0).in_flight();
+    let waiting = waiting(&handle);
     let clients = connect_paced(&sock, bound + 1).await;
-    until("the bound to fill", || gate.entered() == bound).await;
+    until("the bound to fill", || waiting() == bound).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(gate.entered(), bound, "connection bound+1 is not accepted");
+    assert_eq!(waiting(), bound, "connection bound+1 is not accepted");
+    assert_eq!(gate.entered(), 1, "one append of the session at a time");
     gate.release();
     until("the last one to be served", || {
         audit.rows().len() == bound + 1
@@ -1061,15 +1063,16 @@ async fn the_last_free_slot_serves_a_queued_connector_connection() {
         Some(roots),
     );
     let bound = Limits::new(0).in_flight();
+    let waiting = waiting(&handle);
     let clients = connect_paced(&sock, bound - 1).await;
-    until("all but one slot to fill", || gate.entered() == bound - 1).await;
+    until("all but one slot to fill", || waiting() == bound - 1).await;
     let local = handle
         .connector()
         .unwrap()
         .open(serde_json::json!({"call": 1}))
         .unwrap();
     until("the connector's connection to be served", || {
-        gate.entered() == bound
+        waiting() == bound
     })
     .await;
     gate.release();
@@ -1107,8 +1110,11 @@ async fn dropping_the_handle_ends_a_queued_connector_connection_unserved() {
         Some(roots),
     );
     let bound = Limits::new(0).in_flight();
+    let place = handle.place.clone();
+    let waiting = waiting(&handle);
     let clients = connect_paced(&sock, bound).await;
-    until("every slot to fill", || gate.entered() == bound).await;
+    until("every slot to fill", || waiting() == bound).await;
+    drop(waiting);
     let c = handle.connector().unwrap();
     let mut queued = c.open(serde_json::json!({"call": 1})).unwrap();
     drop(handle);
@@ -1118,13 +1124,24 @@ async fn dropping_the_handle_ends_a_queued_connector_connection_unserved() {
         .expect("the queued connection outlived the handle")
         .unwrap();
     assert!(rest.is_empty(), "{rest:?}");
-    assert_eq!(gate.entered(), bound, "the queued connection was served");
     let refused = c.open(serde_json::json!({"call": 2})).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::BrokenPipe);
     gate.release();
-    assert!(!audit.rows().iter().any(|r| r.contains("origin=")));
+    // The proxy is gone, so the place is this test's alone once the last append has ended.
+    until("every entry to be written", || place.holders() == 1).await;
+    let rows = audit.rows();
+    assert_eq!(rows.len(), bound, "the queued connection was served");
+    assert!(!rows.iter().any(|r| r.contains("origin=")));
     drop(clients);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// How many connections of `handle`, idle now, wait for their entry: each has one append that has
+/// been asked for and has not ended.
+fn waiting(handle: &EgressHandle) -> impl Fn() -> usize + use<> {
+    let place = handle.place.clone();
+    let idle = place.holders();
+    move || place.holders() - idle
 }
 
 /// Starts a listener at `sock` that allows `a.mock.test:443` only.

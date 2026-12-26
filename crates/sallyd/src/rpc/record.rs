@@ -12,6 +12,7 @@ use tokio::sync::watch;
 
 use crate::oplog::Oplog;
 use crate::sandbox::AuditSink;
+use crate::sandbox::audit_place::Place;
 
 /// Bytes of a peer-chosen string kept in an entry.
 pub const LOGGED_BYTES: usize = 64;
@@ -25,6 +26,8 @@ pub struct Recorder {
     session: String,
     level: AuditLevel,
     seal: Arc<Seal>,
+    /// The place of all clones on the blocking pool (RT-AUD-06).
+    place: Place,
     /// Where a write the seal refused is noted (session and event name only).
     log: Option<Oplog>,
     /// Who the entries of the socket's peer are written as.
@@ -150,6 +153,7 @@ impl Recorder {
             session,
             level,
             seal: Arc::new(Seal::new()),
+            place: Place::default(),
             log: None,
             driven: false,
         }
@@ -185,7 +189,7 @@ impl Recorder {
         }
     }
 
-    /// Appends off the runtime; whether the entry was written. Never once the session's last
+    /// Appends off the runtime, in the recorder's place; whether the entry was written. Never once the session's last
     /// entry is (or is being) written: the caller then has no effect. A caller that goes away
     /// leaves its write running, still counted by [`seal`](Self::seal).
     pub async fn append(&self, entry: NewEntry) -> bool {
@@ -194,13 +198,13 @@ impl Recorder {
             return false;
         };
         let rec = self.clone();
-        let wrote = tokio::task::spawn_blocking(move || {
+        let wrote = self.place.run(move || {
             let w = writing;
             w.0.write(rec.audit.as_ref(), entry, rec.level, |event, why| {
                 rec.refused(event, why);
             })
-        })
-        .await;
+        });
+        let wrote = wrote.await;
         if wrote.is_err() {
             self.refused("", "audit write panicked");
         }
@@ -558,6 +562,19 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// RT-AUD-06: the entries of a session's calls and chats that wait at the audit log leave the
+    /// daemon's threads to the others. Clones of the recorder share its place.
+    #[test]
+    fn rt_aud_06_a_recorders_waiting_entries_leave_the_blocking_pool_free() {
+        crate::sandbox::audit_place::tests::leaves_the_pool_free(|log| {
+            let rec = Recorder::new(log, "held".into(), AuditLevel::Full);
+            move |entry| {
+                let rec = rec.clone();
+                async move { rec.append(entry).await }
+            }
+        });
     }
 
     #[tokio::test]

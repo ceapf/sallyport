@@ -37,6 +37,7 @@ use super::hostaddrs::HostAddrsError;
 use super::policy::{Policy, Reason, Route};
 use super::tunnel::{End, IDLE_LIMIT, Totals};
 use crate::sandbox::AuditSink;
+use crate::sandbox::audit_place::{Place, Placed};
 
 /// Time a client gets to send a complete request head (decision 8).
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -253,6 +254,8 @@ pub struct Proxy<R, D, H> {
     stop: watch::Sender<bool>,
     /// Set by the first append that fails; never cleared (RT-AUD-04).
     latch: Arc<AtomicBool>,
+    /// The place of every connection's appends on the blocking pool (RT-AUD-06).
+    pub(super) place: Place,
 }
 
 /// The `reason` of the `egress.deny` of a connection closed by the latch.
@@ -341,6 +344,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             interception: p.interception,
             stop: watch::Sender::new(false),
             latch: Arc::default(),
+            place: Place::default(),
         }
     }
 
@@ -593,9 +597,11 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     }
 
     /// The audit sink of the connection on this task: entries of a broker-originated connection
-    /// carry its origin (`local.rs`). Taken on the connection's task, before any `spawn_blocking`.
-    fn sink(&self) -> Arc<dyn AuditSink> {
-        super::local::latching(super::local::sink(&self.audit), &self.latch)
+    /// carry its origin (`local.rs`). Taken on the connection's task, which knows the origin; it
+    /// appends in the proxy's place and in no other way.
+    fn sink(&self) -> Placed {
+        let sink = super::local::latching(super::local::sink(&self.audit), &self.latch);
+        Placed::over(sink, &self.place)
     }
 
     /// Whether an append of this session has failed (RT-AUD-04).
@@ -621,11 +627,8 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
 
     /// Appends off the runtime; whether the entry was written.
     async fn append(&self, entry: NewEntry) -> bool {
-        let (sink, level) = (self.sink(), self.level);
-        matches!(
-            tokio::task::spawn_blocking(move || sink.append(entry, level)).await,
-            Ok(Ok(()))
-        )
+        let written = self.sink().append(entry, self.level);
+        written.await
     }
 }
 

@@ -54,9 +54,8 @@ pub type Lookup = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + 
 /// lookups take at most `slots` of its threads, so lookups alone never hold the audit log up
 /// while the pool is larger than that. The daemon's runtime builder (`daemon::runtime`) sets
 /// the pool to `MAX_BLOCKING_THREADS`, which its test
-/// `the_blocking_pool_stays_well_above_the_lookup_cap` keeps well above [`MAX_LOOKUPS`]. An append
-/// that waits for the audit log holds a thread. TODO(#553): only the connections and calls a
-/// session may have open bound how many of its appends wait.
+/// `the_blocking_pool_stays_well_above_the_lookup_cap` keeps well above [`MAX_LOOKUPS`]. A session's
+/// appends hold one thread at a time ([`crate::sandbox::audit_place`]).
 #[derive(Clone)]
 pub struct SystemResolver {
     slots: Arc<Semaphore>,
@@ -232,6 +231,9 @@ pub struct EgressHandle {
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
     connector: Option<Local>,
+    /// The proxy's place, from which a test counts the connections that wait for their entry.
+    #[cfg(test)]
+    place: crate::sandbox::audit_place::Place,
 }
 
 impl EgressHandle {
@@ -300,12 +302,16 @@ where
     let (stop, stopping) = watch::channel(false);
     let (tx, rx) = mpsc::channel::<Opened>(LOCAL_QUEUE);
     let connector = reach.map(|r| Local::new(tx, r));
+    #[cfg(test)]
+    let place = proxy.place.clone();
     // TODO(#480): a panic of the accept loop is not reported as a session crash.
     let task = tokio::spawn(accept_loop(listener, proxy, rx, stopping));
     EgressHandle {
         stop,
         task: Some(task),
         connector,
+        #[cfg(test)]
+        place,
     }
 }
 

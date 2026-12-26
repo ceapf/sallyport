@@ -769,13 +769,9 @@ G7 Make the machine unusable
 │                                                    the secrets overtakes three times is masked the last
 │                                                    time while the others wait; ARCHITECTURE §7]
 ├─ Fill the daemon's blocking threads with one session's waiting log entries
-│                                                   [no entry is lost; OPEN, fix planned (#553): a session
-│                                                    takes about 124 of the 512 threads at the default
-│                                                    limits, and all of them with some 400 connections;
-│                                                    other sessions' entries then wait for a thread (1.6 s
-│                                                    measured beside 1,024 connections), and a free-space
-│                                                    check that gets none in 5 s ends its session;
-│                                                    ARCHITECTURE §7]
+│                                                   [no entry is lost; the proxy and the recorder of a
+│                                                    session each hold one of the 512 threads, whatever
+│                                                    waits behind them → RT-AUD-06; ARCHITECTURE §7]
 ├─ Grow `sallyd`'s own memory through `agent.sock` calls: finished call tasks, replies the
 │  peer does not read                               [finished calls reaped while the connection
 │                                                    is open; at most `MAX_IN_FLIGHT` calls, their
