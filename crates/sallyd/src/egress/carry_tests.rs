@@ -193,6 +193,44 @@ async fn a_failed_write_to_the_client_ends_both_directions() {
     assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
 }
 
+/// A client's stream that takes nothing and says so without an error.
+struct Full;
+
+impl AsyncRead for Full {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for Full {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(0))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// A write that takes no byte is a failed one, and is not tried for ever.
+#[tokio::test]
+async fn a_write_that_takes_nothing_ends_both_directions() {
+    let (mut proxy, half) = pair();
+    let copy = tokio::spawn(carry(Full, half, STALL));
+    proxy.write_all(b"x").await.unwrap();
+    copy.await.unwrap();
+    let e = proxy.write(b"x").await.unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+}
+
 /// The pair and the thread's buffers of one connection are 12 KiB (RT-NET-09).
 #[test]
 fn a_connections_buffers_are_bounded() {

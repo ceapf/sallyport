@@ -1,4 +1,4 @@
-//! Test-only scratch directories, under `target/` or in memory, removed when dropped.
+//! Test-only scratch directories, under `target/`, `$TMPDIR` or in memory, removed when dropped.
 #![allow(clippy::unwrap_used)]
 
 use std::os::unix::fs::DirBuilderExt as _;

@@ -483,6 +483,15 @@ async fn rt_ag_19_a_client_of_another_uid_is_refused_unread() {
             assert!(got.is_empty(), "no reply: {got:?}");
             let refused = format!("egress.deny peer-uid uid={own}");
             assert_eq!(audit.rows(), std::slice::from_ref(&refused));
+            // One that had sent something is told that it was not read: the kernel ends its stream
+            // with an error for that, and not with an end. (Sent with no wait after the connect:
+            // the loop that refuses runs here.)
+            let mut early = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+            std::io::Write::write_all(&mut early, b"GET / HTTP/1.1\r\n\r\n").unwrap();
+            early.set_nonblocking(true).unwrap();
+            let mut early = UnixStream::from_std(early).unwrap();
+            let end = bounded("its refusal", early.read(&mut [0u8; 4])).await;
+            assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
             let burst = ADMISSION_BURST as usize;
             assert_eq!(flood(&sock, burst + 9).await, (0, burst + 9));
             settle("the entries", || audit.rows().len() == burst).await;
@@ -1463,6 +1472,58 @@ async fn a_panicking_accept_loop_is_reported_as_a_crash() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// With the thread gone no client comes any more, and the session's fetches are still served. The
+/// loop learns it once and waits on: it does not ask the closed channel for as long as it lives.
+#[tokio::test]
+async fn a_fetch_is_served_after_the_thread_is_gone() {
+    let audit = Arc::new(Ends::default());
+    let s = session(Arc::clone(&audit), 4, None, CrashReporter::channel().0);
+    let proxy = Arc::new(Proxy::new(Parts {
+        policy: s.policy,
+        resolver: OnePublic,
+        dialer: Echo,
+        host: NoneOwned,
+        audit: s.audit,
+        session: s.session,
+        level: s.level,
+        limits: Limits::of_session(s.max_connections, s.body_caps),
+        interception: None,
+    }));
+    let from = Accepting {
+        callers: mpsc::channel(1).1,
+        uid: s.clients.uid,
+    };
+    let (tx, rx) = mpsc::channel::<Opened>(LOCAL_QUEUE);
+    let (_stop, stopping) = watch::channel(false);
+    let mut conns = JoinSet::new();
+    let served = accept_loop(from, proxy, rx, stopping, &mut conns);
+    tokio::pin!(served);
+    let mut polls = 0;
+    let served = std::future::poll_fn(|cx| {
+        polls += 1;
+        served.as_mut().poll(cx)
+    });
+    let fetched = async {
+        let (mut ours, theirs) = tokio::io::duplex(1024);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx.send((theirs, serde_json::json!({"call": 1})))
+            .await
+            .unwrap();
+        ours.write_all(b"CONNECT evil.test:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        ours.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 403 "), "{out}");
+    };
+    tokio::select! {
+        () = served => panic!("the loop ended"),
+        fetched = tokio::time::timeout(REAL_LIMIT, fetched) => fetched.expect("not served"),
+    }
+    // One for each turn of the task that both run in, which wakes for a handful of things.
+    assert!(polls < 50, "{polls} turns");
+}
+
 struct OnePublic;
 impl Resolver for OnePublic {
     async fn resolve(&self, _: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -1589,9 +1650,6 @@ async fn the_listener_serves_each_connection_and_stops_in_order() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sallyd-net-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(tag: &str) -> crate::egress::scratch::Scratch {
+    crate::egress::scratch::scratch_for_sockets("net", tag)
 }

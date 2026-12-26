@@ -9,7 +9,8 @@
 use std::io::{IoSlice, Write as _};
 use std::mem::MaybeUninit;
 use std::net::{TcpListener, TcpStream as StdTcp};
-use std::os::fd::AsFd as _;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream as StdUnix;
 use std::time::Instant as Real;
 
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg, sockopt};
@@ -39,7 +40,7 @@ fn lingering(time: Duration) -> (StdTcp, StdTcp) {
 }
 
 /// What the wait of these tests hangs on: `client`'s other end has `text` and `socket`'s last close.
-fn send_with(client: &UnixStream, text: &[u8], socket: StdTcp) {
+fn send_with(client: impl AsFd, text: &[u8], socket: StdTcp) {
     let mut room = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut room);
     let fds = [socket.as_fd()];
@@ -147,9 +148,13 @@ async fn rt_net_15_a_close_over_the_rate_does_not_hold_the_daemon() {
     assert_eq!(flood(&sock, burst + 1).await, (burst, 1));
     let sent = Real::now();
     let ((), held) = longest_pause(async {
-        let mut client = UnixStream::connect(&sock).await.unwrap();
+        // Connected and sent with no wait in between: the loop that closes this client runs here,
+        // and so cannot before the bytes are there.
         let (socket, peer) = lingering(LINGER);
+        let client = StdUnix::connect(&sock).unwrap();
         send_with(&client, b"GET / HTTP/1.1\r\n\r\n", socket);
+        client.set_nonblocking(true).unwrap();
+        let mut client = UnixStream::from_std(client).unwrap();
         let mut reply = Vec::new();
         // The end or an error, as the close leaves it.
         let _ = bounded("the close", client.read_to_end(&mut reply)).await;
@@ -164,6 +169,8 @@ async fn rt_net_15_a_close_over_the_rate_does_not_hold_the_daemon() {
     assert!(held < HELD, "the daemon's thread was held for {held:?}");
     assert!(sent.elapsed() >= LINGER - TICK, "control: the close waited");
     frozen.thaw().await;
+    // The thread ends in real time: a paused clock would be past the wait for it at once.
+    tokio::time::resume();
     assert_eq!(c.handle.shutdown().await, Left::default());
     std::fs::remove_dir_all(&dir).unwrap();
 }

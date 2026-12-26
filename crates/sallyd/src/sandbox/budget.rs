@@ -251,29 +251,25 @@ mod tests {
         assert!(SESSION_FIXED_FDS >= sum, "{sum}");
     }
 
-    /// The descriptors a runtime built as the thread's is adds to the process. Other tests may open
-    /// and close some meanwhile, so the least of a few looks counts.
+    /// The descriptors a runtime built as the thread's is adds to the process. Other tests of the
+    /// same process may open and close some meanwhile, so the look that comes up most often counts.
     #[test]
     fn a_threads_runtime_holds_few_descriptors() {
         let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
-        let added = (0..20)
-            .filter_map(|_| {
-                let before = open();
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let added = open().checked_sub(before);
-                drop(runtime);
-                added
-            })
-            .min()
-            .unwrap();
-        assert!(added >= 1, "a runtime holds none");
-        assert!(
-            u64::try_from(added).unwrap() <= THREAD_RUNTIME_FDS,
-            "{added}"
-        );
+        let mut seen = std::collections::BTreeMap::<usize, usize>::new();
+        for _ in 0..200 {
+            let before = open();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            *seen.entry(open().saturating_sub(before)).or_default() += 1;
+            drop(runtime);
+        }
+        let added = seen.iter().max_by_key(|(_, times)| **times).unwrap().0;
+        assert!(*added >= 1, "a runtime holds none: {seen:?}");
+        let added = u64::try_from(*added).unwrap();
+        assert!(added <= THREAD_RUNTIME_FDS, "{seen:?}");
     }
 
     #[test]
