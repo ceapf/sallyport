@@ -13,6 +13,9 @@ use crate::egress::local::{ClientTls, Connector, HostGrants, ORIGIN};
 use crate::tools::fetch_client::{Fetched, send};
 use crate::tools::fetch_url::{self, FetchUrl};
 
+#[path = "intercept_contents_tests.rs"]
+mod contents;
+
 /// Serves each stream on the rig's proxy inside its origin's scope (the accept loop's part, tested
 /// in `net.rs`); with `swap`, chooses the wrong client TLS configuration on purpose.
 struct RigConnector {

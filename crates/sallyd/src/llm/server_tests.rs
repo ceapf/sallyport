@@ -5,9 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::super::chat::hex;
 use super::*;
-use crate::rpc::testkit::{Sink, reach, recorder};
+use crate::rpc::testkit::{Sink, mac, reach, recorder};
 
 const CONTEXT: u64 = 4096;
 
@@ -158,7 +157,7 @@ async fn a_chat_request_is_checked_recorded_then_answered() {
     assert_eq!(req["messages"], json!(1));
     assert_eq!(req["stream"], json!(false));
     assert_eq!(req["bytes"], json!(b.len()));
-    assert_eq!(req["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(req["content_mac"], mac(b.as_bytes()));
     // No limit asked for: the backend gets the context as its bound.
     assert_eq!(req["max_tokens"], json!(CONTEXT));
     let seen = fake.seen.lock().unwrap();
@@ -168,6 +167,8 @@ async fn a_chat_request_is_checked_recorded_then_answered() {
     let resp = sink.rows()[1].clone();
     assert!(resp.debug.contains("detail: Full"));
     assert_eq!(resp.args["status"], json!(200));
+    let sent = r.split_once("\r\n\r\n").unwrap().1;
+    assert_eq!(resp.args["content_mac"], mac(sent.as_bytes()));
 }
 
 #[tokio::test]
@@ -197,6 +198,11 @@ async fn a_streamed_reply_is_server_sent_events_then_done() {
         (resp["events"].clone(), resp["cut"].clone()),
         (json!(2), json!(false))
     );
+    let passed = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n",
+    );
+    assert_eq!(resp["content_mac"], mac(passed.as_bytes()));
 }
 
 /// RT-INF-05 (llm.sock half): endpoints other than the two served are 404 and recorded; image
@@ -811,7 +817,7 @@ async fn a_stream_its_peer_does_not_read_is_cut_by_the_stop() {
         let first = reply::event(&json!({"n": 1}));
         assert_eq!(entry["events"], json!(1));
         assert_eq!(entry["bytes"], json!(first.len()));
-        assert_eq!(entry["sha256"], json!(sha256_hex(&first)));
+        assert_eq!(entry["content_mac"], mac(&first));
         assert_eq!(out.recv().await.unwrap(), first);
         assert_eq!(out.recv().await, None);
     }
@@ -1188,15 +1194,6 @@ async fn rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded() {
     );
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn hashes_are_lowercase_hex() {
-    assert_eq!(
-        sha256_hex(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    assert_eq!(hex(&[0, 255, 16]), "00ff10");
 }
 
 fn checked(method: &str, path: &str, content_length: Option<u64>) -> Head {

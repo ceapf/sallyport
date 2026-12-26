@@ -505,7 +505,7 @@ async fn serve(
         scope: String::new(),
     });
     let control = Arc::new(Control::new(ControlParts {
-        record: Recorder::new(audit, String::new(), AuditLevel::default()),
+        record: Recorder::of_daemon(audit, AuditLevel::default()),
         sessions: registry.clone(),
         hub,
         sessions_dir: Arc::new(sessions_dir),

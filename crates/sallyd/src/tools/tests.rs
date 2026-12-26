@@ -22,7 +22,7 @@ use crate::approvals::queue::tests::decide;
 use crate::approvals::queue::{self, Approver, Client, Decision, Desk, Limits};
 use crate::approvals::render::Prompt;
 use crate::rpc::agent::ToolHandler;
-use crate::rpc::testkit::{Sink, WAIT, recorder};
+use crate::rpc::testkit::{Sink, WAIT, mac, recorder};
 
 pub(crate) const ME: Client = Client { uid: 1000, pid: 7 };
 
@@ -121,8 +121,19 @@ impl Drop for Fx {
 }
 
 impl Fx {
-    fn dir(&self, guest: &str) -> &Path {
+    pub(crate) fn dir(&self, guest: &str) -> &Path {
         &self.dirs.iter().find(|(g, _)| g == guest).unwrap().1
+    }
+
+    /// Asks for `action` with the agent's `note`: a shell call tagged destructive, so a human is
+    /// asked.
+    pub(crate) async fn ask(&self, action: Action, note: &str) -> bool {
+        let b = Bound {
+            session: "s-tools".into(),
+            call: self.queue.begin(),
+            action,
+        };
+        self.queue.admit(b, Some(note), Some(true)).await.is_ok()
     }
 
     pub(crate) async fn call(&self, name: &str, args: Value) -> Option<ToolOutcome> {
@@ -193,6 +204,8 @@ pub(crate) struct Opts {
     pub(crate) fetch: Option<FetchParts>,
     pub(crate) approval_timeout: Duration,
     floor: DiskFloor,
+    /// Where the entries go in place of the fixture's sink, for a test that reads a real log.
+    pub(crate) record: Option<Recorder>,
 }
 
 /// An explicit zero floor: the fixture's writes are never held to free space unless a test sets
@@ -207,6 +220,14 @@ pub(crate) fn opts_without_mounts() -> Opts {
     opts(vec![])
 }
 
+/// Every tool and a mount of each mode, with a runner that prints `stdout` and `stderr`.
+pub(crate) fn opts_all_modes(stdout: &[u8], stderr: &[u8]) -> Opts {
+    let mut o = opts(all_modes());
+    o.out.stdout = captured(stdout);
+    o.out.stderr = captured(stderr);
+    o
+}
+
 fn opts(mounts: Vec<Spec>) -> Opts {
     Opts {
         builtin: ALL.to_vec(),
@@ -217,6 +238,7 @@ fn opts(mounts: Vec<Spec>) -> Opts {
         fetch: None,
         approval_timeout: Duration::from_secs(30),
         floor: NO_FLOOR,
+        record: None,
     }
 }
 
@@ -286,6 +308,7 @@ pub(crate) fn fx(name: &str, o: Opts) -> Fx {
         dirs.push((s.guest.to_owned(), host));
     }
     let (sink, rec) = recorder("s-tools");
+    let rec = o.record.unwrap_or(rec);
     let shown = Arc::new(Shown::default());
     let policy = Policy {
         builtin: o.builtin.clone(),
@@ -829,7 +852,7 @@ async fn rw_writes_run_unasked_in_the_workspace_view_holding_the_exec_gate() {
         (r["mode"].as_str(), r["bytes"].as_u64()),
         (Some("rw"), Some(2))
     );
-    assert_eq!(r["sha256"], sha256(b"hi"));
+    assert_eq!(r["content_mac"], mac(b"hi"));
     assert_eq!(f.sink.last("tool.result")["outcome"], "ok");
     // A delete in the same view.
     let out = f
@@ -941,7 +964,7 @@ async fn reads_return_text_or_base64_and_audit_only_size_and_hash() {
         (e["offset"].as_u64(), e["len"].as_u64()),
         (Some(1), Some(3))
     );
-    assert_eq!(e["sha256"], sha256(b"ell"));
+    assert_eq!(e["content_mac"], mac(b"ell"));
     assert!(!f.sink.rows().iter().any(|r| r.debug.contains("ell\"")));
     let out = f
         .call("fs_read", json!({"path": "/workspace/ro/b"}))
@@ -982,7 +1005,7 @@ async fn a_listing_shows_entries_and_audits_their_count_and_hash() {
         (e["entries"].as_u64(), e["truncated"].as_bool()),
         (Some(2), Some(false))
     );
-    assert_eq!(e["sha256"], sha256(body.to_string().as_bytes()));
+    assert_eq!(e["content_mac"], mac(body.to_string().as_bytes()));
     assert_eq!(e["mode"], "rw");
 }
 
@@ -1206,7 +1229,7 @@ async fn shell_runs_the_ticket_in_its_cwd_after_its_entry() {
     assert_eq!((r["exit"].as_i64(), &r["killed"]), (Some(0), &Value::Null));
     assert_eq!(
         r["stdout"],
-        json!({"bytes": 4, "kept": 4, "sha256": sha256(b"out\n"), "cut": false})
+        json!({"bytes": 4, "kept": 4, "content_mac": mac(b"out\n"), "cut": false})
     );
     assert_eq!(r["action_mac"], rows[at - 1].args["action_mac"]);
     // The default cwd is the first mount's root.

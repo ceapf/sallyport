@@ -8,11 +8,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use sally_core::audit::{Actor, NewEntry};
 use sally_core::manifest::AuditLevel;
 use sally_core::text::Style;
+use serde_json::Value;
 use tokio::sync::watch;
 
+use crate::approvals::action::{ContentKey, Signing};
 use crate::oplog::Oplog;
 use crate::sandbox::AuditSink;
 use crate::sandbox::audit_place::Place;
+
+/// The field that names a whole content by its value under the session's key.
+pub(crate) const CONTENT_MAC: &str = "content_mac";
 
 /// Bytes of a peer-chosen string kept in an entry.
 pub const LOGGED_BYTES: usize = 64;
@@ -24,6 +29,8 @@ pub const LOGGED_BYTES: usize = 64;
 pub struct Recorder {
     audit: Arc<dyn AuditSink>,
     session: String,
+    /// The session's key for whole contents; none for the recorders of no session.
+    contents: Option<Arc<ContentKey>>,
     level: AuditLevel,
     seal: Arc<Seal>,
     /// The place of all clones on the blocking pool (RT-AUD-06).
@@ -145,17 +152,50 @@ impl std::fmt::Debug for Recorder {
 }
 
 impl Recorder {
-    /// A recorder for `session` at `level`.
+    /// A recorder for `session` at `level`; `contents` is that session's own key, drawn for it.
     #[must_use]
-    pub fn new(audit: Arc<dyn AuditSink>, session: String, level: AuditLevel) -> Self {
+    pub fn of_session(
+        audit: Arc<dyn AuditSink>,
+        session: String,
+        contents: ContentKey,
+        level: AuditLevel,
+    ) -> Self {
+        Self {
+            session,
+            contents: Some(Arc::new(contents)),
+            ..Self::of_daemon(audit, level)
+        }
+    }
+
+    /// A recorder for the entries of no session, which name no content.
+    #[must_use]
+    pub fn of_daemon(audit: Arc<dyn AuditSink>, level: AuditLevel) -> Self {
         Self {
             audit,
-            session,
+            session: String::new(),
+            contents: None,
             level,
             seal: Arc::new(Seal::new()),
             place: Place::default(),
             log: None,
             driven: false,
+        }
+    }
+
+    /// Begins the value of a content that comes in pieces, under the session's key; `None`
+    /// without a session: there is no key, and never a plain hash in its place.
+    #[must_use]
+    pub fn signing(&self) -> Option<Signing> {
+        self.contents.as_ref().map(|k| k.begin())
+    }
+
+    /// Puts the value of the whole `content` in `args` as `field` ([`CONTENT_MAC`], or `note_mac`
+    /// for an agent's note), so that the log confirms no guess of it (RT-SEC-07); without a session the field is left
+    /// out.
+    pub(crate) fn name_content(&self, args: &mut Value, field: &str, content: &[u8]) {
+        if let (Some(mut s), Some(o)) = (self.signing(), args.as_object_mut()) {
+            s.update(content);
+            o.insert(field.to_owned(), Value::from(s.finish().as_str()));
         }
     }
 
@@ -335,6 +375,31 @@ mod tests {
             actor_of(&driven.entry(Actor::Driver, "drive.turn", None)),
             "Driver"
         );
+    }
+
+    /// A session's recorder and its clones name a content under the session's key; the recorder
+    /// of no session names none, and gives no plain hash instead.
+    #[test]
+    fn a_content_is_named_under_the_sessions_key_or_not_at_all() {
+        use crate::rpc::testkit::{mac, recorder};
+        let (_, rec) = recorder("sess-a");
+        for r in [rec.clone(), rec.driven()] {
+            let mut args = serde_json::json!({"bytes": 8});
+            r.name_content(&mut args, "content_mac", b"pin 4821");
+            assert_eq!(
+                args,
+                serde_json::json!({"bytes": 8, "content_mac": mac(b"pin 4821")})
+            );
+            let mut pieces = r.signing().unwrap();
+            pieces.update(b"pin ");
+            pieces.update(b"4821");
+            assert_eq!(pieces.finish().as_str(), mac(b"pin 4821"));
+        }
+        let (_, none) = recorder("");
+        let mut args = serde_json::json!({"bytes": 8});
+        none.name_content(&mut args, "content_mac", b"pin 4821");
+        assert_eq!(args, serde_json::json!({"bytes": 8}));
+        assert!(none.signing().is_none());
     }
 
     fn note(rec: &Recorder, event: &str) -> NewEntry {
@@ -570,7 +635,8 @@ mod tests {
     #[test]
     fn rt_aud_06_a_recorders_waiting_entries_leave_the_blocking_pool_free() {
         crate::sandbox::audit_place::tests::leaves_the_pool_free(|log| {
-            let rec = Recorder::new(log, "held".into(), AuditLevel::Full);
+            let key = ContentKey::repeated(1);
+            let rec = Recorder::of_session(log, "held".into(), key, AuditLevel::Full);
             move |entry| {
                 let rec = rec.clone();
                 async move { rec.append(entry).await }
@@ -667,8 +733,9 @@ mod tests {
         }
         let lines = Lines::default();
         let log = Oplog::new(lines.clone());
-        let rec =
-            Recorder::new(Arc::new(Panics), "sess-a".into(), AuditLevel::Full).logging(log.clone());
+        let key = ContentKey::repeated(1);
+        let rec = Recorder::of_session(Arc::new(Panics), "sess-a".into(), key, AuditLevel::Full)
+            .logging(log.clone());
         assert!(!rec.append(note(&rec, "tool.run")).await);
         assert!(log.flush(std::time::Duration::from_secs(5)));
         let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();

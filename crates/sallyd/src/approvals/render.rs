@@ -13,13 +13,14 @@
 //! Text the model supplied (a reason, a description) is never part of the action: it is one
 //! line in its own field, cut at [`NOTE_CHARS`], and the terminal labels it as untrusted.
 //!
-//! The text is built once, as pieces ([`action_pieces`]): the broker's own words are literals,
-//! everything the request chose is a raw piece. The prompt shows them assembled, unmasked (the
-//! human approves the exact request, SI-5); an audit entry declares the same pieces, so the
+//! The text is built by one function, as pieces ([`action_pieces`]): the broker's own words are
+//! literals, everything the request chose is a raw piece. The prompt shows them assembled,
+//! unmasked (the human approves the exact request, SI-5); an audit entry declares the same pieces
+//! but for a payload's hash, which only the prompt shows ([`logged_pieces`]), so the
 //! writer masks each raw piece whole before the text is escaped and cut.
 //! The escape and the cut are sally-core's (`text::escape_backslash_quoted`, `cut_escaped`).
-//! The agent's note keeps its own `"` escape and its cut at [`NOTE_CHARS`]: it
-//! is shown only in the prompt and never logged (the audit holds its length and digest only).
+//! The agent's note keeps its own `"` escape and its cut at [`NOTE_CHARS`]: it is shown only in
+//! the prompt and never logged (the audit holds its length and its value under the session's key).
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -27,7 +28,7 @@ use std::sync::Arc;
 use sally_core::audit::Piece;
 use sha2::{Digest, Sha256};
 
-use super::action::{Action, ActionMac, Bound, Target, hex};
+use super::action::{Action, ActionMac, Bound, Payload, Target, hex};
 
 /// Characters of action text shown before the cut.
 pub const ACTION_CHARS: usize = 2000;
@@ -152,20 +153,40 @@ fn shown_text(pieces: &[Piece]) -> String {
     whole
 }
 
-/// The action as text: fixed broker words, then each value escaped and quoted; the
+/// The action as a prompt names it: fixed broker words, then each value escaped and quoted; the
 /// [`action_pieces`] assembled, unmasked and uncut.
 #[must_use]
 pub fn action_text(a: &Action) -> String {
     sally_core::audit::assembled(&action_pieces(a))
 }
 
-/// The action as pieces: the broker's fixed words and the sizes and
+/// The action as a prompt's pieces: the broker's fixed words and the sizes and
 /// digests it computed are literals; every value the request chose is a raw piece, quoted, and
-/// the numbers it chose (a read's offset and length) are raw pieces unquoted. The prompt shows
-/// them assembled ([`action_text`]); an audit entry declares them, so the writer masks each raw
-/// piece whole before the text is escaped and cut. Raw pieces are never cut here.
+/// the numbers it chose (a read's offset and length) are raw pieces unquoted. Raw pieces are
+/// never cut here.
 #[must_use]
 pub fn action_pieces(a: &Action) -> Vec<Piece> {
+    pieces(a, true)
+}
+
+/// The action as an audit entry's pieces: the [`action_pieces`], but a payload is named by its
+/// size only. Its plain hash would let a reader of the log confirm a guess of it (RT-SEC-07); the
+/// entry carries its keyed value beside the text. The entry declares the pieces, so the writer
+/// masks each raw piece whole before the text is escaped and cut.
+#[must_use]
+pub fn logged_pieces(a: &Action) -> Vec<Piece> {
+    pieces(a, false)
+}
+
+/// The action as pieces, each payload named by its size and, if `hashed`, its SHA-256.
+fn pieces(a: &Action, hashed: bool) -> Vec<Piece> {
+    let sha = |payload: &Payload, before: &str, after: &str| {
+        if hashed {
+            format!("{before}sha256 {}{after}", payload.sha256())
+        } else {
+            String::new()
+        }
+    };
     let mut p = Pieces(Vec::new());
     match a {
         Action::Shell { argv, cwd } => {
@@ -196,11 +217,8 @@ pub fn action_pieces(a: &Action) -> Vec<Piece> {
             p.place(target);
         }
         Action::FsWrite { target, content } => {
-            p.lit(&format!(
-                "write {} bytes (sha256 {}) to ",
-                content.len(),
-                content.sha256()
-            ));
+            let sha = sha(content, " (", ")");
+            p.lit(&format!("write {} bytes{sha} to ", content.len()));
             p.place(target);
         }
         Action::FsDelete { target } => {
@@ -239,11 +257,8 @@ pub fn action_pieces(a: &Action) -> Vec<Piece> {
                 p.lit(": ");
                 p.quoted(v);
             }
-            p.lit(&format!(
-                "] body {} bytes (sha256 {})",
-                body.len(),
-                body.sha256()
-            ));
+            let sha = sha(body, " (", ")");
+            p.lit(&format!("] body {} bytes{sha}", body.len()));
         }
         Action::Mcp { server, tool, args } => {
             p.lit("call ");
@@ -252,11 +267,8 @@ pub fn action_pieces(a: &Action) -> Vec<Piece> {
             p.quoted(server);
             p.lit(" with arguments ");
             p.quoted(&String::from_utf8_lossy(args.bytes()));
-            p.lit(&format!(
-                " ({} bytes, sha256 {})",
-                args.len(),
-                args.sha256()
-            ));
+            let sha = sha(args, ", ", "");
+            p.lit(&format!(" ({} bytes{sha})", args.len()));
         }
     }
     p.0
@@ -390,6 +402,11 @@ mod tests {
         assert!(t.ends_with(
             "to host \"/home/u/notes/a\\x0ab.md\" (guest \"/workspace/notes/a\\x0ab.md\")"
         ));
+        assert_eq!(
+            sally_core::audit::assembled(&logged_pieces(&w)),
+            "write 3 bytes to host \"/home/u/notes/a\\x0ab.md\" \
+             (guest \"/workspace/notes/a\\x0ab.md\")"
+        );
         let d = Action::FsDelete {
             target: target("x"),
         };
@@ -445,6 +462,18 @@ mod tests {
             ),
             "{t}"
         );
+        // An entry's text is the same but for the hashes.
+        let logged = |a: &Action| sally_core::audit::assembled(&logged_pieces(a));
+        assert!(logged(&f).ends_with("] body 2 bytes"), "{}", logged(&f));
+        assert!(logged(&m).ends_with("\" (9 bytes)"), "{}", logged(&m));
+        for a in [&f, &m] {
+            let hash = a.payload().unwrap().sha256();
+            let shown = action_text(a);
+            let without = shown
+                .replace(&format!(" (sha256 {hash})"), "")
+                .replace(&format!(", sha256 {hash}"), "");
+            assert!(without != shown && logged(a) == without, "{}", logged(a));
+        }
         // Arguments that differ only in invalid UTF-8 render apart.
         let lossy = |b: &[u8]| {
             action_text(&Action::Mcp {

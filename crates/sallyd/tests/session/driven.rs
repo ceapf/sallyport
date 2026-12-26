@@ -214,9 +214,8 @@ async fn drive_over_control(r: &Rx, id: &str) -> Value {
     use sallyd::rpc::control::{Control, ControlParts};
     let state = r.x.f.root.join("home/.local/share/sallyport");
     let control = Arc::new(Control::new(ControlParts {
-        record: sallyd::rpc::record::Recorder::new(
+        record: sallyd::rpc::record::Recorder::of_daemon(
             r.sink.clone() as Arc<dyn AuditSink>,
-            String::new(),
             AuditLevel::default(),
         ),
         sessions: Arc::clone(&r.reg),

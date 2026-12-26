@@ -83,7 +83,7 @@ fn control(
 ) -> Arc<Control<Arc<Registry>>> {
     let audit = x.events.clone() as Arc<dyn AuditSink>;
     Arc::new(Control::new(ControlParts {
-        record: Recorder::new(audit, String::new(), AuditLevel::default()),
+        record: Recorder::of_daemon(audit, AuditLevel::default()),
         sessions: Arc::clone(reg),
         hub: Arc::clone(hub),
         sessions_dir: Arc::new(open_sessions(&x.f.root.join(DATA)).unwrap()),

@@ -523,9 +523,10 @@ fn ag_12(images: Images) {
         let h = hands(&x, images).await;
         let paths = x.session_paths(&h.info.id);
         let hs = paths.harness_sockets();
-        let record = Recorder::new(
+        let record = Recorder::of_session(
             x.events.clone() as Arc<dyn AuditSink>,
             h.info.id.clone(),
+            sallyd::approvals::action::ContentKey::fresh().unwrap(),
             AuditLevel::Full,
         );
         let (crash, _) = sallyd::daemon::crash::CrashReporter::channel();

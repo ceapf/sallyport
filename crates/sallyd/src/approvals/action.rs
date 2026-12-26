@@ -9,7 +9,8 @@
 //!
 //! The digest itself never leaves this module. The prompt and the audit carry it under the
 //! session's [`ActionKey`], so that value confirms no guess of what an action held (RT-SEC-07).
-//! TODO(#505): a [`Payload`]'s own SHA-256 is still logged as it is.
+//! A [`Payload`]'s own SHA-256 is for the prompt alone: an entry names those bytes by their size
+//! and their value under the session's [`ContentKey`] (#505).
 
 use ring::hmac;
 use serde_json::{Value, json};
@@ -176,6 +177,20 @@ impl Action {
         }
     }
 
+    /// The bytes that run and that a text of the action names by their size only.
+    #[must_use]
+    pub const fn payload(&self) -> Option<&Payload> {
+        match self {
+            Self::FsWrite { content: p, .. }
+            | Self::Fetch { body: p, .. }
+            | Self::Mcp { args: p, .. } => Some(p),
+            Self::Shell { .. }
+            | Self::FsRead { .. }
+            | Self::FsList { .. }
+            | Self::FsDelete { .. } => None,
+        }
+    }
+
     /// The canonical form: a JSON object with sorted keys; payloads appear as size and hash.
     #[must_use]
     pub fn canonical(&self) -> Value {
@@ -239,8 +254,24 @@ impl Bound {
     }
 }
 
-/// Bytes of an [`ActionKey`]: HMAC-SHA-256's output length.
+/// Bytes of an [`ActionKey`] and of a [`ContentKey`]: HMAC-SHA-256's output length.
 const KEY_BYTES: usize = 32;
+
+/// An HMAC-SHA-256 key from `fill`, which must fill the whole buffer; the buffer is wiped.
+fn drawn_key(
+    fill: impl FnOnce(&mut [u8; KEY_BYTES]) -> Result<usize, rustix::io::Errno>,
+) -> std::io::Result<hmac::Key> {
+    let mut bytes = Zeroizing::new([0u8; KEY_BYTES]);
+    if fill(&mut bytes)? != KEY_BYTES {
+        return Err(std::io::Error::other("getrandom returned a short read"));
+    }
+    Ok(hmac::Key::new(hmac::HMAC_SHA256, bytes.as_slice()))
+}
+
+/// The bytes of a fresh key, from getrandom(2).
+fn random(buf: &mut [u8; KEY_BYTES]) -> Result<usize, rustix::io::Errno> {
+    rustix::rand::getrandom(buf, rustix::rand::GetRandomFlags::empty())
+}
 
 /// The key of one session's action digests (#268): drawn at the session's start, held only by
 /// its approvals ([`queue::new`](super::queue::new)) and freed with them. Never shown, logged,
@@ -254,18 +285,14 @@ impl ActionKey {
     /// # Errors
     /// The getrandom error, or a short read.
     pub fn fresh() -> std::io::Result<Self> {
-        Self::drawn(|buf| rustix::rand::getrandom(buf, rustix::rand::GetRandomFlags::empty()))
+        Self::drawn(random)
     }
 
-    /// A key from `fill`, which must fill the whole buffer; this buffer is wiped.
+    /// A key from `fill`, which must fill the whole buffer.
     fn drawn(
         fill: impl FnOnce(&mut [u8; KEY_BYTES]) -> Result<usize, rustix::io::Errno>,
     ) -> std::io::Result<Self> {
-        let mut bytes = Zeroizing::new([0u8; KEY_BYTES]);
-        if fill(&mut bytes)? != KEY_BYTES {
-            return Err(std::io::Error::other("getrandom returned a short read"));
-        }
-        Ok(Self(hmac::Key::new(hmac::HMAC_SHA256, bytes.as_slice())))
+        drawn_key(fill).map(Self)
     }
 
     /// A key made of `byte`, repeated (tests that compare a digest across runs).
@@ -305,6 +332,77 @@ impl std::fmt::Debug for ActionKey {
 pub struct ActionMac(String);
 
 impl ActionMac {
+    /// The hex text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The key of what one session's entries say of whole contents (#505): what it read, wrote, ran,
+/// sent or said. Drawn at the session's start apart from its [`ActionKey`], held by the session's
+/// [`Recorder`](crate::rpc::record::Recorder) and its clones, and freed with the last of them.
+/// Never shown, logged or serialized, so nobody can test a guess of a content against the log.
+/// Freed, not wiped: ring's key has no wiping drop.
+pub struct ContentKey(hmac::Key);
+
+impl ContentKey {
+    /// A fresh key from getrandom(2).
+    ///
+    /// # Errors
+    /// The getrandom error, or a short read.
+    pub fn fresh() -> std::io::Result<Self> {
+        Self::drawn(random)
+    }
+
+    /// A key from `fill`, which must fill the whole buffer.
+    fn drawn(
+        fill: impl FnOnce(&mut [u8; KEY_BYTES]) -> Result<usize, rustix::io::Errno>,
+    ) -> std::io::Result<Self> {
+        drawn_key(fill).map(Self)
+    }
+
+    /// A key made of `byte`, repeated (tests that work a value out by themselves).
+    #[cfg(test)]
+    pub(crate) fn repeated(byte: u8) -> Self {
+        Self(hmac::Key::new(hmac::HMAC_SHA256, &[byte; KEY_BYTES]))
+    }
+
+    /// Begins the value of a content that comes in pieces.
+    #[must_use]
+    pub fn begin(&self) -> Signing {
+        Signing(hmac::Context::with_key(&self.0))
+    }
+}
+
+impl std::fmt::Debug for ContentKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ContentKey([REDACTED])")
+    }
+}
+
+/// The value of one content under its session's [`ContentKey`], in the making.
+pub struct Signing(hmac::Context);
+
+impl Signing {
+    /// Takes the next piece.
+    pub fn update(&mut self, piece: &[u8]) {
+        self.0.update(piece);
+    }
+
+    /// The value: HMAC-SHA-256 over every piece, in order.
+    #[must_use]
+    pub fn finish(self) -> ContentMac {
+        ContentMac(hex(self.0.sign().as_ref()))
+    }
+}
+
+/// The keyed value of one content, as lower-case hex: an entry's `content_mac` or `note_mac`.
+/// Only a [`ContentKey`] makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentMac(String);
+
+impl ContentMac {
     /// The hex text.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -464,6 +562,78 @@ mod tests {
     #[test]
     fn a_key_shows_nothing_in_debug() {
         assert_eq!(format!("{:?}", key(1)), "ActionKey([REDACTED])");
+        let contents = ContentKey::repeated(1);
+        assert_eq!(format!("{contents:?}"), "ContentKey([REDACTED])");
+    }
+
+    fn content_mac(k: &ContentKey, pieces: &[&[u8]]) -> ContentMac {
+        let mut s = k.begin();
+        for p in pieces {
+            s.update(p);
+        }
+        s.finish()
+    }
+
+    /// HMAC-SHA-256 over the content itself, whole or in pieces. The known answer is RFC 4231's
+    /// test case 1.
+    #[test]
+    fn a_contents_value_is_hmac_sha256_whole_or_in_pieces() {
+        let rfc = ContentKey::drawn(|buf| {
+            buf[..20].fill(0x0b);
+            Ok(buf.len())
+        })
+        .unwrap();
+        let want = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
+        assert_eq!(content_mac(&rfc, &[b"Hi There"]).as_str(), want);
+        assert_eq!(content_mac(&rfc, &[b"Hi", b"", b" There"]).as_str(), want);
+        assert_ne!(content_mac(&rfc, &[b"Hi There", b"."]).as_str(), want);
+    }
+
+    /// Two sessions' keys give two values for one content, and neither is its SHA-256; a failed
+    /// or short draw gives no key.
+    #[test]
+    fn a_contents_key_is_drawn_whole_for_each_session() {
+        let (x, y) = (ContentKey::fresh().unwrap(), ContentKey::fresh().unwrap());
+        let of = |k| content_mac(k, &[b"pin 4821"]);
+        assert_eq!(of(&x), of(&x));
+        assert_ne!(of(&x), of(&y));
+        assert_ne!(of(&x).as_str(), hex(&Sha256::digest(b"pin 4821")));
+        let short = ContentKey::drawn(|buf| Ok(buf.len() - 1));
+        assert_eq!(
+            short.unwrap_err().to_string(),
+            "getrandom returned a short read"
+        );
+        assert!(ContentKey::drawn(|_| Err(rustix::io::Errno::NOSYS)).is_err());
+    }
+
+    /// The bytes an action's text names by size only: a write's, a fetch's body and a call's
+    /// arguments.
+    #[test]
+    fn an_action_gives_the_bytes_its_text_leaves_out() {
+        let write = Action::FsWrite {
+            target: target("x"),
+            content: payload(b"w"),
+        };
+        let fetch = Action::Fetch {
+            method: "POST".to_owned(),
+            credentials: vec![],
+            url: "https://a.test/".to_owned(),
+            headers: vec![],
+            body: payload(b"b"),
+        };
+        let mcp = Action::Mcp {
+            server: "s".to_owned(),
+            tool: "t".to_owned(),
+            args: payload(b"a"),
+        };
+        for (action, want) in [(write, b"w"), (fetch, b"b"), (mcp, b"a")] {
+            assert_eq!(action.payload().unwrap().bytes(), want);
+        }
+        let delete = Action::FsDelete {
+            target: target("x"),
+        };
+        assert_eq!(delete.payload(), None);
+        assert_eq!(shell(&["ls"]).payload(), None);
     }
 
     #[test]
