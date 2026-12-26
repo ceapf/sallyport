@@ -87,7 +87,8 @@ fn the_bound_is_met_and_not_passed() {
 
 /// ARCHITECTURE §7: a value that holds eight backslashes in a row and anything after them has its
 /// honest echo refused, as it is and in a JSON string. With fewer, or with eight at its end, the
-/// echo is covered whole; so is a run of any other character an escape is made of.
+/// echo is covered whole; so is a run of any other character an escape is made of. One that mixes
+/// pluses and spaces can have its echo refused too.
 #[test]
 fn an_honest_echo_is_refused_from_eight_backslashes_and_one_more_character_on() {
     for run in (1..=12).chain([64]) {
@@ -109,12 +110,71 @@ fn an_honest_echo_is_refused_from_eight_backslashes_and_one_more_character_on() 
             }
         }
     }
+    // A `+` is itself and a space, so a value with both can match its echo in many ways too.
+    let mixed = b"+  + ++ ++++++++";
+    let got = searched::<KEPT>(Family::Percent, mixed, mixed, &[5]);
+    assert_eq!(got.ok(), None, "a plus and a space");
     for c in ["%", "+", "2", "3", "4", "5", "0", "u"] {
         let secret = c.repeat(64);
         for family in FAMILIES {
             let got = searched::<KEPT>(family, secret.as_bytes(), secret.as_bytes(), &[5]);
             assert_eq!(got.ok(), Some(vec![true; 64]), "64 times {c}");
         }
+    }
+}
+
+/// A value holds an escape when a part of it can be read as another byte, by the search's own
+/// rule: one escape is enough, wherever it stands. A `+` alone is none.
+#[test]
+fn a_value_that_holds_a_whole_escape_is_told_from_one_that_does_not() {
+    for escaped in [
+        "%2F",
+        "pass%2bword",
+        "a\\/b",
+        "\\\"",
+        "line\\n",
+        "x\\b",
+        "x\\f",
+        "x\\r",
+        "x\\t",
+        "\\u002b",
+        "tail\\u007F",
+        "\\\\\\\\\\\\\\\\\\",
+    ] {
+        assert!(holds_escape(escaped.as_bytes()), "{escaped}");
+    }
+    for plain in [
+        "",
+        "q+Zz/9A+==",
+        "100%",
+        "%zz",
+        "%2",
+        "a\\",
+        "a\\x",
+        "\\u0080",
+        "\\u01",
+        "\\u002",
+        "344444444444",
+        "+    x",
+    ] {
+        assert!(!holds_escape(plain.as_bytes()), "{plain}");
+    }
+}
+
+/// Two kinds of value that hold no whole escape can have a text refused too: one that begins as an
+/// escape ends, and one that holds both a plus and a space. The echo of each is found.
+#[test]
+fn a_value_that_holds_no_escape_can_have_a_text_refused() {
+    for (family, secret, text) in [
+        (Family::Percent, "344444444444", "%34".repeat(5)),
+        (Family::Json, "u0061aaaaaaaa", "\\u0061".repeat(5)),
+        (Family::Json, "u0075uuuuuuuu", "\\u0075".repeat(5)),
+        (Family::Percent, "+    x", "+".repeat(5)),
+    ] {
+        assert!(!holds_escape(secret.as_bytes()), "{secret}");
+        let on = |text: &str| searched::<KEPT>(family, secret.as_bytes(), text.as_bytes(), &[5]);
+        assert_eq!(on(&text), Err(TooMany), "{secret} on {text}");
+        assert_eq!(on(secret), Ok(vec![true; secret.len()]), "{secret}");
     }
 }
 

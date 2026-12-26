@@ -186,6 +186,33 @@ fn a_short_value_is_stored_with_a_warning() {
     assert!(!err.contains("abc") && !err.contains("SHORT"), "{err}");
 }
 
+/// One line, the same for every value: it shows neither the value nor a part of it.
+#[test]
+fn a_value_that_looks_like_escaped_text_is_stored_with_a_warning() {
+    let s = Scratch::new("escaped");
+    let warning = "warning: the value looks like escaped text, as in a URL or a JSON string; if it \
+                   was copied from one, set it again unescaped; if it is right as it is, keep it: \
+                   in rare cases such a value causes a log text to be withheld or a response to be \
+                   refused or cut short\n";
+    let secret = value(SHORT_SECRET_BYTES + 8);
+    for (value, want) in [
+        (format!("{secret}%2F"), warning),
+        (format!("{secret}\\/"), warning),
+        (format!("{secret}/+%"), ""),
+    ] {
+        let mut read = || Ok(Zeroizing::new(value.clone()));
+        let (code, out, err) = run(|o| set(&s.store(), "ESCAPED", &mut read, o));
+        assert_eq!((code, out.as_str(), err.as_str()), (EXIT_OK, "", want));
+        let store = SecretStore::open(&s.store()).unwrap();
+        assert_eq!(store.get("ESCAPED").unwrap().expose(), &value);
+    }
+    let mut read = || Ok(Zeroizing::new("a%2F".to_owned()));
+    let (code, _, err) = run(|o| set(&s.store(), "BOTH", &mut read, o));
+    assert_eq!(code, EXIT_OK);
+    assert!(err.starts_with("warning: the value is short"), "{err}");
+    assert!(err.ends_with(warning) && err.lines().count() == 2, "{err}");
+}
+
 #[test]
 fn an_illegal_name_is_a_usage_error_before_any_value_is_read() {
     let s = Scratch::new("name");

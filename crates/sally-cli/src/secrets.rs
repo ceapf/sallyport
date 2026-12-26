@@ -11,7 +11,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
-use sally_core::secrets::{MAX_VALUE_BYTES, SecretStore, SecretsError, is_secret_name};
+use sally_core::secrets::{MAX_VALUE_BYTES, SecretStore, SecretsError, SetOutcome, is_secret_name};
 use zeroize::Zeroizing;
 
 use crate::commands::Out;
@@ -233,21 +233,30 @@ pub fn set(
             return e.exit_code();
         }
     };
-    let mut edit = || -> Result<bool, SecretsError> {
+    let mut edit = || -> Result<SetOutcome, SecretsError> {
         let _lock = SecretStore::lock(path)?;
         let mut store = SecretStore::open(path)?;
         // Moved, not copied: the store owns (and wipes) the one plaintext copy from here.
-        let short = store.set(name, std::mem::take(&mut *value))?.short;
+        let done = store.set(name, std::mem::take(&mut *value))?;
         store.save()?;
-        Ok(short)
+        Ok(done)
     };
     match edit() {
-        Ok(short) => {
-            if short {
+        Ok(done) => {
+            if done.short {
                 let _ = writeln!(
                     o.err,
                     "warning: the value is short; a short value is redacted from responses less \
                      reliably"
+                );
+            }
+            if done.escaped {
+                let _ = writeln!(
+                    o.err,
+                    "warning: the value looks like escaped text, as in a URL or a JSON string; if \
+                     it was copied from one, set it again unescaped; if it is right as it is, keep \
+                     it: in rare cases such a value causes a log text to be withheld or a response \
+                     to be refused or cut short"
                 );
             }
             EXIT_OK

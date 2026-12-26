@@ -49,8 +49,10 @@ const RUNS_COMPARED: u32 = 4;
 const RUNS_KEPT: usize = 1024;
 
 /// The states a [`Search`] keeps at one place, in the redaction of what a sandbox receives and of
-/// the logs. Only a value that itself looks like escaped text, or that begins as the digits of an
-/// escape do (`344444`), can reach more, and only on a text built from such escapes.
+/// the logs. Only a value that itself looks like escaped text ([`holds_escape`]), that begins as an
+/// escape ends (`344444`, `u0061aaaa`), or that holds both a plus and a space is known to reach
+/// more, and only on a text built for it or, for a few with many backslashes in a row or with
+/// pluses among spaces, on its own echo.
 pub const KEPT: usize = 4;
 
 /// Every family, in the order searched.
@@ -113,6 +115,21 @@ impl Family {
             Self::Json => None,
         }
     }
+}
+
+/// Whether a part of `value` can be read as another byte: it holds a whole escape of a family, as
+/// the value of a secret does that was copied from a URL or a JSON string without being decoded.
+/// For some such values a text can be built that the search refuses ([`KEPT`]). A `+` alone does
+/// not count: it reads as a space, and keys in base64 hold it.
+#[must_use]
+pub fn holds_escape(value: &[u8]) -> bool {
+    FAMILIES.iter().any(|family| {
+        let mut tail = Zeroizing::new(0_u64);
+        value.iter().any(|&byte| {
+            *tail = (*tail << 8) + u64::from(byte);
+            family.escape(*tail).is_some_and(|(bytes, _)| bytes > 1)
+        })
+    })
 }
 
 const fn hex(digit: u8) -> Option<u8> {
