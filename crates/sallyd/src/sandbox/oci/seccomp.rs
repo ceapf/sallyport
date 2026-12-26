@@ -194,8 +194,9 @@ mod tests {
     }
 
     /// The filters Podman 4.9.3 wrote into real configs on x86_64 (Task 14 probe; captured
-    /// again with all capabilities dropped when `socketpair` gained its own rule): the
-    /// conversion here must reproduce them exactly, rule order included.
+    /// again with all capabilities dropped when `socketpair` gained its own rule, and when
+    /// `setsockopt` gained its list): the conversion here must reproduce them exactly, rule order
+    /// included.
     #[test]
     fn the_embedded_profiles_convert_exactly_as_podman_converts_them() {
         let ws = fixture(include_str!("testdata/seccomp-workspace.amd64.json"));
@@ -203,7 +204,7 @@ mod tests {
         assert_eq!(expected(profile(Role::Workspace), "x86_64").unwrap(), ws);
         assert_eq!(expected(profile(Role::Harness), "x86_64").unwrap(), ws);
         assert_eq!(expected(profile(Role::Inference), "x86_64").unwrap(), inf);
-        assert_eq!(ws.syscalls.len(), 19);
+        assert_eq!(ws.syscalls.len(), 37);
     }
 
     fn rule(extra: &str) -> String {

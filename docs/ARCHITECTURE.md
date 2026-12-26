@@ -376,6 +376,15 @@ review). Every remaining non-errno rule is a plain `SCMP_ACT_ALLOW`, and:
   family argument; every other family (`AF_INET`, `AF_INET6` and `AF_NETLINK` included) fails
   with `ENOSYS`, the profile's answer, which the kernel never gives for an unsupported
   `socketpair` family.
+- `setsockopt` is allowed for a list of level and option pairs, the same in every role, each by
+  equality on both arguments: reuse of an address and a port, broadcast, buffer sizes, keepalive
+  and timeouts of a socket; `TCP_NODELAY`, the three keepalive timings and
+  `TCP_FASTOPEN_CONNECT`; `IP_TTL`, `IP_RECVERR` and their IPv6 forms, `IPV6_V6ONLY`. That is what
+  the programs of the images and curl, git and node set in ordinary use. Every other pair fails with `ENOSYS`,
+  which the kernel never gives here: a program in a sandbox that asks for a lingering close
+  (`SO_LINGER`) gets an error. A program that needs another pair is a missing pair, added to
+  `scripts/gen_seccomp.py` by name; the list never becomes a list of what is refused, since the
+  filter compares 64 bits of a number of which the kernel reads 32.
 - Only native architectures are listed (x86-64, aarch64, no 32-bit sub-architectures), so the
   32-bit ABI (`int 0x80`, the unfilterable `socketcall`) never reaches an allow rule.
 
@@ -386,12 +395,14 @@ outside Sallyport's control decides what a sandbox may call. Unit tests check th
 independently of the generator (`sandbox::profiles`:
 `no_rule_of_any_role_allows_a_removed_syscall_under_any_condition`,
 `sockets_are_an_allowlist_of_address_families`, `socketpair_is_allowed_for_af_unix_only`,
+`socket_options_are_an_allowlist_of_level_and_option_pairs`,
 `clone_is_allowed_only_without_namespace_flags`, `only_native_architectures_are_listed`). The
 OCI config verifier compares each container's `linux.seccomp` with the embedded profile by
 content before `start` (`sandbox::oci` `the_cgroup_path_seccomp_and_masked_paths_are_checked`;
-RT-SUP-04). In a container, three probes meet the filter: RT-FS-07 (`mknod`, `ENOSYS`), RT-FS-17
-(`unshare`, `clone` with namespace flags, `clone3`) and RT-NET-12 (`socket` and `socketpair`
-families outside the role's list, with `AF_UNIX` pairs made as its analogue control). RT-FS-24
+RT-SUP-04). In a container, four probes meet the filter: RT-FS-07 (`mknod`, `ENOSYS`), RT-FS-17
+(`unshare`, `clone` with namespace flags, `clone3`), RT-NET-12 (`socket` and `socketpair`
+families outside the role's list, with `AF_UNIX` pairs made as its analogue control) and
+RT-NET-14 (`setsockopt` pairs outside the list, with a listed one set as its control). RT-FS-24
 calls one system call per other removed class from each role (`mount`, `ptrace`, `bpf`,
 `io_uring_setup`, `keyctl`, `userfaultfd`, `open_by_handle_at`) and checks each answers as the
 role's profile says (`ENOSYS`, or `EPERM` for the explicit rules). RT-FS-09 tests the
