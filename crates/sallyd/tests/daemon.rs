@@ -645,6 +645,52 @@ fn stale_sockets_are_removed_at_startup() {
     assert!(child.finish().status.success());
 }
 
+/// A stop that went on without its entries, of a `sallyd` that ended before they were written:
+/// the next start writes `session.unaudited_stop` from the note it left, in the session's name,
+/// and removes the note. The start after that writes none. A file there that is not a note
+/// refuses the start and is named, and nothing is bound.
+#[test]
+fn a_start_writes_the_entry_of_a_stop_that_went_on_without_its_own() {
+    let env = Env::new();
+    let folder = env.state().join("unaudited");
+    make_folder(&env.state());
+    make_folder(&folder);
+    let args = r#""event":"sandbox.stop","reason":"timeout","at":"2026-12-26T04:05:06.007Z""#;
+    std::fs::write(folder.join("s-1"), format!(r#"{{"session":"s-1",{args}}}"#)).unwrap();
+    let audit = env.root.join("data/sallyport/audit");
+    let written = || {
+        let logs = std::fs::read_dir(&audit)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            .map(|p| std::fs::read_to_string(p).unwrap());
+        String::from_iter(logs)
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|e| e["event"] == "session.unaudited_stop")
+            .collect::<Vec<_>>()
+    };
+    for start in ["with the note", "without it"] {
+        let mut child = env.start();
+        let entries = written();
+        assert_eq!(entries.len(), 1, "{start}: {entries:?}");
+        assert_eq!(entries[0]["session"], "s-1");
+        assert_eq!(entries[0]["actor"], "sallyd");
+        let want: serde_json::Value = serde_json::from_str(&format!("{{{args}}}")).unwrap();
+        assert_eq!(entries[0]["args"], want);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "{start}");
+        terminate(&mut child);
+        assert!(child.finish().status.success());
+    }
+    std::fs::write(folder.join("s-2"), b"{}").unwrap();
+    let out = env.sallyd().output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unaudited/s-2"), "{err}");
+    assert!(!env.state().join("control.sock").exists());
+    assert!(folder.join("s-2").exists());
+}
+
 /// The runtime directory check at startup: a runtime directory others can enter is refused, and
 /// nothing is bound.
 #[test]

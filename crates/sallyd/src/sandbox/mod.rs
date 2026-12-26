@@ -29,6 +29,7 @@ mod observer;
 pub mod oci;
 pub(crate) mod orphans;
 mod overlap;
+mod patience;
 mod podman;
 mod profiles;
 mod scan;
@@ -36,6 +37,7 @@ mod stage;
 pub mod storage;
 mod types;
 mod unload;
+mod unwaited;
 mod watchdog;
 
 pub use argv::{

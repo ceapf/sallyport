@@ -22,6 +22,8 @@ const MAX_SESSION_BYTES: usize = 64;
 const MAX_DECISION_BYTES: usize = 32;
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 const TS_LEN: usize = 24;
+/// The `strftime` form of the same.
+pub(crate) const TS_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
 
 /// Who caused the entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,7 +231,7 @@ pub(crate) fn is_hex64(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn is_timestamp(s: &str) -> bool {
+pub(crate) fn is_timestamp(s: &str) -> bool {
     s.len() == TS_LEN
         && s.bytes().enumerate().all(|(i, b)| match i {
             4 | 7 => b == b'-',

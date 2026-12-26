@@ -13,9 +13,10 @@
 //!    folders on the way and the file checked, never blocking on a FIFO; a refusal ends the
 //!    start; `daemon::bundled`), the audit writer, `NOFILE` raised (the launcher's fd budget is
 //!    fixed when it is built, so this comes before it), the signal handlers, hermetic podman,
-//!    `remove_orphans` (a failure refuses start), then the stale `sessions/` socket directories
-//!    and the stale `control.sock` are removed relative to the locked directory's fd, in a
-//!    bounded walk (`daemon::stale`). 5. `control.sock` is bound last, through that fd, 0600.
+//!    the entries of stops that went on without theirs (`daemon::unaudited`; a failure refuses
+//!    start), `remove_orphans` (a failure refuses start), then the stale `sessions/` socket
+//!    directories and the stale `control.sock` are removed relative to the locked directory's
+//!    fd, in a bounded walk (`daemon::stale`). 5. `control.sock` is bound last, through that fd, 0600.
 //!    6. The periodic orphan sweep starts (`daemon::sweep`).
 //!
 //! Shutdown (SIGTERM, SIGINT, SIGHUP, SIGQUIT, or a panic in a task that is not a session's;
@@ -46,6 +47,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use super::bundled::Bundled;
 use super::crash::{CrashReporter, payload};
 use super::startup::{self, STATE_DIR, StartError};
+use super::unaudited::Notes;
 use super::{process, stale, sweep};
 use crate::approvals::Approver;
 use crate::approvals::hub::Hub;
@@ -118,6 +120,10 @@ pub enum DaemonError {
          state directory)"
     )]
     Orphans(#[source] LaunchError),
+    /// A stop of the `sallyd` before went on without its entries, and the note of it could not
+    /// be read or its entry not written.
+    #[error("the note of a stop without its audit entries: {0}")]
+    Unaudited(#[source] super::unaudited::NoteError),
     /// The model library could not be opened or swept at start.
     #[error("opening the model library under sallyd's state directory: {0}")]
     Library(#[source] sally_core::library::LibraryError),
@@ -390,6 +396,34 @@ fn with_storage(env: HostEnv, storage: StorageCheck, log: &Oplog) -> (HostEnv, S
     (storage.deny_in(env), storage)
 }
 
+/// Writes the entry of each stop that went on without its own before the last `sallyd` ended
+/// ([`Notes::settle`]).
+async fn settle_notes(
+    log: &Oplog,
+    lock: &OwnedFd,
+    audit: &Arc<dyn AuditSink>,
+) -> Result<(), DaemonError> {
+    const WHAT: &str = "the notes of stops without their entries";
+    let (state, sink) = (lock.try_clone().map_err(io(WHAT))?, Arc::clone(audit));
+    let settled = tokio::task::spawn_blocking(move || {
+        let notes = Notes::open(&state).map_err(io(WHAT))?;
+        notes
+            .settle(|entry| sink.append(entry, AuditLevel::Actions))
+            .map_err(DaemonError::Unaudited)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(super::crash::join_text(&e)))
+    .map_err(io(WHAT))??;
+    if settled > 0 {
+        log.warn(
+            LOG,
+            "sessions had ended without their entries; their stops are in the audit log now",
+            &[("count", &settled.to_string())],
+        );
+    }
+    Ok(())
+}
+
 async fn serve(
     log: &Oplog,
     dirs: &Dirs,
@@ -463,6 +497,8 @@ async fn serve(
         cleanup,
         spawner,
     });
+    // Before the sweep, whose entries are of the same sessions.
+    settle_notes(log, lock, &audit).await?;
     let removed = launcher
         .remove_orphans("", Sweep::Startup)
         .await

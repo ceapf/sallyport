@@ -23,7 +23,8 @@ use serde_json::{Value, json};
 
 use super::declared::{self, Declared, Piece, Shape};
 use super::entry::{
-    Actor, Entry, GENESIS_HASH, MAX_LINE_BYTES, is_decision, is_event, is_session, parse_line,
+    Actor, Entry, GENESIS_HASH, MAX_LINE_BYTES, TS_FORMAT, is_decision, is_event, is_session,
+    parse_line,
 };
 use super::fit;
 use super::late::{self, LATE_EVENT, WAITED_KEY, Wait};
@@ -561,7 +562,7 @@ impl AuditWriter {
         } = fit::stored(&new.args, &new.texts, &masks, &mark);
         let mut entry = Entry {
             seq: self.tip_seq.saturating_add(1),
-            ts: now.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            ts: now.strftime(TS_FORMAT).to_string(),
             session: new.session.clone(),
             actor: new.actor,
             event: new.event.clone(),

@@ -11,6 +11,7 @@ pub mod serve;
 pub mod stale;
 pub mod startup;
 pub mod sweep;
+pub mod unaudited;
 
 /// tokio's blocking-pool size for the daemon. Stuck name lookups take at most
 /// [`crate::egress::net::MAX_LOOKUPS`] of these threads; audit appends, file walks and the rest
