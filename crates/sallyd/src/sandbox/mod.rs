@@ -91,6 +91,7 @@ pub(crate) use {
     argv::{BACKSTOP_GRACE, LONGEST_STOP},
     commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY},
     launch::START_GRACE,
+    patience::ENTRIES_WAIT,
     stage::WALK_DEADLINE,
     unload::END_WAIT,
     watchdog::EVENTS_TIMEOUT,

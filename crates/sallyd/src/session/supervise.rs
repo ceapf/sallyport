@@ -761,8 +761,8 @@ mod tests {
     use crate::egress::net::STOP_GRACE as EGRESS_STOP_GRACE;
     use crate::rpc::listen::STOP_GRACE as LISTENER_STOP_GRACE;
     use crate::sandbox::{
-        BACKSTOP_GRACE, END_WAIT, EVENTS_TIMEOUT, LONGEST_STOP, PODMAN_TIMEOUT, RM_ATTEMPTS,
-        RM_RETRY, START_GRACE, WALK_DEADLINE,
+        BACKSTOP_GRACE, END_WAIT, ENTRIES_WAIT, EVENTS_TIMEOUT, LONGEST_STOP, PODMAN_TIMEOUT,
+        RM_ATTEMPTS, RM_RETRY, START_GRACE, WALK_DEADLINE,
     };
     use crate::session::exit::EXIT_POLL;
     use crate::session::instance::INSTANCE_WAIT;
@@ -779,6 +779,8 @@ mod tests {
     /// - [`START_GRACE`]: after `podman start`, before the launch returns, should the time run out
     ///   during the launch, whose other podman commands share the workspace's budget;
     /// - [`EXIT_POLL`]: the exit check that may run first;
+    /// - [`ENTRIES_WAIT`]: all that a session's end waits for its audit entries, from
+    ///   `session.timeout` to the last `sandbox.stop`, and for the locks held across them;
     /// - [`STOP_DRAIN`]: the drain and the seal (`session.stop`) share one deadline; the agent
     ///   listener's shutdown and the model server's are joined with the drain (`drain`), so their
     ///   grace ([`LISTENER_STOP_GRACE`]) adds no term while it is at most [`STOP_DRAIN`], which the
@@ -798,12 +800,9 @@ mod tests {
     /// work on it that is not the stop's own. No session has a harness yet (TODO(#28)); its stop
     /// is counted as an instance's without the readings.
     ///
-    /// Untimed waits are outside the relation and fail closed: the audit appends with no
-    /// deadline (`session.start`, `session.timeout` or `session.crash`, the `approval.withdraw`
-    /// entries `Desk::stop` awaits before the drain deadline starts, `infer.unload` before the
-    /// seal and per attempt while unwritten, `sandbox.stop` per attempt,
-    /// `session.resource_limit` under the observer's lock), the wait for operations
-    /// in flight past the drain, and a file-system call blocked inside a stage walk or `statvfs`. Podman
+    /// Untimed waits are outside the relation and fail closed: the launch's own audit appends and
+    /// `session.start`, the wait for operations in flight past the drain that do more than wait
+    /// for an entry of theirs, and a file-system call blocked inside a stage walk or `statvfs`. Podman
     /// hanging past the budget does too. Conmon then fires first: the session ends `relay-lost`, or
     /// the stop finds the container gone (accepted by design).
     #[test]
@@ -814,7 +813,7 @@ mod tests {
         );
         let reading = EVENTS_TIMEOUT * 3;
         // Before either removal begins.
-        let before = START_GRACE + EXIT_POLL + STOP_DRAIN + END_WAIT + reading * 2;
+        let before = START_GRACE + EXIT_POLL + ENTRIES_WAIT + STOP_DRAIN + END_WAIT + reading * 2;
         // The pauses of one container's round.
         let pauses =
             RM_RETRY * (RM_ATTEMPTS - 1) * STOP_ATTEMPTS + STOP_RETRY * (STOP_ATTEMPTS - 1);

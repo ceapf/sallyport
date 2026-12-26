@@ -127,7 +127,9 @@ const SMALL_TMP: u64 = 256 * 1024 * 1024;
 /// each of the two times it takes the observer's lock.
 const READING: Duration = EVENTS_TIMEOUT.saturating_mul(3);
 /// The timed waits of a timeout stop before its first removal: the launch's last grace and the
-/// exit check that may run first, the drain, then a lost engine's own end and two readings.
+/// exit check that may run first, the drain, then a lost engine's own end and two readings. The
+/// wait for the stop's audit entries (`ENTRIES_WAIT`) is not among them: it fits in what a
+/// workspace's stop leaves of [`LONGEST_STOP`], as the relation test checks.
 const BEFORE_REMOVALS: Duration = START_GRACE
     .saturating_add(EXIT_POLL)
     .saturating_add(STOP_DRAIN)
