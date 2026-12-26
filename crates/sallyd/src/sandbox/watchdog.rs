@@ -245,7 +245,8 @@ impl Observed {
             }
         };
         for (resource, count) in risen(&last, &now) {
-            if launcher.audit(entry(resource, count), level).await.is_err() {
+            let entry = entry(resource, count);
+            if launcher.audit_ending(id, entry, level).await.is_err() {
                 launcher.unaudited("session.resource_limit", id);
             }
             if let Some(slot) = last.iter_mut().find(|(r, _)| *r == resource) {
@@ -339,10 +340,10 @@ impl Shared {
         if self.ended.swap(true, Ordering::Relaxed) {
             return;
         }
-        let entry = resource_limit_entry(&self.target.sid, args, detail);
-        if self.launcher.audit(entry, self.target.level).await.is_err() {
-            self.launcher
-                .unaudited("session.resource_limit", &self.target.sid);
+        let (launcher, t) = (&self.launcher, &self.target);
+        let entry = resource_limit_entry(&t.sid, args, detail);
+        if launcher.audit_ending(&t.sid, entry, t.level).await.is_err() {
+            launcher.unaudited("session.resource_limit", &t.sid);
         }
         // The counters one last time, alongside the kill so it is never delayed: a read that
         // loses the race to the cgroup's removal changes nothing.
@@ -708,7 +709,7 @@ async fn kill(launcher: &Launcher, t: &Target) {
                 Err(k) => format!("{k}; {error}"),
             };
             let entry = kill_failed_entry(&t.sid, t.container.as_str(), detail);
-            if launcher.audit(entry, t.level).await.is_err() {
+            if launcher.audit_ending(&t.sid, entry, t.level).await.is_err() {
                 launcher.unaudited("session.kill_failed", &t.sid);
             }
         }

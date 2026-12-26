@@ -1705,17 +1705,28 @@ So after `session.stop` nothing agent-originated of the session is written: no `
 `session.stop` either. Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
 does), the watchdog's (`session.resource_limit`, `session.kill_failed`), an `infer.refuse` that was
 being written, and egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
-session follows it (RT-AUD-03), except entries still outstanding at teardown (TODO(#156)):
-(i) of the session's proxy, an append that still waited or ran when the egress stop's second bound
+session follows it (RT-AUD-03), except entries of the session's proxy still outstanding at teardown
+(TODO(#156)): an append that still waited or ran when the egress stop's second bound
 ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connections 5 s to end by
 themselves, aborts what is left, then waits up to 5 s more until that has ended and what was asked
 for is written, a dropped body's `egress.response` included (#72); a log slowed by many tunnels at
-once can take longer. An egress handle that is only dropped waits for nothing; (ii) of the watchdog
-and of an instance's observer, an append whose task was aborted while it waited for or ran its
-blocking write (their drop aborts it). Such an entry holds the sandbox's own request text (host,
-target), redacted with the session's own forms whenever it lands (the session's egress sink
-attaches them to each entry and the writer masks with them; RT-SEC-07), plus counts and secret names; watchdog entries
-hold no sandbox text. A panic reported after the seal is an oplog line only.
+once can take longer. An egress handle that is only dropped waits for nothing. Such an entry holds
+the sandbox's own request text (host, target), redacted with the session's own forms whenever it
+lands (the session's egress sink attaches them to each entry and the writer masks with them;
+RT-SEC-07), plus counts and secret names. A panic reported after the seal is an oplog line only.
+
+**One writer for the entries a stop waits for** (`sandbox/ending.rs`). `session.timeout`,
+`session.crash`, `approval.withdraw`, `infer.unload`, `session.stop`, `sandbox.stop`,
+`sandbox.stop_failed` and the watchdog's and the observer's entries come from several tasks, and
+each session has one queue for them. An entry is written once those handed over before it have
+ended, so the log has them in the order they were asked for. `session.stop` goes the same way, so
+the seal never refuses one that was handed over before it. An entry handed over is tried also
+when its asker is gone; one of the watchdog's, the observer's or the launcher's that the log
+refuses then is an oplog line. `session.closed`, and the release of the secrets of a launch
+nobody received, wait for what the queue was handed by then. A watchdog or an observer is told
+to end and not waited for, so one that is just then on its way from a reading to its entry could
+hand that over later (TODO(#156)). The queue is in memory: a `sallyd` that is ended by force
+drops the entries still in it.
 
 A session with no `session.closed` is one whose teardown did not complete, or whose
 `session.closed` append was refused; the oplog names the latter (an error line naming only the
@@ -2477,7 +2488,16 @@ sallyport/
   would have stored whole; no builder may use that key. `args_sha256` hashes the stored
   **redacted** args (under the whole-args marker, the full redacted args), never the raw ones
   (a hash of the raw value would let a short secret be brute-forced), so the verifier checks a
-  fitted entry as any other (RT-AUD-05). Monthly files (UTC); the chain continues across
+  fitted entry as any other (RT-AUD-05). An entry whose asker may stop waiting for it is
+  written with a state the two share (sally-core `audit::Wait`), and the log says in one of two
+  ways that it is late. Its line was not built yet when the asker left: its args carry `late:
+  true` and `waited_ms`, the time from asking to building the line, inside the 4 KiB. Its line
+  was being written: the entry is as it would have been, and `audit.late {event, seq,
+  waited_ms}` of the same session follows it directly. An entry written in time says neither. No
+  builder may use the two keys. Beside the whole-args marker they stand with `fitted`, which
+  holds the full args' size and hash, and `args_sha256` then hashes all of it as stored. An
+  append whose `audit.late` cannot be written fails with an error that says the entry itself is
+  there. Monthly files (UTC); the chain continues across
   files via the first entry's `prev_hash`, and files only rotate forward. `audit.head`
   (`{seq, hash}`, rewritten after every entry) makes deleting the newest entries detectable,
   because a prefix of a valid chain is itself valid; the log may be one entry ahead of it after

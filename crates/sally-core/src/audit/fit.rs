@@ -33,14 +33,24 @@ pub const FITTED_KEY: &str = "fitted";
 pub(super) struct Stored {
     /// The args as stored.
     pub(super) args: Value,
-    /// The SHA-256 of the stored args, or of the whole args under the whole-args marker.
+    /// The SHA-256 of the stored args, or of the whole args when they are the whole-args marker
+    /// alone.
     pub(super) sha256: String,
 }
 
 /// The args the writer stores for `args` and `texts` under `masks`: as resolved when they fit,
-/// fitted when they do not, the truncation marker when they cannot be fitted.
-pub(super) fn stored(args: &Value, texts: &[Declared], masks: &Masks<'_>) -> Stored {
-    let whole = super::declared::resolve(args, texts, masks);
+/// fitted when they do not, the truncation marker when they cannot be fitted. `mark` holds the
+/// writer's own args of a late entry (`super::late`), empty for any other: they are in the whole
+/// args, count toward the cap and are never cut. A marker that carries them is hashed as stored,
+/// so the verifier checks it as any other args, and holds the whole args' hash under
+/// [`FITTED_KEY`].
+pub(super) fn stored(
+    args: &Value,
+    texts: &[Declared],
+    masks: &Masks<'_>,
+    mark: &Map<String, Value>,
+) -> Stored {
+    let whole = with_own(super::declared::resolve(args, texts, masks), mark);
     let line = serialized(&whole);
     let sha256 = sha256_hex(line.as_bytes());
     if line.len() <= MAX_ARGS_BYTES {
@@ -49,17 +59,43 @@ pub(super) fn stored(args: &Value, texts: &[Declared], masks: &Masks<'_>) -> Sto
             sha256,
         };
     }
-    let fitted = json!({ "bytes": line.len(), "sha256": sha256 });
-    match fit(args, texts, masks, &fitted) {
+    let mut own = mark.clone();
+    own.insert(
+        FITTED_KEY.to_owned(),
+        json!({ "bytes": line.len(), "sha256": sha256 }),
+    );
+    match fit(args, texts, masks, &own) {
         Some(args) => Stored {
             sha256: sha256_hex(serialized(&args).as_bytes()),
             args,
         },
-        None => Stored {
+        None if mark.is_empty() => Stored {
             args: truncation_marker(line.len()),
             sha256,
         },
+        None => {
+            let args = with_own(truncation_marker(line.len()), &own);
+            Stored {
+                sha256: sha256_hex(serialized(&args).as_bytes()),
+                args,
+            }
+        }
     }
+}
+
+/// `args` with the writer's `own` beside them. No args become an object of `own` alone, unless it
+/// is empty; args that are not an object stay as they are.
+fn with_own(args: Value, own: &Map<String, Value>) -> Value {
+    if own.is_empty() {
+        return args;
+    }
+    let mut map = match args {
+        Value::Object(m) => m,
+        Value::Null => Map::new(),
+        other => return other,
+    };
+    map.extend(own.clone());
+    Value::Object(map)
 }
 
 /// `v` as the line holds it.
@@ -244,14 +280,14 @@ fn units(texts: &[Declared], masks: &Masks<'_>) -> Vec<Unit> {
 }
 
 /// The args stored with each unit shown as `shown` (in the order of `units`), after the
-/// whole-args pass, with `fitted` under [`FITTED_KEY`].
+/// whole-args pass, with the writer's `own` args beside them.
 fn assembled(
     base: &Map<String, Value>,
     texts: &[Declared],
     units: &[Unit],
     shown: &[Shown],
     masks: &Masks<'_>,
-    fitted: &Value,
+    own: &Map<String, Value>,
 ) -> Value {
     let mut map = base.clone();
     for d in texts {
@@ -278,15 +314,17 @@ fn assembled(
             map.insert(k.to_owned(), Value::from(s.cut));
         }
     }
-    let mut v = masks.redact_value(&Value::Object(map));
-    if let Some(m) = v.as_object_mut() {
-        m.insert(FITTED_KEY.to_owned(), fitted.clone());
-    }
-    v
+    with_own(masks.redact_value(&Value::Object(map)), own)
 }
 
-/// The args fitted under the cap, or `None` when only the whole-args marker fits.
-fn fit(args: &Value, texts: &[Declared], masks: &Masks<'_>, fitted: &Value) -> Option<Value> {
+/// The args fitted under the cap with the writer's `own` beside them, or `None` when only the
+/// whole-args marker fits.
+fn fit(
+    args: &Value,
+    texts: &[Declared],
+    masks: &Masks<'_>,
+    own: &Map<String, Value>,
+) -> Option<Value> {
     let mut base = match args {
         Value::Object(m) => m.clone(),
         Value::Null => Map::new(),
@@ -302,7 +340,7 @@ fn fit(args: &Value, texts: &[Declared], masks: &Masks<'_>, fitted: &Value) -> O
     largest.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
     let mut largest = largest.into_iter();
     loop {
-        if let Some(v) = split(&base, texts, &units, masks, fitted) {
+        if let Some(v) = split(&base, texts, &units, masks, own) {
             return Some(v);
         }
         loop {
@@ -322,10 +360,10 @@ fn split(
     texts: &[Declared],
     units: &[Unit],
     masks: &Masks<'_>,
-    fitted: &Value,
+    own: &Map<String, Value>,
 ) -> Option<Value> {
     let mut shown = vec![Shown::empty(false); units.len()];
-    let floor = serialized(&assembled(base, texts, units, &shown, masks, fitted)).len();
+    let floor = serialized(&assembled(base, texts, units, &shown, masks, own)).len();
     let mut left = MAX_ARGS_BYTES.checked_sub(floor)?;
     let mut order: Vec<(usize, &Unit)> = units.iter().enumerate().collect();
     order.sort_by_key(|(_, u)| u.full.bytes);
@@ -337,7 +375,7 @@ fn split(
             *slot = s;
         }
     }
-    let v = assembled(base, texts, units, &shown, masks, fitted);
+    let v = assembled(base, texts, units, &shown, masks, own);
     (serialized(&v).len() <= MAX_ARGS_BYTES).then_some(v)
 }
 
