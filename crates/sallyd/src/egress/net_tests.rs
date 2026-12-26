@@ -494,6 +494,29 @@ async fn a_stop_writes_the_count_of_an_unfinished_interval() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A dropped handle is cut off and not stopped in order: the count it owes is lost, and never
+/// written as a stop writes it. Sixteen times, since an accept task that takes whichever it sees
+/// first of the two would pass once in two.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_handle_writes_no_count() {
+    use super::super::server::ADMISSION_BURST;
+    let dir = scratch("dropshed");
+    let frozen = freeze();
+    let burst = ADMISSION_BURST as usize;
+    for round in 0..16 {
+        let sock = dir.join(format!("net-{round}.sock"));
+        let audit = Arc::new(Ends::default());
+        let handle = start(Arc::new(OnePublic), Arc::clone(&audit), 32, &sock);
+        assert_eq!(flood(&sock, burst + 1).await, (burst, 1));
+        drop(handle);
+        settle("the proxy to go", || Arc::strong_count(&audit) == 1).await;
+        let shed = |r: &String| r.starts_with("egress.shed");
+        assert!(!audit.rows().iter().any(shed), "round {round}");
+    }
+    frozen.thaw().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A count whose entry could not be written is kept, window and all, and goes into the next
 /// entry one interval later. The failed entry also closes egress (RT-AUD-04): the connections
 /// admitted after it get no answer, each with its `egress.deny` `audit-failed`, and the count
@@ -959,7 +982,7 @@ async fn dropping_the_handle_aborts_every_connection() {
     })
     .await;
     // The proxy and every connection task hold the sink: once they are gone, a graceful
-    // stop (what a dropped handle without the abort gets) would have written its close.
+    // stop (what a dropped handle without the cut gets) would have written its close.
     until("the proxy to go", || Arc::strong_count(&audit) == 1).await;
     assert_eq!(
         audit.rows(),

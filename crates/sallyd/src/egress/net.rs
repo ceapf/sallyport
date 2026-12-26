@@ -232,10 +232,10 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 /// aborts every connection task, with no wait.
 #[derive(Debug)]
 pub struct EgressHandle {
-    stop: watch::Sender<bool>,
     /// Ends the accept loop and the connections that are left: sent after [`STOP_GRACE`], and by
-    /// its own drop.
+    /// its own drop, which comes before `stop`'s.
     cut: watch::Sender<bool>,
+    stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     connector: Option<Local>,
     /// The proxy's place, where its entries wait for the audit log.
@@ -346,6 +346,9 @@ async fn accept_task<R, D, H>(
 {
     let mut conns = JoinSet::new();
     tokio::select! {
+        // A dropped handle ends both signals: the cut is looked at first, so that the loop does
+        // not stop in order and write what a drop loses.
+        biased;
         () = until_true(cutting) => {}
         () = accept_loop(listener, proxy, rx, stopping, &mut conns) => {}
     }
