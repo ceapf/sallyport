@@ -1,6 +1,13 @@
 //! `sally audit verify`: walk every log file in order and check each entry's canonical form,
 //! hash, link to its predecessor and sequence number, then compare the chain with `audit.head`.
-//! Reports the first bad `seq`. Memory is bounded by the line limit.
+//! Reports the first bad `seq`. Memory is bounded by the line limit and [`MAX_OPEN_SESSIONS`].
+//!
+//! A good log's report also names the sessions with a start and no end: a `session.start` and no
+//! `session.closed`. That entry alone ends a session, since it is written once the containers are
+//! confirmed gone. A `session.stop` does not: it comes before that. Such a session may still be
+//! running. Or nothing wrote its end, and nothing ever will: its `sallyd` was killed, the machine
+//! restarted, a task of the session crashed, or the entry could not be written (the operational
+//! log tells of the last two).
 //!
 //! Safe to run beside a live writer: the head is read **first**, and the log may run one entry
 //! past it (the writer appends an entry and then updates the head), while a log that ends before
@@ -10,12 +17,22 @@
 //! final line is treated as an append in flight (or a crash-torn tail), not as damage; the head
 //! comparison still catches a removed entry.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-use super::entry::{GENESIS_HASH, MAX_LINE_BYTES, VerifyErrorKind, parse_line};
+use super::entry::{Entry, GENESIS_HASH, MAX_LINE_BYTES, VerifyErrorKind, parse_line};
 use super::layout::{HEAD_FILE, Head, list_log_files};
+
+/// The most sessions without an end that a report names, the newest ones. More than the sessions
+/// one `sallyd` keeps live (64), so what falls out is in practice an ended daemon's.
+pub const MAX_OPEN_SESSIONS: usize = 256;
+
+/// The entry that starts a session.
+const START: &str = "session.start";
+/// The entry that ends one: its last, once its teardown is confirmed.
+const CLOSED: &str = "session.closed";
 
 /// A failed verification: the first bad entry and why.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -66,6 +83,58 @@ pub struct VerifyReport {
     /// The newest file ends with an unterminated line (an append in flight or a crash-torn
     /// tail); it was ignored.
     pub torn_tail: bool,
+    /// The sessions with a start and no end, the newest first; at most [`MAX_OPEN_SESSIONS`].
+    pub open: Vec<OpenSession>,
+    /// How many older ones were dropped at that bound. One that ended after it was dropped still
+    /// counts.
+    pub open_unnamed: u64,
+}
+
+/// A session with a `session.start` and no `session.closed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenSession {
+    /// Its id.
+    pub id: String,
+    /// The time of its `session.start`.
+    pub started: String,
+}
+
+/// The sessions open at one place of the walk, the oldest first.
+#[derive(Debug, Default)]
+struct OpenSessions {
+    held: VecDeque<OpenSession>,
+    /// Those dropped for a newer one.
+    dropped: u64,
+}
+
+impl OpenSessions {
+    /// Takes `entry` into account: a start opens its session, unless it is open already, and an
+    /// end closes it, unless it is not held. When too many are open the oldest is dropped and
+    /// counted; its end, if one follows, no longer lowers the count.
+    fn see(&mut self, entry: &Entry) {
+        let Some(id) = entry.session.as_deref() else {
+            return;
+        };
+        let at = |held: &VecDeque<OpenSession>| held.iter().position(|s| s.id == id);
+        match entry.event.as_str() {
+            START if at(&self.held).is_none() => {
+                if self.held.len() >= MAX_OPEN_SESSIONS {
+                    self.held.pop_front();
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+                self.held.push_back(OpenSession {
+                    id: id.to_owned(),
+                    started: entry.ts.clone(),
+                });
+            }
+            CLOSED => {
+                if let Some(i) = at(&self.held) {
+                    self.held.remove(i);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn fail(seq: u64, kind: VerifyErrorKind, location: &str, line: Option<u64>) -> VerifyError {
@@ -85,6 +154,7 @@ struct Chain {
     /// one).
     before: String,
     torn: bool,
+    open: OpenSessions,
 }
 
 /// Verifies the audit directory `dir`.
@@ -124,6 +194,7 @@ fn verify_with(
         prev_hash: GENESIS_HASH.to_owned(),
         before: GENESIS_HASH.to_owned(),
         torn: false,
+        open: OpenSessions::default(),
     };
     for (i, (_, path)) in files.iter().enumerate() {
         let name = path
@@ -146,6 +217,8 @@ fn verify_with(
         last_hash: chain.prev_hash,
         head: status,
         torn_tail: chain.torn,
+        open: chain.open.held.into_iter().rev().collect(),
+        open_unnamed: chain.open.dropped,
     })
 }
 
@@ -196,6 +269,7 @@ fn walk_file(
                 None,
             ));
         }
+        chain.open.see(&entry);
         chain.before = std::mem::replace(&mut chain.prev_hash, entry.hash);
         chain.next_seq = chain.next_seq.saturating_add(1);
     }
@@ -369,6 +443,63 @@ mod tests {
         // Read for real, the head still names the second entry.
         let e = verify(dir).unwrap_err();
         assert_eq!((e.kind, e.seq), (VerifyErrorKind::PastHead, 4));
+    }
+
+    /// `event` of session `n`, as the walk sees it: only the fields it reads for this are real.
+    fn event(n: usize, event: &str) -> Entry {
+        Entry {
+            seq: 0,
+            ts: format!("time-{n}"),
+            session: Some(format!("s-{n}")),
+            actor: Actor::Sallyd,
+            event: event.to_owned(),
+            decision: None,
+            args: serde_json::Value::Null,
+            args_sha256: String::new(),
+            prev_hash: String::new(),
+            hash: String::new(),
+        }
+    }
+
+    fn started(n: usize) -> OpenSession {
+        OpenSession {
+            id: format!("s-{n}"),
+            started: format!("time-{n}"),
+        }
+    }
+
+    #[test]
+    fn the_oldest_open_session_is_dropped_and_counted_past_the_bound() {
+        let mut open = OpenSessions::default();
+        for n in 0..MAX_OPEN_SESSIONS {
+            open.see(&event(n, START));
+        }
+        assert_eq!((open.held.len(), open.dropped), (MAX_OPEN_SESSIONS, 0));
+        assert_eq!(open.held.front(), Some(&started(0)));
+        open.see(&event(MAX_OPEN_SESSIONS, START));
+        assert_eq!((open.held.len(), open.dropped), (MAX_OPEN_SESSIONS, 1));
+        assert_eq!(open.held.front(), Some(&started(1)));
+        assert_eq!(open.held.back(), Some(&started(MAX_OPEN_SESSIONS)));
+        // The end of the dropped one changes nothing; that of a held one makes room.
+        open.see(&event(0, CLOSED));
+        assert_eq!((open.held.len(), open.dropped), (MAX_OPEN_SESSIONS, 1));
+        open.see(&event(7, CLOSED));
+        open.see(&event(MAX_OPEN_SESSIONS + 1, START));
+        assert_eq!((open.held.len(), open.dropped), (MAX_OPEN_SESSIONS, 1));
+        assert!(!open.held.contains(&started(7)));
+    }
+
+    /// A start seen twice opens one session, with the time of the first.
+    #[test]
+    fn a_second_start_of_an_open_session_adds_nothing() {
+        let mut open = OpenSessions::default();
+        open.see(&event(1, START));
+        let mut again = event(1, START);
+        again.ts = "later".to_owned();
+        open.see(&again);
+        assert_eq!(open.held, [started(1)]);
+        open.see(&event(1, CLOSED));
+        assert!(open.held.is_empty());
     }
 
     const LAST: &str = "hash-of-5";

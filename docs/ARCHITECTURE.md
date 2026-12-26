@@ -888,7 +888,8 @@ or the environment (the argv refusal has binary-level tests, no `rt_` test: sall
 test names the environment); every secrets command turns core dumps off first. A command line that does
 not parse is refused with a fixed message that repeats no argument; a secrets
 line adds the shell-history warning. `audit verify` exits 0 verified, 1 failed verification (a
-log with no entries, or one entry and no head, too, unless `--allow-empty`), 2 unreadable. The
+log with no entries, or one entry and no head, too, unless `--allow-empty`), 2 unreadable; with 0
+it also names the sessions with no recorded end (§7). The
 `doctor.*`, `manifests.*`, `secrets.*` and `audit.*` methods above stay for the UI.
 
 `sallyd` serves sixteen of them (`sally_proto::method::ALL`: `sessions.create`, `.list`, `.stop`,
@@ -2468,7 +2469,15 @@ sallyport/
   head read again after the walk and fails if it is still more than one entry past (RT-AUD-01),
   so it is safe beside a live writer. A log with no entries, or with one entry and no head (a
   crash between the first entry and its head, or a log cut to its first entry and its head
-  removed), fails unless `--allow-empty`.
+  removed), fails unless `--allow-empty`. When the log verifies, it then names each session with
+  a `session.start` and no `session.closed`, by id and start time, the newest first, and says
+  that it may still be running; the exit code stays 0. A `session.stop` is no end: it is written
+  before the containers are confirmed gone (§5.4). A session whose end was not written stays named
+  for good, since nothing writes it later: its `sallyd` was killed, the machine restarted, a task
+  of the session crashed, or the `session.closed` append was refused. A launch with no
+  `session.start` is not named. At most 256
+  are named (`MAX_OPEN_SESSIONS`; one `sallyd` keeps at most 64 live), and a last line counts the
+  older ones that are not.
 - **Redaction** (`sally-core::audit::Redactor`). This is the one full list of the forms; other
   documents point here. The forms of a secret (`sally-core::audit::SessionForms`):
   - the raw value;

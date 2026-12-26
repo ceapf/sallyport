@@ -3,7 +3,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use sally_core::audit::{Actor, AuditWriter, NewEntry, SystemClock};
+use sally_core::audit::{Actor, AuditWriter, NewEntry, OpenSession, SystemClock};
 use sally_core::manifest::{AuditLevel, MAX_MANIFEST_BYTES};
 use serde_json::json;
 
@@ -406,6 +406,86 @@ fn verify_reports_a_good_log_and_names_a_bad_one() {
     let (code, out, err) = run(|o| audit_verify(&s.audit(), false, o));
     assert_eq!((code, out.as_str()), (EXIT_REFUSED, ""));
     assert!(err.contains("seq 2"), "{err}");
+}
+
+/// A good log names the session that has a start and no end, and still exits 0; a damaged one
+/// says nothing about its sessions.
+#[test]
+fn verify_names_a_session_with_no_end_and_exits_0() {
+    let s = Scratch::new("verify-open");
+    let mut w = AuditWriter::open(&s.audit(), Box::new(SystemClock)).unwrap();
+    for (id, event) in [
+        ("s-open", "session.start"),
+        ("s-ended", "session.start"),
+        ("s-ended", "session.closed"),
+    ] {
+        let e = NewEntry::new(Actor::Sallyd, event).session(id);
+        w.append(e, AuditLevel::Actions).unwrap();
+    }
+    drop(w);
+    let file = std::fs::read_dir(s.audit())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let ts = first["ts"].as_str().unwrap();
+    for allow_empty in [false, true] {
+        let (code, out, err) = run(|o| audit_verify(&s.audit(), allow_empty, o));
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+        assert_eq!(
+            out,
+            format!(
+                "ok: 3 entries in 1 file(s), last seq 3, head current\n\
+                 session s-open, started {ts}, has no session.closed entry: it may still be \
+                 running\n"
+            )
+        );
+    }
+    // The last entry is damaged, so the walk has seen the open session when it fails.
+    std::fs::write(&file, text.replacen("session.closed", "session.close", 1)).unwrap();
+    let (code, out, err) = run(|o| audit_verify(&s.audit(), false, o));
+    assert_eq!((code, out.as_str()), (EXIT_REFUSED, ""));
+    assert!(err.contains("seq 3") && !err.contains("s-open"), "{err}");
+}
+
+/// The order is the report's, an id is escaped (the log's own parser refuses such a one), and
+/// the last line counts the sessions that are not named.
+#[test]
+fn open_sessions_are_escaped_and_a_cut_is_told() {
+    let open = |id: &str| OpenSession {
+        id: id.to_owned(),
+        started: "T".to_owned(),
+    };
+    let mut r = VerifyReport {
+        entries: 2,
+        files: 1,
+        last_seq: 2,
+        last_hash: String::new(),
+        head: HeadStatus::Current,
+        torn_tail: false,
+        open: vec![open("s-b"), open("s\u{1b}[2J")],
+        open_unnamed: 0,
+    };
+    let lines = open_sessions(&r);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(
+        lines[0],
+        "session s-b, started T, has no session.closed entry: it may still be running"
+    );
+    assert!(
+        lines[1].starts_with("session s") && !lines[1].contains('\u{1b}'),
+        "{lines:?}"
+    );
+    r.open_unnamed = 3;
+    assert_eq!(
+        open_sessions(&r)[2..],
+        [
+            "and 3 older session(s) with no session.closed entry are not named; they may still be \
+          running"
+        ]
+    );
 }
 
 /// A log with no entries is not verified unless `allow_empty`; a log with one and its head is,
