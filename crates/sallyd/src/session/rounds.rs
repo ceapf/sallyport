@@ -2,8 +2,11 @@
 //! its workspace's, side by side (RT-AG-08b). Each container has its own rounds, failed count
 //! and pauses, and no round, pause or retry of one waits for the other, so a removal that hangs
 //! holds back only its own container. The workspace's rounds also wait for the operations the
-//! drain left in flight, which has no bound; the instance's do not, so such an operation does
-//! not hold the one model slot. An instance's pause also ends when the work it waits for does.
+//! drain left in flight that are still inside their effect, which has no bound; not for one that
+//! only waits for an entry of its own (`Ops::in_effect`), as a log that hangs must not keep the
+//! container: once the entry is written, such an operation finds the session closed and has no
+//! effect. The instance's rounds wait for neither, so no operation holds the one model slot. An
+//! instance's pause also ends when the work it waits for does.
 //!
 //! The session's last step, once both are gone, is a second run with one side only: its
 //! "workspace" is then what [`crate::sandbox::Launcher::confirm`] still has to end.
@@ -248,7 +251,7 @@ pub(super) struct Rounds<'a> {
 
 impl Rounds<'_> {
     /// Rounds of `instance` and `workspace` until both are confirmed gone, with no cap: the first
-    /// of each at once (the workspace's once no operation runs, and after a pause when `failed`
+    /// of each at once (the workspace's once no operation has an effect, and after a pause when `failed`
     /// of its rounds failed already), the next after its container's pause or at a request.
     ///
     /// A request is answered `Failed` by the rule of [`Answers`]; one still open at the end stays
@@ -277,6 +280,8 @@ impl Rounds<'_> {
         // The drain's count at first: a stop that ran past its drain says so, although the
         // operations may have ended since (RT-AG-15, RT-DRV-03).
         let mut running = self.in_flight;
+        // Those of them that hold the workspace's rounds.
+        let mut in_effect = self.ops.in_effect();
         // Whether the registry still holds the channel; without it the pauses alone pace the
         // rounds.
         let mut open = true;
@@ -289,7 +294,7 @@ impl Rounds<'_> {
                 answers.begins(Which::Instance);
                 instance.round = Some(Box::pin(c.instance_round(t)));
             }
-            if running == 0
+            if in_effect == 0
                 && let Some(t) = workspace.take_due(answers.wants(Which::Workspace))
             {
                 answers.begins(Which::Workspace);
@@ -305,7 +310,7 @@ impl Rounds<'_> {
             let pauses = [
                 instance.pause_end(),
                 // Operations hold the workspace's rounds, not its pause.
-                workspace.pause_end().filter(|_| running == 0),
+                workspace.pause_end().filter(|_| in_effect == 0),
             ];
             let waits = instance.left.as_ref().is_some_and(C::waits_for_work);
             let ended = tokio::select! {
@@ -319,6 +324,7 @@ impl Rounds<'_> {
                     None
                 }
                 () = self.ops.idle(), if running > 0 => None,
+                () = self.ops.quiet(), if in_effect > 0 => None,
                 m = self.requests.recv(), if open => {
                     open = m.is_some();
                     // Those queued with it share its rounds.
@@ -335,6 +341,7 @@ impl Rounds<'_> {
             }
             // None enters any more, so this only falls.
             running = self.ops.in_flight();
+            in_effect = self.ops.in_effect();
         }
     }
 }

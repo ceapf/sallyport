@@ -437,7 +437,10 @@ impl Desk {
     /// never is; a prompt a decision has taken is withdrawn by that decision, and the stop
     /// returns only once the decision in flight has written its entries, so they land before
     /// the session's last entry; no call queues from now on (`approval.deny session-stopping`).
-    /// Once it has taken the prompts it finishes in its own task, so dropping this future loses
+    /// It waits for these entries within the session's limit only (`sandbox/limit.rs`): with a
+    /// log that hangs it returns after that, and a decision still waiting for its own entry then
+    /// may find the session's handle closed for its withdraw (an oplog line; no ticket either
+    /// way). Once it has taken the prompts it finishes in its own task, so dropping this future loses
     /// no entry. A panic at one prompt is a session crash (`approval.withdraw`), reported before
     /// this returns; the other prompts are still withdrawn and the decision still waited for.
     pub async fn stop(&self) {
@@ -463,9 +466,10 @@ impl Desk {
             }
             // The decision holding the turn writes its withdraw before it lets the turn go, so
             // it lands before the session's last entry (RT-AG-15). The turn is held across audit
-            // appends only, so this wait has the bound of those appends (none of its own, like
-            // the withdraws above).
-            drop(inner.deciding.lock().await);
+            // appends only, so this wait has the limit of the withdraws above. A decision that
+            // is still waiting for its entry then gives no ticket all the same: its call was
+            // withdrawn above.
+            let _ = inner.record.within(inner.deciding.lock()).await;
         };
         let _ = self.inner.crash.run("approvals", (), stopping).await;
     }
@@ -674,7 +678,8 @@ impl Inner {
     }
 
     /// Writes the `approval.withdraw` of the taken, shown entry `e` for `why`; the asker's
-    /// answer: `Withdrawn`, or `Unrecorded` if the entry failed.
+    /// answer: `Withdrawn`, also when the session's stop does not wait for the entry any more, or
+    /// `Unrecorded` if it failed.
     async fn withdrawn(&self, e: &Entry, why: Withdraw) -> Answer {
         let (actor, reason) = withdraw_by(why);
         let args = json!({"id": e.id, "call": e.call, "reason": reason});
@@ -682,7 +687,12 @@ impl Inner {
             .record
             .entry(actor, "approval.withdraw", Some("deny"))
             .args(args);
-        if self.record.append_ending(entry).await {
+        let written = match why {
+            // The stop goes on without an entry that the log holds up (RT-AG-15).
+            Withdraw::SessionStop => self.record.append_stop(entry).await,
+            Withdraw::Cancel | Withdraw::Closed => self.record.append_ending(entry).await,
+        };
+        if written {
             Answer::Withdrawn
         } else {
             Answer::Unrecorded

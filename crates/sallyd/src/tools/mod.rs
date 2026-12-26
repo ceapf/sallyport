@@ -49,7 +49,7 @@ use crate::rpc::record::{Recorder, escape};
 use crate::sandbox::{DiskFloor, UserIds};
 use args::Args;
 use fs::{FsError, RootSource};
-use ops::Ops;
+use ops::{Op, Ops};
 use shell::{Output, Runner, Status};
 
 /// The code of a call refused, or a write aborted, because its session is stopping.
@@ -314,26 +314,24 @@ impl<R: Runner> Core<R> {
         Ok(t)
     }
 
-    async fn record(&self, actor: Actor, event: &str, decision: Option<&str>, args: Value) -> bool {
-        let e = self.record.entry(actor, event, decision).args(args);
-        self.record.append(e).await
+    /// `op`'s `tool.result`: whether it was written. Until then the operation only waits.
+    async fn result(&self, op: &Op, args: Value) -> bool {
+        let e = self.record.entry(Actor::Sallyd, "tool.result", None);
+        let _waits = op.recording();
+        self.record.append(e.args(args)).await
     }
 
-    /// [`Self::record`] for an entry that starts from an action's [`Fields`], whose tool name and
-    /// action text the writer masks before their cut.
-    async fn record_fields(
-        &self,
-        actor: Actor,
-        event: &str,
-        decision: Option<&str>,
-        f: Fields,
-    ) -> bool {
-        let e = f.on(self.record.entry(actor, event, decision));
+    /// `op`'s `tool.run` or `tool.read`, which starts from its action's [`Fields`], whose tool
+    /// name and action text the writer masks before their cut. As [`Self::result`].
+    async fn allowed(&self, op: &Op, event: &str, f: Fields) -> bool {
+        let e = f.on(self.record.entry(Actor::Harness, event, Some("allow")));
+        let _waits = op.recording();
         self.record.append(e).await
     }
 
     async fn run_read(
         &self,
+        op: &Op,
         ticket: &Ticket,
         m: &Mount,
         t: &Target,
@@ -368,12 +366,16 @@ impl<R: Runner> Core<R> {
                 failed(e.code())
             }
         };
-        self.record_fields(Actor::Harness, "tool.read", Some("allow"), f)
-            .await
-            .then_some(out)
+        self.allowed(op, "tool.read", f).await.then_some(out)
     }
 
-    async fn run_list(&self, ticket: &Ticket, m: &Mount, t: &Target) -> Option<ToolOutcome> {
+    async fn run_list(
+        &self,
+        op: &Op,
+        ticket: &Ticket,
+        m: &Mount,
+        t: &Target,
+    ) -> Option<ToolOutcome> {
         let rel = t.rel.clone();
         let res = on_root(&m.root, self.ids, move |r| fs::list(r, &rel)).await;
         let mut f = Fields::of(ticket.bound(), ticket.mac());
@@ -403,14 +405,13 @@ impl<R: Runner> Core<R> {
                 failed(e.code())
             }
         };
-        self.record_fields(Actor::Harness, "tool.read", Some("allow"), f)
-            .await
-            .then_some(out)
+        self.allowed(op, "tool.read", f).await.then_some(out)
     }
 
     /// `fs_write` (`content: Some`) or `fs_delete`: `tool.run`, the effect, `tool.result`.
     async fn run_file(
         &self,
+        op: &Op,
         ticket: &Ticket,
         m: &Mount,
         t: &Target,
@@ -428,10 +429,7 @@ impl<R: Runner> Core<R> {
             add(&mut f.args, "bytes", Value::from(c.len()));
             add(&mut f.args, "sha256", Value::from(c.sha256()));
         }
-        if !self
-            .record_fields(Actor::Harness, "tool.run", Some("allow"), f)
-            .await
-        {
+        if !self.allowed(op, "tool.run", f).await {
             return None;
         }
         let brokered = m.mode == MountMode::Brokered;
@@ -443,13 +441,13 @@ impl<R: Runner> Core<R> {
         } else {
             tokio::select! {
                 biased;
-                () = self.ops.stopped() => return self.aborted(ticket).await,
+                () = self.ops.stopped() => return self.aborted(op, ticket).await,
                 g = Arc::clone(&self.gate).lock_owned() => Some(g),
             }
         };
         // The last point before the effect: once it begins it runs to its end.
         if self.ops.is_closed() {
-            return self.aborted(ticket).await;
+            return self.aborted(op, ticket).await;
         }
         let rel = t.rel.clone();
         let res = match content {
@@ -486,43 +484,44 @@ impl<R: Runner> Core<R> {
                 failed(e.code())
             }
         };
-        self.record(Actor::Sallyd, "tool.result", None, r)
-            .await
-            .then_some(out)
+        self.result(op, r).await.then_some(out)
     }
 
     /// The `tool.result` of a write or delete the session's stop kept from beginning.
-    async fn aborted(&self, ticket: &Ticket) -> Option<ToolOutcome> {
+    async fn aborted(&self, op: &Op, ticket: &Ticket) -> Option<ToolOutcome> {
         let mut r = result_args(ticket);
         add(&mut r, "outcome", Value::from("aborted"));
         add(&mut r, "reason", Value::from(ops::SESSION_STOP));
-        self.record(Actor::Sallyd, "tool.result", None, r)
-            .await
-            .then(|| failed(STOPPING))
+        self.result(op, r).await.then(|| failed(STOPPING))
     }
 
     /// The `tool.deny` of a call that arrived once the session's operations were closed.
     async fn stopping(&self, b: &Bound) -> Option<ToolOutcome> {
         let args = json!({"call": b.call, "tool": b.action.tool(), "code": STOPPING});
-        self.record(Actor::Sallyd, "tool.deny", Some("deny"), args)
-            .await
-            .then(|| ToolOutcome {
-                is_error: true,
-                text: format!("denied: {STOPPING}"),
-            })
+        let e = self
+            .record
+            .entry(Actor::Sallyd, "tool.deny", Some("deny"))
+            .args(args);
+        self.record.append(e).await.then(|| ToolOutcome {
+            is_error: true,
+            text: format!("denied: {STOPPING}"),
+        })
     }
 
-    async fn run_shell(&self, ticket: &Ticket, argv: &[String], cwd: &str) -> Option<ToolOutcome> {
+    async fn run_shell(
+        &self,
+        op: &Op,
+        ticket: &Ticket,
+        argv: &[String],
+        cwd: &str,
+    ) -> Option<ToolOutcome> {
         let mut f = Fields::of(ticket.bound(), ticket.mac());
         add(
             &mut f.args,
             "approval",
             ticket.approval().map_or(Value::Null, Value::from),
         );
-        if !self
-            .record_fields(Actor::Harness, "tool.run", Some("allow"), f)
-            .await
-        {
+        if !self.allowed(op, "tool.run", f).await {
             return None;
         }
         let o = self.shell.run(argv, cwd).await;
@@ -544,7 +543,7 @@ impl<R: Runner> Core<R> {
         };
         add(&mut r, "exit", exit.clone());
         add(&mut r, "killed", killed.clone());
-        if !self.record(Actor::Sallyd, "tool.result", None, r).await {
+        if !self.result(op, r).await {
             return None;
         }
         Some(shell_reply(&o, exit, killed))
@@ -582,7 +581,7 @@ impl<R: Runner> Core<R> {
 
     /// `fetch` at run: `tool.run` before the `CONNECT`, the exchange through the proxy (whose
     /// own entries carry this call as their origin), `tool.result` before the reply.
-    async fn run_fetch(&self, ticket: &Ticket) -> Option<ToolOutcome> {
+    async fn run_fetch(&self, op: &Op, ticket: &Ticket) -> Option<ToolOutcome> {
         let b = ticket.bound();
         let Action::Fetch {
             method,
@@ -607,10 +606,7 @@ impl<R: Runner> Core<R> {
         add(&mut e.args, "port", Value::from(u.port));
         add(&mut e.args, "bytes", Value::from(body.len()));
         add(&mut e.args, "sha256", Value::from(body.sha256()));
-        if !self
-            .record_fields(Actor::Harness, "tool.run", Some("allow"), e)
-            .await
-        {
+        if !self.allowed(op, "tool.run", e).await {
             return None;
         }
         let origin = json!({"tool": "fetch", "call": b.call});
@@ -660,9 +656,7 @@ impl<R: Runner> Core<R> {
                 failed(code)
             }
         };
-        self.record(Actor::Sallyd, "tool.result", None, r)
-            .await
-            .then_some(out)
+        self.result(op, r).await.then_some(out)
     }
 }
 
@@ -710,7 +704,10 @@ impl<R: Runner> Executor for Tools<R> {
             return self.core.stopping(ticket.bound()).await;
         };
         let core = Arc::clone(&self.core);
-        let section = async move { core.run(ticket).await };
+        // In flight until both have let it go.
+        let op = Arc::new(op);
+        let within = Arc::clone(&op);
+        let section = async move { core.run(&within, ticket).await };
         self.crash.run("tool", op, section).await.flatten()
     }
 }
@@ -785,11 +782,11 @@ impl<R: Runner> Core<R> {
         })
     }
 
-    async fn run(&self, ticket: Ticket) -> Option<ToolOutcome> {
+    async fn run(&self, op: &Op, ticket: Ticket) -> Option<ToolOutcome> {
         let b = ticket.bound();
         let target = match &b.action {
-            Action::Shell { argv, cwd } => return self.run_shell(&ticket, argv, cwd).await,
-            Action::Fetch { .. } => return self.run_fetch(&ticket).await,
+            Action::Shell { argv, cwd } => return self.run_shell(op, &ticket, argv, cwd).await,
+            Action::Fetch { .. } => return self.run_fetch(op, &ticket).await,
             // Never prepared by these tools (MCP: M4).
             Action::Mcp { .. } => return Some(failed("unsupported")),
             Action::FsRead { target, .. }
@@ -803,13 +800,13 @@ impl<R: Runner> Core<R> {
         };
         match &b.action {
             Action::FsRead { offset, len, .. } => {
-                self.run_read(&ticket, m, target, *offset, *len).await
+                self.run_read(op, &ticket, m, target, *offset, *len).await
             }
-            Action::FsList { .. } => self.run_list(&ticket, m, target).await,
+            Action::FsList { .. } => self.run_list(op, &ticket, m, target).await,
             Action::FsWrite { content, .. } => {
-                self.run_file(&ticket, m, target, Some(content)).await
+                self.run_file(op, &ticket, m, target, Some(content)).await
             }
-            Action::FsDelete { .. } => self.run_file(&ticket, m, target, None).await,
+            Action::FsDelete { .. } => self.run_file(op, &ticket, m, target, None).await,
             // Answered above; never a delete by default (rust review H2).
             Action::Shell { .. } | Action::Fetch { .. } | Action::Mcp { .. } => {
                 Some(failed("unsupported"))

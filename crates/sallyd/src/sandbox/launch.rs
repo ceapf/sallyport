@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use sally_core::audit::{Actor, AuditError, AuditWriter, NewEntry};
+use sally_core::audit::{Actor, AuditError, AuditWriter, NewEntry, Wait};
 use sally_core::manifest::{AuditLevel, MountMode, NetworkMode, ValidatedManifest};
 use sally_core::text::Style;
 use serde_json::json;
@@ -48,7 +48,7 @@ use super::argv::workspace_build;
 use super::budget::session_cost;
 use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
-use super::ending::{Ending, Endings};
+use super::ending::{Ending, Endings, Handing, Heard, Stand};
 use super::images::Chosen;
 use super::oci::intent::Built;
 use super::overlap::{InstanceWork, Sessions, claims};
@@ -61,6 +61,7 @@ use super::types::{
 use super::watchdog::{Target, WatchPlan, Watchdog, watch_plan};
 use crate::daemon::bundled::Bundled;
 use crate::daemon::crash::CrashReporter;
+use crate::daemon::unaudited::Notes;
 use crate::oplog::Oplog;
 use crate::session::secrets::{Redactors, SessionRedacted};
 use crate::session::types::StopReason;
@@ -185,8 +186,10 @@ pub struct Running {
     init_at: tokio::time::Instant,
     /// The launcher's free-space floor, which the file tools' own writes are held to.
     disk_floor: DiskFloor,
-    /// A stop wrote its `sandbox.stop` entry: a retry does not write another.
-    stop_audited: bool,
+    /// Its stop's `sandbox.stop` entry: a retry does not write another.
+    stop_audited: Stand,
+    /// The session's writer of the entries its end waits for, held so that its limit lasts.
+    ending: Ending,
     /// Who stops it ([`Owner`]): what a drop does.
     owner: Owner,
     /// The launcher that stops it when it is dropped.
@@ -245,7 +248,8 @@ impl Running {
             init_dir: Arc::clone(&self.init_dir),
             init_at: self.init_at,
             disk_floor: self.disk_floor,
-            stop_audited: self.stop_audited,
+            stop_audited: self.stop_audited.clone(),
+            ending: self.ending.clone(),
             owner: Owner::Launcher,
             launcher: Stopper(Arc::clone(&self.launcher.0)),
         }
@@ -436,6 +440,8 @@ pub struct LauncherParts {
     /// Runs every launch task: `sallyd` passes [`TokioSpawner`]; tests pass one that can end
     /// a launch task at a chosen step, around the same body.
     pub spawner: Arc<dyn LaunchSpawner>,
+    /// Where a stop that did not wait for its entries says so for the next start.
+    pub notes: Arc<Notes>,
 }
 
 /// Launches and tears down sandboxes for one `sallyd`. Shared as `Arc<Launcher>`.
@@ -525,6 +531,7 @@ impl Launcher {
             disk_floor: p.disk_floor,
             egress: p.egress,
             redactors: p.redactors,
+            endings: Endings::with(p.notes, p.oplog.clone()),
             oplog: p.oplog,
             installation: p.installation,
             bundled: p.bundled,
@@ -533,7 +540,6 @@ impl Launcher {
             spawner: p.spawner,
             unfinished: Unconfirmed::default(),
             kept_leases: Mutex::new(BTreeMap::new()),
-            endings: Endings::default(),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
@@ -629,6 +635,51 @@ fn not_written(oplog: &Oplog, event: &str, sid: &str) {
         "audit entry not written",
         &[("event", event), ("session", sid)],
     );
+}
+
+/// Whether an append left its entry in the log: also when the entry that says how late it is was
+/// refused.
+pub(crate) fn in_the_log(appended: &Result<(), AuditError>) -> bool {
+    matches!(appended, Ok(()) | Err(AuditError::LateUnsaid { .. }))
+}
+
+/// What the session's writer gave for an append, as the launcher's own error.
+fn written(got: Result<Result<(), AuditError>, String>) -> Result<(), LaunchError> {
+    let appended = got.map_err(LaunchError::Internal)?;
+    if in_the_log(&appended) {
+        return Ok(());
+    }
+    appended.map_err(LaunchError::Audit)
+}
+
+/// An entry of a session's end that the launcher handed over ([`Launcher::entrust`]).
+pub(super) struct Handed(Handing<Result<(), AuditError>>);
+
+impl Handed {
+    /// Where the entry is from now on.
+    pub(super) fn stand(&self) -> Stand {
+        Stand::Handed(self.0.entry())
+    }
+
+    /// Waits until it is written, however long that takes: for whoever holds up no stop.
+    ///
+    /// # Errors
+    /// It was refused.
+    pub(super) async fn ended(self) -> Result<(), LaunchError> {
+        written(self.0.ended().await)
+    }
+
+    /// Waits as long as the session's limit lets a stop wait (`sandbox/limit.rs`): the stop then
+    /// goes on with the entry on its way.
+    ///
+    /// # Errors
+    /// It was refused while the stop waited.
+    pub(super) async fn within(self) -> Result<Stand, LaunchError> {
+        match self.0.within().await {
+            Heard::Ended(got) => written(got).map(|()| Stand::Written),
+            Heard::Left(entry) => Ok(Stand::Handed(entry)),
+        }
+    }
 }
 
 /// What `m` guards, poisoned or not: a panic elsewhere must not hide what is left.
@@ -728,28 +779,41 @@ impl Launcher {
         self.ending(id).waiting()
     }
 
-    /// [`Self::audit`] for an entry of session `id`'s end: written after those the session's
-    /// writer was handed before it, also when the caller goes away. A caller that is there tells of
-    /// a refused append itself; for one that is gone, the `unaudited` line is written here.
-    pub(super) async fn audit_ending(
+    /// Hands an entry of session `id`'s end over to `ending`, the session's writer, before this
+    /// returns: it is written after those handed over before it, whether or not anybody waits. A
+    /// caller that waits tells of a refused append itself; for one that is gone, the `unaudited`
+    /// line is written here.
+    pub(super) fn entrust(
         &self,
+        ending: &Ending,
         id: &str,
         entry: NewEntry,
         level: AuditLevel,
-    ) -> Result<(), LaunchError> {
-        let (sink, oplog, sid) = (Arc::clone(&self.audit), self.oplog.clone(), id.to_owned());
-        let event = entry.event().to_owned();
-        let write = move || sink.append(entry, level);
-        let unheard = move |written| {
-            if !matches!(written, Ok(Ok(_))) {
-                not_written(&oplog, &event, &sid);
+    ) -> Handed {
+        let (sink, event) = (Arc::clone(&self.audit), entry.event().to_owned());
+        let (oplog, about, id) = (self.oplog.clone(), event.clone(), id.to_owned());
+        let unheard = move |got| {
+            if written(got).is_err() {
+                not_written(&oplog, &about, &id);
             }
         };
-        self.ending(id)
-            .hand_or(write, unheard)
-            .await
-            .map_err(LaunchError::Internal)?
-            .map_err(LaunchError::Audit)
+        let write = move |wait: &Wait| sink.append(entry.waited_for(wait), level);
+        Handed(ending.entrust(&event, write, in_the_log, unheard))
+    }
+
+    /// An entry that a stop of session `id` writes before it ends a container
+    /// ([`Self::entrust`], [`Handed::within`]).
+    ///
+    /// # Errors
+    /// The entry was refused while the stop waited: a retry writes it.
+    pub(super) async fn audit_stop(
+        &self,
+        ending: &Ending,
+        id: &str,
+        entry: NewEntry,
+        level: AuditLevel,
+    ) -> Result<Stand, LaunchError> {
+        self.entrust(ending, id, entry, level).within().await
     }
 
     /// Runs one launch task through the launcher's spawner: the only way a launch task starts,
@@ -798,6 +862,7 @@ impl Launcher {
                         container: r.container.clone(),
                         level: r.level,
                         exec_gate: Arc::clone(&r.exec_gate),
+                        ending: r.ending.clone(),
                     };
                     r.watchdog = Some(Watchdog::spawn(
                         &this,

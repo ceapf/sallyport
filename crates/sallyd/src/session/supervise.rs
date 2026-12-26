@@ -78,7 +78,8 @@ use crate::llm::engine::Loss;
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
 use crate::sandbox::{
-    Confirmed, Running, StopError, WorkspaceGone, logs_a_failed_round, logs_failed_stop_attempt,
+    Confirmed, Running, Stand, StopError, WorkspaceGone, logs_a_failed_round,
+    logs_failed_stop_attempt,
 };
 use crate::tools::ops::{Ops, STOP_DRAIN};
 
@@ -94,8 +95,8 @@ pub(super) struct WorkspaceLeft {
     pub(super) running: Box<Running>,
     /// The stop's rounds that already failed.
     pub(super) failed: u32,
-    /// Whether this stop's `sandbox.stop_failed` has already been written (RT-AUD-03).
-    pub(super) reported: bool,
+    /// Where this stop's `sandbox.stop_failed` is (RT-AUD-03).
+    pub(super) reported: Stand,
 }
 
 impl WorkspaceLeft {
@@ -104,7 +105,7 @@ impl WorkspaceLeft {
         Self {
             running: Box::new(running),
             failed: 0,
-            reported: false,
+            reported: Stand::Due,
         }
     }
 }
@@ -415,22 +416,24 @@ impl Registry {
         timeout: Duration,
         replies: &mut Vec<Reply>,
     ) -> StopReason {
-        let reason = match why {
+        let (reason, crash) = match why {
             Why::Asked(r, reply) => {
                 replies.extend(reply);
-                r
+                (r, None)
             }
-            Why::Crashed(c) => {
-                self.crashed(record, &c).await;
-                StopReason::Crash
-            }
+            Why::Crashed(c) => (StopReason::Crash, Some(c)),
             Why::Unready(_, reply) => {
                 replies.push(reply);
-                StopReason::StartFailed
+                (StopReason::StartFailed, None)
             }
-            Why::Lost(_) => StopReason::ModelLost,
-            Why::Other(r) => r,
+            Why::Lost(_) => (StopReason::ModelLost, None),
+            Why::Other(r) => (r, None),
         };
+        // Before the first entry that the stop may not wait for.
+        record.ends_for(reason.as_str());
+        if let Some(c) = crash {
+            self.crashed(record, &c).await;
+        }
         if reason == StopReason::Timeout {
             self.note(
                 record,
@@ -616,11 +619,11 @@ impl Registry {
         // remove the container and fail after that. An unknown answer is logged with the round,
         // and always when it writes the entry.
         if !launcher
-            .workspace_may_be_there(&running, logs || !reported)
+            .workspace_may_be_there(&running, logs || reported.is_due())
             .await
         {
             self.containers_gone(sid, &name);
-        } else if !reported {
+        } else if reported.is_due() {
             // The stop's tries so far: a first entry written in a later round (an earlier one
             // failed with the container gone) counts them all.
             let tries = before.saturating_add(STOP_ATTEMPTS);
@@ -740,9 +743,9 @@ impl Registry {
         self.noted(record, event, entry).await;
     }
 
-    /// [`Self::note`] of a built `entry`.
+    /// [`Self::note`] of a built `entry`, waited for within the session's limit.
     async fn noted(&self, record: &Recorder, event: &'static str, entry: NewEntry) {
-        if !record.append_ending(entry).await {
+        if !record.append_stop(entry).await {
             self.p.oplog.error(
                 LOG,
                 "session entry not audited",

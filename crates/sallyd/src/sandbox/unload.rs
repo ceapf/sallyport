@@ -8,6 +8,8 @@
 use std::time::Duration;
 
 use super::cgroup::{Resource, risen};
+use super::ending::Stand;
+use super::unwaited::Entrusted;
 use crate::llm::engine::Loss;
 
 /// The audit event of an engine's end.
@@ -146,16 +148,17 @@ pub(super) enum Offer {
 /// The write-once rule of an instance's `infer.unload`.
 #[derive(Debug, Default)]
 pub(super) struct Once {
-    /// The entry was written.
-    done: bool,
+    /// Where the entry is.
+    entry: Stand,
     /// The first reason offered, kept for a retry when its entry failed.
     first: Option<UnloadReason>,
 }
 
 impl Once {
-    /// The reason to write now for `offer`, or `None` when the entry was written.
+    /// The reason to write now for `offer`, or `None` when the entry was written or is on its
+    /// way.
     pub(super) fn offer(&mut self, offer: Offer) -> Option<UnloadReason> {
-        if self.done {
+        if !self.entry.is_due() {
             return None;
         }
         let reason = match offer {
@@ -165,9 +168,17 @@ impl Once {
         Some(*self.first.get_or_insert(reason))
     }
 
-    /// The entry was written: nothing is offered again.
-    pub(super) fn written(&mut self) {
-        self.done = true;
+    /// The entry that was handed over, while it has not ended.
+    pub(super) fn on_its_way(&self) -> Option<Entrusted> {
+        match &self.entry {
+            Stand::Handed(entry) if !entry.is_over() => Some(entry.clone()),
+            _ => None,
+        }
+    }
+
+    /// Where the entry is now. Nothing is offered again, unless one on its way is refused.
+    pub(super) fn stands(&mut self, entry: Stand) {
+        self.entry = entry;
     }
 }
 

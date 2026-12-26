@@ -1,4 +1,6 @@
 use super::super::cgroup::Resource;
+use super::super::unwaited::Unwaited;
+use super::super::unwaited::tests::Folder;
 use super::*;
 
 const LAUNCHED: [(Resource, u64); 2] = [(Resource::Pids, 3), (Resource::Memory, 1)];
@@ -134,7 +136,7 @@ fn a_loss_racing_an_exit_writes_the_first_one_offered() {
         // Not written yet: the later one does not change it.
         assert_eq!(once.offer(second), Some(wanted));
         assert_eq!(once.offer(Offer::Stop), Some(wanted));
-        once.written();
+        once.stands(Stand::Written);
         assert_eq!(once.offer(second), None);
         assert_eq!(once.offer(Offer::Stop), None);
     }
@@ -178,14 +180,34 @@ fn nothing_is_offered_again_once_written() {
         once.offer(Offer::Ended(UnloadReason::Exited)),
         Some(UnloadReason::Exited)
     );
-    once.written();
+    once.stands(Stand::Written);
     assert_eq!(once.offer(Offer::Stop), None);
     assert_eq!(once.offer(Offer::Ended(UnloadReason::Killed)), None);
 
     let mut stopped = Once::default();
     assert_eq!(stopped.offer(Offer::Stop), Some(UnloadReason::Stopped));
-    stopped.written();
+    stopped.stands(Stand::Written);
     assert_eq!(stopped.offer(Offer::Ended(UnloadReason::Killed)), None);
+}
+
+/// An entry on its way is waited for and not offered again; one that the log refused is due
+/// again, with the first reason.
+#[test]
+fn an_entry_on_its_way_is_offered_again_only_once_refused() {
+    let (_folder, notes) = Folder::notes("on-its-way");
+    let unwaited = Unwaited::of("s-1", notes);
+    for (written, then) in [(true, None), (false, Some(UnloadReason::Exited))] {
+        let mut once = Once::default();
+        assert!(once.on_its_way().is_none());
+        let _ = once.offer(Offer::Ended(UnloadReason::Exited));
+        let entry = Entrusted::begin();
+        once.stands(Stand::Handed(entry.clone()));
+        assert!(once.on_its_way().is_some());
+        assert_eq!(once.offer(Offer::Stop), None);
+        unwaited.ended(&entry, written).unwrap();
+        assert!(once.on_its_way().is_none());
+        assert_eq!(once.offer(Offer::Stop), then);
+    }
 }
 
 #[test]

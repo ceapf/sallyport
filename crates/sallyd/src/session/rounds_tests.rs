@@ -484,6 +484,24 @@ async fn a_request_while_operations_run_is_answered_with_their_count() {
     assert_eq!(first, Some((still(2), 0)));
 }
 
+/// Operations that only wait for an entry of theirs hold no round of the workspace, whose first
+/// begins once the last one with an effect is inside its entry too. The answer names them all.
+#[tokio::test(start_paused = true)]
+async fn an_operation_that_only_waits_for_its_entry_holds_no_round() {
+    let ops = Ops::new();
+    let (a, b) = (ops.enter().unwrap(), ops.enter().unwrap());
+    let _waits = a.recording();
+    let c = Script::of(&[], &[(1, false)]);
+    let first = run(&c, &ops, false, async |tx| {
+        tokio::time::sleep(secs(4)).await;
+        let _waits = b.recording();
+        quiet(tx).await;
+    })
+    .await;
+    assert_eq!(first, Some((still(2), 0)));
+    assert_eq!(c.seen(), [("w", 4), ("w gone", 5), ("end", 5)]);
+}
+
 /// A workspace whose first round was another's (a failed start's) begins with that round's
 /// pause; a request ends it.
 #[tokio::test(start_paused = true)]

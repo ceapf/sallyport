@@ -29,8 +29,9 @@ enum State {
     Awaited,
     /// Its asker left before it had ended.
     Left,
-    /// It ended, written or not.
-    Ended,
+    Ended {
+        written: bool,
+    },
 }
 
 impl Entrusted {
@@ -45,6 +46,16 @@ impl Entrusted {
     /// What the entry carries, so that the log says when it is late.
     pub(crate) fn wait(&self) -> &Wait {
         &self.wait
+    }
+
+    /// Whether it ended, written or not.
+    pub(crate) fn is_over(&self) -> bool {
+        matches!(*lock(&self.state), State::Ended { .. })
+    }
+
+    /// Whether it ended and was not written: another try may then write it.
+    pub(crate) fn refused(&self) -> bool {
+        *lock(&self.state) == State::Ended { written: false }
     }
 }
 
@@ -107,13 +118,18 @@ impl Unwaited {
         Ok(())
     }
 
+    /// Whether the note is there, without waiting: `false` also while the file changes.
+    pub(crate) fn noted(&self) -> bool {
+        self.file.try_lock().is_ok_and(|there| *there)
+    }
+
     /// `entry` ended, `written` or not. Takes the note away when it was the last one it spoke
     /// of. Blocking.
     ///
     /// # Errors
     /// The note could not be removed: the next start then writes an entry too many.
     pub(crate) fn ended(&self, entry: &Entrusted, written: bool) -> io::Result<()> {
-        let was = std::mem::replace(&mut *lock(&entry.state), State::Ended);
+        let was = std::mem::replace(&mut *lock(&entry.state), State::Ended { written });
         if was != State::Left {
             return Ok(());
         }
@@ -137,7 +153,7 @@ impl Unwaited {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::{Path, PathBuf};
 
     use rustix::fs::{Mode, OFlags};
@@ -145,10 +161,16 @@ mod tests {
     use super::*;
 
     /// The notes' folder in a place of its own, removed at the end.
-    struct Folder(PathBuf);
+    pub(in crate::sandbox) struct Folder(PathBuf);
 
     impl Folder {
+        /// With what its session `s-1` did not wait for.
         fn make(name: &str) -> (Self, Unwaited) {
+            let (folder, notes) = Self::notes(name);
+            (folder, Unwaited::of("s-1", notes))
+        }
+
+        pub(in crate::sandbox) fn notes(name: &str) -> (Self, Arc<Notes>) {
             let d = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../target/unwaited-tests")
                 .join(format!("{name}-{}", std::process::id()));
@@ -157,11 +179,16 @@ mod tests {
             let flags = OFlags::RDONLY | OFlags::DIRECTORY;
             let fd = sally_core::fd::open(d.as_path(), flags, Mode::empty()).unwrap();
             let notes = Arc::new(Notes::open(&fd).unwrap());
-            (Self(d), Unwaited::of("s-1", notes))
+            (Self(d), notes)
         }
 
-        fn note(&self) -> Option<String> {
-            std::fs::read_to_string(self.0.join("unaudited/s-1")).ok()
+        /// The note of session `s-1`.
+        pub(in crate::sandbox) fn note(&self) -> Option<String> {
+            std::fs::read_to_string(self.path().join("s-1")).ok()
+        }
+
+        pub(in crate::sandbox) fn path(&self) -> PathBuf {
+            self.0.join("unaudited")
         }
     }
 
@@ -198,13 +225,16 @@ mod tests {
         let (a, b) = (Entrusted::begin(), Entrusted::begin());
         assert!(u.leave(&a));
         assert!(!u.leave(&a), "once");
+        assert!(!u.noted());
         u.note(&of("session.stop")).unwrap();
+        assert!(u.noted());
         assert!(u.leave(&b));
         u.note(&of("sandbox.stop")).unwrap();
         u.ended(&a, true).unwrap();
         assert!(folder.note().unwrap().contains("session.stop"));
         u.ended(&b, true).unwrap();
         assert_eq!(folder.note(), None);
+        assert!(!u.noted());
         // A later one is noted again.
         let c = Entrusted::begin();
         assert!(u.leave(&c));
@@ -218,9 +248,12 @@ mod tests {
         let (a, b) = (Entrusted::begin(), Entrusted::begin());
         assert!(u.leave(&a) && u.leave(&b));
         u.note(&of("session.stop")).unwrap();
+        assert!(!a.refused() && !a.is_over(), "it has not ended");
         u.ended(&a, false).unwrap();
         u.ended(&b, true).unwrap();
+        assert!(a.is_over() && b.is_over());
         assert!(folder.note().is_some());
+        assert!(a.refused() && !b.refused());
     }
 
     /// The entry ends between its asker's leaving and the note: none is left behind.

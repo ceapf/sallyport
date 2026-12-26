@@ -24,6 +24,7 @@ mod images;
 mod infer_socket;
 mod inside;
 mod launch;
+mod limit;
 mod mount_probe;
 mod observer;
 pub mod oci;
@@ -53,7 +54,7 @@ pub use commands::read_storage;
 pub use connect::ConnectError;
 pub use dirs::{DirError, MadeDirs, SessionDirs, check_runtime_dir, open_sessions, staged_indices};
 pub use disk::DiskFloor;
-pub(crate) use ending::Ending;
+pub(crate) use ending::{Ending, Heard, Stand};
 pub(crate) use infer_socket::InstanceSocket;
 pub use inside::Mismatch;
 /// Public only for `tests/launch.rs`, which compares identities inside a real container; the
@@ -66,7 +67,9 @@ pub use launch::{
     RoleStopError, Running, SharedAudit, StopError, Sweep, TokioSpawner, WorkspaceGone,
     WorkspaceRequest,
 };
-pub(crate) use launch::{instance_containers, logs_a_failed_round, logs_failed_stop_attempt};
+pub(crate) use launch::{
+    in_the_log, instance_containers, logs_a_failed_round, logs_failed_stop_attempt,
+};
 pub(crate) use overlap::InstanceState;
 pub use overlap::{
     Claim, Conflict, HarnessClaimError, InstanceClaimError, ReserveError, Sessions, claims,

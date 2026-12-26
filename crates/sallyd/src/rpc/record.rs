@@ -5,13 +5,13 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use sally_core::audit::{Actor, NewEntry};
+use sally_core::audit::{Actor, NewEntry, Wait};
 use sally_core::manifest::AuditLevel;
 use sally_core::text::Style;
 use tokio::sync::watch;
 
 use crate::oplog::Oplog;
-use crate::sandbox::{AuditSink, Ending};
+use crate::sandbox::{AuditSink, Ending, Heard, in_the_log};
 
 /// Bytes of a peer-chosen string kept in an entry.
 pub const LOGGED_BYTES: usize = 64;
@@ -36,7 +36,8 @@ pub struct Recorder {
 /// What [`Recorder::seal`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sealed {
-    /// Whether the last entry was written.
+    /// Whether the last entry was written, or is on its way: the stop waits for it within the
+    /// session's limit, and one that is refused later is an oplog line.
     pub written: bool,
     /// Writes still in flight when the bound ran out: each lands before the last entry or
     /// fails.
@@ -105,7 +106,7 @@ impl Seal {
         if *sealed {
             refused(entry.event(), "entry refused after session.stop");
             Wrote::Sealed
-        } else if sink.append(entry, level).is_ok() {
+        } else if in_the_log(&sink.append(entry, level)) {
             Wrote::Yes
         } else {
             Wrote::Failed
@@ -119,7 +120,7 @@ impl Seal {
             return false;
         }
         *sealed = true;
-        sink.append(last, level).is_ok()
+        in_the_log(&sink.append(last, level))
     }
 }
 
@@ -225,6 +226,59 @@ impl Recorder {
         matches!(wrote, Ok(Wrote::Yes))
     }
 
+    /// [`Self::append_ending`] for an entry of the session's stop, which waits for it as long as
+    /// the session's limit lets it (`sandbox/limit.rs`) and no longer: whether it was written, or
+    /// is on its way when the stop goes on. A refusal after that is an oplog line.
+    pub async fn append_stop(&self, entry: NewEntry) -> bool {
+        let Some(writing) = self.seal.begin() else {
+            self.refused(entry.event(), "entry refused after session.stop");
+            return false;
+        };
+        let event = entry.event().to_owned();
+        let rec = self.clone();
+        let write = move |wait: &Wait| rec.write(writing, entry.waited_for(wait))();
+        let unheard = self.unheard(&event, |wrote| match wrote {
+            // Named by the seal already.
+            Wrote::Yes | Wrote::Sealed | Wrote::Poisoned => true,
+            Wrote::Failed => false,
+        });
+        let handed = self
+            .ending
+            .entrust(&event, write, |w| *w == Wrote::Yes, unheard);
+        match handed.within().await {
+            Heard::Ended(Ok(wrote)) => wrote == Wrote::Yes,
+            Heard::Ended(Err(_)) => {
+                self.refused("", "audit write panicked");
+                false
+            }
+            Heard::Left(_) => true,
+        }
+    }
+
+    /// Tells the oplog of a late `event` that was not written, unless `told` says that it knows.
+    fn unheard<T: 'static>(
+        &self,
+        event: &str,
+        told: fn(&T) -> bool,
+    ) -> impl FnOnce(Result<T, String>) + Send + 'static + use<T> {
+        let (rec, event) = (self.clone(), event.to_owned());
+        move |got| {
+            if !got.is_ok_and(|wrote| told(&wrote)) {
+                rec.refused(&event, "late audit entry not written");
+            }
+        }
+    }
+
+    /// `what`'s answer, if it comes in what the session's limit leaves its stop.
+    pub(crate) async fn within<F: Future>(&self, what: F) -> Option<F::Output> {
+        self.ending.within(what).await
+    }
+
+    /// The session ends for `reason`: what a note of its stop says (`daemon::unaudited`).
+    pub(crate) fn ends_for(&self, reason: &'static str) {
+        self.ending.because(reason);
+    }
+
     /// The blocking write of `entry`, counted as `writing` until it has ended.
     fn write(&self, writing: Writing, entry: NewEntry) -> impl FnOnce() -> Wrote + Send + use<> {
         let rec = self.clone();
@@ -266,12 +320,13 @@ impl Recorder {
     /// begins; those in flight get up to `bound` to end; then `last` is written, and every
     /// write after it fails, in this recorder and all its clones. A write still in flight at
     /// the bound either landed before `last` or fails, except those handed to the session's
-    /// [`Ending`] ([`append_ending`](Self::append_ending)): `last` goes the same way, so it is
-    /// written after them and never refuses one. Sealed even when `last` is not written.
+    /// [`Ending`] ([`append_ending`](Self::append_ending), [`append_stop`](Self::append_stop)):
+    /// `last` goes the same way, so it is written after them and never refuses one. Sealed even
+    /// when `last` is not written, and from the moment it is written when that is late.
     /// A second seal writes nothing; so does the control socket's recorder (no session), which
     /// is never sealed. `bound` covers only the drain: writing `last` then waits for `order`,
-    /// which a write stuck inside the sink holds. A stuck sink is the shared audit writer, which
-    /// stalls every session's entries anyway (security review PS-L5).
+    /// which a write stuck inside the sink holds, and this returns once the session's limit is
+    /// used up all the same. No write begins meanwhile: the handle is closed.
     pub async fn seal(&self, last: NewEntry, bound: std::time::Duration) -> Sealed {
         if self.session.is_empty() {
             return Sealed {
@@ -286,12 +341,15 @@ impl Recorder {
             .is_ok();
         let late = if drained { 0 } else { count.borrow().writing };
         let (seal, sink, level) = (Arc::clone(&self.seal), Arc::clone(&self.audit), self.level);
-        let write = move || seal.last(sink.as_ref(), last, level);
-        let written = self.ending.hand(write).await;
-        Sealed {
-            written: matches!(written, Ok(true)),
-            late,
-        }
+        let event = last.event().to_owned();
+        let write = move |wait: &Wait| seal.last(sink.as_ref(), last.waited_for(wait), level);
+        let unheard = self.unheard(&event, |written| *written);
+        let handed = self.ending.entrust(&event, write, |w| *w, unheard);
+        let written = match handed.within().await {
+            Heard::Ended(written) => written == Ok(true),
+            Heard::Left(_) => true,
+        };
+        Sealed { written, late }
     }
 }
 

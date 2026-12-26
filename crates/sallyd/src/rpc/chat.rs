@@ -120,10 +120,10 @@ impl<B: Backend> HostChat<B> {
     pub(crate) fn start(&self, prompt: String, client: Client) -> Result<Chatting, NotChatting> {
         let place = Arc::clone(&self.place).try_acquire_owned();
         let place = place.map_err(|_| NotChatting::Running)?;
-        let op = self.ops.enter().ok_or(NotChatting::Stopping)?;
+        let op = Arc::new(self.ops.enter().ok_or(NotChatting::Stopping)?);
         let (out, texts) = mpsc::channel(OUTPUT_QUEUE);
         let (tell, done) = oneshot::channel();
-        let door = Door::host(self.record.clone(), client);
+        let door = Door::host(self.record.clone(), client).within(Arc::clone(&op));
         let llm = Arc::clone(&self.llm);
         let chat = async move { llm.host_chat(&door, &prompt, out).await };
         // The operation ends only once a panic is reported, as an attached command's does. The

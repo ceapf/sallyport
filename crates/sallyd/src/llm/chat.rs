@@ -8,6 +8,7 @@
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use hyper::body::Bytes;
@@ -24,6 +25,7 @@ use crate::approvals::Client;
 use crate::approvals::queue::who;
 use crate::rpc::listen::until_true;
 use crate::rpc::record::Recorder;
+use crate::tools::ops::Op;
 
 /// What a stream that the server's stop cuts is recorded as, unless the engine was lost.
 pub(super) const SESSION_STOP: &str = "session-stop";
@@ -36,6 +38,9 @@ pub(crate) struct Door {
     asked: (&'static str, &'static str),
     /// Who asked, for a chat from the host: every entry of its chats says so.
     host: Option<Client>,
+    /// The session's operation the chat is, if it is one: it says when it only waits for an
+    /// entry.
+    op: Option<Arc<Op>>,
 }
 
 impl Door {
@@ -45,6 +50,7 @@ impl Door {
             record,
             asked: ("path", "/v1/chat/completions"),
             host: None,
+            op: None,
         }
     }
 
@@ -55,6 +61,15 @@ impl Door {
             record,
             asked: ("method", method::SESSIONS_CHAT),
             host: Some(client),
+            op: None,
+        }
+    }
+
+    /// This door for the one chat that is the operation `op`.
+    pub(crate) fn within(self, op: Arc<Op>) -> Self {
+        Self {
+            op: Some(op),
+            ..self
         }
     }
 
@@ -69,6 +84,7 @@ impl Door {
 
     /// Writes `entry`; whether it was written.
     pub(super) async fn append(&self, entry: NewEntry) -> bool {
+        let _waits = self.op.as_ref().map(|op| op.recording());
         self.record.append(entry).await
     }
 

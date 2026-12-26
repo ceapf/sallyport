@@ -14,15 +14,24 @@
 //! `sallyd` runs: one that is ended by force drops the entries still waiting. Nothing here decides
 //! what an entry holds or what its failure means: its asker does, and says with
 //! [`Ending::hand_or`] what to do when it is gone by then.
+//!
+//! A stop waits for its entries with [`Handing::within`], for as long as the session's one
+//! [`Limit`] lets it. The entry stays in its place either way. A session whose log answers waits
+//! for each of them, as everything else does.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use sally_core::audit::Wait;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use super::limit::{Carried, Limit};
+use super::unwaited::Entrusted;
 use crate::daemon::crash::join_text;
+use crate::daemon::unaudited::Notes;
+use crate::oplog::Oplog;
 
 /// The writer of one session's ending entries. Clones share it.
 #[derive(Debug, Clone, Default)]
@@ -34,6 +43,41 @@ struct Queue {
     last: Mutex<Option<JoinHandle<()>>>,
     /// Entries handed over that have not ended.
     waiting: AtomicUsize,
+    /// How long the session's end waits for them. `None` only for a recorder without a launcher,
+    /// which has no container to end: it waits as long as it takes.
+    limit: Option<Arc<Limit>>,
+}
+
+/// What a stop hears of an entry it handed over.
+#[derive(Debug)]
+pub(crate) enum Heard<T> {
+    /// It ended: what its write returned, or why nobody knows.
+    Ended(Result<T, String>),
+    /// The stop waits no longer, and the entry is still to be written.
+    Left(Entrusted),
+}
+
+/// Where one entry of a stop is, for the stop's retries: they write what is due, and nothing
+/// twice.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Stand {
+    /// Not written, and nobody is writing it.
+    #[default]
+    Due,
+    /// On its way to the log, unless that refused it meanwhile.
+    Handed(Entrusted),
+    Written,
+}
+
+impl Stand {
+    /// Whether a try is to write it.
+    pub(crate) fn is_due(&self) -> bool {
+        match self {
+            Self::Due => true,
+            Self::Handed(entry) => entry.refused(),
+            Self::Written => false,
+        }
+    }
 }
 
 impl Ending {
@@ -66,6 +110,79 @@ impl Ending {
         W: FnOnce() -> T + Send + 'static,
         U: FnOnce(Result<T, String>) + Send + 'static,
     {
+        let answer = self.hand_over(write, unheard);
+        async move { known(answer.await) }
+    }
+
+    /// [`Self::hand_or`] for an entry that a stop may have to go on without, an `event`: handed
+    /// over now, and waited for as the asker says on the [`Handing`]. `write` gets the [`Wait`]
+    /// that its entry carries, which is how the log says that it is late; `written` says of what
+    /// `write` returned whether the entry is in the log.
+    pub(crate) fn entrust<T, W, U>(
+        &self,
+        event: &str,
+        write: W,
+        written: fn(&T) -> bool,
+        unheard: U,
+    ) -> Handing<T>
+    where
+        T: Send + 'static,
+        W: FnOnce(&Wait) -> T + Send + 'static,
+        U: FnOnce(Result<T, String>) + Send + 'static,
+    {
+        let entry = Entrusted::begin();
+        let limit = self.0.limit.clone();
+        let mut carried = limit.as_ref().map(|l| Carried::of(l, &entry));
+        let wait = entry.wait().clone();
+        let write = move || {
+            let wrote = write(&wait);
+            if let Some(carried) = &mut carried {
+                carried.wrote(written(&wrote));
+            }
+            wrote
+        };
+        Handing {
+            answer: self.hand_over(write, unheard),
+            event: event.to_owned(),
+            entry,
+            limit,
+        }
+    }
+
+    /// A stop waits for `entry`, an `event` that somebody else has handed over, as for one of its
+    /// own ([`Handing::within`]).
+    pub(crate) async fn wait_for(&self, entry: &Entrusted, event: &str) {
+        let Some(limit) = &self.0.limit else {
+            return self.ended().await;
+        };
+        if limit.wait(self.ended()).await.is_none() && limit.leave(entry, event) {
+            limit.note(event).await;
+        }
+    }
+
+    /// `what`'s answer, waited for on the time that the session's end has for its entries: a lock
+    /// that is held across one of them. `None` once that is used up and `what` is not ready.
+    pub(crate) async fn within<F: Future>(&self, what: F) -> Option<F::Output> {
+        match &self.0.limit {
+            Some(limit) => limit.wait(what).await,
+            None => Some(what.await),
+        }
+    }
+
+    /// Why the session ends, for its note. The first one counts.
+    pub(crate) fn because(&self, reason: &'static str) {
+        if let Some(limit) = &self.0.limit {
+            limit.because(reason);
+        }
+    }
+
+    /// Puts `write` behind what was handed over before it.
+    fn hand_over<T, W, U>(&self, write: W, unheard: U) -> oneshot::Receiver<Result<T, String>>
+    where
+        T: Send + 'static,
+        W: FnOnce() -> T + Send + 'static,
+        U: FnOnce(Result<T, String>) + Send + 'static,
+    {
         let (told, answer) = oneshot::channel();
         let mut last = self.0.last.lock().unwrap_or_else(PoisonError::into_inner);
         let before = last.take();
@@ -84,11 +201,7 @@ impl Ending {
             drop(queue);
         }));
         drop(last);
-        async move {
-            answer
-                .await
-                .unwrap_or_else(|_| Err("whether the entry was written is not known".to_owned()))
-        }
+        answer
     }
 
     /// Resolves once everything handed over before this call has ended.
@@ -100,6 +213,57 @@ impl Ending {
     pub(crate) fn waiting(&self) -> usize {
         self.0.waiting.load(Ordering::Acquire)
     }
+}
+
+/// An entry that was handed over ([`Ending::entrust`]), for whoever waits for it. Dropped, the
+/// entry is written all the same.
+pub(crate) struct Handing<T> {
+    answer: oneshot::Receiver<Result<T, String>>,
+    event: String,
+    entry: Entrusted,
+    limit: Option<Arc<Limit>>,
+}
+
+impl<T> Handing<T> {
+    /// The entry, whose outcome can be asked for later.
+    pub(crate) fn entry(&self) -> Entrusted {
+        self.entry.clone()
+    }
+
+    /// How it ended, however long that takes.
+    ///
+    /// # Errors
+    /// As [`Ending::hand`].
+    pub(crate) async fn ended(self) -> Result<T, String> {
+        known(self.answer.await)
+    }
+
+    /// For a stop, which waits as long as the session's [`Limit`] lets it. When it goes on
+    /// without the entry, the note for the next start is made before this returns, and the one
+    /// who is told of an unheard answer is given it.
+    pub(crate) async fn within(mut self) -> Heard<T> {
+        let Some(limit) = self.limit.take() else {
+            return Heard::Ended(self.ended().await);
+        };
+        if let Some(got) = limit.wait(&mut self.answer).await {
+            return Heard::Ended(known(got));
+        }
+        if !limit.leave(&self.entry, &self.event) {
+            return Heard::Ended(self.ended().await);
+        }
+        // From here on the other one is told, unless the answer came this moment.
+        self.answer.close();
+        if let Ok(got) = self.answer.try_recv() {
+            return Heard::Ended(got);
+        }
+        limit.note(&self.event).await;
+        Heard::Left(self.entry)
+    }
+}
+
+/// What a writer answered; one that went away without an answer leaves it open.
+fn known<T>(answer: Result<Result<T, String>, oneshot::error::RecvError>) -> Result<T, String> {
+    answer.unwrap_or_else(|_| Err("whether the entry was written is not known".to_owned()))
 }
 
 /// An entry handed over that has not ended. It holds its queue, so whoever asks for the session's
@@ -120,20 +284,38 @@ impl Drop for Waiting {
 }
 
 /// The [`Ending`] of each session that has one in use: held by somebody, or with an entry still to
-/// write.
-#[derive(Debug, Default)]
-pub(crate) struct Endings(Mutex<HashMap<String, Weak<Queue>>>);
+/// write. A session's limit lives as long, so a container's handle holds its session's writer: a
+/// limit made anew would have all its time again.
+#[derive(Debug)]
+pub(crate) struct Endings {
+    used: Mutex<HashMap<String, Weak<Queue>>>,
+    notes: Arc<Notes>,
+    oplog: Oplog,
+}
 
 impl Endings {
+    /// With `notes` for the next start, of stops that did not wait for their entries.
+    pub(crate) fn with(notes: Arc<Notes>, oplog: Oplog) -> Self {
+        Self {
+            used: Mutex::default(),
+            notes,
+            oplog,
+        }
+    }
+
     /// Session `id`'s writer, the same one for everybody who asks while it is in use.
     pub(crate) fn of(&self, id: &str) -> Ending {
-        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        all.retain(|_, q| q.strong_count() > 0);
-        if let Some(queue) = all.get(id).and_then(Weak::upgrade) {
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        used.retain(|_, q| q.strong_count() > 0);
+        if let Some(queue) = used.get(id).and_then(Weak::upgrade) {
             return Ending(queue);
         }
-        let ending = Ending::default();
-        all.insert(id.to_owned(), Arc::downgrade(&ending.0));
+        let limit = Limit::of(id, Arc::clone(&self.notes), self.oplog.clone());
+        let ending = Ending(Arc::new(Queue {
+            limit: Some(Arc::new(limit)),
+            ..Queue::default()
+        }));
+        used.insert(id.to_owned(), Arc::downgrade(&ending.0));
         ending
     }
 }
@@ -143,6 +325,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use super::super::limit::tests::Site;
     use super::*;
 
     /// What was written, in order.
@@ -250,7 +433,7 @@ mod tests {
     /// `unheard` is given the answer.
     #[tokio::test]
     async fn a_sessions_writer_is_found_until_the_answer_is_given() {
-        let all = Arc::new(Endings::default());
+        let all = Arc::new(Site::make("until-the-answer").endings);
         let (seen, found) = mpsc::channel();
         let first = all.of("a");
         let queue = Arc::downgrade(&first.0);
@@ -291,7 +474,7 @@ mod tests {
     /// session's is another one, and one that is done is forgotten.
     #[tokio::test]
     async fn a_session_has_one_writer_while_it_is_in_use() {
-        let (log, all) = (Log::default(), Endings::default());
+        let (log, all) = (Log::default(), Site::make("one-writer").endings);
         let (go, first) = log.held("first");
         let first = all.of("a").hand(first);
         // Nobody holds it, but its entry is still to come.
@@ -304,6 +487,6 @@ mod tests {
         assert_eq!(log.lines(), ["other", "first", "second"]);
         let held = all.of("c");
         assert!(Arc::ptr_eq(&held.0, &all.of("c").0));
-        assert_eq!(all.0.lock().unwrap().len(), 1, "only c's is kept");
+        assert_eq!(all.used.lock().unwrap().len(), 1, "only c's is kept");
     }
 }

@@ -17,6 +17,7 @@ use super::{
     WorkspaceGone, blocking,
 };
 use crate::sandbox::commands::rm_args;
+use crate::sandbox::ending::{Ending, Stand};
 use crate::sandbox::orphans::{
     Orphan, not_removed, orphans, ps_args, removal_entry, removal_failed_entry,
 };
@@ -169,7 +170,7 @@ impl Launcher {
         let id = running.paths.id().as_str().to_owned();
         self.cleanup_begins(Role::Workspace, &id);
         let (mut tries, mut after_removal) = (0_u32, 0_u32);
-        let mut reported = false;
+        let mut reported = Stand::Due;
         loop {
             tries = tries.saturating_add(1);
             // Nobody holds this handle, so it gets no `session.closed`: the token only names the
@@ -202,7 +203,7 @@ impl Launcher {
                             &[("session", &id), ("error", &error.to_string())],
                         );
                     }
-                    if !e.running.stop_audited {
+                    if e.running.stop_audited.is_due() {
                         self.unaudited("sandbox.stop", &id);
                     }
                     e.running.owner = Owner::Ended;
@@ -210,7 +211,7 @@ impl Launcher {
                     return self.unreceived_sockets_gone(&e.running.paths).await;
                 }
                 after_removal += 1;
-            } else if !reported {
+            } else if reported.is_due() {
                 // Present or unknown: the rule of `Presence::audits_a_failed_stop`, as the
                 // supervisor applies it through `workspace_may_be_there`. A refused append is tried
                 // again at the next failed attempt, as `sandbox.stop` is (RT-AUD-03).
@@ -272,20 +273,20 @@ impl Launcher {
 
     /// `sandbox.stop_failed` for the stop of a harness or an instance that `attempts` tries of
     /// its owner's stop could not confirm, `error` the last one's, once per stop
-    /// (RT-AUD-03): whether it was written. The caller has found the container not gone
+    /// (RT-AUD-03): where the entry is then. The caller has found the container not gone
     /// ([`Self::role_is_gone`]).
     pub(crate) async fn report_role_stop_failed(
         &self,
         r: &RoleRunning,
         attempts: u32,
         error: &LaunchError,
-    ) -> bool {
+    ) -> Stand {
         self.audit_stop_failed(&r.subject, r.role, &r.name, attempts, error, r.level)
             .await
     }
 
     /// `sandbox.stop_failed` for a workspace stop that `attempts` tries could not confirm,
-    /// `error` the last one's, once per stop (RT-AUD-03): whether it was written. The caller has
+    /// `error` the last one's, once per stop (RT-AUD-03): where the entry is then. The caller has
     /// found that the container may still be there: the supervisor and a failed start's discard
     /// through [`Self::workspace_may_be_there`], [`Self::stop_unreceived`] by its own probe.
     pub(crate) async fn report_workspace_stop_failed(
@@ -293,16 +294,16 @@ impl Launcher {
         r: &Running,
         attempts: u32,
         error: &LaunchError,
-    ) -> bool {
+    ) -> Stand {
         let subject = Subject(r.paths.id().clone());
         self.audit_stop_failed(&subject, Role::Workspace, &r.name, attempts, error, r.level)
             .await
     }
 
     /// `sandbox.stop_failed` for a stop of `role`'s `container` that `attempts` tries could not
-    /// confirm, `error` the last one's (RT-AUD-03): whether it was written. A refused append is
-    /// the `unaudited` oplog line, and the caller tries again at the stop's next failure; the
-    /// stop goes on either way.
+    /// confirm, `error` the last one's (RT-AUD-03): where the entry is then. The next round waits
+    /// for it within the session's limit. A refused append is the `unaudited` oplog line, and the
+    /// caller tries again at the stop's next failure; the stop goes on either way.
     async fn audit_stop_failed(
         &self,
         subject: &Subject,
@@ -311,14 +312,16 @@ impl Launcher {
         attempts: u32,
         error: &LaunchError,
         level: AuditLevel,
-    ) -> bool {
+    ) -> Stand {
         let entry = stop_failed_entry(subject, role, container, attempts, error.to_string());
         let id = subject.id().as_str();
-        let written = self.audit_ending(id, entry, level).await.is_ok();
-        if !written {
+        // The session's own, held by its supervisor or its container's handle until the stop ends.
+        let ending = self.ending(id);
+        let audited = self.audit_stop(&ending, id, entry, level).await;
+        audited.unwrap_or_else(|_| {
             self.unaudited("sandbox.stop_failed", id);
-        }
-        written
+            Stand::Due
+        })
     }
 
     /// Cleanup after a failed launch: the mount-link probe and the container, each by name if
@@ -524,7 +527,8 @@ impl Launcher {
     /// (`infer.unload`, unless its observer wrote one), then `sandbox.stop` {role}. Removes
     /// nothing. A session's supervisor makes this try before it begins the workspace's stop, so
     /// that the instance's `sandbox.stop` comes first although neither removal waits for the
-    /// other.
+    /// other. It waits for the entries within the session's limit (`sandbox/limit.rs`); one that
+    /// is still on its way then is no error, and is not written again.
     ///
     /// # Errors
     /// The first entry that could not be written; the next try writes what is left.
@@ -533,17 +537,28 @@ impl Launcher {
             Some(o) => o.stopping().await,
             None => Ok(()),
         };
-        let audited = if r.stop_audited {
-            Ok(())
-        } else {
-            let entry = r.subject.entry("sandbox.stop", r.role, []);
-            let a = self
-                .audit_ending(r.subject.id().as_str(), entry, r.level)
-                .await;
-            r.stop_audited = a.is_ok();
-            a
-        };
+        let entry = r.subject.entry("sandbox.stop", r.role, []);
+        let id = r.subject.id().as_str();
+        let audited = self
+            .audit_once(&mut r.stop_audited, &r.ending, id, entry, r.level)
+            .await;
         unloaded.and(audited)
+    }
+
+    /// [`Self::audit_stop`] of `entry`, if `stand` says that it is still to be written.
+    async fn audit_once(
+        &self,
+        stand: &mut Stand,
+        ending: &Ending,
+        id: &str,
+        entry: NewEntry,
+        level: AuditLevel,
+    ) -> Result<(), LaunchError> {
+        if stand.is_due() {
+            *stand = Stand::Due;
+            *stand = self.audit_stop(ending, id, entry, level).await?;
+        }
+        Ok(())
     }
 
     /// `r`'s container is confirmed gone, once per handle: its model is no longer in use, even
@@ -578,7 +593,7 @@ impl Launcher {
             self.cleanup_begins(role, &id);
         }
         let (mut tries, mut after_removal) = (0_u32, 0_u32);
-        let mut reported = false;
+        let mut reported = Stand::Due;
         loop {
             tries = tries.saturating_add(1);
             let mut e = match self.stop_role(running).await {
@@ -599,7 +614,7 @@ impl Launcher {
                     return;
                 }
                 after_removal += 1;
-            } else if !reported {
+            } else if reported.is_due() {
                 // A refused append is tried again at the next failed attempt (RT-AUD-03).
                 reported = self
                     .report_role_stop_failed(&e.running, tries, &e.error)
@@ -632,21 +647,12 @@ impl Launcher {
         if let Some(w) = &r.watchdog {
             w.last_reading().await;
         }
-        let audited = if r.stop_audited {
-            Ok(())
-        } else {
-            let a = self
-                .audit_ending(
-                    &sid,
-                    NewEntry::new(Actor::Sallyd, "sandbox.stop")
-                        .session(&sid)
-                        .args(json!({"role": "workspace"})),
-                    r.level,
-                )
-                .await;
-            r.stop_audited = a.is_ok();
-            a
-        };
+        let entry = NewEntry::new(Actor::Sallyd, "sandbox.stop")
+            .session(&sid)
+            .args(json!({"role": "workspace"}));
+        let audited = self
+            .audit_once(&mut r.stop_audited, &r.ending, &sid, entry, r.level)
+            .await;
         // Holding the exec gate waits out a walk in progress (which holds it while the container
         // is frozen) and keeps a new one from freezing the container during removal.
         let gate = Arc::clone(&r.exec_gate);
@@ -752,14 +758,14 @@ impl Launcher {
 
     /// `sandbox.stop_failed` for an abandoned instance of `session` that `attempts` tries of
     /// [`Self::take_over_instance`] could not confirm gone, `left` the last one's container and
-    /// error, once per stop (RT-AUD-03): whether it was written.
+    /// error, once per stop (RT-AUD-03): where the entry is then.
     pub(crate) async fn report_take_over_failed(
         &self,
         session: &SessionId,
         level: AuditLevel,
         attempts: u32,
         left: &(String, LaunchError),
-    ) -> bool {
+    ) -> Stand {
         let (container, error) = left;
         let subject = Subject(session.clone());
         let role = Role::Inference;

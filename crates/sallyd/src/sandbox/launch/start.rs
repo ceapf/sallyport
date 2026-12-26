@@ -46,6 +46,7 @@ use super::{
 use crate::egress::net::EgressHandle;
 use crate::llm::engine::Loss;
 use crate::sandbox::commands::container_id;
+use crate::sandbox::ending::{Ending, Stand};
 use crate::sandbox::engine::barred_files;
 use crate::sandbox::images::Chosen;
 use crate::sandbox::images::PresentImage;
@@ -53,7 +54,7 @@ use crate::sandbox::inside::{Expect, check_in_container};
 use crate::sandbox::mount_probe::{
     IMAGE_FORMAT, PID_IMAGE_FORMAT, WalkError, parse_image, parse_pid_image, walk_in,
 };
-use crate::sandbox::observer::{InstanceObserver, InstanceWatch, open_pidfd};
+use crate::sandbox::observer::{InstanceObserver, InstanceWatch, Observing, open_pidfd};
 use crate::sandbox::oci::intent::Built;
 use crate::sandbox::oci::mounts::destinations;
 use crate::sandbox::overlap::InstanceWork;
@@ -141,8 +142,11 @@ pub struct RoleRunning {
     /// broker enters the instance's root through it to connect to its socket. A harness has none.
     pub(super) proc_dir: Option<Arc<rustix::fd::OwnedFd>>,
     pub(super) init_pid: u32,
-    /// A stop wrote its `sandbox.stop` entry: a retry does not write another.
-    pub(super) stop_audited: bool,
+    /// Its stop's `sandbox.stop` entry: a retry does not write another.
+    pub(super) stop_audited: Stand,
+    /// Its session's writer of the entries the session's end waits for, held so that its limit
+    /// lasts.
+    pub(super) ending: Ending,
     /// A stop confirmed the container gone and freed the claim: a retry touches neither (a new
     /// harness or instance of the session may hold both by then).
     pub(super) removed: bool,
@@ -200,7 +204,8 @@ impl RoleRunning {
             observer: self.observer.take(),
             proc_dir: self.proc_dir.take(),
             init_pid: self.init_pid,
-            stop_audited: self.stop_audited,
+            stop_audited: self.stop_audited.clone(),
+            ending: self.ending.clone(),
             removed: self.removed,
             owner: Owner::Launcher,
             launcher: Stopper(Arc::clone(&self.launcher.0)),
@@ -274,7 +279,7 @@ impl RoleRunning {
         if !self.removed {
             return;
         }
-        if !self.stop_audited {
+        if self.stop_audited.is_due() {
             let launcher = &self.launcher.0;
             launcher.unaudited("sandbox.stop", self.subject.id().as_str());
         }
@@ -943,6 +948,7 @@ async fn finish(
     launcher: &Arc<Launcher>,
 ) -> Result<Launched, LaunchError> {
     let floor = launcher.disk_floor;
+    let ending = launcher.ending(subject.id().as_str());
     let Started {
         container,
         init_pid,
@@ -973,7 +979,8 @@ async fn finish(
                 init_dir: Arc::new(init_dir),
                 init_at,
                 disk_floor: floor,
-                stop_audited: false,
+                stop_audited: Stand::Due,
+                ending,
                 owner: Owner::Caller,
                 launcher: Stopper(Arc::clone(launcher)),
             },
@@ -989,7 +996,12 @@ async fn finish(
             ))
         }
         (Extra::Role, observed) => {
-            let observer = instance_observer(role, observed, pidfd, &subject, level, launcher)?;
+            let of = Observing {
+                subject: subject.clone(),
+                level,
+                ending: ending.clone(),
+            };
+            let observer = instance_observer(role, observed, pidfd, of, launcher)?;
             Ok(Launched::Role(RoleRunning {
                 container,
                 name,
@@ -1001,7 +1013,8 @@ async fn finish(
                 proc_dir: (role == Role::Inference).then(|| Arc::new(init_dir)),
                 observer,
                 init_pid,
-                stop_audited: false,
+                stop_audited: Stand::Due,
+                ending,
                 removed: false,
                 owner: Owner::Caller,
                 launcher: Stopper(Arc::clone(launcher)),
@@ -1018,17 +1031,14 @@ fn instance_observer(
     role: Role,
     observed: Option<Observed>,
     pidfd: Option<rustix::fd::OwnedFd>,
-    subject: &Subject,
-    level: AuditLevel,
+    of: Observing,
     launcher: &Arc<Launcher>,
 ) -> Result<Option<InstanceObserver>, LaunchError> {
     match (role, observed, pidfd) {
         (Role::Inference, Some(observed), Some(pidfd)) => {
             let watch = InstanceWatch { observed, pidfd };
-            let (s, crash) = (subject.clone(), &launcher.crash);
-            Ok(Some(InstanceObserver::spawn(
-                launcher, s, level, watch, crash,
-            )))
+            let observer = InstanceObserver::spawn(launcher, of, watch, &launcher.crash);
+            Ok(Some(observer))
         }
         (Role::Inference, ..) => Err(LaunchError::Internal(
             "the instance started without its cgroup events".into(),

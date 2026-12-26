@@ -27,10 +27,11 @@ use rustix::io::Errno;
 use sally_core::manifest::AuditLevel;
 
 use super::cgroup::{ReadError, Resource};
+use super::ending::Ending;
 use super::entries::{instance_limit_entry, unload_entry};
-use super::launch::{LaunchError, Launcher, Subject};
+use super::launch::{Handed, LaunchError, Launcher, Subject};
 use super::unload::{Offer, Once, UNLOAD_EVENT, at_loss, at_stop, ended, lost};
-use super::watchdog::{EVENTS_POLL, Observed};
+use super::watchdog::{EVENTS_POLL, Observed, Reader, Reading};
 use crate::daemon::crash::{CrashReporter, join_text};
 use crate::llm::engine::Loss;
 
@@ -55,35 +56,43 @@ pub(super) fn open_pidfd(pid: u32) -> Result<OwnedFd, String> {
         .map_err(|e| format!("cannot open a pidfd of {pid}: {e}"))
 }
 
+/// Whose instance it is, and where its entries go.
+pub(super) struct Observing {
+    pub subject: Subject,
+    pub level: AuditLevel,
+    /// The session's writer of the entries its end waits for.
+    pub ending: Ending,
+}
+
 struct Shared {
     launcher: Arc<Launcher>,
-    subject: Subject,
-    level: AuditLevel,
+    of: Observing,
     observed: Observed,
     /// The init's pidfd, also held by the waiter's thread.
     pidfd: Arc<OwnedFd>,
-    /// Held across the end's reading and its entry, and across a stop's.
+    /// Held across the end's reading until its entry is handed over, and across a stop's.
     once: tokio::sync::Mutex<Once>,
-    /// Whether the observer has seen the end and offered it.
+    /// Whether the observer has seen the end and handed its entry over.
     over: tokio::sync::watch::Sender<bool>,
 }
 
 impl Shared {
-    async fn observe(&self) -> Result<Vec<(Resource, u64)>, ReadError> {
-        let subject = &self.subject;
+    /// Reads the counters; the entry of each rise is handed over.
+    async fn observe(&self) -> Result<Reading, ReadError> {
+        let Observing {
+            subject,
+            level,
+            ending,
+        } = &self.of;
+        let entry = |resource, count| instance_limit_entry(subject, resource, count);
         self.observed
-            .observe(
-                &self.launcher,
-                self.level,
-                subject.id().as_str(),
-                |resource, count| instance_limit_entry(subject, resource, count),
-            )
+            .observe(&self.launcher, ending, *level, self.id(), entry)
             .await
     }
 
     /// The counters read once more: the reading, or `None` when the read failed (a failure
     /// other than a gone cgroup is logged); and whether the cgroup was gone.
-    async fn last_read(&self) -> (Option<Vec<(Resource, u64)>>, bool) {
+    async fn last_read(&self) -> (Option<Reading>, bool) {
         match self.observe().await {
             Ok(now) => (Some(now), false),
             Err(ReadError::Gone) => (None, true),
@@ -94,47 +103,102 @@ impl Shared {
         }
     }
 
-    /// Writes `infer.unload` for `offer` unless one was written; a failed entry is logged and
-    /// left for the next offer (a stop's) to write.
-    async fn offer(&self, once: &mut Once, offer: Offer) -> Result<(), LaunchError> {
-        let Some(reason) = once.offer(offer) else {
+    /// Hands `infer.unload` over for `offer`, unless one was written or is on its way. One that
+    /// is refused is left for the next offer (a stop's) to write.
+    fn hand(&self, once: &mut Once, offer: Offer) -> Option<Handed> {
+        let reason = once.offer(offer)?;
+        let Observing {
+            subject,
+            level,
+            ending,
+        } = &self.of;
+        let entry = unload_entry(subject, reason);
+        let handed = self.launcher.entrust(ending, self.id(), entry, *level);
+        once.stands(handed.stand());
+        Some(handed)
+    }
+
+    /// The write-once lock, for a stop. An `infer.unload` that the observer has handed over is
+    /// waited for first, within the session's limit, so that a refused one is due again. The lock
+    /// itself is held across a reading and never across an entry.
+    async fn once_for_stop(&self) -> tokio::sync::MutexGuard<'_, Once> {
+        let once = self.once.lock().await;
+        let Some(entry) = once.on_its_way() else {
+            return once;
+        };
+        drop(once);
+        self.of.ending.wait_for(&entry, UNLOAD_EVENT).await;
+        self.once.lock().await
+    }
+
+    /// A stop's `infer.unload` for `offer`, waited for within the session's limit. One that is
+    /// refused is logged, and is an error: a retry writes it.
+    async fn offer(
+        &self,
+        mut once: tokio::sync::MutexGuard<'_, Once>,
+        offer: Offer,
+    ) -> Result<(), LaunchError> {
+        let handed = self.hand(&mut once, offer);
+        drop(once);
+        let Some(handed) = handed else {
             return Ok(());
         };
-        let id = self.subject.id().as_str();
-        let written = self
-            .launcher
-            .audit_ending(id, unload_entry(&self.subject, reason), self.level)
-            .await;
-        match written {
-            Ok(()) => once.written(),
-            Err(_) => self.launcher.unaudited(UNLOAD_EVENT, id),
+        let audited = handed.within().await;
+        if audited.is_err() {
+            self.launcher.unaudited(UNLOAD_EVENT, self.id());
         }
-        written
+        audited.map(drop)
     }
 
     /// The engine ended on its own: with `read`, the counters are read once more first, under
-    /// the write-once lock, so a stop cannot write between that reading and its entry.
+    /// the write-once lock, so a stop cannot write between that reading and its entry. The end is
+    /// told once its entry is handed over: the session's stop waits for that itself.
     async fn end(&self, read: bool) {
         let mut once = self.once.lock().await;
         let after = if read { self.last_read().await.0 } else { None };
         let seen = self.observed.seen().await;
-        let reason = ended(self.observed.launched(), &seen, after.as_deref());
-        // A failed entry is logged by `offer`; a stop writes it later.
-        let _ = self.offer(&mut once, Offer::Ended(reason)).await;
+        let counts = after.as_ref().map(Reading::counts);
+        let reason = ended(self.observed.launched(), &seen, counts);
+        let handed = self.hand(&mut once, Offer::Ended(reason));
+        drop(once);
         self.over.send_replace(true);
+        if let Some(reading) = after {
+            let by = Reader::Observer;
+            reading.settled(by, &self.launcher, self.id()).await;
+        }
+        // A stop writes a refused one later.
+        if let Some(handed) = handed
+            && handed.ended().await.is_err()
+        {
+            self.launcher.unaudited(UNLOAD_EVENT, self.id());
+        }
     }
 
-    /// Where the engine is, for whoever holds the write-once lock.
+    /// Where the engine is, for a stop that holds the write-once lock.
     async fn look(&self) -> Look {
         // The pidfd first: when it says the init had ended, the reading below comes after
         // that end; when it says running, the stop or the loss wins.
         let init_ended = self.init_ended();
         let (after, gone) = self.last_read().await;
+        let seen = self.observed.seen().await;
+        let after = match after {
+            Some(reading) => {
+                let counts = reading.counts().to_vec();
+                let by = Reader::Stop;
+                reading.settled(by, &self.launcher, self.id()).await;
+                Some(counts)
+            }
+            None => None,
+        };
         Look {
             after,
-            seen: self.observed.seen().await,
+            seen,
             ended: gone || init_ended,
         }
+    }
+
+    fn id(&self) -> &str {
+        self.of.subject.id().as_str()
     }
 
     /// Whether the init has ended (its pidfd is readable), without waiting.
@@ -143,8 +207,7 @@ impl Shared {
     }
 
     fn unreadable(&self, detail: &str) {
-        self.launcher
-            .events_unreadable(self.subject.id().as_str(), detail);
+        self.launcher.events_unreadable(self.id(), detail);
     }
 }
 
@@ -169,16 +232,14 @@ impl InstanceObserver {
     /// runtime.
     pub(super) fn spawn(
         launcher: &Arc<Launcher>,
-        subject: Subject,
-        level: AuditLevel,
+        of: Observing,
         watch: InstanceWatch,
         crash: &CrashReporter,
     ) -> Self {
         let pidfd = Arc::new(watch.pidfd);
         let shared = Arc::new(Shared {
             launcher: Arc::clone(launcher),
-            subject,
-            level,
+            of,
             observed: watch.observed,
             pidfd: Arc::clone(&pidfd),
             once: tokio::sync::Mutex::new(Once::default()),
@@ -197,17 +258,19 @@ impl InstanceObserver {
 
     /// Before a stop removes the container: the counters once more, then `infer.unload`
     /// unless an entry was written: `stopped` for a running engine; for one that had already
-    /// ended (its init ended, or its cgroup gone), that end as [`ended`] gives it.
+    /// ended (its init ended, or its cgroup gone), that end as [`ended`] gives it. It waits for
+    /// entries, and for the observer that is writing one, within the session's limit; then the
+    /// stop goes on, and what was handed over is written all the same.
     ///
     /// # Errors
     /// [`LaunchError::Audit`] when the entry cannot be written: a retry of the stop writes it.
     pub(super) async fn stopping(&self) -> Result<(), LaunchError> {
         let s = &self.shared;
-        let mut once = s.once.lock().await;
+        let once = s.once_for_stop().await;
         let now = s.look().await;
         let launched = s.observed.launched();
         let offer = at_stop(launched, &now.seen, now.after.as_deref(), now.ended);
-        s.offer(&mut once, offer).await
+        s.offer(once, offer).await
     }
 
     /// The engine's backend lost it: `infer.unload` unless an entry was written, with the loss's
@@ -220,19 +283,19 @@ impl InstanceObserver {
         let s = &self.shared;
         let (wait, reason) = lost(loss);
         if wait.is_zero() {
-            let mut once = s.once.lock().await;
-            return s.offer(&mut once, Offer::Lost(reason)).await;
+            let once = s.once_for_stop().await;
+            return s.offer(once, Offer::Lost(reason)).await;
         }
-        // Not under the write-once lock, which the end takes to write its entry.
+        // Not under the write-once lock, which the end takes to hand its entry over.
         let _ = tokio::time::timeout(wait, self.over()).await;
-        let mut once = s.once.lock().await;
+        let once = s.once_for_stop().await;
         let now = s.look().await;
         let launched = s.observed.launched();
         let offer = at_loss(reason, launched, &now.seen, now.after.as_deref(), now.ended);
-        s.offer(&mut once, offer).await
+        s.offer(once, offer).await
     }
 
-    /// Resolves once the engine has ended by itself and its entry was tried.
+    /// Resolves once the engine has ended by itself and its entry was handed over.
     pub(super) async fn over(&self) {
         // The sender lives as long as `self`: this ends by the condition only.
         let _ = self.shared.over.subscribe().wait_for(|over| *over).await;
@@ -323,7 +386,10 @@ async fn run(s: Arc<Shared>, waiter: Waiter) {
             },
             _ = tick.tick() => {
                 match s.observe().await {
-                    Ok(_) => {}
+                    Ok(reading) => {
+                        let by = Reader::Observer;
+                        reading.settled(by, &s.launcher, s.id()).await;
+                    }
                     Err(ReadError::Gone) => return s.end(false).await,
                     Err(ReadError::Failed(detail)) => {
                         if !logged {
@@ -336,7 +402,7 @@ async fn run(s: Arc<Shared>, waiter: Waiter) {
             }
         };
         if let Some(e) = failed {
-            s.launcher.end_waiter_failed(s.subject.id().as_str(), &e);
+            s.launcher.end_waiter_failed(s.id(), &e);
             waiter = None;
         }
     }

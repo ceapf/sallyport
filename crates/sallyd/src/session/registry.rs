@@ -64,7 +64,7 @@ use crate::rpc::record::Recorder;
 use crate::sandbox::budget::{HostMemory, admit_memory};
 use crate::sandbox::{
     ArgvError, AuditSink, InstanceSocket, LaunchError, Launcher, Podman, Running, SessionPaths,
-    UserIds, WorkspaceRequest,
+    Stand, UserIds, WorkspaceRequest,
 };
 use crate::tools::exec::PodmanExec;
 use crate::tools::ops::Ops;
@@ -572,6 +572,7 @@ impl Registry {
             let stop = NewEntry::new(Actor::Sallyd, "session.stop")
                 .session(&sid)
                 .args(json!({"reason": StopReason::StartFailed.as_str(), "in_flight": 0}));
+            record.ends_for(StopReason::StartFailed.as_str());
             let _ = record.seal(stop, Duration::ZERO).await;
             self.discard(running, &v.name, StopReason::StartFailed)
                 .await;
@@ -721,6 +722,7 @@ impl Registry {
     ) -> StopOutcome {
         let sid = running.paths().id().as_str().to_owned();
         let container = running.name().to_owned();
+        self.p.launcher.ending(&sid).because(reason.as_str());
         // From here on the session gets no instance. Nobody was told of it, so it has none; one
         // that is there all the same is stopped beside the workspace, by the supervisor below.
         let state = self.p.launcher.shut_instances(&sid);
@@ -810,10 +812,13 @@ impl Registry {
         let launcher = &self.p.launcher;
         let there = launcher.workspace_may_be_there(&e.running, true).await;
         // A refused append is tried again at the stop's next failed round.
-        let reported = there
-            && launcher
+        let reported = if there {
+            launcher
                 .report_workspace_stop_failed(&e.running, tries, &e.error)
-                .await;
+                .await
+        } else {
+            Stand::Due
+        };
         let left = WorkspaceLeft {
             running: Box::new(e.running),
             failed: 1,

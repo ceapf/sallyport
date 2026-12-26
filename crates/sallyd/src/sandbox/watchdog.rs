@@ -27,10 +27,12 @@
 //!
 //! Freezing is guarded: unless the session is being killed, the container is unpaused on every
 //! path, panics included, and a failed unpause kills it. A pause that fails because the container
-//! is gone ends the watchdog. A kill audits `session.resource_limit` first (SI-4), then kills and
-//! removes the container until it is confirmed gone, auditing `session.kill_failed` once if the
-//! first attempt fails. The kill happens even when an audit entry cannot be written; that
-//! failure gets an error line in the oplog.
+//! is gone ends the watchdog. A kill audits `session.resource_limit` first (SI-4) and waits for it
+//! as long as the session's limit lets it (`limit.rs`, at most 1 s), then kills and removes the
+//! container until it is confirmed gone, auditing `session.kill_failed` once if the first attempt
+//! fails and waiting for that entry in what is left of the same time. The kill happens even when
+//! an audit entry cannot be written or the log hangs; a refused entry gets an error line in the
+//! oplog, and a late one is written once the log answers and says that it is late.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,8 +44,9 @@ use serde_json::{Value, json};
 
 use super::cgroup::{Events, ReadError, Resource, cgroup_root, risen};
 use super::disk::{DiskFloor, Space, Watched, admits, below, watch};
+use super::ending::Ending;
 use super::entries::{kill_failed_entry, resource_limit_entry};
-use super::launch::{LaunchError, Launcher};
+use super::launch::{Handed, LaunchError, Launcher};
 use super::scan::LaunchScan;
 use super::stage::{Area, StageBounds, Verdict, measure};
 use super::types::SessionPaths;
@@ -64,6 +67,9 @@ pub(super) const EVENTS_POLL: Duration = Duration::from_secs(1);
 /// A read of the two event files that takes longer counts as unreadable. A stop's last reading
 /// may wait for two of them (the backstop relation test, #92).
 pub(crate) const EVENTS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Why the floor kills (`session.resource_limit`).
+const DISK_FLOOR: &str = "disk-floor";
 
 /// What a session's stage task measures.
 #[derive(Debug, Clone)]
@@ -186,9 +192,44 @@ pub(super) struct Observed {
     events: Arc<Events>,
     /// The first reading, at launch.
     launched: Vec<(Resource, u64)>,
-    /// Held across a read and its entries, so each rise is audited once; a count is taken as
-    /// the new baseline only after its entry was attempted.
+    /// Held across a read, until the entry of each rise is handed over, and not while it is
+    /// written: so each rise is audited once, and a log that hangs keeps no reader waiting here.
     last: tokio::sync::Mutex<Vec<(Resource, u64)>>,
+}
+
+/// Who waits for the entries of a reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reader {
+    /// An observer, or a kill beside its work: however long they take, as it holds up no stop.
+    Observer,
+    /// A stop, before it removes the container: within the session's limit.
+    Stop,
+}
+
+/// A reading of the counters whose rises are handed to the session's writer.
+pub(super) struct Reading {
+    now: Vec<(Resource, u64)>,
+    entries: Vec<Handed>,
+}
+
+impl Reading {
+    pub(super) fn counts(&self) -> &[(Resource, u64)] {
+        &self.now
+    }
+
+    /// Resolves once the entries are written, or `by` waits for them no longer. One that was
+    /// refused is logged under `id`.
+    pub(super) async fn settled(self, by: Reader, launcher: &Launcher, id: &str) {
+        for entry in self.entries {
+            let audited = match by {
+                Reader::Observer => entry.ended().await,
+                Reader::Stop => entry.within().await.map(drop),
+            };
+            if audited.is_err() {
+                launcher.unaudited("session.resource_limit", id);
+            }
+        }
+    }
 }
 
 impl Observed {
@@ -213,23 +254,23 @@ impl Observed {
         &self.launched
     }
 
-    /// The counts last read, each counter's as of its last rise, once that rise's entry was
-    /// attempted (the launch counts until a counter grows).
+    /// The counts last read, each counter's as of its last rise (the launch counts until a
+    /// counter grows). That rise's entry was handed over before.
     pub(super) async fn seen(&self) -> Vec<(Resource, u64)> {
         self.last.lock().await.clone()
     }
 
-    /// Reads the counters, off the runtime and bounded by [`EVENTS_TIMEOUT`], audits
+    /// Reads the counters, off the runtime and bounded by [`EVENTS_TIMEOUT`], and hands
     /// `session.resource_limit` (`entry` of the resource and its new count) for each one that
-    /// grew, and returns the reading. Observe only: nothing is killed. An entry that cannot be
-    /// written is logged under `id`.
+    /// grew to `ending`. Observe only: nothing is killed.
     pub(super) async fn observe(
         &self,
         launcher: &Launcher,
+        ending: &Ending,
         level: AuditLevel,
         id: &str,
         entry: impl Fn(Resource, u64) -> NewEntry,
-    ) -> Result<Vec<(Resource, u64)>, ReadError> {
+    ) -> Result<Reading, ReadError> {
         let mut last = self.last.lock().await;
         let events = Arc::clone(&self.events);
         let read = tokio::task::spawn_blocking(move || events.read());
@@ -244,16 +285,16 @@ impl Observed {
                 )));
             }
         };
+        // Nothing is waited for from here to the end: a reader told to end has handed over the
+        // entry of each rise, or read nothing.
+        let mut entries = Vec::new();
         for (resource, count) in risen(&last, &now) {
-            let entry = entry(resource, count);
-            if launcher.audit_ending(id, entry, level).await.is_err() {
-                launcher.unaudited("session.resource_limit", id);
-            }
+            entries.push(launcher.entrust(ending, id, entry(resource, count), level));
             if let Some(slot) = last.iter_mut().find(|(r, _)| *r == resource) {
                 slot.1 = count;
             }
         }
-        Ok(now)
+        Ok(Reading { now, entries })
     }
 }
 
@@ -275,6 +316,8 @@ pub(super) struct Target {
     pub level: AuditLevel,
     /// Held around every `podman exec` into the session, and by the stage task while frozen.
     pub exec_gate: Arc<tokio::sync::Mutex<()>>,
+    /// The session's writer of the entries its end waits for.
+    pub ending: Ending,
 }
 
 /// Bytes accounted at the last accurate measurement.
@@ -306,16 +349,19 @@ impl Shared {
 
     /// Reads the cgroup's counters and audits `session.resource_limit` for each one that grew.
     /// Observe only: nothing is killed.
-    async fn observe(&self) -> Result<(), ReadError> {
-        let sid = &self.target.sid;
-        self.observed
-            .observe(&self.launcher, self.target.level, sid, |resource, count| {
-                let args = json!({"role": "workspace", "resource": resource.name(),
-                    "reason": resource.reason(), "count": count});
-                resource_limit_entry(sid, args, None)
-            })
-            .await
-            .map(drop)
+    async fn observe(&self, by: Reader) -> Result<(), ReadError> {
+        let t = &self.target;
+        let entry = |resource: Resource, count| {
+            let args = json!({"role": "workspace", "resource": resource.name(),
+                "reason": resource.reason(), "count": count});
+            resource_limit_entry(&t.sid, args, None)
+        };
+        let reading = self
+            .observed
+            .observe(&self.launcher, &t.ending, t.level, &t.sid, entry)
+            .await?;
+        reading.settled(by, &self.launcher, &t.sid).await;
+        Ok(())
     }
 
     /// The floor task saw the state filesystem at `used` bytes: wake the stage task when growth
@@ -335,19 +381,23 @@ impl Shared {
 
     /// Audits `session.resource_limit` with `args` and, if given, a `detail` declared raw
     /// (it can name what the sandbox wrote: the writer masks it before its cut), then
-    /// kills the container. Only the first caller acts.
-    async fn enforce(&self, args: Value, detail: Option<&str>) {
+    /// kills the container for `reason`, the one in `args`: once the entry is written or
+    /// refused, or the session's limit is used up. Only the first caller acts.
+    async fn enforce(&self, reason: &'static str, args: Value, detail: Option<&str>) {
         if self.ended.swap(true, Ordering::Relaxed) {
             return;
         }
         let (launcher, t) = (&self.launcher, &self.target);
+        t.ending.because(reason);
         let entry = resource_limit_entry(&t.sid, args, detail);
-        if launcher.audit_ending(&t.sid, entry, t.level).await.is_err() {
+        let audited = launcher.audit_stop(&t.ending, &t.sid, entry, t.level);
+        if audited.await.is_err() {
             launcher.unaudited("session.resource_limit", &t.sid);
         }
         // The counters one last time, alongside the kill so it is never delayed: a read that
         // loses the race to the cgroup's removal changes nothing.
-        let (_, ()) = tokio::join!(self.observe(), kill(&self.launcher, &self.target));
+        let last = self.observe(Reader::Observer);
+        let (_, ()) = tokio::join!(last, kill(&self.launcher, &self.target));
     }
 }
 
@@ -416,7 +466,7 @@ impl Watchdog {
     pub(super) async fn last_reading(&self) {
         let s = &self.shared;
         // A container that ended on its own has no cgroup left: nothing more to report.
-        if let Err(ReadError::Failed(detail)) = s.observe().await {
+        if let Err(ReadError::Failed(detail)) = s.observe(Reader::Stop).await {
             // Raw: the oplog masks a value before it escapes and caps it.
             s.launcher.events_unreadable(&s.target.sid, &detail);
         }
@@ -434,7 +484,7 @@ async fn events_task(s: Arc<Shared>) {
         if s.ended() {
             return;
         }
-        match s.observe().await {
+        match s.observe(Reader::Observer).await {
             Ok(()) => {}
             Err(ReadError::Gone) => return,
             Err(ReadError::Failed(detail)) => {
@@ -487,16 +537,16 @@ async fn floor_task(s: Arc<Shared>, watched: Arc<Vec<Watched>>) {
             Ok(r) => r,
             Err(detail) => {
                 let args = json!({"role": "workspace", "resource": "disk",
-                    "reason": "disk-floor"});
-                return s.enforce(args, Some(&detail)).await;
+                    "reason": DISK_FLOOR});
+                return s.enforce(DISK_FLOOR, args, Some(&detail)).await;
             }
         };
         for (w, space) in watched.iter().zip(read) {
             if below(space, &floor) {
                 let args = json!({"role": "workspace", "resource": "disk",
-                    "reason": "disk-floor", "filesystem": w.label, "free": space.free,
+                    "reason": DISK_FLOOR, "filesystem": w.label, "free": space.free,
                     "floor": floor.bytes(space.total)});
-                return s.enforce(args, None).await;
+                return s.enforce(DISK_FLOOR, args, None).await;
             }
             if w.state {
                 s.note_used(space.used);
@@ -602,7 +652,7 @@ async fn stage_task(s: Arc<Shared>) {
             Err(PauseError::Failed(detail)) => {
                 drop(gate);
                 return s
-                    .enforce(stage_args(watch, None, "pause-failed"), Some(&detail))
+                    .enforce_stage(watch, "pause-failed", None, None, &detail)
                     .await;
             }
         };
@@ -634,7 +684,7 @@ async fn stage_task(s: Arc<Shared>) {
                 if let Err(detail) = paused.resume().await {
                     drop(gate);
                     return s
-                        .enforce(stage_args(watch, None, "unpause-failed"), Some(&detail))
+                        .enforce_stage(watch, "unpause-failed", None, None, &detail)
                         .await;
                 }
             }
@@ -642,16 +692,16 @@ async fn stage_task(s: Arc<Shared>) {
             Verdict::Over { bytes, largest } => {
                 paused.keep();
                 drop(gate);
-                let mut args = stage_args(watch, Some(bytes), "stage-size");
-                args["area"] = json!(largest);
-                return s.enforce(args, Some("")).await;
+                return s
+                    .enforce_stage(watch, "stage-size", Some(bytes), Some(&largest), "")
+                    .await;
             }
             Verdict::Unmeasurable { area, reason } => {
                 paused.keep();
                 drop(gate);
-                let mut args = stage_args(watch, None, "unmeasurable");
-                args["area"] = json!(area);
-                return s.enforce(args, Some(&reason)).await;
+                return s
+                    .enforce_stage(watch, "unmeasurable", None, Some(&area), &reason)
+                    .await;
             }
         }
     }
@@ -676,15 +726,29 @@ impl Shared {
     }
 }
 
-/// A stage limit's args; its `detail` is declared by [`Shared::enforce`].
-fn stage_args(watch: &StageWatch, measured: Option<u64>, reason: &str) -> Value {
-    json!({
-        "role": "workspace",
-        "resource": "stage_size",
-        "reason": reason,
-        "limit": watch.limit,
-        "measured": measured,
-    })
+impl Shared {
+    /// [`Self::enforce`] of the stage limit: what was `measured`, if anything was, and the
+    /// `area` it is about.
+    async fn enforce_stage(
+        &self,
+        watch: &StageWatch,
+        reason: &'static str,
+        measured: Option<u64>,
+        area: Option<&str>,
+        detail: &str,
+    ) {
+        let mut args = json!({
+            "role": "workspace",
+            "resource": "stage_size",
+            "reason": reason,
+            "limit": watch.limit,
+            "measured": measured,
+        });
+        if let Some(area) = area {
+            args["area"] = json!(area);
+        }
+        self.enforce(reason, args, Some(detail)).await;
+    }
 }
 
 /// Kills and removes the container until it is confirmed gone.
@@ -709,7 +773,8 @@ async fn kill(launcher: &Launcher, t: &Target) {
                 Err(k) => format!("{k}; {error}"),
             };
             let entry = kill_failed_entry(&t.sid, t.container.as_str(), detail);
-            if launcher.audit_ending(&t.sid, entry, t.level).await.is_err() {
+            let audited = launcher.audit_stop(&t.ending, &t.sid, entry, t.level);
+            if audited.await.is_err() {
                 launcher.unaudited("session.kill_failed", &t.sid);
             }
         }

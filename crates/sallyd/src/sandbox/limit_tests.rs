@@ -1,0 +1,255 @@
+//! A stop's wait for its entries, through the writer that uses the limit. In real time: a paused
+//! clock does not move while a blocking write is held.
+
+use std::io::Write;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use sally_core::audit::Wait;
+
+use super::super::ending::{Ending, Endings, Heard, Stand};
+use super::super::unwaited::tests::Folder;
+use super::*;
+
+/// The writers of sessions whose notes and operational log are the test's own.
+pub(crate) struct Site {
+    folder: Folder,
+    lines: Lines,
+    oplog: Oplog,
+    pub(crate) endings: Endings,
+}
+
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Lines {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Site {
+    pub(crate) fn make(name: &str) -> Self {
+        let (folder, notes) = Folder::notes(name);
+        let lines = Lines::default();
+        let oplog = Oplog::new(lines.clone());
+        let endings = Endings::with(notes, oplog.clone());
+        Self {
+            folder,
+            lines,
+            oplog,
+            endings,
+        }
+    }
+
+    /// The writer of session `s-1`.
+    pub(crate) fn ending(&self) -> Ending {
+        self.endings.of("s-1")
+    }
+
+    /// The note of session `s-1`.
+    pub(crate) fn note(&self) -> Option<String> {
+        self.folder.note()
+    }
+
+    /// The lines of the operational log so far.
+    pub(crate) fn logged(&self) -> Vec<String> {
+        assert!(self.oplog.flush(Duration::from_secs(5)));
+        let text = String::from_utf8(self.lines.0.lock().unwrap().clone()).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+}
+
+/// A write that waits until the sender is used or dropped, then returns `written`.
+fn held(written: bool) -> (mpsc::Sender<()>, impl FnOnce(&Wait) -> bool + Send) {
+    let (go, wait) = mpsc::channel();
+    (go, move |_: &Wait| {
+        let _ = wait.recv();
+        written
+    })
+}
+
+/// Hands `write` over as a stop's `event`; what was heard, and after how long. `told` gets what
+/// nobody waited for.
+async fn stop<W: FnOnce(&Wait) -> bool + Send + 'static>(
+    ending: &Ending,
+    event: &str,
+    write: W,
+    told: &mpsc::Sender<Result<bool, String>>,
+) -> (Heard<bool>, Duration) {
+    let (began, told) = (Instant::now(), told.clone());
+    let unheard = move |got| told.send(got).unwrap();
+    let heard = ending.entrust(event, write, |w| *w, unheard).within().await;
+    (heard, began.elapsed())
+}
+
+const SOON: Duration = Duration::from_millis(500);
+
+/// An entry that is written, or refused, in time is heard, and leaves neither a line nor a note.
+#[tokio::test]
+async fn an_entry_that_ends_in_time_is_heard() {
+    let site = Site::make("in-time");
+    let (told, unheard) = mpsc::channel();
+    for written in [true, false] {
+        let (heard, _) = stop(&site.ending(), "sandbox.stop", move |_| written, &told).await;
+        assert!(
+            matches!(heard, Heard::Ended(Ok(w)) if w == written),
+            "{heard:?}"
+        );
+    }
+    let (heard, _) = stop(&site.ending(), "sandbox.stop", |_| panic!("x"), &told).await;
+    assert!(matches!(heard, Heard::Ended(Err(_))), "{heard:?}");
+    assert!(unheard.try_recv().is_err());
+    assert_eq!((site.note(), site.logged().len()), (None, 0));
+}
+
+/// The log hangs: the first entry is waited for, the second, asked for with nothing left, is not.
+/// Both are written once it answers, in their order. The operational log has one line, the note
+/// names the first entry and the reason, and goes with the last.
+#[tokio::test]
+async fn a_stop_goes_on_after_the_limit_and_its_entries_are_still_written() {
+    let site = Site::make("goes-on");
+    let ending = site.ending();
+    ending.because("disk-floor");
+    ending.because("relay-lost");
+    let (told, unheard) = mpsc::channel();
+    let (go, first) = held(true);
+    let (heard, took) = stop(&ending, "session.resource_limit", first, &told).await;
+    assert!(
+        matches!(&heard, Heard::Left(e) if !e.refused()),
+        "{heard:?}"
+    );
+    let all = ENTRIES_WAIT - NOTE_WAIT;
+    assert!(took >= all && took < all + SOON, "{took:?}");
+    let note = site.note().unwrap();
+    assert!(
+        note.contains("session.resource_limit") && note.contains("disk-floor"),
+        "{note}"
+    );
+    let (order, wrote) = mpsc::channel();
+    let second = move |_: &Wait| order.send("second").is_ok();
+    let (heard, took) = stop(&ending, "sandbox.stop", second, &told).await;
+    assert!(matches!(heard, Heard::Left(_)), "{heard:?}");
+    assert!(took < SOON, "{took:?}");
+    assert_eq!(site.note().unwrap(), note, "it names the first");
+    assert!(wrote.try_recv().is_err(), "it waits for its turn");
+    go.send(()).unwrap();
+    ending.ended().await;
+    assert_eq!(wrote.try_recv().unwrap(), "second");
+    assert_eq!(unheard.try_iter().collect::<Vec<_>>(), [Ok(true), Ok(true)]);
+    assert_eq!(site.note(), None);
+    let lines = site.logged();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("did not wait") && lines[0].contains("session.resource_limit"),
+        "{lines:?}"
+    );
+    // The time is not given back: another hang is not waited for.
+    let (go, third) = held(true);
+    let (heard, took) = stop(&ending, "sandbox.stop_failed", third, &told).await;
+    assert!(matches!(heard, Heard::Left(_)) && took < SOON, "{took:?}");
+    drop(go);
+}
+
+/// A late entry that the log refuses is told, may be tried again, and keeps the note.
+#[tokio::test]
+async fn a_late_entry_that_is_refused_is_told_and_keeps_the_note() {
+    let site = Site::make("late-refused");
+    let ending = site.ending();
+    let (told, unheard) = mpsc::channel();
+    let (go, write) = held(false);
+    let (heard, _) = stop(&ending, "session.stop", write, &told).await;
+    let Heard::Left(entry) = heard else {
+        panic!("{heard:?}");
+    };
+    let stand = Stand::Handed(entry);
+    assert!(!stand.is_due(), "it is on its way");
+    drop(go);
+    ending.ended().await;
+    assert_eq!(unheard.try_recv().unwrap(), Ok(false));
+    assert!(stand.is_due());
+    assert!(site.note().unwrap().contains("unheld"), "nobody said why");
+}
+
+/// A lock held across an entry draws on the same time.
+#[tokio::test]
+async fn a_lock_and_an_entry_share_the_time() {
+    let site = Site::make("lock");
+    let ending = site.ending();
+    let lock = tokio::sync::Mutex::new(());
+    assert!(ending.within(lock.lock()).await.is_some());
+    let kept = lock.lock().await;
+    let began = Instant::now();
+    assert!(ending.within(lock.lock()).await.is_none());
+    assert!(began.elapsed() >= ENTRIES_WAIT - NOTE_WAIT);
+    let (told, _unheard) = mpsc::channel();
+    let (go, write) = held(true);
+    let (heard, took) = stop(&ending, "infer.unload", write, &told).await;
+    assert!(matches!(heard, Heard::Left(_)) && took < SOON, "{took:?}");
+    drop((kept, go));
+    assert!(ending.within(lock.lock()).await.is_some(), "a free one");
+    // Another session's time is its own.
+    let other = site.endings.of("s-2");
+    let (heard, _) = stop(&other, "session.stop", |_| true, &told).await;
+    assert!(matches!(heard, Heard::Ended(Ok(true))), "{heard:?}");
+}
+
+/// An observer's entry that a stop finds on its way is waited for like one of its own, and left
+/// like one, while the observer still hears how it ended.
+#[tokio::test]
+async fn a_stop_waits_for_an_entry_of_somebody_else() {
+    let site = Site::make("others");
+    let ending = site.ending();
+    let in_time = ending.entrust("infer.unload", |_: &Wait| true, |w| *w, |_| ());
+    ending.wait_for(&in_time.entry(), "infer.unload").await;
+    assert_eq!(site.note(), None);
+    let (go, write) = held(false);
+    let observers = ending.entrust("infer.unload", write, |w| *w, |_| ());
+    let entry = observers.entry();
+    let began = Instant::now();
+    ending.wait_for(&entry, "infer.unload").await;
+    assert!(began.elapsed() < ENTRIES_WAIT + SOON);
+    assert!(site.note().unwrap().contains("infer.unload"));
+    go.send(()).unwrap();
+    assert_eq!(observers.ended().await, Ok(false));
+    assert!(entry.refused());
+    assert_eq!(site.logged().len(), 1);
+}
+
+/// A note that cannot be made holds nothing back, and is one line however many entries follow.
+#[tokio::test]
+async fn a_note_that_cannot_be_made_is_a_line() {
+    let site = Site::make("no-note");
+    std::fs::remove_dir(site.folder.path()).unwrap();
+    let ending = site.ending();
+    let (told, _unheard) = mpsc::channel();
+    let (go, write) = held(true);
+    let (heard, took) = stop(&ending, "session.stop", write, &told).await;
+    assert!(matches!(heard, Heard::Left(_)), "{heard:?}");
+    assert!(took < ENTRIES_WAIT + SOON, "{took:?}");
+    let _ = stop(&ending, "sandbox.stop", |_| true, &told).await;
+    drop(go);
+    ending.ended().await;
+    let lines = site.logged();
+    let not_made = lines.iter().filter(|l| l.contains("was not made"));
+    assert_eq!((lines.len(), not_made.count()), (2, 1), "{lines:?}");
+}
+
+/// A writer without a launcher has no limit: it waits as long as the entry takes.
+#[tokio::test]
+async fn a_writer_without_a_limit_waits() {
+    let ending = Ending::default();
+    let (told, unheard) = mpsc::channel();
+    let (go, write) = held(true);
+    let mut waits = std::pin::pin!(stop(&ending, "session.stop", write, &told));
+    let more = ENTRIES_WAIT + Duration::from_millis(200);
+    assert!(tokio::time::timeout(more, &mut waits).await.is_err());
+    go.send(()).unwrap();
+    assert!(matches!(waits.await.0, Heard::Ended(Ok(true))));
+    assert!(unheard.try_recv().is_err());
+    assert!(ending.within(std::future::ready(())).await.is_some());
+}

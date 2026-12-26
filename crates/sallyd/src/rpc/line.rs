@@ -142,9 +142,14 @@ impl<E: Streamer> Line<E> {
             .record
             .entry(Actor::User, "sandbox.exec", Some("allow"))
             .args(attach::exec_args(exec, &argv, &cwd, client));
+        // While it waits for its entry it does nothing else, so a stop need not wait for it.
+        let waits = op.recording();
         if !self.record.append(entry).await {
             return Err(NotStarted::Unaudited);
         }
+        drop(waits);
+        let op = Arc::new(op);
+        let within = Arc::clone(&op);
         let (out_tx, output) = mpsc::channel(OUTPUT_QUEUE);
         let (input, in_rx) = mpsc::channel(1);
         let (disconnect, gone) = watch::channel(false);
@@ -161,7 +166,9 @@ impl<E: Streamer> Line<E> {
                 .record
                 .entry(Actor::Sallyd, "sandbox.exec_result", None)
                 .args(attach::result_args(exec, &ran));
+            let waits = within.recording();
             let written = me.record.append(entry).await;
+            drop(waits);
             written.then(|| attach::ended(&ran.status))
         };
         // The operation ends only once a panic is reported, so the session's stop, which waits

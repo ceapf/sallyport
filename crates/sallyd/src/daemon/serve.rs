@@ -396,24 +396,34 @@ fn with_storage(env: HostEnv, storage: StorageCheck, log: &Oplog) -> (HostEnv, S
     (storage.deny_in(env), storage)
 }
 
+/// What the notes are called when their folder fails.
+const NOTES: &str = "the notes of stops without their entries";
+
+/// The folder of the notes, in the locked directory.
+async fn open_notes(lock: &OwnedFd) -> Result<Arc<Notes>, DaemonError> {
+    let state = lock.try_clone().map_err(io(NOTES))?;
+    tokio::task::spawn_blocking(move || Notes::open(&state))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(super::crash::join_text(&e))))
+        .map(Arc::new)
+        .map_err(io(NOTES))
+}
+
 /// Writes the entry of each stop that went on without its own before the last `sallyd` ended
 /// ([`Notes::settle`]).
 async fn settle_notes(
     log: &Oplog,
-    lock: &OwnedFd,
+    notes: Arc<Notes>,
     audit: &Arc<dyn AuditSink>,
 ) -> Result<(), DaemonError> {
-    const WHAT: &str = "the notes of stops without their entries";
-    let (state, sink) = (lock.try_clone().map_err(io(WHAT))?, Arc::clone(audit));
+    let sink = Arc::clone(audit);
     let settled = tokio::task::spawn_blocking(move || {
-        let notes = Notes::open(&state).map_err(io(WHAT))?;
-        notes
-            .settle(|entry| sink.append(entry, AuditLevel::Actions))
-            .map_err(DaemonError::Unaudited)
+        notes.settle(|entry| sink.append(entry, AuditLevel::Actions))
     })
     .await
     .map_err(|e| std::io::Error::other(super::crash::join_text(&e)))
-    .map_err(io(WHAT))??;
+    .map_err(io(NOTES))?
+    .map_err(DaemonError::Unaudited)?;
     if settled > 0 {
         log.warn(
             LOG,
@@ -477,6 +487,7 @@ async fn serve(
         cleanup,
         spawner,
     } = daemon_choices(nofile, dirs.paths.secrets_file());
+    let notes = open_notes(lock).await?;
     let launcher = Launcher::new(LauncherParts {
         podman: podman.clone(),
         runtime,
@@ -496,9 +507,10 @@ async fn serve(
         crash: crash.clone(),
         cleanup,
         spawner,
+        notes: Arc::clone(&notes),
     });
     // Before the sweep, whose entries are of the same sessions.
-    settle_notes(log, lock, &audit).await?;
+    settle_notes(log, notes, &audit).await?;
     let removed = launcher
         .remove_orphans("", Sweep::Startup)
         .await
