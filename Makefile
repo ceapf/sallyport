@@ -212,9 +212,9 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs check.rs t
                        $(addprefix crates/sallyd/src/rpc/,agent.rs control.rs control_methods.rs frame.rs \
                        json.rs listen.rs mcp.rs message.rs rate.rs record.rs drive.rs attach.rs \
                        line.rs control_line.rs control_wire.rs control_models.rs \
-                       control_pull.rs control_create.rs control_engine.rs) \
-                       $(addprefix crates/sallyd/src/llm/,body.rs engine.rs engine_events.rs engine_reply.rs \
-                       engine_wire.rs head.rs io.rs reply.rs request.rs schema.rs scripted.rs server.rs) \
+                       control_pull.rs control_create.rs control_engine.rs chat.rs control_chat.rs) \
+                       $(addprefix crates/sallyd/src/llm/,body.rs chat.rs engine.rs engine_events.rs engine_reply.rs \
+                       engine_wire.rs head.rs host.rs io.rs reply.rs request.rs schema.rs scripted.rs server.rs) \
                        $(addprefix crates/sallyd/src/approvals/,action.rs glob.rs handler.rs hub.rs \
                        policy.rs queue.rs queue/decide.rs queue/fields.rs queue/types.rs render.rs) \
                        $(addprefix crates/sallyd/src/tools/,args.rs path.rs tag.rs fs.rs shell.rs procs.rs \
@@ -224,7 +224,7 @@ MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs end.rs entry.rs 
 # the approve loop, and the local commands (secrets, manifest/audit, doctor's decisions); its clap
 # definitions and main.rs are out. Its tests start no container (a fake daemon on a Unix socket).
 MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs commands.rs approve.rs \
-                    secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs models.rs)
+                    secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs models.rs chat.rs marked.rs)
 MUTANTS_WIDE_PACKAGE_CORE := sally-core
 MUTANTS_WIDE_PACKAGE_SALLYD := sallyd
 MUTANTS_WIDE_PACKAGE_SHIM := sally-shim

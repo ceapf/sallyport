@@ -33,9 +33,9 @@ pub enum Actor {
     Harness,
     /// The broker itself.
     Sallyd,
-    /// The host-side driver of a driven session: what a harness's tool
-    /// call would be, made through `sessions.drive` instead. A driven session has no `harness`
-    /// entry.
+    /// The host in the harness's place: what a harness's call would be, made from the host. That
+    /// is a tool call of a driven session (`sessions.drive`), which has no `harness` entry, and a
+    /// chat with a session's model (`sessions.chat`), whose session may have both.
     Driver,
 }
 

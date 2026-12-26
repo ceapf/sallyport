@@ -29,6 +29,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{Semaphore, watch};
 
 use super::agent::{WRITE_TIMEOUT, error_object, failure, line, success};
+use super::control_chat::{Chat, ChatEvent};
 use super::control_line::{Attachment, Bound, Event};
 use super::control_methods::{
     Call, Done, NotAdmitted, READ_BURST, READ_RATE, REFUSED, SessionSet, prompt, value,
@@ -109,8 +110,10 @@ pub(crate) struct Conn {
     pub(crate) seats: Vec<Seat>,
     /// The command it attached, while it runs.
     pub(crate) attach: Option<Attachment>,
+    /// The chat it asked for, while it runs.
+    pub(crate) chat: Option<Chat>,
     /// The sessions it created bound to it (`lifetime: "connection"`), stopped when it ends.
-    /// Declared last but one: dropped after the attach.
+    /// Declared last but one: dropped after the attach and the chat.
     pub(crate) bound: Vec<Bound>,
     /// The session, not bound, that the create reply about to be written names: let go once it is
     /// written, stopped if it cannot be.
@@ -159,8 +162,9 @@ impl<S: SessionSet> Control<S> {
     }
 
     /// Serves one stream of `peer` to its end. Then a command it attached is killed
-    /// (`disconnect`) and its end awaited, and only then are the sessions bound to it stopped;
-    /// a dropped future kills and stops the same way, unawaited.
+    /// (`disconnect`), a chat it asked for is cut, the end of either is awaited, and only then
+    /// are the sessions bound to it stopped; a dropped future ends all of it the same way,
+    /// unawaited.
     pub async fn serve_stream<T: AsyncRead + AsyncWrite + Send + 'static>(
         self: Arc<Self>,
         stream: T,
@@ -174,12 +178,16 @@ impl<S: SessionSet> Control<S> {
             watch: None,
             seats: Vec::new(),
             attach: None,
+            chat: None,
             bound: Vec::new(),
             unanswered: None,
         };
         self.serve_conn(stream, &mut conn).await;
         if let Some(a) = conn.attach.take() {
             a.disconnect().await;
+        }
+        if let Some(c) = conn.chat.take() {
+            c.leave().await;
         }
     }
 
@@ -193,8 +201,8 @@ impl<S: SessionSet> Control<S> {
         let stopped = until_true(self.stop.subscribe());
         tokio::pin!(stopped);
         loop {
-            // One read per frame, kept across notifications and an attach's output: it is not
-            // cancel-safe.
+            // One read per frame, kept across notifications, an attach's output and a chat's
+            // text: it is not cancel-safe.
             let frame = {
                 let read = frame::read(&mut reader, MAX_FRAME);
                 tokio::pin!(read);
@@ -212,6 +220,11 @@ impl<S: SessionSet> Control<S> {
                         }
                         event = next_event(&mut conn.attach) => {
                             if !self.on_event(event, conn, &mut w).await {
+                                return;
+                            }
+                        }
+                        event = next_chat(&mut conn.chat) => {
+                            if !self.on_chat(event, conn, &mut w).await {
                                 return;
                             }
                         }
@@ -381,6 +394,14 @@ async fn next_note(watch: &mut Option<Watch>) -> Option<Note> {
 async fn next_event(attach: &mut Option<Attachment>) -> Event {
     match attach {
         Some(a) => a.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What a chatting connection sends next; never, for one that is not chatting.
+async fn next_chat(chat: &mut Option<Chat>) -> ChatEvent {
+    match chat {
+        Some(c) => c.next().await,
         None => std::future::pending().await,
     }
 }

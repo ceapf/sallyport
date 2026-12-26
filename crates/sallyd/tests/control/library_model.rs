@@ -25,7 +25,7 @@ const ENDS: Duration = Duration::from_secs(60);
 const SEEN: Duration = Duration::from_millis(300);
 
 /// A fixture whose engines run in `mode`.
-fn engines(mode: &str) -> Cx {
+pub(super) fn engines(mode: &str) -> Cx {
     cx_with(Some(as_engine(engine_image(mode))), |_| {})
 }
 
@@ -36,7 +36,7 @@ fn blob(c: &Cx, hex: &str) -> std::path::PathBuf {
 
 /// Imports `bytes` over control socket `w`, and answers the create's `model` for it, with the
 /// templates' digest that `models.inspect` shows.
-async fn stored(c: &Cx, w: &mut Wire, bytes: &[u8]) -> Value {
+pub(super) async fn stored(c: &Cx, w: &mut Wire, bytes: &[u8]) -> Value {
     let path = c.x.f.root.join("import.gguf");
     std::fs::write(&path, bytes).unwrap();
     let r = w.call("models.import", json!({"path": path})).await;
@@ -49,7 +49,7 @@ async fn stored(c: &Cx, w: &mut Wire, bytes: &[u8]) -> Value {
 
 /// The params of a create with `model`, bound to its connection or not, its `runtime.timeout`
 /// as given.
-fn params(model: &Value, bound: bool, timeout: &str) -> Value {
+pub(super) fn params(model: &Value, bound: bool, timeout: &str) -> Value {
     let manifest = format!("{HEADER}runtime:\n  timeout: {timeout}\n");
     let mut p = json!({"manifest": manifest, "model": model});
     if bound {

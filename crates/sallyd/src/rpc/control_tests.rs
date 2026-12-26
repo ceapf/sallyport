@@ -18,12 +18,13 @@ use crate::approvals::{Approver, Desk, Gate, Limits};
 use crate::hf::SharedLibrary;
 use crate::hf::hub::{PullGate, Pulling};
 use crate::llm::scripted::Script;
+use crate::rpc::chat::HostChat;
 use crate::rpc::control_methods::{
     DETAIL_CHARS, ID_CHARS, MAX_ERROR_LINES, REPLY_BYTES, error_lines, fit, refusal_entry,
 };
 use crate::rpc::drive::Driver;
 use crate::rpc::line::Line;
-use crate::rpc::testkit::{FakeExec, Row, Sink, WAIT, joined, recorder};
+use crate::rpc::testkit::{FakeExec, FakeModel, Row, Sink, WAIT, joined, recorder};
 use crate::sandbox::LaunchError;
 use crate::session::{
     ChatSource, ClientLeft, ModelStart, SessionInfo, SessionState, StartError, StopOutcome,
@@ -60,6 +61,8 @@ struct Fake {
     models: StdMutex<Vec<ModelStart>>,
     /// The line modes of the sessions among `live` that have one.
     lines: StdMutex<std::collections::HashMap<String, Arc<Line<Arc<FakeExec>>>>>,
+    /// The host's doors to the models of the sessions among `live` that have one.
+    chats: StdMutex<std::collections::HashMap<String, Arc<HostChat<Arc<FakeModel>>>>>,
     /// The sessions stopped because their bound connection closed.
     disconnected: StdMutex<Vec<String>>,
     /// The session logs of the sessions with a line mode, by id.
@@ -98,6 +101,11 @@ fn a_closing_session_names_what_it_waits_for_on_the_wire() {
 
 impl SessionSet for Arc<Fake> {
     type Exec = Arc<FakeExec>;
+    type Model = Arc<FakeModel>;
+
+    fn chat(&self, id: &str) -> Option<Arc<HostChat<Arc<FakeModel>>>> {
+        self.chats.lock().unwrap().get(id).cloned()
+    }
 
     fn driver(&self, id: &str) -> Option<Arc<Driver>> {
         self.drivers.lock().unwrap().get(id).cloned()
@@ -545,10 +553,10 @@ async fn exchange(lines: &[&[u8]]) -> (Vec<Value>, Vec<Row>) {
     (replies, f.rows())
 }
 
-/// Exactly these fifteen, in this order, and the CLI's names are the
+/// Exactly these sixteen, in this order, and the CLI's names are the
 /// same ones.
 #[test]
-fn the_control_table_is_exactly_the_fifteen_methods() {
+fn the_control_table_is_exactly_the_sixteen_methods() {
     assert_eq!(
         CONTROL_METHODS,
         [
@@ -559,6 +567,7 @@ fn the_control_table_is_exactly_the_fifteen_methods() {
             "sessions.drive",
             "sessions.attach",
             "sessions.input",
+            "sessions.chat",
             "approvals.list",
             "approvals.decide",
             "approvals.watch",
@@ -591,6 +600,7 @@ fn every_method_parses_names_itself_and_only_reads_are_rated() {
         json!({"id": "s-1"}),
         json!({"id": "s-1", "argv": ["sh"]}),
         json!({"id": "s-1", "data": "x"}),
+        json!({"id": "s-1", "prompt": "x"}),
         json!({}),
         json!({"id": "a", "decision": "deny", "digest": "d"}),
         json!({}),
@@ -643,7 +653,8 @@ fn every_method_parses_names_itself_and_only_reads_are_rated() {
 }
 
 /// The create's request entry has the manifest's size and hash, never its
-/// text; a stop or a listing adds the session id; no other call adds anything.
+/// text; a stop or a listing adds the session id, a chat the prompt's size too, never the prompt;
+/// no other call of these adds anything.
 #[test]
 fn only_a_create_records_the_manifest_size_and_hash() {
     let Value::Object(p) = json!({"manifest": "abc"}) else {
@@ -674,6 +685,11 @@ fn only_a_create_records_the_manifest_size_and_hash() {
         let args = Call::parse(m, p).unwrap().request_args();
         assert_eq!(Value::Object(args), json!({"id": "s-1"}), "{m}");
     }
+    let Value::Object(p) = json!({"id": "s-1", "prompt": "h\u{e9}"}) else {
+        unreachable!()
+    };
+    let args = Call::parse("sessions.chat", p).unwrap().request_args();
+    assert_eq!(Value::Object(args), json!({"id": "s-1", "bytes": 3}));
 }
 
 #[tokio::test]
@@ -1913,6 +1929,9 @@ fn a_refusal_text_at_its_bound_is_masked_before_its_cut() {
         || Redactor::new([("Y", value)]),
     );
 }
+
+#[path = "control_chat_tests.rs"]
+mod chat;
 
 #[path = "control_create_tests.rs"]
 mod create;

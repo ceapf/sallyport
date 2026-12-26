@@ -1,0 +1,211 @@
+//! The `sally` binary on a recorded terminal: a pseudo-terminal that is its controlling terminal
+//! and its stdin, and when a test gives it a width, its stdout too.
+
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::{Fake, stderr};
+
+/// The question asked on a terminal.
+pub const QUESTION: &str = "Start a session with this manifest? Type yes to start: ";
+
+/// How long a step may take before the test gives up on it.
+pub const WAIT: Duration = Duration::from_secs(20);
+
+/// A home folder for the binary, holding the folder `p` the manifests mount. It lives under the
+/// build's own temporary folder: a mount under `/tmp` or `$XDG_RUNTIME_DIR` is denylisted.
+pub struct Home(pub PathBuf);
+
+impl Home {
+    pub fn new(tag: &str) -> Self {
+        let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("sc-h-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("p")).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(d)
+    }
+
+    pub fn join(&self, rel: &str) -> PathBuf {
+        self.0.join(rel)
+    }
+
+    pub fn write(&self, rel: &str, text: &str) -> PathBuf {
+        let p = self.join(rel);
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    /// `c` with this home's `$HOME` and XDG folders.
+    pub fn apply<'c>(&self, c: &'c mut Command) -> &'c mut Command {
+        c.env("HOME", &self.0)
+            .env("XDG_CONFIG_HOME", self.0.join(".config"))
+            .env("XDG_DATA_HOME", self.0.join(".local/share"))
+            .env("XDG_STATE_HOME", self.0.join(".local/state"))
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A pseudo-terminal: (controller, terminal).
+fn pty() -> (std::fs::File, std::fs::File) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::os::unix::fs::OpenOptionsExt;
+    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&controller).unwrap();
+    unlockpt(&controller).unwrap();
+    let name = ptsname(&controller, Vec::new()).unwrap();
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(rustix::fs::OFlags::NOCTTY.bits().cast_signed())
+        .open(name.to_str().unwrap())
+        .unwrap();
+    (std::fs::File::from(controller), terminal)
+}
+
+/// A run of the binary whose stdin is a terminal that is also its controlling terminal
+/// (`setsid --ctty`), with `ahead` already waiting in the terminal's input before it starts.
+pub struct OnTerminal {
+    child: Child,
+    controller: std::fs::File,
+    screen: Arc<Mutex<Vec<u8>>>,
+    /// Copies the terminal's output into `screen`; it ends once the run's end closes the
+    /// terminal's last descriptor.
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl OnTerminal {
+    /// The binary with `args`; with `columns` its stdout is the terminal too, that wide.
+    pub fn spawn(f: &Fake, h: &Home, args: &[String], ahead: &str, columns: Option<u16>) -> Self {
+        Self::run(f, h, &[env!("CARGO_BIN_EXE_sally")], args, ahead, columns)
+    }
+
+    /// The binary with `args` and an empty stdin; the terminal is its controlling one all the same.
+    #[allow(dead_code)] // Not every test binary that includes this module takes stdin away.
+    pub fn spawn_without_stdin(f: &Fake, h: &Home, args: &[String], ahead: &str) -> Self {
+        let bin = env!("CARGO_BIN_EXE_sally");
+        // The terminal stays open as another descriptor: closed by its last holder, it would end
+        // the copier before the run writes to it.
+        let run = ["sh", "-c", "exec \"$@\" 3<&0 </dev/null", "sh", bin];
+        Self::run(f, h, &run, args, ahead, None)
+    }
+
+    /// `program`, whose last word is the binary, with `args`.
+    fn run(
+        f: &Fake,
+        h: &Home,
+        program: &[&str],
+        args: &[String],
+        ahead: &str,
+        columns: Option<u16>,
+    ) -> Self {
+        let (mut controller, terminal) = pty();
+        controller.write_all(ahead.as_bytes()).unwrap();
+        let out = columns.map(|ws_col| {
+            let size = rustix::termios::Winsize {
+                ws_row: 24,
+                ws_col,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            rustix::termios::tcsetwinsize(&terminal, size).unwrap();
+            terminal.try_clone().unwrap()
+        });
+        let mut c = Command::new("setsid");
+        c.arg("--ctty")
+            .arg("--wait")
+            .args(program)
+            .args(args)
+            .env("XDG_RUNTIME_DIR", &f.runtime)
+            .stdin(terminal)
+            .stdout(out.map_or_else(Stdio::piped, Stdio::from))
+            .stderr(Stdio::piped());
+        let child = h.apply(&mut c).spawn().unwrap();
+        // It holds the terminal open: the copier below sees the end once only the run is left.
+        drop(c);
+        let screen: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let (mut reader, shown) = (controller.try_clone().unwrap(), Arc::clone(&screen));
+        let copier = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                shown.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Self {
+            child,
+            controller,
+            screen,
+            reader: copier,
+        }
+    }
+
+    /// What the terminal showed so far.
+    fn screen(&self) -> String {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned()
+    }
+
+    /// Waits until the question is on the terminal.
+    pub fn asked(&self) -> String {
+        let end = Instant::now() + WAIT;
+        loop {
+            let s = self.screen();
+            if s.contains(QUESTION) {
+                return s;
+            }
+            assert!(Instant::now() < end, "no question on the terminal: {s:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The largest core dump the run may leave, soft and hard, as the kernel has it now (`setsid`
+    /// becomes the binary: the child leads no process group, so it does not fork).
+    #[allow(dead_code)] // Not every test binary that includes this module asks.
+    pub fn core_limits(&self) -> [String; 2] {
+        let limits = std::fs::read_to_string(format!("/proc/{}/limits", self.child.id())).unwrap();
+        let line = limits
+            .lines()
+            .find_map(|l| l.strip_prefix("Max core file size"));
+        let mut words = line.unwrap().split_whitespace().map(ToOwned::to_owned);
+        [words.next().unwrap(), words.next().unwrap()]
+    }
+
+    pub fn answer(&mut self, line: &str) {
+        self.controller.write_all(line.as_bytes()).unwrap();
+    }
+
+    /// The exit code and stderr, once the run ends.
+    pub fn end(self) -> (Option<i32>, String) {
+        let (code, err, _) = self.end_seen();
+        (code, err)
+    }
+
+    /// [`end`](Self::end), and what the terminal showed by then.
+    pub fn end_seen(mut self) -> (Option<i32>, String, String) {
+        let end = Instant::now() + WAIT;
+        while self.child.try_wait().unwrap().is_none() {
+            if Instant::now() >= end {
+                let _ = self.child.kill();
+                panic!("the run did not end: {:?}", self.screen());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Everything the run wrote is on the screen once the copier has seen the terminal
+        // close (bounded: a copier still running after the wait leaves the screen as read).
+        let end = Instant::now() + WAIT;
+        while !self.reader.is_finished() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let screen = self.screen();
+        let o = self.child.wait_with_output().unwrap();
+        (o.status.code(), stderr(&o), screen)
+    }
+}

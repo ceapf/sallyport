@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+pub mod terminal;
+
 /// A fake daemon answering each request with `reply(request)`, keeping every request.
 pub struct Fake {
     pub runtime: PathBuf,

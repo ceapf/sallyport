@@ -82,6 +82,15 @@ impl Drop for Handle {
     }
 }
 
+/// Stops its server when dropped: at the accept loop's own end, or as the loop is aborted.
+struct StopOnDrop<S: Server>(Arc<S>);
+
+impl<S: Server> Drop for StopOnDrop<S> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 /// Runs the accept loop of `listener` for `server`: one task per connection, at most `max` at
 /// once, each checked against `uid` before the server sees it. A connection task that panics is
 /// reported to `crash` as `task`; the session's registry then ends the session.
@@ -95,7 +104,11 @@ pub fn spawn<S: Server>(
 ) -> Handle {
     let (stop, stopping) = watch::channel(false);
     let slots = Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS)));
+    // The server's work beside its connections ends with the loop too, however that ends, one
+    // that is aborted before it began included.
+    let ends = StopOnDrop(Arc::clone(&server));
     let task = tokio::spawn(async move {
+        let ends = ends;
         let mut conns = JoinSet::new();
         let stopped = until_true(stopping);
         tokio::pin!(stopped);
@@ -124,7 +137,7 @@ pub fn spawn<S: Server>(
             }
         }
         drop(listener);
-        server.stop();
+        drop(ends);
         while let Some(r) = conns.join_next().await {
             if let Err(e) = r {
                 crash.joined(task, e);
@@ -371,8 +384,11 @@ mod tests {
         let path = d.path().join("s.sock");
         assert!(UnixStream::connect(&path).await.is_err());
         assert_eq!(p.served.load(Ordering::SeqCst), 0);
+        assert_eq!(p.stopped.load(Ordering::SeqCst), 1);
     }
 
+    /// A handle dropped without its shutdown, as when its supervisor panicked: the connections
+    /// are aborted, and the server is stopped too, so its work beside them (a host's chat) ends.
     #[tokio::test]
     async fn a_dropped_handle_aborts_live_connections_at_once() {
         let (d, l) = listener();
@@ -382,14 +398,14 @@ mod tests {
         c.write_all(b"x").await.unwrap();
         let mut b = [0u8; 1];
         c.read_exact(&mut b).await.unwrap();
-        // The probe holds the connection until the peer closes; dropping the handle aborts it
-        // without the orderly stop (which would wait for it).
+        // The probe holds the connection until the peer closes, whatever its server is told:
+        // only an abort ends it.
         drop(h);
         let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b))
             .await
             .expect("the connection outlived its handle")
             .unwrap();
         assert_eq!(n, 0);
-        assert_eq!(p.stopped.load(Ordering::SeqCst), 0);
+        assert_eq!(p.stopped.load(Ordering::SeqCst), 1);
     }
 }

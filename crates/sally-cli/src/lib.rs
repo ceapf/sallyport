@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod approve;
+pub mod chat;
 pub mod clean;
 pub mod client;
 pub mod commands;
@@ -26,6 +27,7 @@ pub mod consent;
 pub mod doctor;
 pub mod drive;
 pub mod local;
+pub mod marked;
 pub mod models;
 pub mod run;
 pub mod secrets;

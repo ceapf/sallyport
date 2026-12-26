@@ -10,8 +10,12 @@ use sally_core::manifest::AuditLevel;
 use serde_json::Value;
 
 use sally_proto::Stream;
+use tokio::sync::mpsc;
 
 use super::record::Recorder;
+use crate::llm::body::Chat;
+use crate::llm::schema::SchemaLimits;
+use crate::llm::server::{Backend, BackendError, Llm, Reply, Settings, StreamItem};
 use crate::sandbox::AuditSink;
 use crate::tools::ops::DISCONNECT;
 use crate::tools::shell::{AttachIo, Chunk, Ran, Status, Streamer};
@@ -301,6 +305,63 @@ impl Streamer for Arc<FakeExec> {
             }
         }
     }
+}
+
+/// A session's model that answers each chat with what its test put here, or never without it,
+/// and remembers the chats.
+#[derive(Default)]
+pub struct FakeModel {
+    pub seen: Mutex<Vec<Chat>>,
+    pub next: Mutex<Option<Result<Reply, BackendError>>>,
+}
+
+impl FakeModel {
+    /// The next chat is answered with a stream, which the sender feeds.
+    pub fn streams(&self) -> mpsc::Sender<StreamItem> {
+        let (tx, rx) = mpsc::channel(16);
+        *self.next.lock().unwrap() = Some(Ok(Reply::Stream(rx)));
+        tx
+    }
+
+    /// Returns once `n` chats were asked.
+    pub async fn asked(&self, n: usize) {
+        let asked = async {
+            while self.seen.lock().unwrap().len() < n {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(WAIT, asked)
+            .await
+            .expect("the model was not asked");
+    }
+}
+
+impl Backend for Arc<FakeModel> {
+    async fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
+        self.seen.lock().unwrap().push(chat);
+        let next = self.next.lock().unwrap().take();
+        match next {
+            Some(answer) => answer,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// The server of `model`, its entries for `record`.
+pub fn llm_of(model: &Arc<FakeModel>, record: Recorder) -> Arc<Llm<Arc<FakeModel>>> {
+    let settings = Settings {
+        model: "local-model".into(),
+        context: 4096,
+        schemas: SchemaLimits::default(),
+    };
+    Arc::new(Llm::new(Arc::clone(model), record, settings))
+}
+
+/// A streamed event with `content`, which may also be the last one.
+pub fn event(content: &str, finish: Option<&str>) -> StreamItem {
+    StreamItem::Event(serde_json::json!({"choices": [
+        {"index": 0, "delta": {"content": content}, "finish_reason": finish}
+    ]}))
 }
 
 /// A sink and a recorder for `session` writing into it.
