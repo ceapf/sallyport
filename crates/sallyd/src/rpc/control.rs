@@ -34,6 +34,7 @@ use super::control_line::{Attachment, Bound, Event};
 use super::control_methods::{
     Call, Done, NotAdmitted, READ_BURST, READ_RATE, REFUSED, SessionSet, prompt, value,
 };
+use super::control_run::Run;
 use super::drive::{Driver, Seat};
 use super::frame::{self, Frame};
 use super::listen::{self, Peer, Server, until_true};
@@ -47,6 +48,7 @@ use crate::daemon::bundled::EngineImage;
 use crate::daemon::crash::CrashReporter;
 use crate::hf::hub::Puller;
 use crate::sandbox::ImageRef;
+use crate::session::RunEvent;
 
 pub use super::mcp::CONTROL_METHODS;
 
@@ -116,6 +118,8 @@ pub(crate) struct Conn {
     pub(crate) attach: Option<Attachment>,
     /// The chat it asked for, while it runs.
     pub(crate) chat: Option<Chat>,
+    /// The session with a harness that it created, until its end is told.
+    pub(crate) run: Option<Run>,
     /// The sessions it created bound to it (`lifetime: "connection"`), stopped when it ends.
     /// Declared last but one: dropped after the attach and the chat.
     pub(crate) bound: Vec<Bound>,
@@ -183,6 +187,7 @@ impl<S: SessionSet> Control<S> {
             seats: Vec::new(),
             attach: None,
             chat: None,
+            run: None,
             bound: Vec::new(),
             unanswered: None,
         };
@@ -205,8 +210,8 @@ impl<S: SessionSet> Control<S> {
         let stopped = until_true(self.stop.subscribe());
         tokio::pin!(stopped);
         loop {
-            // One read per frame, kept across notifications, an attach's output and a chat's
-            // text: it is not cancel-safe.
+            // One read per frame, kept across notifications, an attach's or a harness's output and
+            // a chat's text: it is not cancel-safe.
             let frame = {
                 let read = frame::read(&mut reader, MAX_FRAME);
                 tokio::pin!(read);
@@ -229,6 +234,11 @@ impl<S: SessionSet> Control<S> {
                         }
                         event = next_chat(&mut conn.chat) => {
                             if !self.on_chat(event, conn, &mut w).await {
+                                return;
+                            }
+                        }
+                        event = next_run(&mut conn.run) => {
+                            if !self.on_run(event, conn, &mut w).await {
                                 return;
                             }
                         }
@@ -406,6 +416,14 @@ async fn next_event(attach: &mut Option<Attachment>) -> Event {
 async fn next_chat(chat: &mut Option<Chat>) -> ChatEvent {
     match chat {
         Some(c) => c.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What a connection with a harness's session is sent next; never, for any other.
+async fn next_run(run: &mut Option<Run>) -> RunEvent {
+    match run {
+        Some(r) => r.next().await,
         None => std::future::pending().await,
     }
 }

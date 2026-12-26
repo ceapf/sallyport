@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use sally_core::audit::{AuditError, NewEntry, Redactor};
 use sally_core::manifest::AuditLevel;
+use sally_proto::Stream;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::UnixStream;
@@ -42,6 +43,8 @@ struct Rig {
     read: watch::Receiver<Option<OutputRead>>,
     taking: Taking,
     channelled: Channelled,
+    /// The client's side of the text, with room for one chunk.
+    text: mpsc::Receiver<Chunk>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -60,8 +63,10 @@ fn rig(name: &str, uid: u32) -> Rig {
         end: ends,
         read: reads,
     };
-    let (channel, taking, channelled) = channel(listener, uid, side, record, ops.clone());
+    let (to, text) = mpsc::channel(1);
+    let (channel, taking, channelled) = channel(listener, uid, side, to, record, ops.clone());
     Rig {
+        text,
         _dir: dir,
         path,
         sink,
@@ -95,14 +100,22 @@ async fn a_harness_that_has_ended_with_its_connections_named_is_a_start() {
     r.end.send_replace(Some(End::Itself));
     assert!(matches!(r.taking.taken().await, Some(Ok(()))));
     r.channelled.taken().await;
-    r.task.await.unwrap();
     let want = OutputRead {
         stdout: 5,
         stderr: 2,
         cut: false,
         report: Some(Report::Failed),
     };
-    assert_eq!(*r.read.borrow_and_update(), Some(want));
+    // The client has taken nothing yet, and has no room for both: the observer waits for neither.
+    let read = tokio::time::timeout(LONG, r.read.wait_for(Option::is_some));
+    assert_eq!(*read.await.unwrap().unwrap(), Some(want));
+    assert!(!r.task.is_finished());
+    for (stream, said) in [(Stream::Stdout, "hello"), (Stream::Stderr, "no")] {
+        let text = said.to_owned();
+        assert_eq!(r.text.recv().await, Some(Chunk { stream, text }));
+    }
+    assert_eq!(r.text.recv().await, None);
+    r.task.await.unwrap();
     assert!(r.sink.0.lock().unwrap().is_empty());
 }
 
@@ -201,6 +214,8 @@ async fn reading_goes_on_while_the_session_stops() {
     let mut out = says(&r.path, b"1").await;
     let _others = (says(&r.path, b"2").await, says(&r.path, b"r").await);
     assert!(matches!(r.taking.taken().await, Some(Ok(()))));
+    // A client that takes all of it.
+    tokio::spawn(async move { while r.text.recv().await.is_some() {} });
     r.ops.close();
     r.ops.stop();
     // More than the kernel holds of it (208 KiB): once it is written, the rest was read.
@@ -225,7 +240,9 @@ async fn the_observers_side_gets_what_was_read() {
     let key = ContentKey::repeated(1);
     let record = Recorder::of_session(audit, "s-1".to_owned(), key, AuditLevel::Full);
     let (link, side) = output_link();
-    let (channel, taking, _channelled) = channel(listener, me(), side, record, Ops::new());
+    // Its client is gone.
+    let (to, _) = mpsc::channel(1);
+    let (channel, taking, _channelled) = channel(listener, me(), side, to, record, Ops::new());
     let (crash, _crashes) = CrashReporter::channel();
     channel.spawn(&crash);
     for bytes in [&b"1"[..], b"2x", b"rl"] {
@@ -252,7 +269,8 @@ async fn a_panic_is_reported_before_the_start_hears_of_it() {
         let key = ContentKey::repeated(1);
         let record = Recorder::of_session(audit, "s-1".to_owned(), key, AuditLevel::Full);
         let (_link, side) = output_link();
-        let (channel, taking, _channelled) = channel(listener, me(), side, record, Ops::new());
+        let (to, _text) = mpsc::channel(1);
+        let (channel, taking, _channelled) = channel(listener, me(), side, to, record, Ops::new());
         let (crash, mut crashes) = CrashReporter::channel();
         let start = tokio::spawn(async move {
             assert!(taking.taken().await.is_none());

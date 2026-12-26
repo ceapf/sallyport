@@ -21,12 +21,13 @@ use super::control_methods::{
     DETAIL_CHARS, Done, NotAdmitted, SessionSet, blocking, error_lines, params_of, refusal,
     session, value,
 };
+use super::control_run::Run;
 use crate::approvals::Client;
 use crate::approvals::action::hex;
 use crate::approvals::queue::who;
 use crate::llm::scripted::Script;
 use crate::sandbox::{LaunchError, SessionId, Task};
-use crate::session::{ChatSource, ClientLeft, StartError, StopOutcome, StopReason};
+use crate::session::{ChatSource, ClientLeft, HarnessStart, StartError, StopOutcome, StopReason};
 
 /// `sessions.create`, admitted.
 #[derive(Debug)]
@@ -106,6 +107,17 @@ impl CreateCall {
             model,
             lifetime: p.lifetime,
         })
+    }
+
+    /// Whether it asks for a harness.
+    pub(super) fn asks_harness(&self) -> bool {
+        matches!(
+            self.model,
+            Some(ModelCall::Library {
+                harness: Some(_),
+                ..
+            })
+        )
     }
 
     /// What `rpc.request` records: the manifest's size and hash, and a script's, never a text;
@@ -254,9 +266,16 @@ impl<S: SessionSet> Control<S> {
             }
             None => return Done::Close,
         };
+        // What the session's harness writes, for this connection; dropped with a start that fails.
+        let mut run = None;
         let source = match library {
             None => ChatSource::from(script),
             Some((digest, templates, harness)) => {
+                let harness = harness.map(|task| {
+                    let (start, its) = HarnessStart::of(task);
+                    run = Some(its);
+                    start
+                });
                 let asked = EngineAsked {
                     digest: &digest,
                     templates,
@@ -282,6 +301,8 @@ impl<S: SessionSet> Control<S> {
                 } else {
                     conn.unanswered = Some(info.id.clone());
                 }
+                // The serve loop sends nothing of it before the reply is written.
+                conn.run = run.map(|run| Run::of(&info.id, run));
                 Done::Ok(value(&session(&info)))
             }
             Err(StartError::Left { id, stop }) => self.left_while_starting(&id, stop).await,

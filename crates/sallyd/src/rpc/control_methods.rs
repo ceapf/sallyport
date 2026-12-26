@@ -30,6 +30,7 @@ pub use super::control_create::{CreateCall, ModelCall};
 pub use super::control_models::ImportCall;
 use super::control_models::digest_of;
 pub use super::control_pull::PullCall;
+use super::control_run::Run;
 pub use super::control_wire::REFUSAL_STYLE;
 use super::control_wire::decision;
 pub(crate) use super::control_wire::{
@@ -226,12 +227,15 @@ impl Call {
         }
     }
 
-    /// The method as the connection-state gate sees it.
-    pub(crate) fn asked(&self) -> Asked {
+    /// The method as the connection-state gate sees it, on a connection that is sent the output of
+    /// the harness of session `running`.
+    pub(crate) fn asked(&self, running: Option<&str>) -> Asked {
         match self {
             Self::Attach(_) => Asked::Attach,
             Self::Input(_) => Asked::Input,
             Self::Chat(_) => Asked::Chat,
+            Self::Create(c) if c.asks_harness() => Asked::Harness,
+            Self::Stop(id) if running == Some(id.as_str()) => Asked::OwnStop,
             Self::Create(_)
             | Self::List
             | Self::Stop(_)
@@ -347,9 +351,11 @@ impl<S: SessionSet> Control<S> {
             watching: conn.watch.is_some(),
             driving: conn.drives(),
             attached: conn.attach.is_some(),
+            harness: conn.run.is_some(),
             chatting: conn.chat.is_some(),
         });
-        if let Err(why) = attach::gate(state, call.asked()) {
+        let running = conn.run.as_ref().map(Run::session);
+        if let Err(why) = attach::gate(state, call.asked(running)) {
             return self
                 .driver_refused(call.method(), call.id(), why, conn.client)
                 .await;

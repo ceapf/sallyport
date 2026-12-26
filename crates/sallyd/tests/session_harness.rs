@@ -20,8 +20,8 @@ use sallyd::llm::server::{BURST, RATE};
 use sallyd::sandbox::{HARNESS_EXIT_EVENT, ImageRef};
 use sallyd::session::taking::OUT_SOCK;
 use sallyd::session::{
-    AGENT_SOCK, ChatSource, ClientLeft, LLM_SOCK, ModelStart, Registry, SessionInfo, StartError,
-    StopOutcome, StopReason,
+    AGENT_SOCK, ChatSource, ClientLeft, HarnessStart, LLM_SOCK, ModelStart, Registry, SessionInfo,
+    StartError, StopOutcome, StopReason,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
@@ -51,7 +51,7 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
         },
         cpus: Cpus::from_millis(1000),
         limits: Limits::default(),
-        harness: Some(common::task()),
+        harness: Some(HarnessStart::of(common::task()).0),
     }
 }
 

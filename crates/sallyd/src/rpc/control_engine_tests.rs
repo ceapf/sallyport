@@ -10,7 +10,6 @@ use sally_proto::MAX_TASK_BYTES;
 
 use super::*;
 use crate::hf::testkit::{gguf, gguf_of, gguf_sized, sha};
-use crate::sandbox::Task;
 
 /// Bytes of a model whose hash takes long enough for a client to leave during it. Twice as many
 /// bring the tests that store one near the mutation runs' slow limit on a busy machine.
@@ -19,7 +18,7 @@ const LARGE: usize = 32 << 20;
 const GRACE: Duration = Duration::from_millis(100);
 
 /// Stores `bytes` in `f`'s library: its digest and its templates' digest.
-fn stored(f: &Fx, bytes: &[u8]) -> (Digest, Digest) {
+pub(super) fn stored(f: &Fx, bytes: &[u8]) -> (Digest, Digest) {
     let path = f.scratch.0.join("model.gguf");
     std::fs::write(&path, bytes).unwrap();
     let mut lib = f.control.p.library.lock().unwrap();
@@ -37,7 +36,7 @@ fn blob(f: &Fx, d: &Digest) -> PathBuf {
 
 /// A create of the model `m` (its digest and its templates') with `more` under the manifest's
 /// `model`, after its `ref`.
-fn create(m: &(Digest, Digest), reference: &str, more: &str) -> Value {
+pub(super) fn create(m: &(Digest, Digest), reference: &str, more: &str) -> Value {
     let manifest = format!(
         "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: {reference}\n{more}"
     );
@@ -192,7 +191,7 @@ async fn a_create_with_a_model_needs_an_inference_image() {
 }
 
 /// `create` of model `m` bound to its connection, with `harness` as its member of that name.
-fn with_harness(m: &(Digest, Digest), harness: Value) -> Value {
+pub(super) fn with_harness(m: &(Digest, Digest), harness: Value) -> Value {
     let mut p = create(m, "any", "");
     p["harness"] = harness;
     p["lifetime"] = json!("connection");
@@ -249,7 +248,12 @@ async fn a_harness_is_asked_for_by_its_task() {
         let r = w.call("sessions.create", p).await;
         assert_eq!(r["result"]["id"], json!("s-new"), "{i}: {r}");
         let start = f.fake.models.lock().unwrap().pop().unwrap();
-        assert_eq!(start.harness.as_ref().map(Task::text), asked, "{i}");
+        let task = start.harness.as_ref().map(|h| h.task.text());
+        assert_eq!(task, asked, "{i}");
+        // A connection with a harness is served nothing else until its session has ended.
+        if asked.is_some() {
+            w = f.connect_storing();
+        }
         let said = f.sink.last("rpc.request");
         let of = |member: &str| said.get(member).cloned();
         assert_eq!(of("harness"), asked.map(|_| json!(true)), "{i}");
@@ -279,7 +283,8 @@ async fn a_harness_needs_a_session_bound_to_its_connection() {
     assert!(f.fake.models.lock().unwrap().is_empty());
 
     unbound.as_object_mut().unwrap().remove("harness");
-    for p in [bound, unbound] {
+    // The bound one last: its connection is served nothing else while the harness runs.
+    for p in [unbound, bound] {
         let r = w.call("sessions.create", p).await;
         assert_eq!(r["result"]["id"], json!("s-new"), "control: {r}");
     }

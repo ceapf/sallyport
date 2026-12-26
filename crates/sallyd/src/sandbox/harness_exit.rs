@@ -16,6 +16,7 @@ use rustix::io::Errno;
 use rustix::process::{Signal, pidfd_send_signal};
 
 use super::cgroup::{Resource, memory_killed};
+use super::harness_output::OutputRead;
 use super::harness_report::Report;
 use super::observer::has_ended;
 
@@ -55,6 +56,26 @@ impl HarnessExit {
             Self::Killed => "killed",
             Self::Relay => "relay",
             Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// How a harness ended, as the client of its session is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessEnd {
+    /// As in its `harness.exit`.
+    pub reason: HarnessExit,
+    /// Whether it ended by itself and not all it wrote was read. Said also when the reader of its
+    /// output is gone, which nothing in the entry says but the missing counts.
+    pub cut: bool,
+}
+
+impl HarnessEnd {
+    /// The end for `reason` of a harness whose output's reader said that it `read` this.
+    pub(super) fn of(reason: HarnessExit, read: Option<OutputRead>) -> Self {
+        Self {
+            reason,
+            cut: reason != HarnessExit::Stopped && read.is_none_or(|read| read.cut),
         }
     }
 }

@@ -583,6 +583,7 @@ impl Registry {
             cwd: tools::default_cwd(&tools::exec::session_mounts(&manifest, &running)),
         });
         let task = model.as_ref().and_then(|m| m.harness.as_ref());
+        let task = task.map(|h| &h.task);
         let harness = task.is_some();
         let begun = accepted::started(&record, &v.name, running.name(), &recorded, task);
         if let Err(e) = self.audit(&sid, begun, level).await {

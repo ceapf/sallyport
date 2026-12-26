@@ -389,6 +389,9 @@ fn a_prompt_of_a_live_session_is_answered_over_control() {
     });
 }
 
+#[path = "control/harness_run.rs"]
+mod harness_run;
+
 #[path = "control/library_chat.rs"]
 mod library_chat;
 

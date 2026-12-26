@@ -206,7 +206,7 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.
                        crates/sallyd/src/oplog.rs \
                        $(addprefix crates/sallyd/src/hf/,mod.rs error.rs conn.rs wire.rs hub.rs) \
                        $(addprefix crates/sallyd/src/session/,cause.rs lookup.rs types.rs exit.rs secrets.rs accepted.rs \
-                       rounds.rs byte_rate.rs taking.rs output.rs channel.rs) \
+                       rounds.rs byte_rate.rs taking.rs output.rs channel.rs run.rs) \
                        $(addprefix crates/sallyd/src/egress/,addr.rs authority.rs head.rs policy.rs server.rs \
                        hostaddrs.rs tunnel.rs net.rs ca.rs roots.rs rewrite.rs intercept.rs \
                        intercept_parts.rs intercept_tls.rs intercept_report.rs meter.rs inject.rs redact.rs \
@@ -214,7 +214,8 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.
                        $(addprefix crates/sallyd/src/rpc/,agent.rs control.rs control_methods.rs frame.rs \
                        json.rs listen.rs mcp.rs message.rs rate.rs record.rs drive.rs attach.rs \
                        line.rs control_line.rs control_wire.rs control_models.rs \
-                       control_pull.rs control_create.rs control_engine.rs chat.rs control_chat.rs) \
+                       control_pull.rs control_create.rs control_engine.rs chat.rs control_chat.rs \
+                       control_run.rs) \
                        $(addprefix crates/sallyd/src/llm/,body.rs chat.rs engine.rs engine_events.rs engine_reply.rs \
                        engine_wire.rs head.rs host.rs io.rs reply.rs request.rs schema.rs scripted.rs server.rs) \
                        $(addprefix crates/sallyd/src/approvals/,action.rs glob.rs handler.rs hub.rs \
@@ -353,7 +354,7 @@ doctor:
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 498
+REDTEAM_COUNT := 500
 REDTEAM_LISTS := target/redteam-lists
 redteam:
 	@v=$$(podman info --format '{{.Host.CgroupsVersion}}'); \

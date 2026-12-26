@@ -21,6 +21,27 @@ fn the_reasons_have_their_names() {
     assert_eq!(HARNESS_EXIT_EVENT, "harness.exit");
 }
 
+/// The client is told that output was cut when the harness ended by itself and its reader said so,
+/// or said nothing; never of a harness that `sallyd` ended, which is read no further.
+#[test]
+fn an_end_tells_of_cut_output_only_for_a_harness_that_ended_by_itself() {
+    let read = |cut| {
+        Some(OutputRead {
+            cut,
+            ..OutputRead::default()
+        })
+    };
+    for (reason, read, cut) in [
+        (HarnessExit::Done, read(false), false),
+        (HarnessExit::Done, read(true), true),
+        (HarnessExit::Unknown, None, true),
+        (HarnessExit::Stopped, None, false),
+        (HarnessExit::Stopped, read(true), false),
+    ] {
+        assert_eq!(HarnessEnd::of(reason, read), HarnessEnd { reason, cut });
+    }
+}
+
 /// Every report there is.
 const REPORTS: [Report; 4] = [Report::Done, Report::Failed, Report::Killed, Report::Relay];
 

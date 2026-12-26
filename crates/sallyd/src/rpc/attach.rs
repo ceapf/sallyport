@@ -4,11 +4,15 @@
 //! in `control.rs`; the runner is `tools/exec.rs`.
 //!
 //! A control connection is in one state at a time ([`ConnState`]): plain, watching (it called
-//! `approvals.watch`), driving (it holds a live drive seat), attached or chatting. While attached
-//! it is served `sessions.input` only; any other admitted method is refused `attached` and the
-//! attach goes on. While a chat it asked for runs every method is refused `chatting`, and the
-//! chat goes on. `sessions.attach` is refused on a watching connection (`attach-watching`) and on
-//! a driving one (`driver-seat`), and `sessions.chat` likewise (`chat-watching`, `driver-seat`);
+//! `approvals.watch`), driving (it holds a live drive seat), attached, running a harness or
+//! chatting. While attached it is served `sessions.input` only; any other admitted method is
+//! refused `attached` and the attach goes on. While a chat it asked for runs every method is
+//! refused `chatting`, and the chat goes on. From the reply to a create with a harness until that
+//! session is told as ended (`control_run.rs`), it is served `sessions.stop` of that session only;
+//! anything else is refused `running`. `sessions.attach` is refused on a watching connection
+//! (`attach-watching`) and on a driving one (`driver-seat`), `sessions.chat` likewise
+//! (`chat-watching`, `driver-seat`), and so is a create with a harness (`harness-watching`,
+//! `driver-seat`): what a sandbox writes never shares a connection with an approver's prompts.
 //! `sessions.input` on a connection that is not attached, or for another session, is
 //! `not-attached`.
 
@@ -94,13 +98,15 @@ pub enum ConnState {
     Driving,
     /// A command it attached runs.
     Attached,
+    /// The session it created with a harness has not been told as ended.
+    Harness,
     /// A chat it asked for runs.
     Chatting,
 }
 
 /// What a control connection holds now, each on its own.
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(clippy::struct_excessive_bools)] // Four independent facts, named at every use.
+#[allow(clippy::struct_excessive_bools)] // Five independent facts, named at every use.
 pub struct Marks {
     /// It watches the approvals.
     pub watching: bool,
@@ -108,6 +114,8 @@ pub struct Marks {
     pub driving: bool,
     /// Its attached command runs.
     pub attached: bool,
+    /// It is sent the output of its session's harness.
+    pub harness: bool,
     /// Its chat runs.
     pub chatting: bool,
 }
@@ -121,10 +129,13 @@ impl ConnState {
             watching,
             driving,
             attached,
+            harness,
             chatting,
         } = marks;
         if chatting {
             Self::Chatting
+        } else if harness {
+            Self::Harness
         } else if attached {
             Self::Attached
         } else if driving {
@@ -146,27 +157,37 @@ pub enum Asked {
     Attach,
     /// `sessions.chat`.
     Chat,
-    /// Any other method.
+    /// `sessions.create` with a harness.
+    Harness,
+    /// `sessions.stop` of the session whose harness's output the connection is sent.
+    OwnStop,
+    /// Any other method, or a stop of any other session.
     Other,
 }
 
 /// Whether a connection in `state` is served `asked`; the refusal reason if not.
 ///
 /// # Errors
-/// `chatting`, `attached`, `not-attached`, `attach-watching`, `chat-watching` or `driver-seat`.
+/// `chatting`, `running`, `attached`, `not-attached`, `attach-watching`, `chat-watching`,
+/// `harness-watching` or `driver-seat`.
 pub fn gate(state: ConnState, asked: Asked) -> Result<(), &'static str> {
     match (state, asked) {
         (ConnState::Chatting, _) => Err("chatting"),
-        (ConnState::Attached, Asked::Input) => Ok(()),
-        (ConnState::Attached, Asked::Attach | Asked::Chat | Asked::Other) => Err("attached"),
+        (ConnState::Harness, Asked::OwnStop) | (ConnState::Attached, Asked::Input) => Ok(()),
+        (ConnState::Harness, _) => Err("running"),
+        (ConnState::Attached, _) => Err("attached"),
         (ConnState::Plain | ConnState::Watching | ConnState::Driving, Asked::Input) => {
             Err("not-attached")
         }
         (ConnState::Watching, Asked::Attach) => Err("attach-watching"),
         (ConnState::Watching, Asked::Chat) => Err("chat-watching"),
-        (ConnState::Driving, Asked::Attach | Asked::Chat) => Err("driver-seat"),
-        (ConnState::Plain, Asked::Attach | Asked::Chat)
-        | (ConnState::Watching | ConnState::Driving | ConnState::Plain, Asked::Other) => Ok(()),
+        (ConnState::Watching, Asked::Harness) => Err("harness-watching"),
+        (ConnState::Driving, Asked::Attach | Asked::Chat | Asked::Harness) => Err("driver-seat"),
+        (ConnState::Plain, Asked::Attach | Asked::Chat | Asked::Harness)
+        | (
+            ConnState::Watching | ConnState::Driving | ConnState::Plain,
+            Asked::OwnStop | Asked::Other,
+        ) => Ok(()),
     }
 }
 
@@ -271,29 +292,32 @@ mod tests {
 
     use super::*;
 
-    const STATES: [ConnState; 5] = [
+    const STATES: [ConnState; 6] = [
         ConnState::Plain,
         ConnState::Watching,
         ConnState::Driving,
         ConnState::Attached,
+        ConnState::Harness,
         ConnState::Chatting,
     ];
 
-    /// Every combination of the four marks.
+    /// Every combination of the five marks.
     #[test]
     fn the_state_is_the_most_restrictive_mark() {
-        for bits in 0u8..16 {
+        for bits in 0u8..32 {
             let marks = Marks {
                 watching: bits & 1 != 0,
                 driving: bits & 2 != 0,
                 attached: bits & 4 != 0,
-                chatting: bits & 8 != 0,
+                harness: bits & 8 != 0,
+                chatting: bits & 16 != 0,
             };
             let want = match bits {
                 0 => ConnState::Plain,
                 1 => ConnState::Watching,
                 2 | 3 => ConnState::Driving,
                 4..=7 => ConnState::Attached,
+                8..=15 => ConnState::Harness,
                 _ => ConnState::Chatting,
             };
             assert_eq!(ConnState::of(marks), want, "{marks:?}");
@@ -303,24 +327,43 @@ mod tests {
     /// Each state against each kind of method, allow and deny.
     #[test]
     fn the_gate_for_every_state_and_method() {
-        let asked = [Asked::Input, Asked::Attach, Asked::Chat, Asked::Other];
+        let asked = [
+            Asked::Input,
+            Asked::Attach,
+            Asked::Chat,
+            Asked::Harness,
+            Asked::OwnStop,
+            Asked::Other,
+        ];
         for s in STATES {
+            let free = Ok(());
             let want = match s {
-                ConnState::Plain => [Err("not-attached"), Ok(()), Ok(()), Ok(())],
+                ConnState::Plain => [Err("not-attached"), free, free, free, free, free],
                 ConnState::Watching => [
                     Err("not-attached"),
                     Err("attach-watching"),
                     Err("chat-watching"),
-                    Ok(()),
+                    Err("harness-watching"),
+                    free,
+                    free,
                 ],
                 ConnState::Driving => [
                     Err("not-attached"),
                     Err("driver-seat"),
                     Err("driver-seat"),
-                    Ok(()),
+                    Err("driver-seat"),
+                    free,
+                    free,
                 ],
-                ConnState::Attached => [Ok(()), Err("attached"), Err("attached"), Err("attached")],
-                ConnState::Chatting => [Err("chatting"); 4],
+                ConnState::Attached => {
+                    let no = Err("attached");
+                    [free, no, no, no, no, no]
+                }
+                ConnState::Harness => {
+                    let no = Err("running");
+                    [no, no, no, no, free, no]
+                }
+                ConnState::Chatting => [Err("chatting"); 6],
             };
             assert_eq!(asked.map(|a| gate(s, a)), want, "{s:?}");
         }

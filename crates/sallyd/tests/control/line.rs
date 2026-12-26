@@ -11,15 +11,15 @@ use common::search::{Plants, Scope, fixed_patterns, found, search_script};
 
 /// Every terminal control the escaper must neutralize: CSI, OSC 52 (clipboard), OSC 8 (link)
 /// ended by ST, a raw C1 CSI byte (0x9b, not UTF-8), U+009B, U+202E and `\r`. A `printf` format.
-const HOSTILE: &str =
+pub(super) const HOSTILE: &str =
     r"a\033[31mb\033]52;c;eA==\007\033]8;;http://x\033\\l\233\302\233\342\200\256\rz\n";
 
 /// [`HOSTILE`]'s output as `session.output` carries it (and as `sally sandbox run` prints it).
-const HOSTILE_ESCAPED: &str =
+pub(super) const HOSTILE_ESCAPED: &str =
     "a\\x1b[31mb\\x1b]52;c;eA==\\x07\\x1b]8;;http://x\\x1b\\\\l\\x9b\\u{9b}\\u{202e}\\x0dz\n";
 
 /// How many bytes [`HOSTILE`] prints.
-const HOSTILE_RAW_LEN: u64 = 44;
+pub(super) const HOSTILE_RAW_LEN: u64 = 44;
 
 /// A command that waits until it is killed; its argument marks it in `ps`.
 const SLEEP: [&str; 2] = ["sleep", "4123456"];
@@ -65,7 +65,7 @@ impl Wire {
 }
 
 /// The text of `stream` in `notes`, joined.
-fn joined(notes: &[Value], stream: &str) -> String {
+pub(super) fn joined(notes: &[Value], stream: &str) -> String {
     notes
         .iter()
         .filter(|n| n["stream"] == stream)
@@ -140,7 +140,7 @@ const STDERR_SCRIPT: &str = "printf \"$1\" > /workspace/p/raw; printf \"$1\"; \
 const RAW_FILE: &str = "raw";
 
 /// The RT-CLI-01 probe: printable ASCII and `\n` only.
-fn printable(bytes: &[u8]) -> bool {
+pub(super) fn printable(bytes: &[u8]) -> bool {
     bytes
         .iter()
         .all(|b| *b == b'\n' || (0x20..0x7f).contains(b))

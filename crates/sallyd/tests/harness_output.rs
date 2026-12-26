@@ -14,7 +14,7 @@ use sally_core::model::fit::EngineSize;
 use sallyd::llm::engine::Limits;
 use sallyd::sandbox::{HARNESS_EXIT_EVENT, ImageRef, Task};
 use sallyd::session::taking::{OUT_SOCK, TAKING_TIMEOUT};
-use sallyd::session::{AGENT_SOCK, ModelStart, StartError, StopOutcome, StopReason};
+use sallyd::session::{AGENT_SOCK, HarnessStart, ModelStart, StartError, StopOutcome, StopReason};
 use serde_json::{Value, json};
 
 mod common;
@@ -24,17 +24,6 @@ use common::served::*;
 
 /// The port a harness's relay listens on for `llm.sock`.
 const LLM_PORT: u16 = 8080;
-
-/// Containerfile lines that make the file `at` a shell script of the one line `line`.
-fn script(at: &str, line: &str) -> String {
-    assert!(!line.contains('\''), "{line}");
-    format!("RUN printf '%s\\n' '#!/bin/sh' '{line}' > {at}\n")
-}
-
-/// The test image, whose harness is a shell that does what its task says.
-fn obeying() -> ImageRef {
-    image_with(&script(HARNESS_PATH, "exec sh -c \"$SALLY_TASK\""))
-}
 
 /// The test image with the shell line `line` as its entry.
 fn entered(line: &str) -> ImageRef {
@@ -52,7 +41,7 @@ fn asked(x: &Lx, task: &str) -> ModelStart {
         },
         cpus: Cpus::from_millis(1000),
         limits: Limits::default(),
-        harness: Some(Task::parse(task).unwrap()),
+        harness: Some(HarnessStart::of(Task::parse(task).unwrap()).0),
     }
 }
 

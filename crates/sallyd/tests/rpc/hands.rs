@@ -13,7 +13,7 @@ use sallyd::daemon::bundled::Bundled;
 use sallyd::llm::engine::Limits;
 use sallyd::sandbox::{HarnessRequest, ImageRef, RoleRunning};
 use sallyd::session::taking::OUT_SOCK;
-use sallyd::session::{AGENT_SOCK, LLM_SOCK, ModelStart};
+use sallyd::session::{AGENT_SOCK, HarnessStart, LLM_SOCK, ModelStart};
 
 use super::common::built::client_image;
 use super::common::served::CONTEXT;
@@ -84,7 +84,7 @@ fn model_and_harness(x: &Lx) -> ModelStart {
         },
         cpus: Cpus::from_millis(1000),
         limits: Limits::default(),
-        harness: Some(task()),
+        harness: Some(HarnessStart::of(task()).0),
     }
 }
 

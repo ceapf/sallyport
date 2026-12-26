@@ -27,9 +27,9 @@ use super::control_models::{Failed, on_library};
 use crate::approvals::Client;
 use crate::hf::SharedLibrary;
 use crate::llm::engine::Limits;
+use crate::sandbox::VerifiedModel;
 use crate::sandbox::budget::host_share;
-use crate::sandbox::{Task, VerifiedModel};
-use crate::session::{ClientLeft, ModelStart, StartError};
+use crate::session::{ClientLeft, HarnessStart, ModelStart, StartError};
 
 /// The most processors an engine is given, on a host with more. Chosen, not measured.
 const MAX_ENGINE_CPUS: u32 = 8;
@@ -139,8 +139,8 @@ pub(super) struct EngineAsked<'a> {
     pub(super) digest: &'a Digest,
     /// The chat templates its user was shown.
     pub(super) templates: Digest,
-    /// The task of the harness that is started with it.
-    pub(super) harness: Option<Task>,
+    /// The harness that is started with it.
+    pub(super) harness: Option<HarnessStart>,
     pub(super) manifest: &'a Manifest,
 }
 

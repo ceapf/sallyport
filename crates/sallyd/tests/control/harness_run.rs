@@ -1,0 +1,211 @@
+//! The connection that creates a session with a harness, over the real registry and the real entry,
+//! the engine the stand-in: it is sent what the harness writes, then how the session ended, once,
+//! whichever way it did.
+
+use super::library_model::{engines, params, stored};
+use super::line::{HOSTILE, HOSTILE_ESCAPED, HOSTILE_RAW_LEN, joined, printable};
+use super::*;
+use common::model::gguf;
+use common::served::{obeying, until_ended, within};
+
+/// A harness's task that does nothing.
+const IDLE: &str = "exec sleep 600";
+
+/// A session of a harness that does `task`, created over the connection it answers with its id;
+/// the session's time is `timeout`.
+async fn running(c: &Cx, task: &str, timeout: &str) -> (Wire, String) {
+    let mut w = c.connect();
+    let model = stored(c, &mut w, &gguf("run")).await;
+    let mut p = params(&model, true, timeout);
+    let image = format!("harness:\n  image: {}\n", obeying().as_str());
+    p["manifest"] = json!(format!("{}{image}", p["manifest"].as_str().unwrap()));
+    p["harness"] = json!({"task": task});
+    let r = w.call("sessions.create", p).await;
+    let id = r["result"]["id"].as_str();
+    let id = id.unwrap_or_else(|| panic!("{r}")).to_owned();
+    (w, id)
+}
+
+/// `task` once `/tmp/go` is there ([`goes`]): a launch is refused whose harness is gone at its
+/// first look.
+fn told(task: &str) -> String {
+    format!("until [ -e /tmp/go ]; do sleep 0.1; done; {task}")
+}
+
+/// Tells the harness of session `id` to go on. It may take its container away before the command's
+/// status is read.
+async fn goes(id: &str) {
+    let (code, said) = within(&format!("sp-h-{id}"), "touch /tmp/go").await;
+    if code != 0 {
+        eprintln!("{code} {said}");
+    }
+}
+
+/// The harness's output on `w` up to its session's end, and that end, less the session `id` that
+/// all of it names.
+async fn until_end(w: &mut Wire, id: &str) -> (Vec<Value>, Value) {
+    let mut notes = Vec::new();
+    loop {
+        let mut f = w.frame().await;
+        assert_eq!(f["params"]["id"], id, "{f}");
+        match f["method"].as_str() {
+            Some("session.output") => {
+                assert_eq!(f["params"]["source"], "harness", "{f}");
+                notes.push(f["params"].take());
+            }
+            Some("session.ended") => {
+                let mut end = f["params"].take();
+                end.as_object_mut().unwrap().remove("id");
+                return (notes, end);
+            }
+            _ => panic!("{f}"),
+        }
+    }
+}
+
+/// `end` is that of a session that closed, for `reason`, its harness's for `harness`, as its log
+/// says too; nothing is left, and the connection it came on is served anything again.
+async fn assert_told(c: &Cx, w: &mut Wire, end: &Value, reason: &str, harness: &str) {
+    let want = json!({"reason": reason, "harness": harness, "closed": true, "output_cut": false});
+    assert_eq!(*end, want);
+    let all = c.x.events.all();
+    let said = |event: &str| {
+        let mut found = all.iter().filter(|(e, _)| e == event);
+        let (Some((_, args)), None) = (found.next(), found.next()) else {
+            panic!("not one {event}: {all:#?}");
+        };
+        args["reason"].clone()
+    };
+    assert_eq!(said("session.stop"), reason);
+    assert_eq!(said("session.closed"), reason);
+    assert_eq!(said("harness.exit"), harness);
+    assert!(!c.x.listed() && c.reg.list().is_empty());
+    // Its own reply is the next frame: the end was told once.
+    let r = w.call("sessions.list", json!({})).await;
+    assert_eq!(r["result"], json!({"sessions": []}), "{r}");
+    c.x.assert_no_crash();
+}
+
+/// RT-CLI-01, the harness's half: every terminal control a harness prints reaches the client as
+/// printable text, on both streams, and a line shaped like one of its entry's own arrives as the
+/// harness's output like any other. The defence: `sallyd`'s per-stream `StreamEscaper`
+/// (`session/output.rs`). Control: in-test, the same bytes, kept in the container by the same
+/// `printf`, fail the probe that every text passes.
+#[test]
+fn rt_cli_01_a_harnesss_output_reaches_its_client_escaped() {
+    const LIKE_THE_ENTRYS: &str = "sally-shim: the harness ended by signal 9\n";
+    rt().block_on(async {
+        let c = engines("valid");
+        let printed = format!(
+            "printf '{HOSTILE}' >/tmp/raw; until [ -e /tmp/go ]; do sleep 0.1; done; \
+             printf '{HOSTILE}'; printf '{HOSTILE}' >&2; printf '{LIKE_THE_ENTRYS}' >&2"
+        );
+        let (mut w, id) = running(&c, &printed, "1h").await;
+        let read = "until [ -s /tmp/raw ]; do sleep 0.1; done; wc -c </tmp/raw; cat /tmp/raw";
+        let (code, raw) = within(&format!("sp-h-{id}"), read).await;
+        let (bytes, raw) = raw.split_once('\n').unwrap();
+        assert_eq!((code, bytes.trim().parse()), (0, Ok(HOSTILE_RAW_LEN)));
+        assert!(!printable(raw.as_bytes()), "control: {raw:?}");
+        goes(&id).await;
+        let (notes, end) = until_end(&mut w, &id).await;
+        assert_eq!(joined(&notes, "stdout"), HOSTILE_ESCAPED);
+        let err = format!("{HOSTILE_ESCAPED}{LIKE_THE_ENTRYS}");
+        assert_eq!(joined(&notes, "stderr"), err);
+        for n in &notes {
+            let text = n["text"].as_str().unwrap();
+            assert!(printable(text.as_bytes()), "{text:?}");
+        }
+        assert_told(&c, &mut w, &end, "harness-exit", "done").await;
+    });
+}
+
+/// What a harness prints just before it ends comes whole, although its client reads none of it
+/// until the session is over, and its end comes after it.
+#[test]
+fn a_slow_client_gets_all_of_the_last_words_and_then_the_end() {
+    const LAST: usize = 200 * 1024;
+    rt().block_on(async {
+        let c = engines("valid");
+        let task = told(&format!("head -c {LAST} /dev/zero | tr '\\0' x"));
+        let (mut w, id) = running(&c, &task, "1h").await;
+        goes(&id).await;
+        until_ended(&c.x, &c.reg).await;
+        let (notes, end) = until_end(&mut w, &id).await;
+        assert_eq!(joined(&notes, "stdout"), "x".repeat(LAST));
+        assert_told(&c, &mut w, &end, "harness-exit", "done").await;
+    });
+}
+
+/// A session that runs out of time tells its client so.
+#[test]
+fn a_harness_out_of_time_is_told_as_that() {
+    rt().block_on(async {
+        let c = engines("valid");
+        let (mut w, id) = running(&c, &format!("echo up; {IDLE}"), "1m").await;
+        let (notes, end) = until_end(&mut w, &id).await;
+        assert_eq!(joined(&notes, "stdout"), "up\n");
+        assert_told(&c, &mut w, &end, "timeout", "stopped").await;
+    });
+}
+
+/// A session whose engine is lost tells its client so.
+#[test]
+fn a_harness_whose_engine_is_lost_is_told_as_that() {
+    rt().block_on(async {
+        let c = engines("valid");
+        let (mut w, id) = running(&c, IDLE, "1h").await;
+        let killed = podman(&["kill", &format!("sp-infer-{id}")]);
+        assert!(killed.status.success(), "{killed:?}");
+        let (notes, end) = until_end(&mut w, &id).await;
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_told(&c, &mut w, &end, "model-lost", "stopped").await;
+    });
+}
+
+/// A stop from another connection is told to the one that created the session, and so is one it
+/// asked for itself, after the reply to it.
+#[test]
+fn a_stopped_harness_is_told_as_that_whoever_asked() {
+    rt().block_on(async {
+        for own in [false, true] {
+            let c = engines("valid");
+            let (mut w, id) = running(&c, IDLE, "1h").await;
+            let stop = json!({"id": id});
+            let r = if own {
+                w.call("sessions.stop", stop.clone()).await
+            } else {
+                c.connect().call("sessions.stop", stop.clone()).await
+            };
+            assert_eq!(r["result"], stop, "{r}");
+            let (notes, end) = until_end(&mut w, &id).await;
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_told(&c, &mut w, &end, "request", "stopped").await;
+        }
+    });
+}
+
+/// RT-AG-09: a client that takes nothing of a harness that prints without end is disconnected
+/// within the time of one write, and its session is stopped. Control: in-test, the session goes on
+/// for as long as its client reads.
+#[test]
+fn rt_ag_09_a_client_that_stops_reading_ends_its_harness() {
+    /// How long the client reads.
+    const READS: Duration = Duration::from_secs(5);
+    rt().block_on(async {
+        let c = engines("valid");
+        // Six bytes in JSON for each.
+        let task = "exec yes \"$(printf '\\001\\001\\001\\001\\001\\001\\001\\001')\"";
+        let (mut w, id) = running(&c, task, "1h").await;
+        let began = std::time::Instant::now();
+        while began.elapsed() < READS {
+            assert_eq!(w.frame().await["method"], "session.output");
+        }
+        assert_eq!(c.reg.list().len(), 1, "control");
+        until_ended(&c.x, &c.reg).await;
+        let all = c.x.events.all();
+        let (_, stop) = all.iter().find(|(e, _)| e == "session.stop").unwrap();
+        assert_eq!(stop["reason"], "disconnect");
+        assert!(!c.x.listed(), "{id}");
+        c.x.assert_no_crash();
+    });
+}

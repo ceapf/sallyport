@@ -19,7 +19,8 @@ use sally_core::model::fit::EngineSize;
 use sallyd::llm::engine::Limits;
 use sallyd::sandbox::{ImageRef, UNLOAD_EVENT};
 use sallyd::session::{
-    ChatSource, ClientLeft, ModelStart, Registry, SessionInfo, StartError, StopOutcome, StopReason,
+    ChatSource, ClientLeft, HarnessStart, ModelStart, Registry, SessionInfo, StartError,
+    StopOutcome, StopReason,
 };
 use serde_json::{Value, json};
 
@@ -209,7 +210,7 @@ fn rt_ag_16_an_instance_has_its_own_sessions_backstop() {
         for (timeout, backstop) in [("7m", "1109"), ("31m", "2549")] {
             let v = x.f.validated(&format!("runtime:\n  timeout: {timeout}\n"));
             let mut m = model(&x, "valid");
-            m.harness = Some(common::task());
+            m.harness = Some(HarnessStart::of(common::task()).0);
             let s = reg.start_with_model(Arc::new(v), m).await.unwrap();
             let [engine, harness] = ["infer", "h"].map(|role| format!("sp-{role}-{}", s.id));
             for name in [engine, harness, s.container.clone()] {

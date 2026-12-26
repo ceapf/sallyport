@@ -677,7 +677,10 @@ refusal audits the real role.
   time gets no read for each. No line is put together, and none is cut for its length. When the
   harness has ended by itself the rate no longer applies: what the kernel still holds is read
   at once, at most 256 KiB of a stream and for 500 ms in all, before `harness.exit` is written.
-  When `sallyd` ends it, reading ends with the drain. The text is counted and dropped.
+  When `sallyd` ends it, reading ends with the drain. The text goes to the connection that created
+  the session (§4.1), escaped per stream, through a queue of 8 chunks. While the harness runs it
+  waits for that client; its end does not: `harness.exit` is written, and what was read is handed
+  on after it, at the client's pace.
 - An instance's observer also writes the engine's end, `infer.unload {role, reason}`, once.
   The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
   `malformed`, `connect` (the last three are losses the engine's backend tells of, §4.4). A
@@ -937,7 +940,7 @@ peer to be its own uid, and it reads replies under the same 1 MiB cap
 | `jobs.list` / `jobs.cancel`; notification `job.progress` | long-running work; not built (#467) |
 | `infer.load` (model) / `infer.unload` / `infer.status` | inference lifecycle; not built |
 | `sessions.chat` (id, prompt); notification `session.reply` | one chat with a session's model |
-| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `harness?: {task}`, with a model of the library and `lifetime: "connection"` only; `lifetime?: "connection"`) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
+| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `harness?: {task}`, with a model of the library and `lifetime: "connection"` only; `lifetime?: "connection"`) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notifications `session.output`, `session.ended` | agent sessions |
 | `ui.send` (session, text) — user → harness; notification `ui.message` — harness → user | chat with an agent; not built |
 | `approvals.list` / `approvals.watch` / `approvals.decide` (id, approve\|deny\|deny_all_session, digest, full_shown?); notification `approval.requested` / `approval.flood` / `approval.closed` | gate |
 | `secrets.set` (name, value) / `secrets.list` (names only) / `secrets.remove` | store; values are write-only; not built (the CLI writes the store itself) |
@@ -1093,7 +1096,8 @@ request is `-32000` with `data`
   (`MAX_INPUT_BYTES`), both `-32602` at parse; an absent `cwd` is the shell tool's default (the
   first mount's guest path, else `/`), a bad one the shell tool's `bad-arguments`. Input is
   UTF-8 text (TODO(#139): binary stdin); there is no terminal mode (TODO(#138): `--tty`).
-  - A connection is **plain, watching, driving, attached or chatting**, never two. Attach is refused
+  - A connection is **plain, watching, driving, attached, running a harness** (below) **or
+    chatting**, never two. Attach is refused
     `attach-watching` on a watching connection and `driver-seat` on one holding a drive seat;
     `unknown-session`, `session-stopping`, and `attach-busy` (the session already has an attach,
     on any connection). While attached a connection is served only `sessions.input`: any other
@@ -1142,6 +1146,22 @@ request is `-32000` with `data`
     stop that failed, as above. Known limit: `sallyd` reads no further while a create runs, so a
     client that sent another request behind its create is seen to be gone only once the create is
     answered.
+  - **A session with a harness** sends its output to the connection that created it, and to no
+    other. After the create's reply, never before it, come `session.output {id, source: harness,
+    stream, text}`, escaped and cut as a command's, and at last one `session.ended {id, reason,
+    harness, closed, output_cut}`. `reason` is that of `session.stop`, `harness` that of
+    `harness.exit`. `closed` is false when a stop asked for as the session began to end would
+    have been answered as failed: `sallyd` goes on trying, and the client is not kept waiting.
+    `output_cut` says that the harness ended by itself and not all it wrote was read. Waiting to
+    send it starts no stop and changes no reason. A connection that ends without it means that the
+    run did not finish (`sallyd` stopped, say).
+  - From the create's reply to `session.ended` that connection is served `sessions.stop` for its
+    own session and nothing else: any other admitted method, a stop of another session included,
+    is refused `running`. Then it is plain again. A create with a harness is refused
+    `harness-watching` on a watching connection and `driver-seat` on a driving one, before
+    anything of it is looked at, so what a sandbox writes never shares a connection with an
+    approver's prompts. A client that takes nothing for 10 s is a disconnect, which stops its
+    session.
   - `sally sandbox run --manifest <file> [--stdin] -- <cmd>…` is the CLI's line mode: a bound
     create, one attach, with `--stdin` the caller's stdin relayed as inputs (without it one end
     of input, sent at once, so nothing piped in or typed ahead reaches the sandbox), output
