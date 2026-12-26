@@ -319,6 +319,7 @@ fn render(s: &Spec, secret: &Secret<String>) -> Result<Rendered, CredentialsErro
     let value = Secret::new(out);
     let mut forms = vec![Secret::new(value.expose().clone())];
     if let Some(blob) = blob {
+        // TODO(#514): a blob that holds `/` or `+` is not found where that is escaped.
         forms.push(Secret::new(blob.expose().trim_end_matches('=').to_owned()));
         forms.push(blob);
     }
@@ -363,6 +364,11 @@ pub(crate) mod testing {
     /// One `Authorization: Bearer {value}` grant per host, grant `i` named `T{i}` with
     /// [`value`]`(i)`.
     pub(crate) fn credentials(hosts: &[&str]) -> Credentials {
+        credentials_of(hosts, value)
+    }
+
+    /// [`credentials`] with the value of the grant at each place in `hosts`.
+    pub(crate) fn credentials_of(hosts: &[&str], value: impl Fn(usize) -> String) -> Credentials {
         let specs: Vec<Spec> = hosts
             .iter()
             .enumerate()

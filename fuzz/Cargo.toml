@@ -43,6 +43,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "spelling"
+path = "fuzz_targets/spelling.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "egress_head"
 path = "fuzz_targets/egress_head.rs"
 test = false

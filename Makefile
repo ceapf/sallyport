@@ -181,7 +181,7 @@ mutants:
 MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manifest/hostenv.rs \
                      manifest/parse.rs manifest/summary.rs manifest/types.rs manifest/units.rs \
                      manifest/diag.rs secrets/store.rs secrets/secret.rs secrets/names.rs audit/entry.rs \
-                     audit/redact.rs audit/verify.rs audit/writer.rs audit/declared.rs audit/layout.rs \
+                     audit/redact.rs audit/spelling.rs audit/verify.rs audit/writer.rs audit/declared.rs audit/layout.rs \
                      audit/tail.rs audit/fit.rs fsutil.rs fd.rs text.rs paths.rs image_contract.rs \
                      model/mod.rs \
                      model/detect.rs \
@@ -281,7 +281,7 @@ zizmor:
 FUZZ_TARGETS := manifest secrets audit_line egress_head egress_hello egress_rewrite egress_redact \
                 jsonrpc_message llm_request engine_reply tool_path tool_args proc_stat fetch_url cli_frame \
                 oci_config oci_facts model_script gguf hf host_tables mountinfo shown_line \
-                storage_roots
+                storage_roots spelling
 FUZZ_SECS ?= 60
 CARGO_FUZZ_TOOLCHAIN ?= +nightly
 fuzz:

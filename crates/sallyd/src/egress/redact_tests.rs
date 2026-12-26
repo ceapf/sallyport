@@ -4,6 +4,7 @@
 use std::sync::Mutex;
 
 use proptest::prelude::*;
+use sally_core::audit::spelling::KEPT;
 use sally_core::secrets::Secret;
 
 use super::*;
@@ -19,6 +20,19 @@ fn session(secrets: &[(&str, &[&str])]) -> Arc<SessionForms> {
 
 fn redaction(secrets: &[(&str, &[&str])]) -> Arc<Redaction> {
     Arc::new(Redaction::of(session(secrets)).unwrap())
+}
+
+/// [`Redaction::scan`], [`Redaction::bytes`] and [`Stream::push`] of what is not refused.
+fn scan(r: &Arc<Redaction>, data: &[u8]) -> Scan {
+    r.scan(data).unwrap()
+}
+
+fn bytes(r: &Arc<Redaction>, data: &[u8]) -> Vec<u8> {
+    r.bytes(data).unwrap()
+}
+
+fn push(s: &mut Stream, piece: &[u8]) -> Vec<u8> {
+    s.push(piece).unwrap()
 }
 
 fn text(b: &[u8]) -> String {
@@ -49,15 +63,15 @@ fn the_audit_redactor_masks_every_form_by_name() {
 #[test]
 fn a_raw_value_becomes_filler_of_the_same_length() {
     let r = redaction(&[("GITHUB_TOKEN", &[TOKEN])]);
-    let out = r.bytes(format!("x={TOKEN};").as_bytes());
+    let out = bytes(&r, format!("x={TOKEN};").as_bytes());
     assert_eq!(text(&out), format!("x={};", star(TOKEN.len())));
 }
 
 #[test]
 fn bytes_outside_every_occurrence_are_untouched() {
     let r = redaction(&[("A", &["secret"])]);
-    assert_eq!(r.bytes(b"no match, s3cret"), b"no match, s3cret");
-    assert_eq!(text(&r.bytes(b"secretsecret!")), format!("{}!", star(12)));
+    assert_eq!(bytes(&r, b"no match, s3cret"), b"no match, s3cret");
+    assert_eq!(text(&bytes(&r, b"secretsecret!")), format!("{}!", star(12)));
 }
 
 /// The union of overlapping occurrences of two secrets goes, and each secret counts the bytes its
@@ -65,7 +79,7 @@ fn bytes_outside_every_occurrence_are_untouched() {
 #[test]
 fn overlapping_forms_of_two_secrets_are_both_removed_whole_and_each_counted() {
     let r = redaction(&[("A", &["abcdefgh"]), ("B", &["efghijklmnop"])]);
-    let s = r.scan(b"<abcdefghijklmnop>");
+    let s = scan(&r, b"<abcdefghijklmnop>");
     assert_eq!(text(&s.bytes), format!("<{}>", star(16)));
     assert_eq!(s.first, Some(1));
     assert_eq!(s.tally.total(), 16);
@@ -75,9 +89,9 @@ fn overlapping_forms_of_two_secrets_are_both_removed_whole_and_each_counted() {
 #[test]
 fn a_secret_with_nothing_covered_is_not_named() {
     let r = redaction(&[("A", &["aaaaaa"]), ("B", &["bbbbbb"])]);
-    let s = r.scan(b"-bbbbbb-");
+    let s = scan(&r, b"-bbbbbb-");
     assert_eq!(r.named(&s.tally), [("B".into(), 6)]);
-    assert_eq!(r.named(&r.scan(b"none").tally), []);
+    assert_eq!(r.named(&scan(&r, b"none").tally), []);
 }
 
 #[test]
@@ -114,7 +128,7 @@ fn the_filler_is_the_first_candidate_no_form_holds() {
     assert_eq!(redaction(&[("A", &["plain"])]).filler(), b'*');
     let r = redaction(&[("A", &["x*y#"]), ("B", &["~^|!$q"])]);
     assert_eq!(r.filler(), b'@');
-    assert_eq!(text(&r.bytes(b"-x*y#-")), "-@@@@-");
+    assert_eq!(text(&bytes(&r, b"-x*y#-")), "-@@@@-");
     assert_eq!(
         Redaction::of(session(&[("A", &["*#~^|!$@"])])).unwrap_err(),
         RedactionError::NoFiller
@@ -172,8 +186,8 @@ fn a_stream_holds_back_one_byte_less_than_the_longest_form() {
     let r = redaction(&[("A", &["0123456789"]), ("B", &["abc"])]);
     assert_eq!(r.longest(), 10);
     let mut s = r.stream();
-    assert_eq!(s.push(b"xxxxxxxxxxxx"), b"xxx");
-    assert_eq!(s.push(b"y"), b"x");
+    assert_eq!(push(&mut s, b"xxxxxxxxxxxx"), b"xxx");
+    assert_eq!(push(&mut s, b"y"), b"x");
     assert_eq!(s.finish(), b"xxxxxxxxy");
     assert_eq!(s.finish(), b"");
 }
@@ -183,7 +197,7 @@ fn a_stream_holds_back_one_byte_less_than_the_longest_form() {
 fn a_stream_always_holds_back_its_last_byte() {
     for r in [redaction(&[("A", &[""])]), redaction(&[("A", &["q"])])] {
         let mut s = r.stream();
-        assert_eq!(s.push(b"abc"), b"ab");
+        assert_eq!(push(&mut s, b"abc"), b"ab");
         assert_eq!(s.finish(), b"c");
     }
 }
@@ -194,7 +208,7 @@ fn a_stream_always_holds_back_its_last_byte() {
 fn pending_ranges_merge_when_they_touch_and_empty_at_the_end() {
     let r = redaction(&[("A", &["ab", "xxxxxxxx"])]);
     let mut s = r.stream();
-    assert_eq!(s.push(b"abab"), b"");
+    assert_eq!(push(&mut s, b"abab"), b"");
     assert_eq!(s.pending, [vec![(0, 4)]]);
     assert_eq!(s.finish(), b"****");
     assert!(s.pending.iter().all(Vec::is_empty), "{:?}", s.pending);
@@ -204,7 +218,7 @@ fn pending_ranges_merge_when_they_touch_and_empty_at_the_end() {
 fn a_stream_debug_shows_its_state_never_a_held_byte() {
     let r = redaction(&[("A", &["abcdefgh"])]);
     let mut s = r.stream();
-    let _ = s.push(b"abcdefg");
+    let _ = push(&mut s, b"abcdefg");
     let d = format!("{s:?}");
     assert!(d.contains("held") && d.contains('7'), "{d}");
     assert!(!d.contains("abcdefg"), "{d}");
@@ -214,11 +228,11 @@ fn a_stream_debug_shows_its_state_never_a_held_byte() {
 fn an_occurrence_split_across_every_boundary_is_redacted() {
     let r = redaction(&[("GITHUB_TOKEN", &[TOKEN])]);
     let input = format!("head {TOKEN} tail");
-    let whole = r.scan(input.as_bytes());
+    let whole = scan(&r, input.as_bytes());
     for cut in 0..=input.len() {
         let mut s = r.stream();
-        let mut out = s.push(&input.as_bytes()[..cut]);
-        out.extend(s.push(&input.as_bytes()[cut..]));
+        let mut out = push(&mut s, &input.as_bytes()[..cut]);
+        out.extend(push(&mut s, &input.as_bytes()[cut..]));
         out.extend(s.finish());
         assert_eq!(out, whole.bytes, "cut at {cut}");
         assert_eq!(s.tally(), &whole.tally, "cut at {cut}");
@@ -231,7 +245,7 @@ fn an_occurrence_split_across_every_boundary_is_redacted() {
 fn a_tally_counts_emitted_bytes_only() {
     let r = redaction(&[("A", &["0123456789"])]);
     let mut s = r.stream();
-    let out = s.push(b"0123456789abc");
+    let out = push(&mut s, b"0123456789abc");
     assert_eq!(out, b"****");
     assert_eq!(
         (s.tally().total(), r.named(s.tally())),
@@ -265,11 +279,19 @@ fn tallies_are_equal_only_when_every_count_and_the_total_are() {
 fn a_scan_reports_the_first_covered_byte() {
     let r = redaction(&[("A", &["*secret"])]);
     assert_eq!(r.filler(), b'#');
-    assert_eq!(r.scan(b"ab*secret").first, Some(2));
-    assert_eq!(r.scan(b"nothing here").first, None);
+    assert_eq!(scan(&r, b"ab*secret").first, Some(2));
+    assert_eq!(scan(&r, b"nothing here").first, None);
     let mut s = r.stream();
-    let _ = s.push(b"0123456789");
-    let _ = s.push(b"*secret");
+    let _ = push(&mut s, b"0123456789");
+    let _ = push(&mut s, b"*secret");
+    let _ = s.finish();
+    assert_eq!(s.first_covered(), Some(10));
+
+    // An occurrence that is still held whole is not reported yet.
+    let r = redaction(&[("A", &["*secret"]), ("B", &["xy"])]);
+    let mut s = r.stream();
+    assert_eq!(push(&mut s, b"0123456789xy"), b"012345");
+    assert_eq!(s.first_covered(), None);
     let _ = s.finish();
     assert_eq!(s.first_covered(), Some(10));
 }
@@ -332,7 +354,7 @@ fn body(
     on: &Arc<Rec>,
 ) -> Redacted<Frames> {
     let mut seed = Tally::default();
-    seed.add(&r.scan(b"").tally);
+    seed.add(&scan(r, b"").tally);
     Redacted::new(
         Frames(frames),
         r,
@@ -453,6 +475,103 @@ fn a_redacted_body_drops_trailers_discards_held_bytes_and_reports_a_cut() {
     assert_eq!(*on.ends.lock().unwrap(), [(Ending::Cut, 0)]);
 }
 
+/// The redaction of real values, each found in every spelling.
+fn values(secrets: &[(&str, &str)]) -> Arc<Redaction> {
+    let values: Vec<_> = secrets
+        .iter()
+        .map(|(n, v)| (*n, Secret::new((*v).to_owned())))
+        .collect();
+    let entries = values.iter().map(|(n, v)| (*n, v, vec![]));
+    Arc::new(Redaction::of(SessionForms::build(entries)).unwrap())
+}
+
+/// A value that looks like escaped text, and a text in which as many of its beginnings as the
+/// search keeps end at one place (`more` of them more).
+fn many_readings(more: usize) -> (Arc<Redaction>, String) {
+    let value = format!("3{}", "4".repeat(20));
+    (values(&[("A", &value)]), "%34".repeat(KEPT + more))
+}
+
+/// Exactly the bound passes untouched. One more ends the body: what was held is dropped, nothing
+/// after it goes out, and the end has its own name. Control: `Stream::push` giving up.
+#[test]
+fn a_body_with_too_many_readings_ends_there_and_what_was_held_is_dropped() {
+    let before = "x".repeat(200);
+    let (r, fits) = many_readings(0);
+    let on = rec(Some(true));
+    let (out, err) = drain(body(vec![data(&before), data(&fits), data("end")], &r, &on));
+    assert_eq!((out.concat(), err), (format!("{before}{fits}end"), None));
+    assert_eq!(*on.ends.lock().unwrap(), [(Ending::Complete, 0)]);
+
+    let (r, over) = many_readings(1);
+    let on = rec(Some(true));
+    let (out, err) = drain(body(vec![data(&before), data(&over), data("end")], &r, &on));
+    let held = r.longest() - 1;
+    assert_eq!(out, ["x".repeat(200 - held)]);
+    assert_eq!(err.as_deref(), Some(TooMany.to_string().as_str()));
+    assert_eq!(*on.ends.lock().unwrap(), [(Ending::TooMany, 0)]);
+
+    let mut s = r.stream();
+    let _ = push(&mut s, before.as_bytes());
+    assert_eq!((s.held(), s.push(over.as_bytes())), (held, Err(TooMany)));
+    assert_eq!((s.held(), s.push(b"end")), (0, Err(TooMany)));
+    assert_eq!(s.finish(), b"");
+}
+
+/// The report of such an end that fails takes the place of its error, as for every other end.
+#[test]
+fn a_failed_report_of_too_many_readings_errors_as_one() {
+    let (r, over) = many_readings(1);
+    let (out, err) = drain(body(vec![data(&over)], &r, &rec(Some(false))));
+    assert!(out.is_empty());
+    assert_eq!(err.as_deref(), Some(Unreported.to_string().as_str()));
+}
+
+/// A header line at the bound passes; one past it refuses the response, near the name and past
+/// what the search of the name reads. Control: `headers`' own scan.
+///
+/// A line that has too many readings only when an escaped capital is read as its small letter
+/// refuses the response near the name, where any case counts, and passes further on. Control:
+/// `in_lead_any_case` taking a refusal for an echo.
+#[test]
+fn a_header_line_with_too_many_readings_is_refused() {
+    let far = "x".repeat(200);
+    for pad in ["", far.as_str()] {
+        let (r, fits) = many_readings(0);
+        let fits = header_map(&[("x-echo", &format!("{pad}{fits}"))]);
+        assert_eq!(headers(&r, &fits).unwrap().0, fits);
+        let (r, over) = many_readings(1);
+        let over = header_map(&[("x-echo", &format!("{pad}{over}"))]);
+        assert_eq!(headers(&r, &over), Err(Echoed), "{}", pad.len());
+    }
+
+    let r = values(&[("A", &format!("41{}", "a".repeat(20)))]);
+    let folded = "%41".repeat(KEPT + 1);
+    let near = header_map(&[("x-echo", &folded)]);
+    assert_eq!(headers(&r, &near), Err(Echoed));
+    let away = header_map(&[("x-echo", &format!("{far}{folded}"))]);
+    assert_eq!(headers(&r, &away).unwrap().0, away);
+}
+
+/// The largest value the store takes, over a long body of its bytes in each spelling: all of it
+/// covered, whatever the pieces. Work that follows the matches takes minutes here.
+#[test]
+fn a_long_value_of_one_byte_in_every_spelling_is_covered_whole() {
+    let r = values(&[("A", &"/".repeat(8 * 1024))]);
+    for unit in ["/", "%2F", "/%2f", "\\/", "\\u002f/"] {
+        let text = unit.repeat(256 * 1024 / unit.len());
+        let mut s = r.stream();
+        let mut out: Vec<u8> = text
+            .as_bytes()
+            .chunks(4096)
+            .flat_map(|piece| push(&mut s, piece))
+            .collect();
+        out.extend(s.finish());
+        assert!(out == star(text.len()).as_bytes(), "{unit}");
+        assert_eq!(s.tally().total(), text.len() as u64, "{unit}");
+    }
+}
+
 /// A body dropped before its end still reports, with the counts so far.
 #[test]
 fn a_body_dropped_before_its_end_reports_it_once() {
@@ -525,7 +644,7 @@ fn a_redacted_body_of_held_bytes_only_ends_with_them() {
 fn a_discarded_stream_holds_nothing() {
     let r = redaction(&[("A", &["0123456789"])]);
     let mut s = r.stream();
-    let _ = s.push(b"01234");
+    let _ = push(&mut s, b"01234");
     assert_eq!(s.held(), 5);
     s.discard();
     assert_eq!(s.held(), 0);
@@ -600,6 +719,29 @@ fn a_mixed_case_form_in_a_header_name_is_refused() {
     assert!(headers(&r, &header_map(&[("x", "abcdef")])).is_ok());
 }
 
+/// A name is lower-cased before it is read here, so a capital written as an escape stands beside
+/// others that lost their case: the value is looked for in any spelling and any case at once.
+/// Control: `Finder::folded`.
+#[test]
+fn a_value_spelled_in_a_header_name_is_refused_in_any_case() {
+    let r = values(&[("A", "Ab/CdEfGh")]);
+    for name in [
+        "x-ab%2fcdefgh",
+        "x-Ab%2FCdEfGh",
+        "x-%41b%2FCdEfGh",
+        "x-%41%62%2f%43%64%45%66%47%68",
+    ] {
+        assert_eq!(
+            headers(&r, &header_map(&[(name, "1")])),
+            Err(Echoed),
+            "{name}"
+        );
+    }
+    // Allow: a name that spells something else, and the small letters in a value.
+    let other = header_map(&[("x-ab%2ecdefgh", "ab%2fcdefgh")]);
+    assert_eq!(headers(&r, &other).unwrap().0, other);
+}
+
 #[test]
 fn a_redacted_value_keeps_the_bytes_outside_its_runs() {
     let r = redaction(&[("A", &["secret"])]);
@@ -636,7 +778,7 @@ fn reference(
                 }
             }
         }
-        counts.push(mine.iter().filter(|c| **c).count() as u64);
+        counts.extend([mine.iter().filter(|c| **c).count() as u64]);
         for (c, m) in covered.iter_mut().zip(&mine) {
             *c |= *m;
         }
@@ -699,6 +841,10 @@ fn b1_case() -> impl Strategy<Value = (String, Vec<String>, Vec<u8>, Vec<usize>)
                 body.extend_from_slice(f.expose().as_bytes());
                 body.extend_from_slice(b" | ");
             }
+            for f in spellings(&secret) {
+                body.extend_from_slice(f.as_bytes());
+                body.extend_from_slice(b" | ");
+            }
             let encoded: Vec<String> = [
                 base64::engine::general_purpose::STANDARD,
                 base64::engine::general_purpose::URL_SAFE,
@@ -714,16 +860,46 @@ fn b1_case() -> impl Strategy<Value = (String, Vec<String>, Vec<u8>, Vec<usize>)
         })
 }
 
+/// `secret` as encoders write it, computed here: three sets of characters kept, a space as `%20`
+/// or `+`, both cases of the digits; a JSON string's own escapes; and every byte escaped.
+fn spellings(secret: &str) -> Vec<String> {
+    let each = |f: &dyn Fn(u8) -> String| secret.bytes().map(f).collect::<String>();
+    let mut out = Vec::new();
+    for keep in ["", "/", "!'()*"] {
+        for (space, upper) in [("%20", true), ("%20", false), ("+", true), ("+", false)] {
+            out.push(each(&|b| match char::from(b) {
+                ' ' => space.to_owned(),
+                c if c.is_ascii_alphanumeric() || "-._~".contains(c) || keep.contains(c) => {
+                    c.to_string()
+                }
+                _ if upper => format!("%{b:02X}"),
+                _ => format!("%{b:02x}"),
+            }));
+        }
+    }
+    out.push(each(&|b| match b {
+        b'"' | b'\\' => format!("\\{}", char::from(b)),
+        _ => char::from(b).to_string(),
+    }));
+    out.push(each(&|b| match b {
+        b'"' | b'\\' | b'/' => format!("\\{}", char::from(b)),
+        b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+        _ => format!("\\u{b:04X}"),
+    }));
+    out.push(each(&|b| format!("%{b:02x}")));
+    out
+}
+
 fn split_run(r: &Arc<Redaction>, body: &[u8], cuts: &[usize]) -> (Vec<u8>, Tally) {
     let mut s = r.stream();
     let mut out = Vec::new();
     let mut rest = body;
     for c in cuts {
         let (piece, tail) = rest.split_at((*c).min(rest.len()));
-        out.extend(s.push(piece));
+        out.extend(push(&mut s, piece));
         rest = tail;
     }
-    out.extend(s.push(rest));
+    out.extend(push(&mut s, rest));
     out.extend(s.finish());
     (out, s.tally().clone())
 }
@@ -745,9 +921,12 @@ proptest! {
         };
         let (out, _) = split_run(&r, &body, &cuts);
         prop_assert_eq!(out.len(), body.len());
-        prop_assert_eq!(&out, &r.bytes(&body));
+        prop_assert_eq!(&out, &bytes(&r, &body));
         for f in sally_core::audit::secret_forms(&secret) {
             prop_assert!(!occurs(&out, f.expose().as_bytes()));
+        }
+        for f in spellings(&secret) {
+            prop_assert!(!occurs(&out, f.as_bytes()), "{f} survived");
         }
         for e in &encoded {
             prop_assert!(!occurs(&out, e.as_bytes()), "{e} survived");
@@ -777,7 +956,7 @@ proptest! {
         };
         prop_assert!(!all.contains(&r.filler()));
         let (out, tally) = split_run(&r, &body, &cuts);
-        let whole = r.scan(&body);
+        let whole = scan(&r, &body);
         prop_assert_eq!(&out, &whole.bytes);
         prop_assert_eq!(&tally, &whole.tally);
         let plain: Vec<(String, Vec<Vec<u8>>)> = secrets

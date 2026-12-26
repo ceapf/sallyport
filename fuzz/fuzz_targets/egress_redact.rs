@@ -2,14 +2,17 @@
 //! read literally).
 //!
 //! The input gives a secret (mapped onto the store's value rules: printable ASCII, no space at
-//! either end), a split pattern and a body; the body gets the secret's forms spliced in at
-//! input-chosen places. Invariants: never panics; a session whose forms hold every filler
-//! candidate is refused, and only then; the output has the input's length and is the same for
-//! the split and for one piece, and so are the counts; a byte no occurrence covers (computed
-//! here, independently) is the upstream's own and a covered one is the filler, so the client
-//! learns nothing of a covered byte but its run's length; no form occurs in the output
-//! (literal); the counts equal the covered bytes; header redaction of the same bytes as a value
-//! never panics, keeps that length, and leaves no form either.
+//! either end), a split pattern and a body; the body gets the secret's forms, and the secret in
+//! spellings of its bytes, spliced in at input-chosen places. Invariants: never panics; a session
+//! whose forms hold every filler candidate is refused, and only then; the output has the input's
+//! length and is the same for the split and for one piece, and so are the counts; a byte no
+//! occurrence covers (computed here, independently, for the value in every spelling) is the
+//! upstream's own and a covered one is the filler, so the client learns nothing of a covered byte
+//! but its run's length; no form and no spelling of the value occurs in the output (literal); the
+//! counts equal the covered bytes; a body is refused only where more beginnings of the value end at
+//! one place than the search keeps, for every split alike, and what went out before is redacted all
+//! the same; header redaction of the same bytes as a value never panics, keeps that length, and
+//! leaves no form either.
 #![no_main]
 #![forbid(unsafe_code)]
 
@@ -18,23 +21,32 @@ use std::sync::Arc;
 use hyper::http::header::{HeaderMap, HeaderValue};
 use libfuzzer_sys::fuzz_target;
 use sally_core::audit::SessionForms;
+use sally_core::audit::spelling::{FAMILIES, Family, KEPT};
 use sally_core::secrets::Secret;
 use sallyd::egress::redact::{FILLERS, Redaction, RedactionError, headers};
 
+#[path = "../../crates/sally-core/src/audit/spelling_reference.rs"]
+mod slow;
+
 /// The store's value rules: printable ASCII, no leading or trailing space.
 fn secret_from(bytes: &[u8]) -> String {
-    let mut s: String = bytes
+    let all: String = bytes
         .iter()
-        .map(|b| char::from(0x21 + b % 94))
+        .map(|b| match b {
+            0xf0.. => ' ',
+            _ => char::from(0x21 + b % 94),
+        })
         .collect();
+    let mut s = all.trim().to_owned();
     if s.is_empty() {
         s.push('x');
     }
     s
 }
 
-/// Every position some occurrence of some pattern covers.
-fn covered(hay: &[u8], patterns: &[&[u8]]) -> Vec<bool> {
+/// Every position some occurrence covers, of `value` in any spelling or of a pattern as it is, and
+/// the most beginnings of `value` that end at one place.
+fn covered(hay: &[u8], value: &[u8], patterns: &[&[u8]]) -> (Vec<bool>, usize) {
     let mut mask = vec![false; hay.len()];
     for p in patterns.iter().filter(|p| !p.is_empty()) {
         for (start, w) in hay.windows(p.len()).enumerate() {
@@ -43,11 +55,13 @@ fn covered(hay: &[u8], patterns: &[&[u8]]) -> Vec<bool> {
             }
         }
     }
-    mask
-}
-
-fn occurs(hay: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+    let mut most = 0;
+    for family in FAMILIES {
+        let (spelled, partial) = slow::reference(family, value, hay);
+        mask.iter_mut().zip(spelled).for_each(|(m, s)| *m |= s);
+        most = most.max(partial);
+    }
+    (mask, most)
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -81,52 +95,72 @@ fuzz_target!(|data: &[u8]| {
     let first_free = FILLERS.iter().find(|c| all.iter().all(|f| !f.contains(c)));
     assert_eq!(first_free, Some(&filler), "not the first free candidate");
 
-    // The body: the rest of the input with forms spliced in where its bytes say.
+    // The body: the rest of the input with forms and spellings spliced in where its bytes say.
     let mut body = Vec::with_capacity(rest.len() * 2);
     for (i, chunk) in rest.chunks(16).enumerate() {
         body.extend_from_slice(chunk);
-        if let Some(&pick) = chunk.first() {
-            if pick % 3 == 0 {
-                body.extend_from_slice(&all[(usize::from(pick) + i) % all.len()]);
+        let how = chunk.iter().fold(0u32, |h, b| h.rotate_left(5) ^ u32::from(*b));
+        match chunk.first() {
+            Some(pick) if pick % 5 == 0 => {
+                body.extend_from_slice(&all[(usize::from(*pick) + i) % all.len()]);
             }
+            Some(pick) if pick % 5 == 1 => {
+                slow::spell(Family::Json, secret.as_bytes(), how, &mut body);
+            }
+            Some(pick) if pick % 5 == 2 => {
+                slow::spell(Family::Percent, secret.as_bytes(), how, &mut body);
+            }
+            _ => {}
         }
     }
 
-    let whole = r.scan(&body);
-    assert_eq!(whole.bytes.len(), body.len());
+    let patterns: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
+    let (mask, most) = covered(&body, secret.as_bytes(), &patterns);
+    let want: Vec<u8> = body
+        .iter()
+        .zip(&mask)
+        .map(|(b, m)| if *m { filler } else { *b })
+        .collect();
+    let clean = |out: &[u8]| !covered(out, secret.as_bytes(), &patterns).0.contains(&true);
 
-    // Any split gives the same bytes and the same counts.
+    // Any split gives the same bytes and the same counts, or the same refusal.
+    let whole = r.scan(&body);
     let mut s = r.stream();
     let mut out = Vec::with_capacity(body.len());
     let mut at = 0usize;
     let mut k = usize::from(seed) | 1;
-    while at < body.len() {
+    let mut refused = false;
+    while at < body.len() && !refused {
         let step = (k % 23).min(body.len() - at);
-        out.extend(s.push(&body[at..at + step]));
+        match s.push(&body[at..at + step]) {
+            Ok(more) => out.extend(more),
+            Err(_) => refused = true,
+        }
         at += step;
         k = k.wrapping_mul(31).wrapping_add(7);
     }
     out.extend(s.finish());
-    assert_eq!(out, whole.bytes);
-    assert_eq!(s.tally(), &whole.tally);
-
-    let patterns: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
-    let mask = covered(&body, &patterns);
-    for ((o, b), m) in out.iter().zip(&body).zip(&mask) {
-        if *m {
-            assert_eq!(*o, filler, "a covered byte is not the filler");
-        } else {
-            assert_eq!(o, b, "an uncovered byte changed");
+    assert_eq!(refused, whole.is_err(), "the split decides a refusal");
+    assert_eq!(out, want[..out.len()], "not what the occurrences cover");
+    assert!(clean(&out), "a form survived");
+    match whole {
+        Err(_) => {
+            assert!(most > KEPT, "refused with {most} beginnings at one place");
+            let plain = FAMILIES.iter().all(|f| slow::plain(*f, secret.as_bytes()));
+            assert!(!plain, "refused for a value without an escape's characters");
+            assert!(out.len() < body.len(), "a refused body went out whole");
+        }
+        Ok(whole) => {
+            assert_eq!(out, whole.bytes);
+            assert_eq!(out.len(), body.len());
+            assert_eq!(s.tally(), &whole.tally);
+            let n_covered = mask.iter().filter(|m| **m).count() as u64;
+            assert_eq!(whole.tally.total(), n_covered);
+            let named = r.named(&whole.tally);
+            assert_eq!(named.is_empty(), n_covered == 0);
+            assert!(named.iter().all(|(n, c)| n == "FUZZ" && *c == n_covered));
         }
     }
-    for f in &all {
-        assert!(!occurs(&out, f), "a form survived");
-    }
-    let n_covered = mask.iter().filter(|m| **m).count() as u64;
-    assert_eq!(whole.tally.total(), n_covered);
-    let named = r.named(&whole.tally);
-    assert_eq!(named.is_empty(), n_covered == 0);
-    assert!(named.iter().all(|(n, c)| n == "FUZZ" && *c == n_covered));
 
     // The same bytes as a header value.
     if let Ok(v) = HeaderValue::from_bytes(&body) {
@@ -135,9 +169,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok((red, _)) = headers(&r, &h) {
             let got = red.get("x-echo").map(HeaderValue::as_bytes).unwrap_or_default();
             assert_eq!(got.len(), body.len());
-            for f in &all {
-                assert!(!occurs(got, f), "a form survived in a header");
-            }
+            assert!(clean(got), "a form survived in a header");
         }
     }
 });

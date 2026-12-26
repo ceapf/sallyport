@@ -2022,11 +2022,11 @@ sallyport/
     `{secret: "secret:NAME", bytes}` for each secret whose forms covered emitted bytes of the
     header values and body together (a byte two secrets cover counts for both), `[]` when none;
     `redacted_bytes` is the filler bytes in all; `end` is `complete`, the tunnel's end for a cut
-    (`limit`, `upstream-closed`, `error`) or `dropped`. It is appended before the body's end
-    reaches the client (before the head, for a body known empty: HEAD, 204, 304); a failed append
-    withholds that end and the tunnel ends `error`. A body dropped before its end (client gone,
-    idle, session stop) still gets its entry, from a task, with the counts so far; it may land
-    after `egress.close` (#72). Residual: redacted bytes streamed mid-body precede the entry
+    (`limit`, `upstream-closed`, `error`), `too-many-readings` (§7 Redaction) or `dropped`. It is
+    appended before the body's end reaches the client (before the head, for a body known empty:
+    HEAD, 204, 304); a failed append withholds that end and the tunnel ends `error`. A body dropped before its
+    end (client gone, idle, session stop) still gets its entry, from a task, with the counts so
+    far; it may land after `egress.close` (#72). Residual: redacted bytes streamed mid-body precede the entry
     (Task 9a-3, superseding the earlier "no redaction count").
   - `egress.deny` (decision `deny`), before the reply: `{reason, target, target_bytes,
     target_cut}` (the request-target masked once, with the session's own forms and every live
@@ -2173,8 +2173,8 @@ sallyport/
     secret, `{basic}` takes RFC 7617's padded standard base64 of `basic_user:secret`
     (`sally-core::audit::basic_credential`); the pairing of placeholder and `basic_user` is
     checked again here, behind the validator. `Credentials` holds each grant's rendered header
-    value as a `Secret` and the redaction of every form of every session secret (sally-core's
-    `secret_forms`, as the audit redactor, plus each rendered value and, for `{basic}`, the blob
+    value as a `Secret` and the redaction of every form of every session secret (those §7
+    Redaction lists, as the audit redactor, plus each rendered value and, for `{basic}`, the blob
     padded and unpadded); it has one constructor and
     `Interception::new` refuses leaves and credentials naming different hosts. Each request builds
     a sensitive `HeaderValue`; everything drops with the session's proxy. Every response on every
@@ -2186,9 +2186,12 @@ sallyport/
     every one occurs is refused `secret-filler`), so lengths and framing never change and no form
     survives (decisions 2 and 7, the last read literally). The forms are sally-core's
     `SessionForms`, built once and read in place. A form in a header name or its `: ` is
-    also looked for in any ASCII case. The redactor holds back the last `longest form − 1` bytes
-    until more arrive or the response completes (decision 3): a streamed response lags by that
-    much; a cut or failed response drops them, wiped. Spliced hosts are never scanned (they never
+    also looked for in any ASCII case, a capital written as an escape included. The redactor
+    holds back the last `longest − 1` bytes until more arrive or the response completes
+    (decision 3), where `longest` is the most bytes a form takes: six times the longest value
+    (`\u00XX` for each byte), or a rendered value or blob if that is longer. A streamed response
+    lags by that much: 239 bytes for a value of 40, 48 KiB for the largest the store takes. A cut
+    or failed response drops them, wiped. Spliced hosts are never scanned (they never
     get a secret).
   - Limits: 100 headers either way. Head size, exact: a request head (request line and blank
     line included) passes iff it is at most 7168 bytes (7 KiB) and is refused from 7169 (431,
@@ -2291,8 +2294,9 @@ sallyport/
     `{path, stream, messages, bytes, sha256, max_tokens}` (the bound the backend was given). A
     chat of `sessions.chat` has actor `driver`, `method` in place of `path`, and, as its
     `llm.deny` and `llm.response` too, `driven: true` and `client`, with no `status` (§4.1).
-  - `llm.deny` (decision `deny`): `{reason, status, method?, path?, field?}` (`status` null when
-    the connection closes unanswered). Reasons: 400 `malformed`, `http-version`,
+  - `llm.deny` (decision `deny`): `{reason, status, method?, path?, field?, field_withheld?}`
+    (`status` null when the connection closes unanswered; `field_withheld`, the path's length in
+    bytes, stands in place of a `field` over 64 KiB). Reasons: 400 `malformed`, `http-version`,
     `transfer-encoding`, `content-length`, `unexpected-body`, `unknown-field`, `bad-value`,
     `missing-field`, `too-many`, `too-deep`, `non-text-part`, `n-must-be-1`, `token-limit`,
     `body-too-large` (a schema, named by `field`), `body-error`; 404 `not-found`; 408
@@ -2457,23 +2461,49 @@ sallyport/
   crash between the first entry and its head, or a log cut to its first entry and its head
   removed), fails unless `--allow-empty`.
 - **Redaction** (`sally-core::audit::Redactor`). This is the one full list of the forms; other
-  documents point here. The forms of a secret (`sally-core::audit::secret_forms`):
+  documents point here. The forms of a secret (`sally-core::audit::SessionForms`):
   - the raw value;
-  - its percent-encodings: all-upper or all-lower hex digits within one occurrence, the
-    unreserved characters kept plus one of three keep-sets (none, `/`, `!'()*`), a space as
-    `%20` or `+` (twelve spellings, each kept once);
-  - the one JSON-string spelling `serde_json` writes: short escapes for `"`, `\` and the
-    control characters that have one, other control characters as lower-case `\u00XX`, every
-    other character as itself;
+  - every spelling of it in a URL or a form: each byte as itself or as `%XX`, the digits in
+    either case, a space also as `+`, in any mix within one occurrence;
+  - every spelling of it in a JSON string (RFC 8259 §7): each byte as itself, as `\u00XX` with
+    the digits in either case, or as its short escape (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`,
+    `\t`), in any mix within one occurrence. The two families are not mixed with each other;
   - its base64 in both alphabets at all three alignments, trimmed to the characters that do not
-    depend on neighbouring bytes, so the base64 of any string containing the secret is caught;
-    a base64 form under 12 characters is left out.
+    depend on neighbouring bytes, so the base64 of any string containing the secret is caught
+    as it is, none of its own characters escaped (#514); a base64 form under 12 characters is
+    left out.
 
   Matches become `[REDACTED:NAME]`. The token proxy's response redaction uses the same forms
   (held per session in `SessionForms`) plus, per grant, each rendered header value and, for a
-  `{basic}` grant, its blob padded and unpadded (which skip the 12-character floor), with a
-  same-length filler and no name (Tasks 9a-3, 9b). What the forms do not cover is THREAT_MODEL
-  §6 (encodings, gaps of the redaction forms, #249).
+  `{basic}` grant, its blob padded and unpadded (which skip the 12-character floor) as it is,
+  none of its own characters escaped (#514), with a same-length filler and no name (Tasks 9a-3,
+  9b). What the forms do not cover is THREAT_MODEL §6 (encodings, gaps of the redaction forms).
+
+  The spellings are not listed and compared one by one. One search per family
+  (`sally-core::audit::spelling`) reads the text in every way it can be read at once: a `\` or a
+  `%` is itself and may begin an escape, a `+` is itself and a space. It is a prefix-function
+  search (Knuth-Morris-Pratt) whose states each stand for a beginning of the value that ends at
+  the byte just read; it finds every occurrence, overlapping ones included, and covers exactly the
+  bytes they take. More than one state lives at a byte only where the text can be read in several
+  ways that all match the value, which takes a value that itself looks like escaped text, or that
+  begins as the digits of an escape do (`344444`), and a text built from such escapes. At most
+  4 are kept (`spelling::KEPT`). A search also keeps where the bytes of its live states began: at
+  most 6 MiB for the largest value, for one family and one open response, given back when the
+  response ends. So one value takes at most 12 MiB in a response, and 384 MiB over the default 32
+  connections; only a value that looks like escaped text comes near it. There is no bound over a
+  session. A text that needs more states than are kept is refused, because what is left unread
+  could hold the value: a log text becomes `[REDACTED:too-many-readings]` (its entry stays), a
+  response header refuses the response (`upstream-echoed-secret`), and a response body ends
+  there, what was held back wiped, its `egress.response` saying `too-many-readings`. A value that
+  holds eight backslashes in a row and anything after them (so nine in a row) has even its honest
+  echo, as it is or in a JSON string, refused; runs of `%`, `+` or digits pass.
+  What the redaction of a response costs does not grow with the body: 3 to 7 ns a byte for one
+  secret with all its forms, on ordinary text or JSON (0.2 to 0.5 s of work for 64 MiB, the
+  default `network.max_response_bytes`, and 1 to 2 minutes, spread over the transfer, for the
+  16 GiB a manifest may set), and 22 to 31 ns where the body is the value over and over. A body
+  built against a value that looks like escaped text costs up to 95 ns a byte (6.4 s for 64 MiB),
+  at most 9 ms in one poll (the limit is 10). It is the dearest pair a long search found, not a proven
+  bound. The cost adds up over a session's grants.
   Text the sandbox chose, and any text that can carry it (podman's and the kernel's messages,
   a panic payload), is never cut or escaped by the code that builds an entry (open, fix planned:
   several control-socket refusal entries still escape and cut their text first, #293; they carry
@@ -2501,13 +2531,15 @@ sallyport/
   carried set together, every hit located in the original text and overlapping hits merged, so
   no earlier pass can eat part of a form of another live session's secret (RT-SEC-15). The
   search finds every occurrence of a form, those that overlap one of the same form included (a
-  value whose start repeats at its end), in time linear in the text plus the form
-  (`redact_str`). `target_bytes` is the raw length and `target_cut` says whether the
+  value whose start repeats at its end), in one pass over the text per form and family
+  (`redact_str`; its cost is below). `target_bytes` is the raw length and `target_cut` says whether the
   masked text was cut; the method is masked, then cut to 256 bytes, and the entry does not say
   it was cut (by design). Text a builder puts in plain args uncut and unescaped (an `egress.allow`
   host, lower-cased only) needs no declaration: the writer's whole-args pass masks it.
-  A panic payload, and a failed podman command's stderr, is held whole up to 64 KiB or
-  withheld whole, never cut before the logs mask it. A path the launch scan names
+  A panic payload, a failed podman command's stderr, and the path of a chat request's refused
+  member (`llm.deny`'s `field`) are held whole up to 64 KiB or withheld whole, never cut before
+  the logs mask it; of the path the entry then gives the length (`field_withheld`), and the
+  client is still told the whole of it. A path the launch scan names
   in a refusal is shown raw, never Debug-escaped; a detail in the plain style escapes
   nothing itself, so it can hold DEL, C1 controls and bidi overrides that the audit line's
   JSON encoding leaves as they are: a viewer of the audit escapes them for display. A failed
@@ -2515,14 +2547,17 @@ sallyport/
   daemon-chosen constant (`crash::join_text`): tokio's own text escapes the panic
   message, so the payload is only in the oplog's panic line. The operational log masks a value
   before it escapes and caps it; its callers pass values raw. The work under the writer's lock
-  for one entry is bounded by the largest declared text: an `llm.deny` field, a
-  refused key's path, under `llm::body::MAX_BODY` (4 MiB raw), masked whole and then cut at 64
-  bytes; it costs one mask per refused request, at most the LLM server's rate per session
-  (`llm::server::RATE`, 5 per second, burst 10, taken before any refusal), measured at 0.05 s
-  for the body check and the resolve together in a debug build. The lock is the daemon's one
-  writer, so several sessions each at that rate add up. A tool call's texts are under
-  the tool-call frame cap (256 KiB raw) and are escaped and hashed whole; #174 streams the
-  escape and the digest.
+  for one entry is bounded by the largest declared text, a tool call's: under the tool-call frame
+  cap (256 KiB raw), masked whole, and escaped and hashed whole (#174 streams the escape and the
+  digest). Measured in a release build, for one secret: an entry of a whole frame takes 1 to 4 ms
+  for an ordinary value of 40 bytes, 6 ms for 8 KiB of one repeated byte, and at most 20 ms for a
+  value that itself looks like escaped text, on the text built against it that a long search found
+  to cost most. One session sends at most 20 frames a second (burst 40; `rpc::agent::RATE`), so
+  entries of that last kind take up to half a second of the lock in a second, and a burst 0.9 s;
+  an approved action is masked again in each entry that holds it (`tool.pending`,
+  `approval.decide`, `tool.run`). An `llm.deny` field takes at most 6 ms, 5 a second. The lock is
+  the daemon's one writer, so the cost adds up over the live secrets, the entries and the
+  sessions. No limit holds one session's share of it (open, fix planned, #544).
   Redaction covers forms only: text that is not a form of a secret (a value the sandbox
   transformed, a CONNECT host it logs lower-cased, #160) is not redacted anywhere. A store
   value under 16 bytes is stored and reported short (`SHORT_SECRET_BYTES`: its base64 forms are

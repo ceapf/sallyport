@@ -280,11 +280,14 @@ fn the_largest_store_value_builds() {
     assert!(Credentials::new(&[s], v).is_ok());
 }
 
-/// The bound covers the longest form of the largest store value (its percent-encoding, three
-/// bytes per byte) plus the longest format the manifest accepts (1024 bytes). Checked when the
-/// tests compile, so a smaller bound does not build.
-const _: () =
-    assert!(3 * sally_core::secrets::MAX_VALUE_BYTES + 1024 <= super::super::redact::MAX_FORM);
+/// The bound covers the longest spelling of the largest store value (six bytes per byte, as
+/// `\u00XX`), and that value in the longest format the manifest accepts (1024 bytes). Checked
+/// when the tests compile, so a smaller bound does not build.
+const _: () = {
+    use sally_core::secrets::MAX_VALUE_BYTES;
+    assert!(6 * MAX_VALUE_BYTES <= super::super::redact::MAX_FORM);
+    assert!(MAX_VALUE_BYTES + 1024 <= super::super::redact::MAX_FORM);
+};
 
 #[test]
 fn the_redaction_covers_every_secret_its_forms_and_each_rendered_value() {
@@ -304,17 +307,18 @@ fn the_redaction_covers_every_secret_its_forms_and_each_rendered_value() {
         format!("tok {gh} end"),
         format!("k={}", value("KEY")),
     ] {
-        let s = r.scan(echo.as_bytes());
+        let s = r.scan(echo.as_bytes()).unwrap();
         assert_eq!(s.first, Some(0), "{echo}");
         assert_eq!(s.bytes.len(), echo.len());
         assert!(!String::from_utf8_lossy(&s.bytes).contains(&gh));
     }
     // A value no grant names is not kept, so it is not redacted.
-    assert_eq!(r.scan(value("UNUSED").as_bytes()).first, None);
-    // The longest form: the 24-byte KEY value's base64 at alignment 0 (32 characters), longer
-    // than "tok " + GH's value + " end" (31).
+    let unused = r.scan(value("UNUSED").as_bytes()).unwrap();
+    assert_eq!(unused.first, None);
+    // The longest occurrence: the 24-byte KEY value with every byte as `\u00XX`, longer than its
+    // base64 (32 characters) and than "tok " + GH's value + " end" (31).
     assert_eq!((value("KEY").len(), gh.len() + 8), (24, 31));
-    assert_eq!(r.longest(), 32);
+    assert_eq!(r.longest(), 6 * 24);
 }
 
 /// ARCHITECTURE §7: a `{basic}` grant's redaction covers the rendered
@@ -332,14 +336,16 @@ fn a_basic_grants_redaction_covers_its_rendered_value_and_blob_with_and_without_
         assert_eq!(r.filler(), b'*');
         let rendered = format!("Basic {b}");
         assert_eq!(
-            r.bytes(rendered.as_bytes()),
+            r.bytes(rendered.as_bytes()).unwrap(),
             fill(rendered.len()).as_bytes()
         );
-        assert_eq!(r.bytes(b.as_bytes()), fill(b.len()).as_bytes(), "{user}");
+        let got = r.bytes(b.as_bytes()).unwrap();
+        assert_eq!(got, fill(b.len()).as_bytes(), "{user}");
         let bare = b.trim_end_matches('=');
         let echo = format!("\"{bare}\"");
         let want = format!("\"{}\"", fill(bare.len()));
-        assert_eq!(r.bytes(echo.as_bytes()), want.as_bytes(), "{user}");
+        let got = r.bytes(echo.as_bytes()).unwrap();
+        assert_eq!(got, want.as_bytes(), "{user}");
     }
 }
 

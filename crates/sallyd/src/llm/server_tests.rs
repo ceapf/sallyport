@@ -1675,44 +1675,59 @@ fn a_denied_requests_method_path_and_field_are_masked_before_their_cut() {
     }
 }
 
-/// The largest text declared in `SHORT_STYLE` is a refused key's path
-/// from a body of [`body::MAX_BODY`] bytes. One unknown top-level key fills such a body, the
-/// real body check names it, and `llm.deny`'s builder declares it: forms throughout and one
-/// across the cut at 64 are masked before the cut. The key needs no JSON escape, so the field
-/// is the whole key; the value needs no `\xNN` either, so a run of it is its only spelling.
+/// A secret's value that needs neither a JSON escape nor a `\xNN`: a run of it is its only
+/// spelling in a refused key and in the entry.
+const KEYED: &str = "te-secret-0123456789abcdef";
+
+/// A member's name of `bytes` bytes that holds [`KEYED`] throughout, once across the cut at
+/// `LOGGED_BYTES`.
+fn key_of(bytes: usize) -> String {
+    let mut key = "a".repeat(crate::rpc::record::LOGGED_BYTES - 10);
+    while key.len() + KEYED.len() <= bytes {
+        key.push_str(KEYED);
+    }
+    key.push_str(&"z".repeat(bytes - key.len()));
+    key
+}
+
+/// The real body check's refusal of `body`.
+fn refusal_of(body: &str) -> body::Refusal {
+    body::check(body.as_bytes(), 4096, SchemaLimits::default())
+        .expect_err("an unknown key is refused")
+}
+
+fn no_run_of_keyed(text: &str) {
+    for w in KEYED.as_bytes().windows(8) {
+        let w = std::str::from_utf8(w).expect("ASCII");
+        assert!(!text.contains(w), "{w:?} in {text}");
+    }
+}
+
+/// The longest path of a refused member that `llm.deny` holds: an unknown key of exactly
+/// [`MAX_LOGGED_FIELD`] bytes, named by the real body check and declared by the real builder.
+/// Forms throughout and one across the cut at 64 are masked before the cut.
 /// Control: masking after the cut leaves the straddling form's head.
 #[test]
-fn a_refused_key_filling_the_largest_body_is_masked_before_its_cut() {
-    use crate::rpc::record::LOGGED_BYTES;
+fn a_refused_key_at_the_logged_cap_is_masked_before_its_cut() {
     use sally_core::audit::{MAX_ARGS_BYTES, Redactor};
-    let value = "te-secret-0123456789abcdef";
+    let value = KEYED;
     let union = Redactor::new([("Y", value)]);
-    let (open, close) = ("{\"", "\":0}");
-    let room = body::MAX_BODY - open.len() - close.len();
-    let mut key = "a".repeat(LOGGED_BYTES - 10);
-    while key.len() + value.len() <= room {
-        key.push_str(value);
-    }
-    key.push_str(&"z".repeat(room - key.len()));
-    let raw = format!("{open}{key}{close}");
-    assert_eq!(raw.len(), body::MAX_BODY);
-    let r = body::check(raw.as_bytes(), 4096, SchemaLimits::default())
-        .expect_err("an unknown key is refused");
-    // The field is the whole key, so it is under the body by the JSON around the key.
+    let key = key_of(MAX_LOGGED_FIELD);
+    let r = refusal_of(&format!("{{\"{key}\":0}}"));
+    // The field is the whole key.
     assert!(
         r.field == key,
         "the field is not the whole key: {} bytes",
         r.field.len()
     );
+    assert_eq!(r.field.len(), 65_536);
     let e = NewEntry::new(Actor::Sallyd, "llm.deny");
     let v = deny_entry(e, r.reason.as_str(), Some(400), None, Some(&r.field)).resolved(&union);
     let shown = v["field"].as_str().expect("the field is logged");
     // The cut may fall inside the placeholder itself.
     assert!(shown.contains("[REDACTED:"), "{shown}");
-    for w in value.as_bytes().windows(8) {
-        let w = std::str::from_utf8(w).expect("ASCII");
-        assert!(!shown.contains(w), "{w:?} in {shown}");
-    }
+    no_run_of_keyed(shown);
+    assert!(v.get("field_withheld").is_none(), "{v}");
     assert!(v.to_string().len() <= MAX_ARGS_BYTES);
     crate::written::assert_stored_as_resolved(
         || {
@@ -1720,5 +1735,58 @@ fn a_refused_key_filling_the_largest_body_is_masked_before_its_cut() {
             deny_entry(e, r.reason.as_str(), Some(400), None, Some(&r.field))
         },
         || Redactor::new([("Y", value)]),
+    );
+}
+
+/// A refused member's path over [`MAX_LOGGED_FIELD`] never reaches the writer, whole or in part:
+/// the stored entry has its raw length as `field_withheld`, no `field`, and still its reason and
+/// status. One byte over; a key that fills the largest body; and a nested key at the cap, which
+/// only the path in front of it takes over.
+#[test]
+fn a_refused_key_over_the_logged_cap_leaves_only_its_length() {
+    use sally_core::audit::Redactor;
+    let top = |bytes: usize| format!("{{\"{}\":0}}", key_of(bytes));
+    let around = top(100).len() - 100;
+    let full = body::MAX_BODY - around;
+    assert_eq!(top(full).len(), body::MAX_BODY);
+    let nested = format!(
+        "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\",\"{}\":0}}]}}",
+        key_of(MAX_LOGGED_FIELD)
+    );
+    for (body, withheld) in [
+        (top(MAX_LOGGED_FIELD + 1), MAX_LOGGED_FIELD + 1),
+        (top(full), full),
+        (nested, "messages[0].".len() + MAX_LOGGED_FIELD),
+    ] {
+        let r = refusal_of(&body);
+        assert_eq!(
+            (r.reason.as_str(), r.field.len()),
+            ("unknown-field", withheld)
+        );
+        let e = NewEntry::new(Actor::Sallyd, "llm.deny");
+        let e = deny_entry(e, r.reason.as_str(), Some(400), None, Some(&r.field));
+        let line = crate::written::written_with(e, Redactor::new([("Y", KEYED)]));
+        assert_eq!(
+            line["args"],
+            json!({"reason": "unknown-field", "status": 400, "field_withheld": withheld})
+        );
+        no_run_of_keyed(&line.to_string());
+    }
+}
+
+/// The client is told the whole path of the member it sent, also when the entry withholds it.
+#[tokio::test]
+async fn the_reply_names_a_withheld_field_whole() {
+    let (llm, _, sink) = setup_with(Fake::default());
+    let key = key_of(MAX_LOGGED_FIELD + 1);
+    let r = exchange(&llm, &post(&format!("{{\"{key}\":0}}"))).await;
+    assert_eq!(status(&r), 400);
+    assert!(
+        body(&r)["error"]["param"] == json!(key),
+        "not the whole key"
+    );
+    assert_eq!(
+        sink.last("llm.deny"),
+        json!({"reason": "unknown-field", "status": 400, "field_withheld": key.len()})
     );
 }

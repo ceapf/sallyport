@@ -1,15 +1,18 @@
-//! Redaction of secret values in audit arguments (SI-3, SI-4; ARCHITECTURE §7, Redaction).
+//! Redaction of secret values in audit arguments (SI-3, SI-4; RT-SEC-07, RT-SEC-15; ARCHITECTURE
+//! §7, Redaction).
 //!
-//! For every secret the redactor knows the raw value, its percent-encoding, and its base64 in
-//! all three alignments and both alphabets, trimmed to the characters that depend only on the
-//! secret and not on neighbouring bytes, so the base64 of *any* string containing the secret is
-//! caught. Base64 patterns shorter than [`MIN_BASE64_PATTERN`] characters are skipped as too
-//! collision-prone (the store warns when a value is under 16 bytes). Matches are replaced by
-//! `[REDACTED:NAME]`.
+//! For every secret the redactor finds the value in every spelling of its bytes in a JSON string
+//! or a URL, mixed freely ([`super::spelling`]), and its base64 in all three alignments and both
+//! alphabets, trimmed to the characters that depend only on the secret and not on neighbouring
+//! bytes, so the base64 of *any* string containing the secret is caught. Base64 patterns shorter
+//! than [`MIN_BASE64_PATTERN`] characters are skipped as too collision-prone (the store warns when
+//! a value is under 16 bytes). Matches are replaced by `[REDACTED:NAME]`. A text that can be read
+//! in more ways than the search keeps goes whole.
 //!
-//! [`secret_forms`] gives the same forms to the token proxy's response redaction, so the two
-//! cannot drift; the proxy adds the grant-specific ones itself: each injected header value, and
-//! for a `{basic}` grant its [`basic_credential`] blob, padded and unpadded.
+//! [`SessionForms`] gives the same value and the same patterns to the token proxy's response
+//! redaction, so the two cannot drift; the proxy adds the grant-specific ones itself: each
+//! injected header value, and for a `{basic}` grant its [`basic_credential`] blob, padded and
+//! unpadded.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -18,6 +21,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
+use super::spelling::{Borders, FAMILIES, TooMany, occurrences_of};
 use crate::secrets::Secret;
 
 /// Base64 patterns shorter than this many characters are not used.
@@ -25,6 +29,8 @@ pub const MIN_BASE64_PATTERN: usize = 12;
 /// Nesting beyond this is replaced wholesale.
 const MAX_DEPTH: usize = 32;
 const DEEP_MARKER: &str = "[REDACTED:too-deep]";
+/// What a text becomes that can be read in more ways than the search keeps ([`TooMany`]).
+const READINGS_MARKER: &str = "[REDACTED:too-many-readings]";
 
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -42,7 +48,18 @@ enum Needle {
 
 struct Pattern {
     needle: Needle,
+    /// Whether the needle is a value, found in every spelling; the other patterns are found as
+    /// they are.
+    value: bool,
     placeholder: String,
+}
+
+/// Whether `patterns` find all that a pattern `needle` would: they hold it, and as a value if it
+/// is one.
+fn known(patterns: &[Pattern], held: &[Arc<SessionForms>], needle: &str, value: bool) -> bool {
+    patterns
+        .iter()
+        .any(|p| (p.value || !value) && text(held, &p.needle) == Some(needle))
 }
 
 /// The text of `needle`: its own, or the form it points at in `held`.
@@ -141,13 +158,11 @@ impl Redactor {
             }
             count += 1;
             let placeholder = format!("[REDACTED:{name}]");
-            for needle in forms(value.as_bytes(), value) {
-                if !patterns
-                    .iter()
-                    .any(|p| text(&[], &p.needle) == Some(&needle))
-                {
+            for form in forms(value) {
+                if !known(&patterns, &[], form.expose(), form.is_value()) {
                     patterns.push(Pattern {
-                        needle: Needle::Owned(Secret::new(needle)),
+                        value: form.is_value(),
+                        needle: Needle::Owned(form.text),
                         placeholder: placeholder.clone(),
                     });
                 }
@@ -184,12 +199,10 @@ impl Redactor {
                 count += 1;
                 let placeholder = format!("[REDACTED:{name}]");
                 for (form, f) in list.iter().enumerate() {
-                    let known = patterns
-                        .iter()
-                        .any(|p| text(&held, &p.needle) == Some(f.expose().as_str()));
-                    if !known {
+                    if !known(&patterns, &held, f.expose(), f.is_value()) {
                         patterns.push(Pattern {
                             needle: Needle::Held { set, secret, form },
+                            value: f.is_value(),
                             placeholder: placeholder.clone(),
                         });
                     }
@@ -226,11 +239,31 @@ impl Redactor {
     }
 
     /// Pushes a hit for every occurrence of each of this redactor's patterns in `s`.
-    fn push_hits<'p>(&'p self, s: &str, hits: &mut Vec<(usize, usize, &'p str)>) {
+    ///
+    /// # Errors
+    /// [`TooMany`] when `s` can be read in more ways than the search for a value keeps.
+    fn push_hits<'p>(
+        &'p self,
+        s: &str,
+        hits: &mut Vec<(usize, usize, &'p str)>,
+    ) -> Result<(), TooMany> {
         for p in &self.patterns {
-            let Some(needle) = text(&self.held, &p.needle) else {
+            // No spelling of a needle is shorter than the needle.
+            let Some(needle) = text(&self.held, &p.needle).filter(|n| n.len() <= s.len()) else {
                 continue;
             };
+            if p.value {
+                let borders = Borders::of(needle.as_bytes());
+                for family in FAMILIES {
+                    let found = occurrences_of(family, &borders, needle.as_bytes(), s.as_bytes())?;
+                    hits.extend(
+                        found
+                            .into_iter()
+                            .map(|r| (r.start, r.end, p.placeholder.as_str())),
+                    );
+                }
+                continue;
+            }
             for start in occurrences(s, needle) {
                 hits.push((
                     start,
@@ -239,6 +272,7 @@ impl Redactor {
                 ));
             }
         }
+        Ok(())
     }
 }
 
@@ -257,14 +291,16 @@ impl Masks<'_> {
     /// that overlaps an earlier match of the same form is located too ([`occurrences`];
     /// RT-SEC-15). Where two matches cover the same bytes, the entry's own placeholder is
     /// shown. The work is, per pattern, linear in the text's length plus the form's, and then
-    /// a sort of the hits found.
+    /// a sort of the hits found. A text that can be read in more ways than the search for a value
+    /// keeps becomes [`READINGS_MARKER`]: what the search left unread could hold the value.
     #[must_use]
     pub fn redact_str<'s>(&self, s: &'s str) -> Cow<'s, str> {
         let mut hits: Vec<(usize, usize, &str)> = Vec::new();
-        for r in self.own {
-            r.push_hits(s, &mut hits);
+        for r in self.own.iter().map(|r| &**r).chain([self.writer]) {
+            if r.push_hits(s, &mut hits).is_err() {
+                return Cow::Owned(READINGS_MARKER.to_owned());
+            }
         }
-        self.writer.push_hits(s, &mut hits);
         if hits.is_empty() {
             return Cow::Borrowed(s);
         }
@@ -339,7 +375,28 @@ impl Masks<'_> {
 /// holder drops. The egress proxy's response redaction reads them in place, and so does the
 /// audit and operational logs' [`Redactor::from_forms`], over the sets of every live session.
 pub struct SessionForms {
-    secrets: Vec<(String, Vec<Secret<String>>)>,
+    secrets: Vec<(String, Vec<Form>)>,
+}
+
+/// One text a redaction looks for: a secret's value, in every spelling of its bytes, or a text
+/// that is looked for as it is.
+pub struct Form {
+    text: Secret<String>,
+    value: bool,
+}
+
+impl Form {
+    /// The text itself.
+    #[must_use]
+    pub fn expose(&self) -> &String {
+        self.text.expose()
+    }
+
+    /// Whether this is a secret's value, to be found in every spelling.
+    #[must_use]
+    pub const fn is_value(&self) -> bool {
+        self.value
+    }
 }
 
 impl fmt::Debug for SessionForms {
@@ -364,7 +421,7 @@ impl SessionForms {
     pub fn build<'a>(
         entries: impl IntoIterator<Item = (&'a str, &'a Secret<String>, Vec<Secret<String>>)>,
     ) -> Arc<Self> {
-        let mut secrets: Vec<(String, Vec<Secret<String>>)> = Vec::new();
+        let mut secrets: Vec<(String, Vec<Form>)> = Vec::new();
         for (name, value, extra) in entries {
             if !secrets.iter().any(|(n, _)| n == name) {
                 secrets.push((name.to_owned(), Vec::new()));
@@ -372,10 +429,12 @@ impl SessionForms {
             let Some((_, forms)) = secrets.iter_mut().find(|(n, _)| n == name) else {
                 continue;
             };
-            for form in secret_forms(value.expose()).into_iter().chain(extra) {
-                let known = forms.iter().any(|f| f.expose() == form.expose());
-                if !form.expose().is_empty() && !known {
-                    forms.push(form);
+            let extra = extra.into_iter().map(|text| Form { text, value: false });
+            for form in self::forms(value.expose()).into_iter().chain(extra) {
+                match forms.iter_mut().find(|f| f.expose() == form.expose()) {
+                    Some(f) => f.value |= form.value,
+                    None if form.expose().is_empty() => {}
+                    None => forms.push(form),
                 }
             }
         }
@@ -383,56 +442,32 @@ impl SessionForms {
     }
 
     /// Each secret's name and its forms, in the order built.
-    pub fn secrets(&self) -> impl Iterator<Item = (&str, &[Secret<String>])> {
+    pub fn secrets(&self) -> impl Iterator<Item = (&str, &[Form])> {
         self.secrets.iter().map(|(n, f)| (n.as_str(), f.as_slice()))
     }
 }
 
-/// Every form of `value` the audit redactor replaces: the raw value, its percent-encodings, its
-/// JSON-escaped form, and its trimmed base64 in both alphabets at all three alignments (forms
-/// shorter than [`MIN_BASE64_PATTERN`] characters left out). Each form appears once; an empty
-/// value has none.
+/// Every text the audit redactor looks for to find `value`: the value itself, which it finds in
+/// every spelling, and its trimmed base64 in both alphabets at all three alignments (texts
+/// shorter than [`MIN_BASE64_PATTERN`] characters left out). Each appears once; an empty value
+/// has none.
 #[must_use]
 pub fn secret_forms(value: &str) -> Vec<Secret<String>> {
-    if value.is_empty() {
-        return Vec::new();
-    }
-    forms(value.as_bytes(), value)
-        .into_iter()
-        .map(Secret::new)
-        .collect()
+    forms(value).into_iter().map(|f| f.text).collect()
 }
 
-/// Every form of a secret worth redacting. Every intermediate that holds the secret or an
-/// encoding of it is sized up front (so it never reallocates and leaves a copy behind) and wiped
-/// when dropped; a form already in the list is dropped, wiped, too (Task 9a-3 review M1).
-fn forms(bytes: &[u8], raw: &str) -> Vec<String> {
-    let mut out = vec![raw.to_owned()];
-    // Percent-encoding as real encoders produce it: both hex cases, `+` for space (forms), and
-    // the characters common encoders leave alone (`/` for Python's `quote`, `!'()*` for
-    // `encodeURIComponent`).
-    for safe in [&b""[..], b"/", b"!'()*"] {
-        for plus_space in [false, true] {
-            for upper in [true, false] {
-                let mut pct = percent_encode(bytes, upper, plus_space, safe);
-                if !out.contains(&*pct) {
-                    out.push(std::mem::take(&mut *pct));
-                }
-            }
-        }
+/// [`secret_forms`], the value marked. Every intermediate that holds the secret or an encoding of
+/// it is sized up front (so it never reallocates and leaves a copy behind) and wiped when dropped;
+/// a form already in the list is dropped, wiped, too (Task 9a-3 review M1).
+fn forms(raw: &str) -> Vec<Form> {
+    if raw.is_empty() {
+        return Vec::new();
     }
-    // The secret as it appears inside a JSON string (quotes and backslashes escaped): at most
-    // six bytes per input byte (`\u00XX`) plus the quotes.
-    let mut json = Zeroizing::new(Vec::with_capacity(
-        bytes.len().saturating_mul(6).saturating_add(2),
-    ));
-    if serde_json::to_writer(&mut *json, raw).is_ok()
-        && let Ok(text) = std::str::from_utf8(&json)
-        && let Some(inner) = text.strip_prefix('"').and_then(|j| j.strip_suffix('"'))
-        && !out.iter().any(|o| o == inner)
-    {
-        out.push(inner.to_owned());
-    }
+    let bytes = raw.as_bytes();
+    let mut out = vec![Form {
+        text: Secret::new(raw.to_owned()),
+        value: true,
+    }];
     for alphabet in [STANDARD, URL_SAFE] {
         for lead in 0..3usize {
             let mut data = Zeroizing::new(Vec::with_capacity(lead.saturating_add(bytes.len())));
@@ -446,9 +481,13 @@ fn forms(bytes: &[u8], raw: &str) -> Vec<String> {
             if let Some(p) = encoded
                 .get(start..end)
                 .filter(|p| p.len() >= MIN_BASE64_PATTERN)
-                && !out.iter().any(|o| o == p)
+                && !out.iter().any(|o| o.expose() == p)
             {
-                out.push(p.to_owned());
+                // TODO(#514): one that holds `/` or `+` is not found where that is escaped.
+                out.push(Form {
+                    text: Secret::new(p.to_owned()),
+                    value: false,
+                });
             }
         }
     }
@@ -500,31 +539,6 @@ fn base64_no_pad(data: &[u8], alphabet: &[u8; 64]) -> Zeroizing<String> {
     out
 }
 
-/// RFC 3986 unreserved characters and `safe` kept, everything else `%XX` (a space is `+` when
-/// `plus_space`, as in `application/x-www-form-urlencoded`).
-/// The result is sized for the worst case (every byte `%XX`) and wiped on drop.
-fn percent_encode(bytes: &[u8], upper: bool, plus_space: bool, safe: &[u8]) -> Zeroizing<String> {
-    let digits: &[u8; 16] = if upper {
-        b"0123456789ABCDEF"
-    } else {
-        b"0123456789abcdef"
-    };
-    let hex = |n: u8| char::from(digits.get(usize::from(n & 15)).copied().unwrap_or(b'0'));
-    let mut out = Zeroizing::new(String::with_capacity(bytes.len().saturating_mul(3)));
-    for &b in bytes {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) || safe.contains(&b) {
-            out.push(char::from(b));
-        } else if plus_space && b == b' ' {
-            out.push('+');
-        } else {
-            out.push('%');
-            out.push(hex(b >> 4));
-            out.push(hex(b));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -545,6 +559,26 @@ mod tests {
         assert_eq!(occurrences("éaéaé", "éaé"), [0, 3]);
     }
 
+    /// Every needle of up to five of two letters in every text of nine: the places a comparison at
+    /// each start finds.
+    #[test]
+    fn occurrences_are_those_a_plain_comparison_finds() {
+        let words = |len: usize| {
+            (0..1u32 << len).map(move |bits| {
+                (0..len)
+                    .map(|i| if bits >> i & 1 == 0 { 'a' } else { 'b' })
+                    .collect::<String>()
+            })
+        };
+        for needle in (1..=5).flat_map(words) {
+            for text in words(9) {
+                let plain = |at: &usize| text[*at..].starts_with(&needle);
+                let want: Vec<usize> = (0..text.len()).filter(plain).collect();
+                assert_eq!(occurrences(&text, &needle), want, "{needle} in {text}");
+            }
+        }
+    }
+
     fn s(v: &str) -> Secret<String> {
         Secret::new(v.to_owned())
     }
@@ -563,13 +597,10 @@ mod tests {
         // `encodeURIComponent` (ECMA-262, URI handling) keeps the unreserved characters and
         // `!'()*`; written out by hand, never computed here. The red-team canaries cannot hold
         // `'` (the container searches single-quote) or `*` (the filler), so this holds them.
-        let f: Vec<String> = secret_forms("k'*!()v x")
-            .iter()
-            .map(|x| x.expose().clone())
-            .collect();
-        assert!(f.contains(&"k'*!()v%20x".to_owned()), "{f:?}");
-        assert!(f.contains(&"k'*!()v+x".to_owned()), "{f:?}");
-        assert!(f.contains(&"k%27%2A%21%28%29v%20x".to_owned()), "{f:?}");
+        let r = Redactor::new([("K", "k'*!()v x")]);
+        for text in ["k'*!()v%20x", "k'*!()v+x", "k%27%2A%21%28%29v%20x"] {
+            assert_eq!(r.redact_str(text), "[REDACTED:K]", "{text}");
+        }
     }
 
     #[test]
@@ -594,6 +625,30 @@ mod tests {
         assert_eq!(got[1], ("B".to_owned(), vec!["b-value".to_owned()]));
     }
 
+    /// Only a value is looked for in every spelling: its base64 and the extras are not, and a text
+    /// that is a value of its name in one place and an extra in another is.
+    #[test]
+    fn session_forms_say_which_text_is_a_value() {
+        let (value, other) = (s("a value/with space"), s("Token x"));
+        let f = SessionForms::build([
+            ("A", &value, vec![s("Token x"), s("a value/with space")]),
+            ("A", &other, vec![]),
+            ("B", &value, vec![s("Token x")]),
+        ]);
+        let values: Vec<(&str, Vec<&str>)> = f
+            .secrets()
+            .map(|(name, forms)| {
+                let values = forms.iter().filter(|x| x.is_value());
+                (name, values.map(|x| x.expose().as_str()).collect())
+            })
+            .collect();
+        let want = [
+            ("A", vec!["a value/with space", "Token x"]),
+            ("B", vec!["a value/with space"]),
+        ];
+        assert_eq!(values, want);
+    }
+
     /// On the same value, `from_forms` replaces everything `new` does (raw,
     /// percent-encoded, JSON-escaped, and the base64 of a string holding it), the same way.
     #[test]
@@ -608,6 +663,11 @@ mod tests {
                 .iter()
                 .map(|f| format!("<{}>", f.expose())),
         );
+        // The value ends in `/ x"y`: as a URL and a JSON string spell it.
+        let stem = value.trim_end_matches("/ x\"y");
+        for tail in ["%2F%20x%22y", "/+x%22y", "/ x\\\"y", "\\/ x\\u0022y"] {
+            corpus.push(format!("<{stem}{tail}>"));
+        }
         for lead in ["", "q", "qq"] {
             let joined = format!("{lead}{value}");
             corpus.push(base64_no_pad(joined.as_bytes(), STANDARD).to_string());

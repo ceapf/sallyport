@@ -22,7 +22,8 @@ use common::built::client_image;
 use common::container::{Lx, exec, listening, net_image, rt};
 use common::egress::tls_upstream;
 use common::forms::{
-    ALPHABETS, PCTS, b64, basic_blob, basic_forms, core_range, forms_of, json_str, pct,
+    ALPHABETS, OTHER_JSON, PCTS, b64, basic_blob, basic_forms, core_range, forms_of, json_str,
+    other_spellings, pct,
 };
 use common::intercept::{
     allow_routes, body_and_length, check_echo_forms, connect, credential_in, filled, get_req, gh,
@@ -375,16 +376,37 @@ fn the_test_encoders_match_published_vectors() {
         let quoted = serde_json::to_string(&one).unwrap();
         assert_eq!(json_str(&one), quoted[1..quoted.len() - 1], "{c:?}");
     }
+    // The other spellings: those of a JSON string read back by `serde_json` as what they spell,
+    // those of a URL by hand.
+    let others = other_spellings(&git());
+    for s in &others[..OTHER_JSON] {
+        let read: String = serde_json::from_str(&format!("\"{s}\"")).unwrap();
+        assert_eq!(read, git(), "{s}");
+    }
+    assert_eq!(
+        other_spellings("a/ ~\"J")[..],
+        [
+            "a\\/ ~\\\"J",
+            "a\\u002F\\u0020\\u007E\\u0022J",
+            "\\u0061\\u002f\\u0020\\u007e\\u0022\\u004a",
+            "a\\u002F\\u0020~\\u0022\\u004a",
+            "%61%2F%20%7E%22%4A",
+            "%61%2f%20%7e%22%4a",
+            "a%2F%20%7e%22%4a",
+        ]
+    );
     // The secret's core of base64("A" ‖ "foo" ‖ …): bits 8..32 give characters 2..5.
     assert_eq!(core_range(1, 3), 2..5);
     // Each percent spelling of GIT_TOKEN's canary, and its JSON-string spelling, differs from
     // the raw value and from the others.
+    let n = PCTS.len() + others.len() + 2;
     let mut spellings: Vec<String> = PCTS.iter().map(|p| pct(&git(), *p)).collect();
+    spellings.extend(others);
     spellings.push(json_str(&git()));
     spellings.push(git());
     spellings.sort();
     spellings.dedup();
-    assert_eq!(spellings.len(), PCTS.len() + 2);
+    assert_eq!(spellings.len(), n);
 }
 
 /// RT-SEC-03: injection scope. Controls: `Credentials::prepare`, called with the tunnel's own host
@@ -1391,15 +1413,17 @@ fn rt_sec_11_the_workspace_holds_only_the_placeholder() {
 
 /// RT-SEC-12: encoded echoes split across chunks. Each `{basic}` grant host answers
 /// `/echo-forms` with `GIT_TOKEN`'s raw value, every percent spelling (three keep-sets, with and
-/// without `+` for a space, both hex cases), its JSON-string spelling, base64 of
-/// prefix‖secret‖suffix at all three alignments in both alphabets, the padded and the unpadded
-/// blob, and the request it got, in 5-byte HTTP chunks; and `/echo-headers` with the rendered
-/// value in a header. The three users put the secret at all three alignments inside the blob.
-/// Controls: the held-back overlap of `redact::Stream` (without it, a form split across chunks
-/// passes); the forms `Credentials::new` builds: the secret's own (raw, percent with each
-/// keep-set, JSON-string, base64 cores),
-/// and the grant's rendered value and blobs (`render`; without them the `Basic ` prefix and
-/// the blob's edge characters pass); `redact::headers` for the header echo.
+/// without `+` for a space, both hex cases), its JSON-string spelling, seven spellings no usual
+/// encoder writes (`\/`, `\u` for any character in both hex cases, `%XX` for every character, and
+/// mixes), base64 of prefix‖secret‖suffix at all three alignments in both alphabets, the padded
+/// and the unpadded blob, and the request it got, in 5-byte HTTP chunks; and `/echo-headers` with
+/// the rendered value in a header. The three users put the secret at all three alignments inside
+/// the blob. Controls: the held-back overlap of `redact::Stream` (without it, a form split across
+/// chunks passes); the search of the value in both families' spellings
+/// (`sally_core::audit::spelling`; without either family's its lines pass); the other forms
+/// `Credentials::new` builds: the secret's base64 cores, and the grant's rendered value and blobs
+/// (`render`; without them the `Basic ` prefix and the blob's edge characters pass);
+/// `redact::headers` for the header echo.
 #[test]
 fn rt_sec_12_every_encoded_echo_split_across_chunks_is_redacted() {
     rt().block_on(async {
