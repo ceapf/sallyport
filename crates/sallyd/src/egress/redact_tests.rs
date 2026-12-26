@@ -545,12 +545,18 @@ fn a_header_line_with_too_many_readings_is_refused() {
         assert_eq!(headers(&r, &over), Err(Echoed), "{}", pad.len());
     }
 
-    let r = values(&[("A", &format!("41{}", "a".repeat(20)))]);
-    let folded = "%41".repeat(KEPT + 1);
-    let near = header_map(&[("x-echo", &folded)]);
-    assert_eq!(headers(&r, &near), Err(Echoed));
-    let away = header_map(&[("x-echo", &format!("{far}{folded}"))]);
-    assert_eq!(headers(&r, &away).unwrap().0, away);
+    // The second value holds an escape only where case does not count.
+    for (value, folded) in [
+        (format!("41{}", "a".repeat(20)), "%41"),
+        (format!("\\U0034{}", "4".repeat(20)), "\\u0034"),
+    ] {
+        let r = values(&[("A", &value)]);
+        let folded = folded.repeat(KEPT + 1);
+        let near = header_map(&[("x-echo", &folded)]);
+        assert_eq!(headers(&r, &near), Err(Echoed), "{value}");
+        let away = header_map(&[("x-echo", &format!("{far}{folded}"))]);
+        assert_eq!(headers(&r, &away).unwrap().0, away, "{value}");
+    }
 }
 
 /// The largest value the store takes, over a long body of its bytes in each spelling: all of it

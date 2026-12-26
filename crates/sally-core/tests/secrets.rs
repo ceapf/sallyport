@@ -250,6 +250,19 @@ fn short_values_are_flagged_but_stored() {
 }
 
 #[test]
+fn values_that_look_like_escaped_text_are_flagged_but_stored() {
+    let mut store = SecretStore::empty(PathBuf::from("/nonexistent/secrets.toml"));
+    let value = "a-long-value%2Fwith-one-escape";
+    let escaped = store.set("A", value.to_owned()).unwrap();
+    assert!(escaped.escaped && !escaped.short);
+    assert_eq!(store.get("A").unwrap().expose(), value);
+    let plain = store.set("B", value.replace("%2F", "/")).unwrap();
+    assert!(!plain.escaped);
+    let both = store.set("C", "x\\n".to_owned()).unwrap();
+    assert!(both.escaped && both.short);
+}
+
+#[test]
 fn secret_count_is_bounded() {
     let mut store = SecretStore::empty(PathBuf::from("/nonexistent/secrets.toml"));
     for i in 0..MAX_SECRETS {
