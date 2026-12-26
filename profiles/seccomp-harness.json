@@ -744,9 +744,183 @@
      "op": "SCMP_CMP_EQ",
      "value": 2,
      "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 1
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 0,
+     "valueTwo": 0
     }
    ],
-   "comment": "Address family 2 (ARCHITECTURE section 3.4).",
+   "comment": "Address family 2: TCP by default (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 2,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 1
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 6,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 2: TCP (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 2,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 2
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 0,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 2: UDP by default (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 2,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 2
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 17,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 2: UDP (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 2,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 2
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 1,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 2: ICMP (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 2,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 3
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 1,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 2: raw ICMP (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 2,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 3
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 255,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 2: raw IP (ARCHITECTURE section 3.4; RT-NET-12).",
    "names": [
     "socket"
    ]
@@ -759,9 +933,156 @@
      "op": "SCMP_CMP_EQ",
      "value": 10,
      "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 1
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 0,
+     "valueTwo": 0
     }
    ],
-   "comment": "Address family 10 (ARCHITECTURE section 3.4).",
+   "comment": "Address family 10: TCP by default (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 10,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 1
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 6,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 10: TCP (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 10,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 2
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 0,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 10: UDP by default (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 10,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 2
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 17,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 10: UDP (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 10,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 2
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 58,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 10: ICMPv6 (ARCHITECTURE section 3.4; RT-NET-12).",
+   "names": [
+    "socket"
+   ]
+  },
+  {
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "op": "SCMP_CMP_EQ",
+     "value": 10,
+     "valueTwo": 0
+    },
+    {
+     "index": 1,
+     "op": "SCMP_CMP_MASKED_EQ",
+     "value": 15,
+     "valueTwo": 3
+    },
+    {
+     "index": 2,
+     "op": "SCMP_CMP_EQ",
+     "value": 58,
+     "valueTwo": 0
+    }
+   ],
+   "comment": "Address family 10: raw ICMPv6 (ARCHITECTURE section 3.4; RT-NET-12).",
    "names": [
     "socket"
    ]

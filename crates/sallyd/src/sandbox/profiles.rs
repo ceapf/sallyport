@@ -142,50 +142,64 @@ mod tests {
         }
     }
 
-    /// The address families a role's `socket` rules allow, each as `(family, extra args)`.
-    fn socket_families(role: Role) -> Vec<(u64, usize)> {
-        let mut out: Vec<(u64, usize)> = rules(role)
-            .into_iter()
-            .filter(|r| allows(r, "socket"))
-            .map(|r| {
-                assert_eq!(r["names"], serde_json::json!(["socket"]), "{role:?}: {r}");
-                let args = r["args"].as_array().unwrap();
-                assert_eq!(args[0]["index"], 0, "{role:?}: {r}");
-                assert_eq!(args[0]["op"], "SCMP_CMP_EQ", "{role:?}: {r}");
-                assert!(
-                    r.get("includes")
-                        .is_none_or(|i| i == &serde_json::json!({}))
-                );
-                (args[0]["value"].as_u64().unwrap(), args.len() - 1)
-            })
-            .collect();
-        out.sort_unstable();
-        out
-    }
+    /// The IP sockets workspace and harness may make, as `(family, type, protocol)`, by the
+    /// kernel's numbers; restated here rather than imported from the generator.
+    const IP_SOCKETS: [(u64, u64, u64); 13] = [
+        (2, 1, 0),   // AF_INET, SOCK_STREAM, its default (TCP)
+        (2, 1, 6),   // TCP
+        (2, 2, 0),   // SOCK_DGRAM, its default (UDP)
+        (2, 2, 17),  // UDP
+        (2, 2, 1),   // ICMP
+        (2, 3, 1),   // SOCK_RAW, ICMP
+        (2, 3, 255), // SOCK_RAW, IPPROTO_RAW
+        (10, 1, 0),  // AF_INET6, the same
+        (10, 1, 6),
+        (10, 2, 0),
+        (10, 2, 17),
+        (10, 2, 58), // ICMPv6
+        (10, 3, 58),
+    ];
 
     /// 6b security review H2: an allowlist of address families, never an unconditional
     /// `socket`. AF_VSOCK (40) ignores network namespaces and reaches the hypervisor host.
+    /// A rule for an IP socket holds the family, the type and the protocol together, so that no
+    /// protocol outside the list (MPTCP, SMC, SCTP) can be asked for: the family and the protocol
+    /// by equality on all 64 bits, the type by its low four bits, since the flags of a socket are
+    /// in the same number. Each rule's whole condition is compared, so none can be wider.
     #[test]
-    fn sockets_are_an_allowlist_of_address_families() {
-        for role in [Role::Workspace, Role::Harness] {
-            // AF_UNIX, AF_INET, AF_INET6, AF_NETLINK (NETLINK_ROUTE only).
-            assert_eq!(
-                socket_families(role),
-                [(1, 0), (2, 0), (10, 0), (16, 1)],
-                "{role:?}"
-            );
-            let netlink = rules(role)
+    fn sockets_are_an_allowlist_of_families_types_and_protocols() {
+        use serde_json::json;
+        let eq = |index: u64, value: u64| -> serde_json::Value {
+            json!({"index": index, "value": value, "valueTwo": 0, "op": "SCMP_CMP_EQ"})
+        };
+        let unix = json!([eq(0, 1)]);
+        let netlink_route = json!([eq(0, 16), eq(2, 0)]);
+        let ip = IP_SOCKETS.map(|(family, kind, protocol)| {
+            json!([
+                eq(0, family),
+                {"index": 1, "value": 15, "valueTwo": kind, "op": "SCMP_CMP_MASKED_EQ"},
+                eq(2, protocol),
+            ])
+        });
+        for role in ROLES {
+            let got: Vec<Value> = rules(role)
                 .into_iter()
-                .find(|r| allows(r, "socket") && r["args"][0]["value"] == 16)
-                .unwrap();
-            assert_eq!(netlink["args"][1]["index"], 2);
-            assert_eq!(netlink["args"][1]["value"], 0, "NETLINK_ROUTE");
-            assert_eq!(
-                netlink["args"][1]["op"], "SCMP_CMP_EQ",
-                "equality fails closed"
-            );
+                .filter(|r| allows(r, "socket"))
+                .map(|r| {
+                    assert_eq!(r["names"], json!(["socket"]), "{role:?}: {r}");
+                    assert!(r.get("includes").is_none_or(|i| i == &json!({})));
+                    r["args"].clone()
+                })
+                .collect();
+            let want: Vec<Value> = match role {
+                Role::Inference => vec![unix.clone()],
+                Role::Workspace | Role::Harness => std::iter::once(unix.clone())
+                    .chain(ip.clone())
+                    .chain([netlink_route.clone()])
+                    .collect(),
+            };
+            assert_eq!(got, want, "{role:?}");
         }
-        assert_eq!(socket_families(Role::Inference), [(1, 0)], "AF_UNIX only");
     }
 
     /// Security review: `socketpair` follows the family allowlist too. In every role, exactly

@@ -13,9 +13,10 @@ properties below, so a regenerated profile that drifts fails CI.
   `clone3` is not allowed at all (its flags live in memory seccomp cannot read); it fails with
   the default ENOSYS and libc falls back to `clone`.
 - `socket` is allowed per address family (AF_UNIX, AF_INET, AF_INET6, AF_NETLINK with
-  NETLINK_ROUTE only; inference AF_UNIX only). Families network namespaces do not isolate (AF_VSOCK reaches the hypervisor
-  host) and everything else get ENOSYS. `socketpair` is allowed for AF_UNIX only, in every role;
-  every other family gets ENOSYS too.
+  NETLINK_ROUTE only; inference AF_UNIX only), and for AF_INET and AF_INET6 per type and protocol
+  too (IP_SOCKETS: TCP, UDP and ICMP). Families network namespaces do not isolate (AF_VSOCK
+  reaches the hypervisor host) and everything else get ENOSYS, MPTCP, SMC and SCTP among them.
+  `socketpair` is allowed for AF_UNIX only, in every role; every other family gets ENOSYS too.
 - `setsockopt` is allowed for the pairs of level and option in SOCKET_OPTIONS only, in every role;
   any other pair gets ENOSYS, SO_LINGER among them.
 - Only native architectures: no 32-bit sub-architectures, so `int 0x80` (and `socketcall`,
@@ -45,6 +46,28 @@ REPLACED = frozenset({"clone", "clone3", "socket", "socketpair", "setsockopt"})
 
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 1, 2, 10, 16
 NETLINK_ROUTE = 0
+# socket(2)'s type without its flags (the kernel's SOCK_TYPE_MASK): programs add SOCK_CLOEXEC and
+# SOCK_NONBLOCK to the same number.
+SOCK_TYPE_MASK = 0xF
+SOCK_STREAM, SOCK_DGRAM, SOCK_RAW = 1, 2, 3
+# (family, type, protocol, name): what an IP socket may be. Protocol 0 is the type's default. Raw
+# sockets are listed so that the missing CAP_NET_RAW refuses them, which RT-NET-08 shows.
+# Always a list of what is allowed, for the reason given at SOCKET_OPTIONS.
+IP_SOCKETS = (
+    (AF_INET, SOCK_STREAM, 0, "TCP by default"),
+    (AF_INET, SOCK_STREAM, 6, "TCP"),
+    (AF_INET, SOCK_DGRAM, 0, "UDP by default"),
+    (AF_INET, SOCK_DGRAM, 17, "UDP"),
+    (AF_INET, SOCK_DGRAM, 1, "ICMP"),
+    (AF_INET, SOCK_RAW, 1, "raw ICMP"),
+    (AF_INET, SOCK_RAW, 255, "raw IP"),
+    (AF_INET6, SOCK_STREAM, 0, "TCP by default"),
+    (AF_INET6, SOCK_STREAM, 6, "TCP"),
+    (AF_INET6, SOCK_DGRAM, 0, "UDP by default"),
+    (AF_INET6, SOCK_DGRAM, 17, "UDP"),
+    (AF_INET6, SOCK_DGRAM, 58, "ICMPv6"),
+    (AF_INET6, SOCK_RAW, 58, "raw ICMPv6"),
+)
 # (level, option, name): what the programs of the images and curl, git and node set in ordinary
 # use (docs/dev/PROBE_NOTES.md). The numbers are the same on both architectures. A program that
 # needs another pair gets it here, by name.
@@ -106,9 +129,25 @@ def strip(profile: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def ip_socket(family: int, kind: int, protocol: int, name: str) -> Rule:
+    return {
+        "names": ["socket"],
+        "action": "SCMP_ACT_ALLOW",
+        "args": [
+            {"index": 0, "value": family, "valueTwo": 0, "op": "SCMP_CMP_EQ"},
+            {"index": 1, "value": SOCK_TYPE_MASK, "valueTwo": kind, "op": "SCMP_CMP_MASKED_EQ"},
+            {"index": 2, "value": protocol, "valueTwo": 0, "op": "SCMP_CMP_EQ"},
+        ],
+        "comment": f"Address family {family}: {name} (ARCHITECTURE section 3.4; RT-NET-12).",
+    }
+
+
 def with_sockets(profile: dict[str, Any], families: list[int]) -> dict[str, Any]:
     rules: list[Rule] = list(profile["syscalls"])
     for family in families:
+        if family in (AF_INET, AF_INET6):
+            rules.extend(ip_socket(*s) for s in IP_SOCKETS if s[0] == family)
+            continue
         args = [{"index": 0, "value": family, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
         if family == AF_NETLINK:
             # NETLINK_ROUTE only, by equality (fails closed; a NE check on the 64-bit argument
