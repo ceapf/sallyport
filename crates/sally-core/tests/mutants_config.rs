@@ -530,9 +530,10 @@ fn literals_do_not_end_a_function_or_add_operands() {
 
 /// The files in mutation scope: the `--file` lists of the Makefile's mutation targets
 /// (`MUTANTS_FILES` and the four `MUTANTS_WIDE_*`), with `$(addprefix …)` and `dir/*.rs`
-/// expanded, so a file added to a list is covered at once. Read as text: nothing here proves
-/// cargo-mutants reaches each one (right `--package`, a parsed `mod` chain, every shard row).
-/// TODO(#193).
+/// expanded, so a file added to a list is covered at once. Read as text: that cargo-mutants
+/// reaches each one is held by three scripts. `scripts/mutants-paths.sh`: it lies in the package
+/// its list's run mutates. `scripts/mutants-reach.sh`: cargo-mutants follows a `mod` chain to it.
+/// `scripts/nightly-shards.sh`: every shard of its set has a row in the nightly.
 fn mutation_scope() -> Vec<String> {
     let make = std::fs::read_to_string(root().join("Makefile")).unwrap();
     let vars = [
