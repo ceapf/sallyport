@@ -1,5 +1,5 @@
-//! Response redaction inside intercepted tunnels (Task 9a-3; maintainer decisions 2, 3 and 7,
-//! the last read literally).
+//! Response redaction inside intercepted tunnels (RT-SEC-12; Task 9a-3; maintainer decisions 2, 3
+//! and 7, the last read literally).
 //!
 //! Every byte covered by an occurrence of any form of any of the session's secrets is replaced
 //! by the session's filler byte, and nothing else: the output has the input's length, so framing

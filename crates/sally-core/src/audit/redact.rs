@@ -1,4 +1,5 @@
-//! Redaction of secret values in audit arguments (SI-3, SI-4; ARCHITECTURE §7, Redaction).
+//! Redaction of secret values in audit arguments (SI-3, SI-4; RT-SEC-07, RT-SEC-15; ARCHITECTURE
+//! §7, Redaction).
 //!
 //! For every secret the redactor finds the value in every spelling of its bytes in a JSON string
 //! or a URL, mixed freely ([`super::spelling`]), and its base64 in all three alignments and both

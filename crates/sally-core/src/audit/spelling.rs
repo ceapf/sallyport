@@ -1,5 +1,5 @@
-//! The search for a secret in every spelling of a family, mixed freely (SI-3; ARCHITECTURE §7,
-//! Redaction).
+//! The search for a secret in every spelling of a family, mixed freely (SI-3; RT-SEC-12;
+//! ARCHITECTURE §7, Redaction).
 //!
 //! A text that a program encodes and another decodes can carry a secret whose bytes are each
 //! written in one of several ways: `/` as `/`, `\/` or `\u002f` in a JSON string, `+` as `+` or
@@ -297,7 +297,8 @@ impl Trail {
     }
 
     /// Of two paths that end at one place, whether each of the newest `k` bytes of `a` begins no
-    /// later than the same byte of `b`. The walk is bounded: a "no" where "yes" is right keeps a state too many and loses nothing.
+    /// later than the same byte of `b`. The walk is bounded: a "no" where "yes" is right keeps a
+    /// state too many and loses nothing.
     fn no_later(&self, mut a: Run, mut b: Run, mut k: u64) -> bool {
         for _ in 0..RUNS_COMPARED {
             if a == b {

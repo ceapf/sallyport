@@ -2022,11 +2022,11 @@ sallyport/
     `{secret: "secret:NAME", bytes}` for each secret whose forms covered emitted bytes of the
     header values and body together (a byte two secrets cover counts for both), `[]` when none;
     `redacted_bytes` is the filler bytes in all; `end` is `complete`, the tunnel's end for a cut
-    (`limit`, `upstream-closed`, `error`), `too-many-readings` (§7 Redaction) or `dropped`. It is appended before the body's end
-    reaches the client (before the head, for a body known empty: HEAD, 204, 304); a failed append
-    withholds that end and the tunnel ends `error`. A body dropped before its end (client gone,
-    idle, session stop) still gets its entry, from a task, with the counts so far; it may land
-    after `egress.close` (#72). Residual: redacted bytes streamed mid-body precede the entry
+    (`limit`, `upstream-closed`, `error`), `too-many-readings` (§7 Redaction) or `dropped`. It is
+    appended before the body's end reaches the client (before the head, for a body known empty:
+    HEAD, 204, 304); a failed append withholds that end and the tunnel ends `error`. A body dropped before its
+    end (client gone, idle, session stop) still gets its entry, from a task, with the counts so
+    far; it may land after `egress.close` (#72). Residual: redacted bytes streamed mid-body precede the entry
     (Task 9a-3, superseding the earlier "no redaction count").
   - `egress.deny` (decision `deny`), before the reply: `{reason, target, target_bytes,
     target_cut}` (the request-target masked once, with the session's own forms and every live
@@ -2494,9 +2494,9 @@ sallyport/
   session. A text that needs more states than are kept is refused, because what is left unread
   could hold the value: a log text becomes `[REDACTED:too-many-readings]` (its entry stays), a
   response header refuses the response (`upstream-echoed-secret`), and a response body ends
-  there, what was held back wiped, its `egress.response` saying `too-many-readings`. A value with
-  a run of eight or more backslashes has even its honest echo, as it is or in a JSON string,
-  refused; runs of `%`, `+` or digits pass.
+  there, what was held back wiped, its `egress.response` saying `too-many-readings`. A value that
+  holds eight backslashes in a row and anything after them (so nine in a row) has even its honest
+  echo, as it is or in a JSON string, refused; runs of `%`, `+` or digits pass.
   What the redaction of a response costs does not grow with the body: 3 to 7 ns a byte for one
   secret with all its forms, on ordinary text or JSON (0.2 to 0.5 s of work for 64 MiB, the
   default `network.max_response_bytes`, and 1 to 2 minutes, spread over the transfer, for the

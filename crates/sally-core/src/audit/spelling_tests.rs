@@ -85,6 +85,39 @@ fn the_bound_is_met_and_not_passed() {
     }
 }
 
+/// ARCHITECTURE §7: a value that holds eight backslashes in a row and anything after them has its
+/// honest echo refused, as it is and in a JSON string. With fewer, or with eight at its end, the
+/// echo is covered whole; so is a run of any other character an escape is made of.
+#[test]
+fn an_honest_echo_is_refused_from_eight_backslashes_and_one_more_character_on() {
+    for run in (1..=12).chain([64]) {
+        for (before, after) in [
+            ("", ""),
+            ("pass", ""),
+            ("", "word"),
+            ("pass", "n"),
+            ("", "\""),
+        ] {
+            let secret = format!("{before}{}{after}", "\\".repeat(run));
+            let string = serde_json::to_string(&secret).unwrap();
+            let string = &string[1..string.len() - 1];
+            let fits = run < 8 || run == 8 && after.is_empty();
+            for echo in [secret.as_str(), string] {
+                let got = searched::<KEPT>(Family::Json, secret.as_bytes(), echo.as_bytes(), &[5]);
+                let want = fits.then(|| vec![true; echo.len()]);
+                assert_eq!(got.ok(), want, "{run} between {before:?} and {after:?}");
+            }
+        }
+    }
+    for c in ["%", "+", "2", "3", "4", "5", "0", "u"] {
+        let secret = c.repeat(64);
+        for family in FAMILIES {
+            let got = searched::<KEPT>(family, secret.as_bytes(), secret.as_bytes(), &[5]);
+            assert_eq!(got.ok(), Some(vec![true; 64]), "64 times {c}");
+        }
+    }
+}
+
 /// A body can be longer than 4 GiB, and a run keeps the low half of where it ends: the ranges are
 /// right wherever in the text that half comes round.
 #[test]

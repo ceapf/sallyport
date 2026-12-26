@@ -204,9 +204,9 @@ pub enum Line {
 
 /// The `/echo-forms` lines before the echoed request, for `secret` and the `Basic` credential
 /// `blob` the request carried: the raw secret, each percent spelling, the JSON-string spelling,
-/// the [`other_spellings`], `base64(prefix ‖ secret ‖ suffix)` padded for prefixes of 0, 1 and 2 bytes in both alphabets
-/// with a suffix of 1, 2 and 3 bytes, the padded blob, and
-/// the unpadded blob before a `"`. No line holds a `\n`.
+/// the [`other_spellings`], `base64(prefix ‖ secret ‖ suffix)` padded for prefixes of 0, 1 and 2
+/// bytes in both alphabets with a suffix of 1, 2 and 3 bytes, the padded blob, and the unpadded
+/// blob before a `"`. No line holds a `\n`.
 pub fn echo_lines(secret: &str, blob: &str) -> Vec<(String, Line)> {
     let mut out = vec![(secret.to_owned(), Line::Whole)];
     out.extend(PCTS.iter().map(|p| (pct(secret, *p), Line::Whole)));
