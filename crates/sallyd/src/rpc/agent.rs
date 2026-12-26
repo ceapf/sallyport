@@ -20,10 +20,10 @@
 //!   through the handler (#54). Its in-flight slot is held until its reply has been
 //!   written or dropped, so the replies the broker holds for a session are at most
 //!   [`MAX_IN_FLIGHT`], however many connections it has and whether or not they read
-//!   (RT-AG-17). Session teardown does drop calls: after [`listen::STOP_GRACE`] (`Handle::shutdown`) or at once (the
-//!   `Handle` dropped). Teardown ends each connection's writer too:
-//!   nothing more is written to the peer (a line in mid-write is cut short, then the stream
-//!   ends), and every queued reply and its slot are dropped.
+//!   (RT-AG-17). Session teardown does drop calls: after [`listen::STOP_GRACE`]
+//!   (`Handle::shutdown`) or at once (the `Handle` dropped). Teardown ends each connection's
+//!   writer too: nothing more is written to the peer (a line in mid-write is cut short, then the
+//!   stream ends), and every queued reply and its slot are dropped.
 //! - A call that ends with no answer gets no reply, and its connection ends with no word of why:
 //!   an entry of it could not be written, or its run section panicked, or the task that writes
 //!   its prompt's decision or withdraw did. No more frames are read; the other calls on the

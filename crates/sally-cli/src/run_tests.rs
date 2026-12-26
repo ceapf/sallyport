@@ -587,7 +587,8 @@ fn input_closed_stops_the_inputs_and_the_run_goes_on() {
 }
 
 /// RT-CLI-01, the CLI's own layer: output that fails the clean-check, on stdout or on stderr, is
-/// shown escaped on its stream and makes the run fail; prompt-like output is only output, and changes nothing.
+/// shown escaped on its stream and makes the run fail; prompt-like output is only output, and
+/// changes nothing.
 #[test]
 fn rt_cli_01_dirty_output_is_escaped_and_prompt_like_output_is_only_output() {
     let d = daemon(
