@@ -103,6 +103,64 @@ fn rt_aud_06_a_slow_entry_does_not_hold_up_another_sessions() {
     go.send(()).unwrap();
     answer.recv_timeout(LONG).unwrap();
     assert_eq!(marks(&dir), ["short", "slow"]);
+    // An append takes the same first step: one that the step refuses, as it does before it masks,
+    // has its answer while another caller is at the writer.
+    let held = log.1.turn(Line::Writer);
+    let (refused, (tx, answer)) = (Arc::clone(&log), channel());
+    std::thread::spawn(move || {
+        let bad = NewEntry::new(Actor::Harness, "Bad").session("a");
+        tx.send(refused.append(bad, AuditLevel::Full))
+    });
+    let answer = answer.recv_timeout(LONG).expect("it asked for the writer");
+    assert!(matches!(answer, Err(AuditError::InvalidEntry(_))));
+    drop(held);
+}
+
+/// Takes the writer's turn on a thread of its own and keeps it until the word: the receiver
+/// hears when it has it.
+fn holds(log: &Arc<SharedAudit>) -> (Sender<()>, Receiver<()>) {
+    let (log, (go, word), (tx, has)) = (Arc::clone(log), channel(), channel());
+    std::thread::spawn(move || {
+        let _turn = log.1.turn(Line::Writer);
+        tx.send(()).unwrap();
+        word.recv_timeout(LONG)
+    });
+    (go, has)
+}
+
+/// An entry that a change of the secrets overtakes gives its turn back twice and no more: the
+/// third time the writer masks it, and it is written ahead of the entry behind it.
+#[test]
+fn an_entry_overtaken_three_times_is_masked_by_the_writer() {
+    let dir = scratch_in_memory("audit-rounds");
+    let log = log_in(&dir);
+    let secret = format!("sp-third-{}", "v".repeat(20));
+    let old = NewEntry::new(Actor::Harness, "rpc.request").session("a");
+    let (go, answer) = masked_first(&log, old.args(json!({ "mark": secret })));
+    log.set_redactor(Redactor::new([("FIRST", "sp-first-value-of-its-own")]));
+    let (mut release, has) = holds(&log);
+    has.recv_timeout(LONG).unwrap();
+    go.send(()).unwrap();
+    until(&log, &Line::Writer, 2);
+    for (name, value) in [("SECOND", "sp-second-value-of-its-own"), ("THIRD", &secret)] {
+        // Behind the entry: this change, then a caller that keeps the writer until the entry is
+        // masked again and back in the line.
+        let (changes, redactor) = (Arc::clone(&log), Redactor::new([(name, value)]));
+        std::thread::spawn(move || changes.set_redactor(redactor));
+        until(&log, &Line::Writer, 3);
+        let (next, has) = holds(&log);
+        until(&log, &Line::Writer, 4);
+        release.send(()).unwrap();
+        has.recv_timeout(LONG).unwrap();
+        until(&log, &Line::Writer, 2);
+        release = next;
+    }
+    let behind = appends(&log, "b", "behind");
+    until(&log, &Line::Writer, 3);
+    release.send(()).unwrap();
+    answer.recv_timeout(LONG).unwrap();
+    behind.recv_timeout(LONG).unwrap().unwrap();
+    assert_eq!(marks(&dir), ["[REDACTED:THIRD]", "behind"]);
 }
 
 /// An entry whose secrets changed after it was masked gives its turn at the writer back while it
@@ -126,11 +184,11 @@ fn an_entry_to_be_masked_again_lets_the_next_one_write() {
     assert_eq!(marks(&dir), ["next", "[REDACTED:AGAIN]"]);
 }
 
-/// An entry that was asked for while a session was live stays masked with that session's secrets,
-/// although they have left the log by the time its turn comes. Control: one asked for later is in
-/// the clear.
+/// An entry that reached the log while a session was live stays masked with that session's
+/// secrets, although they have left the log by the time its turn comes. Control: one that comes
+/// later is in the clear.
 #[test]
-fn an_entry_that_waits_keeps_the_secrets_of_when_it_was_asked_for() {
+fn an_entry_that_waits_keeps_the_secrets_of_when_it_came() {
     let dir = scratch_in_memory("audit-asked");
     let log = log_in(&dir);
     let secret = format!("sp-asked-{}", "v".repeat(20));

@@ -11,7 +11,10 @@
 //!   first served, and a change of the secrets waits in the same line.
 //!
 //! So an entry that has a thread waits for the earlier ones of its own line, and at the writer for
-//! what is there already: at most one entry of each other line, and one change of the secrets.
+//! what is there already: at most one entry of each other line, and one change of the secrets. An
+//! entry to be masked again waits like that each time, three times at most.
+//! An entry stays masked with the secrets that were live when it came here, also when they leave
+//! while it waits. What it waited for before that, a thread or its recorder, does not count.
 //! Nothing is refused, dropped or timed here. The entries that name no session form one line.
 
 use std::collections::{BTreeMap, VecDeque};
