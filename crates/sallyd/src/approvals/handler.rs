@@ -33,10 +33,11 @@ pub struct Prepared {
 ///   not carry (no environment, stdin or flags beyond its fields), or the action grows a field
 ///   for it first.
 /// - [`run`](Self::run) acts on the ticket only. A file target is re-resolved from the mount's
-///   pinned fd (`openat2`, SI-8) and refused if it no longer is the ticket's `host`/`rel`; a
-///   fetch follows no redirect; fetch headers are the harness's, before any injection, so a
-///   secret never reaches a prompt or the audit (SI-3); a fetch sends nothing unless its host's
-///   grants still name exactly the ticket's `credentials` (RT-AG-04).
+///   root, opened and checked again for the call (`openat2`, SI-8), and refused if that root fails
+///   its check or the ticket's `rel` no longer resolves beneath it without links; a fetch follows
+///   no redirect; fetch headers are the harness's, before any injection, so a secret never reaches
+///   a prompt or the audit (SI-3); a fetch sends nothing unless its host's grants still name
+///   exactly the ticket's `credentials` (RT-AG-04).
 pub trait Executor: Send + Sync + 'static {
     /// The session's tools, as `tools/list` returns them.
     fn tools(&self) -> Vec<Tool>;
