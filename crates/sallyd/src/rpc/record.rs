@@ -239,8 +239,9 @@ impl Recorder {
     /// the bound either landed before `last` or fails. Sealed even when `last` is not written.
     /// A second seal writes nothing; so does the control socket's recorder (no session), which
     /// is never sealed. `bound` covers only the drain: writing `last` then waits for `order`,
-    /// which a write stuck inside the sink holds. A stuck sink is the shared audit writer, which
-    /// stalls every session's entries anyway (security review PS-L5).
+    /// which a write stuck inside the sink holds: an entry of this session that is masked, waits
+    /// behind the session's other entries, or is at the audit writer, whose stall stops every
+    /// session's entries anyway.
     pub async fn seal(&self, last: NewEntry, bound: std::time::Duration) -> Sealed {
         if self.session.is_empty() {
             return Sealed {

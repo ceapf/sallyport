@@ -34,7 +34,7 @@
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use sally_core::audit::{AuditError, AuditWriter, SystemClock};
 use sally_core::config::{Config, RUNTIME_PATH_FIELD, default_runtime_path};
@@ -259,7 +259,7 @@ pub fn run(log: &Oplog) -> Result<(), DaemonError> {
     // The other trusted file, through the same reader: a bad lock refuses the start.
     let bundled = super::bundled::read_lock(&dirs.state())?;
     let audit = AuditWriter::open(&dirs.paths.audit(), Box::new(SystemClock))?;
-    let shared = Arc::new(SharedAudit(Mutex::new(audit)));
+    let shared = Arc::new(SharedAudit::over(audit));
     // The same writer the launcher appends to, and the oplog.
     let redactors = Arc::new(Redactors::for_logs(&shared, log));
     let audit: Arc<dyn AuditSink> = shared;

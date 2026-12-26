@@ -201,9 +201,9 @@ fn allow_entry(host: &str) -> NewEntry {
 }
 
 fn shared(dir: &Path) -> Arc<SharedAudit> {
-    Arc::new(SharedAudit(Mutex::new(
+    Arc::new(SharedAudit::over(
         AuditWriter::open(dir, Box::new(SystemClock)).unwrap(),
-    )))
+    ))
 }
 
 /// Every spelling a log could hold of each form of `v`: raw, `\"`-escaped, `\xNN`, and the

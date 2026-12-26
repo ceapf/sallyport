@@ -1956,7 +1956,11 @@ sallyport/
   slot stays taken until its call returns, even after the 5 s timeout. Lookups and audit appends
   share tokio's blocking pool, so stuck lookups take at most 64 of its threads and never delay
   the audit log: the daemon's runtime (`sallyd::daemon::runtime`) has 512 blocking threads, a
-  relation its test pins (#47). Each session also has a share of its own, 16 =
+  relation its test pins (#47). A waiting audit append holds its thread too, and no bound limits
+  how many of them one session has: about 124 at the default limits, and enough to fill the pool
+  with some 400 connections, so that every other session's entries, and the free-space check with
+  its 5 s, wait for a thread (open, fix planned, #553). For lookups each session also has a share
+  of its own, 16 =
   64 / 4 lookups at once (`sallyd::session::lookup`), so one session naming slow-resolving hosts
   cannot take every slot; both bounds hold, and a slot is held only while a lookup is in flight.
   A lookup over either bound is `resolve-failed` at once. Making both numbers configurable: #86.
@@ -2517,10 +2521,19 @@ sallyport/
   each element masked and styled on its own, never joined), or a composite: the approval
   action text, whose broker words are literals and whose request-chosen values are raw
   pieces; the prompt shows the pieces assembled, unmasked (SI-5), and the entry masks each raw
-  piece whole, then escapes, assembles and cuts the text at `AUDIT_ACTION_CHARS`. The writer
-  builds an entry's args under its lock (`audit::fit`): it masks each declared text whole
+  piece whole, then escapes, assembles and cuts the text at `AUDIT_ACTION_CHARS`. An append has
+  two halves. `NewEntry::prepare` builds the entry's args before it asks for the writer
+  (`audit::fit`): it masks each declared text whole
   with every live session's forms, then cuts and escapes it, inserts it into the args, and
-  then redacts the whole args as before. `NewEntry::resolved` gives these args before the fit.
+  then redacts the whole args as before. `AuditWriter::commit` gives the entry its time, number and
+  hash and writes it. It compares the set of forms the entry was masked with, by identity, with
+  its own; if they differ it masks the entry again from the raw args, with its own set, the entry's
+  and the one used before, in one pass, so neither a session that began in between nor one that
+  ended is missed. `sallyd` sees such a change first (`SharedAudit`, `sandbox::audit_log`): the
+  entry gives its turn at the writer back and is masked again before it asks for another, twice at
+  most; one overtaken a third time is masked by `commit`, while the others wait. An entry also
+  carries the set that was live when it reached `SharedAudit`, if that one left while it waited.
+  `NewEntry::resolved` gives these args before the fit.
   At or under the cap the writer stores exactly them; over it, the same masked texts cut lower.
   A test sink that calls `resolved` sees the args before the fit, so a test about a long text
   reads the stored entry through a real writer (`written.rs` in sallyd). So no cut or escape can split or rewrite a form of any live
@@ -2546,18 +2559,34 @@ sallyport/
   task join is a
   daemon-chosen constant (`crash::join_text`): tokio's own text escapes the panic
   message, so the payload is only in the oplog's panic line. The operational log masks a value
-  before it escapes and caps it; its callers pass values raw. The work under the writer's lock
-  for one entry is bounded by the largest declared text, a tool call's: under the tool-call frame
-  cap (256 KiB raw), masked whole, and escaped and hashed whole (#174 streams the escape and the
-  digest). Measured in a release build, for one secret: an entry of a whole frame takes 1 to 4 ms
-  for an ordinary value of 40 bytes, 6 ms for 8 KiB of one repeated byte, and at most 20 ms for a
-  value that itself looks like escaped text, on the text built against it that a long search found
-  to cost most. One session sends at most 20 frames a second (burst 40; `rpc::agent::RATE`), so
-  entries of that last kind take up to half a second of the lock in a second, and a burst 0.9 s;
-  an approved action is masked again in each entry that holds it (`tool.pending`,
-  `approval.decide`, `tool.run`). An `llm.deny` field takes at most 6 ms, 5 a second. The lock is
-  the daemon's one writer, so the cost adds up over the live secrets, the entries and the
-  sessions. No limit holds one session's share of it (open, fix planned, #544).
+  before it escapes and caps it; its callers pass values raw.
+  **One session cannot hold up another's entries** (RT-AUD-06). The writer is one for the whole
+  daemon. Each session has one place in the line for it: its entries go one at a time through
+  masking and writing, in the order they came, and the entries that name no session form one line
+  of their own. Between sessions the writer is taken first come, first served, and a change of the
+  secrets waits in the same line. So an entry waits for the earlier ones of its own session, for
+  the write in progress, and for at most one write of each other session and one change of the
+  secrets; an entry that such a change overtakes waits like that again, three times at most.
+  Nothing is refused, dropped or timed. What the writer does for an entry is the hash, the write and three syncs (the
+  log, the head file, the folder): 3 ms, 6 ms at most, measured in a release build on a local
+  disk. There, a short entry beside a session that sends the dearest frames below at the full
+  rate waited 3 ms (6 ms at most), and beside 32 connections of one session that write without a
+  pause 4 ms (7 ms at most); with masking under one lock it was up to 350 ms and 118 ms.
+  This holds for an entry that has a thread. A session's waiting entries each hold one, and no
+  bound limits how many (open, fix planned, #553; the proxy's resource bounds above).
+  What masking costs is the session's own time. For one entry it is bounded by the largest
+  declared text, a tool call's: under the tool-call frame cap (256 KiB raw), masked whole, and
+  escaped and hashed whole (#174 streams the escape and the digest). Measured in a release build,
+  for one secret: an entry of a whole frame takes 1 to 4 ms for an ordinary value of 40 bytes,
+  6 ms for 8 KiB of one repeated byte, and at most 21 ms for a value that itself looks like
+  escaped text, on the text built against it that a long search found to cost most. One session
+  sends at most 20 frames a second (burst 40; `rpc::agent::RATE`), so entries of that last kind
+  take up to half a second of processor time in a second, and a burst 0.9 s; an approved action is
+  masked again in each entry that holds it (`tool.pending`, `approval.decide`, `tool.run`). An
+  `llm.deny` field takes at most 6 ms, 5 a second. The cost adds up over the live secrets and the
+  entries. One session masks one entry at a time, so it takes at most one core and the memory of
+  one search; sessions mask beside each other, so both add up over them, where one lock held them
+  to one core and one search together.
   Redaction covers forms only: text that is not a form of a secret (a value the sandbox
   transformed, a CONNECT host it logs lower-cased, #160) is not redacted anywhere. A store
   value under 16 bytes is stored and reported short (`SHORT_SECRET_BYTES`: its base64 forms are

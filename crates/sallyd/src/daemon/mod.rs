@@ -15,6 +15,7 @@ pub mod sweep;
 /// tokio's blocking-pool size for the daemon. Stuck name lookups take at most
 /// [`crate::egress::net::MAX_LOOKUPS`] of these threads; audit appends, file walks and the rest
 /// share the remainder, so the pool stays well above the lookup cap.
+/// TODO(#553): a session's waiting appends take a thread each, with no bound of its own.
 pub const MAX_BLOCKING_THREADS: usize = 512;
 
 /// Shutdown's verdict (#239): the ids whose containers were not confirmed gone, from the

@@ -6,6 +6,12 @@
 //! action that then does not happen is harmless. `append` blocks on `fsync`; async callers run
 //! it in `spawn_blocking`.
 //!
+//! **Two halves:** what an append costs grows with the entry's text and the secrets it is masked
+//! for, and that half ([`NewEntry::prepare`]) needs no writer. The other half
+//! ([`AuditWriter::commit`]) gives the entry its number and writes it. A caller that shares the
+//! writer masks before it asks for it, so that one long entry does not hold up the others. The
+//! writer trusts no redactor but its own: an entry masked with another is masked again.
+//!
 //! **Residuals** (all need the access that could rewrite `audit.head` too): deleting entries
 //! 2..N together with the head leaves a one-entry log that verifies; a forged entry appended
 //! right after the head is adopted as a crash leftover. Rotation only moves forward, so a
@@ -198,6 +204,12 @@ impl NewEntry {
         self.decision.as_deref()
     }
 
+    /// The session id as given, if any.
+    #[must_use]
+    pub fn session_value(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
     /// Sets the session id.
     #[must_use]
     pub fn session(mut self, session: impl Into<String>) -> Self {
@@ -269,6 +281,76 @@ impl NewEntry {
             return bad("only inference response metadata may be marked detail");
         }
         Ok(())
+    }
+
+    /// The first half of an append, which needs no writer: the entry checked, its args masked
+    /// with `redactor` and the patterns it carries, and fitted. `None` when `level` filters it.
+    /// `redactor` should be the writer's own ([`AuditWriter::redactor`]); with another, or once
+    /// the writer's has changed, [`AuditWriter::commit`] masks the entry again.
+    ///
+    /// # Errors
+    /// [`AuditError::InvalidEntry`]: nothing can be written.
+    pub fn prepare(
+        self,
+        level: AuditLevel,
+        redactor: &Arc<Redactor>,
+    ) -> Result<Option<Prepared>, AuditError> {
+        self.validate()?;
+        if self.detail == Detail::Full && level == AuditLevel::Actions {
+            return Ok(None);
+        }
+        Ok(Some(Prepared {
+            stored: self.masked(redactor),
+            entry: self,
+            by: Arc::clone(redactor),
+        }))
+    }
+
+    /// The args as stored: masked by `redactor` and the carried patterns in one pass, and fitted.
+    fn masked(&self, redactor: &Redactor) -> fit::Stored {
+        fit::stored(&self.args, &self.texts, &redactor.with_own(&self.own))
+    }
+}
+
+/// An entry with its args masked and fitted, for [`AuditWriter::commit`]. It holds the args as
+/// given too, for a writer whose set of secrets is another by then.
+#[must_use = "the entry is not written until it is committed"]
+pub struct Prepared {
+    entry: NewEntry,
+    /// The set `stored` was masked with, beside the patterns the entry carries.
+    by: Arc<Redactor>,
+    stored: fit::Stored,
+}
+
+impl Prepared {
+    /// Whether `redactor` is the very set the entry was masked with, so that a writer that has it
+    /// writes the entry as it is.
+    #[must_use]
+    pub fn is_masked_with(&self, redactor: &Arc<Redactor>) -> bool {
+        // The set is held here, so no other can stand at its address.
+        Arc::ptr_eq(&self.by, redactor)
+    }
+
+    /// The entry masked with `redactor`: as it is when it was masked with that set, else masked
+    /// again from the args as given. That is one pass with both sets and the patterns the entry
+    /// carries, so a secret that left the set in between stays masked.
+    pub fn masked_with(self, redactor: &Arc<Redactor>) -> Self {
+        if self.is_masked_with(redactor) {
+            return self;
+        }
+        let entry = self.entry.redacted(self.by);
+        Self {
+            stored: entry.masked(redactor),
+            entry,
+            by: Arc::clone(redactor),
+        }
+    }
+}
+
+/// `Debug` omits the args, as the entry's own does.
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Prepared").field(&self.entry).finish()
     }
 }
 
@@ -378,7 +460,7 @@ struct Current {
 pub struct AuditWriter {
     dir: PathBuf,
     clock: Box<dyn Clock>,
-    redactor: Redactor,
+    redactor: Arc<Redactor>,
     _lock: File,
     current: Option<Current>,
     tip_seq: u64,
@@ -442,7 +524,7 @@ impl AuditWriter {
         let mut writer = Self {
             dir: dir.to_owned(),
             clock,
-            redactor: Redactor::default(),
+            redactor: Arc::new(Redactor::default()),
             _lock: lock,
             current: loaded.current,
             tip_seq,
@@ -450,9 +532,10 @@ impl AuditWriter {
             poisoned: false,
         };
         if dropped > 0 {
-            writer.commit(
-                &NewEntry::new(Actor::Sallyd, "audit.recovered")
+            writer.append(
+                NewEntry::new(Actor::Sallyd, "audit.recovered")
                     .args(json!({ "dropped_bytes": dropped })),
+                AuditLevel::Full,
             )?;
         }
         Ok(writer)
@@ -460,8 +543,15 @@ impl AuditWriter {
 
     /// Replaces the set of secrets redacted from every following entry. `sallyd` passes the
     /// union of the secrets of all live sessions.
-    pub fn set_redactor(&mut self, redactor: Redactor) {
-        self.redactor = redactor;
+    pub fn set_redactor(&mut self, redactor: impl Into<Arc<Redactor>>) {
+        self.redactor = redactor.into();
+    }
+
+    /// The set of secrets redacted from every following entry: what [`NewEntry::prepare`] is
+    /// given, so that [`Self::commit`] need not mask the entry again.
+    #[must_use]
+    pub const fn redactor(&self) -> &Arc<Redactor> {
+        &self.redactor
     }
 
     /// `(seq, hash)` of the newest entry; `(0, GENESIS_HASH)` for an empty log.
@@ -476,21 +566,26 @@ impl AuditWriter {
     /// [`AuditError::InvalidEntry`] (nothing written) or an I/O error. **On any error the
     /// caller must not perform the action** (SI-4).
     pub fn append(&mut self, entry: NewEntry, level: AuditLevel) -> Result<Appended, AuditError> {
-        entry.validate()?;
-        if entry.detail == Detail::Full && level == AuditLevel::Actions {
-            return Ok(Appended::Filtered);
+        match entry.prepare(level, &self.redactor)? {
+            Some(ready) => self.commit(ready).map(|seq| Appended::Written { seq }),
+            None => Ok(Appended::Filtered),
         }
-        self.commit(&entry).map(|seq| Appended::Written { seq })
     }
 
-    fn commit(&mut self, new: &NewEntry) -> Result<u64, AuditError> {
+    /// Writes an entry that [`NewEntry::prepare`] masked, and gives its sequence number. Durable
+    /// (fsynced) when it returns. An entry that was masked with another set of secrets than the
+    /// writer has now is masked again first, so no line is written that this set would change.
+    ///
+    /// # Errors
+    /// As [`Self::append`]'s: on any error the caller must not perform the action (SI-4).
+    pub fn commit(&mut self, ready: Prepared) -> Result<u64, AuditError> {
         if self.poisoned {
             return Err(AuditError::Poisoned);
         }
         let now = self.clock.now();
         let month = now.strftime("%Y%m").to_string();
         self.ensure_file(&month)?;
-        let entry = self.build_entry(new, now);
+        let entry = self.build_entry(ready, now);
         let mut line = entry.to_line();
         check_line_len(&line)?;
         line.push('\n');
@@ -512,18 +607,23 @@ impl AuditWriter {
         Ok(self.tip_seq)
     }
 
-    fn build_entry(&self, new: &NewEntry, now: Timestamp) -> Entry {
-        let fit::Stored {
-            args,
-            sha256: args_sha256,
-        } = fit::stored(&new.args, &new.texts, &self.redactor.with_own(&new.own));
+    fn build_entry(&self, ready: Prepared, now: Timestamp) -> Entry {
+        let Prepared {
+            entry: new,
+            stored:
+                fit::Stored {
+                    args,
+                    sha256: args_sha256,
+                },
+            ..
+        } = ready.masked_with(&self.redactor);
         let mut entry = Entry {
             seq: self.tip_seq.saturating_add(1),
             ts: now.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
-            session: new.session.clone(),
+            session: new.session,
             actor: new.actor,
-            event: new.event.clone(),
-            decision: new.decision.clone(),
+            event: new.event,
+            decision: new.decision,
             args,
             args_sha256,
             prev_hash: self.tip_hash.clone(),
@@ -875,6 +975,36 @@ mod tests {
         let e = NewEntry::new(Actor::Sallyd, "egress.close");
         assert_eq!(e.decision_value(), None);
         assert_eq!(e.decision("deny").decision_value(), Some("deny"));
+    }
+
+    #[test]
+    fn the_session_reads_back_as_given() {
+        let e = NewEntry::new(Actor::Sallyd, "egress.close");
+        assert_eq!(e.session_value(), None);
+        assert_eq!(e.session("s1").session_value(), Some("s1"));
+    }
+
+    /// An entry is masked again only when the set is another one: with the same set the args
+    /// masked before are kept as they are, which a mark put in their place shows.
+    #[test]
+    fn an_entry_is_masked_once_for_one_set() {
+        let set = || Arc::new(Redactor::new([("A", "value-a-123456")]));
+        let (first, second) = (set(), set());
+        for (now, kept) in [(&first, true), (&second, false)] {
+            let entry = NewEntry::new(Actor::Sallyd, "tool.run").args(json!(["value-a-123456"]));
+            let mut ready = entry.prepare(AuditLevel::Full, &first).unwrap().unwrap();
+            assert_eq!(ready.stored.args, json!(["[REDACTED:A]"]));
+            ready.stored.args = json!("a mark");
+            assert_eq!(ready.is_masked_with(now), kept);
+            let ready = ready.masked_with(now);
+            assert!(ready.is_masked_with(now));
+            let want = if kept {
+                json!("a mark")
+            } else {
+                json!(["[REDACTED:A]"])
+            };
+            assert_eq!(ready.stored.args, want);
+        }
     }
 
     /// Documents the bound: the largest entry the field validators accept serializes to well

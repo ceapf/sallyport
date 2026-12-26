@@ -109,6 +109,7 @@ fn unregistering_twice_or_an_unknown_id_changes_nothing() {
     r.unregister("s2");
     assert_eq!(r.sessions(), ["s1"]);
     assert_eq!(a.redact(&v), "[REDACTED:N]");
+    assert_eq!(a.1.load(Ordering::SeqCst), 1, "no swap for nothing");
 }
 
 /// Concurrent changes end with the exact union, in every target, one swap per
@@ -263,9 +264,9 @@ fn all_text(dir: &Path) -> String {
 #[test]
 fn the_audit_writer_and_the_oplog_redact_what_is_registered() {
     let dir = scratch("targets");
-    let audit = Arc::new(SharedAudit(Mutex::new(
+    let audit = Arc::new(SharedAudit::over(
         AuditWriter::open(&dir.join("audit"), Box::new(SystemClock)).unwrap(),
-    )));
+    ));
     let lines = Lines::default();
     let oplog = Oplog::new(lines.clone());
     let r = Redactors::for_logs(&audit, &oplog);
@@ -309,9 +310,9 @@ fn the_audit_writer_and_the_oplog_redact_what_is_registered() {
 #[test]
 fn a_sessions_egress_entries_are_redacted_with_its_own_forms_after_the_release() {
     let dir = scratch("own-forms");
-    let audit = Arc::new(SharedAudit(Mutex::new(
+    let audit = Arc::new(SharedAudit::over(
         AuditWriter::open(&dir.join("audit"), Box::new(SystemClock)).unwrap(),
-    )));
+    ));
     let v = value("own");
     let redaction = Redaction::of(forms("GITHUB_TOKEN", &v)).unwrap();
     let sink = SessionRedacted::over(
@@ -379,9 +380,9 @@ fn a_sessions_egress_entries_are_redacted_with_its_own_forms_after_the_release()
 #[test]
 fn the_session_sink_masks_a_declared_target_before_the_writers_cut() {
     let dir = scratch("declared");
-    let audit = Arc::new(SharedAudit(Mutex::new(
+    let audit = Arc::new(SharedAudit::over(
         AuditWriter::open(&dir.join("audit"), Box::new(SystemClock)).unwrap(),
-    )));
+    ));
     let v = value("own");
     let sink = SessionRedacted::over(
         Arc::clone(&audit) as Arc<dyn AuditSink>,
@@ -420,9 +421,9 @@ fn the_session_sink_masks_a_declared_target_before_the_writers_cut() {
 #[test]
 fn the_session_sink_redacts_a_form_in_a_value_a_key_and_a_number() {
     let dir = scratch("sink-alone");
-    let audit = Arc::new(SharedAudit(Mutex::new(
+    let audit = Arc::new(SharedAudit::over(
         AuditWriter::open(&dir.join("audit"), Box::new(SystemClock)).unwrap(),
-    )));
+    ));
     let word = value("sink");
     let digits = "1357924680135792468";
     let (w, d) = (Secret::new(word.clone()), Secret::new(digits.to_owned()));
@@ -475,9 +476,9 @@ fn the_session_sink_redacts_a_form_in_a_value_a_key_and_a_number() {
 #[test]
 fn the_session_sink_and_the_writer_mask_a_value_holding_its_own_in_one_pass() {
     let dir = scratch("one-pass");
-    let audit = Arc::new(SharedAudit(Mutex::new(
+    let audit = Arc::new(SharedAudit::over(
         AuditWriter::open(&dir.join("audit"), Box::new(SystemClock)).unwrap(),
-    )));
+    ));
     let redactors = Redactors::for_logs(&audit, &Oplog::new(Lines::default()));
     let x_word = value("own");
     let x_digits = "567";
@@ -555,9 +556,9 @@ impl std::io::Write for Lines {
 #[test]
 fn poisoned_redactors_and_audit_locks_still_serve() {
     let dir = scratch("poisoned");
-    let audit = Arc::new(SharedAudit(Mutex::new(
+    let audit = Arc::new(SharedAudit::over(
         AuditWriter::open(&dir.join("audit"), Box::new(SystemClock)).unwrap(),
-    )));
+    ));
     let oplog = Oplog::new(Lines::default());
     let r = Arc::new(Redactors::for_logs(&audit, &oplog));
     let (r2, a2) = (Arc::clone(&r), Arc::clone(&audit));

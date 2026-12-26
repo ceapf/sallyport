@@ -38,6 +38,9 @@ mod verify;
 mod writer;
 
 pub use declared::{Piece, assembled};
+/// The instant a [`Clock`] gives.
+pub use jiff::Timestamp;
+
 pub use entry::{
     Actor, Entry, GENESIS_HASH, MAX_ARGS_BYTES, MAX_LINE_BYTES, VerifyErrorKind, parse_line,
 };
@@ -55,4 +58,6 @@ pub fn parse_head(bytes: &[u8]) -> Result<(u64, String), VerifyErrorKind> {
 
 pub use tail::{MAX_TAIL, Tail, TailError, tail};
 pub use verify::{HeadStatus, VerifyError, VerifyReport, verify};
-pub use writer::{Appended, AuditError, AuditWriter, Clock, Detail, NewEntry, SystemClock};
+pub use writer::{
+    Appended, AuditError, AuditWriter, Clock, Detail, NewEntry, Prepared, SystemClock,
+};

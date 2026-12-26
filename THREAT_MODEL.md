@@ -759,11 +759,23 @@ G7 Make the machine unusable
 │                                                    the number of such values; the output stays
 │                                                    correct; ARCHITECTURE §7]
 ├─ Hold up every session's log entries with one session's largest tool calls
-│                                                   [one entry is bounded by the 256 KiB frame, and no
-│                                                    entry is lost; OPEN, fix planned (#544): a session's
-│                                                    share of the audit writer is not; up to 0.5 s in
-│                                                    each second while a stored value looks like escaped
-│                                                    text; ARCHITECTURE §7]
+│                                                   [an entry is masked before it asks for the writer, and
+│                                                    each session has one place in the line for it: another
+│                                                    session's entry waited 7 ms at most, measured
+│                                                    → RT-AUD-06; RESIDUAL: the masking costs processor
+│                                                    time, up to 0.5 s in each second and 0.9 s for a burst
+│                                                    while a stored value looks like escaped text, at most
+│                                                    one core for one session; and an entry that a change of
+│                                                    the secrets overtakes three times is masked the last
+│                                                    time while the others wait; ARCHITECTURE §7]
+├─ Fill the daemon's blocking threads with one session's waiting log entries
+│                                                   [no entry is lost; OPEN, fix planned (#553): a session
+│                                                    takes about 124 of the 512 threads at the default
+│                                                    limits, and all of them with some 400 connections;
+│                                                    other sessions' entries then wait for a thread (1.6 s
+│                                                    measured beside 1,024 connections), and a free-space
+│                                                    check that gets none in 5 s ends its session;
+│                                                    ARCHITECTURE §7]
 ├─ Grow `sallyd`'s own memory through `agent.sock` calls: finished call tasks, replies the
 │  peer does not read                               [finished calls reaped while the connection
 │                                                    is open; at most `MAX_IN_FLIGHT` calls, their

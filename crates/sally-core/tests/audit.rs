@@ -518,6 +518,119 @@ fn args_hash_covers_the_redacted_args_not_the_raw_ones() {
     );
 }
 
+// ---- the two halves of an append (RT-AUD-06 building blocks) ------------------------------
+
+/// The stored args of the only log file's entries, of a log that verifies.
+fn stored_args(s: &Scratch) -> Vec<serde_json::Value> {
+    verify(&s.dir()).unwrap();
+    lines(&s.dir().join("audit-202601.jsonl"))
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["args"].clone())
+        .collect()
+}
+
+/// What one entry waits for with the writer held is its write: another entry lands while the
+/// first is masked and not written, and takes the lower number.
+#[test]
+fn an_entry_that_is_prepared_holds_nothing_up() {
+    let s = Scratch::new("halves");
+    let mut w = open(&s, &TestClock::at(JAN));
+    let first = note("tool.run").args(json!({"who": "a"}));
+    let first = first.prepare(AuditLevel::Full, w.redactor()).unwrap();
+    let second = note("tool.run").args(json!({"who": "b"}));
+    assert_eq!(w.append(second, AuditLevel::Full).unwrap().seq(), Some(1));
+    assert_eq!(w.commit(first.unwrap()).unwrap(), 2);
+    drop(w);
+    assert_eq!(stored_args(&s), [json!({"who": "b"}), json!({"who": "a"})]);
+}
+
+/// The first half refuses and filters as `append` does, and needs no writer for it.
+#[test]
+fn an_entry_is_refused_or_filtered_before_it_is_masked() {
+    let none = Arc::new(Redactor::default());
+    let bad = note("NotAnEvent").prepare(AuditLevel::Full, &none);
+    assert!(matches!(bad, Err(AuditError::InvalidEntry(_))));
+    let detail = || note("llm.response").detail(Detail::Full);
+    let kept = detail().prepare(AuditLevel::Full, &none).unwrap();
+    assert!(kept.is_some());
+    let dropped = detail().prepare(AuditLevel::Actions, &none).unwrap();
+    assert!(dropped.is_none());
+}
+
+/// An entry masked with a set that is no longer the writer's is masked again before it is
+/// written: with secrets that came between its two halves, with any at all if it was prepared
+/// with none, and still with those that left in between.
+#[test]
+fn an_entry_masked_with_another_set_is_masked_again() {
+    let (old, new) = (token(), "a-second/secret+value".to_owned());
+    let args = json!({"old": old, "new": new});
+    let holding = |pairs: &[(&'static str, &String)]| {
+        Arc::new(Redactor::new(pairs.iter().map(|(n, v)| (*n, v.as_str()))))
+    };
+    let none = holding(&[]);
+    let (first, second) = (holding(&[("OLD", &old)]), holding(&[("NEW", &new)]));
+    let both = holding(&[("OLD", &old), ("NEW", &new)]);
+    for (by, writers, want) in [
+        (&first, &both, ["[REDACTED:OLD]", "[REDACTED:NEW]"]),
+        (&none, &both, ["[REDACTED:OLD]", "[REDACTED:NEW]"]),
+        (&first, &second, ["[REDACTED:OLD]", "[REDACTED:NEW]"]),
+        (&first, &none, ["[REDACTED:OLD]", new.as_str()]),
+        // Control: the writer's own set, so what it does not hold stays.
+        (&first, &first, ["[REDACTED:OLD]", new.as_str()]),
+    ] {
+        let s = Scratch::new("again");
+        let mut w = open(&s, &TestClock::at(JAN));
+        w.set_redactor(Arc::clone(by));
+        assert!(Arc::ptr_eq(w.redactor(), by));
+        // A declared text goes the same way as the args.
+        let entry = note("tool.run").args(args.clone()).text(
+            "text",
+            format!("{old} {new}"),
+            Style::Plain { max: 99 },
+        );
+        let ready = entry.prepare(AuditLevel::Full, by).unwrap().unwrap();
+        w.set_redactor(Arc::clone(writers));
+        w.commit(ready).unwrap();
+        drop(w);
+        let text = want.join(" ");
+        assert_eq!(
+            stored_args(&s),
+            [json!({"old": want[0], "new": want[1], "text": text})]
+        );
+    }
+}
+
+/// An entry's own patterns mask it with the writer's in the first half too, and an entry that is
+/// masked again keeps them.
+#[test]
+fn a_prepared_entry_keeps_its_own_patterns() {
+    let (own, other) = (token(), "a-second/secret+value".to_owned());
+    for changed in [false, true] {
+        let s = Scratch::new("own");
+        let mut w = open(&s, &TestClock::at(JAN));
+        let mine = Arc::new(Redactor::new([("OWN", own.as_str())]));
+        let entry = note("tool.run").args(json!([own, other])).redacted(mine);
+        let ready = entry.prepare(AuditLevel::Full, w.redactor()).unwrap();
+        if changed {
+            w.set_redactor(Redactor::new([("OTHER", other.as_str())]));
+        }
+        w.commit(ready.unwrap()).unwrap();
+        drop(w);
+        let shown = if changed { "[REDACTED:OTHER]" } else { &other };
+        assert_eq!(stored_args(&s), [json!(["[REDACTED:OWN]", shown])]);
+    }
+}
+
+/// What is prepared holds the entry's raw args: its `Debug` shows none.
+#[test]
+fn a_prepared_entry_shows_no_args() {
+    let secret = token();
+    let entry = note("tool.run").args(json!([secret]));
+    let ready = entry.prepare(AuditLevel::Full, &Arc::new(Redactor::default()));
+    let shown = format!("{ready:?}");
+    assert!(shown.contains("tool.run") && !shown.contains(&secret));
+}
+
 #[test]
 fn redactor_debug_hides_values_and_patterns() {
     let secret = token();

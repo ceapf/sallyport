@@ -1,6 +1,7 @@
 //! Texts an audit entry declares beside its args: text a sandbox
-//! chose, which must be cut and escaped before it is logged. The writer resolves them under its
-//! lock: each raw text is masked whole with the current redactor and the patterns the entry
+//! chose, which must be cut and escaped before it is logged. They are resolved when the entry is
+//! prepared, before it asks for the writer, and again by the writer if its redactor is another
+//! one by then: each raw text is masked whole with the current redactor and the patterns the entry
 //! carries for its session, in one pass, then cut and escaped in its
 //! [`Style`], then inserted into the args, and then the whole args are redacted by the same set.
 //! So no cut can split a form of a live session's secret and no escape can rewrite one,
@@ -116,7 +117,7 @@ pub fn assembled(pieces: &[Piece]) -> String {
 }
 
 /// `pieces` as one text, each raw piece through `mask` before it is escaped. The whole text is
-/// built under the writer's lock, bounded by the tool-call frame cap (TODO(#174)).
+/// built, bounded by the tool-call frame cap (TODO(#174)).
 fn assemble<'a>(pieces: &'a [Piece], mask: impl Fn(&'a str) -> Cow<'a, str>) -> String {
     let mut whole = String::new();
     for p in pieces {
