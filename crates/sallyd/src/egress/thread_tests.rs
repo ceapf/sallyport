@@ -10,6 +10,7 @@ use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
 
 use super::*;
+use crate::daemon::crash::CrashReceiver;
 use crate::sandbox::Sessions;
 
 /// Longer than anything here takes.
@@ -88,32 +89,83 @@ impl Listen for Queue {
     }
 }
 
+/// The operational log's lines.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Lines {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A thread over some listener.
+struct Started {
+    callers: mpsc::Receiver<Caller>,
+    door: Door,
+    sessions: Arc<Sessions>,
+    lines: Lines,
+    crashes: CrashReceiver,
+}
+
+/// The thread of session `s-1`, which has 600 of 1000 descriptors.
+fn started<L: Listen>(listener: L, in_flight: usize) -> Started {
+    let sessions = Arc::new(Sessions::new(1000, 100));
+    sessions.reserve("s-1", vec![], 600).unwrap();
+    let (crash, crashes) = CrashReporter::channel();
+    let lines = Lines::default();
+    let kept = Kept {
+        thread: sessions.thread_of("s-1"),
+        crash,
+        oplog: Oplog::new(lines.clone()),
+        session: "s-1".to_owned(),
+    };
+    let (callers, door) = start_with(|| Ok(listener), in_flight, kept).unwrap();
+    Started {
+        callers,
+        door,
+        sessions,
+        lines,
+        crashes,
+    }
+}
+
 struct Rig {
     connects: mpsc::UnboundedSender<(Slow, Option<u32>)>,
     callers: mpsc::Receiver<Caller>,
     door: Door,
     sessions: Arc<Sessions>,
+    lines: Lines,
     /// Polls of any client's reading side.
     read: Arc<Mutex<usize>>,
 }
 
 fn rig(in_flight: usize) -> Rig {
-    let sessions = Arc::new(Sessions::new(1000, 100));
-    sessions.reserve("s-1", vec![], 600).unwrap();
     let (connects, queue) = mpsc::unbounded_channel();
-    let kept = Kept {
-        thread: sessions.thread_of("s-1"),
-        crash: CrashReporter::channel().0,
-        oplog: Oplog::new(io::sink()),
-        session: "s-1".to_owned(),
-    };
-    let listen = || Ok(Queue(tokio::sync::Mutex::new(queue)));
-    let (callers, door) = start_with(listen, in_flight, kept).unwrap();
+    let queue = Queue(tokio::sync::Mutex::new(queue));
+    let Started {
+        callers,
+        door,
+        sessions,
+        lines,
+        ..
+    } = started(queue, in_flight);
     Rig {
         connects,
         callers,
         door,
         sessions,
+        lines,
         read: Arc::default(),
     }
 }
@@ -290,31 +342,247 @@ async fn a_stuck_thread_is_left_behind_with_its_descriptors() {
         sessions,
         connects,
         callers,
+        lines,
         read,
     } = r;
     assert!(!door.gone(grace).await, "control: the thread is not stuck");
     assert!(began.elapsed() < LONG);
+    let ended = "a net.sock thread that its session had left behind has ended";
+    assert!(!lines.text().contains(ended));
     sessions.release("s-1");
     let (_, spare) = sessions.thread_of("spare");
     let r = Rig {
         // Not a door of its own: only what `fits` needs is looked at from here on.
         door: Door {
-            _cut: oneshot::channel().0,
+            cut: Some(oneshot::channel().0),
             over: oneshot::channel().1,
             _held: spare,
         },
         sessions,
         connects,
         callers,
+        lines,
         read,
     };
     assert!(!r.fits());
     drop(open);
     let deadline = Instant::now() + LONG;
-    while !r.fits() {
+    while !r.fits() || !r.lines.text().contains(ended) {
         assert!(Instant::now() < deadline, "its descriptors never came back");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let text = r.lines.text();
+    assert!(text.contains("session=\"s-1\""), "{text}");
+    assert_eq!(text.matches(ended).count(), 1, "{text}");
+}
+
+/// A thread that only waits for a client to read what is left for it is no stuck one: it is told
+/// to close that client, does, and is not left behind.
+#[tokio::test]
+async fn a_thread_that_waits_for_a_slow_reader_is_not_left_behind() {
+    let mut r = rig(4);
+    let mut client = r.connect(None);
+    let mut half = r.caller().await.admit();
+    half.write_all(&[7; 100]).await.unwrap();
+    drop(half);
+    r.callers.close();
+    let short = Duration::from_millis(50);
+    let Rig {
+        door,
+        sessions,
+        lines,
+        ..
+    } = r;
+    assert!(door.let_go(short, LONG).await);
+    let mut got = Vec::new();
+    client.read_to_end(&mut got).await.unwrap();
+    assert!(got.len() < 100, "control: it had ended before it was told");
+    sessions.release("s-1");
+    sessions.reserve("s-2", vec![], 1000).unwrap();
+    assert_eq!(lines.text(), "");
+    // The time to end after that is part of the grace, not beside it.
+    assert!(CUT_GRACE < super::super::net::THREAD_GRACE);
+}
+
+/// Hands one client over at the moment the test says, which is once nobody takes any more.
+struct Late {
+    /// Told as the accept begins.
+    accepts: std_mpsc::Sender<()>,
+    go: Mutex<std_mpsc::Receiver<()>>,
+    client: Mutex<Option<Slow>>,
+}
+
+impl Listen for Late {
+    type Stream = Slow;
+
+    async fn accept(&self) -> io::Result<(Slow, Option<u32>)> {
+        let Some(client) = self.client.lock().unwrap().take() else {
+            return std::future::pending().await;
+        };
+        self.accepts.send(()).unwrap();
+        let _ = self.go.lock().unwrap().recv();
+        Ok((client, None))
+    }
+}
+
+/// A client that is accepted while the loop that takes the callers goes away is closed unread, and
+/// does not keep the thread: nobody is there who could admit it.
+#[tokio::test]
+async fn a_client_accepted_as_the_takers_leave_does_not_keep_the_thread() {
+    let (accepts, accepting) = std_mpsc::channel();
+    let (go, gone) = std_mpsc::channel();
+    let (mut client, io) = duplex(16);
+    client.write_all(b"hello").await.unwrap();
+    let read = Arc::default();
+    let s = started(
+        Late {
+            accepts,
+            go: Mutex::new(gone),
+            client: Mutex::new(Some(Slow {
+                io,
+                gate: None,
+                read: Arc::clone(&read),
+            })),
+        },
+        4,
+    );
+    accepting.recv_timeout(LONG).unwrap();
+    drop(s.callers);
+    go.send(()).unwrap();
+    let grace = Duration::from_secs(5);
+    assert!(s.door.let_go(grace, Duration::ZERO).await, "it was kept");
+    assert_eq!(client.read(&mut [0u8; 4]).await.unwrap(), 0);
+    assert_eq!(*read.lock().unwrap(), 0);
+}
+
+/// Gives the clients there are, then panics.
+struct Falls(Mutex<Vec<Slow>>);
+
+impl Listen for Falls {
+    type Stream = Slow;
+
+    async fn accept(&self) -> io::Result<(Slow, Option<u32>)> {
+        let next = self.0.lock().unwrap().pop();
+        Ok((next.expect("thread bug"), None))
+    }
+}
+
+/// A panic on the thread is one crash, named after the socket. Its clients are closed, nobody takes
+/// callers from it any more, and it counts as ended.
+#[tokio::test]
+async fn a_panic_on_the_thread_is_reported_as_a_crash() {
+    let (mut client, io) = duplex(16);
+    let slow = Slow {
+        io,
+        gate: None,
+        read: Arc::default(),
+    };
+    let mut s = started(Falls(Mutex::new(vec![slow])), 4);
+    // The second accept waits until this one is taken.
+    let caller = tokio::time::timeout(LONG, s.callers.recv()).await.unwrap();
+    let mut half = caller.unwrap().admit();
+    assert!(
+        tokio::time::timeout(LONG, s.callers.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(s.door.gone(LONG).await);
+    let told = s.crashes.try_recv().map(|c| (c.task, c.payload));
+    assert_eq!(told.unwrap(), (NET_SOCK, "thread bug".to_owned()));
+    assert!(s.crashes.try_recv().is_err(), "one report");
+    assert_eq!(client.read(&mut [0u8; 4]).await.unwrap(), 0);
+    let e = half.read(&mut [0u8; 4]).await.unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+    s.sessions.release("s-1");
+    s.sessions.reserve("s-2", vec![], 1000).unwrap();
+}
+
+/// Fails as often as it says, then gives its client.
+struct Refusing {
+    left: Mutex<usize>,
+    client: Mutex<Option<Slow>>,
+}
+
+impl Refusing {
+    fn fails(&self) -> bool {
+        let mut left = self.left.lock().unwrap();
+        let fails = *left > 0;
+        *left = left.saturating_sub(1);
+        fails
+    }
+}
+
+impl Listen for Refusing {
+    type Stream = Slow;
+
+    async fn accept(&self) -> io::Result<(Slow, Option<u32>)> {
+        if self.fails() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        let next = self.client.lock().unwrap().take();
+        match next {
+            Some(client) => Ok((client, None)),
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// An accept that fails is tried again, after a pause each time.
+#[tokio::test]
+async fn a_failed_accept_is_tried_again_after_a_pause() {
+    let (_client, io) = duplex(16);
+    let slow = Slow {
+        io,
+        gate: None,
+        read: Arc::default(),
+    };
+    let began = Instant::now();
+    let mut s = started(
+        Refusing {
+            left: Mutex::new(3),
+            client: Mutex::new(Some(slow)),
+        },
+        4,
+    );
+    let caller = tokio::time::timeout(LONG, s.callers.recv()).await.unwrap();
+    assert!(caller.is_some());
+    assert!(began.elapsed() >= 3 * ACCEPT_BACKOFF);
+}
+
+/// What an ended client leaves is taken away while the thread goes on, so a session that lives for
+/// long does not grow with each connection it ever had.
+#[tokio::test]
+async fn an_ended_clients_task_is_taken_away() {
+    let (connects, queue) = mpsc::unbounded_channel();
+    let (callers, mut taken) = mpsc::channel(1);
+    let mut tasks = JoinSet::new();
+    let served = attend(
+        Queue(tokio::sync::Mutex::new(queue)),
+        callers,
+        4,
+        &mut tasks,
+    );
+    let closed = async {
+        for _ in 0..3 {
+            let (mut client, io) = duplex(16);
+            let read = Arc::default();
+            let slow = Slow {
+                io,
+                gate: None,
+                read,
+            };
+            connects.send((slow, None)).unwrap();
+            drop(taken.recv().await.unwrap());
+            assert_eq!(client.read(&mut [0u8; 4]).await.unwrap(), 0);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    tokio::select! {
+        () = served => panic!("it ended"),
+        () = closed => {}
+    }
+    assert_eq!(tasks.len(), 0);
 }
 
 /// A door that is dropped closes every client, whatever was left for it.

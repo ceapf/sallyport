@@ -35,6 +35,10 @@ use crate::daemon::crash::CrashReporter;
 use crate::oplog::Oplog;
 use crate::sandbox::{ThreadHeld, ThreadRuns};
 
+/// The end of the time a session gives its thread, for which the thread is told to close whatever
+/// it still has. Closing a stream takes far less, unless the kernel makes it wait.
+const CUT_GRACE: Duration = Duration::from_millis(100);
+
 /// What the thread accepts from: `net.sock`, or a stand-in of the tests.
 pub(super) trait Listen: Send + Sync + 'static {
     /// A client's stream.
@@ -82,7 +86,7 @@ impl Caller {
 #[derive(Debug)]
 pub(super) struct Door {
     /// Its drop ends the thread's work. Before `held`: the thread is told, then let go.
-    _cut: oneshot::Sender<()>,
+    cut: Option<oneshot::Sender<()>>,
     /// Closed once the thread has ended and is counted no more.
     over: oneshot::Receiver<()>,
     _held: ThreadHeld,
@@ -90,10 +94,22 @@ pub(super) struct Door {
 
 impl Door {
     /// Waits up to `grace` until the thread has ended, which it does by itself once the loop that
-    /// takes its [`Caller`]s is gone and every client has what was left for it. Then it is told to
-    /// close what is left, and let go; whether it had ended.
-    pub(super) async fn gone(mut self, grace: Duration) -> bool {
-        tokio::time::timeout(grace, &mut self.over).await.is_ok()
+    /// takes its [`Caller`]s is gone and every client has what was left for it. For the last
+    /// [`CUT_GRACE`] of that time it is told to close what is left: one that only waited for a
+    /// client to read ends then, and one that waits in the kernel does not. It is let go in the
+    /// end; whether it had ended.
+    pub(super) async fn gone(self, grace: Duration) -> bool {
+        self.let_go(grace.saturating_sub(CUT_GRACE), CUT_GRACE)
+            .await
+    }
+
+    /// Waits up to `alone` for the thread's own end, then up to `told` for the one it is told to.
+    async fn let_go(mut self, alone: Duration, told: Duration) -> bool {
+        if tokio::time::timeout(alone, &mut self.over).await.is_ok() {
+            return true;
+        }
+        drop(self.cut.take());
+        tokio::time::timeout(told, &mut self.over).await.is_ok()
     }
 }
 
@@ -180,7 +196,7 @@ fn start_with<L: Listen>(
             drop(ended);
         })?;
     let door = Door {
-        _cut: cut,
+        cut: Some(cut),
         over,
         _held: held,
     };
@@ -241,6 +257,9 @@ async fn attend<L: Listen>(
     }
     // With whatever nobody accepted: closed unread, on this thread.
     drop(listener);
+    // A caller sent while the other side went away is still in the channel, which holds it for as
+    // long as either side is there: its client would wait for an admission that nobody can give.
+    drop(callers);
     while clients.join_next().await.is_some() {}
 }
 
