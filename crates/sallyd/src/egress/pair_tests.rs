@@ -1,5 +1,9 @@
 //! Tests of the pair between a client's thread and the proxy.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Wake;
+use std::time::Duration;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::yield_now;
 
@@ -151,6 +155,138 @@ async fn the_first_end_stands() {
     w.shutdown().await.unwrap();
     let e = r.read(&mut [0u8; 4]).await.unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+}
+
+/// Far more turns than one poll of a task gets.
+const TURNS: usize = 1_000;
+
+/// How many times in a row `step` is ready within one poll of this task, at most [`TURNS`]. The
+/// task has a whole budget again afterwards.
+async fn turns(mut step: impl FnMut(&mut Context<'_>) -> bool) -> usize {
+    let n = poll_fn(|cx| Poll::Ready((0..TURNS).take_while(|_| step(cx)).count())).await;
+    yield_now().await;
+    n
+}
+
+/// Whether a poll came to an end by itself, after some turns that were ready.
+fn paused(turns: usize) -> bool {
+    (1..TURNS).contains(&turns)
+}
+
+/// A reader whose buffer is never empty is told to wait all the same, so that a task which reads
+/// for as long as there are bytes lets the others run. No other thread is needed for it: the test
+/// fills the buffer itself before each read.
+#[tokio::test]
+async fn a_reader_with_bytes_waiting_pauses() {
+    let (_w, mut r) = pipe();
+    let n = turns(|cx| {
+        r.0.lock().held.extend([7; 8]);
+        let mut buf = [0u8; 8];
+        let mut buf = ReadBuf::new(&mut buf);
+        matches!(
+            Pin::new(&mut r).poll_read(cx, &mut buf),
+            Poll::Ready(Ok(()))
+        )
+    })
+    .await;
+    assert!(paused(n), "{n} reads in one poll");
+    assert_eq!(r.0.lock().held.len(), 8, "a read that waits takes nothing");
+}
+
+/// So is a writer whose buffer always has room.
+#[tokio::test]
+async fn a_writer_with_room_pauses() {
+    let (mut w, r) = pipe();
+    let n = turns(|cx| {
+        r.0.lock().held.clear();
+        matches!(Pin::new(&mut w).poll_write(cx, &[7; 8]), Poll::Ready(Ok(8)))
+    })
+    .await;
+    assert!(paused(n), "{n} writes in one poll");
+    assert_eq!(r.0.lock().held.len(), 0, "a write that waits puts nothing");
+}
+
+/// And so is one who asks again and again at an end or at an error, on either side.
+#[tokio::test]
+async fn an_end_or_an_error_pauses_too() {
+    for how in [Ended::Whole, Ended::Failed(io::ErrorKind::TimedOut)] {
+        let (mut w, mut r) = pipe();
+        w.end(how);
+        let n = turns(|cx| {
+            let mut buf = [0u8; 8];
+            let mut buf = ReadBuf::new(&mut buf);
+            Pin::new(&mut r).poll_read(cx, &mut buf).is_ready()
+        })
+        .await;
+        assert!(paused(n), "{how:?}: {n} reads in one poll");
+        let n = turns(|cx| Pin::new(&mut w).poll_write(cx, b"x").is_ready()).await;
+        assert!(paused(n), "{how:?}: {n} writes in one poll");
+    }
+}
+
+/// A side that was told to wait although it could go on is woken again: 1 MiB crosses whole and in
+/// order in small pieces, and neither side ever gives way by itself.
+#[tokio::test]
+async fn a_pause_loses_no_wake() {
+    let (mut w, mut r) = pipe();
+    let sent = bytes(1 << 20);
+    let want = sent.clone();
+    let writer = tokio::spawn(async move {
+        for piece in sent.chunks(13) {
+            w.write_all(piece).await.unwrap();
+        }
+        w.shutdown().await.unwrap();
+    });
+    let mut got = Vec::new();
+    let mut buf = [0u8; 7];
+    let all = async {
+        while let n @ 1.. = r.read(&mut buf).await.unwrap() {
+            got.extend_from_slice(&buf[..n]);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), all)
+        .await
+        .expect("a wake was lost");
+    assert!(got == want, "{} of {} bytes", got.len(), want.len());
+    writer.await.unwrap();
+}
+
+/// How often a task was woken.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A side that only waits for the other to leave is not woken by the bytes that pass meanwhile:
+/// each of these wakes would cost a system call and a turn of the thread. Its leave wakes it.
+#[tokio::test]
+async fn bytes_that_pass_wake_nobody_who_waits_for_a_leave() {
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let woken = || wakes.0.load(Ordering::SeqCst);
+
+    let (mut w, mut r) = pipe();
+    w.write_all(&bytes(PIPE_BYTES - 1)).await.unwrap();
+    let mut gone = Box::pin(w.reader_gone());
+    assert!(gone.as_mut().poll(&mut cx).is_pending());
+    r.read_exact(&mut [0u8; 9]).await.unwrap();
+    assert_eq!(woken(), 0, "woken by a read");
+    drop(r);
+    assert_eq!(woken(), 1);
+
+    let (mut w, mut r) = pipe();
+    w.write_all(b"held").await.unwrap();
+    let mut gone = Box::pin(r.writer_gone());
+    assert!(gone.as_mut().poll(&mut cx).is_pending());
+    w.write_all(b"more").await.unwrap();
+    assert_eq!(woken(), 1, "woken by a write");
+    drop(w);
+    assert_eq!(woken(), 2);
 }
 
 /// A reader that is gone holds nothing: its bytes are freed and no more are taken.

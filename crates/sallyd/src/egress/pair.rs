@@ -2,6 +2,9 @@
 //! proxy on the daemon's thread: one buffer of a fixed size for each direction, in memory. Nothing
 //! here makes a system call on a stream, so neither side can hold the other's thread in one.
 //!
+//! Nor can a side hold it by never letting the other wait: each read and each write draws on the
+//! budget that tokio gives a task for one turn, as those of tokio's own streams do.
+//!
 //! What the two sides tell each other beside the bytes:
 //! - a side that ends its sending half (`shutdown`) ends what the other reads, and no more;
 //! - the proxy's half, dropped, tells the thread that the proxy is done with the connection
@@ -14,9 +17,10 @@ use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::task::coop::poll_proceed;
 
 /// Bytes one direction holds at most. The buffer never grows past it: a connection's pair and the
 /// thread's two copy buffers (`carry.rs`) are 12 KiB together (RT-NET-09).
@@ -83,6 +87,19 @@ fn pipe() -> (Writer, Reader) {
     (Writer(Arc::clone(&shared)), Reader(shared))
 }
 
+/// One read or write, as part of what tokio lets a task do before others get their turn. Without it
+/// a task that reads for as long as there are bytes would never wait here, because the other thread
+/// may fill the buffer as fast as it is emptied, and would hold every other task of its runtime.
+/// Whatever is ready counts, an end and an error too.
+fn in_budget<T>(cx: &mut Context<'_>, io: impl FnOnce(&Context<'_>) -> Poll<T>) -> Poll<T> {
+    let budget = ready!(poll_proceed(cx));
+    let out = io(cx);
+    if out.is_ready() {
+        budget.made_progress();
+    }
+    out
+}
+
 impl Reader {
     /// Resolves once the writer is dropped; a writer that only ended is still there.
     pub async fn writer_gone(&mut self) {
@@ -96,14 +113,9 @@ impl Reader {
         })
         .await;
     }
-}
 
-impl AsyncRead for Reader {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    /// The bytes there are, or the end once there are none.
+    fn take(&self, cx: &Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let mut p = self.0.lock();
         if p.held.is_empty() {
             return match p.ended {
@@ -115,18 +127,30 @@ impl AsyncRead for Reader {
                 }
             };
         }
+        // Only then can the writer wait for room; otherwise it waits for this side's leave.
+        let full = p.held.len() == PIPE_BYTES;
         let n = buf.remaining().min(p.held.len());
         let (front, back) = p.held.as_slices();
         let front = front.get(..n).unwrap_or(front);
         buf.put_slice(front);
         buf.put_slice(back.get(..n - front.len()).unwrap_or_default());
         p.held.drain(..n);
-        let woken = p.writing.take();
+        let woken = if full { p.writing.take() } else { None };
         drop(p);
         if let Some(w) = woken {
             w.wake();
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for Reader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        in_budget(cx, |cx| self.take(cx, buf))
     }
 }
 
@@ -166,15 +190,10 @@ impl Writer {
             p.reading.take()
         });
     }
-}
 
-impl AsyncWrite for Writer {
-    /// `BrokenPipe` once the reader is gone or this side has ended.
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    /// As many of `bytes` as there is room for; `BrokenPipe` once the reader is gone or this side
+    /// has ended.
+    fn put(&self, cx: &Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         let mut p = self.0.lock();
         if p.reader_gone || p.ended.is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -184,13 +203,26 @@ impl AsyncWrite for Writer {
             p.writing = Some(cx.waker().clone());
             return Poll::Pending;
         }
+        // Only then can the reader wait for bytes; otherwise it waits for this side's leave.
+        let empty = p.held.is_empty();
         p.held.extend(bytes.get(..n).unwrap_or_default());
-        let woken = p.reading.take();
+        let woken = if empty { p.reading.take() } else { None };
         drop(p);
         if let Some(w) = woken {
             w.wake();
         }
         Poll::Ready(Ok(n))
+    }
+}
+
+impl AsyncWrite for Writer {
+    /// `BrokenPipe` once the reader is gone or this side has ended.
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        in_budget(cx, |cx| self.put(cx, bytes))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
