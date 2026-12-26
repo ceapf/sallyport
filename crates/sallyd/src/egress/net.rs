@@ -27,6 +27,7 @@ use super::roots::{BundleFiles, Roots, RootsError};
 use super::server::{Dialer, HostAddrs, Interception, Limits, Parts, Proxy, Resolver, until_true};
 use crate::rpc::rate::Rate;
 use crate::sandbox::AuditSink;
+use crate::sandbox::audit_place::Place;
 
 /// File name of the egress socket in the workspace socket directory (ARCHITECTURE §3.1).
 pub const NET_SOCK: &str = "net.sock";
@@ -39,6 +40,9 @@ pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 pub const SHED_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a stopping listener waits for its connections to write `egress.close`.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long the stop waits, after [`STOP_GRACE`] or the connections' own end, for the entries that
+/// were asked for by then: they wait for their turn at the audit log (`sandbox::audit_place`).
+pub const ENTRY_GRACE: Duration = Duration::from_secs(5);
 
 /// `getaddrinfo` calls in flight at once, across every session. One session may
 /// hold at most a quarter of them (`session::lookup::SESSION_LOOKUPS`, through
@@ -54,8 +58,8 @@ pub type Lookup = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + 
 /// lookups take at most `slots` of its threads, so lookups alone never hold the audit log up
 /// while the pool is larger than that. The daemon's runtime builder (`daemon::runtime`) sets
 /// the pool to `MAX_BLOCKING_THREADS`, which its test
-/// `the_blocking_pool_stays_well_above_the_lookup_cap` keeps well above [`MAX_LOOKUPS`]. A session's
-/// appends hold one thread at a time ([`crate::sandbox::audit_place`]).
+/// `the_blocking_pool_stays_well_above_the_lookup_cap` keeps well above [`MAX_LOOKUPS`]. The
+/// appends of a session's proxy hold one thread at a time (`sandbox::audit_place`).
 #[derive(Clone)]
 pub struct SystemResolver {
     slots: Arc<Semaphore>,
@@ -224,16 +228,18 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// A running session listener. [`EgressHandle::shutdown`] stops it in order (no new connections,
-/// open tunnels end with `session-stopped` and are audited); dropping it aborts the accept loop
-/// and every connection task.
+/// open tunnels end with `session-stopped` and are audited); dropping it ends the accept loop and
+/// aborts every connection task, with no wait.
 #[derive(Debug)]
 pub struct EgressHandle {
     stop: watch::Sender<bool>,
-    task: Option<JoinHandle<()>>,
+    /// Ends the accept loop and the connections that are left: sent after [`STOP_GRACE`], and by
+    /// its own drop.
+    cut: watch::Sender<bool>,
+    task: JoinHandle<()>,
     connector: Option<Local>,
-    /// The proxy's place, from which a test counts the connections that wait for their entry.
-    #[cfg(test)]
-    place: crate::sandbox::audit_place::Place,
+    /// The proxy's place, where its entries wait for the audit log.
+    place: Place,
 }
 
 impl EgressHandle {
@@ -248,22 +254,31 @@ impl EgressHandle {
     }
 
     /// Stops accepting, ends every connection and waits up to [`STOP_GRACE`] for their
-    /// `egress.close` entries; then aborts what is left.
-    pub async fn shutdown(mut self) {
+    /// `egress.close` entries; then aborts what is left, and waits up to [`ENTRY_GRACE`] until
+    /// that has ended and every entry asked for by then is written or refused. Returns how many
+    /// still wait after that, or are being written: they stay asked for, and are written later
+    /// if the log takes them before the daemon exits (#156). What an aborted connection had not
+    /// asked for yet, its `egress.close` for one, is lost and not counted.
+    #[must_use]
+    pub async fn shutdown(mut self) -> usize {
         self.stop.send_replace(true);
-        if let Some(mut task) = self.task.take()
-            && tokio::time::timeout(STOP_GRACE, &mut task).await.is_err()
-        {
-            task.abort();
+        let task = &mut self.task;
+        let ended = tokio::time::timeout(STOP_GRACE, &mut *task).await.is_ok();
+        self.cut.send_replace(true);
+        let mut last = 0;
+        let settled = async {
+            if !ended {
+                // Each connection has ended then, so none asks for an entry behind the last one.
+                // (Not so after a panic of the accept task, #480: it is not waited for here.)
+                let _ = task.await;
+            }
+            last = 1;
+            self.place.run(|| ()).await
+        };
+        if tokio::time::timeout(ENTRY_GRACE, settled).await.is_ok() {
+            return 0;
         }
-    }
-}
-
-impl Drop for EgressHandle {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        self.place.asked().saturating_sub(last)
     }
 }
 
@@ -273,7 +288,7 @@ impl Drop for EgressHandle {
 /// admission rate ([`Limits::admission_rate`], [`Limits::admission_burst`]) is closed at once,
 /// unread and without an entry of its own; one `egress.shed` per [`SHED_INTERVAL`] says how many
 /// were, and a stop writes the count of an unfinished interval (an abort before that entry is
-/// written, past [`STOP_GRACE`] or on drop, loses it, as it does an `egress.close`). No
+/// asked for, past [`STOP_GRACE`] or on drop, loses it, as it does an `egress.close`). No
 /// broker-originated connections.
 pub fn serve<R, D, H>(listener: UnixListener, proxy: Arc<Proxy<R, D, H>>) -> EgressHandle
 where
@@ -300,35 +315,57 @@ where
     H: HostAddrs,
 {
     let (stop, stopping) = watch::channel(false);
+    let (cut, cutting) = watch::channel(false);
     let (tx, rx) = mpsc::channel::<Opened>(LOCAL_QUEUE);
     let connector = reach.map(|r| Local::new(tx, r));
-    #[cfg(test)]
     let place = proxy.place.clone();
     // TODO(#480): a panic of the accept loop is not reported as a session crash.
-    let task = tokio::spawn(accept_loop(listener, proxy, rx, stopping));
+    let task = tokio::spawn(accept_task(listener, proxy, rx, stopping, cutting));
     EgressHandle {
         stop,
-        task: Some(task),
+        cut,
+        task,
         connector,
-        #[cfg(test)]
         place,
     }
 }
 
-/// The accept task of [`serve_with`]: admits from `listener` and `rx` until `stopping`, then
-/// stops the proxy, writes the count still owed and waits for every connection to end.
+/// The accept task of [`serve_with`]: [`accept_loop`] to its end, or until `cutting`, wherever it
+/// waits by then: sent, or its handle gone. The connections that are left are aborted, and have
+/// ended when it returns.
+async fn accept_task<R, D, H>(
+    listener: UnixListener,
+    proxy: Arc<Proxy<R, D, H>>,
+    rx: mpsc::Receiver<Opened>,
+    stopping: watch::Receiver<bool>,
+    cutting: watch::Receiver<bool>,
+) where
+    R: Resolver,
+    D: Dialer,
+    H: HostAddrs,
+{
+    let mut conns = JoinSet::new();
+    tokio::select! {
+        () = until_true(cutting) => {}
+        () = accept_loop(listener, proxy, rx, stopping, &mut conns) => {}
+    }
+    conns.shutdown().await;
+}
+
+/// Admits from `listener` and `rx` into `conns` until `stopping`, then stops the proxy, writes the
+/// count still owed and waits for every connection to end.
 async fn accept_loop<R, D, H>(
     listener: UnixListener,
     proxy: Arc<Proxy<R, D, H>>,
     mut rx: mpsc::Receiver<Opened>,
     stopping: watch::Receiver<bool>,
+    conns: &mut JoinSet<()>,
 ) where
     R: Resolver,
     D: Dialer,
     H: HostAddrs,
 {
     let in_flight = Arc::new(Semaphore::new(proxy.limits().in_flight()));
-    let mut conns = JoinSet::new();
     let stopped = until_true(stopping);
     tokio::pin!(stopped);
     let mut local_open = true;

@@ -19,7 +19,7 @@ use super::State;
 use crate::egress::authority::{Authority, with_target};
 use crate::egress::redact::{Ending, OnRedacted, Redaction, Report, Tally};
 use crate::egress::tunnel::End;
-use crate::sandbox::audit_place::Placed;
+use crate::sandbox::audit_place::PlacedLog;
 
 /// Appends one response's `egress.response` entry, once, when its body ends.
 pub(super) struct ResponseReport {
@@ -29,7 +29,7 @@ pub(super) struct ResponseReport {
     pub(super) target: String,
     pub(super) status: StatusCode,
     pub(super) redaction: Arc<Redaction>,
-    pub(super) sink: Placed,
+    pub(super) sink: PlacedLog,
     pub(super) level: AuditLevel,
 }
 
@@ -85,7 +85,7 @@ impl ResponseReport {
 impl OnRedacted for ResponseReport {
     fn ended(&self, how: Ending, tally: Tally) -> Option<Report> {
         let work = self.start(how, &tally)?;
-        // A dropped body has nobody to wait: the append runs on its own task.
+        // A dropped body has nobody to wait: the append is in the place, its answer on a task.
         (how != Ending::Dropped).then_some(work)
     }
 }

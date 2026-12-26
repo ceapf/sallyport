@@ -677,6 +677,18 @@ impl Launcher {
         );
     }
 
+    /// The oplog line for the `left` entries of a session's proxy that still waited for the audit
+    /// log when its stop went on (#156): none for 0.
+    pub(super) fn entries_left(&self, sid: &str, left: usize) {
+        if left > 0 {
+            self.oplog.error(
+                "sandbox",
+                "egress entries still wait for the audit log",
+                &[("session", sid), ("entries", &left.to_string())],
+            );
+        }
+    }
+
     pub(super) async fn audit(
         &self,
         entry: NewEntry,

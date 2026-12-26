@@ -700,7 +700,8 @@ impl Launcher {
     async fn release_gone(&self, r: &mut Running) -> Result<(), LaunchError> {
         drop(r.watchdog.take());
         if let Some(egress) = r.egress.take() {
-            egress.shutdown().await;
+            let left = egress.shutdown().await;
+            self.entries_left(r.paths.id().as_str(), left);
         }
         self.operations_ended(r).await;
         let cleaned = self.remove_scratch(&r.paths).await;

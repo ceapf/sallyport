@@ -13,9 +13,10 @@ pub mod startup;
 pub mod sweep;
 
 /// tokio's blocking-pool size for the daemon. Stuck name lookups take at most
-/// [`crate::egress::net::MAX_LOOKUPS`] of these threads, and a session's waiting audit entries at
-/// most one for its proxy and one for its recorder (`sandbox::audit_place`); file walks and the
-/// rest share the remainder, so the pool stays well above both.
+/// [`crate::egress::net::MAX_LOOKUPS`] of these threads, and the waiting audit entries of a
+/// session's connections, calls and chats at most one for its proxy and one for its recorder
+/// (`sandbox::audit_place`); the daemon's own few entries about a session, file walks and the rest
+/// share the remainder, so the pool stays well above both.
 pub const MAX_BLOCKING_THREADS: usize = 512;
 
 /// Shutdown's verdict (#239): the ids whose containers were not confirmed gone, from the

@@ -243,13 +243,15 @@ fn the_order_check_fails_on_each_wrong_order(all: &[(String, Value)]) {
 /// exactly once, and nothing is written after it ([`assert_stopped_in_order`]).
 ///
 /// Control: in-test, first. The same tunnel in an earlier session, its `egress.close` append held
-/// past the egress stop's grace (`STOP_GRACE`), so the defence's wait for it ends unmet (the
-/// residual below): the same probes, [`after_closed`] and the later count, find that
-/// `egress.close` after the session's `session.closed`. Then the order check itself fails on
-/// copies of the test's own entries put out of order ([`the_order_check_fails_on_each_wrong_order`]).
-/// Residual (#156): entries of the egress and watchdog writers still outstanding at
-/// teardown may land after it: an append whose task was aborted while it waited for or ran its
-/// blocking write, and an `egress.response` started from a body's drop on a detached task (#72).
+/// past both waits of the egress stop (`STOP_GRACE`, `ENTRY_GRACE`), so the defence's wait for it
+/// ends unmet (the residual below): the same probes, [`after_closed`] and the later count, find
+/// that `egress.close` after the session's `session.closed`, and one oplog line counts it. Then
+/// the order check itself fails on copies of the test's own entries put out of order
+/// ([`the_order_check_fails_on_each_wrong_order`]).
+/// Residual (#156): entries still outstanding at teardown may land after it: of the proxy, an
+/// append that still waited or ran when the egress stop's second wait ran out, a dropped body's
+/// `egress.response` included (#72); of the watchdog, an append whose task was aborted while it
+/// waited for or ran its blocking write.
 #[test]
 fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
     rt().block_on(async {
@@ -294,6 +296,15 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
             "control: the probe misses an entry after session.closed: {:#?}",
             x.events.all()
         );
+        let left = |id: &str| {
+            let msg = "egress entries still wait for the audit log";
+            oplog_lines(&x, msg, "session", id)
+        };
+        let told = left(&c.id);
+        assert!(
+            told.len() == 1 && told[0].contains(" entries=\"1\""),
+            "control: the entry left behind is not told: {told:?}"
+        );
         let from = x.events.all().len();
 
         let s = reg.start(Arc::new(x.f.validated(SPLICED))).await.unwrap();
@@ -312,6 +323,7 @@ fn rt_aud_03_nothing_of_a_session_follows_session_closed() {
         let later = x.events.all().split_off(from);
         assert_eq!(later.len(), all.len(), "an entry followed session.closed");
         assert_stopped_in_order(&later);
+        assert_eq!(left(&s.id), Vec::<String>::new(), "no entry was left");
     });
 }
 

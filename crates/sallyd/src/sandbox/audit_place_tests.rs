@@ -75,7 +75,7 @@ where
         while asked.load(Ordering::SeqCst) < count {
             tokio::task::yield_now().await;
         }
-        let other = Placed::over(Arc::clone(&log) as Arc<dyn AuditSink>, &Place::default());
+        let other = PlacedLog::over(Arc::clone(&log) as Arc<dyn AuditSink>, &Place::default());
         let other = other.append(marked("other", count), AuditLevel::Full);
         let plain = tokio::task::spawn_blocking(|| ());
         tokio::time::timeout(LONG, async { (other.await, plain.await.is_ok()) }).await
@@ -102,12 +102,12 @@ where
     );
 }
 
-/// Every session's proxy and recorder waiting at once, with every lookup, take less than half of
+/// Every session's proxy and recorder waiting at once, a thread each
+/// (`work_that_waits_for_its_place_holds_no_thread`), with every lookup, take less than half of
 /// the pool.
 #[test]
 fn the_places_of_every_session_leave_most_of_the_pool_free() {
-    const { assert!(2 * THREADS * MAX_LIVE_SESSIONS + MAX_LOOKUPS <= MAX_BLOCKING_THREADS / 2) };
-    assert_eq!(THREADS, 1);
+    const { assert!(2 * MAX_LIVE_SESSIONS + MAX_LOOKUPS <= MAX_BLOCKING_THREADS / 2) };
 }
 
 /// More work than the pool has threads waits in one place: it holds one thread, plain work beside
@@ -160,7 +160,53 @@ async fn dropped_and_panicking_work_passes_the_place_on() {
     let last = place.run(|| 7);
     let last = tokio::time::timeout(LONG, last).await;
     assert_eq!(last.expect("the place was not passed on").unwrap(), 7);
-    let error: JoinError = panics.await.unwrap_err();
-    assert!(error.is_panic());
+    panics.await.unwrap_err();
     assert_eq!(ran.load(Ordering::SeqCst), 1, "the dropped work ran");
+}
+
+/// What waits in a place when the runtime is shut down is still done, within the time the
+/// shutdown gives a blocking call: nobody needs to run the runtime's tasks for it.
+#[test]
+fn work_that_waits_at_the_runtimes_end_is_still_done() {
+    let (place, done) = (Place::default(), Arc::new(AtomicUsize::new(0)));
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let rt = runtime().unwrap();
+    {
+        let _in = rt.enter();
+        drop(place.run(move || wait.recv()));
+        for _ in 0..5 {
+            let done = Arc::clone(&done);
+            drop(place.run(move || done.fetch_add(1, Ordering::SeqCst)));
+        }
+    }
+    assert_eq!(place.asked(), 6);
+    assert_eq!(format!("{place:?}"), "Place(6 asked for)");
+    go.send(()).unwrap();
+    rt.shutdown_timeout(LONG);
+    assert_eq!(done.load(Ordering::SeqCst), 5);
+    assert_eq!(place.asked(), 0);
+}
+
+/// Work given to a place whose runtime is gone has an answer, an error, and does not hold up what
+/// is given to it on a runtime that lives.
+#[test]
+fn work_on_a_runtime_that_is_gone_is_an_error_at_once() {
+    let (place, ran) = (Place::default(), Arc::new(AtomicUsize::new(0)));
+    let gone = runtime().unwrap();
+    let handle = gone.handle().clone();
+    gone.shutdown_timeout(LONG);
+    let count = Arc::clone(&ran);
+    let lost = {
+        let _in = handle.enter();
+        place.run(move || count.fetch_add(1, Ordering::SeqCst))
+    };
+    assert_eq!(place.asked(), 0);
+    let rt = runtime().unwrap();
+    rt.block_on(async {
+        let lost = tokio::time::timeout(LONG, lost).await;
+        lost.expect("no answer").unwrap_err();
+        let next = tokio::time::timeout(LONG, place.run(|| 7)).await;
+        assert_eq!(next.expect("the place is held").unwrap(), 7);
+    });
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
 }

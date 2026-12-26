@@ -7,14 +7,15 @@
 //!   back and is masked again, [`ROUNDS`] times at most; only an entry that is overtaken by a
 //!   change each time is masked once more by the writer, while the others wait;
 //! - each session has one place in the line for the writer: its entries go one at a time through
-//!   masking and writing, in the order they came. Between sessions the writer is taken first come,
-//!   first served, and a change of the secrets waits in the same line.
+//!   masking and writing, in the order they came here. Between sessions the writer is taken first
+//!   come, first served, and a change of the secrets waits in the same line.
 //!
 //! So an entry that has a thread waits for the earlier ones of its own line, and at the writer for
 //! what is there already: at most one entry of each other line, and one change of the secrets. An
 //! entry to be masked again waits like that each time, three times at most.
 //! An entry stays masked with the secrets that were live when it came here, also when they leave
-//! while it waits. What it waited for before that, a thread or its recorder, does not count.
+//! while it waits. What it waited for before that, its place (`audit_place.rs`), a thread or its
+//! recorder, does not count.
 //! Nothing is refused, dropped or timed here. The entries that name no session form one line.
 
 use std::collections::{BTreeMap, VecDeque};

@@ -189,9 +189,9 @@ impl Recorder {
         }
     }
 
-    /// Appends off the runtime, in the recorder's place; whether the entry was written. Never once the session's last
-    /// entry is (or is being) written: the caller then has no effect. A caller that goes away
-    /// leaves its write running, still counted by [`seal`](Self::seal).
+    /// Appends off the runtime, in the recorder's place; whether the entry was written. Never
+    /// once the session's last entry is (or is being) written: the caller then has no effect. A
+    /// caller that goes away leaves its write running, still counted by [`seal`](Self::seal).
     pub async fn append(&self, entry: NewEntry) -> bool {
         let Some(writing) = self.seal.begin() else {
             self.refused(entry.event(), "entry refused after session.stop");
@@ -260,6 +260,7 @@ impl Recorder {
             .is_ok();
         let late = if drained { 0 } else { count.borrow().writing };
         let (seal, sink, level) = (Arc::clone(&self.seal), Arc::clone(&self.audit), self.level);
+        // Not in the recorder's place: there it would wait, past `bound`, behind every late write.
         let written =
             tokio::task::spawn_blocking(move || seal.last(sink.as_ref(), last, level)).await;
         Sealed {

@@ -20,12 +20,12 @@ use crate::egress::meter::{BodyEnd, BoxError, Capped, OnEnd};
 use crate::egress::policy::Reason;
 use crate::egress::redact::Redaction;
 use crate::egress::tunnel::End;
-use crate::sandbox::audit_place::Placed;
+use crate::sandbox::audit_place::PlacedLog;
 
 use super::{MAX_HEADERS, MAX_RESPONSE_HEAD, Out, REQUEST_READ, RESPONSE_READ, State};
 
 /// An `egress.limit` entry a body's end appends, at most once.
-type HeldEntry = Mutex<Option<(NewEntry, Placed)>>;
+type HeldEntry = Mutex<Option<(NewEntry, PlacedLog)>>;
 /// What [`OnEnd::ended`] returns: the work that must finish before the body reports its cut.
 type BeforeCut = Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>;
 
