@@ -5,6 +5,7 @@
 pub mod addr;
 pub mod authority;
 pub mod ca;
+pub mod carry;
 pub mod head;
 pub mod hello;
 pub mod hostaddrs;
@@ -12,6 +13,7 @@ pub mod inject;
 pub mod local;
 pub mod meter;
 pub mod net;
+pub mod pair;
 pub mod policy;
 pub mod redact;
 pub mod rewrite;
