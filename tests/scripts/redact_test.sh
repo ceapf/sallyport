@@ -28,13 +28,15 @@ out="$(cd "$tmp" && printf '%s\n' "$input" | env HOME="$home" USER=planteduser \
   REDACT_EXTRA=planted-extra-value bash "$root/scripts/redact.sh")"
 
 fail=0
+# No pipe into `grep -q`: it ends at its first match, and under pipefail a writer with more to say
+# then fails the pipe, so a value that survived would read as gone.
 gone() { # the planted value must not survive (case-insensitive)
-  if printf '%s\n' "$out" | grep -v '^keep=' | grep -qiF -- "$1"; then
+  if grep -qiF -- "$1" <<<"$(grep -v '^keep=' <<<"$out")"; then
     echo "FAIL: '$1' survived redaction"; fail=1
   fi
 }
 present() {
-  if ! printf '%s\n' "$out" | grep -qF -- "$1"; then
+  if ! grep -qF -- "$1" <<<"$out"; then
     echo "FAIL: expected '$1' in output"; fail=1
   fi
 }

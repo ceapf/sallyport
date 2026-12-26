@@ -154,7 +154,8 @@ case "$(cat "$STUB/rerun")" in
   # The wrapper is terminated during the re-run, whose child would create a container late.
   # (TERM: the test starts the wrapper in the background, where INT is ignored.)
   signal) while [ ! -s "$STUB/wrapper" ]; do sleep 0.1; done
-          (sleep 2; echo late >>"$STUB/containers") &
+          (echo "$BASHPID" >"$STUB/pid"; sleep 5; echo late >>"$STUB/containers") &
+          until [ -s "$STUB/pid" ]; do sleep 0.01; done
           kill -TERM "$(cat "$STUB/wrapper")"; wait ;;
 esac
 EOF
@@ -226,8 +227,9 @@ STUB="$tmp/s" SALLYPORT_PODMAN="$tmp/podman" SALLYPORT_CARGO="$tmp/cargo" \
   XDG_RUNTIME_DIR="$tmp/xdg" bash "$run" bash -c "$lists" >"$tmp/out" 2>&1 &
 echo $! >"$tmp/s/wrapper"
 wait $! || rc=$?
-sleep 3
 check "a run interrupted in its re-run exits non-zero (got $rc)" test "$rc" -ne 0
+check "the re-run's child started" test -s "$tmp/s/pid"
+check "the re-run's child ended" gone "$(cat "$tmp/s/pid")"
 check "an interrupted re-run stops its children" bash -c "! grep -qx late '$tmp/s/containers'"
 check "an interrupted re-run leaves no list directory" bash -c "! ls -d '$tmp/xdg/sallyport-test/not-run.'* 2>/dev/null"
 
