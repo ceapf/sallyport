@@ -241,7 +241,9 @@ async fn exchange(parts: Parts) -> String {
         "m".to_owned(),
         Limits::default(),
     );
-    let record = Recorder::new(Arc::new(NoLog), "sess-a".to_owned(), AuditLevel::Full);
+    let contents = sallyd::approvals::action::ContentKey::fresh().unwrap();
+    let session = "sess-a".to_owned();
+    let record = Recorder::of_session(Arc::new(NoLog), session, contents, AuditLevel::Full);
     let settings = Settings {
         model: "m".to_owned(),
         context: 4096,

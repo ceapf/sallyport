@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::rpc::mcp::ToolOutcome;
-use crate::rpc::testkit::{Sink, recorder};
+use crate::rpc::testkit::{Sink, mac, recorder};
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
@@ -81,7 +81,7 @@ async fn a_tool_turn_writes_its_entry_before_the_first_call_and_runs_calls_in_or
 }
 
 #[tokio::test]
-async fn a_content_turn_ends_the_loop_and_its_entry_holds_a_hash_never_the_text() {
+async fn a_content_turn_ends_the_loop_and_its_entry_names_the_text_under_the_key() {
     let (d, sink, _, _) = driver(vec![Turn::Content("secret text".into()), Turn::Fail]);
     let seat = d.claim().unwrap();
     let Stepped::Step(s) = seat.step().await else {
@@ -93,11 +93,7 @@ async fn a_content_turn_ends_the_loop_and_its_entry_holds_a_hash_never_the_text(
     let args = &sink.rows()[0].args;
     assert!(!args.to_string().contains("secret text"), "{args}");
     assert_eq!(args["content_bytes"], 11);
-    // `printf 'secret text' | sha256sum`
-    assert_eq!(
-        args["content_sha256"],
-        "486a2d2abec341f9a9513329e29ea386e98b2a280d38d12a0b4a53c92ad8b26b"
-    );
+    assert_eq!(args["content_mac"], mac(b"secret text"));
 }
 
 #[tokio::test]

@@ -5,7 +5,6 @@
 //! (`server.rs`): its chats are the harness's. `sessions.chat` is the other (`host.rs`): they are
 //! what a harness's would be, made from the host, and each entry names the client that asked.
 
-use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::Ordering;
@@ -14,7 +13,6 @@ use hyper::body::Bytes;
 use sally_core::audit::{Actor, Detail, NewEntry};
 use sally_proto::method;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::body::Chat;
@@ -23,7 +21,7 @@ use super::server::{BACKEND_ERROR, Backend, BackendError, Llm, MAX_RESPONSE, Rep
 use crate::approvals::Client;
 use crate::approvals::queue::who;
 use crate::rpc::listen::until_true;
-use crate::rpc::record::Recorder;
+use crate::rpc::record::{CONTENT_MAC, Recorder};
 
 /// What a stream that the server's stop cuts is recorded as, unless the engine was lost.
 pub(super) const SESSION_STOP: &str = "session-stop";
@@ -84,11 +82,12 @@ impl Door {
         args.insert("stream".into(), Value::from(chat.stream));
         args.insert("messages".into(), Value::from(chat.messages));
         args.insert("bytes".into(), Value::from(bytes.len()));
-        args.insert("sha256".into(), Value::from(sha256_hex(bytes)));
         args.insert("max_tokens".into(), Value::from(chat.max_tokens));
+        let mut args = Value::Object(args);
+        self.record.name_content(&mut args, CONTENT_MAC, bytes);
         self.record
             .entry(Actor::Harness, "llm.request", Some("allow"))
-            .args(self.marked(Value::Object(args)))
+            .args(self.marked(args))
     }
 
     /// `llm.response` with `summary` (detail: dropped at `audit.level: actions`). No status:
@@ -168,7 +167,7 @@ pub(super) async fn pump<T>(
     door: &Door,
     stopped: impl Future<Output = &'static str>,
 ) -> (Ended, bool) {
-    let (mut hash, mut sent, mut events) = (Sha256::new(), 0usize, 0usize);
+    let (mut signing, mut sent, mut events) = (door.record.signing(), 0usize, 0usize);
     let mut stopped = pin!(stopped);
     let ended = loop {
         // A peer that is gone, or the stop, ends the stream at once, not at the backend's next
@@ -200,7 +199,9 @@ pub(super) async fn pump<T>(
             },
         }
         // Only what was passed on.
-        hash.update(&e);
+        if let Some(s) = &mut signing {
+            s.update(&e);
+        }
         sent = sent.saturating_add(e.len());
         events = events.saturating_add(1);
     };
@@ -214,27 +215,17 @@ pub(super) async fn pump<T>(
     };
     drop((tx, rx));
     let mut summary = json!({
-        "stream": true, "events": events, "bytes": sent, "sha256": hex(&hash.finalize()),
+        "stream": true, "events": events, "bytes": sent,
         "cut": matches!(ended, Ended::Cut(_)), "peer_gone": ended == Ended::PeerGone,
     });
-    if let (Ended::Cut(reason), Some(o)) = (ended, summary.as_object_mut()) {
-        o.insert("reason".into(), reason.into());
+    if let Some(o) = summary.as_object_mut() {
+        if let Some(s) = signing {
+            o.insert(CONTENT_MAC.into(), s.finish().as_str().into());
+        }
+        if let Ended::Cut(reason) = ended {
+            o.insert("reason".into(), reason.into());
+        }
     }
     let recorded = door.append(door.response(Some(200), summary)).await;
     (ended, recorded)
-}
-
-/// The SHA-256 of `data`, in lowercase hex.
-pub(super) fn sha256_hex(data: &[u8]) -> String {
-    hex(&Sha256::digest(data))
-}
-
-pub(super) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(
-        String::with_capacity(bytes.len().saturating_mul(2)),
-        |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        },
-    )
 }

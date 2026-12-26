@@ -78,7 +78,9 @@ fn a_host_chats_with_the_sessions_model() {
         let [host, harness] = &asked[..] else {
             panic!("{asked:?}")
         };
-        for member in ["sha256", "bytes", "messages", "stream", "max_tokens"] {
+        // One session, one key: equal bodies have equal values.
+        assert_eq!(host["content_mac"].as_str().map(str::len), Some(64));
+        for member in ["content_mac", "bytes", "messages", "stream", "max_tokens"] {
             assert_eq!(host[member], harness[member], "{member}");
         }
         assert_eq!(host["max_tokens"], json!(TRAINED));

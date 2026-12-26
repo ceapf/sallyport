@@ -32,7 +32,7 @@ use serde_json::Map;
 use sha2::Digest as _;
 
 use super::*;
-use crate::approvals::action::{Action, ActionKey, Bound, Payload, hex};
+use crate::approvals::action::{Action, ActionKey, Bound, ContentKey, Payload, hex};
 use crate::approvals::policy::Policy;
 use crate::approvals::queue::tests::{Fake, decide};
 use crate::approvals::queue::{AUDIT_ACTION_CHARS, Fields};
@@ -166,7 +166,8 @@ fn entries(v: &str, own: Option<&Redaction>) -> Vec<NewEntry> {
             action,
         };
         let mac = ActionKey::fresh().unwrap().mac(&b);
-        out.push(Fields::of(&b, &mac).on(x("tool.pending")));
+        let (_, rec) = crate::rpc::testkit::recorder("x");
+        out.push(Fields::of(&rec, &b, &mac).on(x("tool.pending")));
     }
     // An extension method, a tools/call argument key and a tool name, across 64.
     for t in placed(v, 0, 64) {
@@ -283,7 +284,8 @@ async fn rt_sec_07_no_entry_of_an_approved_call_confirms_a_guess_of_its_secret()
     let redactors = Redactors::for_logs(&audit, &oplog);
     redactors.register("x", forms("X_OWN", X_OWN));
     let sink = Arc::clone(&audit) as Arc<dyn AuditSink>;
-    let rec = Recorder::new(sink, "x".to_owned(), AuditLevel::Full);
+    let contents = ContentKey::fresh().unwrap();
+    let rec = Recorder::of_session(sink, "x".to_owned(), contents, AuditLevel::Full);
     let (crash, _crashes) = CrashReporter::channel();
     let policy = Policy {
         builtin: vec![BuiltinTool::Shell],

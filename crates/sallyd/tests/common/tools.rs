@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sally_core::manifest::{AuditLevel, ValidatedManifest};
 use sallyd::approvals::Gated;
-use sallyd::approvals::action::ActionKey;
+use sallyd::approvals::action::{ActionKey, ContentKey};
 use sallyd::approvals::policy::Policy;
 use sallyd::approvals::queue::{self, Approver, Desk, Limits, Seen};
 use sallyd::approvals::render::Prompt;
@@ -74,9 +74,10 @@ impl Session {
 /// their free-space floor come from the launch, through the registry's own function
 /// (`session_mounts`).
 pub fn session(x: &Lx, v: &ValidatedManifest, r: &Running, timeout: Duration) -> Session {
-    let rec = Recorder::new(
+    let rec = Recorder::of_session(
         x.events.clone(),
         r.paths().id().as_str().to_owned(),
+        ContentKey::fresh().unwrap(),
         AuditLevel::Full,
     );
     let shown = Arc::new(Shown::default());

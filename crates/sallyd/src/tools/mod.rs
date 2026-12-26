@@ -8,9 +8,11 @@
 //!   (`path.rs`), a `.git` component for writes and deletes (`protected-path`, #19), and the
 //!   file system as the effect will see it (`fs.rs`), so nobody is asked about an action that
 //!   cannot run. `shell` gets its `destructive` tag (`tag.rs`).
-//! - **Run** (the ticket only): reads write `tool.read` (path, size, bytes, sha256; never the
-//!   content) once the bytes are in memory and before the reply; writes, deletes and commands
+//! - **Run** (the ticket only): reads write `tool.read` (path, size, bytes; never the content)
+//!   once the bytes are in memory and before the reply; writes, deletes and commands
 //!   write `tool.run` before the effect and `tool.result` after it, at every `audit.level`.
+//!   What was read, printed or answered is named by its value under the session's key
+//!   (`content_mac`), never by its plain hash (RT-SEC-07).
 //!   A failed append runs nothing more and answers nothing (`None`).
 //!   Writes and deletes on `rw`/`staged` mounts hold the session's exec gate for the whole
 //!   operation, so the disk watchdog never walks a tree the broker is changing.
@@ -37,15 +39,14 @@ use rustix::fd::OwnedFd;
 use sally_core::audit::Actor;
 use sally_core::manifest::{BuiltinTool, MountMode, ValidatedManifest};
 use serde_json::{Map, Value, json};
-use sha2::{Digest as _, Sha256};
 
-use crate::approvals::action::{Action, Bound, Payload, Target, hex};
+use crate::approvals::action::{Action, Bound, Payload, Target};
 use crate::approvals::queue::Fields;
 use crate::approvals::{Executor, Prepared, Ticket};
 use crate::daemon::crash::CrashReporter;
 use crate::egress::local::Connector;
 use crate::rpc::mcp::{Tool, ToolOutcome};
-use crate::rpc::record::{Recorder, escape};
+use crate::rpc::record::{CONTENT_MAC, Recorder, escape};
 use crate::sandbox::{DiskFloor, UserIds};
 use args::Args;
 use fs::{FsError, RootSource};
@@ -255,10 +256,6 @@ fn result_args(t: &Ticket) -> Value {
     json!({"call": b.call, "tool": b.action.tool(), "action_mac": t.mac().as_str()})
 }
 
-fn sha256(b: &[u8]) -> String {
-    hex(&Sha256::digest(b))
-}
-
 fn failed(code: &str) -> ToolOutcome {
     ToolOutcome {
         is_error: true,
@@ -319,6 +316,11 @@ impl<R: Runner> Core<R> {
         self.record.append(e).await
     }
 
+    /// The fields that a `tool.run` or `tool.read` of `ticket` starts from.
+    fn fields(&self, ticket: &Ticket) -> Fields {
+        Fields::of(&self.record, ticket.bound(), ticket.mac())
+    }
+
     /// [`Self::record`] for an entry that starts from an action's [`Fields`], whose tool name and
     /// action text the writer masks before their cut.
     async fn record_fields(
@@ -342,7 +344,7 @@ impl<R: Runner> Core<R> {
     ) -> Option<ToolOutcome> {
         let rel = t.rel.clone();
         let res = on_root(&m.root, self.ids, move |r| fs::read(r, &rel, offset, len)).await;
-        let mut f = Fields::of(ticket.bound(), ticket.mac());
+        let mut f = self.fields(ticket);
         add(&mut f.args, "mode", Value::from(mode_str(m.mode)));
         add(&mut f.args, "offset", Value::from(offset));
         add(&mut f.args, "len", Value::from(len));
@@ -350,7 +352,7 @@ impl<R: Runner> Core<R> {
             Ok(r) => {
                 add(&mut f.args, "size", Value::from(r.size));
                 add(&mut f.args, "bytes", Value::from(r.bytes.len()));
-                add(&mut f.args, "sha256", Value::from(sha256(&r.bytes)));
+                self.record.name_content(&mut f.args, CONTENT_MAC, &r.bytes);
                 let (encoding, content) = match String::from_utf8(r.bytes) {
                     Ok(s) => ("utf-8", s),
                     Err(e) => (
@@ -376,7 +378,7 @@ impl<R: Runner> Core<R> {
     async fn run_list(&self, ticket: &Ticket, m: &Mount, t: &Target) -> Option<ToolOutcome> {
         let rel = t.rel.clone();
         let res = on_root(&m.root, self.ids, move |r| fs::list(r, &rel)).await;
-        let mut f = Fields::of(ticket.bound(), ticket.mac());
+        let mut f = self.fields(ticket);
         add(&mut f.args, "mode", Value::from(mode_str(m.mode)));
         let out = match res {
             Ok(l) => {
@@ -391,11 +393,8 @@ impl<R: Runner> Core<R> {
                 });
                 add(&mut f.args, "entries", Value::from(l.entries.len()));
                 add(&mut f.args, "truncated", Value::from(l.truncated));
-                add(
-                    &mut f.args,
-                    "sha256",
-                    Value::from(sha256(body.to_string().as_bytes())),
-                );
+                self.record
+                    .name_content(&mut f.args, CONTENT_MAC, body.to_string().as_bytes());
                 reply(&body)
             }
             Err(e) => {
@@ -416,8 +415,7 @@ impl<R: Runner> Core<R> {
         t: &Target,
         content: Option<&Payload>,
     ) -> Option<ToolOutcome> {
-        let b = ticket.bound();
-        let mut f = Fields::of(b, ticket.mac());
+        let mut f = self.fields(ticket);
         add(
             &mut f.args,
             "approval",
@@ -426,7 +424,6 @@ impl<R: Runner> Core<R> {
         add(&mut f.args, "mode", Value::from(mode_str(m.mode)));
         if let Some(c) = content {
             add(&mut f.args, "bytes", Value::from(c.len()));
-            add(&mut f.args, "sha256", Value::from(c.sha256()));
         }
         if !self
             .record_fields(Actor::Harness, "tool.run", Some("allow"), f)
@@ -513,7 +510,7 @@ impl<R: Runner> Core<R> {
     }
 
     async fn run_shell(&self, ticket: &Ticket, argv: &[String], cwd: &str) -> Option<ToolOutcome> {
-        let mut f = Fields::of(ticket.bound(), ticket.mac());
+        let mut f = self.fields(ticket);
         add(
             &mut f.args,
             "approval",
@@ -528,11 +525,9 @@ impl<R: Runner> Core<R> {
         let o = self.shell.run(argv, cwd).await;
         let mut r = result_args(ticket);
         for (name, c) in [("stdout", &o.stdout), ("stderr", &o.stderr)] {
-            add(
-                &mut r,
-                name,
-                json!({"bytes": c.total, "kept": c.kept.len(), "sha256": sha256(&c.kept), "cut": c.cut()}),
-            );
+            let mut out = json!({"bytes": c.total, "kept": c.kept.len(), "cut": c.cut()});
+            self.record.name_content(&mut out, CONTENT_MAC, &c.kept);
+            add(&mut r, name, out);
         }
         let (exit, killed) = match &o.status {
             Status::Exited(c) => (Value::from(*c), Value::Null),
@@ -597,7 +592,7 @@ impl<R: Runner> Core<R> {
         let (Some(f), Ok(u)) = (self.fetch.as_ref(), fetch_url::parse(url)) else {
             return Some(failed("tool_unavailable"));
         };
-        let mut e = Fields::of(b, ticket.mac());
+        let mut e = self.fields(ticket);
         add(
             &mut e.args,
             "approval",
@@ -606,7 +601,6 @@ impl<R: Runner> Core<R> {
         add(&mut e.args, "host", Value::from(u.host.clone()));
         add(&mut e.args, "port", Value::from(u.port));
         add(&mut e.args, "bytes", Value::from(body.len()));
-        add(&mut e.args, "sha256", Value::from(body.sha256()));
         if !self
             .record_fields(Actor::Harness, "tool.run", Some("allow"), e)
             .await
@@ -650,7 +644,7 @@ impl<R: Runner> Core<R> {
                 add(&mut r, "status", Value::from(x.status));
                 add(&mut r, "headers", Value::from(kept.len()));
                 add(&mut r, "kept", Value::from(x.body.len()));
-                add(&mut r, "sha256", Value::from(sha256(&x.body)));
+                self.record.name_content(&mut r, CONTENT_MAC, &x.body);
                 add(&mut r, "truncated", Value::from(x.truncated));
                 reply(&fetch::reply(x.status, &kept, x.body, x.truncated))
             }

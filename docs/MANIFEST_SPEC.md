@@ -263,9 +263,9 @@ Task 11 decision 1; ARCHITECTURE §4.3). Every such action is audited (SI-4).
 
 - `ro`: bind mount read-only.
 - `rw`: bind mount read-write (`nosuid,nodev`). **This is the blast radius.** Writes are audited
-  (path, bytes, sha256) but not individually approved — shell commands can be. `summary()` opens
-  with (or, after `[data-can-leave]`, continues with) a `[direct-write]` line that names the
-  folders and suggests `staged`.
+  (path, size, and a value under the session's key that names the bytes) but not individually
+  approved — shell commands can be. `summary()` opens with (or, after `[data-can-leave]`,
+  continues with) a `[direct-write]` line that names the folders and suggests `staged`.
 - `staged` (AMENDMENTS-02 B2(b)): an overlay whose lower layer is the host directory; every write
   lands in a kept upper directory under `~/.local/share/sallyport/sessions/<id>/stage/<n>/`, and
   the host directory is untouched. `sally session changes <id>` lists changed and deleted paths;

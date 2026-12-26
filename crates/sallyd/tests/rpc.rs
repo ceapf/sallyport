@@ -92,7 +92,8 @@ async fn harness(x: &Lx, tag: &str, script: &str) -> Harness {
     let uid = ids().uid;
     let session = paths.id().as_str().to_owned();
     let sink: Arc<dyn AuditSink> = x.events.clone();
-    let record = Recorder::new(sink, session, AuditLevel::Full);
+    let contents = sallyd::approvals::action::ContentKey::fresh().unwrap();
+    let record = Recorder::of_session(sink, session, contents, AuditLevel::Full);
     // A panic would surface as a failed exchange; nobody reads the reports here.
     let (crash, _) = sallyd::daemon::crash::CrashReporter::channel();
     let agent = Arc::new(Agent::new(Echo, record.clone(), crash.clone()))

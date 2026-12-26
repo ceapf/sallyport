@@ -21,10 +21,9 @@ use sally_core::audit::Actor;
 use sally_core::text::escape_capped;
 use sally_proto::{Step, StepCall, TurnKind};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use super::agent::Driven;
-use super::record::Recorder;
+use super::record::{CONTENT_MAC, Recorder};
 use crate::llm::scripted::{Call, Turn};
 use crate::tools::STOPPING;
 use crate::tools::ops::Ops;
@@ -195,13 +194,18 @@ impl Seat {
 
 impl Driver {
     /// The `drive.turn` entry: the turn's number and kind, its call count and, for a message,
-    /// its size and SHA-256. Written before the turn's first call; whether it was written.
+    /// its size and its value under the session's key. Written before the turn's first call;
+    /// whether it was written.
     async fn record_turn(&self, number: u32, turn: &Turn) -> bool {
         let args = match turn {
-            Turn::Content(t) => json!({
-                "turn": number, "kind": "content", "calls": 0,
-                "content_bytes": t.len(), "content_sha256": hex(t.as_bytes()),
-            }),
+            Turn::Content(t) => {
+                let mut args = json!({
+                    "turn": number, "kind": "content", "calls": 0, "content_bytes": t.len(),
+                });
+                self.record
+                    .name_content(&mut args, CONTENT_MAC, t.as_bytes());
+                args
+            }
             Turn::Fail => json!({"turn": number, "kind": "fail", "calls": 0}),
             Turn::ToolCalls(c) => json!({"turn": number, "kind": "tool_calls", "calls": c.len()}),
         };
@@ -243,13 +247,6 @@ impl Driver {
             done,
         })
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@ use super::rounds::why;
 use super::supervise::{EndLeft, StopLeft, Stopping, Supervised, WorkspaceLeft};
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
-use crate::approvals::action::ActionKey;
+use crate::approvals::action::{ActionKey, ContentKey};
 use crate::approvals::policy::Policy;
 use crate::approvals::queue::{self, Approver, Desk, Limits};
 use crate::daemon::bundled::Bundled;
@@ -152,8 +152,9 @@ pub enum StartError {
     /// No session id could be drawn.
     #[error("session id: {0}")]
     Id(#[source] io::Error),
-    /// No key for the session's action digests could be drawn; nothing of it was made.
-    #[error("action key: {0}")]
+    /// No key for the session's action digests or for its contents could be drawn; nothing of it
+    /// was made.
+    #[error("session key: {0}")]
     Key(#[source] io::Error),
     /// The session's paths could not be formed.
     #[error("session paths: {0}")]
@@ -487,6 +488,7 @@ impl Registry {
         let id = fresh_id(&self.p.scope).map_err(StartError::Id)?;
         let sid = id.as_str().to_owned();
         let key = ActionKey::fresh().map_err(StartError::Key)?;
+        let contents = ContentKey::fresh().map_err(StartError::Key)?;
         let paths =
             SessionPaths::new(id, &self.p.sockets, &self.p.data).map_err(StartError::Paths)?;
         // What the validation accepted, recorded before anything is launched (SI-4): a failed
@@ -537,7 +539,7 @@ impl Registry {
         // The handle's own tracker, so losing the handle closes what every server below admits.
         let ops = running.ops();
         // The session's one audit handle: its stop seals it with `session.stop`.
-        let record = Recorder::new(Arc::clone(&self.p.audit), sid.clone(), level)
+        let record = Recorder::of_session(Arc::clone(&self.p.audit), sid.clone(), contents, level)
             .logging(self.p.oplog.clone());
         let record = if script.is_some() {
             record.driven()

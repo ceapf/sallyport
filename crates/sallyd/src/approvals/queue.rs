@@ -270,7 +270,7 @@ impl Gate {
                 approval: None,
             }),
             Need::Deny(code) => {
-                let mut f = Fields::of(&bound, &mac);
+                let mut f = Fields::of(&self.inner.record, &bound, &mac);
                 add(&mut f.args, "code", Value::from(code));
                 let entry = self.inner.denial(Actor::Sallyd, "tool.deny");
                 Err(self.inner.refused(f.on(entry), code).await)
@@ -296,7 +296,7 @@ impl Gate {
         tags: Vec<&'static str>,
     ) -> Result<Ticket, Refusal> {
         let inner = &self.inner;
-        let mut f = Fields::of(&bound, &mac);
+        let mut f = Fields::of(&inner.record, &bound, &mac);
         let (id, rx) = match inner.queue(&bound, &mac, f.clone(), note, tags.clone()) {
             Ok(q) => q,
             Err(NotQueued::Withdrawn(why)) => {
@@ -571,11 +571,8 @@ impl Inner {
         add(&mut f.args, "risk_tags", json!(tags));
         if let Some(n) = note {
             add(&mut f.args, "note_bytes", Value::from(n.len()));
-            add(
-                &mut f.args,
-                "note_sha256",
-                Value::from(sha256(n.as_bytes())),
-            );
+            self.record
+                .name_content(&mut f.args, "note_mac", n.as_bytes());
         }
         let entry = f.on(self
             .record
@@ -749,11 +746,6 @@ fn withdraw_by(why: Withdraw) -> (Actor, &'static str) {
         Withdraw::Closed => (Actor::Sallyd, "closed"),
         Withdraw::SessionStop => (Actor::Sallyd, "session-stop"),
     }
-}
-
-fn sha256(b: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    hex(&Sha256::digest(b))
 }
 
 /// A fresh 128-bit id, or `None` if the kernel gives no randomness (then the call is denied).

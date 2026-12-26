@@ -13,6 +13,7 @@ use sally_proto::Stream;
 use tokio::sync::mpsc;
 
 use super::record::Recorder;
+use crate::approvals::action::ContentKey;
 use crate::llm::body::Chat;
 use crate::llm::schema::SchemaLimits;
 use crate::llm::server::{Backend, BackendError, Llm, Reply, Settings, StreamItem};
@@ -364,13 +365,31 @@ pub fn event(content: &str, finish: Option<&str>) -> StreamItem {
     ]}))
 }
 
-/// A sink and a recorder for `session` writing into it.
+/// A sink and a recorder for `session` writing into it (`""`: the recorder of no session).
 pub fn recorder(session: &str) -> (Arc<Sink>, Recorder) {
     let sink = Arc::new(Sink::default());
-    let r = Recorder::new(
-        Arc::clone(&sink) as Arc<dyn AuditSink>,
-        session.to_owned(),
-        AuditLevel::Full,
-    );
+    let (audit, level) = (Arc::clone(&sink) as Arc<dyn AuditSink>, AuditLevel::Full);
+    let r = if session.is_empty() {
+        Recorder::of_daemon(audit, level)
+    } else {
+        let key = ContentKey::repeated(CONTENT_KEY);
+        Recorder::of_session(audit, session.to_owned(), key, level)
+    };
     (sink, r)
+}
+
+/// Each byte of the content key of [`recorder`]'s sessions.
+const CONTENT_KEY: u8 = 5;
+
+/// What an entry of a [`recorder`]'s session must hold for `content`, worked out here with ring
+/// and not with the code under test.
+pub fn mac(content: &[u8]) -> String {
+    use ring::hmac;
+    use std::fmt::Write as _;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &[CONTENT_KEY; 32]);
+    let tag = hmac::sign(&key, content);
+    tag.as_ref().iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }

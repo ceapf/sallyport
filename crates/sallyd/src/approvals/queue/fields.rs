@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::Client;
 use crate::approvals::action::{ActionMac, Bound};
 use crate::approvals::render;
-use crate::rpc::record::SHORT_STYLE;
+use crate::rpc::record::{CONTENT_MAC, Recorder, SHORT_STYLE};
 
 /// Characters of action text in an audit entry: escaped ASCII doubles at most in JSON, so the
 /// entry stays under the writer's 4 KiB.
@@ -18,24 +18,30 @@ pub const AUDIT_ACTION_CHARS: usize = 1024;
 
 /// The bounded action fields of an audit entry, from a bound
 /// action; the tools' own entries (`tool.run`, `tool.read`, `tool.result`) start from them too.
-/// The call and the keyed digest are plain args; the tool's name and the action are declared texts,
-/// kept raw until the writer masks every raw part whole, then cuts and escapes the name in
-/// [`SHORT_STYLE`] and escapes, assembles and cuts the action at [`AUDIT_ACTION_CHARS`].
+/// The call, the keyed digest and the keyed value of the action's payload are plain args; the
+/// tool's name and the action are declared texts, kept raw until the writer masks every raw part
+/// whole, then cuts and escapes the name in [`SHORT_STYLE`] and escapes, assembles and cuts the
+/// action at [`AUDIT_ACTION_CHARS`].
 #[derive(Clone)]
 pub(crate) struct Fields {
-    /// The plain args (`call`, `action_mac`); a caller adds its own beside them.
+    /// The plain args (`call`, `action_mac`, and `content_mac` for a write, a fetch and an MCP
+    /// call); a caller adds its own beside them.
     pub(crate) args: Value,
     tool: Arc<str>,
     pieces: Vec<Piece>,
 }
 
 impl Fields {
-    /// The fields of `b`, whose keyed digest is `mac`.
-    pub(crate) fn of(b: &Bound, mac: &ActionMac) -> Self {
+    /// The fields of `b`, whose keyed digest is `mac`, for an entry of `record`'s session.
+    pub(crate) fn of(record: &Recorder, b: &Bound, mac: &ActionMac) -> Self {
+        let mut args = json!({"call": b.call, "action_mac": mac.as_str()});
+        if let Some(p) = b.action.payload() {
+            record.name_content(&mut args, CONTENT_MAC, p.bytes());
+        }
         Self {
-            args: json!({"call": b.call, "action_mac": mac.as_str()}),
+            args,
             tool: Arc::from(b.action.tool()),
-            pieces: render::action_pieces(&b.action),
+            pieces: render::logged_pieces(&b.action),
         }
     }
 

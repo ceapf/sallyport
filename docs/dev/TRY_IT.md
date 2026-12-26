@@ -183,7 +183,9 @@ sally audit verify
 
 The session's entries for the call are actor `driver`, never `harness`: `drive.turn`,
 `rpc.request`, `tool.pending`, `tool.run`; the approval is `user`. A turn's entry holds the
-message's size and hash, never its text. `sally audit verify` checks the whole hash chain.
+message's size and a value under the session's key, never its text or its plain hash.
+`sally audit verify` checks the whole hash chain. Logs from before entries used that key hold
+plain hashes, which can confirm a guess of a short content: do not give them away.
 
 ## 8. Line mode: run one command
 

@@ -39,7 +39,7 @@ fn orphan(state: &State) -> String {
 }
 
 async fn sweep(state: &State, sink: &Arc<Sink>) -> Swept {
-    let rec = Recorder::new(sink.clone(), String::new(), AuditLevel::default());
+    let rec = Recorder::of_daemon(sink.clone(), AuditLevel::default());
     let path = state.0.clone();
     tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
@@ -89,7 +89,7 @@ async fn a_missing_state_directory_is_an_io_error_naming_it() {
     let state = State::new("missing");
     let path = state.0.join("absent");
     let sink = Arc::new(Sink::default());
-    let rec = Recorder::new(sink.clone(), String::new(), AuditLevel::default());
+    let rec = Recorder::of_daemon(sink.clone(), AuditLevel::default());
     let err = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
         open_and_sweep(&path, DiskFloor::default(), &rec, &rt).map(|_| ())

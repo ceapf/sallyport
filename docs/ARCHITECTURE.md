@@ -1239,9 +1239,9 @@ compiled into the broker; manifest or user text is never interpolated into them.
 
 | Tool | Args | Executes | Policy |
 |---|---|---|---|
-| `fs_list` | `{path}` (the mount root allowed) | broker, `openat2` beneath the mount's root (see below) | path must resolve inside a mount; every mode; never asked; `tool.read` at every level (count, `truncated`, sha256 of the listing) |
-| `fs_read` | `{path, offset?, len?}` | broker, as `fs_list` | same; regular files only; at most 1 MiB per call (`len` cut to it); `tool.read` (path, size, bytes, sha256; never the content) |
-| `fs_write` | `{path, content_b64}` (strict base64) | broker: on the host folder for `brokered`; in the workspace's view for `rw`/`staged` | `ro` → denied; `rw`/`staged` → runs, audited (path, bytes, sha256; staged writes land in the session's upper directory); `brokered` → `approve.writes` globs → pending; a `.git` component in any case → `protected-path` |
+| `fs_list` | `{path}` (the mount root allowed) | broker, `openat2` beneath the mount's root (see below) | path must resolve inside a mount; every mode; never asked; `tool.read` at every level (count, `truncated`, `content_mac` of the listing) |
+| `fs_read` | `{path, offset?, len?}` | broker, as `fs_list` | same; regular files only; at most 1 MiB per call (`len` cut to it); `tool.read` (path, size, bytes, `content_mac`; never the content) |
+| `fs_write` | `{path, content_b64}` (strict base64) | broker: on the host folder for `brokered`; in the workspace's view for `rw`/`staged` | `ro` → denied; `rw`/`staged` → runs, audited (path, bytes, `content_mac`; staged writes land in the session's upper directory); `brokered` → `approve.writes` globs → pending; a `.git` component in any case → `protected-path` |
 | `fs_delete` | `{path}` | as `fs_write` | as `fs_write`, with `approve.deletes`; a regular file or an empty directory |
 | `fetch` | `{url, method?, headers?: [[name, value]…], body_b64?}` | broker: a client of the session's own proxy (§7, broker-originated connections) | listed only with a `Connector` (a granted call without one is `denied: tool_unavailable`, #75). `https` only; no userinfo, fragment or dot segment; the host as the proxy normalizes it, IP literals refused; the ticket binds the canonical URL `https://host[:port]/path[?query]`. Method `[A-Z]{1,16}`, never `CONNECT`/`TRACE`; ≤ 64 headers, token names each at most once (sent lower-case), visible-ASCII values; any header the proxy would drop or refuse (framing, `Host`, `Connection` and hop-by-hop, `Expect`, `Accept-Encoding`, `Range`/`If-Range`/`Request-Range`, `A-IM`, `Proxy-*`, `HTTP2-Settings`, the host's grant headers) is `bad-arguments`; body ≤ `network.max_request_bytes`; the head must fit the proxy's 7168-byte request-head limit. GET/HEAD without a body run; others per `tools.fetch_writes`; a grant host's prompt names the credential added (`secret:NAME`). Reply: `{status, headers, encoding, body, bytes, truncated}`: headers from an allowlist (≤ 32, a value over 1 KiB left out), body ≤ 1 MiB and ≤ `network.max_response_bytes`, UTF-8 or base64, never decompressed; a redirect is returned, never followed. A refused `CONNECT` answers the proxy's reason code. One call ≤ 60 s (`timeout`). `tool.run` before the `CONNECT`, `tool.result` before the reply, at every level; the proxy's own entries follow as for any tunnel |
 | `shell` | `{cmd: [1–256 strings], cwd?}` (default: the first mount's root, else `/`) | `podman exec --workdir=<cwd> <container> <cmd…>` in the **workspace** container: the container's environment, no stdin, no terminal | `tools.shell` deny / approve / allow (+ destructive tags); 300 s, then the call is killed; output read incrementally, 64 KiB kept per stream; one reply per call |
@@ -1483,7 +1483,7 @@ sequenceDiagram
     D->>D: audit tool.run (the ticket's action and keyed digest)
     D->>C: podman exec … rm -rf build/ (from the ticket)
     C-->>D: exit code, stdout/err (capped)
-    D->>D: kill what the call left in its session → audit tool.result {exit, sizes, sha256}
+    D->>D: kill what the call left in its session → audit tool.result {exit, sizes, content_mac}
     D-->>H: tools/call result {exit, killed, stdout, stderr}
 ```
 
@@ -2256,11 +2256,26 @@ sallyport/
   file list and owner are constructor arguments of the egress starter (Task 8 decision 10);
   production passes these. Doctor V17 applies the same checks. The file checks through a
   session launch: RT-SEC-16 (`rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch`).
+- **Contents in the log** (#505). An entry never holds a file's bytes, a fetch's body, a command's
+  output, a model's text or an agent's note. It gives the size and `content_mac` (`note_mac` for
+  the note): HMAC-SHA-256 of the whole content under a key of the session's own. An MCP call's
+  arguments have the same value, but their text is in the entry too, in the action text: masked,
+  and cut with it. So entries of one session can be compared (the bytes read in one call are the
+  bytes sent in another), and from these fields nobody with the log can test a guess of a content
+  that is known but for a short secret, which a plain hash allows (RT-SEC-07). A file on disk
+  cannot be checked against the log either. The key is 32 bytes from getrandom(2), drawn beside
+  the one of `action_mac` and apart from it (no key: no session), held by the session's recorder
+  and its clones and freed with them. The recorders of no session have no key and leave the field
+  out; there is never a plain hash in its place. What stays plain is the manifest's and the
+  script's hash (`rpc.request`, `session.start`), which a user compares by hand, and the hash in
+  the tail of a cut text and of a fitted entry's arguments: it is over the whole masked text, the
+  part that is not shown included. Entries written before the key existed have `sha256`,
+  `content_sha256` and `note_sha256`.
 - **RPC and LLM audit events** (Task 7). All are written at every `audit.level` except
   `llm.response`, which is detail (`Detail::Full`, dropped at `actions`). Each is appended off the
   runtime before the reply it covers; a failed append means no dispatch, no reply, and the
-  connection closes. Bodies and model output are never logged, only counts and SHA-256; strings
-  the peer chose (method, path, field, id) are escaped and cut at 64 bytes (`…(+N)`).
+  connection closes. Bodies and model output are never logged, only counts and keyed values;
+  strings the peer chose (method, path, field, id) are escaped and cut at 64 bytes (`…(+N)`).
   - `rpc.request` (actor `harness`, decision `allow`): `{method, id, lifecycle}` (`2026` or
     `legacy`); `tools/call` adds `{tool, argument_count, argument_keys, arguments_bytes}` (at
     most 8 keys, each escaped and cut). Argument values are never recorded by the rpc layer: the
@@ -2284,7 +2299,7 @@ sallyport/
     and `manifest_sha256` (never the text), and with a model `script_bytes` and
     `script_sha256`; `sessions.stop`, `sessions.changes` and `sessions.drive` add `id`.
   - `drive.turn` (actor `driver`, decision `allow`, in the session's log): `{turn, kind, calls}`
-    and for a message `content_bytes`, `content_sha256`; written before the turn's first call.
+    and for a message `content_bytes`, `content_mac`; written before the turn's first call.
   - `manifest.refuse` (actor `sallyd`, decision `refuse`): `{error}`, the validator's errors,
     escaped, at most 1024 characters; nothing is launched.
   - `manifest.acknowledged_risk` (actor `sallyd`, decision `allow`, in the session's log):
@@ -2301,7 +2316,7 @@ sallyport/
   - `rpc.cancel` (actor `harness`): `{id}`, only for a cancel that matches an in-flight call,
     before its reply is suppressed.
   - `llm.request` (actor `harness`, decision `allow`): `{path}` for `/v1/models`; for a chat
-    `{path, stream, messages, bytes, sha256, max_tokens}` (the bound the backend was given). A
+    `{path, stream, messages, bytes, content_mac, max_tokens}` (the bound the backend was given). A
     chat of `sessions.chat` has actor `driver`, `method` in place of `path`, and, as its
     `llm.deny` and `llm.response` too, `driven: true` and `client`, with no `status` (§4.1).
   - `llm.deny` (decision `deny`): `{reason, status, method?, path?, field?, field_withheld?}`
@@ -2313,9 +2328,9 @@ sallyport/
     `body-timeout`; 411 `length-required`; 413 `body-too-large`; 431 `head-too-large`; no reply: `head-timeout`, `incomplete-head`,
     `http-error`, `head-mismatch`, `audit-failed` (an earlier entry of the request could not be
     written), `peer-uid` (`{reason, uid}`).
-  - `llm.response` (detail): `{status, bytes, sha256}` before a whole reply; `{status, stream:
-    true, events, bytes, sha256, cut, peer_gone}` after a stream ends (a peer that is gone ends
-    it at once), with `reason` when it was cut; `{status: null, peer_gone: true}` when the peer
+  - `llm.response` (detail): `{status, bytes, content_mac}` before a whole reply; `{status, stream:
+    true, events, bytes, content_mac, cut, peer_gone}` after a stream ends (a peer that is gone
+    ends it at once), with `reason` when it was cut; `{status: null, peer_gone: true}` when the peer
     was gone before anything was sent; `{status, reason}` before a backend failure is
     answered: 503 `model-busy-wait`, or 502 with `engine-error` (and its `engine_status`),
     `bad-tool-call`, `model-lost`, `request-not-written` (a chat passed the check and could not be
@@ -2341,15 +2356,15 @@ sallyport/
   `… (+N bytes, sha256 …)` tail, and travels whole (`full`) for a reveal; a client must not take
   "approve" on a cut prompt before showing the whole text. Paths are shown as *host realpath*
   **and** guest path; payloads (write content, fetch body, MCP arguments) also by size and
-  sha256. A fetch names the credentials the proxy will add (`secret:NAME`, names only), before
-  its URL, or says it carries none; they are part of the digest, and the run sends nothing if
-  the host's grants no longer name exactly those (`tool.result` `failed`, code
-  `credentials-changed`). Only a fetch names credentials: it is the one action whose single
-  host is known at the prompt and sent through the proxy that adds them. A shell command's
-  connections, if any, reach the proxy on their own, to hosts the prompt cannot know, and each
-  is decided and logged there (its `egress.request` names the grant used). An MCP call is
-  relayed to a declared server, which the validator gives no secret-like env
-  (`secret-like-env`). Model text (a reason) is a separate one-line field: quoted, escaped
+  sha256, a hash that only the prompt shows: an entry's action text gives the size without it. A
+  fetch names the credentials the proxy will add (`secret:NAME`, names only), before its URL, or
+  says it carries none; they are part of the digest, and the run sends nothing if the host's
+  grants no longer name exactly those (`tool.result` `failed`, code `credentials-changed`). Only a
+  fetch names credentials: it is the one action whose single host is known at the prompt and sent
+  through the proxy that adds them. A shell command's connections, if any, reach the proxy on
+  their own, to hosts the prompt cannot know, and each is decided and logged there (its
+  `egress.request` names the grant used). An MCP call is relayed to a declared server, which the
+  validator gives no secret-like env (`secret-like-env`). Model text (a reason) is a separate one-line field: quoted, escaped
   only up to its 500-char cut (the tail names the raw bytes left and their hash), labelled
   untrusted; it is never part of the action. A prompt goes to a client as fields (`call`,
   `action`, `note`, `risk_tags`, `full`), never as text laid out by the broker; an older CLI
@@ -2376,16 +2391,16 @@ sallyport/
   is not marked: it keeps every run whole and is cut at its own bound.
 - **Approval events** (Task 10; each before the effect, the prompt or the reply it covers; a
   failed append runs nothing and answers nothing). Action fields are `{call, tool, action
-  (≤ 1 024 chars), action_mac}`. The approval binds a SHA-256 over the session, the call number
-  and every byte that runs; `action_mac` is that digest under the session's key (HMAC-SHA-256),
-  and is the prompt's `digest`. The key is 32 bytes from getrandom(2), drawn before anything of
-  the session is made (no key: no session), held only by the session's approvals and freed with
-  them. So the prompt and the entries of one call can be compared with each other, while
-  `action_mac` confirms no guess of what the action held (RT-SEC-07); the plain hashes of whole
-  contents in the same entries still can (TODO(#505)). Entries written before the key existed
-  have the plain digest, `action_sha256`:
+  (≤ 1 024 chars), action_mac}`, and for a write, a fetch and an MCP call `content_mac`, the value
+  of the bytes written, sent or passed as arguments. The approval binds a SHA-256 over the
+  session, the call number and every byte that runs; `action_mac` is that digest under the
+  session's key (HMAC-SHA-256), and is the prompt's `digest`. The key is 32 bytes from
+  getrandom(2), drawn before anything of the session is made (no key: no session), held only by
+  the session's approvals and freed with them. So the prompt and the entries of one call can be
+  compared with each other, while `action_mac` confirms no guess of what the action held
+  (RT-SEC-07). Entries written before the key existed have the plain digest, `action_sha256`:
   - `tool.pending` (harness, `pending`): action fields, `id`, `risk_tags` (the prompt's tags,
-    `[]` when untagged), `note_bytes`/`note_sha256` (never the note; a fetch has no note: the
+    `[]` when untagged), `note_bytes`/`note_mac` (never the note; a fetch has no note: the
     credentials it carries are in its action).
   - `approval.decide` (user, `approve|deny|deny_all_session`): action fields, `id`,
     `risk_tags` (that prompt's own tags), `client {uid, pid}`, `via` (the id whose
@@ -2426,21 +2441,22 @@ sallyport/
   runs nothing more and answers nothing:
   - `tool.run` (harness, `allow`), before the effect and before any blocking section: action
     fields, `approval` (the id, or null when the policy needed none); for files `mode`, and for a
-    write `bytes` and `sha256`. The command and paths are in `action`, escaped and bounded.
+    write `bytes`. The command and paths are in `action`, escaped and bounded.
   - `tool.result` (sallyd), after it: `{call, tool, action_mac}` and `outcome` (`ok`,
     `failed` with `code`, or `aborted` with `reason: session-stop` for a write or delete the
     session's stop kept from beginning) for files; for `shell` `exit` or `killed` (`timeout`,
-    `start-timeout`, `session-stop`), `stdout`/`stderr` `{bytes, kept, sha256 (of the kept
-    bytes), cut}`, and `error` (escaped, cut) when podman could not run. Never output or content.
+    `start-timeout`, `session-stop`), `stdout`/`stderr` `{bytes, kept, content_mac (of the
+    kept bytes), cut}`, and `error` (escaped, cut) when podman could not run. Never output or
+    content.
     Each call's section from `tool.run`/`tool.read` to `tool.result` is a task of its own
     counted by the session's stop: a caller that goes away loses neither the effect nor
     the entry. A `tool.run` with no `tool.result` before the session's `session.stop` happens
     only when that entry carries `in_flight > 0` (the result is not written: the seal refuses
     it, and an oplog line names it) or a `session.crash` precedes it.
   - `tool.read` (harness, `allow`), after the bytes are in the broker and before the reply:
-    action fields, `mode`, and `offset`, `len`, `size`, `bytes`, `sha256` (`fs_read`) or
-    `entries`, `truncated`, `sha256` of the listing (`fs_list`), or `code`. Stricter than §4.3's
-    old "audited at `audit.level: full`": `rpc.request` never carries the path.
+    action fields, `mode`, and `offset`, `len`, `size`, `bytes`, `content_mac` (`fs_read`) or
+    `entries`, `truncated`, `content_mac` of the listing (`fs_list`), or `code`. Stricter than
+    §4.3's old "audited at `audit.level: full`": `rpc.request` never carries the path.
 - **Audit entry**: `{seq, ts, session, actor: user|harness|sallyd|driver, event, decision, args
   (redacted, ≤ 4 KiB), args_sha256, prev_hash, hash}` with `hash = sha256(prev_hash ||
   canonical_json(entry_without_hash))`; canonical JSON is compact with the fields in that order

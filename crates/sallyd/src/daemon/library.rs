@@ -34,7 +34,7 @@ pub(crate) async fn start(
     audit: Arc<dyn AuditSink>,
     log: &Oplog,
 ) -> Result<Library, DaemonError> {
-    let rec = Recorder::new(audit, String::new(), AuditLevel::default()).logging(log.clone());
+    let rec = Recorder::of_daemon(audit, AuditLevel::default()).logging(log.clone());
     let (library, swept) = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
         open_and_sweep(&state, floor, &rec, &rt)

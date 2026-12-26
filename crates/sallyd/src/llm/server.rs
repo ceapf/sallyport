@@ -38,14 +38,14 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::body::{self, Chat};
-use super::chat::{self, Asked, Door, SESSION_STOP, sha256_hex};
+use super::chat::{self, Asked, Door, SESSION_STOP};
 use super::head::{self, Head, Parsed};
 use super::io::{Gate, Io};
 use super::reply::{self, Out};
 use super::schema::SchemaLimits;
 use crate::rpc::listen::{self, Peer, Server, until_true};
 use crate::rpc::rate::Rate;
-use crate::rpc::record::{Recorder, SHORT_STYLE};
+use crate::rpc::record::{CONTENT_MAC, Recorder, SHORT_STYLE};
 
 /// Connections per session at once.
 pub const MAX_CONNECTIONS: usize = 4;
@@ -479,7 +479,10 @@ impl<B: Backend> Llm<B> {
                         reply::error_body(BACKEND_ERROR, None),
                     ));
                 };
-                let summary = json!({"bytes": out.len(), "sha256": sha256_hex(&out)});
+                let mut summary = json!({"bytes": out.len()});
+                self.door
+                    .record()
+                    .name_content(&mut summary, CONTENT_MAC, &out);
                 self.append(self.door.response(Some(200), summary)).await?;
                 Ok(reply::json_response(200, out))
             }

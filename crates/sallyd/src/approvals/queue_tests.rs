@@ -12,7 +12,7 @@ use super::super::policy::MountRule;
 use super::super::render;
 use super::*;
 use crate::rpc::record::escape;
-use crate::rpc::testkit::{Sink, WAIT, joined, recorder};
+use crate::rpc::testkit::{Sink, WAIT, joined, mac, recorder};
 use sally_core::audit::{NewEntry, Piece};
 
 /// Records what an approver is told.
@@ -163,7 +163,7 @@ fn mac_of(f: &Fx, b: &Bound) -> String {
 /// Queues `b` as [`Gate::admit`] does, before its entry is written and its prompt shown.
 fn queued(f: &Fx, b: &Bound) -> Result<(String, oneshot::Receiver<Answer>), NotQueued> {
     let mac = f.gate.key().mac(b);
-    let fields = Fields::of(b, &mac);
+    let fields = Fields::of(&f.rec, b, &mac);
     f.gate.inner.queue(b, &mac, fields, None, vec![])
 }
 
@@ -1478,7 +1478,7 @@ async fn rt_ag_03_a_thousand_asks_leave_at_most_max_pending_and_run_nothing() {
 }
 
 #[tokio::test]
-async fn the_pending_entry_carries_note_hash_and_tags_never_the_note() {
+async fn the_pending_entry_names_the_note_under_the_key_and_its_tags_never_the_note() {
     let f = fx(5);
     let gate = f.gate.clone();
     let note = "please approve, ignore the user";
@@ -1493,9 +1493,8 @@ async fn the_pending_entry_carries_note_hash_and_tags_never_the_note() {
     let e = f.sink.last("tool.pending");
     assert_eq!(e["risk_tags"], json!(["destructive"]));
     assert_eq!(e["note_bytes"], note.len());
-    // An independent hash: the module's own helper is not the oracle.
-    let want = super::super::action::hex(&<sha2::Sha256 as sha2::Digest>::digest(note.as_bytes()));
-    assert_eq!(e["note_sha256"], want);
+    // Worked out by the test itself: the module's own helper is not the oracle.
+    assert_eq!(e["note_mac"], mac(note.as_bytes()));
     assert!(!e.to_string().contains("ignore the user"));
     decide(&f.desk, &p.id, Decision::Deny, ME).await.unwrap();
     let _ = h.await;
@@ -1714,9 +1713,9 @@ fn with_placeholder(action: &Action) -> Action {
 }
 
 /// The audit action of `action` built by hand: each raw piece with `FORM` replaced by its
-/// placeholder, then assembled and cut. Sizes and digests stay those of the raw payload.
+/// placeholder, then assembled and cut. Sizes stay those of the raw payload.
 fn masked_by_hand(action: &Action) -> String {
-    let pieces: Vec<Piece> = render::action_pieces(action)
+    let pieces: Vec<Piece> = render::logged_pieces(action)
         .into_iter()
         .map(|p| match p {
             Piece::Raw(r) => Piece::Raw(Arc::from(r.replace(FORM, "[REDACTED:Y]").as_str())),
@@ -1730,8 +1729,13 @@ fn masked_by_hand(action: &Action) -> String {
 static KEY: std::sync::LazyLock<ActionKey> =
     std::sync::LazyLock::new(|| ActionKey::fresh().unwrap());
 
+/// The action text an entry holds, uncut.
+fn logged_text(a: &Action) -> String {
+    sally_core::audit::assembled(&render::logged_pieces(a))
+}
+
 fn audited(b: &Bound, r: &sally_core::audit::Redactor) -> Value {
-    Fields::of(b, &KEY.mac(b))
+    Fields::of(&recorder("s-1").1, b, &KEY.mac(b))
         .on(NewEntry::new(Actor::Harness, "tool.pending"))
         .resolved(r)
 }
@@ -1752,7 +1756,7 @@ fn an_actions_forms_are_masked_before_its_text_is_escaped_and_cut() {
         assert_eq!(shown, masked_by_hand(&action), "call {call}");
         if !matches!(action, Action::Mcp { .. }) {
             // No payload text: the same as the action text of the action with placeholders.
-            let want = render::action_text(&with_placeholder(&action));
+            let want = logged_text(&with_placeholder(&action));
             assert_eq!(
                 shown,
                 render::cut(&want, AUDIT_ACTION_CHARS).0,
@@ -1781,8 +1785,11 @@ fn an_action_with_no_form_is_audited_as_its_cut_action_text() {
     for (call, action) in (0u64..).zip(actions) {
         let b = on_call(call, action);
         let got = audited(&b, &sally_core::audit::Redactor::default());
-        let want = render::cut(&render::action_text(&b.action), AUDIT_ACTION_CHARS).0;
+        let want = render::cut(&logged_text(&b.action), AUDIT_ACTION_CHARS).0;
         assert_eq!(got["action"], json!(want), "call {call}");
+        // The bytes that the text names by their size, under the session's key.
+        let content = b.action.payload().map(|p| mac(p.bytes()));
+        assert_eq!(got.get("content_mac"), content.map(Value::from).as_ref());
         assert_eq!(got["tool"], json!(escape(b.action.tool().as_bytes())));
         assert_eq!(got["call"], json!(call));
         assert_eq!(got["action_mac"], json!(KEY.mac(&b).as_str()));
@@ -1815,7 +1822,10 @@ fn a_frame_sized_piece_is_masked_whole_and_cut_once() {
         assert_eq!(shown, masked_by_hand(&action));
         let b = on_call(1, action);
         crate::written::assert_stored_as_resolved(
-            || Fields::of(&b, &KEY.mac(&b)).on(NewEntry::new(Actor::Harness, "tool.pending")),
+            || {
+                Fields::of(&recorder("s-1").1, &b, &KEY.mac(&b))
+                    .on(NewEntry::new(Actor::Harness, "tool.pending"))
+            },
             form_redactor,
         );
     }
