@@ -7,13 +7,13 @@
 //! until then the instance's handle alone does. The stop waits for an instance it was not handed
 //! (one still launching, a failed launch's cleanup, a handle someone else holds) and for the entry
 //! of a refused connect that is being written (`infer_socket.rs`): all of them are counted
-//! (`InstanceWork`) until their last entry.
+//! (`RoleWork`) until their last entry.
 //!
 //! There is one model slot (`Sessions::claim_instance`). The launch claims it at admission,
 //! atomically with its session's liveness, and it is freed only once the instance's containers
 //! are confirmed gone: by the stop, or by a failed launch's cleanup. A cleanup that gives up
 //! keeps it until its session's stop has removed them
-//! ([`Launcher::take_over_instance`]). Meanwhile every other inference launch is refused
+//! ([`Launcher::take_over`]). Meanwhile every other inference launch is refused
 //! `model-busy`, naming the container it waits for, and the session's id stays live for the
 //! instance alone if its workspace stops first, so no orphan sweep takes the instance.
 //!
@@ -28,7 +28,7 @@ use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration};
 use tokio::net::UnixStream;
 
 use super::error::{cpu_only, known_engine, labelled_engine};
-use super::parts::{HostPin, Subject, instance_containers};
+use super::parts::{HostPin, Subject, role_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
 use crate::daemon::bundled::{EngineCommit, EngineImage};
@@ -37,7 +37,9 @@ use crate::sandbox::connect::ConnectError;
 use crate::sandbox::dirs::check_instance_dirs;
 use crate::sandbox::images::Chosen;
 use crate::sandbox::infer_socket::{InstanceSocket, Refusals, reach};
-use crate::sandbox::types::{CheckedRuntime, InferenceSpec, SessionPaths, UserIds, VerifiedModel};
+use crate::sandbox::types::{
+    CheckedRuntime, InferenceSpec, Role, SessionPaths, UserIds, VerifiedModel,
+};
 
 /// The audit event of a model handed to an engine, written before anything of its launch is
 /// made.
@@ -88,8 +90,10 @@ impl Launcher {
         req: InferenceRequest,
     ) -> Result<RoleRunning, LaunchError> {
         // Counted before the task exists: a stop of the session from here on waits for it.
-        let work = self.sessions.instance_work(req.paths.id().as_str());
-        self.spawn_role(Request::Inference(req), Some(work)).await
+        let work = self
+            .sessions
+            .role_work(Role::Inference, req.paths.id().as_str());
+        self.spawn_role(Request::Inference(req), work).await
     }
 
     /// Step 0: CPU only, an engine the model checks know, the session's directories checked, then
@@ -126,11 +130,7 @@ impl Launcher {
         let sid = req.paths.id();
         let subject = Subject(sid.clone());
         self.audit(
-            subject.entry(
-                LOAD_EVENT,
-                crate::sandbox::types::Role::Inference,
-                load_args(req),
-            ),
+            subject.entry(LOAD_EVENT, Role::Inference, load_args(req)),
             req.level,
         )
         .await?;
@@ -153,7 +153,7 @@ impl Launcher {
         };
         let common = self.common_args(runtime, req.paths.data_root().join("profiles"));
         let built = inference_build(&common, &spec)?;
-        let [_, name] = instance_containers(sid.as_str());
+        let [_, name] = role_containers(Role::Inference, sid.as_str());
         let prepared = Prepared {
             subject,
             level: req.level,

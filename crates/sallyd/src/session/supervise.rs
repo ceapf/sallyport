@@ -2,8 +2,8 @@
 //!
 //! The supervisor waits for the first reason (a request, the timeout, a crash, the container's
 //! exit, the loss of the engine of a served model), meanwhile taking the session's inference
-//! instance when it is handed one (`instance.rs`; an attach moves no clock) and then its model's
-//! server (`model.rs`), and ends the session once:
+//! instance and its harness when it is handed them (`instance.rs`; an attach moves no clock) and
+//! its model's server (`model.rs`), and ends the session once:
 //! 1. the session's operations close, at once: a call arriving from now on is denied
 //!    `session-stopping`, and nothing new starts;
 //! 2. `session.timeout` (timeout) or `session.crash` (crash);
@@ -20,20 +20,21 @@
 //!    `session.stop {reason, in_flight}` is written, and every later write of the handle fails
 //!    (an oplog line names its session and event);
 //! 7. the containers, each in rounds of its own of a bounded number of attempts, until every one
-//!    is confirmed gone (`retry_stop`, `rounds.rs`). The stops begin in order, the instance's
-//!    then the workspace's, and neither waits for the other to end: one try at the instance's
-//!    entries comes first (`infer.unload` if unwritten, `sandbox.stop`), so its `sandbox.stop`
-//!    precedes the workspace's; then both removals run side by side, the workspace's once no
-//!    operation past the drain does more than wait for an entry of its own;
+//!    is confirmed gone (`retry_stop`, `rounds.rs`). The stops begin in order, the harness's, the
+//!    instance's, the workspace's, and none waits for another to end: one try at the harness's
+//!    entry (`sandbox.stop`) and one at the instance's (`infer.unload` if unwritten,
+//!    `sandbox.stop`) come first, so theirs precede the workspace's; then all removals run side by
+//!    side, the workspace's once no operation past the drain does more than wait for an entry of
+//!    its own;
 //! 8. once they succeeded, the session's end (`Launcher::confirm`, in rounds too: nothing of an
-//!    instance left, the socket directory removed; its `Confirmed` token): `session.closed
+//!    instance or a harness left, the socket directory removed; its `Confirmed` token): `session.closed
 //!    {reason}`, the session's last entry, then its secrets leave the logs' redactors
 //!    (`Launcher::close`, #94); only then is it removed from the live set and are the stops
 //!    answered.
 //!
-//! Step 1 also shuts the session's door to new instances and lists it closing, with the
-//! containers it waits for. An instance the supervisor was not handed (still launching, cleaned
-//! up, or held by someone else) is waited for in step 7, on the instance's side (`instance.rs`).
+//! Step 1 also shuts the session's door to new instances and harnesses and lists it closing, with
+//! the containers it waits for. One the supervisor was not handed (still launching, cleaned
+//! up, or held by someone else) is waited for in step 7, on its role's side (`instance.rs`).
 //!
 //! So after `session.stop` no tool, approval or rpc entry of the session is written, whatever
 //! its `in_flight`: a write in flight at the deadline lands before it or fails, and a failed
@@ -58,8 +59,8 @@
 //! whoever began the stop: `sandbox.stop_failed` is written at most once for each container, and
 //! none when the strict probe finds it gone after a failed round; the supervisor retries by
 //! itself, its pauses backed off and capped, its rounds not, until the container is confirmed
-//! gone; a stop request meanwhile retries at once (RT-AUD-03). An instance is retried so also
-//! while an operation still runs. A stop is answered `Failed` only when each container is gone or
+//! gone; a stop request meanwhile retries at once (RT-AUD-03). An instance and a harness are
+//! retried so also while an operation still runs. A stop is answered `Failed` only when each container is gone or
 //! has had a full round since the request (or, the workspace, waits for an operation): a shutdown
 //! takes that answer for the end of the attempts, and cuts a later round that runs by then.
 
@@ -70,7 +71,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::exit::Exit;
-use super::instance::{InstanceLeft, Message};
+use super::instance::{Message, RoleLeft};
 use super::model::{Model, told};
 use super::registry::{LOG, Registry, Reply, StopOutcome};
 use super::rounds::{Containers, Round, Rounds, last_requests};
@@ -81,15 +82,15 @@ use crate::llm::engine::Loss;
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
 use crate::sandbox::{
-    Confirmed, Running, Stand, StopError, WorkspaceGone, logs_a_failed_round,
+    Confirmed, Role, Running, Stand, StopError, WorkspaceGone, logs_a_failed_round,
     logs_failed_stop_attempt,
 };
 use crate::tools::ops::{Ops, STOP_DRAIN};
 
-/// Attempts per round for each container (`Launcher::stop`, the instance's `stop_role`) and for
+/// Attempts per round for each container (`Launcher::stop`, the others' `stop_role`) and for
 /// the session's end, before the pause or the request that starts the next one.
 pub(crate) const STOP_ATTEMPTS: u32 = 3;
-/// Pause between two attempts of a round, the workspace's and the instance's.
+/// Pause between two attempts of a round, any container's.
 pub(crate) const STOP_RETRY: Duration = Duration::from_secs(2);
 
 /// A workspace whose stop has not succeeded yet: its container may be there, or only what follows
@@ -136,10 +137,12 @@ pub(super) struct Stopping {
     /// Those in flight when the drain ended.
     pub(super) in_flight: usize,
     /// The session's workspace, or its end (a failed start's discard ran one round, unless the
-    /// session has an instance).
+    /// session has an instance or a harness).
     pub(super) left: StopLeft,
+    /// What is left of the session's harness, if anything.
+    pub(super) harness: Option<RoleLeft>,
     /// What is left of the session's instance, if anything.
-    pub(super) instance: Option<InstanceLeft>,
+    pub(super) instance: Option<RoleLeft>,
     /// Where the stop's requests so far are answered.
     pub(super) replies: Vec<Reply>,
     pub(super) requests: mpsc::Receiver<Message>,
@@ -183,8 +186,8 @@ enum Why {
 
 impl Why {
     /// The first of: a request (or the registry gone: shutdown), the `deadline`, a crash, the
-    /// container's exit, the loss of the session's engine. An instance attached meanwhile, and
-    /// its server, go into `model`.
+    /// container's exit, the loss of the session's engine. An instance or a harness
+    /// attached meanwhile, and the model's server, go into `model`.
     async fn first(
         requests: &mut mpsc::Receiver<Message>,
         deadline: tokio::time::Instant,
@@ -202,7 +205,7 @@ impl Why {
                     // An engine that ends before its model is served ends no session: its start
                     // tells of it. Until the stop the session keeps the handle, and with it the
                     // model slot.
-                    Some(Message::Attach(a)) => a.take(&mut model.instance),
+                    Some(Message::Attach(a)) => a.take(model),
                     Some(Message::Serve(s)) => model.serve(*s),
                     Some(Message::Unready(loss, reply)) => return Self::Unready(loss, reply),
                     None => return Self::Other(StopReason::Shutdown),
@@ -231,24 +234,25 @@ struct SessionContainers<'a> {
 }
 
 impl Containers for SessionContainers<'_> {
-    type Instance = InstanceLeft;
+    type Beside = RoleLeft;
     type Workspace = WorkspaceLeft;
     type Done = WorkspaceGone;
 
-    async fn instance_round(&self, left: InstanceLeft) -> Round<InstanceLeft, ()> {
-        self.registry.stop_instance(left).await
+    async fn beside_round(&self, left: RoleLeft) -> Round<RoleLeft, ()> {
+        self.registry.stop_role(left).await
     }
 
     async fn workspace_round(&self, left: WorkspaceLeft) -> Round<WorkspaceLeft, WorkspaceGone> {
         self.registry.stop_workspace(self.sid, left).await
     }
 
-    fn waits_for_work(left: &InstanceLeft) -> bool {
+    fn waits_for_work(left: &RoleLeft) -> bool {
         left.waits_for_work()
     }
 
-    async fn work_ended(&self) {
-        self.registry.p.launcher.instance_settled(self.sid).await;
+    async fn work_ended(&self, role: Role) {
+        let launcher = &self.registry.p.launcher;
+        launcher.role_settled(role, self.sid).await;
     }
 
     fn pause(&self, failed: u32) -> Duration {
@@ -269,11 +273,11 @@ struct SessionEnd<'a> {
 
 impl Containers for SessionEnd<'_> {
     /// There is none any more.
-    type Instance = std::convert::Infallible;
+    type Beside = std::convert::Infallible;
     type Workspace = EndLeft;
     type Done = Confirmed;
 
-    async fn instance_round(&self, left: Self::Instance) -> Round<Self::Instance, ()> {
+    async fn beside_round(&self, left: Self::Beside) -> Round<Self::Beside, ()> {
         match left {}
     }
 
@@ -288,11 +292,11 @@ impl Containers for SessionEnd<'_> {
         }
     }
 
-    fn waits_for_work(left: &Self::Instance) -> bool {
+    fn waits_for_work(left: &Self::Beside) -> bool {
         match *left {}
     }
 
-    async fn work_ended(&self) {}
+    async fn work_ended(&self, _: Role) {}
 
     fn pause(&self, failed: u32) -> Duration {
         self.registry.p.launcher.stop_pause(failed)
@@ -348,12 +352,18 @@ impl Registry {
         };
         // 1. Before any await.
         ops.close();
-        let state = self.p.launcher.shut_instances(&sid);
-        let Model { instance, serving } = model;
+        let state = self.p.launcher.shut(&sid);
+        let Model {
+            instance,
+            harness,
+            serving,
+        } = model;
         let loss = why.loss();
         let (server, mut lost) = serving.map(|s| s.ending(loss)).unzip();
-        let mut instance = InstanceLeft::of(instance, state, &running);
-        let containers = instance.iter().flat_map(InstanceLeft::containers);
+        let mut harness = RoleLeft::of(Role::Harness, harness, state.harness, &running);
+        let mut instance = RoleLeft::of(Role::Inference, instance, state.instance, &running);
+        let containers = harness.iter().chain(&instance);
+        let containers = containers.flat_map(RoleLeft::containers);
         let containers = containers.chain([running.name().to_owned()]).collect();
         self.begins_closing(&sid, containers);
         let mut replies = Vec::new();
@@ -362,7 +372,7 @@ impl Registry {
         // After the drain, whose calls the engine still served. The seal keeps its deadline: a
         // slow read of the engine's counters, or the wait for the end of one that was lost,
         // shortens the wait for late writes only.
-        if let Some(i) = instance.as_mut().and_then(InstanceLeft::running) {
+        if let Some(i) = instance.as_mut().and_then(RoleLeft::running) {
             match loss.or_else(|| told(lost.as_mut())) {
                 Some(loss) => i.engine_lost(loss).await,
                 None => i.engine_ending().await,
@@ -370,10 +380,12 @@ impl Registry {
         }
         self.seal_session(&record, &mut crashes, reason, in_flight, deadline)
             .await;
-        // 7. The instance's stop begins first: its entries before the workspace's. A refused one
-        // is written by its next attempt.
-        if let Some(i) = instance.as_mut().and_then(InstanceLeft::running) {
-            let _ = self.p.launcher.stop_role_entries(i).await;
+        // 7. The harness's stop begins first, then the instance's: their entries before the
+        // workspace's. A refused one is written by its next attempt.
+        for left in [&mut harness, &mut instance] {
+            if let Some(r) = left.as_mut().and_then(RoleLeft::running) {
+                let _ = self.p.launcher.stop_role_entries(r).await;
+            }
         }
         self.past_the_drain(&sid, in_flight);
         // A crash reported after the reason was chosen is not lost: `retry_stop` logs it
@@ -383,6 +395,7 @@ impl Registry {
             ops,
             in_flight,
             left: StopLeft::Workspace(WorkspaceLeft::untried(running)),
+            harness,
             instance,
             replies,
             requests,
@@ -490,9 +503,10 @@ impl Registry {
 
     /// A session with `in_flight` operations past the drain gets an oplog line and stays closing:
     /// its workspace's rounds wait until the last one that does more than wait for an entry of its
-    /// own returns, and a request meanwhile is answered `Failed`, with an instance once that is
-    /// gone or has had its round (`rounds.rs`).
-    /// TODO(#96): a Shutdown request is answered `Failed` too, so the container outlives `sallyd` until the next startup sweep, or until conmon's
+    /// own returns, and a request meanwhile is answered `Failed`, with an instance or a harness
+    /// once each is gone or has had its round (`rounds.rs`).
+    /// TODO(#96): a Shutdown request is answered `Failed` too,
+    /// so the container outlives `sallyd` until the next startup sweep, or until conmon's
     /// backstop ends it `runtime.timeout` + 689 s after its `podman init` (#92; a bound from
     /// `init`, not from the stop).
     fn past_the_drain(&self, sid: &str, in_flight: usize) {
@@ -507,10 +521,11 @@ impl Registry {
     }
 
     /// The session's containers stopped until each is confirmed gone, side by side, each in
-    /// rounds of its own (`rounds.rs`): the instance's ([`Registry::stop_instance`]) and, once
-    /// no operation does more than wait for an entry of its own, the workspace's
-    /// ([`Registry::stop_workspace`]). After a round that leaves its container unconfirmed, that
-    /// container's next one starts at a stop request or after the launcher's pause (`Launcher::stop_pause`: backed off and
+    /// rounds of its own (`rounds.rs`): the harness's and the instance's
+    /// ([`Registry::stop_role`]) and, once no operation does more than wait for an entry of its
+    /// own, the workspace's ([`Registry::stop_workspace`]). After a round that leaves its
+    /// container unconfirmed, that container's next one starts at a stop request or after the
+    /// launcher's pause (`Launcher::stop_pause`: backed off and
     /// capped), whichever comes first, with no cap on rounds. Then, in rounds too, the session's
     /// end ([`Registry::end_bounded`]): the one token `session.closed` takes. Answers every
     /// request it has.
@@ -520,6 +535,7 @@ impl Registry {
             ops,
             in_flight,
             left,
+            harness,
             instance,
             mut replies,
             mut requests,
@@ -541,7 +557,9 @@ impl Registry {
                     requests: &mut requests,
                 };
                 let failed = workspace.failed;
-                let gone = rounds.run(&containers, instance, workspace, failed).await;
+                let gone = rounds
+                    .run(&containers, harness, instance, workspace, failed)
+                    .await;
                 EndLeft { gone, failed: 0 }
             }
         };
@@ -560,6 +578,7 @@ impl Registry {
                     registry: self,
                     sid: &sid,
                 },
+                None,
                 None,
                 end,
                 failed,
@@ -803,8 +822,8 @@ mod tests {
     /// each of the two times it takes the observer's lock. An engine whose loss was told while the
     /// session ended is given [`END_WAIT`] to end by itself. The instance's stop has one more
     /// reading in each of its [`STOP_ATTEMPTS`], the same pauses, and one [`INSTANCE_WAIT`] for
-    /// work on it that is not the stop's own. No session has a harness yet (TODO(#28)); its stop
-    /// is counted as an instance's without the readings.
+    /// work on it that is not the stop's own. A harness's stop is an instance's without the
+    /// readings: no observer reads its counters yet (TODO(#28)).
     ///
     /// Untimed waits are outside the relation and fail closed: the launch's own audit appends and
     /// `session.start`, the wait for operations in flight past the drain that do more than wait

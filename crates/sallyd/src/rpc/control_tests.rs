@@ -1858,10 +1858,12 @@ fn the_refusal_bound_ties_to_name_max_and_the_id_grammar() {
 /// bound).
 #[test]
 fn every_stop_failed_text_is_under_the_refusal_bound() {
+    use crate::sandbox::{Role, role_containers};
     use crate::session::stop_failed_text;
     let sid = "a".repeat(64);
-    let [probe, instance] = crate::sandbox::instance_containers(&sid);
-    let names = [probe, instance, format!("sp-ws-{sid}")];
+    let [probe_h, harness] = role_containers(Role::Harness, &sid);
+    let [probe, instance] = role_containers(Role::Inference, &sid);
+    let names = [probe_h, harness, probe, instance, format!("sp-ws-{sid}")];
     for why in [
         stop_failed_text(usize::MAX, &sid, &names),
         stop_failed_text(0, &sid, &names),

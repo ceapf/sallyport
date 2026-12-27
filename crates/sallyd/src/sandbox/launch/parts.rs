@@ -47,13 +47,13 @@ impl Subject {
     }
 }
 
-/// The two containers a launch of session `id`'s inference instance makes, in the order they are
-/// removed: the mount-link probe, then the instance.
+/// The two containers a launch of session `id`'s `role` makes, in the order they are removed: the
+/// mount-link probe, then the role's own.
 #[must_use]
-pub(crate) fn instance_containers(id: &str) -> [String; 2] {
+pub(crate) fn role_containers(role: Role, id: &str) -> [String; 2] {
     [
-        format!("{}{id}", probe_prefix(Role::Inference)),
-        format!("{}{id}", container_prefix(Role::Inference)),
+        format!("{}{id}", probe_prefix(role)),
+        format!("{}{id}", container_prefix(role)),
     ]
 }
 
@@ -164,6 +164,13 @@ pub(crate) enum OnDrop {
     Report,
     /// Nothing.
     Nothing,
+}
+
+/// Whether a failed launch's cleanup may remove `dir`: only one of `owned`, the directories this
+/// role's launch can create (a workspace's `sessions/<id>` under either root), and never one
+/// above or inside them.
+pub(super) fn may_remove(dir: &Path, owned: &[PathBuf]) -> bool {
+    owned.iter().any(|o| o == dir)
 }
 
 /// What dropping a handle owned by `owner` does, with or without a runtime to spawn the stop
@@ -595,19 +602,19 @@ pub(crate) fn cleaned_entry(
 }
 
 /// The oplog line of a failed launch's abandoned cleanup. It promises the next start's orphan
-/// sweep for every role's container and probe, and for an instance's its session's stop before
-/// that.
+/// sweep for every role's container and probe, and for an instance's or a harness's its session's
+/// stop before that.
 /// An abandoned launch keeps every directory it made: no sweep removes a session's, so the line
 /// says so (a harness or inference launch makes none). Matched on the role so that a new one is
 /// decided here.
 #[must_use]
 pub(crate) const fn abandoned_line(role: Role) -> &'static str {
     match role {
-        Role::Workspace | Role::Harness => {
+        Role::Workspace => {
             "a failed launch's cleanup abandoned; the next start's sweep removes its container \
              and probe, not its directories"
         }
-        Role::Inference => {
+        Role::Harness | Role::Inference => {
             "a failed launch's cleanup abandoned; its session's stop, or else the next start's \
              sweep removes its container and probe, not its directories"
         }
@@ -781,6 +788,20 @@ mod tests {
     fn scratch(tag: &str) -> (PathBuf, Scratch) {
         let guard = crate::egress::scratch::scratch("parts-unit", tag);
         (std::fs::canonicalize(&*guard).unwrap(), guard)
+    }
+
+    /// A failed launch's cleanup removes the launch's own directories, each of them, and no
+    /// other: not another session's, nor one above or inside its own.
+    #[test]
+    fn a_cleanup_removes_only_the_launchs_own_directories() {
+        let owned = ["/d/sessions/a", "/r/sessions/a"].map(PathBuf::from);
+        for own in &owned {
+            assert!(may_remove(own, &owned), "{own:?}");
+        }
+        for other in ["/d/sessions/b", "/d/sessions", "/d/sessions/a/ws", "/"] {
+            assert!(!may_remove(Path::new(other), &owned), "{other}");
+        }
+        assert!(!may_remove(Path::new("/d/sessions/a"), &[]));
     }
 
     /// An entry names the session and the role, for every role.
@@ -1043,8 +1064,8 @@ mod tests {
     /// The abandon line promises the next start's sweep only for a role whose container and
     /// probe names the sweep covers (every role's, now); every role's line says the cleanup was
     /// abandoned. The directories are named without a promise (an abandoned launch keeps them,
-    /// and no sweep removes them). Only an instance's line names its session's stop, which
-    /// removes no other role's leftovers.
+    /// and no sweep removes them). An instance's line and a harness's name their session's stop,
+    /// which removes what is left of either; a workspace's launch has no session to stop.
     #[test]
     fn the_abandon_line_promises_a_sweep_only_for_a_role_the_sweep_covers() {
         for role in ROLES {
@@ -1052,7 +1073,7 @@ mod tests {
             let promised = line.contains("the next start's sweep removes");
             assert_eq!(promised, swept(role), "{role:?}: {line}");
             let stop = line.contains("its session's stop, or else");
-            assert_eq!(stop, role == Role::Inference, "{role:?}: {line}");
+            assert_eq!(stop, role != Role::Workspace, "{role:?}: {line}");
             assert!(
                 line.starts_with("a failed launch's cleanup abandoned; "),
                 "{role:?}: {line}"
@@ -1124,10 +1145,14 @@ mod tests {
     }
 
     #[test]
-    fn an_instances_containers_are_its_probe_then_itself() {
+    fn a_roles_containers_are_its_probe_then_itself() {
         assert_eq!(
-            instance_containers("s-1"),
+            role_containers(Role::Inference, "s-1"),
             ["sp-probe-infer-s-1", "sp-infer-s-1"]
+        );
+        assert_eq!(
+            role_containers(Role::Harness, "s-1"),
+            ["sp-probe-h-s-1", "sp-h-s-1"]
         );
     }
 

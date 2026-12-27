@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::*;
 use crate::rpc::testkit::{Row, Sink, WAIT, joined};
-use crate::sandbox::overlap::InstanceState;
+use crate::sandbox::overlap::RoleState;
 use crate::sandbox::types::SessionId;
 
 /// A log kept in memory.
@@ -120,7 +120,7 @@ impl Rig {
 
     /// Whether work on the instance is counted, which its session's stop waits for.
     fn at_work(&self) -> bool {
-        self.sessions.instance_state("s-1") == InstanceState::Working
+        self.sessions.role_state(Role::Inference, "s-1") == RoleState::Working
     }
 
     /// Waits until an entry is being written.
@@ -218,14 +218,14 @@ async fn an_attempt_given_up_leaves_its_entry_to_be_written_and_waited_for() {
     r.until_at_work().await;
     dial.abort();
     assert!(dial.await.unwrap_err().is_cancelled());
-    let settled = r.sessions.instance_settled("s-1");
+    let settled = r.sessions.role_settled(Role::Inference, "s-1");
     tokio::pin!(settled);
     let early = tokio::time::timeout(Duration::from_millis(300), &mut settled).await;
     assert!(early.is_err(), "not waited for");
     assert!(r.sink.rows().is_empty());
     drop(held);
     let settled = tokio::time::timeout(WAIT, settled).await;
-    assert_eq!(settled.unwrap(), InstanceState::Clear);
+    assert_eq!(settled.unwrap(), RoleState::Clear);
     assert_eq!(r.checks(), ["link"]);
 }
 
@@ -282,8 +282,8 @@ async fn an_entry_between_two_tries_is_waited_for() {
     let began = std::time::Instant::now();
     let dial = r.dialling();
     r.until_at_work().await;
-    let settled = tokio::time::timeout(WAIT, r.sessions.instance_settled("s-1")).await;
-    assert_eq!(settled.unwrap(), InstanceState::Clear);
+    let settled = tokio::time::timeout(WAIT, r.sessions.role_settled(Role::Inference, "s-1")).await;
+    assert_eq!(settled.unwrap(), RoleState::Clear);
     assert_eq!(r.checks(), ["link"]);
     assert!(began.elapsed() >= Duration::from_millis(100));
     assert_eq!(joined(dial).await, Err(DialError::Refused));

@@ -70,11 +70,11 @@ pub use launch::{
     RoleStopError, Running, StopError, Sweep, TokioSpawner, WorkspaceGone, WorkspaceRequest,
 };
 pub(crate) use launch::{
-    in_the_log, instance_containers, logs_a_failed_round, logs_failed_stop_attempt,
+    in_the_log, logs_a_failed_round, logs_failed_stop_attempt, role_containers,
 };
 #[cfg(test)]
 pub(crate) use limit::tests as limit_kit;
-pub(crate) use overlap::InstanceState;
+pub(crate) use overlap::RoleState;
 pub use overlap::{
     Claim, Conflict, HarnessClaimError, InstanceClaimError, ReserveError, Sessions, claims,
 };

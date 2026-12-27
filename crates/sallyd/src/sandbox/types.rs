@@ -217,7 +217,7 @@ pub struct UserIds {
 }
 
 /// The three sandbox roles (AMENDMENTS-01 §2; SI-2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     /// Mounts, the egress socket and the toolchain.
     Workspace,

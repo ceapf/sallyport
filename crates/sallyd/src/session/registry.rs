@@ -41,7 +41,7 @@ use tokio::time::Instant;
 use super::accepted;
 use super::cause::{ClientLeft, ended_by, ends_unstarted};
 use super::exit::Exit;
-use super::instance::{InstanceLeft, Message};
+use super::instance::{Message, RoleLeft, in_stop_order};
 use super::model::{LLM_SOCK, ModelSession, ModelStart};
 use super::rounds::why;
 use super::supervise::{EndLeft, StopLeft, Stopping, Supervised, WorkspaceLeft};
@@ -63,8 +63,8 @@ use crate::rpc::line::{Line, LineParts};
 use crate::rpc::record::Recorder;
 use crate::sandbox::budget::{HostMemory, admit_memory};
 use crate::sandbox::{
-    ArgvError, AuditSink, InstanceSocket, LaunchError, Launcher, Podman, Running, SessionPaths,
-    Stand, UserIds, WorkspaceRequest,
+    ArgvError, AuditSink, InstanceSocket, LaunchError, Launcher, Podman, Role, Running,
+    SessionPaths, Stand, UserIds, WorkspaceRequest,
 };
 use crate::tools::exec::PodmanExec;
 use crate::tools::ops::Ops;
@@ -72,7 +72,8 @@ use crate::tools::{self, FetchParts, Parts, Tools};
 
 /// The session's tool socket in its harness socket directory.
 pub const AGENT_SOCK: &str = "agent.sock";
-/// Messages (stop requests, an instance's attach, its model's server) queued per session.
+/// Messages (stop requests, the attach of an instance or a harness, its model's server) queued per
+/// session.
 const REQUESTS: usize = 16;
 /// The oplog component.
 pub(super) const LOG: &str = "session";
@@ -725,13 +726,16 @@ impl Registry {
         let sid = running.paths().id().as_str().to_owned();
         let container = running.name().to_owned();
         self.p.launcher.ending(&sid).because(reason.as_str());
-        // From here on the session gets no instance. Nobody was told of it, so it has none; one
-        // that is there all the same is stopped beside the workspace, by the supervisor below.
-        let state = self.p.launcher.shut_instances(&sid);
-        let instance = InstanceLeft::of(None, state, &running);
-        let (left, waiting_for) = if let Some(i) = &instance {
-            let names = i.containers().into_iter().chain([container.clone()]);
-            let names = names.collect();
+        // From here on the session gets no instance and no harness. Nobody was told of it, so it
+        // has none; one that is there all the same is stopped beside the workspace, by the
+        // supervisor below.
+        let state = self.p.launcher.shut(&sid);
+        let harness = RoleLeft::of(Role::Harness, None, state.harness, &running);
+        let instance = RoleLeft::of(Role::Inference, None, state.instance, &running);
+        let (left, waiting_for) = if harness.is_some() || instance.is_some() {
+            let beside = harness.iter().chain(&instance);
+            let names = beside.flat_map(RoleLeft::containers);
+            let names = names.chain([container.clone()]).collect();
             (StopLeft::Workspace(WorkspaceLeft::untried(running)), names)
         } else {
             let Some(left) = self.discard_round(running, reason).await else {
@@ -767,15 +771,16 @@ impl Registry {
         );
         let this = Arc::clone(self);
         self.p.crash.spawn("session", async move {
-            // Without an instance, its first round has just failed (and written its entry unless
-            // the container is gone or the log refused it): the next one comes at a request or
-            // after the first pause.
+            // Without an instance or a harness, its first round has just failed (and written its
+            // entry unless the container is gone or the log refused it): the next one comes at a
+            // request or after the first pause.
             this.retry_stop(Stopping {
                 sid,
                 // It never served a call.
                 ops: Ops::new(),
                 in_flight: 0,
                 left,
+                harness,
                 instance,
                 replies: Vec::new(),
                 requests: rx,
@@ -787,9 +792,9 @@ impl Registry {
         failed
     }
 
-    /// The first round of [`Self::discard`]'s stop, of a session without an instance. `None`: the
-    /// workspace is gone and the session closed. Else what is left, and the containers it waits
-    /// for.
+    /// The first round of [`Self::discard`]'s stop, of a session with its workspace alone. `None`:
+    /// the workspace is gone and the session closed. Else what is left, and the containers it
+    /// waits for.
     async fn discard_round(
         &self,
         running: Running,
@@ -846,12 +851,12 @@ impl Registry {
         }
     }
 
-    /// The closing session `sid` waits for `containers` too, before the others.
-    pub(super) fn waits_for(&self, sid: &str, containers: &[String]) {
+    /// The closing session `sid` waits for the probe and the container of its `role` too, listed
+    /// in the stops' order: the harness's, the instance's, the workspace's.
+    pub(super) fn waits_for(&self, role: Role, sid: &str) {
         if let Some(l) = self.live().get_mut(sid) {
             let rest = std::mem::take(&mut l.info.waiting_for);
-            let others = rest.into_iter().filter(|c| !containers.contains(c));
-            l.info.waiting_for = containers.iter().cloned().chain(others).collect();
+            l.info.waiting_for = in_stop_order(role, sid, rest);
         }
     }
 
