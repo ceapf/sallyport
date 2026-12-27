@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt as _;
 
 use super::*;
-use crate::egress::scratch::{Scratch, scratch};
+use crate::egress::scratch::{Scratch, scratch_for_sockets as scratch};
 
 /// Longer than anything here takes; a test that waits it out fails.
 const LONG: Duration = Duration::from_secs(20);

@@ -10,7 +10,7 @@ use tokio::net::UnixStream;
 
 use super::*;
 use crate::approvals::action::ContentKey;
-use crate::egress::scratch::{Scratch, scratch};
+use crate::egress::scratch::{Scratch, scratch_for_sockets as scratch};
 use crate::sandbox::AuditSink;
 use crate::sandbox::harness_output::{End, OutputRead, output_link};
 use crate::sandbox::harness_report::Report;
