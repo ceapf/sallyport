@@ -4,7 +4,8 @@
 //! can add a mount, a device, a capability, a hook or a remote connection. So every podman
 //! process `sallyd` starts gets:
 //!
-//! - a cleared environment plus a short allowlist ([`Podman::env`]);
+//! - a cleared environment plus a short allowlist ([`Podman::env`]), to which the `create` of a
+//!   harness alone adds one variable, its task ([`Podman::create_with`]);
 //! - `CONTAINERS_CONF` pointing at a file `sallyd` generates in its 0700 state directory, which
 //!   replaces (does not merge with) every system and user file on Podman 4.9.3 (probed in
 //!   Task 6b); `CONTAINERS_CONF_OVERRIDE` is never passed. The file names the network
@@ -291,7 +292,8 @@ impl Podman {
         Ok(p)
     }
 
-    /// The complete environment of every podman process: `HOME` (the empty `home/` of `state`,
+    /// The complete environment of every podman process but the `create` of a harness, which has
+    /// its task too ([`create_with`](Self::create_with)): `HOME` (the empty `home/` of `state`,
     /// never the host home: podman reads `~/.config/containers/mounts.conf` from `HOME` on any
     /// spec-building call without `--default-mounts-file`, found by the OCI config verifier in
     /// Task 14; [`Podman::spec_args`] now gives every such call the flag), the host's

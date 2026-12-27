@@ -47,7 +47,7 @@ pub fn entries(session: &str, v: &Validated) -> Vec<NewEntry> {
 }
 
 /// The field of a harness's task under the session's key.
-pub const TASK_MAC: &str = "task_mac";
+const TASK_MAC: &str = "task_mac";
 
 /// `session.start` of the session `record` writes for: the manifest's name, the workspace's
 /// container, what is recorded of the `model`, and of a harness that there is one, with its task's

@@ -139,8 +139,8 @@ pub struct CreateParams {
 }
 
 /// The harness of a `sessions.create`. The type reads an array of its members too, as serde does
-/// for a struct; `sallyd` refuses one before it reads the type. Its `Debug` has the task's size, not
-/// its text.
+/// for a struct; `sallyd` refuses one before it reads the type. Its `Debug` has the task's size,
+/// not its text.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessParams {
@@ -158,7 +158,8 @@ impl std::fmt::Debug for HarnessParams {
 
 /// Whether `task` is one that a harness is given: at most [`MAX_TASK_BYTES`] bytes, none a NUL (it
 /// is an environment variable's value), and not blank: `str::trim` leaves something of it. The task
-/// itself is never trimmed.
+/// itself is never trimmed. The shipped harness finds a few more blank, those of U+001C to U+001F
+/// alone, and ends with an error.
 #[must_use]
 pub fn is_task(task: &str) -> bool {
     task.len() <= MAX_TASK_BYTES && !task.contains('\0') && !task.trim().is_empty()

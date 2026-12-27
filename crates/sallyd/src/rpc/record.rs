@@ -194,8 +194,8 @@ impl Recorder {
     }
 
     /// Puts the value of the whole `content` in `args` as `field` ([`CONTENT_MAC`], or `note_mac`
-    /// for an agent's note), so that the field confirms no guess of it (RT-SEC-07); without a
-    /// session it is left out.
+    /// for an agent's note and `task_mac` for a harness's task), so that the field confirms no
+    /// guess of it (RT-SEC-07); without a session it is left out.
     pub(crate) fn name_content(&self, args: &mut Value, field: &str, content: &[u8]) {
         if let (Some(mut s), Some(o)) = (self.signing(), args.as_object_mut()) {
             s.update(content);

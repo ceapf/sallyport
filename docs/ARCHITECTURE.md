@@ -276,7 +276,7 @@ for token with the one the builder writes for the role and network mode; the old
   --init --env-host=false --timeout <runtime.timeout + 689>   # the session's manifest (#92)
   --hostname sandbox
   --env OPENAI_BASE_URL=http://127.0.0.1:8080/v1 --env OPENAI_API_KEY=sallyport
-  --env SALLY_TASK                                            # the name alone; podman's own environment has the value
+  --env SALLY_TASK                   # the name alone; podman's own environment has the value
   -v $XDG_RUNTIME_DIR/sallyport/sessions/<id>/harness:/run/sallyport:ro,…                 # llm.sock, agent.sock (connect only)
   <harness.image or bundled harness image>@sha256:<digest> /opt/sallyport/sally-shim run
       --listen 127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness
@@ -994,10 +994,11 @@ request is `-32000` with `data`
   NUL and not white space alone. Absent, or `null`, the session has none: the manifest's
   `harness.image` only picks the image. Any other value, an array or a further member included, and
   a `harness` without a model of the library (beside a script, or no `model`) or without
-  `lifetime: "connection"` are not admitted (`-32602`): a harness runs only while the client that asked for it is there. With neither a
-  `harness.image` nor a harness image in `images.lock` it is `no-default-image`, a
-  `session.refuse` before the model's file is read. `rpc.request` and `session.start` then carry
-  `harness: true` and `task_bytes`, and `session.start` a `task_mac`, never the text.
+  `lifetime: "connection"` are not admitted (`-32602`): a harness runs only while the client that
+  asked for it is there. With neither a `harness.image` nor a harness image in `images.lock` it is
+  `no-default-image`, a `session.refuse` before the model's file is read. `rpc.request` and
+  `session.start` then carry `harness: true` and `task_bytes`, and `session.start` a `task_mac`,
+  never the text.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
@@ -2378,17 +2379,17 @@ sallyport/
   output, a model's text, an agent's note or a harness's task. It gives the size and `content_mac`
   (`note_mac` for the note, `task_mac` for the task): HMAC-SHA-256 of the whole content under a key
   of the session's own. An MCP call's arguments have the same value, but their text is in the entry
-  too, in the action text: masked, and cut with it. So entries of one session can be compared (the bytes read in one call are the
-  bytes sent in another), and from these fields nobody with the log can test a guess of a content
-  that is known but for a short secret, which a plain hash allows (RT-SEC-07). A file on disk
-  cannot be checked against the log either. The key is 32 bytes from getrandom(2), drawn beside
-  the one of `action_mac` and apart from it (no key: no session), held by the session's recorder
-  and its clones and freed with them. The recorders of no session have no key and leave the field
-  out; there is never a plain hash in its place. What stays plain is the manifest's and the
-  script's hash (`rpc.request`, `session.start`), which a user compares by hand, and the hash in
-  the tail of a cut text and of a fitted entry's arguments: it is over the whole masked text, the
-  part that is not shown included. Entries written before the key existed have `sha256`,
-  `content_sha256` and `note_sha256`.
+  too, in the action text: masked, and cut with it. So entries of one session can be compared (the
+  bytes read in one call are the bytes sent in another), and from these fields nobody with the log
+  can test a guess of a content that is known but for a short secret, which a plain hash allows
+  (RT-SEC-07). A file on disk cannot be checked against the log either. The key is 32 bytes from
+  getrandom(2), drawn beside the one of `action_mac` and apart from it (no key: no session), held
+  by the session's recorder and its clones and freed with them. The recorders of no session have no
+  key and leave the field out; there is never a plain hash in its place. What stays plain is the
+  manifest's and the script's hash (`rpc.request`, `session.start`), which a user compares by hand,
+  and the hash in the tail of a cut text and of a fitted entry's arguments: it is over the whole
+  masked text, the part that is not shown included. Entries written before the key existed have
+  `sha256`, `content_sha256` and `note_sha256`.
 - **RPC and LLM audit events** (Task 7). All are written at every `audit.level` except
   `llm.response`, which is detail (`Detail::Full`, dropped at `actions`). Each is appended off the
   runtime before the reply it covers; a failed append means no dispatch, no reply, and the

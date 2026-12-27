@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use sallyd::sandbox::{LaunchError, Task};
 
@@ -125,6 +126,13 @@ fn rt_sup_01_a_harnesss_task_is_kept_by_its_container_alone() {
 
         let mut other = std::process::Command::new("sleep");
         let mut other = other.arg("60").env("SALLY_TASK", &text).spawn().unwrap();
+        // Its environment reads empty until the kernel has set up its program, which can be later
+        // than the spawn's return.
+        let env = format!("/proc/{}/environ", other.id());
+        let limit = Instant::now() + Duration::from_secs(10);
+        while std::fs::read(&env).unwrap().is_empty() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let with_other = outside(&processes(&text), &init.space);
         other.kill().unwrap();
         other.wait().unwrap();

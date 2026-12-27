@@ -130,9 +130,9 @@ fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
 
 /// A podman wrapper that appends its whole argv (`$*`) to `<at>/argv`, its `$HOME` to `<at>/home`
 /// and, to `<at>/task`, `set` or nothing for whether it has `SALLY_TASK` (one line each per call),
-/// runs the real podman, then runs `after` (shell, with
-/// `$rc`, `$v` the verb and `$id` the word after it) and exits with podman's status. The verb is
-/// the first word after the global `--flag value` pairs.
+/// runs the real podman, then runs `after` (shell, with `$rc`, `$v` the verb and `$id` the word
+/// after it) and exits with podman's status. The verb is the first word after the global
+/// `--flag value` pairs.
 fn wrapper(at: &Path, real: &Path, after: &str) -> PathBuf {
     wrap_podman(at, real, |dir, real| {
         format!(

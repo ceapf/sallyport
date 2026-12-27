@@ -59,8 +59,9 @@ exception: `make redteam` fails when the ignored `rt_` tests are anything but ex
   Two of RT-FS-09's run on the built images themselves: the workspace's, and the harness's own
   command, launched with a task and no tools, which it reports before it ends. The others run on an
   image derived from each (`crates/sallyd/tests/common/built.rs`): the built image by its digest and
-  one layer that adds the clients the probes call (busybox's `nc`, `wget` and `kill`, a relay the test
-  builds from the tree and the syscall probe), checked to change nothing else before a test uses it.
+  one layer that adds the clients the probes call (busybox's `nc`, `wget` and `kill`, a relay the
+  test builds from the tree and the syscall probe), checked to change nothing else before a test
+  uses it.
   The harness's has one layer more below that one, checked in the same way, in which its command
   is replaced by one that idles; the test of its entry runs on that layer alone. So they show the
   built images' layers, not the exact digests that ship, and the harness's rows judge its mounts,
