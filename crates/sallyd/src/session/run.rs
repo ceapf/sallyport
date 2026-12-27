@@ -1,11 +1,11 @@
-//! What the client that created a session with a harness is sent of it: what the harness writes, and
-//! at last how the session ended.
+//! What the client that created a session with a harness is sent of it: what the harness writes,
+//! and at last how the session ended.
 //!
 //! The two sides are made with the create ([`HarnessStart::of`]). The session has the one that
-//! tells: its output channel (`channel.rs`) hands on the text, and its supervisor says how it ended.
-//! The supervisor never waits for the client. The channel's task does: while the harness runs, which
-//! holds the harness back, and with what is left once it has ended. The client's connection has the
-//! other side ([`HarnessRun`]).
+//! tells: its output channel (`channel.rs`) hands on the text, and its supervisor says how it
+//! ended. The supervisor never waits for the client. The channel's task does: while the harness
+//! runs, which holds the harness back, and with what is left once it has ended. The client's
+//! connection has the other side ([`HarnessRun`]).
 //!
 //! The end comes after the last of the output, and once: when a stop of the session, asked for as
 //! it began to end, would be answered. So waiting for it starts no stop and changes no reason, and

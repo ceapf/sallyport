@@ -7,7 +7,10 @@ use super::line::{HOSTILE, HOSTILE_ESCAPED, HOSTILE_RAW_LEN, joined, printable};
 use super::*;
 use common::model::gguf;
 use common::served::{obeying, until_ended, within};
+use sally_proto::MAX_OUTPUT_CHUNK;
 use sallyd::rpc::agent::WRITE_TIMEOUT;
+use sallyd::rpc::attach::OUTPUT_QUEUE;
+use std::time::Instant;
 
 /// A harness's task that does nothing.
 const IDLE: &str = "exec sleep 600";
@@ -141,20 +144,27 @@ async fn exit_entry(c: &Cx) -> Value {
 }
 
 /// What a harness prints just before it ends comes whole and is counted whole, although its client
-/// reads none of it until the harness's end is in the log, and the connection holds less than half
-/// of it; the session's end comes after it.
+/// reads none of it until the harness's end is in the log, and the connection, the queue and the
+/// two chunks on their way hold less than all of it, so that some waits in the kernel; the
+/// session's end comes after it. It is written in large pieces: of small ones the kernel holds
+/// less (PROBE_NOTES), and a harness that cannot write runs on.
 #[test]
 fn a_slow_client_gets_all_of_the_last_words_and_then_the_end() {
     const LAST: usize = 200 * 1024;
-    const { assert!(2 * HOLDS < LAST) };
+    const LITTLE: usize = 16 * 1024;
+    const { assert!(LITTLE + (OUTPUT_QUEUE + 2) * MAX_OUTPUT_CHUNK < LAST) };
     rt().block_on(async {
         let c = engines("valid");
-        let task = told(&format!("head -c {LAST} /dev/zero | tr '\\0' x"));
-        let w = c.connect_holding(HOLDS);
+        let made = format!("head -c {LAST} /dev/zero | tr '\\0' x >/tmp/last");
+        let task = format!("{made}; {}", told("cat /tmp/last"));
+        let w = c.connect_holding(LITTLE);
         let (mut w, id) = running_on(w, &c, &task, "1h").await;
+        let begun = Instant::now();
         goes(&id).await;
         let exit = exit_entry(&c).await;
         assert_eq!(exit["stdout_bytes"], LAST, "{exit}");
+        let slow = begun.elapsed();
+        assert!(slow < WRITE_TIMEOUT, "too slow a machine: {slow:?}");
         let (notes, end) = until_end(&mut w, &id).await;
         assert_eq!(joined(&notes, "stdout"), "x".repeat(LAST));
         assert_told(&c, &mut w, &end, "harness-exit", "done").await;

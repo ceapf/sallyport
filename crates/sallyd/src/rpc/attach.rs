@@ -459,8 +459,14 @@ mod tests {
     fn the_worst_output_frame_fits_a_frame() {
         let mut e = StreamEscaper::default();
         let text = e.push(&vec![0x1b; MAX_OUTPUT_CHUNK]);
-        let note = json!({"jsonrpc": "2.0", "method": notification::SESSION_OUTPUT,
-            "params": Output { id: "f".repeat(64), source: Source::Command, stream: Stream::Stderr, text }});
+        let output = Output {
+            id: "f".repeat(64),
+            source: Source::Command,
+            stream: Stream::Stderr,
+            text,
+        };
+        let method = notification::SESSION_OUTPUT;
+        let note = json!({"jsonrpc": "2.0", "method": method, "params": output});
         let len = serde_json::to_vec(&note).unwrap().len() + 1;
         assert!(len > 5 * MAX_OUTPUT_CHUNK && len < MAX_FRAME, "{len}");
         // A full chunk of the longest characters escapes shorter.

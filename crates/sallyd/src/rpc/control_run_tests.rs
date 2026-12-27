@@ -130,7 +130,13 @@ async fn a_connection_with_a_running_harness_may_only_stop_it() {
         ("sessions.attach", json!({"id": "s-new", "argv": ["sh"]})),
         ("sessions.input", json!({"id": "s-new", "data": "x"})),
         ("sessions.chat", json!({"id": "s-new", "prompt": "x"})),
+        ("sessions.drive", json!({"id": "s-2"})),
         ("approvals.watch", json!({})),
+        ("approvals.list", json!({})),
+        (
+            "approvals.decide",
+            json!({"id": "a-1", "decision": "approve", "digest": "ab"}),
+        ),
         ("models.remove", json!({ "digest": digest })),
     ];
     for (method, params) in refused {

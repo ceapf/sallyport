@@ -172,6 +172,8 @@ impl Channel {
         // Before the start hears of it: a session whose create was answered ends with its harness.
         taken.send_replace(true);
         let _ = outcome.send(Ok(()));
+        // Not kept while a slow client takes what is left: the recorder has the session's key.
+        drop((record, ops));
         let OutputSide { end, read: answer } = side;
         let rate = ByteRate::starting(OUTPUT_BYTES_PER_SECOND, OUTPUT_BURST_BYTES, Instant::now());
         let rest = read(three, rate, &to, end).await;

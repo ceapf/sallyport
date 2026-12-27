@@ -37,8 +37,8 @@ There is no published sandbox image yet, so today that path is exercised by the 
 which builds its own image.
 
 `sally chat` asks a model imported into Sallyport's library one prompt, in a session of its own.
-There is an agent harness and an image for it, but no session
-starts one yet. There is no installer and no UI.
+There is an agent harness and an image for it, and `sallyd` runs it in a session that asks for one,
+but no command of `sally` asks yet. There is no installer and no UI.
 
 ## How it has been checked
 

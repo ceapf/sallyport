@@ -1112,11 +1112,11 @@ request is `-32000` with `data`
     command. An entry that cannot be written runs nothing and closes the connection.
   - Output: one `StreamEscaper` per stream (the alphabet above plus `\n`; RT-CLI-01), each read
     at most 16 KiB of source (`MAX_OUTPUT_CHUNK`), sent as `session.output {id, source, stream,
-    text}` (`source: command`; the CLI refuses another here) through a queue of 8 (`OUTPUT_QUEUE`; the worst escaped frame stays under `MAX_FRAME`, a
-    relation test holds it). A full queue pauses the readers, so a client that does not read
-    stalls the command, never `sallyd`; a write to the client that fails or blocks 10 s
-    (`WRITE_TIMEOUT`) is a disconnect. So a client paused for more than 10 s gets its command
-    killed.
+    text}` (`source: command`; the CLI refuses another here) through a queue of 8
+    (`OUTPUT_QUEUE`; the worst escaped frame stays under `MAX_FRAME`, a relation test holds it). A
+    full queue pauses the readers, so a client that does not read stalls the command, never
+    `sallyd`; a write to the client that fails or blocks 10 s (`WRITE_TIMEOUT`) is a disconnect. So
+    a client whose reading stops long enough to block a write for 10 s gets its command killed.
   - End: the reply is `{exit_code}` (`podman exec`'s code; 128+N for a signal) or `{killed:
     session-stop | disconnect | start-timeout}`, by precedence stop, then disconnect, then the
     start limit. A kill is never delayed by a blocked client; once killed the pipes are no longer
@@ -1157,7 +1157,8 @@ request is `-32000` with `data`
     oplog line, as for a stop (§5.4), and `sally audit verify` then still names the session as one
     that may be running. A `sandbox.stop` of the workspace that the log keeps refusing does make it
     false, as it fails a stop. A log that hangs holds this notification back, as it does a stop's
-    answer. `output_cut` says that the harness ended by itself and not all it wrote was read. Waiting to send it starts no stop and changes no reason. A connection that ends
+    answer. `output_cut` says that the harness ended by itself and not all it wrote was read.
+    Waiting to send this notification starts no stop and changes no reason. A connection that ends
     without it means that the run did not finish (`sallyd` stopped, say), or that the client took
     too long over what was left: the session's log says which.
   - From the create's reply to `session.ended` that connection is served `sessions.stop` for its
