@@ -24,11 +24,11 @@ use sally_proto::{
 };
 use serde_json::{Value, json};
 
-use crate::approve::{Size, Tty};
+use crate::approve::Tty;
 use crate::client::{Client, Decoded, Error};
 use crate::commands::{Out, call, failed};
 use crate::local::Files;
-use crate::marked::{Rows, check_width};
+use crate::marked::{Rows, SizeOf, check_width};
 use crate::pick::{Chosen, STARTING, choose, say_context};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean, consent};
 
@@ -65,7 +65,7 @@ pub struct Ask<'a, 't, 's> {
     /// The terminal the question is asked on.
     pub terminal: &'a mut Tty<'t>,
     /// The size of the terminal that standard output is, if it is one.
-    pub size: Option<&'s mut dyn FnMut() -> Size>,
+    pub size: Option<SizeOf<'s>>,
 }
 
 /// Whether `prompt` is one `sallyd` takes; if not, says so on `o`, with the exit code. Looked at
@@ -90,10 +90,10 @@ pub fn chat(c: &mut Client, ask: Ask<'_, '_, '_>, o: &mut Out<'_>) -> u8 {
 }
 
 /// [`chat`]; `Err` with the exit code of one that got no reply, its reason printed.
-fn chatted(c: &mut Client, mut ask: Ask<'_, '_, '_>, o: &mut Out<'_>) -> Result<u8, u8> {
+fn chatted(c: &mut Client, ask: Ask<'_, '_, '_>, o: &mut Out<'_>) -> Result<u8, u8> {
     check_prompt(ask.prompt, o)?;
     check_width((ask.terminal.size)(), o.err)?;
-    if let Some(size) = ask.size.as_deref_mut() {
+    if let Some(size) = ask.size {
         check_width(size(), o.err)?;
     }
     let model = choose(c, ask.model, o)?;

@@ -13,7 +13,6 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::terminal::{Home, OnTerminal, QUESTION};
@@ -75,7 +74,10 @@ impl Launch {
     fn sent_nothing(self, f: &Fake) -> bool {
         match self {
             Self::Start | Self::Run => f.methods().is_empty(),
-            Self::Agent => f.methods().iter().all(|m| m.starts_with("models.")),
+            Self::Agent => {
+                let asks = |m: &String| m == "models.list" || m == "models.inspect";
+                f.methods().iter().all(asks)
+            }
         }
     }
 }
@@ -94,17 +96,18 @@ fn templates() -> String {
 /// is done at once; it has one model. Anything else it answers with `{}`; `on_create` runs when the
 /// create arrives, before the reply.
 fn daemon(tag: &str, on_create: impl Fn() + Send + 'static) -> Fake {
-    daemon_with(tag, model, on_create)
+    daemon_with(tag, || [model(), templates()], on_create)
 }
 
-/// [`daemon`], its model's SHA-256 read from `digest` for each answer.
+/// [`daemon`], its model's SHA-256 and that of its templates read from `digests` for each answer.
 fn daemon_with(
     tag: &str,
-    digest: impl Fn() -> String + Send + 'static,
+    digests: impl Fn() -> [String; 2] + Send + 'static,
     on_create: impl Fn() + Send + 'static,
 ) -> Fake {
     Fake::new(tag, move |req| {
-        let model = json!({"digest": digest(), "size": 42, "format": "gguf",
+        let [digest, templates] = digests();
+        let model = json!({"digest": digest, "size": 42, "format": "gguf",
                            "source_name": "m.gguf", "imported_at": "2026-12-08T18:00:00Z"});
         match req["method"].as_str().unwrap() {
             "models.list" => {
@@ -112,7 +115,7 @@ fn daemon_with(
                 result(req, all)
             }
             "models.inspect" => {
-                let i = json!({"model": model, "templates": [], "templates_sha256": templates()});
+                let i = json!({"model": model, "templates": [], "templates_sha256": templates});
                 result(req, i)
             }
             "sessions.create" => {
@@ -273,6 +276,10 @@ fn shows_the_summary_and_warnings_before_the_create(l: Launch, tag: &str) {
         Launch::Agent => {
             let (block, after) = shown.split_once("sally: ").unwrap();
             assert!(after.starts_with("starting the model; "), "{shown}");
+            // What the manifest does not say and the create sends: which model it is.
+            for digest in [model(), templates()] {
+                assert!(block.contains(&digest), "{digest} not in {block}");
+            }
             block
         }
     };
@@ -387,7 +394,9 @@ fn refuses_a_manifest_inside_a_folder_it_mounts_writable(l: Launch, tag: &str) {
     for mode in ["rw", "brokered"] {
         let m = h.write("p/m.yaml", &mount(mode));
         let (_, hash) = reviewed(&f, &h, l, &m);
+        let asked = f.methods();
         let o = launch(&f, &h, l, &m, &["--accept-manifest", &hash]);
+        assert_eq!(f.methods(), asked, "{l:?} {mode}: the place comes first");
         assert_eq!(o.status.code(), Some(1), "{l:?} {mode}: {}", stderr(&o));
         assert!(
             stderr(&o).contains("inside filesystem.mounts[0]")
@@ -828,22 +837,16 @@ fn rt_man_03_sally_run_on_a_terminal_needs_a_typed_yes_or_the_hash() {
     on_a_terminal_needs_a_typed_yes_or_the_hash(Launch::Agent, "tty-a");
 }
 
-/// The value that accepts a run is for one model: once its name is another model's, it refuses and
-/// no session is asked for. Nor does the hash of the text alone start a run, or a run's value a
-/// session without the model. Control: the reviewed value, before the name moves, starts the run
-/// with the model that was reviewed.
+/// The value that accepts a run is for one model with its chat templates: once its name is another
+/// model's, or the same file is read with other templates, it refuses and no session is asked for.
+/// Nor does the hash of the text alone start a run, or a run's value a session without the model.
+/// Control: the reviewed value, before either moves, starts the run with the model that was
+/// reviewed.
 #[test]
 fn rt_man_03_sally_run_takes_a_value_only_for_the_model_it_names() {
-    let moved = Arc::new(AtomicBool::new(false));
-    let now = Arc::clone(&moved);
-    let digest = move || {
-        if now.load(Ordering::SeqCst) {
-            "ef".repeat(32)
-        } else {
-            model()
-        }
-    };
-    let f = daemon_with("moved", digest, || {});
+    let now = Arc::new(Mutex::new([model(), templates()]));
+    let digests = Arc::clone(&now);
+    let f = daemon_with("moved", move || digests.lock().unwrap().clone(), || {});
     let h = Home::new("moved");
     let m = h.write("m.yaml", HEAD);
     let (_, text) = reviewed(&f, &h, Launch::Start, &m);
@@ -869,13 +872,16 @@ fn rt_man_03_sally_run_takes_a_value_only_for_the_model_it_names() {
         json!({"kind": "library", "digest": model(), "templates": templates()})
     );
 
-    moved.store(true, Ordering::SeqCst);
-    let o = launch(&f, &h, Launch::Agent, &m, &["--accept-manifest", &value]);
-    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
-    assert!(
-        stderr(&o).contains(Launch::Agent.mismatch()),
-        "{}",
-        stderr(&o)
-    );
-    assert_eq!(created(&f), [HEAD], "nothing more sent");
+    let other = "ef".repeat(32);
+    for moved in [[other.clone(), templates()], [model(), other]] {
+        *now.lock().unwrap() = moved.clone();
+        let o = launch(&f, &h, Launch::Agent, &m, &["--accept-manifest", &value]);
+        assert_eq!(o.status.code(), Some(1), "{moved:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains(Launch::Agent.mismatch()),
+            "{moved:?}: {}",
+            stderr(&o)
+        );
+        assert_eq!(created(&f), [HEAD], "{moved:?}: nothing more sent");
+    }
 }

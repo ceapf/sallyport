@@ -221,8 +221,8 @@ it only reports). In order:
     a run that got this far has sent those questions and no `sessions.create`.
   - The model's name, its SHA-256 and that of its chat templates are among the lines, above the
     recap and counted by it, and so is one that says that this session's approvals are answered in
-    another terminal, with `sally approve`. One of them that cannot be shown refuses the launch.
-    The create sends the two digests shown.
+    another terminal, with `sally approve`, and that each is denied at once while none runs. One
+    of them that cannot be shown refuses the launch. The create sends the two digests shown.
   - `--accept-manifest` takes the value that `sally manifest summary <file> --model <name|sha256>`
     prints last, as `accept <hex>`. It is the SHA-256 of four lines of ASCII, each ended by one
     newline: `sallyport run accept v1`, then in 64 lowercase hex digits the SHA-256 of the exact
@@ -236,7 +236,7 @@ it only reports). In order:
   question, with the model's name, its SHA-256 and that of its chat templates among the lines,
   above the recap and counted by it; one of them that cannot be shown refuses the launch. The
   consent is a typed `yes` only: without a terminal there is no chat, and `--accept-manifest` is
-  not offered, since its hash names a manifest's text and not the model.
+  not offered.
 
 Without `--model`, `sally manifest summary` ends with the line `sha256 <hex>`, the hash that the
 `--accept-manifest` of `sally session start` and `sally sandbox run` names. A launch line that

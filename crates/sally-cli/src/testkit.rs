@@ -1,11 +1,28 @@
-//! Test helpers: a fake control socket.
+//! Test helpers: a fake control socket, and a stream that fills up.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixListener;
 use std::thread::JoinHandle;
 
 use serde_json::{Value, json};
+
+/// A stream that takes this many bytes and then none, as a full disk does.
+pub(crate) struct Full(pub(crate) usize);
+
+impl io::Write for Full {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let taken = b.len().min(self.0);
+        self.0 -= taken;
+        if taken == 0 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(taken)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// A control socket that answers each request with the next of `replies` (a result, or an
 /// error object), and records every request it read. A request past the replies is not

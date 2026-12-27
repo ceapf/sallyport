@@ -1183,17 +1183,23 @@ request is `-32000` with `data`
     run (a command may exit 1, 2 or 137 itself); for a clean run, the `sally:` line on stderr
     tells them apart.
     Anything prompt-like in that terminal is sandbox output: the exit status and `sally audit
-    tail` are authoritative. On a terminal every row of the output starts with `  | `, broken
-    before the terminal would break it, on standard output and on standard error alike. A row
-    belongs to one of the two: text of the other ends it first. A stream that is no terminal is
-    written as it came.
+    tail` are authoritative. On a terminal each row of the output is printed with `  | ` before
+    it, broken before the terminal would break it, on standard output and on standard error
+    alike. A row belongs to one of the two: text of the other ends it first. The mark does not
+    hold against what the terminal does by itself: Enter typed while a row is open lets the next
+    text start without it (#581), the ordinary case with `--stdin`, and a terminal made narrower
+    breaks rows that are there already. A stream that is no terminal is written as it came, with
+    no mark.
   - `sally run --manifest <file> [--model <name|sha256>] "<task>"` is the CLI's use of a session
     with a harness: the manifest checked, the model looked up, the consent of a launch over both
     (MANIFEST_SPEC §1.2), a bound create with the two digests shown and the task, then
-    `session.output` drawn as `sally sandbox run` draws it, until `session.ended`. It asks
-    nothing, reads no standard input after the consent and never watches the approvals: another
+    `session.output` drawn as `sally sandbox run` draws it, until `session.ended`. Off a terminal
+    nothing is marked, so a line that reads as `sally`'s own may be the harness's: the exit status
+    and `sally session changes` are what to trust. It asks nothing, reads no standard input after the consent and never watches the approvals: another
     notification than its own session's output or end stops the run as out of turn. A terminal
-    narrower than 40 columns is refused, the one asked on too.
+    narrower than 40 columns is refused, the one asked on too. A reader of its output that is
+    paused for over 10 s ends the run and stops the session, as for `sally sandbox run`. The user
+    starts `sally approve` first: while none runs, each request is denied `no-approver` at once.
     Then, on standard error, one line says how the harness ended, by its `harness.exit`, and the
     list of `sessions.changes` follows, drawn on marked rows on a terminal. For any word but
     `done` that line says that the run did not finish and its changes may be partial. An empty list
@@ -1202,9 +1208,9 @@ request is `-32000` with `data`
     `output_cut` is false, all of the output was clean and written, and the list came whole. That
     says that the harness reported it finished, not that the task was done well: the word is the
     sandbox's own. A session that ended in any other way, and a refusal, is 1. A failed call,
-    a frame out of turn, output that cannot be written and a connection that ends without
-    `session.ended` are 2, and in the last case no list is asked for. Output that was not clean is
-    1 whatever else happened, its line last.
+    a frame out of turn, output or a list that cannot be written and a connection that ends
+    without `session.ended` are 2. Whatever ended the run before `session.ended`, no list is asked
+    for. Output that was not clean is 1 whatever else happened, its line last.
 - **A chat from the host** (`sessions.chat {id, prompt}`): one prompt to the model of a session
   that was created with one of the library. `prompt` is 1 byte to 64 KiB with no NUL
   (`MAX_PROMPT_BYTES`), else `-32602`.

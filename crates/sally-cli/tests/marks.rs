@@ -33,11 +33,11 @@ fn note(method: &str, params: &Value) -> String {
     )
 }
 
-/// A fake whose sandbox prints [`TEXT`], as its harness or as the attached command.
-fn daemon(tag: &str) -> Fake {
-    Fake::new(tag, |req| {
+/// A fake whose sandbox prints [`TEXT`] on `stream`, as its harness or as the attached command.
+fn daemon(tag: &str, stream: &'static str) -> Fake {
+    Fake::new(tag, move |req| {
         let output = |source: &str| {
-            let text = json!({"id": "s-1", "source": source, "stream": "stdout", "text": TEXT});
+            let text = json!({"id": "s-1", "source": source, "stream": stream, "text": TEXT});
             note("session.output", &text)
         };
         let model = json!({"digest": "ab".repeat(32), "size": 42, "format": "gguf",
@@ -74,8 +74,14 @@ fn commands(m: &str) -> [Vec<String>; 2] {
     [agent, command].map(|args| args.map(str::to_owned).to_vec())
 }
 
-/// On a terminal of 40 columns each row of the text has the mark, and only a `yes` typed after the
-/// question starts anything. What is typed after it goes nowhere.
+/// The marked rows of `screen` after the question, and the others.
+fn rows_after_the_question(screen: &str) -> (Vec<&str>, Vec<&str>) {
+    let (_, after) = screen.split_once(QUESTION).unwrap();
+    after.lines().partition(|l| l.starts_with("  | "))
+}
+
+/// On a terminal of 40 columns each row of the text has the mark, and what is typed after the
+/// `yes` goes nowhere.
 #[test]
 fn what_a_sandbox_prints_on_a_terminal_is_marked_on_every_row() {
     let h = Home::new("marks");
@@ -84,7 +90,7 @@ fn what_a_sandbox_prints_on_a_terminal_is_marked_on_every_row() {
         .into_iter()
         .zip(commands(m.to_str().unwrap()))
     {
-        let f = daemon(tag);
+        let f = daemon(tag, "stdout");
         let mut t = OnTerminal::spawn(&f, &h, &args, "yes\n", Some(40));
         t.asked();
         // Its launch validated a manifest, so it leaves no core dump, as every launch.
@@ -92,19 +98,44 @@ fn what_a_sandbox_prints_on_a_terminal_is_marked_on_every_row() {
         t.answer("yes\napprove\n");
         let (code, err, screen) = t.end_seen();
         assert_eq!(code, Some(0), "{tag}: {err}");
-        let (_, after) = screen.split_once(QUESTION).unwrap();
-        let rows: Vec<&str> = after.lines().filter(|l| l.starts_with("  | ")).collect();
+        let (rows, others) = rows_after_the_question(&screen);
         assert_eq!(rows, ROWS, "{tag}: {screen:?}");
         // What is left is what the terminal echoed.
-        let others = after.lines().filter(|l| !l.starts_with("  | "));
         let echoed = ["", "yes", "approve"];
-        assert!(others.clone().all(|l| echoed.contains(&l)), "{screen:?}");
+        assert!(others.iter().all(|l| echoed.contains(l)), "{screen:?}");
         let sent = f.requests.lock().unwrap().clone();
         assert!(
             sent.iter()
                 .all(|r| !r["method"].as_str().unwrap().starts_with("approvals.")
                     && !r["params"].to_string().contains("approve")),
             "{sent:?}"
+        );
+    }
+}
+
+/// The same for standard error when it is the terminal too: beside `sally`'s own lines there, no
+/// row of the text is without the mark.
+#[test]
+fn what_a_sandbox_prints_on_standard_error_is_marked_on_a_terminal() {
+    let h = Home::new("marks-err");
+    let m = h.write("m.yaml", MANIFEST);
+    for (tag, args) in ["marks-ea", "marks-ec"]
+        .into_iter()
+        .zip(commands(m.to_str().unwrap()))
+    {
+        let f = daemon(tag, "stderr");
+        let mut t = OnTerminal::spawn_on_both(&f, &h, &args, "", 40);
+        t.asked();
+        t.answer("yes\n");
+        let (code, _, screen) = t.end_seen();
+        assert_eq!(code, Some(0), "{tag}: {screen:?}");
+        let (rows, others) = rows_after_the_question(&screen);
+        assert_eq!(rows, ROWS, "{tag}: {screen:?}");
+        assert!(
+            others
+                .iter()
+                .all(|l| TEXT.lines().all(|theirs| !l.contains(theirs))),
+            "{tag}: {screen:?}"
         );
     }
 }
@@ -122,7 +153,7 @@ fn what_a_sandbox_prints_elsewhere_is_written_as_it_came() {
         .zip(commands(path))
         .zip(reviews)
     {
-        let f = daemon(tag);
+        let f = daemon(tag, "stdout");
         let run = |args: &[&str]| {
             let mut c = f.command(args);
             h.apply(&mut c).stdin(Stdio::null()).output().unwrap()

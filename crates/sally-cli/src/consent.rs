@@ -47,6 +47,12 @@ use crate::{EXIT_FAILED, EXIT_REFUSED, clean};
 /// The question asked on a terminal.
 pub const QUESTION: &str = "Start a session with this manifest? Type yes to start: ";
 
+/// The command whose last line accepts a launch of a manifest's text.
+const REVIEW: &str = "`sally manifest summary`";
+
+/// The command whose last line accepts a launch with a model of the library.
+pub(crate) const REVIEW_WITH_MODEL: &str = "`sally manifest summary --model`";
+
 /// The longest answer read, in bytes; a longer line refuses.
 pub const MAX_ANSWER: u64 = 64;
 
@@ -67,7 +73,7 @@ pub struct Gate<'a, 't> {
 /// The exit code: 2 for a malformed flag or a manifest that cannot be read or inspected, 1 for
 /// a refusal.
 pub fn launch_text(manifest: &Path, g: Gate<'_, '_>, err: &mut dyn Write) -> Result<String, u8> {
-    let accept = parse_accept(g.accept, err)?;
+    let accept = parse_accept(g.accept, REVIEW, err)?;
     let read = read_checked(manifest, g.files, err)?;
     consent(&read, &[], &Covers::Text, accept.as_ref(), g.terminal, err)?;
     Ok(read.text)
@@ -124,11 +130,11 @@ impl Covers<'_> {
         }
     }
 
-    /// The command that prints the value.
-    const fn review(&self) -> &'static str {
+    /// What the value is called, and the command that prints it.
+    const fn review(&self) -> (&'static str, &'static str) {
         match self {
-            Self::Text => "the hash `sally manifest summary` prints last",
-            Self::Model { .. } => "the value `sally manifest summary --model` prints last",
+            Self::Text => ("hash", REVIEW),
+            Self::Model { .. } => ("value", REVIEW_WITH_MODEL),
         }
     }
 }
@@ -164,25 +170,13 @@ pub(crate) fn consent(
     terminal: Option<&mut Tty<'_>>,
     err: &mut dyn Write,
 ) -> Result<(), u8> {
-    let lines = block_with(&read.valid, besides).map_err(|dirty| {
-        let _ = writeln!(
-            err,
-            "sally: the manifest's summary holds text that cannot be shown, first: {dirty}; \
-             not started"
-        );
-        EXIT_REFUSED
-    })?;
+    let holds = "the manifest's summary holds text that cannot be shown";
+    let lines = block_or_refusal(&read.valid, besides, holds, err)?;
     // The terminal is used only when a question follows: with no flag.
     let mut terminal = terminal.filter(|_| accept.is_none());
-    {
-        let shown: &mut dyn Write = match terminal.as_mut() {
-            Some(t) => &mut *t.output,
-            None => &mut *err,
-        };
-        for l in &lines {
-            let _ = writeln!(shown, "{l}");
-        }
-        let _ = shown.flush();
+    match terminal.as_mut() {
+        Some(t) => show(&lines, t.output),
+        None => show(&lines, err),
     }
     let matches = accept.map(|given| *given == what.value(&read.text));
     match decide(terminal.is_some(), matches) {
@@ -198,34 +192,58 @@ pub(crate) fn consent(
                 EXIT_REFUSED
             })
         }
-        Verdict::Ask => {
-            if terminal.is_some_and(asked_yes) {
-                Ok(())
-            } else {
-                let _ = writeln!(err, "sally: not started");
-                Err(EXIT_REFUSED)
-            }
-        }
+        Verdict::Ask => started(terminal.is_some_and(asked_yes), err),
         Verdict::Mismatch => {
             let why = accept.map_or("", |given| what.mismatch(given, &read.text));
             let _ = writeln!(err, "sally: {why}");
             Err(EXIT_REFUSED)
         }
         Verdict::NeedsFlag => {
+            let (value, review) = what.review();
             let _ = writeln!(
                 err,
-                "sally: with no terminal to ask on, a launch needs --accept-manifest with {}; not \
-                 started",
-                what.review()
+                "sally: with no terminal to ask on, a launch needs --accept-manifest with the \
+                 {value} {review} prints last; not started"
             );
             Err(EXIT_REFUSED)
         }
     }
 }
 
+/// The block of a launch of `v` with `besides` among its lines, or the refusal of one that holds
+/// a line that cannot be shown, `holds` saying whose it is.
+fn block_or_refusal(
+    v: &Validated,
+    besides: &[String],
+    holds: &str,
+    err: &mut dyn Write,
+) -> Result<Vec<String>, u8> {
+    block_with(v, besides).map_err(|dirty| {
+        let _ = writeln!(err, "sally: {holds}, first: {dirty}; not started");
+        EXIT_REFUSED
+    })
+}
+
+/// Writes the block's `lines` on `w`.
+fn show(lines: &[String], w: &mut dyn Write) {
+    for l in lines {
+        let _ = writeln!(w, "{l}");
+    }
+    let _ = w.flush();
+}
+
+/// `yes`: whether the question was answered so; any other answer is a refusal, and says so.
+fn started(yes: bool, err: &mut dyn Write) -> Result<(), u8> {
+    if yes {
+        return Ok(());
+    }
+    let _ = writeln!(err, "sally: not started");
+    Err(EXIT_REFUSED)
+}
+
 /// The consent of a launch of `text`, a manifest of `sally`'s own that is in no file: the same
-/// block, with `besides` among its lines, and the same question, on `terminal`. There is no hash
-/// to give in its place: `--accept-manifest` names a manifest's text, and nothing of `besides`.
+/// block, with `besides` among its lines, and the same question, on `terminal`. No value is taken
+/// in its place: this launch has a typed `yes` as its only consent.
 /// Each of `besides` is held to the check by itself, so a third party's text among them that is
 /// broken into rows is broken between its escapes ([`crate::marked::rows_of`]).
 ///
@@ -240,21 +258,10 @@ pub fn own_launch(
     err: &mut dyn Write,
 ) -> Result<(), u8> {
     let (v, _) = validated_text(text, files, err)?;
-    let lines = block_with(&v, besides).map_err(|dirty| {
-        let _ = writeln!(
-            err,
-            "sally: this launch names what cannot be shown, first: {dirty}; not started"
-        );
-        EXIT_REFUSED
-    })?;
-    for l in &lines {
-        let _ = writeln!(terminal.output, "{l}");
-    }
-    if asked_yes(terminal) {
-        return Ok(());
-    }
-    let _ = writeln!(err, "sally: not started");
-    Err(EXIT_REFUSED)
+    let holds = "this launch names what cannot be shown";
+    let lines = block_or_refusal(&v, besides, holds, err)?;
+    show(&lines, terminal.output);
+    started(asked_yes(terminal), err)
 }
 
 /// What a launch does once its block is shown ([`decide`]).
@@ -285,12 +292,14 @@ pub fn decide(on_terminal: bool, matches: Option<bool>) -> Verdict {
     }
 }
 
-/// `--accept-manifest`, parsed; a malformed value is a fixed text (never echoed) and 2.
+/// `--accept-manifest`, parsed; a malformed value is a fixed text (never echoed), which names
+/// `review`, the command that prints the right one, and 2.
 ///
 /// # Errors
 /// [`EXIT_FAILED`].
 pub(crate) fn parse_accept(
     accept: Option<&str>,
+    review: &str,
     err: &mut dyn Write,
 ) -> Result<Option<Digest>, u8> {
     match accept.map(Digest::parse) {
@@ -299,8 +308,7 @@ pub(crate) fn parse_accept(
         Some(Err(_)) => {
             let _ = writeln!(
                 err,
-                "sally: --accept-manifest takes the 64 lowercase hex digits that `sally manifest \
-                 summary` prints last"
+                "sally: --accept-manifest takes the 64 lowercase hex digits that {review} prints last"
             );
             Err(EXIT_FAILED)
         }

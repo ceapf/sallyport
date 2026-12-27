@@ -7,7 +7,7 @@ use sally_core::manifest::{HostEnv, load, recap, summary};
 use sally_core::model::hash::Digest;
 
 use super::*;
-use crate::approve::GUTTER;
+use crate::approve::{GUTTER, Size};
 use crate::consent::QUESTION;
 use crate::testkit::{Fake, daemon, noting};
 
@@ -142,7 +142,7 @@ fn ran_on(mut fake: Fake, model: &str, typed: &str, on: &On) -> Ran {
     };
     let (mut err, mut tty) = (Vec::new(), Vec::new());
     let mut input = Cursor::new(typed.as_bytes().to_vec());
-    let mut size = || Size {
+    let size = || Size {
         columns: on.columns.unwrap_or_default(),
         rows: 24,
     };
@@ -165,7 +165,7 @@ fn ran_on(mut fake: Fake, model: &str, typed: &str, on: &On) -> Ran {
                 size: &mut asking,
             },
             size: match on.columns {
-                Some(_) => Some(&mut size),
+                Some(_) => Some(&size),
                 None => None,
             },
         };

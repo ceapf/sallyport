@@ -1,6 +1,8 @@
-//! What a sandbox prints on its two streams, drawn on `sally`'s own two. On a terminal every row
-//! of it is marked ([`crate::marked`]), so none can be taken for a line of `sally`'s; a stream
-//! that goes anywhere else is written as it came.
+//! What a sandbox prints on its two streams, drawn on `sally`'s own two. On a terminal each row of
+//! it is marked as it is printed ([`crate::marked`]). The mark does not hold against what the
+//! terminal does by itself: Enter typed there while a row is open (#581), or a terminal made
+//! narrower afterwards. A stream that goes anywhere else is written as it came, with no mark, so a
+//! pipe that ends on a screen shows none.
 //!
 //! The two may be one terminal. Then a row belongs to one stream: text of the other ends it first,
 //! and begins a marked row of its own.
@@ -10,22 +12,21 @@ use std::io::{self, Write};
 use sally_proto::{Output, Source, Stream, notification};
 use serde_json::{Value, json};
 
-use crate::approve::Size;
 use crate::clean;
 use crate::client::Error;
 use crate::commands::Out;
-use crate::marked::Rows;
+use crate::marked::{Rows, SizeOf};
 
-/// How the size of a terminal is read, each time anew.
-pub type Sized<'s> = &'s mut dyn FnMut() -> Size;
+/// `sally`'s last line after a sandbox's output that failed the clean-check.
+pub(crate) const NOT_CLEAN: &str = "sally: some output was not clean; it is shown escaped";
 
 /// The sizes of `sally`'s two streams: `None` for one that is not a terminal.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Sizes<'s> {
     /// Standard output's.
-    pub out: Option<Sized<'s>>,
+    pub out: Option<SizeOf<'s>>,
     /// Standard error's.
-    pub err: Option<Sized<'s>>,
+    pub err: Option<SizeOf<'s>>,
 }
 
 /// One of the two streams.
@@ -37,7 +38,7 @@ enum Side<'w, 's> {
 }
 
 impl<'w, 's> Side<'w, 's> {
-    fn on(w: &'w mut dyn Write, size: Option<Sized<'s>>) -> Self {
+    fn on(w: &'w mut dyn Write, size: Option<SizeOf<'s>>) -> Self {
         match size {
             Some(_) => Self::Marked(Rows::on(w, size)),
             None => Self::Plain { w, open: false },
@@ -45,31 +46,15 @@ impl<'w, 's> Side<'w, 's> {
     }
 }
 
-impl Sizes<'_> {
-    /// The same sizes, for a drawing that ends before this one's next.
-    pub fn again(&mut self) -> Sizes<'_> {
-        fn one<'a>(size: &'a mut Option<Sized<'_>>) -> Option<Sized<'a>> {
-            match size {
-                Some(size) => Some(&mut **size),
-                None => None,
-            }
-        }
-        Sizes {
-            out: one(&mut self.out),
-            err: one(&mut self.err),
-        }
-    }
-}
-
 /// What was shown of a sandbox's output, once nothing more of it comes.
 #[derive(Debug)]
-pub struct Shown {
+pub(crate) struct Shown {
     /// Some of it failed the clean-check.
-    pub dirty: bool,
+    pub(crate) dirty: bool,
     /// A stream that is no terminal was left with a line open.
-    pub open: bool,
+    pub(crate) open: bool,
     /// Why some of it was not written out, the first time.
-    pub unwritten: Option<io::Error>,
+    pub(crate) unwritten: Option<io::Error>,
 }
 
 /// `sally`'s own lines on standard error after a sandbox's output: when that output left a line
@@ -105,7 +90,7 @@ impl Write for OwnLines<'_> {
 }
 
 /// The two streams of one sandbox's output.
-pub struct Streams<'w, 's> {
+pub(crate) struct Streams<'w, 's> {
     out: Side<'w, 's>,
     err: Side<'w, 's>,
     dirty: bool,
@@ -114,7 +99,7 @@ pub struct Streams<'w, 's> {
 
 impl<'w, 's> Streams<'w, 's> {
     /// Drawn on `o`, whose streams have the `sizes`.
-    pub fn on(o: &'w mut Out<'_>, sizes: Sizes<'s>) -> Self {
+    pub(crate) fn on(o: &'w mut Out<'_>, sizes: Sizes<'s>) -> Self {
         Self {
             out: Side::on(&mut *o.out, sizes.out),
             err: Side::on(&mut *o.err, sizes.err),
@@ -129,7 +114,7 @@ impl<'w, 's> Streams<'w, 's> {
     ///
     /// # Errors
     /// [`Error::Unexpected`] for anything but such an output; nothing of it is shown.
-    pub fn output(&mut self, note: &Value, id: &str, source: Source) -> Result<(), Error> {
+    pub(crate) fn output(&mut self, note: &Value, id: &str, source: Source) -> Result<(), Error> {
         let named = note.get("method") == Some(&json!(notification::SESSION_OUTPUT));
         let out = note
             .get("params")
@@ -196,7 +181,7 @@ impl<'w, 's> Streams<'w, 's> {
 
     /// Ends the marked rows. A line left open on a stream that is no terminal is the sandbox's, and
     /// is not ended here.
-    pub fn end(self) -> Shown {
+    pub(crate) fn end(self) -> Shown {
         let (mut open, mut unwritten) = (false, self.unwritten);
         for side in [self.out, self.err] {
             match side {
@@ -221,7 +206,17 @@ impl<'w, 's> Streams<'w, 's> {
 mod tests {
     use super::*;
 
+    use crate::approve::Size;
+    use crate::testkit::Full;
+
     use Stream::{Stderr, Stdout};
+
+    fn eighty() -> Size {
+        Size {
+            columns: 80,
+            rows: 24,
+        }
+    }
 
     /// What standard output and standard error hold after `pieces`, and whether a line was left
     /// open; `out` and `err` say which of the two is a terminal, of 10 columns.
@@ -230,10 +225,9 @@ mod tests {
             columns: 10,
             rows: 24,
         };
-        let (mut a, mut b) = (ten, ten);
         let sizes = Sizes {
-            out: out.then_some(&mut a),
-            err: err.then_some(&mut b),
+            out: out.then_some(&ten),
+            err: err.then_some(&ten),
         };
         let (mut to_out, mut to_err) = (Vec::new(), Vec::new());
         let mut o = Out {
@@ -262,6 +256,8 @@ mod tests {
             &[(Stdout, "a\n"), (Stderr, "x"), (Stderr, "")],
         );
         assert!(open.2, "an empty text ends nothing");
+        let both = drawn(false, false, &[(Stdout, "a"), (Stderr, "b")]);
+        assert!(both.2, "both are open");
     }
 
     #[test]
@@ -296,14 +292,9 @@ mod tests {
 
         let screen = RefCell::new(Vec::new());
         let (mut out, mut err) = (Screen(&screen), Screen(&screen));
-        let wide = || Size {
-            columns: 80,
-            rows: 24,
-        };
-        let (mut a, mut b) = (wide, wide);
         let sizes = Sizes {
-            out: Some(&mut a),
-            err: Some(&mut b),
+            out: Some(&eighty),
+            err: Some(&eighty),
         };
         let mut o = Out {
             out: &mut out,
@@ -340,26 +331,13 @@ mod tests {
 
     #[test]
     fn a_stream_that_takes_no_more_is_an_error() {
-        struct Shut;
-        impl Write for Shut {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::ErrorKind::BrokenPipe.into())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut to_err = Vec::new();
-        let (mut shut, mut size) = (Shut, || Size {
-            columns: 80,
-            rows: 24,
-        });
+        let (mut shut, mut to_err) = (Full(0), Vec::new());
         let mut o = Out {
             out: &mut shut,
             err: &mut to_err,
         };
         let sizes = Sizes {
-            err: Some(&mut size),
+            err: Some(&eighty),
             ..Sizes::default()
         };
         let mut streams = Streams::on(&mut o, sizes);
@@ -378,35 +356,15 @@ mod tests {
     /// the row ends for the other stream's text or since nothing more comes.
     #[test]
     fn the_end_of_a_row_that_cannot_be_written_is_an_error() {
-        /// Takes `left` bytes, then none.
-        struct Full(usize);
-        impl Write for Full {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                let taken = b.len().min(self.0);
-                self.0 -= taken;
-                if taken == 0 {
-                    return Err(io::ErrorKind::StorageFull.into());
-                }
-                Ok(taken)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         for other in [None, Some("x")] {
-            let eighty = || Size {
-                columns: 80,
-                rows: 24,
-            };
-            let (mut a, mut b) = (eighty, eighty);
             let (mut full, mut to_err) = (Full("  | a".len()), Vec::new());
             let mut o = Out {
                 out: &mut full,
                 err: &mut to_err,
             };
             let sizes = Sizes {
-                out: Some(&mut a),
-                err: Some(&mut b),
+                out: Some(&eighty),
+                err: Some(&eighty),
             };
             let mut streams = Streams::on(&mut o, sizes);
             streams.text(Stdout, "a").unwrap();
@@ -419,6 +377,22 @@ mod tests {
             streams.end();
             assert_eq!(to_err, b"  | x\n");
         }
+    }
+
+    /// Once some of the output was not clean, all of it is so, whatever comes after.
+    #[test]
+    fn two_pieces_that_are_not_clean_are_not_clean() {
+        let (mut to_out, mut to_err) = (Vec::new(), Vec::new());
+        let mut o = Out {
+            out: &mut to_out,
+            err: &mut to_err,
+        };
+        let mut streams = Streams::on(&mut o, Sizes::default());
+        for line in ["a\u{1b}[2J", "b\u{1b}[2J", "c"] {
+            streams.line(Stdout, line);
+            assert!(streams.dirty, "{line:?}");
+        }
+        assert!(streams.end().dirty);
     }
 
     /// An output is one of the session's own, from the source that was asked for.

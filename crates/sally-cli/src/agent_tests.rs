@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use super::*;
 use crate::approve::{GUTTER, Size, layout};
 use crate::consent::{QUESTION, digest};
+use crate::marked::SizeOf;
 use crate::testkit::{Fake, noting};
 
 type Reply = (Vec<Value>, Result<Value, Value>);
@@ -111,6 +112,7 @@ impl Drop for File {
 
 /// How `sally run` is called, and where.
 struct On<'a> {
+    /// The manifest; empty: there is no such file.
     text: &'a str,
     /// `--model`; `ab` stands for the model's whole digest.
     model: Option<&'a str>,
@@ -118,11 +120,14 @@ struct On<'a> {
     task: &'a str,
     /// What is typed on the terminal it asks on, and that one's columns; `None`: there is none.
     typed: Option<(&'a str, u16)>,
-    /// The columns of the terminal that standard output and standard error both are.
-    columns: Option<u16>,
-    /// The bytes standard output takes.
-    room: usize,
+    /// The columns of the terminals that standard output and standard error are; `None`: it is none.
+    columns: [Option<u16>; 2],
+    /// The bytes standard output and standard error take.
+    room: [usize; 2],
 }
+
+/// Both streams on one terminal of 80 columns.
+const WIDE: [Option<u16>; 2] = [Some(80); 2];
 
 impl Default for On<'_> {
     fn default() -> Self {
@@ -132,8 +137,8 @@ impl Default for On<'_> {
             accept: None,
             task: TASK,
             typed: Some(("yes\n", 80)),
-            columns: None,
-            room: usize::MAX,
+            columns: [None; 2],
+            room: [usize::MAX; 2],
         }
     }
 }
@@ -186,6 +191,9 @@ impl io::Write for Paper<'_> {
 /// `sally run` against a fake that answers with `replies`.
 fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
     let file = File::holding(tag, on.text);
+    if on.text.is_empty() {
+        std::fs::remove_file(&file.0).unwrap();
+    }
     let mut fake: Fake = noting(tag, replies);
     let screen = RefCell::new(Vec::new());
     let paper = |room| Paper {
@@ -193,12 +201,13 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
         screen: &screen,
         room,
     };
-    let (mut out, mut err, mut tty) = (paper(on.room), paper(usize::MAX), Vec::new());
+    let [mut out, mut err] = on.room.map(paper);
+    let mut tty = Vec::new();
     let (typed, asking) = on.typed.unwrap_or_default();
     let mut input = Cursor::new(typed.as_bytes().to_vec());
     let wide = |columns| Size { columns, rows: 24 };
-    let columns = on.columns.unwrap_or_default();
-    let (mut a, mut b, mut c) = (|| wide(columns), || wide(columns), || wide(asking));
+    let [a, b] = on.columns.map(|n| move || wide(n.unwrap_or_default()));
+    let mut c = || wide(asking);
     let connected = Cell::new(false);
     let connect = || {
         connected.set(true);
@@ -212,12 +221,10 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
             flush: &mut flush,
             size: &mut c,
         };
-        let sizes = match on.columns {
-            Some(_) => Sizes {
-                out: Some(&mut a),
-                err: Some(&mut b),
-            },
-            None => Sizes::default(),
+        let (a, b): (SizeOf<'_>, SizeOf<'_>) = (&a, &b);
+        let sizes = Sizes {
+            out: on.columns[0].map(|_| a),
+            err: on.columns[1].map(|_| b),
         };
         let digest = model_digest();
         let ask = Ask {
@@ -352,7 +359,7 @@ fn what_cannot_start_is_refused_before_sallyd_is_asked() {
                 ..base()
             },
             EXIT_FAILED,
-            "64 lowercase hex",
+            "64 lowercase hex digits that `sally manifest summary --model` prints last",
         ),
         (
             "blank",
@@ -373,13 +380,28 @@ fn what_cannot_start_is_refused_before_sallyd_is_asked() {
             "a task is 1 to 65536 bytes",
         ),
         (
-            "thin",
+            "thin-out",
             On {
-                columns: Some(39),
+                columns: [Some(39), Some(80)],
                 ..base()
             },
             EXIT_REFUSED,
             "narrower than 40",
+        ),
+        (
+            "thin-err",
+            On {
+                columns: [Some(80), Some(39)],
+                ..base()
+            },
+            EXIT_REFUSED,
+            "narrower than 40",
+        ),
+        (
+            "unread",
+            On { text: "", ..base() },
+            EXIT_FAILED,
+            "No such file",
         ),
         (
             "ask-thin",
@@ -435,7 +457,7 @@ fn what_cannot_start_is_refused_before_sallyd_is_asked() {
     }
     // Controls: the narrowest terminal that is allowed, and a narrow one that nothing is asked on.
     let on = On {
-        columns: Some(40),
+        columns: [Some(40); 2],
         typed: Some(("no\n", 40)),
         ..On::default()
     };
@@ -594,6 +616,28 @@ fn the_summary_with_a_model_ends_with_the_value_a_run_takes() {
     }
 }
 
+/// A summary starts nothing, so its refusal of a model that the manifest does not name says nothing
+/// of a start; the run's does.
+#[test]
+fn a_summary_for_another_model_than_the_manifests_is_refused() {
+    let pinned = naming(&format!("library://{}", "ef".repeat(32)));
+    let file = File::holding("a-sum-other", &pinned);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut o = Out {
+        out: &mut out,
+        err: &mut err,
+    };
+    let files = Files {
+        store: Path::new("/nonexistent/secrets.toml"),
+        config: Path::new("/nonexistent/config.toml"),
+    };
+    let connect = || panic!("nothing to ask sallyd for");
+    let code = summary(connect, &file.0, &model_digest(), files, &mut o);
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!((code, &out[..]), (EXIT_REFUSED, &b""[..]), "{err}");
+    assert!(err.ends_with("--model may name no other\n"), "{err}");
+}
+
 /// No value for a model whose name cannot be shown.
 #[test]
 fn a_model_that_cannot_be_shown_has_no_value() {
@@ -630,7 +674,7 @@ fn a_harness_cannot_draw_a_prompt_of_the_approver() {
         finished(),
     ];
     let on = On {
-        columns: Some(80),
+        columns: WIDE,
         ..On::default()
     };
     let r = followed("a-forged", notes, vec![changes(&[], 0)], &on);
@@ -812,6 +856,11 @@ fn text_that_is_not_clean_is_never_a_success() {
             vec![finished()],
             vec![changes(&["a\u{1b}[2J"], 1)],
         ),
+        (
+            "a-dirty-both",
+            vec![dirty(), finished()],
+            vec![changes(&["a\u{1b}[2J"], 1)],
+        ),
     ] {
         let r = followed(tag, notes, after, &On::default());
         assert_eq!(r.code, EXIT_REFUSED, "{tag}: {}", r.err);
@@ -830,7 +879,7 @@ fn output_that_cannot_be_written_ends_the_run() {
         finished(),
     ];
     let on = On {
-        room: 2,
+        room: [2, usize::MAX],
         ..On::default()
     };
     let r = followed("a-full", notes, vec![], &on);
@@ -846,8 +895,8 @@ fn output_that_cannot_be_written_ends_the_run() {
     // The end of the last row is output too.
     let notes = vec![output("stdout", "abcd"), finished()];
     let on = On {
-        room: GUTTER.len() + 4,
-        columns: Some(80),
+        room: [GUTTER.len() + 4, usize::MAX],
+        columns: WIDE,
         ..On::default()
     };
     let r = followed("a-full-end", notes, vec![changes(&[], 0)], &on);
@@ -894,6 +943,64 @@ fn a_list_that_is_not_whole_is_not_a_success() {
     assert_eq!(r.code, EXIT_FAILED, "{}", r.err);
 }
 
+/// A list that standard error does not take whole is a failure: its first line, a path, or the one
+/// line of an empty list.
+#[test]
+fn a_list_that_cannot_be_written_is_a_failure() {
+    let before = format!("{STARTING}\nsally: the harness reported that it is done (session s-1)\n");
+    let head = "sally: staged changes:\n";
+    let whole = format!("{before}{head}written mounts[0] a\n").len();
+    for (tag, room, paths, code) in [
+        ("a-list-whole", whole, &["a"][..], EXIT_OK),
+        ("a-list-path", whole - 1, &["a"], EXIT_FAILED),
+        ("a-list-head", before.len(), &["a"], EXIT_FAILED),
+        ("a-list-empty", before.len(), &[], EXIT_FAILED),
+    ] {
+        let on = On {
+            room: [usize::MAX, room],
+            ..On::default()
+        };
+        let after = vec![changes(paths, paths.len())];
+        let r = followed(tag, vec![finished()], after, &on);
+        assert_eq!((r.code, r.err.len()), (code, room), "{tag}: {}", r.err);
+    }
+}
+
+/// A frame that comes between `session.ended` and the reply to the list is out of turn too: nobody
+/// has seen it, and the run is no success.
+#[test]
+fn a_frame_beside_the_list_is_out_of_turn() {
+    let (_, list) = changes(&["a"], 1);
+    let after = vec![(vec![output("stdout", "MARKq7")], list)];
+    let r = followed("a-late", vec![finished()], after, &On::default());
+    assert_eq!(r.code, EXIT_FAILED, "{}", r.err);
+    assert!(
+        r.err.contains("sallyd sent an unexpected frame"),
+        "{}",
+        r.err
+    );
+    assert!(
+        r.err.ends_with("see `sally session changes s-1`\n"),
+        "{}",
+        r.err
+    );
+    assert!(!r.screen.contains("MARKq7"), "{}", r.screen);
+}
+
+/// A model with a lower context than the manifest asks for is told of, once the session is there.
+#[test]
+fn a_lower_context_is_told_of() {
+    let text = format!("{OPEN}  context: 16384\n");
+    let on = On {
+        text: &text,
+        ..On::default()
+    };
+    let r = followed("a-ctx", vec![finished()], vec![changes(&[], 0)], &on);
+    let says = format!("{STARTING}\nsally: the context is 8192 tokens, ");
+    assert!(r.err.starts_with(&says), "{}", r.err);
+    assert_eq!(r.code, EXIT_OK);
+}
+
 /// A long path that holds what `sally` says: on a terminal every row of it has the mark.
 #[test]
 fn a_long_path_is_marked_on_every_row() {
@@ -903,7 +1010,7 @@ fn a_long_path_is_marked_on_every_row() {
         "y".repeat(140)
     );
     let on = On {
-        columns: Some(80),
+        columns: WIDE,
         ..On::default()
     };
     let r = followed("a-path", vec![finished()], vec![changes(&[&path], 1)], &on);

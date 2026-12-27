@@ -15,9 +15,10 @@
 //! its connection's end kills the command and stops the session.
 //!
 //! Nothing here asks for a decision: approvals are answered in another terminal (`sally
-//! approve`). Anything prompt-like in the run terminal is the command's output: on a terminal
-//! every row of it starts with a mark that no line of `sally`'s has ([`crate::streams`]). The exit
-//! status and `sally audit tail` are what to trust. `sally` prints nothing of its own between the
+//! approve`). Anything prompt-like in the run terminal is the command's output. On a terminal each
+//! row of it is printed with a mark that no line of `sally`'s has; with `--stdin` the Enter that
+//! ends an input can leave the next text without it, and off a terminal nothing is marked
+//! ([`crate::streams`]). The exit status and `sally audit tail` are what to trust. `sally` prints nothing of its own between the
 //! attach and its reply; its own lines go to stderr, prefixed `sally: `.
 //!
 //! A reader that stops reading for over 10 s (output piped into a paused pager) gets the
@@ -36,7 +37,7 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, Decoded, Error, Writer};
 use crate::commands::{Out, call, failed};
-use crate::streams::{OwnLines, Sizes, Streams};
+use crate::streams::{NOT_CLEAN, OwnLines, Sizes, Streams};
 use crate::{EXIT_FAILED, EXIT_REFUSED};
 
 /// The exit code of a command `sallyd` killed (as a shell reports a `SIGKILL`).
@@ -155,7 +156,7 @@ pub fn sandbox_run(
         // Dirty is EXIT_REFUSED, whatever the command's code and however the run
         // ended: a run that showed something escaped is refused, never mistaken for the
         // command's own result. Its own line, if any, came first.
-        let _ = writeln!(err, "sally: some output was not clean; it is shown escaped");
+        let _ = writeln!(err, "{NOT_CLEAN}");
         return EXIT_REFUSED;
     }
     code

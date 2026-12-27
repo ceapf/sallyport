@@ -39,8 +39,8 @@ which builds its own image.
 `sally chat` asks a model imported into Sallyport's library one prompt, in a session of its own.
 `sally run` gives a task to the agent harness with such a model, in a session of a manifest
 (`manifests/examples/demo.yaml` is made for a first one). Its approvals are answered in another
-terminal, with `sally approve`. The images are built on your machine (`make images`). There is no
-installer and no UI.
+terminal, with `sally approve`, which is started first. The images are built and installed on your
+machine (`make images`, then `make images-install`). There is no installer and no UI.
 
 ## How it has been checked
 

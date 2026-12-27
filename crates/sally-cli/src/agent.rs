@@ -11,9 +11,13 @@
 //!    ([`crate::consent::accept_value`]).
 //! 3. The session is started with those two digests and with the task, bound to this connection:
 //!    Ctrl-C ends `sally`, and with its connection the session.
-//! 4. What the harness prints is shown as it comes, marked on a terminal ([`crate::streams`]),
-//!    until `session.ended`. Then come `sally`'s own lines on standard error, the first of which
-//!    says how the harness ended, and the staged changes.
+//! 4. What the harness prints is shown as it comes, marked on a terminal as far as
+//!    [`crate::streams`] says, until `session.ended`. Then come `sally`'s own lines on standard
+//!    error, the first of which says how the harness ended, and the staged changes. Off a terminal
+//!    nothing is marked: the exit status and `sally session changes` are what to trust.
+//!
+//! A reader that takes nothing for over 10 s (a paused pager) ends the run: `sallyd` drops a
+//! connection whose write blocks that long, and stops the session bound to it.
 //!
 //! Nothing here asks for a decision and nothing is read from standard input once the session is
 //! asked for: this connection never watches the approvals, and a notification of one ends the run
@@ -37,11 +41,13 @@ use serde_json::{Value, json};
 use crate::approve::Tty;
 use crate::client::{Client, Decoded, Error};
 use crate::commands::{Out, Printer, call, change_line, failed};
-use crate::consent::{Covers, accept_value, block_with, consent, parse_accept, read_checked};
+use crate::consent::{
+    Covers, REVIEW_WITH_MODEL, accept_value, block_with, consent, parse_accept, read_checked,
+};
 use crate::local::{Files, review, unshowable, validated};
 use crate::marked::check_width;
 use crate::pick::{Chosen, STARTING, asked_for, choose, say_context};
-use crate::streams::{OwnLines, Shown, Sizes, Streams};
+use crate::streams::{NOT_CLEAN, OwnLines, Shown, Sizes, Streams};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean};
 
 /// The harness's reason of an end that it reported as a finished task.
@@ -51,8 +57,8 @@ const DONE: &str = "done";
 const HARNESS_EXIT: &str = "harness-exit";
 
 /// The line of a run's block that says where its approvals are answered.
-const APPROVALS: &str =
-    "Approvals for this session are answered in another terminal, with `sally approve`.";
+const APPROVALS: &str = "Approvals for this session are answered in another terminal, with `sally \
+                         approve`; while none runs, each is denied at once.";
 
 /// What a run was asked for, and where it may ask back.
 pub struct Ask<'a, 't, 's> {
@@ -87,13 +93,15 @@ fn launched(
     mut ask: Ask<'_, '_, '_>,
     o: &mut Out<'_>,
 ) -> Result<u8, u8> {
-    let accept = parse_accept(ask.accept, o.err)?;
+    let accept = parse_accept(ask.accept, REVIEW_WITH_MODEL, o.err)?;
     check_task(ask.task, o)?;
     check_widths(&mut ask, accept.is_none(), o)?;
     let read = read_checked(ask.manifest, ask.files, o.err)?;
     let wanted = &read.valid.manifest.manifest().model;
-    let mut c = client_for(&wanted.reference, ask.model, connect, o)?;
-    let model = choose(&mut c.client, &c.asked, o)?;
+    let asked = asked_for(&wanted.reference, ask.model)
+        .map_err(|why| refused(&format!("{why}; not started"), o))?;
+    let mut c = connect().map_err(|e| failed(&e, &mut *o.err))?;
+    let model = choose(&mut c, &asked, o)?;
     let covers = Covers::Model {
         model: &model.digest,
         templates: &model.templates,
@@ -106,9 +114,15 @@ fn launched(
         ask.terminal,
         o.err,
     )?;
-    let session = start(&mut c.client, &read.text, &model, ask.task, o)?;
+    let session = start(&mut c, &read.text, &model, ask.task, o)?;
     say_context(&session, wanted.context, o);
-    Ok(follow(&mut c.client, &session.id, ask.sizes, o))
+    Ok(follow(&mut c, &session.id, ask.sizes, o))
+}
+
+/// Says `why` on `o`: the exit code of a refusal.
+fn refused(why: &str, o: &mut Out<'_>) -> u8 {
+    let _ = writeln!(o.err, "sally: {why}");
+    EXIT_REFUSED
 }
 
 /// Whether `task` is one that `sallyd` gives a harness; if not, says so on `o`, with the exit code.
@@ -129,34 +143,10 @@ fn check_widths(ask: &mut Ask<'_, '_, '_>, asks: bool, o: &mut Out<'_>) -> Resul
     if let Some(terminal) = ask.terminal.as_mut().filter(|_| asks) {
         check_width((terminal.size)(), o.err)?;
     }
-    let drawn = [&mut ask.sizes.out, &mut ask.sizes.err];
-    for size in drawn.into_iter().flatten() {
+    for size in [ask.sizes.out, ask.sizes.err].into_iter().flatten() {
         check_width(size(), o.err)?;
     }
     Ok(())
-}
-
-/// A connection, and what to ask it for.
-struct Asking {
-    client: Client,
-    /// The model's name or its SHA-256.
-    asked: String,
-}
-
-/// The connection that is asked for the model that `reference`, a manifest's `model.ref`, and
-/// `model`, the flag, name. There is none when they name none.
-fn client_for(
-    reference: &str,
-    model: Option<&str>,
-    connect: impl FnOnce() -> Result<Client, Error>,
-    o: &mut Out<'_>,
-) -> Result<Asking, u8> {
-    let asked = asked_for(reference, model).map_err(|why| {
-        let _ = writeln!(o.err, "sally: {why}; not started");
-        EXIT_REFUSED
-    })?;
-    let client = connect().map_err(|e| failed(&e, &mut *o.err))?;
-    Ok(Asking { client, asked })
 }
 
 /// The lines of a run's block that its manifest does not give.
@@ -186,8 +176,8 @@ fn start(
 
 /// Shows what the harness of session `id` prints until the session's end, then how it ended and
 /// what it staged: the exit code.
-fn follow(c: &mut Client, id: &str, mut sizes: Sizes<'_>, o: &mut Out<'_>) -> u8 {
-    let mut streams = Streams::on(o, sizes.again());
+fn follow(c: &mut Client, id: &str, sizes: Sizes<'_>, o: &mut Out<'_>) -> u8 {
+    let mut streams = Streams::on(o, sizes);
     let end = relay(c, id, &mut streams);
     let shown = streams.end();
     let mut code = told(&end, id, &shown, o);
@@ -198,10 +188,7 @@ fn follow(c: &mut Client, id: &str, mut sizes: Sizes<'_>, o: &mut Out<'_>) -> u8
         dirty |= listed.dirty;
     }
     if dirty {
-        let _ = writeln!(
-            o.err,
-            "sally: some output was not clean; it is shown escaped"
-        );
+        let _ = writeln!(o.err, "{NOT_CLEAN}");
         return EXIT_REFUSED;
     }
     code
@@ -326,7 +313,8 @@ struct Listed {
 /// Lists on standard error what session `id` staged. A path is text that the sandbox chose: on a
 /// terminal it is drawn on marked rows, as the output is.
 fn staged(c: &mut Client, id: &str, sizes: Sizes<'_>, o: &mut Out<'_>) -> Listed {
-    let all = match call::<Changes>(c, method::SESSIONS_CHANGES, json!({ "id": id })) {
+    let listed = call::<Changes>(c, method::SESSIONS_CHANGES, json!({ "id": id }));
+    let all = match listed.and_then(|all| nothing_else(c).map(|()| all)) {
         Ok(all) => all,
         Err(e) => {
             let code = failed(&e, o.err);
@@ -338,36 +326,40 @@ fn staged(c: &mut Client, id: &str, sizes: Sizes<'_>, o: &mut Out<'_>) -> Listed
             return Listed { code, dirty: false };
         }
     };
-    let rest = all.total.saturating_sub(all.changes.len());
-    if all.complete && all.changes.is_empty() {
-        // A folder mounted `rw` or `brokered` has its changes already, and none is listed here.
-        let _ = writeln!(o.err, "sally: no staged changes");
-        return Listed {
-            code: EXIT_OK,
-            dirty: false,
-        };
-    }
-    let _ = writeln!(o.err, "sally: staged changes:");
-    let on = Sizes {
-        out: None,
-        err: sizes.err,
+    // A folder mounted `rw` or `brokered` has its changes already, and none of them is listed here.
+    let head = if all.complete && all.changes.is_empty() {
+        "no staged changes"
+    } else {
+        "staged changes:"
     };
+    let headed = writeln!(o.err, "sally: {head}");
+    let on = Sizes { out: None, ..sizes };
     let mut streams = Streams::on(o, on);
     for change in &all.changes {
         streams.line(Stream::Stderr, &change_line(change));
     }
     let shown = streams.end();
+    let mut code = EXIT_OK;
     if !all.complete {
-        let _ = writeln!(o.err, "sally: {rest} staged changes not shown");
+        let rest = all.total.saturating_sub(all.changes.len());
+        code = refused(&format!("{rest} staged changes not shown"), o);
     }
-    let code = match (shown.unwritten, all.complete) {
-        (Some(_), _) => EXIT_FAILED,
-        (None, true) => EXIT_OK,
-        (None, false) => EXIT_REFUSED,
-    };
+    if headed.is_err() || shown.unwritten.is_some() {
+        code = EXIT_FAILED;
+    }
     Listed {
         code,
         dirty: shown.dirty,
+    }
+}
+
+/// Whether `sallyd` sent nothing beside its last reply: a frame that came before it and was held is
+/// one that nobody has seen, and out of turn as in the run itself.
+fn nothing_else(c: &mut Client) -> Result<(), Error> {
+    match c.try_note() {
+        Ok(None) | Err(Error::Closed) => Ok(()),
+        Ok(Some(_)) => Err(Error::Unexpected),
+        Err(e) => Err(e),
     }
 }
 
@@ -395,8 +387,9 @@ fn summarized(
 ) -> Result<u8, u8> {
     let (text, valid, env) = validated(path, files, o)?;
     let reference = &valid.manifest.manifest().model.reference;
-    let mut c = client_for(reference, Some(model), connect, o)?;
-    let model = choose(&mut c.client, &c.asked, o)?;
+    let asked = asked_for(reference, Some(model)).map_err(|why| refused(why, o))?;
+    let mut c = connect().map_err(|e| failed(&e, &mut *o.err))?;
+    let model = choose(&mut c, &asked, o)?;
     review(&valid, &env, o.err);
     let more = besides(&model);
     let block = block_with(&valid, &more);

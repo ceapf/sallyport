@@ -1,8 +1,9 @@
 # A first task for an agent, in a folder of its own. Make the folder first: a mount needs it.
 #   mkdir ~/sallyport-demo
-# Then use two terminals. The first runs the task, the second answers what it asks for:
-#   sally run --manifest demo.yaml --model <name> "Write a short poem into poem.txt"
+# Then use two terminals. In the first, answer what the task asks for:
 #   sally approve
+# It comes first: while it does not run, every command is denied at once. In the second, run it:
+#   sally run --manifest demo.yaml --model <name> "Write a short poem into poem.txt"
 # ~/sallyport-demo is mounted staged: the sandbox edits an overlay, every change lands in session
 # scratch, and the folder on your machine is not touched. The run ends with the list of changes.
 # Shell: every command is shown to you and waits for approval. Reading and listing files runs

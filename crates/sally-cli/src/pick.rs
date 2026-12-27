@@ -4,7 +4,8 @@
 //!
 //! A name counts only when it is exactly one model's in a whole `models.list`: one that two models
 //! bear is refused, and so is any name while the list is cut, since what it leaves out may bear it
-//! too. What a launch shows, accepts and sends is the two digests, never the name.
+//! too. A launch shows the name beside the two digests; what it accepts and sends is the digests,
+//! never the name.
 
 use sally_core::model::hash::Digest;
 use sally_proto::{Inspection, Models, Session, method};
