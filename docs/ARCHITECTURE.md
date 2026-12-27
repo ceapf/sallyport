@@ -2234,7 +2234,13 @@ sallyport/
   over unread, one at a time. The accept loop, on `sallyd`'s one scheduler thread as before, takes
   the slot, then the rate, then checks the uid of the client's process (another than the user's:
   one `egress.deny` `{reason: "peer-uid", uid}`, closed unread), and only then may the thread read.
-  The bytes cross in memory: 4 KiB each way in the pair, and 2 KiB each way in the thread's hands.
+  The bytes cross in memory. The pair holds at most 4 KiB from the client and 8 KiB towards it, and
+  the thread has bytes of its own only while they cannot go on: at most 2 KiB that it read from the
+  client and the pair has no room for, and 4 KiB that it took out and the client did not take. So a
+  connection has 12 KiB here while both its sides take what they are offered, and at most 18 KiB
+  when neither does. The price is speed, since bytes that cross wait for two threads in turn: one
+  connection alone downloads at about 180 MiB/s and uploads at about 120 MiB/s, where one thread
+  that did it all made about 1.7 GiB/s (`docs/dev/PROBE_NOTES.md`).
   Each read and write there draws on the budget that tokio gives a task for one turn, as those of
   its own streams do: the thread can refill the pair as fast as the proxy empties it, so a client
   that never stops sending would otherwise keep the proxy's task, and every session with it, for as

@@ -912,6 +912,31 @@ Read in tokio 1.55.0 and measured 2026-12-27 on the development host.
 
   Every connection's `egress.close` was in the log once the stop had ended.
 
+## What a crossing between two threads costs (`egress/pair.rs`)
+
+Measured 2026-12-27 on the development host, beside other work: 1 GiB through one spliced tunnel of
+the real listener, release build, five runs of each in turns.
+
+- One crossing, a wake of the other thread and its turn, takes 27 to 29 µs whatever it carries. So
+  the bytes that cross at once decide the rate, and whether one side has more ready while the other
+  works.
+
+  | Form | Download, median (slowest) | Upload, median (slowest) |
+  | --- | --- | --- |
+  | One thread for all of it, no pair | 1.7 GiB/s (0.9) | 1.7 GiB/s (0.9) |
+  | 4 KiB each way in the pair, copied 2 KiB at a time | 92 MiB/s (87) | 110 MiB/s (104) |
+  | 8 KiB towards the client, 4 KiB from it, as it is now | 179 MiB/s (178) | 119 MiB/s (117) |
+
+- Two forms of the same size were no faster than the second row. Bytes that stay in the pair until
+  the client took them make the threads take turns: 94 to 101 MiB/s down. So does a read of the
+  client for no more than the pair has room for: 79 to 96 MiB/s up. Hence bytes leave the pair
+  before the write, and one piece is read ahead.
+- Larger buffers are faster: with 64 KiB in the pair a download made about 1.3 GiB/s. They cost that
+  memory for each of up to 1024 connections of a session.
+- What a test's process grew by with 1000 tunnels open (debug build, both ends of each in that
+  process too): 48 MiB at most when each carried 64 KiB both ways (RT-NET-09, bound 55 MiB), 54 MiB
+  when no client reads, 56 MiB when nobody reads on either side.
+
 ## A variable named alone in `podman create` (a harness's task)
 
 Probed 2026-12-25 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun), with a

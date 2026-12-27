@@ -22,9 +22,15 @@ use std::task::{Context, Poll, Waker, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::coop::poll_proceed;
 
-/// Bytes one direction holds at most. The buffer never grows past it: a connection's pair and the
-/// thread's two copy buffers (`carry.rs`) are 12 KiB together (RT-NET-09).
-pub const PIPE_BYTES: usize = 4 * 1024;
+/// Bytes that the pair holds at most on their way from the client to the proxy: what a client that
+/// never stops sending can have ready for the daemon's thread.
+pub const UP_BYTES: usize = 4 * 1024;
+/// Bytes that it holds at most on their way to the client. The more cross at once, the fewer times
+/// one thread waits for the other, so this bounds how fast a download can be.
+///
+/// Neither buffer ever grows: 12 KiB for a connection. The thread holds bytes of its own beside them
+/// only while they cannot go on, at most 6 KiB (`carry.rs`; RT-NET-09).
+pub const DOWN_BYTES: usize = 8 * 1024;
 
 /// How a direction's writing side ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +45,8 @@ enum Ended {
 #[derive(Debug)]
 struct Pipe {
     held: VecDeque<u8>,
+    /// The most that `held` may hold.
+    most: usize,
     ended: Option<Ended>,
     writer_gone: bool,
     reader_gone: bool,
@@ -74,10 +82,11 @@ pub struct Reader(Arc<Shared>);
 #[derive(Debug)]
 pub struct Writer(Arc<Shared>);
 
-/// One direction, empty.
-fn pipe() -> (Writer, Reader) {
+/// One direction, empty, for at most `most` bytes at a time.
+fn pipe(most: usize) -> (Writer, Reader) {
     let shared = Arc::new(Shared(Mutex::new(Pipe {
-        held: VecDeque::with_capacity(PIPE_BYTES),
+        held: VecDeque::with_capacity(most),
+        most,
         ended: None,
         writer_gone: false,
         reader_gone: false,
@@ -102,7 +111,7 @@ fn in_budget<T>(cx: &mut Context<'_>, io: impl FnOnce(&Context<'_>) -> Poll<T>) 
 
 impl Reader {
     /// Resolves once the writer is dropped; a writer that only ended is still there.
-    pub async fn writer_gone(&mut self) {
+    pub async fn writer_gone(&self) {
         poll_fn(|cx| {
             let mut p = self.0.lock();
             if p.writer_gone {
@@ -128,7 +137,7 @@ impl Reader {
             };
         }
         // Only then can the writer wait for room; otherwise it waits for this side's leave.
-        let full = p.held.len() == PIPE_BYTES;
+        let full = p.held.len() == p.most;
         let n = buf.remaining().min(p.held.len());
         let (front, back) = p.held.as_slices();
         let front = front.get(..n).unwrap_or(front);
@@ -142,6 +151,11 @@ impl Reader {
         }
         Poll::Ready(Ok(()))
     }
+
+    /// [`AsyncRead::poll_read`] for one who also waits for the writer's leave.
+    pub fn poll_take(&self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        in_budget(cx, |cx| self.take(cx, buf))
+    }
 }
 
 impl AsyncRead for Reader {
@@ -150,7 +164,7 @@ impl AsyncRead for Reader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        in_budget(cx, |cx| self.take(cx, buf))
+        self.poll_take(cx, buf)
     }
 }
 
@@ -172,7 +186,7 @@ impl Writer {
     }
 
     /// Resolves once the reader is dropped.
-    pub async fn reader_gone(&mut self) {
+    pub async fn reader_gone(&self) {
         poll_fn(|cx| {
             let mut p = self.0.lock();
             if p.reader_gone {
@@ -191,27 +205,44 @@ impl Writer {
         });
     }
 
-    /// As many of `bytes` as there is room for; `BrokenPipe` once the reader is gone or this side
-    /// has ended.
-    fn put(&self, cx: &Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+    /// How many bytes there is room for, at least one; `BrokenPipe` once the reader is gone or this
+    /// side has ended.
+    fn room(&self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
         let mut p = self.0.lock();
         if p.reader_gone || p.ended.is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let n = bytes.len().min(PIPE_BYTES.saturating_sub(p.held.len()));
-        if n == 0 && !bytes.is_empty() {
-            p.writing = Some(cx.waker().clone());
-            return Poll::Pending;
+        match p.most.saturating_sub(p.held.len()) {
+            0 => {
+                p.writing = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            room => Poll::Ready(Ok(room)),
         }
-        // Only then can the reader wait for bytes; otherwise it waits for this side's leave.
-        let empty = p.held.is_empty();
-        p.held.extend(bytes.get(..n).unwrap_or_default());
-        let woken = if empty { p.reading.take() } else { None };
-        drop(p);
-        if let Some(w) = woken {
-            w.wake();
-        }
-        Poll::Ready(Ok(n))
+    }
+
+    /// Puts `bytes` in, for which [`Self::poll_room`] found room: nobody else fills it. A reader that
+    /// is gone by now gets none. It never waits and draws on no budget: who has read bytes from the
+    /// client and is told to wait here would lose them.
+    pub fn put(&self, bytes: &[u8]) {
+        self.0.change(|p| {
+            if p.reader_gone {
+                return None;
+            }
+            // Only then can the reader wait for bytes; otherwise it waits for this side's leave.
+            let empty = p.held.is_empty();
+            p.held.extend(bytes);
+            if empty { p.reading.take() } else { None }
+        });
+    }
+
+    /// How many bytes there is room for. With `wait` it waits until there is any; without, the
+    /// answer may be none. It draws on the budget either way.
+    pub fn poll_room(&self, cx: &mut Context<'_>, wait: bool) -> Poll<io::Result<usize>> {
+        in_budget(cx, |cx| match self.room(cx) {
+            Poll::Pending if !wait => Poll::Ready(Ok(0)),
+            room => room,
+        })
     }
 }
 
@@ -222,7 +253,10 @@ impl AsyncWrite for Writer {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        in_budget(cx, |cx| self.put(cx, bytes))
+        let room = ready!(self.poll_room(cx, true))?;
+        let n = bytes.len().min(room);
+        self.put(bytes.get(..n).unwrap_or_default());
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -267,8 +301,8 @@ pub struct ThreadHalf {
 /// A connection's two halves.
 #[must_use]
 pub fn pair() -> (ProxyHalf, ThreadHalf) {
-    let (to_proxy, from_client) = pipe();
-    let (to_client, from_proxy) = pipe();
+    let (to_proxy, from_client) = pipe(UP_BYTES);
+    let (to_client, from_proxy) = pipe(DOWN_BYTES);
     (
         ProxyHalf {
             from_client,

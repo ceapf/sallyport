@@ -9,6 +9,13 @@ use tokio::task::yield_now;
 
 use super::*;
 
+/// One direction of these tests, the client's.
+const PIPE_BYTES: usize = UP_BYTES;
+
+fn pipe() -> (Writer, Reader) {
+    super::pipe(PIPE_BYTES)
+}
+
 /// `n` bytes that do not repeat with the buffer's size.
 fn bytes(n: usize) -> Vec<u8> {
     (0..=250u8).cycle().take(n).collect()
@@ -84,7 +91,7 @@ async fn a_half_close_is_an_end_and_not_a_leave() {
 /// what the proxy had written is still there to be delivered.
 #[tokio::test]
 async fn the_proxys_drop_is_told_and_leaves_its_bytes() {
-    let (mut proxy, mut thread) = pair();
+    let (mut proxy, thread) = pair();
     proxy.write_all(b"last words").await.unwrap();
     let mut left = Box::pin(async {
         thread.to_proxy.reader_gone().await;
@@ -117,7 +124,7 @@ async fn a_waiting_side_is_woken_by_the_others_leave() {
     let e = writing.await.unwrap().unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
 
-    let (mut w, mut r) = pipe();
+    let (mut w, r) = pipe();
     let gone = tokio::spawn(async move { r.writer_gone().await });
     yield_now().await;
     w.shutdown().await.unwrap();
@@ -279,7 +286,7 @@ async fn bytes_that_pass_wake_nobody_who_waits_for_a_leave() {
     drop(r);
     assert_eq!(woken(), 1);
 
-    let (mut w, mut r) = pipe();
+    let (mut w, r) = pipe();
     w.write_all(b"held").await.unwrap();
     let mut gone = Box::pin(r.writer_gone());
     assert!(gone.as_mut().poll(&mut cx).is_pending());

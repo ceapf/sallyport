@@ -15,8 +15,8 @@ use std::time::Instant as Real;
 
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg, sockopt};
 
-use super::super::super::carry::COPY_BYTES;
-use super::super::super::pair::PIPE_BYTES;
+use super::super::super::carry::READ_BYTES;
+use super::super::super::pair::UP_BYTES;
 use super::super::super::server::ADMISSION_BURST;
 use super::*;
 use crate::egress::held::{HELD, longest_pause};
@@ -59,7 +59,7 @@ fn send_with(client: impl AsFd, text: &[u8], socket: StdTcp) {
 /// never the test's own: `ahead` is more than the proxy's side holds, and this test's runtime,
 /// which is the proxy's, does not run in between.
 fn send_behind(client: &UnixStream, ahead: &[u8], text: &[u8], socket: StdTcp) {
-    assert!(ahead.len() > PIPE_BYTES + COPY_BYTES);
+    assert!(ahead.len() > UP_BYTES + READ_BYTES);
     let sent = rustix::net::send(client, ahead, SendFlags::empty());
     assert_eq!(sent.unwrap(), ahead.len());
     send_with(client, text, socket);
