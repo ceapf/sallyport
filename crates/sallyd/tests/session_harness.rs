@@ -3,9 +3,9 @@
 //! what it is answered on the session's own `llm.sock`.
 //!
 //! The engine is the stand-in (`crates/sally-shim/examples`), the harness the test image, whose
-//! command idles; two bodies run on the built harness image too, in the image job. A harness from a `sessions.create` is in `tests/control/library_chat.rs`, and the
-//! harness's end in `tests/harness_end.rs`. The fixture is `common::container`; these tests never
-//! skip.
+//! command idles; two bodies run on the built harness image too, in the image job. A harness from
+//! a `sessions.create` is in `tests/control/library_chat.rs`, and the harness's end in
+//! `tests/harness_end.rs`. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -375,10 +375,10 @@ fn rt_fs_10_no_socket_is_there_while_the_engine_is_waited_for() {
     });
 }
 
-/// RT-AUD-03, a start whose `agent.sock`, `llm.sock`, `out.sock` and harness fail in turn: the log of each is
-/// one whole sequence with `session.closed` last, the reason is `start-failed`, and nothing of the
-/// session is left. No harness is launched where a socket failed. Control: in-test, first, the
-/// same start, nothing failing, launches its harness.
+/// RT-AUD-03, a start whose `agent.sock`, `llm.sock`, `out.sock` and harness fail in turn: the log
+/// of each is one whole sequence with `session.closed` last, the reason is `start-failed`, and
+/// nothing of the session is left. No harness is launched where a socket failed. Control: in-test,
+/// first, the same start, nothing failing, launches its harness.
 #[test]
 fn rt_aud_03_a_start_that_fails_at_a_socket_or_its_harness_is_one_sequence() {
     const HEAD: [&str; 4] = [
@@ -698,8 +698,8 @@ fn args_of(x: &Lx, event: &str) -> Vec<Value> {
 
 /// RT-INF-03 on the `llm.sock` that a session binds, asked by its own harness: a chat with an
 /// unknown field, and one whose token limit is past the context, are each refused with a 400 and
-/// one `llm.deny`, and no `llm.request` of theirs is written. Control: in-test, first, a chat of the
-/// same harness is answered.
+/// one `llm.deny`, and no `llm.request` of theirs is written. Control: in-test, first, a chat of
+/// the same harness is answered.
 #[test]
 fn rt_inf_03_a_sessions_own_harness_has_its_requests_checked() {
     has_its_requests_checked(test_image());

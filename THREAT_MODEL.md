@@ -693,7 +693,13 @@ G6 Hide what happened
 ### G7. Deny service (A9)
 ```
 G7 Make the machine unusable
-├─ Fork bomb / memory bomb in Z3                    [pids-limit, memory limit → RT-AG-09; §6]
+├─ Fork bomb / memory bomb in Z3                    [pids-limit, memory limit → RT-AG-09; a harness
+│                                                    that its memory limit ended before its session's
+│                                                    stop began reads `oom` in `harness.exit`; if no
+│                                                    reading of the counters saw the kill, it reads
+│                                                    what its own entry reported, `killed` as a rule,
+│                                                    or `unknown` without a report, never `stopped`;
+│                                                    §6]
 ├─ Use up a per-user kernel allowance the host user's own programs share (under `keep-id` the
 │  sandbox runs as the host user's kernel uid)      [OPEN, fix planned with the isolation tier, #271:
 │                                                    descriptors in flight between processes; each

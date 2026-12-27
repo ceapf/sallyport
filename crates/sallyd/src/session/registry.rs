@@ -425,8 +425,9 @@ impl Registry {
     /// `disconnect`, and is answered [`StartError::Left`] once that stop ended or failed, or
     /// [`StartError::Unwanted`] with nothing launched. It looks at the signal, and at
     /// [`Registry::shutdown`], before the workspace's launch, after it, after `session.start` and
-    /// before a harness's launch: a launch under way is not cut, and what it made is removed. A client that
-    /// leaves as the start succeeds may still be answered `Ok`: the caller ends that session.
+    /// before a harness's launch: a launch under way is not cut, and what it made is removed. A
+    /// client that leaves as the start succeeds may still be answered `Ok`: the caller ends that
+    /// session.
     ///
     /// # Errors
     /// [`StartError`], as for [`start`](Self::start).
