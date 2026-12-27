@@ -201,9 +201,9 @@ policy (`Allowed`), an **allowlist**:
 - only the options below, each with its exact value or value shape (`--user` is the session's
   ids, the seccomp profile is the role's file under the profiles directory, environment variables
   only the role's exact name/value pairs plus `expose_env` placeholders, and the harness's
-  `SALLY_TASK` by its name alone, §3.3); `--device` is refused in every role, the GPU's too (#116); `--workdir /` (that value only, as two
-  tokens), `--image-volume=ignore` and a bare `--no-healthcheck` are required, and every other
-  health-check option is refused;
+  `SALLY_TASK` by its name alone, §3.3); `--device` is refused in every role, the GPU's too
+  (#116); `--workdir /` (that value only, as two tokens), `--image-volume=ignore` and a bare
+  `--no-healthcheck` are required, and every other health-check option is refused;
 - every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
   `--tmpfs` once per target: `/tmp` in every role, and the socket directory besides it in the
   inference role only), no bind and tmpfs at, above or below the same path,
@@ -300,7 +300,8 @@ with status 1 and starts nothing. The command holds the first two as its descrip
 its standard input is empty. They are sockets, so opening `/dev/stdout` or `/dev/stderr` by path
 fails in a harness; writing to the descriptors works. Once the command is reaped, the report says
 how it ended: `e` and its status byte, `s` and the signal's, or `l` when the relay ended for a
-reason of its own, as for a lost listener, and ended it. The relay's own lines never travel on these connections.
+reason of its own, as for a lost listener, and ended it. The relay's own lines never travel on
+these connections.
 **Inference** (one read-only model file; no GPU before its design review, #116):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b
