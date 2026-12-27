@@ -29,8 +29,10 @@ use crate::tools::shell::{Chunk, read_len};
 
 /// The least time between two reads while the harness runs, whatever they gave: a harness that
 /// writes a byte at a time costs at most 200 reads a second, and what it writes meanwhile comes in
-/// one of them. (Its writes may still wake `sallyd`'s one thread, which then does nothing.) A chunk
-/// every such time is well past the rate, which this so leaves as it is.
+/// one of them. (Its writes may still wake `sallyd`'s one thread, which then does nothing.) A full
+/// chunk every such time is well past the rate, so for full chunks the rate alone counts. A harness
+/// that writes a few bytes at a time is read slower than the rate, since the kernel holds few such
+/// writes (PROBE_NOTES): it waits, and loses nothing.
 pub const READ_GAP: Duration = Duration::from_millis(5);
 /// Bytes of one stream that are read once its harness has ended by itself: more than the kernel
 /// holds of one connection at its default size (PROBE_NOTES).
