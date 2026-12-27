@@ -345,6 +345,22 @@ async fn the_rest_of_a_stream_has_a_size() {
     }
 }
 
+/// The bound holds to the byte when the reads do not fill a chunk each: a first read of one byte
+/// leaves the last one a chunk less one.
+#[tokio::test]
+async fn the_rest_of_a_stream_has_its_size_whatever_the_reads_give() {
+    for (more, whole) in [(0, true), (1, false)] {
+        let first: &[u8] = b"x";
+        let then = vec![b'y'; MAX_REST - 1 + more];
+        let mut side = Side::of(first.chain(then.as_slice()), Stream::Stdout);
+        let mut rest = Vec::new();
+        side.read_rest(&mut rest).await;
+        assert_eq!(rest.len(), MAX_REST, "{more}");
+        assert_eq!(side.bytes, u64::try_from(MAX_REST).unwrap(), "{more}");
+        assert_eq!(side.whole, whole, "{more}");
+    }
+}
+
 /// `sallyd`'s own end, or nobody left to tell of one: reading ends at once, also in the middle of
 /// a pause, nothing is cut, and the report is not asked for.
 #[tokio::test(start_paused = true)]
@@ -454,6 +470,8 @@ async fn a_harness_whose_reader_is_gone_is_read_on() {
     r.end.send_replace(Some(End::Itself));
     let rest = r.task.await.unwrap();
     assert_eq!(rest.read().stdout, u64::try_from(bytes.len()).unwrap());
-    assert!(!format!("{rest:?}").contains('x'));
+    let shown = format!("{rest:?}");
+    assert!(shown.starts_with("Rest { read: OutputRead"), "{shown}");
+    assert!(!shown.contains('x'), "the text is not shown");
     rest.send(&r.tx).await;
 }
