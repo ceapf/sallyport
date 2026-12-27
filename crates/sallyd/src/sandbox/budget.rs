@@ -169,8 +169,8 @@ mod tests {
     use crate::llm::server::MAX_CONNECTIONS as LLM_CONNECTIONS;
     use crate::rpc::agent::MAX_CONNECTIONS as AGENT_CONNECTIONS;
 
-    /// What the runtime of a thread that owns a sandbox's streams holds: its poll and a second handle of it, its waker,
-    /// and its handle of the process's signals.
+    /// What the runtime of a thread that owns a sandbox's streams holds: its poll and a second
+    /// handle of it, its waker, and its handle of the process's signals.
     const THREAD_RUNTIME_FDS: u64 = 4;
 
     const GIB: u64 = 1 << 30;

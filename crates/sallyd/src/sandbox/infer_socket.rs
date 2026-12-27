@@ -40,7 +40,7 @@ pub(super) async fn dial(asks: Option<&Asks>, ids: UserIds) -> Result<ProxyHalf,
 
 /// How the engine's backend reaches its instance: the connect of `Launcher::connect_instance`,
 /// for as long as the instance runs. It holds nothing of the container: once the init has ended,
-/// every connect says so.
+/// every connect says so, or waits while the instance's thread is held; the backend bounds that.
 #[derive(Debug)]
 pub struct InstanceSocket {
     /// How the instance's thread is asked; none for a handle of no instance.

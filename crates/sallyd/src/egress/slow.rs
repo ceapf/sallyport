@@ -14,6 +14,9 @@ use std::time::Duration;
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg, sockopt};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 
+/// The longest that a drop waits at its gate, longer than any test keeps one shut.
+const MOST: Duration = Duration::from_secs(10);
+
 /// What a stream's drop waits for.
 pub(crate) struct Gate {
     /// Told as the drop begins.
@@ -40,7 +43,8 @@ impl Drop for Slow {
     fn drop(&mut self) {
         if let Some(gate) = self.gate.take() {
             let _ = gate.begun.send(());
-            let _ = gate.open.recv();
+            // Bounded: a close on the test's own thread would wait for itself.
+            let _ = gate.open.recv_timeout(MOST);
         }
     }
 }

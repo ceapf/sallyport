@@ -659,9 +659,9 @@ refusal audits the real role.
   Otherwise it ended by itself: `oom` when a memory kill was counted since its launch, else what
   its entry reported (§3.3): `done` for status 0, `failed` for another, `killed` for a signal,
   `relay` when the relay ended first. Without a report, or with one of another form, it is
-  `unknown`. The report is the sandbox's own word, and nothing is decided by it. A memory kill that no reading
-  saw before the cgroup went, or whose reading takes longer than 5 s, is what the report says of
-  it, `killed` as a rule. A harness of a session's own start also has `stdout_bytes` and
+  `unknown`. The report is the sandbox's own word, and nothing is decided by it. A memory kill that
+  no reading saw before the cgroup went, or whose reading takes longer than 5 s, is what the report
+  says of it, `killed` as a rule. A harness of a session's own start also has `stdout_bytes` and
   `stderr_bytes`, what was read of each stream, and `output_cut: true` when it ended by itself and
   a stream was not read to its end; none of the three when its connections were not taken or their
   reader was lost. Its observer keeps the reason of the end it sees; the session's
@@ -2311,7 +2311,9 @@ sallyport/
   reads, writes and closes these streams; the engine's backend asks it for a connection and gets
   the other half of a pair as above. The stream is never on `sallyd`'s one scheduler thread, not
   even when the backend gives a connect up: the thread then closes it. A backend that drops its half
-  is done with the engine, so the stream is closed at once and nothing more is delivered. While a
+  is done with the engine, so the stream is closed at once and nothing more is delivered. An engine
+  that answers and closes before it took the whole request is read to its end all the same: a failed
+  write ends that direction alone, unlike one to a client of `net.sock` (`egress/carry.rs`). While a
   close waits, the next connect to the same engine waits behind it. Once the engine was ready, a wait
   past the backend's connect limit (5 s) loses it, and its session ends `model-lost`; before that the
   start goes on trying until its own limit (300 s). The instance's stop does not wait for this thread,

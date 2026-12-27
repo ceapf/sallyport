@@ -26,13 +26,13 @@ use super::argv::INFER_SOCKET;
 use super::connect::{ConnectError, check, connect, instance_root};
 use super::overlap::ThreadHeld;
 use super::types::UserIds;
-use crate::egress::carry::carry;
+use crate::egress::carry::carry_and_read_on;
 use crate::egress::pair::{ProxyHalf, ThreadHalf, pair};
 use crate::egress::thread::{Kept, Loop};
 use crate::egress::tunnel::IDLE_LIMIT;
 
 /// The thread's name, and that of a panic on it.
-pub(super) const NAME: &str = "infer.sock";
+const NAME: &str = "infer.sock";
 
 /// One that ends later than this after its container is told in the operations log. Every thread
 /// ends a little after it, since nobody waits for it.
@@ -69,10 +69,11 @@ pub(super) struct Asks(mpsc::Sender<Ask>);
 
 impl Asks {
     /// One connection to the instance's socket, whose owner and peer must be `ids`. Dropped before
-    /// it answers, it gives the connection up, which the thread then closes.
+    /// it answers, it gives the connection up, which the thread then closes. A thread that is held
+    /// answers only once the kernel lets it go: how long to wait is the caller's to bound.
     ///
     /// # Errors
-    /// [`ConnectError`]; [`ConnectError::Gone`] once the thread is told to end, or has ended.
+    /// [`ConnectError`]; [`ConnectError::Gone`] from a thread that ends or has ended.
     pub(super) async fn dial(&self, ids: UserIds) -> Result<ProxyHalf, ConnectError> {
         let (answer, answered) = oneshot::channel();
         let ask = Ask { ids, answer };
@@ -106,7 +107,7 @@ where
     let (cut, cutting) = oneshot::channel();
     let work = serve(reach, asked, cutting);
     runtime.run(NAME, crash, runs, work, move |left| {
-        if let Some(after) = left.filter(|after| *after > LATE) {
+        if let Some(after) = late(left) {
             let after = after.as_millis().to_string();
             oplog.warn(
                 "sandbox",
@@ -120,6 +121,12 @@ where
         _cut: cut,
         _held: held,
     })
+}
+
+/// How long after its container a thread ended, if that is worth a line; `left` is how long before
+/// its end it was let go, if it was.
+fn late(left: Option<Duration>) -> Option<Duration> {
+    left.filter(|after| *after > LATE)
 }
 
 /// A connection to the socket of the instance whose init's `/proc/<pid>` is `proc_dir`. The connect
@@ -155,6 +162,7 @@ where
     loop {
         let ask = tokio::select! {
             biased;
+            // TODO(#49): log a connection's task that panicked. The backend sees it fail.
             Some(_) = streams.join_next(), if !streams.is_empty() => continue,
             ask = asked.recv() => ask,
         };
@@ -175,14 +183,15 @@ where
     while streams.join_next().await.is_some() {}
 }
 
-/// One connection: its bytes both ways, until it ends or the backend's half is dropped.
+/// One connection: its bytes both ways, until it ends or the backend's half is dropped. What the
+/// engine answered is read whole, also when it closed before it had all of the request.
 async fn connection<S: AsyncRead + AsyncWrite>(stream: S, half: ThreadHalf) {
     let dropped = half.proxy_gone();
     tokio::select! {
         biased;
         () = dropped => {}
         // Its own wait for the rest of a backend that left never begins: the line above ends it.
-        () = carry(stream, half, IDLE_LIMIT) => {}
+        () = carry_and_read_on(stream, half, IDLE_LIMIT) => {}
     }
 }
 

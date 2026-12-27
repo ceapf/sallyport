@@ -52,11 +52,10 @@ use super::disk::DiskFloor;
 use super::ending::{Ending, Endings, Handing, Heard, Stand};
 use super::images::Chosen;
 use super::oci::intent::Built;
-use super::overlap::{Needs, RoleWork, Sessions, claims};
+use super::overlap::{ModelRefusal, Needs, RoleWork, Sessions, claims};
 use super::podman::Podman;
 use super::scan::{LaunchScan, ScanLimits, scan_mounts};
 use super::storage::StorageCheck;
-use super::threads::StuckThreads;
 use super::types::{
     CheckedRuntime, ImageRef, Installation, ModelLease, Role, SessionPaths, UserIds,
 };
@@ -541,14 +540,20 @@ impl Launcher {
         self.unfinished.ids()
     }
 
-    /// Whether a session with a model may start now, before anything of it exists: not while too
-    /// many threads are left behind (RT-NET-15). Its instance's claim looks again. A refusal is the
-    /// caller's to audit.
+    /// Whether a session with a model may start now, before anything of it exists: not with memory
+    /// limits over the host's share, `workspace` and `engine` bytes of `host` in all, and not while
+    /// too many threads are left behind (RT-NET-15). Its instance's claim looks at those again. A
+    /// refusal is the caller's to audit.
     ///
     /// # Errors
-    /// [`StuckThreads`].
-    pub(crate) fn admits_instance(&self) -> Result<(), StuckThreads> {
-        self.sessions.admits_thread()
+    /// [`ModelRefusal`].
+    pub(crate) fn admits_model(
+        &self,
+        workspace: u64,
+        engine: u64,
+        host: u64,
+    ) -> Result<(), ModelRefusal> {
+        self.sessions.admits_model(workspace, engine, host)
     }
 
     /// How many threads of ended sessions wait for the kernel now, those of a `net.sock` and those

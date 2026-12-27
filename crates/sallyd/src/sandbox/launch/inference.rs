@@ -173,9 +173,10 @@ impl Launcher {
     /// through its init's root, checking the socket is owned by `ids` (the user's: the engine
     /// runs under `keep-id`) and that the peer is `ids` (`connect.rs`). All of it runs on the
     /// instance's own thread, which keeps the stream (`infer_thread.rs`); the connect never waits on
-    /// the engine (a full queue is [`ConnectError::Busy`]). Reads and writes on the half answered
-    /// are the caller's to bound with a deadline. A refusal is the caller's to audit: the engine's
-    /// backend does it ([`InstanceSocket`], RT-INF-06).
+    /// the engine (a full queue is [`ConnectError::Busy`]), but this call does wait while that thread
+    /// is held by an earlier close. It, and reads and writes on the half answered, are the caller's to
+    /// bound with a deadline. A refusal is the caller's to audit: the engine's backend does it
+    /// ([`InstanceSocket`], RT-INF-06).
     ///
     /// # Errors
     /// [`ConnectError`]; [`ConnectError::Gone`] for a handle of no instance or one whose init

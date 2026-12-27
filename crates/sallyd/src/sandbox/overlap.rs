@@ -25,7 +25,8 @@ use rustix::fs::{Mode, OFlags};
 use sally_core::manifest::{MountMode, Network, NetworkMode, ValidatedManifest};
 
 use super::budget::{
-    FdRefusal, MAX_LIVE_SESSIONS, SessionLimit, admit, admit_session, session_budget, session_cost,
+    FdRefusal, HostMemory, MAX_LIVE_SESSIONS, SessionLimit, admit, admit_memory, admit_session,
+    session_budget, session_cost,
 };
 use super::harness_exit::HarnessInit;
 use super::threads::{StuckThreads, Threads};
@@ -235,6 +236,17 @@ pub enum HarnessClaimError {
     Claimed(String),
 }
 
+/// Why a session with a model may not start, seen before anything of it exists.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ModelRefusal {
+    /// The memory limits of its containers together are more than the host's share.
+    #[error(transparent)]
+    HostMemory(#[from] HostMemory),
+    /// Too many threads of ended sessions are still there ([`super::threads::MAX_STUCK_THREADS`]).
+    #[error(transparent)]
+    StuckThreads(#[from] StuckThreads),
+}
+
 /// Why an inference launch could not claim the model slot for its session.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -407,13 +419,21 @@ impl Sessions {
         self.lock().held.contains_key(id)
     }
 
-    /// Whether one more session with a thread may start now ([`super::threads::MAX_STUCK_THREADS`]).
-    /// It reserves nothing: [`Self::reserve`] and [`Self::claim_instance`] look again.
+    /// Whether a session with a model may start now, before anything of it exists: by its memory
+    /// limits, `workspace` and `engine` bytes on a host with `host` in all ([`admit_memory`]), and by
+    /// the threads left behind ([`super::threads::MAX_STUCK_THREADS`]). It reserves nothing:
+    /// [`Self::reserve`] and [`Self::claim_instance`] look at the threads again.
     ///
     /// # Errors
-    /// [`StuckThreads`] when too many are left behind.
-    pub(crate) fn admits_thread(&self) -> Result<(), StuckThreads> {
-        self.lock().threads.admit()
+    /// [`ModelRefusal`].
+    pub(crate) fn admits_model(
+        &self,
+        workspace: u64,
+        engine: u64,
+        host: u64,
+    ) -> Result<(), ModelRefusal> {
+        admit_memory(workspace, engine, host)?;
+        Ok(self.lock().threads.admit()?)
     }
 
     /// The threads that ended sessions left behind and that have not ended.
@@ -1291,11 +1311,14 @@ mod tests {
         s.reserve("a", vec![], 1).unwrap();
         let mut left: Vec<ThreadRuns> = (0..8).map(|_| s.thread_of("old").0).collect();
         let why = StuckThreads { left: 8 };
-        assert_eq!(s.admits_thread(), Err(why.clone()));
+        let create = |engine| s.admits_model(1, engine, 1 << 40);
+        assert_eq!(create(1), Err(ModelRefusal::StuckThreads(why.clone())));
         let refused = s.claim_instance("a");
         assert_eq!(refused, Err(InstanceClaimError::StuckThreads(why)));
         left.pop();
-        assert_eq!(s.admits_thread(), Ok(()));
+        assert_eq!(create(1), Ok(()));
+        let over = create(1 << 40).unwrap_err();
+        assert!(matches!(over, ModelRefusal::HostMemory(_)), "{over}");
         s.claim_instance("a").unwrap();
     }
 

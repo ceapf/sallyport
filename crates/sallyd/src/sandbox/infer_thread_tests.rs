@@ -5,15 +5,18 @@
 use std::os::fd::AsRawFd as _;
 use std::os::unix::net::{UnixListener, UnixStream as StdUnix};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use rustix::fs::{Mode, OFlags};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadBuf, duplex};
 
 use super::*;
 use crate::daemon::crash::{CrashReceiver, CrashReporter};
 use crate::egress::held::{HELD, longest_pause};
+use crate::egress::pair::UP_BYTES;
 use crate::egress::slow::{Gate, Slow, gate, lingering, send_with};
 use crate::oplog::Oplog;
 use crate::sandbox::Sessions;
@@ -128,6 +131,12 @@ impl Rig {
     }
 }
 
+/// `work`, which has to come to its end.
+async fn soon<T>(work: impl Future<Output = T>) -> T {
+    let done = tokio::time::timeout(LONG, work).await;
+    done.expect("it does not end")
+}
+
 /// Waits for `closing` off the runtime, which goes on meanwhile.
 async fn told(closing: std_mpsc::Receiver<()>) {
     let waited = tokio::task::spawn_blocking(move || closing.recv_timeout(LONG));
@@ -148,12 +157,12 @@ async fn a_connection_is_carried_both_ways() {
     half.write_all(b"ask").await.unwrap();
     half.shutdown().await.unwrap();
     let mut got = Vec::new();
-    engine.read_to_end(&mut got).await.unwrap();
+    soon(engine.read_to_end(&mut got)).await.unwrap();
     assert_eq!(got, b"ask");
     engine.write_all(b"reply").await.unwrap();
     drop(engine);
     let mut got = Vec::new();
-    half.read_to_end(&mut got).await.unwrap();
+    soon(half.read_to_end(&mut got)).await.unwrap();
     assert_eq!(got, b"reply");
 }
 
@@ -172,6 +181,81 @@ async fn a_dropped_half_closes_the_stream_with_bytes_still_on_their_way() {
     drop(half);
     told(closing).await;
     drop(open);
+}
+
+/// An engine that answered and closed before it had the request: a write to it fails, and from then
+/// on its answer is there to read, with the error of such a close behind it.
+struct Answered {
+    answer: Vec<u8>,
+    refused: bool,
+    reading: Option<Waker>,
+}
+
+impl AsyncRead for Answered {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.refused {
+            self.reading = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let n = buf.remaining().min(self.answer.len());
+        if n == 0 {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
+        buf.put_slice(&self.answer[..n]);
+        self.answer.drain(..n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Answered {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.refused = true;
+        if let Some(w) = self.reading.take() {
+            w.wake();
+        }
+        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// An engine may answer before it has the whole request, and close. Its answer reaches the backend
+/// whole, though it takes no more bytes: only that chat fails then, not the engine.
+#[tokio::test]
+async fn an_answer_is_read_whole_after_a_write_that_failed() {
+    let (kept, _counted) = counted();
+    // More than the pair holds, so that some of it is still unread as the write fails.
+    let answer: Vec<u8> = (0..=255).cycle().take(3 * UP_BYTES).collect();
+    let stream = Mutex::new(Some(Answered {
+        answer: answer.clone(),
+        refused: false,
+        reading: None,
+    }));
+    let reach = move |_| Ok(stream.lock().unwrap().take().unwrap());
+    let way = start_with(reach, kept).unwrap();
+    let mut half = way.asks().dial(IDS).await.unwrap();
+    half.write_all(b"ask").await.unwrap();
+    let mut got = vec![0; answer.len()];
+    soon(half.read_exact(&mut got)).await.unwrap();
+    assert!(got == answer);
+    let end = soon(half.read(&mut [0u8; 4])).await.unwrap_err();
+    assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
+    let more = half.write(b"more").await.unwrap_err();
+    assert_eq!(more.kind(), io::ErrorKind::BrokenPipe);
 }
 
 /// While a stream closes for as long as it likes the daemon's thread goes on, and only a further
@@ -229,7 +313,7 @@ async fn an_answer_nobody_takes_closes_its_stream() {
     let (go, gone) = std_mpsc::channel::<()>();
     let reach = move |_| {
         begun.send(()).unwrap();
-        gone.recv().unwrap();
+        gone.recv_timeout(LONG).expect("on the test's own thread");
         Ok(stream.lock().unwrap().take().unwrap())
     };
     let way = start_with(reach, kept).unwrap();
@@ -243,8 +327,7 @@ async fn an_answer_nobody_takes_closes_its_stream() {
 }
 
 /// Once the instance's handle lets go of its thread every connection is cut, further asks are told
-/// that the instance is gone, and the thread ends, though its asks are still there. One that ends
-/// at once is no line of the log.
+/// that the instance is gone, and the thread ends, though its asks are still there.
 #[tokio::test]
 async fn a_thread_let_go_cuts_everything_and_ends() {
     let r = rig();
@@ -252,13 +335,22 @@ async fn a_thread_let_go_cuts_everything_and_ends() {
     let asks = r.way.asks();
     let mut half = asks.dial(IDS).await.unwrap();
     drop(r.way);
-    assert_eq!(engine.read(&mut [0u8; 4]).await.unwrap(), 0);
-    let cut = half.read(&mut [0u8; 4]).await.unwrap_err();
+    assert_eq!(soon(engine.read(&mut [0u8; 4])).await.unwrap(), 0);
+    let cut = soon(half.read(&mut [0u8; 4])).await.unwrap_err();
     assert_eq!(cut.kind(), io::ErrorKind::ConnectionAborted);
     r.counted.ended().await;
     assert_eq!(asks.dial(IDS).await.unwrap_err(), ConnectError::Gone);
     assert_eq!(r.counted.sessions.threads_left(), 0);
-    assert_eq!(r.counted.log(), "");
+}
+
+/// Every thread ends a little after its container: only one that takes longer than that is a line
+/// of the log.
+#[test]
+fn only_a_thread_that_ends_late_is_told() {
+    assert_eq!(late(None), None, "never let go of");
+    assert_eq!(late(Some(LATE)), None);
+    let after = LATE + Duration::from_nanos(1);
+    assert_eq!(late(Some(after)), Some(after));
 }
 
 /// A thread that is held when it is let go counts as left behind, and keeps its session's
@@ -357,7 +449,7 @@ async fn rt_net_15_a_read_of_an_engine_that_waits_does_not_hold_the_daemon() {
     let sent = Instant::now();
     send_with(&engine, b"reply", passed);
     let mut got = [0u8; 5];
-    let (read, held) = longest_pause(half.read_exact(&mut got)).await;
+    let (read, held) = longest_pause(soon(half.read_exact(&mut got))).await;
     read.unwrap();
     assert!(held < HELD, "the daemon's thread was held for {held:?}");
     assert_eq!(&got, b"reply");

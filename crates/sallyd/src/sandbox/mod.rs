@@ -85,7 +85,7 @@ pub(crate) use limit::tests as limit_kit;
 pub use overlap::{
     Claim, Conflict, HarnessClaimError, InstanceClaimError, Needs, ReserveError, Sessions, claims,
 };
-pub(crate) use overlap::{RoleState, ThreadHeld, ThreadRuns};
+pub(crate) use overlap::{ModelRefusal, RoleState, ThreadHeld, ThreadRuns};
 pub use podman::{PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost};
 pub use profiles::profile;
 pub use scan::{GitScan, LaunchScan, Pin, PinKind, ScanError, ScanLimits, scan_mounts};

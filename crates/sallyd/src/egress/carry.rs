@@ -6,7 +6,8 @@
 //!
 //! The two directions end apart. A client that sent its last byte still gets its reply, and so
 //! does one that the proxy refused while it goes on sending (#71). A write to the client that
-//! fails ends both, since nobody reads a reply any more.
+//! fails ends both, since nobody reads a reply any more. The thread of an instance's `infer.sock`
+//! copies the same way, but for that last point ([`carry_and_read_on`]).
 
 use std::future::poll_fn;
 use std::io;
@@ -49,6 +50,20 @@ where
             }
         }
     }
+}
+
+/// [`carry`] for a peer whose answer counts though it takes no more bytes, as an engine's does: it may
+/// answer before it has the whole request, and close. A write to it that fails ends that direction
+/// alone, which the proxy's next write is told, and what the peer sent is read to its end. A peer that
+/// neither ends nor sends is waited for until the proxy leaves.
+pub async fn carry_and_read_on<S>(peer: S, half: ThreadHalf, stall: Duration)
+where
+    S: AsyncRead + AsyncWrite,
+{
+    let (from_peer, to_peer) = tokio::io::split(peer);
+    let up = upward(from_peer, half.to_proxy);
+    let down = downward(half.from_proxy, to_peer, stall);
+    let _ = tokio::join!(up, down);
 }
 
 /// The client's bytes to the proxy, until the client's end, its error or the proxy's leave.

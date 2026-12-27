@@ -8,7 +8,7 @@
 //! TODO(#550): refuse descriptors on the socket itself once rustix has `SO_PASSRIGHTS`.
 //!
 //! The connection is driven by whoever waits on the exchange, never by a task of its own: once
-//! an [`Exchange`] is dropped its connection is closed.
+//! an [`Exchange`] is dropped the instance's thread is told to close the engine's stream.
 
 use std::future::Future;
 use std::io;
@@ -204,9 +204,12 @@ where
 }
 
 /// What `e` says of the engine: a connection that ended or broke is an early end, and anything
-/// else (bytes hyper refuses, bytes before the request, the cap) is malformed.
+/// else (bytes hyper refuses, bytes before the request, the cap) is malformed. Of a break the
+/// instance's thread passes on the kind alone (`egress/pair.rs`): `ConnectionReset` is the engine's
+/// close with bytes it had not read, `ConnectionAborted` a thread that let go of the connection.
 fn fault(e: &hyper::Error) -> WireFault {
     use std::error::Error as _;
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
     // A request that was never sent carries the reason inside.
     if let Some(inner) = e.source().and_then(|s| s.downcast_ref::<hyper::Error>()) {
         return fault(inner);
@@ -216,7 +219,7 @@ fn fault(e: &hyper::Error) -> WireFault {
             io.raw_os_error().is_some()
                 || matches!(
                     io.kind(),
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                    UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted
                 )
         }
         None => e.is_incomplete_message() || e.is_canceled(),
