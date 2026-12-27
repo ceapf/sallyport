@@ -884,6 +884,34 @@ that one end of a stream pair takes before a write would block, by the size of e
 - A process can raise its own socket's buffer up to twice `net.core.wmem_max`, so a harness that
   means to can leave more; `harness.exit` then says `output_cut`. Not measured.
 
+## How long clients hold a runtime of one thread (`net.sock`)
+
+Read in tokio 1.55.0 and measured 2026-12-27 on the development host.
+- A task may make 128 ready reads or writes in one turn (`task/coop/mod.rs`). The runtime runs up to
+  61 turns before it looks at its timers and sockets again
+  (`runtime/scheduler/current_thread/mod.rs`). So the turns of all clients add up.
+- A task that another thread wakes stands in a queue of its own, and the runtime takes one from there
+  in 31 turns for as long as tasks are ready that its own thread woke. A task that wakes the next one
+  as it ends keeps it so, and the other queue moves at that pace. What wakes itself, or the future
+  that the runtime was started with, does not show it.
+- `yield_now` leaves its waker with the runtime, which wakes it once nothing is ready or 61 turns
+  are over, after a look at timers and sockets (`task/yield_now.rs`, `runtime/scheduler/defer.rs`).
+  `egress/line.rs` builds on it. That order is what this version does and no promise of tokio's:
+  read it again when tokio changes.
+- A budget that is used up ends a task's turn; a `Pending` that a stream makes up itself may not.
+- `Sleep` waits without a look at the clock when the budget is used up. `timeout` looks at its
+  timer without one when it is the work inside that used it up (`time/timeout.rs`).
+- With the session's one line, a release build, and all connections with bytes ready before the
+  start: the longest that a task woken from another thread waited, over six runs of each row.
+
+  | Connections | Clients | Upstreams | At the stop | The stop itself |
+  | --- | --- | --- | --- | --- |
+  | 32 | 1.3 ms | 5.8 ms | 2.4 ms | 4.5 ms |
+  | 256 | 1.3 ms | 2.8 ms | 4.1 ms | 36 ms |
+  | 1024 | 11 ms | 12 ms | 45 ms | 0.13 s |
+
+  Every connection's `egress.close` was in the log once the stop had ended.
+
 ## A variable named alone in `podman create` (a harness's task)
 
 Probed 2026-12-25 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun), with a
