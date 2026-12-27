@@ -214,7 +214,8 @@ async fn reading_goes_on_while_the_session_stops() {
     assert_eq!((read.cut, read.report), (false, None));
 }
 
-/// The link's two sides and the channel together, as the observer uses them.
+/// The link's two sides and the channel together, started as a session starts it, as the observer
+/// uses them.
 #[tokio::test]
 async fn the_observers_side_gets_what_was_read() {
     let dir = scratch("channel", "link");
@@ -225,7 +226,8 @@ async fn the_observers_side_gets_what_was_read() {
     let record = Recorder::of_session(audit, "s-1".to_owned(), key, AuditLevel::Full);
     let (link, side) = output_link();
     let (channel, taking, _channelled) = channel(listener, me(), side, record, Ops::new());
-    let task = tokio::spawn(channel.run());
+    let (crash, _crashes) = CrashReporter::channel();
+    channel.spawn(&crash);
     for bytes in [&b"1"[..], b"2x", b"rl"] {
         says(&path, bytes).await;
     }
@@ -237,7 +239,6 @@ async fn the_observers_side_gets_what_was_read() {
         report: Some(Report::Relay),
     };
     assert_eq!(link.ended(End::Itself).await, Some(want));
-    task.await.unwrap();
 }
 
 /// A panic of the channel's task is reported before its start hears that there is no channel, so

@@ -58,9 +58,10 @@ pub fn executable(path: &Path, body: &[u8]) {
 
 /// The output channel of a harness that a test launches by itself, without the start of a session
 /// (`session/channel.rs`): `out.sock` in `sockets`, the folder the harness gets as its socket
-/// folder, whose first three connections are taken and read to their end, and which is then
-/// removed, so that the folder holds what the session put there. Nothing without that folder: such
-/// a launch is refused.
+/// folder, whose connections are taken and read to their end until one harness has made its three,
+/// each under a name of its own. Then it is removed, so that the folder holds what the session put
+/// there. A name that comes again is the next harness's, after one that ended before its third.
+/// Nothing without that folder: such a launch is refused.
 pub fn take_output(sockets: &Path) {
     take_output_to(sockets, None);
 }
@@ -77,21 +78,30 @@ pub fn take_output_to(sockets: &Path, to: Option<std::sync::mpsc::Sender<Vec<u8>
     let bind = || std::os::unix::net::UnixListener::bind(&at);
     let listener = match bind() {
         Ok(l) => l,
-        // The one of an earlier request, which no harness has used.
+        // The one of an earlier request, which no harness has made its three connections to.
         Err(_) if at.exists() => return,
         // One that its harness had used, and which has just gone.
         Err(_) => bind().expect("out.sock"),
     };
     std::thread::spawn(move || {
-        for _ in 0..3 {
+        let mut named = Vec::new();
+        while named.len() < 3 {
             let (mut c, _) = listener.accept().unwrap();
+            let mut name = [0];
+            if std::io::Read::read_exact(&mut c, &mut name).is_err() {
+                continue; // Its harness ended before it named it.
+            }
+            if named.contains(&name) {
+                named.clear();
+            }
+            named.push(name);
             let to = to.clone();
             std::thread::spawn(move || {
                 let Some(to) = to else {
                     let _ = std::io::copy(&mut c, &mut std::io::sink());
                     return;
                 };
-                let mut said = Vec::new();
+                let mut said = name.to_vec();
                 std::io::Read::read_to_end(&mut c, &mut said).unwrap();
                 let _ = to.send(said);
             });
