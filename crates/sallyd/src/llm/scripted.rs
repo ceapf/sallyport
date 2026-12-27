@@ -326,6 +326,7 @@ impl Backend for Arc<Scripted> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::body::LeftOut;
     use super::*;
 
     fn err(text: &str) -> String {
@@ -338,6 +339,7 @@ mod tests {
             stream,
             max_tokens: 16,
             messages: 1,
+            left_out: LeftOut::default(),
         }
     }
 

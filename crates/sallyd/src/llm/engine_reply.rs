@@ -2,8 +2,9 @@
 //! (RT-INF-08): one whole reply, or the events of a stream. The bounds of [`WHOLE`] and [`EVENT`]
 //! hold on the raw bytes before anything is built ([`json::read_within`]). Only the members named
 //! here are read, down to the leaves, and what the harness is sent is written from them; every
-//! other member is skipped under the same strict rules and never logged or passed on. `object` and
-//! `model` are the broker's own. A `null` member counts as absent.
+//! other member is skipped under the same strict rules and never logged or passed on. A model's
+//! `reasoning_content` is read and only its bytes are counted ([`LeftOut`]). `object` and `model`
+//! are the broker's own. A `null` member counts as absent.
 //!
 //! Two things can be wrong with an answer ([`Fault`]). It is malformed: the engine is broken or
 //! hostile. Or it holds a tool call no client could send back, since [`super::body::check`] would
@@ -17,7 +18,7 @@ use std::marker::PhantomData;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 
-use super::body::{MAX_DEPTH, MAX_TOOLS, is_function_name, is_name};
+use super::body::{LeftOut, MAX_DEPTH, MAX_TOOLS, is_function_name, is_name};
 use super::server::MAX_RESPONSE;
 use crate::rpc::json::{self, Bounds, Skip, StrictRead};
 
@@ -169,14 +170,16 @@ impl Members for Choice {
     }
 }
 
-/// A model's `reasoning_content` is not named, so it is skipped: the request check would refuse
-/// a message that carries it back.
+/// A model's `reasoning_content` is counted and not passed on: the request check would refuse a
+/// message that carries it back.
 // TODO(#466): pass it on, with the request check taking it back.
 #[derive(Debug, Default)]
 struct Message {
     role: Option<String>,
     content: Option<String>,
     tool_calls: Option<Vec<Call>>,
+    /// Bytes of the reasoning.
+    reasoning: usize,
 }
 
 impl Members for Message {
@@ -185,6 +188,10 @@ impl Members for Message {
             "role" => self.role = map.next_value()?,
             "content" => self.content = map.next_value()?,
             "tool_calls" => self.tool_calls = map.next_value()?,
+            "reasoning_content" => {
+                let text: Option<String> = map.next_value()?;
+                self.reasoning = text.map_or(0, |t| t.len());
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -248,11 +255,12 @@ impl Members for Usage {
     }
 }
 
-/// The whole reply `bytes` as the harness is sent it, naming `model`.
+/// The whole reply `bytes` as the harness is sent it, naming `model`; what it had of reasoning is
+/// added to `left_out`.
 ///
 /// # Errors
 /// [`Fault`].
-pub fn whole(bytes: &[u8], model: &str) -> Result<Value, Fault> {
+pub fn whole(bytes: &[u8], model: &str, left_out: &LeftOut) -> Result<Value, Fault> {
     let mut answer = read(bytes, WHOLE)?;
     if answer.error.is_some() {
         return Err(Fault::Malformed);
@@ -262,6 +270,7 @@ pub fn whole(bytes: &[u8], model: &str) -> Result<Value, Fault> {
     let (Some(mut message), None) = (choice.message, choice.delta) else {
         return Err(Fault::Malformed);
     };
+    left_out.add(message.reasoning);
     let mut out = message.text()?;
     // Always there, whatever the engine said.
     out.insert("role".into(), "assistant".into());
@@ -297,7 +306,7 @@ fn object<const N: usize>(members: [(&str, Value); N]) -> Value {
 pub enum Event {
     /// A chunk for the harness.
     Chunk(Value),
-    /// Nothing the harness is sent: only members that are not named.
+    /// Nothing the harness is sent: only members that are not named, or reasoning.
     Nothing,
     /// The engine gave up on this chat, as with a status other than 200.
     Error,
@@ -310,9 +319,16 @@ pub struct Chunks {
     /// The tool calls begun.
     calls: usize,
     finished: bool,
+    left_out: LeftOut,
 }
 
 impl Chunks {
+    /// These chunks, which add the reasoning they leave out to `left_out`.
+    #[must_use]
+    pub fn counting(self, left_out: LeftOut) -> Self {
+        Self { left_out, ..self }
+    }
+
     /// No event read yet; the chunks name `model`.
     #[must_use]
     pub fn begin(model: String) -> Self {
@@ -320,6 +336,7 @@ impl Chunks {
             model,
             calls: 0,
             finished: false,
+            left_out: LeftOut::default(),
         }
     }
 
@@ -355,7 +372,7 @@ impl Chunks {
         Ok(Event::Chunk(chunk))
     }
 
-    /// A chunk's choice as it is sent; `None` when nothing named is in it.
+    /// A chunk's choice as it is sent; `None` when nothing that is sent is in it.
     fn choice(&mut self, choice: Choice) -> Result<Option<Value>, Fault> {
         if self.finished {
             return Err(Fault::Malformed);
@@ -364,6 +381,7 @@ impl Chunks {
         let (Some(mut delta), None) = (choice.delta, choice.message) else {
             return Err(Fault::Malformed);
         };
+        self.left_out.add(delta.reasoning);
         let mut out = delta.text()?;
         let calls = delta.tool_calls.unwrap_or_default();
         // Each is written out many times larger than an engine can write it.

@@ -18,6 +18,8 @@ struct Fake {
     fail: Option<BackendError>,
     /// When not 0, a whole answer whose serialization is exactly this many bytes.
     whole_bytes: usize,
+    /// Bytes of reasoning it leaves out of each reply.
+    thinks: usize,
 }
 
 /// A chat completion whose serialization is `bytes` long (its content padded).
@@ -37,6 +39,7 @@ impl Backend for Arc<Fake> {
     async fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let stream = chat.stream;
+        chat.left_out.add(self.thinks);
         self.seen.lock().unwrap().push(chat);
         if let Some(e) = self.fail {
             return Err(e);
@@ -203,6 +206,41 @@ async fn a_streamed_reply_is_server_sent_events_then_done() {
         "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n",
     );
     assert_eq!(resp["content_mac"], mac(passed.as_bytes()));
+}
+
+/// `llm.response` says how many bytes of reasoning the backend left out: of a whole reply, one
+/// over the cap, a stream and a failure. Control: with none left out it has no such member. A chat's count is its
+/// own: the second chat of a server has what the first had.
+#[tokio::test]
+async fn an_entry_says_how_much_reasoning_was_left_out() {
+    for (thinks, told) in [(0, None), (7, Some(json!(7)))] {
+        for (stream, fail, whole_bytes) in [
+            (false, None, 0),
+            (false, None, MAX_RESPONSE + 1),
+            (true, None, 0),
+            (false, Some(BackendError::Busy), 0),
+        ] {
+            let (llm, _, sink) = setup_with(Fake {
+                thinks,
+                fail,
+                whole_bytes,
+                ..Fake::default()
+            });
+            for asked in 1..=2 {
+                exchange(&llm, &post(&chat(json!({"stream": stream})))).await;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while sink.events().len() < 2 * asked {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let entry = sink.last("llm.response");
+                let bytes = entry.get("reasoning_bytes").cloned();
+                assert_eq!(bytes, told, "{stream} {fail:?} {whole_bytes} {asked}");
+            }
+        }
+    }
 }
 
 /// RT-INF-05 (llm.sock half): endpoints other than the two served are 404 and recorded; image
@@ -653,6 +691,9 @@ async fn a_half_closed_client_is_answered() {
     assert_eq!(sink.events(), ["llm.request"]);
 }
 
+/// Bytes of reasoning that [`Waits`] leaves out before anything else.
+const THOUGHT: usize = 3;
+
 /// A backend that never finishes: a whole chat waits for ever, a stream gives one event. Its
 /// first message says that it was asked, and its channel closes once its work was dropped.
 struct Waits(mpsc::UnboundedSender<()>);
@@ -660,6 +701,7 @@ struct Waits(mpsc::UnboundedSender<()>);
 impl Backend for Waits {
     async fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
         let working = self.0.clone();
+        chat.left_out.add(THOUGHT);
         working.send(()).unwrap();
         if !chat.stream {
             std::future::pending::<()>().await;
@@ -751,7 +793,11 @@ async fn left_reading(stream: bool, how: Leaves) -> (Value, String) {
     if let Some(mut client) = stays {
         client.read_to_string(&mut got).await.unwrap();
     }
-    (sink.last("llm.response"), got)
+    // However the chat ended, its entry says what the backend had left out by then.
+    let mut entry = sink.last("llm.response");
+    let thought = entry.as_object_mut().unwrap().remove("reasoning_bytes");
+    assert_eq!(thought, Some(json!(THOUGHT)));
+    (entry, got)
 }
 
 #[track_caller]

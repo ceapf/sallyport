@@ -61,6 +61,7 @@ impl<B: Backend> Llm<B> {
         if !door.append(door.request(&chat, &bytes)).await {
             return HostEnd::Unrecorded;
         }
+        let door = &door.of(&chat);
         let (end, summary) = match self.ask(chat, out.closed()).await {
             Asked::Answered(Ok(Reply::Stream(rx))) => return self.streamed(rx, door, out).await,
             // Asked for a stream, a backend that answers whole has failed.
@@ -97,7 +98,7 @@ impl<B: Backend> Llm<B> {
     ) -> HostEnd {
         let (tx, events) = mpsc::channel(STREAM_BUFFER);
         let mut passed = pin!(pump(rx, tx, |event, _| event, None, door, self.cut()));
-        let mut handed = pin!(relay(events, out));
+        let mut handed = pin!(relay(events, door, out));
         let ((ended, recorded), end) = tokio::select! {
             biased;
             end = &mut handed => (passed.await, Some(end)),
@@ -137,8 +138,12 @@ fn body_of(prompt: &str) -> Vec<u8> {
 }
 
 /// Hands the text of `events` to `out`, escaped, until they end or nobody reads it: how the chat
-/// ended, for a stream that was whole.
-async fn relay(mut events: mpsc::Receiver<Value>, out: mpsc::Sender<String>) -> HostEnd {
+/// ended, for a stream that was whole. `door` is the chat's own.
+async fn relay(
+    mut events: mpsc::Receiver<Value>,
+    door: &Door,
+    out: mpsc::Sender<String>,
+) -> HostEnd {
     let mut escaper = StreamEscaper::default();
     let mut last = Last::default();
     loop {
@@ -167,6 +172,7 @@ async fn relay(mut events: mpsc::Receiver<Value>, out: mpsc::Sender<String>) -> 
             finish,
             prompt_tokens: last.prompt,
             completion_tokens: last.completion,
+            reasoning_bytes: door.reasoning_bytes(),
         })
     })
 }

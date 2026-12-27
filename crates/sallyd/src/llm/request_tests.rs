@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::json;
 
 use super::*;
-use crate::llm::body::{TOP, check};
+use crate::llm::body::{LeftOut, TOP, check};
 use crate::llm::schema::SchemaLimits;
 
 const CONTEXT: u64 = 8192;
@@ -181,6 +181,7 @@ fn chat(body: Value, stream: bool, max_tokens: u64) -> Chat {
         stream,
         max_tokens,
         messages: 1,
+        left_out: LeftOut::default(),
     }
 }
 

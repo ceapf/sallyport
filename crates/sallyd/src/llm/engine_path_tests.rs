@@ -462,6 +462,7 @@ async fn rt_inf_08_a_member_off_the_list_is_not_passed_on() {
         .await;
     assert!(got.contains("[DONE]"), "{got}");
     assert_eq!(entry["cut"], false);
+    assert_eq!(entry["reasoning_bytes"], 2);
     for bytes in ["gguf", "secret-of-the-engine", "reasoning"] {
         assert!(!got.contains(bytes), "{got}");
     }

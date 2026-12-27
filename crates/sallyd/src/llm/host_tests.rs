@@ -80,7 +80,57 @@ fn whole(finish: Finish) -> HostEnd {
         finish,
         prompt_tokens: None,
         completion_tokens: None,
+        reasoning_bytes: None,
     })
+}
+
+/// What the backend left out of a reply is in its entry, of a whole one, of a cut one, and of a
+/// chat that ends before its reply begins; the host of a whole one is told. Control: a reply that
+/// nothing was left out of has neither.
+#[tokio::test]
+async fn reasoning_that_was_left_out_is_told() {
+    #[derive(Debug, PartialEq)]
+    enum How {
+        Whole,
+        Cut,
+        StoppedBefore,
+        LeftBefore,
+    }
+    for (left, how) in [
+        (0, How::Whole),
+        (5, How::Whole),
+        (5, How::Cut),
+        (5, How::StoppedBefore),
+        (5, How::LeftBefore),
+    ] {
+        let f = fx();
+        let begun = matches!(how, How::Whole | How::Cut).then(|| f.streams());
+        let (task, texts) = f.begin();
+        f.fake.asked(1).await;
+        f.fake.seen.lock().unwrap()[0].left_out.add(left);
+        let told = (left > 0).then_some(5);
+        let mut texts = Some(texts);
+        match how {
+            How::Whole => {
+                let tx = begun.as_ref().unwrap();
+                tx.send(event("", Some("length"))).await.unwrap();
+                tx.send(StreamItem::End).await.unwrap();
+            }
+            How::Cut | How::StoppedBefore => f.llm.stop(),
+            How::LeftBefore => drop(texts.take()),
+        }
+        let end = joined(task).await;
+        let bytes = f.sink.last("llm.response").get("reasoning_bytes").cloned();
+        assert_eq!(bytes, told.map(Value::from), "{how:?}");
+        if let HostEnd::Whole(chatted) = &end {
+            assert_eq!(chatted.reasoning_bytes, told);
+        }
+        assert_eq!(
+            matches!(end, HostEnd::Whole(_)),
+            how == How::Whole,
+            "{end:?}"
+        );
+    }
 }
 
 /// The one user message goes through the body check: what the backend gets has the token limit
@@ -100,6 +150,7 @@ async fn a_chat_is_checked_and_its_entries_are_marked() {
         finish: Finish::Stop,
         prompt_tokens: Some(3),
         completion_tokens: Some(2),
+        reasoning_bytes: None,
     };
     assert_eq!(end, HostEnd::Whole(counted));
     assert_eq!(texts, ["hel", "lo"]);

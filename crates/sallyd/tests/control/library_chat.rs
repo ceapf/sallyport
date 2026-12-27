@@ -105,6 +105,45 @@ fn a_host_chats_with_the_sessions_model() {
     });
 }
 
+/// The bytes a model thinks are told and never passed on: to the host with the end of its chat,
+/// and in the entry of the host's chat and of a harness's whole reply whose small token limit went
+/// into them.
+#[test]
+fn the_reasoning_left_out_of_a_chat_is_told_by_its_bytes() {
+    /// The stand-in's `hm ` for each token it thinks, 100 of them unless the limit is smaller.
+    const TOKEN: u64 = 3;
+    rt().block_on(async {
+        let c = engines("thinks");
+        let mut w = c.connect();
+        let id = served(&c, &mut w, "host-thinks").await;
+        let s = c.reg.list()[0].clone();
+
+        let first = chat(&mut w, &id).await;
+        let (text, reply) = rest(&mut w, first).await;
+        assert_eq!(text, "hello");
+        let told = json!({"finish": "stop", "reasoning_bytes": 100 * TOKEN});
+        assert_eq!(reply["result"], told, "{reply}");
+
+        let messages = json!([{"role": "user", "content": PROMPT}]);
+        let small = json!({"messages": messages, "max_tokens": 16});
+        let got = ask(&c.x, &s, &small).await;
+        assert_status(&got, "200");
+        assert!(!got.contains("hm"), "{got}");
+        let both = || all(&c, "llm.response").len() == 2;
+        until_done(&c.x, "the harness's llm.response", both).await;
+        let ended = all(&c, "llm.response");
+        let bytes: Vec<_> = ended
+            .iter()
+            .map(|e| e["reasoning_bytes"].as_u64())
+            .collect();
+        assert_eq!(bytes, [Some(100 * TOKEN), Some(16 * TOKEN)]);
+
+        let r = w.call("sessions.stop", json!({"id": id})).await;
+        assert!(r.get("error").is_none(), "{r}");
+        c.x.assert_no_crash();
+    });
+}
+
 /// A stop from another connection cuts a chat whose engine is silent, whose client is told so, and
 /// the chat's one `llm.response` stands before `session.stop`. Meanwhile a second chat of the
 /// session is refused.

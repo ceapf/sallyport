@@ -509,6 +509,32 @@ fn how_a_reply_ended_is_said() {
     }
 }
 
+/// A reply without text from a model that thought says so, and what its token limit went into. One
+/// with text says no more than any other, however much was left out of it.
+#[test]
+fn thinking_that_left_no_text_is_said() {
+    let empty = "sally: the reply held no text\n";
+    let spent = "sally: the model used its token limit for thinking, which is not shown\n";
+    let only = "sally: the model gave only its thinking, which is not shown\n";
+    let limit = "sally: the reply ended at the limit on its tokens\n";
+    let tool = "sally: the model asked for a tool; its call is not shown and nothing ran\n";
+    for (texts, finish, bytes, says) in [
+        (&[][..], "length", 7, format!("{empty}{spent}")),
+        (&[][..], "stop", 7, format!("{empty}{only}")),
+        (&[][..], "tool_calls", 7, format!("{empty}{tool}")),
+        (&["a"][..], "length", 7, limit.to_owned()),
+        (&["a"][..], "stop", 7, String::new()),
+        (&[][..], "length", 0, format!("{empty}{limit}")),
+        (&[][..], "stop", 0, empty.to_owned()),
+    ] {
+        let (notes, _) = whole(texts, finish);
+        let end = json!({"finish": finish, "reasoning_bytes": bytes});
+        let r = replied("c-thought", None, (notes, Ok(end)), Some(stopped()));
+        assert_eq!(r.code, EXIT_OK);
+        assert_eq!(r.err, format!("{STARTING}{says}"), "{finish} {bytes}");
+    }
+}
+
 /// Text that is not clean is shown escaped, marked, and makes the exit 1, however the chat ended;
 /// so does a stop that is refused.
 #[test]
