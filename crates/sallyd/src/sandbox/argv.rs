@@ -395,7 +395,8 @@ impl Argv {
     }
 
     /// The checked argv, and its mount-link probe's (RT-FS-02): the same argv with no
-    /// bind or overlay and the probe's name, checked under [`Allowed::probe`].
+    /// bind or overlay, without a harness's task and with the probe's name, checked under
+    /// [`Allowed::probe`].
     fn finish(self, allowed: &Allowed) -> Result<Built, ArgvError> {
         check_argv(&self.args, allowed)?;
         let name = probe_name(&self.name, self.intent.role)

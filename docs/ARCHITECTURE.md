@@ -199,8 +199,8 @@ policy (`Allowed`), an **allowlist**:
   for the others, bare flags without a value; the other spelling is refused;
 - only the options below, each with its exact value or value shape (`--user` is the session's
   ids, the seccomp profile is the role's file under the profiles directory, environment variables
-  only the role's exact name/value pairs plus `expose_env` placeholders); `--device` is refused in
-  every role, the GPU's too (#116); `--workdir /` (that value only, as two
+  only the role's exact name/value pairs plus `expose_env` placeholders, and the harness's
+  `SALLY_TASK` by its name alone, §3.3); `--device` is refused in every role, the GPU's too (#116); `--workdir /` (that value only, as two
   tokens), `--image-volume=ignore` and a bare `--no-healthcheck` are required, and every other
   health-check option is refused;
 - every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
@@ -531,7 +531,7 @@ has removed it, below).
    session-stopped`), a failed launch drops it. Then **audit** `sandbox.launch` (SI-4: before
    anything is visible).
 6. The **mount-link probe** (RT-FS-02, `sandbox/mount_probe.rs`): a probe container of the same
-   image from the checked argv minus every `-v` bind and overlay
+   image from the checked argv minus every `-v` bind and overlay and a harness's task
    (its name recorded first), `create` and `init`, its pid and image id read, every mount
    destination of the launch walked inside its root filesystem with no link allowed, then
    removed and confirmed gone whatever the walk found. A link at or above a destination, or any
@@ -799,7 +799,8 @@ held. After a teardown that succeeded, the registry writes the session's last en
 **Hermetic podman** (#11). Every podman process gets a cleared environment plus
 `HOME=<data>/podman/home` (empty, never the user's home), the host's `XDG_RUNTIME_DIR`,
 `XDG_DATA_HOME` (the host's, else `<home>/.local/share`, so the user's image store is found) and
-`PATH=/usr/bin:/bin:/usr/sbin:/sbin`. Podman builds a container's OCI spec, and with it the
+`PATH=/usr/bin:/bin:/usr/sbin:/sbin`; the `create` of a harness alone has its `SALLY_TASK` as
+well. Podman builds a container's OCI spec, and with it the
 `mounts.conf` subscriptions, at `init`, not at `create`. Without `--default-mounts-file` on that
 call it reads the first existing file of `$HOME/.config/containers/mounts.conf`,
 `/etc/containers/mounts.conf` and `/usr/share/containers/mounts.conf`. Until Task 14 only

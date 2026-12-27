@@ -215,8 +215,8 @@ pub fn check_argv(args: &[String], allowed: &Allowed) -> Result<(), ArgvError> {
         check_option(flag, value.as_deref(), allowed, &mut seen)?;
     }
     require(&seen, allowed.role)?;
-    // Silently dropped by podman if it has none, so its name is held here and its value by the
-    // OCI config verifier.
+    // RT-SUP-01: silently dropped by podman if it has none, so its name is held here and its
+    // value by the OCI config verifier (RT-SUP-04).
     if allowed.role == Role::Harness && !allowed.probe && !seen.env.contains(TASK_VAR) {
         return forbid(format!("--env {TASK_VAR} is required"));
     }
@@ -561,7 +561,8 @@ fn security_opt(v: &str, a: &Allowed) -> Result<(), ArgvError> {
 ///
 /// One variable is named alone, the harness's task ([`TASK_VAR`]): podman takes its value from its
 /// own environment. Any other name alone would copy podman's own variable in, and a task with its
-/// value would show it in the process list; both are refused, and so is a task for a probe.
+/// value would show it in the process list; both are refused, and so is a task for a probe
+/// (RT-SUP-01).
 fn env(v: &str, a: &Allowed, seen: &mut Seen) -> Result<(), ArgvError> {
     let role = a.role;
     let Some((name, value)) = v.split_once('=') else {

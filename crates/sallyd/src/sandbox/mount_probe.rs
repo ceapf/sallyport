@@ -155,7 +155,7 @@ pub fn probe_argv(args: &[String], probe: &str, image: &str) -> Vec<String> {
             "-v" => {
                 it.next();
             }
-            // The probe never runs its command: it gets no task.
+            // The probe never runs its command: it gets no task (RT-SUP-04).
             "--env" => match it.next() {
                 Some(v) if v == TASK_VAR => {}
                 v => out.extend([Some(tok), v].into_iter().flatten().cloned()),

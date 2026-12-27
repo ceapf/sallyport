@@ -121,8 +121,8 @@ fn wanted_env<'a>(
     for (n, v) in &i.env {
         want.insert(n.as_str(), v.as_str());
     }
-    // Podman drops a variable it was named alone and does not have, and says nothing: a harness
-    // without its task ends here.
+    // RT-SUP-04: podman drops a variable it was named alone and does not have, and says nothing:
+    // a harness without its task ends here.
     ensure(
         i.task.is_some() == (i.role == Role::Harness),
         "process.env.SALLY_TASK",

@@ -419,8 +419,8 @@ impl Podman {
     }
 
     /// [`command`](Self::command) for the `create` of a container with `task`: the one podman
-    /// whose environment has one more variable, the one that the argv names alone. `None` is
-    /// [`command`](Self::command).
+    /// whose environment has one more variable, the one that the argv names alone (RT-SUP-04).
+    /// `None` is [`command`](Self::command).
     #[must_use]
     pub fn create_with(&self, task: Option<&Task>) -> tokio::process::Command {
         let mut c = self.command();
