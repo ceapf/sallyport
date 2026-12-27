@@ -35,6 +35,7 @@ use super::addr::{self, HostNets, Rule};
 use super::authority::{self, Authority, AuthorityError};
 use super::head::{self, MAX_HEAD, Parsed, read_head};
 use super::hostaddrs::HostAddrsError;
+use super::line::{InLine, Line, Spot};
 use super::policy::{Policy, Reason, Route};
 use super::tunnel::{End, IDLE_LIMIT, Totals};
 use crate::sandbox::AuditSink;
@@ -252,6 +253,8 @@ pub struct Proxy<R, D, H> {
     limits: Limits,
     interception: Option<Interception>,
     slots: Arc<Semaphore>,
+    /// Where every connection waits for its turn to read (RT-NET-15).
+    line: Arc<Line>,
     stop: watch::Sender<bool>,
     /// Set by the first append that fails; never cleared (RT-AUD-04).
     latch: Arc<AtomicBool>,
@@ -343,6 +346,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             level: p.level,
             limits: p.limits,
             interception: p.interception,
+            line: Arc::default(),
             stop: watch::Sender::new(false),
             latch: Arc::default(),
             place: Place::default(),
@@ -375,8 +379,23 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     }
 
     /// Handles one client stream to its end. Client input never panics it; every refusal is
-    /// audited before the connection closes.
-    pub async fn serve<C: AsyncRead + AsyncWrite + Unpin + Send>(&self, mut client: C) {
+    /// audited before the connection closes. What it reads, from the client and from the upstream,
+    /// it reads in its turns in the session's line.
+    pub fn serve<C: AsyncRead + AsyncWrite + Unpin + Send>(
+        &self,
+        client: C,
+    ) -> impl Future<Output = ()> + Send {
+        let spot = self.line.spot();
+        let client = InLine::new(client, Arc::clone(&spot));
+        Arc::clone(&spot).turns(self.handle(client, spot))
+    }
+
+    /// [`Self::serve`]'s work, for a client that is read in the turns of `spot`.
+    async fn handle<C: AsyncRead + AsyncWrite + Unpin + Send>(
+        &self,
+        mut client: C,
+        spot: Arc<Spot>,
+    ) {
         if self.latched() {
             // RT-AUD-04: closed unread, no reply; recorded when the log takes it, unless the
             // session stopped (nothing new is entered then). Before the slot: the accept loop
@@ -404,7 +423,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             c = self.clear(&mut client) => c,
         };
         if let Some(c) = cleared {
-            self.connect(client, c).await;
+            self.connect(client, c, spot).await;
         }
     }
 
@@ -495,6 +514,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         &self,
         mut client: C,
         mut c: Cleared,
+        spot: Arc<Spot>,
     ) {
         let ips: Vec<String> = c.pinned.iter().map(|s| s.ip().to_string()).collect();
         let (host, port) = (&c.auth.host, c.auth.port);
@@ -526,6 +546,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
                 return;
             }
         };
+        let upstream = InLine::new(upstream, spot);
         if let Some(tls) = c.intercept.take() {
             // Boxed: inline, the intercepted tunnel's state (TLS sessions, hyper on both sides)
             // would size every connection's future, spliced ones too (+14 KiB a tunnel,

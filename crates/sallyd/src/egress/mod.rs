@@ -12,6 +12,7 @@ pub(crate) mod held;
 pub mod hello;
 pub mod hostaddrs;
 pub mod inject;
+pub mod line;
 pub mod local;
 pub mod meter;
 pub mod net;

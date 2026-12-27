@@ -2250,10 +2250,25 @@ sallyport/
   of it gets out for 5 minutes. Broker-originated connections do not cross the thread.
   A stop gives the thread 1 s, beside its wait for the entries; for the last 100 ms of it the thread
   is told to close whatever it has, so that one which only waits for a slow reader ends too. One
-  that has not ended by then cannot be ended: it is left behind (an oplog line, and another when it ends) and keeps its
-  session's descriptors reserved until then. With 8 left behind, a session with
+  that has not ended by then cannot be ended: it is left behind (an oplog line, and another when it
+  ends) and keeps its session's descriptors reserved until then. With 8 left behind, a session with
   `network.mode: proxy` is refused `stuck-threads`, right after the live-session limit is checked;
   the live ones go on.
+- **The line** (`egress/line.rs`; RT-NET-15). `sallyd`'s one scheduler thread reads and parses what
+  clients and upstreams send, and a task that wants to run waits behind every task that is ready. A
+  bound for each connection would add up over the up to 1024 of a session. So all of a session's
+  connections, spliced, intercepted and those of `fetch`, stand in one line to read: one reads at
+  most 16 KiB, from its client and its upstream together, then the next in order. A turn is one
+  poll of the connection's task and ends with it, also when it read nothing, so one that is silent
+  holds nobody up; it gets in line again when it next wants to read. A connection that ends, is cut
+  or is stopped leaves the line, or gives back the turn it was called for. Writes do not wait for a
+  turn: what they carry was read in one. The next one is called only once the runtime has gone
+  round, past the tasks that are ready and past its timers. Called at once, each turn would come
+  ahead of nearly all that other threads have woken, and the bytes of every other session come from
+  a thread of that session's own. So however many connections a session has, another
+  session's task waits for one turn of it and not for one of each. The price is the session's own:
+  while its connections flood, each of them waits for all the others, its handshakes and heads
+  included, whose time limits go on meanwhile.
 - **Egress audit events** (Task 8). Written at every `audit.level`, each before its effect;
   `egress.response` and `egress.close` are records of what happened, written as below:
   - `egress.resolve` (no decision), right before the one lookup: `{host, port}`; without it
