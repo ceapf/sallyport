@@ -2536,8 +2536,7 @@ fn a_stop_with_a_thread_left_behind_says_so() {
     let log = String::from_utf8_lossy(&ended.stderr);
     println!("the stop took {took:?}");
     assert_eq!(passing.asked, "linger ok", "control: the option is set");
-    let left =
-        "threads of ended sessions wait for the kernel: the next start may have to wait for them";
+    let left = "threads of ended sessions wait for the kernel: the next start may be refused until they end";
     let line = oplog_line(&log, "warn", left);
     assert!(line.is_some_and(|l| l.contains("threads=\"1\"")), "{log}");
     assert!(ended.status.success(), "{log}");

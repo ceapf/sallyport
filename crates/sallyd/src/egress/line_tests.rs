@@ -240,9 +240,12 @@ async fn connections_that_are_cut_or_stopped_hold_nobody_up() {
         let log = Arc::clone(&log);
         move || log.lock().unwrap().iter().filter(|(w, _)| *w == me).count()
     };
-    while turns(3)() < 3 {
-        yield_now().await;
-    }
+    let begun = async {
+        while turns(3)() < 3 {
+            yield_now().await;
+        }
+    };
+    tokio::time::timeout(LONG, begun).await.unwrap();
     cut.abort();
     assert!(cut.await.unwrap_err().is_cancelled());
     stop.send(()).unwrap();

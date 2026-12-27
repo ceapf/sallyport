@@ -5,9 +5,10 @@
 //! order. However many a session opens, no more than one of its turns waits to run.
 //!
 //! Nor does one turn follow on the other: the next one is called only once the runtime has gone
-//! round, past what is ready and past its timers. Called at once, by a task on the runtime's own
-//! thread, it would come ahead of nearly all that other threads have woken, and so would each one
-//! after it; the bytes of every other session come from another thread.
+//! round, that is once nothing is ready or 61 tasks have run, and past its timers. Called at once,
+//! by a task on the runtime's own thread, it would come ahead of nearly all that other threads have
+//! woken, and so would each one after it; what the clients of every other session's `net.sock` send
+//! comes from another thread.
 //!
 //! A turn is one poll of the connection's task ([`Spot::turns`]) and ends with it, whatever the task
 //! did: one that finds no bytes, or that waits for something else than bytes, holds nobody up. Who

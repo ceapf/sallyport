@@ -160,7 +160,8 @@ async fn rt_net_15_an_answer_without_an_end_in_other_pieces_does_not_hold_the_da
     flooded(From::Upstreams, FEW, SMALL).await;
 }
 
-/// RT-NET-15: the same in as many tunnels as any manifest allows.
+/// RT-NET-15: the same in as many tunnels as any manifest allows. With the next one called as soon
+/// as a turn ends, it is red in nearly every run and not in each.
 #[tokio::test]
 async fn rt_net_15_a_thousand_answers_without_an_end_do_not_hold_the_daemon() {
     flooded(From::Upstreams, MANY, LARGE).await;
@@ -191,6 +192,8 @@ fn all_full(sent: &[Arc<AtomicU64>]) {
 
 /// The run: `many` connections, flooded by `from`, `piece` bytes at a time.
 async fn flooded(from: From, many: usize, piece: usize) {
+    // Both ends of every connection are here, more than a shell's usual limit allows.
+    crate::daemon::process::raise_nofile().unwrap();
     let began = std::time::Instant::now();
     let (on, far) = threads();
     let (go, going) = watch::channel(false);

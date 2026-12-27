@@ -26,6 +26,12 @@ async fn waits<F: Future>(f: &mut Pin<Box<F>>) -> bool {
     poll_fn(|cx| Poll::Ready(f.as_mut().poll(cx).is_pending())).await
 }
 
+/// What `f` gives, where a lost wake would keep it waiting for ever.
+async fn woken<F: Future>(f: F) -> F::Output {
+    let end = tokio::time::timeout(Duration::from_secs(20), f).await;
+    end.expect("a wake was lost")
+}
+
 /// More than the buffer crosses whole and in order, in pieces that do not fit it, and the buffer
 /// is as large at the end as it was made.
 #[tokio::test]
@@ -44,7 +50,7 @@ async fn bytes_cross_in_order_through_a_buffer_that_does_not_grow() {
     let mut got = Vec::new();
     let mut buf = [0u8; 701];
     loop {
-        let n = r.read(&mut buf).await.unwrap();
+        let n = woken(r.read(&mut buf)).await.unwrap();
         assert!(r.0.lock().held.len() <= PIPE_BYTES);
         if n == 0 {
             break;
@@ -66,7 +72,7 @@ async fn a_full_buffer_takes_the_rest_only_once_it_is_read() {
     assert!(waits(&mut more).await);
     let mut one = [0u8; 1];
     r.read_exact(&mut one).await.unwrap();
-    assert_eq!(more.await.unwrap(), 1);
+    assert_eq!(woken(more).await.unwrap(), 1);
 }
 
 /// A half-close ends one direction only, and tells nobody that the other side is gone.
@@ -100,7 +106,7 @@ async fn the_proxys_drop_is_told_and_leaves_its_bytes() {
     });
     assert!(waits(&mut left).await);
     drop(proxy);
-    let mut thread = left.await;
+    let mut thread = woken(left).await;
     let mut got = [0u8; 10];
     thread.from_proxy.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"last words");
@@ -113,7 +119,7 @@ async fn a_waiting_side_is_woken_by_the_others_leave() {
     let reading = tokio::spawn(async move { r.read(&mut [0u8; 4]).await });
     yield_now().await;
     drop(w);
-    let e = reading.await.unwrap().unwrap_err();
+    let e = woken(reading).await.unwrap().unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
 
     let (mut w, r) = pipe();
@@ -121,7 +127,7 @@ async fn a_waiting_side_is_woken_by_the_others_leave() {
     let writing = tokio::spawn(async move { w.write(b"x").await });
     yield_now().await;
     drop(r);
-    let e = writing.await.unwrap().unwrap_err();
+    let e = woken(writing).await.unwrap().unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
 
     let (mut w, r) = pipe();
@@ -131,7 +137,7 @@ async fn a_waiting_side_is_woken_by_the_others_leave() {
     yield_now().await;
     assert!(!gone.is_finished());
     drop(w);
-    gone.await.unwrap();
+    woken(gone).await.unwrap();
 }
 
 /// An error comes behind the bytes before it, and is no end.

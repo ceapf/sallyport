@@ -2269,12 +2269,12 @@ sallyport/
   holds nobody up; it gets in line again when it next wants to read. A connection that ends, is cut
   or is stopped leaves the line, or gives back the turn it was called for. Writes do not wait for a
   turn: what they carry was read in one. The next one is called only once the runtime has gone
-  round, past the tasks that are ready and past its timers. Called at once, each turn would come
-  ahead of nearly all that other threads have woken, and the bytes of every other session come from
-  a thread of that session's own. So however many connections a session has, another
-  session's task waits for one turn of it and not for one of each. The price is the session's own:
-  while its connections flood, each of them waits for all the others, its handshakes and heads
-  included, whose time limits go on meanwhile.
+  round: once no task is ready or 61 have run, and past its timers. Called at once, each turn would
+  come ahead of nearly all that other threads have woken, and what the clients of every other
+  session's `net.sock` send comes from a thread of that session's own. So however many connections a
+  session has, another session's task waits for one turn of it and not for one of each. The price is
+  the session's own: while its connections flood, each of them waits for all the others, its
+  handshakes and heads included, whose time limits go on meanwhile.
 - **Egress audit events** (Task 8). Written at every `audit.level`, each before its effect;
   `egress.response` and `egress.close` are records of what happened, written as below:
   - `egress.resolve` (no decision), right before the one lookup: `{host, port}`; without it

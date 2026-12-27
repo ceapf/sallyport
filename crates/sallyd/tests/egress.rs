@@ -686,8 +686,9 @@ fn rt_net_09_a_thousand_connections_leave_the_proxy_bounded() {
 const TUNNELS: usize = 1000;
 /// Bytes each tunnel carries both ways: more than a copy buffer, so every buffer is filled.
 const PUSH: usize = 64 * 1024;
-/// Growth allowed beyond the copy buffers: tasks, sockets' user-space state, the test's own echo
-/// tasks and audit rows (about 10 KiB a tunnel measured; 24 KiB allowed).
+/// Growth allowed beyond the copy buffers: the pair to the client's thread (12 KiB, `pair.rs`),
+/// tasks, sockets' user-space state, the test's own echo tasks and audit rows (17 KiB a tunnel
+/// measured at most; 24 KiB allowed).
 const SLACK_KIB: usize = 24 * TUNNELS;
 
 /// 1000 tunnels, all open, each carrying 64 KiB up and back: the proxy's memory grows by its two

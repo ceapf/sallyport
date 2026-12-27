@@ -102,7 +102,8 @@ async fn a_client_that_never_reads_is_given_up_once_the_proxy_has_left() {
     assert!(!copy.is_finished());
     let from = Instant::now();
     drop(proxy);
-    copy.await.unwrap();
+    let end = tokio::time::timeout(3 * STALL, copy).await;
+    end.expect("it is given up").unwrap();
     assert_eq!(from.elapsed(), STALL);
     drop(client);
 }
