@@ -2216,7 +2216,8 @@ sallyport/
   `agent.sock`/`llm.sock` connections and exec pipes); it is reserved with the overlap claims, in
   one step, and a session over the budget is refused `fd-budget` before anything is created.
   The same step first checks the live-session limit (64, `session-limit`; see the orphan sweep
-  in §3), which binds long before the descriptor budget does.
+  in §3), which binds long before the descriptor budget does, and then, for a session with
+  `network.mode: proxy`, the threads that ended sessions left behind (8, `stuck-threads`; below).
   After a refusal reply (every pre-tunnel refusal, the 429 included, and the 502s written
   before a `200`) the proxy closes its sending half and discards client input until its end,
   256 KiB or 1 s in total (`DRAIN_BYTES`, `DRAIN_TIMEOUT`), then closes (#71). The bytes are
@@ -2234,13 +2235,18 @@ sallyport/
   the slot, then the rate, then checks the uid of the client's process (another than the user's:
   one `egress.deny` `{reason: "peer-uid", uid}`, closed unread), and only then may the thread read.
   The bytes cross in memory: 4 KiB each way in the pair, and 2 KiB each way in the thread's hands.
+  Each read and write there draws on the budget that tokio gives a task for one turn, as those of
+  its own streams do: the thread can refill the pair as fast as the proxy empties it, so a client
+  that never stops sending would otherwise keep the proxy's task, and every session with it, for as
+  long as it likes.
   A proxy that leaves is told apart from one that ended its sending half, and a client's read that
   failed reaches the proxy as an error, never as an end. The thread has `max_connections + 65`
   places, each taken before an accept and given back once that stream is closed, so clients that
   never read do not pile up; what is left for one once the proxy is done is given up when no byte
   of it gets out for 5 minutes. Broker-originated connections do not cross the thread.
-  A stop gives the thread 1 s, beside its wait for the entries. One that has not ended by then
-  cannot be ended: it is left behind (an oplog line, and another when it ends) and keeps its
+  A stop gives the thread 1 s, beside its wait for the entries; for the last 100 ms of it the thread
+  is told to close whatever it has, so that one which only waits for a slow reader ends too. One
+  that has not ended by then cannot be ended: it is left behind (an oplog line, and another when it ends) and keeps its
   session's descriptors reserved until then. With 8 left behind, a session with
   `network.mode: proxy` is refused `stuck-threads`, right after the live-session limit is checked;
   the live ones go on.

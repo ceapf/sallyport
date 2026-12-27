@@ -286,7 +286,8 @@ impl EgressHandle {
     /// `egress.close` entries; then aborts what is left, and waits up to [`ENTRY_GRACE`] until
     /// that has ended and every entry asked for by then is written or refused. Beside that wait,
     /// the thread that has the clients gets up to [`THREAD_GRACE`] to give them what was left for
-    /// them and to end; then it is told to close them, and left behind.
+    /// them and to end. Shortly before that is over it is told to close them ([`Door::gone`]), and
+    /// one that has not ended by then is left behind.
     ///
     /// Returns what is left. The entries that still wait, or are being written, stay asked for,
     /// and are written later if the log takes them before the daemon exits (#156). What an aborted
@@ -363,7 +364,8 @@ struct Accepting {
 /// many were, and a stop writes the count of an unfinished interval (an abort before that entry is
 /// asked for, past [`STOP_GRACE`] or on drop, loses it, as it does an `egress.close`). One within
 /// the rate whose process has another uid than `uid` is refused with an entry, and closed unread. A
-/// panic of the loop itself, or on the thread, is reported.
+/// panic of the loop itself, or of the thread's, is reported; one in a single client's task is not
+/// (#49).
 ///
 /// With `reach` also the broker-originated connections of a [`Local`] connector (`local.rs`): each
 /// waits for an in-flight slot like a client, is served in the same set (so a stop waits for its
