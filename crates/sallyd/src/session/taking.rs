@@ -86,7 +86,7 @@ async fn all_three(listener: &UnixListener, uid: u32) -> Result<Taken, NotTaken>
     }
 }
 
-/// The next connection and its name. Its peer is checked before a byte of it is read.
+/// The next connection and its name. Its peer is checked before a byte of it is read (RT-AG-19).
 async fn named(listener: &UnixListener, uid: u32) -> Result<(Carries, UnixStream), NotTaken> {
     let (mut stream, _) = listener.accept().await.map_err(NotTaken::Socket)?;
     let from = peer(&stream).map(|p| p.uid);

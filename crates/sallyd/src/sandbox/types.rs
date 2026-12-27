@@ -321,7 +321,7 @@ impl SessionPaths {
         self.sockets.join("workspace")
     }
 
-    /// Socket directory of the harness role (`llm.sock`, `agent.sock`).
+    /// Socket directory of the harness role (`llm.sock`, `agent.sock`, `out.sock`).
     #[must_use]
     pub fn harness_sockets(&self) -> PathBuf {
         self.sockets.join("harness")

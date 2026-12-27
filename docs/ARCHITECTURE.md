@@ -651,8 +651,8 @@ refusal audits the real role.
   of a kill by the watchdog, whatever its counters say and also if it exits by itself after that.
   Otherwise it ended by itself: `oom` when a memory kill was counted since its launch, else what
   its entry reported (§3.3): `done` for status 0, `failed` for another, `killed` for a signal,
-  `relay` when the relay ended first. Without a report, or with one of another form, it is `unknown`. The
-  report is the sandbox's own word, and nothing is decided by it. A memory kill that no reading
+  `relay` when the relay ended first. Without a report, or with one of another form, it is
+  `unknown`. The report is the sandbox's own word, and nothing is decided by it. A memory kill that no reading
   saw before the cgroup went, or whose reading takes longer than 5 s, is what the report says of
   it, `killed` as a rule. A harness of a session's own start also has `stdout_bytes` and
   `stderr_bytes`, what was read of each stream, and `output_cut: true` when it ended by itself and
