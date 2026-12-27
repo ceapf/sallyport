@@ -860,9 +860,10 @@ that one end of a stream pair takes before a write would block, by the size of e
 
 Probed 2026-12-25 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun), with a
 store and a runtime folder of the probe's own, so that it could end the pause process. Processes of
-other users could not be read and were not searched. Not probed on CI's podman: there
-`rt_sup_01_a_harnesss_task_is_kept_by_its_container_alone` shows the config's value and who has it
-after a launch with a pause process there before it, not the case without one.
+other users could not be read and were not searched. Not probed by hand on CI's podman, which is
+4.9.3 too (27 Dec 2026): there `rt_sup_01_a_harnesss_task_is_kept_by_its_container_alone` passed,
+which shows the config's value and who has it after a launch with a pause process there before it,
+not the case without one.
 - `--env NAME` beside `--env-host=false` and `--http-proxy=false`, the value only in podman's own
   environment: the container's `.Config.Env` has it byte for byte (line feeds, quotes and UTF-8
   included, 65,536 bytes too), and `.Config.CreateCommand` has the name alone.
