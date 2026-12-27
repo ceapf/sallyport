@@ -1,0 +1,51 @@
+# A first task for an agent, in a folder of its own. Make the folder first: a mount needs it.
+#   mkdir ~/sallyport-demo
+# Then use two terminals. The first runs the task, the second answers what it asks for:
+#   sally run --manifest demo.yaml --model <name> "Write a short poem into poem.txt"
+#   sally approve
+# ~/sallyport-demo is mounted staged: the sandbox edits an overlay, every change lands in session
+# scratch, and the folder on your machine is not touched. The run ends with the list of changes.
+# Shell: every command is shown to you and waits for approval. Reading and listing files runs
+# unasked; fs_write and fs_delete are left out, since on a staged mount they would too, so every
+# change is one of a command that you approved.
+# No network, no secret, no MCP server.
+apiVersion: sallyport/v1
+kind: Manifest
+name: demo
+description: A first task for an agent in ~/sallyport-demo, with every shell command approved by you.
+
+runtime:
+  # No image is named: the session takes the ones that `make images-install` installed.
+  cpus: 2
+  memory: 2GiB
+  pids: 256
+  timeout: 1h
+
+model:
+  ref: any            # named at the launch, with --model
+  context: 8192
+  gpu_layers: auto
+
+filesystem:
+  mounts:
+    - host: ~/sallyport-demo
+      guest: /workspace/demo
+      mode: staged
+
+network:
+  mode: none
+
+secrets: []
+
+tools:
+  builtin: [fs_read, fs_list, shell]
+  shell: approve
+  destructive_requires_approval: true
+  mcp: []
+
+approvals:
+  timeout: 5m
+  max_pending: 5
+
+audit:
+  level: full

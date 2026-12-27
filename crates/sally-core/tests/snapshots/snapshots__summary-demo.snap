@@ -1,0 +1,11 @@
+---
+source: crates/sally-core/tests/snapshots.rs
+expression: "stable(&f, &summary(&v.manifest))"
+---
+This agent:
+- uses a model you pick at launch.
+- can change files in "$ROOT/home/sallyport-demo" (at /workspace/demo) only inside the sandbox; your folder is not changed. The changes are kept apart (`sally session changes` lists them; this version cannot apply them), and commits made in the session are never applied.
+- has no network access.
+- can run shell commands with your approval.
+- may call: fs_read, fs_list.
+- is limited to 2 CPUs, 2GiB memory, 256 processes, and 1h of wall time.

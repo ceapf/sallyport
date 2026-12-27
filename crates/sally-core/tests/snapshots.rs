@@ -28,7 +28,8 @@ fn example_summaries() {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    for name in ["chat-only", "coding-agent", "web-research"] {
+    std::fs::create_dir(f.home().join("sallyport-demo")).unwrap();
+    for name in ["chat-only", "coding-agent", "demo", "web-research"] {
         let v = load(&example(&format!("{name}.yaml")), &f.env, &catalog).unwrap();
         insta::assert_snapshot!(format!("summary-{name}"), stable(&f, &summary(&v.manifest)));
     }
