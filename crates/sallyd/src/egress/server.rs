@@ -396,16 +396,9 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         mut client: C,
         spot: Arc<Spot>,
     ) {
-        if self.latched() {
-            // RT-AUD-04: closed unread, no reply; recorded when the log takes it, unless the
-            // session stopped (nothing new is entered then). Before the slot: the accept loop
-            // already holds an in-flight slot for every connection it serves.
-            if !*self.stop.borrow() {
-                let deny = self.entry("egress.deny", Some("deny"));
-                let _ = self
-                    .append(deny.args(json!({"reason": AUDIT_FAILED})))
-                    .await;
-            }
+        // Before the slot: the accept loop already holds an in-flight slot for every connection it
+        // serves. It has asked for a client of `net.sock` before; the latch may have set since.
+        if self.closed_by_the_latch().await {
             return;
         }
         let Ok(_slot) = Arc::clone(&self.slots).try_acquire_owned() else {
@@ -638,6 +631,22 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     /// it.
     async fn gated(&self, entry: NewEntry) -> bool {
         !self.latched() && self.append(entry).await && !self.latched()
+    }
+
+    /// Whether a failed append has closed the session's egress (RT-AUD-04). Then the connection is
+    /// recorded when the log takes it, unless the session stopped (nothing new is entered then),
+    /// and the caller closes it unread, with no reply.
+    pub(super) async fn closed_by_the_latch(&self) -> bool {
+        if !self.latched() {
+            return false;
+        }
+        if !*self.stop.borrow() {
+            let deny = self.entry("egress.deny", Some("deny"));
+            let _ = self
+                .append(deny.args(json!({"reason": AUDIT_FAILED})))
+                .await;
+        }
+        true
     }
 
     /// Audits a client whose process has the uid `uid` and not the one that the session's clients

@@ -1,9 +1,9 @@
 //! The real network side of the egress proxy: the system resolver, the TCP dialer, the host's own
 //! addresses from `/proc`, the binding of the session's `net.sock` and its accept loop, and the
 //! starter the launcher holds. The decisions on a connection live in `server.rs`; this file
-//! performs them, and says who becomes one: the slot, the admission rate and the peer's uid, in
-//! this order. It never holds a client's stream: the session's own thread does (`thread.rs`). Its
-//! tests are the `rt_net_*` rows plus the unit tests below.
+//! performs them, and says who becomes one: the slot, the admission rate (`shed.rs`), the peer's
+//! uid and the latch, in this order. It never holds a client's stream: the session's own thread does
+//! (`thread.rs`). Its tests are the `rt_net_*` rows plus the unit tests below.
 
 use std::io::{self, Read};
 use std::net::SocketAddr;
@@ -28,10 +28,10 @@ use super::local::{ClientTls, Connector, LOCAL_QUEUE, Local, ORIGIN, Opened, Rea
 use super::policy::Policy;
 use super::roots::{BundleFiles, Roots, RootsError};
 use super::server::{Dialer, HostAddrs, Interception, Limits, Parts, Proxy, Resolver, until_true};
+use super::shed::{Shedding, write_shed};
 use super::thread::{self, Caller, Door, Kept};
 use crate::daemon::crash::{CrashReporter, Owned};
 use crate::oplog::Oplog;
-use crate::rpc::rate::Rate;
 use crate::sandbox::audit_place::Place;
 use crate::sandbox::{AuditSink, Sessions};
 
@@ -497,10 +497,11 @@ async fn accept_loop<R, D, H>(
                     let (p, uid) = (Arc::clone(&proxy), from.uid);
                     conns.spawn(async move {
                         let _slot = slot;
-                        if caller.uid() == Some(uid) {
-                            p.serve(caller.admit()).await;
-                        } else {
+                        if caller.uid() != Some(uid) {
                             p.refuse_peer(caller.uid()).await;
+                        } else if !p.closed_by_the_latch().await {
+                            // Only now may the thread read it.
+                            p.serve(caller.admit()).await;
                         }
                     });
                 }
@@ -525,90 +526,6 @@ async fn accept_loop<R, D, H>(
     // `egress.close` is.
     write_shed(&proxy, &mut shedding).await;
     while conns.join_next().await.is_some() {}
-}
-
-/// The admission rate of one session's `net.sock` and the connections it closed since the last
-/// `egress.shed`. Owned by the accept task.
-struct Shedding {
-    rate: Rate,
-    /// Connections closed over the rate and not yet in an entry.
-    closed: u64,
-    /// When the first of them was closed.
-    first: Option<Instant>,
-    /// When their entry is next due.
-    due: Option<Instant>,
-}
-
-impl Shedding {
-    /// Nothing closed yet, the burst whole.
-    fn of(limits: &Limits) -> Self {
-        Self {
-            rate: Rate::new(limits.admission_rate, limits.admission_burst),
-            closed: 0,
-            first: None,
-            due: None,
-        }
-    }
-
-    /// Whether a connection accepted at `now` is admitted; one that is not is counted, and the
-    /// first of an interval sets when its entry is due.
-    fn admit(&mut self, now: Instant) -> bool {
-        if self.rate.take().is_ok() {
-            return true;
-        }
-        self.closed = self.closed.saturating_add(1);
-        if self.first.is_none() {
-            self.first = Some(now);
-            self.due = Some(now + SHED_INTERVAL);
-        }
-        false
-    }
-
-    /// When an entry is due, while one is owed.
-    fn due(&self) -> Option<Instant> {
-        self.due
-    }
-
-    /// The owed entry's `(closed, window_ms)` at `now`: the count and the milliseconds since the
-    /// first close it counts.
-    fn report(&self, now: Instant) -> Option<(u64, u64)> {
-        let first = self.first?;
-        let ms = now.saturating_duration_since(first).as_millis();
-        Some((self.closed, u64::try_from(ms).unwrap_or(u64::MAX)))
-    }
-
-    /// The entry was written: the next close opens a new interval.
-    fn written(&mut self) {
-        self.closed = 0;
-        self.first = None;
-        self.due = None;
-    }
-
-    /// The entry was not written: the count and its window stay, and the next try is one
-    /// interval after `now`. Only at the stop, with no next try, does a failed entry lose its
-    /// count.
-    fn failed(&mut self, now: Instant) {
-        if self.first.is_some() {
-            self.due = Some(now + SHED_INTERVAL);
-        }
-    }
-}
-
-/// Writes the `egress.shed` owed, if any, and records whether it was written.
-async fn write_shed<R, D, H>(proxy: &Proxy<R, D, H>, shedding: &mut Shedding)
-where
-    R: Resolver,
-    D: Dialer,
-    H: HostAddrs,
-{
-    let now = Instant::now();
-    if let Some((closed, window_ms)) = shedding.report(now) {
-        if proxy.shed(closed, window_ms).await {
-            shedding.written();
-        } else {
-            shedding.failed(now);
-        }
-    }
 }
 
 /// What [`admit`] let in.

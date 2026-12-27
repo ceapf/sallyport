@@ -24,5 +24,6 @@ pub mod roots;
 #[cfg(test)]
 pub(crate) mod scratch;
 pub mod server;
+mod shed;
 pub mod thread;
 pub mod tunnel;

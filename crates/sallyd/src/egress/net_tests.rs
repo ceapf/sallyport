@@ -215,6 +215,10 @@ impl Gate {
         *self.open.lock().unwrap() = true;
         self.cv.notify_all();
     }
+    /// Whoever comes from now on waits for the next release.
+    fn close(&self) {
+        *self.open.lock().unwrap() = false;
+    }
     /// A gate that opens when the returned guard drops, so a failing assertion releases the
     /// parked blocking threads instead of hanging the runtime's shutdown (Rust re-review M1).
     fn shut() -> (Arc<Self>, Opener) {
@@ -619,6 +623,52 @@ async fn a_failed_count_entry_carries_its_count_into_the_next() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// RT-AUD-04: after a failed append (here the count entry) a client is closed before a byte of it is
+/// read, however early it sent them and however long its own entry takes. The kernel ends its stream
+/// with an error for that, and not with an end.
+#[tokio::test(start_paused = true)]
+async fn a_client_after_the_latch_is_closed_unread() {
+    use super::super::server::ADMISSION_BURST;
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = scratch("latchunread");
+    let sock = dir.join("net.sock");
+    let (gate, _open) = Gate::shut();
+    gate.release();
+    let audit = Arc::new(Ends {
+        gate: Some(Arc::clone(&gate)),
+        fail_sheds: 1.into(),
+        ..Ends::default()
+    });
+    let frozen = freeze();
+    let handle = start(Arc::new(OnePublic), Arc::clone(&audit), 32, &sock);
+    let burst = ADMISSION_BURST as usize;
+    assert_eq!(flood(&sock, burst + 5).await, (burst, 5));
+    tokio::time::advance(SHED_INTERVAL).await;
+    settle("the failed count entry", || {
+        audit.shed_tries.load(SeqCst) == 1
+    })
+    .await;
+    gate.close();
+    let before = gate.entered();
+    let mut early = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    std::io::Write::write_all(&mut early, b"CONNECT a.mock.test:443 HTTP/1.1\r\n\r\n").unwrap();
+    early.set_nonblocking(true).unwrap();
+    let mut early = UnixStream::from_std(early).unwrap();
+    settle("its entry to be asked for", || gate.entered() > before).await;
+    // Time for the clients' thread to read it, if it may.
+    std::thread::sleep(Duration::from_millis(50));
+    gate.release();
+    let end = bounded("its close", early.read(&mut [0u8; 4])).await;
+    assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    assert_eq!(
+        audit.rows().last().map(String::as_str),
+        Some("egress.deny audit-failed")
+    );
+    frozen.thaw().await;
+    assert_eq!(handle.shutdown().await.entries, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// RT-AUD-04 for broker-originated connections: after a failed append (here the count entry),
 /// a connector's connection is closed unread like an accepted one, and its `egress.deny`
 /// `audit-failed` carries its origin.
@@ -814,85 +864,6 @@ async fn past_the_cap_the_rate_closes_before_the_429() {
     drop(held);
     assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-fn shedding(rate: u32, burst: u32) -> Shedding {
-    Shedding::of(&Limits {
-        admission_rate: rate,
-        admission_burst: burst,
-        ..Limits::new(4)
-    })
-}
-
-#[tokio::test(start_paused = true)]
-async fn shedding_admits_the_burst_then_counts_closes_from_the_first() {
-    let mut s = shedding(2, 3);
-    let t0 = tokio::time::Instant::now();
-    for _ in 0..3 {
-        assert!(s.admit(t0));
-    }
-    assert_eq!(
-        (s.due(), s.report(t0)),
-        (None, None),
-        "nothing closed, nothing owed"
-    );
-    assert!(!s.admit(t0));
-    tokio::time::advance(Duration::from_millis(100)).await;
-    let t1 = tokio::time::Instant::now();
-    assert!(!s.admit(t1));
-    assert_eq!(
-        s.due(),
-        Some(t0 + SHED_INTERVAL),
-        "due an interval after the first close"
-    );
-    assert_eq!(s.report(t1), Some((2, 100)));
-    // Half a second at 2/s gives one connection back.
-    tokio::time::advance(Duration::from_millis(400)).await;
-    let t2 = tokio::time::Instant::now();
-    assert!(s.admit(t2));
-    assert_eq!(s.report(t2), Some((2, 500)));
-    s.written();
-    assert_eq!(
-        (s.due(), s.report(t2)),
-        (None, None),
-        "written: nothing owed"
-    );
-    assert!(!s.admit(t2));
-    assert_eq!(
-        s.due(),
-        Some(t2 + SHED_INTERVAL),
-        "the next close opens a new window"
-    );
-    assert_eq!(s.report(t2), Some((1, 0)));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_failed_shed_keeps_count_and_window_and_is_due_an_interval_later() {
-    let mut s = shedding(1, 1);
-    s.failed(tokio::time::Instant::now());
-    assert_eq!(s.due(), None, "nothing owed: a failure arms nothing");
-    let t0 = tokio::time::Instant::now();
-    assert!(s.admit(t0));
-    assert!(!s.admit(t0));
-    tokio::time::advance(SHED_INTERVAL).await;
-    let t1 = tokio::time::Instant::now();
-    s.failed(t1);
-    assert_eq!(s.due(), Some(t1 + SHED_INTERVAL));
-    assert!(s.admit(t1), "one second at 1/s gives one back");
-    assert!(!s.admit(t1));
-    assert_eq!(
-        s.due(),
-        Some(t1 + SHED_INTERVAL),
-        "a later close does not move it"
-    );
-    assert_eq!(
-        s.report(t1),
-        Some((2, 1000)),
-        "the window runs from the first close"
-    );
-    s.closed = u64::MAX;
-    assert!(!s.admit(t1));
-    assert_eq!(s.report(t1), Some((u64::MAX, 1000)), "the count saturates");
 }
 
 /// Holds a paused clock still while it lives: tokio does not auto-advance time while a
