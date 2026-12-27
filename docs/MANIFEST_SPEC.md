@@ -156,8 +156,8 @@ the secret at secrets[i] unlocks": neither value is echoed outside its own error
 
 ### 1.2 Launching from a manifest file (the CLI's gate, RT-MAN-03)
 
-`sally session start` and `sally sandbox run` read the manifest file once and send that text; at
-launch, the CLI's own validation is a refusing gate (for `sally manifest validate` and `summary`
+`sally session start`, `sally sandbox run` and `sally run` read the manifest file once and send
+that text; at launch, the CLI's own validation is a refusing gate (for `sally manifest validate` and `summary`
 it only reports). In order:
 
 - **Place.** A manifest kept inside a folder the same manifest mounts `rw` or `brokered` is
@@ -209,6 +209,28 @@ it only reports). In order:
   for that text; the consent is then the only defence, so a `yes` given without re-reading the
   summary launches the rewrite. A hash that ships with a manifest (a script, a README line)
   launches it with no question; the summary is still printed; none planned.
+- **A run with a model.** `sally run --manifest <file> [--model <name|sha256>] "<task>"` starts a
+  model of the library and a harness beside the workspace, so its consent covers the model too.
+  - `model.ref: any` takes the model that `--model` names, and refuses a run without it.
+    `library://<sha256>` is that model, and `--model` may only name the same SHA-256.
+    `library://<name>` is refused: a name is not resolved yet (TODO(#210)).
+  - The order: a malformed `--accept-manifest` value and a task `sallyd` would not take fail
+    (exit 2); the manifest is read, validated and its place checked; only then is `sallyd` asked
+    for the model (`models.list` for a name, `models.inspect`). Both digests of its answer must
+    be digests, and the model's the one asked for. Where this section says that nothing is sent,
+    a run that got this far has sent those questions and no `sessions.create`.
+  - The model's name, its SHA-256 and that of its chat templates are among the lines, above the
+    recap and counted by it, and so is one that says that this session's approvals are answered in
+    another terminal, with `sally approve`. One of them that cannot be shown refuses the launch.
+    The create sends the two digests shown.
+  - `--accept-manifest` takes the value that `sally manifest summary <file> --model <name|sha256>`
+    prints last, as `accept <hex>`. It is the SHA-256 of four lines of ASCII, each ended by one
+    newline: `sallyport run accept v1`, then in 64 lowercase hex digits the SHA-256 of the exact
+    text, the model's SHA-256 and that of its chat templates. A manifest whose model or templates
+    changed under the same name no longer matches. Those lines are no manifest, so the value is
+    never the hash of one: `sally run` refuses the text's own hash, saying so, and
+    `sally session start` and `sally sandbox run` refuse this value. It does not cover the task,
+    which the user types in the same line. Every mount host must be written as its folder here too.
 - **A chat.** `sally chat` starts a session from a manifest of its own, which grants nothing: no
   mount, network, secret or tool. It needs the same consent, by the same block and the same
   question, with the model's name, its SHA-256 and that of its chat templates among the lines,
@@ -216,8 +238,10 @@ it only reports). In order:
   consent is a typed `yes` only: without a terminal there is no chat, and `--accept-manifest` is
   not offered, since its hash names a manifest's text and not the model.
 
-`sally manifest summary` ends with the line `sha256 <hex>`, the hash a launch's
-`--accept-manifest` names. Its stderr carries the warnings and acknowledged risks a launch shows,
+Without `--model`, `sally manifest summary` ends with the line `sha256 <hex>`, the hash that the
+`--accept-manifest` of `sally session start` and `sally sandbox run` names. A launch line that
+computes the hash it passes accepts the manifest unread, as a hash that ships with one does; so
+the flags' help says never to do that. Its stderr carries the warnings and acknowledged risks a launch shows,
 and any mount host not written as its folder. A manifest whose launch block holds a line that
 cannot be shown (as above) prints no hash and exits 1.
 
@@ -623,7 +647,7 @@ yet (TODO(#231)).
 | `runtime.tmp_size/tmp_exec` | `podman create --tmpfs /tmp:…` | launch | a full `/tmp` returns ENOSPC; contained, not audited (a tmpfs has no kernel event) |
 | `runtime.stage_size` (soft) | `sallyd::sandbox` disk watchdog: when the state filesystem's usage grows past the session's headroom, `podman pause`, walk the staged and `.git` overlay upper dirs (10 s deadline), `unpause` → `podman kill` + `rm` until gone; launch needs the floor plus `stage_size` free | launch + runtime | session killed, audit `session.resource_limit` (before the kill; `session.kill_failed` if the first kill fails); staged data kept |
 | (no field) free-space floor, `max(4 GiB, 5 %)` | `sallyd::sandbox` disk watchdog: `fstatfs` every 250 ms of every filesystem the sandbox can write to, itself or through the broker (state, `rw` and `brokered` mount roots), and the audit log's directory (every session); the broker's file tools check the floor before each write (`tools::fs::write`) | launch + runtime + each broker write | below the floor: session killed, audit `session.resource_limit` reason `disk-floor`; launch refused `disk-floor`; a broker write refused `disk-floor` |
-| `model.ref` | validator (its form, §1); then `sallyd::rpc` (`control_engine.rs`), for a create that names a model of the library: `any` takes that model, `library://<its SHA-256>` that one only; a name is not resolved yet (TODO(#210)) | `sessions.create`, before the file is hashed | create refused `model-ref` + audit `session.refuse` |
+| `model.ref` | validator (its form, §1); then `sallyd::rpc` (`control_engine.rs`), for a create that names a model of the library: `any` takes that model, `library://<its SHA-256>` that one only; a name is not resolved yet (TODO(#210)). Before them `sally run` (`pick.rs`, §1.2), against its `--model` | `sessions.create`, before the file is hashed | create refused `model-ref` + audit `session.refuse`; by `sally run`: exit 1, nothing sent |
 | `model.context` | validator (its range); then the same, from the hand-off's own parse (`sally_core::model::fit`): the engine's context is this, lowered to the model's training context; the engine's memory for it may be 75% of the host's | `sessions.create`, after the hand-off | lowered: the reply and `session.start` name the context used; an estimate over the bound, or a header that does not say what an engine needs: refused `model-unfit` + audit `model.refuse` |
 | `model.gpu_layers` | validator (its range); then the same: `auto` and 0 are no GPU; any other number is refused until GPU engines exist (TODO(#116)), and `check_argv` requires `-ngl 0` of every engine | `sessions.create`, before the file is hashed | create refused `gpu-unsupported` + audit `session.refuse` |
 | `model.context` (token limit) | `sallyd::llm` (`body::check`): a request's `max_tokens` / `max_completion_tokens` above it is refused (and 0 always is); absent, the backend is given `model.context` as the bound. For a model of the library it is the engine's context (the row above) | each `llm.sock` request | 400 `token-limit` (0: `bad-value`) + audit `llm.deny` |
@@ -647,7 +671,7 @@ yet (TODO(#231)).
 | `tools.destructive_requires_approval` | pattern tagger `sallyd::tools::tag` (Task 11), its verdict an input to `sallyd::approvals` | each shell call in `allow` mode | pending if tagged, or if no tagger ran |
 | `tools.fetch_writes` | `sallyd::tools::fetch` → `sallyd::approvals`; the ticket binds the method, the canonical URL, the harness's headers and the body, never an injected credential's value (#75), and the names of the credentials the proxy will add, which the prompt shows before the URL; the run sends nothing if the host's grants no longer name exactly those; headers the proxy would drop are refused at prepare, so the prompt shows only what is sent | each non-GET/HEAD fetch, and each GET/HEAD with a body, a method-override header (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) or body framing (`Content-Length`, `Transfer-Encoding`) | pending if `approve` |
 | `tools.acknowledge_unapproved` | validator (`ack.rs`); launch audit `manifest.acknowledged_risk` | validate + launch | reject if needed and unset |
-| (no field) the manifest file's place and the launch consent | `sally` CLI (`consent.rs`; `sally_core::manifest::ManifestPlace`, `check_place`, `check_hosts_as_written`), §1.2 | `session start` / `sandbox run` | refuse (exit 1; 2 for a malformed flag, or a manifest, secrets store or host environment that cannot be inspected or read), nothing sent to `sallyd` |
+| (no field) the manifest file's place and the launch consent | `sally` CLI (`consent.rs`; `sally_core::manifest::ManifestPlace`, `check_place`, `check_hosts_as_written`), §1.2 | `session start` / `sandbox run` / `sally run` | refuse (exit 1; 2 for a malformed flag, or a manifest, secrets store or host environment that cannot be inspected or read), nothing sent to `sallyd` (`sally run`: no `sessions.create`) |
 | (no field) what the validation accepted | `sallyd::session` (`accepted.rs`): `manifest.acknowledged_risk` per acknowledgement, one `manifest.warn` | launch, before `sandbox.launch` | a failed append refuses the start; nothing launched |
 | `tools.mcp[]` | env-name filter in validator; broker MCP gateway (M4) | validate + each relayed call | reject secret-like env; pending if `approve: always` |
 | `[data-can-leave]` | validator warning + `summary()` first line + UI | validate | warning (never blocks) |
@@ -725,6 +749,8 @@ See `manifests/examples/`:
 - `coding-agent.yaml` — one `staged` project mount, PyPI/GitHub egress, GitHub token injected
   (Bearer for the API, Basic for git over HTTPS, placeholder `GH_TOKEN`), shell with approval.
   `[data-can-leave]`.
+- `demo.yaml` — a first task for `sally run`: one `staged` mount of a folder of its own, shell with
+  approval, no egress, no secret. No finding.
 - `web-research.yaml` — search API key injected, unrestricted egress (acknowledged), a `brokered`
   notes directory whose writes need approval, no shell. `[data-can-leave]`.
 
