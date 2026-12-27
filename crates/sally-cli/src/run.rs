@@ -318,7 +318,7 @@ fn show(note: &Value, shown: &mut Shown, o: &mut Out<'_>) -> Result<(), Error> {
         .cloned()
         .and_then(|p| serde_json::from_value(p).ok())
         .ok_or(Error::Unexpected)?;
-    // This session has no harness, so nothing else has an output to show here.
+    // This session has no harness, so nothing else has an output to show here (RT-CLI-01).
     if out.source != Source::Command {
         return Err(Error::Unexpected);
     }

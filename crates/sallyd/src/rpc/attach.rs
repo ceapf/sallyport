@@ -13,8 +13,8 @@
 //! (`attach-watching`) and on a driving one (`driver-seat`), `sessions.chat` likewise
 //! (`chat-watching`, `driver-seat`), and so is a create with a harness (`harness-watching`,
 //! `driver-seat`): no connection is sent what a sandbox writes and an approver's prompts at the
-//! same time. `sessions.input` on a connection that is not attached, or for another session, is
-//! `not-attached`.
+//! same time (THREAT_MODEL G5, with RT-CLI-01). `sessions.input` on a connection that is not
+//! attached, or for another session, is `not-attached`.
 
 use sally_proto::{AttachParams, Attached, InputParams, KillReason, MAX_INPUT_BYTES};
 use serde_json::{Value, json};
