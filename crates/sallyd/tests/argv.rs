@@ -1349,6 +1349,74 @@ fn an_engine_policy_out_of_its_bounds_is_refused() {
     }
 }
 
+/// The options the RT-SUP-03 row bars that are in `command`: an option is a word up to its `=`,
+/// and of the web interface's own only `--no-webui` is let through.
+fn barred_options(command: &[String]) -> Vec<&str> {
+    let barred = |name: &str| {
+        ["--models-dir", "--models-preset", "--slot-save-path"].contains(&name)
+            || ["--webui", "--ui", "--no-ui", "--no-webui-"]
+                .iter()
+                .any(|p| name.starts_with(p))
+    };
+    let names = command.iter().filter_map(|w| w.split('=').next());
+    names.filter(|n| barred(n)).collect()
+}
+
+/// RT-SUP-03: the engine's command, written out here by hand for a context of 8,192 and four
+/// CPUs. The builder's argv ends in exactly these words after the image, and they are the
+/// command ARCHITECTURE §3.3 shows, with this launch's context and threads put in. No option
+/// that serves other models, writes slots to disk or turns the web interface on is among them.
+/// Control, in-test: the same scan finds each such option once it is spliced in, alone or with
+/// its value in the same word.
+#[test]
+fn rt_sup_03_the_engines_command_is_the_one_written_by_hand() {
+    const BY_HAND: &str = "llama-server --host /run/sallyport/infer.sock \
+        -m /models/model.gguf -ngl 0 -c 8192 --jinja --no-webui --offline -np 1 --log-disable \
+        -t 4 -tb 4 --threads-http 4 --cache-ram 0 --ctx-checkpoints 0 --flash-attn on \
+        --batch-size 2048 --ubatch-size 512";
+    let by_hand: Vec<String> = BY_HAND.split_whitespace().map(str::to_owned).collect();
+
+    let f = Fx::new();
+    let spec = inference(&f);
+    let a = inference_argv(&f.common, &spec).unwrap();
+    let image = a.iter().position(|x| x == spec.image.as_str()).unwrap();
+    assert_eq!(a[image + 1..], by_hand, "the builder's command");
+
+    let doc = include_str!("../../../docs/ARCHITECTURE.md");
+    let shown: Vec<&str> = doc.split("\n  llama-server ").skip(1).collect();
+    assert_eq!(shown.len(), 1, "ARCHITECTURE shows the command once");
+    let (shown, _) = shown[0].split_once("\n```").unwrap();
+    let shown = format!("llama-server {shown}")
+        .replace("<ctx>", "8192")
+        .replace("<threads>", "4");
+    let shown: Vec<&str> = shown.split_whitespace().collect();
+    assert_eq!(shown, by_hand, "ARCHITECTURE's command");
+
+    assert_eq!(barred_options(&by_hand), Vec::<&str>::new());
+    for option in [
+        "--models-dir",
+        "--models-preset",
+        "--slot-save-path",
+        "--webui",
+        "--webui-config",
+        "--webui-config-file",
+        "--webui-mcp-proxy",
+        "--no-webui-mcp-proxy",
+        "--ui",
+        "--ui-config",
+        "--ui-config-file",
+        "--ui-mcp-proxy",
+        "--no-ui",
+        "--no-ui-mcp-proxy",
+    ] {
+        for word in [option.to_owned(), format!("{option}=/x")] {
+            let mut spliced = by_hand.clone();
+            spliced.insert(5, word.clone());
+            assert_eq!(barred_options(&spliced), [option], "control: {word}");
+        }
+    }
+}
+
 /// The engine starts offline: its HTTP client cannot be left out of its build, and with
 /// `--offline` three download options, measured, make no request. An argv without the token, or
 /// with it twice, is refused.

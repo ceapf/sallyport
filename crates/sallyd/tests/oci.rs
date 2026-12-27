@@ -697,8 +697,11 @@ fn rt_sup_05_the_inference_image_health_check_and_volume_are_off() {
 /// config files before its command line, so an inference image that declares a variable of the
 /// engine's, or holds one of the files or a link in the place of one, is refused before its
 /// container starts, by the name. So is one whose `PATH`, which picks the engine's file, is not
-/// the committed one. Control: in-test, first, the same image without them, whose `PATH` is its
-/// base's, starts; and a workspace's image may bring all of them.
+/// the committed one. Podman's call log holds no `start` for any of them, and for the files and
+/// the link no `create` of the instance: the one `create` there is the mount-link probe's
+/// (`sp-probe-infer-<id>`), whose container is looked at and never started. Control: in-test,
+/// first, the same image without them, whose `PATH` is its base's, starts, with the instance's
+/// `create` and a `start` in the same log; and a workspace's image may bring all of them.
 #[test]
 fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
     const SYSTEM: &str = "/etc/llama.cpp/config.ini";
@@ -707,9 +710,11 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
         let dir = at.trim_end_matches("/config.ini");
         format!("RUN mkdir -p {dir} && echo 'swa-full = true' > {at}\n")
     };
+    let (dir, _cleanup) = scratch("brings");
     rt().block_on(async {
-        let x = Lx::new();
+        let x = Lx::with_podman(|real| store_podman(&dir, real, false));
         x.live_session("brings");
+        let instance = x.instance_name("brings");
         let launch = |image: ImageRef| {
             let mut req = x.inference(x.model(), "brings");
             req.image = as_engine(image);
@@ -717,11 +722,24 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
         };
         let plain = launch(test_image()).await.unwrap();
         x.launcher.stop_role(plain).await.unwrap();
+        let calls = calls_since(&dir, 0);
+        assert!(creates(&calls, &instance), "control: {calls:?}");
+        assert!(starts(&calls), "control: {calls:?}");
+        let probe = format!("sp-probe-infer-{}", x.paths("brings").id().as_str());
+        // The calls of one refused launch: the probe's `create` is among them, so the log is
+        // that launch's, and no `start` is.
+        let refused_calls = |from: usize, extra: &str| {
+            let calls = calls_since(&dir, from);
+            assert!(creates(&calls, &probe), "{extra}: {calls:?}");
+            assert!(!starts(&calls), "{extra}: a start ran: {calls:?}");
+            calls
+        };
 
         let setting = "ENV LLAMA_ARG_CTX_SIZE=1\n";
         let path =
             "ENV PATH=/brought:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n";
         for (extra, name) in [(setting, "LLAMA_ARG_CTX_SIZE"), (path, "PATH")] {
+            let from = calls_since(&dir, 0).len();
             let e = match launch(image_with(extra)).await {
                 Ok(i) => {
                     x.launcher.stop_role(i).await.unwrap();
@@ -735,6 +753,7 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
             assert_eq!(m.field, format!("process.env.{name}"));
             assert!(!e.to_string().contains("/brought"), "{e}");
             x.assert_instance_gone("brings");
+            refused_calls(from, extra);
         }
 
         let link = format!("RUN mkdir -p /.config/llama.cpp && ln -s /etc/passwd {USER}\n");
@@ -745,6 +764,7 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
             (link, USER, "not reached without a link"),
         ];
         for (n, (extra, at, why)) in legs.into_iter().enumerate() {
+            let from = calls_since(&dir, 0).len();
             let e = match launch(image_with(&extra)).await {
                 Ok(i) => {
                     x.launcher.stop_role(i).await.unwrap();
@@ -763,6 +783,8 @@ fn rt_sup_03_an_engine_image_that_brings_settings_is_refused() {
             let args = x.events.args("sandbox.refuse").unwrap();
             assert_eq!(args["reason"], "engine-config", "{args}");
             x.assert_instance_gone("brings");
+            let calls = refused_calls(from, &extra);
+            assert!(!creates(&calls, &instance), "{extra}: {calls:?}");
         }
 
         let all = [setting, path, &file(SYSTEM), &file(USER)].concat();
@@ -788,13 +810,35 @@ fn store_podman(at: &Path, real: &Path, moved: bool) -> PathBuf {
     })
 }
 
+/// The calls in the log [`store_podman`] keeps in `dir`, after the first `from` of them. The log
+/// must exist and hold a call after those: a missing or empty log fails, never reads as "none".
+fn calls_since(dir: &Path, from: usize) -> Vec<String> {
+    let calls = std::fs::read_to_string(dir.join("calls")).expect("the wrapper logs each call");
+    let calls: Vec<String> = calls.lines().skip(from).map(str::to_owned).collect();
+    assert!(
+        calls.iter().any(|l| !l.trim().is_empty()),
+        "the wrapper logged no call"
+    );
+    calls
+}
+
+/// Whether one of `calls` is the `create` of the container called `name`.
+fn creates(calls: &[String], name: &str) -> bool {
+    let named = |l: &str| l.contains(&format!(" --name {name} "));
+    calls.iter().any(|l| verb_of(l) == "create" && named(l))
+}
+
+/// Whether one of `calls` is a `start`, of any container.
+fn starts(calls: &[String]) -> bool {
+    calls.iter().any(|l| verb_of(l) == "start")
+}
+
 /// Whether the `calls` log [`store_podman`] keeps in `dir` holds a `create`, its verb read as
 /// [`verb_of`] reads it (a create argv starts with its global flags, `--runtime` first). The log
-/// must exist and hold a call: a missing or empty log fails, never reads as "none".
+/// must exist and hold a call ([`calls_since`]).
 fn created(dir: &Path) -> bool {
-    let calls = std::fs::read_to_string(dir.join("calls")).expect("the wrapper logs each call");
-    assert!(!calls.trim().is_empty(), "the wrapper logged no call");
-    calls.lines().any(|l| verb_of(l) == "create")
+    let calls = calls_since(dir, 0);
+    calls.iter().any(|l| verb_of(l) == "create")
 }
 
 /// RT-SUP-06's fixture: a launcher over [`store_podman`] in `dir`, store moved. Control, first:
