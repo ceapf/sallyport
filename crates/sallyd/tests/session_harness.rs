@@ -3,7 +3,7 @@
 //! what it is answered on the session's own `llm.sock`.
 //!
 //! The engine is the stand-in (`crates/sally-shim/examples`), the harness the test image, whose
-//! command idles. A harness from a `sessions.create` is in `tests/control/library_chat.rs`, and the
+//! command idles; two bodies run on the built harness image too, in the image job. A harness from a `sessions.create` is in `tests/control/library_chat.rs`, and the
 //! harness's end in `tests/harness_end.rs`. The fixture is `common::container`; these tests never
 //! skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -17,7 +17,7 @@ use sally_core::model::fit::EngineSize;
 use sallyd::llm::engine::Limits;
 use sallyd::llm::scripted::Script;
 use sallyd::llm::server::{BURST, RATE};
-use sallyd::sandbox::HARNESS_EXIT_EVENT;
+use sallyd::sandbox::{HARNESS_EXIT_EVENT, ImageRef};
 use sallyd::session::{
     AGENT_SOCK, ChatSource, ClientLeft, LLM_SOCK, ModelStart, Registry, SessionInfo, StartError,
     StopOutcome, StopReason,
@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 mod common;
+use common::built::client_image;
 use common::container::*;
 use common::served::*;
 
@@ -698,9 +699,22 @@ fn args_of(x: &Lx, event: &str) -> Vec<Value> {
 /// same harness is answered.
 #[test]
 fn rt_inf_03_a_sessions_own_harness_has_its_requests_checked() {
+    has_its_requests_checked(test_image());
+}
+
+/// The image job: the same with the harness on the built image, the clients added and the harness's
+/// command replaced by one that idles.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_harness_of_a_session_has_its_requests_checked() {
+    has_its_requests_checked(client_image("harness"));
+}
+
+/// RT-INF-03's assertions on a session whose harness is on `image`.
+fn has_its_requests_checked(image: ImageRef) {
     rt().block_on(async {
         let x = Lx::new();
-        let reg = registry(&x);
+        let reg = registry_with(&x, image);
         let (s, h) = asking(&x, &reg).await;
         let route = "/v1/chat/completions";
         let post = |body: &Value| {
@@ -727,9 +741,22 @@ fn rt_inf_03_a_sessions_own_harness_has_its_requests_checked() {
 /// served answers it.
 #[test]
 fn rt_inf_05_a_sessions_own_harness_reaches_no_other_route() {
+    reaches_no_other_route(test_image());
+}
+
+/// The image job: the same with the harness on the built image, the clients added and the harness's
+/// command replaced by one that idles.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_harness_of_a_session_reaches_no_other_route() {
+    reaches_no_other_route(client_image("harness"));
+}
+
+/// RT-INF-05's assertions on a session whose harness is on `image`.
+fn reaches_no_other_route(image: ImageRef) {
     rt().block_on(async {
         let x = Lx::new();
-        let reg = registry(&x);
+        let reg = registry_with(&x, image);
         let (s, h) = asking(&x, &reg).await;
         assert_eq!(status(&h, "/v1/models", "").await, "200", "control");
         let served = args_of(&x, "llm.request");

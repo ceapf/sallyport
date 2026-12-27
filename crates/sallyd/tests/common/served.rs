@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use sallyd::approvals::hub::Hub;
 use sallyd::sandbox::{AuditSink, HarnessRequest, ImageRef, RoleRunning, UNLOAD_EVENT};
 use sallyd::session::{LLM_SOCK, ModelStart, Registry, SessionInfo, StartError};
 use serde_json::{Value, json};
@@ -34,10 +35,17 @@ const COSTLY: &str = "spin-on-this";
 
 /// A registry on the fixture's audit and operational log.
 pub fn registry(x: &Lx) -> Arc<Registry> {
-    x.registry_logged(
+    registry_with(x, test_image())
+}
+
+/// [`registry`] with `harness` as the image of a session's harness.
+pub fn registry_with(x: &Lx, harness: ImageRef) -> Arc<Registry> {
+    x.registry_of(
         x.events.clone() as Arc<dyn AuditSink>,
         Some(test_image()),
+        harness,
         x.oplog.clone(),
+        Arc::new(Hub::default()),
     )
 }
 

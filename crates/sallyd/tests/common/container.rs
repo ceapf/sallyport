@@ -1115,6 +1115,18 @@ impl Lx {
         oplog: sallyd::oplog::Oplog,
         hub: Arc<sallyd::approvals::hub::Hub>,
     ) -> Arc<Registry> {
+        self.registry_of(audit, default_image, test_image(), oplog, hub)
+    }
+
+    /// [`registry_hub`](Self::registry_hub) with `harness` as the image of a session's harness.
+    pub fn registry_of(
+        &self,
+        audit: Arc<dyn AuditSink>,
+        default_image: Option<ImageRef>,
+        harness: ImageRef,
+        oplog: sallyd::oplog::Oplog,
+        hub: Arc<sallyd::approvals::hub::Hub>,
+    ) -> Arc<Registry> {
         Registry::new(RegistryParts {
             launcher: self.launcher.clone(),
             audit,
@@ -1124,7 +1136,7 @@ impl Lx {
             data: self.f.root.join("home/.local/share/sallyport"),
             images: Bundled {
                 workspace: default_image,
-                harness: Some(test_image()),
+                harness: Some(harness),
                 ..Default::default()
             },
             host_memory: HOST_MEMORY,
