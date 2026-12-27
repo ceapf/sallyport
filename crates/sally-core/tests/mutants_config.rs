@@ -635,6 +635,7 @@ fn every_cited_proof_test_exists() {
             "crates/sally-core/tests",
             "crates/sally-core/src/audit",
             "crates/sally-core/src/secrets",
+            "crates/sallyd/src/egress",
             "crates/sallyd/src/sandbox",
             "crates/sallyd/src/rpc",
             "crates/sallyd/src/session",

@@ -170,6 +170,56 @@ async fn the_first_end_stands() {
     assert_eq!(e.kind(), io::ErrorKind::TimedOut);
 }
 
+/// A flush of either half is done at once, without an error, and leaves the pair as it was, whatever
+/// the buffer holds, whoever waits and whoever has left or ended: a write puts its bytes where the
+/// reader takes them and wakes it. Two exclusions of the mutation run rest on this
+/// (`.cargo/mutants.toml`).
+#[test]
+fn a_flush_is_done_at_once_in_every_state() {
+    fn flushed(w: &mut (impl AsyncWrite + Unpin + std::fmt::Debug), state: &str) {
+        let before = format!("{w:?}");
+        let done = Pin::new(&mut *w).poll_flush(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(done, Poll::Ready(Ok(()))), "{state}: {done:?}");
+        assert!(format!("{w:?}") == before, "{state}: the pair has changed");
+    }
+    /// A direction from empty to full, with either side waiting.
+    fn filled(w: &mut (impl AsyncWrite + Unpin + std::fmt::Debug), r: &mut Reader, most: usize) {
+        let cx = &mut Context::from_waker(Waker::noop());
+        flushed(w, "empty");
+        let mut byte = [0u8; 1];
+        let read = Pin::new(&mut *r).poll_read(cx, &mut ReadBuf::new(&mut byte));
+        assert!(read.is_pending(), "control: the reader waits");
+        flushed(w, "empty, the reader waits");
+        let one = Pin::new(&mut *w).poll_write(cx, &[7]);
+        assert!(matches!(one, Poll::Ready(Ok(1))), "{one:?}");
+        assert_eq!(r.0.lock().held, [7], "held before the flush");
+        flushed(w, "one byte for a reader that waited");
+        let rest = Pin::new(&mut *w).poll_write(cx, &bytes(most));
+        assert!(
+            matches!(rest, Poll::Ready(Ok(n)) if n == most - 1),
+            "{rest:?}"
+        );
+        flushed(w, "full");
+        let more = Pin::new(&mut *w).poll_write(cx, &[7]);
+        assert!(more.is_pending(), "control: the writer waits");
+        flushed(w, "full, the writer waits");
+    }
+    let (mut proxy, mut thread) = pair();
+    filled(&mut proxy, &mut thread.from_proxy, DOWN_BYTES);
+    filled(&mut thread.to_proxy, &mut proxy.from_client, UP_BYTES);
+    proxy.to_client.end(Ended::Whole);
+    thread.to_proxy.fail(io::ErrorKind::ConnectionReset);
+    flushed(&mut proxy, "ended");
+    flushed(&mut thread.to_proxy, "failed");
+
+    let (mut proxy, thread) = pair();
+    drop(thread);
+    flushed(&mut proxy, "the reader has left");
+    let (proxy, mut thread) = pair();
+    drop(proxy);
+    flushed(&mut thread.to_proxy, "the reader has left");
+}
+
 /// Far more turns than one poll of a task gets.
 const TURNS: usize = 1_000;
 

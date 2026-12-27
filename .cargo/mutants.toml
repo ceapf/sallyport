@@ -104,4 +104,11 @@ exclude_re = [
   # longer than its own marker. Proof: fit_tests.rs `a_value_as_long_as_its_marker_is_the_only_tie`.
   # `fit` holds exactly this one `>`; a second would need its own line here.
   'crates/sally-core/src/audit/fit\.rs:\d+:\d+: replace > with >= in fit$',
+  # Same value (rule i): `Poll::from(Ok(()))` is `Poll::Ready(Ok(()))`, the whole body of the
+  # writer's flush, and the proxy half's flush only hands that on. A write is with the reader at
+  # once, so there is nothing to flush; the test also holds that a flush changes nothing in the
+  # pair. If the writer's flush ever does work, both entries go in the same change.
+  # Proof: pair_tests.rs `a_flush_is_done_at_once_in_every_state`.
+  'crates/sallyd/src/egress/pair\.rs:\d+:\d+: replace <impl AsyncWrite for Writer>::poll_flush -> Poll<io::Result<\(\)>> with Poll::from\(Ok\(\(\)\)\)$',
+  'crates/sallyd/src/egress/pair\.rs:\d+:\d+: replace <impl AsyncWrite for ProxyHalf>::poll_flush -> Poll<io::Result<\(\)>> with Poll::from\(Ok\(\(\)\)\)$',
 ]
