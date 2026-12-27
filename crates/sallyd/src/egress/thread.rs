@@ -115,7 +115,40 @@ impl Door {
 
 /// The thread's runtime. Its drop waits for nothing, so that it may go anywhere: also on the
 /// daemon's thread, when the thread cannot be started.
-struct Loop(Option<Runtime>);
+pub(crate) struct Loop(Option<Runtime>);
+
+impl Loop {
+    /// A runtime for one thread.
+    pub(crate) fn build() -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(Self(Some(runtime)))
+    }
+
+    /// Runs `work` on a thread of its own, both called `name`, and a panic in it is reported as
+    /// one of `name`. Every stream is closed on that thread, what a panic left too, before it
+    /// counts as ended; `ended` is told then, with how long the thread had been left behind.
+    pub(crate) fn run(
+        self,
+        name: &'static str,
+        crash: CrashReporter,
+        runs: ThreadRuns,
+        work: impl Future<Output = ()> + Send + 'static,
+        ended: impl FnOnce(Option<Duration>) + Send + 'static,
+    ) -> io::Result<()> {
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                if let Some(runtime) = &self.0 {
+                    runtime.block_on(async { crash.owned(name, work).await });
+                }
+                drop(self);
+                ended(runs.ended());
+            })?;
+        Ok(())
+    }
+}
 
 impl Drop for Loop {
     fn drop(&mut self) {
@@ -126,15 +159,15 @@ impl Drop for Loop {
 }
 
 /// How a thread is counted and reported.
-pub(super) struct Kept {
+pub(crate) struct Kept {
     /// Its count and its session's hold on it.
-    pub(super) thread: (ThreadRuns, ThreadHeld),
-    /// Where a panic on it is reported, as one of `net.sock`.
-    pub(super) crash: CrashReporter,
+    pub(crate) thread: (ThreadRuns, ThreadHeld),
+    /// Where a panic on it is reported, as one of its socket.
+    pub(crate) crash: CrashReporter,
     /// Where the end of one that was left behind is told.
-    pub(super) oplog: Oplog,
+    pub(crate) oplog: Oplog,
     /// The session, for that line.
-    pub(super) session: String,
+    pub(crate) session: String,
 }
 
 /// Starts the thread over `listener`, for at most `in_flight` admitted clients and the one ahead of
@@ -158,11 +191,7 @@ fn start_with<L: Listen>(
     in_flight: usize,
     kept: Kept,
 ) -> io::Result<(mpsc::Receiver<Caller>, Door)> {
-    let runtime = Loop(Some(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?,
-    ));
+    let runtime = Loop::build()?;
     let listener = {
         let _within = runtime.0.as_ref().map(Runtime::enter);
         listen()?
@@ -177,24 +206,17 @@ fn start_with<L: Listen>(
     let (cut, cutting) = oneshot::channel();
     let (ended, over) = oneshot::channel::<()>();
     let work = serve(listener, callers, in_flight.saturating_add(1), cutting);
-    std::thread::Builder::new()
-        .name(NET_SOCK.to_owned())
-        .spawn(move || {
-            if let Some(runtime) = &runtime.0 {
-                runtime.block_on(async { crash.owned(NET_SOCK, work).await });
-            }
-            // What a panic left is closed here, on this thread, before it counts as ended.
-            drop(runtime);
-            if let Some(after) = runs.ended() {
-                let after = after.as_millis().to_string();
-                oplog.warn(
-                    "egress",
-                    "a net.sock thread that its session had left behind has ended",
-                    &[("session", &session), ("after_ms", &after)],
-                );
-            }
-            drop(ended);
-        })?;
+    runtime.run(NET_SOCK, crash, runs, work, move |left| {
+        if let Some(after) = left {
+            let after = after.as_millis().to_string();
+            oplog.warn(
+                "egress",
+                "a net.sock thread that its session had left behind has ended",
+                &[("session", &session), ("after_ms", &after)],
+            );
+        }
+        drop(ended);
+    })?;
     let door = Door {
         cut: Some(cut),
         over,

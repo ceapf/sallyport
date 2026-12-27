@@ -65,6 +65,7 @@ use crate::rpc::drive::{CallFn, Driver};
 use crate::rpc::line::{Line, LineParts};
 use crate::rpc::record::Recorder;
 use crate::sandbox::budget::{HostMemory, admit_memory};
+use crate::sandbox::threads::StuckThreads;
 use crate::sandbox::{
     ArgvError, AuditSink, InstanceSocket, LaunchError, Launcher, Podman, Role, Running,
     SessionPaths, Stand, UserIds, WorkspaceRequest,
@@ -153,6 +154,10 @@ pub enum StartError {
     /// nothing of it was made.
     #[error(transparent)]
     HostMemory(#[from] HostMemory),
+    /// Too many threads of ended sessions are still there for a session with a model; nothing of it
+    /// was made.
+    #[error(transparent)]
+    StuckThreads(#[from] StuckThreads),
     /// No session id could be drawn.
     #[error("session id: {0}")]
     Id(#[source] io::Error),
@@ -510,6 +515,7 @@ impl Registry {
             let workspace = validated.manifest.manifest().runtime.memory;
             let host = self.p.host_memory.bytes();
             admit_memory(workspace.bytes(), m.size.memory, host)?;
+            self.p.launcher.admits_instance()?;
         }
         let id = fresh_id(&self.p.scope).map_err(StartError::Id)?;
         let sid = id.as_str().to_owned();

@@ -246,6 +246,9 @@ pub enum InstanceClaimError {
     /// until its session's stop has removed them when a failed launch's cleanup gave up.
     #[error("the one model slot is held by session {0}'s instance (container sp-infer-{0})")]
     Busy(String),
+    /// Too many threads of ended sessions are still there ([`super::threads::MAX_STUCK_THREADS`]).
+    #[error(transparent)]
+    StuckThreads(#[from] StuckThreads),
 }
 
 /// What one live session holds.
@@ -404,6 +407,15 @@ impl Sessions {
         self.lock().held.contains_key(id)
     }
 
+    /// Whether one more session with a thread may start now ([`super::threads::MAX_STUCK_THREADS`]).
+    /// It reserves nothing: [`Self::reserve`] and [`Self::claim_instance`] look again.
+    ///
+    /// # Errors
+    /// [`StuckThreads`] when too many are left behind.
+    pub(crate) fn admits_thread(&self) -> Result<(), StuckThreads> {
+        self.lock().threads.admit()
+    }
+
     /// The threads that ended sessions left behind and that have not ended.
     #[must_use]
     pub fn threads_left(&self) -> usize {
@@ -502,8 +514,8 @@ impl Sessions {
     /// liveness check, so a release or a stop cannot come between them.
     ///
     /// # Errors
-    /// [`InstanceClaimError`] when `id` is not live or its session is stopping, or the slot is
-    /// held (by any session).
+    /// [`InstanceClaimError`] when `id` is not live or its session is stopping, the slot is held (by
+    /// any session), or too many threads were left behind to start the instance's.
     pub(crate) fn claim_instance(&self, id: &str) -> Result<(), InstanceClaimError> {
         let mut live = self.lock();
         if !live.admits(id) {
@@ -512,6 +524,7 @@ impl Sessions {
         if let Some(holder) = &live.instance {
             return Err(InstanceClaimError::Busy(holder.clone()));
         }
+        live.threads.admit()?;
         live.instance = Some(id.to_owned());
         Ok(())
     }
@@ -1268,6 +1281,22 @@ mod tests {
         left.pop();
         assert_eq!(s.threads_left(), 7);
         s.reserve("c", vec![], threaded).unwrap();
+    }
+
+    /// With eight threads left behind no instance launches, into a session that was admitted before
+    /// that too, and the slot stays free; with seven one does.
+    #[test]
+    fn eight_threads_left_behind_refuse_an_instance() {
+        let s = Arc::new(Sessions::new(BIG, MANY));
+        s.reserve("a", vec![], 1).unwrap();
+        let mut left: Vec<ThreadRuns> = (0..8).map(|_| s.thread_of("old").0).collect();
+        let why = StuckThreads { left: 8 };
+        assert_eq!(s.admits_thread(), Err(why.clone()));
+        let refused = s.claim_instance("a");
+        assert_eq!(refused, Err(InstanceClaimError::StuckThreads(why)));
+        left.pop();
+        assert_eq!(s.admits_thread(), Ok(()));
+        s.claim_instance("a").unwrap();
     }
 
     /// Only a session with a `net.sock` gets a thread for it.

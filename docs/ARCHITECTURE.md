@@ -1008,8 +1008,8 @@ request is `-32000` with `data`
   the cleanup's first try, whose detail is the panic message (masked before any cut) or a fixed
   literal. The launch's guard hands the container, the directories, the claim and the forms to
   that cleanup, which releases the forms of a launch that ends before its handle exists. Any
-  other start failure is `shutting-down`, `host-memory` (§5.4) or
-  `start-failed` with its own `session.refuse`, but for a start whose client left once the
+  other start failure is `shutting-down`, `host-memory` (§5.4), `stuck-threads` (§7, for a session
+  with a model) or `start-failed` with its own `session.refuse`, but for a start whose client left once the
   workspace was launched (§4.1, below). A start whose `manifest.acknowledged_risk` or
   `manifest.warn` entry could not be written, or whose writing task failed, launches nothing;
   its `session.refuse` (`start-failed`) carries the session's `id` and, in `detail`, the entry
@@ -2302,9 +2302,27 @@ sallyport/
   A stop gives the thread 1 s, beside its wait for the entries; for the last 100 ms of it the thread
   is told to close whatever it has, so that one which only waits for a slow reader ends too. One
   that has not ended by then cannot be ended: it is left behind (an oplog line, and another when it
-  ends) and keeps its session's descriptors reserved until then. With 8 left behind, a session with
-  `network.mode: proxy` is refused `stuck-threads`, right after the live-session limit is checked;
-  the live ones go on.
+  ends) and keeps its session's descriptors reserved until then. With 8 left behind, those of
+  `infer.sock` counted with them, a session with `network.mode: proxy` is refused `stuck-threads`,
+  right after the live-session limit is checked; the live ones go on.
+- **The thread of `infer.sock`** (`sandbox/infer_thread.rs`; RT-NET-15). An engine can send open files
+  with its bytes too, so each inference instance has such a thread, from its start until its container
+  is confirmed gone. It alone connects to the engine, with the checks of `sandbox/connect.rs`, and
+  reads, writes and closes these streams; the engine's backend asks it for a connection and gets
+  the other half of a pair as above. The stream is never on `sallyd`'s one scheduler thread, not
+  even when the backend gives a connect up: the thread then closes it. A backend that drops its half
+  is done with the engine, so the stream is closed at once and nothing more is delivered. While a
+  close waits, the next connect to the same engine waits behind it. Once the engine was ready, a wait
+  past the backend's connect limit (5 s) loses it, and its session ends `model-lost`; before that the
+  start goes on trying until its own limit (300 s). The instance's stop does not wait for this thread,
+  because its limits leave no time for that: from the moment the container is gone the thread is told
+  to end and counts as left behind until it has. So does one that nothing holds, for the moment that
+  its end takes: a create that needs a thread of either kind can then be refused with only 7 really
+  held, the session's descriptors stay reserved, and `sallyd`'s line at its exit can count it. With 8
+  left behind of either kind, a create with a model is refused `stuck-threads` before anything of the
+  session exists (`session.refuse`), and an instance's claim of the model slot, in one step with the
+  slot, is refused the same way (`sandbox.refuse`). A thread that ends later than 1 s after its
+  container is an oplog line.
 - **The line** (`egress/line.rs`; RT-NET-15). `sallyd`'s one scheduler thread reads and parses what
   clients and upstreams send, and a task that wants to run waits behind every task that is ready. A
   bound for each connection would add up over the up to 1024 of a session. So all of a session's
@@ -2649,8 +2667,8 @@ sallyport/
     `sandbox.launch`.
   - `session.refuse` (actor `sallyd`, decision `refuse`): `{method, id?, reason, detail?,
     error?, cause?, client}`; reasons `unknown-session`, `listing-failed`, `shutting-down`,
-    `host-memory`, `start-failed`, `launch-lost`, `stop-failed`. A `start-failed` carries `id` when the
-    start had minted one, but for a start whose paths could not be made or whose own task was
+    `host-memory`, `stuck-threads`, `start-failed`, `launch-lost`, `stop-failed`. A `start-failed`
+    carries `id` when the start had minted one, but for a start whose paths could not be made or whose own task was
     lost; and `cause: disconnect` when the client left before anything was launched. A `launch-lost` (a
     launch task that was lost) carries `id`.
   - `rpc.cancel` (actor `harness`): `{id}`, only for a cancel that matches an in-flight call,

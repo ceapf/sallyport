@@ -19,9 +19,9 @@ use crate::egress::server::ADMISSION_EXTRA;
 /// `llm.sock`, `out.sock`, `net.sock`), the connections on `agent.sock` and `llm.sock`, a running
 /// `shell` command's pipes and process handles, the watchdog's init directory and cgroup event
 /// files, what the observers of its instance and its harness hold, the three connections of its
-/// harness's output, and what the runtime of its `net.sock` thread holds, with the one client that
-/// waits there for a slot. Rounded up past their sum
-/// (`fixed_part_covers_every_holder`).
+/// harness's output, what the runtime of its `net.sock` thread holds, with the one client that
+/// waits there for a slot, and what that of its instance's thread holds, with the way to the engine.
+/// Rounded up past their sum (`fixed_part_covers_every_holder`).
 pub(crate) const SESSION_FIXED_FDS: u64 = 64;
 
 /// The budget the live sessions share: half of the raised soft `RLIMIT_NOFILE`.
@@ -169,7 +169,7 @@ mod tests {
     use crate::llm::server::MAX_CONNECTIONS as LLM_CONNECTIONS;
     use crate::rpc::agent::MAX_CONNECTIONS as AGENT_CONNECTIONS;
 
-    /// What the runtime of a `net.sock` thread holds: its poll and a second handle of it, its waker,
+    /// What the runtime of a thread that owns a sandbox's streams holds: its poll and a second handle of it, its waker,
     /// and its handle of the process's signals.
     const THREAD_RUNTIME_FDS: u64 = 4;
 
@@ -239,7 +239,8 @@ mod tests {
         // init's pidfd, two event files and the three connections of its output. Instance: its
         // init's pidfd, two event files and its init's /proc directory. The thread of net.sock: its
         // runtime's (`a_threads_runtime_holds_few_descriptors`) and the one client that waits there
-        // for a slot, whose upstream does not exist yet.
+        // for a slot, whose upstream does not exist yet. The instance's thread: its runtime's, and
+        // the instance's root, its socket's handle and the stream while it connects.
         let listeners = 4;
         let shell = 8;
         let watchdog = 3;
@@ -247,7 +248,8 @@ mod tests {
         let instance = 4;
         let conns = u64::try_from(AGENT_CONNECTIONS + LLM_CONNECTIONS).unwrap_or(u64::MAX);
         let thread = THREAD_RUNTIME_FDS + 1;
-        let sum = conns + listeners + shell + watchdog + harness + instance + thread;
+        let engine = THREAD_RUNTIME_FDS + 3;
+        let sum = conns + listeners + shell + watchdog + harness + instance + thread + engine;
         assert!(SESSION_FIXED_FDS >= sum, "{sum}");
     }
 

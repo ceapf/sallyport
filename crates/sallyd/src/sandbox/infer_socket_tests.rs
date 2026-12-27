@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
@@ -10,7 +10,11 @@ use rustix::fs::{Mode, OFlags};
 use serde_json::json;
 
 use super::*;
+use crate::daemon::crash::CrashReporter;
+use crate::egress::thread::Kept;
 use crate::rpc::testkit::{Row, Sink, WAIT, joined};
+use crate::sandbox::argv::INFER_SOCKET;
+use crate::sandbox::infer_thread::{self, Way};
 use crate::sandbox::overlap::RoleState;
 use crate::sandbox::types::SessionId;
 
@@ -31,6 +35,9 @@ impl std::io::Write for Lines {
 /// An instance's socket whose root is a directory of the test's, and what is written of it.
 struct Rig {
     dir: PathBuf,
+    /// Stands for the init's `/proc/<pid>`.
+    proc_dir: OwnedFd,
+    _way: Way,
     socket: Arc<InstanceSocket>,
     sink: Arc<Sink>,
     sessions: Arc<Sessions>,
@@ -65,13 +72,23 @@ impl Rig {
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
         };
+        let proc_dir = fd.unwrap();
+        let kept = Kept {
+            thread: sessions.thread_of("s-1"),
+            crash: CrashReporter::channel().0,
+            oplog: oplog.clone(),
+            session: "s-1".to_owned(),
+        };
+        let way = infer_thread::start(proc_dir.try_clone().unwrap(), kept).unwrap();
         let socket = Arc::new(InstanceSocket {
-            proc_dir: Some(Arc::new(fd.unwrap())),
+            asks: Some(way.asks()),
             ids,
             refusals,
         });
         Self {
             dir,
+            proc_dir,
+            _way: way,
             socket,
             sink,
             sessions,
@@ -90,7 +107,7 @@ impl Rig {
     /// The same name through the root's descriptor: short enough to bind a socket to, however
     /// long the temporary folder's path is (a mutation run's is).
     fn short_name(&self) -> PathBuf {
-        let root = self.socket.proc_dir.as_ref().unwrap().as_raw_fd();
+        let root = self.proc_dir.as_raw_fd();
         PathBuf::from(format!("/proc/self/fd/{root}/root{INFER_SOCKET}"))
     }
 
@@ -316,12 +333,10 @@ async fn a_handle_of_no_instance_is_gone() {
     let r = Rig::new("gone");
     let shown = format!("{:?}", r.socket.refusals);
     assert!(shown.contains("s-1"), "{shown}");
-    assert_eq!(
-        reach(None, r.socket.ids).await.unwrap_err(),
-        ConnectError::Gone
-    );
-    // Control: with its root and a listener there, the same call connects.
+    let gone = dial(None, r.socket.ids).await;
+    assert_eq!(gone.unwrap_err(), ConnectError::Gone);
+    // Control: with its thread and a listener there, the same call connects.
     let _listener = UnixListener::bind(r.short_name()).unwrap();
-    let to = r.socket.proc_dir.clone();
-    assert!(reach(to, r.socket.ids).await.is_ok());
+    let asks = r.socket.asks.as_ref();
+    assert!(dial(asks, r.socket.ids).await.is_ok());
 }

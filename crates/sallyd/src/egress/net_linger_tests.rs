@@ -6,20 +6,18 @@
 //! In each test the control is the wait itself: the thread that has the clients was held for as
 //! long as the socket lingers.
 
-use std::io::{IoSlice, Write as _};
-use std::mem::MaybeUninit;
-use std::net::{TcpListener, TcpStream as StdTcp};
-use std::os::fd::AsFd;
+use std::net::TcpStream as StdTcp;
 use std::os::unix::net::UnixStream as StdUnix;
 use std::time::Instant as Real;
 
-use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg, sockopt};
+use rustix::net::SendFlags;
 
 use super::super::super::carry::READ_BYTES;
 use super::super::super::pair::UP_BYTES;
 use super::super::super::server::ADMISSION_BURST;
 use super::*;
 use crate::egress::held::{HELD, longest_pause};
+use crate::egress::slow::{lingering, send_with};
 
 /// How long a socket's close waits, where a test waits for the end of it.
 const LINGER: Duration = Duration::from_secs(3);
@@ -28,32 +26,6 @@ const TICK: Duration = Duration::from_millis(50);
 /// The session of these tests has all the descriptors there are, so another gets one only once
 /// the first is released and its thread has ended.
 const ALL_FDS: u64 = 10;
-
-/// A connected socket whose last close waits for `time` unless the peer, the second, is dropped.
-fn lingering(time: Duration) -> (StdTcp, StdTcp) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let mut socket = StdTcp::connect(listener.local_addr().unwrap()).unwrap();
-    let (peer, _) = listener.accept().unwrap();
-    socket.set_nonblocking(true).unwrap();
-    while socket.write(&[0; 65536]).is_ok() {}
-    sockopt::set_socket_linger(&socket, Some(time)).unwrap();
-    (socket, peer)
-}
-
-/// What the wait of these tests hangs on: `client`'s other end has `text` and `socket`'s last close.
-fn send_with(client: impl AsFd, text: &[u8], socket: StdTcp) {
-    let mut room = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = SendAncillaryBuffer::new(&mut room);
-    let fds = [socket.as_fd()];
-    assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
-    let sent = sendmsg(
-        client,
-        &[IoSlice::new(text)],
-        &mut control,
-        SendFlags::empty(),
-    );
-    assert_eq!(sent.unwrap(), text.len());
-}
 
 /// [`send_with`] for a client whose thread reads already, so that the wait is that thread's and
 /// never the test's own: `ahead` is more than the proxy's side holds, and this test's runtime,

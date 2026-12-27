@@ -1,8 +1,9 @@
 //! One HTTP exchange with an inference engine (ARCHITECTURE §4.4): one request, one connection.
 //! hyper frames it; the bounds are here (RT-INF-08). A reply's head is at most [`MAX_HEAD`] bytes,
 //! and every byte read off the connection counts toward the exchange's cap before anything is
-//! decoded: heads, chunk framing and body alike. The reads are plain reads, so a descriptor sent
-//! along never becomes one of `sallyd`'s: the kernel closes it, on this thread
+//! decoded: heads, chunk framing and body alike. The connection here is a pair in memory; the
+//! engine's own is on its instance's thread (`sandbox/infer_thread.rs`), whose reads are plain reads,
+//! so a descriptor sent along never becomes one of `sallyd`'s: the kernel closes it, on that thread
 //! (THREAT_MODEL.md, section 6).
 //! TODO(#550): refuse descriptors on the socket itself once rustix has `SO_PASSRIGHTS`.
 //!

@@ -72,6 +72,19 @@ impl Shared {
             w.wake();
         }
     }
+
+    /// Resolves once the reader is dropped.
+    async fn reader_gone(&self) {
+        poll_fn(|cx| {
+            let mut p = self.lock();
+            if p.reader_gone {
+                return Poll::Ready(());
+            }
+            p.writing = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await;
+    }
 }
 
 /// The side of a direction that takes its bytes out.
@@ -187,15 +200,7 @@ impl Writer {
 
     /// Resolves once the reader is dropped.
     pub async fn reader_gone(&self) {
-        poll_fn(|cx| {
-            let mut p = self.0.lock();
-            if p.reader_gone {
-                return Poll::Ready(());
-            }
-            p.writing = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await;
+        self.0.reader_gone().await;
     }
 
     fn end(&self, how: Ended) {
@@ -296,6 +301,15 @@ pub struct ThreadHalf {
     pub to_proxy: Writer,
     /// What the proxy sends, on its way to the client.
     pub from_proxy: Reader,
+}
+
+impl ThreadHalf {
+    /// Resolves once the proxy's half is dropped, wherever the two sides of this one are by then.
+    /// For the task that has them: a direction wakes one task of each side.
+    pub fn proxy_gone(&self) -> impl Future<Output = ()> + Send + use<> {
+        let pipe = Arc::clone(&self.to_proxy.0);
+        async move { pipe.reader_gone().await }
+    }
 }
 
 /// A connection's two halves.

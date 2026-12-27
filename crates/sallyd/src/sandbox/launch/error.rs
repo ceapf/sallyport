@@ -275,6 +275,7 @@ impl LaunchError {
             | Self::NoSession(_) => "no-session",
             Self::Harness(HarnessClaimError::Claimed(_)) => "overlap",
             Self::Instance(InstanceClaimError::Busy(_)) => "model-busy",
+            Self::Instance(InstanceClaimError::StuckThreads(_)) => "stuck-threads",
             Self::GpuUnsupported => "gpu-unsupported",
             Self::ImageMismatch { .. } => "image-mismatch",
             Self::EngineMismatch(_) => "engine-mismatch",

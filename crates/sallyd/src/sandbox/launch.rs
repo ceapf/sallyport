@@ -56,6 +56,7 @@ use super::overlap::{Needs, RoleWork, Sessions, claims};
 use super::podman::Podman;
 use super::scan::{LaunchScan, ScanLimits, scan_mounts};
 use super::storage::StorageCheck;
+use super::threads::StuckThreads;
 use super::types::{
     CheckedRuntime, ImageRef, Installation, ModelLease, Role, SessionPaths, UserIds,
 };
@@ -540,8 +541,18 @@ impl Launcher {
         self.unfinished.ids()
     }
 
-    /// How many threads of ended sessions' `net.sock` wait for the kernel now (RT-NET-15).
-    /// Shutdown says it, and waits for none.
+    /// Whether a session with a model may start now, before anything of it exists: not while too
+    /// many threads are left behind (RT-NET-15). Its instance's claim looks again. A refusal is the
+    /// caller's to audit.
+    ///
+    /// # Errors
+    /// [`StuckThreads`].
+    pub(crate) fn admits_instance(&self) -> Result<(), StuckThreads> {
+        self.sessions.admits_thread()
+    }
+
+    /// How many threads of ended sessions wait for the kernel now, those of a `net.sock` and those
+    /// of an `infer.sock` (RT-NET-15). Shutdown says it, and waits for none.
     #[must_use]
     pub fn threads_left(&self) -> usize {
         self.sessions.threads_left()
