@@ -902,15 +902,17 @@ Read in tokio 1.55.0 and measured 2026-12-27 on the development host.
 - `Sleep` waits without a look at the clock when the budget is used up. `timeout` looks at its
   timer without one when it is the work inside that used it up (`time/timeout.rs`).
 - With the session's one line, a release build, and all connections with bytes ready before the
-  start: the longest that a task woken from another thread waited, over six runs of each row.
+  start: the longest that a task woken from another thread waited, over six runs with clients and
+  six with upstreams that never stop, on a quiet machine.
 
   | Connections | Clients | Upstreams | At the stop | The stop itself |
   | --- | --- | --- | --- | --- |
-  | 32 | 1.3 ms | 5.8 ms | 2.4 ms | 4.5 ms |
-  | 256 | 1.3 ms | 2.8 ms | 4.1 ms | 36 ms |
-  | 1024 | 11 ms | 12 ms | 45 ms | 0.13 s |
+  | 32 | 2.1 ms | 1.1 ms | 2.5 ms | 3.8 ms |
+  | 256 | 7.9 ms | 2.3 ms | 3.3 ms | 25 ms |
+  | 1024 | 4.6 ms | 4.4 ms | 4.0 ms | 0.10 s |
 
-  Every connection's `egress.close` was in the log once the stop had ended.
+  Beside other work (load 40 on 32 threads) the longest was 31 ms, and 123 ms at a stop. Every
+  connection's `egress.close` was in the log once the stop had ended.
 
 ## What a crossing between two threads costs (`egress/pair.rs`)
 
