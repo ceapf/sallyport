@@ -16,6 +16,7 @@ use crate::egress::addr::HostNets;
 use crate::egress::ca::SessionTls;
 use crate::egress::hostaddrs::HostAddrsError;
 pub(super) use crate::egress::inject::testing::{credentials, credentials_of, value};
+use crate::egress::line::TURN_BYTES;
 use crate::egress::policy::{Grant, Policy, Rule};
 use crate::egress::server::{Interception, Parts};
 use crate::sandbox::AuditSink;
@@ -196,6 +197,21 @@ pub(super) struct Upstream {
     stall: bool,
     /// When notified, closes (`close_notify`) without having read a request.
     hangup: Option<Arc<tokio::sync::Notify>>,
+    flood: Option<Flood>,
+}
+
+/// Upstreams whose responses never end.
+#[derive(Clone)]
+pub(super) struct Flood {
+    /// Where the upstreams run, one after the other, so that they send while the proxy's thread is
+    /// busy.
+    pub(super) on: Vec<tokio::runtime::Handle>,
+    /// What each writes at once.
+    pub(super) piece: usize,
+    /// How many each has sent, one count for each that was asked.
+    pub(super) sent: Arc<Mutex<Vec<Arc<AtomicU64>>>>,
+    /// They begin once this says so.
+    pub(super) go: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Upstream {
@@ -229,6 +245,16 @@ impl Upstream {
                     return;
                 }
             }
+            if let Some(flood) = &self.flood {
+                let sent = Arc::<AtomicU64>::default();
+                flood.sent.lock().unwrap().push(Arc::clone(&sent));
+                let zeros = vec![b'0'; flood.piece];
+                let _ = flood.go.clone().wait_for(|go| *go).await;
+                while tls.write_all(&zeros).await.is_ok() {
+                    sent.fetch_add(zeros.len() as u64, Ordering::SeqCst);
+                }
+                return;
+            }
             // A keep-alive response, then the upstream closes (an upstream idle timeout).
             if req.starts_with("GET /then-eof ") {
                 let _ = tls.shutdown().await;
@@ -242,10 +268,22 @@ impl Upstream {
 impl Dialer for Upstream {
     type Stream = DuplexStream;
     async fn dial(&self, _: SocketAddr) -> io::Result<DuplexStream> {
-        *self.dials.lock().unwrap() += 1;
-        let (near, far) = duplex(1 << 20);
+        let nth = {
+            let mut dials = self.dials.lock().unwrap();
+            *dials += 1;
+            *dials
+        };
+        // One that floods has room for a few turns, so that all of them are full soon.
+        let room = if self.flood.is_some() {
+            4 * TURN_BYTES
+        } else {
+            1 << 20
+        };
+        let (near, far) = duplex(room);
         let up = self.clone();
-        tokio::spawn(async move { up.answer(far).await });
+        let on = self.flood.as_ref().map(|f| f.on[nth % f.on.len()].clone());
+        on.unwrap_or_else(tokio::runtime::Handle::current)
+            .spawn(async move { up.answer(far).await });
         Ok(near)
     }
 }
@@ -327,6 +365,7 @@ pub(super) struct Opts {
     pub(super) fail_on: Option<&'static str>,
     pub(super) stall: bool,
     pub(super) hangup: Option<Arc<tokio::sync::Notify>>,
+    pub(super) flood: Option<Flood>,
     /// The granted secret's value.
     pub(super) value: String,
 }
@@ -346,6 +385,7 @@ impl Default for Opts {
             fail_on: None,
             stall: false,
             hangup: None,
+            flood: None,
             value: value(0),
         }
     }
@@ -380,6 +420,7 @@ pub(super) fn rig(o: Opts) -> Rig {
         ended: Arc::default(),
         stall: o.stall,
         hangup: o.hangup,
+        flood: o.flood,
     };
     let (seen, dials, ended) = (
         Arc::clone(&up.seen),
