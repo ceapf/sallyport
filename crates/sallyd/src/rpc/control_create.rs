@@ -355,6 +355,7 @@ fn refused_start_id(e: &StartError) -> Option<&str> {
         | StartError::Socket { id, .. }
         | StartError::Engine { id, .. }
         | StartError::ModelSocket { id, .. }
+        | StartError::Output { id, .. }
         | StartError::Stopped { id }
         | StartError::Left { id, .. } => Some(id),
         StartError::Unwanted { id } => id.as_deref(),
@@ -383,6 +384,7 @@ fn start_reason(e: &StartError) -> &'static str {
         | StartError::Socket { .. }
         | StartError::Engine { .. }
         | StartError::ModelSocket { .. }
+        | StartError::Output { .. }
         | StartError::Stopped { .. }
         | StartError::Unwanted { .. }
         | StartError::Left { .. }

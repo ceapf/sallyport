@@ -51,6 +51,7 @@ use crate::sandbox::ending::{Ending, Stand};
 use crate::sandbox::engine::barred_files;
 use crate::sandbox::harness_exit::HarnessInit;
 use crate::sandbox::harness_observer::HarnessObserver;
+use crate::sandbox::harness_output::OutputLink;
 use crate::sandbox::images::Chosen;
 use crate::sandbox::images::PresentImage;
 use crate::sandbox::inside::{Expect, check_in_container};
@@ -313,8 +314,9 @@ pub(super) enum Extra {
         plan: Box<WatchPlan>,
         paths: SessionPaths,
     },
-    /// A harness or an inference instance: neither has directories of its own.
-    Role,
+    /// A harness, with the reader of its output, or an inference instance: neither has directories
+    /// of its own.
+    Role(Option<Arc<OutputLink>>),
 }
 
 /// A launched container's handle.
@@ -935,7 +937,7 @@ impl Extra {
     fn fits(&self, role: Role) -> bool {
         match self {
             Self::Workspace { .. } => role == Role::Workspace,
-            Self::Role => role != Role::Workspace,
+            Self::Role(_) => role != Role::Workspace,
         }
     }
 
@@ -1006,7 +1008,7 @@ fn finish(
                 observed,
             },
         )))),
-        Extra::Role => {
+        Extra::Role(output) => {
             let eye = |pidfd| Eye {
                 launcher: Arc::clone(launcher),
                 subject: subject.clone(),
@@ -1016,7 +1018,7 @@ fn finish(
                 observed,
                 pidfd,
             };
-            let observer = observer(init, eye, &launcher.crash)?;
+            let observer = observer(init, eye, output, &launcher.crash)?;
             Ok(Launched::Role(RoleRunning {
                 container,
                 name,
@@ -1039,13 +1041,14 @@ fn finish(
 }
 
 /// The observer of an inference instance or a harness, started on what step 6 opened (`eye`, given
-/// the init's pidfd).
+/// the init's pidfd); a harness's with the reader of its `output`.
 ///
 /// # Errors
 /// [`LaunchError::Internal`] for a workspace, which has its watchdog.
 fn observer(
     init: Init,
     eye: impl FnOnce(Arc<rustix::fd::OwnedFd>) -> Eye,
+    output: Option<Arc<OutputLink>>,
     crash: &CrashReporter,
 ) -> Result<Observer, LaunchError> {
     match init {
@@ -1055,7 +1058,8 @@ fn observer(
         }
         Init::Harness(init) => {
             let eye = eye(init.pidfd());
-            Ok(Observer::Harness(HarnessObserver::spawn(eye, init, crash)))
+            let observer = HarnessObserver::spawn(eye, init, output, crash);
+            Ok(Observer::Harness(observer))
         }
         Init::Workspace => Err(LaunchError::Internal(
             "a workspace started as another role's container".into(),

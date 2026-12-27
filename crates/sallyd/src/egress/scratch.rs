@@ -37,6 +37,17 @@ pub(crate) fn scratch(group: &str, name: &str) -> Scratch {
     Scratch(dir)
 }
 
+/// `sp-<group>-<pid>-<name>` in the temporary directory, empty: short enough for the path of a
+/// socket in it (`SUN_LEN`), where `target/` is too deep, in a mutation run's copy of the tree
+/// above all.
+pub(crate) fn scratch_for_sockets(group: &str, name: &str) -> Scratch {
+    let dir = std::env::temp_dir().join(format!("sp-{group}-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Not recursive: others may write to the temporary directory, so a name already taken fails.
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    Scratch(dir)
+}
+
 /// An empty directory in memory (`/dev/shm`), for a test whose many audit appends each wait for
 /// the disk and that proves nothing about durability. On a host without `/dev/shm`: `scratch`.
 /// A killed test leaves its `/dev/shm/sallyd-test-*` behind.

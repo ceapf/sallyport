@@ -56,6 +56,81 @@ pub fn executable(path: &Path, body: &[u8]) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The output channel of a harness that a test launches by itself, without the start of a session
+/// (`session/channel.rs`): `out.sock` in `sockets`, the folder the harness gets as its socket
+/// folder, whose connections are taken and read to their end until one harness has made its three,
+/// each under a name of its own. Then it is removed, so that the folder holds what the session put
+/// there. A name that comes again is the next harness's, after one that ended before its third.
+/// Nothing without that folder: such a launch is refused.
+pub fn take_output(sockets: &Path) {
+    take_output_to(sockets, None);
+}
+
+/// [`take_output`], and each connection's bytes, its name first, sent to `to` at its end.
+pub fn take_output_to(sockets: &Path, to: Option<std::sync::mpsc::Sender<Vec<u8>>>) {
+    let Ok(dir) = std::fs::File::open(sockets) else {
+        return;
+    };
+    // Through its fd: the fixture's paths are longer than `SUN_LEN`.
+    let at = Path::new("/proc/self/fd")
+        .join(std::os::fd::AsRawFd::as_raw_fd(&dir).to_string())
+        .join("out.sock");
+    let bind = || std::os::unix::net::UnixListener::bind(&at);
+    let listener = match bind() {
+        Ok(l) => l,
+        // The one of an earlier request, which no harness has made its three connections to.
+        Err(_) if at.exists() => return,
+        // One that its harness had used, and which has just gone.
+        Err(_) => bind().expect("out.sock"),
+    };
+    std::thread::spawn(move || {
+        let mut named = Vec::new();
+        while named.len() < 3 {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut name = [0];
+            if std::io::Read::read_exact(&mut c, &mut name).is_err() {
+                continue; // Its harness ended before it named it.
+            }
+            if named.contains(&name) {
+                named.clear();
+            }
+            named.push(name);
+            let to = to.clone();
+            std::thread::spawn(move || {
+                let Some(to) = to else {
+                    let _ = std::io::copy(&mut c, &mut std::io::sink());
+                    return;
+                };
+                let mut said = name.to_vec();
+                std::io::Read::read_to_end(&mut c, &mut said).unwrap();
+                let _ = to.send(said);
+            });
+        }
+        // The session may be gone by now, and its folder with it.
+        let _ = std::fs::remove_file(&at);
+        drop(dir);
+    });
+}
+
+/// Waits until a harness with the socket folder `sockets` has its output channel ([`take_output`]).
+pub async fn output_taken(sockets: &Path) {
+    let at = sockets.join("out.sock");
+    for _ in 0..600 {
+        if !at.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the harness never opened its output connections");
+}
+
+/// What a harness's `argv` mounts as its socket folder; `None` for another role's.
+fn harness_folder(argv: &[String]) -> Option<PathBuf> {
+    argv.iter().find(|a| *a == TASK_VAR)?;
+    let spec = argv.iter().find_map(|a| a.split_once(":/run/sallyport:"));
+    Some(PathBuf::from(spec?.0))
+}
+
 /// A podman wrapper at `<at>/podman`, whose script is `body(at, real)` with both paths as text.
 /// The scripts write the paths unescaped, so neither may hold a quote, a backslash or a space.
 pub fn wrap_podman(at: &Path, real: &Path, body: impl FnOnce(&str, &str) -> String) -> PathBuf {
@@ -1115,15 +1190,19 @@ impl Lx {
         oplog: sallyd::oplog::Oplog,
         hub: Arc<sallyd::approvals::hub::Hub>,
     ) -> Arc<Registry> {
-        self.registry_of(audit, default_image, test_image(), oplog, hub)
+        let images = Bundled {
+            workspace: default_image,
+            harness: Some(test_image()),
+            ..Default::default()
+        };
+        self.registry_with(audit, images, oplog, hub)
     }
 
-    /// [`registry_hub`](Self::registry_hub) with `harness` as the image of a session's harness.
-    pub fn registry_of(
+    /// [`registry_hub`](Self::registry_hub) whose default images are `images`.
+    pub fn registry_with(
         &self,
         audit: Arc<dyn AuditSink>,
-        default_image: Option<ImageRef>,
-        harness: ImageRef,
+        images: Bundled,
         oplog: sallyd::oplog::Oplog,
         hub: Arc<sallyd::approvals::hub::Hub>,
     ) -> Arc<Registry> {
@@ -1134,11 +1213,7 @@ impl Lx {
             ids: ids(),
             sockets: self.xdg.join("sallyport"),
             data: self.f.root.join("home/.local/share/sallyport"),
-            images: Bundled {
-                workspace: default_image,
-                harness: Some(harness),
-                ..Default::default()
-            },
+            images,
             host_memory: HOST_MEMORY,
             oplog,
             approver: hub,
@@ -1230,14 +1305,23 @@ impl Lx {
         self.events.list().len()
     }
 
-    /// The harness request of the session `tag` (its workspace launched first).
+    /// The harness request of the session `tag` (its workspace launched first), and the stand-in
+    /// that takes its output.
     #[allow(dead_code)] // Only the role launch tests launch a harness.
     pub fn harness(&self, v: &ValidatedManifest, tag: &str) -> HarnessRequest {
+        self.harness_at(v, self.paths(tag))
+    }
+
+    /// [`harness`](Self::harness) for the session at `paths`, one a registry started.
+    #[allow(dead_code)] // As above.
+    pub fn harness_at(&self, v: &ValidatedManifest, paths: SessionPaths) -> HarnessRequest {
+        take_output(&paths.harness_sockets());
         HarnessRequest {
-            paths: self.paths(tag),
+            paths,
             manifest: Arc::new(v.clone()),
             default_image: Some(test_image()),
             task: super::task(),
+            output: None,
         }
     }
 
@@ -1318,9 +1402,20 @@ impl Lx {
     }
 
     /// `podman create <argv>`, `podman init`, then `podman start`, all hermetic, in the
-    /// launcher's order (conmon, and a `--timeout` clock, start at `init`); the container id.
+    /// launcher's order (conmon, and a `--timeout` clock, start at `init`); the container id. A
+    /// harness has its output channel by then.
     pub async fn create_and_start(&self, argv: Vec<String>) -> String {
-        let out = self.hermetic(&argv).await;
+        let id = self.start_without_entry(&argv).await;
+        if let Some(sockets) = harness_folder(&argv) {
+            output_taken(&sockets).await;
+        }
+        id
+    }
+
+    /// [`create_and_start`](Self::create_and_start), but a harness is not waited for: for an image
+    /// without the entry that opens its output channel.
+    pub async fn start_without_entry(&self, argv: &[String]) -> String {
+        let out = self.hermetic(argv).await;
         let id = out.lines().last().unwrap().to_owned();
         self.hermetic(&["init".to_owned(), id.clone()]).await;
         self.hermetic(&["start".to_owned(), id.clone()]).await;
@@ -1328,8 +1423,11 @@ impl Lx {
     }
 
     /// Runs hermetic podman with `args` (as the launcher would, so with [`super::task`] where a
-    /// harness's argv names it); stdout on success.
+    /// harness's argv names it, and with that harness's [`take_output`]); stdout on success.
     pub async fn hermetic(&self, args: &[String]) -> String {
+        if let Some(sockets) = harness_folder(args) {
+            take_output(&sockets);
+        }
         let task = args.iter().any(|a| a == TASK_VAR).then(super::task);
         let mut podman = self.podman.create_with(task.as_ref());
         let out = podman.args(args).output().await.unwrap();

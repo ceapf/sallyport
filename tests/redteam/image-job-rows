@@ -17,5 +17,6 @@ RT-NET-10 the_built_image_gets_the_same_answers_past_the_relay the_built_image_e
 RT-SEC-09 the_built_image_meets_interception_for_grant_hosts_only
 RT-SEC-13 the_built_image_gets_no_plain_http_to_a_grant_host
 RT-AG-09 the_built_image_contains_a_fork_bomb_under_both_limits
+RT-AUD-03 the_built_harness_that_lost_its_relay_ends_relay
 RT-AG-11 hands::the_built_harness_has_no_hands
 RT-AG-12 hands::the_built_workspace_reaches_no_harness_socket

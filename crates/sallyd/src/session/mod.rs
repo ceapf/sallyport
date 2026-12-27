@@ -2,12 +2,16 @@
 //! assembles around the sandbox driver.
 
 pub mod accepted;
+pub mod byte_rate;
 pub mod exit;
 pub mod lookup;
+pub mod output;
 pub mod secrets;
+pub mod taking;
 pub mod types;
 
 mod cause;
+mod channel;
 mod instance;
 mod model;
 mod registry;

@@ -76,7 +76,7 @@ impl ToolHandler for Echo {
     }
 }
 
-/// A started harness container and the broker serving its two sockets.
+/// A started harness container and the broker serving its `agent.sock` and `llm.sock`.
 struct Harness {
     container: String,
     agent: Handle,

@@ -33,7 +33,7 @@ gh, pip, SDKs) work unmodified and never see a token.
 |---|---|---|---|
 | **inference** (Z2) | GPU, read-only weights | network, mounts, secrets | `infer.sock` (created by llama-server) |
 | **workspace** (Z3, "hands") | manifest mounts, egress proxy, `runtime.image` toolchain | GPU, model access, tool socket | `net.sock` (proxy mode only) + CA bundle (§4) |
-| **harness** (Z4, "brain") | `llm.sock`, `agent.sock` | mounts, network, GPU | `llm.sock`, `agent.sock` |
+| **harness** (Z4, "brain") | `llm.sock`, `agent.sock`, `out.sock` (its own output) | mounts, network, GPU | `llm.sock`, `agent.sock`, `out.sock` |
 
 - Each role gets its **own** host socket directory (`sessions/<id>/workspace/`, `sessions/<id>/harness/`); no role can see another's sockets.
 - Start order: workspace (idle: `entry --idle` = shim if proxy mode, then sleep under `--init`) → harness. Harness exit ends the session; workspace death fails it; teardown kills both.
@@ -52,7 +52,7 @@ gh, pip, SDKs) work unmodified and never see a token.
 
 ### 3.3 Shim, stdio, task
 - `sally-shim` becomes a generic relay, still std-only and static: `--listen 127.0.0.1:3128=/run/sallyport/net.sock` (workspace), `--listen 127.0.0.1:8080=/run/sallyport/llm.sock` (harness), `--stdio <sock>`.
-- The harness's stdout/stderr are the conversation channel: line-oriented, control characters neutralized by the broker (§6.4), streamed as `session.output`; `sessions.input` writes a line to its stdin. Task text arrives as `SALLY_TASK` (≤ 64 KiB).
+- The harness's stdout/stderr are the conversation channel, read through its `out.sock` in parts, never put together to lines: control characters neutralized by the broker (§6.4), streamed as `session.output`. Its stdin is empty, and no method writes to it. Task text arrives as `SALLY_TASK` (≤ 64 KiB).
 - Reference harness (M4): ~200 lines of Python using the stock `openai` and `mcp` packages inside the harness image. No Sallyport-specific client code.
 
 ### 3.4 MCP gateway (basic, M4)

@@ -46,6 +46,7 @@ use super::instance::{Message, RoleLeft, in_stop_order};
 use super::model::{LLM_SOCK, ModelSession, ModelStart};
 use super::rounds::why;
 use super::supervise::{EndLeft, StopLeft, Stopping, Supervised, WorkspaceLeft};
+use super::taking::NotTaken;
 use super::types::{StopReason, fresh_id};
 use crate::approvals::Gated;
 use crate::approvals::action::{ActionKey, ContentKey};
@@ -213,6 +214,16 @@ pub enum StartError {
         /// Why.
         #[source]
         source: io::Error,
+    },
+    /// The harness has no output channel: its socket could not be bound, or its entry did not open
+    /// its three connections as it has to; the session ended `start-failed`.
+    #[error("the harness's output: {source}")]
+    Output {
+        /// The session the start minted; the refusal names it.
+        id: String,
+        /// Why.
+        #[source]
+        source: NotTaken,
     },
     /// The session's end began while it started, for a reason of its own (a stop by id,
     /// `runtime.timeout`, `sallyd`'s stop). Its log names it, and says whether its stop
@@ -414,8 +425,9 @@ impl Registry {
     /// `disconnect`, and is answered [`StartError::Left`] once that stop ended or failed, or
     /// [`StartError::Unwanted`] with nothing launched. It looks at the signal, and at
     /// [`Registry::shutdown`], before the workspace's launch, after it, after `session.start` and
-    /// before a harness's launch: a launch under way is not cut, and what it made is removed. A client that
-    /// leaves as the start succeeds may still be answered `Ok`: the caller ends that session.
+    /// before a harness's launch: a launch under way is not cut, and what it made is removed. A
+    /// client that leaves as the start succeeds may still be answered `Ok`: the caller ends that
+    /// session.
     ///
     /// # Errors
     /// [`StartError`], as for [`start`](Self::start).

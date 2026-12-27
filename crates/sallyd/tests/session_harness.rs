@@ -3,9 +3,9 @@
 //! what it is answered on the session's own `llm.sock`.
 //!
 //! The engine is the stand-in (`crates/sally-shim/examples`), the harness the test image, whose
-//! command idles; two bodies run on the built harness image too, in the image job. A harness from a `sessions.create` is in `tests/control/library_chat.rs`, and the
-//! harness's end in `tests/harness_end.rs`. The fixture is `common::container`; these tests never
-//! skip.
+//! command idles; two bodies run on the built harness image too, in the image job. A harness from
+//! a `sessions.create` is in `tests/control/library_chat.rs`, and the harness's end in
+//! `tests/harness_end.rs`. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use sallyd::llm::engine::Limits;
 use sallyd::llm::scripted::Script;
 use sallyd::llm::server::{BURST, RATE};
 use sallyd::sandbox::{HARNESS_EXIT_EVENT, ImageRef};
+use sallyd::session::taking::OUT_SOCK;
 use sallyd::session::{
     AGENT_SOCK, ChatSource, ClientLeft, LLM_SOCK, ModelStart, Registry, SessionInfo, StartError,
     StopOutcome, StopReason,
@@ -289,12 +290,12 @@ fn podman_files(tag: &str) -> (PathBuf, RemoveOnDrop) {
 }
 
 /// RT-FS-10 and RT-AUD-03, a session started with a harness: the start is answered with the
-/// harness running, which finds its two sockets and has a chat answered through its relay.
+/// harness running, which finds its three sockets and has a chat answered through its relay.
 /// `session.start` says that it has one. Its stop takes the three containers in their order. The
 /// host has no door to its model. Control: in-test, the same start without a harness has neither
 /// container nor mark, and has the door.
 #[test]
-fn rt_fs_10_a_session_started_with_a_harness_serves_it_two_sockets() {
+fn rt_fs_10_a_session_started_with_a_harness_serves_it_three_sockets() {
     const WHOLE: &[&str] = &[
         "sandbox.launch workspace",
         "session.start",
@@ -329,7 +330,7 @@ fn rt_fs_10_a_session_started_with_a_harness_serves_it_two_sockets() {
         let begun = x.events.args("session.start").unwrap();
         assert_eq!(begun["harness"], json!(true), "{begun}");
         assert!(reg.has_harness(&s.id) && reg.chat(&s.id).is_none());
-        sockets_are_exactly(&h, &[AGENT_SOCK, LLM_SOCK]).await;
+        sockets_are_exactly(&h, &[AGENT_SOCK, LLM_SOCK, OUT_SOCK]).await;
         let (code, out) = within(&h, &wget_chat(&chat("hi", false))).await;
         assert!(code == 0 && out.contains(r#""content":"hello""#), "{out}");
         until(&x, "the chat's end", || count(&x, "llm.response") == 1).await;
@@ -343,14 +344,15 @@ fn rt_fs_10_a_session_started_with_a_harness_serves_it_two_sockets() {
 
 /// RT-FS-10, a session whose engine is still waited for: its harness's folder is empty, so nobody
 /// is served a call or a chat before both can be. Control: in-test, first, once its engine is
-/// ready the folder has both sockets.
+/// ready the folder has both sockets, and the harness's `out.sock`.
 #[test]
 fn rt_fs_10_no_socket_is_there_while_the_engine_is_waited_for() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
         let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
-        assert_eq!(sockets(&x, &s.id), [AGENT_SOCK, LLM_SOCK], "control");
+        let three = [AGENT_SOCK, LLM_SOCK, OUT_SOCK];
+        assert_eq!(sockets(&x, &s.id), three, "control");
         stop(&reg, &s.id).await;
 
         for harness in [true, false] {
@@ -373,10 +375,10 @@ fn rt_fs_10_no_socket_is_there_while_the_engine_is_waited_for() {
     });
 }
 
-/// RT-AUD-03, a start whose `agent.sock`, `llm.sock` and harness fail in turn: the log of each is
-/// one whole sequence with `session.closed` last, the reason is `start-failed`, and nothing of the
-/// session is left. No harness is launched where a socket failed. Control: in-test, first, the
-/// same start, nothing failing, launches its harness.
+/// RT-AUD-03, a start whose `agent.sock`, `llm.sock`, `out.sock` and harness fail in turn: the log
+/// of each is one whole sequence with `session.closed` last, the reason is `start-failed`, and
+/// nothing of the session is left. No harness is launched where a socket failed. Control: in-test,
+/// first, the same start, nothing failing, launches its harness.
 #[test]
 fn rt_aud_03_a_start_that_fails_at_a_socket_or_its_harness_is_one_sequence() {
     const HEAD: [&str; 4] = [
@@ -393,7 +395,7 @@ fn rt_aud_03_a_start_that_fails_at_a_socket_or_its_harness_is_one_sequence() {
         "session.closed",
     ];
     rt().block_on(async {
-        for step in ["none", AGENT_SOCK, LLM_SOCK, "harness"] {
+        for step in ["none", AGENT_SOCK, LLM_SOCK, OUT_SOCK, "harness"] {
             let (dir, _cleanup) = podman_files(&format!("fails-{step}"));
             let x = Lx::with_podman(|real| harness_podman(&dir, real));
             let reg = registry(&x);
@@ -415,7 +417,8 @@ fn rt_aud_03_a_start_that_fails_at_a_socket_or_its_harness_is_one_sequence() {
             let e = begun.await.unwrap().unwrap_err();
             let of_the_harness: &[&str] = match (step, &e) {
                 (AGENT_SOCK, StartError::Socket { .. })
-                | (LLM_SOCK, StartError::ModelSocket { .. }) => &[],
+                | (LLM_SOCK, StartError::ModelSocket { .. })
+                | (OUT_SOCK, StartError::Output { .. }) => &[],
                 ("harness", StartError::Launch(_)) => {
                     let refused = x.events.args("sandbox.refuse").unwrap();
                     assert_eq!(refused["reason"], "podman", "{refused}");
@@ -695,8 +698,8 @@ fn args_of(x: &Lx, event: &str) -> Vec<Value> {
 
 /// RT-INF-03 on the `llm.sock` that a session binds, asked by its own harness: a chat with an
 /// unknown field, and one whose token limit is past the context, are each refused with a 400 and
-/// one `llm.deny`, and no `llm.request` of theirs is written. Control: in-test, first, a chat of the
-/// same harness is answered.
+/// one `llm.deny`, and no `llm.request` of theirs is written. Control: in-test, first, a chat of
+/// the same harness is answered.
 #[test]
 fn rt_inf_03_a_sessions_own_harness_has_its_requests_checked() {
     has_its_requests_checked(test_image());
@@ -822,14 +825,16 @@ fn rt_aud_02_a_sessions_own_harness_is_read_at_the_session_rate() {
 /// What keeps `llm.sock` away is the type: a session has one source of its chats
 /// (`ChatSource`), and only one with a model of the library comes to that bind. So this guards
 /// against a later change of it; `agent.sock` is kept away by the registry's driven branch.
-/// Control: in-test, first, on the same registry, a session with a model of the library has both
-/// in its harness's folder.
+/// Control: in-test, first, on the same registry, a session with a model of the library, and no
+/// harness, has both in the folder its harness would get.
 #[test]
 fn rt_drv_01_a_driven_session_binds_no_llm_sock() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
-        let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        let mut m = model(&x, "valid");
+        m.harness = None;
+        let s = start(&x, &reg, m).await.unwrap();
         assert_eq!(sockets(&x, &s.id), [AGENT_SOCK, LLM_SOCK], "control");
         stop(&reg, &s.id).await;
 

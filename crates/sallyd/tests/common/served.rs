@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sallyd::approvals::hub::Hub;
+use sallyd::daemon::bundled::Bundled;
 use sallyd::sandbox::{AuditSink, HarnessRequest, ImageRef, RoleRunning, UNLOAD_EVENT};
 use sallyd::session::{LLM_SOCK, ModelStart, Registry, SessionInfo, StartError};
 use serde_json::{Value, json};
@@ -40,10 +41,14 @@ pub fn registry(x: &Lx) -> Arc<Registry> {
 
 /// [`registry`] with `harness` as the image of a session's harness.
 pub fn registry_with(x: &Lx, harness: ImageRef) -> Arc<Registry> {
-    x.registry_of(
+    let images = Bundled {
+        workspace: Some(test_image()),
+        harness: Some(harness),
+        ..Default::default()
+    };
+    x.registry_with(
         x.events.clone() as Arc<dyn AuditSink>,
-        Some(test_image()),
-        harness,
+        images,
         x.oplog.clone(),
         Arc::new(Hub::default()),
     )
@@ -235,13 +240,14 @@ pub fn assert_story(x: &Lx, chats: &[&str], unload: &[&str], reason: &str) {
 
 /// A harness container of session `s` on `image`, whose relay listens for `llm.sock` on port 8080.
 pub async fn harness(x: &Lx, s: &SessionInfo, image: ImageRef) -> RoleRunning {
+    let paths = x.session_paths(&s.id);
+    let sockets = paths.harness_sockets();
     let request = HarnessRequest {
-        paths: x.session_paths(&s.id),
-        manifest: Arc::new(x.f.load("")),
         default_image: Some(image),
-        task: super::task(),
+        ..x.harness_at(&x.f.load(""), paths)
     };
     let h = x.launcher.launch_harness(request).await.unwrap();
+    output_taken(&sockets).await;
     let ready = format!(
         "i=0; until {}; do i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done",
         listening(8080)

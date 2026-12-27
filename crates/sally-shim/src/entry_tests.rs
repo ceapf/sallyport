@@ -14,6 +14,12 @@ fn cmd(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// [`super::run_child`] with this process's own standard output and error.
+fn run_child(command: &[String], causes: &Receiver<Cause>, poll: Duration) -> io::Result<RunEnd> {
+    let own = (Stdio::inherit(), Stdio::inherit());
+    super::run_child(command, own, causes, poll)
+}
+
 fn exited(end: RunEnd) -> ExitStatus {
     match end {
         RunEnd::Exited(s) => s,

@@ -11,7 +11,7 @@
 //! ([`Launcher::take_over`]). A session that is stopping takes no harness: its claim is refused,
 //! and a launch already past that is refused before its `podman start` (one past that look too
 //! starts, and is stopped once its handle is refused and dropped). The start of a session that was
-//! asked for with one launches it, once the engine is ready and both sockets are served
+//! asked for with one launches it, once the engine is ready and its sockets are bound
 //! (`session/model.rs`).
 //!
 //! Right before that `podman start` the launch hands the session the harness's pidfd, so the
@@ -28,6 +28,7 @@ use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, blocking};
 use crate::sandbox::argv::{SOCKETS_GUEST, harness_build};
 use crate::sandbox::dirs::check_harness_dirs;
+use crate::sandbox::harness_output::OutputLink;
 use crate::sandbox::images::Chosen;
 use crate::sandbox::task::Task;
 use crate::sandbox::types::{CheckedRuntime, ImageRef, Role, SessionPaths};
@@ -44,6 +45,8 @@ pub struct HarnessRequest {
     pub default_image: Option<ImageRef>,
     /// What the harness is to do.
     pub task: Task,
+    /// The reader of its output, told of its end. `None`: `harness.exit` says nothing of output.
+    pub output: Option<Arc<OutputLink>>,
 }
 
 impl Launcher {
@@ -102,6 +105,6 @@ impl Launcher {
             built,
             recheck: Recheck::Pins(vec![pin]),
         };
-        Ok((prepared, Extra::Role))
+        Ok((prepared, Extra::Role(req.output.clone())))
     }
 }

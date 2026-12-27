@@ -155,6 +155,10 @@ async fn a_start_that_failed_with_its_session_names_it() {
             id: id(),
             source: io(),
         },
+        StartError::Output {
+            id: id(),
+            source: crate::session::taking::NotTaken::Twice,
+        },
         StartError::Stopped { id: id() },
     ]
     .into_iter()

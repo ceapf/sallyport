@@ -7,6 +7,7 @@ mod common;
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -14,8 +15,11 @@ use std::time::{Duration, Instant};
 
 use common::{
     BinShim, LINE_WAIT, PROMPT, Reaper, Scratch, T, close_at_once, connect, echo, fill_pipe,
-    listen_args, private_loopback, read_exact_vec, shim_bin, uds_server,
+    listen_args, out_server, private_loopback, read_exact_vec, shim_bin, uds_server, variant,
+    variant_main,
 };
+use sally_shim::output::OUT_SOCKET;
+use sally_shim::serve;
 
 // ---- the binary ---------------------------------------------------------------------------
 
@@ -65,26 +69,45 @@ fn rt_net_10_the_binary_rejects_bad_usage_with_exit_code_2() {
     }
 }
 
+/// The binary with an output socket of the tests' ([`common::variant`]); otherwise nothing. Not a
+/// test of anything: `run` mode's tests below run it.
+#[test]
+fn variant_entry() {
+    variant_main(serve);
+}
+
 /// `run` mode: the listeners are bound (readiness on stderr) before the child runs, the shim
 /// exits with the child's status (128 plus the signal for a killed one), and writes nothing to
-/// stdout itself.
+/// stdout itself: no more there than a usage error does (the test harness's own words). What the
+/// child writes, a line shaped like the shim's own among it, is raw on its two connections and
+/// nowhere else, and the third says how it ended.
 #[test]
 fn the_binary_in_run_mode_exits_with_its_childs_status_and_writes_no_stdout() {
-    let s = Scratch::new("runmode");
-    for (n, script, code) in [
-        (12, "exit 3", 3),
-        (13, "kill -9 $$", 137),
-        (14, "exit 0", 0),
+    let usage = Scratch::new("runusage");
+    let nothing = variant(&["run"], &usage.out()).output().unwrap();
+    assert_eq!(nothing.status.code(), Some(2), "control");
+    let said = |end: &str| format!("printf 'o\\377'; echo 'sally-shim: x' >&2; {end}");
+    for (n, end, code, report) in [
+        (12, "exit 3", 3, b"re\x03"),
+        (13, "kill -9 $$", 137, b"rs\x09"),
+        (14, "exit 0", 0, b"re\x00"),
     ] {
+        let s = Scratch::new(&format!("runmode{n}"));
         let addr = private_loopback(n);
-        let out = shim_bin()
-            .args(["run", "--listen", &format!("{addr}={}", s.sock().display())])
-            .args(["--", "/bin/sh", "-c", script])
+        let listen = format!("{addr}={}", s.sock().display());
+        let streams = out_server(&s.out());
+        let script = said(end);
+        let args = ["run", "--listen", &listen, "--", "/bin/sh", "-c", &script];
+        let out = variant(&args, &s.out())
             .stdin(Stdio::null())
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{script}");
-        assert!(out.stdout.is_empty(), "{script}: {:?}", out.stdout);
+        assert_eq!(out.stdout, nothing.stdout, "{script}");
+        let streams = streams.join().unwrap();
+        assert_eq!(streams[0], b"1o\xff", "{script}");
+        assert_eq!(streams[1], b"2sally-shim: x\n", "{script}");
+        assert_eq!(streams[2], report, "{script}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             err,
@@ -121,9 +144,37 @@ fn the_binary_in_run_mode_gives_its_child_an_empty_stdin() {
         (Some(0), "read:secret\n".to_owned()),
         "control"
     );
-    let mut run = shim_bin();
-    run.args(["run", "--", "/bin/sh", "-c", SCRIPT]);
-    assert_eq!(feed(run), (Some(0), "eof\n".to_owned()));
+    let s = Scratch::new("runstdin");
+    let streams = out_server(&s.out());
+    let run = variant(&["run", "--", "/bin/sh", "-c", SCRIPT], &s.out());
+    assert_eq!(feed(run).0, Some(0));
+    assert_eq!(streams.join().unwrap()[0], b"1eof\n");
+}
+
+/// The real binary's output socket is the one fixed path, which this host does not have: `run`
+/// mode ends as a relay that never came up, says which step failed, and starts no command.
+/// Control: the variant with a socket starts the same command.
+#[test]
+fn the_binary_in_run_mode_starts_nothing_without_its_output_socket() {
+    assert!(
+        !Path::new(OUT_SOCKET).exists(),
+        "this host has {OUT_SOCKET}"
+    );
+    let s = Scratch::new("runnoout");
+    let mark = s.sock();
+    let args = ["run", "--", "/bin/touch", mark.to_str().unwrap()];
+    let out = shim_bin().args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let want = "sally-shim: the output socket could not be opened: entity not found\n";
+    assert_eq!(err, want);
+    assert!(!mark.exists(), "the command ran");
+
+    let streams = out_server(&s.out());
+    let ran = variant(&args, &s.out()).output().unwrap();
+    assert_eq!(ran.status.code(), Some(0), "control");
+    assert!(mark.exists(), "control");
+    streams.join().unwrap();
 }
 
 /// `idle` mode with no listener stays up: nothing can end it. Control: a bad mode word exits at

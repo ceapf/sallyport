@@ -1190,6 +1190,8 @@ async fn unguarded_case(x: &Lx, tag: &str, h: &Hostile) -> String {
     let argv = without_hooks_dir(&built.argv, &x.podman.hooks_dir());
     let env = without_private_config(x.podman.environment());
     let runtime = x.runtime.path().display().to_string();
+    // The entry ends when nothing takes its output, and the probe needs it running.
+    take_output(&paths.harness_sockets());
     let run = |args: &[&str]| {
         let mut c = tokio::process::Command::new(x.podman.bin());
         c.args(args)

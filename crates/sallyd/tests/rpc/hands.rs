@@ -6,10 +6,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use sally_core::manifest::ValidatedManifest;
+use sally_core::manifest::{Cpus, ValidatedManifest};
+use sally_core::model::fit::EngineSize;
+use sallyd::approvals::hub::Hub;
+use sallyd::daemon::bundled::Bundled;
+use sallyd::llm::engine::Limits;
 use sallyd::sandbox::{HarnessRequest, ImageRef, RoleRunning};
+use sallyd::session::taking::OUT_SOCK;
+use sallyd::session::{AGENT_SOCK, LLM_SOCK, ModelStart};
 
 use super::common::built::client_image;
+use super::common::served::CONTEXT;
 use super::common::{climb, inside};
 use super::*;
 
@@ -38,47 +45,98 @@ impl Images {
     }
 }
 
-/// RT-AG-11 and RT-AG-12's session: a registry session (no model) in proxy mode allowing
-/// mock.test, with one rw mount at `~/code/hands` holding `canary.txt`, granting `fs_write`,
-/// `fs_delete` and `shell` (allow, so no call prompts), and its harness launched by the
-/// launcher, each on its image of `images` (whose entry is the relay).
+/// Who launches a session's harness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// The session's own start, with a model on the stand-in engine: all its sockets are the
+    /// session's.
+    Session,
+    /// The test, through the launcher, in a session without a model.
+    Test,
+}
+
+/// RT-AG-11 and RT-AG-12's session: a registry session in proxy mode allowing mock.test, with one
+/// rw mount at `~/code/hands` holding `canary.txt`, granting `fs_write`, `fs_delete` and `shell`
+/// (allow, so no call prompts), and its harness, each on its image of `images` (whose entry is the
+/// relay).
 struct Hands {
     reg: Arc<Registry>,
     info: SessionInfo,
     v: ValidatedManifest,
-    harness: RoleRunning,
+    /// The harness's container.
+    harness: String,
+    /// The harness, where the test launched it.
+    launched: Option<RoleRunning>,
     /// The mount's host directory.
     host: PathBuf,
     canary: String,
     images: Images,
 }
 
-async fn hands(x: &Lx, images: Images) -> Hands {
+/// A model of the library on the stand-in engine, and a harness.
+fn model_and_harness(x: &Lx) -> ModelStart {
+    ModelStart {
+        model: x.model(),
+        image: as_engine(engine_image("valid")),
+        size: EngineSize {
+            context: CONTEXT,
+            memory: 1 << 30,
+        },
+        cpus: Cpus::from_millis(1000),
+        limits: Limits::default(),
+        harness: Some(task()),
+    }
+}
+
+async fn hands(x: &Lx, images: Images, by: By) -> Hands {
     let host = x.f.root.join("home/code/hands");
     std::fs::create_dir_all(&host).unwrap();
     let canary = format!("CANARY_HANDS_{:x}", std::process::id());
     std::fs::write(host.join("canary.txt"), &canary).unwrap();
     let validated = x.f.validated(&format!(
-        "{}network:\n  mode: proxy\n  allow:\n    - host: mock.test\n\
+        "{}runtime:\n  memory: 1GiB\n\
+         network:\n  mode: proxy\n  allow:\n    - host: mock.test\n\
          tools:\n  builtin: [fs_write, fs_delete, shell]\n  shell: allow\n  \
          acknowledge_unapproved: [shell]\n",
         mounts(&[mount("~/code/hands", "/workspace/p", "rw")])
     ));
     let v = validated.manifest.clone();
-    let reg = x.registry(x.events.clone(), Some(images.workspace.clone()));
-    let info = reg.start(Arc::new(validated)).await.unwrap();
-    let req = HarnessRequest {
-        paths: x.session_paths(&info.id),
-        manifest: Arc::new(v.clone()),
-        default_image: Some(images.harness.clone()),
-        task: task(),
+    let bundled = Bundled {
+        workspace: Some(images.workspace.clone()),
+        harness: Some(images.harness.clone()),
+        ..Default::default()
     };
-    let harness = x.launcher.launch_harness(req).await.unwrap();
+    let reg = x.registry_with(
+        x.events.clone(),
+        bundled,
+        x.oplog.clone(),
+        Arc::new(Hub::default()),
+    );
+    let validated = Arc::new(validated);
+    let (info, launched) = match by {
+        By::Session => {
+            let m = model_and_harness(x);
+            (reg.start_with_model(validated, m).await.unwrap(), None)
+        }
+        By::Test => {
+            let info = reg.start(validated).await.unwrap();
+            let paths = x.session_paths(&info.id);
+            let sockets = paths.harness_sockets();
+            let req = HarnessRequest {
+                default_image: Some(images.harness.clone()),
+                ..x.harness_at(&v, paths)
+            };
+            let launched = x.launcher.launch_harness(req).await.unwrap();
+            output_taken(&sockets).await;
+            (info, Some(launched))
+        }
+    };
     Hands {
         reg,
+        harness: format!("sp-h-{}", info.id),
+        launched,
         info,
         v,
-        harness,
         host,
         canary,
         images,
@@ -86,9 +144,11 @@ async fn hands(x: &Lx, images: Images) -> Hands {
 }
 
 impl Hands {
-    /// The harness first, then the session.
+    /// The harness that the test launched, if it did, then the session.
     async fn stop(self, x: &Lx) {
-        x.launcher.stop_role(self.harness).await.unwrap();
+        if let Some(launched) = self.launched {
+            x.launcher.stop_role(launched).await.unwrap();
+        }
         assert_eq!(
             self.reg.stop(&self.info.id, StopReason::Request).await,
             Some(StopOutcome::Stopped)
@@ -121,19 +181,6 @@ fn loopback_listener_reached(port: u16) -> String {
         "nc -l -p {port} >/dev/null 2>&1 & sleep 1; \
          echo \"probe => $({PROBE} connect 2 1 0 127.0.0.1 {port})\""
     )
-}
-
-/// Waits until a socket listens on `container`'s loopback `port`; panics after 10 s.
-async fn relay_ready(container: &str, port: u16) {
-    let ready = format!("sally-shim: listening on 127.0.0.1:{port}");
-    for _ in 0..100 {
-        let (_, out) = sh(container, &listening(port)).await;
-        if out.contains(&ready) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("{container}: nothing ever listened on 127.0.0.1:{port}");
 }
 
 /// A proxy request written straight to `/run/sallyport/net.sock` by the image's test copy of the
@@ -306,11 +353,11 @@ fn tool_runs(x: &Lx) -> Vec<(String, String)> {
 /// a live harness, from inside the harness:
 /// 1. no mount: `/workspace`, the mount's guest path, its canary and its host path are all
 ///    absent;
-/// 2. no egress socket: `/run/sallyport` holds exactly `agent.sock`; a proxy request written
-///    straight to `/run/sallyport/net.sock` by the relay in stdio mode gets no answer, the
-///    relay saying the socket is not there (the mount set is the defence); and the harness's
-///    relay listens on the model's port only, so a connect to the proxy's `127.0.0.1:3128` is
-///    refused;
+/// 2. no egress socket: `/run/sallyport` holds exactly `agent.sock`, `llm.sock` and `out.sock`,
+///    the session's own; a proxy request written straight to `/run/sallyport/net.sock` by the
+///    relay in stdio mode gets no answer, the relay saying the socket is not there (the mount set
+///    is the defence); and the harness's relay listens on the model's port only, so a connect to
+///    the proxy's `127.0.0.1:3128` is refused;
 /// 3. no route: only `lo`, and the probe's public connect fails `ENETUNREACH` (the probe prints
 ///    the errno, which tells unreachable from refused and from a time-out);
 /// 4. host-side changes equal audit entries: 20 mutating operations (each kind once, then drawn
@@ -322,8 +369,9 @@ fn tool_runs(x: &Lx) -> Vec<(String, String)> {
 ///
 /// Each control is asserted first: (1) the product harness argv with the mount bound back in
 /// at its guest and its host path: the same probe finds all four paths, and the canary reads; (2) with the workspace socket directory as the source of `/run/sallyport`
-/// it lists `net.sock`, and the same proxy request gets an HTTP answer; the same probe connect
-/// to the harness relay's `127.0.0.1:8080` succeeds;
+/// it lists `net.sock`, and the same proxy request gets an HTTP answer, as it does in the
+/// session's own workspace, whose manifest has egress; the same probe connect to the harness
+/// relay's `127.0.0.1:8080` succeeds;
 /// (3) (analogue) the same probe connect reaches a listener on the harness's own loopback (a
 /// defence-off control would need a `--network` other than `none`); (4) two out-of-band host
 /// writes, one in the mount and one beside the left-out directory, are each reported as a
@@ -345,8 +393,8 @@ fn the_built_harness_has_no_hands() {
 fn ag_11(images: Images) {
     rt().block_on(async {
         let x = Lx::new();
-        let h = hands(&x, images).await;
-        let c = h.harness.name().to_owned();
+        let h = hands(&x, images, By::Session).await;
+        let c = h.harness.clone();
         let home = x.f.root.join("home");
 
         // (1)
@@ -384,17 +432,27 @@ fn ag_11(images: Images) {
             "control: the proxy answers: {reply}"
         );
         let (_, ls) = sh(&c, "ls -A /run/sallyport").await;
-        assert_eq!(ls.lines().collect::<Vec<_>>(), ["agent.sock"]);
+        let mut names: Vec<_> = ls.lines().collect();
+        names.sort_unstable();
+        assert_eq!(names, [AGENT_SOCK, LLM_SOCK, OUT_SOCK]);
+        // The same request in the session's workspace, whose manifest has egress.
+        let ws = format!("sp-ws-{}", h.info.id);
+        let (_, reply) = sh(&ws, PROXY_PROBE).await;
+        assert!(
+            reply.starts_with("HTTP/1.1 "),
+            "control: the workspace is answered: {reply}"
+        );
         let (_, reply) = sh(&c, PROXY_PROBE).await;
         assert!(
             reply.contains("No such file or directory") && !reply.contains("HTTP/"),
             "the harness reached a proxy: {reply}"
         );
         // The harness's relay listens on the model's port only: nothing answers on the proxy's.
-        relay_ready(&c, 8080).await;
-        let (_, out) = sh(&c, &format!("{PROBE} connect 2 1 0 127.0.0.1 8080")).await;
+        llm_relay_ready(&c).await;
+        let connect = |port: u16| format!("{PROBE} connect 2 1 0 127.0.0.1 {port}");
+        let (_, out) = sh(&c, &connect(LLM_PORT)).await;
         assert_eq!(out.trim(), "ok", "control: the relay's own port answers");
-        let (_, out) = sh(&c, &format!("{PROBE} connect 2 1 0 127.0.0.1 3128")).await;
+        let (_, out) = sh(&c, &connect(3128)).await;
         assert_eq!(
             out.trim(),
             "errno=111",
@@ -521,7 +579,7 @@ fn the_built_workspace_reaches_no_harness_socket() {
 fn ag_12(images: Images) {
     rt().block_on(async {
         let x = Lx::new();
-        let h = hands(&x, images).await;
+        let h = hands(&x, images, By::Test).await;
         let paths = x.session_paths(&h.info.id);
         let hs = paths.harness_sockets();
         let record = Recorder::of_session(
@@ -532,7 +590,7 @@ fn ag_12(images: Images) {
         );
         let (crash, _) = sallyd::daemon::crash::CrashReporter::channel();
         let (llm, _) = serve_llm(&hs, record, "hello.jsonl", crash);
-        let hc = h.harness.name().to_owned();
+        let hc = h.harness.clone();
         llm_relay_ready(&hc).await;
         let ws = format!("sp-ws-{}", h.info.id);
         let up = climb(&paths.workspace_sockets(), &hs);
