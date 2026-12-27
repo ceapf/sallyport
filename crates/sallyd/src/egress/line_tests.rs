@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex, repeat};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex, repeat};
 use tokio::sync::oneshot;
 use tokio::task::{JoinSet, yield_now};
 
@@ -149,8 +149,20 @@ async fn one_alone_waits_for_its_next_poll() {
     assert_eq!(once(&spot, |cx| drain(&mut s, cx, 1 << 20)).await, 0);
     for _ in 0..3 {
         let read = once(&spot, |cx| drain(&mut s, cx, 1 << 20)).await;
-        assert_eq!(read, TURN_BYTES);
+        assert_eq!(read, 16 * 1024);
     }
+}
+
+/// A flush reaches the stream below, which may hold back what was written to it.
+#[tokio::test]
+async fn a_flush_goes_through() {
+    let (near, mut far) = duplex(64);
+    let mut s = InLine::new(BufWriter::new(near), Arc::<Line>::default().spot());
+    let mut came = async || poll_fn(|cx| Poll::Ready(drain(&mut far, cx, 10))).await;
+    s.write_all(b"held").await.unwrap();
+    assert_eq!(came().await, 0, "control: nothing was held back");
+    s.flush().await.unwrap();
+    assert_eq!(came().await, 4);
 }
 
 /// A turn in which nothing is read, because there are no bytes or because the task waits for
