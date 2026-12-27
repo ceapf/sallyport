@@ -1,20 +1,22 @@
 //! One session's life after its start.
 //!
 //! The supervisor waits for the first reason (a request, the timeout, a crash, the container's
-//! exit, the loss of the engine of a served model), meanwhile taking the session's inference
-//! instance and its harness when it is handed them (`instance.rs`; an attach moves no clock) and
-//! its model's server (`model.rs`), and ends the session once:
-//! 1. the session's operations close, at once: a call arriving from now on is denied
-//!    `session-stopping`, and nothing new starts;
+//! exit, the harness's, the loss of the engine of a served model), meanwhile taking the session's
+//! inference instance and its harness when it is handed them (`instance.rs`; an attach moves no
+//! clock) and its model's server (`model.rs`), and ends the session once:
+//! 1. the session's door shuts to new instances and harnesses, and a harness that still runs is
+//!    marked as ended by this stop, before anything can end it; then the session's operations
+//!    close: a call arriving from now on is denied `session-stopping`, and nothing new starts;
 //! 2. `session.timeout` (timeout) or `session.crash` (crash);
 //! 3. every pending approval is withdrawn (`approval.withdraw`, `session-stop`);
 //! 4. the stop signal: a running shell is killed, a write or delete that has not begun aborts;
 //!    the agent listener and the model's server shut down meanwhile, a chat under way with its
 //!    `llm.response` (within the listener's grace, after which it is aborted);
 //! 5. at most [`STOP_DRAIN`] for the operations in flight to end, each with its `tool.result`;
-//!    a panic reported meanwhile is audited `session.crash`. Then the engine's end,
-//!    `infer.unload`, for a session with an instance, with the reason of its loss if it was lost
-//!    (a refused entry is an oplog line, and the instance's stop writes it);
+//!    a panic reported meanwhile is audited `session.crash`. Then, for the containers the session
+//!    was handed, the harness's end, `harness.exit`, and the engine's, `infer.unload`, with the
+//!    reason of its loss if it was lost (a refused entry is an oplog line, and that container's
+//!    stop writes it);
 //! 6. the seal: the session's audit handle stops admitting writes, those in
 //!    flight get what is left of the same deadline and of the stop's limit (below), then the one
 //!    `session.stop {reason, in_flight}` is written, and every later write of the handle fails
@@ -22,19 +24,19 @@
 //! 7. the containers, each in rounds of its own of a bounded number of attempts, until every one
 //!    is confirmed gone (`retry_stop`, `rounds.rs`). The stops begin in order, the harness's, the
 //!    instance's, the workspace's, and none waits for another to end: one try at the harness's
-//!    entry (`sandbox.stop`) and one at the instance's (`infer.unload` if unwritten,
-//!    `sandbox.stop`) come first, so theirs precede the workspace's; then all removals run side by
-//!    side, the workspace's once no operation past the drain does more than wait for an entry of
-//!    its own;
+//!    entries (`harness.exit` if unwritten, `sandbox.stop`) and one at the instance's
+//!    (`infer.unload` if unwritten, `sandbox.stop`) come first, so theirs precede the workspace's;
+//!    then all removals run side by side, the workspace's once no operation past the drain does
+//!    more than wait for an entry of its own;
 //! 8. once they succeeded, the session's end (`Launcher::confirm`, in rounds too: nothing of an
 //!    instance or a harness left, the socket directory removed; its `Confirmed` token): `session.closed
 //!    {reason}`, the session's last entry, then its secrets leave the logs' redactors
 //!    (`Launcher::close`, #94); only then is it removed from the live set and are the stops
 //!    answered.
 //!
-//! Step 1 also shuts the session's door to new instances and harnesses and lists it closing, with
-//! the containers it waits for. One the supervisor was not handed (still launching, cleaned
-//! up, or held by someone else) is waited for in step 7, on its role's side (`instance.rs`).
+//! Step 1 also lists the session closing, with the containers it waits for. One the supervisor was
+//! not handed (still launching, cleaned up, or held by someone else) is waited for in step 7, on
+//! its role's side (`instance.rs`).
 //!
 //! So after `session.stop` no tool, approval or rpc entry of the session is written, whatever
 //! its `in_flight`: a write in flight at the deadline lands before it or fails, and a failed
@@ -45,7 +47,7 @@
 //! says how many), a dropped body's `egress.response` included (#72). Such an entry holds the
 //! sandbox's own request text (host, target), redacted with the session's own forms whenever it
 //! lands, plus counts and secret names.
-//! The entries this stop waits for, the watchdog's and the observer's too, are written one after
+//! The entries this stop waits for, the watchdog's and the observers' too, are written one after
 //! the other in the order they were asked for (`sandbox/ending.rs`, with what it leaves open), and
 //! `session.closed` waits for them also when their asker is gone. Steps 2 to 7 wait for them one
 //! second in all, and then go on (`sandbox/limit.rs`): a log that hangs keeps no container. A
@@ -72,7 +74,7 @@ use tokio::sync::mpsc;
 
 use super::exit::Exit;
 use super::instance::{Message, RoleLeft};
-use super::model::{Model, told};
+use super::model::{Ended, Model, told};
 use super::registry::{LOG, Registry, Reply, StopOutcome};
 use super::rounds::{Containers, Round, Rounds, last_requests};
 use super::types::StopReason;
@@ -186,8 +188,8 @@ enum Why {
 
 impl Why {
     /// The first of: a request (or the registry gone: shutdown), the `deadline`, a crash, the
-    /// container's exit, the loss of the session's engine. An instance or a harness
-    /// attached meanwhile, and the model's server, go into `model`.
+    /// container's exit, the loss of the session's engine, the harness's own end. An instance or
+    /// a harness attached meanwhile, and the model's server, go into `model`.
     async fn first(
         requests: &mut mpsc::Receiver<Message>,
         deadline: tokio::time::Instant,
@@ -213,7 +215,10 @@ impl Why {
                 () = &mut timeout => return Self::Other(StopReason::Timeout),
                 Some(c) = crashes.recv() => return Self::Crashed(c),
                 () = exit.exited() => return Self::Other(StopReason::RelayLost),
-                loss = model.lost() => return Self::Lost(loss),
+                end = model.ended() => return match end {
+                    Ended::Lost(loss) => Self::Lost(loss),
+                    Ended::Harness => Self::Other(StopReason::HarnessExit),
+                },
             }
         }
     }
@@ -350,7 +355,9 @@ impl Registry {
             Some(r) => Why::Other(r),
             None => Why::first(&mut requests, deadline, &mut crashes, &exit, &mut model).await,
         };
-        // 1. Before any await.
+        // 1. Before any await. The door and the harness first: none starts from now on, and one that
+        // still runs is ended by this stop, also if it exits in the drain because its sockets close.
+        self.p.launcher.harness_stopping(&sid);
         ops.close();
         let state = self.p.launcher.shut(&sid);
         let Model {
@@ -369,13 +376,16 @@ impl Registry {
         let mut replies = Vec::new();
         let reason = self.reason(why, &record, timeout, &mut replies).await;
         let (deadline, in_flight) = drain(desk, &ops, agent, server).await;
-        // After the drain, whose calls the engine still served. The seal keeps its deadline: a
-        // slow read of the engine's counters, or the wait for the end of one that was lost,
-        // shortens the wait for late writes only.
+        // After the drain, whose calls the harness made and the engine still served. The seal keeps
+        // its deadline: a slow read of either's counters, or the wait for the end of an engine that
+        // was lost, shortens the wait for late writes only.
+        if let Some(h) = harness.as_mut().and_then(RoleLeft::running) {
+            h.ending().await;
+        }
         if let Some(i) = instance.as_mut().and_then(RoleLeft::running) {
             match loss.or_else(|| told(lost.as_mut())) {
                 Some(loss) => i.engine_lost(loss).await,
-                None => i.engine_ending().await,
+                None => i.ending().await,
             }
         }
         self.seal_session(&record, &mut crashes, reason, in_flight, deadline)
@@ -822,8 +832,14 @@ mod tests {
     /// each of the two times it takes the observer's lock. An engine whose loss was told while the
     /// session ended is given [`END_WAIT`] to end by itself. The instance's stop has one more
     /// reading in each of its [`STOP_ATTEMPTS`], the same pauses, and one [`INSTANCE_WAIT`] for
-    /// work on it that is not the stop's own. A harness's stop is an instance's without the
-    /// readings: no observer reads its counters yet (TODO(#28)).
+    /// work on it that is not the stop's own.
+    ///
+    /// A harness that had ended by itself is waited for once in all, before any removal begins, at
+    /// most [`EVENTS_TIMEOUT`], for its observer's reading at that end
+    /// (`HarnessObserver::stopping`, whose look at a kept reason makes it once; no test needs that
+    /// look); one that `sallyd` ends needs none. Its stop has a last reading in each of its [`STOP_ATTEMPTS`] (up to two
+    /// [`EVENTS_TIMEOUT`] reads: its own, and one of its observer's before the lock), and the same
+    /// pauses and [`INSTANCE_WAIT`].
     ///
     /// Untimed waits are outside the relation and fail closed: the launch's own audit appends and
     /// `session.start`, the wait for operations in flight past the drain that do more than wait
@@ -837,8 +853,14 @@ mod tests {
             "{LISTENER_STOP_GRACE:?} > {STOP_DRAIN:?}"
         );
         let reading = EVENTS_TIMEOUT * 3;
-        // Before either removal begins.
-        let before = START_GRACE + EXIT_POLL + ENTRIES_WAIT + STOP_DRAIN + END_WAIT + reading * 2;
+        // Before any removal begins.
+        let before = START_GRACE
+            + EXIT_POLL
+            + ENTRIES_WAIT
+            + STOP_DRAIN
+            + END_WAIT
+            + reading * 2
+            + EVENTS_TIMEOUT;
         // The pauses of one container's round.
         let pauses =
             RM_RETRY * (RM_ATTEMPTS - 1) * STOP_ATTEMPTS + STOP_RETRY * (STOP_ATTEMPTS - 1);
@@ -848,7 +870,7 @@ mod tests {
             + EGRESS_STOP_GRACE
             + EGRESS_ENTRY_GRACE;
         let instance = PODMAN_TIMEOUT + reading * STOP_ATTEMPTS + pauses + INSTANCE_WAIT;
-        let harness = PODMAN_TIMEOUT + pauses + INSTANCE_WAIT;
+        let harness = PODMAN_TIMEOUT + EVENTS_TIMEOUT * 2 * STOP_ATTEMPTS + pauses + INSTANCE_WAIT;
         for (roles, stops) in [
             ("workspace", workspace),
             ("workspace, instance", workspace + instance),

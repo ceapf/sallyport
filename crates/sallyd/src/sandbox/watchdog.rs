@@ -28,7 +28,9 @@
 //! Freezing is guarded: unless the session is being killed, the container is unpaused on every
 //! path, panics included, and a failed unpause kills it. A pause that fails because the container
 //! is gone ends the watchdog. A kill audits `session.resource_limit` first (SI-4) and waits for it
-//! as long as the session's limit lets it (`limit.rs`, at most 1 s), then kills and removes the
+//! as long as the session's limit lets it (`limit.rs`, at most 1 s). Then it ends what else writes
+//! entries of the session (`end_writers`): its operations close, no instance or harness is launched
+//! any more, and a harness is killed through its pidfd. Then it kills and removes the workspace's
 //! container until it is confirmed gone, auditing `session.kill_failed` once if the first attempt
 //! fails and waiting for that entry in what is left of the same time. The kill happens even when
 //! an audit entry cannot be written or the log hangs; a refused entry gets an error line in the
@@ -51,6 +53,7 @@ use super::scan::LaunchScan;
 use super::stage::{Area, StageBounds, Verdict, measure};
 use super::types::SessionPaths;
 use crate::daemon::crash::{CrashReporter, join_text};
+use crate::tools::ops::Ops;
 
 /// How often the floor task reads free space.
 pub(super) const FLOOR_POLL: Duration = Duration::from_millis(250);
@@ -62,7 +65,8 @@ const STATFS_TIMEOUT: Duration = Duration::from_secs(5);
 /// end a healthy relay only if a freeze came before nearly every check of a connect's wait.
 const MIN_GAP: Duration = Duration::from_secs(2);
 const WALK_SPACING: u32 = 4;
-/// How often the observer reads the cgroup's event counters (an inference instance's too).
+/// How often an observer reads its cgroup's event counters: a workspace's, an inference instance's
+/// and a harness's.
 pub(super) const EVENTS_POLL: Duration = Duration::from_secs(1);
 /// A read of the two event files that takes longer counts as unreadable. A stop's last reading
 /// may wait for two of them (the backstop relation test, #92).
@@ -318,6 +322,8 @@ pub(super) struct Target {
     pub exec_gate: Arc<tokio::sync::Mutex<()>>,
     /// The session's writer of the entries its end waits for.
     pub ending: Ending,
+    /// The session's operations, which a kill closes.
+    pub ops: Ops,
 }
 
 /// Bytes accounted at the last accurate measurement.
@@ -751,12 +757,27 @@ impl Shared {
     }
 }
 
-/// Kills and removes the container until it is confirmed gone.
-// TODO(#132): this ends the workspace container only. No daemon path starts a harness today;
-// before one does, a floor kill must end every writer of the session's audit entries.
+/// Ends whoever has entries of the session written besides its workspace, without podman and
+/// without waiting: no instance or harness is launched for it from now on, its operations close (a
+/// call that reaches the tools is denied `session-stopping`), and the harness is killed, since
+/// each call of it that is refused is an entry too. Its container is removed by the session's
+/// stop, which the end of the workspace brings. The signal's error, if it could not be sent.
+fn end_writers(launcher: &Launcher, t: &Target) -> rustix::io::Result<()> {
+    let harness = launcher.shut_harness(&t.sid);
+    t.ops.close();
+    harness.map_or(Ok(()), |h| h.kill())
+}
+
+/// Ends the session's other writers ([`end_writers`]), then kills and removes the workspace's
+/// container until it is confirmed gone. Each try does both.
 async fn kill(launcher: &Launcher, t: &Target) {
-    let mut reported = false;
+    let (mut reported, mut signal_reported) = (false, false);
     loop {
+        if let Err(e) = end_writers(launcher, t)
+            && !std::mem::replace(&mut signal_reported, true)
+        {
+            launcher.harness_not_killed(&t.sid, &e.to_string());
+        }
         let signal = [
             "kill".into(),
             "--signal".into(),

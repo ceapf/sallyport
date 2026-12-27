@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::cgroup::Resource;
 use super::connect::Check;
+use super::harness_exit::{HARNESS_EXIT_EVENT, HarnessExit};
 use super::launch::{DETAIL_STYLE, Subject};
 use super::types::Role;
 use super::unload::{UNLOAD_EVENT, UnloadReason};
@@ -25,14 +26,19 @@ pub(crate) fn resource_limit_entry(sid: &str, args: Value, detail: Option<&str>)
     }
 }
 
-/// `session.resource_limit` for an inference instance's counter `resource` that rose to
-/// `count`: the workspace's entry, with the role named (#132).
+/// `session.resource_limit` for the counter `resource` of an inference instance or a harness
+/// (`role`) that rose to `count`: the workspace's entry, with the role named (#132).
 #[must_use]
-pub(crate) fn instance_limit_entry(subject: &Subject, resource: Resource, count: u64) -> NewEntry {
+pub(crate) fn role_limit_entry(
+    subject: &Subject,
+    role: Role,
+    resource: Resource,
+    count: u64,
+) -> NewEntry {
     subject
         .entry(
             "session.resource_limit",
-            Role::Inference,
+            role,
             [
                 ("resource", resource.name().into()),
                 ("reason", resource.reason().into()),
@@ -48,6 +54,16 @@ pub(crate) fn unload_entry(subject: &Subject, reason: UnloadReason) -> NewEntry 
     subject.entry(
         UNLOAD_EVENT,
         Role::Inference,
+        [("reason", reason.as_str().into())],
+    )
+}
+
+/// `harness.exit` for a harness that ended for `reason`.
+#[must_use]
+pub(crate) fn harness_exit_entry(subject: &Subject, reason: HarnessExit) -> NewEntry {
+    subject.entry(
+        HARNESS_EXIT_EVENT,
+        Role::Harness,
         [("reason", reason.as_str().into())],
     )
 }

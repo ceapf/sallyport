@@ -624,10 +624,22 @@ refusal audits the real role.
   startup and periodic orphan sweeps take an inference container and its probe as they take
   the session's others: when they carry this installation's label and no session owns the
   id's containers of that role (six prefixes).
-- The disk watchdog stays workspace-only. The cgroup event observer watches the workspace and
-  an inference instance; a harness's events are not watched yet (#132). An instance's observer
-  audits `session.resource_limit {role: "inference", resource, reason, count}` as the
-  workspace's does, and writes the engine's end, `infer.unload {role, reason}`, once.
+- The disk watchdog stays workspace-only. The cgroup event observer watches every role: a
+  harness's and an instance's audit `session.resource_limit {role, resource, reason, count}` as
+  the workspace's does.
+- A harness's end is one entry, `harness.exit {role, reason}`, before `session.stop`. The reasons
+  are a closed list. `stopped`: the harness still ran at the first step of its session's stop, or
+  of a kill by the watchdog, whatever its counters say and also if it exits by itself after that.
+  Otherwise it ended by itself: `oom` when a memory kill was counted since its launch, else
+  `unknown`. A memory kill that no reading saw before the cgroup went, or whose reading takes
+  longer than 5 s, is `unknown`. Its observer keeps the reason of the end it sees; the session's
+  stop writes the entry, and `stop_role` a refused one. The end of a harness that its session was
+  not handed can follow `session.stop`, never `session.closed`. The launch hands a pidfd of the
+  init in as its last step before `podman start`, in one step with the look whether the session
+  is stopping: a harness that started can be killed without podman, and one that comes after a
+  stop or a kill began never starts. A harness that ends inside the launch's start grace has no
+  observer yet: the launch fails with `sandbox.refuse`, and no `harness.exit` is written.
+- An instance's observer also writes the engine's end, `infer.unload {role, reason}`, once.
   The reasons are a closed list: `stopped`, `exited`, `oom`, `killed`, `deadline`,
   `malformed`, `connect` (the last three are losses the engine's backend tells of, §4.4). A
   connection that ended early or could not be made gives the engine up to 2 s to end by itself:
@@ -729,11 +741,16 @@ the stage task (`watchdog.rs`):
 - A failed `pause` kills it (`pause-failed`), unless the container is gone; then the watchdog
   ends.
 
-**Killing.** Every kill audits `session.resource_limit` first and waits at most 1 s for it, then
-kills and removes the container, retrying every 2 s until it is confirmed gone. It audits
-`session.kill_failed` once if the first attempt fails, and that entry draws on the same second. The
-kill happens even if an audit write fails or hangs; a late entry is written once the log answers,
-before `session.closed`, and says that it is late (§5.4, "A log that hangs").
+**Killing.** Every kill audits `session.resource_limit` first and waits at most 1 s for it. Then it
+ends the session's other writers of audit entries, without podman: the session's door to new
+harnesses and instances shuts, its operations close (a call is denied `session-stopping`), and its
+harness gets SIGKILL through its pidfd (`harness.exit` says `stopped`). What the harness had sent by
+then is still read, at the two listeners' rates, and recorded (THREAT_MODEL §6). Then it kills and
+removes the workspace's container, retrying every 2 s until it is confirmed gone, the signal to the
+harness with it. The session ends `relay-lost`, and its stop removes the harness's container. The
+kill audits `session.kill_failed` once if the first attempt fails, and that entry draws on the same
+second. The kill happens even if an audit write fails or hangs; a late entry is written once the
+log answers, before `session.closed`, and says that it is late (§5.4, "A log that hangs").
 
 **Cgroup observer** (#27, every session). Between `podman init` and `podman
 start` (step 7), the launcher reads the init's `0::` line of `/proc/<pid>/cgroup` through the
@@ -1113,7 +1130,7 @@ request is `-32000` with `data`
     as the engine claims them, and `reasoning_bytes` as `sallyd` counted what it left out, absent
     when that was none. When a reply held no text and there was some, `sally chat` says that the
     model used its token limit for thinking, or, when it ended by itself, that it gave only its
-    thinking. A reply that was cut, or never came, is an error with its reason (`model-lost`,
+    thinking; of one that ended with a tool call it says that alone. A reply that was cut, or never came, is an error with its reason (`model-lost`,
     `session-stop`, `over-cap`, `engine-error` and the others of `llm.response`), after whatever
     text came. It has no entry of its own in the control log: the session's `llm.response` says
     why, except where the engine's stream was whole and the session's stop came before the client
@@ -1645,13 +1662,16 @@ TODO(#28): the harness container (Task 13).
 - `model-lost`: the engine of the session's model was lost, by its backend's word (§4.4) or since
   it ended by itself, also between two chats. `infer.unload` names the cause. No engine is
   started again.
+- `harness-exit`: the session's harness ended by itself, whatever its `harness.exit` says (§3.5).
+  When the engine is lost at the same moment, `model-lost`. One that the watchdog killed does not
+  end its session so.
 
 **Stop order** (once a stop returns, nothing from the session has any
 further effect):
-1. The session's operations close, before anything else: a call that reaches the tools from now
-   on is denied `session-stopping`. With them its door to new instances and harnesses shuts (step
-   7), and the
-   session is listed `closing`.
+1. Before anything else, and without a wait: the session's door to new instances and harnesses
+   shuts (step 7), a harness that still runs is marked as ended by this stop (§3.5), and the
+   session's operations close: a call that reaches the tools from now on is denied
+   `session-stopping`. The session is listed `closing`.
 2. `session.timeout` or `session.crash`, for those reasons.
 3. Every pending prompt is withdrawn (`approval.withdraw`, `session-stop`); no call queues after
    it. A prompt whose decision has not yet settled its call (its entry is still being written)
@@ -1671,7 +1691,8 @@ further effect):
 5. At most 5 s (`STOP_DRAIN`) for the operations in flight to end, each with its `tool.result`.
    A session task that panics meanwhile is audited `session.crash`, so `session.crash`
    may precede a `session.stop` of any reason; the reason stays the first one. Then, for a
-   session with an inference instance, its engine's end, `infer.unload` (§3.5), with the cause of
+   session with a harness, that harness's end, `harness.exit` (§3.5), and, for one with an
+   inference instance, its engine's end, `infer.unload` (§3.5), with the cause of
    a loss told by then, whatever ended the session. A refused one is an oplog line, and step 7 writes it.
 6. The seal, then the one `session.stop {reason, in_flight}`. The session's
    audit handle (one per session, shared by its tools, approvals desk and agent server) stops
@@ -1681,11 +1702,11 @@ further effect):
    no effect and no reply. A refused write is an oplog line naming only the session and the
    event. `session.stop` has no other writer (the best-effort `start-failed` one included).
 7. The containers. The stops begin in order, the harness's, the instance's, the workspace's, and
-   none waits for another to end. First one try at the harness's entry (`sandbox.stop`), then one
-   at the instance's (`infer.unload` if it is still unwritten, then its `sandbox.stop`; a refused
-   one is written by its next attempt), so that their `sandbox.stop` come before the workspace's.
-   Then each container has its own rounds
-   of up to 3 attempts (`stop_role`, `Launcher::stop`), with its own count, pauses and
+   none waits for another to end. First one try at the harness's entries (`harness.exit` if it is
+   still unwritten, then its `sandbox.stop`), then one at the instance's (`infer.unload` likewise,
+   then its `sandbox.stop`; a refused one is written by its next attempt), so that their
+   `sandbox.stop` come before the workspace's. Then each container has its own rounds of up to 3
+   attempts (`stop_role`, `Launcher::stop`), with its own count, pauses and
    `sandbox.stop_failed`: a `podman rm` that fails or hangs holds back only its own container.
    The workspace's rounds wait for the operations still running past the drain, but not for one
    that only waits for an entry of its own (`tool.run`, `tool.read`, `tool.result`,
@@ -1745,9 +1766,9 @@ lands (the session's egress sink attaches them to each entry and the writer mask
 RT-SEC-07), plus counts and secret names. A panic reported after the seal is an oplog line only.
 
 **One writer for the entries a stop waits for** (`sandbox/ending.rs`). `session.timeout`,
-`session.crash`, `approval.withdraw`, `infer.unload`, `session.stop`, `sandbox.stop`,
-`sandbox.stop_failed` and the watchdog's and the observer's entries come from several tasks, and
-each session has one queue for them. An entry is written once those handed over before it have
+`session.crash`, `approval.withdraw`, `infer.unload`, `harness.exit`, `session.stop`,
+`sandbox.stop`, `sandbox.stop_failed` and the watchdog's and the observers' entries come from
+several tasks, and each session has one queue for them. An entry is written once those handed over before it have
 ended, so the log has them in the order they were asked for. `session.stop` goes the same way, so
 the seal never refuses one that was handed over before it. An entry handed over is tried also
 when its asker is gone; one of the watchdog's, the observer's or the launcher's that the log
@@ -2403,9 +2424,9 @@ sallyport/
     written for the engine) or `backend-error`. `status` is that of the reply prepared, which a
     peer that leaves at that moment may not get. Each of these has `reasoning_bytes` when
     `reasoning_content` was left out of the reply: its bytes, never its text, in the events
-    accepted so far, or in a whole reply that was read to its end and accepted. So a reply that was
-    not streamed and was cut has none, whatever the engine had sent. A `reasoning_content` that is
-    no string is a malformed reply. A chat under way when the server stops is cut: `reason:
+    read so far, or in a whole reply that was read to its end, also when one of them was then
+    refused (`bad-tool-call`). So a reply that was not streamed and was cut has none, whatever the
+    engine had sent. A `reasoning_content` that is no string is a malformed reply. A chat under way when the server stops is cut: `reason:
     session-stop`, with `status: null` when nothing was sent, else `cut: true`. When the
     server stops since the engine is lost, the reason is `model-lost`, and a chat that was sent
     nothing gets its 502. A chat's answer that was ready before the stop is still sent. All this ends

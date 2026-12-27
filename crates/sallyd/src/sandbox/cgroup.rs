@@ -172,6 +172,13 @@ pub(super) fn risen(last: &[(Resource, u64)], now: &[(Resource, u64)]) -> Vec<(R
         .collect()
 }
 
+/// Whether `now` counts a memory kill that `launched`, the counts at launch, did not.
+#[must_use]
+pub(super) fn memory_killed(launched: &[(Resource, u64)], now: &[(Resource, u64)]) -> bool {
+    let grew = risen(launched, now);
+    grew.iter().any(|(r, _)| *r == Resource::Memory)
+}
+
 /// The cgroup2 root, opened `O_PATH` and checked to be a cgroup2 filesystem. Blocking.
 ///
 /// # Errors

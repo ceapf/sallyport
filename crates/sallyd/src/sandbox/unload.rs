@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use super::cgroup::{Resource, risen};
+use super::cgroup::{Resource, memory_killed};
 use super::ending::Stand;
 use super::unwaited::Entrusted;
 use crate::llm::engine::Loss;
@@ -73,11 +73,7 @@ pub(super) fn ended(
     seen: &[(Resource, u64)],
     after: Option<&[(Resource, u64)]>,
 ) -> UnloadReason {
-    let oom = |now: &[(Resource, u64)]| {
-        risen(launched, now)
-            .iter()
-            .any(|(r, _)| *r == Resource::Memory)
-    };
+    let oom = |now: &[(Resource, u64)]| memory_killed(launched, now);
     if oom(seen) || after.is_some_and(oom) {
         UnloadReason::Oom
     } else if after.is_some() {
@@ -145,27 +141,38 @@ pub(super) enum Offer {
     Stop,
 }
 
-/// The write-once rule of an instance's `infer.unload`.
-#[derive(Debug, Default)]
-pub(super) struct Once {
+/// The write-once rule of the entry on a container's end: an instance's `infer.unload`, or a
+/// harness's `harness.exit`.
+#[derive(Debug)]
+pub(super) struct Once<R> {
     /// Where the entry is.
     entry: Stand,
-    /// The first reason offered, kept for a retry when its entry failed.
-    first: Option<UnloadReason>,
+    /// The first reason kept, also for a retry when its entry failed.
+    first: Option<R>,
 }
 
-impl Once {
-    /// The reason to write now for `offer`, or `None` when the entry was written or is on its
-    /// way.
-    pub(super) fn offer(&mut self, offer: Offer) -> Option<UnloadReason> {
+impl<R> Default for Once<R> {
+    fn default() -> Self {
+        Self {
+            entry: Stand::Due,
+            first: None,
+        }
+    }
+}
+
+impl<R: Copy> Once<R> {
+    /// The reason to write now: the first one kept, which is `reason` if there was none, or
+    /// `None` when the entry was written or is on its way.
+    pub(super) fn keep(&mut self, reason: R) -> Option<R> {
         if !self.entry.is_due() {
             return None;
         }
-        let reason = match offer {
-            Offer::Ended(r) | Offer::Lost(r) => r,
-            Offer::Stop => UnloadReason::Stopped,
-        };
         Some(*self.first.get_or_insert(reason))
+    }
+
+    /// Whether a reason is kept, its entry written or not: no other is taken any more.
+    pub(super) fn is_kept(&self) -> bool {
+        self.first.is_some()
     }
 
     /// The entry that was handed over, while it has not ended.
@@ -176,9 +183,19 @@ impl Once {
         }
     }
 
-    /// Where the entry is now. Nothing is offered again, unless one on its way is refused.
+    /// Where the entry is now. Nothing is kept again, unless one on its way is refused.
     pub(super) fn stands(&mut self, entry: Stand) {
         self.entry = entry;
+    }
+}
+
+impl Once<UnloadReason> {
+    /// The reason to write now for `offer`, as [`Self::keep`].
+    pub(super) fn offer(&mut self, offer: Offer) -> Option<UnloadReason> {
+        self.keep(match offer {
+            Offer::Ended(r) | Offer::Lost(r) => r,
+            Offer::Stop => UnloadReason::Stopped,
+        })
     }
 }
 
