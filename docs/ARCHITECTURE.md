@@ -2238,7 +2238,11 @@ sallyport/
   Each read and write there draws on the budget that tokio gives a task for one turn, as those of
   its own streams do: the thread can refill the pair as fast as the proxy empties it, so a client
   that never stops sending would otherwise keep the proxy's task, and every session with it, for as
-  long as it likes.
+  long as it likes. What draws on the same budget in that turn waits too. A time limit around such a
+  read is looked at without it: tokio's `timeout` is, and hyper is given a timer for a head that is
+  (`intercept_parts.rs`). The idle limits and the stop do draw on it, each beside the read in a
+  `select!`, and hold by its order: the stop is looked at before the bytes, or no order is fixed, so
+  that the bytes do not come first every time.
   A proxy that leaves is told apart from one that ended its sending half, and a client's read that
   failed reaches the proxy as an error, never as an end. The thread has `max_connections + 65`
   places, each taken before an accept and given back once that stream is closed, so clients that
@@ -2474,8 +2478,9 @@ sallyport/
     every wait for a head, so an intercepted tunnel's keep-alive idle is 10 s (accepted for v1;
     revisit in #64): it ends `idle-timeout` with no entry when no plaintext byte arrived since
     the handshake or the last response, and `egress.limit head-timeout` (end `limit`) when a
-    head had started. The 300 s idle limit applies only within an exchange (request body,
-    response wait, response body).
+    head had started. That timer is looked at outside the budget of the task that reads, so a
+    client that never stops sending does not outlast it. The 300 s idle limit applies only within
+    an exchange (request body, response wait, response body).
 - **Session CA** (Task 9a-1, `egress::ca`). Made at launch for a session in proxy
   mode with at least one secret grant (`ca::wanted`, the same condition that sets the CA
   variables in the workspace argv). ECDSA P-256; `basicConstraints` CA:true, pathlen 0;

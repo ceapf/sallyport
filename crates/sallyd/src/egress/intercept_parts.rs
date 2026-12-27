@@ -4,15 +4,18 @@
 //! This file holds no `Proxy` method and decides no order of audit and reply: the state machine
 //! in `intercept.rs` calls each of these and keeps that order.
 
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use hyper::body::{Bytes, Incoming};
 use hyper::http::{HeaderValue, Method, Request, Response, StatusCode, Version, header};
-use hyper_util::rt::TokioTimer;
+use hyper::rt::{Sleep, Timer};
 use sally_core::audit::NewEntry;
 use serde_json::json;
+use tokio::task::coop::{Unconstrained, unconstrained};
 
 use crate::egress::authority::{Authority, TARGET_STYLE, with_target};
 use crate::egress::head::MAX_HEAD;
@@ -138,13 +141,51 @@ pub fn upstream_builder() -> hyper::client::conn::http1::Builder {
     b
 }
 
+/// The timer of the limit for a head. hyper looks at it only once a read of the client's stream
+/// waits. One that waits because the task's budget is used up (`pair.rs`) leaves none for tokio's
+/// own timer, which would then wait too. So this one is looked at whatever the budget is.
+#[derive(Debug)]
+struct HeadTimer;
+
+struct HeadSleep(Pin<Box<Unconstrained<tokio::time::Sleep>>>);
+
+impl HeadSleep {
+    fn of(sleep: tokio::time::Sleep) -> Pin<Box<dyn Sleep>> {
+        Box::pin(Self(Box::pin(unconstrained(sleep))))
+    }
+}
+
+impl Future for HeadSleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.as_mut().poll(cx)
+    }
+}
+
+impl Sleep for HeadSleep {}
+
+impl Timer for HeadTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
+        HeadSleep::of(tokio::time::sleep(duration))
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
+        HeadSleep::of(tokio::time::sleep_until(deadline.into()))
+    }
+
+    fn now(&self) -> Instant {
+        tokio::time::Instant::now().into()
+    }
+}
+
 /// hyper's server toward the client: request heads up to `MAX_HEAD - REQUEST_READ` bytes (exact)
 /// and `MAX_HEADERS` lines, each awaited for at most `head`. Half-close as in a spliced tunnel: a
 /// client that shuts its sending side after the request still gets the response.
 pub(super) fn client_builder(head: Duration) -> hyper::server::conn::http1::Builder {
     let mut b = hyper::server::conn::http1::Builder::new();
     b.half_close(true)
-        .timer(TokioTimer::new())
+        .timer(HeadTimer)
         .header_read_timeout(head)
         .max_buf_size(MAX_HEAD)
         .max_header_size(MAX_HEAD - REQUEST_READ)
@@ -205,3 +246,8 @@ pub(super) fn inside_entry(
     }
     with_target(e, v, target, Some(r.audit()))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "intercept_parts_tests.rs"]
+mod tests;

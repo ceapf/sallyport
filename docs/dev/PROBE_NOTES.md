@@ -745,8 +745,11 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
   `chunked` lines reach the service unchanged.
 - Absolute-form, `*`, `CONNECT` inside the connection, HTTP/1.0, no `Host` and two `Host` all
   reach the service. obs-fold is 400, 101 headers and a 9 KiB head are 431, all by hyper.
-- `header_read_timeout` needs `.timer(TokioTimer)`. It runs from when hyper starts waiting for
-  a head: before the first byte and during keep-alive idle too, not from the head's first byte.
+- `header_read_timeout` needs a `.timer(…)`. hyper looks at it only after a read that waits
+  (`poll_read_head`, `conn.rs`), and tokio's `Sleep` waits without a look at the clock when the
+  task's budget is used up. So the proxy's own timer polls its sleep `unconstrained`. The limit runs
+  from when hyper starts waiting for a head: before the first byte and during keep-alive idle too,
+  not from the head's first byte.
   Expiry is `Error::is_timeout()` with no reply. Consequence: an intercepted keep-alive tunnel
   idle for `limits.head` (10 s) between requests is closed; accepted for v1, revisit in #64.
 - A body that fails on its first poll while the response head still sits in hyper's write
