@@ -994,6 +994,10 @@ impl Lx {
             sallyd::sandbox::budget::MAX_LIVE_SESSIONS,
         ));
         let steps = super::steps::steps();
+        let state = f.root.join("notes");
+        std::fs::create_dir_all(&state).unwrap();
+        let notes = sallyd::daemon::unaudited::Notes::open(&std::fs::File::open(&state).unwrap());
+        let notes = notes.unwrap();
         let launcher = Launcher::new(LauncherParts {
             podman: podman.clone(),
             runtime: runtime.clone(),
@@ -1015,6 +1019,7 @@ impl Lx {
             crash,
             cleanup: knobs.cleanup,
             spawner: steps.clone(),
+            notes: Arc::new(notes),
         });
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

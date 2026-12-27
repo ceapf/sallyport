@@ -314,6 +314,74 @@ fn rt_inf_04_an_engine_that_ends_between_chats_ends_its_session_model_lost() {
     });
 }
 
+/// An engine's end is seen, and ends its session, while the log hangs at the entry of a limit it
+/// reached before: that session's workspace is not kept by the log. Control, in-test: both
+/// containers run when the entry is seen waiting, and it is held until the workspace is gone.
+#[test]
+fn an_engines_end_is_seen_while_the_entry_of_a_limit_waits() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        let held = x.events.held(&["session.resource_limit"]);
+        ends_with_its_limits_entry_held(&x, &s).await;
+        let end = Instant::now() + Duration::from_secs(30);
+        while exists(&s.container) {
+            assert!(Instant::now() < end, "the log keeps the workspace");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(x.events.args("session.resource_limit"), None, "control");
+        drop(held);
+        until_ended(&x, &reg).await;
+        let all = x.events.list();
+        let at = |event: &str| all.iter().position(|e| e == event);
+        let limit = at("session.resource_limit").expect("the limit's entry");
+        assert!(Some(limit) < at(UNLOAD_EVENT), "{all:?}");
+        assert_eq!(all.last().unwrap(), "session.closed");
+    });
+}
+
+/// `s`'s sandbox reaches its process limit, whose entry the caller holds, and then its engine is
+/// killed.
+async fn ends_with_its_limits_entry_held(x: &Lx, s: &SessionInfo) {
+    let engine = format!("sp-infer-{}", s.id);
+    // One process past the limit for each that the shell may still start.
+    let many = "for i in $(seq 80); do sleep 60 & done >/dev/null 2>&1";
+    let _ = inside(s, many).await;
+    x.events.until_parked("session.resource_limit", 1).await;
+    assert!(exists(&engine) && exists(&s.container), "control: both run");
+    let killed = podman(&["kill", &engine]);
+    assert!(killed.status.success(), "{killed:?}");
+}
+
+/// The entry of a limit that the log refuses once the engine has ended is an oplog line like any
+/// other: the observer that asked for it still hears of it while it writes the engine's end.
+/// Control, in-test: that end waits behind the entry when the log refuses it.
+#[test]
+fn a_limits_entry_refused_after_the_engines_end_is_named_in_the_oplog() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let s = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        let held = x.events.held(&["session.resource_limit"]);
+        ends_with_its_limits_entry_held(&x, &s).await;
+        let end = Instant::now() + Duration::from_secs(20);
+        while x.launcher.entries_waiting(&s.id) < 2 {
+            assert!(Instant::now() < end, "control: the engine's end waits too");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        x.events.fail(&["session.resource_limit"]);
+        drop(held);
+        until_ended(&x, &reg).await;
+        assert_eq!(x.events.args("session.resource_limit"), None, "refused");
+        let text = x.oplog_text();
+        let named = |l: &&str| {
+            l.contains("audit entry not written") && l.contains("session.resource_limit")
+        };
+        assert_eq!(text.lines().filter(named).count(), 1, "{text}");
+    });
+}
+
 /// RT-INF-08, a loading engine in a container (stand-in: it answers 503 for a while and then
 /// 200). The start waits for it, and the first chat is answered. The listing names the model by
 /// its digest, with its context; `session.start` has the engine's limits too.

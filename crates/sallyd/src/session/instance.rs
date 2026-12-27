@@ -27,7 +27,7 @@ use super::supervise::{STOP_ATTEMPTS, STOP_RETRY};
 use super::types::StopReason;
 use crate::llm::engine::Loss;
 use crate::sandbox::{
-    InstanceState, LaunchError, Role, RoleRunning, RoleStopError, Running, SessionId,
+    InstanceState, LaunchError, Role, RoleRunning, RoleStopError, Running, SessionId, Stand,
     instance_containers, logs_a_failed_round, logs_failed_stop_attempt,
 };
 
@@ -139,8 +139,8 @@ pub(super) struct InstanceLeft {
     level: AuditLevel,
     /// The stop's attempts that already failed, in earlier rounds.
     attempts: u32,
-    /// Whether this stop's `sandbox.stop_failed` was written (RT-AUD-03).
-    reported: bool,
+    /// Where this stop's `sandbox.stop_failed` is (RT-AUD-03).
+    reported: Stand,
     /// The rounds that ended with work not the stop's own still running.
     waits: u32,
     /// Whether the last round was one of those.
@@ -164,7 +164,7 @@ impl InstanceLeft {
             session: workspace.paths().id().clone(),
             level: workspace.level(),
             attempts: 0,
-            reported: false,
+            reported: Stand::Due,
             waits: 0,
             working: false,
         })
@@ -251,7 +251,7 @@ impl Registry {
             return None;
         }
         left.attempts = before.saturating_add(STOP_ATTEMPTS);
-        if !left.reported {
+        if left.reported.is_due() {
             // A refused append is tried again at the next failed round.
             left.reported = self
                 .p
@@ -286,7 +286,7 @@ impl Registry {
             tokio::time::sleep(STOP_RETRY).await;
         };
         left.attempts = before.saturating_add(STOP_ATTEMPTS);
-        if !left.reported {
+        if left.reported.is_due() {
             left.reported = launcher
                 .report_take_over_failed(&left.session, left.level, left.attempts, &error)
                 .await;

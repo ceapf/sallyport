@@ -16,15 +16,15 @@
 //!    `infer.unload`, for a session with an instance, with the reason of its loss if it was lost
 //!    (a refused entry is an oplog line, and the instance's stop writes it);
 //! 6. the seal: the session's audit handle stops admitting writes, those in
-//!    flight get what is left of the same deadline, then the one `session.stop {reason,
-//!    in_flight}` is written, and every later write of the handle fails (an oplog line names
-//!    its session and event);
+//!    flight get what is left of the same deadline and of the stop's limit (below), then the one
+//!    `session.stop {reason, in_flight}` is written, and every later write of the handle fails
+//!    (an oplog line names its session and event);
 //! 7. the containers, each in rounds of its own of a bounded number of attempts, until every one
 //!    is confirmed gone (`retry_stop`, `rounds.rs`). The stops begin in order, the instance's
 //!    then the workspace's, and neither waits for the other to end: one try at the instance's
 //!    entries comes first (`infer.unload` if unwritten, `sandbox.stop`), so its `sandbox.stop`
 //!    precedes the workspace's; then both removals run side by side, the workspace's once no
-//!    operation past the drain runs;
+//!    operation past the drain does more than wait for an entry of its own;
 //! 8. once they succeeded, the session's end (`Launcher::confirm`, in rounds too: nothing of an
 //!    instance left, the socket directory removed; its `Confirmed` token): `session.closed
 //!    {reason}`, the session's last entry, then its secrets leave the logs' redactors
@@ -46,10 +46,12 @@
 //! lands, plus counts and secret names.
 //! The entries this stop waits for, the watchdog's and the observer's too, are written one after
 //! the other in the order they were asked for (`sandbox/ending.rs`, with what it leaves open), and
-//! `session.closed` waits for them also when their asker is gone. A refused `session.closed`
-//! append is an oplog line, and the stop still answers `Stopped`. A shell is killed and a fetch's
-//! exchange dropped at the stop signal, so an operation still running past the bound is a file
-//! operation inside its blocking call, which is never cut: the stop then
+//! `session.closed` waits for them also when their asker is gone. Steps 2 to 7 wait for them one
+//! second in all, and then go on (`sandbox/limit.rs`): a log that hangs keeps no container. A
+//! refused `session.closed` append is an oplog line, and the stop still answers `Stopped`. A shell
+//! is killed and a fetch's exchange dropped at the stop signal, so an operation still running past
+//! the bound waits for an entry of its own, which holds no container, or is a file operation inside
+//! its blocking call, which is never cut: the stop then
 //! answers `Failed`, the session keeps its claims and its watchdog, and the
 //! supervisor removes the container by itself once the operation returns (its `tool.result` is
 //! refused by the seal). A container that cannot be confirmed gone keeps its session closing too,
@@ -79,7 +81,8 @@ use crate::llm::engine::Loss;
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
 use crate::sandbox::{
-    Confirmed, Running, StopError, WorkspaceGone, logs_a_failed_round, logs_failed_stop_attempt,
+    Confirmed, Running, Stand, StopError, WorkspaceGone, logs_a_failed_round,
+    logs_failed_stop_attempt,
 };
 use crate::tools::ops::{Ops, STOP_DRAIN};
 
@@ -95,8 +98,8 @@ pub(super) struct WorkspaceLeft {
     pub(super) running: Box<Running>,
     /// The stop's rounds that already failed.
     pub(super) failed: u32,
-    /// Whether this stop's `sandbox.stop_failed` has already been written (RT-AUD-03).
-    pub(super) reported: bool,
+    /// Where this stop's `sandbox.stop_failed` is (RT-AUD-03).
+    pub(super) reported: Stand,
 }
 
 impl WorkspaceLeft {
@@ -105,7 +108,7 @@ impl WorkspaceLeft {
         Self {
             running: Box::new(running),
             failed: 0,
-            reported: false,
+            reported: Stand::Due,
         }
     }
 }
@@ -302,8 +305,8 @@ impl Containers for SessionEnd<'_> {
 
 /// Steps 3, 4 and 5: prompts withdrawn, the stop signal, then at most [`STOP_DRAIN`] for the
 /// operations in flight while the agent listener and the model's server (`model`) shut down. One
-/// deadline covers the drain and the seal's wait; it is returned with the operations still in
-/// flight.
+/// deadline covers the drain and the seal's wait, which draws on the stop's limit too; it is
+/// returned with the operations still in flight.
 async fn drain(
     desk: Desk,
     ops: &Ops,
@@ -416,22 +419,24 @@ impl Registry {
         timeout: Duration,
         replies: &mut Vec<Reply>,
     ) -> StopReason {
-        let reason = match why {
+        let (reason, crash) = match why {
             Why::Asked(r, reply) => {
                 replies.extend(reply);
-                r
+                (r, None)
             }
-            Why::Crashed(c) => {
-                self.crashed(record, &c).await;
-                StopReason::Crash
-            }
+            Why::Crashed(c) => (StopReason::Crash, Some(c)),
             Why::Unready(_, reply) => {
                 replies.push(reply);
-                StopReason::StartFailed
+                (StopReason::StartFailed, None)
             }
-            Why::Lost(_) => StopReason::ModelLost,
-            Why::Other(r) => r,
+            Why::Lost(_) => (StopReason::ModelLost, None),
+            Why::Other(r) => (r, None),
         };
+        // Before the first entry that the stop may not wait for.
+        record.ends_for(reason.as_str());
+        if let Some(c) = crash {
+            self.crashed(record, &c).await;
+        }
         if reason == StopReason::Timeout {
             self.note(
                 record,
@@ -445,10 +450,11 @@ impl Registry {
 
     /// The end of step 5 and step 6. A panic reported during the drain is audited
     /// `session.crash` (the reason stays), then the seal writes `session.stop {reason,
-    /// in_flight}` within what is left of `deadline`, after which no entry of the
-    /// session's handle is written. A panic reported after this check (during the seal's wait,
-    /// or later) cannot follow `session.stop`, so it is an oplog line only, written once the
-    /// container is stopped (from a security review).
+    /// in_flight}` once the writes in flight have ended, or what is left of `deadline` or of the
+    /// stop's limit is used up, after which no entry of the session's handle is written. A panic
+    /// reported after this check (during the seal's wait, or later) cannot follow `session.stop`,
+    /// so it is an oplog line only, written once the container is stopped (from a security
+    /// review).
     async fn seal_session(
         &self,
         record: &Recorder,
@@ -483,10 +489,10 @@ impl Registry {
     }
 
     /// A session with `in_flight` operations past the drain gets an oplog line and stays closing:
-    /// its workspace's rounds wait until the last one returns, and a request meanwhile is
-    /// answered `Failed`, with an instance once that is gone or has had its round (`rounds.rs`).
-    /// TODO(#96): a Shutdown request is answered `Failed` too,
-    /// so the container outlives `sallyd` until the next startup sweep, or until conmon's
+    /// its workspace's rounds wait until the last one that does more than wait for an entry of its
+    /// own returns, and a request meanwhile is answered `Failed`, with an instance once that is
+    /// gone or has had its round (`rounds.rs`).
+    /// TODO(#96): a Shutdown request is answered `Failed` too, so the container outlives `sallyd` until the next startup sweep, or until conmon's
     /// backstop ends it `runtime.timeout` + 689 s after its `podman init` (#92; a bound from
     /// `init`, not from the stop).
     fn past_the_drain(&self, sid: &str, in_flight: usize) {
@@ -502,9 +508,9 @@ impl Registry {
 
     /// The session's containers stopped until each is confirmed gone, side by side, each in
     /// rounds of its own (`rounds.rs`): the instance's ([`Registry::stop_instance`]) and, once
-    /// no operation runs, the workspace's ([`Registry::stop_workspace`]). After a round that
-    /// leaves its container unconfirmed, that container's next one starts at a
-    /// stop request or after the launcher's pause (`Launcher::stop_pause`: backed off and
+    /// no operation does more than wait for an entry of its own, the workspace's
+    /// ([`Registry::stop_workspace`]). After a round that leaves its container unconfirmed, that
+    /// container's next one starts at a stop request or after the launcher's pause (`Launcher::stop_pause`: backed off and
     /// capped), whichever comes first, with no cap on rounds. Then, in rounds too, the session's
     /// end ([`Registry::end_bounded`]): the one token `session.closed` takes. Answers every
     /// request it has.
@@ -587,9 +593,9 @@ impl Registry {
 
     /// One round of the workspace's stop: `Launcher::stop`, at most [`STOP_ATTEMPTS`] attempts.
     /// The first round whose container the strict probe does not find gone writes
-    /// `sandbox.stop_failed`, whoever began the stop, before any reply (the next such round, while
-    /// the log refuses it); a round that failed with
-    /// the container gone writes none (RT-AUD-03). The closing session is listed with the
+    /// `sandbox.stop_failed`, whoever began the stop: asked for before any reply, which waits for
+    /// it within the session's limit (the next such round, while the log refuses it). A round
+    /// that failed with the container gone writes none (RT-AUD-03). The closing session is listed with the
     /// container's name until the end of the round that confirms it gone, whichever that is.
     /// TODO(#157): after a round that failed only once the container was gone (the scratch
     /// removal), the oplog's lines and a shutdown's error still say "not confirmed gone", and the
@@ -617,11 +623,11 @@ impl Registry {
         // remove the container and fail after that. An unknown answer is logged with the round,
         // and always when it writes the entry.
         if !launcher
-            .workspace_may_be_there(&running, logs || !reported)
+            .workspace_may_be_there(&running, logs || reported.is_due())
             .await
         {
             self.containers_gone(sid, &name);
-        } else if !reported {
+        } else if reported.is_due() {
             // The stop's tries so far: a first entry written in a later round (an earlier one
             // failed with the container gone) counts them all.
             let tries = before.saturating_add(STOP_ATTEMPTS);
@@ -741,9 +747,9 @@ impl Registry {
         self.noted(record, event, entry).await;
     }
 
-    /// [`Self::note`] of a built `entry`.
+    /// [`Self::note`] of a built `entry`, waited for within the session's limit.
     async fn noted(&self, record: &Recorder, event: &'static str, entry: NewEntry) {
-        if !record.append_ending(entry).await {
+        if !record.append_stop(entry).await {
             self.p.oplog.error(
                 LOG,
                 "session entry not audited",
@@ -759,8 +765,8 @@ mod tests {
     use crate::egress::net::{ENTRY_GRACE as EGRESS_ENTRY_GRACE, STOP_GRACE as EGRESS_STOP_GRACE};
     use crate::rpc::listen::STOP_GRACE as LISTENER_STOP_GRACE;
     use crate::sandbox::{
-        BACKSTOP_GRACE, END_WAIT, EVENTS_TIMEOUT, LONGEST_STOP, PODMAN_TIMEOUT, RM_ATTEMPTS,
-        RM_RETRY, START_GRACE, WALK_DEADLINE,
+        BACKSTOP_GRACE, END_WAIT, ENTRIES_WAIT, EVENTS_TIMEOUT, LONGEST_STOP, PODMAN_TIMEOUT,
+        RM_ATTEMPTS, RM_RETRY, START_GRACE, WALK_DEADLINE,
     };
     use crate::session::exit::EXIT_POLL;
     use crate::session::instance::INSTANCE_WAIT;
@@ -777,6 +783,9 @@ mod tests {
     /// - [`START_GRACE`]: after `podman start`, before the launch returns, should the time run out
     ///   during the launch, whose other podman commands share the workspace's budget;
     /// - [`EXIT_POLL`]: the exit check that may run first;
+    /// - [`ENTRIES_WAIT`]: all that a session's end waits for its audit entries, from
+    ///   `session.timeout` to the last `sandbox.stop`, for the locks held across them, and for
+    ///   the writes in flight at the seal;
     /// - [`STOP_DRAIN`]: the drain and the seal (`session.stop`) share one deadline; the agent
     ///   listener's shutdown and the model server's are joined with the drain (`drain`), so their
     ///   grace ([`LISTENER_STOP_GRACE`]) adds no term while it is at most [`STOP_DRAIN`], which the
@@ -797,13 +806,10 @@ mod tests {
     /// work on it that is not the stop's own. No session has a harness yet (TODO(#28)); its stop
     /// is counted as an instance's without the readings.
     ///
-    /// Untimed waits are outside the relation and fail closed: the audit appends with no
-    /// deadline (`session.start`, `session.timeout` or `session.crash`, the `approval.withdraw`
-    /// entries `Desk::stop` awaits before the drain deadline starts, `infer.unload` before the
-    /// seal and per attempt while unwritten, `sandbox.stop` per attempt,
-    /// `session.resource_limit` under the observer's lock), the wait for operations
-    /// in flight past the drain, and a file-system call blocked inside a stage walk or `statvfs`. Podman
-    /// hanging past the budget does too. Conmon then fires first: the session ends `relay-lost`, or
+    /// Untimed waits are outside the relation and fail closed: the launch's own audit appends and
+    /// `session.start`, the wait for operations in flight past the drain that do more than wait
+    /// for an entry of theirs, and a file-system call blocked inside a stage walk or `statvfs`.
+    /// Podman hanging past the budget does too. Conmon then fires first: the session ends `relay-lost`, or
     /// the stop finds the container gone (accepted by design).
     #[test]
     fn the_backstop_grace_outlasts_the_timeout_stop_path() {
@@ -813,7 +819,7 @@ mod tests {
         );
         let reading = EVENTS_TIMEOUT * 3;
         // Before either removal begins.
-        let before = START_GRACE + EXIT_POLL + STOP_DRAIN + END_WAIT + reading * 2;
+        let before = START_GRACE + EXIT_POLL + ENTRIES_WAIT + STOP_DRAIN + END_WAIT + reading * 2;
         // The pauses of one container's round.
         let pauses =
             RM_RETRY * (RM_ATTEMPTS - 1) * STOP_ATTEMPTS + STOP_RETRY * (STOP_ATTEMPTS - 1);

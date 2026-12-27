@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use sally_core::audit::{Actor, NewEntry};
+use sally_core::audit::{Actor, NewEntry, Wait};
 use sally_core::manifest::AuditLevel;
 use sally_core::text::Style;
 use serde_json::Value;
@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use crate::approvals::action::{ContentKey, Signing};
 use crate::oplog::Oplog;
 use crate::sandbox::audit_place::Place;
-use crate::sandbox::{AuditSink, Ending};
+use crate::sandbox::{AuditSink, Ending, Heard, in_the_log};
 
 /// The field that names a whole content by its value under the session's key.
 pub(crate) const CONTENT_MAC: &str = "content_mac";
@@ -46,7 +46,8 @@ pub struct Recorder {
 /// What [`Recorder::seal`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sealed {
-    /// Whether the last entry was written.
+    /// Whether the last entry was written, or is on its way: the stop waits for it within the
+    /// session's limit, and one that is refused later is an oplog line.
     pub written: bool,
     /// Writes still in flight when the bound ran out: each lands before the last entry or
     /// fails.
@@ -115,7 +116,7 @@ impl Seal {
         if *sealed {
             refused(entry.event(), "entry refused after session.stop");
             Wrote::Sealed
-        } else if sink.append(entry, level).is_ok() {
+        } else if in_the_log(&sink.append(entry, level)) {
             Wrote::Yes
         } else {
             Wrote::Failed
@@ -129,7 +130,7 @@ impl Seal {
             return false;
         }
         *sealed = true;
-        sink.append(last, level).is_ok()
+        in_the_log(&sink.append(last, level))
     }
 }
 
@@ -269,6 +270,59 @@ impl Recorder {
         matches!(wrote, Ok(Wrote::Yes))
     }
 
+    /// [`Self::append_ending`] for an entry of the session's stop, which waits for it as long as
+    /// the session's limit lets it (`sandbox/limit.rs`) and no longer: whether it was written, or
+    /// is on its way when the stop goes on. A refusal after that is an oplog line.
+    pub async fn append_stop(&self, entry: NewEntry) -> bool {
+        let Some(writing) = self.seal.begin() else {
+            self.refused(entry.event(), "entry refused after session.stop");
+            return false;
+        };
+        let event = entry.event().to_owned();
+        let rec = self.clone();
+        let write = move |wait: &Wait| rec.write(writing, entry.waited_for(wait))();
+        let unheard = self.unheard(&event, |wrote| match wrote {
+            // Named by the seal already.
+            Wrote::Yes | Wrote::Sealed | Wrote::Poisoned => true,
+            Wrote::Failed => false,
+        });
+        let handed = self
+            .ending
+            .entrust(&event, write, |w| *w == Wrote::Yes, unheard);
+        match handed.within().await {
+            Heard::Ended(Ok(wrote)) => wrote == Wrote::Yes,
+            Heard::Ended(Err(_)) => {
+                self.refused("", "audit write panicked");
+                false
+            }
+            Heard::Left(_) => true,
+        }
+    }
+
+    /// Tells the oplog of a late `event` that was not written, unless `told` says that it knows.
+    fn unheard<T: 'static>(
+        &self,
+        event: &str,
+        told: fn(&T) -> bool,
+    ) -> impl FnOnce(Result<T, String>) + Send + 'static + use<T> {
+        let (rec, event) = (self.clone(), event.to_owned());
+        move |got| {
+            if !got.is_ok_and(|wrote| told(&wrote)) {
+                rec.refused(&event, "late audit entry not written");
+            }
+        }
+    }
+
+    /// `what`'s answer, if it comes in what the session's limit leaves its stop.
+    pub(crate) async fn within<F: Future>(&self, what: F) -> Option<F::Output> {
+        self.ending.within(what).await
+    }
+
+    /// The session ends for `reason`: what a note of its stop says (`daemon::unaudited`).
+    pub(crate) fn ends_for(&self, reason: &'static str) {
+        self.ending.because(reason);
+    }
+
     /// The blocking write of `entry`, counted as `writing` until it has ended.
     fn write(&self, writing: Writing, entry: NewEntry) -> impl FnOnce() -> Wrote + Send + use<> {
         let rec = self.clone();
@@ -307,16 +361,19 @@ impl Recorder {
     }
 
     /// Writes the handle's last entry (`session.stop`) and closes the handle: no new write
-    /// begins; those in flight get up to `bound` to end; then `last` is written, and every
-    /// write after it fails, in this recorder and all its clones. A write still in flight at
-    /// the bound either landed before `last` or fails, except those handed to the session's
-    /// [`Ending`] ([`append_ending`](Self::append_ending)): `last` goes the same way, so it is
-    /// written after them and never refuses one. Sealed even when `last` is not written.
+    /// begins; those in flight get up to `bound` to end, and no longer than the session's limit
+    /// still lets its stop wait (with nothing left of it they are looked at once); then `last` is
+    /// written, and every write after it fails, in this recorder and all its clones. A write
+    /// still in flight by then either landed before `last` or fails, except those handed to the
+    /// session's [`Ending`] ([`append_ending`](Self::append_ending),
+    /// [`append_stop`](Self::append_stop)): they count as in flight until they have ended, and
+    /// `last` goes the same way, so it is written after them and never refuses one. Sealed even
+    /// when `last` is not written, and from the moment it is written when that is late.
     /// A second seal writes nothing; so does the control socket's recorder (no session), which
-    /// is never sealed. `bound` covers only the drain: writing `last` then waits for `order`,
-    /// which a write stuck inside the sink holds: an entry of this session that is masked, waits
-    /// behind the session's other entries, or is at the audit writer, whose stall stops every
-    /// session's entries anyway.
+    /// is never sealed. Writing `last` waits for `order`, which a write stuck inside the sink
+    /// holds: an entry of this session that is masked, waits behind the session's other entries,
+    /// or is at the audit writer. It waits on the same limit: this returns once that is used up
+    /// all the same. No write begins meanwhile: the handle is closed.
     pub async fn seal(&self, last: NewEntry, bound: std::time::Duration) -> Sealed {
         if self.session.is_empty() {
             return Sealed {
@@ -326,18 +383,24 @@ impl Recorder {
         }
         self.seal.state.send_modify(|c| c.closing = true);
         let mut count = self.seal.state.subscribe();
-        let drained = tokio::time::timeout(bound, count.wait_for(|c| c.writing == 0))
-            .await
-            .is_ok();
+        let quiet = async {
+            tokio::time::timeout(bound, count.wait_for(|c| c.writing == 0))
+                .await
+                .is_ok()
+        };
+        let drained = self.ending.within(quiet).await == Some(true);
         let late = if drained { 0 } else { count.borrow().writing };
         let (seal, sink, level) = (Arc::clone(&self.seal), Arc::clone(&self.audit), self.level);
+        let event = last.event().to_owned();
         // Not in the recorder's place: there it would wait, past `bound`, behind every late write.
-        let write = move || seal.last(sink.as_ref(), last, level);
-        let written = self.ending.hand(write).await;
-        Sealed {
-            written: matches!(written, Ok(true)),
-            late,
-        }
+        let write = move |wait: &Wait| seal.last(sink.as_ref(), last.waited_for(wait), level);
+        let unheard = self.unheard(&event, |written| *written);
+        let handed = self.ending.entrust(&event, write, |w| *w, unheard);
+        let written = match handed.within().await {
+            Heard::Ended(written) => written == Ok(true),
+            Heard::Left(_) => true,
+        };
+        Sealed { written, late }
     }
 }
 
@@ -363,6 +426,14 @@ pub const SHORT_STYLE: Style = Style::HexCounted { max: LOGGED_BYTES };
 pub fn escape(raw: &[u8]) -> String {
     sally_core::text::hex_counted(raw, LOGGED_BYTES)
 }
+
+#[cfg(test)]
+#[path = "record_stop_tests.rs"]
+mod stop_tests;
+
+#[cfg(test)]
+#[path = "record_oplog_tests.rs"]
+mod oplog_tests;
 
 #[cfg(test)]
 mod tests {
@@ -433,12 +504,12 @@ mod tests {
         assert!(none.signing().is_none());
     }
 
-    fn note(rec: &Recorder, event: &str) -> NewEntry {
+    pub(super) fn note(rec: &Recorder, event: &str) -> NewEntry {
         rec.entry(Actor::Sallyd, event, None)
     }
 
     /// Waits until `n` writes of `rec` are in flight.
-    async fn writing(rec: &Recorder, n: usize) {
+    pub(super) async fn writing(rec: &Recorder, n: usize) {
         let mut seen = rec.seal.state.subscribe();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -700,20 +771,6 @@ mod tests {
         assert_eq!(sink.events(), ["control.request"]);
     }
 
-    /// An oplog writer the test reads back.
-    #[derive(Clone, Default)]
-    struct Lines(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Lines {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// RT-AUD-06: the entries of a session's calls and chats that wait at the audit log leave the
     /// daemon's threads to the others. Clones of the recorder share its place.
     #[test]
@@ -726,133 +783,6 @@ mod tests {
                 async move { rec.append(entry).await }
             }
         });
-    }
-
-    #[tokio::test]
-    async fn a_refused_write_is_an_oplog_line_naming_only_the_session_and_event() {
-        let (_, rec) = crate::rpc::testkit::recorder("sess-a");
-        let lines = Lines::default();
-        let log = Oplog::new(lines.clone());
-        let rec = rec.logging(log.clone());
-        let bound = std::time::Duration::from_secs(1);
-        assert!(rec.seal(note(&rec, "session.stop"), bound).await.written);
-        let late = note(&rec, "tool.result").args(serde_json::json!({"secret-ish": "canary-77"}));
-        assert!(!rec.append(late).await);
-        assert!(log.flush(std::time::Duration::from_secs(5)));
-        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(text.lines().count(), 1, "{text}");
-        assert!(text.contains("entry refused after session.stop"), "{text}");
-        assert!(
-            text.contains("sess-a") && text.contains("tool.result"),
-            "{text}"
-        );
-        assert!(!text.contains("canary-77"), "{text}");
-    }
-
-    /// A write admitted before the seal that reaches the sink after it: refused and noted.
-    // The test holds `order` while the write waits for it on the blocking pool, on purpose.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn a_write_overtaken_by_the_seal_is_refused_and_noted() {
-        let (sink, rec) = crate::rpc::testkit::recorder("sess-a");
-        let lines = Lines::default();
-        let log = Oplog::new(lines.clone());
-        let rec = rec.logging(log.clone());
-        let mut held = rec.seal.order.lock().unwrap();
-        let write = tokio::spawn({
-            let rec = rec.clone();
-            async move { rec.append(note(&rec, "approval.decide")).await }
-        });
-        writing(&rec, 1).await;
-        *held = true;
-        drop(held);
-        assert!(!write.await.unwrap());
-        assert!(sink.events().is_empty());
-        assert!(log.flush(std::time::Duration::from_secs(5)));
-        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-        assert!(text.contains("approval.decide"), "{text}");
-    }
-
-    /// The note is written by the blocking write itself: a caller aborted while its write waits
-    /// (the #91 case) still leaves the line when the seal refuses that write.
-    // The test holds `order` while the write waits for it on the blocking pool, on purpose.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn an_aborted_callers_refused_write_is_still_noted() {
-        let (sink, rec) = crate::rpc::testkit::recorder("sess-a");
-        let lines = Lines::default();
-        let log = Oplog::new(lines.clone());
-        let rec = rec.logging(log.clone());
-        let mut held = rec.seal.order.lock().unwrap();
-        let caller = tokio::spawn({
-            let rec = rec.clone();
-            async move { rec.append(note(&rec, "approval.decide")).await }
-        });
-        writing(&rec, 1).await;
-        caller.abort();
-        let _ = caller.await;
-        *held = true;
-        drop(held);
-        writing(&rec, 0).await;
-        assert!(sink.events().is_empty());
-        assert!(log.flush(std::time::Duration::from_secs(5)));
-        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-        assert!(text.contains("entry refused after session.stop"), "{text}");
-        assert!(text.contains("approval.decide"), "{text}");
-    }
-
-    /// A sink write that panics is a failed write with a note of its own (the next write then
-    /// reads the poisoned order).
-    #[tokio::test]
-    async fn a_panicking_sink_write_is_noted() {
-        struct Panics;
-        impl AuditSink for Panics {
-            fn append(
-                &self,
-                _: NewEntry,
-                _: AuditLevel,
-            ) -> Result<(), sally_core::audit::AuditError> {
-                panic!("the sink panicked")
-            }
-        }
-        let lines = Lines::default();
-        let log = Oplog::new(lines.clone());
-        let key = ContentKey::repeated(1);
-        let rec = Recorder::of_session(Arc::new(Panics), "sess-a".into(), key, AuditLevel::Full)
-            .logging(log.clone());
-        assert!(!rec.append(note(&rec, "tool.run")).await);
-        assert!(log.flush(std::time::Duration::from_secs(5)));
-        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-        assert!(text.contains("audit write panicked"), "{text}");
-        assert!(text.contains("sess-a"), "{text}");
-    }
-
-    /// A poisoned `order` refuses the write too, but its note says so: it is not a stop.
-    #[tokio::test]
-    async fn a_poisoned_order_is_noted_as_such() {
-        let (sink, rec) = crate::rpc::testkit::recorder("sess-a");
-        let lines = Lines::default();
-        let log = Oplog::new(lines.clone());
-        let rec = rec.logging(log.clone());
-        let seal = Arc::clone(&rec.seal);
-        let _ = std::thread::spawn(move || {
-            let _held = seal.order.lock().unwrap();
-            panic!("a write panicked");
-        })
-        .join();
-        assert!(!rec.append(note(&rec, "tool.run")).await);
-        assert!(sink.events().is_empty());
-        assert!(log.flush(std::time::Duration::from_secs(5)));
-        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-        assert!(
-            text.contains("entry refused: audit order lock poisoned"),
-            "{text}"
-        );
-        assert!(!text.contains("after session.stop"), "{text}");
-        assert!(
-            text.contains("tool.run") && text.contains("sess-a"),
-            "{text}"
-        );
     }
 
     #[tokio::test]

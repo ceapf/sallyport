@@ -285,7 +285,8 @@ fn rt_aud_03_a_requested_stop_ends_the_engine_then_the_session_then_its_containe
 
 /// RT-AUD-03: the workspace's `sandbox.stop` is not attempted before the try at the instance's
 /// `sandbox.stop` has ended, although neither removal waits for the other. With that append held,
-/// no second `sandbox.stop` is attempted.
+/// the try ends with the time that a stop has for its entries: the workspace's is asked for then,
+/// not before, and no second `sandbox.stop` is written beside the first.
 #[test]
 fn rt_aud_03_the_workspaces_stop_waits_for_the_try_at_the_instances_entry() {
     rt().block_on(async {
@@ -295,20 +296,112 @@ fn rt_aud_03_the_workspaces_stop_waits_for_the_try_at_the_instances_entry() {
         let held = x.events.held(&["sandbox.stop"]);
         let stopping = asking(&reg, &s);
         x.events.until_parked("sandbox.stop", 1).await;
-        // Long enough for a workspace's stop begun beside it to reach its own entry, past the
-        // watchdog's last reading (by hand: without the try both entries are handed over at once).
+        // The workspace's entry is asked for behind it only once the stop has used up its time
+        // for entries, which the oplog says before the stop goes on (by hand: without the try
+        // both are asked for at once, and there is no such line).
+        until(&x, "the workspace's entry", BOUND, || {
+            x.launcher.entries_waiting(&s.id) > 1
+        })
+        .await;
+        let log = x.oplog_text();
+        let went_on = log.contains("\"a stop did not wait for its audit entries\"");
+        assert!(went_on, "the workspace's stop had begun: {log}");
         // Two are parked together only when one of them went past the session's one writer.
         let second = tokio::time::timeout(
             Duration::from_secs(3),
             x.events.until_parked("sandbox.stop", 2),
         );
-        assert!(second.await.is_err(), "the workspace's stop had begun");
-        // A second one asked for in that writer waits behind the first and is not parked.
-        let asked = x.launcher.entries_waiting(&s.id);
-        assert_eq!(asked, 1, "the workspace's stop had begun");
+        assert!(second.await.is_err(), "both were written at once");
         drop(held);
         assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
         assert_ended_in_order(&x, "request");
+    });
+}
+
+/// A session with an instance is stopped while the log hangs at `event`: both containers go all
+/// the same, and the stop is answered only once the log has everything, in the order of a stop
+/// that nothing holds up. Control, in-test: the containers are there when the entry is seen
+/// waiting, and it is held until both are gone.
+fn stopped_while_the_log_holds(event: &'static str) {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let (s, name) = with_instance(&x, &reg, "").await;
+        let held = x.events.held(&[event]);
+        let stopping = asking(&reg, &s);
+        x.events.until_parked(event, 1).await;
+        assert!(exists(&name) && exists(&s.container), "control: both run");
+        until(&x, "both containers' end", Duration::from_secs(30), || {
+            !exists(&name) && !exists(&s.container)
+        })
+        .await;
+        assert_eq!(count(&x, event), 0, "control: still held");
+        assert_eq!(count(&x, "session.closed"), 0, "it waits for them");
+        assert!(!stopping.is_finished(), "answered before the last entry");
+        drop(held);
+        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        assert_ended_in_order(&x, "request");
+    });
+}
+
+/// RT-AUD-03: a log that hangs at the first `sandbox.stop` of a session's stop keeps neither of
+/// its containers ([`stopped_while_the_log_holds`]).
+#[test]
+fn rt_aud_03_a_stop_ends_its_containers_while_the_log_holds_up_their_entries() {
+    stopped_while_the_log_holds("sandbox.stop");
+}
+
+/// The same at the engine's end, the first entry of a stop that asks for one.
+#[test]
+fn a_stop_ends_its_containers_while_the_log_holds_up_the_engines_end() {
+    stopped_while_the_log_holds(UNLOAD_EVENT);
+}
+
+/// RT-AG-15: a call whose effect is over and whose `tool.result` a hanging log holds up does not
+/// keep the workspace once the drain has passed. The stop's answer names it all the same, and
+/// the entry, asked for before the stop, comes before `session.stop`. Control, in-test: the call
+/// ran, and its entry is held until the container is gone.
+#[test]
+fn rt_ag_15_a_call_that_only_waits_for_its_entry_does_not_keep_the_workspace() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let (manifest, at) = writing(&x, "log-hangs");
+        let s = reg.start(Arc::new(x.f.validated(&manifest))).await.unwrap();
+        let (mut conn, _dir) = agent(&x, &s).await;
+        let held = x.events.held(&["tool.result"]);
+        conn.write_all(write_call(1, "written").as_bytes())
+            .await
+            .unwrap();
+        x.events.until_parked("tool.result", 1).await;
+        assert!(at.join("written").exists(), "control: the call ran");
+        let stopping = asking(&reg, &s);
+        until(&x, "the workspace's end", Duration::from_secs(30), || {
+            !exists(&s.container)
+        })
+        .await;
+        assert_eq!(count(&x, "tool.result"), 0, "control: still held");
+        assert_eq!(count(&x, "session.closed"), 0, "it waits for the log");
+        drop(held);
+        let outcome = stopping.await.unwrap();
+        assert!(
+            matches!(outcome, Some(StopOutcome::Failed(ref w)) if w.contains("1 operations")),
+            "{outcome:?}"
+        );
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        let all = x.events.all();
+        let at_of = |event: &str| all.iter().position(|(e, _)| e == event).unwrap();
+        assert_eq!(all[at_of("session.stop")].1["in_flight"], 1, "{all:#?}");
+        let ended = [
+            "tool.result",
+            "session.stop",
+            "sandbox.stop",
+            "session.closed",
+        ];
+        assert_eq!(x.events.list()[at_of("tool.result")..], ended);
     });
 }
 

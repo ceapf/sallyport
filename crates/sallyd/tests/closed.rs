@@ -723,6 +723,41 @@ fn rt_aud_03_session_stop_follows_an_entry_the_watchdog_asked_for_before_it() {
     });
 }
 
+/// The seal of a stop waits for no entry the stop went on without: with its `session.crash` held
+/// by a log that hangs, the workspace's `sandbox.stop` has been asked for, behind `session.stop`,
+/// within 4 s, which is less than the seal's own bound of 5 s. Control, in-test: nothing of the
+/// stop is written by then, and all of it is, in order, once the log answers.
+#[test]
+fn a_stop_reaches_its_containers_while_its_first_entry_waits() {
+    const REACHED: Duration = Duration::from_secs(4);
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = logged_registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        let held = x.events.held(&["session.crash"]);
+        let reporter = reg.reporter(&s.id).expect("a live session's reporter");
+        reporter.spawn("agent.sock", async { panic!("boom") });
+        x.events.until_parked("session.crash", 1).await;
+        until(&x, "the workspace's sandbox.stop", REACHED, || {
+            x.launcher.entries_waiting(&s.id) == 3
+        })
+        .await;
+        for event in ["session.crash", "session.stop", "sandbox.stop"] {
+            assert_eq!(count(&x, event), 0, "control: {:?}", x.events.list());
+        }
+        drop(held);
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        let all = x.events.list();
+        let ended = ["session.crash", "session.stop", "sandbox.stop"];
+        let from = all.len() - ended.len() - 1;
+        assert_eq!(all[from..all.len() - 1], ended, "{all:?}");
+        assert_closed_last(&x, &s.id, "crash");
+    });
+}
+
 /// RT-AUD-03: an entry that the session's watchdog asked for is written before `session.closed`
 /// although the watchdog is gone by then. A stop cannot remove the container, which goes on and
 /// writes past `runtime.stage_size`; the watchdog's `session.resource_limit` is held, and then
@@ -777,6 +812,49 @@ fn rt_aud_03_an_entry_of_a_dropped_watchdog_comes_before_session_closed() {
         assert_eq!(count(&x, "session.resource_limit"), 1);
         assert_closed_last(&x, &s.id, "request");
         stopping.await.unwrap();
+    });
+}
+
+/// A stop that could not remove its container tries again although its `sandbox.stop_failed`
+/// waits for a log that hangs; the entry is written once, before `session.closed`. Control,
+/// in-test: the container is there when the entry is seen waiting, and until it can be removed.
+#[test]
+fn a_failed_stop_is_tried_again_while_its_entry_waits() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("closed-held-failure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    rt().block_on(async {
+        let x = Lx::with_podman_and_cleanup(|real| rm_failing_podman(&dir, real), SHORT);
+        let reg = logged_registry(&x);
+        let s = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
+        std::fs::write(dir.join("fail-rm"), b"").unwrap();
+        let held = x.events.held(&["sandbox.stop_failed"]);
+        let stopping = tokio::spawn({
+            let (reg, id) = (Arc::clone(&reg), s.id.clone());
+            async move { reg.stop(&id, StopReason::Request).await }
+        });
+        x.events.until_parked("sandbox.stop_failed", 1).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(exists(&s.container), "control: it cannot be removed");
+        std::fs::remove_file(dir.join("fail-rm")).unwrap();
+        until(
+            &x,
+            "the container's removal",
+            Duration::from_secs(30),
+            || !exists(&s.container),
+        )
+        .await;
+        assert_eq!(count(&x, "sandbox.stop_failed"), 0, "control: still held");
+        drop(held);
+        stopping.await.unwrap();
+        until(&x, "session.closed", BOUND, || {
+            count(&x, "session.closed") > 0
+        })
+        .await;
+        assert_eq!(count(&x, "sandbox.stop_failed"), 1);
+        assert_closed_last(&x, &s.id, "request");
     });
 }
 

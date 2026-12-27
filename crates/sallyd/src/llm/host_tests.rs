@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use super::*;
@@ -329,6 +330,41 @@ async fn nothing_is_asked_after_the_stop_or_without_the_entry() {
     assert_eq!(f.chat("hi").await.0, HostEnd::Refused("session-stop"));
     assert!(f.sink.events().is_empty());
     assert!(f.fake.seen.lock().unwrap().is_empty());
+}
+
+/// The workspace's end does not wait for a chat that only waits for its `llm.request`, so once
+/// that is written, past the stop, the engine is not asked, also by a backend that would answer at
+/// once. Control, in-test: with no stop the same chat is asked.
+#[tokio::test]
+async fn a_chat_held_at_its_entry_past_the_stop_is_not_asked() {
+    for (stop, lost) in [(false, false), (true, false), (true, true)] {
+        let f = fx();
+        let held = f.sink.held();
+        let (task, texts) = f.begin();
+        let waits = async {
+            while f.sink.waiting.load(SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let waits = tokio::time::timeout(WAIT, waits).await;
+        waits.expect("no llm.request");
+        if lost {
+            f.llm.engine_lost();
+        }
+        if stop {
+            f.llm.stop();
+        }
+        drop(held);
+        if !stop {
+            f.fake.asked(1).await;
+            f.llm.stop();
+        }
+        let why = if lost { "model-lost" } else { "session-stop" };
+        assert_eq!(joined(task).await, HostEnd::Cut(why));
+        assert_eq!(f.fake.seen.lock().unwrap().is_empty(), stop, "{why}");
+        assert_eq!(f.sink.events(), ["llm.request", "llm.response"]);
+        drop(texts);
+    }
 }
 
 /// A body the check refuses is an `llm.deny` with the marks, and is not asked. Control: a prompt

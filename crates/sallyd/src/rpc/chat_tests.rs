@@ -88,16 +88,21 @@ async fn the_doors_debug_form_is_its_name() {
 #[tokio::test]
 async fn one_chat_at_a_time_each_an_operation_of_the_session() {
     let f = fx();
+    let seen = f.sink.effects(&f.ops);
     let tx = f.model.streams();
     let run = f.host.start("hi".into(), CLIENT).unwrap();
     f.model.asked(1).await;
-    assert_eq!(f.ops.in_flight(), 1);
+    assert_eq!((f.ops.in_flight(), f.ops.in_effect()), (1, 1));
     let no = f.host.start("again".into(), CLIENT).unwrap_err();
     assert_eq!((no, no.reason()), (NotChatting::Running, "chat-running"));
     tx.send(event("a", Some("stop"))).await.unwrap();
     tx.send(StreamItem::End).await.unwrap();
     assert!(matches!(end(run).await, Some(HostEnd::Whole(_))));
     assert_eq!(f.ops.in_flight(), 0);
+    // While an entry of it is written it only waits, which holds no container.
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|(_, effect)| *effect == 0), "{seen:?}");
     let next = f.host.start("again".into(), CLIENT);
     assert!(next.is_ok(), "{next:?}");
     f.model.asked(2).await;
