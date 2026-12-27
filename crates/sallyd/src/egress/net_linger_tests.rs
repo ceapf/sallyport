@@ -15,13 +15,14 @@ use std::time::Instant as Real;
 
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg, sockopt};
 
+use super::super::super::carry::COPY_BYTES;
+use super::super::super::pair::PIPE_BYTES;
 use super::super::super::server::ADMISSION_BURST;
 use super::*;
+use crate::egress::held::{HELD, longest_pause};
 
 /// How long a socket's close waits, where a test waits for the end of it.
 const LINGER: Duration = Duration::from_secs(3);
-/// The daemon's thread is held for less than this.
-const HELD: Duration = Duration::from_secs(1);
 /// What a wait may be short of its time by the kernel's own clock.
 const TICK: Duration = Duration::from_millis(50);
 /// The session of these tests has all the descriptors there are, so another gets one only once
@@ -54,23 +55,14 @@ fn send_with(client: impl AsFd, text: &[u8], socket: StdTcp) {
     assert_eq!(sent.unwrap(), text.len());
 }
 
-/// What `work` gives, and the longest that this test's runtime did not run meanwhile. Needs no
-/// clock of the runtime's.
-async fn longest_pause<T>(work: impl Future<Output = T>) -> (T, Duration) {
-    tokio::pin!(work);
-    let (mut longest, mut last) = (Duration::ZERO, Real::now());
-    loop {
-        let done = tokio::select! {
-            biased;
-            out = &mut work => Some(out),
-            () = tokio::task::yield_now() => None,
-        };
-        longest = longest.max(last.elapsed());
-        last = Real::now();
-        if let Some(out) = done {
-            return (out, longest);
-        }
-    }
+/// [`send_with`] for a client whose thread reads already, so that the wait is that thread's and
+/// never the test's own: `ahead` is more than the proxy's side holds, and this test's runtime,
+/// which is the proxy's, does not run in between.
+fn send_behind(client: &UnixStream, ahead: &[u8], text: &[u8], socket: StdTcp) {
+    assert!(ahead.len() > PIPE_BYTES + COPY_BYTES);
+    let sent = rustix::net::send(client, ahead, SendFlags::empty());
+    assert_eq!(sent.unwrap(), ahead.len());
+    send_with(client, text, socket);
 }
 
 /// A listener whose thread is counted by `sessions`, for a session that holds [`ALL_FDS`].
@@ -125,7 +117,8 @@ async fn rt_net_15_a_read_that_waits_does_not_hold_the_daemon() {
     let mut client = UnixStream::connect(&sock).await.unwrap();
     let (socket, _peer) = lingering(LINGER);
     let sent = Real::now();
-    send_with(&client, b"GET / HTTP/1.1\r\n\r\n", socket);
+    let ahead = format!("GET / HTTP/1.1\r\nX-Long: {}\r\n\r", "a".repeat(7000));
+    send_behind(&client, ahead.as_bytes(), b"\n", socket);
     let mut reply = String::new();
     let (read, held) = longest_pause(client.read_to_string(&mut reply)).await;
     read.unwrap();
@@ -253,7 +246,10 @@ async fn rt_net_15_a_stop_during_a_long_wait_ends_in_time() {
         clients.push(client);
     }
     let (socket, peer) = lingering(Duration::from_secs(30));
-    send_with(&clients[0], b"x", socket);
+    // A hello that is not whole yet, so the proxy waits for the rest of it.
+    let mut hello = vec![0u8; 7000];
+    hello[..5].copy_from_slice(&[0x16, 3, 1, 0x3e, 0x80]);
+    send_behind(&clients[0], &hello, b"x", socket);
     let ((left, took), held) = longest_pause(async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let asked = Real::now();

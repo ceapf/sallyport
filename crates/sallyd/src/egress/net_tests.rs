@@ -1285,7 +1285,13 @@ async fn a_stop_waits_for_the_entries_that_wait_for_the_log() {
 async fn a_stop_says_how_many_entries_still_wait() {
     let s = stopped_with_entries_waiting("stop-leaves", 5).await;
     pass(ENTRY_GRACE).await;
-    assert!(s.stopping.is_finished(), "the stop has no end");
+    // The listener's thread ends in real time. The clock stands still meanwhile, since this task is
+    // always ready, so a limit that has not passed yet does not pass here either.
+    let real = std::time::Instant::now();
+    while !s.stopping.is_finished() {
+        assert!(real.elapsed().as_secs() < 10, "the stop has no end");
+        tokio::task::yield_now().await;
+    }
     assert_eq!(s.stopping.await.unwrap().entries, 5);
     assert_eq!(s.audit.rows().len(), 0);
     tokio::time::resume();

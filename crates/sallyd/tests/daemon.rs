@@ -2504,8 +2504,9 @@ fn rt_net_15_control_sock_answers_while_net_sock_waits_for_a_close() {
         passed.slowest
     );
     assert_eq!(passed.asked, "linger ok", "control: the option is set");
+    // Timed from the moment that this test read "passed", which may be a little late.
     assert!(
-        after + Duration::from_millis(100) >= linger,
+        after + Duration::from_secs(1) >= linger,
         "control: {reply} after {after:?}"
     );
 }

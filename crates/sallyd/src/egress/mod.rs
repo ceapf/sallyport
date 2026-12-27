@@ -7,6 +7,8 @@ pub mod authority;
 pub mod ca;
 pub mod carry;
 pub mod head;
+#[cfg(test)]
+pub(crate) mod held;
 pub mod hello;
 pub mod hostaddrs;
 pub mod inject;

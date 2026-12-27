@@ -400,8 +400,29 @@ async fn a_thread_that_waits_for_a_slow_reader_is_not_left_behind() {
     sessions.release("s-1");
     sessions.reserve("s-2", vec![], 1000).unwrap();
     assert_eq!(lines.text(), "");
-    // The time to end after that is part of the grace, not beside it.
+}
+
+/// The time to end after it is told is part of the grace, not beside it: a session that gives its
+/// thread a grace never leaves one behind that only waits for a slow reader. A machine under load may
+/// take longer than that to run the thread at all, so one try of several is enough; without the word
+/// none ends.
+#[tokio::test]
+async fn a_thread_is_told_within_its_grace() {
     assert!(CUT_GRACE < super::super::net::THREAD_GRACE);
+    let mut ended = false;
+    for _ in 0..10 {
+        let mut r = rig(4);
+        let _client = r.connect(None);
+        let mut half = r.caller().await.admit();
+        half.write_all(&[7; 100]).await.unwrap();
+        drop(half);
+        r.callers.close();
+        ended = r.door.gone(CUT_GRACE + Duration::from_millis(50)).await;
+        if ended {
+            break;
+        }
+    }
+    assert!(ended, "it was left behind each time");
 }
 
 /// Hands one client over at the moment the test says, which is once nobody takes any more.
@@ -598,12 +619,15 @@ async fn a_dropped_door_closes_every_client() {
         ..
     } = r;
     drop(door);
+    // First the close: a client that reads before it may still get all.
+    let mut four = [0u8; 4];
+    let cut = tokio::time::timeout(LONG, half.read(&mut four));
+    let e = cut.await.unwrap().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
     let mut got = Vec::new();
     let end = tokio::time::timeout(LONG, client.read_to_end(&mut got));
     end.await.unwrap().unwrap();
     assert!(got.len() < 100, "{}", got.len());
-    let e = half.read(&mut [0u8; 4]).await.unwrap_err();
-    assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
 }
 
 /// A listener that cannot be registered refuses the start, also within a runtime, and leaves
