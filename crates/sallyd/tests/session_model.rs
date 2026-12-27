@@ -610,8 +610,10 @@ fn rt_ag_09_a_session_past_its_timeout_is_stopped_while_its_engine_is_waited_for
         let reg = registry(&x);
         let manifest = "runtime:\n  memory: 1GiB\n  timeout: 1m\n";
         let validated = Arc::new(x.f.validated(manifest));
+        // Before the clock: it may build the engine's image, or wait for another test that does.
+        let never = model(&x, "never");
         let began = Instant::now();
-        let started = reg.start_with_model(validated, model(&x, "never")).await;
+        let started = reg.start_with_model(validated, never).await;
         let took = began.elapsed();
         let e = started.unwrap_err();
         assert!(matches!(e, StartError::Stopped { .. }), "{e}");
