@@ -3,7 +3,7 @@
 //! The supervisor waits for the first reason (a request, the timeout, a crash, the container's
 //! exit, the harness's, the loss of the engine of a served model), meanwhile taking the session's
 //! inference instance and its harness when it is handed them (`instance.rs`; an attach moves no
-//! clock) and its model's server (`model.rs`), and ends the session once:
+//! clock) and its agent's and model's servers (`model.rs`), and ends the session once:
 //! 1. the session's door shuts to new instances and harnesses, and a harness that still runs is
 //!    marked as ended by this stop, before anything can end it; then the session's operations
 //!    close: a call arriving from now on is denied `session-stopping`, and nothing new starts;
@@ -165,6 +165,7 @@ pub(super) struct Supervised {
     /// The workspace, with the session's operations ([`Running::ops`]): should this supervisor
     /// panic, dropping it closes them and hands the container to the launcher.
     pub(super) running: Running,
+    /// The listener of `agent.sock`; a session with a model gets it with its model's server.
     pub(super) agent: Option<Handle>,
     pub(super) desk: Desk,
     pub(super) exit: Exit,
@@ -189,7 +190,7 @@ enum Why {
 impl Why {
     /// The first of: a request (or the registry gone: shutdown), the `deadline`, a crash, the
     /// container's exit, the loss of the session's engine, the harness's own end. An instance or
-    /// a harness attached meanwhile, and the model's server, go into `model`.
+    /// a harness attached meanwhile, and the session's servers, go into `model`.
     async fn first(
         requests: &mut mpsc::Receiver<Message>,
         deadline: tokio::time::Instant,
@@ -350,7 +351,10 @@ impl Registry {
             first,
         } = s;
         let ops = running.ops();
-        let mut model = Model::default();
+        let mut model = Model {
+            agent,
+            ..Model::default()
+        };
         let why = match first {
             Some(r) => Why::Other(r),
             None => Why::first(&mut requests, deadline, &mut crashes, &exit, &mut model).await,
@@ -361,6 +365,7 @@ impl Registry {
         ops.close();
         let state = self.p.launcher.shut(&sid);
         let Model {
+            agent,
             instance,
             harness,
             serving,

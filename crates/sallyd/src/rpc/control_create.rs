@@ -15,6 +15,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncBufRead;
 
 use super::control::{Conn, Control, closed};
+use super::control_engine::EngineAsked;
 use super::control_line::not_stopped;
 use super::control_methods::{
     DETAIL_CHARS, Done, NotAdmitted, SessionSet, blocking, error_lines, params_of, refusal,
@@ -54,6 +55,8 @@ pub enum ModelCall {
         digest: Digest,
         /// The SHA-256 of the chat templates its user was shown.
         templates: Digest,
+        /// Whether a harness is started with it. No other session can have one.
+        harness: bool,
     },
 }
 
@@ -61,15 +64,22 @@ impl CreateCall {
     /// The call for the `params` of a [`CreateParams`].
     ///
     /// # Errors
-    /// [`NotAdmitted::InvalidParams`] for any other params, a `model` given as an array of its
-    /// members (serde would take one), or a digest that is not 64 lowercase hex digits.
+    /// [`NotAdmitted::InvalidParams`] for any other params, a `model` or a `harness` given as an
+    /// array of its members (serde would take one), a digest that is not 64 lowercase hex digits,
+    /// or a `harness` without a model of the library.
     pub fn admit(params: Map<String, Value>) -> Result<Self, NotAdmitted> {
-        if params.get("model").is_some_and(Value::is_array) {
+        let array = |member: &str| params.get(member).is_some_and(Value::is_array);
+        if array("model") || array("harness") {
             return Err(NotAdmitted::InvalidParams);
         }
         let p: CreateParams = params_of(params)?;
+        let harness = p.harness.is_some();
         let digest = |hex: &str| Digest::parse(hex).map_err(|_| NotAdmitted::InvalidParams);
         let model = match p.model {
+            // A driven session serves the harness no socket, and one without a model no chat.
+            None | Some(ModelParams::Scripted { .. }) if harness => {
+                return Err(NotAdmitted::InvalidParams);
+            }
             None => None,
             Some(ModelParams::Scripted { script, driven }) => {
                 Some(ModelCall::Scripted { script, driven })
@@ -80,6 +90,7 @@ impl CreateCall {
             }) => Some(ModelCall::Library {
                 digest: digest(&model)?,
                 templates: digest(&templates)?,
+                harness,
             }),
         };
         Ok(Self {
@@ -90,7 +101,8 @@ impl CreateCall {
     }
 
     /// What `rpc.request` records: the manifest's size and hash, and a script's, never a text;
-    /// the two hashes of a library's model; and the lifetime, when one is given.
+    /// the two hashes of a library's model, and that a harness is asked for with it; and the
+    /// lifetime, when one is given.
     pub(crate) fn request_args(&self, m: &mut Map<String, Value>) {
         let sha = |text: &str| Value::from(hex(&Sha256::digest(text.as_bytes())));
         m.insert("manifest_bytes".into(), Value::from(self.manifest.len()));
@@ -101,9 +113,16 @@ impl CreateCall {
                 m.insert("script_bytes".into(), Value::from(script.len()));
                 m.insert("script_sha256".into(), sha(script));
             }
-            Some(ModelCall::Library { digest, templates }) => {
+            Some(ModelCall::Library {
+                digest,
+                templates,
+                harness,
+            }) => {
                 m.insert("digest".into(), Value::from(digest.as_hex()));
                 m.insert("templates".into(), Value::from(templates.as_hex()));
+                if *harness {
+                    m.insert("harness".into(), Value::from(true));
+                }
             }
         }
         if let Some(l) = self.lifetime {
@@ -195,7 +214,11 @@ impl<S: SessionSet> Control<S> {
                     Err(done) => return done,
                 }
             }
-            Some(ModelCall::Library { digest, templates }) => (None, Some((digest, templates))),
+            Some(ModelCall::Library {
+                digest,
+                templates,
+                harness,
+            }) => (None, Some((digest, templates, harness))),
         };
         let env = Arc::clone(&self.p.env);
         let store = Arc::clone(&self.p.secrets);
@@ -225,10 +248,14 @@ impl<S: SessionSet> Control<S> {
         };
         let source = match library {
             None => ChatSource::from(script),
-            Some((digest, templates)) => {
-                let asked = &validated.manifest.manifest().model;
-                let engine = self.engine_of(&digest, templates, asked, client, left);
-                match engine.await {
+            Some((digest, templates, harness)) => {
+                let asked = EngineAsked {
+                    digest: &digest,
+                    templates,
+                    harness,
+                    manifest: validated.manifest.manifest(),
+                };
+                match self.engine_of(asked, client, left).await {
                     Ok(m) => ChatSource::Model(Box::new(m)),
                     Err(done) => return done,
                 }

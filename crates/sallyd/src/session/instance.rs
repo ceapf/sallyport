@@ -4,7 +4,7 @@
 //!
 //! The supervisor's channel carries stop requests, attaches and what the start of the session's
 //! model tells it (`model.rs`). Only the supervisor's first wait takes an instance, a harness or
-//! the model's server; every other place that reads the channel refuses them
+//! the session's servers; every other place that reads the channel refuses them
 //! ([`Message::request`]), and none counts as a stop request.
 //!
 //! The handle has one owner at every step: the caller, the message in the channel, then the
@@ -110,7 +110,7 @@ pub(super) enum Message {
     Stop(Request),
     /// Own this instance or harness.
     Attach(Attach),
-    /// Its engine is ready: serve the session's model (`model.rs`).
+    /// Its engine is ready: serve the session's tools and its model (`model.rs`).
     Serve(Box<Serve>),
     /// Its engine never got ready: end the session `start-failed`.
     Unready(Loss, Reply),
@@ -118,7 +118,7 @@ pub(super) enum Message {
 
 impl Message {
     /// The stop request of a message read once the session is ending. An attach is refused and
-    /// is none; so is a model's server, whose drop closes its socket and tells its start.
+    /// is none; so are the two servers, whose drop closes their sockets and tells their start.
     pub(super) fn request(self) -> Option<Request> {
         match self {
             Self::Stop(r) => Some(r),

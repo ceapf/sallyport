@@ -6,15 +6,16 @@
 //! `manifest.warn`) → `launch_workspace` (overlap and fd budget reserved, `sandbox.launch`
 //! audited) → the init's exit watch → approvals, tools and the agent server built in memory → audit
 //! `session.start`, which names the model (`{kind: "none"}` without one) → bind `agent.sock`
-//! (0600) in the session's harness socket directory → listen. A failed append of what the
-//! validation accepted, or one whose task failed, launches nothing: the session's log keeps the
-//! entries written before it, with no `sandbox.launch` or `sandbox.refuse` after them, and the
-//! caller's error names the session and the entry (the control log's `session.refuse`,
-//! `start-failed`). A failed launch is the
-//! launcher's `sandbox.refuse` only; a failed `session.start` append binds nothing, writes a
-//! best-effort `session.stop` (`start-failed`: the entry may have reached the log) and stops the
-//! workspace; any failure after it ends the session with `start-failed`, and a start with a model
-//! (`model.rs`) goes on from here. Every `session.start` gets exactly one `session.stop`. A start
+//! (0600) in the session's harness socket directory → listen. With a model the session is listed
+//! with nothing bound, and `model.rs` goes on: the instance, its engine ready, `agent.sock` and
+//! `llm.sock` bound and served together, then the harness if one was asked for. A failed append of
+//! what the validation accepted, or one whose task failed, launches nothing: the session's log
+//! keeps the entries written before it, with no `sandbox.launch` or `sandbox.refuse` after them,
+//! and the caller's error names the session and the entry (the control log's `session.refuse`,
+//! `start-failed`). A failed launch is the launcher's `sandbox.refuse` only; a failed
+//! `session.start` append binds nothing, writes a best-effort `session.stop` (`start-failed`: the
+//! entry may have reached the log) and stops the workspace; any failure after it ends the session
+//! with `start-failed`. Every `session.start` gets exactly one `session.stop`. A start
 //! runs in its own task: a caller that goes away mid-start leaves nothing half-made. Before the
 //! launch, after it and after `session.start` it looks whether its client left, `sallyd` stops or
 //! the session's time ran out ([`super::cause`]), and then ends the session for that reason.
@@ -72,7 +73,7 @@ use crate::tools::{self, FetchParts, Parts, Tools};
 
 /// The session's tool socket in its harness socket directory.
 pub const AGENT_SOCK: &str = "agent.sock";
-/// Messages (stop requests, the attach of an instance or a harness, its model's server) queued per
+/// Messages (stop requests, the attach of an instance or a harness, its servers) queued per
 /// session.
 const REQUESTS: usize = 16;
 /// The oplog component.
@@ -160,7 +161,7 @@ pub enum StartError {
     /// The session's paths could not be formed.
     #[error("session paths: {0}")]
     Paths(#[source] ArgvError),
-    /// The workspace was refused (`sandbox.refuse` is audited).
+    /// The workspace, the instance or the harness was refused (`sandbox.refuse` is audited).
     #[error(transparent)]
     Launch(#[from] LaunchError),
     /// The container ended before the session started.
@@ -265,6 +266,9 @@ pub enum StopOutcome {
 
 pub(super) type Reply = oneshot::Sender<StopOutcome>;
 
+/// The server of a session's tools: what `agent.sock` serves, and a driver's calls go through.
+pub(super) type SessionAgent = Agent<Gated<Tools<PodmanExec>>>;
+
 pub(super) struct Live {
     pub(super) info: SessionInfo,
     /// `None` for a workspace whose session never started.
@@ -274,7 +278,9 @@ pub(super) struct Live {
     driver: Option<Arc<Driver>>,
     /// Its line mode; `None` for a workspace whose session never started.
     line: Option<Arc<Line<PodmanExec>>>,
-    /// The host's door to its model, once its engine is served.
+    /// Whether it was started with a harness.
+    harness: bool,
+    /// The host's door to its model, once its engine is served; none beside a harness.
     chat: Option<Arc<HostChat<Engine<InstanceSocket>>>>,
     requests: mpsc::Sender<Message>,
 }
@@ -338,8 +344,14 @@ impl Registry {
         self.live().get(id).and_then(|l| l.driver.clone())
     }
 
+    /// Whether session `id` was started with a harness, from when it is listed.
+    #[must_use]
+    pub fn has_harness(&self, id: &str) -> bool {
+        self.live().get(id).is_some_and(|l| l.harness)
+    }
+
     /// The host's door to the model of session `id`: only a session with a model of the library
-    /// has one, from when its engine is served.
+    /// and no harness has one, from when its engine is served.
     #[must_use]
     pub fn chat(&self, id: &str) -> Option<Arc<HostChat<Engine<InstanceSocket>>>> {
         self.live().get(id).and_then(|l| l.chat.clone())
@@ -401,8 +413,8 @@ impl Registry {
     /// leave (`left`) before the start is answered. The start then ends the session,
     /// `disconnect`, and is answered [`StartError::Left`] once that stop ended or failed, or
     /// [`StartError::Unwanted`] with nothing launched. It looks at the signal, and at
-    /// [`Registry::shutdown`], before the workspace's launch, after it and after
-    /// `session.start`: a launch under way is not cut, and what it made is removed. A client that
+    /// [`Registry::shutdown`], before the workspace's launch, after it, after `session.start` and
+    /// before a harness's launch: a launch under way is not cut, and what it made is removed. A client that
     /// leaves as the start succeeds may still be answered `Ok`: the caller ends that session.
     ///
     /// # Errors
@@ -422,7 +434,8 @@ impl Registry {
     }
 
     /// [`start`](Self::start) of a session whose harness is served `model`: answered once its
-    /// engine is ready and `llm.sock` is served too (`model.rs`). For tests: a create starts one by
+    /// engine is ready and `llm.sock` is served too, and its supervisor has the harness, if one was
+    /// asked for (`model.rs`). For tests: a create starts one by
     /// [`start_watched`](Self::start_watched), as this does with a client that stays.
     ///
     /// # Errors
@@ -453,7 +466,7 @@ impl Registry {
 
     /// Why a start has to end now, if it has to: `deadline` is when its session's time runs out,
     /// once that counts.
-    fn cause(&self, left: &ClientLeft, deadline: Option<Instant>) -> Option<StopReason> {
+    pub(super) fn cause(&self, left: &ClientLeft, deadline: Option<Instant>) -> Option<StopReason> {
         // The clock last: a cause that came first is then never later than it.
         let (left, closing) = (left.at(), self.closing.get().copied());
         ended_by(Instant::now(), left, closing, deadline)
@@ -478,9 +491,8 @@ impl Registry {
         if let Some(reason) = self.cause(&left, None) {
             return Err(unlaunched(reason, None));
         }
-        // Once, before anything of the session exists. Without a model it starts with one
-        // container, whose memory the validation bounded.
-        // TODO(#133): a session that starts a harness and has no model is not held to the sum.
+        // Once, before anything of the session exists. Without a model it has one container, whose
+        // memory the validation bounded: a harness comes with a model only (`ModelStart`).
         if let Some(m) = &model {
             let workspace = validated.manifest.manifest().runtime.memory;
             let host = self.p.host_memory.bytes();
@@ -558,14 +570,19 @@ impl Registry {
             crash: crash.clone(),
             cwd: tools::default_cwd(&tools::exec::session_mounts(&manifest, &running)),
         });
+        let harness = model.as_ref().is_some_and(|m| m.harness);
+        let mut args = json!({
+            "manifest": v.name,
+            "container": running.name(),
+            "model": recorded,
+        });
+        if let (true, Some(a)) = (harness, args.as_object_mut()) {
+            a.insert("harness".to_owned(), json!(true));
+        }
         let begun = NewEntry::new(Actor::Sallyd, "session.start")
             .session(&sid)
             .decision("allow")
-            .args(json!({
-                "manifest": v.name,
-                "container": running.name(),
-                "model": recorded,
-            }));
+            .args(args);
         if let Err(e) = self.audit(&sid, begun, level).await {
             self.p
                 .oplog
@@ -584,10 +601,26 @@ impl Registry {
         let sock = running.paths().harness_sockets().join(AGENT_SOCK);
         // A driven session binds nothing: the harness has no socket to reach it by.
         let driver = script.map(|s| driver_of(s, &agent, &record, &ops));
-        // `first`: the session ends at once, so nothing more of it is made.
+        let model = model.map(|m| {
+            let session = ModelSession {
+                sid: sid.clone(),
+                paths: running.paths().clone(),
+                manifest: Arc::clone(&manifest),
+                level,
+                timeout: v.runtime.timeout,
+                deadline,
+                agent: Arc::clone(&agent),
+                record: record.clone(),
+                ops: ops.clone(),
+                crash: crash.clone(),
+            };
+            (session, m)
+        });
+        // `first`: the session ends at once, so nothing more of it is made. With a model both
+        // sockets come once its engine is ready (`model.rs`).
         let (handle, first, failed) = match self.cause(&left, Some(deadline)) {
             Some(reason) => (None, Some(reason), None),
-            None if driver.is_some() => (None, None, None),
+            None if driver.is_some() || model.is_some() => (None, None, None),
             None => match bind(&sock) {
                 Ok(l) => (Some(agent.listen(l, self.p.ids.uid)), None, None),
                 Err(e) => (None, Some(StopReason::StartFailed), Some(e)),
@@ -601,18 +634,6 @@ impl Registry {
             waiting_for: Vec::new(),
             model: shown,
         };
-        let model = model.map(|m| {
-            let session = ModelSession {
-                sid: sid.clone(),
-                paths: running.paths().clone(),
-                level,
-                timeout: v.runtime.timeout,
-                record: record.clone(),
-                ops: ops.clone(),
-                crash: crash.clone(),
-            };
-            (session, m)
-        });
         let (tx, rx) = mpsc::channel(REQUESTS);
         self.live().insert(
             sid.clone(),
@@ -622,6 +643,7 @@ impl Registry {
                 crash: Some(crash),
                 driver,
                 line: Some(line),
+                harness,
                 chat: None,
                 requests: tx.clone(),
             },
@@ -672,7 +694,7 @@ impl Registry {
         rec: &Recorder,
         ops: &Ops,
         crash: &CrashReporter,
-    ) -> (Arc<Agent<Gated<Tools<PodmanExec>>>>, Desk) {
+    ) -> (Arc<SessionAgent>, Desk) {
         let v = manifest.manifest();
         let sid = running.paths().id().as_str();
         let (gate, desk) = queue::new(
@@ -765,6 +787,7 @@ impl Registry {
                 crash: None,
                 driver: None,
                 line: None,
+                harness: false,
                 chat: None,
                 requests: tx,
             },
@@ -999,6 +1022,10 @@ impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
         Registry::driver(self, id)
     }
 
+    fn has_harness(&self, id: &str) -> bool {
+        Registry::has_harness(self, id)
+    }
+
     fn chat(&self, id: &str) -> Option<Arc<HostChat<Engine<InstanceSocket>>>> {
         Registry::chat(self, id)
     }
@@ -1075,10 +1102,13 @@ impl ChatSource {
         }
     }
 
-    /// As `session.start` records it: as shown, and for an engine the limits it gets.
+    /// As `session.start` records it: as shown, and for a model of the library the digest of its
+    /// chat templates, as its `infer.load` has it, and the limits its engine gets.
     fn recorded(&self) -> Value {
         let mut shown = json!(self.shown());
         if let (Self::Model(m), Some(o)) = (self, shown.as_object_mut()) {
+            let templates = m.model.templates_digest().as_hex();
+            o.insert("templates".to_owned(), json!(templates));
             o.insert("cpus".to_owned(), json!(m.cpus));
             o.insert("memory".to_owned(), json!(m.size.memory));
         }
@@ -1090,7 +1120,7 @@ impl ChatSource {
 /// the one gate the harness's calls meet.
 fn driver_of(
     script: Script,
-    agent: &Arc<Agent<Gated<Tools<PodmanExec>>>>,
+    agent: &Arc<SessionAgent>,
     record: &Recorder,
     ops: &Ops,
 ) -> Arc<Driver> {
@@ -1155,6 +1185,7 @@ mod tests {
                 crash: None,
                 driver: None,
                 line: None,
+                harness: false,
                 chat: None,
                 requests,
             },

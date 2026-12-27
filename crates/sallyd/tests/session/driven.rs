@@ -231,6 +231,7 @@ async fn drive_over_control(r: &Rx, id: &str) -> Value {
         // Only `sessions.drive` is called: nothing is looked up before a pull.
         puller: Arc::new(sallyd::hf::hub::SystemHub::system()),
         engine: None,
+        harness: None,
     }));
     let (client, server) = tokio::io::duplex(1 << 20);
     let peer = sallyd::rpc::listen::Peer { uid: 1000, pid: 7 };
@@ -312,6 +313,13 @@ fn rt_drv_03_a_driven_call_past_the_drain_writes_nothing_after_the_stop() {
         );
         let stepped = step.await.unwrap();
         assert_eq!(stepped, Stepped::Refused("session-stopping"), "{stepped:?}");
+        // The stop waits a bounded time for its entries, so it may have answered before
+        // `session.stop` was written: late, never missing. Looked at once the session is over,
+        // so that whatever would follow it is there too.
+        until("session.closed", Duration::from_secs(60), || {
+            r.x.events.list().contains(&"session.closed".to_owned())
+        })
+        .await;
         let (stop_at, after) = after_stop(&r.x);
         assert!(after.is_empty(), "after session.stop: {after:?}");
         let all = r.x.events.all();
