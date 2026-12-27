@@ -137,8 +137,13 @@ async fn finish(x: &Lx, boxes: Vec<Boxed>) {
 /// every role, including families a network namespace does not isolate (`AF_VSOCK` reaches the
 /// hypervisor host) and netlink protocols other than `NETLINK_ROUTE`. Inference allows `AF_UNIX`
 /// only; workspace and harness add `AF_INET`, `AF_INET6` and `NETLINK_ROUTE` (loopback only:
-/// `--network=none`). Raw IP sockets pass the family filter but need `CAP_NET_RAW`, which no
-/// role has. `socketpair` is allowed for `AF_UNIX` only, in every role: its control makes
+/// `--network=none`), with the types and protocols of TCP, UDP and ICMP alone: MPTCP, SMC, SCTP,
+/// DCCP, UDP-Lite, L2TP and a listed protocol with high bits set, which the kernel would cut off,
+/// are the profile's ENOSYS (the kernel never answers `socket` with it). Control: TCP and UDP
+/// sockets are made through the same probe, by number and by default, and with the close-on-exec
+/// and non-blocking flags in the type. Raw ICMP, raw ICMPv6 and `IPPROTO_RAW` sockets pass the
+/// filter but need `CAP_NET_RAW`, which no role has; a raw TCP one, whose type and protocol are
+/// each listed but not together, does not pass. `socketpair` is allowed for `AF_UNIX` only, in every role: its control makes
 /// `AF_UNIX` stream and datagram pairs, and every other family (the denied ones, `AF_INET`,
 /// `AF_INET6`, `AF_NETLINK`) must fail with `ENOSYS`. The kernel answers a `socketpair` it
 /// refuses with its own errno (`EOPNOTSUPP`, `EAFNOSUPPORT`, `EPERM` and the like), never
@@ -165,6 +170,22 @@ fn rt_net_12_socket_families_outside_the_role_list_fail() {
             ("socket 31 3 0", SECCOMP),  // AF_BLUETOOTH
             ("socket 21 5 0", SECCOMP),  // AF_RDS
             ("socket 30 4 0", SECCOMP),  // AF_TIPC
+            ("socket 43 1 0", SECCOMP),  // AF_SMC
+        ];
+        // Of AF_INET and AF_INET6 alike, as (type, protocol).
+        // TCP, UDP, and each with both flags.
+        let made = ["1 0", "1 6", "2 0", "2 17", "0x80801 0", "0x80802 0"];
+        let refused_protocols = [
+            "1 256",         // SMC
+            "1 262",         // MPTCP
+            "1 132",         // SCTP
+            "5 132",         // SCTP, SOCK_SEQPACKET
+            "5 0",           // SOCK_SEQPACKET's default, which is SCTP
+            "6 0",           // SOCK_DCCP
+            "2 136",         // UDP-Lite
+            "2 115",         // L2TP
+            "3 6",           // raw TCP: both listed, not together
+            "1 0x100000006", // TCP with a bit the kernel cuts off
         ];
         for b in &boxes {
             check(b, &[("socket 1 1 0", "ok"), ("socket 1 2 0", "ok")]);
@@ -184,6 +205,19 @@ fn rt_net_12_socket_families_outside_the_role_list_fail() {
                 ],
             };
             check(b, &ip);
+            if b.role != Role::Inference {
+                for family in [2, 10] {
+                    for (sockets, want) in [(&made[..], "ok"), (&refused_protocols[..], SECCOMP)] {
+                        let calls: Vec<String> = sockets
+                            .iter()
+                            .map(|s| format!("socket {family} {s}"))
+                            .collect();
+                        let calls: Vec<(&str, &str)> =
+                            calls.iter().map(|c| (c.as_str(), want)).collect();
+                        check(b, &calls);
+                    }
+                }
+            }
             // Security review: `socketpair` follows the list too, AF_UNIX only in every role.
             // Control: AF_UNIX pairs are made. Every other family is the profile's ENOSYS, never
             // the kernel's own answer.

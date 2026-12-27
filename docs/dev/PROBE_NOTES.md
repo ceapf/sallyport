@@ -550,6 +550,16 @@ storage read first, state re-checked before and after each call), unless it says
   without which it gives up; libuv `IP_TTL`. Not listed on purpose: node's
   `socket.resetAndDestroy()` asks for `SO_LINGER`, and with that refused it emits an `ENOSYS`
   error and the socket stays open. (Kernel 6.18 WSL2, 26 Dec 2026)
+- The IP sockets ordinary programs make, from `strace` in a network namespace of their own, each
+  serving and being reached on loopback by IPv4, IPv6 and name: python (`http.server`, asyncio,
+  UDP), curl, `git daemon`, node (HTTP and UDP) and a Go 1.22 server ask for `SOCK_STREAM` with
+  protocol 0 or 6 and `SOCK_DGRAM` with protocol 0, with and without the close-on-exec and
+  non-blocking flags, and nothing else. All of these forms are on the workspace profile's list
+  (RT-NET-12 makes them with the probe). A Go server that asks for MPTCP first (`GODEBUG=multipathtcp=1` here; newer Go does
+  it by default) gets `ENOSYS` and goes on with TCP. Without the list, on this kernel, a sandbox's
+  user makes SCTP sockets (protocol 132, and `SOCK_SEQPACKET`'s default) and UDP-Lite ones; MPTCP,
+  SMC and L2TP are errno 93 and DCCP is 94, as this kernel has none of them. (Kernel 6.18 WSL2,
+  26 Dec 2026)
 - POSIX message queues in a launched workspace: without a `msgqueue` limit,
   `mq_open(O_CREAT)` from an exec'd process succeeds (the limit is podman's inherited
   `RLIMIT_MSGQUEUE`, and the bytes count against the host account's allowance under keep-id);

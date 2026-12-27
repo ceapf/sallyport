@@ -4,7 +4,7 @@
  * image, never linked into or shipped with any Sallyport binary or release image
  * (CONTRIBUTING.md, exception to the no-unsafe rule). Keep it one small file.
  *
- *   probe socket <family> <type> <protocol>   socket(2)
+ *   probe socket <family> <type> <protocol>   socket(2), with all 64 bits of each number as given
  *   probe socketpair <family> <type> <protocol>
  *                                             socketpair(2)
  *   probe unshare <flags>                     unshare(2)
@@ -309,8 +309,8 @@ static int pass_socket(const char *path, long seconds) {
 
 int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "socket") == 0) {
-        long fd = socket((int)num(argv[2]), (int)num(argv[3]), (int)num(argv[4]));
-        return report(fd);
+        /* Through syscall(2), so that no bit of a number is cut off before the filter sees it. */
+        return report(syscall(SYS_socket, num(argv[2]), num(argv[3]), num(argv[4])));
     }
     if (argc == 5 && strcmp(argv[1], "socketpair") == 0) {
         int sv[2];

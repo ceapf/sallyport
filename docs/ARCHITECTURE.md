@@ -371,7 +371,14 @@ review). Every remaining non-errno rule is a plain `SCMP_ACT_ALLOW`, and:
 - `socket` is allowed per address family: `AF_UNIX`, `AF_INET`, `AF_INET6` and `AF_NETLINK`
   (`NETLINK_ROUTE` only, by equality) for workspace and harness, `AF_UNIX` only for inference. Every other
   family fails, in particular `AF_VSOCK`, which network namespaces do not isolate (on WSL2 and
-  other VMs it reaches the host).
+  other VMs it reaches the host). An `AF_INET` or `AF_INET6` rule holds the type and the protocol
+  too: TCP and UDP, by number or as the type's default, ICMP, and raw ICMP and raw IPv4, which the
+  missing `CAP_NET_RAW` then refuses. Family and protocol are compared by equality on all 64
+  bits, the type by its low four, since a program adds the close-on-exec and non-blocking flags to
+  the same number. A program that asks for anything else, MPTCP, SMC, SCTP, DCCP, UDP-Lite, gets
+  `ENOSYS`, which the kernel never gives here; one that asks for MPTCP first and TCP after, as a Go
+  server may, goes on with TCP. A missing TCP or UDP form is added to `scripts/gen_seccomp.py` by
+  name.
 - `socketpair` is allowed for `AF_UNIX` only, in every role, by one rule with an equality on the
   family argument; every other family (`AF_INET`, `AF_INET6` and `AF_NETLINK` included) fails
   with `ENOSYS`, the profile's answer, which the kernel never gives for an unsupported
@@ -394,14 +401,16 @@ The profiles are `profiles/seccomp-{workspace,harness,inference}.json`, derived 
 outside Sallyport's control decides what a sandbox may call. Unit tests check the profile JSON
 independently of the generator (`sandbox::profiles`:
 `no_rule_of_any_role_allows_a_removed_syscall_under_any_condition`,
-`sockets_are_an_allowlist_of_address_families`, `socketpair_is_allowed_for_af_unix_only`,
+`sockets_are_an_allowlist_of_families_types_and_protocols`,
+`socketpair_is_allowed_for_af_unix_only`,
 `socket_options_are_an_allowlist_of_level_and_option_pairs`,
 `clone_is_allowed_only_without_namespace_flags`, `only_native_architectures_are_listed`). The
 OCI config verifier compares each container's `linux.seccomp` with the embedded profile by
 content before `start` (`sandbox::oci` `the_cgroup_path_seccomp_and_masked_paths_are_checked`;
 RT-SUP-04). In a container, four probes meet the filter: RT-FS-07 (`mknod`, `ENOSYS`), RT-FS-17
 (`unshare`, `clone` with namespace flags, `clone3`), RT-NET-12 (`socket` and `socketpair`
-families outside the role's list, with `AF_UNIX` pairs made as its analogue control) and
+families outside the role's list, with `AF_UNIX` pairs made as its analogue control, and IP
+protocols outside it, with TCP and UDP sockets made) and
 RT-NET-14 (`setsockopt` pairs outside the list, with a listed one set as its control). RT-FS-24
 calls one system call per other removed class from each role (`mount`, `ptrace`, `bpf`,
 `io_uring_setup`, `keyctl`, `userfaultfd`, `open_by_handle_at`) and checks each answers as the

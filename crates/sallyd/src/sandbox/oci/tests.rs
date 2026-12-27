@@ -114,7 +114,13 @@ fn seccomp_json(role: Role) -> Value {
                 v["args"] = r
                     .args
                     .iter()
-                    .map(|a| json!({"index": a.index, "value": a.value, "op": a.op}))
+                    .map(|a| {
+                        let mut v = json!({"index": a.index, "value": a.value, "op": a.op});
+                        if a.value_two != 0 {
+                            v["valueTwo"] = json!(a.value_two);
+                        }
+                        v
+                    })
                     .collect();
             }
             v
@@ -1112,6 +1118,22 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
     });
     refused("linux.seccomp", |v| {
         v["linux"]["seccomp"]["syscalls"][last]["args"][1]["value"] = json!(13);
+    });
+    // The first rule of an IP socket: with another type, and with none (which would be type 0).
+    let tcp = seccomp_json(Role::Workspace)["syscalls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|r| r["names"] == json!(["socket"]) && r["args"][0]["value"] == 2)
+        .unwrap();
+    refused("linux.seccomp", |v| {
+        let kind = &mut v["linux"]["seccomp"]["syscalls"][tcp]["args"][1]["valueTwo"];
+        assert_eq!(*kind, 1);
+        *kind = json!(5);
+    });
+    refused("linux.seccomp", |v| {
+        let kind = &mut v["linux"]["seccomp"]["syscalls"][tcp]["args"][1];
+        kind.as_object_mut().unwrap().remove("valueTwo").unwrap();
     });
     // The harness filter in a workspace container is the wrong role's only if they differ: the
     // inference filter is.
