@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{self, BufRead as _, BufReader, Write as _};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread::JoinHandle;
 
 use serde_json::{Value, json};
@@ -57,6 +57,7 @@ pub(crate) fn noting(tag: &str, replies: Vec<(Vec<Value>, Result<Value, Value>)>
             if r.read_line(&mut line).unwrap() == 0 {
                 break;
             }
+            assert_ne!(line, NOBODY);
             let req: Value = serde_json::from_str(&line).unwrap();
             let body = match reply {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": req["id"], "result": result}),
@@ -80,23 +81,32 @@ pub(crate) fn noting(tag: &str, replies: Vec<(Vec<Value>, Result<Value, Value>)>
     }
 }
 
+/// What [`Fake::ended`] says on a connection of its own.
+const NOBODY: &str = "no client came\n";
+
 impl Fake {
     pub(crate) fn requests(&mut self) -> Vec<Value> {
-        self.thread.take().unwrap().join().unwrap()
+        self.ended().unwrap().unwrap()
+    }
+
+    /// How the thread ended, if nobody has asked before. One that still waits for its first client
+    /// gets one that says so, and panics: a test whose client never came fails instead of hanging.
+    fn ended(&mut self) -> Option<std::thread::Result<Vec<Value>>> {
+        let thread = self.thread.take()?;
+        if let Ok(mut s) = UnixStream::connect(&self.path) {
+            let _ = s.write_all(NOBODY.as_bytes());
+        }
+        Some(thread.join())
     }
 }
 
 impl Drop for Fake {
     /// A test that never asked for the requests still learns how its fake ended: a fake that
-    /// panicked (a read that timed out, a request that is not JSON) fails it. A test that is
-    /// already failing does not join, since its fake may still be waiting for a connection.
+    /// panicked (no client, a read that timed out, a request that is not JSON) fails it. A test
+    /// that is already failing does not join.
     fn drop(&mut self) {
+        let failed = !std::thread::panicking() && matches!(self.ended(), Some(Err(_)));
         let _ = std::fs::remove_file(&self.path);
-        if !std::thread::panicking()
-            && let Some(t) = self.thread.take()
-            && t.join().is_err()
-        {
-            panic!("the fake daemon failed (see its panic above)");
-        }
+        assert!(!failed, "the fake daemon failed (see its panic above)");
     }
 }
