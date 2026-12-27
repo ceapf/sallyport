@@ -7,20 +7,18 @@
 //! never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sally_core::manifest::Cpus;
 use sally_core::model::fit::EngineSize;
-use sallyd::approvals::hub::Hub;
-use sallyd::daemon::bundled::Bundled;
 use sallyd::llm::engine::Limits;
 use sallyd::sandbox::{HARNESS_EXIT_EVENT, ImageRef, Task};
 use sallyd::session::taking::{OUT_SOCK, TAKING_TIMEOUT};
-use sallyd::session::{AGENT_SOCK, ModelStart, Registry, StartError, StopOutcome, StopReason};
+use sallyd::session::{AGENT_SOCK, ModelStart, StartError, StopOutcome, StopReason};
 use serde_json::{Value, json};
 
 mod common;
+use common::built::client_image;
 use common::container::*;
 use common::served::*;
 
@@ -41,17 +39,6 @@ fn obeying() -> ImageRef {
 /// The test image with the shell line `line` as its entry.
 fn entered(line: &str) -> ImageRef {
     image_with(&script(ENTRY_PATH, line))
-}
-
-/// A registry whose harness image is `harness`.
-fn registry_on(x: &Lx, harness: ImageRef) -> Arc<Registry> {
-    let images = Bundled {
-        workspace: Some(test_image()),
-        harness: Some(harness),
-        ..Default::default()
-    };
-    let hub = Arc::new(Hub::default());
-    x.registry_with(x.events.clone(), images, x.oplog.clone(), hub)
 }
 
 /// A model on the stand-in engine, and a harness with the task `task`.
@@ -83,7 +70,7 @@ fn only(x: &Lx, event: &str) -> Value {
 /// session.
 async fn exit_of(task: &str) -> Value {
     let x = Lx::new();
-    let reg = registry_on(&x, obeying());
+    let reg = registry_with(&x, obeying());
     // A launch is refused whose harness is gone at its first look, so this one waits to be told.
     let waiting = format!("until [ -e /tmp/go ]; do sleep 0.1; done; {task}");
     let s = start(&x, &reg, asked(&x, &waiting)).await.unwrap();
@@ -138,9 +125,23 @@ fn rt_aud_03_a_harnesss_exit_has_its_entrys_report_and_the_bytes_it_wrote() {
 /// says `relay`. Control: `rt_aud_03_a_harnesss_exit_has_its_entrys_report_and_the_bytes_it_wrote`.
 #[test]
 fn rt_aud_03_a_harness_that_lost_its_relay_ends_relay() {
+    ends_relay(obeying(), 3);
+}
+
+/// The image job: the same with the harness on the built image, the clients added and the harness's
+/// command replaced by one that idles and writes nothing.
+#[test]
+#[ignore = "image job only (make images first): runs on target/images/images.lock"]
+fn the_built_harness_that_lost_its_relay_ends_relay() {
+    ends_relay(client_image("harness"), 0);
+}
+
+/// RT-AUD-03's assertions on a harness on `image` whose relay loses a listener, after its command
+/// wrote `wrote` bytes.
+fn ends_relay(image: ImageRef, wrote: usize) {
     rt().block_on(async {
         let x = Lx::new();
-        let reg = registry_on(&x, obeying());
+        let reg = registry_with(&x, image);
         let s = start(&x, &reg, asked(&x, "echo up; exec sleep 600"))
             .await
             .unwrap();
@@ -152,7 +153,7 @@ fn rt_aud_03_a_harness_that_lost_its_relay_ends_relay() {
         hold_connections(&x, &harness, LLM_PORT, 1).await;
         until_ended(&x, &reg).await;
         let exit = json!({
-            "role": "harness", "reason": "relay", "stdout_bytes": 3, "stderr_bytes": 0,
+            "role": "harness", "reason": "relay", "stdout_bytes": wrote, "stderr_bytes": 0,
         });
         assert_eq!(only(&x, HARNESS_EXIT_EVENT), exit);
         x.assert_no_crash();
@@ -188,7 +189,7 @@ fn rt_aud_03_what_a_harness_wrote_last_is_counted_whole() {
 fn rt_fs_10_a_harness_cannot_open_its_output_channel_again() {
     rt().block_on(async {
         let x = Lx::new();
-        let reg = registry_on(&x, obeying());
+        let reg = registry_with(&x, obeying());
         let s = start(&x, &reg, asked(&x, "exec sleep 600")).await.unwrap();
         let harness = format!("sp-h-{}", s.id);
         let connect =
@@ -216,7 +217,7 @@ const IDLE: &str = "exec sleep 600";
 /// nothing is left. How long the start took.
 async fn fails(entry: &str, why: &str, exit: &str) -> Duration {
     let x = Lx::new();
-    let reg = registry_on(&x, entered(entry));
+    let reg = registry_with(&x, entered(entry));
     let began = Instant::now();
     let e = start(&x, &reg, asked(&x, IDLE)).await.unwrap_err();
     let took = began.elapsed();
@@ -235,7 +236,7 @@ async fn fails(entry: &str, why: &str, exit: &str) -> Duration {
 /// The start of a session whose harness has the real entry is answered.
 async fn assert_the_real_entry_starts() {
     let x = Lx::new();
-    let reg = registry_on(&x, obeying());
+    let reg = registry_with(&x, obeying());
     let s = start(&x, &reg, asked(&x, IDLE)).await.expect("control");
     let stopped = reg.stop(&s.id, StopReason::Request).await;
     assert_eq!(stopped, Some(StopOutcome::Stopped));
@@ -284,7 +285,7 @@ fn rt_ag_09_a_harness_that_prints_without_end_is_read_at_a_rate() {
     const FREE: u64 = 64 * 1024 * 1024;
     rt().block_on(async {
         let x = Lx::new();
-        let reg = registry_on(&x, obeying());
+        let reg = registry_with(&x, obeying());
         let task = "head -c 67108864 /dev/zero > /tmp/free && echo \"$(stat -c %s /tmp/free)\" \
                     > /tmp/size; rm /tmp/free; yes & exec yes >&2";
         let s = start(&x, &reg, asked(&x, task)).await.unwrap();
