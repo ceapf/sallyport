@@ -489,6 +489,34 @@ fn on_a_terminal_every_manifest_is_asked_unless_the_hash_is_given() {
     assert_eq!((shown.as_str(), flushes), ("", 0), "nothing asked");
 }
 
+/// The value that accepts a run, as `sha256sum` prints it for the four lines; another text, model
+/// or templates gives another; and the bytes it is taken over are no manifest, so it is never the
+/// hash of one.
+#[test]
+fn the_accept_value_is_over_the_text_the_model_and_its_templates() {
+    let hex = |pair: &str| Digest::parse(&pair.repeat(32)).unwrap();
+    let (model, templates) = (hex("ab"), hex("cd"));
+    let value = accept_value("x", &model, &templates);
+    assert_eq!(
+        value.as_hex(),
+        "fdee47da18993510caf1e5293ab078745b4463ef75e8b8676838a15d15306b18"
+    );
+    for other in [
+        accept_value("y", &model, &templates),
+        accept_value("x", &hex("ac"), &templates),
+        accept_value("x", &model, &hex("ce")),
+        accept_value("x", &templates, &model),
+        digest("x"),
+    ] {
+        assert_ne!(other, value);
+    }
+    let bytes = accept_bytes(HEAD, &model, &templates);
+    assert_eq!(digest(&bytes), accept_value(HEAD, &model, &templates));
+    let names = std::collections::BTreeSet::<String>::new();
+    assert!(load(&bytes, &validated_env(), &names).is_err());
+    assert!(load(HEAD, &validated_env(), &names).is_ok(), "control");
+}
+
 #[test]
 fn the_digest_is_the_sha256_of_the_text() {
     assert_eq!(

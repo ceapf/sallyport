@@ -1,0 +1,919 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::cell::{Cell, RefCell};
+use std::io::{self, Cursor};
+use std::path::PathBuf;
+
+use super::*;
+use crate::approve::{GUTTER, Size, layout};
+use crate::consent::{QUESTION, digest};
+use crate::testkit::{Fake, noting};
+
+type Reply = (Vec<Value>, Result<Value, Value>);
+
+/// A manifest that leaves its model open and grants nothing.
+const OPEN: &str = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
+
+const TASK: &str = "add a test";
+
+fn model_digest() -> String {
+    "ab".repeat(32)
+}
+
+fn templates() -> String {
+    "cd".repeat(32)
+}
+
+/// [`OPEN`] with its model named by `reference`.
+fn naming(reference: &str) -> String {
+    OPEN.replace("ref: any", &format!("ref: {reference}"))
+}
+
+fn inspected_as(name: &str, digest: &str, templates: &str) -> Reply {
+    let model = json!({"digest": digest, "size": 42, "format": "gguf", "source_name": name,
+                       "imported_at": "2026-12-08T18:00:00Z"});
+    let i = json!({"model": model, "templates": [], "templates_sha256": templates});
+    (vec![], Ok(i))
+}
+
+fn inspected() -> Reply {
+    inspected_as("m.gguf", &model_digest(), &templates())
+}
+
+/// `models.list` with one model, `m.gguf`, whose digest is `digest`.
+fn listed(digest: &str) -> Reply {
+    let model = json!({"digest": digest, "size": 42, "format": "gguf", "source_name": "m.gguf",
+                       "imported_at": "2026-12-08T18:00:00Z"});
+    (
+        vec![],
+        Ok(json!({"models": [model], "complete": true, "total": 1})),
+    )
+}
+
+fn session() -> Value {
+    let model = json!({"kind": "library", "driven": false, "sha256": model_digest(),
+                       "context": 8192});
+    json!({"id": "s-1", "manifest": "t", "container": "sp-w-s-1", "state": "running",
+           "model": model})
+}
+
+fn output(stream: &str, text: &str) -> Value {
+    json!({"jsonrpc": "2.0", "method": "session.output",
+           "params": {"id": "s-1", "source": "harness", "stream": stream, "text": text}})
+}
+
+fn end(harness: &str, reason: &str, closed: bool, output_cut: bool) -> Value {
+    json!({"jsonrpc": "2.0", "method": "session.ended",
+           "params": {"id": "s-1", "reason": reason, "harness": harness, "closed": closed,
+                      "output_cut": output_cut}})
+}
+
+fn finished() -> Value {
+    end("done", "harness-exit", true, false)
+}
+
+fn refusal(reason: &str) -> Value {
+    json!({"code": -32000, "message": "Server error", "data": {"reason": reason}})
+}
+
+/// `sessions.changes` with these paths, `total` in all.
+fn changes(paths: &[&str], total: usize) -> Reply {
+    let all: Vec<Value> = paths
+        .iter()
+        .map(|p| json!({"mount": 0, "kind": "written", "path": p}))
+        .collect();
+    let complete = total == paths.len();
+    (
+        vec![],
+        Ok(json!({"changes": all, "complete": complete, "total": total})),
+    )
+}
+
+/// A manifest file of its own, removed with its folder when dropped.
+struct File(PathBuf);
+
+impl File {
+    fn holding(tag: &str, text: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("sp-cli-a-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("m.yaml");
+        std::fs::write(&path, text).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+/// How `sally run` is called, and where.
+struct On<'a> {
+    text: &'a str,
+    /// `--model`; `ab` stands for the model's whole digest.
+    model: Option<&'a str>,
+    accept: Option<&'a str>,
+    task: &'a str,
+    /// What is typed on the terminal it asks on, and that one's columns; `None`: there is none.
+    typed: Option<(&'a str, u16)>,
+    /// The columns of the terminal that standard output and standard error both are.
+    columns: Option<u16>,
+    /// The bytes standard output takes.
+    room: usize,
+}
+
+impl Default for On<'_> {
+    fn default() -> Self {
+        Self {
+            text: OPEN,
+            model: Some("ab"),
+            accept: None,
+            task: TASK,
+            typed: Some(("yes\n", 80)),
+            columns: None,
+            room: usize::MAX,
+        }
+    }
+}
+
+/// What a run did.
+struct Ran {
+    code: u8,
+    out: String,
+    err: String,
+    /// The two streams as one terminal shows them.
+    screen: String,
+    /// What the terminal of the question showed.
+    tty: String,
+    /// Whether `sallyd` was connected to at all.
+    connected: bool,
+    requests: Vec<Value>,
+}
+
+impl Ran {
+    fn methods(&self) -> Vec<&str> {
+        self.requests
+            .iter()
+            .map(|r| r["method"].as_str().unwrap())
+            .collect()
+    }
+}
+
+/// One of two streams that are one terminal: it takes `room` bytes and then none.
+struct Paper<'a> {
+    own: Vec<u8>,
+    screen: &'a RefCell<Vec<u8>>,
+    room: usize,
+}
+
+impl io::Write for Paper<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = b.len().min(self.room - self.own.len());
+        if n == 0 && !b.is_empty() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.own.extend_from_slice(&b[..n]);
+        self.screen.borrow_mut().extend_from_slice(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `sally run` against a fake that answers with `replies`.
+fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
+    let file = File::holding(tag, on.text);
+    let mut fake: Fake = noting(tag, replies);
+    let screen = RefCell::new(Vec::new());
+    let paper = |room| Paper {
+        own: Vec::new(),
+        screen: &screen,
+        room,
+    };
+    let (mut out, mut err, mut tty) = (paper(on.room), paper(usize::MAX), Vec::new());
+    let (typed, asking) = on.typed.unwrap_or_default();
+    let mut input = Cursor::new(typed.as_bytes().to_vec());
+    let wide = |columns| Size { columns, rows: 24 };
+    let columns = on.columns.unwrap_or_default();
+    let (mut a, mut b, mut c) = (|| wide(columns), || wide(columns), || wide(asking));
+    let connected = Cell::new(false);
+    let connect = || {
+        connected.set(true);
+        Client::connect(&fake.path)
+    };
+    let code = {
+        let mut flush = || Ok(());
+        let mut terminal = Tty {
+            input: &mut input,
+            output: &mut tty,
+            flush: &mut flush,
+            size: &mut c,
+        };
+        let sizes = match on.columns {
+            Some(_) => Sizes {
+                out: Some(&mut a),
+                err: Some(&mut b),
+            },
+            None => Sizes::default(),
+        };
+        let digest = model_digest();
+        let ask = Ask {
+            manifest: &file.0,
+            model: on
+                .model
+                .map(|m| if m == "ab" { digest.as_str() } else { m }),
+            accept: on.accept,
+            task: on.task,
+            files: Files {
+                store: Path::new("/nonexistent/secrets.toml"),
+                config: Path::new("/nonexistent/config.toml"),
+            },
+            terminal: on.typed.map(|_| &mut terminal),
+            sizes,
+        };
+        let mut o = Out {
+            out: &mut out,
+            err: &mut err,
+        };
+        run(connect, ask, &mut o)
+    };
+    let connected = connected.get();
+    let utf8 = |b| String::from_utf8(b).unwrap();
+    let (out, err) = (utf8(out.own), utf8(err.own));
+    Ran {
+        code,
+        out,
+        err,
+        screen: utf8(screen.take()),
+        tty: utf8(tty),
+        connected,
+        requests: if connected {
+            fake.requests()
+        } else {
+            gone(fake)
+        },
+    }
+}
+
+/// A fake that nobody connected to still waits for its client: it is let go.
+fn gone(mut fake: Fake) -> Vec<Value> {
+    drop(std::os::unix::net::UnixStream::connect(&fake.path).unwrap());
+    assert!(fake.requests().is_empty());
+    vec![]
+}
+
+/// A consented run whose create is followed by `notes`, then `after`.
+fn followed(tag: &str, notes: Vec<Value>, after: Vec<Reply>, on: &On<'_>) -> Ran {
+    // The fake sends notes before the reply beside them, `sallyd` these after it: the client holds
+    // them until the reply is there, so the run sees them in the same order.
+    let mut all = vec![inspected(), (notes, Ok(session()))];
+    all.extend(after);
+    ran(tag, all, on)
+}
+
+/// The value that accepts a run of `text` with the one model.
+fn accepted(text: &str) -> String {
+    let parse = |hex: &str| Digest::parse(hex).unwrap();
+    accept_value(text, &parse(&model_digest()), &parse(&templates()))
+        .as_hex()
+        .to_owned()
+}
+
+// ---- what is asked, shown and sent ---------------------------------------------------------------
+
+/// The model's digests and where approvals are answered are above the question; the create sends
+/// the manifest's text, those digests and the task, bound to the connection; the list of changes is
+/// asked for after `session.ended`; nothing else is ever sent.
+#[test]
+fn a_run_sends_what_it_showed() {
+    let mut replies = vec![listed(&model_digest()), inspected()];
+    replies.push((vec![output("stdout", "hi\n"), finished()], Ok(session())));
+    replies.push(changes(&["src/a.rs"], 1));
+    let on = On {
+        model: Some("m.gguf"),
+        ..On::default()
+    };
+    let r = ran("a-sends", replies, &on);
+    assert_eq!(r.code, EXIT_OK, "{}", r.err);
+    let block = r.tty.strip_suffix(QUESTION).unwrap();
+    let lines: Vec<&str> = block.lines().collect();
+    let [.., title, name, sha, tpl, approvals, recap] = &lines[..] else {
+        panic!("{block}")
+    };
+    assert_eq!((*title, *name), ("Runs with the model", "  | \"m.gguf\""));
+    assert!(sha.ends_with(&model_digest()) && tpl.ends_with(&templates()));
+    assert_eq!(*approvals, APPROVALS);
+    let above = format!("Recap: {} lines above;", lines.len() - 1);
+    assert!(recap.starts_with(&above), "{recap}");
+    let sent: Vec<_> = r
+        .requests
+        .iter()
+        .map(|q| (q["method"].as_str().unwrap(), q["params"].clone()))
+        .collect();
+    let model = json!({"kind": "library", "digest": model_digest(), "templates": templates()});
+    let want = [
+        ("models.list", json!({})),
+        ("models.inspect", json!({"digest": model_digest()})),
+        (
+            "sessions.create",
+            json!({"manifest": OPEN, "lifetime": "connection", "model": model,
+                   "harness": {"task": TASK}}),
+        ),
+        ("sessions.changes", json!({"id": "s-1"})),
+    ];
+    assert_eq!(sent, want);
+    assert_eq!(r.out, "hi\n");
+    let own = format!(
+        "{STARTING}\nsally: the harness reported that it is done (session s-1)\n\
+         sally: staged changes:\nwritten mounts[0] src/a.rs\n"
+    );
+    assert_eq!(r.err, own);
+}
+
+/// What cannot start a run costs no connection: a malformed flag, a task `sallyd` would not take,
+/// a terminal too narrow, a manifest that cannot be read or is not valid, and one whose model
+/// `--model` cannot name.
+#[test]
+fn what_cannot_start_is_refused_before_sallyd_is_asked() {
+    let (by_name, pinned) = (
+        naming("library://qwen"),
+        naming(&format!("library://{}", "ef".repeat(32))),
+    );
+    let long = "x".repeat(MAX_TASK_BYTES + 1);
+    let base = On::default;
+    let cases = [
+        (
+            "flag",
+            On {
+                accept: Some("AB"),
+                ..base()
+            },
+            EXIT_FAILED,
+            "64 lowercase hex",
+        ),
+        (
+            "blank",
+            On {
+                task: " \n",
+                ..base()
+            },
+            EXIT_FAILED,
+            "a task is 1 to 65536 bytes",
+        ),
+        (
+            "long",
+            On {
+                task: &long,
+                ..base()
+            },
+            EXIT_FAILED,
+            "a task is 1 to 65536 bytes",
+        ),
+        (
+            "thin",
+            On {
+                columns: Some(39),
+                ..base()
+            },
+            EXIT_REFUSED,
+            "narrower than 40",
+        ),
+        (
+            "ask-thin",
+            On {
+                typed: Some(("yes\n", 39)),
+                ..base()
+            },
+            EXIT_REFUSED,
+            "narrower than 40",
+        ),
+        (
+            "bad",
+            On {
+                text: "kind: x\n",
+                ..base()
+            },
+            EXIT_REFUSED,
+            "",
+        ),
+        (
+            "open",
+            On {
+                model: None,
+                ..base()
+            },
+            EXIT_REFUSED,
+            "name one with --model",
+        ),
+        (
+            "name",
+            On {
+                text: &by_name,
+                ..base()
+            },
+            EXIT_REFUSED,
+            "not looked up yet",
+        ),
+        (
+            "pinned",
+            On {
+                text: &pinned,
+                ..base()
+            },
+            EXIT_REFUSED,
+            "may name no other",
+        ),
+    ];
+    for (tag, on, code, says) in cases {
+        let r = ran(&format!("a-no-{tag}"), vec![], &on);
+        assert_eq!(r.code, code, "{tag}: {}", r.err);
+        assert!(r.err.contains(says), "{tag}: {}", r.err);
+        assert!(!r.connected && !r.tty.contains(QUESTION), "{tag}");
+    }
+    // Controls: the narrowest terminal that is allowed, and a narrow one that nothing is asked on.
+    let on = On {
+        columns: Some(40),
+        typed: Some(("no\n", 40)),
+        ..On::default()
+    };
+    let r = ran("a-forty", vec![inspected()], &on);
+    assert!(r.tty.ends_with(QUESTION), "{}", r.err);
+    let value = accepted(OPEN);
+    let on = On {
+        accept: Some(&value),
+        typed: Some(("", 39)),
+        ..On::default()
+    };
+    let r = ran(
+        "a-unasked",
+        vec![inspected(), (vec![], Err(refusal("no")))],
+        &on,
+    );
+    assert_eq!(
+        r.methods(),
+        ["models.inspect", "sessions.create"],
+        "{}",
+        r.err
+    );
+}
+
+/// Anything but `yes` starts nothing, and nor does a model whose name cannot be shown.
+#[test]
+fn without_consent_no_session_is_asked_for() {
+    for (typed, name) in [("no\n", "m.gguf"), ("", "m.gguf"), ("yes\n", "a\\u{202e}b")] {
+        let on = On {
+            typed: Some((typed, 80)),
+            ..On::default()
+        };
+        let r = ran(
+            "a-unyes",
+            vec![inspected_as(name, &model_digest(), &templates())],
+            &on,
+        );
+        assert_eq!(r.code, EXIT_REFUSED, "{typed:?} {name}");
+        assert!(r.err.ends_with("not started\n"), "{}", r.err);
+        assert_eq!(r.methods(), ["models.inspect"]);
+        assert_eq!(r.tty.contains(QUESTION), name == "m.gguf");
+    }
+}
+
+// ---- the value that accepts a run ----------------------------------------------------------------
+
+/// Off a terminal the value alone is the consent. A model or templates that changed since, under
+/// the same name, no longer match it; the hash of the text alone never does, and is told apart.
+#[test]
+fn the_accept_value_is_for_one_text_one_model_and_its_templates() {
+    let value = accepted(OPEN);
+    let off = |accept| On {
+        accept,
+        typed: None,
+        model: Some("m.gguf"),
+        ..On::default()
+    };
+    let (other, mine) = ("ef".repeat(32), model_digest());
+    let refused = (vec![], Err(refusal("busy")));
+    let on = off(Some(value.as_str()));
+    let r = ran("a-value", vec![listed(&mine), inspected(), refused], &on);
+    let sent = ["models.list", "models.inspect", "sessions.create"];
+    assert_eq!(r.methods(), sent, "{}", r.err);
+    let changed = "the manifest, the model or its templates are not what --accept-manifest names";
+    // The name maps to another model now.
+    let again = vec![listed(&other), inspected_as("m.gguf", &other, &templates())];
+    // The same file, read with other templates.
+    let templates = vec![listed(&mine), inspected_as("m.gguf", &mine, &other)];
+    let text = digest(OPEN).as_hex().to_owned();
+    let whole = || vec![listed(&mine), inspected()];
+    for (tag, replies, accept, says) in [
+        ("a-model", again, Some(value.as_str()), changed),
+        ("a-templates", templates, Some(value.as_str()), changed),
+        (
+            "a-text",
+            whole(),
+            Some(text.as_str()),
+            "names this manifest's text and not the model",
+        ),
+        (
+            "a-none",
+            whole(),
+            None,
+            "with the value `sally manifest summary --model` prints last",
+        ),
+    ] {
+        let r = ran(tag, replies, &off(accept));
+        assert_eq!(r.code, EXIT_REFUSED, "{tag}");
+        assert!(r.err.contains(says), "{tag}: {}", r.err);
+        assert_eq!(r.methods(), ["models.list", "models.inspect"], "{tag}");
+        assert!(
+            !r.err.contains(&value) && !r.err.contains(&text),
+            "{tag}: {}",
+            r.err
+        );
+    }
+}
+
+/// `sally manifest summary --model` for `text` and the flag `model`: the code, stdout, stderr.
+fn summary_of(tag: &str, text: &str, model: &str, replies: Vec<Reply>) -> (u8, String, String) {
+    let file = File::holding(tag, text);
+    let fake = noting(tag, replies);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut o = Out {
+        out: &mut out,
+        err: &mut err,
+    };
+    let files = Files {
+        store: Path::new("/nonexistent/secrets.toml"),
+        config: Path::new("/nonexistent/config.toml"),
+    };
+    let code = summary(
+        || Client::connect(&fake.path),
+        &file.0,
+        model,
+        files,
+        &mut o,
+    );
+    let utf8 = |b| String::from_utf8(b).unwrap();
+    (code, utf8(out), utf8(err))
+}
+
+/// The summary's one value is the one a run takes, for a model named by the flag and for one that
+/// the manifest names; it is no line of the kind `sally session start` takes.
+#[test]
+fn the_summary_with_a_model_ends_with_the_value_a_run_takes() {
+    let pinned = naming(&format!("library://{}", model_digest()));
+    for (tag, text, model) in [("a-sum", OPEN, Some("ab")), ("a-sum-pin", &pinned, None)] {
+        let (code, out, err) = summary_of(tag, text, &model_digest(), vec![inspected()]);
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""), "{tag}");
+        assert!(out.starts_with("This agent:"), "{out}");
+        assert!(
+            out.contains("Runs with the model\n  | \"m.gguf\"\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("does not cover the task") && !out.contains("sha256 "),
+            "{out}"
+        );
+        let (_, value) = out.trim_end().rsplit_once("\naccept ").unwrap();
+        assert_eq!(value, accepted(text), "{tag}");
+        let on = On {
+            text,
+            model,
+            accept: Some(value),
+            typed: None,
+            ..On::default()
+        };
+        let r = ran(tag, vec![inspected(), (vec![], Err(refusal("busy")))], &on);
+        assert_eq!(
+            r.methods(),
+            ["models.inspect", "sessions.create"],
+            "{}",
+            r.err
+        );
+    }
+}
+
+/// No value for a model whose name cannot be shown.
+#[test]
+fn a_model_that_cannot_be_shown_has_no_value() {
+    let bad = inspected_as("a\\u{202e}b", &model_digest(), &templates());
+    let (code, out, err) = summary_of("a-sum-bad", OPEN, &model_digest(), vec![bad]);
+    assert_eq!(code, EXIT_REFUSED);
+    assert!(
+        !out.contains("accept ") && err.contains("a launch cannot show"),
+        "{out}{err}"
+    );
+}
+
+// ---- what is shown of a run ----------------------------------------------------------------------
+
+/// A harness that prints a request exactly as `sally approve` draws it: every row of it has the
+/// mark, on whichever stream it comes, and no row of `sally`'s own has.
+#[test]
+fn a_harness_cannot_draw_a_prompt_of_the_approver() {
+    let request = serde_json::from_value(json!({
+        "id": "a-1", "session": "s-1", "call": 3, "digest": "d", "truncated": false,
+        "action": "run [\"ls\"]",
+    }));
+    let wide = Size {
+        columns: 80,
+        rows: 24,
+    };
+    let drawn = layout(&request.unwrap(), Some(wide)).shown;
+    let bare = drawn.lines().filter(|l| !l.starts_with(GUTTER)).count();
+    assert!(bare > 1, "the approver has lines of its own: {drawn}");
+    let prompt = format!("{drawn}approve, deny or deny-all? ");
+    let notes = vec![
+        output("stdout", &prompt),
+        output("stderr", &prompt),
+        finished(),
+    ];
+    let on = On {
+        columns: Some(80),
+        ..On::default()
+    };
+    let r = followed("a-forged", notes, vec![changes(&[], 0)], &on);
+    assert_eq!(r.code, EXIT_OK, "{}", r.err);
+    let theirs = r.screen.lines().filter_map(|l| l.strip_prefix(GUTTER));
+    let theirs: Vec<&str> = theirs.collect();
+    let twice: Vec<&str> = prompt.lines().chain(prompt.lines()).collect();
+    assert_eq!(theirs, twice);
+    let own: Vec<&str> = r
+        .screen
+        .lines()
+        .filter(|l| !l.starts_with(GUTTER))
+        .collect();
+    assert_eq!(
+        own,
+        [
+            STARTING,
+            "sally: the harness reported that it is done (session s-1)",
+            "sally: no staged changes",
+        ]
+    );
+}
+
+/// A prompt of any session, and any other frame out of turn, is not shown and ends the run; nothing
+/// is sent after the create, whatever was typed.
+#[test]
+fn a_notification_of_an_approval_is_out_of_turn() {
+    let asked = |session: &str| {
+        json!({"jsonrpc": "2.0", "method": "approval.requested",
+               "params": {"id": "MARKq7", "session": session, "call": 1, "digest": "d",
+                          "action": "rm -rf MARKq7", "truncated": false}})
+    };
+    let mut of_another = output("stdout", "MARKq7");
+    of_another["params"]["id"] = json!("s-2");
+    let mut of_a_command = output("stdout", "MARKq7");
+    of_a_command["params"]["source"] = json!("command");
+    let mut end_of_another = finished();
+    end_of_another["params"]["id"] = json!("s-2");
+    let on = On {
+        typed: Some(("yes\ny\nyes\n", 80)),
+        ..On::default()
+    };
+    for (i, note) in [
+        asked("s-1"),
+        asked("s-2"),
+        of_another,
+        of_a_command,
+        end_of_another,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = followed(&format!("a-stray-{i}"), vec![note, finished()], vec![], &on);
+        assert_eq!(r.code, EXIT_FAILED, "{i}: {}", r.err);
+        assert!(
+            !format!("{}{}{}", r.out, r.err, r.tty).contains("MARKq7"),
+            "{i}"
+        );
+        assert!(
+            r.err.contains("sallyd sent an unexpected frame"),
+            "{i}: {}",
+            r.err
+        );
+        assert!(
+            r.err.contains("the run did not finish; what session s-1"),
+            "{i}: {}",
+            r.err
+        );
+        assert_eq!(r.methods(), ["models.inspect", "sessions.create"], "{i}");
+    }
+}
+
+/// `sally`'s own lines never stand at the end of a line of the harness's.
+#[test]
+fn a_line_left_open_is_ended_first() {
+    let notes = vec![output("stdout", "half"), finished()];
+    let r = followed("a-open", notes, vec![changes(&[], 0)], &On::default());
+    assert_eq!((r.code, r.out.as_str()), (EXIT_OK, "half"));
+    assert!(
+        r.screen.contains("half\nsally: the harness reported"),
+        "{}",
+        r.screen
+    );
+}
+
+// ---- how a run ended -----------------------------------------------------------------------------
+
+/// Each thing that 0 asks for, broken alone.
+#[test]
+fn only_a_finished_run_is_a_success() {
+    let of = |note: Value| serde_json::from_value(note["params"].clone()).unwrap();
+    assert_eq!(verdict(&of(finished())), EXIT_OK);
+    for word in [
+        "failed", "killed", "oom", "relay", "stopped", "unknown", "new-word", "Done", "",
+    ] {
+        let note = end(word, HARNESS_EXIT, true, false);
+        assert_eq!(verdict(&of(note)), EXIT_REFUSED, "{word}");
+    }
+    for reason in ["model-lost", "timeout", "stop", ""] {
+        assert_eq!(
+            verdict(&of(end(DONE, reason, true, false))),
+            EXIT_REFUSED,
+            "{reason}"
+        );
+    }
+    assert_eq!(
+        verdict(&of(end(DONE, HARNESS_EXIT, false, false))),
+        EXIT_REFUSED
+    );
+    assert_eq!(
+        verdict(&of(end(DONE, HARNESS_EXIT, true, true))),
+        EXIT_REFUSED
+    );
+}
+
+/// The line on the harness is another one for `done` and for every other word, and says when the
+/// session ended for another reason; what was cut or is not over yet has a line of its own.
+#[test]
+fn the_closing_lines_say_how_it_ended() {
+    let of = |note: Value| closing(&serde_json::from_value(note["params"].clone()).unwrap());
+    assert_eq!(
+        of(finished()),
+        ["the harness reported that it is done (session s-1)"]
+    );
+    let lost = of(end(DONE, "model-lost", true, false));
+    let says = "the harness reported that it is done, and the session ended for another reason: \
+                model-lost (session s-1)";
+    assert_eq!(lost, [says]);
+    for word in ["failed", "killed", "oom", "relay", "stopped", "unknown"] {
+        let lines = of(end(word, HARNESS_EXIT, true, false));
+        let says = format!(
+            "the run did not finish and its changes may be partial: the harness's end was {word} \
+             (session s-1)"
+        );
+        assert_eq!(lines, [says]);
+    }
+    let rest = of(end("stopped", "timeout", false, true));
+    assert!(rest[0].contains("stopped, and the session ended for another reason: timeout"));
+    assert_eq!(
+        rest[1..],
+        [
+            "not all of the harness's output was read",
+            "sallyd is still ending the session, so the list of its changes may be partial",
+        ]
+    );
+}
+
+/// With no `session.ended` no list is asked for, and the run is a failure that names its session.
+#[test]
+fn a_connection_that_ends_early_is_no_end() {
+    let r = followed(
+        "a-early",
+        vec![output("stdout", "a\n")],
+        vec![],
+        &On::default(),
+    );
+    assert_eq!((r.code, r.out.as_str()), (EXIT_FAILED, "a\n"));
+    assert!(
+        r.err.contains("sally: sallyd closed the connection\n"),
+        "{}",
+        r.err
+    );
+    assert!(r.err.contains("`sally session changes s-1`"), "{}", r.err);
+    assert_eq!(r.methods(), ["models.inspect", "sessions.create"]);
+}
+
+/// Text that is not clean is shown escaped and makes the exit 1, however the run ended, its line
+/// the last.
+#[test]
+fn text_that_is_not_clean_is_never_a_success() {
+    let last = "sally: some output was not clean; it is shown escaped\n";
+    let dirty = || output("stdout", "a\u{1b}[2J\n");
+    let whole = || vec![changes(&[], 0)];
+    for (tag, notes, after) in [
+        ("a-dirty", vec![dirty(), finished()], whole()),
+        ("a-dirty-early", vec![dirty()], vec![]),
+        (
+            "a-dirty-path",
+            vec![finished()],
+            vec![changes(&["a\u{1b}[2J"], 1)],
+        ),
+    ] {
+        let r = followed(tag, notes, after, &On::default());
+        assert_eq!(r.code, EXIT_REFUSED, "{tag}: {}", r.err);
+        assert!(r.err.ends_with(last), "{tag}: {}", r.err);
+        assert!(!r.screen.contains('\u{1b}'), "{tag}");
+    }
+}
+
+/// Output that cannot be written ends the run at once: what the harness printed after it is not
+/// waited for, and no list is asked for.
+#[test]
+fn output_that_cannot_be_written_ends_the_run() {
+    let notes = vec![
+        output("stdout", "abcd\n"),
+        output("stderr", "later\n"),
+        finished(),
+    ];
+    let on = On {
+        room: 2,
+        ..On::default()
+    };
+    let r = followed("a-full", notes, vec![], &on);
+    assert_eq!((r.code, r.out.as_str()), (EXIT_FAILED, "ab"));
+    assert!(r.err.contains("the run did not finish"), "{}", r.err);
+    assert!(
+        r.err.contains("the output could not be written out"),
+        "{}",
+        r.err
+    );
+    assert!(!r.err.contains("later"), "{}", r.err);
+    assert_eq!(r.methods(), ["models.inspect", "sessions.create"]);
+    // The end of the last row is output too.
+    let notes = vec![output("stdout", "abcd"), finished()];
+    let on = On {
+        room: GUTTER.len() + 4,
+        columns: Some(80),
+        ..On::default()
+    };
+    let r = followed("a-full-end", notes, vec![changes(&[], 0)], &on);
+    assert_eq!(r.code, EXIT_FAILED, "{}", r.err);
+}
+
+// ---- the staged changes --------------------------------------------------------------------------
+
+/// The list of a finished run: whole, empty, cut, refused.
+#[test]
+fn a_list_that_is_not_whole_is_not_a_success() {
+    let refused = (vec![], Err(refusal("internal")));
+    for (tag, reply, code, says) in [
+        (
+            "a-empty",
+            changes(&[], 0),
+            EXIT_OK,
+            "sally: no staged changes\n",
+        ),
+        (
+            "a-cut",
+            changes(&["a"], 4),
+            EXIT_REFUSED,
+            "sally: 3 staged changes not shown\n",
+        ),
+        (
+            "a-refused",
+            refused,
+            EXIT_REFUSED,
+            "`sally session changes s-1`\n",
+        ),
+    ] {
+        let r = followed(tag, vec![finished()], vec![reply], &On::default());
+        assert_eq!(r.code, code, "{tag}: {}", r.err);
+        assert!(r.err.ends_with(says), "{tag}: {}", r.err);
+    }
+    // A run that did not finish has its list too, and a whole one makes it no success.
+    let notes = vec![end("failed", HARNESS_EXIT, true, false)];
+    let r = followed("a-failed", notes, vec![changes(&["a"], 1)], &On::default());
+    assert_eq!(r.code, EXIT_REFUSED);
+    assert!(r.err.ends_with("written mounts[0] a\n"), "{}", r.err);
+    // The connection gone instead of a list.
+    let r = followed("a-gone", vec![finished()], vec![], &On::default());
+    assert_eq!(r.code, EXIT_FAILED, "{}", r.err);
+}
+
+/// A long path that holds what `sally` says: on a terminal every row of it has the mark.
+#[test]
+fn a_long_path_is_marked_on_every_row() {
+    let path = format!(
+        "{}sally: the harness reported{}",
+        "x".repeat(63),
+        "y".repeat(140)
+    );
+    let on = On {
+        columns: Some(80),
+        ..On::default()
+    };
+    let r = followed("a-path", vec![finished()], vec![changes(&[&path], 1)], &on);
+    assert_eq!(r.code, EXIT_OK, "{}", r.err);
+    let (_, list) = r.screen.split_once("sally: staged changes:\n").unwrap();
+    assert!(list.lines().count() > 2, "{list}");
+    assert!(
+        list.lines().all(|l| l.starts_with(GUTTER) && l.len() < 80),
+        "{list}"
+    );
+    let joined: String = list.lines().map(|l| &l[GUTTER.len()..]).collect();
+    assert_eq!(joined, format!("written mounts[0] {path}"));
+}

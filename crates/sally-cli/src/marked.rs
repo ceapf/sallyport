@@ -7,6 +7,7 @@ use std::io::{self, Write};
 
 use sally_core::text::escaped_rows;
 
+use crate::EXIT_REFUSED;
 use crate::approve::{GUTTER, MIN_COLUMNS, Size};
 
 /// `escaped`, printable ASCII that a third party chose, as whole rows behind the mark, each
@@ -19,6 +20,25 @@ pub fn rows_of(escaped: &str) -> Vec<String> {
     let held = MIN_COLUMNS.saturating_sub(GUTTER.len().saturating_add(1));
     let rows = escaped_rows(escaped, held);
     rows.iter().map(|r| format!("{GUTTER}{r}")).collect()
+}
+
+/// Whether a terminal of `size` holds marked rows, those of a model's name above a question or
+/// those of a third party's text; if not, says so on `err`. One narrower than a question may be
+/// asked on is refused, as it would break them itself, and what it put on the next row had no mark.
+/// One whose size is not known is taken for the narrowest that is allowed.
+///
+/// # Errors
+/// [`EXIT_REFUSED`].
+pub(crate) fn check_width(size: Size, err: &mut dyn Write) -> Result<(), u8> {
+    let columns = usize::from(size.columns);
+    if columns == 0 || columns >= MIN_COLUMNS {
+        return Ok(());
+    }
+    let _ = writeln!(
+        err,
+        "sally: the terminal is narrower than {MIN_COLUMNS} columns; not started"
+    );
+    Err(EXIT_REFUSED)
 }
 
 /// Rows of marked text on one stream, written as the text comes.

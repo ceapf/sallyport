@@ -227,7 +227,8 @@ MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs end.rs entry.rs 
 # the approve loop, and the local commands (secrets, manifest/audit, doctor's decisions); its clap
 # definitions and main.rs are out. Its tests start no container (a fake daemon on a Unix socket).
 MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs commands.rs approve.rs \
-                    secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs models.rs chat.rs marked.rs)
+                    secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs models.rs chat.rs marked.rs \
+                    streams.rs pick.rs agent.rs)
 MUTANTS_WIDE_PACKAGE_CORE := sally-core
 MUTANTS_WIDE_PACKAGE_SALLYD := sallyd
 MUTANTS_WIDE_PACKAGE_SHIM := sally-shim
@@ -354,7 +355,7 @@ doctor:
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 509
+REDTEAM_COUNT := 516
 REDTEAM_LISTS := target/redteam-lists
 redteam:
 	@v=$$(podman info --format '{{.Host.CgroupsVersion}}'); \

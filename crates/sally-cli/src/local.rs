@@ -32,7 +32,7 @@ pub struct Files<'a> {
 /// Loads `path` as `sallyd` does: the CLI's host facts and the names in the secrets store,
 /// read through the same catalog type, only if the manifest names a secret. A
 /// store that cannot be read is a failure to read (2), never a missing name.
-fn validated(
+pub(crate) fn validated(
     path: &Path,
     files: Files<'_>,
     o: &mut Out<'_>,
@@ -104,7 +104,7 @@ pub fn manifest_validate(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
 
 /// Says on `err` that a launch cannot show `dirty` (a line of its block, escaped, with the
 /// reason), so it starts nothing; 1.
-fn unshowable(err: &mut dyn std::io::Write, dirty: &str) -> u8 {
+pub(crate) fn unshowable(err: &mut dyn std::io::Write, dirty: &str) -> u8 {
     let _ = writeln!(
         err,
         "sally: a launch cannot show this line, so it starts nothing: {dirty}"
@@ -124,12 +124,7 @@ pub fn manifest_summary(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
         Ok(v) => v,
         Err(code) => return code,
     };
-    for l in consent::besides_summary(&v) {
-        let _ = writeln!(o.err, "{}", clean::line(&l).text);
-    }
-    if let Err(e) = v.manifest.check_hosts_as_written(&env.home) {
-        let _ = writeln!(o.err, "{}", clean::line(&e.to_string()).text);
-    }
+    review(&v, &env, o.err);
     let shown = consent::block(&v);
     let mut p = Printer::new(o);
     p.text(&summary(&v.manifest));
@@ -139,6 +134,17 @@ pub fn manifest_summary(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
             p.code()
         }
         Err(dirty) => unshowable(p.o.err, &dirty),
+    }
+}
+
+/// What a review of `v` says on `err` besides its summary: each warning and acknowledged risk, and
+/// a mount host that is not written as the folder it is.
+pub(crate) fn review(v: &Validated, env: &HostEnv, err: &mut dyn std::io::Write) {
+    for l in consent::besides_summary(v) {
+        let _ = writeln!(err, "{}", clean::line(&l).text);
+    }
+    if let Err(e) = v.manifest.check_hosts_as_written(&env.home) {
+        let _ = writeln!(err, "{}", clean::line(&e.to_string()).text);
     }
 }
 

@@ -2100,6 +2100,7 @@ fn the_daemon_validates_and_injects_from_the_store_the_cli_writes() {
         &std::fs::read_to_string(&file).unwrap(),
         &argv,
         std::io::empty(),
+        sally_cli::streams::Sizes::default(),
         &mut sally_cli::commands::Out {
             out: &mut run_out,
             err: &mut run_err,
@@ -2235,6 +2236,7 @@ fn no_podman_call_and_no_workspace_container_gets_the_allocator_settings() {
         &plain_manifest(&image),
         &argv,
         std::io::empty(),
+        sally_cli::streams::Sizes::default(),
         &mut sally_cli::commands::Out {
             out: &mut out,
             err: &mut err,

@@ -1,8 +1,9 @@
 //! RT-MAN-03 through the binary, against a fake `sallyd`: a launch (`sally session start`,
-//! `sally sandbox run`) shows what its manifest grants before it asks for anything, refuses a
-//! manifest kept inside a folder that manifest lets the session write, and needs consent bound to
-//! the exact text it sends, whatever its warnings: the text's SHA-256 (`--accept-manifest`), or
-//! with no hash a `yes` typed on a terminal. RT-MAN-05 through the binary: the launch shows a
+//! `sally sandbox run`, `sally run`) shows what its manifest grants before it asks for a session,
+//! refuses a manifest kept inside a folder that manifest lets the session write, and needs consent
+//! bound to the exact text it sends, whatever its warnings: the text's SHA-256
+//! (`--accept-manifest`; for `sally run` a value over the text and the model), or with no hash a
+//! `yes` typed on a terminal. RT-MAN-05 through the binary: the launch shows a
 //! non-ASCII folder name escaped and can be consented to, and refuses one holding a direction
 //! mark. Each property runs once per command through one helper.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
@@ -12,10 +13,12 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::terminal::{Home, OnTerminal, QUESTION};
 use common::{Fake, result, stderr, stdout};
+use sally_core::model::hash::Digest;
 use serde_json::json;
 
 const HEAD: &str = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
@@ -27,11 +30,15 @@ const RISKY: &str = "tools:\n  builtin: [shell]\n  shell: allow\n  \
 /// What the launch shows for [`RISKY`]'s acknowledgement.
 const ACKNOWLEDGED: &str = "acknowledged: tools.acknowledge_unapproved: shell";
 
-/// The two launch commands.
+/// The three launch commands.
 #[derive(Clone, Copy, Debug)]
 enum Launch {
+    /// `sally session start`.
     Start,
+    /// `sally sandbox run`.
     Run,
+    /// `sally run`, with the fake's one model.
+    Agent,
 }
 
 impl Launch {
@@ -41,27 +48,90 @@ impl Launch {
         let mut a: Vec<String> = match self {
             Self::Start => vec!["session".into(), "start".into(), m],
             Self::Run => vec!["sandbox".into(), "run".into(), "--manifest".into(), m],
+            Self::Agent => {
+                let words = ["run", "--model", "m.gguf", "--manifest", &m];
+                words.map(str::to_owned).to_vec()
+            }
         };
         a.extend(extra.iter().map(|s| (*s).to_owned()));
-        if let Self::Run = self {
-            a.extend(["--".to_owned(), "true".to_owned()]);
+        match self {
+            Self::Start => {}
+            Self::Run => a.extend(["--".to_owned(), "true".to_owned()]),
+            Self::Agent => a.push("a task".to_owned()),
         }
         a
     }
+
+    /// What it says of an `--accept-manifest` that names something else.
+    fn mismatch(self) -> &'static str {
+        match self {
+            Self::Start | Self::Run => "not the text --accept-manifest names",
+            Self::Agent => "are not what --accept-manifest names",
+        }
+    }
+
+    /// Whether it asked for nothing. `sally run` has asked which model it is for by then, which
+    /// starts nothing.
+    fn sent_nothing(self, f: &Fake) -> bool {
+        match self {
+            Self::Start | Self::Run => f.methods().is_empty(),
+            Self::Agent => f.methods().iter().all(|m| m.starts_with("models.")),
+        }
+    }
 }
 
-/// A fake answering `sessions.create` with a running session and anything else with `{}`;
-/// `on_create` runs when the create arrives, before the reply.
+/// The SHA-256 of the fake's one model, `m.gguf`.
+fn model() -> String {
+    "ab".repeat(32)
+}
+
+/// The SHA-256 of its chat templates.
+fn templates() -> String {
+    "cd".repeat(32)
+}
+
+/// A fake answering `sessions.create` with a running session, whose harness, if one is asked for,
+/// is done at once; it has one model. Anything else it answers with `{}`; `on_create` runs when the
+/// create arrives, before the reply.
 fn daemon(tag: &str, on_create: impl Fn() + Send + 'static) -> Fake {
+    daemon_with(tag, model, on_create)
+}
+
+/// [`daemon`], its model's SHA-256 read from `digest` for each answer.
+fn daemon_with(
+    tag: &str,
+    digest: impl Fn() -> String + Send + 'static,
+    on_create: impl Fn() + Send + 'static,
+) -> Fake {
     Fake::new(tag, move |req| {
-        if req["method"] == "sessions.create" {
-            on_create();
-            let none = json!({"kind": "none", "driven": false});
-            let s = json!({"id": "s-1", "manifest": "t", "container": "sp-w-s-1",
-                           "state": "running", "model": none});
-            return result(req, s);
+        let model = json!({"digest": digest(), "size": 42, "format": "gguf",
+                           "source_name": "m.gguf", "imported_at": "2026-12-08T18:00:00Z"});
+        match req["method"].as_str().unwrap() {
+            "models.list" => {
+                let all = json!({"models": [model], "complete": true, "total": 1});
+                result(req, all)
+            }
+            "models.inspect" => {
+                let i = json!({"model": model, "templates": [], "templates_sha256": templates()});
+                result(req, i)
+            }
+            "sessions.create" => {
+                on_create();
+                let none = json!({"kind": "none", "driven": false});
+                let s = json!({"id": "s-1", "manifest": "t", "container": "sp-w-s-1",
+                               "state": "running", "model": none});
+                let reply = result(req, s);
+                if req["params"].get("harness").is_none() {
+                    return reply;
+                }
+                let end = json!({"id": "s-1", "reason": "harness-exit", "harness": "done",
+                                 "closed": true, "output_cut": false});
+                let end = json!({"jsonrpc": "2.0", "method": "session.ended", "params": end});
+                format!("{reply}{end}\n")
+            }
+            "sessions.changes" => result(req, json!({"changes": [], "complete": true, "total": 0})),
+            _ => result(req, json!({})),
         }
-        result(req, json!({}))
     })
 }
 
@@ -117,19 +187,31 @@ fn daemon_seeing(tag: &str, err: &Path) -> (Fake, Arc<Mutex<Option<String>>>) {
     (f, seen)
 }
 
-/// `sally manifest summary`'s output for `manifest`: (summary lines, the hash on its last line).
-fn reviewed(f: &Fake, h: &Home, manifest: &Path) -> (String, String) {
-    let o = h
-        .apply(&mut f.command(&["manifest", "summary", manifest.to_str().unwrap()]))
-        .output()
-        .unwrap();
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let out = stdout(&o);
-    let body = out.trim_end_matches('\n');
-    let (summary, last) = body.rsplit_once('\n').unwrap();
-    let hash = last.strip_prefix("sha256 ").unwrap();
-    assert_eq!(hash.len(), 64, "{last}");
-    (format!("{summary}\n"), hash.to_owned())
+/// `sally manifest summary`'s output for `manifest`, with `extra` options.
+fn summarized(f: &Fake, h: &Home, manifest: &Path, extra: &[&str]) -> Output {
+    let mut args = vec!["manifest", "summary", manifest.to_str().unwrap()];
+    args.extend(extra);
+    h.apply(&mut f.command(&args)).output().unwrap()
+}
+
+/// What a review of `manifest` before the launch `l` gives: (the summary's lines, the value on the
+/// last line that `l` takes: the text's hash, or for `sally run` the one of the summary with the
+/// model).
+fn reviewed(f: &Fake, h: &Home, l: Launch, manifest: &Path) -> (String, String) {
+    let last_of = |extra: &[&str], label: &str| {
+        let o = summarized(f, h, manifest, extra);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        let out = stdout(&o);
+        let (above, last) = out.trim_end_matches('\n').rsplit_once('\n').unwrap();
+        let value = last.strip_prefix(label).unwrap();
+        assert_eq!(value.len(), 64, "{last}");
+        (format!("{above}\n"), value.to_owned())
+    };
+    let (summary, hash) = last_of(&[], "sha256 ");
+    match l {
+        Launch::Start | Launch::Run => (summary, hash),
+        Launch::Agent => (summary, last_of(&["--model", "m.gguf"], "accept ").1),
+    }
 }
 
 /// What `sally manifest summary` prints on stderr for `manifest`.
@@ -169,7 +251,7 @@ fn shows_the_summary_and_warnings_before_the_create(l: Launch, tag: &str) {
     let m = h.write("m.yaml", &text);
     let err_file = h.join("stderr");
     let (f, seen) = daemon_seeing(tag, &err_file);
-    let (summary, hash) = reviewed(&f, &h, &m);
+    let (summary, hash) = reviewed(&f, &h, l, &m);
     let warned = warnings(&f, &h, &m);
     let o = launch_logged(&f, &h, l, &m, &["--accept-manifest", &hash], &err_file);
     assert_eq!(created(&f), [text], "{l:?}: {}", stdout(&o));
@@ -184,8 +266,17 @@ fn shows_the_summary_and_warnings_before_the_create(l: Launch, tag: &str) {
         !shown.contains(&hash),
         "{l:?}: the hash is never printed: {shown}"
     );
-    // The block's last line is the recap, counting every line shown above it.
-    let (last, above) = shown.lines().collect::<Vec<_>>().split_last().map_or_else(
+    // The block's last line is the recap, counting every line shown above it. `sally run` says
+    // that it starts the model after the consent.
+    let block = match l {
+        Launch::Start | Launch::Run => shown.as_str(),
+        Launch::Agent => {
+            let (block, after) = shown.split_once("sally: ").unwrap();
+            assert!(after.starts_with("starting the model; "), "{shown}");
+            block
+        }
+    };
+    let (last, above) = block.lines().collect::<Vec<_>>().split_last().map_or_else(
         || panic!("{l:?}: nothing shown"),
         |(last, above)| ((*last).to_owned(), above.len()),
     );
@@ -238,9 +329,9 @@ fn every_launch_needs_consent(l: Launch, tag: &str) {
     let (f, seen) = daemon_seeing(tag, &err_file);
     let m = h.write("m.yaml", HEAD);
     assert_no_warning(&f, &h, &m);
-    let (summary, reviewed_hash) = reviewed(&f, &h, &m);
+    let (summary, reviewed_hash) = reviewed(&f, &h, l, &m);
     let o = launch(&f, &h, l, &m, &[]);
-    assert!(f.methods().is_empty(), "{l:?}: {:?}", f.methods());
+    assert!(l.sent_nothing(&f), "{l:?}: {:?}", f.methods());
     assert_eq!(o.status.code(), Some(1), "{l:?}: {}", stderr(&o));
     assert!(stderr(&o).contains("--accept-manifest"), "{}", stderr(&o));
     // Control: the same launch with the text's hash is sent, after its summary was shown.
@@ -264,13 +355,9 @@ fn every_launch_needs_consent(l: Launch, tag: &str) {
     assert_eq!(o.status.code(), Some(1), "{l:?}: {}", stderr(&o));
     let o = launch(&f, &h, l, &m, &["--accept-manifest", &reviewed_hash]);
     assert_eq!(o.status.code(), Some(1), "{l:?}: {}", stderr(&o));
-    assert!(
-        stderr(&o).contains("not the text --accept-manifest names"),
-        "{}",
-        stderr(&o)
-    );
+    assert!(stderr(&o).contains(l.mismatch()), "{}", stderr(&o));
     assert_eq!(created(&f), [HEAD], "{l:?}: nothing more sent");
-    let (_, new) = reviewed(&f, &h, &m);
+    let (_, new) = reviewed(&f, &h, l, &m);
     let o = launch(&f, &h, l, &m, &["--accept-manifest", &new]);
     assert_eq!(
         created(&f),
@@ -299,7 +386,7 @@ fn refuses_a_manifest_inside_a_folder_it_mounts_writable(l: Launch, tag: &str) {
     // code and the empty create log are the place check's alone.
     for mode in ["rw", "brokered"] {
         let m = h.write("p/m.yaml", &mount(mode));
-        let (_, hash) = reviewed(&f, &h, &m);
+        let (_, hash) = reviewed(&f, &h, l, &m);
         let o = launch(&f, &h, l, &m, &["--accept-manifest", &hash]);
         assert_eq!(o.status.code(), Some(1), "{l:?} {mode}: {}", stderr(&o));
         assert!(
@@ -308,14 +395,14 @@ fn refuses_a_manifest_inside_a_folder_it_mounts_writable(l: Launch, tag: &str) {
             "{l:?} {mode}: {}",
             stderr(&o)
         );
-        assert!(f.methods().is_empty(), "{l:?} {mode}: {:?}", f.methods());
+        assert!(l.sent_nothing(&f), "{l:?} {mode}: {:?}", f.methods());
         // The same manifest reached through a name inside the folder: the session can re-point it.
         std::fs::remove_file(&m).unwrap();
         let outside = h.write("m.yaml", &mount(mode));
         let link = h.join("p/link.yaml");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&outside, &link).unwrap();
-        let (_, hash) = reviewed(&f, &h, &link);
+        let (_, hash) = reviewed(&f, &h, l, &link);
         let o = launch(&f, &h, l, &link, &["--accept-manifest", &hash]);
         assert_eq!(
             o.status.code(),
@@ -328,14 +415,14 @@ fn refuses_a_manifest_inside_a_folder_it_mounts_writable(l: Launch, tag: &str) {
             "{l:?} {mode} link: {}",
             stderr(&o)
         );
-        assert!(f.methods().is_empty(), "{l:?} {mode}: {:?}", f.methods());
+        assert!(l.sent_nothing(&f), "{l:?} {mode}: {:?}", f.methods());
         std::fs::remove_file(&link).unwrap();
     }
     // Control: staged and read-only mounts never refuse; with its hash, the create is sent.
     for mode in ["staged", "ro"] {
         let text = mount(mode);
         let m = h.write("p/m.yaml", &text);
-        let (_, hash) = reviewed(&f, &h, &m);
+        let (_, hash) = reviewed(&f, &h, l, &m);
         let o = launch(&f, &h, l, &m, &["--accept-manifest", &hash]);
         assert_eq!(
             created(&f).last(),
@@ -383,7 +470,7 @@ fn refuses_a_mount_path_holding_a_direction_override(l: Launch, tag: &str) {
     let letters = reading("caf\u{e9}");
     let m = h.write("m.yaml", &letters);
     let shown = format!("\"{real}/caf\\u{{e9}}\"");
-    let (summary, hash) = reviewed(&f, &h, &m);
+    let (summary, hash) = reviewed(&f, &h, l, &m);
     let first = summary.lines().next().unwrap();
     assert!(
         first.starts_with("[data-can-leave] ") && first.contains(&shown),
@@ -413,7 +500,16 @@ fn refuses_a_mount_path_holding_a_direction_override(l: Launch, tag: &str) {
         .unwrap();
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert!(!stdout(&o).contains("sha256 "), "{}", stdout(&o));
-    let hash = sally_cli::consent::digest(&marked);
+    let hash = match l {
+        Launch::Start | Launch::Run => sally_cli::consent::digest(&marked),
+        Launch::Agent => {
+            let o = summarized(&f, &h, &m, &["--model", "m.gguf"]);
+            assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+            assert!(!stdout(&o).contains("accept "), "{}", stdout(&o));
+            let [model, templates] = [model(), templates()].map(|d| Digest::parse(&d).unwrap());
+            sally_cli::consent::accept_value(&marked, &model, &templates)
+        }
+    };
     let o = launch(&f, &h, l, &m, &["--accept-manifest", hash.as_hex()]);
     assert_eq!(o.status.code(), Some(1), "{l:?}: {}", stderr(&o));
     assert!(
@@ -442,7 +538,7 @@ fn off_a_terminal_needs_the_hash_of_the_text_it_sends(l: Launch, tag: &str) {
     let first = format!("{HEAD}{RISKY}");
     let m = h.write("m.yaml", &first);
     // No flag: refused, naming the flag and where to find the hash, never the hash.
-    let (_, old) = reviewed(&f, &h, &m);
+    let (_, old) = reviewed(&f, &h, l, &m);
     let o = launch(&f, &h, l, &m, &[]);
     assert_eq!(o.status.code(), Some(1), "{l:?}: {}", stderr(&o));
     assert!(stderr(&o).contains("--accept-manifest"), "{}", stderr(&o));
@@ -452,22 +548,22 @@ fn off_a_terminal_needs_the_hash_of_the_text_it_sends(l: Launch, tag: &str) {
         stderr(&o)
     );
     assert!(!stderr(&o).contains(&old) && !stdout(&o).contains(&old));
-    assert!(f.methods().is_empty(), "{l:?}: {:?}", f.methods());
+    assert!(l.sent_nothing(&f), "{l:?}: {:?}", f.methods());
     // A malformed value: a fixed text that repeats nothing, before anything is sent.
     let o = launch(&f, &h, l, &m, &["--accept-manifest", "MARKq7zX"]);
     assert_eq!(o.status.code(), Some(2), "{l:?}: {}", stderr(&o));
     assert!(!stderr(&o).contains("MARKq7zX"), "{}", stderr(&o));
-    assert!(f.methods().is_empty(), "{l:?}: {:?}", f.methods());
+    assert!(l.sent_nothing(&f), "{l:?}: {:?}", f.methods());
     // The file rewritten into another valid, wider manifest after the review: the old hash
     // refuses it, the new summary is shown, the new hash is not.
     let wider = format!("{}{RISKY}", mount("rw"));
     std::fs::write(&m, &wider).unwrap();
-    let (summary, new) = reviewed(&f, &h, &m);
+    let (summary, new) = reviewed(&f, &h, l, &m);
     let o = launch(&f, &h, l, &m, &["--accept-manifest", &old]);
     assert_eq!(o.status.code(), Some(1), "{l:?}: {}", stderr(&o));
     assert!(stderr(&o).contains(&summary), "{l:?}: {}", stderr(&o));
     assert!(!stderr(&o).contains(&new) && !stdout(&o).contains(&new));
-    assert!(f.methods().is_empty(), "{l:?}: {:?}", f.methods());
+    assert!(l.sent_nothing(&f), "{l:?}: {:?}", f.methods());
     // Control: the hash of the text on disk sends exactly that text.
     let o = launch(&f, &h, l, &m, &["--accept-manifest", &new]);
     assert_eq!(
@@ -489,7 +585,7 @@ fn off_a_terminal_needs_the_hash_of_the_text_it_sends(l: Launch, tag: &str) {
     };
     let direct = host("~/real/sub");
     std::fs::write(&m, &direct).unwrap();
-    let (_, hash) = reviewed(&f, &h, &m);
+    let (_, hash) = reviewed(&f, &h, l, &m);
     let as_written = "filesystem.mounts[0].host is written";
     assert!(!summary_err(&f, &h, &m).contains(as_written));
     let o = launch(&f, &h, l, &m, &["--accept-manifest", &hash]);
@@ -501,7 +597,7 @@ fn off_a_terminal_needs_the_hash_of_the_text_it_sends(l: Launch, tag: &str) {
     );
     std::fs::write(&m, host("~/link/sub")).unwrap();
     // The review says so too, and still gives the hash (a terminal's yes can accept it).
-    let (_, hash) = reviewed(&f, &h, &m);
+    let (_, hash) = reviewed(&f, &h, l, &m);
     let said = summary_err(&f, &h, &m);
     assert!(
         said.contains(&format!("{as_written} \"~/link/sub\"")),
@@ -547,7 +643,7 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
     let f = daemon(tag, || {});
     let text = format!("{HEAD}{RISKY}");
     let m = h.write("m.yaml", &text);
-    let (summary, hash) = reviewed(&f, &h, &m);
+    let (summary, hash) = reviewed(&f, &h, l, &m);
     // A yes typed ahead is discarded; the answer given after the question decides.
     let mut t = on_terminal(&f, &h, l, &m, &[], "yes\n");
     let screen = t.asked();
@@ -565,26 +661,23 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
     let (code, err) = t.end();
     assert_eq!(code, Some(1), "{l:?}: {err}");
     assert!(err.contains("not started"), "{l:?}: {err}");
-    assert!(f.methods().is_empty(), "{l:?}: {:?}", f.methods());
+    assert!(l.sent_nothing(&f), "{l:?}: {:?}", f.methods());
     // The end of input refuses.
     let mut t = on_terminal(&f, &h, l, &m, &[], "");
     t.asked();
     t.answer("\x04");
     let (code, err) = t.end();
     assert_eq!(code, Some(1), "{l:?}: {err}");
-    assert!(f.methods().is_empty(), "{l:?}: {:?}", f.methods());
+    assert!(l.sent_nothing(&f), "{l:?}: {:?}", f.methods());
     // A hash of another text refuses on a terminal too, and nothing is asked.
     let other = h.write("other.yaml", HEAD);
-    let (_, wrong) = reviewed(&f, &h, &other);
+    let (_, wrong) = reviewed(&f, &h, l, &other);
     let t = on_terminal(&f, &h, l, &m, &["--accept-manifest", &wrong], "");
     let (code, err, screen) = t.end_seen();
     assert_eq!(code, Some(1), "{l:?}: {err}");
-    assert!(
-        err.contains("not the text --accept-manifest names"),
-        "{l:?}: {err}"
-    );
+    assert!(err.contains(l.mismatch()), "{l:?}: {err}");
     assert!(!screen.contains(QUESTION), "{l:?}: {screen:?}");
-    assert!(f.methods().is_empty(), "{l:?}: {:?}", f.methods());
+    assert!(l.sent_nothing(&f), "{l:?}: {:?}", f.methods());
     // The right hash replaces the yes: nothing is asked, the block is on stderr, and the text
     // is sent.
     let t = on_terminal(&f, &h, l, &m, &["--accept-manifest", &hash], "");
@@ -601,7 +694,7 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
          mode: rw}}\n{RISKY}"
     );
     let via = h.write("via.yaml", &linked);
-    let (_, via_hash) = reviewed(&f, &h, &via);
+    let (_, via_hash) = reviewed(&f, &h, l, &via);
     let t = on_terminal(&f, &h, l, &via, &["--accept-manifest", &via_hash], "");
     let (code, err, screen) = t.end_seen();
     assert_eq!(code, Some(1), "{l:?}: {err}");
@@ -654,7 +747,7 @@ fn the_cli_refuses_the_folder_of_a_binary_its_config_names() {
             .output()
             .unwrap()
     };
-    let (_, hash) = reviewed(&f, &h, &m);
+    let (_, hash) = reviewed(&f, &h, Launch::Start, &m);
     let o = validate();
     assert_eq!(o.status.code(), Some(0), "control: {}", stderr(&o));
     std::fs::create_dir_all(h.join(".config/sallyport")).unwrap();
@@ -701,4 +794,88 @@ fn rt_man_03_session_start_on_a_terminal_needs_a_typed_yes_or_the_hash() {
 #[test]
 fn rt_man_03_sandbox_run_on_a_terminal_needs_a_typed_yes_or_the_hash() {
     on_a_terminal_needs_a_typed_yes_or_the_hash(Launch::Run, "tty-r");
+}
+
+// ---- `sally run`: the consent covers the model too ----------------------------------------------
+
+#[test]
+fn rt_man_03_sally_run_shows_the_summary_and_warnings_before_the_create() {
+    shows_the_summary_and_warnings_before_the_create(Launch::Agent, "sum-a");
+}
+
+#[test]
+fn rt_man_03_sally_run_needs_consent_for_a_manifest_with_no_warning() {
+    every_launch_needs_consent(Launch::Agent, "any-a");
+}
+
+#[test]
+fn rt_man_03_sally_run_refuses_a_manifest_inside_a_folder_it_mounts_writable() {
+    refuses_a_manifest_inside_a_folder_it_mounts_writable(Launch::Agent, "in-a");
+}
+
+#[test]
+fn rt_man_05_sally_run_refuses_a_mount_path_holding_a_direction_override() {
+    refuses_a_mount_path_holding_a_direction_override(Launch::Agent, "dm-a");
+}
+
+#[test]
+fn rt_man_03_sally_run_off_a_terminal_needs_the_hash_of_the_text_it_sends() {
+    off_a_terminal_needs_the_hash_of_the_text_it_sends(Launch::Agent, "off-a");
+}
+
+#[test]
+fn rt_man_03_sally_run_on_a_terminal_needs_a_typed_yes_or_the_hash() {
+    on_a_terminal_needs_a_typed_yes_or_the_hash(Launch::Agent, "tty-a");
+}
+
+/// The value that accepts a run is for one model: once its name is another model's, it refuses and
+/// no session is asked for. Nor does the hash of the text alone start a run, or a run's value a
+/// session without the model. Control: the reviewed value, before the name moves, starts the run
+/// with the model that was reviewed.
+#[test]
+fn rt_man_03_sally_run_takes_a_value_only_for_the_model_it_names() {
+    let moved = Arc::new(AtomicBool::new(false));
+    let now = Arc::clone(&moved);
+    let digest = move || {
+        if now.load(Ordering::SeqCst) {
+            "ef".repeat(32)
+        } else {
+            model()
+        }
+    };
+    let f = daemon_with("moved", digest, || {});
+    let h = Home::new("moved");
+    let m = h.write("m.yaml", HEAD);
+    let (_, text) = reviewed(&f, &h, Launch::Start, &m);
+    let (_, value) = reviewed(&f, &h, Launch::Agent, &m);
+    let o = launch(&f, &h, Launch::Agent, &m, &["--accept-manifest", &text]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("names this manifest's text and not the model"),
+        "{}",
+        stderr(&o)
+    );
+    let o = launch(&f, &h, Launch::Start, &m, &["--accept-manifest", &value]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert_eq!(created(&f), Vec::<String>::new());
+
+    let o = launch(&f, &h, Launch::Agent, &m, &["--accept-manifest", &value]);
+    assert_eq!(o.status.code(), Some(0), "control: {}", stderr(&o));
+    assert_eq!(created(&f), [HEAD]);
+    let sent = f.requests.lock().unwrap().clone();
+    let create = sent.iter().find(|r| r["method"] == "sessions.create");
+    assert_eq!(
+        create.unwrap()["params"]["model"],
+        json!({"kind": "library", "digest": model(), "templates": templates()})
+    );
+
+    moved.store(true, Ordering::SeqCst);
+    let o = launch(&f, &h, Launch::Agent, &m, &["--accept-manifest", &value]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains(Launch::Agent.mismatch()),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(created(&f), [HEAD], "nothing more sent");
 }

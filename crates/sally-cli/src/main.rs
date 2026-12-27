@@ -9,11 +9,12 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use sally_cli::approve::{Size, Tty, on_terminal, terminal_size};
-use sally_cli::client::{Client, socket_path};
+use sally_cli::client::{Client, Error, socket_path};
 use sally_cli::commands::{self, Out, failed};
+use sally_cli::streams::Sizes;
 use sally_cli::{
-    EXIT_FAILED, EXIT_OK, EXIT_REFUSED, chat, clean, consent, doctor, drive, local, models, run,
-    secrets, usage,
+    EXIT_FAILED, EXIT_OK, EXIT_REFUSED, agent, chat, clean, consent, doctor, drive, local, models,
+    run, secrets, usage,
 };
 use sally_core::paths::Paths;
 
@@ -64,6 +65,29 @@ enum Cmd {
     Models {
         #[command(subcommand)]
         cmd: ModelsCmd,
+    },
+    /// Give a task to a harness with a model of the library, in a new session of a manifest. Its
+    /// output is shown as it comes, on a terminal with a mark before every row; a line without it
+    /// is sally's own. Approvals are answered in another terminal (`sally approve`), never here.
+    /// The run ends with how the harness ended and what it staged. Exit 0 means that the harness
+    /// reported it finished, not that the task was done well. Interrupting this command stops the
+    /// session.
+    Run {
+        /// The manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The model, for a manifest whose model is `any`: its name as `sally models list` shows
+        /// it, or its SHA-256.
+        #[arg(long)]
+        model: Option<String>,
+        /// The value `sally manifest summary --model` prints last, over the manifest's text, the
+        /// model and its chat templates: the run's consent in place of a typed yes. Off a
+        /// terminal, a run needs it. The value says you have read this exact manifest. Never use a
+        /// value that came with the manifest, and never compute it in the line that launches.
+        #[arg(long = "accept-manifest", value_name = "SHA256")]
+        accept_manifest: Option<String>,
+        /// The task.
+        task: String,
     },
     /// Ask a model of the library one prompt, in a session of its own with nothing in it: no
     /// folder, no network, no tool. It asks for consent on this terminal first. Every row of the
@@ -122,10 +146,16 @@ enum ManifestCmd {
         /// The manifest.
         file: PathBuf,
     },
-    /// Summarize a valid manifest in plain English.
+    /// Summarize a valid manifest in plain English. The last line is what a launch's
+    /// `--accept-manifest` takes.
     Summary {
         /// The manifest.
         file: PathBuf,
+        /// The model of a `sally run`, by its name or its SHA-256: sallyd is asked for it, and the
+        /// last line is the value that `sally run` takes, over the text, the model and its chat
+        /// templates.
+        #[arg(long)]
+        model: Option<String>,
     },
 }
 
@@ -182,7 +212,8 @@ enum SessionCmd {
         script: Option<PathBuf>,
         /// The SHA-256 of the manifest's text, as `sally manifest summary` prints it last: the
         /// start's consent in place of a typed yes. Off a terminal, a start needs it. The hash
-        /// says you have read this exact manifest. Never use a hash that came with the manifest.
+        /// says you have read this exact manifest. Never use a hash that came with the manifest,
+        /// and never compute the hash in the line that launches.
         #[arg(long = "accept-manifest", value_name = "SHA256")]
         accept_manifest: Option<String>,
     },
@@ -220,7 +251,8 @@ enum SandboxCmd {
         manifest: PathBuf,
         /// The SHA-256 of the manifest's text, as `sally manifest summary` prints it last: the
         /// run's consent in place of a typed yes. Off a terminal, a run needs it. The hash says
-        /// you have read this exact manifest. Never use a hash that came with the manifest.
+        /// you have read this exact manifest. Never use a hash that came with the manifest, and
+        /// never compute the hash in the line that launches.
         #[arg(long = "accept-manifest", value_name = "SHA256")]
         accept_manifest: Option<String>,
         /// Send this terminal's stdin to the command, as UTF-8 text. Without it the command's
@@ -282,7 +314,8 @@ fn run(cmd: Cmd) -> u8 {
     }
 }
 
-/// The commands that need no daemon; the others come back as `Err`.
+/// The commands that need no daemon, or first check what they were given and then connect
+/// themselves (`sally run`, `sally manifest summary --model`); the others come back as `Err`.
 fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
     let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
     let mut o = Out {
@@ -305,8 +338,34 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
             };
             match cmd {
                 ManifestCmd::Validate { file } => local::manifest_validate(&file, files, &mut o),
-                ManifestCmd::Summary { file } => local::manifest_summary(&file, files, &mut o),
+                ManifestCmd::Summary { file, model: None } => {
+                    local::manifest_summary(&file, files, &mut o)
+                }
+                ManifestCmd::Summary {
+                    file,
+                    model: Some(model),
+                } => agent::summary(|| connect(paths), &file, &model, files, &mut o),
             }
+        }
+        Cmd::Run {
+            manifest,
+            model,
+            accept_manifest,
+            task,
+        } => {
+            let asked = agent::Ask {
+                manifest: &manifest,
+                model: model.as_deref(),
+                accept: accept_manifest.as_deref(),
+                task: &task,
+                files: local::Files {
+                    store: &paths.secrets_file(),
+                    config: &paths.config_file(),
+                },
+                terminal: None,
+                sizes: Sizes::default(),
+            };
+            run_agent(asked, paths, &mut o)
         }
         Cmd::Audit { cmd } => match cmd {
             AuditCmd::Verify { allow_empty } => {
@@ -322,6 +381,52 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
         Cmd::Models { cmd } => return Err(Remote::Models(cmd)),
         Cmd::Chat { model, prompt } => return Err(Remote::Chat { model, prompt }),
     })
+}
+
+fn connect(paths: &Paths) -> Result<Client, Error> {
+    socket_path(paths).and_then(|p| Client::connect(&p))
+}
+
+/// `sally run` as `ask` says, given the terminals this process has: the one it draws on, and the
+/// one it asks on when stdin is one too and no value is given.
+fn run_agent(ask: agent::Ask<'_, '_, '_>, paths: &Paths, o: &mut Out<'_>) -> u8 {
+    // Its launch validates a manifest, as `gated` does for the others.
+    if let Err(e) = secrets::harden() {
+        let _ = writeln!(o.err, "sally: core dumps could not be turned off: {e}");
+        return EXIT_FAILED;
+    }
+    let (mut out, mut err) = (stdout_size, stderr_size);
+    let sizes = sizes(&mut out, &mut err);
+    let asks = ask.accept.is_none() && rustix::termios::isatty(std::io::stdin());
+    let connect = || connect(paths);
+    let Some(tty) = asks.then(open_tty).and_then(Result::ok) else {
+        return agent::run(connect, agent::Ask { sizes, ..ask }, o);
+    };
+    let asked = asking(&tty, |terminal| {
+        let ask = agent::Ask {
+            terminal: Some(terminal),
+            sizes,
+            ..ask
+        };
+        agent::run(connect, ask, &mut *o)
+    });
+    asked.unwrap_or_else(|| no_question(o.err))
+}
+
+fn stdout_size() -> Size {
+    terminal_size(std::io::stdout())
+}
+
+fn stderr_size() -> Size {
+    terminal_size(std::io::stderr())
+}
+
+/// `out` and `err`, the sizes of stdout and stderr, for the one of them that is a terminal.
+fn sizes<'s>(out: &'s mut dyn FnMut() -> Size, err: &'s mut dyn FnMut() -> Size) -> Sizes<'s> {
+    Sizes {
+        out: rustix::termios::isatty(std::io::stdout()).then_some(out),
+        err: rustix::termios::isatty(std::io::stderr()).then_some(err),
+    }
 }
 
 fn run_secrets(cmd: SecretsCmd, paths: &Paths, o: &mut Out<'_>) -> u8 {
@@ -398,7 +503,7 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
         },
         _ => None,
     };
-    let mut client = match socket_path(paths).and_then(|p| Client::connect(&p)) {
+    let mut client = match connect(paths) {
         Ok(c) => c,
         Err(e) => return failed(&e, &mut stderr),
     };
@@ -429,7 +534,9 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
                 } else {
                     Box::new(std::io::empty())
                 };
-                run::sandbox_run(&mut client, &text, &argv, input, &mut o)
+                let (mut out, mut err) = (stdout_size, stderr_size);
+                let sizes = sizes(&mut out, &mut err);
+                run::sandbox_run(&mut client, &text, &argv, input, sizes, &mut o)
             }
             None => {
                 let _ = writeln!(o.err, "sally: internal: the launch has no checked text");

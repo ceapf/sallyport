@@ -111,7 +111,7 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   `tools/{args,path,tag,fs,shell,procs,mod,dac,ops,fetch,fetch_url,fetch_client,pipe}.rs`; sally-shim
   `args.rs`, `end.rs`, `entry.rs`, `output.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
   `secrets.rs`, `local.rs`, `doctor.rs`, `usage.rs`, `drive.rs`, `run.rs`, `consent.rs`, `models.rs`,
-  `chat.rs`, `marked.rs` (clap definitions and `main.rs` are out).
+  `chat.rs`, `marked.rs`, `streams.rs`, `pick.rs`, `agent.rs` (clap definitions and `main.rs` are out).
 
 A local mutation run (through the `make mutants*` targets, never bare `cargo mutants`) holds
 the per-user `disk-free` lock (shared); the disk-floor writer tests take it exclusively, so

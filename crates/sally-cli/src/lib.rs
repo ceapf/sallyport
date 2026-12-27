@@ -16,8 +16,13 @@
 //! output that failed the clean-check makes the exit `EXIT_REFUSED`, whatever the command's
 //! code and however the run ended. The exit status, not anything the command printed, is
 //! authoritative.
+//!
+//! `sally run` ([`agent`]) is [`EXIT_OK`] only when the harness reported that it finished and all
+//! of it was shown: that is the harness's word, not that the task was done well. A run that ended
+//! in any other way is [`EXIT_REFUSED`].
 #![forbid(unsafe_code)]
 
+pub mod agent;
 pub mod approve;
 pub mod chat;
 pub mod clean;
@@ -29,8 +34,10 @@ pub mod drive;
 pub mod local;
 pub mod marked;
 pub mod models;
+mod pick;
 pub mod run;
 pub mod secrets;
+pub mod streams;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod usage;

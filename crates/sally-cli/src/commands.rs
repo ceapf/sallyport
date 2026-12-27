@@ -6,8 +6,8 @@ use std::path::Path;
 
 use sally_core::manifest::MAX_MANIFEST_BYTES;
 use sally_proto::{
-    Changes, ErrorData, MAX_SCRIPT_BYTES, ModelKind, Prompts, Session, SessionState, Sessions,
-    Stopped, method,
+    Change, ChangeKind, Changes, ErrorData, MAX_SCRIPT_BYTES, ModelKind, Prompts, Session,
+    SessionState, Sessions, Stopped, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -214,22 +214,27 @@ pub fn session_stop(c: &mut Client, id: &str, o: &mut Out<'_>) -> u8 {
     }
 }
 
-/// `sally session changes <id>`: `<kind> mounts[<n>] <path>` per change; a cut
+/// `<kind> mounts[<n>] <path>`, not checked yet: the path is text that a sandbox chose.
+pub(crate) fn change_line(ch: &Change) -> String {
+    let kind = match ch.kind {
+        ChangeKind::Written => "written",
+        ChangeKind::Deleted => "deleted",
+        ChangeKind::Replaced => "replaced",
+    };
+    format!("{kind} mounts[{}] {}", ch.mount, ch.path)
+}
+
+/// `sally session changes <id>`: a [`change_line`] per change; a cut
 /// list ends with a line naming how many are not shown, and exits non-zero.
 pub fn session_changes(c: &mut Client, id: &str, o: &mut Out<'_>) -> u8 {
     let all = match call::<Changes>(c, method::SESSIONS_CHANGES, json!({"id": id})) {
         Ok(all) => all,
         Err(e) => return failed(&e, o.err),
     };
+    // TODO(#582): on a terminal a long path wraps into rows that nothing marks as the sandbox's.
     let mut p = Printer::new(o);
     for ch in &all.changes {
-        let kind = match ch.kind {
-            sally_proto::ChangeKind::Written => "written",
-            sally_proto::ChangeKind::Deleted => "deleted",
-            sally_proto::ChangeKind::Replaced => "replaced",
-        };
-        let mount = format!(" mounts[{}] ", ch.mount);
-        p.line(&[kind, &mount, &ch.path]);
+        p.line(&[&change_line(ch)]);
     }
     let code = p.code();
     if all.complete {
