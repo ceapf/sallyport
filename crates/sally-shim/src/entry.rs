@@ -23,9 +23,9 @@ use crate::output::{self, Report};
 use crate::relay::{self, Limiter};
 
 /// The status of a relay that never came up (a bind, the logger, the watchdog or an accept loop
-/// that could not start, `run`'s output socket that could not be opened, or `run`'s command that did not start: it comes up once its start has
-/// finished), of `run`'s command whose status could not be read, and of stdio mode's errors
-/// (its stdin thread that cannot start among them).
+/// that could not start, `run`'s output socket that could not be opened, or `run`'s command that
+/// did not start: it comes up once its start has finished), of `run`'s command whose status could
+/// not be read, and of stdio mode's errors (its stdin thread that cannot start among them).
 pub const NOT_UP: u8 = 1;
 
 /// The status of a usage error.

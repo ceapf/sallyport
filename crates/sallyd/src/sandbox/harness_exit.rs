@@ -62,7 +62,7 @@ impl HarnessExit {
 /// The reason of a harness's end: `stopped` when `sallyd` ended it; otherwise `oom` when `seen`,
 /// the last counts read while it ran, or `after`, those read once it had ended, counts a memory
 /// kill since `launched`; otherwise what its entry `reported`, the sandbox's own word, which
-/// therefore says nothing against the other two; without a report `unknown`.
+/// therefore says nothing against the other two; without a report `unknown` (RT-AUD-03).
 pub(super) fn exit_reason(
     stopped: bool,
     launched: &[(Resource, u64)],

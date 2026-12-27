@@ -679,8 +679,8 @@ fn scans_by_mount<'a>(
 }
 
 /// The harness container: no mounts, no egress, no GPU; only its own socket directory with
-/// `llm.sock` and `agent.sock`, read-only (it only connects), and its `task` by name. Resources
-/// are fixed in v1 (AMENDMENTS-01 §2).
+/// `llm.sock`, `agent.sock` and `out.sock`, read-only (it only connects; RT-AG-11), and its `task`
+/// by name. Resources are fixed in v1 (AMENDMENTS-01 §2).
 ///
 /// # Errors
 /// As [`workspace_argv`].

@@ -3,7 +3,7 @@
 //!
 //! All of it is the sandbox's own word: a harness can end its entry, and an image can bring an
 //! entry of its own. A report gives an end that `sallyd` did not bring about, and that no counter
-//! explains, a name for the reader of the log. No decision hangs on it.
+//! explains, a name for the reader of the log (RT-AUD-03). No decision hangs on it.
 
 use super::harness_exit::HarnessExit;
 

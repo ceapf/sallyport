@@ -1,6 +1,7 @@
-//! A limit on bytes read per second, with a burst: how fast a harness's output is taken from it. The
-//! reader says what it read and is told how long to wait before it reads again, so a harness that
-//! writes faster waits on its own full socket and nothing of it is held here or lost.
+//! A limit on bytes read per second, with a burst: how fast a harness's output is taken from it
+//! (RT-AG-09). The reader says what it read and is told how long to wait before it reads again, so
+//! a harness that writes faster waits on its own full socket, and nothing of it is held here or
+//! lost.
 //!
 //! Integer arithmetic over a clock the caller reads, so it is tested without one.
 

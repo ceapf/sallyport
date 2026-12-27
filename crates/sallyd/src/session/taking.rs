@@ -2,8 +2,8 @@
 //! container opens them before it starts the harness, so an honest harness has no reason to
 //! connect, and a hostile one finds no place. Exactly three are accepted, one after the other,
 //! each from the user's own uid and each named by a first byte of its own
-//! ([`Carries::named`]); then nothing listens any more. Anything else is no output channel, and
-//! the start of the session fails.
+//! ([`Carries::named`]); then nothing listens any more (RT-FS-10). Anything else is no output
+//! channel, and the start of the session fails (RT-AUD-03).
 
 use std::time::Duration;
 

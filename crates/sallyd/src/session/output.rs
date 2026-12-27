@@ -4,14 +4,14 @@
 //! While the harness runs, the two streams are read in turn, a chunk of at most
 //! [`MAX_OUTPUT_CHUNK`] at a time and with a [`READ_GAP`] after each, at one [`ByteRate`] for both,
 //! and no further than the reader of the text takes it. So a harness that writes faster waits on
-//! its own socket, one stream never starves the other, and what is held here is a chunk of each. No
-//! line is ever put together: text goes on in parts, escaped per stream (RT-CLI-01).
+//! its own socket, one stream never starves the other, and what is held here is a chunk of each
+//! (RT-AG-09). No line is ever put together: text goes on in parts, escaped per stream (RT-CLI-01).
 //!
 //! Once the harness has ended by itself nothing more is written, and what the kernel still holds
 //! is read at once, whatever the rate and the text's reader do: at most [`MAX_REST`] of a stream,
 //! and for [`REST_TIMEOUT`] in all, since a descriptor passed out of the container can hold a
-//! stream open. Its entry's report is read then too. When `sallyd` ends the harness, reading ends
-//! there and then.
+//! stream open. Its entry's report is read then too (RT-AUD-03). When `sallyd` ends the harness,
+//! reading ends there and then.
 
 use std::time::Duration;
 
