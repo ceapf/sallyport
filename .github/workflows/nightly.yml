@@ -71,17 +71,17 @@ jobs:
           if-no-files-found: ignore
   # The wider scope (CONTRIBUTING.md "Mutation scope"), zero survivors too. Only container-free
   # tests run per mutant, so no podman is needed. Each mutant rebuilds the crate and reruns its
-  # whole test set. Sized as the deny paths are (above), from the same seven nightlies: core 1906
-  # mutants, at least 371 minutes of work on the slowest night, its slowest shard at least 82 at 6
-  # shards (the 90-minute limit cut it), so 41 or more at 12; cli 26 and shim 10 unsharded. sallyd
-  # outgrew 48 shards within days: on 27 Dec 2026 (run 52136666105) about 5000 mutants, its slowest
-  # shard at least 143 minutes (the 150-minute limit cut it after 99 of its 105 mutants, none missed
-  # and none timed out), so about 76 at 96. The counts leave room
-  # for the round-robin split to shift by a third as mutants are added. Mutant TIMEOUTs (#82) need
-  # the 150-minute sallyd limit. At most 20 jobs were seen running at once, so most shards queue;
-  # that is fine for a nightly, but a CI run started meanwhile may queue too. Tests run under
-  # nextest's `mutants` profile, whose 30 s per-test limit ends a hung test long before the
-  # whole-mutant timeout (#82).
+  # whole test set. core and sallyd are sized from the four nightlies of 24 to 27 Dec 2026 (runs
+  # 51626275951 to 52136666105). core: about 2500 mutants, its slowest job 48, 50, 60 and 58 minutes
+  # from start to end at 12 shards, so about 48 at 16. sallyd: about 5000 mutants, its slowest job
+  # 81, 124, 130 and at least 150 minutes at 48 shards; the limit cut that one after 99 of its 105
+  # mutants, none missed and none timed out, at 143 minutes of mutants, baseline included, so about
+  # 78 at 96. cli 26 and shim 10 unsharded, as measured with the deny paths (above). The counts leave
+  # room for the round-robin split to shift by a third as mutants are added: under the job's limit,
+  # not under two-thirds of it. Mutant TIMEOUTs (#82) need the 150-minute sallyd limit. At most 20
+  # jobs were seen running at once, so most shards queue; that is fine for a nightly, but a CI run
+  # started meanwhile may queue too. Tests run under nextest's `mutants` profile, whose 30 s per-test
+  # limit ends a hung test long before the whole-mutant timeout (#82).
   mutants-wide:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.set == 'sallyd' && 150 || 90 }}
@@ -89,18 +89,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { set: core, shard: 0/12 }
-          - { set: core, shard: 1/12 }
-          - { set: core, shard: 2/12 }
-          - { set: core, shard: 3/12 }
-          - { set: core, shard: 4/12 }
-          - { set: core, shard: 5/12 }
-          - { set: core, shard: 6/12 }
-          - { set: core, shard: 7/12 }
-          - { set: core, shard: 8/12 }
-          - { set: core, shard: 9/12 }
-          - { set: core, shard: 10/12 }
-          - { set: core, shard: 11/12 }
+          - { set: core, shard: 0/16 }
+          - { set: core, shard: 1/16 }
+          - { set: core, shard: 2/16 }
+          - { set: core, shard: 3/16 }
+          - { set: core, shard: 4/16 }
+          - { set: core, shard: 5/16 }
+          - { set: core, shard: 6/16 }
+          - { set: core, shard: 7/16 }
+          - { set: core, shard: 8/16 }
+          - { set: core, shard: 9/16 }
+          - { set: core, shard: 10/16 }
+          - { set: core, shard: 11/16 }
+          - { set: core, shard: 12/16 }
+          - { set: core, shard: 13/16 }
+          - { set: core, shard: 14/16 }
+          - { set: core, shard: 15/16 }
           - { set: sallyd, shard: 0/96 }
           - { set: sallyd, shard: 1/96 }
           - { set: sallyd, shard: 2/96 }
@@ -225,7 +229,7 @@ jobs:
         if: always()
         run: df -h / && free -m && du -sh target 2>/dev/null || true
       # The suffix is the matrix row index, not the shard's k: sallyd shard k is
-      # mutants-wide-sallyd-<k+12>, after core's twelve rows.
+      # mutants-wide-sallyd-<k+16>, after core's sixteen rows.
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
