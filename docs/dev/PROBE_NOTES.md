@@ -239,6 +239,27 @@ line per fact, with where it was found. Check a note again before relying on it 
   frozen with `podman pause` removes it, exit 0, without unpausing (not checked on cgroup v1).
   A removal can fail on a frozen container on a loaded host (a process outlives podman's wait;
   not measured), so the sweep's paused-orphan test injects the failure.
+- What the free-space floor freezes (`sandbox/freezer.rs`; #14; 27 Dec 2026, WSL2, Podman 4.9.3
+  rootless, once with crun 1.30.1 and once with 1.14.1, alike unless said). A container's
+  processes are in `libpod-<id>.scope/container`, and `cgroup.freeze` and `cgroup.kill` of the
+  scope belong to the user. `podman pause` and `podman unpause` write the inner cgroup only. With
+  a 1 in the scope's `cgroup.freeze`, `podman unpause` exits 0, `podman ps` says running, the inner
+  `cgroup.freeze` reads 0, and both `cgroup.events` still read `frozen 1`.
+  - On a scope frozen by hand: `podman rm --force --time 0` exits 0 (0.1 to 0.9 s on an idle disk),
+    `podman kill --signal KILL` exits 0, and a 1 in `cgroup.kill` leaves no process after 2 to 3 ms.
+    In none of 30 runs of `rm`, `kill` and `stop --time 1` did a frozen writer write a byte more.
+  - systemd does thaw it: a writer in a frozen scope wrote on for 11 MB once `systemctl --user stop`
+    of that scope began. The stop did not return within 30 s. Nothing in Sallyport runs it.
+  - `podman exec` into a frozen scope hangs, and ends with exit 255 once the scope is killed
+    through `cgroup.kill` (0.1 s, crun 1.14.1). While it hangs, `podman kill`, `podman rm --force`
+    and `podman inspect` of that container wait behind it: the first two had not returned after
+    6 s. Once the exec's client is killed, `podman kill` takes 0.1 s, as without an exec.
+  - A freeze waits for calls the kernel is already in. `frozen 1` came after 2 to 14 ms on an idle
+    container and with `dd bs=1M`; with `dd bs=1G` after 9 and 137 ms, 30 and 526 MiB written
+    meanwhile; and behind eight writers that had saturated the disk, in six runs, after 7, 7, 14
+    and 61 ms and twice after about 1 s. So the floor kills when 100 ms are not enough.
+  - The kill cuts a long write short, seen once each with crun 1.14.1: `dd bs=1G` went on for 299 ms
+    and 314 MiB after a freeze, and for 89 ms and 2 MiB after a 1 in `cgroup.kill`.
 - A rootless podman whose `XDG_RUNTIME_DIR` has no `bus` socket (the daemon tests' private
   runtime directory) warns "no systemd user session" and falls back to cgroupfs; its OCI config
   then has no `linux.cgroupsPath`, which the launcher's config check refuses

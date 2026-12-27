@@ -67,11 +67,17 @@ impl CrashReporter {
     /// a receiver that is gone (the session already ended) drops the report.
     pub fn joined(&self, task: &'static str, e: JoinError) {
         if let Ok(panic) = e.try_into_panic() {
-            let _ = self.tx.send(Crash {
-                task,
-                payload: payload(panic.as_ref()),
-            });
+            self.panicked(task, panic.as_ref());
         }
+    }
+
+    /// Reports the `panic` of `task`, a thread of its own whose panic was caught there. Never
+    /// blocks, on any thread; dropped as in [`Self::joined`].
+    pub fn panicked(&self, task: &'static str, panic: &(dyn Any + Send)) {
+        let _ = self.tx.send(Crash {
+            task,
+            payload: payload(panic),
+        });
     }
 
     /// Spawns `fut` as `task`; a panic in it is reported. The handle aborts it (no report).
@@ -343,6 +349,22 @@ mod tests {
                 payload: "disk on fire".into()
             }
         );
+    }
+
+    /// A thread that caught its own panic reports it as a task's is.
+    #[tokio::test]
+    async fn a_threads_caught_panic_is_reported() {
+        let (r, mut rx) = CrashReporter::channel();
+        let thread = std::thread::spawn(move || {
+            let panic = std::panic::catch_unwind(|| panic!("no disk")).unwrap_err();
+            r.panicked("watchdog", panic.as_ref());
+        });
+        let c = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((c.task, c.payload.as_str()), ("watchdog", "no disk"));
+        thread.join().unwrap();
     }
 
     #[tokio::test]

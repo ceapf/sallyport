@@ -176,6 +176,22 @@ impl Ending {
         }
     }
 
+    /// The session was held, for `reason`, before the `event` that says so could be handed over:
+    /// a `sallyd` that ends before it is written leaves a note of it. On any thread. Blocking.
+    pub(crate) fn owe(&self, event: &str, reason: &'static str) {
+        if let Some(limit) = &self.0.limit {
+            limit.owe(event, reason);
+        }
+    }
+
+    /// The entry of [`Self::owe`] ended, `written` or not; also when it was not owed yet.
+    /// Blocking.
+    pub(crate) fn paid(&self, written: bool) {
+        if let Some(limit) = &self.0.limit {
+            limit.paid(written);
+        }
+    }
+
     /// Puts `write` behind what was handed over before it.
     fn hand_over<T, W, U>(&self, write: W, unheard: U) -> oneshot::Receiver<Result<T, String>>
     where

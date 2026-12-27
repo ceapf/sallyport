@@ -1,5 +1,5 @@
-//! The free-space floor (#14, maintainer design after the 6c-1 reviews): the hard, race-free
-//! guarantee that no sandbox fills a host disk.
+//! The free-space floor (#14, maintainer design after the 6c-1 reviews): what keeps a sandbox from
+//! filling a host disk.
 //!
 //! A session's watched filesystems are the ones written on its behalf: the filesystem of
 //! Sallyport's state directory when the session has staged mounts or `.git` overlays, the
@@ -7,18 +7,22 @@
 //! mount root (written by the broker's file tools), and, for every session whatever its mounts,
 //! that of the audit log, which every session's entries grow (RT-AG-09; labelled `audit` unless
 //! one of the others is already on it). Each is held open (an `O_PATH` fd) for the session's
-//! lifetime and polled with `fstatfs`. When the space available to unprivileged users falls
-//! below the floor, `max(min_bytes, percent % of the filesystem)`, the session is killed. A
-//! launch is refused unless every watched filesystem has the floor free, plus
-//! `runtime.stage_size` on the state filesystem.
+//! lifetime and read with `fstatfs` every 250 ms, by a thread of the session's own (`floor.rs`).
+//! When the space available to unprivileged users falls below the floor, `max(min_bytes,
+//! percent % of the filesystem)`, the container is frozen, or killed when the freeze is not
+//! confirmed in time, and the session ends. A launch is refused unless every watched filesystem
+//! has the floor free, plus `runtime.stage_size` on the state filesystem.
 //!
-//! Unlike the `stage_size` walk, the floor cannot be raced: it reads the filesystem's own
-//! accounting, so renames, open unlinked files and `O_TMPFILE`s all count.
+//! It bounds the time a session goes on below the floor, not the bytes it writes meanwhile: within
+//! half a second of the crossing the container is frozen or killed, while every watched
+//! filesystem answers promptly, whatever the daemon's loop does; within about 5 s when one does
+//! not. Unlike the `stage_size` walk it reads the filesystem's own accounting, so renames, open
+//! unlinked files and `O_TMPFILE`s all count.
 //!
-//! The kill only reaches writers inside the container. The broker's own file-tool writes are
-//! held to the same floor by the same reading and predicate ([`space`], [`below`]) before each
-//! write begins (`tools::fs::write`): a check, not a reservation, so the write that crosses the
-//! floor is admitted and the ones after it are refused.
+//! The freeze and the kill only reach writers inside the container. The broker's own file-tool
+//! writes are held to the same floor by the same reading and predicate ([`space`], [`below`])
+//! before each write begins (`tools::fs::write`): a check, not a reservation, so the write that
+//! crosses the floor is admitted and the ones after it are refused.
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;

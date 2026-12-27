@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use sallyd::sandbox::{DiskFloor, LaunchError, RoleRunning, Running};
+use sallyd::sandbox::{CleanupSchedule, DiskFloor, LaunchError, RoleRunning, Running};
 use sallyd::session::SessionInfo;
 use serde_json::json;
 
@@ -455,6 +455,744 @@ fn rt_ag_09_a_launch_below_the_configured_floor_is_refused() {
     });
 }
 
+/// How long after the crossing a session may still run: one reading's wait (250 ms), the reading
+/// and the freeze.
+const FROZEN_WITHIN: Duration = Duration::from_millis(500);
+
+/// The room a paced writer has before the host crosses the floor.
+const PACED_ROOM: u64 = 256 * MIB;
+
+/// Appends a few bytes to `<dir>/ticks` every 10 ms, in the background. Small and paced, so that
+/// no call of it is long in the kernel: a freeze waits for those, and one that takes over 100 ms
+/// ends in a kill.
+fn paced(dir: &str) -> String {
+    format!("(while :; do echo tick >> {dir}/ticks; sleep 0.01; done) >/dev/null 2>&1 &")
+}
+
+/// What the kernel says of a container's cgroup, read on the host. Its scope is what the floor
+/// freezes; the one inside it is what podman pauses.
+#[derive(Clone)]
+struct Scope(PathBuf);
+
+impl Scope {
+    async fn of(x: &Lx, r: &Running) -> Scope {
+        Scope(cgroup(x, r.container()).await)
+    }
+
+    fn has(&self, file: &str, line: &str) -> bool {
+        std::fs::read_to_string(self.0.join(file)).is_ok_and(|t| t.lines().any(|l| l == line))
+    }
+
+    /// Whether every process is frozen: a cgroup reads so when it or the one above it is.
+    fn frozen(&self) -> bool {
+        self.has("container/cgroup.events", "frozen 1")
+    }
+
+    /// Whether the scope itself is asked to be frozen, which podman never does.
+    fn asked(&self) -> bool {
+        self.has("cgroup.freeze", "1")
+    }
+
+    /// Whether a process of it is left.
+    fn alive(&self) -> bool {
+        self.has("cgroup.events", "populated 1")
+    }
+}
+
+/// Waits up to 20 s for `f`.
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !f() {
+        assert!(Instant::now() < end, "never came: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The size of a paced writer's file, once it is seen to grow.
+async fn growing(ticks: &std::path::Path) -> u64 {
+    let size = || std::fs::metadata(ticks).map_or(0, |m| m.len());
+    let before = size();
+    until("control: the writer writes", || size() > before).await;
+    size()
+}
+
+/// What the host saw while the daemon's loop was held.
+struct Stopped {
+    /// From the crossing to the first `frozen 1` of the container's cgroup, if it came in time.
+    after: Option<Duration>,
+    /// From the crossing until no process was left, if that came.
+    dead: Option<Duration>,
+    /// The writer's file when it was frozen, and just before the loop ran again.
+    written: (u64, u64),
+}
+
+/// Holds this thread, and so the runtime on it, for `hold` in a plain sleep, while a thread of
+/// the host crosses the floor with `hog` and looks at the container of `scope`.
+fn cross_with_the_loop_held(
+    hold: Duration,
+    hog: Fill,
+    floor: u64,
+    scope: Scope,
+    ticks: PathBuf,
+) -> (Stopped, Fill) {
+    let size = move || std::fs::metadata(&ticks).unwrap().len();
+    let host = std::thread::spawn(move || {
+        hog.down_to(floor - HOLD);
+        let crossed = Instant::now();
+        // Seen before the loop runs again, with half a second to spare.
+        let last = crossed + hold - Duration::from_millis(500);
+        let (mut after, mut dead, mut then) = (None, None, 0);
+        while Instant::now() < last {
+            if after.is_none() && scope.frozen() {
+                after = Some(crossed.elapsed());
+                then = size();
+            }
+            if dead.is_none() && !scope.alive() {
+                dead = Some(crossed.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let written = (then, size());
+        let saw = Stopped {
+            after,
+            dead,
+            written,
+        };
+        (saw, hog)
+    });
+    std::thread::sleep(hold);
+    host.join().unwrap()
+}
+
+/// The floor does not wait for the daemon's loop. The launcher runs on this test's one-thread
+/// runtime, as `sallyd`'s does on its own. The loop is held on purpose, by a plain sleep of 5 s,
+/// and the host crosses the floor meanwhile: the container is frozen within [`FROZEN_WITHIN`],
+/// and its writer writes nothing more. The entry and the kill follow once the loop runs again.
+/// Controls, in-test: the writer writes, and the container is not frozen, until the crossing; and
+/// no entry is there while the loop is held, so the loop did not run in between.
+#[test]
+fn rt_ag_09_a_held_loop_does_not_delay_the_floor() {
+    let Some(_serial) = floor_serial("rt_ag_09_a_held_loop_does_not_delay_the_floor") else {
+        return;
+    };
+    rt().block_on(async {
+        let (floor, x) = floor_and_launcher(START_ROOM);
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let r = x.launch(&v, "held-loop").await.unwrap();
+        let scope = Scope::of(&x, &r).await;
+        assert_eq!(sh(&r, &paced("/workspace/p")).await.0, 0);
+        let ticks = x.f.root.join("home/code/myproject/ticks");
+        let hog = Fill::at(x.f.root.join("hog"));
+        hog.down_to(floor + PACED_ROOM);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        growing(&ticks).await;
+        assert!(!scope.frozen(), "control: not frozen above the floor");
+        assert_eq!(x.events.list(), ["sandbox.launch"], "control");
+
+        let hold = Duration::from_secs(5);
+        let (saw, hog) = cross_with_the_loop_held(hold, hog, floor, scope, ticks);
+        assert_eq!(
+            x.events.list(),
+            ["sandbox.launch"],
+            "control: the loop was not held"
+        );
+        assert!(
+            saw.after.is_some_and(|t| t <= FROZEN_WITHIN),
+            "frozen after {:?}",
+            saw.after
+        );
+        assert_eq!(saw.written.0, saw.written.1, "written while frozen");
+        assert!(saw.dead.is_none(), "the kill is the loop's: {:?}", saw.dead);
+        assert!(gone_while_held_below(r.container(), &hog, floor).await);
+        let a = x.events.args("session.resource_limit").expect("audited");
+        assert_eq!(a["reason"], "disk-floor", "{a}");
+        assert_eq!(a["filesystem"], "filesystem.mounts[0]", "{a}");
+        assert_eq!(a["held"], "frozen", "{a}");
+        x.stop(r).await;
+    });
+}
+
+/// A frozen session ends also when the loop does not come back: 10 s after the freeze the floor's
+/// own thread kills it, while the loop is still held. The entry follows, and says so. Control,
+/// in-test: it was alive until then, so the kill is that one.
+#[test]
+fn rt_ag_09_a_frozen_session_ends_while_the_loop_is_held() {
+    let Some(_serial) = floor_serial("rt_ag_09_a_frozen_session_ends_while_the_loop_is_held")
+    else {
+        return;
+    };
+    rt().block_on(async {
+        let (floor, x) = floor_and_launcher(START_ROOM);
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let r = x.launch(&v, "held-long").await.unwrap();
+        let scope = Scope::of(&x, &r).await;
+        assert_eq!(sh(&r, &paced("/workspace/p")).await.0, 0);
+        let ticks = x.f.root.join("home/code/myproject/ticks");
+        let hog = Fill::at(x.f.root.join("hog"));
+        hog.down_to(floor + PACED_ROOM);
+        growing(&ticks).await;
+
+        let hold = Duration::from_secs(13);
+        let (saw, _hog) = cross_with_the_loop_held(hold, hog, floor, scope, ticks);
+        let none = ["sandbox.launch"];
+        assert_eq!(x.events.list(), none, "control: the loop was not held");
+        assert!(saw.after.is_some(), "control: frozen first");
+        let dead = saw.dead.expect("still alive after 12.5 s");
+        assert!(dead >= Duration::from_secs(10), "control: {dead:?}");
+        until("the entry", || x.events.list().len() > 1).await;
+        let a = x.events.args("session.resource_limit").expect("audited");
+        assert_eq!(
+            (&a["reason"], &a["held"]),
+            (&json!("disk-floor"), &json!("killed"))
+        );
+        x.stop(r).await;
+        let all = ["sandbox.launch", "session.resource_limit", "sandbox.stop"];
+        assert_eq!(x.events.list(), all);
+    });
+}
+
+/// A podman that notes each command it is given and does as the test says, by files in its own
+/// folder: `hold-<verb>` keeps a command from beginning, `after-<verb>` keeps one that is done
+/// from returning (for `pause`, `unpause` and `start`), `fail-<verb>` makes one fail without
+/// running it, and `spoil-<verb>` makes one that ran report a failure.
+struct Gates(PathBuf, #[allow(dead_code)] RemoveOnDrop);
+
+impl Gates {
+    fn make(tag: &str) -> Gates {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("gates-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Gates(dir.clone(), RemoveOnDrop(dir))
+    }
+
+    fn wrap(&self, real: &std::path::Path) -> PathBuf {
+        wrap_podman(&self.0, real, |at, real| {
+            format!(
+                "#!/bin/sh\nv=; skip=\nfor a; do\n\
+                 if [ -n \"$skip\" ]; then skip=; continue; fi\n\
+                 case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
+                 done\n\
+                 echo \"$v\" >>'{at}/log'\n\
+                 while [ -e \"{at}/hold-$v\" ]; do sleep 0.05; done\n\
+                 [ -e \"{at}/fail-$v\" ] && exit 125\n\
+                 case \"$v\" in pause|unpause|start) ;; *) exec '{real}' \"$@\" ;; esac\n\
+                 '{real}' \"$@\"; s=$?\n\
+                 echo \"$v done\" >>'{at}/log'\n\
+                 while [ -e \"{at}/after-$v\" ]; do sleep 0.05; done\n\
+                 [ -e \"{at}/spoil-$v\" ] && exit 125\n\
+                 exit $s\n"
+            )
+        })
+    }
+
+    fn set(&self, what: &[&str]) {
+        for w in what {
+            std::fs::write(self.0.join(w), b"").unwrap();
+        }
+    }
+
+    fn lift(&self, what: &[&str]) {
+        for w in what {
+            std::fs::remove_file(self.0.join(w)).unwrap();
+        }
+    }
+
+    /// How often `line` was noted.
+    fn noted(&self, line: &str) -> usize {
+        let log = std::fs::read_to_string(self.0.join("log")).unwrap_or_default();
+        log.lines().filter(|l| *l == line).count()
+    }
+}
+
+/// A launcher over `gates` with its floor `START_ROOM` below the free space and short pauses in a
+/// failed launch's cleanup, and the floor.
+fn gated_floor(gates: &Gates) -> (u64, Lx) {
+    let floor = free_now()
+        .checked_sub(START_ROOM)
+        .filter(|f| *f >= 8192 * MIB)
+        .expect("the floor tests need 10 GiB free");
+    let at = DiskFloor {
+        min_bytes: floor,
+        percent: 0,
+    };
+    let cleanup = CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+    let x = Lx::with_floor_podman_and_cleanup(at, |real| gates.wrap(real), cleanup);
+    (floor, x)
+}
+
+/// A staged session whose limit the host file passes on its way to the floor, so that it is
+/// measured then.
+fn measured_soon() -> String {
+    let staged = mounts(&[mount("~/code/other", "/workspace/o", "staged")]);
+    format!("{staged}runtime:\n  stage_size: 64MiB\n")
+}
+
+/// Every way of podman's to thaw a container leaves one alone that the floor froze. The floor is
+/// crossed while a measurement has the container paused; the measurement ends and unpauses it.
+/// Then the test pauses and unpauses it once more, by the command that a measurement which is cut
+/// short leaves behind. Neither lets a process run: the writer's file does not grow. The kill is
+/// held back meanwhile, and ends the session at last. Controls, in-test: the measurement had it
+/// paused, its unpause ran and the inner cgroup is thawed; and the writer wrote before.
+#[test]
+fn rt_ag_09_no_unpause_thaws_what_the_floor_froze() {
+    let Some(_serial) = floor_serial("rt_ag_09_no_unpause_thaws_what_the_floor_froze") else {
+        return;
+    };
+    let gates = Gates::make("thaw");
+    rt().block_on(async {
+        let (floor, x) = gated_floor(&gates);
+        let r = x.launch(&x.f.load(&measured_soon()), "thaw").await.unwrap();
+        let scope = Scope::of(&x, &r).await;
+        assert_eq!(sh(&r, &paced("/workspace/o")).await.0, 0);
+        let ticks = r.paths().stage(0).upper.join("ticks");
+        growing(&ticks).await;
+        gates.set(&["after-pause", "hold-kill", "hold-rm"]);
+        let hog = Fill::at(x.f.root.join("hog"));
+        hog.down_to(floor + PACED_ROOM);
+        until("a measurement", || gates.noted("pause done") > 0).await;
+        assert!(scope.frozen() && !scope.asked(), "control: podman's pause");
+        let unpaused = gates.noted("unpause done");
+
+        hog.down_to(floor - HOLD);
+        until("the floor's freeze", || scope.asked()).await;
+        let size = || std::fs::metadata(&ticks).unwrap().len();
+        let then = size();
+        gates.lift(&["after-pause"]);
+        until("the measurement's unpause", || {
+            gates.noted("unpause done") > unpaused
+        })
+        .await;
+        let thawed = || scope.has("container/cgroup.freeze", "0");
+        assert!(thawed(), "control: podman thawed its own");
+        assert!(scope.frozen(), "thawed by the measurement's end");
+        for verb in ["pause", "unpause"] {
+            x.hermetic(&[verb.into(), r.container().into()]).await;
+        }
+        assert!(thawed(), "control");
+        assert!(scope.frozen(), "thawed by an unpause");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(size(), then, "written while frozen");
+
+        gates.lift(&["hold-kill", "hold-rm"]);
+        assert!(gone_while_held_below(r.container(), &hog, floor).await);
+        let a = x.events.args("session.resource_limit").expect("audited");
+        assert_eq!(
+            (&a["reason"], &a["held"]),
+            (&json!("disk-floor"), &json!("frozen"))
+        );
+        x.stop(r).await;
+    });
+}
+
+/// A removal that fails does not thaw what the floor froze: it is killed through its cgroup before
+/// the next try, although podman can neither kill nor remove it. Control, in-test: both failed,
+/// and the container was alive then.
+#[test]
+fn rt_ag_09_a_failed_removal_kills_what_the_floor_froze() {
+    let Some(_serial) = floor_serial("rt_ag_09_a_failed_removal_kills_what_the_floor_froze") else {
+        return;
+    };
+    let gates = Gates::make("retry");
+    rt().block_on(async {
+        let (floor, x) = gated_floor(&gates);
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let r = x.launch(&v, "retry").await.unwrap();
+        let scope = Scope::of(&x, &r).await;
+        assert_eq!(sh(&r, &paced("/workspace/p")).await.0, 0);
+        let ticks = x.f.root.join("home/code/myproject/ticks");
+        let hog = Fill::at(x.f.root.join("hog"));
+        hog.down_to(floor + PACED_ROOM);
+        growing(&ticks).await;
+        // Before the first `rm` of the kill, which waits for the test.
+        let removals = gates.noted("rm");
+        gates.set(&["fail-kill", "hold-rm", "fail-rm"]);
+        hog.down_to(floor - HOLD);
+        let crossed = Instant::now();
+        until("the first removal", || gates.noted("rm") > removals).await;
+        assert!(scope.frozen() && scope.alive(), "control: frozen, not dead");
+        let then = std::fs::metadata(&ticks).unwrap().len();
+        gates.lift(&["hold-rm"]);
+        until("its end", || !scope.alive()).await;
+        assert!(
+            crossed.elapsed() < Duration::from_secs(9),
+            "ended by the floor's own thread, not by the removal"
+        );
+        assert_eq!(gates.noted("unpause"), 0, "thawed for the retry");
+        assert_eq!(std::fs::metadata(&ticks).unwrap().len(), then);
+        gates.lift(&["fail-kill", "fail-rm"]);
+        assert!(gone_while_held_below(r.container(), &hog, floor).await);
+        x.stop(r).await;
+    });
+}
+
+/// The floor can act while a removal is being tried again for another reason: here the
+/// `stage_size` limit ended the session, and podman can neither kill nor remove it, so each try
+/// thaws it. From the floor's act on it is killed through its cgroup and not thawed: the floor is
+/// looked at before each try, not once for all of them. One unpause may have been under way.
+/// Control, in-test: it was thawed for a retry, and alive, before the crossing.
+#[test]
+fn rt_ag_09_the_floor_is_looked_at_before_each_removal_retry() {
+    let Some(_serial) = floor_serial("rt_ag_09_the_floor_is_looked_at_before_each_removal_retry")
+    else {
+        return;
+    };
+    let gates = Gates::make("each-retry");
+    rt().block_on(async {
+        let (floor, x) = gated_floor(&gates);
+        let hog = Fill::at(x.f.root.join("hog"));
+        let r = x
+            .launch(&x.f.load(&measured_soon()), "each-retry")
+            .await
+            .unwrap();
+        let scope = Scope::of(&x, &r).await;
+        gates.set(&["fail-kill", "fail-rm"]);
+        let over = "dd if=/dev/zero of=/workspace/o/big bs=1M count=80 2>/dev/null";
+        let _ = sh(&r, over).await;
+        // On its way to the floor the host file makes the measurement due.
+        hog.down_to(floor + PACED_ROOM);
+        until("the stage limit", || limits(&x) == ["stage-size"]).await;
+        let measured = gates.noted("unpause");
+        until("a retry", || gates.noted("unpause") > measured).await;
+        assert!(scope.alive(), "control: podman cannot end it");
+        hog.down_to(floor - HOLD);
+        let crossed = Instant::now();
+        until("the floor's freeze", || scope.asked()).await;
+        let acted = gates.noted("unpause");
+        until("its end", || !scope.alive()).await;
+        assert!(
+            crossed.elapsed() < Duration::from_secs(9),
+            "ended by the floor's own thread, not by the removal"
+        );
+        assert!(gates.noted("unpause") <= acted + 1, "thawed for a retry");
+        gates.lift(&["fail-kill", "fail-rm"]);
+        assert!(gone_while_held_below(r.container(), &hog, floor).await);
+        x.stop(r).await;
+    });
+}
+
+/// The room left when a first measurement has been made due, far enough above [`PACED_ROOM`] that
+/// the rest of the way makes another one due.
+const FIRST_ROOM: u64 = 1024 * MIB;
+
+/// A measurement that was due before the floor froze the session does not begin after it. The
+/// test holds the session's exec gate, which a measurement waits for, over the crossing. Control,
+/// in-test: growth of the same kind begins one while the gate is free.
+#[test]
+fn rt_ag_09_no_measurement_begins_once_the_floor_froze() {
+    let Some(_serial) = floor_serial("rt_ag_09_no_measurement_begins_once_the_floor_froze") else {
+        return;
+    };
+    let gates = Gates::make("late-walk");
+    rt().block_on(async {
+        let (floor, x) = gated_floor(&gates);
+        let r = x
+            .launch(&x.f.load(&measured_soon()), "late-walk")
+            .await
+            .unwrap();
+        let scope = Scope::of(&x, &r).await;
+        let hog = Fill::at(x.f.root.join("hog"));
+        hog.down_to(floor + FIRST_ROOM);
+        until("control: a measurement", || gates.noted("unpause done") > 0).await;
+        gates.set(&["hold-kill", "hold-rm"]);
+        let gate = r.exec_gate();
+        let held = gate.lock().await;
+        let begun = gates.noted("pause");
+        hog.down_to(floor + PACED_ROOM);
+        // Measurements are 2 s apart at least. After that and several readings the growth is seen
+        // and the next one waits for the gate.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        hog.down_to(floor - HOLD);
+        until("the floor's freeze", || scope.asked()).await;
+        drop(held);
+        // The gate is given in turn, so this comes after the measurement had it.
+        let after = tokio::time::timeout(Duration::from_secs(5), gate.lock()).await;
+        assert!(after.is_ok(), "the gate is not free");
+        drop(after);
+        assert_eq!(gates.noted("pause"), begun, "a measurement began");
+        gates.lift(&["hold-kill", "hold-rm"]);
+        assert!(gone_while_held_below(r.container(), &hog, floor).await);
+        x.stop(r).await;
+    });
+}
+
+/// A command begun in a frozen container cannot start, and holds the session's exec gate; podman's
+/// own kill and removal wait behind it (PROBE_NOTES). The session and the command end all the
+/// same. Controls, a pair, each enough alone: the command gives up by itself 10 s after it was
+/// begun (`START_LIMIT`), and the floor's thread kills through the cgroup 10 s after the freeze.
+/// In-test: the floor froze the container and did not kill it, and the gate was held meanwhile.
+/// The test's tools have operations of their own, which the kill does not close: in the product a
+/// command gets this far only between the freeze and that.
+#[test]
+fn rt_ag_09_a_command_begun_in_a_frozen_session_ends_with_it() {
+    let Some(_serial) = floor_serial("rt_ag_09_a_command_begun_in_a_frozen_session_ends_with_it")
+    else {
+        return;
+    };
+    let gates = Gates::make("frozen-exec");
+    rt().block_on(async {
+        let (floor, x) = gated_floor(&gates);
+        let rw = mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]);
+        let v =
+            x.f.load(&format!("{rw}tools:\n  builtin: [shell]\n  shell: allow\n"));
+        let r = x.launch(&v, "frozen-exec").await.unwrap();
+        let scope = Scope::of(&x, &r).await;
+        let s = session(&x, &v, &r, Duration::from_secs(30));
+        let touch = |name: &str| json!({"cmd": ["touch", format!("/workspace/p/{name}")]});
+        let out = s.call("shell", touch("before")).await;
+        assert!(!out.is_error, "control: {}", out.text);
+        gates.set(&["hold-kill", "hold-rm"]);
+        let hog = Fill::at(x.f.root.join("hog"));
+        hog.down_to(floor + PACED_ROOM);
+        hog.down_to(floor - HOLD);
+        until("the floor's freeze", || scope.frozen()).await;
+
+        let gate = r.exec_gate();
+        let host = async {
+            until("control: the command has the gate", || {
+                gate.try_lock().is_err()
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(gate.try_lock().is_err(), "control: it did not start");
+            assert!(
+                scope.asked() && scope.alive(),
+                "control: killed, so not seen frozen within 100 ms (a loaded host?)"
+            );
+            gates.lift(&["hold-kill", "hold-rm"]);
+            until("the gate", || gate.try_lock().is_ok()).await;
+        };
+        let (out, ()) = tokio::join!(s.call("shell", touch("after")), host);
+        assert!(out.is_error, "{}", out.text);
+        let project = x.f.root.join("home/code/myproject");
+        assert!(project.join("before").exists() && !project.join("after").exists());
+        assert!(gone_while_held_below(r.container(), &hog, floor).await);
+        x.stop(r).await;
+    });
+}
+
+/// The reasons of every `session.resource_limit` so far.
+fn limits(x: &Lx) -> Vec<String> {
+    let all = x.events.all();
+    let of = all.iter().filter(|(e, _)| e == "session.resource_limit");
+    of.map(|(_, a)| a["reason"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The floor's entry is written also when something else is ending the session already: the
+/// `stage_size` limit, whose kill is held back, and a stop, whose removal is. Each time the
+/// container is frozen meanwhile.
+#[test]
+fn rt_ag_09_the_floor_has_its_entry_whoever_ends_the_session() {
+    let Some(_serial) = floor_serial("rt_ag_09_the_floor_has_its_entry_whoever_ends_the_session")
+    else {
+        return;
+    };
+    let gates = Gates::make("both");
+    rt().block_on(async {
+        let (floor, x) = gated_floor(&gates);
+        let hog = Fill::at(x.f.root.join("hog"));
+        let v = x.f.load(&measured_soon());
+        let r = x.launch(&v, "stage-first").await.unwrap();
+        let scope = Scope::of(&x, &r).await;
+        gates.set(&["hold-kill", "hold-rm"]);
+        let over = "dd if=/dev/zero of=/workspace/o/big bs=1M count=80 2>/dev/null";
+        let _ = sh(&r, over).await;
+        // On its way to the floor the host file makes the measurement due.
+        hog.down_to(floor + PACED_ROOM);
+        until("the stage limit", || limits(&x) == ["stage-size"]).await;
+        hog.down_to(floor - HOLD);
+        until("the floor's entry", || limits(&x).len() > 1).await;
+        assert_eq!(limits(&x), ["stage-size", "disk-floor"]);
+        assert!(scope.asked() && scope.alive(), "frozen, and not yet killed");
+        gates.lift(&["hold-kill", "hold-rm"]);
+        assert!(gone_while_held_below(r.container(), &hog, floor).await);
+        x.stop(r).await;
+        assert_eq!(limits(&x).len(), 2, "once each");
+    });
+    let gates = Gates::make("stop-first");
+    rt().block_on(async {
+        let (floor, x) = gated_floor(&gates);
+        let hog = Fill::at(x.f.root.join("hog"));
+        let v = x.f.load(&writes_no_host_folder());
+        let r = x.launch(&v, "stop-first").await.unwrap();
+        let removals = gates.noted("rm");
+        gates.set(&["hold-kill", "hold-rm"]);
+        let host = async {
+            until("the stop's removal", || gates.noted("rm") > removals).await;
+            assert_eq!(x.events.list(), ["sandbox.launch", "sandbox.stop"]);
+            hog.down_to(floor - HOLD);
+            until("the floor's entry", || !limits(&x).is_empty()).await;
+            gates.lift(&["hold-kill", "hold-rm"]);
+        };
+        tokio::join!(x.stop(r), host);
+        let all = ["sandbox.launch", "sandbox.stop", "session.resource_limit"];
+        assert_eq!(x.events.list(), all);
+    });
+}
+
+/// The floor holds from before the container starts, so also while a launch still looks at what it
+/// started, and a launch that then fails has the floor's entry before its refusal. Here the
+/// `start` ran, and reports a failure once the floor has acted. The cleanup, whose `rm` fails too,
+/// kills the frozen container and never thaws it.
+#[test]
+fn rt_ag_09_a_launch_is_held_to_the_floor_from_its_start() {
+    let Some(_serial) = floor_serial("rt_ag_09_a_launch_is_held_to_the_floor_from_its_start")
+    else {
+        return;
+    };
+    let gates = Gates::make("launching");
+    rt().block_on(async {
+        let (floor, x) = gated_floor(&gates);
+        let hog = Fill::at(x.f.root.join("hog"));
+        let v = x.f.load(&writes_no_host_folder());
+        gates.set(&["after-start", "spoil-start"]);
+        let host = async {
+            until("the start", || gates.noted("start done") > 0).await;
+            assert_eq!(x.events.list(), ["sandbox.launch"], "control");
+            hog.down_to(floor - HOLD);
+            until("the floor's act", || {
+                x.oplog_text()
+                    .contains("the free-space floor ended a session")
+            })
+            .await;
+            // Podman does not remove it either: the cleanup ends it through its cgroup.
+            gates.set(&["fail-rm"]);
+            gates.lift(&["after-start"]);
+        };
+        let (launched, ()) = tokio::join!(x.launch(&v, "launching"), host);
+        let e = launched.unwrap_err();
+        assert!(
+            matches!(e, LaunchError::Command { verb: "start", .. }),
+            "{e}"
+        );
+        let all = ["sandbox.launch", "session.resource_limit", "sandbox.refuse"];
+        assert_eq!(x.events.list(), all);
+        assert_eq!(limits(&x), ["disk-floor"]);
+        assert_eq!(gates.noted("unpause"), 0, "thawed by the cleanup");
+        assert!(!x.listed(), "nothing is left");
+    });
+}
+
+/// A failed launch's cleanup gives up when podman neither removes the container nor says whether
+/// it is there. The container may still run, so it is held to the floor all the same: frozen at
+/// the crossing, with its entry, and killed 10 s later by the floor's own thread. Control,
+/// in-test: it ran, and was not frozen, after the cleanup had given up.
+#[test]
+fn rt_ag_09_a_container_the_cleanup_gave_up_on_is_held_to_the_floor() {
+    let Some(_serial) =
+        floor_serial("rt_ag_09_a_container_the_cleanup_gave_up_on_is_held_to_the_floor")
+    else {
+        return;
+    };
+    let gates = Gates::make("given-up");
+    rt().block_on(async {
+        let (floor, x) = gated_floor(&gates);
+        let hog = Fill::at(x.f.root.join("hog"));
+        let v = x.f.load(&writes_no_host_folder());
+        gates.set(&["after-start", "spoil-start"]);
+        let host = async {
+            until("the start", || gates.noted("start done") > 0).await;
+            gates.set(&["fail-rm", "fail-container"]);
+            gates.lift(&["after-start"]);
+        };
+        let (launched, ()) = tokio::join!(x.launch(&v, "given-up"), host);
+        assert!(launched.is_err());
+        until("the end of the cleanup", || {
+            x.events.args("sandbox.cleanup_abandoned").is_some()
+        })
+        .await;
+        let name = format!("sp-ws-{}-given-up", x.scope);
+        let scope = Scope(cgroup(&x, &name).await);
+        assert!(scope.alive() && !scope.frozen(), "control: it runs");
+        hog.down_to(floor - HOLD);
+        until("the floor's freeze", || scope.asked()).await;
+        until("the floor's entry", || limits(&x) == ["disk-floor"]).await;
+        until("its end", || !scope.alive()).await;
+        gates.lift(&["fail-rm", "fail-container"]);
+    });
+}
+
+/// Once a failed launch has its refusal, a log that hangs holds back no further try at its cleanup.
+/// The floor is crossed while a try is under way that podman lets fail: the entry is asked for with
+/// the container still there, and with that entry held the next removal begins all the same. Only
+/// the cleanup's own last entry waits, and follows the floor's: `sandbox.cleaned` once podman
+/// removes the container, `sandbox.cleanup_abandoned` when it never does. Controls, in-test: the
+/// launch failed at its `start`, with nothing crossed; the floor's entry is seen waiting, and then
+/// the cleanup's end behind it.
+#[test]
+fn rt_ag_09_a_log_that_hangs_does_not_hold_back_a_failed_launchs_cleanup() {
+    let Some(_serial) =
+        floor_serial("rt_ag_09_a_log_that_hangs_does_not_hold_back_a_failed_launchs_cleanup")
+    else {
+        return;
+    };
+    for (tag, last) in [
+        ("hangs-cleaned", "sandbox.cleaned"),
+        ("hangs-given-up", "sandbox.cleanup_abandoned"),
+    ] {
+        let gates = Gates::make(tag);
+        rt().block_on(a_crossing_during_the_retries(&gates, tag, last));
+    }
+}
+
+/// One leg: the cleanup of the launch `tag` ends with the entry `last`.
+async fn a_crossing_during_the_retries(gates: &Gates, tag: &str, last: &str) {
+    let (floor, x) = gated_floor(gates);
+    let hog = Fill::at(x.f.root.join("hog"));
+    let v = x.f.load(&writes_no_host_folder());
+    let id = x.paths(tag).id().as_str().to_owned();
+    // Not before the start: the launch removes its probe through the same podman.
+    gates.set(&["after-start", "spoil-start"]);
+    let host = async {
+        until("the start", || gates.noted("start done") > 0).await;
+        gates.set(&["fail-rm", "fail-container"]);
+        gates.lift(&["after-start"]);
+    };
+    let (launched, ()) = tokio::join!(x.launch(&v, tag), host);
+    let e = launched.unwrap_err();
+    let at_start = matches!(e, LaunchError::Command { verb: "start", .. });
+    assert!(at_start, "control: {e}");
+    let refused = ["sandbox.launch", "sandbox.refuse"];
+    assert_eq!(x.events.list(), refused, "control: nothing crossed yet");
+
+    // A try is kept waiting where it asks for the container, until the floor has acted.
+    let asked = gates.noted("container");
+    gates.set(&["hold-container"]);
+    until("a try", || gates.noted("container") > asked).await;
+    let held = x.events.held(&["session.resource_limit"]);
+    hog.down_to(floor - HOLD);
+    until("the floor's act", || {
+        x.oplog_text()
+            .contains("the free-space floor ended a session")
+    })
+    .await;
+    let removals = gates.noted("rm");
+    gates.set(&["hold-rm"]);
+    gates.lift(&["hold-container"]);
+    x.events.until_parked("session.resource_limit", 1).await;
+    until("the next try", || gates.noted("rm") > removals).await;
+
+    if last == "sandbox.cleaned" {
+        gates.lift(&["fail-rm", "fail-container"]);
+    }
+    gates.lift(&["hold-rm"]);
+    until("the cleanup's end", || x.launcher.entries_waiting(&id) == 2).await;
+    assert_eq!(x.events.list(), refused, "written before the floor's");
+    drop(held);
+    until("the last entry", || x.events.args(last).is_some()).await;
+    let all = [refused[0], refused[1], "session.resource_limit", last];
+    assert_eq!(x.events.list(), all);
+    assert_eq!(gates.noted("unpause"), 0, "thawed by the cleanup");
+    if last != "sandbox.cleaned" {
+        gates.lift(&["fail-rm", "fail-container"]);
+    }
+    until("the container's end", || !x.listed()).await;
+}
+
 /// A session that writes no host folder: one `ro` mount, so no staged area, no `rw` or
 /// `brokered` root and no `.git` overlay. Its only watched filesystem is the audit log's.
 fn writes_no_host_folder() -> String {
@@ -495,7 +1233,7 @@ fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesy
             std::fs::metadata(&x.audit_dir).unwrap().dev(),
             "fill: on the audit directory's filesystem"
         );
-        let cg = cgroup(&x, &r).await;
+        let cg = cgroup(&x, r.container()).await;
         let hold = x.events.held(&["session.resource_limit"]);
         let (seen, gone) = tokio::join!(
             while_its_entry_waits(&x, &cg, hold),
@@ -532,7 +1270,7 @@ fn rt_ag_09_a_kill_does_not_wait_for_a_log_that_hangs() {
         let (floor, x) = floor_and_launcher(START_ROOM);
         let v = x.f.load(&writes_no_host_folder());
         let r = x.launch(&v, "log-hangs").await.unwrap();
-        let events = cgroup(&x, &r).await.join("cgroup.events");
+        let events = cgroup(&x, r.container()).await.join("cgroup.events");
         let id = r.paths().id().as_str().to_owned();
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert!(exists(r.container()), "control: the session runs");
@@ -664,12 +1402,13 @@ async fn call_from_the_host(x: &Lx, s: &SessionInfo, call: &serde_json::Value) -
 }
 
 /// A harness writes entries of its session with every call, refused ones too, so a floor kill ends
-/// it as well, and first: with the workspace's `podman kill` held, the harness is gone within 20 s
-/// and no call of its is recorded any more. The session's operations are closed by then too: a call
-/// that still arrives, here from the host, is denied `session-stopping`. The harness's end is
-/// `stopped` and the session's `relay-lost`, as a floor kill without a harness ends it. Control,
-/// first, in-test: until the floor is crossed its calls go on being recorded, and the host's is
-/// answered.
+/// it as well, and first: with the workspace's `podman kill` held, the harness is gone while the
+/// workspace is still there, and no call of its is recorded any more. The session's operations are
+/// closed by then too: a call that still arrives, here from the host, is denied `session-stopping`.
+/// The harness's end is `stopped` and the session's `relay-lost`, as a floor kill without a harness
+/// ends it. All of it up to the release of that kill has 10 s from the freeze: then the floor's own
+/// thread kills the workspace. Control, first, in-test: until the floor is crossed its calls go on
+/// being recorded, and the host's is answered.
 #[test]
 fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
     let Some(_serial) = floor_serial("rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace")
@@ -720,6 +1459,10 @@ fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
         assert!(killing, "no kill in 20 s below the floor");
         let gone = gone_within(&harness, Duration::from_secs(20)).await;
         assert!(gone, "the harness is there: {:#?}", x.events.all());
+        assert!(
+            exists(&s.container),
+            "the harness went no earlier than the workspace"
+        );
         // What it had sent by then may still be recorded.
         tokio::time::sleep(Duration::from_secs(1)).await;
         let last = calls(&x);
@@ -755,8 +1498,8 @@ fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
 
 /// A floor kill that comes while the session's harness is launching leaves none: the launch is
 /// refused `no-session` before its `podman start`, by the kill alone (the session's stop has not
-/// begun, since the workspace's `podman kill` is held). Control, first, in-test: a harness of the
-/// same session is started before.
+/// begun, since the workspace's `podman kill` is held and the floor's own thread kills only 10 s
+/// after the freeze). Control, first, in-test: a harness of the same session is started before.
 #[test]
 fn rt_ag_09_a_floor_kill_during_a_harness_launch_starts_none() {
     let Some(_serial) = floor_serial("rt_ag_09_a_floor_kill_during_a_harness_launch_starts_none")
@@ -866,7 +1609,7 @@ fn rt_ag_09_rename_churn_does_not_evade_stage_size() {
             mounts(&[mount("~/code/other", "/workspace/o", "staged")])
         ));
         let r = x.launch(&v, "churn").await.unwrap();
-        let cg = cgroup(&x, &r).await;
+        let cg = cgroup(&x, r.container()).await;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let frozen = watch_frozen(vec![cg.clone(), cg.join("container")], stop.clone());
         // The renamer starts first, so every file is moving (within d1, and between d1 and

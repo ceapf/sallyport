@@ -49,12 +49,13 @@ fn cgroup_v1_fails() {
 }
 
 #[test]
-fn a_kernel_before_5_8_fails() {
+fn a_kernel_before_5_14_fails() {
     for (r, ok) in [
-        ("5.8.0", true),
+        ("5.14.0", true),
         ("5.15.0-91-generic", true),
         ("6.0", true),
-        ("5.7.19", false),
+        ("5.13.19", false),
+        ("5.8.0", false),
         ("4.19.0", false),
     ] {
         assert_eq!(!is_fail(&kernel(&Ok(r.into()))), ok, "{r}");

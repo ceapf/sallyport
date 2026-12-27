@@ -297,6 +297,49 @@ async fn a_note_that_cannot_be_made_is_a_line() {
     assert!(not_made[0].contains("session.stop"), "{lines:?}");
 }
 
+/// An act before its entry has a note at once, with its own reason, and none once the entry is
+/// written. One that cannot be made is a line.
+#[tokio::test]
+async fn an_act_leaves_its_note_until_its_entry_is_written() {
+    let site = Site::make("owed");
+    let ending = site.ending();
+    ending.owe("session.resource_limit", "disk-floor");
+    let note = site.note().unwrap();
+    assert!(
+        note.contains("session.resource_limit") && note.contains("disk-floor"),
+        "{note}"
+    );
+    ending.paid(true);
+    assert_eq!((site.note(), site.logged().len()), (None, 0));
+    let site = Site::make("owed-no-folder");
+    std::fs::remove_dir(site.folder.path()).unwrap();
+    site.ending().owe("session.resource_limit", "disk-floor");
+    let lines = site.logged();
+    assert!(
+        lines.len() == 1 && lines[0].contains("is not confirmed"),
+        "{lines:?}"
+    );
+}
+
+/// A note that cannot be removed once its entry is written is a line, since the next start then
+/// writes an entry too many. Here a folder stands in the note's place. Control: the test above, in
+/// which the note goes and no line is written.
+#[tokio::test]
+async fn a_note_that_cannot_be_removed_is_a_line() {
+    let site = Site::make("kept");
+    let ending = site.ending();
+    ending.owe("session.resource_limit", "disk-floor");
+    let note = site.folder.path().join("s-1");
+    std::fs::remove_file(&note).unwrap();
+    std::fs::create_dir(&note).unwrap();
+    ending.paid(true);
+    let lines = site.logged();
+    assert!(
+        lines.len() == 1 && lines[0].contains("was not removed") && lines[0].contains("s-1"),
+        "{lines:?}"
+    );
+}
+
 /// A writer without a launcher has no limit: it waits as long as the entry takes.
 #[tokio::test]
 async fn a_writer_without_a_limit_waits() {

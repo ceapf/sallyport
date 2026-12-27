@@ -14,7 +14,7 @@
 //!
 //! `stage_size` is a soft limit (THREAT_MODEL §6): the walk sees names, not the filesystem's
 //! accounting, so a file the sandbox keeps open after unlinking it (or an `O_TMPFILE`) is not
-//! counted. The free-space floor (`disk.rs`) is the hard guarantee.
+//! counted. The free-space floor (`disk.rs`) counts those too.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

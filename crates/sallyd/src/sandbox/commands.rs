@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::argv::path_arg;
+use super::floor_threads::Grip;
 use super::launch::{LaunchError, Launcher, stderr_text, stdout_text};
 use super::podman::Podman;
 use super::storage::{self, StorageCheck};
@@ -36,15 +37,31 @@ pub(super) enum Stored {
 impl Launcher {
     /// `podman rm --force`, then confirms the container is gone. A process can outlive podman's
     /// wait for it: frozen by the disk watchdog, or blocked in disk I/O on a saturated disk (seen on
-    /// CI runners: "given PID did not die within timeout"). A failed removal therefore thaws the
-    /// container and retries, up to [`RM_ATTEMPTS`] times, [`RM_RETRY`] apart.
-    pub(super) async fn remove_container(&self, name: &str) -> Result<(), LaunchError> {
+    /// CI runners: "given PID did not die within timeout"). A failed removal is therefore retried,
+    /// up to [`RM_ATTEMPTS`] times, [`RM_RETRY`] apart, the container thawed before each retry. One
+    /// that the free-space floor has ended is never thawed: `floor`, the workspace's, kills it
+    /// through its cgroup, which ends frozen processes too.
+    pub(super) async fn remove_container(
+        &self,
+        name: &str,
+        floor: Option<&Grip>,
+    ) -> Result<(), LaunchError> {
         let mut removed = self.run("rm", rm_args(name)).await;
         for _ in 1..RM_ATTEMPTS {
             if removed.is_ok() || !self.container_exists(name).await? {
                 break;
             }
-            let _ = self.run("unpause", ["unpause".into(), name.into()]).await;
+            // Asked before each retry: the floor can end the session between two of them.
+            let condemned = match floor.cloned() {
+                Some(floor) => tokio::task::spawn_blocking(move || floor.kill_condemned())
+                    .await
+                    // Not known: then it is not thawed either.
+                    .unwrap_or(true),
+                None => false,
+            };
+            if !condemned {
+                let _ = self.run("unpause", ["unpause".into(), name.into()]).await;
+            }
             tokio::time::sleep(RM_RETRY).await;
             removed = self.run("rm", rm_args(name)).await;
         }

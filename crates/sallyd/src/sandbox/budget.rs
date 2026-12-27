@@ -18,10 +18,11 @@ use crate::egress::server::ADMISSION_EXTRA;
 /// Descriptors a session holds besides its egress connections: its listeners (`agent.sock`,
 /// `llm.sock`, `out.sock`, `net.sock`), the connections on `agent.sock` and `llm.sock`, a running
 /// `shell` command's pipes and process handles, the watchdog's init directory and cgroup event
-/// files, what the observers of its instance and its harness hold, the three connections of its
-/// harness's output, what the runtime of its `net.sock` thread holds, with the one client that
-/// waits there for a slot, and what that of its instance's thread holds, with the way to the engine.
-/// Rounded up past their sum (`fixed_part_covers_every_holder`).
+/// files, the files of the scope that the free-space floor freezes and kills by, what the
+/// observers of its instance and its harness hold, the three connections of its harness's output,
+/// what the runtime of its `net.sock` thread holds, with the one client that waits there for a
+/// slot, and what that of its instance's thread holds, with the way to the engine. Rounded up past
+/// their sum (`fixed_part_covers_every_holder`).
 pub(crate) const SESSION_FIXED_FDS: u64 = 64;
 
 /// The budget the live sessions share: half of the raised soft `RLIMIT_NOFILE`.
@@ -235,15 +236,16 @@ mod tests {
     #[test]
     fn fixed_part_covers_every_holder() {
         // Listeners: agent.sock, llm.sock, out.sock, net.sock. Shell: stdin, stdout, stderr, pidfd
-        // and the podman pipes. Watchdog: init dir and the two cgroup event files. Harness: its
-        // init's pidfd, two event files and the three connections of its output. Instance: its
-        // init's pidfd, two event files and its init's /proc directory. The thread of net.sock: its
-        // runtime's (`a_threads_runtime_holds_few_descriptors`) and the one client that waits there
-        // for a slot, whose upstream does not exist yet. The instance's thread: its runtime's, and
-        // the instance's root, its socket's handle and the stream while it connects.
+        // and the podman pipes. Watchdog: init dir, the two cgroup event files, and the three files
+        // of the scope that the free-space floor freezes and kills by. Harness: its init's pidfd,
+        // two event files and the three connections of its output. Instance: its init's pidfd, two
+        // event files and its init's /proc directory. The thread of net.sock: its runtime's
+        // (`a_threads_runtime_holds_few_descriptors`) and the one client that waits there for a
+        // slot, whose upstream does not exist yet. The instance's thread: its runtime's, and the
+        // instance's root, its socket's handle and the stream while it connects.
         let listeners = 4;
         let shell = 8;
-        let watchdog = 3;
+        let watchdog = 6;
         let harness = 6;
         let instance = 4;
         let conns = u64::try_from(AGENT_CONNECTIONS + LLM_CONNECTIONS).unwrap_or(u64::MAX);

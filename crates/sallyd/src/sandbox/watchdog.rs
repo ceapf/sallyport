@@ -13,31 +13,33 @@
 //!   cgroup, is not audited. `runtime.tmp_size` has no kernel event (a tmpfs returns ENOSPC):
 //!   it is contained, not audited.
 //!
-//! - **Floor** (the hard guarantee, `disk.rs`): every [`FLOOR_POLL`] it reads the free space of
-//!   every filesystem the sandbox can write to, and of the audit log's, and kills the session
-//!   when one is below the floor.
-//!   It never waits for a walk, the walk permit or the exec gate, so another session's slow tree
-//!   cannot delay it.
-//! - **Stage** (`runtime.stage_size`, a soft limit): it has no periodic walk. The floor task tracks
-//!   the state filesystem's used bytes; only when they have grown past the session's remaining
-//!   headroom since the last accurate measurement does it wake the stage task. That task takes
-//!   the global walk permit and the session's exec gate, freezes the container (`podman pause`),
-//!   walks its upper directories with a deadline, and unfreezes it. Over the limit, past the
-//!   deadline or unmeasurable: that session only is killed.
+//! - **Floor** (`disk.rs`): two threads of the session's own (`floor.rs`), which never wait for
+//!   the daemon's loop, read the free space of every filesystem the sandbox can write to, and of
+//!   the audit log's, and freeze the container when one is below the floor. The task here waits
+//!   for that, writes the entry and ends the session. No walk, walk permit or exec gate delays
+//!   either, so another session's slow tree cannot.
+//! - **Stage** (`runtime.stage_size`, a soft limit): it has no periodic walk. The floor's reader
+//!   tracks the state filesystem's used bytes; only when they have grown past the session's
+//!   remaining headroom since the last accurate measurement does it wake the stage task
+//!   (`gauge.rs`). That task takes the global walk permit and the session's exec gate, freezes the
+//!   container (`podman pause`), walks its upper directories with a deadline, and unfreezes it.
+//!   Over the limit, past the deadline or unmeasurable: that session only is killed.
 //!
-//! Freezing is guarded: unless the session is being killed, the container is unpaused on every
-//! path, panics included, and a failed unpause kills it. A pause that fails because the container
-//! is gone ends the watchdog. A kill audits `session.resource_limit` first (SI-4) and waits for it
-//! as long as the session's limit lets it (`limit.rs`, at most 1 s). Then it ends what else writes
-//! entries of the session (`end_writers`): its operations close, no instance or harness is launched
-//! any more, and a harness is killed through its pidfd. Then it kills and removes the workspace's
-//! container until it is confirmed gone, auditing `session.kill_failed` once if the first attempt
-//! fails and waiting for that entry in what is left of the same time. The kill happens even when
-//! an audit entry cannot be written or the log hangs; a refused entry gets an error line in the
-//! oplog, and a late one is written once the log answers and says that it is late.
+//! The walk's freeze is guarded: unless the session is being killed, the container is unpaused on
+//! every path, panics included, and a failed unpause kills it. No unpause thaws what the floor
+//! froze (`freezer.rs`). A pause that fails because the container is gone ends the watchdog. A
+//! kill audits `session.resource_limit` first (SI-4; the floor's freeze comes before its entry)
+//! and waits for it as long as the session's limit lets it (`limit.rs`, at most 1 s). Then it ends
+//! what else writes entries of the session (`end_writers`): its operations close, no instance or
+//! harness is launched any more, and a harness is killed through its pidfd. Then it kills and
+//! removes the workspace's container until it is confirmed gone, auditing `session.kill_failed`
+//! once if the first attempt fails and waiting for that entry in what is left of the same time.
+//! The kill happens even when an audit entry cannot be written or the log hangs; a refused entry
+//! gets an error line in the oplog, and a late one is written once the log answers and says that
+//! it is late.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sally_core::audit::NewEntry;
@@ -45,9 +47,11 @@ use sally_core::manifest::{AuditLevel, ByteSize, MountMode, ValidatedManifest};
 use serde_json::{Value, json};
 
 use super::cgroup::{Events, ReadError, Resource, cgroup_root, risen};
-use super::disk::{DiskFloor, Space, Watched, admits, below, watch};
+use super::disk::{DiskFloor, Watched, admits, watch};
 use super::ending::Ending;
 use super::entries::{kill_failed_entry, resource_limit_entry};
+use super::floor_threads::{Floor, Grip};
+use super::gauge::Gauge;
 use super::launch::{Handed, LaunchError, Launcher};
 use super::scan::LaunchScan;
 use super::stage::{Area, StageBounds, Verdict, measure};
@@ -55,10 +59,6 @@ use super::types::SessionPaths;
 use crate::daemon::crash::{CrashReporter, join_text};
 use crate::tools::ops::Ops;
 
-/// How often the floor task reads free space.
-pub(super) const FLOOR_POLL: Duration = Duration::from_millis(250);
-/// A `statfs` that takes longer fails closed (a hung network filesystem under an `rw` mount).
-const STATFS_TIMEOUT: Duration = Duration::from_secs(5);
 /// The shortest time between two walks of a session; a walk that took longer waits
 /// [`WALK_SPACING`] times its own duration. Also the kill retry interval. The shim's connect
 /// watchdog counts checks, so each freeze ages a pending connect by one check at most; it would
@@ -71,9 +71,6 @@ pub(super) const EVENTS_POLL: Duration = Duration::from_secs(1);
 /// A read of the two event files that takes longer counts as unreadable. A stop's last reading
 /// may wait for two of them (the backstop relation test, #92).
 pub(crate) const EVENTS_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Why the floor kills (`session.resource_limit`).
-const DISK_FLOOR: &str = "disk-floor";
 
 /// What a session's stage task measures.
 #[derive(Debug, Clone)]
@@ -118,6 +115,17 @@ impl StageWatch {
         })
     }
 
+    /// `runtime.stage_size` in bytes.
+    pub(super) fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_limit(limit: u64) -> Self {
+        let areas = Vec::new();
+        Self { areas, limit }
+    }
+
     #[cfg(test)]
     fn uppers(&self) -> Vec<(&str, &std::path::Path)> {
         self.areas
@@ -127,13 +135,13 @@ impl StageWatch {
     }
 }
 
-/// What the launcher prepared for a session's watchdog.
+/// What the launcher prepared for a session's floor and stage task.
 #[derive(Debug)]
 pub(super) struct WatchPlan {
     /// The filesystems the sandbox can write to (`disk::watch`).
     pub watched: Vec<Watched>,
-    /// The stage areas, if any, and the state filesystem's used bytes at launch.
-    pub stage: Option<(StageWatch, u64)>,
+    /// The stage areas, if any, counted from the state filesystem's used bytes at launch.
+    pub stage: Option<Gauge>,
 }
 
 /// Prepares the watchdog of a launch, or refuses it: every filesystem the sandbox could write to,
@@ -186,7 +194,7 @@ pub(super) fn watch_plan(
     }
     Ok(WatchPlan {
         watched,
-        stage: stage.map(|s| (s, state_used)),
+        stage: stage.map(|s| Gauge::of(s, state_used)),
     })
 }
 
@@ -305,9 +313,9 @@ impl Observed {
 /// What a launch hands its watchdog.
 #[derive(Debug)]
 pub(super) struct Watch {
-    /// The disk tasks' plan: every session has one, since the audit log's filesystem is
-    /// always watched.
-    pub plan: WatchPlan,
+    /// The floor, running since before the container started: every session has one, since the
+    /// audit log's filesystem is always watched.
+    pub floor: Floor,
     /// The cgroup observer's files.
     pub observed: Observed,
 }
@@ -326,15 +334,6 @@ pub(super) struct Target {
     pub ops: Ops,
 }
 
-/// Bytes accounted at the last accurate measurement.
-#[derive(Debug)]
-struct Account {
-    /// The state filesystem's used bytes then (lowered when it shrinks: conservative).
-    baseline: u64,
-    /// The session's measured bytes then.
-    measured: u64,
-}
-
 struct Shared {
     launcher: Arc<Launcher>,
     target: Target,
@@ -342,8 +341,7 @@ struct Shared {
     ended: AtomicBool,
     /// Set when the handle is dropped; stops a walk in progress.
     cancel: Arc<AtomicBool>,
-    wake: tokio::sync::Notify,
-    stage: Option<(StageWatch, Mutex<Account>)>,
+    floor: Floor,
     observed: Observed,
     crash: CrashReporter,
 }
@@ -370,27 +368,14 @@ impl Shared {
         Ok(())
     }
 
-    /// The floor task saw the state filesystem at `used` bytes: wake the stage task when growth
-    /// since the last measurement exceeds the session's headroom.
-    fn note_used(&self, used: u64) {
-        let Some((watch, account)) = &self.stage else {
-            return;
-        };
-        let mut a = account
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        a.baseline = a.baseline.min(used);
-        if used - a.baseline > watch.limit.saturating_sub(a.measured) {
-            self.wake.notify_one();
-        }
-    }
-
     /// Audits `session.resource_limit` with `args` and, if given, a `detail` declared raw
     /// (it can name what the sandbox wrote: the writer masks it before its cut), then
     /// kills the container for `reason`, the one in `args`: once the entry is written or
-    /// refused, or the session's limit is used up. Only the first caller acts.
+    /// refused, or the session's limit is used up. Only the first caller acts, and none once the
+    /// floor has ended the session: a pause that then fails, since the container is frozen or
+    /// killed, is no limit of its own.
     async fn enforce(&self, reason: &'static str, args: Value, detail: Option<&str>) {
-        if self.ended.swap(true, Ordering::Relaxed) {
+        if self.floor.breached() || self.ended.swap(true, Ordering::Relaxed) {
             return;
         }
         let (launcher, t) = (&self.launcher, &self.target);
@@ -400,10 +385,16 @@ impl Shared {
         if audited.await.is_err() {
             launcher.unaudited("session.resource_limit", &t.sid);
         }
+        self.end().await;
+    }
+
+    /// Kills and removes the container.
+    async fn end(&self) {
         // The counters one last time, alongside the kill so it is never delayed: a read that
         // loses the race to the cgroup's removal changes nothing.
         let last = self.observe(Reader::Observer);
-        let (_, ()) = tokio::join!(last, kill(&self.launcher, &self.target));
+        let kill = kill(&self.launcher, &self.target, self.floor.grip());
+        let (_, ()) = tokio::join!(last, kill);
     }
 }
 
@@ -423,42 +414,31 @@ impl std::fmt::Debug for Watchdog {
 }
 
 impl Watchdog {
-    /// Starts the watchdog of a started session: the observer and the floor always, the
-    /// `stage_size` walk when the plan has stage areas. A panic in any task, or in the unpause a
-    /// cut walk leaves behind, is reported to `crash` as `watchdog`.
+    /// Starts the watchdog of a started session on what its launch made: the observer and the
+    /// floor's task always, the `stage_size` walk when there are stage areas. A panic in any task,
+    /// or in the unpause a cut walk leaves behind, is reported to `crash` as `watchdog`.
     pub(super) fn spawn(
         launcher: &Arc<Launcher>,
         target: Target,
-        plan: WatchPlan,
-        observed: Observed,
+        watch: Watch,
         crash: &CrashReporter,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
-        let WatchPlan { watched, stage } = plan;
+        let Watch { floor, observed } = watch;
         let shared = Arc::new(Shared {
             launcher: Arc::clone(launcher),
             target,
             ended: AtomicBool::new(false),
             cancel: Arc::clone(&cancel),
-            wake: tokio::sync::Notify::new(),
-            stage: stage.map(|(watch, used)| {
-                let account = Account {
-                    baseline: used,
-                    measured: 0,
-                };
-                (watch, Mutex::new(account))
-            }),
+            floor,
             observed,
             crash: crash.clone(),
         });
         let mut tasks = vec![
             crash.spawn("watchdog", events_task(Arc::clone(&shared))),
-            crash.spawn(
-                "watchdog",
-                floor_task(Arc::clone(&shared), Arc::new(watched)),
-            ),
+            crash.spawn("watchdog", floor_task(Arc::clone(&shared))),
         ];
-        if shared.stage.is_some() {
+        if shared.floor.gauge().is_some() {
             tasks.push(crash.spawn("watchdog", stage_task(Arc::clone(&shared))));
         }
         Self {
@@ -466,6 +446,11 @@ impl Watchdog {
             cancel,
             shared,
         }
+    }
+
+    /// The hold on the session's container, for its removal.
+    pub(super) fn grip(&self) -> &Grip {
+        self.shared.floor.grip()
     }
 
     /// The cgroup's counters one last time, before the container is removed.
@@ -509,55 +494,29 @@ impl Drop for Watchdog {
         for t in &self.tasks {
             t.abort();
         }
+        // Here, and not when the last task has let go of it: a breach that the floor's task did
+        // not come to has its entry before the session's last one is asked for.
+        self.shared.floor.close();
     }
 }
 
-/// Reads every watched filesystem, off the runtime, with a timeout.
-async fn spaces(watched: &Arc<Vec<Watched>>) -> Result<Vec<Space>, String> {
-    let w = Arc::clone(watched);
-    let read = tokio::task::spawn_blocking(move || {
-        w.iter()
-            .map(|x| x.space().map_err(|e| format!("{}: {e}", x.label)))
-            .collect::<Result<Vec<_>, _>>()
-    });
-    match tokio::time::timeout(STATFS_TIMEOUT, read).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => Err(join_text(&e).into()),
-        Err(_) => Err(format!(
-            "statfs took longer than {} s",
-            STATFS_TIMEOUT.as_secs()
-        )),
+/// Waits for the floor's judge, which has frozen or killed the container then, and does what is
+/// left: the entry, also when something else is already ending the session, and the kill, unless
+/// that is another's.
+async fn floor_task(s: Arc<Shared>) {
+    s.floor.told().await;
+    // Nothing is waited for from the breach to its entry: a task that is told to end has handed
+    // it over, or left it for `Floor::close`.
+    let Some(entry) = s.floor.hand_breach() else {
+        return;
+    };
+    let another = s.ended.swap(true, Ordering::Relaxed);
+    if entry.within().await.is_err() {
+        s.launcher
+            .unaudited("session.resource_limit", &s.target.sid);
     }
-}
-
-async fn floor_task(s: Arc<Shared>, watched: Arc<Vec<Watched>>) {
-    let floor = s.launcher.disk_floor;
-    let mut tick = tokio::time::interval(FLOOR_POLL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tick.tick().await;
-        if s.ended() {
-            return;
-        }
-        let read = match spaces(&watched).await {
-            Ok(r) => r,
-            Err(detail) => {
-                let args = json!({"role": "workspace", "resource": "disk",
-                    "reason": DISK_FLOOR});
-                return s.enforce(DISK_FLOOR, args, Some(&detail)).await;
-            }
-        };
-        for (w, space) in watched.iter().zip(read) {
-            if below(space, &floor) {
-                let args = json!({"role": "workspace", "resource": "disk",
-                    "reason": DISK_FLOOR, "filesystem": w.label, "free": space.free,
-                    "floor": floor.bytes(space.total)});
-                return s.enforce(DISK_FLOOR, args, None).await;
-            }
-            if w.state {
-                s.note_used(space.used);
-            }
-        }
+    if !another {
+        s.end().await;
     }
 }
 
@@ -565,6 +524,7 @@ async fn floor_task(s: Arc<Shared>, watched: Arc<Vec<Watched>>) {
 struct Paused {
     launcher: Arc<Launcher>,
     container: String,
+    floor: Grip,
     crash: CrashReporter,
     armed: bool,
 }
@@ -585,6 +545,7 @@ impl Paused {
             Ok(_) => Ok(Self {
                 launcher: Arc::clone(launcher),
                 container: container.to_owned(),
+                floor: s.floor.grip().clone(),
                 crash: s.crash.clone(),
                 armed: true,
             }),
@@ -621,22 +582,24 @@ impl Drop for Paused {
             return;
         }
         let (launcher, container) = (Arc::clone(&self.launcher), self.container.clone());
+        let floor = self.floor.clone();
         self.crash.spawn("watchdog", async move {
             let args = ["unpause".into(), container.as_str().into()];
             if launcher.run("unpause", args).await.is_err() {
-                let _ = launcher.remove_container(&container).await;
+                let _ = launcher.remove_container(&container, Some(&floor)).await;
             }
         });
     }
 }
 
 async fn stage_task(s: Arc<Shared>) {
-    let Some((watch, account)) = &s.stage else {
+    let Some(gauge) = s.floor.gauge() else {
         return;
     };
+    let watch = gauge.watch();
     let mut next = Instant::now();
     loop {
-        s.wake.notified().await;
+        gauge.due().await;
         tokio::time::sleep_until(next.into()).await;
         if s.ended() {
             return;
@@ -649,6 +612,10 @@ async fn stage_task(s: Arc<Shared>) {
         };
         // Released before any kill, so `stop` (which takes the gate) never waits on a kill loop.
         let gate = s.target.exec_gate.lock().await;
+        // Looked at with the gate held, after every wait: what the floor froze is not measured.
+        if s.floor.breached() {
+            return;
+        }
         let paused = match Paused::pause(&s).await {
             Ok(p) => p,
             Err(PauseError::Gone) => {
@@ -677,15 +644,8 @@ async fn stage_task(s: Arc<Shared>) {
         next = Instant::now() + MIN_GAP.max(started.elapsed().saturating_mul(WALK_SPACING));
         match verdict {
             Verdict::Within { bytes } => {
-                let used = s.stage_used().await;
-                if let Some(used) = used {
-                    let mut a = account
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *a = Account {
-                        baseline: used,
-                        measured: bytes,
-                    };
+                if let Some(used) = stage_used(watch).await {
+                    gauge.measured(bytes, used);
                 }
                 if let Err(detail) = paused.resume().await {
                     drop(gate);
@@ -713,23 +673,20 @@ async fn stage_task(s: Arc<Shared>) {
     }
 }
 
-impl Shared {
-    /// The state filesystem's used bytes now (the sandbox is frozen), if readable.
-    async fn stage_used(&self) -> Option<u64> {
-        // The floor task owns the watched fds; the state filesystem is re-read through the first
-        // area's upper directory, which lives on it.
-        let (watch, _) = self.stage.as_ref()?;
-        let dir = watch.areas.first()?.upper.clone();
-        tokio::task::spawn_blocking(move || rustix::fs::statvfs(&dir).ok())
-            .await
-            .ok()
-            .flatten()
-            .map(|s| {
-                s.f_blocks
-                    .saturating_sub(s.f_bfree)
-                    .saturating_mul(s.f_frsize)
-            })
-    }
+/// The state filesystem's used bytes now (the sandbox is frozen), if readable.
+async fn stage_used(watch: &StageWatch) -> Option<u64> {
+    // The floor's reader owns the watched fds; the state filesystem is re-read through the first
+    // area's upper directory, which lives on it.
+    let dir = watch.areas.first()?.upper.clone();
+    tokio::task::spawn_blocking(move || rustix::fs::statvfs(&dir).ok())
+        .await
+        .ok()
+        .flatten()
+        .map(|s| {
+            s.f_blocks
+                .saturating_sub(s.f_bfree)
+                .saturating_mul(s.f_frsize)
+        })
 }
 
 impl Shared {
@@ -770,7 +727,7 @@ fn end_writers(launcher: &Launcher, t: &Target) -> rustix::io::Result<()> {
 
 /// Ends the session's other writers ([`end_writers`]), then kills and removes the workspace's
 /// container until it is confirmed gone. Each try does both.
-async fn kill(launcher: &Launcher, t: &Target) {
+async fn kill(launcher: &Launcher, t: &Target, floor: &Grip) {
     let (mut reported, mut signal_reported) = (false, false);
     loop {
         if let Err(e) = end_writers(launcher, t)
@@ -785,7 +742,7 @@ async fn kill(launcher: &Launcher, t: &Target) {
             t.container.as_str().into(),
         ];
         let killed = launcher.run("kill", signal).await;
-        let removed = launcher.remove_container(&t.container).await;
+        let removed = launcher.remove_container(&t.container, Some(floor)).await;
         let Err(error) = removed else { return };
         if !reported {
             reported = true;

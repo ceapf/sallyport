@@ -216,6 +216,7 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.
                        disk.rs stage.rs ending.rs engine.rs mount_probe.rs entries.rs storage.rs hermetic.rs \
                        launch/error.rs launch/parts.rs launch/unconfirmed.rs budget.rs orphans.rs unload.rs \
                        harness_exit.rs harness_output.rs harness_report.rs task.rs threads.rs \
+                       floor.rs floor_threads.rs freezer.rs gauge.rs \
                        patience.rs unwaited.rs limit.rs connect.rs infer_socket.rs infer_thread.rs oci/mod.rs oci/config.rs oci/facts.rs \
                        oci/intent.rs oci/linux.rs oci/mounts.rs oci/process.rs oci/seccomp.rs) \
                        $(addprefix crates/sallyd/src/daemon/,mod.rs crash.rs startup.rs stale.rs install.rs bundled.rs \
@@ -383,7 +384,7 @@ doctor:
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 571
+REDTEAM_COUNT := 582
 REDTEAM_LISTS := target/redteam-lists
 LIST = $(CARGO) nextest list --color never --workspace --message-format oneline
 redteam-lists:

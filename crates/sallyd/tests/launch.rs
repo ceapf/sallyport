@@ -415,7 +415,7 @@ fn rt_ag_09_writing_past_stage_size_kills_the_session() {
         let (code, out) = exec(&small, ": > /workspace/o/big").await;
         assert_eq!(code, 0, "{out}");
         let big = small.paths().stage(1).upper.join("big");
-        let cg = cgroup(&x, &small).await;
+        let cg = cgroup(&x, small.container()).await;
         let mut held = Held::start(Fill::at(x.f.root.join("hog")), &[big], None, 0);
         let hold = x.events.held(&["session.resource_limit"]);
         // The write itself may be cut short by the kill.
