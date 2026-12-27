@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use super::entries::harness_exit_entry;
-use super::harness_exit::{HARNESS_EXIT_EVENT, HarnessExit, HarnessInit, exit_reason};
+use super::harness_exit::{HARNESS_EXIT_EVENT, HarnessEnd, HarnessExit, HarnessInit, exit_reason};
 use super::harness_output::{End, OutputLink};
 use super::launch::LaunchError;
 use super::observer::{Eye, Over, Watched, Watching};
@@ -120,8 +120,8 @@ impl HarnessObserver {
         } else {
             // Once at most, whatever the observer does: this try keeps a reason, and a later one
             // finds it. Not under the lock, which the end takes to keep its own.
-            let kept = s.once.lock().await.is_kept();
-            if !kept {
+            let kept = s.once.lock().await.kept();
+            if kept.is_none() {
                 let _ = tokio::time::timeout(EVENTS_TIMEOUT, s.over.wait()).await;
             }
             // Unless another is kept.
@@ -139,6 +139,14 @@ impl HarnessObserver {
         let handed = eye.hand(&mut once, entry);
         drop(once);
         eye.heard(handed, HARNESS_EXIT_EVENT).await
+    }
+
+    /// How the harness ended, once a stop has kept its reason, written or not.
+    pub(super) async fn told(&self) -> Option<HarnessEnd> {
+        let s = &self.shared;
+        let reason = s.once.lock().await.kept()?;
+        let read = s.output.as_ref().and_then(|o| o.read());
+        Some(HarnessEnd::of(reason, read))
     }
 
     /// The counters one last time, before the container is removed. Their entries are waited for

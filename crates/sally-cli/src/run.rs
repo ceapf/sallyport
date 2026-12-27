@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
-use sally_proto::{Attached, KillReason, MAX_INPUT_BYTES, Output, Session, Stream, method};
+use sally_proto::{Attached, KillReason, MAX_INPUT_BYTES, Output, Session, Source, Stream, method};
 use serde_json::{Value, json};
 
 use crate::client::{Client, Decoded, Error, Writer};
@@ -318,6 +318,10 @@ fn show(note: &Value, shown: &mut Shown, o: &mut Out<'_>) -> Result<(), Error> {
         .cloned()
         .and_then(|p| serde_json::from_value(p).ok())
         .ok_or(Error::Unexpected)?;
+    // This session has no harness, so nothing else has an output to show here (RT-CLI-01).
+    if out.source != Source::Command {
+        return Err(Error::Unexpected);
+    }
     let checked = clean::text(&out.text);
     let w = match out.stream {
         Stream::Stdout => &mut *o.out,

@@ -49,7 +49,7 @@ use crate::llm::engine::Loss;
 use crate::sandbox::commands::container_id;
 use crate::sandbox::ending::{Ending, Stand};
 use crate::sandbox::engine::barred_files;
-use crate::sandbox::harness_exit::HarnessInit;
+use crate::sandbox::harness_exit::{HarnessEnd, HarnessInit};
 use crate::sandbox::harness_observer::HarnessObserver;
 use crate::sandbox::harness_output::OutputLink;
 use crate::sandbox::images::Chosen;
@@ -261,6 +261,14 @@ impl RoleRunning {
     pub(crate) async fn ending(&self) {
         // `stopping` logs a refused entry.
         let _ = self.observer.stopping().await;
+    }
+
+    /// How the harness ended, after [`ending`](Self::ending). An instance is none.
+    pub(crate) async fn harness_end(&self) -> Option<HarnessEnd> {
+        match &*self.observer {
+            Observer::Instance(_) => None,
+            Observer::Harness(o) => o.told().await,
+        }
     }
 
     /// As [`ending`](Self::ending), for an instance whose session ends since its engine was lost:

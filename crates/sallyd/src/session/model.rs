@@ -40,6 +40,7 @@ use super::cause::ClientLeft;
 use super::channel::{Channel, Channelled, Taking, channel};
 use super::instance::Message;
 use super::registry::{AGENT_SOCK, Registry, SessionAgent, StartError, StopOutcome, ended};
+use super::run::{Client, ClientEnd, HarnessStart};
 use super::taking::{NotTaken, OUT_SOCK};
 use super::types::StopReason;
 use crate::daemon::bundled::EngineImage;
@@ -53,8 +54,7 @@ use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
 use crate::sandbox::harness_output::{OutputSide, output_link};
 use crate::sandbox::{
-    HarnessRequest, InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, Task,
-    VerifiedModel,
+    HarnessRequest, InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, VerifiedModel,
 };
 use crate::tools::ops::Ops;
 
@@ -76,10 +76,10 @@ pub struct ModelStart {
     pub cpus: Cpus,
     /// The time limits and the reply's bound of the engine's backend.
     pub limits: Limits,
-    /// The task of the session's harness, which then asks this model alone; `None`: the session
-    /// gets none. Here, so that no session without a model of the library has one: the memory sum
-    /// counts it with the model's.
-    pub harness: Option<Task>,
+    /// The session's harness, which then asks this model alone; `None`: the session gets none.
+    /// Here, so that no session without a model of the library has one: the memory sum counts it
+    /// with the model's.
+    pub harness: Option<HarnessStart>,
 }
 
 /// What the start of a session's model takes from the session.
@@ -109,7 +109,7 @@ pub(super) struct Serve {
     agent_sock: UnixListener,
     server: Arc<Llm<Engine<InstanceSocket>>>,
     llm_sock: UnixListener,
-    output: Option<(Channel, Channelled)>,
+    output: Option<(Channel, Channelled, ClientEnd)>,
     uid: u32,
     crash: CrashReporter,
     lost: mpsc::Receiver<Loss>,
@@ -147,6 +147,8 @@ pub(super) struct Model {
     pub(super) harness: Option<RoleRunning>,
     /// Whether that harness's connections are taken; `None`: it has no output channel.
     pub(super) output: Option<Channelled>,
+    /// Who is told how the session ended, with a harness.
+    pub(super) client: Option<ClientEnd>,
     /// The model's server, once the engine was ready.
     pub(super) serving: Option<Serving>,
 }
@@ -156,9 +158,10 @@ impl Model {
     /// output channel; a panic in that ends the session as a crash.
     pub(super) fn serve(&mut self, s: Serve) {
         self.agent = Some(s.agent.listen(s.agent_sock, s.uid));
-        if let Some((channel, channelled)) = s.output {
+        if let Some((channel, channelled, client)) = s.output {
             channel.spawn(&s.crash);
             self.output = Some(channelled);
+            self.client = Some(client);
         }
         self.serving = Some(Serving {
             handle: Arc::clone(&s.server).listen(s.llm_sock, s.uid, s.crash),
@@ -178,6 +181,7 @@ impl Model {
             output,
             serving,
             agent: _,
+            client: _,
         } = self;
         let lost = async {
             let (Some(s), Some(i)) = (serving, instance) else {
@@ -317,7 +321,7 @@ impl Registry {
     async fn bring_up(
         &self,
         s: ModelSession,
-        m: ModelStart,
+        mut m: ModelStart,
         left: &ClientLeft,
     ) -> Result<(), Failed> {
         let (sid, ops, deadline) = (s.sid.clone(), s.ops.clone(), s.deadline);
@@ -326,7 +330,7 @@ impl Registry {
         if ops.is_closed() {
             return Err(stopped().into());
         }
-        let harness = m.harness.clone().map(|task| {
+        let harness = m.harness.take().map(|HarnessStart { task, client }| {
             let (link, side) = output_link();
             let request = HarnessRequest {
                 paths: s.paths.clone(),
@@ -335,11 +339,11 @@ impl Registry {
                 task,
                 output: Some(Arc::new(link)),
             };
-            (request, side)
+            (request, (side, client))
         });
-        let (harness, side) = harness.unzip();
+        let (harness, output) = harness.unzip();
         let ready = self.engine_ready(&s, m).await?;
-        let taking = self.serve_sockets(s, ready, side).await?;
+        let taking = self.serve_sockets(s, ready, output).await?;
         let (Some(harness), Some(taking)) = (harness, taking) else {
             return Ok(());
         };
@@ -415,13 +419,13 @@ impl Registry {
 
     /// `agent.sock` and `llm.sock` bound, in this order, and served by the supervisor: from one
     /// message, so neither accepts without the other. For a session that gets a harness, whose
-    /// observer has the other side of `output`, `out.sock` is the third; without one the host may
-    /// chat with the model too.
+    /// observer has the other side of `output`'s first and whose client is its second, `out.sock`
+    /// is the third; without one the host may chat with the model too.
     async fn serve_sockets(
         &self,
         s: ModelSession,
         ready: Ready,
-        output: Option<OutputSide>,
+        output: Option<(OutputSide, Client)>,
     ) -> Result<Option<Taking>, StartError> {
         let sid = s.sid;
         let stopped = || StartError::Stopped { id: sid.clone() };
@@ -436,13 +440,14 @@ impl Registry {
         })?;
         let uid = self.p.ids.uid;
         let server = Arc::new(Llm::new(ready.engine, s.record.clone(), ready.settings));
-        let (output, taking, chat) = if let Some(side) = output {
+        let (output, taking, chat) = if let Some((side, client)) = output {
             let sock = bind(&sockets.join(OUT_SOCK)).map_err(|e| StartError::Output {
                 id: sid.clone(),
                 source: NotTaken::Socket(e),
             })?;
-            let (channel, taking, channelled) = channel(sock, uid, side, s.record, s.ops);
-            (Some((channel, channelled)), Some(taking), None)
+            let (channel, taking, channelled) =
+                channel(sock, uid, side, client.output, s.record, s.ops);
+            (Some((channel, channelled, client.end)), Some(taking), None)
         } else {
             let chat = HostChat::build(Arc::clone(&server), s.record, s.ops, s.crash.clone());
             (None, None, Some(chat))

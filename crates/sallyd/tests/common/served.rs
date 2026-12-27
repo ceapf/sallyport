@@ -17,6 +17,17 @@ use tokio::net::UnixStream;
 
 use super::container::*;
 
+/// Containerfile lines that make the file `at` a shell script of the one line `line`.
+pub fn script(at: &str, line: &str) -> String {
+    assert!(!line.contains('\''), "{line}");
+    format!("RUN printf '%s\\n' '#!/bin/sh' '{line}' > {at}\n")
+}
+
+/// The test image, whose harness is a shell that does what its task says.
+pub fn obeying() -> ImageRef {
+    image_with(&script(HARNESS_PATH, "exec sh -c \"$SALLY_TASK\""))
+}
+
 /// The longest a test waits for something that follows an event it saw.
 pub const BOUND: Duration = Duration::from_secs(60);
 /// The engine's context in these tests, in tokens.

@@ -16,7 +16,8 @@
 //!    a panic reported meanwhile is audited `session.crash`. Then, for the containers the session
 //!    was handed, the harness's end, `harness.exit`, and the engine's, `infer.unload`, with the
 //!    reason of its loss if it was lost (a refused entry is an oplog line, and that container's
-//!    stop writes it);
+//!    stop writes it). The client of a harness's session is told the stop's reason and the
+//!    harness's then, and is answered with the stops (`run.rs`);
 //! 6. the seal: the session's audit handle stops admitting writes, those in
 //!    flight get what is left of the same deadline and of the stop's limit (below), then the one
 //!    `session.stop {reason, in_flight}` is written, and every later write of the handle fails
@@ -369,6 +370,7 @@ impl Registry {
             instance,
             harness,
             output: _,
+            client,
             serving,
         } = model;
         let loss = why.loss();
@@ -387,6 +389,10 @@ impl Registry {
         // was lost, shortens the wait for late writes only.
         if let Some(h) = harness.as_mut().and_then(RoleLeft::running) {
             h.ending().await;
+            // Its client is answered as a stop asked for now, and asks for none.
+            if let (Some(client), Some(end)) = (client, h.harness_end().await) {
+                replies.extend(client.ending(reason, end));
+            }
         }
         if let Some(i) = instance.as_mut().and_then(RoleLeft::running) {
             match loss.or_else(|| told(lost.as_mut())) {

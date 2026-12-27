@@ -9,7 +9,7 @@ use crate::rpc::agent::Driven;
 use crate::rpc::drive::CallFn;
 use crate::rpc::mcp::ToolOutcome;
 
-const TWO: &str =
+pub(super) const TWO: &str =
     "{\"tool_calls\":[{\"name\":\"echo\",\"arguments\":{}}]}\n{\"content\":\"bye\"}\n";
 /// Three turns: after two steps, one is left for a seat that is not gone to run.
 const THREE: &str = "{\"tool_calls\":[{\"name\":\"echo\",\"arguments\":{}}]}\n\
@@ -17,7 +17,7 @@ const THREE: &str = "{\"tool_calls\":[{\"name\":\"echo\",\"arguments\":{}}]}\n\
 
 /// Adds session `id`, declared driven over `script`; every call it makes answers `ran <name>`
 /// and is noted in the returned list. Its sink is the session's own log.
-fn driven(f: &Fx, id: &str, script: &str) -> (Arc<Sink>, Arc<Mx<Vec<String>>>) {
+pub(super) fn driven(f: &Fx, id: &str, script: &str) -> (Arc<Sink>, Arc<Mx<Vec<String>>>) {
     f.fake.live.lock().unwrap().push((info(id), None));
     let (sink, rec) = recorder(id);
     let calls: Arc<Mx<Vec<String>>> = Arc::default();

@@ -105,10 +105,14 @@ pub mod method {
     ];
 }
 
-/// The notifications a watching, attached or chatting connection receives.
+/// The notifications a connection receives that watches, attached, chats or created a session with
+/// a harness.
 pub mod notification {
-    /// Output of the attached command: params [`Output`](super::Output).
+    /// Output of the attached command, or of the harness: params [`Output`](super::Output).
     pub const SESSION_OUTPUT: &str = "session.output";
+    /// The session with a harness that the connection created has ended: params
+    /// [`SessionEnded`](super::SessionEnded). Once, after the last of the harness's output.
+    pub const SESSION_ENDED: &str = "session.ended";
     /// Text of the model's reply to the chat: params [`ReplyText`](super::ReplyText).
     pub const SESSION_REPLY: &str = "session.reply";
     /// A prompt is waiting: params [`Prompt`](super::Prompt).
@@ -237,16 +241,47 @@ pub enum Stream {
     Stderr,
 }
 
+/// What wrote an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The command the connection attached.
+    Command,
+    /// The harness of the session the connection created.
+    Harness,
+}
+
 /// `session.output` params: at most [`MAX_OUTPUT_CHUNK`] bytes of one stream, escaped by
 /// `sallyd` to printable ASCII and newline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     /// The session.
     pub id: String,
+    /// What wrote it. Always said: a client shows the one it asked for and nothing else.
+    pub source: Source,
     /// The stream.
     pub stream: Stream,
     /// The escaped text.
     pub text: String,
+}
+
+/// `session.ended` params. A connection that ends without this notification means that the run did
+/// not finish, or that its client took too long over what was left; the session's log says which.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEnded {
+    /// The session.
+    pub id: String,
+    /// Why it ended: the reason of its `session.stop`.
+    pub reason: String,
+    /// How its harness ended: the reason of its `harness.exit`. The sandbox's own word, unless it
+    /// is `stopped`, `oom` or `unknown`.
+    pub harness: String,
+    /// Whether nothing of the session is left, as a stop asked for when it began to end would be
+    /// answered. It does not say that `session.closed` is in the log. If false, `sallyd` still
+    /// tries to end the session.
+    pub closed: bool,
+    /// Whether the harness ended by itself and not all of its output was read.
+    pub output_cut: bool,
 }
 
 /// `sessions.chat` params.
@@ -928,19 +963,49 @@ mod tests {
         );
     }
 
-    /// One output notification names its stream.
+    /// One output notification names what wrote it and its stream, and never leaves the first out.
     #[test]
     fn an_output_notification_in_wire_form() {
-        let o = Output {
-            id: "s1".into(),
-            stream: Stream::Stderr,
-            text: "a\\x1bb".into(),
-        };
-        assert_eq!(
-            to_value(&o).unwrap(),
-            json!({"id": "s1", "stream": "stderr", "text": "a\\x1bb"})
-        );
+        for (source, name) in [(Source::Command, "command"), (Source::Harness, "harness")] {
+            let o = Output {
+                id: "s1".into(),
+                source,
+                stream: Stream::Stderr,
+                text: "a\\x1bb".into(),
+            };
+            let wire = json!({"id": "s1", "source": name, "stream": "stderr", "text": "a\\x1bb"});
+            assert_eq!(to_value(&o).unwrap(), wire);
+            assert_eq!(from_value::<Output>(wire).unwrap(), o);
+        }
+        for bad in [
+            json!({"id": "s1", "stream": "stderr", "text": "a"}),
+            json!({"id": "s1", "source": "model", "stream": "stderr", "text": "a"}),
+        ] {
+            assert!(from_value::<Output>(bad.clone()).is_err(), "{bad}");
+        }
         assert_eq!(notification::SESSION_OUTPUT, "session.output");
+    }
+
+    /// The end of a session with a harness says every member always.
+    #[test]
+    fn a_session_ended_notification_in_wire_form() {
+        let wire = json!({"id": "s1", "reason": "harness-exit", "harness": "done",
+            "closed": true, "output_cut": false});
+        let ended = SessionEnded {
+            id: "s1".into(),
+            reason: "harness-exit".into(),
+            harness: "done".into(),
+            closed: true,
+            output_cut: false,
+        };
+        assert_eq!(to_value(&ended).unwrap(), wire);
+        assert_eq!(from_value::<SessionEnded>(wire.clone()).unwrap(), ended);
+        for member in ["id", "reason", "harness", "closed", "output_cut"] {
+            let mut less = wire.clone();
+            less.as_object_mut().unwrap().remove(member);
+            assert!(from_value::<SessionEnded>(less).is_err(), "{member}");
+        }
+        assert_eq!(notification::SESSION_ENDED, "session.ended");
     }
 
     /// A chat is a session and one prompt, strictly; its reply comes as text, then as why it

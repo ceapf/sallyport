@@ -111,7 +111,12 @@ const PEER: Peer = Peer { uid: 1000, pid: 7 };
 
 impl Cx {
     fn connect(&self) -> Wire {
-        let (client, server) = tokio::io::duplex(4 << 20);
+        self.connect_holding(4 << 20)
+    }
+
+    /// A connection that holds `room` bytes each way: past that the server waits for its client.
+    fn connect_holding(&self, room: usize) -> Wire {
+        let (client, server) = tokio::io::duplex(room);
         tokio::spawn(Arc::clone(&self.control).serve_stream(server, PEER));
         let (r, w) = split(client);
         Wire {
@@ -388,6 +393,9 @@ fn a_prompt_of_a_live_session_is_answered_over_control() {
         assert_eq!(stopped["result"], json!({"id": id}));
     });
 }
+
+#[path = "control/harness_run.rs"]
+mod harness_run;
 
 #[path = "control/library_chat.rs"]
 mod library_chat;

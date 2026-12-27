@@ -1,6 +1,7 @@
 //! The output channel of a session's harness: the task that takes the entry's three connections
 //! (`taking.rs`) once the harness is launched, then reads what it writes (`output.rs`) until its
-//! end, and what the start of the session and its supervisor see of that.
+//! end and hands it to the session's client (`run.rs`), and what the start of the session and its
+//! supervisor see of that.
 //!
 //! The start waits for the taking, and fails when there is no channel. The supervisor takes no
 //! notice of a harness's end before the taking is over: an end before it is its start's to tell,
@@ -20,6 +21,7 @@ use crate::daemon::crash::CrashReporter;
 use crate::rpc::record::Recorder;
 use crate::sandbox::harness_output::OutputSide;
 use crate::tools::ops::Ops;
+use crate::tools::shell::Chunk;
 
 /// The channel before its harness: bound, with nothing taken from it.
 pub(super) struct Channel {
@@ -28,6 +30,8 @@ pub(super) struct Channel {
     uid: u32,
     /// To the harness's observer.
     side: OutputSide,
+    /// Where the text goes: the client of the session.
+    to: mpsc::Sender<Chunk>,
     record: Recorder,
     /// Their stop ends the taking.
     ops: Ops,
@@ -49,11 +53,12 @@ pub(super) struct Taking {
 pub(super) struct Channelled(watch::Receiver<bool>);
 
 /// The channel of `listener`, whose peers have to be `uid`, for the harness whose observer has the
-/// other side of `side`.
+/// other side of `side`; its text goes to `to`.
 pub(super) fn channel(
     listener: UnixListener,
     uid: u32,
     side: OutputSide,
+    to: mpsc::Sender<Chunk>,
     record: Recorder,
     ops: Ops,
 ) -> (Channel, Taking, Channelled) {
@@ -65,6 +70,7 @@ pub(super) fn channel(
         listener,
         uid,
         side,
+        to,
         record,
         ops,
         launched,
@@ -128,6 +134,7 @@ impl Channel {
             listener,
             uid,
             side,
+            to,
             record,
             ops,
             launched,
@@ -165,12 +172,15 @@ impl Channel {
         // Before the start hears of it: a session whose create was answered ends with its harness.
         taken.send_replace(true);
         let _ = outcome.send(Ok(()));
+        // Not kept while a slow client takes what is left: the recorder has the session's key.
+        drop((record, ops));
         let OutputSide { end, read: answer } = side;
         let rate = ByteRate::starting(OUTPUT_BYTES_PER_SECOND, OUTPUT_BURST_BYTES, Instant::now());
-        // The text is counted and dropped: nobody asks for it.
-        let (to, _) = mpsc::channel(1);
         let rest = read(three, rate, &to, end).await;
+        // Before the client takes what is left, at its own pace: the session's end waits for the
+        // answer, and never for the client.
         answer.send_replace(Some(rest.read()));
+        rest.send(&to).await;
     }
 }
 

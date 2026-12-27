@@ -1,7 +1,7 @@
 //! Panics in background tasks. Each session has a [`CrashReporter`] that its
 //! tasks (the `agent.sock` and `llm.sock` accept loops and their connections, the accept loop of
-//! `net.sock`, the relay of an engine's streamed reply, the disk watchdog) report a panic
-//! through; the session registry owns the receiving end and answers a crash with
+//! `net.sock`, the output channel of a harness, the relay of an engine's streamed reply, the disk
+//! watchdog) report a panic through; the session registry owns the receiving end and answers a crash with
 //! `session.crash`, then a normal teardown with `session.stop reason "crash"`. The daemon's own
 //! tasks (`control.sock`) have a daemon-wide reporter: a panic there stops every session and
 //! `sallyd` exits non-zero. The connections of `net.sock` report to neither (TODO(#49)).

@@ -26,7 +26,7 @@ never a control.
 | A7 | Host OS integrity / persistence | No code execution as the user outside a sandbox, no autostart, no implant |
 | A8 | Network identity and bandwidth | No exfiltration, no pivot, no DDoS participation |
 | A9 | GPU, CPU, RAM, disk availability | DoS resistance; a stuck 16 GB VRAM allocation is a usability failure |
-| A10 | Conversation content | Local-only by default; nothing leaves unless a manifest allows a destination |
+| A10 | Conversation content, a harness's task included | Local-only by default; nothing leaves unless a manifest allows a destination |
 
 Beside A10, what a sandbox learns about the user and the host is carried out the same way: the
 account entry Podman writes into the container's `/etc/passwd` under `keep-id`, and the host
@@ -591,6 +591,18 @@ G5 Get a denied action executed
 │                                                    question is asked before the session starts;
 │                                                    RESIDUAL: a terminal made narrower, a pipe to a
 │                                                    terminal, and typing while a row is open; §6]
+├─ Drive the terminal of a harness's client with what the harness writes (`session.output`, source
+│  `harness`): model text reaches it for the whole session
+│                                                   [`sallyd` escapes each stream to printable ASCII
+│                                                    and `\n` before it leaves → RT-CLI-01; an
+│                                                    approver's prompts never come on the connection
+│                                                    while it is sent it: a create with a harness is
+│                                                    refused on one that watches, and a watch while
+│                                                    the harness runs → sallyd `rpc::attach` (`gate`);
+│                                                    RESIDUAL: `\n` is kept, so it can print lines
+│                                                    that look like its client's own; one connection
+│                                                    may watch after its harness has ended; no client
+│                                                    of ours shows it yet]
 ├─ Widen the next session by editing its manifest file (AT2, AT3: a manifest kept where a
 │  session can write)
 │  ├─ Rewrite a manifest kept in a folder the same manifest mounts `rw` or `brokered`
@@ -890,7 +902,7 @@ G7 Make the machine unusable
 | Between a harness and the engine each side gets only what the broker writes: the engine a request built from the checked chat, the harness a reply built from the engine's parsed answer, or the broker's own fixed error (502, or 503 while the engine is busy); a stream that fails is cut without `[DONE]`; the engine's reply is bounded in size and the chat in time, and an engine past such a bound is lost | `sallyd::llm::request`, `llm::server`, `llm::engine`, `llm::engine_wire`, `llm::engine_events`, `llm::engine_reply` | RT-INF-08 (with a stand-in engine) |
 | Session socket memory: finished calls reaped while their connection is open; a call holds its slot until its reply is written or dropped, so at most `MAX_IN_FLIGHT` calls, their replies included, per session | `sallyd::rpc::agent` | RT-AG-17 |
 | Peer-UID check at accept, before a byte is read (`SO_PEERCRED`): refuses a peer of another UID. It does not tell a sandbox from the user (sandboxes run with the user's own UID under `keep-id`), so only the socket directory not being mounted keeps Z3 off `control.sock` (SI-2; RT-FS-10) | `sallyd::rpc::listen` (`spawn`); for `out.sock`, `sallyd::session::taking` | RT-AG-19 (unit tests): sallyd `rpc::listen` `rt_ag_19_another_uid_is_refused_before_a_byte_is_read`, `rpc::agent`, `rpc::control` and `llm::server` `rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded`; for `out.sock`, `session::taking` `another_uids_connection_is_refused_before_a_byte_is_read` and `session::channel` `another_uid_is_audited`: each gives the listener an expected UID that is not the test's own, so the test's own connection is the refused peer; none connects as another UID |
-| Line-mode output neutralization: one escaper per stream of an attached command, to printable ASCII and `\n`, before `session.output` leaves; the CLI's clean-check as a second layer | `sally-core::text` (`StreamEscaper`), applied in `sallyd::tools::pipe`; `sally-cli` (`sally sandbox run`) | RT-CLI-01: the escaper (`rt_cli_01_terminal_controls_reach_the_client_escaped`, `rt_cli_01_sally_sandbox_run_prints_the_escaped_text`); the clean-check (`rt_cli_01_dirty_output_is_escaped_and_prompt_like_output_is_only_output`, sally-cli `run_tests.rs`) |
+| Neutralization of what a sandbox prints: one escaper per stream of an attached command or of a harness, to printable ASCII and `\n`, before `session.output` leaves; for a command the CLI's clean-check as a second layer | `sally-core::text` (`StreamEscaper`), applied in `sallyd::tools::pipe` and `sallyd::session::output`; `sally-cli` (`sally sandbox run`) | RT-CLI-01: the escaper (`rt_cli_01_terminal_controls_reach_the_client_escaped`, `rt_cli_01_sally_sandbox_run_prints_the_escaped_text`, `rt_cli_01_a_harnesss_output_reaches_its_client_escaped`); the clean-check (`rt_cli_01_dirty_output_is_escaped_and_prompt_like_output_is_only_output`, sally-cli `run_tests.rs`) |
 | A model's reply on the terminal: one escaper for the whole reply before `session.reply` leaves; the CLI's clean-check again; a mark at the start of every row, long lines broken at the terminal's width | `sallyd::llm::host`; `sally-cli` (`chat`, `marked`) | unit tests: sallyd `llm/host_tests.rs`, sally-cli `chat_tests.rs` and `marked.rs` |
 | Resource limits (`--pids-limit`, `--memory`, `--cpus`, timeout, and the open-file and message-queue limits: `--ulimit nofile=512:512`, `--ulimit msgqueue=0:0`) | `sallyd::sandbox` | RT-AG-09, RT-INF-09 (the engine's process and CPU limits) |
 | Extension allowlist (`.gguf` only: `.safetensors` and archives are refused by name, `format_not_allowed`, until M2 Tasks 2 and 3), magic bytes, strict GGUF parser, SHA-256, immutability; the safetensors check is M2 Task 2, not built | `sally-core::model` | RT-MDL-01..04, 07 (its Z3 leg is still to come); RT-MDL-06 when it lands; RT-MDL-08 with the safetensors check; RT-MDL-10 (the parser; its engine half is open, #431) |

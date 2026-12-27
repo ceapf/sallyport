@@ -6,6 +6,7 @@ pub mod byte_rate;
 pub mod exit;
 pub mod lookup;
 pub mod output;
+pub mod run;
 pub mod secrets;
 pub mod taking;
 pub mod types;
@@ -28,6 +29,7 @@ pub use registry::{
 /// The text of a failed stop, for the bound the control socket's tests hold it to.
 #[cfg(test)]
 pub(crate) use rounds::why as stop_failed_text;
+pub use run::{HarnessRun, HarnessStart, RunEnd, RunEvent};
 pub use types::StopReason;
 /// For the backstop's grace (`sandbox/argv.rs`).
 pub(crate) use {
