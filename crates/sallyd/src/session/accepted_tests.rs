@@ -117,6 +117,32 @@ fn under_audit_level_actions_both_entries_are_written() {
     }
 }
 
+/// `session.start` has a task's size and its value under the session's key, and nothing else that
+/// comes from its text. Control: without a harness it has none of the three fields.
+#[test]
+fn a_start_names_its_task_by_size_and_key_alone() {
+    use crate::rpc::testkit::{mac, recorder};
+
+    let (_, record) = recorder("s-1");
+    let model = json!({"kind": "library"});
+    let task = Task::parse("sort the pears").unwrap();
+    let e = started(&record, "m", "sp-s-1", &model, Some(&task));
+    assert_eq!(e.event(), "session.start");
+    assert_eq!(e.decision_value(), Some("allow"));
+    assert_eq!(
+        *e.arguments(),
+        json!({
+            "manifest": "m", "container": "sp-s-1", "model": model, "harness": true,
+            "task_bytes": 14, "task_mac": mac(b"sort the pears"),
+        })
+    );
+    let e = started(&record, "m", "sp-s-1", &json!({"kind": "none"}), None);
+    assert_eq!(
+        *e.arguments(),
+        json!({"manifest": "m", "container": "sp-s-1", "model": {"kind": "none"}})
+    );
+}
+
 #[test]
 fn the_cap_is_thirty_two() {
     assert_eq!(MAX_LISTED_WARNINGS, 32);

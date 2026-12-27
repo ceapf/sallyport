@@ -15,6 +15,7 @@ use super::argv::path_arg;
 use super::launch::{LaunchError, Launcher, stderr_text, stdout_text};
 use super::podman::Podman;
 use super::storage::{self, StorageCheck};
+use super::task::Task;
 
 /// Bytes of podman's stdout [`Launcher::run`] returns: a longer stdout is refused whole (#173).
 /// A failed command's stderr is its error text whole up to this many bytes, else withheld whole.
@@ -118,6 +119,18 @@ impl Launcher {
         stdout_text(verb, &out, OUTPUT_CAP)
     }
 
+    /// [`run`](Self::run) of the `create` with `argv`, whose container gets `task`.
+    pub(super) async fn create(
+        &self,
+        argv: Vec<String>,
+        task: Option<&Task>,
+    ) -> Result<String, LaunchError> {
+        let podman = self.podman.create_with(task);
+        let args = argv.into_iter().map(OsString::from);
+        let (out, _) = run_command(podman, "create", args, OUTPUT_CAP.saturating_add(1)).await?;
+        stdout_text("create", &out, OUTPUT_CAP)
+    }
+
     /// [`run`](Self::run), keeping up to `keep` bytes of stdout as they are. A caller that
     /// bounds its input passes its bound + 1, so an over-long output is refused by its parser
     /// rather than cut.
@@ -151,9 +164,18 @@ async fn run_both(
     args: impl IntoIterator<Item = OsString>,
     keep: usize,
 ) -> Result<(Vec<u8>, Vec<u8>), LaunchError> {
+    run_command(podman.command(), verb, args, keep).await
+}
+
+/// [`run_both`] of the podman command `podman`, which has no arguments yet.
+async fn run_command(
+    mut podman: tokio::process::Command,
+    verb: &'static str,
+    args: impl IntoIterator<Item = OsString>,
+    keep: usize,
+) -> Result<(Vec<u8>, Vec<u8>), LaunchError> {
     let fail = |msg: String| LaunchError::Command { verb, msg };
     let mut child = podman
-        .command()
         .args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

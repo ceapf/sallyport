@@ -7,7 +7,7 @@ use sallyd::sandbox::UNLOAD_EVENT;
 use super::library_model::{engines, params, stored};
 use super::*;
 use common::model::{TRAINED, gguf};
-use common::served::{ask, assert_status, assert_story, until as until_done, until_ended};
+use common::served::{ask, assert_status, assert_story, until as until_done, until_ended, within};
 
 const PROMPT: &str = "Say hello.";
 
@@ -163,8 +163,8 @@ fn a_session_with_a_harness_is_refused_the_hosts_chat() {
         w.call("sessions.stop", json!({"id": id})).await;
         assert_eq!(all(&c, "llm.request").len(), 1, "control");
 
-        let mut p = params(&model, false, "1h");
-        p["harness"] = json!({});
+        let mut p = params(&model, true, "1h");
+        p["harness"] = json!({"task": TASK_TEXT});
         let held = c.x.events.held(&["infer.load"]);
         let mut creating = Box::pin(w.call("sessions.create", p));
         tokio::select! {
@@ -196,6 +196,47 @@ fn a_session_with_a_harness_is_refused_the_hosts_chat() {
         assert!(r.get("error").is_none(), "{r}");
         assert!(!c.x.listed());
         c.x.assert_no_crash();
+    });
+}
+
+/// The longest task there may be, each of its characters six bytes in JSON, starts its harness,
+/// whose container's first process has all of it: no bound on the way (the request's frame,
+/// podman's environment, its `inspect`, the config's check) is below it. The create's two entries
+/// have its size, and `session.start` its value under the session's key; no entry and no oplog line
+/// has a character of it or its plain hash (RT-SEC-07).
+#[test]
+fn a_create_with_the_longest_task_starts_its_harness() {
+    rt().block_on(async {
+        let c = engines("valid");
+        let mut w = c.connect();
+        let model = stored(&c, &mut w, &gguf("longest")).await;
+        let text = "\u{1}".repeat(sally_proto::MAX_TASK_BYTES);
+        assert_eq!(json!(text).to_string().len(), 6 * text.len() + 2);
+        let mut p = params(&model, true, "1h");
+        p["harness"] = json!({"task": text});
+        let r = w.call("sessions.create", p).await;
+        let id = r["result"]["id"].as_str().expect("created").to_owned();
+        let read = "tr '\\0' '\\n' </proc/1/environ | sed -n 's/^SALLY_TASK=//p' | \
+                    tr -d '\\n' | sha256sum";
+        let (code, out) = within(&format!("sp-h-{id}"), read).await;
+        let sha = common::sha256_of(&text);
+        assert_eq!((code, out.split(' ').next()), (0, Some(&*sha)));
+        for (event, keyed) in [("rpc.request", None), ("session.start", Some(64))] {
+            let said = all(&c, event).into_iter().find(|a| a["harness"] == true);
+            let said = said.expect(event);
+            assert_eq!(said["task_bytes"], json!(text.len()), "{event}");
+            assert_eq!(said["task_mac"].as_str().map(str::len), keyed, "{event}");
+        }
+        w.call("sessions.stop", json!({"id": id})).await;
+        for (event, args) in c.x.events.all() {
+            let said = args.to_string();
+            assert!(!said.contains("\\u0001") && !said.contains(&sha), "{event}");
+        }
+        let log = c.x.oplog_text();
+        for told in ["\u{1}", "\\u0001", "\\u{1}", "\\x01", &sha] {
+            assert!(!log.contains(told), "{told:?}: {log}");
+        }
+        assert!(!c.x.listed());
     });
 }
 

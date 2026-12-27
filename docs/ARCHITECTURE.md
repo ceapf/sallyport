@@ -199,8 +199,8 @@ policy (`Allowed`), an **allowlist**:
   for the others, bare flags without a value; the other spelling is refused;
 - only the options below, each with its exact value or value shape (`--user` is the session's
   ids, the seccomp profile is the role's file under the profiles directory, environment variables
-  only the role's exact name/value pairs plus `expose_env` placeholders); `--device` is refused in
-  every role, the GPU's too (#116); `--workdir /` (that value only, as two
+  only the role's exact name/value pairs plus `expose_env` placeholders, and the harness's
+  `SALLY_TASK` by its name alone, §3.3); `--device` is refused in every role, the GPU's too (#116); `--workdir /` (that value only, as two
   tokens), `--image-volume=ignore` and a bare `--no-healthcheck` are required, and every other
   health-check option is refused;
 - every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
@@ -276,14 +276,20 @@ for token with the one the builder writes for the role and network mode; the old
   --init --env-host=false --timeout <runtime.timeout + 689>   # the session's manifest (#92)
   --hostname sandbox
   --env OPENAI_BASE_URL=http://127.0.0.1:8080/v1 --env OPENAI_API_KEY=sallyport
+  --env SALLY_TASK                   # the name alone; podman's own environment has the value
   -v $XDG_RUNTIME_DIR/sallyport/sessions/<id>/harness:/run/sallyport:ro,…                 # llm.sock, agent.sock (connect only)
   <harness.image or bundled harness image>@sha256:<digest> /opt/sallyport/sally-shim run
       --listen 127.0.0.1:8080=/run/sallyport/llm.sock -- /opt/sallyport/harness
 ```
 In `run` mode the relay starts the image's harness command as its child, with no arguments,
 and exits with the child's status; a lost listener kills the child. The bundled image's command is
-the reference harness (`images/harness/harness`). It takes its task from `SALLY_TASK`, which no
-launch sets yet, and without one it ends at once with status 1.
+the reference harness (`images/harness/harness`). It takes its task from `SALLY_TASK`, and without
+one it ends at once with status 1. The task's text is in no argv: the `create` names the variable
+alone, and that one podman has the value in its environment, which is otherwise fixed. `check_argv`
+requires the name once for the harness and refuses it with a value, for another role and for the
+mount-link probe, and any other variable named alone. A podman that has no value for it leaves it
+out and says nothing, so the config check compares the container's with the session's, byte for
+byte, before `podman start`, and names only the variable.
 **Inference** (one read-only model file; no GPU before its design review, #116):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b
@@ -525,7 +531,7 @@ has removed it, below).
    session-stopped`), a failed launch drops it. Then **audit** `sandbox.launch` (SI-4: before
    anything is visible).
 6. The **mount-link probe** (RT-FS-02, `sandbox/mount_probe.rs`): a probe container of the same
-   image from the checked argv minus every `-v` bind and overlay
+   image from the checked argv minus every `-v` bind and overlay and a harness's task
    (its name recorded first), `create` and `init`, its pid and image id read, every mount
    destination of the launch walked inside its root filesystem with no link allowed, then
    removed and confirmed gone whatever the walk found. A link at or above a destination, or any
@@ -793,7 +799,8 @@ held. After a teardown that succeeded, the registry writes the session's last en
 **Hermetic podman** (#11). Every podman process gets a cleared environment plus
 `HOME=<data>/podman/home` (empty, never the user's home), the host's `XDG_RUNTIME_DIR`,
 `XDG_DATA_HOME` (the host's, else `<home>/.local/share`, so the user's image store is found) and
-`PATH=/usr/bin:/bin:/usr/sbin:/sbin`. Podman builds a container's OCI spec, and with it the
+`PATH=/usr/bin:/bin:/usr/sbin:/sbin`; the `create` of a harness alone has its `SALLY_TASK` as
+well. Podman builds a container's OCI spec, and with it the
 `mounts.conf` subscriptions, at `init`, not at `create`. Without `--default-mounts-file` on that
 call it reads the first existing file of `$HOME/.config/containers/mounts.conf`,
 `/etc/containers/mounts.conf` and `/usr/share/containers/mounts.conf`. Until Task 14 only
@@ -898,7 +905,7 @@ peer to be its own uid, and it reads replies under the same 1 MiB cap
 | `jobs.list` / `jobs.cancel`; notification `job.progress` | long-running work; not built (#467) |
 | `infer.load` (model) / `infer.unload` / `infer.status` | inference lifecycle; not built |
 | `sessions.chat` (id, prompt); notification `session.reply` | one chat with a session's model |
-| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `harness?: {}`, with a model of the library only; `lifetime?: "connection"`; task: PR C) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
+| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `harness?: {task}`, with a model of the library and `lifetime: "connection"` only; `lifetime?: "connection"`) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notification `session.output` | agent sessions |
 | `ui.send` (session, text) — user → harness; notification `ui.message` — harness → user | chat with an agent; not built |
 | `approvals.list` / `approvals.watch` / `approvals.decide` (id, approve\|deny\|deny_all_session, digest, full_shown?); notification `approval.requested` / `approval.flood` / `approval.closed` | gate |
 | `secrets.set` (name, value) / `secrets.list` (names only) / `secrets.remove` | store; values are write-only; not built (the CLI writes the store itself) |
@@ -983,14 +990,16 @@ request is `-32000` with `data`
   is then the `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
   context, templates, cpus, memory}`; the reply and `sessions.list` show the first four. The
   session is started as §5.4, step 7, says.
-- `sessions.create` with a `harness`, an object without members: the session gets a harness too
-  (§5.4, step 8). It takes no member yet; what the harness is to do comes with a required one,
-  `task` (TODO(#133)), after which `{}` is refused. Absent, or `null`, the session has none: the
-  manifest's `harness.image` only picks the image. Any other value, an array included, and a
-  `harness` without a model of the library (beside a script, or no `model`) are not admitted
-  (`-32602`). With neither a `harness.image` nor a harness image in `images.lock` it is
+- `sessions.create` with a `harness: {task}`: the session gets a harness too (§5.4, step 8), and
+  `task` is what it is to do, 1 byte to 64 KiB of text (`sally_proto::MAX_TASK_BYTES`) without a
+  NUL and not white space alone. Absent, or `null`, the session has none: the manifest's
+  `harness.image` only picks the image. Any other value, an array or a further member included, and
+  a `harness` without a model of the library (beside a script, or no `model`) or without
+  `lifetime: "connection"` are not admitted (`-32602`): a harness runs only while the client that
+  asked for it is there. With neither a `harness.image` nor a harness image in `images.lock` it is
   `no-default-image`, a `session.refuse` before the model's file is read. `rpc.request` and
-  `session.start` then carry `harness: true`.
+  `session.start` then carry `harness: true` and `task_bytes`, and `session.start` a `task_mac`,
+  never the text.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
@@ -1597,8 +1606,8 @@ refused `host-memory`, with nothing made (RT-INF-09).
 4. Approvals, tools and the agent server are built in memory.
 5. Audit `session.start` (`model: {kind: "none"}`; `{kind: "library", driven: false, sha256,
    context, templates, cpus, memory}`, the digests of the model and of its chat templates and its
-   engine's limits, for a session started with a model; and `harness: true` for one started with
-   a harness).
+   engine's limits, for a session started with a model; and `harness: true, task_bytes,
+   task_mac` for one started with a harness).
 6. A session without a model binds `agent.sock` (0600) in its harness socket directory and serves
    it (a driven one binds nothing). The session is listed and supervised from here.
 7. For a session started with a model of the library: its instance is launched (§3.5) and
@@ -2368,20 +2377,20 @@ sallyport/
   production passes these. Doctor V17 applies the same checks. The file checks through a
   session launch: RT-SEC-16 (`rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch`).
 - **Contents in the log** (#505). An entry never holds a file's bytes, a fetch's body, a command's
-  output, a model's text or an agent's note. It gives the size and `content_mac` (`note_mac` for
-  the note): HMAC-SHA-256 of the whole content under a key of the session's own. An MCP call's
-  arguments have the same value, but their text is in the entry too, in the action text: masked,
-  and cut with it. So entries of one session can be compared (the bytes read in one call are the
-  bytes sent in another), and from these fields nobody with the log can test a guess of a content
-  that is known but for a short secret, which a plain hash allows (RT-SEC-07). A file on disk
-  cannot be checked against the log either. The key is 32 bytes from getrandom(2), drawn beside
-  the one of `action_mac` and apart from it (no key: no session), held by the session's recorder
-  and its clones and freed with them. The recorders of no session have no key and leave the field
-  out; there is never a plain hash in its place. What stays plain is the manifest's and the
-  script's hash (`rpc.request`, `session.start`), which a user compares by hand, and the hash in
-  the tail of a cut text and of a fitted entry's arguments: it is over the whole masked text, the
-  part that is not shown included. Entries written before the key existed have `sha256`,
-  `content_sha256` and `note_sha256`.
+  output, a model's text, an agent's note or a harness's task. It gives the size and `content_mac`
+  (`note_mac` for the note, `task_mac` for the task): HMAC-SHA-256 of the whole content under a key
+  of the session's own. An MCP call's arguments have the same value, but their text is in the entry
+  too, in the action text: masked, and cut with it. So entries of one session can be compared (the
+  bytes read in one call are the bytes sent in another), and from these fields nobody with the log
+  can test a guess of a content that is known but for a short secret, which a plain hash allows
+  (RT-SEC-07). A file on disk cannot be checked against the log either. The key is 32 bytes from
+  getrandom(2), drawn beside the one of `action_mac` and apart from it (no key: no session), held
+  by the session's recorder and its clones and freed with them. The recorders of no session have no
+  key and leave the field out; there is never a plain hash in its place. What stays plain is the
+  manifest's and the script's hash (`rpc.request`, `session.start`), which a user compares by hand,
+  and the hash in the tail of a cut text and of a fitted entry's arguments: it is over the whole
+  masked text, the part that is not shown included. Entries written before the key existed have
+  `sha256`, `content_sha256` and `note_sha256`.
 - **RPC and LLM audit events** (Task 7). All are written at every `audit.level` except
   `llm.response`, which is detail (`Detail::Full`, dropped at `actions`). Each is appended off the
   runtime before the reply it covers; a failed append means no dispatch, no reply, and the
@@ -2408,8 +2417,9 @@ sallyport/
   - `rpc.request` on `control.sock` (actor `user`, no decision): `{socket: "control", method,
     client: {uid, pid}}`, before the request's effect; `sessions.create` adds `manifest_bytes`
     and `manifest_sha256` (never the text), with a script `script_bytes` and `script_sha256`,
-    with a model of the library `digest` and `templates`, and `harness: true` when one is asked
-    for; `sessions.stop`, `sessions.changes` and `sessions.drive` add `id`.
+    with a model of the library `digest` and `templates`, and `harness: true` and `task_bytes` when
+    one is asked for (there is no session yet whose key could name the task); `sessions.stop`,
+    `sessions.changes` and `sessions.drive` add `id`.
   - `drive.turn` (actor `driver`, decision `allow`, in the session's log): `{turn, kind, calls}`
     and for a message `content_bytes`, `content_mac`; written before the turn's first call.
   - `manifest.refuse` (actor `sallyd`, decision `refuse`): `{error}`, the validator's errors,

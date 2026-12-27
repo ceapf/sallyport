@@ -11,11 +11,11 @@
 //! tagged as a test image of this run, never written to a lock, and nothing ships it.
 //!
 //! The harness's client image has one layer more below the clients: the harness's command, which
-//! ends at once in a session that gives it no task, is replaced by one that idles, and
+//! ends at once where no tools answer it, is replaced by one that idles, and
 //! [`only_the_command_replaced`] checks that this layer changes nothing else. So these rows judge
 //! the image's relay, sockets and mounts beside a command that does nothing. The shipped command
 //! runs in the test of the locked image itself (`tests/escape.rs`). TODO(#499): these rows beside
-//! the shipped command, in a session that gives it a task.
+//! the shipped command, in a session with tools and a model.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -64,8 +64,8 @@ pub fn built_image(key: &str) -> ImageRef {
 }
 
 /// The built harness image with its command replaced by one that idles ([`STAND_IN`]), built once
-/// per run and checked at every call: the command itself ends at once in a session that gives it
-/// no task, and the relay and the container with it.
+/// per run and checked at every call: the command itself ends when its task has, or cannot begin,
+/// and the relay and the container with it.
 pub fn idle_harness_image() -> ImageRef {
     let built = built_image("harness");
     let text = format!("FROM {}\nCOPY harness {HARNESS_PATH}\n", built.as_str());

@@ -398,8 +398,8 @@ impl Signing {
     }
 }
 
-/// The keyed value of one content, as lower-case hex: an entry's `content_mac` or `note_mac`.
-/// Only a [`ContentKey`] makes one.
+/// The keyed value of one content, as lower-case hex: an entry's `content_mac`, `note_mac`
+/// or `task_mac`. Only a [`ContentKey`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ContentMac(String);
 

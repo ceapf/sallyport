@@ -511,7 +511,7 @@ fn rt_sec_10_no_private_key_reaches_a_container_and_the_harness_gets_no_ca_file(
             mounts_file: lx.podman.mounts_file(),
             installation: lx.installation.clone(),
         };
-        let argv = harness_argv(&common, &paths, &v, &test_image()).unwrap();
+        let argv = harness_argv(&common, &paths, &v, &test_image(), &common::task()).unwrap();
         let id = lx.hermetic(&argv).await;
         let id = id.lines().last().unwrap().to_owned();
         lx.hermetic(&["start".to_owned(), id.clone()]).await;

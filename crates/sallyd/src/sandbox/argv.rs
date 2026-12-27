@@ -23,6 +23,7 @@ use super::launch::START_GRACE;
 use super::mount_probe::{probe_argv, probe_name};
 use super::oci::intent::{Built, Intent, Probe, Wanted};
 use super::scan::{GitScan, LaunchScan};
+use super::task::{TASK_VAR, Task};
 use super::types::{
     ArgvError, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec, OverlayDirs, Role,
     SessionPaths, WORKDIR, input, msgqueue_ulimit, nofile_ulimit,
@@ -357,6 +358,14 @@ impl Argv {
         self.push(["--env", &format!("{name}={value}")]);
     }
 
+    /// The harness's task: its variable's name alone, so that its text is in no argv. The one
+    /// `create` of this argv is given the value
+    /// ([`Podman::create_with`](super::Podman::create_with)).
+    fn task(&mut self, task: &Task) {
+        self.intent.task = Some(task.clone());
+        self.push(["--env", TASK_VAR]);
+    }
+
     fn bind(&mut self, host: &str, guest: &str, access: &str) {
         self.intent.mounts.push(Wanted::Bind {
             host: host.to_owned(),
@@ -386,7 +395,8 @@ impl Argv {
     }
 
     /// The checked argv, and its mount-link probe's (RT-FS-02): the same argv with no
-    /// bind or overlay and the probe's name, checked under [`Allowed::probe`].
+    /// bind or overlay, without a harness's task and with the probe's name, checked under
+    /// [`Allowed::probe`].
     fn finish(self, allowed: &Allowed) -> Result<Built, ArgvError> {
         check_argv(&self.args, allowed)?;
         let name = probe_name(&self.name, self.intent.role)
@@ -669,8 +679,8 @@ fn scans_by_mount<'a>(
 }
 
 /// The harness container: no mounts, no egress, no GPU; only its own socket directory with
-/// `llm.sock` and `agent.sock`, read-only (it only connects). Resources are fixed in v1
-/// (AMENDMENTS-01 §2).
+/// `llm.sock` and `agent.sock`, read-only (it only connects), and its `task` by name. Resources
+/// are fixed in v1 (AMENDMENTS-01 §2).
 ///
 /// # Errors
 /// As [`workspace_argv`].
@@ -679,8 +689,9 @@ pub fn harness_argv(
     paths: &SessionPaths,
     v: &ValidatedManifest,
     default_image: &ImageRef,
+    task: &Task,
 ) -> Result<Vec<String>, ArgvError> {
-    harness_build(c, paths, v, default_image).map(|b| b.argv)
+    harness_build(c, paths, v, default_image, task).map(|b| b.argv)
 }
 
 /// [`harness_argv`] and its [`Intent`], for the OCI config verifier (Task 14).
@@ -692,6 +703,7 @@ pub fn harness_build(
     paths: &SessionPaths,
     v: &ValidatedManifest,
     default_image: &ImageRef,
+    task: &Task,
 ) -> Result<Built, ArgvError> {
     let mut a = Argv::begin(c, format!("sp-h-{}", paths.id().as_str()), Role::Harness)?;
     a.tmpfs(SMALL_TMP, false);
@@ -706,6 +718,7 @@ pub fn harness_build(
     a.hostname("sandbox");
     a.env("OPENAI_BASE_URL", OPENAI_BASE_URL);
     a.env("OPENAI_API_KEY", HARNESS_API_KEY);
+    a.task(task);
     let sockets = paths.harness_sockets();
     a.bind(
         &path_arg(&sockets, "harness socket directory")?,

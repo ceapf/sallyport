@@ -9,10 +9,15 @@
 //! The session's log then holds the entries written before the failure and no `sandbox.launch`
 //! or `sandbox.refuse` after them: a refused start. The control log's `session.refuse`
 //! (`start-failed`) names the session (`id`) and, in its detail, the entry that failed.
+//!
+//! [`started`] makes `session.start` itself, once the workspace runs.
 
 use sally_core::audit::{Actor, NewEntry};
 use sally_core::manifest::Validated;
 use serde_json::{Value, json};
+
+use crate::rpc::record::Recorder;
+use crate::sandbox::Task;
 
 /// The most warnings one `manifest.warn` lists; its `count` is always the total.
 pub const MAX_LISTED_WARNINGS: usize = 32;
@@ -39,6 +44,29 @@ pub fn entries(session: &str, v: &Validated) -> Vec<NewEntry> {
             .args(json!({"count": v.warnings.len(), "warnings": listed}))
     });
     risks.chain(warn).collect()
+}
+
+/// The field of a harness's task under the session's key.
+const TASK_MAC: &str = "task_mac";
+
+/// `session.start` of the session `record` writes for: the manifest's name, the workspace's
+/// container, what is recorded of the `model`, and of a harness that there is one, with its task's
+/// size and value under the session's key, never the text or a plain hash of it (RT-SEC-07).
+pub(crate) fn started(
+    record: &Recorder,
+    manifest: &str,
+    container: &str,
+    model: &Value,
+    task: Option<&Task>,
+) -> NewEntry {
+    let mut args = json!({"manifest": manifest, "container": container, "model": model});
+    if let (Some(task), Some(a)) = (task, args.as_object_mut()) {
+        task.record(a);
+        record.name_content(&mut args, TASK_MAC, task.text().as_bytes());
+    }
+    record
+        .entry(Actor::Sallyd, "session.start", Some("allow"))
+        .args(args)
 }
 
 #[cfg(test)]

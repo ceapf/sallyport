@@ -345,7 +345,7 @@ def test_a_missing_setting_is_an_error_before_anything_is_asked(
 ) -> None:
     ran = run(tmp_path, [says("done")], env={name: value})
     assert (ran.requests, ran.tool_lines) == ([], [])
-    ran.failed_with(f"{name} is not set")
+    ran.failed_with(f"{name} is not set or is blank")
 
 
 def test_nothing_is_read_from_standard_input(tmp_path: Path) -> None:

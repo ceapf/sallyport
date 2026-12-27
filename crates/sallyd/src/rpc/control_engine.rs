@@ -27,8 +27,8 @@ use super::control_models::{Failed, on_library};
 use crate::approvals::Client;
 use crate::hf::SharedLibrary;
 use crate::llm::engine::Limits;
-use crate::sandbox::VerifiedModel;
 use crate::sandbox::budget::host_share;
+use crate::sandbox::{Task, VerifiedModel};
 use crate::session::{ClientLeft, ModelStart, StartError};
 
 /// The most processors an engine is given, on a host with more. Chosen, not measured.
@@ -139,8 +139,8 @@ pub(super) struct EngineAsked<'a> {
     pub(super) digest: &'a Digest,
     /// The chat templates its user was shown.
     pub(super) templates: Digest,
-    /// Whether a harness is started with it.
-    pub(super) harness: bool,
+    /// The task of the harness that is started with it.
+    pub(super) harness: Option<Task>,
     pub(super) manifest: &'a Manifest,
 }
 
@@ -167,7 +167,7 @@ impl<S: SessionSet> Control<S> {
             return Err(self.refuse_create("no-default-image", detail, client).await);
         };
         // The launcher's own check comes after the hash and the engine's loading: minutes.
-        if harness && manifest.harness.is_none() && self.p.harness.is_none() {
+        if harness.is_some() && manifest.harness.is_none() && self.p.harness.is_none() {
             let detail = "the manifest names no harness.image and images.lock no harness image: \
                           build and install the images";
             return Err(self.refuse_create("no-default-image", detail, client).await);

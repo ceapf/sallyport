@@ -846,6 +846,24 @@ kernel (the first CI run shows it), not under load.
   ends: the workspace session `relay-lost` in 9.6 to 9.8 s, the harness container gone in 10.5
   to 11.2 s. A `podman wait` started before the exit printed 70 every time, under `--rm`.
 
+## A variable named alone in `podman create` (a harness's task)
+
+Probed 2026-12-25 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun), with a
+store and a runtime folder of the probe's own, so that it could end the pause process. Processes of
+other users could not be read and were not searched. Not probed on CI's podman: there
+`rt_sup_01_a_harnesss_task_is_kept_by_its_container_alone` shows the config's value and who has it
+after a launch with a pause process there before it, not the case without one.
+- `--env NAME` beside `--env-host=false` and `--http-proxy=false`, the value only in podman's own
+  environment: the container's `.Config.Env` has it byte for byte (line feeds, quotes and UTF-8
+  included, 65,536 bytes too), and `.Config.CreateCommand` has the name alone.
+- The variable not set in podman's environment: `create` succeeds, says nothing, and the container
+  has no such variable (or its image's).
+- Which processes have the value in `/proc/<pid>/environ` afterwards: after `create` and after
+  `init` none, after `start` the container's own. But where no pause process is there when that
+  `create` runs, podman starts one (`catatonit -P`) with its whole environment, so that process
+  has the value until it ends, which the container's removal does not bring about. A podman
+  without the variable that runs first makes the pause process without it.
+
 ## An ignored SIGCHLD
 
 Probed 2026-12-07 on the host (WSL2 kernel 6.18), not in a container.

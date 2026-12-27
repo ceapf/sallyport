@@ -570,19 +570,9 @@ impl Registry {
             crash: crash.clone(),
             cwd: tools::default_cwd(&tools::exec::session_mounts(&manifest, &running)),
         });
-        let harness = model.as_ref().is_some_and(|m| m.harness);
-        let mut args = json!({
-            "manifest": v.name,
-            "container": running.name(),
-            "model": recorded,
-        });
-        if let (true, Some(a)) = (harness, args.as_object_mut()) {
-            a.insert("harness".to_owned(), json!(true));
-        }
-        let begun = NewEntry::new(Actor::Sallyd, "session.start")
-            .session(&sid)
-            .decision("allow")
-            .args(args);
+        let task = model.as_ref().and_then(|m| m.harness.as_ref());
+        let harness = task.is_some();
+        let begun = accepted::started(&record, &v.name, running.name(), &recorded, task);
         if let Err(e) = self.audit(&sid, begun, level).await {
             self.p
                 .oplog

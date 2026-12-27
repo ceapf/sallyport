@@ -534,6 +534,7 @@ mod tests {
                 paths: w.paths,
                 manifest: w.manifest,
                 default_image: default.map(|d| ImageRef::parse(d).unwrap()),
+                task: super::super::task::Task::parse("t").unwrap(),
             }
         };
         let named = format!("harness:\n  image: {custom}\n");

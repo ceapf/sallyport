@@ -51,7 +51,8 @@ fn runs() -> Vec<Run> {
         let paths = x.paths("downloads");
         let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
         let v = x.f.load("");
-        let mut argv = harness_argv(&x.common_args(&dirs), &paths, &v, &image).unwrap();
+        let mut argv =
+            harness_argv(&x.common_args(&dirs), &paths, &v, &image, &common::task()).unwrap();
         // The product's options as they are; only the command after the image is this test's.
         let at = argv.iter().position(|a| a == image.as_str()).unwrap();
         argv.truncate(at + 1);
