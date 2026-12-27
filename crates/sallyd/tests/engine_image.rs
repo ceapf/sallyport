@@ -57,7 +57,7 @@ fn runs() -> Vec<Run> {
         let at = argv.iter().position(|a| a == image.as_str()).unwrap();
         argv.truncate(at + 1);
         argv.extend(["sleep".to_owned(), "600".to_owned()]);
-        let container = x.create_and_start(argv).await;
+        let container = x.start_without_entry(&argv).await;
         let script = [
             "/usr/local/bin/python3",
             "-I",

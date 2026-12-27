@@ -1405,13 +1405,20 @@ impl Lx {
     /// launcher's order (conmon, and a `--timeout` clock, start at `init`); the container id. A
     /// harness has its output channel by then.
     pub async fn create_and_start(&self, argv: Vec<String>) -> String {
-        let out = self.hermetic(&argv).await;
-        let id = out.lines().last().unwrap().to_owned();
-        self.hermetic(&["init".to_owned(), id.clone()]).await;
-        self.hermetic(&["start".to_owned(), id.clone()]).await;
+        let id = self.start_without_entry(&argv).await;
         if let Some(sockets) = harness_folder(&argv) {
             output_taken(&sockets).await;
         }
+        id
+    }
+
+    /// [`create_and_start`](Self::create_and_start), but a harness is not waited for: for an image
+    /// without the entry that opens its output channel.
+    pub async fn start_without_entry(&self, argv: &[String]) -> String {
+        let out = self.hermetic(argv).await;
+        let id = out.lines().last().unwrap().to_owned();
+        self.hermetic(&["init".to_owned(), id.clone()]).await;
+        self.hermetic(&["start".to_owned(), id.clone()]).await;
         id
     }
 
