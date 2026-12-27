@@ -2579,8 +2579,8 @@ fn refused_saying(f: &Fixture, host: &str, mode: &str, want: &str) {
 
 /// RT-FS-19: a denylist whose link scan could not be completed fails closed. A manifest with a
 /// mount is refused `denylist-incomplete` at `filesystem` when the scan passes its entry budget,
-/// when `$PATH` names more folders than become rules, and when a scanned folder can be entered
-/// but not listed. Control: after each cause is taken away, the same manifest loads.
+/// when `$PATH` or `$GOPATH` names more folders than become rules, and when a scanned folder can
+/// be entered but not listed. Control: after each cause is taken away, the same manifest loads.
 #[test]
 fn rt_fs_19_an_incomplete_denylist_refuses_a_mount() {
     use std::os::unix::fs::PermissionsExt;
@@ -2602,17 +2602,22 @@ fn rt_fs_19_an_incomplete_denylist_refuses_a_mount() {
     refused(&f, "passed the budget of 65536 entries");
     std::fs::remove_dir_all(&many).unwrap();
     twin_ok(&f, &body);
-    // Past the `$PATH` bound.
-    f.env.env_dirs = (0..=256)
-        .map(|n| EnvDir {
-            path: f.root.join(format!("p{n}")),
-            var: "PATH",
-        })
-        .collect();
-    refused(&f, "$PATH names more than 256 folders");
-    f.env.env_dirs.pop();
-    twin_ok(&f, &body);
-    f.env.env_dirs.clear();
+    // Past the `$PATH` bound, then past the `$GOPATH` one.
+    for (var, folders, why) in [
+        ("PATH", 257, "$PATH names more than 256 folders"),
+        ("GOPATH", 33, "$GOPATH names more than 32 folders"),
+    ] {
+        f.env.env_dirs = (0..folders)
+            .map(|n| EnvDir {
+                path: f.root.join(format!("p{n}")),
+                var,
+            })
+            .collect();
+        refused(&f, why);
+        f.env.env_dirs.pop();
+        twin_ok(&f, &body);
+        f.env.env_dirs.clear();
+    }
     // A scanned folder that can be entered but not listed. Its mode is restored on drop, so the
     // fixture can be removed after a failed assertion too.
     struct Listable(std::path::PathBuf);
