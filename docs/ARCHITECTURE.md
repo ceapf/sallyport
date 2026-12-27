@@ -992,9 +992,9 @@ request is `-32000` with `data`
 - `sessions.create` with a `harness: {task}`: the session gets a harness too (§5.4, step 8), and
   `task` is what it is to do, 1 byte to 64 KiB of text (`sally_proto::MAX_TASK_BYTES`) without a
   NUL and not white space alone. Absent, or `null`, the session has none: the manifest's
-  `harness.image` only picks the image. Any other value, an array or a further member included, and a `harness` without a model of
-  the library (beside a script, or no `model`) or without `lifetime: "connection"` are not admitted
-  (`-32602`): a harness runs only while the client that asked for it is there. With neither a
+  `harness.image` only picks the image. Any other value, an array or a further member included, and
+  a `harness` without a model of the library (beside a script, or no `model`) or without
+  `lifetime: "connection"` are not admitted (`-32602`): a harness runs only while the client that asked for it is there. With neither a
   `harness.image` nor a harness image in `images.lock` it is `no-default-image`, a
   `session.refuse` before the model's file is read. `rpc.request` and `session.start` then carry
   `harness: true` and `task_bytes`, and `session.start` a `task_mac`, never the text.
@@ -2376,9 +2376,9 @@ sallyport/
   session launch: RT-SEC-16 (`rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch`).
 - **Contents in the log** (#505). An entry never holds a file's bytes, a fetch's body, a command's
   output, a model's text, an agent's note or a harness's task. It gives the size and `content_mac`
-  (`note_mac` for the note, `task_mac` for the task): HMAC-SHA-256 of the whole content under a key of the session's own. An MCP call's
-  arguments have the same value, but their text is in the entry too, in the action text: masked,
-  and cut with it. So entries of one session can be compared (the bytes read in one call are the
+  (`note_mac` for the note, `task_mac` for the task): HMAC-SHA-256 of the whole content under a key
+  of the session's own. An MCP call's arguments have the same value, but their text is in the entry
+  too, in the action text: masked, and cut with it. So entries of one session can be compared (the bytes read in one call are the
   bytes sent in another), and from these fields nobody with the log can test a guess of a content
   that is known but for a short secret, which a plain hash allows (RT-SEC-07). A file on disk
   cannot be checked against the log either. The key is 32 bytes from getrandom(2), drawn beside

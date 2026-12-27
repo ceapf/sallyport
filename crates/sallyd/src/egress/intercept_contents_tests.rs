@@ -94,9 +94,10 @@ fn digests(key: &str, v: &Value, out: &mut Vec<(String, String)>) {
 /// RT-SEC-07 (#505): no entry of these calls, chats and turns lets a reader of the log confirm a
 /// guess of a content that is known but for a short secret: an approved write, a refused one, a
 /// piece of a file, a listing, a command's output, a fetch's body and answer, the agent's note, a
-/// whole and a streamed chat, a driven turn, and the task of the session's harness. The SHA-256 of each content, guessed right, is
-/// nowhere in the entries, the proxy's included, and the only digests in their args are
-/// `action_mac` and the exact value of one of these contents under the session's key.
+/// whole and a streamed chat, a driven turn, and the task of the session's harness. The SHA-256 of
+/// each content, guessed right, is nowhere in the entries, the proxy's included, and the only
+/// digests in their args are `action_mac` and the exact value of one of these contents under the
+/// session's key.
 ///
 /// Control, in-test: that value of each content is in the log, so every guess was right and only
 /// the key is missing.
