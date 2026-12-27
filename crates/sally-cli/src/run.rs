@@ -16,13 +16,13 @@
 //!
 //! Nothing here asks for a decision: approvals are answered in another terminal (`sally
 //! approve`). Anything prompt-like in the run terminal is the command's output. On a terminal each
-//! row of it is printed with a mark that no line of `sally`'s has; with `--stdin` the Enter that
-//! ends an input can leave the next text without it, and off a terminal nothing is marked
-//! ([`crate::streams`]). The exit status and `sally audit tail` are what to trust. `sally` prints nothing of its own between the
+//! row of it is printed with a mark that no line of `sally`'s has; an Enter typed there can leave
+//! the next text without it, and off a terminal nothing is marked ([`crate::streams`]). The exit
+//! status and `sally audit tail` are what to trust. `sally` prints nothing of its own between the
 //! attach and its reply; its own lines go to stderr, prefixed `sally: `.
 //!
-//! A reader that stops reading for over 10 s (output piped into a paused pager) gets the
-//! command killed: `sallyd` drops a connection whose write blocks that long.
+//! A reader that stops reading (output piped into a paused pager) gets the command killed once the
+//! output has backed up to `sallyd`: it drops a connection whose write blocks for 10 s.
 //! TODO(#139): binary stdin; invalid UTF-8 on stdin ends the run (`disconnect`), never with an
 //! end of input. TODO(#138): `--tty`, raw terminal passthrough, after a threat-model row and a
 //! design.

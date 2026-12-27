@@ -1195,11 +1195,13 @@ request is `-32000` with `data`
     (MANIFEST_SPEC §1.2), a bound create with the two digests shown and the task, then
     `session.output` drawn as `sally sandbox run` draws it, until `session.ended`. Off a terminal
     nothing is marked, so a line that reads as `sally`'s own may be the harness's: the exit status
-    and `sally session changes` are what to trust. It asks nothing, reads no standard input after the consent and never watches the approvals: another
-    notification than its own session's output or end stops the run as out of turn. A terminal
-    narrower than 40 columns is refused, the one asked on too. A reader of its output that is
-    paused for over 10 s ends the run and stops the session, as for `sally sandbox run`. The user
-    starts `sally approve` first: while none runs, each request is denied `no-approver` at once.
+    and `sally session changes` are what to trust.
+    It asks nothing, reads no standard input after the consent and never watches the approvals:
+    another notification than its own session's output or end stops the run as out of turn. A
+    terminal narrower than 40 columns is refused, the one asked on too. A paused reader of its
+    output ends the run and stops the session once a write of `sallyd`'s blocks for 10 s, which
+    takes output enough to back up that far. The user starts `sally approve` first: while none
+    runs, each request is denied `no-approver` at once.
     Then, on standard error, one line says how the harness ended, by its `harness.exit`, and the
     list of `sessions.changes` follows, drawn on marked rows on a terminal. For any word but
     `done` that line says that the run did not finish and its changes may be partial. An empty list

@@ -16,8 +16,9 @@
 //!    error, the first of which says how the harness ended, and the staged changes. Off a terminal
 //!    nothing is marked: the exit status and `sally session changes` are what to trust.
 //!
-//! A reader that takes nothing for over 10 s (a paused pager) ends the run: `sallyd` drops a
-//! connection whose write blocks that long, and stops the session bound to it.
+//! A reader that takes nothing (a paused pager) can end the run: once the output has backed up to
+//! `sallyd`, a write of its that blocks for 10 s drops the connection and stops the session bound to
+//! it. A pause is no way to stop a run.
 //!
 //! Nothing here asks for a decision and nothing is read from standard input once the session is
 //! asked for: this connection never watches the approvals, and a notification of one ends the run
@@ -321,7 +322,7 @@ fn staged(c: &mut Client, id: &str, sizes: Sizes<'_>, o: &mut Out<'_>) -> Listed
             let id = clean::line(id).text;
             let _ = writeln!(
                 o.err,
-                "sally: the list of staged changes is missing; see `sally session changes {id}`"
+                "sally: the list of staged changes is missing here; see `sally session changes {id}`"
             );
             return Listed { code, dirty: false };
         }
@@ -333,8 +334,7 @@ fn staged(c: &mut Client, id: &str, sizes: Sizes<'_>, o: &mut Out<'_>) -> Listed
         "staged changes:"
     };
     let headed = writeln!(o.err, "sally: {head}");
-    let on = Sizes { out: None, ..sizes };
-    let mut streams = Streams::on(o, on);
+    let mut streams = Streams::on(o, sizes);
     for change in &all.changes {
         streams.line(Stream::Stderr, &change_line(change));
     }
@@ -354,7 +354,8 @@ fn staged(c: &mut Client, id: &str, sizes: Sizes<'_>, o: &mut Out<'_>) -> Listed
 }
 
 /// Whether `sallyd` sent nothing beside its last reply: a frame that came before it and was held is
-/// one that nobody has seen, and out of turn as in the run itself.
+/// one that nobody has seen, and out of turn as in the run itself. So is one that is there already
+/// after the reply; it is not waited for.
 fn nothing_else(c: &mut Client) -> Result<(), Error> {
     match c.try_note() {
         Ok(None) | Err(Error::Closed) => Ok(()),

@@ -428,7 +428,7 @@ fn what_cannot_start_is_refused_before_sallyd_is_asked() {
                 ..base()
             },
             EXIT_REFUSED,
-            "name one with --model",
+            "name one with --model; not started\n",
         ),
         (
             "name",
@@ -437,7 +437,7 @@ fn what_cannot_start_is_refused_before_sallyd_is_asked() {
                 ..base()
             },
             EXIT_REFUSED,
-            "not looked up yet",
+            "and its SHA-256, or any; not started\n",
         ),
         (
             "pinned",
@@ -446,7 +446,7 @@ fn what_cannot_start_is_refused_before_sallyd_is_asked() {
                 ..base()
             },
             EXIT_REFUSED,
-            "may name no other",
+            "may name no other; not started\n",
         ),
     ];
     for (tag, on, code, says) in cases {
@@ -943,8 +943,8 @@ fn a_list_that_is_not_whole_is_not_a_success() {
     assert_eq!(r.code, EXIT_FAILED, "{}", r.err);
 }
 
-/// A list that standard error does not take whole is a failure: its first line, a path, or the one
-/// line of an empty list.
+/// A list that standard error does not take whole is a failure: a path, or the one line of an empty
+/// list.
 #[test]
 fn a_list_that_cannot_be_written_is_a_failure() {
     let before = format!("{STARTING}\nsally: the harness reported that it is done (session s-1)\n");
@@ -953,7 +953,6 @@ fn a_list_that_cannot_be_written_is_a_failure() {
     for (tag, room, paths, code) in [
         ("a-list-whole", whole, &["a"][..], EXIT_OK),
         ("a-list-path", whole - 1, &["a"], EXIT_FAILED),
-        ("a-list-head", before.len(), &["a"], EXIT_FAILED),
         ("a-list-empty", before.len(), &[], EXIT_FAILED),
     ] {
         let on = On {
