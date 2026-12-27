@@ -276,7 +276,9 @@ pub struct SessionEnded {
     /// How its harness ended: the reason of its `harness.exit`. The sandbox's own word, unless it
     /// is `stopped`, `oom` or `unknown`.
     pub harness: String,
-    /// Whether nothing of the session is left. If not, `sallyd` still tries to end what is.
+    /// Whether nothing of the session is left, as a stop asked for when it began to end would be
+    /// answered. It does not say that `session.closed` is in the log. If false, `sallyd` still
+    /// tries to end the session.
     pub closed: bool,
     /// Whether the harness ended by itself and not all of its output was read.
     pub output_cut: bool,

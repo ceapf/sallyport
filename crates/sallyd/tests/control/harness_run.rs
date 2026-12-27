@@ -209,6 +209,56 @@ fn a_stopped_harness_is_told_as_that_whoever_asked() {
     });
 }
 
+/// `closed` in the session's end is what a stop asked for as the session began to end is answered,
+/// not whether `session.closed` is in the log. Refused by the log, that entry is a line of the
+/// operations log and the client is told closed; a `sandbox.stop` that stays refused keeps the
+/// session, and the client is told, once, that it is not closed.
+#[test]
+fn a_session_is_told_closed_as_a_stop_of_it_is_answered() {
+    rt().block_on(async {
+        let c = engines("valid");
+        c.x.events.fail(&["session.closed"]);
+        let (mut w, id) = running(&c, IDLE, "1h").await;
+        let stop = json!({"id": id});
+        let r = c.connect().call("sessions.stop", stop.clone()).await;
+        assert_eq!(r["result"], stop, "{r}");
+        let (_, end) = until_end(&mut w, &id).await;
+        let mut want = json!({
+            "reason": "request", "harness": "stopped", "closed": true, "output_cut": false
+        });
+        assert_eq!(end, want);
+        assert_eq!(c.x.events.args("session.closed"), None);
+        let logged = c.x.oplog_text();
+        let refused = |l: &&str| l.contains("session.closed") && l.contains(&id);
+        assert_eq!(logged.lines().filter(refused).count(), 1, "{logged}");
+        assert!(!c.x.listed() && c.reg.list().is_empty());
+
+        let c = engines("valid");
+        let (mut w, id) = running(&c, IDLE, "1h").await;
+        c.x.events.fail(&["sandbox.stop"]);
+        let r = c.connect().call("sessions.stop", json!({"id": id})).await;
+        assert_eq!(r["error"]["data"]["reason"], "stop-failed", "{r}");
+        let (_, end) = until_end(&mut w, &id).await;
+        want["closed"] = json!(false);
+        assert_eq!(end, want);
+        let r = w.call("sessions.list", json!({})).await;
+        let listed = &r["result"]["sessions"][0];
+        assert_eq!(listed["id"], id, "{r}");
+        assert_eq!(listed["state"], "closing", "{r}");
+        assert_eq!(c.x.events.args("session.closed"), None);
+
+        c.x.events.fail(&[]);
+        until_ended(&c.x, &c.reg).await;
+        let closed = c.x.events.args("session.closed").unwrap();
+        assert_eq!(closed["reason"], "request");
+        assert!(!c.x.listed());
+        // Its own reply is the next frame: the end was told once.
+        let r = w.call("sessions.list", json!({})).await;
+        assert_eq!(r["result"], json!({"sessions": []}), "{r}");
+        c.x.assert_no_crash();
+    });
+}
+
 /// RT-AG-09: a client that takes nothing of a harness that prints without end is disconnected once
 /// a write to it has waited its time, and its session is stopped. Control: in-test, the session
 /// goes on for as long as its client reads, which is past the time after which one that reads

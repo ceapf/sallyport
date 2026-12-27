@@ -1151,10 +1151,13 @@ request is `-32000` with `data`
     stream, text}`, escaped and cut as a command's, and at last one `session.ended {id, reason,
     harness, closed, output_cut}`. `reason` is that of `session.stop`, `harness` that of
     `harness.exit`. `closed` is false when a stop asked for as the session began to end would
-    have been answered as failed: `sallyd` goes on trying, and the client is not kept waiting. It is
-    about the containers and folders: a `session.closed` that the log refused is an oplog line and
-    does not make it false. `output_cut` says that the harness ended by itself and not all it wrote
-    was read. Waiting to send it starts no stop and changes no reason. A connection that ends
+    have been answered as failed: `sallyd` goes on trying, and the client is not kept waiting.
+    True means that every container is confirmed gone and `sallyd` has nothing left to do for the
+    session. It does not say that `session.closed` is in the log: one that the log refused is an
+    oplog line, as for a stop (§5.4), and `sally audit verify` then still names the session as one
+    that may be running. A `sandbox.stop` of the workspace that the log keeps refusing does make it
+    false, as it fails a stop. A log that hangs holds this notification back, as it does a stop's
+    answer. `output_cut` says that the harness ended by itself and not all it wrote was read. Waiting to send it starts no stop and changes no reason. A connection that ends
     without it means that the run did not finish (`sallyd` stopped, say), or that the client took
     too long over what was left: the session's log says which.
   - From the create's reply to `session.ended` that connection is served `sessions.stop` for its
