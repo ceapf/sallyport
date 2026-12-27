@@ -2437,6 +2437,12 @@ sallyport/
   file list and owner are constructor arguments of the egress starter (Task 8 decision 10);
   production passes these. Doctor V17 applies the same checks. The file checks through a
   session launch: RT-SEC-16 (`rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch`).
+  The workspace's `sandbox.launch` entry records the roots at every `audit.level` as
+  `trust_roots: {path, anchors, skipped}`: the file read (as listed above, symlinks not
+  resolved), the anchors the verifier holds and the `CERTIFICATE` sections it could not use
+  (sections of other kinds are passed over and not counted). Any session that loads roots has it
+  (in proxy mode, one with secret grants or one that grants `fetch`); a session that loads none
+  has no `trust_roots`, and neither have the entries of its harness and its engine.
 - **Contents in the log** (#505). An entry never holds a file's bytes, a fetch's body, a command's
   output, a model's text, an agent's note or a harness's task. It gives the size and `content_mac`
   (`note_mac` for the note, `task_mac` for the task): HMAC-SHA-256 of the whole content under a key
