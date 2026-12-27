@@ -19,6 +19,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -568,8 +569,9 @@ fn rt_ag_09_a_kill_does_not_wait_for_a_log_that_hangs() {
 
 /// A podman whose `kill` waits while `<at>/holdkill` exists (`<at>/killing` says that one began to),
 /// and whose `create` of a harness (its probe's not) waits after the real one while `<at>/park`
-/// does (`<at>/parked`). Otherwise the real one; `<at>/started` says that it was asked for a
-/// `start`.
+/// does (`<at>/parked`). A `pause` waits while `<at>/holdpause` exists, for at most 100 s, less than
+/// the launcher gives one podman command; while it waits, `<at>/pausing` holds its arguments.
+/// Otherwise the real one; `<at>/started` says that it was asked for a `start`.
 fn holding_podman(at: &std::path::Path, real: &std::path::Path) -> std::path::PathBuf {
     wrap_podman(at, real, |at, real| {
         format!(
@@ -581,6 +583,12 @@ fn holding_podman(at: &std::path::Path, real: &std::path::Path) -> std::path::Pa
              if [ \"$v\" = kill ]; then\n\
              [ -e '{at}/holdkill' ] && : > '{at}/killing'\n\
              while [ -e '{at}/holdkill' ]; do sleep 0.1; done\n\
+             fi\n\
+             if [ \"$v\" = pause ] && [ -e '{at}/holdpause' ]; then\n\
+             end=$(($(date +%s) + 100))\n\
+             printf '%s' \"$*\" > '{at}/pausing'\n\
+             while [ -e '{at}/holdpause' ] && [ $(date +%s) -lt $end ]; do sleep 0.1; done\n\
+             rm -f '{at}/pausing'\n\
              fi\n\
              case \"$v $*\" in create*\" sp-h-\"*)\n\
              '{real}' \"$@\" || exit $?\n\
@@ -905,9 +913,110 @@ fn watch_frozen(
     })
 }
 
-/// One session busy with walks of a large tree does not delay another session's floor check:
-/// the floor task never waits for the walk permit, the exec gate or a walk. Here the writer's
-/// own growth keeps waking the other session's stage task, whose walks run alongside.
+/// How long after the crossing the floor's entry may come: eight of its polls. Never more: a later
+/// entry is a finding about the floor.
+const ENTRY_WITHIN: Duration = Duration::from_secs(2);
+
+/// When a writer crossed the floor and when the floor's entry came, both since the clock's start.
+#[derive(Debug, Default)]
+struct Times {
+    /// The writer's file holds its first byte.
+    first_byte: Option<Duration>,
+    /// The last reading at or above the floor before the first one below it, and what the
+    /// writer's file held then.
+    crossing: Option<(Duration, u64)>,
+    /// The first look that found the writer's `session.resource_limit` entry: the other session is
+    /// on the same filesystem, so its floor writes one as well.
+    entry: Option<Duration>,
+    /// What the writer's file held at the last look.
+    written: u64,
+}
+
+impl Times {
+    /// How long after the crossing `at` was; `None` too when it was before it.
+    fn after_crossing(&self, at: Duration) -> Option<Duration> {
+        self.crossing.and_then(|(c, _)| at.checked_sub(c))
+    }
+
+    /// The four times and what was written past the crossing, for a message.
+    fn told(&self, gone: Duration) -> String {
+        let past = self
+            .crossing
+            .map(|(_, held)| self.written.saturating_sub(held) / MIB);
+        format!(
+            "first byte {:?}, crossing {:?}, entry {:?}, container gone {gone:?} after the start; \
+             {past:?} MiB written past the crossing",
+            self.first_byte,
+            self.crossing.map(|(c, _)| c),
+            self.entry,
+        )
+    }
+}
+
+/// Looks every few milliseconds for the [`Times`] of a writer, on a thread of its own: the floor
+/// under test runs on the test's runtime. A look that is held up makes the time from the crossing
+/// to the entry longer, never shorter. The thread ends with the value, also when the test fails.
+struct Looker {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Times>>,
+}
+
+impl Looker {
+    /// `fill` is the file `writer` writes, on the host.
+    fn start(started: Instant, x: &Lx, writer: &Running, fill: PathBuf, floor: u64) -> Looker {
+        let events = Arc::clone(&x.events);
+        let sid = writer.name().strip_prefix("sp-ws-").unwrap().to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut t = Times::default();
+            let mut above = (Duration::ZERO, 0);
+            while !ended.load(Ordering::Relaxed) {
+                let at = started.elapsed();
+                t.written = std::fs::metadata(&fill).map_or(0, |m| m.blocks() * 512);
+                if t.written > 0 {
+                    t.first_byte.get_or_insert(at);
+                }
+                if t.crossing.is_none() {
+                    if free_now() < floor {
+                        t.crossing = Some(above);
+                    } else {
+                        above = (at, t.written);
+                    }
+                }
+                let its = |e: &String| e.contains("session.resource_limit") && e.contains(&sid);
+                if t.entry.is_none() && events.debug().iter().any(its) {
+                    t.entry = Some(started.elapsed());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            t
+        });
+        Looker {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn end(mut self) -> Times {
+        self.stop.store(true, Ordering::Relaxed);
+        let thread = self.thread.take().expect("ended once");
+        thread.join().expect("the looker")
+    }
+}
+
+impl Drop for Looker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// One session busy with a walk of a large tree does not delay another session's floor: the floor
+/// never waits for the walk permit, and so for no other session's walk. The busy session's `podman pause` is
+/// held, and its stage task takes the one walk permit before it pauses, so the permit is held from
+/// before the writer starts until its container is gone. The floor's entry comes within
+/// [`ENTRY_WITHIN`] of the crossing. Control, first, in-test: that session's `podman pause` is seen
+/// held; and it is still held at the end.
 #[test]
 fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
     let Some(_serial) = floor_serial("rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor")
@@ -915,7 +1024,11 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         return;
     };
     rt().block_on(async {
-        let (floor, x) = floor_and_launcher(START_ROOM);
+        // In here, so that a failure ends the hold before the runtime waits for its commands.
+        let (dir, _cleanup) = holding("busy-walk");
+        let (floor, x) = floor_and(START_ROOM, |floor| {
+            Lx::with_floor_and_podman(floor, |real| holding_podman(&dir, real))
+        });
         let tree = x.f.load(&format!(
             "{}runtime:\n  stage_size: 32MiB\n",
             mounts(&[mount("~/code/other", "/workspace/o", "staged")])
@@ -928,17 +1041,49 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         let rw =
             x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
         let writer = x.launch(&rw, "writer").await.unwrap();
-        let hog = Fill::at(x.f.root.join("hog"));
+        let mut hog = Fill::at(x.f.root.join("hog"));
+        // The host file's growth wakes the busy session's stage task; its walk before this one may
+        // make it wait first. A walk that ends just after the growth counts it as measured and
+        // wakes nothing, so the file goes and grows again until the pause is there.
+        std::fs::write(dir.join("holdpause"), b"").unwrap();
+        hog.down_to(floor + 768 * MIB);
+        let held = || std::fs::read_to_string(dir.join("pausing")).unwrap_or_default();
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut again = Instant::now() + Duration::from_secs(5);
+        while !held().contains(busy.container()) {
+            assert!(Instant::now() < end, "control: no walk: {:?}", held());
+            if Instant::now() >= again {
+                drop(hog);
+                // More than two of the floor's polls, so that it reads the space as free.
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                hog = Fill::at(x.f.root.join("hog"));
+                hog.down_to(floor + 768 * MIB);
+                again = Instant::now() + Duration::from_secs(5);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         hog.down_to(floor + 768 * MIB);
         let started = Instant::now();
         let fill = x.f.root.join("home/code/myproject/fill");
+        let looker = Looker::start(started, &x, &writer, fill.clone(), floor);
         write_until_killed(&writer, ("/workspace/p/fill", fill), hog, floor, 768 * MIB).await;
+        let gone = started.elapsed();
+        let still_held = held().contains(busy.container());
+        let times = looker.end();
+        let told = times.told(gone);
+        assert!(still_held, "control: the walk ended before that: {told}");
+        let entry = times.entry.and_then(|e| times.after_crossing(e));
         assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "the floor reacted within its poll"
+            entry.is_some_and(|e| e <= ENTRY_WITHIN),
+            "the floor's entry came {entry:?} after the crossing: {told}"
+        );
+        assert!(
+            gone < Duration::from_secs(20),
+            "the writer was gone within 20 s of its start: {told}"
         );
         let a = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(a["reason"], "disk-floor", "{a}");
+        std::fs::remove_file(dir.join("holdpause")).unwrap();
         x.stop(writer).await;
         x.stop(busy).await;
     });
