@@ -954,7 +954,7 @@ impl Lx {
     }
 
     /// [`with_floor`](Self::with_floor), with a wrapper as in [`with_podman`](Self::with_podman).
-    #[allow(dead_code)] // Only the floor kills of a session with a harness hold podman.
+    #[allow(dead_code)] // Only some of the disk tests hold podman.
     pub fn with_floor_and_podman(floor: DiskFloor, wrap: impl FnOnce(&Path) -> PathBuf) -> Self {
         Self::with_floor_podman_and_cleanup(floor, wrap, CleanupSchedule::PRODUCTION)
     }

@@ -214,6 +214,35 @@ async fn write_until_killed(
     floor: u64,
     room: u64,
 ) {
+    write_and_wait(r, (path, host), hog, floor, room)
+        .await
+        .killed("");
+}
+
+/// What [`write_and_wait`] saw.
+struct Wrote {
+    /// Whether the container was gone in time.
+    gone: bool,
+    saw: fill::Figures,
+}
+
+impl Wrote {
+    /// The writer was killed, and made the crossing itself. `told` ends the message of a failure.
+    fn killed(&self, told: &str) {
+        let Wrote { gone, saw } = self;
+        assert!(*gone, "not killed: {saw:?} {told}");
+        assert!(saw.written >= WRITER_STRETCH, "crossing: {saw:?} {told}");
+    }
+}
+
+/// [`write_until_killed`] without its checks, for a caller with more to say when they fail.
+async fn write_and_wait(
+    r: &Running,
+    (path, host): (&str, PathBuf),
+    hog: Fill,
+    floor: u64,
+    room: u64,
+) -> Wrote {
     let (code, out) = sh(r, &format!(": > {path}")).await;
     assert_eq!(code, 0, "{out}");
     let mut held = Held::start(hog, &[host], Some(floor + room), floor + WRITER_STRETCH);
@@ -222,8 +251,7 @@ async fn write_until_killed(
     let _ = sh(r, &script).await;
     let gone = gone_within(r.container(), Duration::from_secs(20)).await;
     let saw = held.end();
-    assert!(gone, "not killed: {saw:?}");
-    assert!(saw.written >= WRITER_STRETCH, "crossing: {saw:?}");
+    Wrote { gone, saw }
 }
 
 /// The floor kills an `rw` writer: mounts that had no limit at all before.
@@ -1707,8 +1735,9 @@ impl Times {
         self.crossing.and_then(|(c, _)| at.checked_sub(c))
     }
 
-    /// The four times and what was written past the crossing, for a message.
-    fn told(&self, gone: Duration) -> String {
+    /// The four times and what was written past the crossing, for a message. `gone` is `None` when
+    /// the container was still there.
+    fn told(&self, gone: Option<Duration>) -> String {
         let past = self
             .crossing
             .map(|(_, held)| self.written.saturating_sub(held) / MIB);
@@ -1836,11 +1865,13 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         let started = Instant::now();
         let fill = x.f.root.join("home/code/myproject/fill");
         let looker = Looker::start(started, &x, &writer, fill.clone(), floor);
-        write_until_killed(&writer, ("/workspace/p/fill", fill), hog, floor, 768 * MIB).await;
+        let wrote =
+            write_and_wait(&writer, ("/workspace/p/fill", fill), hog, floor, 768 * MIB).await;
         let gone = started.elapsed();
         let still_held = held().contains(busy.container());
         let times = looker.end();
-        let told = times.told(gone);
+        let told = times.told(wrote.gone.then_some(gone));
+        wrote.killed(&told);
         assert!(still_held, "control: the walk ended before that: {told}");
         let entry = times.entry.and_then(|e| times.after_crossing(e));
         assert!(
