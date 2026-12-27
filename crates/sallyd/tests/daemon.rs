@@ -2490,9 +2490,9 @@ fn rt_net_14_control_sock_answers_while_a_workspace_passes_a_socket() {
 
 /// RT-NET-15 on the real binary: `net.sock` waits 6 s for a close, made on the host and so past no
 /// filter, and `control.sock` lists both sessions within [`ANSWER`] all the while. Controls,
-/// in-test: the kernel took the option, and the request is answered only once that time is over, so
-/// its read waited for that close. (The time is below the proxy's limit for a request's head, so
-/// that there is an answer.)
+/// in-test: the kernel took the option that makes a close wait, and the request is answered only
+/// once that time is over, so its read waited for that close. (The time is below the proxy's limit
+/// for a request's head, so that there is an answer.)
 #[test]
 fn rt_net_15_control_sock_answers_while_net_sock_waits_for_a_close() {
     let linger = Duration::from_secs(6);
