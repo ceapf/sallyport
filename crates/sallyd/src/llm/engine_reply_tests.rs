@@ -44,6 +44,24 @@ fn reasoning_that_is_left_out_is_counted() {
     assert_eq!(counts, [None, Some(2), Some(5), Some(5)]);
 }
 
+/// So are those of a reply and of an event that are refused for their tool calls.
+#[test]
+fn the_reasoning_of_a_refused_reply_is_counted() {
+    let calls = vec![call("c1", "f"); MAX_TOOLS + 1];
+    let refused = json!({"content": null, "reasoning_content": "hmm", "tool_calls": calls});
+
+    let left = LeftOut::default();
+    let bytes = serde_json::to_vec(&reply(&refused, &json!("tool_calls"))).unwrap();
+    let whole = super::whole(&bytes, MODEL, &left);
+    assert_eq!((whole, left.bytes()), (Err(Fault::BadToolCall), Some(3)));
+
+    let left = LeftOut::default();
+    let mut chunks = Chunks::begin(MODEL.to_owned()).counting(left.clone());
+    let event = chunks.read(&serde_json::to_vec(&delta(&refused)).unwrap());
+    assert!(matches!(event, Err(Fault::BadToolCall)));
+    assert_eq!(left.bytes(), Some(3));
+}
+
 /// A whole reply with this message and finish reason.
 fn reply(message: &Value, finish: &Value) -> Value {
     json!({"choices": [{"index": 0, "message": message, "finish_reason": finish}]})
