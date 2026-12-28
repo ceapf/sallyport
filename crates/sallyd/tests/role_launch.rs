@@ -886,7 +886,7 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folde
         let ws = x.launch(&v, "w-gone").await.unwrap();
         let name = ws.name().to_owned();
         let e = x.launch(&v, "w-next").await.unwrap_err();
-        assert!(matches!(e, LaunchError::Overlap(_)), "control: {e:?}");
+        assert_held_by(&e, &id_of(&name), "control: before the drop");
         let scratch = ["git", "profiles"].map(|d| ws.paths().data_root().join(d));
         assert!(scratch.iter().all(|d| d.exists()), "control: {scratch:?}");
         std::fs::write(dir.join("existsfail"), b"").unwrap();
@@ -943,7 +943,7 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_waits_for_its_oper
         assert!(!exists(&name));
         assert_gave_up(&x);
         let e = x.launch(&v, "w-ops-held").await.unwrap_err();
-        assert!(matches!(e, LaunchError::Overlap(_)), "{e:?}");
+        assert_held_by(&e, &id_of(&name), "with an operation in flight");
         drop(running);
         let end = Instant::now() + Duration::from_secs(60);
         while x.sessions.is_live(&id_of(&name)) {

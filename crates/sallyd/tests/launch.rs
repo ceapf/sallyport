@@ -532,7 +532,8 @@ fn rt_fs_13_a_socket_in_a_mount_refuses_the_launch() {
     });
 }
 
-/// AMENDMENTS-02 B4 (RT-AG-08b): a second live session may not overlap a writable mount.
+/// AMENDMENTS-02 B4 (RT-AG-08b): a second live session may not overlap a writable mount: it is
+/// refused `overlap`, naming the first. Control: once the first has stopped, it launches.
 #[test]
 fn rt_ag_08b_overlapping_sessions_are_refused_while_the_first_is_live() {
     rt().block_on(async {
@@ -547,7 +548,7 @@ fn rt_ag_08b_overlapping_sessions_are_refused_while_the_first_is_live() {
         )]));
         let ra = x.launch(&a, "a").await.unwrap();
         let e = x.launch(&b, "b").await.unwrap_err();
-        assert!(matches!(e, LaunchError::Overlap(_)), "{e}");
+        assert_held_by(&e, ra.paths().id().as_str(), "while the first is live");
         x.stop(ra).await;
         let rb = x.launch(&b, "b2").await.unwrap();
         x.stop(rb).await;
@@ -1441,12 +1442,9 @@ fn rt_ag_08b_a_launch_result_sent_but_never_received_is_stopped() {
         let sent = poll_once(&mut launch);
         until("the launch sent its result", STOP_BOUND, || sent.yet()).await;
         assert!(exists(&name), "control: the container runs before the drop");
-        let refused = x.launch(&v, "unreceived-2").await;
-        assert!(
-            matches!(refused, Err(LaunchError::Overlap(_))),
-            "control: the folder is refused while the launch holds it: {:?}",
-            refused.map(|r| r.name().to_owned())
-        );
+        let when = "control: while the launch holds the folder";
+        let e = x.launch(&v, "unreceived-2").await.expect_err(when);
+        assert_held_by(&e, name.trim_start_matches("sp-ws-"), when);
         drop(launch);
         until("the container nobody received is gone", STOP_BOUND, || {
             !exists(&name)
@@ -1522,13 +1520,10 @@ fn rt_ag_08b_a_received_workspace_dropped_without_a_stop_is_stopped() {
         let r = x.launch(&v, "dropped").await.unwrap();
         let name = r.name().to_owned();
         assert!(exists(&name), "control: the container runs before the drop");
-        let refused = x.launch(&v, "dropped-2").await;
-        assert!(
-            matches!(refused, Err(LaunchError::Overlap(_))),
-            "control: the folder is refused while the handle lives: {:?}",
-            refused.map(|r| r.name().to_owned())
-        );
         let id = name.trim_start_matches("sp-ws-").to_owned();
+        let when = "control: while the handle lives";
+        let e = x.launch(&v, "dropped-2").await.expect_err(when);
+        assert_held_by(&e, &id, when);
         assert!(x.launcher.unconfirmed_containers().is_empty(), "control");
         drop(r);
         // Recorded at the drop, so a shutdown meanwhile exits naming it.
@@ -1552,18 +1547,21 @@ fn rt_ag_08b_a_received_workspace_dropped_without_a_stop_is_stopped() {
 /// past what a stop with nothing in flight takes from there to the release.
 const STILL_HELD: Duration = Duration::from_secs(5);
 
-/// Asserts `v`'s folder is refused as `overlap` for [`STILL_HELD`]; `tag` names the attempts.
-async fn assert_folder_held(x: &Lx, v: &sally_core::manifest::ValidatedManifest, tag: &str) {
+/// Asserts `v`'s folder is refused as `overlap` for [`STILL_HELD`], naming session `holder`;
+/// `tag` names the attempts.
+async fn assert_folder_held(
+    x: &Lx,
+    v: &sally_core::manifest::ValidatedManifest,
+    holder: &str,
+    tag: &str,
+) {
+    let when = "the folder was released while an operation of its session ran";
     let end = std::time::Instant::now() + STILL_HELD;
     let mut n = 0;
     while std::time::Instant::now() < end {
         n += 1;
         let refused = x.launch(v, &format!("{tag}-{n}")).await;
-        assert!(
-            matches!(refused, Err(LaunchError::Overlap(_))),
-            "the folder was released while an operation of its session ran: {:?}",
-            refused.map(|r| r.name().to_owned())
-        );
+        assert_held_by(&refused.expect_err(when), holder, when);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
@@ -1595,7 +1593,8 @@ fn rt_ag_08b_a_dropped_workspace_ends_its_operations_before_its_folder_is_releas
             !exists(&name)
         })
         .await;
-        assert_folder_held(&x, &v, "ops-dropped-held").await;
+        let id = name.trim_start_matches("sp-ws-");
+        assert_folder_held(&x, &v, id, "ops-dropped-held").await;
         drop(running);
         let again = relaunch(&x, &v, "ops-dropped-again").await;
         x.stop(again).await;
@@ -1622,7 +1621,8 @@ fn rt_ag_08b_a_stop_ends_the_operations_before_the_folder_is_released() {
         tokio::time::timeout(Duration::from_secs(1), ops.stopped())
             .await
             .expect("the operation in flight was not told to stop");
-        assert_folder_held(&x, &v, "ops-stopped-held").await;
+        let id = name.trim_start_matches("sp-ws-");
+        assert_folder_held(&x, &v, id, "ops-stopped-held").await;
         until("the log says what is waited for", STOP_BOUND, || {
             x.oplog_text().lines().any(|l| {
                 l.contains("a stopped session's folders wait for its operations to end")

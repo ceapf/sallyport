@@ -272,10 +272,7 @@ fn rt_ag_08b_a_failed_launch_keeps_its_claim_through_the_capped_cleanup() {
         assert!(e.to_string().contains("start refused"), "{e}");
         unmark("start-fails");
         let e = x.launch(&v, "during").await.unwrap_err();
-        assert!(
-            matches!(e, LaunchError::Overlap(_)),
-            "during the retries: {e}"
-        );
+        assert_held_by(&e, &id, "during the retries");
         until_within(&x, "sandbox.cleanup_abandoned", LONG_BOUND, || {
             x.events
                 .list()
@@ -299,7 +296,7 @@ fn rt_ag_08b_a_failed_launch_keeps_its_claim_through_the_capped_cleanup() {
         assert!(entry.contains(&format!("\"{id}\"")), "{entry}");
 
         let e = x.launch(&v, "after").await.unwrap_err();
-        assert!(matches!(e, LaunchError::Overlap(_)), "after the cap: {e}");
+        assert_held_by(&e, &id, "after the cap");
         assert!(exists(&name), "the container went while rm failed");
         let swept = x
             .launcher
@@ -849,7 +846,7 @@ fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_l
             "a listener on the failed launch's net.sock"
         );
         let e = x.launch(&v, "while-kept").await.unwrap_err();
-        assert!(matches!(e, LaunchError::Overlap(_)), "{e}");
+        assert_held_by(&e, &id, "while the retries hold the claim");
         assert!(!x.events.list().iter().any(|e| e == "sandbox.cleaned"));
         assert_eq!(
             x.launcher.unconfirmed_containers(),
@@ -915,10 +912,7 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
 
         parked.reached().await;
         let e = x.launch(&v, "while-held").await.unwrap_err();
-        assert!(
-            matches!(e, LaunchError::Overlap(_)),
-            "control: the folder is not held: {e}"
-        );
+        assert_held_by(&e, &id, "control: while the task is parked");
         for d in paths.created_dirs() {
             assert!(d.exists(), "control: {} not made", d.display());
         }
@@ -1024,10 +1018,7 @@ fn rt_ag_08b_a_lost_launchs_refusal_the_log_refuses_is_logged_as_not_written() {
 
         parked.reached().await;
         let e = x.launch(&v, "while-held").await.unwrap_err();
-        assert!(
-            matches!(e, LaunchError::Overlap(_)),
-            "control: the folder is not held: {e}"
-        );
+        assert_held_by(&e, &id, "control: while the task is parked");
         x.events.fail(&["sandbox.refuse"]);
         drop(parked);
         let e = launch.await.unwrap().unwrap_err();
@@ -1130,10 +1121,7 @@ async fn leaked_at(step: &str) {
         assert!(d.exists(), "control: {} removed", d.display());
     }
     let e = x.launch(&v, "while-leaked").await.unwrap_err();
-    assert!(
-        matches!(e, LaunchError::Overlap(_)),
-        "control: the folder was freed: {e}"
-    );
+    assert_held_by(&e, &id, "control: while the task's future is leaked");
     assert!(x.sessions.is_live(&id), "control: the claim was freed");
     assert!(lost_refusals(&x).is_empty(), "control: refused");
     assert!(guard_lines(&x).is_empty(), "control: the guard acted");
@@ -1171,10 +1159,7 @@ async fn lost_at(step: &str) {
         assert!(d.exists(), "parked: {} not made", d.display());
     }
     let e = x.launch(&v, "while-held").await.unwrap_err();
-    assert!(
-        matches!(e, LaunchError::Overlap(_)),
-        "parked: not held: {e}"
-    );
+    assert_held_by(&e, &id, "while the task is parked");
     at.go();
     let e = launch.await.unwrap().unwrap_err();
     assert!(

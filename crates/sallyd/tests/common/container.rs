@@ -15,8 +15,8 @@ use sallyd::daemon::bundled::{Bundled, EngineImage, parse_lock};
 use sallyd::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, HarnessRequest, ImageRef,
     InferenceRequest, InferenceSpec, Installation, LaunchError, Launcher, LauncherParts, ModelBind,
-    Podman, PodmanHost, Running, ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions,
-    TASK_VAR, UserIds, VerifiedModel, WorkspaceRequest, resolve_podman,
+    Podman, PodmanHost, ReserveError, Running, ScanLimits, SessionDirs, SessionId, SessionPaths,
+    Sessions, TASK_VAR, UserIds, VerifiedModel, WorkspaceRequest, resolve_podman,
 };
 
 use sallyd::session::{Registry, RegistryParts};
@@ -1924,6 +1924,17 @@ pub fn create_out_of_band(name: &str, label: Option<&str>) {
         made.status.success(),
         "{}",
         String::from_utf8_lossy(&made.stderr)
+    );
+}
+
+/// Asserts that `e` refuses a launch as an overlap with a folder that session `holder` holds
+/// (`overlap`, naming it), and for no other reason a reservation can have; `when` is told with it.
+#[allow(dead_code)] // Only the overlap tests are refused one.
+#[track_caller]
+pub fn assert_held_by(e: &LaunchError, holder: &str, when: &str) {
+    assert!(
+        matches!(e, LaunchError::Overlap(ReserveError::Overlap(c)) if c.session == holder),
+        "{when}: not refused as an overlap with session {holder}: {e:?}"
     );
 }
 
