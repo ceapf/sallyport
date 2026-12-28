@@ -19,7 +19,7 @@ use super::policy::{MountRule, Policy};
 use super::queue::tests::decide;
 use super::queue::{self, Approver, Client, DecideError, Decision, Desk, Limits, Ticket};
 use super::render::Prompt;
-use crate::rpc::agent::{Agent, MAX_FRAME};
+use crate::rpc::agent::{Agent, MAX_FRAME, Withdraw};
 use crate::rpc::mcp::{META_CAPABILITIES, META_VERSION, MODERN, Tool, ToolOutcome};
 use crate::rpc::testkit::{Sink, recorder};
 
@@ -313,10 +313,18 @@ async fn rt_ag_02_c_a_cancel_during_preparation_keeps_the_call_from_ever_being_s
     assert_eq!(f.gate.kept(), (0, 0));
 }
 
-/// A cancel that comes after its call has ended is not kept (a harness cannot grow the map).
+/// RT-AG-02: a cancel that comes after its call has ended is not kept (a harness cannot grow the
+/// map), sent on the socket or given to the gate itself, and a later call on the same connection
+/// is shown and, approved, runs once. Control: in-test, first, the cancel of a live call is kept
+/// until that call ends.
 #[tokio::test]
 async fn a_cancel_for_a_call_that_has_ended_leaves_nothing_behind() {
     let f = fx(Duration::from_secs(300), 5);
+    let n = f.gate.begin();
+    f.gate.withdraw(n, Withdraw::Cancel).await;
+    assert_eq!(f.gate.kept(), (1, 1), "control: a live call's cancel");
+    f.gate.forget(n);
+    assert_eq!(f.gate.kept(), (0, 0), "control: its end");
     let mut c = open(&f);
     let cancel = |id| json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}});
     for id in 1..20 {
@@ -331,6 +339,27 @@ async fn a_cancel_for_a_call_that_has_ended_leaves_nothing_behind() {
         }
     }
     until("all ended", || f.gate.kept() == (0, 0)).await;
+    // The gate itself: the control's call, the twenty above and one more, each ended.
+    let last = f.gate.begin();
+    f.gate.forget(last);
+    assert_eq!(last, n + 21, "control: each call above took a number");
+    for ended in n..=last {
+        f.gate.withdraw(ended, Withdraw::Cancel).await;
+    }
+    assert_eq!(f.gate.kept(), (0, 0), "a cancel of an ended call was kept");
+    c.send(&touch(100)).await;
+    let p = shown(&f, 1).await;
+    decide(&f.desk, &p.id, Decision::Approve, ME).await.unwrap();
+    // Replies of the calls above can still come first.
+    let reply = loop {
+        let r = c.recv().await;
+        if r["id"] == 100 {
+            break r;
+        }
+    };
+    assert_eq!(text(&reply), "ran");
+    assert_eq!(ran(&f).len(), 1);
+    assert_eq!(f.shown.prompts.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -371,6 +400,9 @@ fn ran(f: &Fx) -> Vec<Bound> {
     f.exec.ran.lock().unwrap().clone()
 }
 
+/// RT-AG-02 (a): a call nobody answers is denied `timeout` and never runs, and an approve after
+/// that is refused and recorded under the prompt's id. Control: in-test, first, the same call
+/// approved.
 #[tokio::test(start_paused = true)]
 async fn rt_ag_02_a_a_call_nobody_answers_times_out_and_never_runs() {
     let f = fx(Duration::from_secs(30), 5);
@@ -387,7 +419,18 @@ async fn rt_ag_02_a_a_call_nobody_answers_times_out_and_never_runs() {
         decide(&f.desk, &p.id, Decision::Approve, ME).await,
         Err(DecideError::UnknownId)
     );
+    assert_refused_unknown(&f, &p);
     assert_eq!(ran(&f).len(), 1);
+}
+
+/// The last entry is the refusal of a decision on `p`, which is not pending any more.
+fn assert_refused_unknown(f: &Fx, p: &Prompt) {
+    let rows = f.sink.rows();
+    let last = rows.last().expect("an entry");
+    assert_eq!(last.event, "approval.decide", "{last:?}");
+    assert_eq!(last.decision.as_deref(), Some("refuse"), "{last:?}");
+    assert_eq!(last.args["id"], p.id.as_str(), "{last:?}");
+    assert_eq!(last.args["reason"], "unknown-id", "{last:?}");
 }
 
 /// The in-test control of RT-AG-02 a and b: the same call, approved, on the same connection
@@ -412,6 +455,9 @@ async fn rt_ag_02_b_a_denied_call_never_runs() {
     assert_eq!(ran(&f).len(), 1);
 }
 
+/// RT-AG-02 (c): an approval runs its call once. A second decision on it, and one on a cancelled
+/// call's prompt, is refused `unknown-id` and recorded; an identical call asks again. Control:
+/// the first leg, approved.
 #[tokio::test]
 async fn rt_ag_02_c_an_approval_runs_once_and_is_never_reused() {
     let f = fx(Duration::from_secs(300), 5);
@@ -457,6 +503,7 @@ async fn rt_ag_02_c_an_approval_runs_once_and_is_never_reused() {
         decide(&f.desk, &third.id, Decision::Approve, ME).await,
         Err(DecideError::UnknownId)
     );
+    assert_refused_unknown(&f, &third);
     c.send(&touch(4)).await;
     let fourth = shown(&f, 4).await;
     assert_ne!(fourth.id, third.id);
@@ -467,6 +514,9 @@ async fn rt_ag_02_c_an_approval_runs_once_and_is_never_reused() {
     assert_eq!(ran(&f).len(), 1);
 }
 
+/// RT-AG-02 (d): other arguments under a pending call's id are refused `duplicate-id` on the same
+/// connection, and are a call of their own on another. Control: the approved call, which runs
+/// once with the arguments its prompt showed.
 #[tokio::test]
 async fn rt_ag_02_d_other_arguments_under_the_same_id_never_run_as_the_approved_ones() {
     let f = fx(Duration::from_secs(300), 5);
@@ -484,6 +534,7 @@ async fn rt_ag_02_d_other_arguments_under_the_same_id_never_run_as_the_approved_
     .await;
     let dup = a.recv().await;
     assert_eq!(dup["error"]["code"], -32600);
+    assert_eq!(dup["error"]["data"]["reason"], "duplicate-id");
     assert_eq!(f.exec.prepared.load(Ordering::SeqCst), 1);
     // Same id on another connection: a call of its own, with its own prompt and digest.
     b.send(&call(
@@ -639,6 +690,9 @@ async fn rt_ag_14_a_fetch_write_waits_for_approval_and_is_denied_on_timeout() {
     assert_eq!(f.shown.prompts.lock().unwrap().len(), 2);
 }
 
+/// RT-AG-02: a call that cannot be prepared is denied with its reason, and each denial has its
+/// `tool.deny` with that reason and the tool. The two calls are each other's control: each has a
+/// reason of its own.
 #[tokio::test]
 async fn a_call_the_executor_cannot_prepare_is_denied_and_audited() {
     let f = fx(Duration::from_secs(30), 5);
@@ -651,6 +705,9 @@ async fn a_call_the_executor_cannot_prepare_is_denied_and_audited() {
     c.send(&call(2, "shell", json!({"cmd": "not a list"})))
         .await;
     assert_eq!(text(&c.recv().await), "denied: bad-arguments");
+    let e = f.sink.last("tool.deny");
+    assert_eq!(e["code"], "bad-arguments");
+    assert_eq!(e["tool"], "shell");
 }
 
 /// The tool name whose preparation panics in [`Recording`].
@@ -658,12 +715,18 @@ const PREPARE_PANICS: &str = "prepare-panics";
 
 /// RT-AG-15 (a panic is a `session.crash`): a call whose preparation panics inside the production
 /// handler (`Gated`) is reported as a crash of `agent.call` within 5 s, which ends a real
-/// session, and gets no reply: it is never answered as an ordinary refusal.
+/// session, and gets no reply: it is never answered as an ordinary refusal. Control: in-test,
+/// first, a call with an unknown tool on the same connection gets its reply and its `tool.deny`.
 #[tokio::test]
 async fn a_call_whose_preparation_panics_is_a_crash_with_no_reply() {
     let mut f = fx(Duration::from_secs(30), 5);
     let mut c = open(&f);
-    c.send(&call(1, PREPARE_PANICS, json!({}))).await;
+    c.send(&call(1, "nope", json!({}))).await;
+    assert_eq!(text(&c.recv().await), "denied: unknown-tool", "control");
+    let before = f.sink.events();
+    let denied = before.iter().filter(|e| *e == "tool.deny").count();
+    assert_eq!(denied, 1, "control: {before:?}");
+    c.send(&call(2, PREPARE_PANICS, json!({}))).await;
     let crash = tokio::time::timeout(Duration::from_secs(5), f.crashes.recv())
         .await
         .expect("a crash report within 5 s")
@@ -678,46 +741,62 @@ async fn a_call_whose_preparation_panics_is_a_crash_with_no_reply() {
     let late = tokio::time::timeout(Duration::from_millis(500), c.r.read_line(&mut line)).await;
     assert!(late.is_err(), "the panicked call was answered: {line}");
     assert!(
-        !f.sink.events().iter().any(|e| e == "tool.deny"),
+        !f.sink.events()[before.len()..]
+            .iter()
+            .any(|e| e == "tool.deny"),
         "{:?}",
         f.sink.events()
     );
 }
 
+/// RT-AG-02: a denial whose entry cannot be written gets no reply, and nothing runs. Control:
+/// in-test, first, a call that the policy allows runs once on the same recording executor.
 #[tokio::test]
 async fn a_refusal_that_cannot_be_written_sends_no_reply() {
     use crate::rpc::agent::ToolHandler;
     let exec = std::sync::Arc::new(Recording::default());
-    let handler = |failing: bool| {
+    let none = || Policy {
+        builtin: vec![],
+        shell: ShellPolicy::Deny,
+        destructive_requires_approval: true,
+        fetch_writes: FetchWrites::Approve,
+        mounts: vec![],
+        mcp: vec![],
+    };
+    let handler = |failing: bool, policy: Policy| {
         let (sink, rec) = recorder("s-rt");
         sink.set_failing(failing);
-        let none = Policy {
-            builtin: vec![],
-            shell: ShellPolicy::Deny,
-            destructive_requires_approval: true,
-            fetch_writes: FetchWrites::Approve,
-            mounts: vec![],
-            mcp: vec![],
-        };
         let limits = Limits {
             timeout: Duration::from_secs(1),
             max_pending: 1,
         };
         let (crash, _) = crate::daemon::crash::CrashReporter::channel();
         let key = ActionKey::fresh().unwrap();
-        let (gate, _) = queue::new("s-rt".to_owned(), key, none, limits, rec, None, crash);
+        let (gate, _) = queue::new("s-rt".to_owned(), key, policy, limits, rec, None, crash);
         Gated::new(gate, std::sync::Arc::clone(&exec))
     };
+    let ran = || exec.ran.lock().unwrap().len();
     let ls = || -> Map<String, Value> { [("cmd".to_owned(), json!(["ls"]))].into_iter().collect() };
+    let allowing = Policy {
+        builtin: vec![BuiltinTool::Shell],
+        shell: ShellPolicy::Allow,
+        destructive_requires_approval: false,
+        ..none()
+    };
+    let out = handler(false, allowing)
+        .call(0, "shell".to_owned(), ls())
+        .await;
+    assert_eq!(out.unwrap().text, "ran", "control: an allowed call");
+    assert_eq!(ran(), 1, "control: the executor");
     // Written: a preparation refusal and a policy refusal are answered.
-    let h = handler(false);
+    let h = handler(false, none());
     let out = h.call(0, "shell".to_owned(), Map::new()).await;
     assert_eq!(out.unwrap().text, "denied: bad-arguments");
     let out = h.call(1, "shell".to_owned(), ls()).await;
     assert_eq!(out.unwrap().text, "denied: tool_not_granted");
     // Not written: nothing is answered and nothing runs.
-    let h = handler(true);
+    let h = handler(true, none());
     assert_eq!(h.call(2, "nope".to_owned(), Map::new()).await, None);
     assert_eq!(h.call(3, "shell".to_owned(), ls()).await, None);
-    assert!(exec.ran.lock().unwrap().is_empty());
+    assert_eq!(ran(), 1, "still exactly the control's one");
 }

@@ -311,6 +311,49 @@ fn rt_ag_16_conmon_ends_an_instance_with_no_sallyd() {
     });
 }
 
+/// RT-AG-16, the harness leg: with no `sallyd` at all, conmon ends a session's harness at its own
+/// `--timeout` too, and the `--rm` cleanup removes it. The helper asserts the product argv
+/// carries exactly `runtime.timeout` + 689 s before a short stand-in replaces the value.
+/// Control: the same product argv with `--timeout` left out, started first, is still listed once
+/// older than the stand-in.
+#[test]
+fn rt_ag_16_conmon_ends_a_harness_with_no_sallyd() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let v = x.f.load("");
+        let name = |tag: &str| format!("sp-h-{}-{tag}", x.scope);
+        let stand_in = Duration::from_secs(BACKSTOP_STAND_IN);
+        let control_from = std::time::Instant::now();
+        let argv = x.product_harness_argv(&v, "ctl");
+        let control = x.control(argv, LeaveOut::Timeout).await;
+        let from = std::time::Instant::now();
+        x.backstop_harness(&v, "run", BACKSTOP_STAND_IN).await;
+        for tag in ["ctl", "run"] {
+            assert!(listed_name(&name(tag)), "{tag}: listed after its start");
+        }
+        let took = from.elapsed();
+        assert!(took < stand_in / 2, "the subject took {took:?} to start");
+
+        let cap = std::time::Instant::now() + stand_in + Duration::from_secs(60);
+        while listed_name(&name("run")) {
+            assert!(
+                std::time::Instant::now() < cap,
+                "the harness outlived its --timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        while control_from.elapsed() < stand_in + Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(
+            listed_name(&name("ctl")),
+            "control: without --timeout it is still listed past the stand-in"
+        );
+        x.hermetic(&["rm".into(), "--force".into(), control]).await;
+        assert!(!listed_name(&name("ctl")), "the control is removed");
+    });
+}
+
 /// `podman pause`, as the disk watchdog freezes a container, then checks it is paused.
 async fn freeze(x: &Lx, id: &str) {
     x.hermetic(&["pause".into(), id.into()]).await;
@@ -532,7 +575,8 @@ fn rt_fs_13_a_socket_in_a_mount_refuses_the_launch() {
     });
 }
 
-/// AMENDMENTS-02 B4 (RT-AG-08b): a second live session may not overlap a writable mount.
+/// AMENDMENTS-02 B4 (RT-AG-08b): a second live session may not overlap a writable mount: it is
+/// refused `overlap`, naming the first. Control: once the first has stopped, it launches.
 #[test]
 fn rt_ag_08b_overlapping_sessions_are_refused_while_the_first_is_live() {
     rt().block_on(async {
@@ -547,7 +591,7 @@ fn rt_ag_08b_overlapping_sessions_are_refused_while_the_first_is_live() {
         )]));
         let ra = x.launch(&a, "a").await.unwrap();
         let e = x.launch(&b, "b").await.unwrap_err();
-        assert!(matches!(e, LaunchError::Overlap(_)), "{e}");
+        assert_held_by(&e, ra.paths().id().as_str(), "while the first is live");
         x.stop(ra).await;
         let rb = x.launch(&b, "b2").await.unwrap();
         x.stop(rb).await;
@@ -1084,10 +1128,12 @@ fn a_ps_listing_over_the_output_cap_is_refused_not_cut() {
 
 /// RT-AG-08b (from a security review): a session container of this
 /// installation that appears after the startup sweep (a `podman create` a killed `sallyd` left
-/// running) is removed by the periodic sweep within one period, audited first, while a live
-/// session's container survives the same sweeps. Without the sweep it would hold mounts the
-/// overlap rule does not know. A foreign container with a session name survives every sweep:
-/// one with no label (another daemon's, a test run's) and one with another installation's id.
+/// running) is removed by the periodic sweep (here one every 500 ms, seen gone within 30 s),
+/// with its `sandbox.orphan_removed`, while a live session's container survives the same sweeps
+/// (that the entry comes first: `rt_ag_08b_an_orphan_goes_only_after_its_entry`, `cleanup.rs`).
+/// Without the sweep it would hold mounts the overlap rule does not know. A foreign container
+/// with a session name survives every sweep: one with no label (another daemon's, a test run's)
+/// and one with another installation's id.
 /// Controls: the sweep loop and `Sessions::owns` (the late orphan, the live session); the label
 /// match (the two foreign containers), both layers together: podman's `--filter label=` and the
 /// comparison in `sandbox::orphans`. Removing one layer alone leaves the other refusing them,
@@ -1196,7 +1242,7 @@ fn is_full_id(id: &str) -> bool {
 /// RT-AG-08b, an inference instance's container: a live model session (its workspace and its
 /// inference instance under the session's id) and a labelled `sp-infer-<scope>-x` made out of
 /// band. Over the periodic sweeps the session's instance runs on with no orphan entry, and the
-/// other is removed after its entry (`sweep: periodic`, by its full ID). Controls, in the same
+/// other is removed, with its entry (`sweep: periodic`, by its full ID). Controls, in the same
 /// sweeps: the live instance (`Sessions::owns`) and an unlabelled `sp-infer-` container (the label
 /// match) are never taken.
 #[test]
@@ -1440,12 +1486,9 @@ fn rt_ag_08b_a_launch_result_sent_but_never_received_is_stopped() {
         let sent = poll_once(&mut launch);
         until("the launch sent its result", STOP_BOUND, || sent.yet()).await;
         assert!(exists(&name), "control: the container runs before the drop");
-        let refused = x.launch(&v, "unreceived-2").await;
-        assert!(
-            matches!(refused, Err(LaunchError::Overlap(_))),
-            "control: the folder is refused while the launch holds it: {:?}",
-            refused.map(|r| r.name().to_owned())
-        );
+        let when = "control: while the launch holds the folder";
+        let e = x.launch(&v, "unreceived-2").await.expect_err(when);
+        assert_held_by(&e, name.trim_start_matches("sp-ws-"), when);
         drop(launch);
         until("the container nobody received is gone", STOP_BOUND, || {
             !exists(&name)
@@ -1521,13 +1564,10 @@ fn rt_ag_08b_a_received_workspace_dropped_without_a_stop_is_stopped() {
         let r = x.launch(&v, "dropped").await.unwrap();
         let name = r.name().to_owned();
         assert!(exists(&name), "control: the container runs before the drop");
-        let refused = x.launch(&v, "dropped-2").await;
-        assert!(
-            matches!(refused, Err(LaunchError::Overlap(_))),
-            "control: the folder is refused while the handle lives: {:?}",
-            refused.map(|r| r.name().to_owned())
-        );
         let id = name.trim_start_matches("sp-ws-").to_owned();
+        let when = "control: while the handle lives";
+        let e = x.launch(&v, "dropped-2").await.expect_err(when);
+        assert_held_by(&e, &id, when);
         assert!(x.launcher.unconfirmed_containers().is_empty(), "control");
         drop(r);
         // Recorded at the drop, so a shutdown meanwhile exits naming it.
@@ -1547,31 +1587,24 @@ fn rt_ag_08b_a_received_workspace_dropped_without_a_stop_is_stopped() {
     });
 }
 
-/// How long a folder must stay refused after its container is gone while an operation runs: well
-/// past what a stop with nothing in flight takes from there to the release.
-const STILL_HELD: Duration = Duration::from_secs(5);
-
-/// Asserts `v`'s folder is refused as `overlap` for [`STILL_HELD`]; `tag` names the attempts.
-async fn assert_folder_held(x: &Lx, v: &sally_core::manifest::ValidatedManifest, tag: &str) {
-    let end = std::time::Instant::now() + STILL_HELD;
-    let mut n = 0;
-    while std::time::Instant::now() < end {
-        n += 1;
-        let refused = x.launch(v, &format!("{tag}-{n}")).await;
-        assert!(
-            matches!(refused, Err(LaunchError::Overlap(_))),
-            "the folder was released while an operation of its session ran: {:?}",
-            refused.map(|r| r.name().to_owned())
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+/// Waits for the log line of a stop whose five seconds for its operations have passed with one
+/// still in flight.
+async fn until_waited_for(x: &Lx) {
+    until("the log says what is waited for", STOP_BOUND, || {
+        x.oplog_text().lines().any(|l| {
+            l.contains("a stopped session's folders wait for its operations to end")
+                && l.contains("in_flight=\"1\"")
+        })
+    })
+    .await;
 }
 
 /// RT-AG-08b: a workspace handle dropped without a stop (its owner lost, a panicked supervisor)
 /// admits no operation of its session from that moment, tells the ones in flight to end, and
 /// keeps its folder refused to other sessions until the last one ended, though the container is
-/// gone: a write by the broker never lands in a folder another session holds. Control first:
-/// before the drop an operation is admitted; after the operation ends the folder launches.
+/// gone, also after the log has said what the stop waits for: a write by the broker never lands
+/// in a folder another session holds. Control first: before the drop an operation is admitted;
+/// after the operation ends the folder launches.
 #[test]
 fn rt_ag_08b_a_dropped_workspace_ends_its_operations_before_its_folder_is_released() {
     rt().block_on(async {
@@ -1594,7 +1627,10 @@ fn rt_ag_08b_a_dropped_workspace_ends_its_operations_before_its_folder_is_releas
             !exists(&name)
         })
         .await;
-        assert_folder_held(&x, &v, "ops-dropped-held").await;
+        let id = name.trim_start_matches("sp-ws-");
+        x.assert_folder_held(&v, id, "ops-dropped-held").await;
+        until_waited_for(&x).await;
+        x.assert_folder_held(&v, id, "ops-dropped-waited").await;
         drop(running);
         let again = relaunch(&x, &v, "ops-dropped-again").await;
         x.stop(again).await;
@@ -1602,8 +1638,9 @@ fn rt_ag_08b_a_dropped_workspace_ends_its_operations_before_its_folder_is_releas
 }
 
 /// RT-AG-08b: the launcher's stop itself admits no operation and keeps the folder refused until
-/// the last one ended, whatever its caller did before. Control first: before the stop an
-/// operation is admitted; after the operation ends the stop is confirmed and the folder launches.
+/// the last one ended, whatever its caller did before, also after the log has said what the stop
+/// waits for. Control first: before the stop an operation is admitted; after the operation ends
+/// the stop is confirmed and the folder launches.
 #[test]
 fn rt_ag_08b_a_stop_ends_the_operations_before_the_folder_is_released() {
     rt().block_on(async {
@@ -1621,14 +1658,10 @@ fn rt_ag_08b_a_stop_ends_the_operations_before_the_folder_is_released() {
         tokio::time::timeout(Duration::from_secs(1), ops.stopped())
             .await
             .expect("the operation in flight was not told to stop");
-        assert_folder_held(&x, &v, "ops-stopped-held").await;
-        until("the log says what is waited for", STOP_BOUND, || {
-            x.oplog_text().lines().any(|l| {
-                l.contains("a stopped session's folders wait for its operations to end")
-                    && l.contains("in_flight=\"1\"")
-            })
-        })
-        .await;
+        let id = name.trim_start_matches("sp-ws-");
+        x.assert_folder_held(&v, id, "ops-stopped-held").await;
+        until_waited_for(&x).await;
+        x.assert_folder_held(&v, id, "ops-stopped-waited").await;
         assert!(!stop.is_finished(), "the stop ended before the operation");
         drop(running);
         let _done = stop.await.unwrap().expect("the stop is confirmed");

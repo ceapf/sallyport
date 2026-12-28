@@ -158,6 +158,20 @@ impl Guard {
         String::from_utf8_lossy(&self.finish().stderr).into_owned()
     }
 
+    /// Its stderr line by line as it is written, to the end; `finish` then has none of it.
+    fn log_lines(&mut self) -> std::sync::mpsc::Receiver<String> {
+        use std::io::BufRead;
+        let log = std::io::BufReader::new(self.child().stderr.take().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in log.lines().map_while(Result::ok) {
+                // Read on when nobody listens: a full pipe would hold the daemon.
+                let _ = tx.send(line);
+            }
+        });
+        rx
+    }
+
     /// The pids of its direct children.
     fn children(&mut self) -> Vec<i32> {
         let id = self.id();
@@ -365,26 +379,36 @@ fn rt_fs_15_a_kept_stage_is_listed_escaped_through_the_cli() {
     }
 }
 
-/// From a security re-review: `serve` starts the periodic orphan sweep, at its
+/// RT-AG-08b (from a security re-review): `serve` starts the periodic orphan sweep, at its
 /// production period, after it serves; and the installation id whose label the sweep matches is
-/// kept 0600 in this daemon's own (private) state directory. Control: the `crash.spawn` of the
-/// sweep in `serve`.
+/// kept 0600 in this daemon's own (private) state directory. That the running sweep matches that
+/// id is not shown here: nothing in the log names it. Control: by hand, the `crash.spawn` of the
+/// sweep taken out of `serve` fails it.
 #[test]
-fn the_daemon_starts_its_orphan_sweep_with_its_own_installation_id() {
+fn rt_ag_08b_the_daemon_starts_its_orphan_sweep_with_its_own_installation_id() {
     let env = Env::new();
     let mut d = env.start();
     // `start` returned once control.sock exists, which serve binds after the id is created.
     let id_file = env.root.join("data/sallyport/installation");
     // The sweep's first line is written as soon as its task runs, before its first period.
-    std::thread::sleep(Duration::from_millis(500));
+    let started = "\"orphan sweep started\"";
+    let lines = d.log_lines();
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut log = String::new();
+    while !log.contains(started) {
+        let left = end.saturating_duration_since(Instant::now());
+        let line = lines
+            .recv_timeout(left)
+            .unwrap_or_else(|e| panic!("the orphan sweep was never started ({e}): {log}"));
+        log.push_str(&line);
+        log.push('\n');
+    }
     terminate(&mut d);
     let out = d.finish();
-    let log = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{log}");
+    let rest: Vec<String> = lines.iter().collect();
+    assert!(out.status.success(), "{log}{rest:?}");
     let serving = log.find("\"serving\"").expect("serving");
-    let sweep = log
-        .find("\"orphan sweep started\"")
-        .unwrap_or_else(|| panic!("the orphan sweep was never started: {log}"));
+    let sweep = log.find(started).unwrap();
     assert!(serving < sweep, "{log}");
     let line = log[sweep..].lines().next().unwrap();
     assert!(line.contains("period_secs=\"60\""), "{line}");

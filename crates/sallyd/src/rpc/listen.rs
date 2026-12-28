@@ -276,8 +276,38 @@ mod tests {
         assert_eq!(p.stopped.load(Ordering::SeqCst), 1);
     }
 
+    /// RT-AG-19: a peer with another UID is refused before a byte is read. A byte sent before the
+    /// accept is still unread when the connection is closed, so the client's read is a reset.
+    /// Control: in-test, first, for a peer with the expected UID the same byte is read, and the
+    /// client's read after it is an end of stream.
     #[tokio::test]
     async fn rt_ag_19_another_uid_is_refused_before_a_byte_is_read() {
+        for expected in [me(), me().wrapping_add(1)] {
+            let (d, l) = listener();
+            // Connected and written to before anything accepts.
+            let mut c = UnixStream::connect(d.path().join("s.sock")).await.unwrap();
+            c.write_all(b"x").await.unwrap();
+            let h = spawn(l, Arc::new(Probe::default()), 4, expected);
+            let mut b = [0u8; 1];
+            let bound = Duration::from_secs(5);
+            if expected == me() {
+                let read = tokio::time::timeout(bound, c.read_exact(&mut b)).await;
+                read.expect("control: no echo").unwrap();
+                assert_eq!(&b, b"x", "control: the echo");
+                c.shutdown().await.unwrap();
+                let read = tokio::time::timeout(bound, c.read(&mut b)).await;
+                assert_eq!(read.expect("control: no end").unwrap(), 0, "control");
+            } else {
+                let read = tokio::time::timeout(bound, c.read(&mut b)).await;
+                let read = read.expect("the connection was not closed");
+                assert_eq!(
+                    read.map_err(|e| e.kind()),
+                    Err(std::io::ErrorKind::ConnectionReset),
+                    "the byte was read"
+                );
+            }
+            h.shutdown().await;
+        }
         let (d, l) = listener();
         let p = Arc::new(Probe::default());
         let other = me().wrapping_add(1);

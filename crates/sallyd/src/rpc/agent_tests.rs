@@ -348,10 +348,20 @@ async fn rt_ag_06_control_methods_on_agent_sock_are_not_found() {
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 }
 
-/// RT-AG-13: resources, prompts, sampling, logging, unknown methods, batches and oversize frames
-/// are refused with `rpc.deny`; `tools/list` works in both lifecycles (above). In-test control:
-/// a tool call first reaches the handler (`calls` 1), and `calls` is still exactly 1 after the
-/// batch and the malformed frames.
+/// A `tools/list` under 2026 rules whose frame is exactly `depth` deep, the envelope, `params`,
+/// `_meta` and arrays in a member of it.
+fn nested_list(id: i64, depth: usize) -> Value {
+    let arrays = (4..depth).fold(json!([]), |inner, _| json!([inner]));
+    let mut m = req(id, "tools/list", json!({}));
+    m["params"]["_meta"]["x"] = arrays;
+    m
+}
+
+/// RT-AG-13: resources, prompts, sampling, logging, unknown methods, batches, a frame nested
+/// deeper than `MAX_DEPTH`, a key sent twice and oversize frames are refused with `rpc.deny`.
+/// Controls, in-test, first: a tool call reaches the handler (`calls` 1, and still exactly 1
+/// after the batch and the malformed frames), and `tools/list` is answered in both lifecycles,
+/// under the 2026 rules in a frame of exactly `MAX_DEPTH`.
 #[tokio::test]
 async fn rt_ag_13_mcp_surface_abuse_is_refused_and_audited() {
     let (agent, fake, sink) = setup();
@@ -363,6 +373,13 @@ async fn rt_ag_13_mcp_surface_abuse_is_refused_and_audited() {
         1,
         "control: handler calls"
     );
+    let r = c.call(&nested_list(101, message::MAX_DEPTH)).await;
+    assert_eq!(r["result"]["tools"][0]["name"], "echo", "control: {r}");
+    let mut old = start(&agent);
+    let hello = json!({"protocolVersion": "2025-11-25", "capabilities": {}});
+    old.call(&bare(1, "initialize", hello)).await;
+    let r = old.call(&bare(2, "tools/list", json!({}))).await;
+    assert_eq!(r["result"]["tools"][0]["name"], "echo", "control: {r}");
     let refused = [
         "resources/list",
         "resources/read",
@@ -393,7 +410,13 @@ async fn rt_ag_13_mcp_surface_abuse_is_refused_and_audited() {
         (e["id"].clone(), e["error"]["code"].clone()),
         (Value::Null, json!(-32600))
     );
-    // Malformed frames.
+    // Malformed frames. The last names `method` twice: a reader that takes the first sees a list,
+    // one that takes the last a call.
+    let deeper = serde_json::to_vec(&nested_list(62, message::MAX_DEPTH + 1)).unwrap();
+    let once = serde_json::to_string(&call(63, "echo")).unwrap();
+    let method = r#""method":"tools/call""#;
+    let twice = once.replacen(method, &format!(r#""method":"tools/list",{method}"#), 1);
+    assert_ne!(once, twice, "control: the second key is there");
     for (raw, reason) in [
         (&b"{"[..], "parse-error"),
         (b"\"x\"", "not-object"),
@@ -401,6 +424,8 @@ async fn rt_ag_13_mcp_surface_abuse_is_refused_and_audited() {
             br#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#,
             "bad-id",
         ),
+        (&deeper, "too-deep"),
+        (twice.as_bytes(), "parse-error"),
     ] {
         c.raw(raw).await;
         let e = c.recv().await.unwrap();
@@ -414,6 +439,8 @@ async fn rt_ag_13_mcp_surface_abuse_is_refused_and_audited() {
         "parse-error",
         "not-object",
         "bad-id",
+        "too-deep",
+        "parse-error",
     ]);
     assert_eq!(denies(&sink), expected);
     // A 1 MiB frame: recorded, answered with a null id, and the connection closed.
@@ -804,6 +831,62 @@ async fn rt_ag_17_a_peer_that_reads_nothing_holds_at_most_max_in_flight_replies(
     }
 }
 
+/// RT-AG-17: over the session's real listener at most [`MAX_CONNECTIONS`] connections are served
+/// at once. The ninth connects (the kernel queues it) and sends its call, which nobody reads: no
+/// byte comes back and the handler is not called, though one of the eight has another call
+/// answered meanwhile, until one of them closes. Control: in-test, first, the eight, all kept
+/// open, each have a call answered.
+#[tokio::test]
+async fn rt_ag_17_a_ninth_connection_waits_until_one_ends() {
+    assert_eq!(MAX_CONNECTIONS, 8);
+    let dir = std::env::temp_dir().join(format!("sp-agent-ninth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("agent.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (agent, fake, _) = setup();
+    let h = Arc::clone(&agent).listen(listener, rustix::process::getuid().as_raw());
+    let asked = async || {
+        let mut s = tokio::io::BufReader::new(UnixStream::connect(&path).await.unwrap());
+        s.write_all(&framed(&call(1, "echo"))).await.unwrap();
+        s
+    };
+    let answered = async |s: &mut tokio::io::BufReader<UnixStream>| {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), s.read_line(&mut line))
+            .await
+            .expect("no reply within 10 s")
+            .unwrap();
+        let r: Value = serde_json::from_str(&line).unwrap();
+        r["result"]["content"][0]["text"] == "ran echo"
+    };
+    let mut open = Vec::new();
+    for n in 1..=MAX_CONNECTIONS {
+        let mut s = asked().await;
+        assert!(answered(&mut s).await, "control: connection {n}");
+        open.push(s);
+    }
+    let mut ninth = asked().await;
+    let early = tokio::time::timeout(Duration::from_millis(200), ninth.fill_buf()).await;
+    assert!(early.is_err(), "the ninth connection was served: {early:?}");
+    let served = &mut open[0];
+    served.write_all(&framed(&call(2, "echo"))).await.unwrap();
+    assert!(
+        answered(served).await,
+        "control: the eight are still served"
+    );
+    let early = tokio::time::timeout(Duration::from_millis(200), ninth.fill_buf()).await;
+    assert!(early.is_err(), "served after a call of another: {early:?}");
+    let calls = fake.calls.load(Ordering::SeqCst);
+    assert_eq!(calls, MAX_CONNECTIONS + 1, "the ninth's call was run");
+    drop(open.pop());
+    assert!(answered(&mut ninth).await);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), MAX_CONNECTIONS + 2);
+    drop((open, ninth));
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same pipe with a peer that reads one reply a second: every id gets exactly one reply,
 /// its result or a recorded too-many-in-flight refusal; the connection stays open and every
 /// slot is free at the end.
@@ -1047,20 +1130,35 @@ async fn stop_ends_the_connection() {
     assert_eq!(c.recv().await, None);
 }
 
+/// RT-AG-19: a peer with another UID gets no byte from `agent.sock`, its call reaches no handler,
+/// and the refusal is recorded. Control: in-test, first, the same call to the same server over a
+/// listener that expects the test's own UID is answered and recorded.
 #[tokio::test]
 async fn rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded() {
     let dir = std::env::temp_dir().join(format!("sp-agent-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("agent.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (agent, fake, sink) = setup();
     let me = rustix::process::getuid().as_raw();
+    // A shutdown stops the server, so the control's listener is shut down last.
+    let own = dir.join("own.sock");
+    let listener = tokio::net::UnixListener::bind(&own).unwrap();
+    let served = Arc::clone(&agent).listen(listener, me);
+    let mut s = tokio::io::BufReader::new(UnixStream::connect(&own).await.unwrap());
+    s.write_all(&framed(&call(1, "echo"))).await.unwrap();
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), s.read_line(&mut line)).await;
+    read.expect("control: no reply").unwrap();
+    assert!(line.contains("ran echo"), "control: {line}");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "control");
+    assert_eq!(sink.events(), ["rpc.request"], "control");
+    drop(s);
+
+    let path = dir.join("agent.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let h = Arc::clone(&agent).listen(listener, me.wrapping_add(1));
     let mut s = UnixStream::connect(&path).await.unwrap();
-    let msg = serde_json::to_vec(&call(1, "echo")).unwrap();
-    let _ = s.write_all(&msg).await;
-    let _ = s.write_all(b"\n").await;
+    let _ = s.write_all(&framed(&call(1, "echo"))).await;
     let mut buf = Vec::new();
     let n = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1070,13 +1168,16 @@ async fn rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded() {
     .unwrap()
     .unwrap_or(0);
     assert_eq!(n, 0, "a refused peer got bytes back");
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(sink.events(), ["rpc.deny"]);
+    // Bytes read before a reset are kept there, though the read as a whole is an error.
+    assert!(buf.is_empty(), "a refused peer got bytes back: {buf:?}");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.events()[1..], ["rpc.deny"]);
     assert_eq!(
         sink.last("rpc.deny"),
         json!({"reason": "peer-uid", "uid": me})
     );
     h.shutdown().await;
+    served.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

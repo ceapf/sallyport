@@ -714,32 +714,49 @@ async fn stop_ends_a_live_connection() {
         .expect("stop left the connection open");
 }
 
+/// RT-AG-19: a peer with another UID gets no byte from `control.sock`, and the refusal is
+/// recorded. Control: in-test, first, the same request to the same server over a listener that
+/// expects the test's own UID is answered and recorded.
 #[tokio::test]
 async fn rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded() {
+    const LIST: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sessions.list\"}\n";
     let f = fx("peer");
     let dir = SockDir::new("peer");
-    let path = dir.0.join("control.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let me = rustix::process::getuid().as_raw();
     let (crash, _crashes) = crate::rpc::listen::CrashReporter::channel();
-    let h = crate::rpc::listen::spawn(
-        listener,
-        Arc::clone(&f.control),
-        1,
-        me.wrapping_add(1),
-        "control.sock",
-        crash,
-    );
+    let listen = |name: &str, uid: u32| {
+        let path = dir.0.join(name);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let control = Arc::clone(&f.control);
+        let crash = crash.clone();
+        let h = crate::rpc::listen::spawn(listener, control, 1, uid, "control.sock", crash);
+        (path, h)
+    };
+    // A shutdown stops the server, so the control's listener is shut down last.
+    let (own, served) = listen("own.sock", me);
+    let mut s = BufReader::new(UnixStream::connect(&own).await.unwrap());
+    s.write_all(LIST).await.unwrap();
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), s.read_line(&mut line)).await;
+    read.expect("control: no reply").unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert!(reply["result"].is_object(), "control: {reply}");
+    assert_eq!(f.sink.events(), ["rpc.request"], "control");
+    drop(s);
+
+    let (path, h) = listen("control.sock", me.wrapping_add(1));
     let mut s = UnixStream::connect(&path).await.unwrap();
-    let _ = s.write_all(b"{}\n").await;
+    let _ = s.write_all(LIST).await;
     let mut out = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await;
     assert!(out.is_empty());
+    assert_eq!(f.sink.events()[1..], ["rpc.deny"]);
     assert_eq!(
         f.sink.last("rpc.deny"),
         json!({"socket": "control", "reason": "peer-uid", "uid": me})
     );
     h.shutdown().await;
+    served.shutdown().await;
 }
 
 /// The client in the entry is the peer from `SO_PEERCRED`, over a real socket.
@@ -1592,6 +1609,65 @@ async fn decide_refuses_an_unknown_id_and_leaves_desk_refusals_to_the_desk() {
         desk_sink.last("approval.decide")["reason"],
         json!("digest-mismatch")
     );
+}
+
+/// RT-AG-20 over the control socket: an approve of a cut prompt is held to what its client says
+/// it showed. Without `full_shown`, or with another digest, it is refused with its reason, the
+/// desk records that with the prompt's id and the client, and the prompt stays. Control:
+/// in-test, first, a cut prompt approved there with its digest and `full_shown` gets its ticket.
+#[tokio::test]
+async fn rt_ag_20_an_approve_over_the_control_socket_is_held_to_what_the_client_showed() {
+    let f = fx("held-to-shown");
+    let desk_sink = f.session("s-1");
+    // One connection watches and another decides: no note comes between a request and its reply.
+    let (mut watcher, mut w) = (f.connect(), f.connect());
+    watcher.call("approvals.watch", json!({})).await;
+    let long = unrun(crate::approvals::render::ACTION_CHARS);
+    let approve = |p: &Value, digest: &Value, full_shown: Option<bool>| {
+        let mut d = json!({"id": p["id"], "decision": "approve", "digest": digest});
+        if let Some(shown) = full_shown {
+            d["full_shown"] = json!(shown);
+        }
+        d
+    };
+
+    let asked = f.ask("s-1", 1, &["echo", &long]);
+    let p = note(&mut watcher).await["params"].clone();
+    assert_eq!(p["truncated"], json!(true), "control: a cut prompt: {p}");
+    let d = approve(&p, &p["digest"], Some(true));
+    let r = w.call("approvals.decide", d).await;
+    assert_eq!(r["result"], json!({}), "control: {r}");
+    assert!(joined(asked).await.is_ok(), "control: the ticket");
+    let decided = desk_sink.last("approval.decide");
+    assert_eq!(decided["full_shown"], json!(true), "control: {decided}");
+    note(&mut watcher).await;
+
+    let asked = f.ask("s-1", 2, &["echo", &long]);
+    let p = note(&mut watcher).await["params"].clone();
+    let other = json!("0".repeat(64));
+    for (d, why) in [
+        (approve(&p, &p["digest"], None), "full-text-not-shown"),
+        (approve(&p, &other, Some(true)), "digest-mismatch"),
+    ] {
+        let r = w.call("approvals.decide", d).await;
+        assert_eq!(reason(&r), why);
+        let listed = w.call("approvals.list", json!({})).await;
+        assert_eq!(listed["result"]["prompts"][0]["id"], p["id"], "{why}");
+        let row = desk_sink
+            .rows()
+            .into_iter()
+            .rfind(|r| r.event == "approval.decide")
+            .unwrap();
+        assert_eq!(row.decision.as_deref(), Some("refuse"), "{why}");
+        assert_eq!(
+            row.args,
+            json!({"id": p["id"], "reason": why, "client": client()})
+        );
+    }
+    let deny = json!({"id": p["id"], "decision": "deny", "digest": p["digest"]});
+    let r = w.call("approvals.decide", deny).await;
+    assert_eq!(r["result"], json!({}), "{r}");
+    assert!(joined(asked).await.is_err());
 }
 
 /// A decision the desk could not write is told `audit-failed` (the

@@ -326,8 +326,9 @@ fn call(f: &Arc<crate::tools::tests::Fx>, args: Value) -> tokio::task::JoinHandl
 /// RT-AG-14, fetch on the wire: a `POST` with `fetch_writes: approve`
 /// stays pending with nothing dialled or sent upstream, is denied on timeout and on a human
 /// deny with nothing sent, reaches the upstream exactly once when approved, and its approval
-/// cannot be used again; a `GET` runs without a prompt. Fails without the approvals gate in
-/// front of `Tools::run` (the POST would reach the upstream before any decision).
+/// cannot be used again (nothing sent or dialled, no further `egress.allow`, also counted at the
+/// end); a `GET` runs without a prompt. Control: the approved leg. Fails without the approvals
+/// gate in front of `Tools::run` (the POST would reach the upstream before any decision).
 #[tokio::test]
 async fn rt_ag_14_fetch_a_write_reaches_the_upstream_only_once_approved() {
     use crate::approvals::queue::Decision;
@@ -427,6 +428,7 @@ async fn rt_ag_14_fetch_a_write_reaches_the_upstream_only_once_approved() {
         1,
         "a reused approval dials nothing"
     );
+    assert_eq!(allowed(), 1, "a reused approval has no egress entry");
     // A read runs without a prompt.
     let got = bounded(
         "get",
@@ -436,6 +438,8 @@ async fn rt_ag_14_fetch_a_write_reaches_the_upstream_only_once_approved() {
     assert!(got.starts_with("{\"body\":\"ok\""), "{got}");
     assert_eq!(f.prompts().len(), 2);
     assert_eq!(r.seen().len(), 2);
+    // An entry of the reuse that came late would be a third.
+    assert_eq!(allowed(), 2, "{:?}", r.sink.events());
 }
 
 /// Security review M1: the grant host's header is refused at prepare, on that host only, so no

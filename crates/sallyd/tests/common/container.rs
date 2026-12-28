@@ -15,8 +15,8 @@ use sallyd::daemon::bundled::{Bundled, EngineImage, parse_lock};
 use sallyd::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, HarnessRequest, ImageRef,
     InferenceRequest, InferenceSpec, Installation, LaunchError, Launcher, LauncherParts, ModelBind,
-    Podman, PodmanHost, Running, ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions,
-    TASK_VAR, UserIds, VerifiedModel, WorkspaceRequest, resolve_podman,
+    Podman, PodmanHost, ReserveError, Running, ScanLimits, SessionDirs, SessionId, SessionPaths,
+    Sessions, TASK_VAR, UserIds, VerifiedModel, WorkspaceRequest, resolve_podman,
 };
 
 use sallyd::session::{Registry, RegistryParts};
@@ -1244,6 +1244,22 @@ impl Lx {
         let _done = self.launcher.confirm(&gone).await.unwrap();
     }
 
+    /// Asserts that for five seconds each launch of `v` is refused as an overlap with session
+    /// `holder`, whose container is gone and which has an operation in flight: well past what a
+    /// stop with nothing in flight takes from there to the release. `tag` names the attempts.
+    #[allow(dead_code)] // Only the launch and role launch tests hold an operation.
+    pub async fn assert_folder_held(&self, v: &ValidatedManifest, holder: &str, tag: &str) {
+        let when = "the folder was released while an operation of its session ran";
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut n = 0;
+        while std::time::Instant::now() < end {
+            n += 1;
+            let refused = self.launch(v, &format!("{tag}-{n}")).await;
+            assert_held_by(&refused.expect_err(when), holder, when);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
     /// Drops `r` as a `sallyd` killed outright leaves it: on a thread with no runtime, so no
     /// stop can be spawned and its container keeps running (the product's no-runtime path).
     /// Asserts the one oplog line that leaves it to the next start's sweep.
@@ -1457,7 +1473,7 @@ impl Lx {
     }
 
     /// [`Lx::control_workspace`] from `image` instead of the test image.
-    #[allow(dead_code)] // Only the escape and rpc tests run image controls.
+    #[allow(dead_code)] // Only the escape, rpc and session tests run image controls.
     pub async fn control_workspace_image(
         &self,
         v: &ValidatedManifest,
@@ -1501,6 +1517,23 @@ impl Lx {
     pub async fn backstop_instance(&self, tag: &str, secs: u64) -> String {
         self.backstop(self.product_instance_argv(tag), ENGINE_TIMEOUT, secs)
             .await
+    }
+
+    /// [`Lx::backstop_workspace`] for a harness, on the test image, whose command idles.
+    #[allow(dead_code)] // Only the launch tests run the backstop.
+    pub async fn backstop_harness(&self, v: &ValidatedManifest, tag: &str, secs: u64) -> String {
+        let argv = self.product_harness_argv(v, tag);
+        self.backstop(argv, v.manifest().runtime.timeout, secs)
+            .await
+    }
+
+    /// The product-built harness argv for `v` and session `tag`, its session's directories made.
+    #[allow(dead_code)] // Only the launch tests run the backstop.
+    pub fn product_harness_argv(&self, v: &ValidatedManifest, tag: &str) -> Vec<String> {
+        let paths = self.paths(tag);
+        let dirs = SessionDirs::create(&paths, &self.xdg, &[], 0).unwrap();
+        let common = self.common_args(&dirs);
+        sallyd::sandbox::harness_argv(&common, &paths, v, &test_image(), &super::task()).unwrap()
     }
 
     /// The product-built inference argv of [`engine_spec`] for session `tag`, its session's
@@ -1924,6 +1957,17 @@ pub fn create_out_of_band(name: &str, label: Option<&str>) {
         made.status.success(),
         "{}",
         String::from_utf8_lossy(&made.stderr)
+    );
+}
+
+/// Asserts that `e` refuses a launch as an overlap with a folder that session `holder` holds
+/// (`overlap`, naming it), and for no other reason a reservation can have; `when` is told with it.
+#[allow(dead_code)] // Only the overlap tests are refused one.
+#[track_caller]
+pub fn assert_held_by(e: &LaunchError, holder: &str, when: &str) {
+    assert!(
+        matches!(e, LaunchError::Overlap(ReserveError::Overlap(c)) if c.session == holder),
+        "{when}: not refused as an overlap with session {holder}: {e:?}"
     );
 }
 

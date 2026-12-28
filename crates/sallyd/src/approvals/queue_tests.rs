@@ -319,8 +319,9 @@ async fn rt_ag_20_an_approve_with_another_digest_is_refused_and_leaves_the_promp
 }
 
 /// RT-AG-20: a cut prompt is approved only after its full text was shown: without `full_shown`
-/// the approve is refused and the prompt stays; with it (the in-test control) it is approved and
-/// the entry records `full_shown`. A deny never needs it.
+/// the approve is refused, recorded with the id and the client, and the prompt stays; with it
+/// (the in-test control) it is approved and the entry records `full_shown`. A deny never needs
+/// it.
 #[tokio::test]
 async fn rt_ag_20_a_cut_prompt_is_approved_only_after_its_full_text_was_shown() {
     let f = fx(5);
@@ -334,10 +335,7 @@ async fn rt_ag_20_a_cut_prompt_is_approved_only_after_its_full_text_was_shown() 
         .decide(&id, Decision::Approve, ME, seen(&digest, false))
         .await;
     assert_eq!(r, Err(DecideError::FullTextNotShown));
-    assert_eq!(
-        f.sink.last("approval.decide")["reason"],
-        "full-text-not-shown"
-    );
+    assert_refused_unshown(&f, &id);
     assert_eq!(f.desk.list().len(), 1, "still pending");
     let shown = f
         .desk
@@ -363,10 +361,24 @@ async fn rt_ag_20_a_cut_prompt_is_approved_only_after_its_full_text_was_shown() 
     assert!(joined(h).await.is_err());
 }
 
+/// The last entry is the refusal of prompt `id`'s approve whose full text was not shown, with the
+/// client that sent it.
+fn assert_refused_unshown(f: &Fx, id: &str) {
+    let last = f.sink.rows().pop().unwrap();
+    assert_eq!(
+        (last.event.as_str(), last.decision.as_deref()),
+        ("approval.decide", Some("refuse"))
+    );
+    assert_eq!(
+        last.args,
+        json!({"id": id, "reason": "full-text-not-shown", "client": {"uid": 1000, "pid": 42}})
+    );
+}
+
 /// RT-AG-20: a full text over the wire cap is never sent, so the prompt cannot be approved at
-/// all; it can only be denied. Control: return value, by
-/// `rt_ag_20_a_cut_prompt_is_approved_only_after_its_full_text_was_shown` (same fixture, same
-/// `seen(&digest, true)`; only the length differs).
+/// all, which is recorded with the id and the client; it can only be denied. Control: return
+/// value, by `rt_ag_20_a_cut_prompt_is_approved_only_after_its_full_text_was_shown` (same
+/// fixture, same `seen(&digest, true)`; only the length differs).
 #[tokio::test]
 async fn rt_ag_20_a_prompt_whose_full_text_is_over_the_wire_cap_is_deny_only() {
     let f = fx(5);
@@ -380,6 +392,7 @@ async fn rt_ag_20_a_prompt_whose_full_text_is_over_the_wire_cap_is_deny_only() {
         .decide(&id, Decision::Approve, ME, seen(&digest, true))
         .await;
     assert_eq!(r, Err(DecideError::FullTextNotShown));
+    assert_refused_unshown(&f, &id);
     assert_eq!(f.desk.list().len(), 1);
     decide(&f.desk, &id, Decision::Deny, ME).await.unwrap();
     assert!(joined(h).await.is_err());

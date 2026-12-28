@@ -1228,10 +1228,11 @@ fn rt_ag_15_nothing_of_a_session_follows_its_stop() {
 /// RT-AG-15 with a prompt pending at the stop (#65): with a watcher
 /// attached, a shell call waits for its answer; the stop withdraws the prompt (`approval.withdraw`
 /// `session-stop`) and denies the call before `session.stop`, the watcher is told the prompt
-/// closed, the call gets its refusal, and nothing of the session follows. The defence is the desk's
-/// stop step (without it the prompt outlives the session's entries). Control: in-test, first, the
-/// same call in a session of its own, approved and not stopped: the same looks find its `tool.run`
-/// and its file.
+/// closed, a reply, if one comes, is a refusal, and nothing of the session follows. The defence is
+/// the desk's stop step (without it the listener's shutdown still withdraws the prompt before
+/// `session.stop`, but with reason `closed`, and only the check of the reason fails). Control:
+/// in-test, first, the same call in a session of its own, approved and not stopped: it is answered
+/// without an error, and the same looks find its `tool.run` and its file.
 #[test]
 fn rt_ag_15_a_prompt_pending_at_the_stop_is_withdrawn_before_it() {
     let ran = |r: &Rx, at: &Path| {
@@ -1277,6 +1278,8 @@ fn rt_ag_15_a_prompt_pending_at_the_stop_is_withdrawn_before_it() {
             let read = tokio::time::timeout(Duration::from_secs(30), read).await;
             read.expect("control: no reply").unwrap();
             assert_eq!(ran(&r, &at), (1, true), "control: {reply}");
+            let told: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(told["result"]["isError"], json!(false), "control: {told}");
             r.reg.stop(&s.id, StopReason::Request).await;
             return;
         }
@@ -1367,7 +1370,7 @@ fn meta() -> Value {
 }
 
 /// #91: a connection task's `rpc.request` whose append is still running when the
-/// listener aborts the task at its grace lands before `session.stop`, never after it. Control:
+/// listener aborts the task at its grace lands before `session.stop`, never after it. The defence:
 /// the seal (`session.stop` written through the session's handle after its writes in flight).
 #[test]
 fn rt_ag_15_an_rpc_entry_being_written_at_the_stop_lands_before_session_stop() {
@@ -1413,7 +1416,7 @@ fn rt_ag_15_an_rpc_entry_being_written_at_the_stop_lands_before_session_stop() {
 /// held in its `session.crash` append (step 2), with the listener still up, while that
 /// `rpc.request` lands. The call reaches the tools during step 2 and is denied
 /// `session-stopping`: no `tool.run`, no effect, and its `tool.deny` precedes `session.stop`.
-/// Control: `ops.close()` before the first await in `session/supervise.rs` (without it the call
+/// The defence: `ops.close()` before the first await in `session/supervise.rs` (without it the call
 /// enters, and `tool.run` is written). Each held write holds the seal's order, so the call's
 /// later entries are checked after the release.
 #[test]

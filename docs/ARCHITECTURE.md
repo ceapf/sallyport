@@ -285,8 +285,9 @@ for token with the one the builder writes for the role and network mode; the old
 In `run` mode the relay starts the image's harness command as its child, with no arguments,
 and exits with the child's status; a lost listener kills the child. The bundled image's command is
 the reference harness (`images/harness/harness`). It takes its task from `SALLY_TASK`, and without
-one it ends at once with status 1. The task's text is in no argv: the `create` names the variable
-alone, and that one podman has the value in its environment, which is otherwise fixed. `check_argv`
+one it ends at once with status 1. The task's text is in no argv of `sallyd`'s or podman's: the
+`create` names the variable alone, and that one podman has the value in its environment, which is
+otherwise fixed. The command line of `sally run` holds it until the run ends (#605). `check_argv`
 requires the name once for the harness and refuses it with a value, for another role and for the
 mount-link probe, and any other variable named alone. A podman that has no value for it leaves it
 out and says nothing, so the config check compares the container's with the session's, byte for
@@ -1199,8 +1200,9 @@ request is `-32000` with `data`
     nothing is marked, so a line that reads as `sally`'s own may be the harness's: the exit status
     and `sally session changes` are what to trust.
     It asks nothing, reads no standard input after the consent and never watches the approvals:
-    another notification than its own session's output or end stops the run as out of turn. A
-    terminal narrower than 40 columns is refused, the one asked on too. A paused reader of its
+    another notification than its own session's output or end stops the run as out of turn. What
+    is typed meanwhile stays in the terminal's input, and the shell reads it after the run (#606).
+    A terminal narrower than 40 columns is refused, the one asked on too. A paused reader of its
     output ends the run and stops the session once a write of `sallyd`'s blocks for 10 s, which
     takes output enough to back up that far. The user starts `sally approve` first: while none
     runs, each request is denied `no-approver` at once.

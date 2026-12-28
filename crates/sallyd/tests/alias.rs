@@ -4,6 +4,8 @@
 //!
 //! RT-AG-08b (one manifest): a manifest that mounts a bind alias of one of its own folders, or
 //! of a folder containing one, beside it is refused `overlap` at validation by the same identity.
+//! RT-AG-08b (two sessions): a second session that mounts such an alias of a live session's
+//! folder is refused `overlap` when it reserves.
 //!
 //! The validator must see the alias, and an unprivileged user cannot bind-mount on the host. The
 //! test therefore re-runs itself in a private mount namespace inside podman's rootless user
@@ -23,6 +25,7 @@ use std::path::Path;
 use std::process::Command;
 
 use sally_core::manifest::{Code, HostEnv, Rejected, Validated, load};
+use sallyd::sandbox::{ReserveError, Sessions, claims};
 
 mod common;
 use common::container::podman;
@@ -48,36 +51,7 @@ fn rt_fs_14_a_bind_alias_of_a_protected_folder_is_refused() {
     if std::env::var_os(INNER).is_some() {
         return inner();
     }
-    let exe = std::env::current_exe().unwrap();
-    let flag = format!("{INNER}=1");
-    let out = podman(&[
-        "unshare",
-        "unshare",
-        "-m",
-        "--propagation",
-        "private",
-        "env",
-        &flag,
-        exe.to_str().unwrap(),
-        "--exact",
-        NAME,
-        "--nocapture",
-        "--test-threads=1",
-    ]);
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.status.success(), "{text}");
-    assert!(text.contains(DONE), "the inner run happened: {text}");
-    let info = podman(&["unshare", "cat", "/proc/self/mountinfo"]);
-    let info = String::from_utf8_lossy(&info.stdout);
-    // Only this test's prefix: other tests' overlays live in the pause namespace meanwhile.
-    assert!(
-        !info.contains(PREFIX),
-        "a test mount leaked into the pause namespace: {info}"
-    );
+    in_private_mounts(INNER, NAME, DONE, PREFIX);
 }
 
 const AG_INNER: &str = "SP_RT_AG_08B_INNER";
@@ -92,8 +66,65 @@ fn rt_ag_08b_one_manifest_mounting_an_alias_of_its_own_folder_is_refused() {
     if std::env::var_os(AG_INNER).is_some() {
         return ag_inner();
     }
+    in_private_mounts(AG_INNER, AG_NAME, AG_DONE, AG_PREFIX);
+}
+
+const PAIR_INNER: &str = "SP_RT_AG_08B_PAIR_INNER";
+const PAIR_NAME: &str =
+    "rt_ag_08b_a_second_session_mounting_an_alias_of_a_live_sessions_folder_is_refused";
+const PAIR_DONE: &str = "RT-AG-08b pair inner: 1 control and 6 cases checked";
+const PAIR_PREFIX: &str = "sallyd-argv-ag08b2-";
+
+/// RT-AG-08b, two sessions: while one holds a folder, a second whose one mount is a bind alias
+/// of it, of a folder below it or of one above it is refused `overlap` by directory identity
+/// when it reserves, in both orders. No container: each manifest's claims are taken by a fresh
+/// `Sessions`. Control: in-test, first, an alias of an unrelated folder is reserved beside it.
+#[test]
+fn rt_ag_08b_a_second_session_mounting_an_alias_of_a_live_sessions_folder_is_refused() {
+    if std::env::var_os(PAIR_INNER).is_some() {
+        return pair_inner();
+    }
+    in_private_mounts(PAIR_INNER, PAIR_NAME, PAIR_DONE, PAIR_PREFIX);
+}
+
+/// Runs in the private mount namespace of [`PAIR_NAME`].
+fn pair_inner() {
+    let at = Aliased::new(PAIR_PREFIX);
+    let claimed = |(folder, mode): Mount<'_>| {
+        let body = mounts(&[mount(&format!("~/code/{folder}"), "/workspace/p", mode)]);
+        let v = load(&format!("{HEADER}{body}"), &at.env, &BTreeSet::new()).unwrap();
+        claims(&v.manifest).unwrap()
+    };
+    // What the second session's reservation says while the first one holds its folder.
+    let second = |first: Mount<'_>, then: Mount<'_>| {
+        let sessions = Sessions::new(8, 8);
+        sessions.reserve("first", claimed(first), 1).unwrap();
+        sessions.reserve("second", claimed(then), 1)
+    };
+    let r = second(("proj", "rw"), ("elsewhere", "rw"));
+    assert!(r.is_ok(), "control: an unrelated alias: {r:?}");
+    for (a, b) in [
+        (("proj", "rw"), ("mirror", "ro")),
+        (("proj", "rw"), ("mirror/docs", "brokered")),
+        (("proj/docs", "brokered"), ("mirror", "rw")),
+    ] {
+        for (first, then) in [(a, b), (b, a)] {
+            match second(first, then) {
+                Err(ReserveError::Overlap(c)) => assert_eq!(c.session, "first", "{c:?}"),
+                other => panic!("{first:?} then {then:?}: {other:?}, want overlap"),
+            }
+        }
+    }
+    drop(at);
+    println!("{PAIR_DONE}");
+}
+
+/// Runs the test `name` again with `inner` set, in a private mount namespace inside podman's
+/// user namespace. It passed there and printed `done`, and no mount under `prefix` reached the
+/// namespace that later podman calls share.
+fn in_private_mounts(inner: &str, name: &str, done: &str, prefix: &str) {
     let exe = std::env::current_exe().unwrap();
-    let flag = format!("{AG_INNER}=1");
+    let flag = format!("{inner}=1");
     let out = podman(&[
         "unshare",
         "unshare",
@@ -104,7 +135,7 @@ fn rt_ag_08b_one_manifest_mounting_an_alias_of_its_own_folder_is_refused() {
         &flag,
         exe.to_str().unwrap(),
         "--exact",
-        AG_NAME,
+        name,
         "--nocapture",
         "--test-threads=1",
     ]);
@@ -114,72 +145,95 @@ fn rt_ag_08b_one_manifest_mounting_an_alias_of_its_own_folder_is_refused() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.status.success(), "{text}");
-    assert!(text.contains(AG_DONE), "the inner run happened: {text}");
+    assert!(text.contains(done), "the inner run happened: {text}");
     let info = podman(&["unshare", "cat", "/proc/self/mountinfo"]);
     let info = String::from_utf8_lossy(&info.stdout);
+    // Only this test's prefix: other tests' overlays live in the pause namespace meanwhile.
     assert!(
-        !info.contains(AG_PREFIX),
+        !info.contains(prefix),
         "a test mount leaked into the pause namespace: {info}"
     );
 }
 
-/// Runs in the private mount namespace: `~/code/mirror` is a bind alias of `~/code/proj`, and
-/// `~/code/elsewhere` one of the unrelated `~/code/other`, built the same way.
+/// A home made in the private mount namespace: `~/code/mirror` is a bind alias of `~/code/proj`,
+/// and `~/code/elsewhere` one of the unrelated `~/code/other`, built the same way. The binds are
+/// declared before the root, so dropped first: a failed assertion unmounts before the removal.
+struct Aliased {
+    _binds: [Bound; 2],
+    _root: Root,
+    env: HostEnv,
+    code: std::path::PathBuf,
+}
+
+impl Aliased {
+    /// The home, in a directory of its own named from `prefix`. Control, checked here: each
+    /// alias, and a folder reached through it, is its own canonical path and does not nest with
+    /// the real folder's path, so only the identity can refuse it.
+    fn new(prefix: &str) -> Self {
+        let root = Root(
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{prefix}{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&root.0);
+        let home = root.0.join("home");
+        for d in [
+            "code/proj/docs",
+            "code/other/docs",
+            "code/mirror",
+            "code/elsewhere",
+        ] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let home = std::fs::canonicalize(home).unwrap();
+        let env = HostEnv {
+            home: home.clone(),
+            other_homes: Vec::new(),
+            xdg_config_home: None,
+            xdg_data_home: None,
+            xdg_state_home: None,
+            configured_binaries: Vec::new(),
+            refused_fs_kinds: Vec::new(),
+            xdg_runtime_dir: None,
+            podman_storage: Vec::new(),
+            env_dirs: Vec::new(),
+            nproc: 8,
+            mem_bytes: 16 << 30,
+        };
+        let code = home.join("code");
+        let binds = [
+            Bound::new(&code.join("proj"), &code.join("mirror")),
+            Bound::new(&code.join("other"), &code.join("elsewhere")),
+        ];
+        for alias in ["mirror", "mirror/docs", "elsewhere", "elsewhere/docs"] {
+            let p = code.join(alias);
+            assert_eq!(
+                std::fs::canonicalize(&p).unwrap(),
+                p,
+                "control: {alias} is its own realpath"
+            );
+            assert!(
+                !p.starts_with(code.join("proj")) && !code.join("proj").starts_with(&p),
+                "control: {alias} does not nest with proj"
+            );
+        }
+        Self {
+            _binds: binds,
+            _root: root,
+            env,
+            code,
+        }
+    }
+}
+
+/// Runs in the private mount namespace of [`AG_NAME`].
 fn ag_inner() {
-    let root = Root(
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{AG_PREFIX}{}", std::process::id())),
-    );
-    let _ = std::fs::remove_dir_all(&root.0);
-    let home = root.0.join("home");
-    for d in [
-        "code/proj/docs",
-        "code/other/docs",
-        "code/mirror",
-        "code/elsewhere",
-    ] {
-        std::fs::create_dir_all(home.join(d)).unwrap();
-    }
-    let home = std::fs::canonicalize(home).unwrap();
-    let env = HostEnv {
-        home: home.clone(),
-        other_homes: Vec::new(),
-        xdg_config_home: None,
-        xdg_data_home: None,
-        xdg_state_home: None,
-        configured_binaries: Vec::new(),
-        refused_fs_kinds: Vec::new(),
-        xdg_runtime_dir: None,
-        podman_storage: Vec::new(),
-        env_dirs: Vec::new(),
-        nproc: 8,
-        mem_bytes: 16 << 30,
-    };
-    let code = home.join("code");
-    // Declared after `root`, so dropped first: a failed assertion unmounts before the removal.
-    let _binds = [
-        Bound::new(&code.join("proj"), &code.join("mirror")),
-        Bound::new(&code.join("other"), &code.join("elsewhere")),
-    ];
-    // Control: each alias, and a folder reached through it, is its own canonical path and does
-    // not nest with the real folder's path, so only the identity can refuse it.
-    for alias in ["mirror", "mirror/docs", "elsewhere", "elsewhere/docs"] {
-        let p = code.join(alias);
-        assert_eq!(
-            std::fs::canonicalize(&p).unwrap(),
-            p,
-            "control: {alias} is its own realpath"
-        );
-        assert!(
-            !p.starts_with(code.join("proj")) && !code.join("proj").starts_with(&p),
-            "control: {alias} does not nest with proj"
-        );
-    }
+    let at = Aliased::new(AG_PREFIX);
+    let (code, env) = (at.code.clone(), &at.env);
     let two = |a: (&str, &str), b: (&str, &str)| {
         let body = mounts(&[
             mount(&format!("~/code/{}", a.0), "/workspace/a", a.1),
             mount(&format!("~/code/{}", b.0), "/workspace/b", b.1),
         ]);
-        load(&format!("{HEADER}{body}"), &env, &BTreeSet::new())
+        load(&format!("{HEADER}{body}"), env, &BTreeSet::new())
     };
     // The earlier mount's root in the later one's chain (the first two), the later one's in the
     // earlier one's (the fourth), and the same folder (the third).
@@ -201,8 +255,7 @@ fn ag_inner() {
         refused_overlap(two((&a, am), (&b, bm)), &format!("{a} {am} + {b} {bm}"));
     }
     drop(self_bound(&code, &two));
-    drop(_binds);
-    drop(root);
+    drop(at);
     println!("{AG_DONE}");
 }
 

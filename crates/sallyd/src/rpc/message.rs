@@ -8,7 +8,7 @@
 
 use serde_json::{Map, Value};
 
-/// Deepest nesting of arrays and objects accepted, the envelope included.
+/// Deepest nesting of arrays and objects accepted, the envelope included (RT-AG-13).
 pub const MAX_DEPTH: usize = 64;
 /// Longest string `id` accepted, in bytes.
 pub const MAX_ID_BYTES: usize = 128;
@@ -153,6 +153,7 @@ pub fn parse(frame: &[u8]) -> Result<Message, Rejected> {
     if too_deep(frame, MAX_DEPTH) {
         return Err(Reason::TooDeep.into());
     }
+    // Strict: a repeated key is an error, never the first or the last of the two (RT-AG-13).
     let value = super::json::parse(frame).map_err(|_| Reason::Parse)?;
     let obj = match value {
         Value::Object(o) => o,

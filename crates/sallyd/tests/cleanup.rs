@@ -272,10 +272,7 @@ fn rt_ag_08b_a_failed_launch_keeps_its_claim_through_the_capped_cleanup() {
         assert!(e.to_string().contains("start refused"), "{e}");
         unmark("start-fails");
         let e = x.launch(&v, "during").await.unwrap_err();
-        assert!(
-            matches!(e, LaunchError::Overlap(_)),
-            "during the retries: {e}"
-        );
+        assert_held_by(&e, &id, "during the retries");
         until_within(&x, "sandbox.cleanup_abandoned", LONG_BOUND, || {
             x.events
                 .list()
@@ -299,7 +296,7 @@ fn rt_ag_08b_a_failed_launch_keeps_its_claim_through_the_capped_cleanup() {
         assert!(entry.contains(&format!("\"{id}\"")), "{entry}");
 
         let e = x.launch(&v, "after").await.unwrap_err();
-        assert!(matches!(e, LaunchError::Overlap(_)), "after the cap: {e}");
+        assert_held_by(&e, &id, "after the cap");
         assert!(exists(&name), "the container went while rm failed");
         let swept = x
             .launcher
@@ -453,15 +450,15 @@ fn paused_rm_failing_podman(at: &Path, real: &Path) -> PathBuf {
     })
 }
 
-/// A sweep never thaws an orphan the disk watchdog left paused (a `sallyd` killed in the middle
-/// of a stage walk): when its removal fails, it stays paused, so inert, until a later sweep
-/// removes it. The container is really paused; the failure of `rm` on it is injected by the
+/// RT-AG-08b: a sweep never thaws an orphan the disk watchdog left paused (a `sallyd` killed in
+/// the middle of a stage walk): when its removal fails, it stays paused, so inert, until a later
+/// sweep removes it. The container is really paused; the failure of `rm` on it is injected by the
 /// wrapper. The sweep fails naming it, `sandbox.orphan_remove_failed` follows its
 /// `sandbox.orphan_removed`, and the wrapper saw no `unpause`. Control, run by hand: routing
 /// the sweep through the stop's removal (which thaws and retries) removes the orphan, so the
 /// sweep succeeds and the test fails at its first assertion.
 #[test]
-fn a_paused_orphan_whose_removal_fails_stays_paused() {
+fn rt_ag_08b_a_paused_orphan_whose_removal_fails_stays_paused() {
     let (dir, _gone) = wrapper_dir("paused");
     rt().block_on(async {
         let x = Lx::new();
@@ -564,7 +561,8 @@ fn orphan(name: &str, installation: &str) -> String {
     String::from_utf8_lossy(&made.stdout).trim().to_owned()
 }
 
-/// One orphan's removal fails. The sweep audits it after its
+/// RT-AG-08b: one orphan's removal, by its full container ID (the wrapper refuses that ID alone,
+/// so a removal by name fails this test), fails. The sweep audits it after its
 /// `sandbox.orphan_removed` as `sandbox.orphan_remove_failed` (with the error), writes one
 /// oplog error line, removes the other orphans anyway, and then returns one error naming the
 /// counts and the first name. The next sweep, with `rm` working, removes the one left.
@@ -573,7 +571,7 @@ fn orphan(name: &str, installation: &str) -> String {
 /// way round, one comes after it); the second sweep (the failure was the wrapper's, not the
 /// container's).
 #[test]
-fn a_failed_orphan_removal_is_audited_and_the_sweep_goes_on() {
+fn rt_ag_08b_a_failed_orphan_removal_is_audited_and_the_sweep_goes_on() {
     let (dir, _gone) = wrapper_dir("orphans");
     rt().block_on(async {
         let x = Lx::with_podman(|real| id_rm_failing_podman(&dir, real));
@@ -646,6 +644,51 @@ fn a_failed_orphan_removal_is_audited_and_the_sweep_goes_on() {
             .unwrap();
         assert_eq!(removed, std::slice::from_ref(&stuck));
         assert!(!exists(&stuck));
+    });
+}
+
+/// RT-AG-08b: an orphan is removed only after its `sandbox.orphan_removed` is written. While
+/// that entry waits in the log the orphan still exists; let go, it is removed. An entry the log
+/// refuses ends the sweep with the audit error, and neither of two orphans is removed. Control:
+/// in-test, with the log taking entries again the next sweep removes both.
+#[test]
+fn rt_ag_08b_an_orphan_goes_only_after_its_entry() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let waiting = format!("sp-ws-{}-waiting", x.scope);
+        orphan(&waiting, x.installation.as_str());
+        let hold = x.events.held(&["sandbox.orphan_removed"]);
+        let (launcher, scope) = (Arc::clone(&x.launcher), x.scope.clone());
+        let sweep =
+            tokio::spawn(async move { launcher.remove_orphans(&scope, Sweep::Periodic).await });
+        x.events.until_parked("sandbox.orphan_removed", 1).await;
+        assert!(exists(&waiting), "it was removed before its entry");
+        drop(hold);
+        let removed = sweep.await.unwrap().unwrap();
+        assert_eq!(removed, std::slice::from_ref(&waiting));
+        assert!(!exists(&waiting), "it was not removed after its entry");
+
+        let two = ["a", "b"].map(|n| format!("sp-ws-{}-{n}", x.scope));
+        for name in &two {
+            orphan(name, x.installation.as_str());
+        }
+        x.events.fail(&["sandbox.orphan_removed"]);
+        let refused = x.launcher.remove_orphans(&x.scope, Sweep::Periodic).await;
+        assert!(matches!(refused, Err(LaunchError::Audit(_))), "{refused:?}");
+        for name in &two {
+            assert!(exists(name), "{name} was removed without its entry");
+        }
+        x.events.fail(&[]);
+        let mut removed = x
+            .launcher
+            .remove_orphans(&x.scope, Sweep::Periodic)
+            .await
+            .unwrap();
+        removed.sort();
+        assert_eq!(removed, two, "control: the log takes entries again");
+        for name in &two {
+            assert!(!exists(name), "control: {name} is still there");
+        }
     });
 }
 
@@ -803,7 +846,7 @@ fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_l
             "a listener on the failed launch's net.sock"
         );
         let e = x.launch(&v, "while-kept").await.unwrap_err();
-        assert!(matches!(e, LaunchError::Overlap(_)), "{e}");
+        assert_held_by(&e, &id, "while the retries hold the claim");
         assert!(!x.events.list().iter().any(|e| e == "sandbox.cleaned"));
         assert_eq!(
             x.launcher.unconfirmed_containers(),
@@ -839,12 +882,17 @@ fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_l
 /// `sallyd`'s hook logs every panic's message, masked and capped, which
 /// `tests/panic_hook.rs` checks), removes the directories,
 /// frees the claim and releases the forms; nothing is left among the unconfirmed containers,
-/// and no task the launcher spawned panicked. Hand check: with the guard's hand-off removed
-/// the refusal never comes.
+/// and no task the launcher spawned panicked. The order at the end: while `sandbox.refuse`
+/// waits in the log the claim is free already and the forms are still registered. A session on
+/// another folder, launched first, still answers at the end. Hand check: with the guard's
+/// hand-off removed the refusal never comes.
 #[test]
 fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
     rt().block_on(async {
         let x = Lx::new();
+        let other =
+            x.f.load(&mounts(&[mount("~/code/other", "/workspace/o", "rw")]));
+        let beside = x.launch(&other, "beside").await.unwrap();
         let body = format!(
             "{}{FORMS}",
             mounts(&[mount("~/code/myproject", "/workspace/p", "rw")])
@@ -864,19 +912,28 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
 
         parked.reached().await;
         let e = x.launch(&v, "while-held").await.unwrap_err();
-        assert!(
-            matches!(e, LaunchError::Overlap(_)),
-            "control: the folder is not held: {e}"
-        );
+        assert_held_by(&e, &id, "control: while the task is parked");
         for d in paths.created_dirs() {
             assert!(d.exists(), "control: {} not made", d.display());
         }
+        let hold = x.events.held(&["sandbox.refuse"]);
         drop(parked);
         let e = launch.await.unwrap().unwrap_err();
         assert!(
             matches!(&e, LaunchError::Lost(s) if s.as_str() == id),
             "{e}"
         );
+        x.events.until_parked("sandbox.refuse", 1).await;
+        assert_eq!(
+            x.redactors.sessions(),
+            std::slice::from_ref(&id),
+            "the forms went before the last entry"
+        );
+        assert!(
+            !x.sessions.is_live(&id),
+            "the claim is held while the last entry waits"
+        );
+        drop(hold);
         let registered = at_panic.lock().unwrap().clone();
         assert_eq!(
             registered.as_deref(),
@@ -932,6 +989,9 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
         let r = x.launch(&v, "after").await;
         let r = r.unwrap_or_else(|e| panic!("the unwound launch still holds its claim: {e}"));
         x.stop(r).await;
+        let (code, out) = exec(&beside, "echo still").await;
+        assert_eq!((code, out.trim()), (0, "still"), "the session beside it");
+        x.stop(beside).await;
     });
 }
 
@@ -958,10 +1018,7 @@ fn rt_ag_08b_a_lost_launchs_refusal_the_log_refuses_is_logged_as_not_written() {
 
         parked.reached().await;
         let e = x.launch(&v, "while-held").await.unwrap_err();
-        assert!(
-            matches!(e, LaunchError::Overlap(_)),
-            "control: the folder is not held: {e}"
-        );
+        assert_held_by(&e, &id, "control: while the task is parked");
         x.events.fail(&["sandbox.refuse"]);
         drop(parked);
         let e = launch.await.unwrap().unwrap_err();
@@ -1064,10 +1121,7 @@ async fn leaked_at(step: &str) {
         assert!(d.exists(), "control: {} removed", d.display());
     }
     let e = x.launch(&v, "while-leaked").await.unwrap_err();
-    assert!(
-        matches!(e, LaunchError::Overlap(_)),
-        "control: the folder was freed: {e}"
-    );
+    assert_held_by(&e, &id, "control: while the task's future is leaked");
     assert!(x.sessions.is_live(&id), "control: the claim was freed");
     assert!(lost_refusals(&x).is_empty(), "control: refused");
     assert!(guard_lines(&x).is_empty(), "control: the guard acted");
@@ -1105,10 +1159,7 @@ async fn lost_at(step: &str) {
         assert!(d.exists(), "parked: {} not made", d.display());
     }
     let e = x.launch(&v, "while-held").await.unwrap_err();
-    assert!(
-        matches!(e, LaunchError::Overlap(_)),
-        "parked: not held: {e}"
-    );
+    assert_held_by(&e, &id, "while the task is parked");
     at.go();
     let e = launch.await.unwrap().unwrap_err();
     assert!(
