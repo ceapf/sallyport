@@ -1370,7 +1370,7 @@ fn meta() -> Value {
 }
 
 /// #91: a connection task's `rpc.request` whose append is still running when the
-/// listener aborts the task at its grace lands before `session.stop`, never after it. Control:
+/// listener aborts the task at its grace lands before `session.stop`, never after it. The defence:
 /// the seal (`session.stop` written through the session's handle after its writes in flight).
 #[test]
 fn rt_ag_15_an_rpc_entry_being_written_at_the_stop_lands_before_session_stop() {
@@ -1416,7 +1416,7 @@ fn rt_ag_15_an_rpc_entry_being_written_at_the_stop_lands_before_session_stop() {
 /// held in its `session.crash` append (step 2), with the listener still up, while that
 /// `rpc.request` lands. The call reaches the tools during step 2 and is denied
 /// `session-stopping`: no `tool.run`, no effect, and its `tool.deny` precedes `session.stop`.
-/// Control: `ops.close()` before the first await in `session/supervise.rs` (without it the call
+/// The defence: `ops.close()` before the first await in `session/supervise.rs` (without it the call
 /// enters, and `tool.run` is written). Each held write holds the seal's order, so the call's
 /// later entries are checked after the release.
 #[test]
