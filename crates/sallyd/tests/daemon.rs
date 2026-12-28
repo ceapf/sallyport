@@ -365,12 +365,12 @@ fn rt_fs_15_a_kept_stage_is_listed_escaped_through_the_cli() {
     }
 }
 
-/// From a security re-review: `serve` starts the periodic orphan sweep, at its
+/// RT-AG-08b (from a security re-review): `serve` starts the periodic orphan sweep, at its
 /// production period, after it serves; and the installation id whose label the sweep matches is
-/// kept 0600 in this daemon's own (private) state directory. Control: the `crash.spawn` of the
-/// sweep in `serve`.
+/// kept 0600 in this daemon's own (private) state directory. Control: by hand, the
+/// `crash.spawn` of the sweep taken out of `serve` fails it.
 #[test]
-fn the_daemon_starts_its_orphan_sweep_with_its_own_installation_id() {
+fn rt_ag_08b_the_daemon_starts_its_orphan_sweep_with_its_own_installation_id() {
     let env = Env::new();
     let mut d = env.start();
     // `start` returned once control.sock exists, which serve binds after the id is created.

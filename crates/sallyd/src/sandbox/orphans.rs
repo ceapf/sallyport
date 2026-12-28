@@ -259,9 +259,10 @@ mod tests {
         );
     }
 
-    /// The removal names the listed container by its full ID (RT-AG-08b's orphan sweep; no
-    /// `rt_` test re-uses a name, so this test holds it): a name re-used between the listing
-    /// and the removal is another container, and not equal.
+    /// An orphan holds the full container ID that the listing gave, parsed (RT-AG-08b's orphan
+    /// sweep; that the removal is by that ID is
+    /// `rt_ag_08b_a_failed_orphan_removal_is_audited_and_the_sweep_goes_on`'s): a name re-used
+    /// between the listing and the removal is another container, and not equal.
     #[test]
     fn an_orphan_carries_its_full_container_id() {
         let listing = line("sp-ws-a-1", Some(OWN));

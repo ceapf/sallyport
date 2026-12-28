@@ -453,15 +453,15 @@ fn paused_rm_failing_podman(at: &Path, real: &Path) -> PathBuf {
     })
 }
 
-/// A sweep never thaws an orphan the disk watchdog left paused (a `sallyd` killed in the middle
-/// of a stage walk): when its removal fails, it stays paused, so inert, until a later sweep
-/// removes it. The container is really paused; the failure of `rm` on it is injected by the
+/// RT-AG-08b: a sweep never thaws an orphan the disk watchdog left paused (a `sallyd` killed in
+/// the middle of a stage walk): when its removal fails, it stays paused, so inert, until a later
+/// sweep removes it. The container is really paused; the failure of `rm` on it is injected by the
 /// wrapper. The sweep fails naming it, `sandbox.orphan_remove_failed` follows its
 /// `sandbox.orphan_removed`, and the wrapper saw no `unpause`. Control, run by hand: routing
 /// the sweep through the stop's removal (which thaws and retries) removes the orphan, so the
 /// sweep succeeds and the test fails at its first assertion.
 #[test]
-fn a_paused_orphan_whose_removal_fails_stays_paused() {
+fn rt_ag_08b_a_paused_orphan_whose_removal_fails_stays_paused() {
     let (dir, _gone) = wrapper_dir("paused");
     rt().block_on(async {
         let x = Lx::new();
@@ -564,7 +564,8 @@ fn orphan(name: &str, installation: &str) -> String {
     String::from_utf8_lossy(&made.stdout).trim().to_owned()
 }
 
-/// One orphan's removal fails. The sweep audits it after its
+/// RT-AG-08b: one orphan's removal, by its full container ID (the wrapper refuses that ID alone,
+/// so a removal by name fails this test), fails. The sweep audits it after its
 /// `sandbox.orphan_removed` as `sandbox.orphan_remove_failed` (with the error), writes one
 /// oplog error line, removes the other orphans anyway, and then returns one error naming the
 /// counts and the first name. The next sweep, with `rm` working, removes the one left.
@@ -573,7 +574,7 @@ fn orphan(name: &str, installation: &str) -> String {
 /// way round, one comes after it); the second sweep (the failure was the wrapper's, not the
 /// container's).
 #[test]
-fn a_failed_orphan_removal_is_audited_and_the_sweep_goes_on() {
+fn rt_ag_08b_a_failed_orphan_removal_is_audited_and_the_sweep_goes_on() {
     let (dir, _gone) = wrapper_dir("orphans");
     rt().block_on(async {
         let x = Lx::with_podman(|real| id_rm_failing_podman(&dir, real));
