@@ -155,6 +155,12 @@ async fn gone_within(container: &str, limit: Duration) -> bool {
 /// can begin at any moment, pauses the container, and podman starts nothing in a paused one
 /// (#517). From then on the gate is free, and walks go on beside the script.
 async fn sh(r: &Running, script: &str) -> (i32, String) {
+    sh_then(r, script, || ()).await
+}
+
+/// [`sh`], with `then` called once the script runs, the gate is free and no other `podman exec` of
+/// this is under way.
+async fn sh_then(r: &Running, script: &str, then: impl FnOnce()) -> (i32, String) {
     static STARTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let begun = format!("/tmp/begun-{n}");
@@ -174,6 +180,7 @@ async fn sh(r: &Running, script: &str) -> (i32, String) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(held);
+    then();
     run.await.unwrap()
 }
 
@@ -214,7 +221,7 @@ async fn write_until_killed(
     floor: u64,
     room: u64,
 ) {
-    write_and_wait(r, (path, host), hog, floor, room)
+    write_and_wait(r, (path, host), hog, floor, room, None)
         .await
         .killed("");
 }
@@ -235,20 +242,37 @@ impl Wrote {
     }
 }
 
-/// [`write_until_killed`] without its checks, for a caller with more to say when they fail.
+/// [`write_until_killed`] without its checks, for a caller with more to say when they fail. With
+/// `go`, a file in the container and on the host, the writer waits for it, and the host makes it
+/// when no `podman exec` of the test but the writer's own is under way: one that still starts when
+/// the floor freezes the container holds up podman's kill (PROBE_NOTES). Control, in-test: the
+/// writer has written nothing by then.
 async fn write_and_wait(
     r: &Running,
     (path, host): (&str, PathBuf),
     hog: Fill,
     floor: u64,
     room: u64,
+    go: Option<(&str, PathBuf)>,
 ) -> Wrote {
     let (code, out) = sh(r, &format!(": > {path}")).await;
     assert_eq!(code, 0, "{out}");
+    let on_host = host.clone();
     let mut held = Held::start(hog, &[host], Some(floor + room), floor + WRITER_STRETCH);
     let count = 2 * room / MIB;
-    let script = format!("dd if=/dev/zero of={path} bs=1M count={count} 2>/dev/null; sleep 30");
-    let _ = sh(r, &script).await;
+    let write = format!("dd if=/dev/zero of={path} bs=1M count={count} 2>/dev/null; sleep 30");
+    let _ = match go {
+        None => sh(r, &write).await,
+        Some((inside, outside)) => {
+            let script = format!("while [ ! -e {inside} ]; do sleep 0.1; done; {write}");
+            let give = || {
+                let size = std::fs::metadata(&on_host).unwrap().len();
+                assert_eq!(size, 0, "control: the writer did not wait");
+                std::fs::write(outside, b"").unwrap();
+            };
+            sh_then(r, &script, give).await
+        }
+    };
     let gone = gone_within(r.container(), Duration::from_secs(20)).await;
     let saw = held.end();
     Wrote { gone, saw }
@@ -947,9 +971,14 @@ fn rt_ag_09_no_measurement_begins_once_the_floor_froze() {
     });
 }
 
-/// A command begun in a frozen container cannot start, and holds the session's exec gate; podman's
-/// own kill and removal wait behind it (PROBE_NOTES). The session and the command end all the
-/// same. Controls, a pair, each enough alone: the command gives up by itself 10 s after it was
+/// How long after the crossing a process of a frozen container may still be there when a command
+/// holds up podman's kill: the 10 s until the floor's thread kills, and some room.
+const ENDED_WITHIN: Duration = Duration::from_secs(15);
+
+/// A command begun in a frozen container, or still starting when it was frozen, cannot start, and
+/// holds the session's exec gate; podman's own kill and removal wait behind it (PROBE_NOTES). The
+/// session and the command end all the same: no process is left [`ENDED_WITHIN`] after the
+/// crossing. Controls, a pair, each enough alone: the command gives up by itself 10 s after it was
 /// begun (`START_LIMIT`), and the floor's thread kills through the cgroup 10 s after the freeze.
 /// In-test: the floor froze the container and did not kill it, and the gate was held meanwhile.
 /// The test's tools have operations of their own, which the kill does not close: in the product a
@@ -975,6 +1004,7 @@ fn rt_ag_09_a_command_begun_in_a_frozen_session_ends_with_it() {
         gates.set(&["hold-kill", "hold-rm"]);
         let hog = Fill::at(x.f.root.join("hog"));
         hog.down_to(floor + PACED_ROOM);
+        let crossed = Instant::now();
         hog.down_to(floor - HOLD);
         until("the floor's freeze", || scope.frozen()).await;
 
@@ -991,6 +1021,12 @@ fn rt_ag_09_a_command_begun_in_a_frozen_session_ends_with_it() {
                 "control: killed, so not seen frozen within 100 ms (a loaded host?)"
             );
             gates.lift(&["hold-kill", "hold-rm"]);
+            // From the kernel, not through podman, whose commands are what waits.
+            while scope.alive() {
+                let after = crossed.elapsed();
+                assert!(after < ENDED_WITHIN, "a process is left {after:?} after it");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             until("the gate", || gate.try_lock().is_ok()).await;
         };
         let (out, ()) = tokio::join!(s.call("shell", touch("after")), host);
@@ -1814,8 +1850,9 @@ impl Drop for Looker {
 /// `podman pause` is held, and its stage task takes the one walk permit before it pauses, so the
 /// permit is held from before the writer starts until its container is gone. The floor's entry
 /// comes within [`ENTRY_WITHIN`] of the crossing, and the writer's container is gone within
-/// [`GONE_WITHIN`] of it. Control, first, in-test: that session's `podman pause` is seen held; and
-/// it is still held at the end.
+/// [`GONE_WITHIN`] of it. Controls, first, in-test: that session's `podman pause` is seen held; and
+/// it is still held at the end. The writer starts when no other command of the test is starting in
+/// its container; `rt_ag_09_a_command_begun_in_a_frozen_session_ends_with_it` has that case.
 #[test]
 fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
     let Some(_serial) = floor_serial("rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor")
@@ -1863,10 +1900,11 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         }
         hog.down_to(floor + 768 * MIB);
         let started = Instant::now();
-        let fill = x.f.root.join("home/code/myproject/fill");
+        let project = x.f.root.join("home/code/myproject");
+        let (fill, go) = (project.join("fill"), project.join("go"));
         let looker = Looker::start(started, &x, &writer, fill.clone(), floor);
-        let wrote =
-            write_and_wait(&writer, ("/workspace/p/fill", fill), hog, floor, 768 * MIB).await;
+        let (fill, go) = (("/workspace/p/fill", fill), ("/workspace/p/go", go));
+        let wrote = write_and_wait(&writer, fill, hog, floor, 768 * MIB, Some(go)).await;
         let gone = started.elapsed();
         let still_held = held().contains(busy.container());
         let times = looker.end();
